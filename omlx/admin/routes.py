@@ -545,6 +545,7 @@ class ModelSettingsRequest(BaseModel):
     reasoning_parser: str | None = None
     guided_grammar_enabled: bool | None = None
     guided_grammar: str | None = None
+    constrained_tool_calls: bool | None = None
     is_pinned: bool | None = None
     is_default: bool | None = None
     is_hidden: bool | None = None
@@ -1225,6 +1226,7 @@ def _sanitize_diffusion_settings_dict(settings: dict) -> None:
     settings["force_sampling"] = False
     settings["thinking_budget_enabled"] = False
     settings["guided_grammar_enabled"] = False
+    settings["constrained_tool_calls"] = False
     settings["turboquant_kv_enabled"] = False
     settings["turboquant_kv_scheme"] = "turboquant"
     settings["turboquant_kv_bits"] = 4
@@ -1276,6 +1278,7 @@ def _sanitize_diffusion_model_settings(settings) -> None:
     settings.reasoning_parser = None
     settings.guided_grammar_enabled = False
     settings.guided_grammar = None
+    settings.constrained_tool_calls = False
 
     unsupported_ct_kwargs = {
         "enable_thinking",
@@ -3736,6 +3739,8 @@ async def update_model_settings(
     if "guided_grammar" in sent:
         grammar = request.guided_grammar.strip() if request.guided_grammar else None
         current_settings.guided_grammar = grammar or None
+    if "constrained_tool_calls" in sent:
+        current_settings.constrained_tool_calls = bool(request.constrained_tool_calls)
     _validate_model_settings(entry, current_settings.to_dict())
     if request.is_pinned is not None:
         current_settings.is_pinned = request.is_pinned

@@ -1438,6 +1438,8 @@
   "modal.model_settings.guided_grammar": "Řízená gramatika",
   "modal.model_settings.guided_grammar_hint": "Pro tento model použít gramatiku EBNF.",
   "modal.model_settings.guided_grammar_placeholder": "root ::= \"YES\"",
+  "modal.model_settings.constrained_tool_calls": "Constrained Tool Calls",
+  "modal.model_settings.constrained_tool_calls_hint": "Limit native tool calls to the tools and argument keys each request declares. Applies to models with a known tool-call format (Flint).",
   "modal.model_settings.limit_tool_result": "Omezit výsledky tool callů",
   "modal.model_settings.limit_tool_result_hint": "Oříznout velké výsledky tool callů (např. čtení souborů) na limit tokenů",
   "modal.model_settings.limit_tool_placeholder": "např. 2000",

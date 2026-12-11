@@ -197,6 +197,12 @@ from .api.thinking import (
     leading_thinking_only,
     prompt_opens_thinking,
 )
+from .api.tool_call_constraints import (
+    TOOL_CALL_CONSTRAINT_HEADER,
+    anthropic_tool_choice,
+    build_tool_call_constraint,
+    check_constrained_tool_calls,
+)
 from .api.tool_calling import (
     ToolCallExtraction,
     ToolCallStreamSegment,
@@ -5362,6 +5368,19 @@ async def create_chat_completion(
             if json_instruction:
                 messages = _inject_json_instruction(messages, json_instruction)
 
+        tool_constraint = await build_tool_call_constraint(
+            engine,
+            model_settings=ms,
+            tools=tools_for_template,
+            tool_choice=request.tool_choice or "auto",
+            is_partial=is_partial,
+            existing_grammar=structured_outputs
+            or (
+                response_format
+                if _response_format_requests_grammar(response_format)
+                else None
+            ),
+        )
         # Resolve template defaults before preparing the prompt for reuse.
         _apply_preserve_thinking_default(resolved_model, merged_ct_kwargs)
         await _ensure_tokenizer_for_system_probe(engine, messages)
@@ -5470,6 +5489,8 @@ async def create_chat_completion(
                 )
         if native_response_format is not None:
             chat_kwargs["response_format"] = native_response_format
+        if tool_constraint is not None and tool_constraint.applied:
+            chat_kwargs["compiled_grammar"] = tool_constraint.compiled_grammar
 
         # Add tools if provided (includes MCP tools)
         if tools_for_template:
@@ -5515,6 +5536,9 @@ async def create_chat_completion(
         await _raise_if_llm_lease_abort_requested(lease)
         inference_request_id = str(uuid.uuid4())
         chat_kwargs["_request_id"] = inference_request_id
+        extra_headers = {}
+        if tool_constraint is not None:
+            extra_headers[TOOL_CALL_CONSTRAINT_HEADER] = tool_constraint.header_value
 
         if request.stream:
             # Pre-mint the completion id so the keepalive frame (emitted before the
@@ -5532,6 +5556,7 @@ async def create_chat_completion(
                 sse_headers["x-omlx-serving-model"] = serving_attribution
             if response_format_warning:
                 sse_headers["Warning"] = response_format_warning
+            sse_headers.update(extra_headers)
             return StreamingResponse(
                 _release_after_stream(
                     _with_request_disconnect_abort(
@@ -5543,6 +5568,7 @@ async def create_chat_completion(
                                 model_load_duration=model_load_duration,
                                 resolved_model=resolved_model,
                                 response_id=response_id,
+                                tool_constraint=tool_constraint,
                                 **chat_kwargs,
                             ),
                             http_request=http_request,
@@ -5658,6 +5684,10 @@ async def create_chat_completion(
                     raise _ToolCallGenerationError(failure["error"])
                 cleaned_thinking = extraction.cleaned_thinking
 
+            check_constrained_tool_calls(
+                tool_constraint, tool_calls, tools_for_template
+            )
+
             # Process response_format if specified
             if response_format and not tool_calls:
                 cleaned_text, _, is_valid, error = parse_json_output(
@@ -5735,6 +5765,7 @@ async def create_chat_completion(
             ).model_dump_json(exclude_none=True)
 
         json_headers = {_REQUEST_ID_HEADER: inference_request_id}
+        json_headers.update(extra_headers)
         if serving_attribution:
             json_headers["x-omlx-serving-model"] = serving_attribution
         if response_format_warning:
@@ -6924,6 +6955,7 @@ async def stream_chat_completion(
     model_load_duration: float = 0.0,
     resolved_model: Optional[str] = None,
     response_id: Optional[str] = None,
+    tool_constraint=None,
     **kwargs,
 ) -> AsyncIterator[str]:
     """Stream chat completion response.
@@ -7328,6 +7360,7 @@ async def stream_chat_completion(
         )
         cleaned_text = extraction.cleaned_text
         tool_calls = extraction.tool_calls
+        check_constrained_tool_calls(tool_constraint, tool_calls, kwargs.get("tools"))
         parse_errors = extraction.parse_errors
         tool_failure = _tool_call_failure(
             extraction,
@@ -7644,6 +7677,7 @@ async def stream_anthropic_messages(
     messages: list,
     request: AnthropicMessagesRequest,
     resolved_model: Optional[str] = None,
+    tool_constraint=None,
     **kwargs,
 ) -> AsyncIterator[str]:
     """
@@ -8011,6 +8045,8 @@ async def stream_anthropic_messages(
                     tc.function.arguments = json.dumps(args, ensure_ascii=False)
                 except (json.JSONDecodeError, AttributeError):
                     pass
+
+    check_constrained_tool_calls(tool_constraint, tool_calls, kwargs.get("tools"))
 
     # Emit tool_use blocks if present
     # When neither text nor thinking was streamed AND the empty-text-block
@@ -8425,6 +8461,19 @@ async def create_anthropic_message(
         chat_kwargs.update(_cache_store_kwargs(http_request))
         chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
 
+        tool_constraint = await build_tool_call_constraint(
+            engine,
+            model_settings=ms,
+            tools=internal_tools,
+            tool_choice=anthropic_tool_choice(request.tool_choice),
+            is_partial=prompt.is_partial,
+        )
+        extra_headers = {}
+        if tool_constraint is not None:
+            extra_headers[TOOL_CALL_CONSTRAINT_HEADER] = tool_constraint.header_value
+            if tool_constraint.applied:
+                chat_kwargs["compiled_grammar"] = tool_constraint.compiled_grammar
+
         # Validate context window before sending to model
         num_prompt_tokens, prepared_prompt = await _prepare_prompt_off_loop(
             engine, _count_anthropic_prompt, prompt
@@ -8462,6 +8511,7 @@ async def create_anthropic_message(
                                 messages,
                                 request,
                                 resolved_model=resolved_model,
+                                tool_constraint=tool_constraint,
                                 **chat_kwargs,
                             ),
                             http_request=http_request,
@@ -8478,6 +8528,7 @@ async def create_anthropic_message(
                     "X-Accel-Buffering": "no",
                     "Cache-Control": "no-cache",
                     _REQUEST_ID_HEADER: inference_request_id,
+                    **extra_headers,
                 },
             )
 
@@ -8562,6 +8613,8 @@ async def create_anthropic_message(
                     raise _ToolCallGenerationError(failure["error"])
                 cleaned_thinking = extraction.cleaned_thinking
 
+            check_constrained_tool_calls(tool_constraint, tool_calls, internal_tools)
+
             # Reverse Gemma 4 parameter renaming
             if tool_calls and "gemma" in (resolved_model or "").lower():
                 for tc in tool_calls:
@@ -8591,7 +8644,7 @@ async def create_anthropic_message(
             http_request,
             _build_anthropic_message(),
             lease=lease,
-            headers={_REQUEST_ID_HEADER: inference_request_id},
+            headers={_REQUEST_ID_HEADER: inference_request_id, **extra_headers},
         )
 
     except BaseException:

@@ -1438,6 +1438,8 @@
   "modal.model_settings.guided_grammar": "Gramática Guiada",
   "modal.model_settings.guided_grammar_hint": "Aplicar uma gramática EBNF por padrão para este modelo.",
   "modal.model_settings.guided_grammar_placeholder": "root ::= \"SIM\"",
+  "modal.model_settings.constrained_tool_calls": "Constrained Tool Calls",
+  "modal.model_settings.constrained_tool_calls_hint": "Limit native tool calls to the tools and argument keys each request declares. Applies to models with a known tool-call format (Flint).",
   "modal.model_settings.limit_tool_result": "Limitar Tokens de Resultado de Ferramenta",
   "modal.model_settings.limit_tool_result_hint": "Truncar resultados grandes de ferramentas (ex: leituras de arquivo) para um limite de tokens",
   "modal.model_settings.limit_tool_placeholder": "ex: 2000",
