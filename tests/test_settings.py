@@ -3567,3 +3567,110 @@ def test_inference_opt_in_keeps_network_management_requirements(
         allow_unauthenticated_inference=True,
     )
     assert any("non-loopback" in error for error in settings.validate())
+
+
+class TestUpdateGlobalSettingsAtomicity:
+    """POST /admin/api/global-settings must not mutate live state on 400 or 500 (#6331)."""
+
+    def _post(self, gs, monkeypatch, body):
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        request = admin_routes.GlobalSettingsRequest.model_validate(body)
+        return asyncio.run(
+            admin_routes.update_global_settings(request=request, is_admin=True)
+        )
+
+    def test_failed_tls_validation_does_not_mutate_live_settings_env_or_wedge_later_updates(
+        self, tmp_path, monkeypatch
+    ):
+        from fastapi import HTTPException
+
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        monkeypatch.delenv("HF_ENDPOINT", raising=False)
+        gs = GlobalSettings(base_path=tmp_path)
+
+        with pytest.raises(HTTPException) as exc_info:
+            self._post(
+                gs,
+                monkeypatch,
+                {
+                    "hf_token": "hf_should_not_apply",
+                    "hf_endpoint": "https://hf-mirror.example",
+                    "allow_unauthenticated_inference": True,
+                    "tls_enabled": True,
+                    "tls_cert_file": str(tmp_path / "missing-cert.pem"),
+                    "tls_key_file": str(tmp_path / "missing-key.pem"),
+                },
+            )
+
+        assert exc_info.value.status_code == 400
+        assert gs.tls.enabled is False
+        assert gs.tls.cert_file == ""
+        assert gs.tls.key_file == ""
+        assert gs.huggingface.token == ""
+        assert gs.huggingface.endpoint == ""
+        assert gs.auth.allow_unauthenticated_inference is False
+        assert "HF_TOKEN" not in os.environ
+        assert "HF_ENDPOINT" not in os.environ
+
+        # Subsequent valid update must not be wedged by the rejected TLS config.
+        result = self._post(
+            gs, monkeypatch, {"hf_endpoint": "https://hf-mirror.example"}
+        )
+        assert result["success"] is True
+        assert gs.huggingface.endpoint == "https://hf-mirror.example"
+        assert os.environ.get("HF_ENDPOINT") == "https://hf-mirror.example"
+
+    def test_per_field_400_does_not_leak_earlier_settings_or_env(
+        self, tmp_path, monkeypatch
+    ):
+        from fastapi import HTTPException
+
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        gs = GlobalSettings(base_path=tmp_path)
+        original_burst = gs.server.burst_decode_mode
+
+        with pytest.raises(HTTPException) as exc_info:
+            self._post(
+                gs,
+                monkeypatch,
+                {
+                    "hf_token": "hf_should_not_leak",
+                    "burst_decode_mode": "balanced",
+                    "web_search_max_results": 999,
+                },
+            )
+
+        assert exc_info.value.status_code == 400
+        assert gs.huggingface.token == ""
+        assert gs.server.burst_decode_mode == original_burst
+        assert "HF_TOKEN" not in os.environ
+
+    def test_save_failure_rolls_back_live_settings_and_skips_env_updates(
+        self, tmp_path, monkeypatch
+    ):
+        from unittest.mock import MagicMock
+
+        from fastapi import HTTPException
+
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        gs = GlobalSettings(base_path=tmp_path)
+        gs.save = MagicMock(side_effect=OSError("disk full"))
+
+        with pytest.raises(HTTPException) as exc_info:
+            self._post(
+                gs,
+                monkeypatch,
+                {
+                    "hf_token": "hf_unsaved",
+                    "allow_unauthenticated_inference": True,
+                },
+            )
+
+        assert exc_info.value.status_code == 500
+        assert gs.huggingface.token == ""
+        assert gs.auth.allow_unauthenticated_inference is False
+        assert "HF_TOKEN" not in os.environ
