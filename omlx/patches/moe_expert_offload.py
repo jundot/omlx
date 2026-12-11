@@ -30,6 +30,7 @@ assertion policy).
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import math
@@ -120,7 +121,15 @@ class CheckpointExpertStore:
         self._specs: dict[str, tuple[Path, str, tuple[int, ...], int]] = {}
         self._fds: dict[Path, int] = {}
         model_path = Path(model_path)
-        for shard in sorted(model_path.glob("*.safetensors")):
+        shards = sorted(model_path.glob("*.safetensors"))
+        nocache = getattr(fcntl, "F_NOCACHE", None)
+        # A checkpoint larger than RAM cannot stay in the macOS file cache;
+        # caching expert reads only pushes resident weights into compression.
+        bypass_cache = nocache is not None and (
+            sum(shard.stat().st_size for shard in shards)
+            > os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        )
+        for shard in shards:
             with open(shard, "rb") as f:
                 header_len = struct.unpack("<Q", f.read(8))[0]
                 header = json.loads(f.read(header_len))
@@ -138,6 +147,8 @@ class CheckpointExpertStore:
             # store is fully populated before any fetch, which is what makes
             # concurrent reads against it safe without a lock.
             self._fds[shard] = os.open(shard, os.O_RDONLY)
+            if bypass_cache:
+                fcntl.fcntl(self._fds[shard], nocache, 1)
 
     def __del__(self):
         for fd in self._fds.values():

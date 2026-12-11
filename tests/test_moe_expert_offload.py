@@ -148,6 +148,51 @@ class TestCheckpointExpertStore:
     def test_empty_dir_is_falsy(self, tmp_path):
         assert not CheckpointExpertStore(tmp_path)
 
+    @pytest.mark.parametrize("exceeds_ram", [True, False])
+    def test_f_nocache_follows_checkpoint_vs_ram(
+        self, tmp_path, monkeypatch, exceeds_ram
+    ):
+        nocache = getattr(offload_module.fcntl, "F_NOCACHE", None)
+        if nocache is None:
+            pytest.skip("F_NOCACHE unavailable on this platform")
+        glu = _make_glu()
+        tensors = _glu_tensors(glu, "layers.0.experts.switch_glu")
+        names = sorted(tensors)
+        s1 = tmp_path / "model-00001-of-00002.safetensors"
+        s2 = tmp_path / "model-00002-of-00002.safetensors"
+        mx.save_safetensors(str(s1), {k: tensors[k] for k in names[:3]})
+        mx.save_safetensors(str(s2), {k: tensors[k] for k in names[3:]})
+        total = s1.stat().st_size + s2.stat().st_size
+        # When exceeds_ram is True, each shard fits alone while their sum exceeds RAM.
+        fake_ram = max(s1.stat().st_size, s2.stat().st_size) if exceeds_ram else total
+        orig_sysconf = offload_module.os.sysconf
+
+        def fake_sysconf(name):
+            if name == "SC_PAGE_SIZE":
+                return 1
+            if name == "SC_PHYS_PAGES":
+                return fake_ram
+            return orig_sysconf(name)
+
+        monkeypatch.setattr(offload_module.os, "sysconf", fake_sysconf)
+        calls = []
+        orig_fcntl = offload_module.fcntl.fcntl
+
+        def tracked_fcntl(fd, cmd, arg):
+            calls.append((fd, cmd, arg))
+            return orig_fcntl(fd, cmd, arg)
+
+        monkeypatch.setattr(offload_module.fcntl, "fcntl", tracked_fcntl)
+        store = CheckpointExpertStore(tmp_path)
+        expected = (
+            [(store._fds[s1], nocache, 1), (store._fds[s2], nocache, 1)]
+            if exceeds_ram
+            else []
+        )
+        assert calls == expected
+        for k in names:
+            assert bool(mx.array_equal(store.fetch_expert(k, 2), tensors[k][2]))
+
 
 class TestApplyAndForward:
     def _wrapped_model(self, tmp_path, n_layers=2, fraction=0.25):
