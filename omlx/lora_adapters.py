@@ -343,6 +343,35 @@ def _text_config(config: dict) -> dict:
     return text if isinstance(text, dict) else config
 
 
+def _model_widths(text: dict) -> set[int]:
+    """Widths a decoder-layer projection can read or write, per the config."""
+    widths: set[int] = set()
+    hidden = text.get("hidden_size")
+    if isinstance(hidden, int):
+        widths.add(hidden)
+        hc = text.get("hc_count")  # Hyper-connected streams widen the residual.
+        if isinstance(hc, int) and hc > 1:
+            widths.add(hidden * hc)
+    for heads_key, dim_key in (
+        ("num_attention_heads", "head_dim"),
+        ("num_key_value_heads", "head_dim"),
+        ("linear_num_key_heads", "linear_key_head_dim"),
+        ("linear_num_value_heads", "linear_value_head_dim"),
+    ):
+        heads, dim = text.get(heads_key), text.get(dim_key)
+        if isinstance(heads, int) and isinstance(dim, int):
+            widths.add(heads * dim)
+    for key in (
+        "intermediate_size",
+        "moe_intermediate_size",
+        "shared_expert_intermediate_size",
+    ):
+        value = text.get(key)
+        if isinstance(value, int):
+            widths.add(value)
+    return widths
+
+
 def compatibility_problem(info: AdapterInfo, model_config: dict) -> str | None:
     """Cheap check against a model config before loading; load checks every shape."""
     if info.problem:
@@ -357,8 +386,10 @@ def compatibility_problem(info: AdapterInfo, model_config: dict) -> str | None:
             f"the adapter targets {info.num_layers} decoder layers; "
             f"the model has {layers}"
         )
-    if hidden not in info.dims:
-        return f"no adapted projection reads or writes the model width {hidden}"
+    widths = _model_widths(text)
+    if not set(info.dims) & widths:
+        options = ", ".join(str(w) for w in sorted(widths))
+        return f"no adapted projection reads or writes the model width {options}"
     if "lm_head" in info.targets:
         if not is_qwen4_exp_model_type(model_config.get("model_type")):
             return _NO_HEAD_ADAPTER
