@@ -188,6 +188,10 @@ _LATER_SYSTEM_SUPPORT = {"native": True, "patched": True, "unsupported": False}
 _SPLASH_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 _EFFORT_ALIASES = {"off": "none", "moderate": "medium", "maximum": "max"}
 
+_HANDLED_TEMPLATE_KWARGS = frozenset(
+    {"enable_thinking", "reasoning_effort", "preserve_thinking"}
+)
+
 # The text_config fields that identify each architecture Splash serves.
 SPLASH_FAMILIES: dict[str, dict[str, Any]] = {
     "Qwen3.8-27B": {
@@ -1883,6 +1887,13 @@ class SplashEngine(BaseEngine):
         preserve = template_kwargs.get("preserve_thinking")
         if isinstance(preserve, bool):
             body["preserve_thinking"] = preserve
+        variables = {
+            key: value
+            for key, value in template_kwargs.items()
+            if key not in _HANDLED_TEMPLATE_KWARGS
+        }
+        if variables:
+            body["chat_template_kwargs"] = variables
         async for output in self._stream(body, kwargs.get("_request_id")):
             yield output
 
