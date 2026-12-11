@@ -22,7 +22,6 @@ from . import quantize, targets
 
 _MIN_TILES = 16384
 _HELPER_MIN_TILES = 65536
-_RANGE_FLOAT32_BYTES = 8 << 30
 _PARTS = ("tq_words", "tq_rscale", "tq_isign", "tq_osign")
 
 
@@ -254,9 +253,7 @@ class OqhWriter:
                 )
             )
         for path, key_path, weights, shared_isign, n, k in jobs:
-            step = max(1, _RANGE_FLOAT32_BYTES // (4 * k * (n + k)))
-            for a in range(0, n_exp, step):
-                b = min(n_exp, a + step)
+            for a, b in collector.expert_ranges(owner, n_exp, k, n):
                 self._start(
                     path,
                     weights(a, b),
@@ -267,7 +264,7 @@ class OqhWriter:
                     shared_isign=shared_isign,
                     span=(a, n_exp),
                 )
-                self._step_while(self._min_tiles)
+                self._step_while(1)
 
     def _step_while(self, min_tiles: int) -> None:
         while self.engine.jobs and self.engine.pending_tiles() >= min_tiles:
