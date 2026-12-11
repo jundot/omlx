@@ -1664,6 +1664,32 @@ def test_payload_without_any_close_marker_is_still_withheld():
         ((), "<tool_call>", True),
         ((), '<tool_call> is it. Now: <tool_call>{"name":"write"', True),
         ((), "The tag <tool_call> is it. Now: <function=write>", True),
+        ((), '<function=write>{"content": "hi"}</function>', True),
+        ((), '<function=write>{"content": "hi"}', True),
+        ((), "<function=run><|im_start|>code", True),
+        ((), "Saving now <function=wri", True),
+        ((), "<function=", True),
+        ((), "The body starts with `<function=...` because the encoder emits it.", False),
+        ((), "Tags are <function=, </function>, and <parameter= in XML.", False),
+        ((), "The prefix is `<function=` in Qwen XML.", False),
+        ((), "The prefix <function= is how Qwen begins a call.", False),
+        ((), "The prefix is <function= here.", False),
+        (
+            (),
+            "The tag <function=... is prose. Now: <function=write><parameter=content>cut",
+            True,
+        ),
+        (
+            (),
+            "The tag <function=... is it. Now calling: <minimax:tool_call>"
+            '<invoke name="write"><parameter name="content">cut',
+            True,
+        ),
+        (
+            (),
+            "The tag <function=... is it. Now: <minimax:tool_call> is how MiniMax starts.",
+            False,
+        ),
         (("<|tool_call>", "<|tool_call|>"), '<|tool_call>call:f{city:"Seat', True),
     ],
 )
@@ -5299,6 +5325,231 @@ class TestNakedQwenFollowup:
         assert cleaned == "After mentioning </tool_call> in prose."
         filt = ToolCallStreamFilter(self.tokenizer())
         assert "".join(filt.feed(c) for c in raw) + filt.finish() == " " + cleaned
+
+    def _stream(self, raw, *, wrapper=None, chunk_size=1, tools=None):
+        tok = self.tokenizer()
+        if wrapper is not None:
+            tok.tool_call_start, tok.tool_call_end = wrapper
+        filt = ToolCallStreamFilter(tok, tools=self.tools() if tools is None else tools)
+        mid = "".join(
+            filt.feed(raw[i : i + chunk_size]) for i in range(0, len(raw), chunk_size)
+        )
+        return mid, filt.finish(), filt, tok
+
+    @pytest.mark.parametrize(
+        "wrapper",
+        [("<tool_call>", "</tool_call>"), ("<|tool_call|>", "<|/tool_call|>")],
+    )
+    @pytest.mark.parametrize(
+        "prose",
+        [
+            "The body starts with `<function=...` because the encoder emits it.\n\n",
+            (
+                "The body starts with `<function=...` "
+                "(and `<function=, </function>, <parameter=`) "
+                "because the encoder emits it.\n\n"
+            ),
+            "The prefix is `<function=` in Qwen XML.\n\n",
+        ],
+    )
+    @pytest.mark.parametrize("chunk_size", [1, 7, 4096])
+    def test_quoted_function_marker_before_wrapped_call_recovers_at_eof(
+        self, wrapper, prose, chunk_size
+    ):
+        open_m, close_m = wrapper
+        payload = 'TOOL_CLOSE = "</function>"'
+        raw = (
+            f"{prose}{open_m}\n<function=write>\n<parameter=content>\n"
+            f"{payload}\n</parameter>\n</function>\n{close_m}"
+        )
+        mid, tail, filt, tok = self._stream(raw, wrapper=wrapper, chunk_size=chunk_size)
+        assert "<function=" not in mid and open_m not in mid
+        assert mid + tail == prose
+        assert filt.take_recovery_candidate() == ""
+
+        result = extract_tool_calls_with_thinking(
+            "", raw, tok, self.tools(), finish_reason="stop"
+        )
+        assert result.cleaned_text == prose.strip() and result.parse_errors == ()
+        assert result.tool_calls and len(result.tool_calls) == 1
+        assert result.tool_calls[0].function.name == "write"
+        assert json.loads(result.tool_calls[0].function.arguments) == {
+            "content": payload
+        }
+
+    @pytest.mark.parametrize(
+        "raw,expected_mid,wrapper,prefix",
+        [
+            ('<function=write>{"content": "hi"}</function>', "", None, "<function="),
+            ('<function=write>{"content": "hi"}', "", None, "<function="),
+            ("<function=run><|im_start|>code", "", None, "<function="),
+            ("Saving now <function=wri", "Saving now ", None, "<function="),
+            ("<function=", "", None, "<function="),
+            *[
+                (
+                    "The tag <function=... is it. Now calling: " + tail,
+                    "The tag ",
+                    None,
+                    "<function=...",
+                )
+                for tail in (
+                    '<tool_call>write(content="hel',
+                    "<tool_call>write\n<arg_key>content</arg_key><arg_value>cut",
+                    '<function name="write"><param name="content">cut',
+                    '<minimax:tool_call><invoke name="write">'
+                    '<parameter name="content">cut',
+                )
+            ],
+            (
+                'The tag <function=... is it. Now: <|tool_call|>write(content="hel',
+                "The tag ",
+                ("<|tool_call|>", "<|/tool_call|>"),
+                "<function=...",
+            ),
+            (
+                "Before <function=write arg=1 then <tool_call><function=write>"
+                "<parameter=content>hi</parameter></function></tool_call>",
+                "Before ",
+                None,
+                "<function=write arg=1",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("chunk_size", [1, 7, 4096])
+    def test_unverified_or_truncated_naked_function_stays_payload(
+        self, raw, expected_mid, wrapper, prefix, chunk_size
+    ):
+        mid, tail, filt, _ = self._stream(raw, wrapper=wrapper, chunk_size=chunk_size)
+        assert mid == expected_mid and tail == ""
+        assert filt.recovery_candidate_is_payload() is True
+        assert filt.take_recovery_candidate().startswith(prefix)
+
+    def test_undeclared_naked_function_parses_as_tool_call(self):
+        raw = "<function=search><parameter=query>omlx</parameter></function>"
+        mid, tail, filt, tok = self._stream(raw)
+        assert mid + tail == "" and filt.take_recovery_candidate() == ""
+        result = extract_tool_calls_with_thinking(
+            "", raw, tok, self.tools(), finish_reason="stop"
+        )
+        assert result.cleaned_text == "" and result.parse_errors == ()
+        assert result.tool_calls and len(result.tool_calls) == 1
+        assert result.tool_calls[0].function.name == "search"
+        assert json.loads(result.tool_calls[0].function.arguments) == {"query": "omlx"}
+
+    @pytest.mark.parametrize("name", ["mcp:write", "mcp/write"])
+    def test_namespaced_naked_function_call_round_trips(self, name):
+        fn = {**self.tools()[0]["function"], "name": name}
+        tools = [{"type": "function", "function": fn}]
+        raw = f"Before <function={name}><parameter=content>hi</parameter></function>"
+        raw += " End"
+        mid, tail, _, tok = self._stream(raw, tools=tools)
+        assert mid + tail == "Before  End"
+        cleaned, calls = parse_tool_calls(raw, tok, tools)
+        assert cleaned == "Before  End"
+        assert [c.function.name for c in calls] == [name]
+
+    def test_mixed_naked_and_custom_wrapped_calls_both_parse(self):
+        tok = self.tokenizer()
+        tok.tool_call_start, tok.tool_call_end = "<|tool_call|>", "<|/tool_call|>"
+        raw = (
+            f"<|tool_call|>{self.block('a')}<|/tool_call|>\n"
+            f"{self.block('b')}\n<|/tool_call|>"
+        )
+        cleaned, calls = parse_tool_calls(raw, tok, self.tools())
+        assert cleaned == ""
+        assert [json.loads(c.function.arguments) for c in calls] == [
+            {"content": "a"},
+            {"content": "b"},
+        ]
+
+    def test_repeated_quoted_function_prefixes_stay_linear(self):
+        raw = "<function=... " * 5000 + "end"
+        filt = ToolCallStreamFilter(self.tokenizer(), tools=self.tools())
+        t0 = time.perf_counter()
+        visible = filt.feed(raw) + filt.finish()
+        elapsed = time.perf_counter() - t0
+        assert visible == ""
+        assert filt.recovery_candidate_is_payload() is False
+        assert filt.take_recovery_candidate() == raw
+        assert elapsed < 1.0
+
+    @pytest.mark.parametrize("chunk_size", [1, 7, 4096])
+    @pytest.mark.parametrize(
+        "wrapper,raw,expected",
+        [
+            (
+                ("<|tool_call|>", "<|/tool_call|>"),
+                "Intro <function=... before.\n\n"
+                "<|tool_call|>\n<function=write>\n<parameter=content>hi</parameter>\n"
+                "</function>\n<|/tool_call|>\nAfter <function=... tail.",
+                "Intro <function=... before.\n\n\nAfter <function=... tail.",
+            ),
+            (
+                ("<|tool_call|>", "<|/tool_call|>"),
+                "<|tool_call|>\n<function=write>\n<parameter=content>hi</parameter>\n"
+                "</function>\n<|/tool_call|>\nAfter <function=... tail.",
+                "\nAfter <function=... tail.",
+            ),
+            (
+                ("<custom_call>", "</custom_call>"),
+                "Before <function=write><parameter=content>hi</parameter></function>"
+                "\n</custom_call> After",
+                "Before  After",
+            ),
+            (
+                ("<custom_call>", "</custom_call>"),
+                "Before <function=write><parameter=content>see <parameter=x>"
+                "</parameter></function>\n</custom_call> After",
+                "Before  After",
+            ),
+        ],
+    )
+    def test_custom_wrapper_streaming_boundaries(
+        self, wrapper, raw, expected, chunk_size
+    ):
+        mid, tail, filt, _ = self._stream(raw, wrapper=wrapper, chunk_size=chunk_size)
+        assert mid + tail == expected
+        assert filt.take_recovery_candidate() == ""
+
+    @pytest.mark.parametrize(
+        "start,end,use_gemma4,raw,expected_cleaned",
+        [
+            (
+                "<|tool_call|>",
+                "<|/tool_call|>",
+                False,
+                "Prose mentions <tool_call> and <function=... before.\n\n"
+                "<|tool_call|>\n<function=write>\n<parameter=content>hi</parameter>\n"
+                "</function>\n<|/tool_call|>",
+                "Prose mentions <tool_call> and <function=... before.",
+            ),
+            (
+                "<|tool_call>",
+                "<tool_call|>",
+                True,
+                "Prose mentions <function=foo></function> and then "
+                '<|tool_call>call:write{content:<|"|>hi<|"|>}<tool_call|>',
+                "Prose mentions <function=foo></function> and then",
+            ),
+        ],
+    )
+    def test_custom_wrapper_parse_not_hijacked_by_prose(
+        self, start, end, use_gemma4, raw, expected_cleaned
+    ):
+        parser = None
+        if use_gemma4:
+            from mlx_lm.tool_parsers.gemma4 import parse_tool_call as parser
+        tok = SimpleNamespace(
+            has_tool_calling=True,
+            tool_call_start=start,
+            tool_call_end=end,
+            tool_parser=parser,
+        )
+        cleaned, calls = parse_tool_calls(raw, tok, self.tools())
+        assert cleaned == expected_cleaned
+        assert calls and len(calls) == 1
+        assert calls[0].function.name == "write"
+        assert json.loads(calls[0].function.arguments) == {"content": "hi"}
 
 
 @pytest.fixture
