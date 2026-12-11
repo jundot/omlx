@@ -11,6 +11,9 @@ it serves) and Inkling 2's flash decode read tails.
 The bank is realigned (the stock roll, all tails at once) when a tail exceeds
 ``_MAX_TAIL`` or before anything else touches the cache: ``filter``,
 ``extend``, ``extract`` and outside reads of ``keys`` / ``values``.
+
+qwen4_exp's vendored ``BatchQSAKVCache`` keeps the same per-row tails on its
+inner K/V cache through ``realign`` and ``append_with_tails``.
 """
 
 from __future__ import annotations
@@ -64,6 +67,49 @@ def realign(cache) -> None:
         cache._values, shifts, width, axis=2, max_shift=max(t)
     )
     cache.left_padding = cache.left_padding + mx.array(t, dtype=dtype)
+
+
+def append_with_tails(cache, keys, values, t) -> tuple:
+    """The capacity update with row ``r`` written at ``_idx - t[r]``.
+
+    Growth keeps columns ``[0, base)`` in place, so tails survive it.
+    """
+    prev_internal = _internal()
+    _state.internal = True
+    try:
+        if cache.__dict__.get("_extracts"):
+            cache._settle_extracts()
+        length = int(keys.shape[2])
+        if _early_growth["allowed"] and length < cache.step:
+            cache._grow_early(length)
+        prev = cache._idx
+        width = cache._logical_width()
+        if cache._keys is None or (prev + length) > width:
+            n_steps = (cache.step + length - 1) // cache.step
+            if cache._keys is None:
+                base = 0
+            elif prev % cache.step != 0:
+                base = prev
+            else:
+                base = width
+            cache._grow(keys, values, base, base + n_steps * cache.step)
+        cache.offset += length
+        cache._idx += length
+        for row, tail in enumerate(t):
+            start = prev - tail
+            cache._keys[row : row + 1, :, start : start + length, :] = keys[
+                row : row + 1
+            ]
+            cache._values[row : row + 1, :, start : start + length, :] = values[
+                row : row + 1
+            ]
+        rows = slice(cache._rows)
+        return (
+            cache._keys[rows, :, : cache._idx, :],
+            cache._values[rows, :, : cache._idx, :],
+        )
+    finally:
+        _state.internal = prev_internal
 
 
 def realign_all(cache) -> None:
@@ -161,43 +207,7 @@ def _wrap_class(cls) -> None:
         if len(t) != int(keys.shape[0]):
             realign(self)
             return orig_update(self, keys, values)
-        # The capacity update with each row written at its own end. Growth
-        # keeps columns [0, base) in place, so tails survive it.
-        _state.internal = True
-        try:
-            if self.__dict__.get("_extracts"):
-                self._settle_extracts()
-            length = int(keys.shape[2])
-            if _early_growth["allowed"] and length < self.step:
-                self._grow_early(length)
-            prev = self._idx
-            width = self._logical_width()
-            if self._keys is None or (prev + length) > width:
-                n_steps = (self.step + length - 1) // self.step
-                if self._keys is None:
-                    base = 0
-                elif prev % self.step != 0:
-                    base = prev
-                else:
-                    base = width
-                self._grow(keys, values, base, base + n_steps * self.step)
-            self.offset += length
-            self._idx += length
-            for row, tail in enumerate(t):
-                start = prev - tail
-                self._keys[row : row + 1, :, start : start + length, :] = keys[
-                    row : row + 1
-                ]
-                self._values[row : row + 1, :, start : start + length, :] = values[
-                    row : row + 1
-                ]
-            rows = slice(self._rows)
-            return (
-                self._keys[rows, :, : self._idx, :],
-                self._values[rows, :, : self._idx, :],
-            )
-        finally:
-            _state.internal = False
+        return append_with_tails(self, keys, values, t)
 
     cls.prepare = prepare
     cls.finalize = finalize
