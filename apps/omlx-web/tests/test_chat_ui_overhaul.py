@@ -445,7 +445,6 @@ def test_model_picker_button_stays_inside_its_shrinking_menu():
 
 
 def test_message_role_blocks_mount_only_for_their_role():
-    # x-show still evaluates hidden bindings, so every message ran every role block (markdown, web cards).
     loop = _section(
         _template(),
         '<template x-for="(msg, index) in messages" :key="msg.id">',
