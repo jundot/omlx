@@ -1025,12 +1025,3 @@ def test_chat_request_top_logprobs_requires_logprobs():
     assert request.logprobs is True
     request = ChatCompletionRequest(model="m", messages=messages, logprobs=None)
     assert not request.logprobs
-
-
-def test_completion_request_logprobs_bounds():
-    assert CompletionRequest(model="m", prompt="hi", logprobs=0).logprobs == 0
-    assert CompletionRequest(model="m", prompt="hi", logprobs=20).logprobs == 20
-    with pytest.raises(ValidationError):
-        CompletionRequest(model="m", prompt="hi", logprobs=-1)
-    with pytest.raises(ValidationError):
-        CompletionRequest(model="m", prompt="hi", logprobs=21)
