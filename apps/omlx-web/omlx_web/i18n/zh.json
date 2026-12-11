@@ -1553,6 +1553,8 @@
   "modal.model_settings.embedding_audio_max_seconds_hint": "超过此长度的音频会被截断。留空则为 30 秒。受模型上下文限制，最长约 5 分钟。",
   "modal.model_settings.chat_template_kwargs": "聊天模板参数",
   "modal.model_settings.chat_template_kwargs_hint": "传递给聊天模板的参数",
+  "modal.model_settings.audio_conditioning_kwargs": "音频条件参数",
+  "modal.model_settings.audio_conditioning_kwargs_hint": "传递给模型 generate() 调用的参数",
   "modal.model_settings.add_kwarg": "+ 添加",
   "modal.model_settings.kwarg_enable_thinking": "enable_thinking",
   "modal.model_settings.kwarg_reasoning_effort": "reasoning_effort",

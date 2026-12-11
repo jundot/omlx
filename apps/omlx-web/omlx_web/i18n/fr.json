@@ -1553,6 +1553,8 @@
   "modal.model_settings.embedding_audio_max_seconds_hint": "L'audio plus long est coupé à cette durée. Laissez vide pour 30 s. Le contexte du modèle la limite à environ 5 minutes.",
   "modal.model_settings.chat_template_kwargs": "Chat Template Kwargs",
   "modal.model_settings.chat_template_kwargs_hint": "Paramètres passés au modèle de chat",
+  "modal.model_settings.audio_conditioning_kwargs": "Kwargs de Conditionnement Audio",
+  "modal.model_settings.audio_conditioning_kwargs_hint": "Paramètres passés à l'appel generate() du modèle",
   "modal.model_settings.add_kwarg": "+ Ajouter",
   "modal.model_settings.kwarg_enable_thinking": "enable_thinking",
   "modal.model_settings.kwarg_reasoning_effort": "reasoning_effort",

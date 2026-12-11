@@ -143,6 +143,47 @@ def _get_settings_manager():
     return getattr(_server_state, "settings_manager", None)
 
 
+def _request_model_settings(request_model: str, resolved_model_id: str):
+    """Return per-model settings for a request, applying exposed-profile overrides.
+
+    Mirrors server.get_model_settings_for_request: the request's original
+    model string (which may carry a ``:profile`` suffix) drives profile
+    matching; ``resolved_model_id`` is the physical-model fallback.
+    """
+    sm = _get_settings_manager()
+    if sm is None:
+        return None
+    try:
+        if hasattr(sm, "get_settings_for_request"):
+            return sm.get_settings_for_request(
+                request_model, resolved_model_id=resolved_model_id
+            )
+        return sm.get_settings(resolved_model_id)
+    except Exception:
+        return None
+
+
+def _model_conditioning_kwargs(
+    request_model: str, resolved_model_id: str
+) -> tuple[dict, set[str]]:
+    """Return the model's conditioning kwargs and the keys requests cannot override."""
+    ms = _request_model_settings(request_model, resolved_model_id)
+    if ms is None:
+        return {}, set()
+    return dict(ms.chat_template_kwargs or {}), set(ms.forced_ct_kwargs or {})
+
+
+def _apply_request_fields(kwargs: dict, forced: set[str], fields: dict) -> None:
+    """Apply request fields over the model's conditioning kwargs.
+
+    Keys in ``forced`` keep the model's value; ``None`` means not provided.
+    """
+    for key, value in fields.items():
+        if value is None or key in forced:
+            continue
+        kwargs[key] = value
+
+
 def _get_gpu_power_limiter():
     """Return the server's GPU power limiter, or None outside a full server."""
     try:
@@ -344,6 +385,7 @@ async def _stream_speech_response(
     request: AudioSpeechRequest,
     ref_audio_path: Optional[str],
     streaming_interval: float,
+    speech_kwargs: dict,
 ) -> AsyncIterator[bytes]:
     """Stream sentence-level TTS as a single WAV header plus PCM chunks."""
     try:
@@ -360,18 +402,7 @@ async def _stream_speech_response(
             try:
                 async for sample_rate, channels, sample_width, pcm_bytes in engine.stream_synthesize_pcm(
                     request.input,
-                    voice=request.voice,
-                    language=request.language,
-                    speed=request.speed,
-                    instructions=request.instructions,
-                    ref_audio=ref_audio_path,
-                    ref_text=request.ref_text,
-                    temperature=request.temperature,
-                    top_k=request.top_k,
-                    top_p=request.top_p,
-                    repetition_penalty=request.repetition_penalty,
-                    max_tokens=request.max_tokens,
-                    cfg_scale=request.cfg_scale,
+                    **speech_kwargs,
                     streaming_interval=streaming_interval,
                 ):
                     fmt = (sample_rate, channels, sample_width)
@@ -408,21 +439,7 @@ async def _stream_speech_response(
 
         stream_format: Optional[tuple[int, int, int]] = None
         for idx, segment in enumerate(segments, start=1):
-            wav_bytes = await engine.synthesize(
-                segment,
-                voice=request.voice,
-                language=request.language,
-                speed=request.speed,
-                instructions=request.instructions,
-                ref_audio=ref_audio_path,
-                ref_text=request.ref_text,
-                temperature=request.temperature,
-                top_k=request.top_k,
-                top_p=request.top_p,
-                repetition_penalty=request.repetition_penalty,
-                max_tokens=request.max_tokens,
-                cfg_scale=request.cfg_scale,
-            )
+            wav_bytes = await engine.synthesize(segment, **speech_kwargs)
             sample_rate, channels, sample_width, pcm_bytes = wav_bytes_to_pcm_frames(wav_bytes)
             fmt = (sample_rate, channels, sample_width)
             if stream_format is None:
@@ -608,31 +625,33 @@ async def create_transcription(
             tmp_path = tmp.name
             tmp.write(content)
 
+        conditioning_kwargs, forced_keys = _model_conditioning_kwargs(
+            model, resolved_model
+        )
         # Effective max_tokens precedence: request > per-model setting (if any) >
-        # model's own ``generate(max_tokens=...)`` default. The per-model lookup
-        # mirrors how chat completions reads ModelSettings.max_tokens for LLMs;
-        # for STT, settings.json's ``max_tokens`` (e.g. raised to 65536 for
-        # VibeVoice-ASR) becomes the durable default for that model.
+        # conditioning kwargs > model's own ``generate(max_tokens=...)`` default.
+        # The per-model lookup mirrors how chat completions reads
+        # ModelSettings.max_tokens for LLMs; for STT, settings.json's
+        # ``max_tokens`` (e.g. raised to 65536 for VibeVoice-ASR) becomes the
+        # durable default for that model.
         effective_max_tokens = max_tokens
         if effective_max_tokens is None:
-            sm = _get_settings_manager()
-            if sm is not None:
-                try:
-                    ms = sm.get_settings(resolved_model)
-                    if ms is not None and getattr(ms, "max_tokens", None) is not None:
-                        effective_max_tokens = ms.max_tokens
-                except Exception:
-                    pass
+            ms = _request_model_settings(model, resolved_model)
+            if ms is not None and getattr(ms, "max_tokens", None) is not None:
+                effective_max_tokens = ms.max_tokens
 
-        transcribe_kwargs: dict = {"language": language}
-        if diarized:
-            transcribe_kwargs["diarize"] = True
-        if prompt is not None:
-            transcribe_kwargs["prompt"] = prompt
-        if effective_max_tokens is not None:
-            transcribe_kwargs["max_tokens"] = effective_max_tokens
-        if word_timestamps:
-            transcribe_kwargs["word_timestamps"] = True
+        transcribe_kwargs: dict = dict(conditioning_kwargs)
+        _apply_request_fields(
+            transcribe_kwargs,
+            forced_keys,
+            {
+                "language": language,
+                "prompt": prompt,
+                "diarize": True if diarized else None,
+                "max_tokens": effective_max_tokens,
+                "word_timestamps": True if word_timestamps else None,
+            },
+        )
 
         if stream:
             # Word timestamps only exist in the JSON segment response;
@@ -826,6 +845,8 @@ async def realtime_transcription(websocket: WebSocket) -> None:
             "Use POST /v1/audio/transcriptions with a complete audio file."
         )
         return
+    # Per-model conditioning kwargs are not applied to realtime sessions;
+    # only the HTTP audio routes merge them into engine calls.
     try:
         session = await engine.create_realtime_session(language=language)
     except RuntimeError as exc:
@@ -1670,12 +1691,37 @@ async def create_speech(request: AudioSpeechRequest):
 
     ref_audio_path = _write_ref_audio_tempfile(audio_bytes)
 
+    conditioning_kwargs, forced_keys = _model_conditioning_kwargs(
+        request.model, resolved_model
+    )
+    speech_kwargs = dict(conditioning_kwargs)
+    # speed's 1.0 default is indistinguishable from "not sent".
+    _apply_request_fields(
+        speech_kwargs,
+        forced_keys,
+        {
+            "voice": request.voice,
+            "language": request.language,
+            "instructions": request.instructions,
+            "speed": request.speed if request.speed != 1.0 else None,
+            "ref_audio": ref_audio_path,
+            "ref_text": request.ref_text,
+            "temperature": request.temperature,
+            "top_k": request.top_k,
+            "top_p": request.top_p,
+            "repetition_penalty": request.repetition_penalty,
+            "max_tokens": request.max_tokens,
+            "cfg_scale": request.cfg_scale,
+        },
+    )
+
     if request.stream:
         stream = _stream_speech_response(
             engine,
             request,
             ref_audio_path,
             streaming_interval,
+            speech_kwargs,
         )
         try:
             first_chunk = await stream.__anext__()
@@ -1694,21 +1740,7 @@ async def create_speech(request: AudioSpeechRequest):
         )
 
     try:
-        wav_bytes = await engine.synthesize(
-            request.input,
-            voice=request.voice,
-            language=request.language,
-            speed=request.speed,
-            instructions=request.instructions,
-            ref_audio=ref_audio_path,
-            ref_text=request.ref_text,
-            temperature=request.temperature,
-            top_k=request.top_k,
-            top_p=request.top_p,
-            repetition_penalty=request.repetition_penalty,
-            max_tokens=request.max_tokens,
-            cfg_scale=request.cfg_scale,
-        )
+        wav_bytes = await engine.synthesize(request.input, **speech_kwargs)
     except (HTTPException, InvalidRequestError):
         raise
     except Exception as exc:
@@ -1782,7 +1814,8 @@ async def process_audio(
             tmp_path = tmp.name
             tmp.write(content)
 
-        wav_bytes = await engine.process(tmp_path)
+        conditioning_kwargs, _ = _model_conditioning_kwargs(model, resolved_model)
+        wav_bytes = await engine.process(tmp_path, **conditioning_kwargs)
     except HTTPException:
         raise
     except Exception as exc:

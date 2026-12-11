@@ -1553,6 +1553,8 @@
   "modal.model_settings.embedding_audio_max_seconds_hint": "이보다 긴 오디오는 이 길이에서 잘립니다. 비워두면 30초입니다. 모델 컨텍스트 때문에 최대 약 5분까지 가능합니다.",
   "modal.model_settings.chat_template_kwargs": "채팅 템플릿 피라미터 설정",
   "modal.model_settings.chat_template_kwargs_hint": "채팅 템플릿에 전달되는 파라미터",
+  "modal.model_settings.audio_conditioning_kwargs": "오디오 컨디셔닝 파라미터",
+  "modal.model_settings.audio_conditioning_kwargs_hint": "모델의 generate() 호출에 전달되는 파라미터",
   "modal.model_settings.add_kwarg": "+ 추가",
   "modal.model_settings.kwarg_enable_thinking": "enable_thinking",
   "modal.model_settings.kwarg_reasoning_effort": "reasoning_effort",

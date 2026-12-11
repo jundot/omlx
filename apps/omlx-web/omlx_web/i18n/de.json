@@ -1553,6 +1553,8 @@
   "modal.model_settings.embedding_audio_max_seconds_hint": "Längere Audiodateien werden auf diese Länge gekürzt. Ein leeres Feld bedeutet 30 s. Der Modellkontext begrenzt die Länge auf etwa 5 Minuten.",
   "modal.model_settings.chat_template_kwargs": "Chat-Vorlagen-Argumente",
   "modal.model_settings.chat_template_kwargs_hint": "Parameter, die an die Chat-Vorlage übergeben werden",
+  "modal.model_settings.audio_conditioning_kwargs": "Audio-Konditionierungs-Kwargs",
+  "modal.model_settings.audio_conditioning_kwargs_hint": "Parameter, die an den generate()-Aufruf des Modells übergeben werden",
   "modal.model_settings.add_kwarg": "+ Hinzufügen",
   "modal.model_settings.kwarg_enable_thinking": "enable_thinking",
   "modal.model_settings.kwarg_reasoning_effort": "reasoning_effort",
