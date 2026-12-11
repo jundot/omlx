@@ -59,6 +59,12 @@ def _cache_leaves(caches):
     return leaves
 
 
+def _is_plain_batch_kv(leaf) -> bool:
+    return type(leaf) is BatchKVCache or (
+        vlm_cache is not None and type(leaf) is vlm_cache.BatchKVCache
+    )
+
+
 def _ragged_mixed_with_plain_kv(caches):
     """Whether ragged-trim caches sit next to a plain batch KV cache.
 
@@ -67,11 +73,7 @@ def _ragged_mixed_with_plain_kv(caches):
     """
     leaves = _cache_leaves(caches)
     ragged = any(getattr(type(c), "_omlx_ragged_trim", False) for c in leaves)
-    plain_kv = any(
-        type(c) is BatchKVCache
-        or (vlm_cache is not None and type(c) is vlm_cache.BatchKVCache)
-        for c in leaves
-    )
+    plain_kv = any(_is_plain_batch_kv(c) for c in leaves)
     return ragged and plain_kv
 
 
@@ -82,9 +84,7 @@ def _mixed_row_ends(leaf):
     """
     if getattr(type(leaf), "_omlx_ragged_trim", False):
         return tuple(leaf._ends())
-    if type(leaf) is BatchKVCache or (
-        vlm_cache is not None and type(leaf) is vlm_cache.BatchKVCache
-    ):
+    if _is_plain_batch_kv(leaf):
         end = int(leaf._idx)
         tail = getattr(leaf, "__dict__", {}).get("_omlx_tail")
         if tail and any(tail):
@@ -159,22 +159,39 @@ def _ragged_trim_rows(cache, accepted, depth):
     """Trim each row of the ragged-trim caches to ``accepted[b] + 1`` kept tokens.
 
     They read as speculating meanwhile, so the model's own rollback skips them.
+    Plain ``BatchKVCache`` layers in a mixed batch keep their deferred tail
+    unbounded during rollback so crossing ``_MAX_TAIL`` does not force a
+    mixed-row realignment across every quantized bank (#6216).
     """
+    all_leaves = _cache_leaves(cache)
     leaves = [
         entry
-        for entry in _cache_leaves(cache)
+        for entry in all_leaves
         if getattr(type(entry), "_omlx_ragged_trim", False)
         and not getattr(entry, "is_speculating", False)
     ]
+    plain = (
+        [entry for entry in all_leaves if _is_plain_batch_kv(entry)] if leaves else []
+    )
     drops = [max(0, int(depth) - int(a)) for a in accepted]
     for entry in leaves:
         entry.trim_rows(drops)
         entry.is_speculating = True
+    unbounded = None
+    if plain:
+        from .. import qwen35_deferred_realign as deferred
+
+        unbounded = deferred.UNBOUNDED_TAIL
+        for entry in plain:
+            entry.__dict__[unbounded] = True
     try:
         yield
     finally:
         for entry in leaves:
             entry.__dict__.pop("is_speculating", None)
+        if unbounded is not None:
+            for entry in plain:
+                entry.__dict__.pop(unbounded, None)
 
 
 def _independent_verify(model):
