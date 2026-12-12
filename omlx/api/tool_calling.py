@@ -2406,9 +2406,6 @@ def _is_qwen_coder_tokenizer(tokenizer: Any) -> bool:
     )
 
 
-_QWEN_BARE_INVOKE_START = re.compile(r"<invoke(?=[\s>]|$)")
-
-
 def _qwen_invoke_open_candidate(text: str) -> bool:
     if _ATTR_ELEMENT_OPEN_RE.match(text):
         return True
