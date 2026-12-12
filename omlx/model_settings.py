@@ -413,7 +413,9 @@ def merge_profile_overlay(base: dict, overlay: dict) -> dict:
     merged = {**base, **overlay}
     if "lora_adapter" in overlay:
         validate_lora_adapters(None, overlay["lora_adapter"])
-        merged["lora_adapters"] = merge_lora_adapters(base.get("lora_adapters"), overlay)
+        merged["lora_adapters"] = merge_lora_adapters(
+            base.get("lora_adapters"), overlay
+        )
     merged, _ = resolve_lora_conflicts(merged)
     return merged
 
@@ -1890,7 +1892,9 @@ class ModelSettingsManager:
                     display_name=profile.get("display_name"),
                     internal_name=target_name,
                     exclude_name=name,
-                    exposed_model_id=model_id if profile.get("expose_as_model") else None,
+                    exposed_model_id=(
+                        model_id if profile.get("expose_as_model") else None
+                    ),
                 )
             if description is not None:
                 profile["description"] = description

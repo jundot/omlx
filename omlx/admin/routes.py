@@ -2902,7 +2902,8 @@ async def list_lora_adapters(model_id: str, is_admin: bool = Depends(require_adm
     engine_problem = adapter_engine_problem(
         entry.engine_type,
         named=False,
-        distributed=_get_engine_pool()._distributed_deployment_for_entry(entry) is not None,
+        distributed=_get_engine_pool()._distributed_deployment_for_entry(entry)
+        is not None,
         model_format=entry.model_format,
     )
 
@@ -3771,14 +3772,18 @@ async def update_model_settings(
             request.model_dump(include=adapter_fields, exclude_unset=True),
         )
         if is_diffusion_model and adapters:
-            raise HTTPException(status_code=400, detail="Diffusion models do not support LoRA.")
+            raise HTTPException(
+                status_code=400, detail="Diffusion models do not support LoRA."
+            )
         if adapters == current_settings.lora_adapters:
             touched -= adapter_fields
         current_settings.lora_adapters = adapters
         current_settings.lora_adapter = (adapters or {}).get("default")
 
     if touched & adapter_fields or previous_alias != current_settings.model_alias:
-        _validate_adapter_routes(model_id, current_settings, settings_manager, engine_pool)
+        _validate_adapter_routes(
+            model_id, current_settings, settings_manager, engine_pool
+        )
 
     # Draft usability is only enforced for a feature that is on: the admin UI
     # re-sends the whole payload, so a draft directory deleted from disk (or a
@@ -4128,7 +4133,8 @@ def _validate_model_settings(entry, settings, *, pool=None):
             entry.engine_type,
             named=any(name != "default" for name in adapters),
             distributed=(
-                pool is not None and pool._distributed_deployment_for_entry(entry) is not None
+                pool is not None
+                and pool._distributed_deployment_for_entry(entry) is not None
             ),
             model_format=entry.model_format,
         )
@@ -4293,7 +4299,10 @@ async def update_model_profile(
     )
     _validate_model_settings(
         entry,
-        {"prefill_helper_node_id": helper, **(settings if exposed else request.settings or {})},
+        {
+            "prefill_helper_node_id": helper,
+            **(settings if exposed else request.settings or {}),
+        },
         pool=_get_engine_pool(),
     )
     draft_problem = _profile_draft_problem(mgr, model_id, settings, exposed)

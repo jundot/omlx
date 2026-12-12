@@ -1686,9 +1686,6 @@ class TestEnginePoolAsync:
     @pytest.mark.asyncio
     async def test_variant_lease_release_decrements_base(self, pool_with_mock_engines):
         """A 'base:adapter' lease must release against the base entry."""
-        from unittest.mock import MagicMock
-        from omlx.model_settings import ModelSettings
-
         pool = pool_with_mock_engines
         manager = MagicMock()
         manager.get_settings.return_value = ModelSettings(
@@ -6331,8 +6328,6 @@ class TestIsMetalOutOfMemory:
 
 def test_resolve_adapter_variant(tmp_path):
     """model_id:name resolves to the base entry and carries the adapter tag."""
-    from omlx.model_settings import ModelSettings, ModelSettingsManager
-
     model = tmp_path / "sicario"
     model.mkdir()
     (model / "config.json").write_text(json.dumps({"model_type": "llama"}))
@@ -6355,7 +6350,9 @@ def test_resolve_adapter_variant(tmp_path):
         pool.resolve_adapter_variant("sicario:nope", sm)
     assert missing.value.model_id == "sicario:nope"
     # Settings survive the manager round-trip through model_settings.json.
-    assert pool.resolve_adapter_variant("sicario:pi", ModelSettingsManager(tmp_path)) == ("sicario", "pi")
+    assert pool.resolve_adapter_variant(
+        "sicario:pi", ModelSettingsManager(tmp_path)
+    ) == ("sicario", "pi")
     assert pool.get_adapter_variant_ids(sm) == {"sicario": ["tone", "pi"]}
 
 

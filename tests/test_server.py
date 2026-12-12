@@ -1260,7 +1260,9 @@ class TestExposedProfileModels:
                     return source
             return model_id
 
-        def resolve_adapter_variant(self, model_id, settings_manager, tier_aliases=None):
+        def resolve_adapter_variant(
+            self, model_id, settings_manager, tier_aliases=None
+        ):
             return self.resolve_model_id(model_id, settings_manager), None
 
         def get_entry(self, model_id):
@@ -1885,7 +1887,10 @@ def prepared_chat_engine():
     [
         ("completions", {"prompt": "Hi"}),
         ("chat/completions", {"messages": [{"role": "user", "content": "Hi"}]}),
-        ("messages", {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 8}),
+        (
+            "messages",
+            {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 8},
+        ),
         ("responses", {"input": "Hi", "store": False}),
     ],
 )

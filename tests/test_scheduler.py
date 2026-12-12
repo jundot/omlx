@@ -9711,7 +9711,9 @@ class _AdapterMarkerModel(nn.Module):
         # A mixed prefill/decode history must not look like either valid route.
         markers = keys[:, 0, :, :1]
         first = markers[:, :1, :]
-        token = mx.where(mx.all(markers == first, axis=1, keepdims=True), first + 10, 13)
+        token = mx.where(
+            mx.all(markers == first, axis=1, keepdims=True), first + 10, 13
+        )
         logits = mx.where(mx.arange(64) == token, 100.0, -100.0)
         return mx.broadcast_to(logits, (rows, length, 64))
 
@@ -9721,8 +9723,6 @@ class TestSchedulerAdapterGrouping:
 
     @staticmethod
     def _request(request_id: str, adapter: str | None):
-        from omlx.request import Request, SamplingParams
-
         req = Request(
             request_id=request_id,
             prompt="hello",

@@ -810,7 +810,7 @@ class EngineCore:
         benchmark_trace: bool = False,
         benchmark_ane_sequence_length: int = 0,
         tools: list[dict[str, Any]] | None = None,
-        adapter: Optional[str] = None,
+        adapter: str | None = None,
     ) -> str:
         """
         Add a request for processing.
@@ -1321,7 +1321,7 @@ class EngineCore:
         self,
         prompts: List[Union[str, List[int]]],
         sampling_params: Optional[SamplingParams] = None,
-        adapter: Optional[str] = None,
+        adapter: str | None = None,
     ) -> List[RequestOutput]:
         """
         Generate responses synchronously for maximum throughput.

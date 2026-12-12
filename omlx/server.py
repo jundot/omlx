@@ -2325,7 +2325,9 @@ def _resolve_llm_route(pool: EnginePool, model_id: str) -> tuple[str, str | None
     try:
         return pool.resolve_adapter_variant(model_id, settings, tiers)
     except ModelNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=f"Model not found: {model_id}") from exc
+        raise HTTPException(
+            status_code=404, detail=f"Model not found: {model_id}"
+        ) from exc
 
 
 def resolve_model_id(model_id: str | None) -> str | None:
@@ -4999,9 +5001,7 @@ async def create_completion(
                 gen_kwargs["compiled_grammar"] = compiled_grammar
             gen_kwargs.update(logit_bias_kwargs)
             gen_kwargs.update(_cache_store_kwargs(http_request))
-            gen_kwargs.update(
-                _specprefill_kwargs(engine, settings_id, resolved_model)
-            )
+            gen_kwargs.update(_specprefill_kwargs(engine, settings_id, resolved_model))
 
             # First prompt's first-token timestamp only: later prompts start
             # after earlier generations, so their first_token_at would count

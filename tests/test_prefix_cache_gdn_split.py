@@ -685,9 +685,12 @@ def test_split_exact_prefix_commits_terminal_sidecar_and_restores(tmp_path, extr
         assert not ssd.has_gdn_checkpoint(hashes[0], signature)
         assert ssd.has_gdn_checkpoint(hashes[-1], signature)
 
-        assert prefix.fetch_exact_prefix(
-            "different", tokens, extra_keys=("lora", "second")
-        ) is None
+        assert (
+            prefix.fetch_exact_prefix(
+                "different", tokens, extra_keys=("lora", "second")
+            )
+            is None
+        )
         restored = prefix.restore_exact_prefix(
             "restore-split-exact-prefix",
             tokens,

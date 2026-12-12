@@ -195,7 +195,7 @@ class Request:
     priority: int = 0  # Lower is higher priority
     # Named LoRA adapter from a lora_adapters set; requests with different
     # adapters never share a batch, and the engine activates this one first.
-    adapter: Optional[str] = None
+    adapter: str | None = None
 
     # Set after tokenization
     prompt_token_ids: Optional[List[int]] = None

@@ -455,14 +455,14 @@ class BatchedEngine(BaseEngine):
         # After the fp16 recast so the adapter takes the activation dtype, and
         # before the fusions and packers that replace the projections.
         lora_set = getattr(self._model_settings, "lora_adapters", None)
-        self._default_lora_adapter = "default" if "default" in (lora_set or {}) else None
+        self._default_lora_adapter = (
+            "default" if "default" in (lora_set or {}) else None
+        )
         if lora_set:
             wrapped = await loop.run_in_executor(
                 get_mlx_executor(), apply_adapter_set, self._model, lora_set
             )
-            logger.info(
-                "LoRA adapter set %s: %d projections", list(lora_set), wrapped
-            )
+            logger.info("LoRA adapter set %s: %d projections", list(lora_set), wrapped)
 
         # Supported MoE gate+up regroup: concatenate the routed experts'
         # gate and up projections so decode runs 2 gather_qmm launches per

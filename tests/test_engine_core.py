@@ -433,7 +433,9 @@ class TestEngineCoreAddRequest:
 
 
 @pytest.mark.parametrize("adapter", [None, "tone"])
-def test_sync_batch_forwards_adapter_to_every_request(mock_model, mock_tokenizer, adapter):
+def test_sync_batch_forwards_adapter_to_every_request(
+    mock_model, mock_tokenizer, adapter
+):
     engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
     scheduler = engine.scheduler
 

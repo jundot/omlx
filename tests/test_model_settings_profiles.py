@@ -768,7 +768,9 @@ class TestExposedProfilePersistence:
             mgr.update_profile("m", "one", expose_as_model=True)
         assert mgr.list_exposed_profile_models() == []
 
-    def test_preexisting_adapter_collision_keeps_the_exposed_profile(self, mgr, tmp_path):
+    def test_preexisting_adapter_collision_keeps_the_exposed_profile(
+        self, mgr, tmp_path
+    ):
         _save_exposed_profile(mgr, model_id="m", name="tone")
         mgr.set_settings("m", ModelSettings(lora_adapters={"tone": "/a"}))
 

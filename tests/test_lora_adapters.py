@@ -154,9 +154,9 @@ def test_apply_adapter_set_wraps_targets_once(tmp_path):
     assert isinstance(down, MultiLoRALinear)  # "two" skips it: None pair
     assert set(q.adapters) == {"one", "two"}
 
-    (qa, qb) = q_only["layers.1.self_attn.q_proj"]
-    (da, db) = all_targets["layers.0.mlp.down_proj"]
-    (oa, ob) = all_targets["layers.1.self_attn.q_proj"]
+    qa, qb = q_only["layers.1.self_attn.q_proj"]
+    da, db = all_targets["layers.0.mlp.down_proj"]
+    oa, ob = all_targets["layers.1.self_attn.q_proj"]
     assert _rel(q(x), model.layers[1].self_attn.q_proj.base(x)) < 1e-5
     set_adapter(model, "one")
     assert _rel(q(x), q.base(x) + scales["one"][0] * (x @ oa.T) @ ob.T) < 0.02
@@ -205,7 +205,6 @@ def test_set_adapter_switches_every_wrapper(tmp_path):
     pb = _write(tmp_path / "two", "peft", q_only)
     model = _Model()
     apply_adapter_set(model, {"one": pa, "two": pb})
-    x = mx.random.normal((1, DIMS)).astype(mx.bfloat16)
 
     q = model.layers[1].self_attn.q_proj
     # The single-adapter down_proj has no switch knob; the set does.
@@ -608,7 +607,9 @@ def test_cache_revision_tracks_named_set_across_switches_and_replacement(tmp_pat
 
     revision = numerics_revision_for_model(named, include_active_adapter=False)
     assert revision != numerics_revision_for_model(static, include_active_adapter=False)
-    assert revision != numerics_revision_for_model(replaced, include_active_adapter=False)
+    assert revision != numerics_revision_for_model(
+        replaced, include_active_adapter=False
+    )
     set_adapter(named, "tone")
     assert numerics_revision_for_model(named, include_active_adapter=False) == revision
 

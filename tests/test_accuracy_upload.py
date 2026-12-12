@@ -98,6 +98,7 @@ class TestTrimQuestionResults:
 
 
 class TestBuildUploadContext:
+
     @pytest.mark.parametrize(
         "settings",
         [

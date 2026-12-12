@@ -963,7 +963,7 @@
                                 </div>
                                 <button type="button" @click="addLoraAdapter()"
                                         :disabled="loraAdapterUnavailable || !loraAdapters.some(a => !a.problem && a.path?.trim()) || (onlyDefaultLoraAdapter && !!modelSettings.lora_adapters?.default)"
-                                        class="text-xs px-2 py-1 rounded border border-neutral-300 text-neutral-600 hover:bg-neutral-50">
+                                        class="shrink-0 whitespace-nowrap text-xs px-2 py-1 rounded border border-neutral-300 text-neutral-600 hover:bg-neutral-50">
                                     + {{ t('modal.model_settings.lora_adapter_add') }}
                                 </button>
                             </div>
@@ -982,8 +982,9 @@
                                     <input type="text" :value="adapterName" :readonly="onlyDefaultLoraAdapter || loraAdapterUnavailable"
                                            @change="$event.target.value = renameLoraAdapter(adapterName, $event.target.value)"
                                            class="w-28 text-sm px-2 py-1 border border-neutral-300 rounded"
-                                           :placeholder="t('modal.model_settings.lora_adapter_name')">
-                                    <select :value="adapterPath" :disabled="loraAdapterUnavailable" @change="setLoraAdapterPath(adapterName, $event.target.value)" class="{{ ms_field }}">
+                                           aria-label="{{ t('modal.model_settings.lora_adapter_name') }}"
+                                           placeholder="{{ t('modal.model_settings.lora_adapter_name') }}">
+                                    <select :value="adapterPath" :aria-label="adapterName" :disabled="loraAdapterUnavailable" @change="setLoraAdapterPath(adapterName, $event.target.value)" class="{{ ms_field }}">
                                         <option value="">{{ t('modal.model_settings.lora_adapter_none') }}</option>
                                         <template x-for="a in loraAdapterOptions(adapterPath)" :key="a.path">
                                             <option :value="a.path" :selected="a.path === adapterPath"
@@ -992,6 +993,8 @@
                                         </template>
                                     </select>
                                     <button type="button" @click="deleteLoraAdapter(adapterName)"
+                                            :aria-label="window.t('modal.model_settings.lora_adapter_remove').replace('{name}', adapterName)"
+                                            :title="window.t('modal.model_settings.lora_adapter_remove').replace('{name}', adapterName)"
                                             class="text-neutral-400 hover:text-red-600 text-sm px-1">×</button>
                                 </div>
                             </template>
