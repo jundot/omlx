@@ -1,6 +1,7 @@
 """LoRA adapters: PEFT and mlx formats, refusals and compatibility."""
 
 import json
+import os
 
 import pytest
 
@@ -179,6 +180,18 @@ def test_apply_adapter_set_refuses_atomically(tmp_path):
     assert isinstance(model.layers[1].self_attn.q_proj, nn.Linear)  # untouched
 
 
+def test_unknown_adapter_on_base_or_static_model(tmp_path):
+    model = _Model()
+    with pytest.raises(AdapterError, match="no adapter named 'tone'"):
+        set_adapter(model, "tone")
+
+    path = _write(tmp_path / "static", "peft", _factors())
+    apply_adapter_set(model, {"default": path})
+    assert set_adapter(model, "default") == 0
+    with pytest.raises(AdapterError, match="no adapter named 'tone'"):
+        set_adapter(model, "tone")
+
+
 def test_set_adapter_switches_every_wrapper(tmp_path):
     all_targets = _factors()
     mx.random.seed(2)
@@ -329,6 +342,59 @@ def _inkling_key(layer, segment):
     return f"language_model.layers.{layer}.self_attn.{segment}.linear"
 
 
+def test_single_named_adapter_switches_between_base_and_static_outputs(tmp_path):
+    factors = {
+        _inkling_key(0, "k_proj"): (mx.ones((RANK, 32)), mx.ones((32, RANK))),
+        _inkling_key(0, "o_proj"): (mx.ones((RANK, 64)), mx.ones((32, RANK))),
+    }
+    path = _write(tmp_path / "adapter", "peft", factors)
+    model = _InklingModel()
+    static = _InklingModel()
+    static.update(model.parameters())
+    x = mx.ones((1, 3, 32))
+    heads = mx.ones((1, 3, 64))
+
+    def outputs(attn):
+        return _project(attn, x)[1], attn.o_proj(heads)
+
+    attn = model.layers[0].attn
+    base = outputs(attn)
+    apply_adapter_set(static, {"default": path})
+    adapted = outputs(static.layers[0].attn)
+    assert isinstance(static.layers[0].attn.o_proj, LoRALinear)
+    assert all(not mx.array_equal(a, b) for a, b in zip(base, adapted, strict=True))
+
+    apply_adapter_set(model, {"tone": path})
+    for expected, name in ((base, None), (adapted, "tone"), (base, None)):
+        set_adapter(model, name)
+        for actual, wanted in zip(outputs(attn), expected, strict=True):
+            assert mx.array_equal(actual, wanted)
+
+
+def test_inkling_looped_inputs_select_sidecar_with_another_fused_adapter(tmp_path):
+    model = _InklingModel()
+    static = _InklingModel()
+    static.update(model.parameters())
+    attn = model.layers[0].attn
+    width = attn.in_proj.weight.shape[0]
+    fused = {
+        "language_model.layers.0.attn.in_proj": (
+            mx.ones((RANK, 32)),
+            mx.ones((width, RANK)),
+        )
+    }
+    segment = {_inkling_key(0, "k_proj"): (mx.ones((RANK, 32)), mx.ones((32, RANK)))}
+    path = _write(tmp_path / "segment", "peft", segment)
+    apply_adapter(static, path)
+    other = _write(tmp_path / "fused", "peft", fused)
+    apply_adapter_set(model, {"fused": other, "segment": path})
+    set_adapter(model, "segment")
+
+    x = mx.ones((1, 3, 32))
+    expected = _project(static.layers[0].attn, x, 2 * x, 3 * x)[1]
+    assert mx.allclose(_project(attn, x, 2 * x, 3 * x)[1], expected, atol=1e-4)
+
+
 def test_inkling_adapter_matches_merged_weights(tmp_path):
     mx.random.seed(1)
     shapes = {"q_proj": (32, 64), "k_proj": (32, 32), "v_proj": (32, 32)}
@@ -421,6 +487,26 @@ def test_refused_inkling_adapter_leaves_the_model_unchanged(tmp_path):
     assert numerics_revision_for_model(model) is None
     for got, want in zip(_project(attn, x), before, strict=True):
         assert mx.array_equal(got, want)
+
+
+def test_cache_revision_tracks_named_set_across_switches_and_replacement(tmp_path):
+    factors = _factors()
+    path = _write(tmp_path / "first", "peft", factors)
+    changed = {key: (a, -b) for key, (a, b) in factors.items()}
+    replacement = _write(tmp_path / "second", "peft", changed)
+    # Checkpoints unpacked from an archive can share a size and timestamp.
+    for folder in (path, replacement):
+        os.utime(folder / "adapter_model.safetensors", (1000, 1000))
+    static, named, replaced = _Model(), _Model(), _Model()
+    apply_adapter(static, path)
+    apply_adapter_set(named, {"tone": path})
+    apply_adapter_set(replaced, {"tone": replacement})
+
+    revision = numerics_revision_for_model(named, include_active_adapter=False)
+    assert revision != numerics_revision_for_model(static, include_active_adapter=False)
+    assert revision != numerics_revision_for_model(replaced, include_active_adapter=False)
+    set_adapter(named, "tone")
+    assert numerics_revision_for_model(named, include_active_adapter=False) == revision
 
 
 def test_numerics_revision_tracks_active_adapter(tmp_path):

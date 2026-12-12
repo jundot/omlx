@@ -862,6 +862,9 @@ class Inkling2Attention(nn.Module):
                 q, _, _, r, gate, sink = mx.split(pq, self._cuts, axis=-1)
                 k = pk[..., self._cuts[0] : self._cuts[1]]
                 v = pv[..., self._cuts[1] : self._cuts[2]]
+                q = self._lora("q_proj", xq, q)
+                k = self._lora("k_proj", xk, k)
+                v = self._lora("v_proj", xv, v)
             k, ks = kernels.short_conv(k, self.k_conv, ks, self._sconv_scale)
             v, vs = kernels.short_conv(
                 v, self.v_conv, vs, self._sconv_scale, out_dtype=mx.float32

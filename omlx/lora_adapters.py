@@ -120,14 +120,14 @@ class InklingLoRASegment(nn.Module):
 class MultiInklingLoRASegment(nn.Module):
     """N named deltas over one primary Inkling attention segment."""
 
-    def __init__(self, adapters: dict[str, tuple[mx.array, mx.array]]):
+    def __init__(self, adapters: dict[str, tuple[mx.array, mx.array] | None]):
         super().__init__()
         self.adapters = adapters
         self.active: str | None = None
         self.freeze()
 
     def __call__(self, x: mx.array, base: mx.array) -> mx.array:
-        pair = self.adapters.get(self.active) if self.active else None
+        pair = self.adapters.get(self.active) if self.active is not None else None
         if pair is None:
             return base
         out = mx.addmm(base, x @ pair[0].T, pair[1])
@@ -163,7 +163,9 @@ class MultiLoRALinear(nn.Module):
     runs the plain unadapted projection.
     """
 
-    def __init__(self, base: nn.Module, adapters: dict[str, tuple[mx.array, mx.array]]):
+    def __init__(
+        self, base: nn.Module, adapters: dict[str, tuple[mx.array, mx.array] | None]
+    ):
         super().__init__()
         self.base = base
         self.adapters = adapters
@@ -171,7 +173,7 @@ class MultiLoRALinear(nn.Module):
         self.freeze()
 
     def __call__(self, x: mx.array) -> mx.array:
-        pair = self.adapters.get(self.active) if self.active else None
+        pair = self.adapters.get(self.active) if self.active is not None else None
         if pair is None:
             return self.base(x)
         y = self.base(x)
@@ -467,17 +469,11 @@ def _target(layer: nn.Module, name: str) -> nn.Module:
 
 
 def fingerprint(path: str | Path) -> str:
-    """Hash of the adapter config, the weights header, size and modification time.
-
-    It keys the SSD cache, so a replaced weights file gets a new one without
-    reading every tensor a second time.
-    """
+    """Identify the adapter config and weights independently of file timestamps."""
     spec = _read_spec(Path(path).expanduser())
-    stat = spec.weights.stat()
-    digest = hashlib.blake2b(digest_size=8)
+    with spec.weights.open("rb") as weights:
+        digest = hashlib.file_digest(weights, "sha256")
     digest.update(json.dumps(spec.config, sort_keys=True).encode())
-    digest.update(_header(spec.weights))
-    digest.update(f"{stat.st_size}:{stat.st_mtime_ns}".encode())
     return digest.hexdigest()
 
 
@@ -565,13 +561,6 @@ def _check_in_proj_conflicts(plan: list, sidecars: list) -> None:
             )
 
 
-def _set_signature(signatures: dict[str, str]) -> str:
-    """Cache numerics for a wrapped target: one fingerprint or the whole set."""
-    if len(signatures) == 1:
-        return next(iter(signatures.values()))
-    return ",".join(f"{name}:{fp}" for name, fp in sorted(signatures.items()))
-
-
 def apply_adapter(model: nn.Module, path: str | Path) -> int:
     """Wrap the projections the adapter targets; return how many were wrapped.
 
@@ -600,81 +589,53 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
 def apply_adapter_set(model: nn.Module, adapters: dict[str, str | Path]) -> int:
     """Wrap each projection once, holding every adapter that targets it.
 
-    All adapters are planned and checked before any module is replaced, so
-    one refused adapter leaves the model unchanged. Targets touched by more
-    than one adapter become MultiLoRALinear (or MultiInklingLoRASegment)
-    with the adapter picked by ``active``; single-target adapters stay on
-    the lean wrappers.
+    Validate the full set before replacing any modules. Only a sole default
+    can stay permanently active. Even one non-default adapter must let bare
+    requests use the unmodified base.
     """
+    if adapters.keys() == {"default"}:
+        return apply_adapter(model, adapters["default"])
+
     layers = _decoder_layers(model)
-    plans = {}
+    name_fingerprints = {}
+    targets: dict[tuple[int, str], dict] = {}
+    segments: dict[tuple[int, str], dict] = {}
     for name, path in adapters.items():
         plan, sidecars = _plan_adapter(Path(path).expanduser(), layers)
         _check_in_proj_conflicts(plan, sidecars)
-        plans[name] = (plan, sidecars, fingerprint(path))
+        name_fingerprints[name] = fingerprint(path)
 
-    targets: dict[tuple[int, str], dict] = {}
-    segments: dict[tuple[int, str], dict] = {}
-    for name, (plan, sidecars, sig) in plans.items():
         for layer, target, base, a, b in plan:
-            entry = targets.get((id(layer), target))
-            if entry is None:
-                targets[(id(layer), target)] = {
-                    "layer": layer,
-                    "target": target,
-                    "base": base,
-                    "pairs": {name: (a, b)},
-                    "sigs": {name: sig},
-                }
-            else:
-                entry["pairs"][name] = (a, b)
-                entry["sigs"][name] = sig
-        for layer, attn, segment, a, b in sidecars:
-            entry = segments.get((id(attn), segment))
-            if entry is None:
-                segments[(id(attn), segment)] = {
-                    "attn": attn,
-                    "pairs": {name: (a, b)},
-                    "sigs": {name: sig},
-                }
-            else:
-                entry["pairs"][name] = (a, b)
-                entry["sigs"][name] = sig
+            entry = targets.setdefault(
+                (id(layer), target),
+                {"layer": layer, "target": target, "base": base, "pairs": {}},
+            )
+            entry["pairs"][name] = (a, b)
+
+        for _, attn, segment, a, b in sidecars:
+            entry = segments.setdefault(
+                (id(attn), segment), {"attn": attn, "pairs": {}}
+            )
+            entry["pairs"][name] = (a, b)
 
     wrapped = 0
-    full_set = len(plans) > 1
-    all_names = list(plans)
-    name_fingerprints = {name: sig for name, (_, _, sig) in plans.items()}
     for entry in targets.values():
-        if not full_set:
-            module: nn.Module = LoRALinear(entry["base"], *next(iter(entry["pairs"].values())))
-        else:
-            # Every wrapper knows every name; names that skip this projection
-            # map to None so the plain base answers them.
-            module = MultiLoRALinear(
-                entry["base"], {name: entry["pairs"].get(name) for name in all_names}
-            )
-            # The cache numerics resolve this map through ``active``.
-            object.__setattr__(
-                module, "_omlx_lora_adapters", dict(name_fingerprints)
-            )
-        object.__setattr__(module, "_omlx_lora_signature", _set_signature(entry["sigs"]))
+        # A missing pair leaves this projection unchanged for that adapter.
+        module = MultiLoRALinear(
+            entry["base"], {name: entry["pairs"].get(name) for name in adapters}
+        )
+        object.__setattr__(module, "_omlx_lora_adapters", name_fingerprints)
         entry["layer"].update_modules(tree_unflatten([(entry["target"], module)]))
         wrapped += 1
+
     for (_, segment), entry in segments.items():
-        if not full_set:
-            a, b = next(iter(entry["pairs"].values()))
-            segment_module: nn.Module = InklingLoRASegment(a, b)
-        else:
-            segment_module = MultiInklingLoRASegment(
-                {name: entry["pairs"].get(name) for name in all_names}
-            )
-            object.__setattr__(
-                segment_module, "_omlx_lora_adapters", dict(name_fingerprints)
-            )
+        segment_module = MultiInklingLoRASegment(
+            {name: entry["pairs"].get(name) for name in adapters}
+        )
+        object.__setattr__(segment_module, "_omlx_lora_adapters", name_fingerprints)
         setattr(entry["attn"], "lora_" + segment, segment_module)
-        object.__setattr__(entry["attn"], "_omlx_lora_signature", _set_signature(entry["sigs"]))
         wrapped += 1
+
     oqh_runtime.release_wrapped(model)
     mx.eval([p for entry in targets.values() for p in entry["pairs"].values()])
     mx.eval([p for entry in segments.values() for p in entry["pairs"].values()])
@@ -684,8 +645,8 @@ def apply_adapter_set(model: nn.Module, adapters: dict[str, str | Path]) -> int:
 def set_adapter(model: nn.Module, name: str | None) -> int:
     """Point every multi-adapter wrapper in the model at one adapter name.
 
-    Returns how many wrappers were switched. ``None`` selects the plain
-    unadapted base; a name missing from any wrapper is an error.
+    Return the number switched. A static default is already active.
+    A switchable set uses ``None`` for the unadapted base.
     """
     switched = 0
     for _, module in model.named_modules():
@@ -694,4 +655,9 @@ def set_adapter(model: nn.Module, name: str | None) -> int:
                 raise AdapterError(f"no adapter named {name!r} in this model")
             module.active = name
             switched += 1
+        elif name == "default" and getattr(module, "_omlx_lora_signature", None):
+            return 0
+
+    if name is not None and not switched:
+        raise AdapterError(f"no adapter named {name!r} in this model")
     return switched

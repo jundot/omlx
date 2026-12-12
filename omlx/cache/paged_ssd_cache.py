@@ -404,8 +404,10 @@ def _yarn_revision(modules: list[Any]) -> str | None:
     return None
 
 
-def numerics_revision_for_model(model: Any) -> str | None:
-    """Return the numerics revision of a loaded model, or None."""
+def numerics_revision_for_model(
+    model: Any, *, include_active_adapter: bool = True
+) -> str | None:
+    """Return the loaded model revision, optionally including the current selection."""
     modules = getattr(model, "modules", None)
     if not callable(modules):
         return None
@@ -426,14 +428,15 @@ def numerics_revision_for_model(model: Any) -> str | None:
         for module in modules
         if (signature := getattr(module, "_omlx_lora_signature", None))
     )
-    # Multi-adapter sets add the ACTIVE member's fingerprint, so switching
-    # adapters moves the revision and the SSD sweep drops the stale blocks.
-    revisions.update(
-        f"lora-{fingerprints[getattr(module, 'active', None)]}"
-        for module in modules
-        if (fingerprints := getattr(module, "_omlx_lora_adapters", None))
-        and getattr(module, "active", None) in fingerprints
-    )
+    # All switchable projections share the same map, including disjoint targets.
+    for module in modules:
+        fingerprints = getattr(module, "_omlx_lora_adapters", None)
+        if fingerprints:
+            encoded = json.dumps(fingerprints, sort_keys=True).encode()
+            revisions.add("lora-set-" + hashlib.sha256(encoded).hexdigest())
+            if include_active_adapter and module.active is not None:
+                revisions.add("lora-active-" + fingerprints[module.active])
+            break
     # DeepSeek V4.1 CED prefill stores approximate decoder states.
     if any(
         type(module).__module__ == _DEEPSEEK_V41_LANGUAGE_MODULE

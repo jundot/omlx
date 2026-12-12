@@ -17,7 +17,7 @@ from typing import Any
 from ..adapter.output_parser import repair_tool_parser
 from ..api.tool_calling import convert_tools_for_template
 from ..api.utils import clean_special_tokens, detect_and_strip_partial
-from ..lora_adapters import apply_adapter, apply_adapter_set
+from ..lora_adapters import apply_adapter_set
 from ..model_settings import (
     a8_prefill_on,
     ane_prefill_backend,
@@ -456,19 +456,13 @@ class BatchedEngine(BaseEngine):
         # before the fusions and packers that replace the projections.
         lora_set = getattr(self._model_settings, "lora_adapters", None)
         self._default_lora_adapter = "default" if "default" in (lora_set or {}) else None
-        if lora_set and len(lora_set) > 1:
+        if lora_set:
             wrapped = await loop.run_in_executor(
                 get_mlx_executor(), apply_adapter_set, self._model, lora_set
             )
             logger.info(
                 "LoRA adapter set %s: %d projections", list(lora_set), wrapped
             )
-        elif lora_set:
-            lora_path = next(iter(lora_set.values()))
-            wrapped = await loop.run_in_executor(
-                get_mlx_executor(), apply_adapter, self._model, lora_path
-            )
-            logger.info("LoRA adapter %s: %d projections", lora_path, wrapped)
 
         # Supported MoE gate+up regroup: concatenate the routed experts'
         # gate and up projections so decode runs 2 gather_qmm launches per

@@ -69,7 +69,7 @@ from .exceptions import (
     describe_ceiling_binding,
     is_cache_corruption_error,
 )
-from .lora_adapters import set_adapter
+from .lora_adapters import AdapterError, set_adapter
 from .memory_monitor import _ane_prefill_transient_bytes, _prefill_scratch_requirements
 from .model_settings import is_qwen4_exp_model_type
 from .patches.inkling2 import INKLING2_MODEL_TYPES
@@ -2660,6 +2660,7 @@ class Scheduler:
         # Chunked prefill queue: requests whose prefill spans multiple steps.
         # Populated when chunked_prefill=True and prompt exceeds prefill_step_size.
         self.prefilling: deque[Request] = deque()
+        self._active_lora_adapter: str | None = None
         self._prefill_states: dict[str, _PrefillState] = {}
         # Prefill Accelerator session for this model (see attach_prefill_helper).
         self._prefill_helper = None
@@ -6240,7 +6241,7 @@ class Scheduler:
         media requests keep no context.
         """
         drafter = _block_drafter_for(self.model)
-        if drafter is None or getattr(request, "vlm_extra_keys_for_cache", None):
+        if drafter is None or getattr(request, "cache_extra_keys", None):
             return
         if cached > max(len(request.prompt_token_ids) - drafter.window, 0):
             drafter.prepare_request(
@@ -11285,10 +11286,9 @@ class Scheduler:
         request: Request,
     ) -> bool:
         return (
-            info.extra_keys == request.vlm_extra_keys_for_cache
-            and info.extra_key_token_start
-            == request.vlm_extra_key_token_start_for_cache
-            and info.extra_key_ranges == request.vlm_extra_key_ranges_for_cache
+            info.extra_keys == request.cache_extra_keys
+            and info.extra_key_token_start == request.cache_extra_key_token_start
+            and info.extra_key_ranges == request.cache_extra_key_ranges
         )
 
     def _find_relevant_inflight_store(
@@ -11393,9 +11393,9 @@ class Scheduler:
             return False
         files = self.block_aware_cache.ssd_prefetch_candidates(
             request.prompt_token_ids,
-            extra_keys=request.vlm_extra_keys_for_cache,
-            extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
-            extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+            extra_keys=request.cache_extra_keys,
+            extra_key_token_start=request.cache_extra_key_token_start,
+            extra_key_ranges=request.cache_extra_key_ranges,
         )
         n_bytes = sum(size for _path, size in files)
         if n_bytes < self._SSD_PREFETCH_MIN_BYTES:
@@ -11597,9 +11597,9 @@ class Scheduler:
                 block_table, remaining = self.block_aware_cache.fetch_cache(
                     request.request_id,
                     request.prompt_token_ids,
-                    extra_keys=request.vlm_extra_keys_for_cache,
-                    extra_key_token_start=(request.vlm_extra_key_token_start_for_cache),
-                    extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+                    extra_keys=request.cache_extra_keys,
+                    extra_key_token_start=request.cache_extra_key_token_start,
+                    extra_key_ranges=request.cache_extra_key_ranges,
                     record_stats=False,
                 )
             fetch_ms = (time.perf_counter() - fetch_started) * 1000.0
@@ -11802,9 +11802,9 @@ class Scheduler:
                 prompt_tokens=request.prompt_token_ids,
                 cached_tokens=request.cached_tokens,
                 prefix_cache=self.block_aware_cache,
-                extra_keys=request.vlm_extra_keys_for_cache,
-                extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
-                extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+                extra_keys=request.cache_extra_keys,
+                extra_key_token_start=request.cache_extra_key_token_start,
+                extra_key_ranges=request.cache_extra_key_ranges,
             )
         except Exception as exc:
             logger.debug(
@@ -11842,9 +11842,9 @@ class Scheduler:
         block_table, _ = self.block_aware_cache.fetch_cache(
             request.request_id,
             request.prompt_token_ids[:system_end],
-            extra_keys=request.vlm_extra_keys_for_cache,
-            extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
-            extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+            extra_keys=request.cache_extra_keys,
+            extra_key_token_start=request.cache_extra_key_token_start,
+            extra_key_ranges=request.cache_extra_key_ranges,
             record_stats=False,
         )
         if block_table is None:
@@ -13123,9 +13123,9 @@ class Scheduler:
                 cache_to_store,
                 model_cache_config,
                 snapshots,
-                request.vlm_extra_keys_for_cache,
-                request.vlm_extra_key_token_start_for_cache,
-                request.vlm_extra_key_ranges_for_cache,
+                request.cache_extra_keys,
+                request.cache_extra_key_token_start,
+                request.cache_extra_key_ranges,
                 not self._bypass_hot_cache_under_pressure(),
             )
         except BaseException:
@@ -13135,9 +13135,9 @@ class Scheduler:
         self._inflight_store_futures[request_id] = future
         self._inflight_store_info[request_id] = _InflightStoreInfo(
             tokens=list(tokens),
-            extra_keys=request.vlm_extra_keys_for_cache,
-            extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
-            extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+            extra_keys=request.cache_extra_keys,
+            extra_key_token_start=request.cache_extra_key_token_start,
+            extra_key_ranges=request.cache_extra_key_ranges,
         )
         # No batch row: the drain only waits for the store, then cleans up.
         self._pending_async_removes.append((None, request_id, future))
@@ -13859,8 +13859,6 @@ class Scheduler:
         pinned = next(iter(self.running.values()), None) or (
             self.prefilling[0] if self.prefilling else None
         )
-        batch_adapter = pinned.adapter if pinned is not None else None
-        batch_adapter_set = pinned is not None
 
         while (
             self.waiting
@@ -13977,7 +13975,31 @@ class Scheduler:
             ):
                 break
 
-            request = self.waiting.popleft()
+            # SSD prefetch can promote a different request to the front.
+            # Pin it before restoring KV or forwarding any part of its prompt.
+            request = self.waiting[0]
+            if pinned is not None and request.adapter != pinned.adapter:
+                break
+            self.waiting.popleft()
+            if request.adapter != self._active_lora_adapter:
+                try:
+                    if hasattr(self.model, "named_modules"):
+                        set_adapter(self.model, request.adapter)
+                except AdapterError as exc:
+                    self.requests.pop(request.request_id, None)
+                    self._clear_request_admission_bookkeeping(request.request_id)
+                    rejected_outputs.append(
+                        RequestOutput(
+                            request_id=request.request_id,
+                            finished=True,
+                            finish_reason="error",
+                            error=str(exc),
+                        )
+                    )
+                    continue
+                self._active_lora_adapter = request.adapter
+
+            pinned = request
             self._cache_freshness_waits.pop(request.request_id, None)
             self._clear_memory_admission_blocker(request.request_id)
             self._clear_store_cache_admission_blocker(request.request_id)
@@ -14048,14 +14070,6 @@ class Scheduler:
             if batch_specprefill_status is None:
                 batch_specprefill_status = request_is_specprefill
             elif batch_specprefill_status != request_is_specprefill:
-                self.waiting.appendleft(request)
-                break
-            # Adapter homogeneity: one LoRA active per forward, so requests
-            # with different adapters never share a prefill batch.
-            if not batch_adapter_set:
-                batch_adapter = request.adapter
-                batch_adapter_set = True
-            elif batch_adapter != request.adapter:
                 self.waiting.appendleft(request)
                 break
             if request_is_specprefill and (
@@ -14707,13 +14721,6 @@ class Scheduler:
                     f"({request.num_prompt_tokens} total){cache_info}, {cache_used}"
                 )
 
-        # Point the model at the adapter this admission round committed to.
-        if batch_adapter != getattr(self, "_active_lora_adapter", None):
-            if hasattr(self.model, "named_modules"):
-                set_adapter(self.model, batch_adapter)
-                self._active_lora_adapter = batch_adapter
-                # The SSD cache numerics changed; sweep stale blocks.
-                self.refresh_ssd_layer_signature()
         return scheduled, rejected_outputs
 
     def _process_batch_responses(
@@ -15179,7 +15186,7 @@ class Scheduler:
             if finished_drafter is not None:
                 # The token list keeps the drafter context for prefix hits.
                 keep = request is not None and not getattr(
-                    request, "vlm_extra_keys_for_cache", None
+                    request, "cache_extra_keys", None
                 )
                 finished_drafter.release_request(
                     request_id,
@@ -15427,9 +15434,9 @@ class Scheduler:
                                         cache_to_store,
                                         model_cache_config,
                                         intermediate_snapshots,
-                                        request.vlm_extra_keys_for_cache,
-                                        request.vlm_extra_key_token_start_for_cache,
-                                        request.vlm_extra_key_ranges_for_cache,
+                                        request.cache_extra_keys,
+                                        request.cache_extra_key_token_start,
+                                        request.cache_extra_key_ranges,
                                         hot_cache_write_back,
                                         system_store,
                                     )
@@ -15441,13 +15448,11 @@ class Scheduler:
                                 self._inflight_store_info[request_id] = (
                                     _InflightStoreInfo(
                                         tokens=list(token_sequence_to_store),
-                                        extra_keys=request.vlm_extra_keys_for_cache,
+                                        extra_keys=request.cache_extra_keys,
                                         extra_key_token_start=(
-                                            request.vlm_extra_key_token_start_for_cache
+                                            request.cache_extra_key_token_start
                                         ),
-                                        extra_key_ranges=(
-                                            request.vlm_extra_key_ranges_for_cache
-                                        ),
+                                        extra_key_ranges=request.cache_extra_key_ranges,
                                         shared_prefix_len=(
                                             len(system_store[0]) if system_store else 0
                                         ),
@@ -15461,9 +15466,9 @@ class Scheduler:
                                     cache_to_store,
                                     model_cache_config,
                                     intermediate_snapshots,
-                                    request.vlm_extra_keys_for_cache,
-                                    request.vlm_extra_key_token_start_for_cache,
-                                    request.vlm_extra_key_ranges_for_cache,
+                                    request.cache_extra_keys,
+                                    request.cache_extra_key_token_start,
+                                    request.cache_extra_key_ranges,
                                     hot_cache_write_back,
                                     system_store,
                                 )
@@ -16275,9 +16280,9 @@ class Scheduler:
                 cache_to_store,
                 model_cache_config=model_cache_config,
                 boundary_snapshots=snapshots,
-                extra_keys=request.vlm_extra_keys_for_cache,
-                extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
-                extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+                extra_keys=request.cache_extra_keys,
+                extra_key_token_start=request.cache_extra_key_token_start,
+                extra_key_ranges=request.cache_extra_key_ranges,
                 hot_cache_write_back=False,
                 _store_tail_terminal=tail_terminal == len(tokens),
             )
@@ -17454,7 +17459,11 @@ class Scheduler:
                     layer_cache_types,
                     turboquant_kv_bits=turboquant_kv_bits,
                     cachelist_subtypes=cachelist_subtypes,
-                    numerics=numerics_revision_for_model(self.model),
+                    # Async stores can outlive a switch. Hash the selection into
+                    # each block and keep the SSD signature stable across requests.
+                    numerics=numerics_revision_for_model(
+                        self.model, include_active_adapter=False
+                    ),
                 )
             else:
                 manager.adopt_layer_signature_if_unset(layer_cache_types)
