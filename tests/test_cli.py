@@ -16,13 +16,15 @@ import sys
 import threading
 import time
 import urllib.request
+from io import BytesIO
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
 from omlx._version import __version__
-from omlx.cli import _migrate_saved_network_auth, serve_command
+from omlx.cli import _migrate_saved_network_auth, launch_command, serve_command
 from omlx.settings import GlobalSettings
 from tests.test_settings import _write_tls_pair
 
@@ -429,6 +431,41 @@ class TestLaunchCommandOptions:
 
 class TestLaunchCommandFunction:
     """Tests for launch command runtime behavior."""
+
+    @pytest.mark.parametrize(
+        ("status", "body", "message"),
+        [
+            (
+                401,
+                b"{}",
+                "Could not list models (HTTP 401).\n"
+                "Check your oMLX API key or provide one with --api-key.",
+            ),
+            (200, b'{"data":{}}', "The server returned an invalid model list."),
+            (200, b'{"data":[]}', "No models available. Load a model first."),
+        ],
+    )
+    def test_launch_distinguishes_model_list_errors_from_empty_results(
+        self, tmp_path, capsys, status, body, message
+    ):
+        args = argparse.Namespace(
+            tool="opencode", host=None, port=None, api_key=None, model=None
+        )
+        settings = GlobalSettings(base_path=tmp_path)
+        denied = requests.Response()
+        denied.status_code = 401
+        inventory = requests.Response()
+        inventory.status_code = status
+        inventory.raw = BytesIO(body)
+        with (
+            patch("omlx.settings.GlobalSettings.load", return_value=settings),
+            patch("requests.get", side_effect=[MagicMock(), denied, inventory]),
+            pytest.raises(SystemExit) as exc,
+        ):
+            launch_command(args)
+
+        assert exc.value.code == 1
+        assert capsys.readouterr().out == f"{message}\n"
 
     def test_launch_command_passes_model_type_to_integration(self):
         """VLM model metadata should be forwarded to integrations."""

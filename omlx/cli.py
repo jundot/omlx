@@ -700,14 +700,24 @@ def launch_command(args, extra_args: list[str] | None = None):
         try:
             resp = requests.get(f"{base_url}/v1/models", headers=headers, timeout=5)
             resp.raise_for_status()
-            data = resp.json()
+            data = resp.json()["data"]
+            if not isinstance(data, list):
+                raise TypeError("Expected a list of models")
             models = [
-                m["id"]
-                for m in data.get("data", [])
-                if m.get("model_type") in ("llm", "vlm", None)
+                m["id"] for m in data if m.get("model_type") in ("llm", "vlm", None)
             ]
-        except Exception:
-            models = []
+        except requests.HTTPError as error:
+            status = error.response.status_code
+            print(f"Could not list models (HTTP {status}).")
+            if status == 401:
+                print("Check your oMLX API key or provide one with --api-key.")
+            sys.exit(1)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            print("The server returned an invalid model list.")
+            sys.exit(1)
+        except requests.RequestException:
+            print("Could not fetch the model list. Check your connection to oMLX.")
+            sys.exit(1)
 
         if not models:
             print("No models available. Load a model first.")
