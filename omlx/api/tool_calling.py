@@ -2449,13 +2449,19 @@ def _parse_qwen_bare_invokes(
         payload = found[2]
         while cursor < len(payload):
             param = _ATTR_PARAM_RE.match(payload, cursor)
-            if param is None or param.group(2) not in properties:
+            if param is None:
                 return "", None, ("malformed",)
             key = param.group(2)
             if key in arguments:
                 return "", None, ("malformed",)
+            if key in properties:
+                property_schema = properties[key]
+            else:
+                additional = schema.get("additionalProperties", False)
+                if additional is False:
+                    return "", None, ("malformed",)
+                property_schema = additional if isinstance(additional, dict) else {}
             value = param.group(3) if param.group(3) is not None else param.group(4)
-            property_schema = properties[key]
             try:
                 if (
                     isinstance(property_schema, dict)

@@ -2241,9 +2241,11 @@ class TestQwenLeadingBareInvokes:
     )
     def test_valid_group_and_all_stream_splits(self, parser_module):
         tokenizer = _qwen_parser_tokenizer(parser_module)
-        text = self.invoke(
-            extra='<parameter name="count">2' + self.PARAM_CLOSE
-        ) + "\n" + self.invoke("echo again")
+        text = (
+            self.invoke(extra='<parameter name="count">2' + self.PARAM_CLOSE)
+            + "\n"
+            + self.invoke("echo again")
+        )
 
         cleaned, calls, errors = parse_qwen_tool_calls(
             text, tokenizer, [self.TOOL], "stop"
@@ -2281,13 +2283,35 @@ class TestQwenLeadingBareInvokes:
         assert calls is None
         assert errors == ("malformed",)
 
+    @pytest.mark.parametrize(
+        ("additional", "value", "expected"),
+        [
+            (True, "7", 7),
+            ({"type": "integer"}, "7", 7),
+            ({"type": "integer"}, "not-an-integer", None),
+        ],
+    )
+    def test_explicit_additional_properties(self, additional, value, expected):
+        tokenizer = _qwen_parser_tokenizer("mlx_lm.tool_parsers.qwen3_coder")
+        tool = json.loads(json.dumps(self.TOOL))
+        tool["function"]["parameters"]["additionalProperties"] = additional
+        text = self.invoke(extra='<parameter name="extra">' + value + self.PARAM_CLOSE)
+
+        _, calls, errors = parse_qwen_tool_calls(text, tokenizer, [tool], "stop")
+
+        if expected is None:
+            assert calls is None
+            assert errors == ("malformed",)
+        else:
+            assert errors == ()
+            arguments = json.loads(calls[0].function.arguments)
+            assert arguments["extra"] == expected
+
     def test_invalid_later_call_discards_valid_prefix(self):
         tokenizer = _qwen_parser_tokenizer("mlx_lm.tool_parsers.qwen3_coder")
         text = self.invoke() + self.invoke(name="unknown")
 
-        _, calls, errors = parse_qwen_tool_calls(
-            text, tokenizer, [self.TOOL], "stop"
-        )
+        _, calls, errors = parse_qwen_tool_calls(text, tokenizer, [self.TOOL], "stop")
 
         assert calls is None
         assert errors == ("malformed",)
@@ -2349,9 +2373,7 @@ class TestQwenLeadingBareInvokes:
         tool = {"type": "function", "function": {"name": "bash"}}
         text = '<invoke name="bash">' + self.INVOKE_CLOSE
 
-        _, calls, errors = parse_qwen_tool_calls(
-            text, tokenizer, [tool], "stop"
-        )
+        _, calls, errors = parse_qwen_tool_calls(text, tokenizer, [tool], "stop")
 
         assert errors == ()
         assert json.loads(calls[0].function.arguments) == {}
