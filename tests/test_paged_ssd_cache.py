@@ -16,6 +16,7 @@ import shutil
 import threading
 import time
 import weakref
+from collections import UserDict
 from pathlib import Path
 from unittest.mock import patch
 
@@ -4161,6 +4162,38 @@ class TestInlineLRUUnlinks:
                 "No entries were evicted despite the new save crossing "
                 "the (shrunken) cap"
             )
+        finally:
+            mgr.close()
+
+    def test_eviction_reads_only_the_oldest_key_in_each_index(
+        self, tmp_path, monkeypatch
+    ):
+        visited = []
+
+        class TrackedOrder(UserDict):
+            def __iter__(self):
+                for key in super().__iter__():
+                    visited.append(key)
+                    yield key
+
+        mgr = PagedSSDCacheManager(None, max_size_bytes=4, hot_cache_only=True)
+        try:
+            for i, key in enumerate((b"old", b"new")):
+                mgr._index.add(
+                    PagedSSDBlockMetadata(key, tmp_path / "block", 1, 1, i, i, 1)
+                )
+                mgr._gdn_sidecar_index.add(
+                    GDNCheckpointMetadata(
+                        key, "sig", tmp_path / "sidecar", 1, 1, "model", 1, i, i
+                    )
+                )
+            for index in (mgr._directory_index, mgr._gdn_sidecar_index):
+                monkeypatch.setattr(index, "_lru", TrackedOrder(index._lru))
+
+            evicted = mgr._evict_tracked_until_size(3)
+
+            assert [entry.block_hash for _, entry in evicted] == [b"old"]
+            assert visited == [b"old", ("sig", b"old")]
         finally:
             mgr.close()
 

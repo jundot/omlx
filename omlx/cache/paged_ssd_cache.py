@@ -32,6 +32,7 @@ import uuid
 import weakref
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, replace
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -1256,6 +1257,11 @@ class PagedSSDBlockMetadata:
         )
 
 
+def _lru_keys(lru: OrderedDict, count: int) -> islice:
+    stop = slice(count).indices(len(lru))[1]
+    return islice(lru, stop)
+
+
 class PagedSSDCacheIndex:
     """
     In-memory index of SSD cache files.
@@ -1384,7 +1390,7 @@ class PagedSSDCacheIndex:
         """
         with self._lock:
             result = []
-            for block_hash in list(self._lru.keys())[:count]:
+            for block_hash in _lru_keys(self._lru, count):
                 if block_hash in self._index:
                     result.append(self._index[block_hash])
             return result
@@ -1587,7 +1593,7 @@ class GDNCheckpointIndex:
     def get_lru_entries(self, count: int) -> list[GDNCheckpointMetadata]:
         with self._lock:
             result = []
-            for key in list(self._lru)[:count]:
+            for key in _lru_keys(self._lru, count):
                 metadata = self._index.get(key)
                 if metadata is not None:
                     result.append(metadata)
