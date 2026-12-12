@@ -2412,7 +2412,7 @@ _QWEN_BARE_INVOKE_START = re.compile(r"<invoke(?=[\s>]|$)")
 def _qwen_invoke_open_candidate(text: str) -> bool:
     if _ATTR_ELEMENT_OPEN_RE.match(text):
         return True
-    if ">" in text or not text.startswith("<invoke"):
+    if not text.startswith("<invoke"):
         return False
     rest = text[len("<invoke") :]
     if not rest:
@@ -2493,16 +2493,20 @@ def _parse_qwen_bare_invokes(
                     return "", None, ("malformed",)
                 property_schema = additional if isinstance(additional, dict) else {}
             value = param.group(3) if param.group(3) is not None else param.group(4)
-            try:
-                if (
-                    isinstance(property_schema, dict)
-                    and property_schema.get("type") == "string"
-                ):
-                    arguments[key] = value
-                else:
+            raw_type = (
+                property_schema.get("type")
+                if isinstance(property_schema, dict)
+                else None
+            )
+            if raw_type == "string":
+                arguments[key] = value
+            else:
+                try:
                     arguments[key] = json.loads(value)
-            except (ValueError, RecursionError):
-                return "", None, ("malformed",)
+                except (ValueError, RecursionError):
+                    if raw_type is not None:
+                        return "", None, ("malformed",)
+                    arguments[key] = value
             cursor = _skip_ws(payload, param.end())
 
         try:

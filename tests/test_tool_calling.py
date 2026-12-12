@@ -2287,6 +2287,8 @@ class TestQwenLeadingBareInvokes:
         ("additional", "value", "expected"),
         [
             (True, "7", 7),
+            (True, "hello", "hello"),
+            ({}, "hello", "hello"),
             ({"type": "integer"}, "7", 7),
             ({"type": "integer"}, "not-an-integer", None),
         ],
@@ -2374,6 +2376,20 @@ class TestQwenLeadingBareInvokes:
         assert stream.feed(prefix) + stream.finish() == ""
         assert stream.recovery_candidate_is_payload() is True
         assert stream.take_recovery_candidate() == prefix
+
+    def test_gt_inside_quoted_tool_name_does_not_release_stream(self):
+        tokenizer = _qwen_parser_tokenizer("mlx_lm.tool_parsers.qwen3_coder")
+        tool = json.loads(json.dumps(self.TOOL))
+        tool["function"]["name"] = "bad>name"
+        text = self.invoke(name="bad>name")
+        cut = text.index(">") + 1
+
+        for split in range(cut, len('<invoke name="bad>name"') + 1):
+            stream = ToolCallStreamFilter(tokenizer, tools=[tool])
+            visible = stream.feed(text[:split]) + stream.feed(text[split:])
+            visible += stream.finish()
+            assert visible == "", split
+            assert stream.take_recovery_candidate() == text
 
     def test_invalid_later_call_discards_valid_prefix(self):
         tokenizer = _qwen_parser_tokenizer("mlx_lm.tool_parsers.qwen3_coder")
