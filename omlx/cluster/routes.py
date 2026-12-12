@@ -21,7 +21,12 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..exceptions import ModelBusyError, ModelNotFoundError
+from ..exceptions import (
+    InsufficientMemoryError,
+    ModelBusyError,
+    ModelNotFoundError,
+    ModelTooLargeError,
+)
 from .autoconfigure import (
     STRATEGIES,
     build_rdma_matrix,
@@ -2637,6 +2642,9 @@ async def _activate_and_report(
                 logger.exception(
                     "Could not restore the cluster registry for %s", model_id
                 )
+            if isinstance(exc, (ModelTooLargeError, InsufficientMemoryError)):
+                # The pool refused the load; the plan never ran.
+                raise
             if isinstance(exc, Exception):
                 raise DistributedLaunchError(
                     f"Cluster readiness check failed: {exc}"
@@ -2656,6 +2664,9 @@ async def _activate_and_report(
         ) from exc
     except DistributedLaunchError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (ModelTooLargeError, InsufficientMemoryError) as exc:
+        # Same status as loading the model from the admin page.
+        raise HTTPException(status_code=507, detail=str(exc)) from exc
     except ModelNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except (OSError, PlanningError, ValueError) as exc:
