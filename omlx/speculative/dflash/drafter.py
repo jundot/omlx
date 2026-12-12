@@ -920,7 +920,13 @@ class DFlashDrafter:
             totals = mx.array([b + n for b, n in zip(bases, lengths)], dtype=mx.int32)
         else:
             totals = base_arr + mx.concatenate(counts).astype(mx.int32)
-        query_offsets = totals
+        # MiniCPM5 DFlash (non-anchor) drafts block_size - 1 tokens into a
+        # block whose first slot is the newest committed token; the drafter's
+        # own forward returns all block slots, so the RoPE query offset is
+        # ``totals``. A DSpark anchor block instead keeps every block slot as a
+        # proposal (first slot is the newest committed token, rope offset
+        # ``totals - 1``) so the draft logits align with the verified window.
+        query_offsets = totals - 1 if anchor_slot else totals
         write_slots = [
             mx.array([(b + j) % capacity for j in range(n)], dtype=mx.int32)
             for b, n in zip(bases, lengths)
