@@ -1439,7 +1439,11 @@ def _batch_policy_for_next(gen_batch: Any):
         policy = BatchPolicy(
             gen_batch.uids,
             depth if chain else 1,
-            fixed=_mtp_depth_fixed(gen_batch.model),
+            # A fixed chain depth is the ceiling for a cohort, not a mandate: a
+            # batch verifies rows x (depth + 1) tokens, so its cost can pass
+            # ordinary decode, and only a measuring policy can park MTP then.
+            # A block drafter that verifies its whole block stays fixed.
+            fixed=_mtp_depth_fixed(gen_batch.model) and _drafter_for(gen_batch.model) is not None,
         )
         memory.seed(policy)
         gen_batch._omlx_mtp_batch_policy = policy

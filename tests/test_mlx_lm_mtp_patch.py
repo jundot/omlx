@@ -7267,3 +7267,56 @@ def test_rows_rebuilt_under_a_lowered_policy_depth_keep_tokens(monkeypatch):
     actual, _ = generate(model, prompts, limits)
     assert fired
     assert actual == expected
+
+
+def test_fixed_depth_batch_parks_and_resumes_with_ordinary_tokens(monkeypatch):
+    """A fixed-depth model's batch can park MTP and re-enter it mid-generation
+    without changing a single greedy token, cache row or row's token count."""
+    from omlx.patches.mlx_lm_mtp.batch_policy import BatchPolicy
+
+    previous = (mlx_lm_mtp.is_mtp_active(), mlx_lm_mtp.get_mtp_depth(), mlx_lm_mtp.is_mtp_depth_fixed())
+    mlx_lm_mtp.set_mtp_active(True)
+    mlx_lm_mtp.set_mtp_depth(2, fixed=True)
+    parks = []
+    original_park = BatchPolicy.park
+
+    def short_park(self):
+        original_park(self)
+        self.remaining = 2  # re-enter quickly so one run crosses several transitions
+        parks.append(len(self.uids))
+
+    monkeypatch.setattr(BatchPolicy, "park", short_park)
+    monkeypatch.setattr(BatchPolicy, "should_park", lambda self: not self.fixed and self.decisions >= 0)
+    try:
+        mx.random.seed(211)
+        model = _model("qwen4")
+        host = model._language_model
+        mx.eval(model.parameters())
+        prompts = [[3, 4, 5, 6, 7], [3, 6, 7, 8, 4, 5, 6], [4, 5, 6], [7, 8, 9, 10, 11, 12]]
+        limits = [14, 13, 11, 15]
+        assert bg._mtp_depth_fixed(model)
+        host._omlx_mtp_decode_enabled = False
+        expected, _ = generate(model, prompts, limits, late_join=True)
+        host._omlx_mtp_decode_enabled = True
+        actual, terminal = generate(model, prompts, limits, late_join=True)
+        assert actual == expected
+        assert all(len(actual[uid]) == len(expected[uid]) for uid in expected)
+        assert parks, "the fixed-depth batch never parked"
+    finally:
+        mlx_lm_mtp.set_mtp_active(previous[0])
+        mlx_lm_mtp.set_mtp_depth(previous[1], fixed=previous[2])
+
+
+def test_batch_policy_is_adaptive_even_when_the_model_depth_is_fixed():
+    """A fixed MTP depth caps a multi-row cohort but does not forbid parking."""
+    from types import SimpleNamespace
+
+    class _Model:
+        _omlx_mtp_chain = True
+        _omlx_mtp_depth = 2
+        _omlx_mtp_depth_fixed = True
+
+    gen_batch = SimpleNamespace(model=_Model(), uids=[1, 2, 3, 4])
+    policy = bg._batch_policy_for_next(gen_batch)
+    assert not policy.fixed and policy.max_depth == 2
+    assert policy.needs_standard()  # calibrates ordinary decode first
