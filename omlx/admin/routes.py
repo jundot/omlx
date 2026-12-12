@@ -1471,6 +1471,31 @@ def _apply_log_level_runtime(level: str) -> None:
     logging.getLogger("uvicorn.access").setLevel(log_level)
 
 
+def _model_dirs_error(
+    model_dirs: list[str], *, writable: bool = True
+) -> str | None:
+    from pathlib import Path
+
+    from ..model_discovery import (
+        model_directory_access_error,
+        model_directory_write_error,
+    )
+    from ..server import _server_state
+
+    if _server_state.engine_pool is None:
+        return "Engine pool not initialized"
+
+    if not model_dirs:
+        return "At least one model directory is required"
+
+    primary_path = Path(model_dirs[0]).expanduser().resolve()
+    return (
+        model_directory_write_error(primary_path, create=True)
+        if writable or not primary_path.exists()
+        else model_directory_access_error(primary_path)
+    )
+
+
 async def _apply_model_dirs_runtime(
     model_dirs: list[str], *, writable: bool = True
 ) -> tuple[bool, str]:
@@ -1488,26 +1513,14 @@ async def _apply_model_dirs_runtime(
     """
     from pathlib import Path
 
-    from ..model_discovery import (
-        model_directory_access_error,
-        model_directory_write_error,
-    )
+    from ..model_discovery import model_directory_access_error
     from ..server import _server_state
 
-    if _server_state.engine_pool is None:
-        return False, "Engine pool not initialized"
-
-    if not model_dirs:
-        return False, "At least one model directory is required"
-
-    primary_path = Path(model_dirs[0]).expanduser().resolve()
-    dir_error = (
-        model_directory_write_error(primary_path, create=True)
-        if writable or not primary_path.exists()
-        else model_directory_access_error(primary_path)
-    )
+    dir_error = _model_dirs_error(model_dirs, writable=writable)
     if dir_error is not None:
         return False, dir_error
+
+    primary_path = Path(model_dirs[0]).expanduser().resolve()
 
     active_model_dirs = [str(primary_path)]
     for model_dir in model_dirs[1:]:
@@ -6338,28 +6351,24 @@ async def update_global_settings(
         if errors:
             raise HTTPException(status_code=400, detail=errors)
 
-        # Apply fallible model-directory runtime checks before committing/saving.
+        # The re-scan unloads every model, so it runs only after the save.
         if pending_model_dirs is not None:
-            success, msg = await _apply_model_dirs_runtime(pending_model_dirs)
-            if not success:
+            dir_error = _model_dirs_error(pending_model_dirs)
+            if dir_error is not None:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Failed to change model directories: {msg}",
+                    detail=f"Failed to change model directories: {dir_error}",
                 )
-            runtime_applied.append("model_dirs")
-            logger.info(msg)
 
         if pending_hf_cache_dirs is not None:
-            success, msg = await _apply_model_dirs_runtime(
-                pending_hf_cache_dirs, writable=False
-            )
-            if not success:
+            dir_error = _model_dirs_error(pending_hf_cache_dirs, writable=False)
+            if dir_error is not None:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Failed to change HuggingFace cache discovery: {msg}",
+                    detail=(
+                        f"Failed to change HuggingFace cache discovery: {dir_error}"
+                    ),
                 )
-            runtime_applied.append("hf_cache_enabled")
-            logger.info(msg)
     except Exception:
         _restore_stub_settings(stub_snapshot)
         raise
@@ -6381,6 +6390,27 @@ async def update_global_settings(
         raise HTTPException(status_code=500, detail=f"Failed to save settings: {e}")
 
     # Apply runtime side effects only after validation and persistence succeed.
+    rescan_failures: list[str] = []
+    for pending_dirs, writable, label, applied_name in (
+        (pending_model_dirs, True, "model directories", "model_dirs"),
+        (
+            pending_hf_cache_dirs,
+            False,
+            "HuggingFace cache discovery",
+            "hf_cache_enabled",
+        ),
+    ):
+        if pending_dirs is None:
+            continue
+        success, msg = await _apply_model_dirs_runtime(
+            pending_dirs, writable=writable
+        )
+        if success:
+            runtime_applied.append(applied_name)
+            logger.info(msg)
+        else:
+            logger.warning(f"Failed to apply {label} at runtime: {msg}")
+            rescan_failures.append(f"{label}: {msg}")
     if request.log_level is not None:
         _apply_log_level_runtime(request.log_level)
         runtime_applied.append("log_level")
@@ -6799,6 +6829,10 @@ async def update_global_settings(
 
     # Build response message
     message = "Settings saved successfully."
+    if rescan_failures:
+        message += (
+            " Re-scanning models failed (" + "; ".join(rescan_failures) + ")."
+        )
 
     return {
         "success": True,
