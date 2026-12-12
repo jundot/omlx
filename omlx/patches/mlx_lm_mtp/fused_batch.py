@@ -429,7 +429,6 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
                     lps[index],
                     state.drafts,
                     state.draft_accept_lps,
-                    allow_nucleus=not can_batch_predraft,
                 )
                 for index, (_, _, state) in enumerate(rows)
             ]
@@ -449,6 +448,9 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
                 drafter, rows, captured, host_arr, m_arr + 1, anchors
             )
         stochastic_results = host_arr.tolist()
+        if batch_predrafted and not all(host[-1] for host in stochastic_results):
+            drafter.discard_predraft()
+            batch_predrafted = False
         stochastic_results = [
             bg._settled_verify(
                 host, samplers[index], lps[index], state.drafts, state.draft_accept_lps
@@ -538,7 +540,7 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
                 batch._token_context[index] = row._token_context[0]
         if whole_batch:
             batch.prompt_cache = cache
-    if draft_jobs is not None:
+    if draft_jobs:
         if drafter is not None:
             results = greedy_results if greedy_results is not None else stochastic_results
             counts = [int(job[2][0].shape[1]) if job[2] else 0 for job in draft_jobs]

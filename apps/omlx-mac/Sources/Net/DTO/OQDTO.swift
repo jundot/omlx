@@ -77,11 +77,26 @@ struct OQStartRequest: Encodable, Sendable {
     let imatrixCachePath: String
     let imatrixReuseCache: Bool
     let imatrixStrict: Bool
+    var searchHelpers: [String]? = nil
 }
 
 struct OQStartResponse: Decodable, Sendable {
     let success: Bool
     let task: OQTaskDTO?
+}
+
+struct OQSearchHelper: Codable, Equatable, Sendable, Identifiable {
+    let nodeId: String
+    let name: String
+    let gpus: Int
+    let available: Bool
+    let reason: String?
+
+    var id: String { nodeId }
+}
+
+struct OQSearchHelpersResponse: Codable, Sendable {
+    let helpers: [OQSearchHelper]
 }
 
 // MARK: - Tasks

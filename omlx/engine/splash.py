@@ -47,6 +47,8 @@ from ..api.utils import _consolidate_system_messages
 from ..exceptions import InvalidRequestError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
 from ..oqh.format import is_oqh_config
+from ..patches.mlx_vlm_qwen4_exp_compat.residency import qwen4_exp_residency_estimate
+from ..prefill_progress import get_prefill_tracker
 from ..request import DecodeMarks, add_decode_mark, live_decode_rate
 from ..utils.hardware import get_chip_name, parse_chip_info
 from ..utils.proc_memory import get_phys_footprint, list_process_group_pids
@@ -158,6 +160,9 @@ PLE_ROW_CACHE_BYTES = 237 * 1024 * 1024
 _PLE_TENSOR = "per_layer_token_embd.weight"
 # Older launchers reject --max-concurrent-requests.
 MAX_CONCURRENT_REQUESTS_VERSION = (1, 7, 1)
+SPARSE_KV_MEMORY_VERSION = (1, 4, 0)
+STRICT_THINKING_VERSION = (1, 7, 8)
+NVFP4_KV_VERSION = (1, 8, 0)
 _PRUNED_EXPERTS_MULTIPLE = 8
 _MODELOPT_ALGOS = frozenset({"NVFP4", "W4A16_NVFP4", "FP8"})
 _COMPRESSED_TENSORS_FORMATS = frozenset({"nvfp4-pack-quantized", "float-quantized"})
@@ -281,6 +286,7 @@ _GGUF_ONLY_FAMILIES = frozenset({"Qwen3.8-Flash-Next", "Flint"})
 _TEXT_ONLY_FAMILIES = frozenset({"Flint"})
 # Families without YaRN; a longer --max-context stops their startup.
 _NATIVE_CONTEXT_FAMILIES = frozenset({"Flint", _INKLING2_FAMILY, _QWEN4_FAMILY})
+_PLE_STREAM_FAMILIES = frozenset({"Qwen3.8-Flash-Next", _QWEN4_FAMILY})
 _TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
 _SHARD_INDEX = "model.safetensors.index.json"
 # Splash serves vision only with one of these from the target repository.
@@ -295,7 +301,7 @@ SPLASH_DRAFT_REPOS = {
     "Qwen3.5-122B-A10B": "incoai/Ornith-1.5-122B-DFlash2",
     "Flint": "incoai/Flint-DFlash2",
     _INKLING2_FAMILY: "incoai/Inkling-2-Mini-DFlash2",
-    _QWEN4_FAMILY: "RadixArk/Qwen4-35B-A3B-Dflash2",
+    _QWEN4_FAMILY: "incoai/Qwen4-35B-A3B-DFlash2",
 }
 
 # Splash quantizes the BF16 DFlash2 draft to 4 bits when it loads it.
@@ -350,6 +356,18 @@ class SplashBinary:
     @property
     def accepts_max_concurrent_requests(self) -> bool:
         return self.version_tuple >= MAX_CONCURRENT_REQUESTS_VERSION
+
+    @property
+    def accepts_sparse_kv_memory(self) -> bool:
+        return self.version_tuple >= SPARSE_KV_MEMORY_VERSION
+
+    @property
+    def accepts_strict_thinking(self) -> bool:
+        return self.version_tuple >= STRICT_THINKING_VERSION
+
+    @property
+    def accepts_nvfp4_kv(self) -> bool:
+        return self.version_tuple >= NVFP4_KV_VERSION
 
 
 def _version_tuple(version: str) -> tuple[int, int, int] | None:
@@ -677,6 +695,19 @@ class SplashTarget:
             return self.native_context
         return SPLASH_YARN_CONTEXT
 
+    def kv_format_for(self, requested: str) -> str:
+        """``requested`` when Splash starts this model with it, else ``int8``.
+
+        Splash stops on every family but Qwen4-35B-A3B under ``nvfp4``, the
+        4-bit KV that model was trained with, and on every launcher before
+        1.8.0.
+        """
+        if requested == "nvfp4" and (
+            self.family != _QWEN4_FAMILY or not self.binary.accepts_nvfp4_kv
+        ):
+            return "int8"
+        return requested
+
 
 def _tokenizer_dir(model_path: Path, family: str | None) -> Path:
     if family == _QWEN4_FAMILY and not (model_path / "tokenizer.json").is_file():
@@ -818,24 +849,28 @@ def _weight_bytes(path: Path, splash_version: str | None = None) -> int:
     """Bytes of the weights Splash loads: the safetensors, or for a GGUF its
     file and the projector Splash pairs it with."""
     config = _read_config(path) or {}
+    version = _version_tuple(splash_version or "")
+    streams_ple = (
+        version is not None
+        and version >= PLE_STREAM_VERSION
+        and splash_family(config) in _PLE_STREAM_FAMILIES
+    )
     source = _gguf_source(config)
     if source is None:
         nested = sum((path / name).stat().st_size for name in _nested_shards(path))
-        return _safetensors_bytes(path) + nested
-    projectors = sorted(source.get("projectors") or [], key=_splash_projector_rank)
-    # A family without a vision tower never loads the projector.
-    loaded = projectors[:1] if splash_has_vision(config) else []
-    parts = source.get("parts") or []
-    size = sum((path / name).stat().st_size for name in [*parts, *loaded])
-    version = _version_tuple(splash_version or "")
-    if (
-        version is not None
-        and version >= PLE_STREAM_VERSION
-        and splash_family(config) == "Qwen3.8-Flash-Next"
-    ):
-        table = sum(tensor_bytes(path / part, _PLE_TENSOR) for part in parts)
-        size -= table - min(table, PLE_ROW_CACHE_BYTES)
-    return size
+        size = _safetensors_bytes(path) + nested
+        table = qwen4_exp_residency_estimate(path).ple_bytes if streams_ple else 0
+    else:
+        projectors = sorted(source.get("projectors") or [], key=_splash_projector_rank)
+        loaded = projectors[:1] if splash_has_vision(config) else []
+        parts = source.get("parts") or []
+        size = sum((path / name).stat().st_size for name in [*parts, *loaded])
+        table = (
+            sum(tensor_bytes(path / part, _PLE_TENSOR) for part in parts)
+            if streams_ple
+            else 0
+        )
+    return size - (table - min(table, PLE_ROW_CACHE_BYTES))
 
 
 def _kv_bytes_per_token(text: dict, kv_format: str) -> int:
@@ -846,8 +881,12 @@ def _kv_bytes_per_token(text: dict, kv_format: str) -> int:
     elif not layers:
         layers = text["num_hidden_layers"] // text.get("full_attention_interval", 1)
     values = layers * 2 * text["num_key_value_heads"] * text["head_dim"]
+    if kv_format == "bf16":
+        return values * 2
     # int8 pages carry one 1-byte scale per 64 values.
-    return values * 2 if kv_format == "bf16" else values + values // 64
+    if kv_format == "int8":
+        return values + values // 64
+    return values // 2 + values // 16
 
 
 def splash_memory_estimate(
@@ -1322,6 +1361,8 @@ class SplashOptions:
     cache_disk_bytes: int = 0
     cache_dir: Path | None = None
     max_concurrent_requests: int | None = None
+    sparse_kv_memory_bytes: int = 0
+    strict_thinking: bool = False
 
 
 # -- engine -------------------------------------------------------------------------
@@ -1342,11 +1383,12 @@ class SplashEngine(BaseEngine):
         model_id: str,
         target: SplashTarget,
         hub_dir: Path,
-        log_dir: Path,
+        log_dir: Path | None,
         options: SplashOptions,
     ) -> None:
         self._path = Path(model_name)
         self._target = target
+        self._model_id = model_id
         self._repo_id = splash_repo_id(model_id)
         self._hub_dir = hub_dir
         self._options = options
@@ -1354,7 +1396,9 @@ class SplashEngine(BaseEngine):
         self._client: httpx.AsyncClient | None = None
         self._base_url = ""
         self._api_key = secrets.token_urlsafe(32)
-        self._log_path = log_dir / (self._repo_id.replace("/", "--") + ".log")
+        self._log_path = (
+            log_dir / (self._repo_id.replace("/", "--") + ".log") if log_dir else None
+        )
         self._log_offset = 0
         self._active = 0
         self._requests = 0
@@ -1387,8 +1431,16 @@ class SplashEngine(BaseEngine):
         return self._vision
 
     @property
-    def log_path(self) -> Path:
+    def log_path(self) -> Path | None:
         return self._log_path
+
+    def _log_excerpt(self) -> str:
+        if self._log_path is None:
+            return "(logs are not saved to disk)"
+        return (
+            f"{_failure_summary(self._log_path, self._log_offset)} "
+            f"(log: {self._log_path})"
+        )
 
     @property
     def max_context_tokens(self) -> int | None:
@@ -1416,11 +1468,7 @@ class SplashEngine(BaseEngine):
         process = self._process
         if process is None or process.poll() is None:
             return None
-        return (
-            f"Splash exited with code {process.returncode}: "
-            f"{_failure_summary(self._log_path, self._log_offset)} "
-            f"(log: {self._log_path})"
-        )
+        return f"Splash exited with code {process.returncode}: {self._log_excerpt()}"
 
     @contextlib.contextmanager
     def outside_requests(self, count: int = 1):
@@ -1469,9 +1517,7 @@ class SplashEngine(BaseEngine):
             "--kv-format",
             options.kv_format,
         ]
-        # Splash defaults to auto; only an explicit bf16 needs the flag, and
-        # launchers before 1.6.1 would refuse to start on it.
-        if options.activations != "auto" and self._target.binary.accepts_activations:
+        if self._target.binary.accepts_activations:
             command += ["--activations", options.activations]
         if model != self._repo_id:
             command += ["--served-model-name", self._repo_id]
@@ -1486,6 +1532,8 @@ class SplashEngine(BaseEngine):
             command += ["--max-memory", str(options.max_memory_bytes)]
         if not options.ane_prefill:
             command.append("--disable-ane")
+        if options.strict_thinking and self._target.binary.accepts_strict_thinking:
+            command.append("--strict-thinking")
         if (
             options.max_concurrent_requests
             and self._target.binary.accepts_max_concurrent_requests
@@ -1494,6 +1542,11 @@ class SplashEngine(BaseEngine):
                 "--max-concurrent-requests",
                 str(options.max_concurrent_requests),
             ]
+        if (
+            options.sparse_kv_memory_bytes > 0
+            and self._target.binary.accepts_sparse_kv_memory
+        ):
+            command += ["--sparse-kv-memory", str(options.sparse_kv_memory_bytes)]
         if options.cache_disk_bytes > 0 and options.cache_dir is not None:
             command += [
                 "--max-cache-disk",
@@ -1523,14 +1576,18 @@ class SplashEngine(BaseEngine):
             base_url=self._base_url,
             headers={"Authorization": f"Bearer {self._api_key}"},
             timeout=REQUEST_TIMEOUT_SECONDS,
+            trust_env=False,
         )
         command = self._serve_command(port)
         if self._options.cache_dir is not None and self._options.cache_disk_bytes:
             self._options.cache_dir.mkdir(parents=True, exist_ok=True)
-        self._log_path.parent.mkdir(parents=True, exist_ok=True)
         logger.info("Splash: starting %s (log: %s)", " ".join(command), self._log_path)
-        with open(self._log_path, "ab") as log:
-            self._log_offset = log.tell()
+        with contextlib.ExitStack() as stack:
+            log = None
+            if self._log_path is not None:
+                self._log_path.parent.mkdir(parents=True, exist_ok=True)
+                log = stack.enter_context(open(self._log_path, "ab"))
+                self._log_offset = log.tell()
             self._process = subprocess.Popen(
                 _watchdog_command(command),
                 stdout=log,
@@ -1592,9 +1649,7 @@ class SplashEngine(BaseEngine):
             if self._process.poll() is not None:
                 raise RuntimeError(
                     f"Splash exited with code {self._process.returncode} "
-                    f"while loading {self._path.name}: "
-                    f"{_failure_summary(self._log_path, self._log_offset)} "
-                    f"(log: {self._log_path})"
+                    f"while loading {self._path.name}: {self._log_excerpt()}"
                 )
             if await self._serves_model():
                 logger.info("Splash: serving %s at %s", self._repo_id, self._base_url)
@@ -1602,7 +1657,7 @@ class SplashEngine(BaseEngine):
             await asyncio.sleep(STARTUP_POLL_SECONDS)
         raise RuntimeError(
             f"Splash did not serve {self._path.name} within "
-            f"{STARTUP_TIMEOUT_SECONDS}s; see {self._log_path}"
+            f"{STARTUP_TIMEOUT_SECONDS}s; see {self._log_path or 'the server output'}"
         )
 
     async def stop(self) -> None:
@@ -1692,6 +1747,7 @@ class SplashEngine(BaseEngine):
         }
         state = _StreamState()
         request_id = request_id or uuid.uuid4().hex
+        tracker = get_prefill_tracker()
         live = _LiveRequest(time.monotonic(), body.get("max_tokens"))
         self._live[request_id] = live
         self._active += 1
@@ -1709,23 +1765,39 @@ class SplashEngine(BaseEngine):
                     state.usage = chunk.get("usage") or state.usage
                     if isinstance(chunk.get("prompt_progress"), dict):
                         live.add_progress(chunk["prompt_progress"])
+                        tracker.update(
+                            request_id,
+                            live.processed_tokens - live.cached_tokens,
+                            live.prompt_tokens - live.cached_tokens,
+                            self._model_id,
+                            extra={
+                                "prompt_tokens": live.prompt_tokens,
+                                "cached_tokens": live.cached_tokens,
+                                "prefill_started_at": time.monotonic()
+                                - live.prefill_ms / 1000,
+                            },
+                        )
                     for choice in chunk.get("choices") or []:
                         piece, produced = state.add_choice(choice)
                         if not produced:
                             continue
                         live.add_tokens(self._count_tokens(piece), time.monotonic())
+                        tracker.remove(request_id)
                         now = time.perf_counter()
                         state.first_token_at = state.first_token_at or now
                         yield GenerationOutput(
                             text=state.text,
                             new_text=piece,
                             finished=False,
+                            prompt_tokens=live.prompt_tokens,
+                            cached_tokens=live.cached_tokens,
                             first_token_at=state.first_token_at,
                             generated_at=now,
                         )
             yield self._final_output(state)
         finally:
             self._live.pop(request_id, None)
+            tracker.remove(request_id)
             self._active -= 1
             # Pick up the request's cache counters without waiting for the
             # next poll; one refresh in flight is enough.
@@ -1889,7 +1961,7 @@ class SplashEngine(BaseEngine):
             "splash_version": self._target.binary.version,
             "model_name": self.model_name,
             "server": self._base_url,
-            "log_path": str(self._log_path),
+            "log_path": str(self._log_path) if self._log_path else None,
             "running": self._process is not None and self._process.poll() is None,
             "requests": self._requests,
             "active_requests": self._active,
@@ -2001,14 +2073,7 @@ class SplashEngine(BaseEngine):
 
     def _weights_bytes(self) -> int:
         if self._weights_size is None:
-            if _gguf_source(_read_config(self._path) or {}) is not None:
-                self._weights_size = _weight_bytes(
-                    self._path, self._target.binary.version
-                )
-            else:
-                self._weights_size = sum(
-                    f.stat().st_size for f in _model_files(self._path)
-                )
+            self._weights_size = _weight_bytes(self._path, self._target.binary.version)
         return self._weights_size
 
     def _reported_memory(self, key: str) -> int:

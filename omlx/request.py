@@ -142,6 +142,7 @@ class SamplingParams:
     # Logprobs settings (memory optimization: disabled by default)
     logprobs: bool = False  # Whether to return logprobs
     top_logprobs: Optional[int] = None  # Number of top logprobs (1-20)
+    logit_bias: dict[int, float] | None = None
 
     # Thinking budget (None = unlimited thinking)
     thinking_budget: Optional[int] = None

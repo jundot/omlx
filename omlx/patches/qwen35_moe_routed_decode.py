@@ -86,6 +86,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from . import live_rows
 from .module_cache import cached_per_module
 from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
 from .moe_verify_gather import _HEADER as _QMV_HEADER
@@ -743,7 +744,9 @@ def _gate_up_window_kernel(routed: _Format, shared: _Format, gate: _Format):
         + _format_header("st", shared)
         + _format_header("gt", gate)
     )
-    return mx.fast.metal_kernel(
+    return live_rows.kernel(
+        row="int(threadgroup_position_in_grid.y) % M",
+        rows=live_rows.template_rows("M"),
         name=(
             f"omlx_qwen35_moe_gate_up_window_{_name(routed)}"
             f"_shared_{_name(shared)}_gate_{_name(gate)}"
@@ -765,7 +768,9 @@ def _down_window_kernel(routed: _Format, shared: _Format):
     tail = _DOWN_TAIL.replace("SHARED_VALUE", "part[TOPK * RPS + int(simd_lid)]").replace(
         "GATE_VALUE", "x[TOPK * K + KS]"
     )
-    return mx.fast.metal_kernel(
+    return live_rows.kernel(
+        row="int(threadgroup_position_in_grid.y) % M",
+        rows=live_rows.template_rows("M"),
         name=f"omlx_qwen35_moe_down_combine_window_{_name(routed)}_shared_{_name(shared)}",
         input_names=["x", "w", "scales", "biases", "sd_w", "sd_s", "sd_b", "rhs", "scores"],
         output_names=["y"],

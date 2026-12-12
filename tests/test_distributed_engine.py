@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import signal
 import tempfile
 from dataclasses import replace
 from types import SimpleNamespace
@@ -947,6 +948,19 @@ async def test_distributed_engine_rejects_unimplemented_grammar():
 
 
 @pytest.mark.asyncio
+async def test_distributed_engine_rejects_logit_bias_as_invalid_request():
+    def handler(request):
+        raise AssertionError("backend should not be called")
+
+    engine = _ready_engine(handler)
+    try:
+        with pytest.raises(InvalidRequestError, match="logit_bias"):
+            await engine.generate("hello", logit_bias={5: 1.0})
+    finally:
+        await engine._client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_experimental_token_only_output_rejects_seeded_single_request():
     deployment = replace(
         _deployment(),
@@ -1268,6 +1282,32 @@ def test_runtime_failure_reconciles_supervisor_terminal_state(monkeypatch):
 
     assert engine.runtime_failed_reason is not None
     assert "rank 0 exited with code 75" in engine.runtime_failed_reason
+
+
+def test_runtime_failure_ignores_sigterm_during_intentional_stop(monkeypatch):
+    engine = _ready_engine(lambda request: httpx.Response(200))
+    monkeypatch.setattr(
+        engine._supervisor,
+        "status",
+        lambda: SimpleNamespace(
+            returncode=-signal.SIGTERM, failure_reason=None, phase="stopping"
+        ),
+    )
+
+    assert engine.runtime_failed_reason is None
+
+
+def test_runtime_failure_reports_unexpected_exit_while_ready(monkeypatch):
+    engine = _ready_engine(lambda request: httpx.Response(200))
+    monkeypatch.setattr(
+        engine._supervisor,
+        "status",
+        lambda: SimpleNamespace(
+            returncode=-signal.SIGTERM, failure_reason=None, phase="failed"
+        ),
+    )
+
+    assert engine.runtime_failed_reason == "distributed job exited with code -15"
 
 
 @pytest.mark.asyncio

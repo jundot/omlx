@@ -269,6 +269,15 @@ def _variant_ggufs(folder: Path) -> list[Path]:
     ]
 
 
+def _projectors(folder: Path) -> tuple[Path, ...]:
+    return tuple(
+        sorted(
+            (path for path in _root_ggufs(folder) if file_kind(path.name) == "mmproj"),
+            key=lambda path: projector_rank(path.name),
+        )
+    )
+
+
 def _model_ggufs(folder: Path) -> list[Path]:
     return _root_ggufs(folder) + _variant_ggufs(folder)
 
@@ -293,12 +302,7 @@ def find_models(folder: Path) -> list[GgufModel]:
     """
     files = _model_ggufs(folder)
     groups = split_file_groups([path.relative_to(folder).as_posix() for path in files])
-    projectors = tuple(
-        sorted(
-            (path for path in files if file_kind(path.name) == "mmproj"),
-            key=lambda path: projector_rank(path.name),
-        )
-    )
+    projectors = _projectors(folder)
     split_parts: dict[str, list[Path]] = {}
     models: list[GgufModel] = []
     for path in files:
@@ -328,7 +332,8 @@ def find_models(folder: Path) -> list[GgufModel]:
                 count,
             )
             continue
-        models.append(GgufModel(prefix, tuple(parts), projectors, folder))
+        paired = _projectors(parts[0].parent) or projectors
+        models.append(GgufModel(prefix, tuple(parts), paired, folder))
     return sorted(models, key=lambda model: model.model_id)
 
 

@@ -137,6 +137,7 @@ def _candidate(device: dict[str, Any], model_path: str, adapter: Any) -> dict:
         "budget": info.get("budget"),
         "on_battery": bool(info.get("on_battery")),
         "lending": lending,
+        "searching": agent.searching(info),
     }
 
 

@@ -7,13 +7,17 @@ from pathlib import Path
 
 import pytest
 
+from omlx.exceptions import InvalidRequestError
 from omlx.model_profiles import filter_profile_fields, rename_legacy_fields
 from omlx.model_settings import (
+    PROFILES_VERSION,
     SETTINGS_VERSION,
     ModelSettings,
     ModelSettingsManager,
     a8_prefill_on,
     ced_prefill_on,
+    dflash_draft_quant_on,
+    merge_chat_template_request_kwargs,
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
@@ -742,6 +746,12 @@ class TestModelSettingsManager:
             "enable_thinking": True
         }
 
+    def test_merge_chat_template_request_kwargs_rejects_chat_template(self):
+        with pytest.raises(InvalidRequestError):
+            merge_chat_template_request_kwargs(
+                ModelSettings(), {"chat_template": "{{ messages }}"}
+            )
+
     def test_merge_chat_template_request_kwargs_respects_forced_keys(self):
         """Forced keys block request-level chat-template overrides."""
         from omlx.model_settings import merge_chat_template_request_kwargs
@@ -1074,6 +1084,51 @@ def test_ui_default_mtp_depth_loads_as_the_model_default(tmp_path, version, expe
     assert profile.get("mtp_adaptive_max_depth") == expected
     template = manager.get_template("t")["settings"]
     assert template.get("mtp_adaptive_max_depth") == expected
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"), [(3, None), (SETTINGS_VERSION, False)]
+)
+def test_older_files_lose_the_dflash_values_the_ui_wrote(tmp_path, version, expected):
+    retired = {
+        "dflash_draft_quant_weight_bits": 8,
+        "dflash_draft_quant_group_size": 32,
+        "dflash_draft_window_size": 1024,
+        "dflash_block_size": 8,
+        "dflash_verify_mode": "dflash",
+    }
+    off = {"dflash_draft_quant_enabled": False, **retired}
+    models = {"m": off, "on": {"dflash_draft_quant_enabled": True}}
+    (tmp_path / "model_settings.json").write_text(
+        json.dumps({"version": version, "models": models})
+    )
+    record = {
+        "name": "p",
+        "display_name": "P",
+        "created_at": "2026-06-01T00:00:00+00:00",
+        "updated_at": "2026-06-01T00:00:00+00:00",
+        "settings": dict(off),
+    }
+    store_version = 2 if version < SETTINGS_VERSION else PROFILES_VERSION
+    (tmp_path / "model_profiles.json").write_text(
+        json.dumps({"version": store_version, "profiles": {"m": {"p": record}}})
+    )
+    (tmp_path / "global_templates.json").write_text(
+        json.dumps({"version": store_version, "templates": {"t": record}})
+    )
+
+    manager = ModelSettingsManager(tmp_path)
+    assert manager.get_settings("m").dflash_draft_quant_enabled is expected
+    assert dflash_draft_quant_on(manager.get_settings("m")) is (expected is None)
+    assert manager.get_settings("on").dflash_draft_quant_enabled is True
+    profile = manager.get_profile("m", "p")["settings"]
+    assert profile.get("dflash_draft_quant_enabled") is expected
+    template = manager.get_template("t")["settings"]
+    assert template.get("dflash_draft_quant_enabled") is expected
+    kept = retired if version == SETTINGS_VERSION else dict.fromkeys(retired)
+    stored = vars(manager.get_settings("m"))
+    for values in (stored, profile, template):
+        assert {field: values.get(field) for field in retired} == kept
 
 
 def test_oq_a8_exposes_no_kernel_choice():

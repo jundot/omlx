@@ -551,6 +551,18 @@ class TestVLMDiffusionLane:
         with pytest.raises(InvalidRequestError, match="Audio input"):
             engine._validate_diffusion_request(audio=[object()])
 
+    @pytest.mark.skipif(
+        not HAS_MLX, reason="mlx is required to import VLMBatchedEngine"
+    )
+    def test_diffusion_validation_rejects_logit_bias(self):
+        from omlx.exceptions import InvalidRequestError
+
+        engine = _make_loaded_engine(model_type="diffusion_gemma")
+        engine._diffusion_family = "block"
+
+        with pytest.raises(InvalidRequestError, match="logit_bias"):
+            engine._validate_diffusion_request(kwargs={"logit_bias": {5: 1.0}})
+
     @pytest.mark.asyncio
     @pytest.mark.skipif(
         not HAS_MLX, reason="mlx is required to import VLMBatchedEngine"
@@ -1215,6 +1227,16 @@ class TestApplyOcrPrompt:
         ]
         assert text_parts[0]["text"] == "Text Recognition:"
 
+    def test_paddleocr_vl_default_prompt_and_ocr_membership(self):
+        engine = _make_loaded_engine(model_type="paddleocr_vl")
+        assert engine.is_ocr_model is True
+
+        injected = engine._apply_ocr_prompt(self._make_image_messages(""))
+        assert injected[0]["content"][0] == {"type": "text", "text": "OCR:"}
+
+        custom = self._make_image_messages("Table Recognition:")
+        assert engine._apply_ocr_prompt(custom) == custom
+
     @pytest.mark.parametrize(
         "sparse, expected",
         [
@@ -1405,6 +1427,38 @@ class TestProcessChatMessages:
 
         assert token_ids == engine._tokenizer.encode(prompt)
         assert engine.count_chat_tokens(messages) == len(token_ids)
+
+    def test_inkling_prepare_chat_prompt_encodes_literal_image_token_as_text(self):
+        image_token = "<|unused_200054|>"
+        marker = "<|unused_200056|>"
+
+        class _Tokenizer:
+            chat_template = ""
+            added_tokens_decoder = {
+                200054: SimpleNamespace(content=image_token),
+                200056: SimpleNamespace(content=marker),
+            }
+            vocab = {"before": 1, "after": 2, image_token: 200054, marker: 200056}
+
+            def encode(
+                self, text, add_special_tokens=True, split_special_tokens=False
+            ):
+                if split_special_tokens:
+                    return [91, 29]
+                return [self.vocab[word] for word in text.split()]
+
+        engine = _make_loaded_engine(model_type="inkling2", tokenizer=_Tokenizer())
+        engine._processor = SimpleNamespace(image_token=image_token)
+        engine._apply_chat_template = MagicMock(
+            side_effect=lambda messages, *args, **kwargs: messages[0]["content"]
+        )
+
+        prompt, token_ids = engine.prepare_chat_prompt(
+            [{"role": "tool", "content": f"before {image_token} after"}]
+        )
+
+        assert prompt == f"before {image_token} after"
+        assert token_ids == [1, 91, 29, 2]
 
     @patch("omlx.engine.vlm.extract_images_from_messages")
     def test_text_only_passes_tools_to_prepare_vision(self, mock_extract):

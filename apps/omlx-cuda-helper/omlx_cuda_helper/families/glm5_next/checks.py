@@ -131,5 +131,5 @@ def layer(layer: model.Layer) -> None:
     """Check every kernel this layer can use."""
     _hyper_connection(layer.attn_hc)
     (_kda if layer.linear else _sparse)(layer.attn)
-    if isinstance(layer.mlp, model.Moe):
+    if isinstance(layer.mlp, model.Moe) and layer.mlp.trellis is None:
         _experts(layer.mlp)

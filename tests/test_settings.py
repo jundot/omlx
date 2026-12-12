@@ -3,6 +3,8 @@
 
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 from argparse import Namespace
 from pathlib import Path
@@ -27,6 +29,7 @@ from omlx.settings import (
     SamplingSettings,
     SchedulerSettings,
     ServerSettings,
+    TLSSettings,
     UsageSettings,
     burst_decode_env,
     get_settings,
@@ -257,6 +260,115 @@ class TestBurstDecodeEnv:
         }
 
 
+def _write_tls_pair(directory: Path, name: str) -> tuple[Path, Path]:
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        pytest.skip("openssl is required for TLS tests")
+    key = directory / f"{name}.key.pem"
+    cert = directory / f"{name}.cert.pem"
+    subprocess.run(
+        [
+            openssl,
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return cert, key
+
+
+class TestTLSSettings:
+    def test_one_sided_paths_are_rejected(self, tmp_path):
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.tls = TLSSettings(enabled=True, cert_file="/tmp/chain.pem")
+        errors = settings.validate()
+        assert any(
+            "TLS requires both a certificate chain and a private key" in error
+            for error in errors
+        )
+
+    def test_mismatched_pair_is_rejected(self, tmp_path):
+        cert, _ = _write_tls_pair(tmp_path, "server")
+        _, other_key = _write_tls_pair(tmp_path, "other")
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.tls = TLSSettings(
+            enabled=True, cert_file=str(cert), key_file=str(other_key)
+        )
+        errors = settings.validate()
+        assert any("KEY_VALUES_MISMATCH" in error for error in errors)
+
+    def test_missing_files_are_ignored_while_disabled(self, tmp_path):
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.tls = TLSSettings(
+            enabled=False,
+            cert_file=str(tmp_path / "missing-chain.pem"),
+            key_file=str(tmp_path / "missing-key.pem"),
+        )
+        assert not any("TLS" in error for error in settings.validate())
+
+    def test_tls_port_must_differ_from_local_http_port(self, tmp_path):
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.tls = TLSSettings(enabled=True, port=settings.server.port)
+
+        assert any(
+            "TLS port must differ from the local HTTP port" in error
+            for error in settings.validate()
+        )
+
+    def test_tls_rejects_distributed_inference(self, tmp_path):
+        settings = GlobalSettings(base_path=tmp_path)
+        settings.server.distributed_inference_enabled = True
+        settings.tls = TLSSettings(enabled=True)
+
+        assert (
+            "TLS cannot be enabled together with distributed inference"
+            in settings.validate()
+        )
+
+    def test_admin_update_persists_tls_section(self, tmp_path, monkeypatch):
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+
+        cert, key = _write_tls_pair(tmp_path, "server")
+        gs = GlobalSettings(base_path=tmp_path)
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        request = admin_routes.GlobalSettingsRequest(
+            tls_enabled=True,
+            tls_port=9443,
+            tls_cert_file=str(cert),
+            tls_key_file=str(key),
+        )
+
+        asyncio.run(admin_routes.update_global_settings(request=request, is_admin=True))
+
+        assert GlobalSettings.load(base_path=tmp_path).tls == TLSSettings(
+            enabled=True, port=9443, cert_file=str(cert), key_file=str(key)
+        )
+
+    def test_cli_paths_enable_tls(self, tmp_path):
+        settings = GlobalSettings(base_path=tmp_path)
+        settings._apply_cli_overrides(
+            Namespace(tls_cert="/certs/chain.pem", tls_key="/certs/key.pem")
+        )
+
+        assert settings.tls == TLSSettings(
+            enabled=True, cert_file="/certs/chain.pem", key_file="/certs/key.pem"
+        )
+
+
 class TestModelSettings:
     """Tests for ModelSettings dataclass."""
 
@@ -312,6 +424,7 @@ class TestModelSettings:
             "model_dir": "/models",
             "model_fallback": False,
             "hide_helper_models": False,
+            "single_model_mode": False,
         }
 
     def test_from_dict(self):
@@ -350,6 +463,22 @@ class TestModelSettings:
         data = {"model_dirs": ["/models"]}
         settings = ModelSettings.from_dict(data)
         assert settings.model_fallback is False
+
+    def test_admin_update_applies_single_model_mode(self, tmp_path, monkeypatch):
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+
+        gs = GlobalSettings(base_path=tmp_path)
+        pool = MagicMock()
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
+        request = admin_routes.GlobalSettingsRequest(single_model_mode=True)
+
+        asyncio.run(admin_routes.update_global_settings(request=request, is_admin=True))
+
+        assert pool.single_model_mode is True
+        assert GlobalSettings.load(base_path=tmp_path).model.single_model_mode is True
 
     def test_from_dict_backward_compat(self):
         """Test from_dict migrates old model_dir to model_dirs."""
@@ -1042,14 +1171,15 @@ class TestLoggingSettings:
         """Test conversion to dictionary."""
         settings = LoggingSettings(log_dir="/logs", retention_days=30)
         result = settings.to_dict()
-        assert result == {"log_dir": "/logs", "retention_days": 30}
+        assert result == {"log_dir": "/logs", "retention_days": 30, "save_to_disk": True}
 
     def test_from_dict(self):
         """Test creation from dictionary."""
-        data = {"log_dir": "/my/logs", "retention_days": 14}
+        data = {"log_dir": "/my/logs", "retention_days": 14, "save_to_disk": False}
         settings = LoggingSettings.from_dict(data)
         assert settings.log_dir == "/my/logs"
         assert settings.retention_days == 14
+        assert settings.save_to_disk is False
 
     def test_from_dict_with_defaults(self):
         """Test creation from partial dictionary uses defaults."""

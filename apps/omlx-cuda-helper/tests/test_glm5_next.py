@@ -11,6 +11,7 @@ import pytest
 
 mx = pytest.importorskip("mlx.core")
 
+from omlx_cuda_helper import trellis  # noqa: E402
 from omlx_cuda_helper.families import glm5_next  # noqa: E402
 from omlx_cuda_helper.families.glm5_next import kernels, model  # noqa: E402
 from omlx_cuda_helper.families.glm5_next.stage import load_stage  # noqa: E402
@@ -229,6 +230,45 @@ def test_plan_counts_what_a_stage_holds(tmp_path):
         v.nbytes for n, v in stored.items() if n.startswith(f"{LAYERS}1.mlp.switch_")
     )
     assert packed_layers[1] == layers[1] - bank + bank // 8 + bank // 16
+
+
+@pytest.mark.skipif(not mx.cuda.is_available(), reason="trellis kernels run on CUDA")
+def test_trellis_routes_are_weighted_and_combined_in_float32():
+    raw = json.loads((FIXTURE / "model/config.json").read_text())
+    config = model.Config.from_dict(raw.get("text_config") or raw)
+    experts, hidden, inner, key = 8, 512, 256, mx.random.key(5)
+    weights = {
+        "mlp.gate.weight": mx.random.normal((experts, hidden), key=key),
+        "mlp.gate.e_score_correction_bias": mx.zeros((experts,)),
+    }
+    for name, (n, k) in {
+        "gate_up_proj": (2 * inner, hidden),
+        "down_proj": (hidden, inner),
+    }.items():
+        prefix = f"mlp.switch_mlp.{name}"
+        words = (experts, n, k * trellis.SPEC["t4"]["W"] // 256)
+        weights[f"{prefix}.tq_words"] = mx.random.randint(0, 2**31, words).astype(
+            mx.uint32
+        )
+        weights[f"{prefix}.tq_rscale"] = mx.full((experts, n), 3e-3)
+        signs = (k // min(k, 4096), min(k, 4096) // 32)
+        lead = () if name == "gate_up_proj" else (experts,)
+        weights[f"{prefix}.tq_isign"] = mx.random.randint(
+            0, 2**31, (*lead, *signs)
+        ).astype(mx.uint32)
+        weights[f"{prefix}.tq_osign"] = mx.random.randint(
+            0, 2**31, (experts, n // 128, 4)
+        ).astype(mx.uint32)
+    moe = model.Moe(weights, "mlp", lambda module: None, config)
+    x = mx.random.normal((1, 24, hidden), key=key).astype(mx.bfloat16)
+    chosen, routes = moe.route(x)
+    k = chosen.shape[-1]
+    flat = chosen.reshape(-1, k)
+    rows, inverse = moe.trellis(
+        x.reshape(-1, hidden), flat, routes.reshape(-1, k).astype(mx.bfloat16)
+    )
+    want = trellis.combine(rows, inverse, k).reshape(x.shape)
+    assert mx.array_equal(moe(x), want).item()
 
 
 @pytest.mark.skipif(not kernels.active(), reason="CUDA kernels")

@@ -15,8 +15,10 @@ import hmac
 import ipaddress
 import json
 import os
+import queue
 import secrets
 import socket
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -50,6 +52,9 @@ MIN_HELPER_VERSION = "0.1.9"
 _READY_TIMEOUT_S = 900.0
 # The helper ends its workers within 10 s, by force if it must.
 _STOP_TIMEOUT_S = 15.0
+# mlx: a CUDA kernel compiles on its first launch.
+_SEARCH_TIMEOUT_S = 300.0
+_SEARCH_DEPTH = 4
 _CHUNK_BYTES = 16 << 20
 # A probe of a link the helper may not be on ends this fast.
 _LINK_PROBE_TIMEOUT_S = 2.0
@@ -291,12 +296,19 @@ def _call(
 ) -> dict[str, Any]:
     try:
         wire.send(sock, meta, arrays)
-        reply, _ = wire.recv(sock)
-    except (OSError, wire.ProtocolError) as error:
+    except (OSError, KeyError, TypeError, ValueError, wire.ProtocolError) as error:
+        raise LaunchError(f"The helper connection was lost: {error}") from error
+    return _reply(sock)
+
+
+def _reply(sock: socket.socket) -> dict[str, Any]:
+    try:
+        reply, data = wire.recv(sock)
+    except (OSError, KeyError, TypeError, ValueError, wire.ProtocolError) as error:
         raise LaunchError(f"The helper connection was lost: {error}") from error
     if reply.get("op") == "error":
         raise LaunchError(str(reply.get("error") or "the helper refused"))
-    return reply
+    return {**reply, **{name: array for name, (array, _) in data.items()}}
 
 
 @contextmanager
@@ -332,7 +344,7 @@ def remote_info(target: AgentTarget, *, host: dict | None = None) -> dict:
         "version": info.get("version"),
         "data_protocol": info.get("data_protocol"),
         "contracts": info.get("contracts") or {},
-        "oqh": info.get("oqh") or {},
+        "oqh_versions": _oqh_versions(info),
         "budgets": budgets,
         "budget": sum(budgets),
         "reserve": info.get("reserve"),
@@ -343,12 +355,19 @@ def remote_info(target: AgentTarget, *, host: dict | None = None) -> dict:
         "disk_free": info.get("disk_free"),
         "link_mbps": int(speed) if speed else None,
         "links": list(info.get("links") or []),
+        "trellis_search": info.get("trellis_search"),
         "lending": (
             {"host": session.get("host"), "model": session.get("model")}
             if session
             else None
         ),
     }
+
+
+def _oqh_versions(info: dict) -> dict[str, list[int]]:
+    single = {t: [v] for t, v in (info.get("oqh") or {}).items()}
+    versions = info.get("oqh_versions", single)
+    return {t: [int(v) for v in vs] for t, vs in versions.items()}
 
 
 def incompatible(
@@ -373,8 +392,8 @@ def incompatible(
         older = "the helper" if theirs < adapter.contract else "oMLX on this Mac"
         return f"{name} and this Mac disagree on this model family; update {older}."
     if oqh is not None:
-        reads = info.get("oqh") or {}
-        if not any(reads.get(t) == oqh for t in adapter.model_types):
+        reads = info.get("oqh_versions") or {}
+        if not any(oqh in reads.get(t, ()) for t in adapter.model_types):
             return f"{name} does not read oQh weights of this model family yet."
     return None
 
@@ -483,6 +502,126 @@ class AgentProcess:
             wire.send(self.sock, {"op": "stop"})
             wire.recv(self.sock)
         self.sock.close()
+
+
+@dataclass(eq=False)
+class TrellisSearch:
+    """An open oQh trellis search session: the control connection that owns it."""
+
+    node_id: str
+    name: str
+    sock: socket.socket
+    gpus: int
+    codes: tuple[str, ...]
+
+    def search_stream(
+        self,
+        take: Callable[[], tuple[Any, np.ndarray] | None],
+        code: str,
+        depth: int = _SEARCH_DEPTH,
+    ) -> Iterator[tuple[Any, np.ndarray, np.ndarray]]:
+        """Search float32 ``(key, tiles [n, 64, 4])`` chunks from *take* until it
+        returns None, with up to *depth* chunks on the wire at once.
+
+        Yields ``(key, states, fine)`` per chunk in the order taken, with
+        ``states`` and ``fine`` uint32 ``[n, 64]``.
+        """
+        slots = threading.Semaphore(depth)
+        sent: queue.Queue = queue.Queue()
+        stop = threading.Event()
+        taking = threading.Lock()
+        lost: list[BaseException] = []
+
+        def feed() -> None:
+            i = 0
+            try:
+                while True:
+                    slots.acquire()
+                    with taking:
+                        item = None if stop.is_set() else take()
+                    if item is None:
+                        return
+                    key, tiles = item
+                    wire.send(
+                        self.sock,
+                        {"op": "trellis_search", "id": i, "code": code},
+                        {"tiles": (tiles, "float32")},
+                    )
+                    sent.put((i, key, len(tiles)))
+                    i += 1
+            except (OSError, TypeError, ValueError, wire.ProtocolError) as error:
+                lost.append(error)
+            finally:
+                sent.put(None)
+
+        threading.Thread(target=feed, name=f"oqh-feed-{self.name}", daemon=True).start()
+        try:
+            while (item := sent.get()) is not None:
+                i, key, n = item
+                reply = _reply(self.sock)
+                if reply.get("id") != i:
+                    raise LaunchError(
+                        f"{self.name} answered search {reply.get('id')} for {i}."
+                    )
+                if _reply_array(reply, "status", (n,), np.int32).any():
+                    raise LaunchError(f"{self.name} left {code} tiles unfinished.")
+                states = _reply_array(reply, "states", (n, 64), np.uint32)
+                fine = _reply_array(reply, "fine", (n, 64), np.uint32)
+                slots.release()
+                yield key, states, fine
+            if lost:
+                raise LaunchError(f"The helper connection was lost: {lost[0]}")
+        finally:
+            with taking:
+                stop.set()
+            for _ in range(depth):
+                slots.release()
+
+    def close(self) -> None:
+        with suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)
+        self.sock.close()
+
+
+def _reply_array(reply: dict, name: str, shape: tuple, dtype: type) -> np.ndarray:
+    array = reply.get(name)
+    if (
+        not isinstance(array, np.ndarray)
+        or array.shape != shape
+        or array.dtype != dtype
+    ):
+        raise LaunchError(f"The helper sent a malformed {name} array.")
+    return array
+
+
+def search_offer(info: dict) -> dict:
+    """The ``trellis_search`` of the helper's info; LaunchError when unusable."""
+    offer = info.get("trellis_search") or {}
+    if offer.get("v") == 1:
+        return offer
+    if info.get("gpu_error"):
+        raise LaunchError(f"Its GPUs are not visible: {info['gpu_error']}")
+    raise LaunchError(
+        "Its oQh search does not match this oMLX; update the older of the two."
+    )
+
+
+def searching(info: dict) -> bool:
+    """Whether the helper runs an oQh search session, which no prefill preempts."""
+    return (info.get("lending") or {}).get("model") == "oQh search"
+
+
+def open_trellis_search(target: AgentTarget) -> TrellisSearch:
+    """Start an oQh trellis search session on the helper's GPUs."""
+    sock = _connect(target)
+    try:
+        sock.settimeout(_SEARCH_TIMEOUT_S)
+        codes = tuple(search_offer(_call(sock, {"op": "info"}))["codes"])
+        gpus = int(_call(sock, {"op": "trellis_search_open"})["gpus"])
+    except (LaunchError, KeyError, TypeError, ValueError) as error:
+        sock.close()
+        raise LaunchError(f"{target.name} cannot search: {error}") from error
+    return TrellisSearch(target.node_id, target.name, sock, gpus, codes)
 
 
 def launch(
