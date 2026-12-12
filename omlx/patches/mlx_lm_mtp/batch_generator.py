@@ -4266,7 +4266,16 @@ def _mtp_next(gen_batch: Any, state: _MtpState) -> Any:
         state.chain
         and state.controller is not None
         and _cluster_mtp(gen_batch.model) is None
-        and state.controller.should_exit()
+        and (
+            state.controller.should_exit()
+            # Depth-0 verdict: the controller measured that no speculative
+            # depth beats the plain step, so this cycle pays the MTP loop tax
+            # while drafting nothing. Hand off to the standard decoder NOW
+            # (post-warmup) instead of lingering at depth 0 for thousands of
+            # cycles (observed d0 up to ~3k, tok/cycle -> 1.0). The re-entry
+            # probe re-enters MTP later if speculation becomes worth it.
+            or (state.controller.cur == 0 and not state.controller._warmup)
+        )
         and not state.queue
         and result[0].finish_reason is None
     ):
