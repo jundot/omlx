@@ -16,6 +16,8 @@ from mlx.utils import tree_flatten, tree_unflatten
 from ..model_discovery import is_inkling2_release_config
 from ..model_settings import is_qwen4_exp_model_type
 from ..patches.arrays_cache_metadata import apply_arrays_cache_metadata_patch
+from ..patches.bailing_moe_v3_vl import MODEL_TYPE as LING_VL_MODEL_TYPE
+from ..patches.bailing_moe_v3_vl import with_nextn_default
 from ..patches.deepseek_v4 import apply_pooling_cache_support
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.inkling2.loader import is_mlx_vlm_quantization, mlx_vlm_quantization
@@ -447,7 +449,11 @@ def normalize_bailing_hybrid_fp8_quant(cfg: dict) -> dict:
 
     Mutates *cfg* in place and returns it for convenience.
     """
-    if cfg.get("model_type") != "bailing_hybrid":
+    if cfg.get("model_type") == "bailing_hybrid":
+        text = cfg
+    elif cfg.get("model_type") == LING_VL_MODEL_TYPE:
+        text = with_nextn_default(cfg)["text_config"]
+    else:
         return cfg
     if isinstance(cfg.get("quantization"), dict):
         return cfg
@@ -458,8 +464,8 @@ def normalize_bailing_hybrid_fp8_quant(cfg: dict) -> dict:
     quantization: dict[str, Any] = {"group_size": 64, "bits": 8}
     if qc.get("routed_experts_quant_method") == "mxfp4":
         group_size = int(qc.get("routed_experts_group_size", 32))
-        first_sparse_layer = int(cfg.get("first_k_dense_replace", 0))
-        num_hidden_layers = int(cfg.get("num_hidden_layers", 0))
+        first_sparse_layer = int(text.get("first_k_dense_replace", 0))
+        num_hidden_layers = int(text.get("num_hidden_layers", 0))
         expert_quantization = {
             "group_size": group_size,
             "bits": 4,
@@ -470,7 +476,7 @@ def normalize_bailing_hybrid_fp8_quant(cfg: dict) -> dict:
             for layer_idx in range(first_sparse_layer, num_hidden_layers)
         ]
         # Sanitize moves the nextn layer, MXFP4 experts included, to mtp.0.
-        if int(cfg.get("num_nextn_predict_layers") or 0):
+        if int(text.get("num_nextn_predict_layers") or 0):
             bases.append("mtp.0.mlp.switch_mlp")
         for base in bases:
             for projection in ("gate_proj", "up_proj", "down_proj"):
@@ -634,6 +640,8 @@ def maybe_apply_pre_load_patches(
     - Ling 3.0 Flash mixed MLA/KDA model when ``config.json`` declares
       ``model_type == "bailing_hybrid"``. The vendored module is registered
       as ``mlx_lm.models.bailing_hybrid`` before mlx-lm resolves its classes.
+      Ling 3.2 Flash (``bailing_moe_v3_vl``) registers its vision model on
+      top of it as ``mlx_lm.models.bailing_moe_v3_vl``.
     - Raon-1 mini RDA/MLA hybrid when ``config.json`` declares
       ``model_type == "raon1_mini"``. The checkpoint's ``model_file`` is
       served by the vendored ``mlx_lm.models.raon1_mini`` instead of being
@@ -850,6 +858,11 @@ def maybe_apply_pre_load_patches(
 
         if apply_bailing_hybrid_patch():
             logger.info("Ling 3.0 Flash pre-load patch applied for %s", model_name)
+
+    if model_type == "bailing_moe_v3_vl":
+        from ..patches.bailing_moe_v3_vl import apply_ling_vl_patch
+
+        apply_ling_vl_patch()
 
     if model_type == "raon1_mini":
         from ..patches.raon1_mini import apply_raon1_mini_patch
@@ -1329,6 +1342,7 @@ def _has_dspark_heads(config: dict) -> bool:
 
 def _has_mtp_heads(config: dict) -> bool:
     """True iff the model config declares any MTP head layers."""
+    config = with_nextn_default(config)
     if _has_dspark_heads(config):
         return True
     # Hy4 and Hy4-flash ship a DFly2 block drafter.
@@ -1362,6 +1376,7 @@ _MTP_WEIGHT_PREFIXES = (
 
 def _nextn_weight_prefixes_from_config(config: dict) -> tuple[str, ...]:
     """Return every supported weight prefix for native nextn layers."""
+    config = with_nextn_default(config)
     cfgs = (config, config.get("text_config") or {})
     n_mtp = max(int(c.get("num_nextn_predict_layers", 0) or 0) for c in cfgs)
     if n_mtp <= 0:
@@ -1578,7 +1593,7 @@ def _is_mtp_compatible(config: dict, model_type: str | None) -> bool:
         or model_type in ("gemma4", "gemma4_unified")
         or model_type in ("inkling", "inkling_mm_model")
         or model_type == "step3p7"
-        or model_type == "bailing_hybrid"
+        or model_type in ("bailing_hybrid", LING_VL_MODEL_TYPE)
         or model_type in ("hy_v4_vl", "hy_v4_flash")
         or model_type == "ernie5_5_moe"
     )

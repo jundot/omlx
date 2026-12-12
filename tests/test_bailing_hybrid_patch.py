@@ -14,7 +14,11 @@ from mlx_lm.generate import BatchGenerator
 from mlx_lm.models.switch_layers import QuantizedSwitchLinear
 from mlx_lm.utils import load_model
 
-from omlx.oq import quantize_oq_streaming
+from omlx.oq import (
+    _OQE_CALIB_DATASET,
+    _collect_imatrix_from_model,
+    quantize_oq_streaming,
+)
 from omlx.patches.mlx_lm_mtp import batch_generator, set_mtp_active, set_mtp_depth
 from omlx.utils.model_loading import maybe_apply_pre_load_patches
 
@@ -996,3 +1000,34 @@ def test_oq_preserves_ling_mtp_head(tmp_path, mtp_active):
     model, _ = load_model(output, strict=True)
     assert type(model.mtp[0].eh_proj) is nn.Linear
     assert isinstance(model.mtp[0].mlp.switch_mlp.gate_proj, QuantizedSwitchLinear)
+
+
+def test_oqe_calibrates_mtp_head_on_the_served_hidden(mtp_active, monkeypatch):
+    bailing_hybrid = _load_patch_module()
+    config = _mtp_config()
+    model = bailing_hybrid.Model(bailing_hybrid.ModelArgs.from_dict(config))
+    # hnorm is scale invariant, so a unit final norm would hide the difference.
+    norm = model.model.norm
+    norm.weight = mx.random.uniform(0.5, 2.0, norm.weight.shape, key=mx.random.key(5))
+    tokens = mx.random.randint(0, 100, (2, 12), key=mx.random.key(7))
+    _, served = model(tokens, return_hidden=True)
+    seen = []
+    head = bailing_hybrid.MTPLayer.__call__
+
+    def record(self, h, *args):
+        seen.append(h)
+        return head(self, h, *args)
+
+    monkeypatch.setattr(bailing_hybrid.MTPLayer, "__call__", record)
+    monkeypatch.setattr("omlx.oq._load_calibration_data", lambda *a, **kw: tokens)
+    _collect_imatrix_from_model(
+        model,
+        object(),
+        config,
+        calib_dataset=_OQE_CALIB_DATASET,
+        num_samples=2,
+        seq_length=12,
+    )
+    assert mx.allclose(
+        mx.concatenate(seen), served[:, :-1], rtol=1e-5, atol=1e-6
+    ).item()

@@ -318,7 +318,8 @@ class ByteFallbackTokenizer:
 
 
 class TestBailingHybridOutputParserSession:
-    def test_role_boundary_tokens_are_suppressed(self):
+    @pytest.mark.parametrize("model_type", ["bailing_hybrid", "bailing_moe_v3_vl"])
+    def test_role_boundary_tokens_are_suppressed(self, model_type):
         tokenizer = BailingHybridTokenizer(
             {
                 1: "Now I have ",
@@ -330,7 +331,7 @@ class TestBailingHybridOutputParserSession:
         factory = detect_output_parser(
             "Ling-3.0-flash-mxfp4",
             tokenizer,
-            {"model_type": "bailing_hybrid"},
+            {"model_type": model_type},
         )
 
         assert factory is not None

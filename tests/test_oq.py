@@ -4,7 +4,9 @@
 import importlib.util
 import json
 import os
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -25,7 +27,17 @@ try:
     from omlx.oqh import loading as oqh_loading
     from omlx.oqh.trellis import TrellisExperts
     from omlx.patches import mlx_vlm_qwen4_exp_compat
+    from omlx.patches.bailing_moe_v3_vl import model as ling_vl
     from omlx.patches.inkling2.vision import VisionArgs, VisionTower
+    from omlx.patches.mlx_lm_mtp import set_mtp_active
+    from omlx.utils.model_loading import maybe_apply_pre_load_patches
+    from tests.test_bailing_hybrid_patch import (
+        _checkpoint_weights as _ling_checkpoint_weights,
+    )
+    from tests.test_bailing_moe_v3_vl import _config as _ling32_config
+    from tests.test_bailing_moe_v3_vl import (
+        _write_fp8_checkpoint as _ling32_write_fp8_checkpoint,
+    )
 
     HAS_MLX = True
 except ImportError:
@@ -974,6 +986,16 @@ class TestNormalizeMtpInConfig:
         # Non-mtp fields untouched.
         assert cfg["text_config"]["num_hidden_layers"] == 64
 
+    def test_ling_vl_without_a_nextn_count_declares_no_mtp(self):
+        from omlx.oq import _normalize_mtp_in_config
+        from omlx.utils.model_loading import _has_mtp_heads
+
+        # The released Ling 3.2 Flash config ships a nextn layer it does not declare.
+        cfg = {"model_type": "bailing_moe_v3_vl", "text_config": {}}
+        _normalize_mtp_in_config(cfg)
+        assert cfg["text_config"] == {"num_nextn_predict_layers": 0}
+        assert not _has_mtp_heads(cfg)
+
     def test_removes_dspark_discriminator_fields(self):
         from omlx.oq import _normalize_mtp_in_config
 
@@ -1425,6 +1447,28 @@ class TestStreamingHelpers:
             path="unused.npz",
         )
 
+        assert not _oqe_cache_matches(cache, signature)
+
+    @pytest.mark.parametrize("model_type", ["bailing_hybrid", "bailing_moe_v3_vl"])
+    def test_ling_cache_from_the_unnormed_head_walk_is_recollected(
+        self, tmp_path, model_type
+    ):
+        from omlx.oq import OQImatrixData, _oqe_cache_matches
+
+        signature = _source_imatrix_signature(
+            tmp_path,
+            {"model_type": model_type},
+            num_samples=128,
+            seq_length=512,
+            calib_dataset="test",
+        )
+        cache = OQImatrixData(
+            entries={},
+            metadata={**signature, "layer_walk": "native_inputs_v1"},
+            path="unused.npz",
+        )
+
+        assert signature["layer_walk"] == "ling_mtp_normed_hidden_v1"
         assert not _oqe_cache_matches(cache, signature)
 
     def test_token_embedding_is_exempt_from_strict_imatrix_lookup(self):
@@ -10057,6 +10101,343 @@ class TestStreamedCalibration:
             np.testing.assert_allclose(
                 two[key].in_sum2, 2 * entry.in_sum2, rtol=1e-6, err_msg=key
             )
+
+
+# The tensors the released Ling 3.2 Flash checkpoint stores as block FP8.
+_LING_FP8_TENSOR = re.compile(
+    r"\.(attention\.(dense|[fgkvo]_proj|q_proj|q_[ab]_proj|kv_a_proj_with_mqa"
+    r"|kv_b_proj)|mlp\.(experts\.\d+\.|shared_experts\.)?(gate|up|down)_proj)\.weight$"
+)
+
+
+def _ling_source(**overrides):
+    """(config, model) of a tiny Ling 3.2 Flash model."""
+    config = _ling32_config()
+    config["text_config"].update(num_experts=4, num_experts_per_tok=2, **overrides)
+    return config, ling_vl.Model(ling_vl.ModelArgs.from_dict(config))
+
+
+def _ling_released_weights(config, model):
+    """The model's parameters under the published checkpoint names."""
+    weights = {}
+    for key, value in _ling_checkpoint_weights(model, config["text_config"]).items():
+        if key.endswith("patch_embed.proj.weight"):
+            value = value.transpose(0, 4, 1, 2, 3)
+        weights[key.replace("linear_proj.layers.", "linear_proj.")] = value
+    return weights
+
+
+def _ling_write(path, config, weights, fp8=()):
+    """Save a checkpoint; keys in ``fp8`` hold uint8 E4M3 codes."""
+    path.mkdir()
+    file = path / "model.safetensors"
+    mx.save_safetensors(str(file), weights)
+    if fp8:
+        # MLX cannot write F8_E4M3, so relabel the uint8 codes.
+        raw = file.read_bytes()
+        size = struct.unpack("<Q", raw[:8])[0]
+        header = json.loads(raw[8 : 8 + size])
+        for key in fp8:
+            header[key]["dtype"] = "F8_E4M3"
+        encoded = json.dumps(header).encode()
+        encoded += b" " * (-len(encoded) % 8)
+        file.write_bytes(struct.pack("<Q", len(encoded)) + encoded + raw[8 + size :])
+    (path / "config.json").write_text(json.dumps(config))
+
+
+def _ling_tokens(rows, length):
+    rng = np.random.default_rng(7)
+    return mx.array(rng.integers(0, 100, size=(rows, length)).astype(np.int32))
+
+
+class _LingLayerRecorder:
+    """Stands in for a served decoder layer and records its input and output."""
+
+    def __init__(self, layer, seen):
+        self._layer, self._seen = layer, seen
+
+    def __getattr__(self, name):
+        return getattr(self._layer, name)
+
+    def __call__(self, x, *args, **kwargs):
+        out = self._layer(x, *args, **kwargs)
+        self._seen.append((x, out))
+        return out
+
+
+@pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+class TestLingStreamedCalibration:
+    """Streamed oQe calibration for Ling 3.2 Flash."""
+
+    def test_streamed_calibration_matches_resident(self, tmp_path, monkeypatch):
+        # The released Ling 3.2 Flash config leaves its nextn layer undeclared.
+        set_mtp_active(True)  # the model builds its nextn layer
+        try:
+            config, model = _ling_source()
+            # The head's hnorm is scale invariant, so a unit final norm would
+            # make the normed and the raw trunk hidden look alike to it.
+            rng = np.random.default_rng(5)
+            norm = model.model.norm
+            norm.weight = mx.array(rng.uniform(0.5, 2.0, norm.weight.shape), mx.float32)
+            source = tmp_path / "ling32"
+            # float32: the CPU expert matmul (GatherMM) takes no other dtype.
+            _ling_write(source, config, _ling_released_weights(config, model))
+            maybe_apply_pre_load_patches(str(source))
+            set_mtp_active(True)  # the pre-load patches reset it
+            resident_model, _ = mlx_lm_utils.load_model(source, strict=True)
+        finally:
+            set_mtp_active(False)
+        tokens = _ling_tokens(4, 12)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+        resident, _ = oq._collect_imatrix_from_model(
+            resident_model,
+            object(),
+            config,
+            calib_dataset=oq._OQE_CALIB_DATASET,
+            num_samples=2,
+            seq_length=12,
+        )
+        sensitivity = oq._measure_sensitivity_from_model(
+            resident_model, object(), config, 4, num_samples=2, seq_length=12
+        )
+
+        streamed = oq._load_or_collect_imatrix(
+            str(source),
+            config,
+            cache_path=str(tmp_path / "imatrix.npz"),
+            reuse_cache=False,
+            num_samples=2,
+            seq_length=12,
+            strict=True,
+            trust_remote_code=False,
+            stream_calibration=True,
+            measure_sensitivity=True,
+            sensitivity_oq_level=4,
+            sensitivity_num_samples=2,
+            sensitivity_seq_length=12,
+        )
+
+        assert streamed.metadata["collection"]["load_kind"] == "streaming"
+        # Every layer, both attention kinds (MLA kv_a, KDA o_proj) and the
+        # routed experts are calibrated.
+        trunk = [name for name in resident if name.startswith("model.layers.")]
+        assert {int(name.split(".")[2]) for name in trunk} == {0, 1, 2, 3}
+        # The nextn layer and the lm_head it feeds; no vision tower or linear_proj.
+        assert sorted(set(resident) - set(trunk)) == [
+            "lm_head",
+            "mtp.0.attention.dense",
+            "mtp.0.attention.kv_a_proj_with_mqa",
+            "mtp.0.attention.q_proj",
+            "mtp.0.attention.unembed_out",
+            "mtp.0.eh_proj",
+            "mtp.0.mlp.gate.gate_proj",
+            "mtp.0.mlp.switch_mlp.down_proj",
+            "mtp.0.mlp.switch_mlp.gate_proj",
+            "mtp.0.mlp.switch_mlp.up_proj",
+        ]
+        for part in (
+            "attention.kv_a_proj_with_mqa",
+            "attention.o_proj",
+            "switch_mlp.up_proj",
+        ):
+            assert any(part in name for name in resident), part
+        assert streamed.entries.keys() == resident.keys()
+        for name, entry in resident.items():
+            np.testing.assert_array_equal(streamed.entries[name].counts, entry.counts)
+            np.testing.assert_allclose(
+                streamed.entries[name].in_sum2, entry.in_sum2, rtol=1e-5
+            )
+        assert sorted(sensitivity) == [0, 1, 2, 3]
+        measured = streamed.metadata["collection"]["sensitivity_map"]
+        assert measured == pytest.approx(sensitivity, abs=1e-6)
+
+    def test_streamed_blocks_match_served_prefill(self, tmp_path):
+        """A cache-less streamed block computes what the served prefill computes.
+
+        The served forward runs from a fresh cache; calibration calls the bare
+        block with no cache, the causal mask on MLA and no mask on KDA layers.
+        """
+        config, model = _ling_source()
+        source = tmp_path / "ling32"
+        _ling_write(source, config, _ling_released_weights(config, model))
+        maybe_apply_pre_load_patches(str(source))
+        served, _ = mlx_lm_utils.load_model(source, strict=True)
+        seen = []
+        layers = served.model.layers
+        for i, layer in enumerate(layers):
+            layers[i] = _LingLayerRecorder(layer, seen)
+        tokens = _ling_tokens(2, 9)
+        served(tokens, cache=served.make_cache())
+        assert len(seen) == 4
+
+        kinds = set()
+        for layer_idx, block, _ in oq._iter_streamed_layer_blocks(source, config):
+            x, expected = seen[layer_idx]
+            recurrent = oq._is_recurrent_layer(block)
+            kinds.add(recurrent)
+            mask = None if recurrent else mx.tril(mx.ones((9, 9), dtype=mx.bool_))
+            out, _ = _forward_layer_result(block, x, mask, None, layer_idx=layer_idx)
+            np.testing.assert_allclose(
+                np.array(out), np.array(expected), rtol=1e-5, atol=1e-5
+            )
+        assert kinds == {True, False}
+
+    def test_streamed_fp8_weights_equal_served_dequantization(
+        self, tmp_path, monkeypatch
+    ):
+        """Calibration sees exactly the weights serving quantizes to 8 bits.
+
+        Block FP8 with 128x128 scale grids several blocks wide, as released.
+        """
+        config, model = _ling_source(
+            hidden_size=256, intermediate_size=384, moe_intermediate_size=256
+        )
+        weights = _ling_released_weights(config, model)
+        rng = np.random.default_rng(3)
+        fp8 = []
+        for key in list(weights):
+            value = weights[key]
+            if value.ndim != 2 or not _LING_FP8_TENSOR.search(key):
+                continue
+            if "kv_b_proj" not in key and value.shape[-1] % 64:
+                continue  # serving quantizes it at group size 64
+            rows, cols = (-(-d // 128) for d in value.shape)
+            scale = rng.uniform(0.25, 4.0, size=(rows, cols)).astype(np.float32)
+            weights[key] = mx.to_fp8(value.astype(mx.float32))
+            weights[f"{key}_scale_inv"] = mx.array(scale)
+            fp8.append(key)
+        assert any("kv_b_proj" in k for k in fp8) and any(
+            "experts.1." in k for k in fp8
+        )
+        config["quantization_config"] = {
+            "quant_method": "fp8",
+            "fmt": "e4m3",
+            "weight_block_size": [128, 128],
+        }
+        source = tmp_path / "ling32"
+        _ling_write(source, config, weights, fp8)
+
+        dequantized = {}
+        convert = ling_vl.bailing_hybrid.Model._dequantize_fp8_block
+
+        def record(self, key, weight, scale):
+            out = convert(self, key, weight, scale)
+            dequantized[key] = out
+            return out
+
+        monkeypatch.setattr(
+            ling_vl.bailing_hybrid.Model, "_dequantize_fp8_block", record
+        )
+        maybe_apply_pre_load_patches(str(source))
+        served, _ = mlx_lm_utils.load_model(source, strict=True)
+        served_params = dict(tree_flatten(served.parameters()))
+        monkeypatch.setattr(
+            ling_vl.bailing_hybrid.Model, "_dequantize_fp8_block", convert
+        )
+
+        compared = 0
+        for layer_idx, block, _ in oq._iter_streamed_layer_blocks(source, config):
+            prefix = f"model.layers.{layer_idx}."
+            for name, value in tree_flatten(block.parameters()):
+                key = prefix + name
+                if key in dequantized:
+                    expected = dequantized[key]
+                elif ".attention.embed_q." in key or ".attention.unembed_out." in key:
+                    # Split from the dequantized kv_b_proj and served unquantized.
+                    expected = served_params[key]
+                else:
+                    continue
+                assert value.dtype == expected.dtype == mx.bfloat16, key
+                assert mx.array_equal(value, expected).item(), key
+                compared += 1
+        # Each kv_b_proj is compared as its two halves.
+        split = sum(".kv_b_proj." in k for k in dequantized)
+        assert split and any(".switch_mlp." in k for k in dequantized)
+        assert compared == len(dequantized) + split
+
+    def test_fp8_ling_vl_calibrates_streamed_unless_routed_experts_are_mxfp4(self):
+        model_type = "bailing_moe_v3_vl"
+        fp8 = {
+            "model_type": model_type,
+            "quantization_config": {
+                "quant_method": "fp8",
+                "fmt": "e4m3",
+                "weight_block_size": [128, 128],
+            },
+        }
+        mixed = {
+            **fp8,
+            "quantization_config": {
+                **fp8["quantization_config"],
+                "routed_experts_quant_method": "mxfp4",
+            },
+        }
+
+        def resolve(config, requested=None):
+            return oq._resolve_stream_calibration(
+                requested,
+                model_exceeds_ram=True,
+                model_type=model_type,
+                block_fp8=oq._block_fp8_source(config),
+                mxfp4_routed=oq._ling_mxfp4_routed_source(config),
+            )
+
+        assert resolve(fp8)
+        assert not resolve(mixed)
+        with pytest.raises(ValueError, match="MXFP4 routed experts"):
+            resolve(mixed, requested=True)
+
+    def test_ling31_fp8_keeps_resident_calibration(self):
+        assert not oq._resolve_stream_calibration(
+            None, model_exceeds_ram=False, model_type="bailing_hybrid", block_fp8=True
+        )
+
+    def test_streamed_oq2e_build_keeps_vision_and_mtp(self, tmp_path, monkeypatch):
+        """An oQ2e build of the released FP8 layout streams calibration end to end."""
+        config = _ling32_config()
+        source = tmp_path / "ling32"
+        tokens = _ling_tokens(4, 16)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+        monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: object())
+        streamed = []
+        walk = oq._iter_streamed_layer_blocks
+        monkeypatch.setattr(
+            oq,
+            "_iter_streamed_layer_blocks",
+            lambda *a, **kw: (streamed.append(1), walk(*a, **kw))[1],
+        )
+        output = tmp_path / "oQ2e"
+
+        set_mtp_active(True)  # the source model builds its nextn layer
+        try:
+            _ling32_write_fp8_checkpoint(
+                source, ling_vl.Model(ling_vl.ModelArgs.from_dict(config)), config
+            )
+            quantize_oq_streaming(
+                str(source),
+                str(output),
+                2,
+                enhanced=True,
+                preserve_mtp=True,
+                imatrix_num_samples=2,
+                imatrix_seq_length=16,
+            )
+            maybe_apply_pre_load_patches(str(output))
+            set_mtp_active(True)  # the pre-load patches reset it
+            model, _ = mlx_lm_utils.load_model(output, strict=True)
+        finally:
+            set_mtp_active(False)
+
+        # The imatrix (with fused sensitivity) and the refine pass each walk the
+        # layers.
+        assert len(streamed) >= 2
+        assert type(model.linear_proj.layers[0]).__name__ == "Linear"
+        assert type(model.mtp[0].eh_proj).__name__ == "Linear"
+        assert (
+            type(model.model.layers[1].attention.q_proj).__name__ == "QuantizedLinear"
+        )
 
 
 # Tiny Inkling 2 source in the original layout. Layers 0-3 hold NVFP4 experts and

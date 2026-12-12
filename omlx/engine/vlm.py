@@ -1414,7 +1414,7 @@ _QWEN_VISION_MODELS = {
 } | QWEN4_EXP_MODEL_TYPES
 
 # Grid-based VLMs whose flat vision features can be split with grid_thw.
-_GRID_VISION_MODELS = _QWEN_VISION_MODELS | {"glm5_next"}
+_GRID_VISION_MODELS = _QWEN_VISION_MODELS | {"glm5_next", "bailing_moe_v3_vl"}
 
 # Model types eligible for the processor-free cached-input path (see
 # ``VLMBatchedEngine._try_build_cached_vision_inputs``). mimo variants are
@@ -2213,6 +2213,10 @@ class VLMBatchedEngine(BaseEngine):
                     )
                     apply_loopcd(loaded[0], self._model_settings)
                     return loaded
+                if model_type == "bailing_moe_v3_vl":
+                    from ..patches.bailing_moe_v3_vl import vlm as ling_vl
+
+                    return ling_vl.load(self._model_name)
                 if model_type == "muse_spark":
                     return muse_spark_model.load(
                         self._model_name,
