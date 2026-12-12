@@ -2451,6 +2451,7 @@ class TestSchedulerStatistics:
         scheduler._cleanup_finished = MagicMock()
         scheduler.running = {"row": MagicMock()}
         scheduler.batch_generator = MagicMock()
+        scheduler._advance_chunked_prefills = MagicMock()
         scheduler.prefilling = [MagicMock()]
         scheduler.batch_generator.next_generated.return_value = iter([])
         scheduler.step()
