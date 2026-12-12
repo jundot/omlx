@@ -3197,6 +3197,9 @@ async def update_model_settings(
             status_code=400,
             detail="vlm_mtp_enabled and KV cache compression cannot both be enabled.",
         )
+    # A type override is checked on this copy and reaches the pool entry only
+    # when the settings are saved, so a rejected update leaves the entry as is.
+    staged = copy.copy(entry)
     prev_engine_type = entry.engine_type  # Track for requires_reload check
     prev_load_signature = engine_pool._engine_runtime_signature(
         model_id, current_settings
@@ -3252,7 +3255,6 @@ async def update_model_settings(
                 detail=f"Invalid model_type_override: {request.model_type_override}",
             )
         current_settings.model_type_override = override_value
-        # Update engine pool entry type immediately
         type_to_engine = {
             "llm": "batched",
             "vlm": "vlm",
@@ -3264,8 +3266,8 @@ async def update_model_settings(
             "decision": "decision",
         }
         if override_value:
-            entry.model_type = override_value
-            entry.engine_type = type_to_engine.get(override_value, "batched")
+            staged.model_type = override_value
+            staged.engine_type = type_to_engine.get(override_value, "batched")
         else:
             # Reset to auto-detected type
             from pathlib import Path
@@ -3273,10 +3275,10 @@ async def update_model_settings(
             from ..model_discovery import detect_model_type
 
             detected_type = detect_model_type(Path(entry.model_path))
-            entry.model_type = detected_type
-            entry.engine_type = type_to_engine.get(detected_type, "batched")
+            staged.model_type = detected_type
+            staged.engine_type = type_to_engine.get(detected_type, "batched")
             if detected_type == "llm" and not engine_pool._has_mlx_lm_path(entry):
-                entry.engine_type = "vlm"
+                staged.engine_type = "vlm"
     if "max_context_window" in sent:
         current_settings.max_context_window = request.max_context_window
     if "max_tokens" in sent:
@@ -3313,7 +3315,7 @@ async def update_model_settings(
     dropped_helper = None
     if "prefill_helper_node_id" in sent:
         supported = stage_adapter_for(
-            entry.config_model_type, entry.engine_type, entry.model_path
+            entry.config_model_type, staged.engine_type, entry.model_path
         )
         dropped_helper = current_settings.prefill_helper_node_id
         current_settings.prefill_helper_node_id = (
@@ -3561,7 +3563,7 @@ async def update_model_settings(
         if engine_id is not None and engine_id != current_settings.external_engine:
             if engine_id == TRANSFORMERS_ENGINE:
                 reason = transformers_engine_problem(
-                    entry.engine_type,
+                    staged.engine_type,
                     _get_global_settings().integrations.transformers_engine_enabled,
                     entry.model_path,
                 )
@@ -3573,7 +3575,10 @@ async def update_model_settings(
                 )
             else:
                 target, reason = await asyncio.to_thread(
-                    engine_pool.splash_target, model_id, current_settings
+                    engine_pool.splash_target,
+                    model_id,
+                    current_settings,
+                    staged.engine_type,
                 )
                 if target is None:
                     raise HTTPException(status_code=400, detail=reason)
@@ -3588,7 +3593,7 @@ async def update_model_settings(
                 {
                     "model_path": entry.model_path,
                     "config_model_type": entry.config_model_type,
-                    "engine_type": entry.engine_type,
+                    "engine_type": staged.engine_type,
                 }
             )
             if not compat_ok:
@@ -3638,7 +3643,7 @@ async def update_model_settings(
                 {
                     "model_path": entry.model_path,
                     "config_model_type": entry.config_model_type,
-                    "engine_type": entry.engine_type,
+                    "engine_type": staged.engine_type,
                 }
             )
             if not compat_ok:
@@ -3736,7 +3741,7 @@ async def update_model_settings(
     if "guided_grammar" in sent:
         grammar = request.guided_grammar.strip() if request.guided_grammar else None
         current_settings.guided_grammar = grammar or None
-    _validate_model_settings(entry, current_settings.to_dict())
+    _validate_model_settings(staged, current_settings.to_dict())
     if request.is_pinned is not None:
         current_settings.is_pinned = request.is_pinned
         # Also update the engine pool entry
@@ -3816,6 +3821,8 @@ async def update_model_settings(
 
     # Persist settings
     settings_manager.set_settings(model_id, current_settings)
+    entry.model_type = staged.model_type
+    entry.engine_type = staged.engine_type
     _release_unused_helper(settings_manager, dropped_helper)
     helper_fields = {"prefill_helper_node_id", "prefill_helper_layers"}
     if not _oq_a8_kernels_available():
