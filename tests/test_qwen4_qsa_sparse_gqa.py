@@ -150,7 +150,7 @@ def test_qwen4_prefill_restores_chronological_selected_order(monkeypatch):
 @pytest.mark.skipif(not _native_available(), reason="native Qwen4 GQA not built")
 @pytest.mark.parametrize(
     ("key_tile", "dimension_tile"),
-    [(64, 64), (128, 32), (256, 32)],
+    [(64, 64), (128, 32), (128, 64), (256, 32)],
 )
 @pytest.mark.parametrize("query_heads", [24, 16])
 def test_qwen4_sparse_gqa_native_matches_fp32_gather_reference(
@@ -223,15 +223,20 @@ def test_qwen4_sparse_gqa_native_matches_fp32_gather_reference(
 
 
 @pytest.mark.skipif(not _native_available(), reason="native Qwen4 GQA not built")
-def test_qwen4_sparse_gqa_native_masks_future_blocks_in_first_chunk():
+@pytest.mark.parametrize(
+    ("query_heads", "query_tokens", "dtype"),
+    [(24, 33, mx.bfloat16), (16, 69, mx.float16)],
+)
+def test_qwen4_sparse_gqa_native_masks_future_blocks_in_first_chunk(
+    query_heads, query_tokens, dtype
+):
     """Canonical 0..511 placeholders must not expose future first-chunk K/V."""
 
     mx.random.seed(313)
-    query_tokens = 33
     key_tokens = 4096
-    queries = mx.random.normal((1, 24, query_tokens, 256)).astype(mx.bfloat16)
-    keys = mx.random.normal((1, 2, key_tokens, 256)).astype(mx.bfloat16)
-    values = mx.random.normal((1, 2, key_tokens, 256)).astype(mx.bfloat16)
+    queries = mx.random.normal((1, query_heads, query_tokens, 256)).astype(dtype)
+    keys = mx.random.normal((1, 2, key_tokens, 256)).astype(dtype)
+    values = mx.random.normal((1, 2, key_tokens, 256)).astype(dtype)
     blocks = mx.broadcast_to(
         mx.arange(512, dtype=mx.uint32)[None, None],
         (1, query_tokens, 512),
@@ -267,7 +272,7 @@ def test_qwen4_sparse_gqa_native_masks_future_blocks_in_first_chunk():
     gathered_k = qsa_fast._gather_kv_rows(keys, safe)
     gathered_v = qsa_fast._gather_kv_rows(values, safe)
     grouped_q = queries.transpose(0, 2, 1, 3).reshape(
-        1, query_tokens, 2, 12, 256
+        1, query_tokens, 2, query_heads // 2, 256
     )
     scores = (
         grouped_q.astype(mx.float32)
@@ -280,16 +285,14 @@ def test_qwen4_sparse_gqa_native_masks_future_blocks_in_first_chunk():
     )
     reference = (
         mx.softmax(scores, axis=-1).astype(queries.dtype) @ gathered_v
-    ).reshape(1, query_tokens, 24, 256)
+    ).reshape(1, query_tokens, query_heads, 256)
     mx.eval(native, reference)
 
     error = mx.abs(native.astype(mx.float32) - reference.astype(mx.float32))
-    # The zero-prefix row has exactly one visible value and must therefore be
-    # bit-identical; this is the strongest future-leak sentinel. Later tiny
-    # rows differ by at most one BF16 output ULP because native online softmax
-    # keeps probabilities in FP32 while the portable oracle casts them first.
+    # The first row has one visible value. Later rows can differ because
+    # the reference rounds probabilities before multiplying by V.
     assert mx.array_equal(native[:, :1], reference[:, :1]).item()
-    assert float(mx.max(error).item()) <= 2e-2
+    assert float(mx.max(error).item()) <= (2e-2 if dtype == mx.bfloat16 else 2e-3)
 
 
 needs_nax = pytest.mark.skipif(
