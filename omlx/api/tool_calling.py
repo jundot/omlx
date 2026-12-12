@@ -29,6 +29,11 @@ import regex
 from jsonschema import Draft202012Validator, SchemaError, ValidationError, validate
 from jsonschema.exceptions import UndefinedTypeCheck
 
+try:
+    from referencing.exceptions import Unresolvable
+except ImportError:
+    from jsonschema.exceptions import RefResolutionError as Unresolvable
+
 from ..utils.tokenizer import is_mimo_tool_template
 from .openai_models import FunctionCall, ResponseFormat, ToolCall
 from .thinking import extract_thinking, leading_thinking_only
@@ -2404,13 +2409,39 @@ def _is_qwen_coder_tokenizer(tokenizer: Any) -> bool:
 _QWEN_BARE_INVOKE_START = re.compile(r"<invoke(?=[\s>]|$)")
 
 
+def _qwen_invoke_open_candidate(text: str) -> bool:
+    if _ATTR_ELEMENT_OPEN_RE.match(text):
+        return True
+    if ">" in text or not text.startswith("<invoke"):
+        return False
+    rest = text[len("<invoke") :]
+    if not rest:
+        return True
+    if not rest[0].isspace():
+        return False
+    rest = rest.lstrip()
+    if not rest or "name".startswith(rest):
+        return True
+    if not rest.startswith("name="):
+        return False
+    value = rest[len("name=") :]
+    if not value:
+        return True
+    if not value.startswith('"'):
+        return False
+    closing_quote = value.find('"', 1)
+    if closing_quote < 0:
+        return True
+    return not value[closing_quote + 1 :].strip()
+
+
 def _parse_qwen_bare_invokes(
     text: str, tools: list, finish_reason: str
 ) -> tuple[str, list[ToolCall] | None, tuple[str, ...]] | None:
     if not tools:
         return None
     body = text.strip()
-    if not _QWEN_BARE_INVOKE_START.match(body):
+    if not _qwen_invoke_open_candidate(body):
         return None
     if finish_reason == "length":
         return "", None, ("incomplete",)
@@ -2457,7 +2488,7 @@ def _parse_qwen_bare_invokes(
             if key in properties:
                 property_schema = properties[key]
             else:
-                additional = schema.get("additionalProperties", False)
+                additional = schema.get("additionalProperties", True)
                 if additional is False:
                     return "", None, ("malformed",)
                 property_schema = additional if isinstance(additional, dict) else {}
@@ -2476,7 +2507,13 @@ def _parse_qwen_bare_invokes(
 
         try:
             validate(arguments, schema)
-        except (SchemaError, ValidationError, ValueError, RecursionError):
+        except (
+            SchemaError,
+            ValidationError,
+            Unresolvable,
+            ValueError,
+            RecursionError,
+        ):
             return "", None, ("malformed",)
         call = _build_tool_call(name, arguments)
         if call is None:
@@ -3772,7 +3809,13 @@ class ToolCallStreamFilter:
     def feed(self, text: str) -> str:
         if self._qwen_invoke_hold:
             self._qwen_invoke_parts.append(text)
-            return ""
+            if _qwen_invoke_open_candidate("".join(self._qwen_invoke_parts).lstrip()):
+                return ""
+            self._qwen_invoke_hold = False
+            self._qwen_invoke_probe = False
+            pending = "".join(self._qwen_invoke_parts)
+            self._qwen_invoke_parts = []
+            return self._feed_regular(pending)
         if not self._qwen_invoke_probe:
             return self._feed_regular(text)
 
@@ -3782,7 +3825,7 @@ class ToolCallStreamFilter:
         if "<invoke".startswith(stripped):
             return ""
         self._qwen_invoke_probe = False
-        if _QWEN_BARE_INVOKE_START.match(stripped):
+        if _qwen_invoke_open_candidate(stripped):
             self._qwen_invoke_hold = True
             return ""
         self._qwen_invoke_parts = []
