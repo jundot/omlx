@@ -250,6 +250,7 @@ from .exceptions import (
 from .model_settings import (
     ModelSettings,
     forced_ct_keys,
+    merge_chat_template_kwargs,
     merge_chat_template_request_kwargs,
     specprefill_draft,
 )
@@ -1968,6 +1969,8 @@ def get_sampling_params(
     ocr_defaults: dict | None = None,
     req_xtc_probability: float | None = None,
     req_xtc_threshold: float | None = None,
+    *,
+    model_settings: ModelSettings | None = None,
 ) -> tuple[float, float, int, float, float, float, float, int, float, float]:
     """
     Get effective sampling parameters with per-model settings support.
@@ -1985,7 +1988,8 @@ def get_sampling_params(
     global_sampling = _server_state.sampling
 
     # Get per-model (or exposed-profile) settings if available
-    model_settings = get_model_settings_for_request(model_id)
+    if model_settings is None:
+        model_settings = get_model_settings_for_request(model_id)
 
     # Resolve alias so physical-model defaults can still be found by real model ID
     model_id = resolve_model_id(model_id)
@@ -4104,8 +4108,50 @@ async def list_models(_: bool = Depends(verify_inference_api_key)) -> JSONRespon
     )
 
 
+def _generation_settings_for_status(
+    settings: ModelSettings, runtime: ModelSettings, ocr_defaults: dict | None
+) -> dict:
+    (
+        temperature,
+        top_p,
+        top_k,
+        repetition_penalty,
+        min_p,
+        presence_penalty,
+        frequency_penalty,
+        *_,
+    ) = get_sampling_params(
+        None, None, model_settings=settings, ocr_defaults=ocr_defaults
+    )
+    thinking = merge_chat_template_kwargs(settings).get("enable_thinking")
+    return {
+        "temperature": temperature,
+        "top_p": top_p,
+        "top_k": top_k,
+        "repetition_penalty": repetition_penalty,
+        "min_p": min_p,
+        "presence_penalty": presence_penalty,
+        "frequency_penalty": frequency_penalty,
+        "force_sampling": (
+            _server_state.sampling.force_sampling or settings.force_sampling
+        ),
+        "max_tool_result_tokens": settings.max_tool_result_tokens,
+        "enable_thinking": thinking if isinstance(thinking, bool) else None,
+        "specprefill_enabled": runtime.specprefill_enabled,
+        "specprefill_keep_pct": runtime.specprefill_keep_pct or DEFAULT_KEEP_RATE,
+        "turboquant_kv_enabled": runtime.turboquant_kv_enabled,
+        "turboquant_kv_scheme": runtime.turboquant_kv_scheme,
+        "turboquant_kv_bits": runtime.turboquant_kv_bits,
+        "mtp_enabled": runtime.mtp_enabled,
+        "vlm_mtp_enabled": runtime.vlm_mtp_enabled,
+        "dflash_enabled": runtime.dflash_enabled,
+    }
+
+
 @app.get("/v1/models/status")
-async def list_models_status(_: bool = Depends(verify_api_key)):
+async def list_models_status(
+    _: bool = Depends(verify_api_key), include_settings: bool = False
+):
     """
     List all available models with detailed status.
 
@@ -4117,6 +4163,7 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
     status = _with_exposed_profile_status(
         _with_markitdown_status(_server_state.engine_pool.get_status())
     )
+    sm = _server_state.settings_manager
     for m in status["models"]:
         model_id = m["id"]
         if is_markitdown_model(model_id):
@@ -4132,8 +4179,7 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
         source_model_id = m.get("source_model_id") or model_id
 
         ms = None
-        if _server_state.settings_manager:
-            sm = _server_state.settings_manager
+        if sm:
             if hasattr(sm, "get_settings_for_request"):
                 ms = sm.get_settings_for_request(
                     model_id,
@@ -4149,9 +4195,23 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
         else:
             m["is_favorite"] = False
             m["is_hidden"] = False
-        m["max_tokens"] = _resolve_max_tokens(
-            None, ms, _get_ocr_defaults(source_model_id)
-        )
+        ocr_defaults = _get_ocr_defaults(source_model_id)
+        m["max_tokens"] = _resolve_max_tokens(None, ms, ocr_defaults)
+        if not include_settings or m["model_type"] not in ("llm", "vlm"):
+            continue
+
+        settings = ms or ModelSettings()
+        runtime = settings
+        if sm and m.get("source_model_id"):
+            try:
+                profile = sm.get_exposed_profile_runtime_settings_for_request(model_id)
+            except ValueError:
+                logger.warning("Incompatible runtime settings for profile %s", model_id)
+                m["settings"] = None
+                continue
+            if profile:
+                runtime = profile[1]
+        m["settings"] = _generation_settings_for_status(settings, runtime, ocr_defaults)
     return status
 
 

@@ -289,9 +289,12 @@ Drop-in replacement for OpenAI and Anthropic APIs. Supports streaming usage stat
 | `POST /v1/rerank` | Document reranking |
 | `POST /v1/systemone` | Typed decisions with decision models or chat models (TypeSafe System One) |
 | `GET /v1/models` | List available models |
+| `GET /v1/models/status?include_settings=true` | Show generation defaults for each language model, vision-language model and exposed profile |
 | `GET /v1/models/{model_id}` | Retrieve one model |
 | `POST /v1/audio/transcriptions` | Speech-to-text, including speaker labels when supported |
 | `POST /tokenize`, `POST /detokenize` | vLLM-compatible tokenizer API (also under `/v1`); embedding models take `prompt` only |
+
+With `include_settings=true`, each LLM and VLM entry in `/v1/models/status` includes a `settings` object. It reports sampling defaults before request overrides, `force_sampling`, the tool result token limit, the thinking override and the configured SpecPrefill, KV cache, MTP and DFlash options. A null thinking override leaves the choice to the model. Acceleration settings describe the selected configuration even when the engine is unloaded. If a profile conflicts with its base model, its `settings` value is null. This object omits custom template arguments and draft model paths.
 
 The admin API for settings, models, downloads, quantization, and benchmarks takes the main API key as a Bearer token and also works in headless mode. See [Admin API](docs/admin-api.md).
 

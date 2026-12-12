@@ -494,6 +494,63 @@ class TestGetSamplingParams:
         }
         assert limits == {"glm-ocr": 4096, "glm-ocr:short": 1024}
 
+    def test_models_status_resolves_settings_only_when_requested(self, tmp_path):
+        pool = srv.EnginePool()
+        pool._entries["glm-ocr"] = EngineEntry(
+            model_id="glm-ocr",
+            model_path=str(tmp_path / "glm-ocr"),
+            model_type="vlm",
+            engine_type="vlm",
+            estimated_size=0,
+            config_model_type="glm_ocr",
+        )
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings(
+            "glm-ocr",
+            ModelSettings(
+                top_p=0.75,
+                max_tool_result_tokens=128,
+                chat_template_kwargs={
+                    "enable_thinking": True,
+                    "custom_prompt": "template text",
+                },
+            ),
+        )
+        manager.save_profile(
+            model_id="glm-ocr",
+            name="fast",
+            display_name="Fast",
+            description=None,
+            settings={"temperature": 0.3, "enable_thinking": False, "mtp_enabled": True},
+            expose_as_model=True,
+        )
+        self._state.sampling = SamplingDefaults(top_k=11, force_sampling=True)
+        self._state.engine_pool = pool
+        self._state.settings_manager = manager
+        client = TestClient(app)
+        plain = client.get("/v1/models/status").json()["models"]
+        assert all("settings" not in model for model in plain)
+
+        response = client.get("/v1/models/status?include_settings=true")
+        assert response.status_code == 200
+        by_id = {m["id"]: m["settings"] for m in response.json()["models"]}
+        base = by_id["glm-ocr"]
+        assert base["temperature"] == 0.0
+        assert base["repetition_penalty"] == 1.1
+        assert base["top_p"] == 0.75
+        assert base["top_k"] == 11
+        assert base["force_sampling"] is True
+        assert base["max_tool_result_tokens"] == 128
+        assert base["mtp_enabled"] is False
+        assert base["enable_thinking"] is True
+        assert by_id["glm-ocr:fast"] == {
+            **base,
+            "temperature": 0.3,
+            "enable_thinking": False,
+            "mtp_enabled": True,
+        }
+        assert "template text" not in response.text
+
     def test_defaults(self):
         """Test default values with no request or model params."""
         (
@@ -1320,6 +1377,17 @@ class TestExposedProfileModels:
         assert profile_model["config_model_type"] == "gemma4"
         assert profile_model["max_context_window"] == 4096
         assert profile_model["max_tokens"] == 1024
+
+    def test_status_keeps_other_models_when_profile_settings_conflict(self, manager):
+        manager.set_settings("qwen-base", ModelSettings(mtp_enabled=True))
+        self._save_exposed_profile(manager, {"dflash_enabled": True})
+        srv._server_state.engine_pool = self._FakePool()
+
+        response = TestClient(app).get("/v1/models/status?include_settings=true")
+        assert response.status_code == 200
+        settings = {m["id"]: m["settings"] for m in response.json()["models"]}
+        assert settings["qwen-base"]["mtp_enabled"] is True
+        assert settings["qwen-base:thinking"] is None
 
     @pytest.mark.asyncio
     async def test_v1_models_status_lists_chat_ui_reasoning_levels(self, manager):
