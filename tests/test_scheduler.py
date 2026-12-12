@@ -2400,7 +2400,7 @@ class TestSchedulerStatistics:
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
         release = MagicMock(return_value=3 * 1024**3)
         scheduler.moe_offload_release = release
-        scheduler.moe_offload_restore = MagicMock()
+        scheduler.moe_offload_restore = MagicMock(return_value=True)
         scheduler._reclaim_prefill_headroom = MagicMock()
         scheduler.running["decoding"] = MagicMock()
         assert scheduler.release_moe_offload_slots("prefilling", 2 * 1024**3) == 0
@@ -2427,10 +2427,41 @@ class TestSchedulerStatistics:
             scheduler.batch_generator.next_generated.return_value = iter([])
             scheduler.step()
         scheduler.moe_offload_restore.assert_called_once()
-        (reclaim,) = scheduler.moe_offload_restore.call_args.args
+        reclaim, budget = scheduler.moe_offload_restore.call_args.args
+        assert budget is None
         with patch.object(scheduler_module, "_sync_and_clear_cache") as clear:
             reclaim()
         clear.assert_called_once_with(scheduler._stream)
+
+    def test_offload_restore_waits_for_admission_headroom(
+        self, mock_model, mock_tokenizer
+    ):
+        """Decode steps restore released slots within the headroom under the
+        admission limit, skip it while a prefill runs, and keep retrying until
+        the restore reaches full size."""
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler.moe_offload_restore = MagicMock(side_effect=[False, True])
+        scheduler._moe_offload_slots_released = True
+        scheduler._admission_limit_bytes = MagicMock(return_value=20 * 1024**3)
+        scheduler._current_usage_bytes = MagicMock(
+            side_effect=[19 * 1024**3, 12 * 1024**3]
+        )
+        scheduler._schedule_waiting = MagicMock(return_value=([], []))
+        scheduler._process_batch_responses = MagicMock(return_value=([], set()))
+        scheduler._cleanup_finished = MagicMock()
+        scheduler.running = {"row": MagicMock()}
+        scheduler.batch_generator = MagicMock()
+        scheduler.prefilling = [MagicMock()]
+        scheduler.batch_generator.next_generated.return_value = iter([])
+        scheduler.step()
+        scheduler.moe_offload_restore.assert_not_called()
+        scheduler.prefilling = []
+        for _ in range(3):
+            scheduler.batch_generator.next_generated.return_value = iter([])
+            scheduler.step()
+        budgets = [c.args[1] for c in scheduler.moe_offload_restore.call_args_list]
+        assert budgets == [1024**3, 8 * 1024**3]
+        assert scheduler._moe_offload_slots_released is False
 
     def test_a_failed_offload_release_still_marks_slots_for_restore(
         self, mock_model, mock_tokenizer
