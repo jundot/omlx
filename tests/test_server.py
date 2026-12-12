@@ -1436,6 +1436,28 @@ class TestExposedProfileModels:
 
         assert budget == 512
 
+    def test_settings_thinking_budget_leaves_room_to_answer(self, manager):
+        import omlx.server as server_module
+        from omlx.api.openai_models import ChatCompletionRequest, Message
+        from omlx.engine_pool import EnginePool
+
+        pool = EnginePool()
+        pool._entries["qwen-base"] = object()
+        manager.set_settings(
+            "qwen-base",
+            ModelSettings(thinking_budget_enabled=True, thinking_budget_tokens=12288),
+        )
+        server_module._server_state.engine_pool = pool
+        request = ChatCompletionRequest(
+            model="qwen-base",
+            messages=[Message(role="user", content="hi")],
+            max_tokens=400,
+        )
+
+        budget = server_module._resolve_thinking_budget(request, "qwen-base")
+
+        assert budget == 200
+
     def test_gpu_power_limit_takes_lower_of_request_and_settings(self, manager):
         pool = srv.EnginePool()
         pool._entries["qwen-base"] = object()

@@ -2138,6 +2138,11 @@ def _resolve_thinking_budget(request, model_id: str | None) -> int | None:
         return req_budget
     ms = get_model_settings_for_request(model_id)
     if ms and ms.thinking_budget_enabled and ms.thinking_budget_tokens:
+        max_tokens = getattr(request, "max_tokens", None) or getattr(
+            request, "max_output_tokens", None
+        )
+        if max_tokens:
+            return min(ms.thinking_budget_tokens, max(1, max_tokens // 2))
         return ms.thinking_budget_tokens
     return None
 
