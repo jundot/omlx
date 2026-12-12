@@ -3567,3 +3567,212 @@ def test_inference_opt_in_keeps_network_management_requirements(
         allow_unauthenticated_inference=True,
     )
     assert any("non-loopback" in error for error in settings.validate())
+
+
+class TestUpdateGlobalSettingsAtomicity:
+    """POST /admin/api/global-settings must not mutate live state on 400 or 500 (#6331)."""
+
+    def _post(self, gs, monkeypatch, body):
+        import asyncio
+
+        from omlx.admin import routes as admin_routes
+
+        monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+        request = admin_routes.GlobalSettingsRequest.model_validate(body)
+        return asyncio.run(
+            admin_routes.update_global_settings(request=request, is_admin=True)
+        )
+
+    def test_failed_tls_validation_does_not_mutate_live_settings_env_or_wedge_later_updates(
+        self, tmp_path, monkeypatch
+    ):
+        from fastapi import HTTPException
+
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        monkeypatch.delenv("HF_ENDPOINT", raising=False)
+        gs = GlobalSettings(base_path=tmp_path)
+
+        with pytest.raises(HTTPException) as exc_info:
+            self._post(
+                gs,
+                monkeypatch,
+                {
+                    "hf_token": "hf_should_not_apply",
+                    "hf_endpoint": "https://hf-mirror.example",
+                    "allow_unauthenticated_inference": True,
+                    "tls_enabled": True,
+                    "tls_cert_file": str(tmp_path / "missing-cert.pem"),
+                    "tls_key_file": str(tmp_path / "missing-key.pem"),
+                },
+            )
+
+        assert exc_info.value.status_code == 400
+        assert gs.tls.enabled is False
+        assert gs.tls.cert_file == ""
+        assert gs.tls.key_file == ""
+        assert gs.huggingface.token == ""
+        assert gs.huggingface.endpoint == ""
+        assert gs.auth.allow_unauthenticated_inference is False
+        assert "HF_TOKEN" not in os.environ
+        assert "HF_ENDPOINT" not in os.environ
+
+        # Subsequent valid update must not be wedged by the rejected TLS config.
+        result = self._post(
+            gs, monkeypatch, {"hf_endpoint": "https://hf-mirror.example"}
+        )
+        assert result["success"] is True
+        assert gs.huggingface.endpoint == "https://hf-mirror.example"
+        assert os.environ.get("HF_ENDPOINT") == "https://hf-mirror.example"
+
+    def test_per_field_400_does_not_leak_earlier_settings_or_env(
+        self, tmp_path, monkeypatch
+    ):
+        from fastapi import HTTPException
+
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        gs = GlobalSettings(base_path=tmp_path)
+        original_burst = gs.server.burst_decode_mode
+
+        with pytest.raises(HTTPException) as exc_info:
+            self._post(
+                gs,
+                monkeypatch,
+                {
+                    "hf_token": "hf_should_not_leak",
+                    "burst_decode_mode": "balanced",
+                    "web_search_max_results": 999,
+                },
+            )
+
+        assert exc_info.value.status_code == 400
+        assert gs.huggingface.token == ""
+        assert gs.server.burst_decode_mode == original_burst
+        assert "HF_TOKEN" not in os.environ
+
+    def test_save_failure_rolls_back_live_settings_and_skips_env_updates(
+        self, tmp_path, monkeypatch
+    ):
+        from unittest.mock import MagicMock
+
+        from fastapi import HTTPException
+
+        monkeypatch.delenv("HF_TOKEN", raising=False)
+        gs = GlobalSettings(base_path=tmp_path)
+        gs.save = MagicMock(side_effect=OSError("disk full"))
+
+        with pytest.raises(HTTPException) as exc_info:
+            self._post(
+                gs,
+                monkeypatch,
+                {
+                    "hf_token": "hf_unsaved",
+                    "allow_unauthenticated_inference": True,
+                },
+            )
+
+        assert exc_info.value.status_code == 500
+        assert gs.huggingface.token == ""
+        assert gs.auth.allow_unauthenticated_inference is False
+        assert "HF_TOKEN" not in os.environ
+
+    def _spy_rescan(self, monkeypatch, gs):
+        from omlx.admin import routes as admin_routes
+        from omlx.server import _server_state
+
+        monkeypatch.setattr(_server_state, "engine_pool", MagicMock())
+        calls = []
+
+        async def fake_rescan(model_dirs, *, writable=True):
+            calls.append((model_dirs, (gs.base_path / "settings.json").exists()))
+            return True, "re-scanned"
+
+        monkeypatch.setattr(admin_routes, "_apply_model_dirs_runtime", fake_rescan)
+        return calls
+
+    def test_rejected_model_dir_does_not_rescan(self, tmp_path, monkeypatch):
+        from fastapi import HTTPException
+
+        gs = GlobalSettings(base_path=tmp_path)
+        original_dirs = list(gs.model.model_dirs)
+        calls = self._spy_rescan(monkeypatch, gs)
+        blocker = tmp_path / "not-a-dir"
+        blocker.write_text("file, not a directory")
+
+        with pytest.raises(HTTPException) as exc_info:
+            self._post(gs, monkeypatch, {"model_dirs": [str(blocker / "models")]})
+
+        assert exc_info.value.status_code == 400
+        assert calls == []
+        assert gs.model.model_dirs == original_dirs
+
+    def test_save_failure_does_not_rescan_model_dirs(self, tmp_path, monkeypatch):
+        from fastapi import HTTPException
+
+        gs = GlobalSettings(base_path=tmp_path)
+        original_dirs = list(gs.model.model_dirs)
+        calls = self._spy_rescan(monkeypatch, gs)
+        gs.save = MagicMock(side_effect=OSError("disk full"))
+
+        with pytest.raises(HTTPException) as exc_info:
+            self._post(gs, monkeypatch, {"model_dirs": [str(tmp_path / "models")]})
+
+        assert exc_info.value.status_code == 500
+        assert calls == []
+        assert gs.model.model_dirs == original_dirs
+
+    def test_model_dirs_rescan_runs_after_save(self, tmp_path, monkeypatch):
+        gs = GlobalSettings(base_path=tmp_path)
+        calls = self._spy_rescan(monkeypatch, gs)
+        new_dir = tmp_path / "models"
+
+        result = self._post(gs, monkeypatch, {"model_dirs": [str(new_dir)]})
+
+        assert result["success"] is True
+        assert "model_dirs" in result["runtime_applied"]
+        assert len(calls) == 1
+        assert calls[0][1] is True, "rescan ran before settings.json was written"
+        assert gs.model.model_dirs == [str(new_dir)]
+
+    def test_rescan_failure_after_save_is_reported(self, tmp_path, monkeypatch):
+        from omlx.admin import routes as admin_routes
+
+        gs = GlobalSettings(base_path=tmp_path)
+        self._spy_rescan(monkeypatch, gs)
+
+        async def failing_rescan(model_dirs, *, writable=True):
+            return False, "Failed to discover models: boom"
+
+        monkeypatch.setattr(admin_routes, "_apply_model_dirs_runtime", failing_rescan)
+
+        result = self._post(gs, monkeypatch, {"model_dirs": [str(tmp_path / "models")]})
+
+        assert result["success"] is True
+        assert "model_dirs" not in result["runtime_applied"]
+        assert "boom" in result["message"]
+
+    def test_staging_section_never_writes_live_state(self):
+        import inspect
+        import re
+
+        from omlx.admin import routes as admin_routes
+
+        source = inspect.getsource(admin_routes.update_global_settings)
+        start = source.index("_stage_global_settings(global_settings)")
+        end = source.index("_commit_global_settings(global_settings, candidate)")
+        staging = source[start:end]
+        assert len(staging) > 1000, "staging section markers moved"
+
+        live_writes = re.compile(
+            r"\bglobal_settings(\.\w+)+\s*(=(?!=)|\+=|-=)"
+            r"|\bsetattr\(\s*global_settings\b"
+            r"|os\.environ\[[^\]]+\]\s*="
+            r"|os\.environ\.(pop|update|setdefault|clear)\("
+            r"|_server_state(\.\w+)+\s*=(?!=)"
+            r"|_apply_model_dirs_runtime\("
+        )
+        offending = [
+            line.strip()
+            for line in staging.splitlines()
+            if live_writes.search(line)
+        ]
+        assert offending == []
