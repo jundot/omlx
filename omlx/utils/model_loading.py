@@ -1516,10 +1516,16 @@ _DFLASH_BATCHED_MODEL_TYPES = {
         "gemma4",
         "gemma4_unified",
         "muse_glimmer",
-        # llama (MiniCPM5-2B) via mlx-vlm: DFlash/DSpark block-drafter path.
-        "llama",
         "inkling2",
         "inkling2_loop",
+        # Spark X2.5/X2.6 text-only loaded via mlx-vlm with its own
+        # SparkDSpark batched drafter (capture_layer_ids patched).
+        "spark2_5",
+        # Text-only llama (e.g. MiniCPM5-2B) loaded via mlx-vlm so the
+        # block-drafter (DFlash/DSpark) path is available; its LanguageModel
+        # carries capture_layer_ids / rollback_speculative_cache through
+        # omlx.patches.minicpm5_dspark.
+        "llama",
     ),
     "batched": (
         "qwen3_5",
@@ -1529,6 +1535,13 @@ _DFLASH_BATCHED_MODEL_TYPES = {
         "laguna",
         "mimo_v2",
         "mimo_v2_flash",
+        "spark2_5",
+        # Text-only llama (MiniCPM5-2B) via mlx_lm on the batched engine so
+        # DFlash/DSpark is available without VLM forcing.
+        "llama",
+        # Nanbeige (Nanbeige4.3-3B-MLX-4bit) via mlx_lm on the batched engine
+        # with the DFlash2 block drafter (DFlash2DraftModel from mlx-vlm).
+        "nanbeige",
     ),
 }
 
