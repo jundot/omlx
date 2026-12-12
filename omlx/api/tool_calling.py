@@ -2393,6 +2393,93 @@ def _opens_call(payload: str, tools: Optional[List]) -> bool:
     )
 
 
+def _is_qwen_coder_tokenizer(tokenizer: Any) -> bool:
+    parser = getattr(tokenizer, "tool_parser", None)
+    return getattr(parser, "__module__", None) in (
+        "mlx_lm.tool_parsers.qwen3_coder",
+        "mlx_vlm.tools.parsers.qwen3_coder",
+    )
+
+
+_QWEN_BARE_INVOKE_START = re.compile(r"<invoke(?=[\s>]|$)")
+
+
+def _parse_qwen_bare_invokes(
+    text: str, tools: list, finish_reason: str
+) -> tuple[str, list[ToolCall] | None, tuple[str, ...]] | None:
+    if not tools:
+        return None
+    body = text.strip()
+    if not _QWEN_BARE_INVOKE_START.match(body):
+        return None
+    if finish_reason == "length":
+        return "", None, ("incomplete",)
+
+    schemas = {}
+    for tool in tools:
+        if not isinstance(tool, dict) or not isinstance(tool.get("function"), dict):
+            continue
+        function = tool["function"]
+        if not isinstance(function.get("name"), str):
+            continue
+        schema = function.get("parameters")
+        if schema is None:
+            schema = {}
+        if isinstance(schema, dict):
+            schemas[function["name"]] = schema
+    calls = []
+    pos = 0
+    while pos < len(body):
+        opening = _ATTR_ELEMENT_OPEN_RE.match(body, pos)
+        if opening is None or opening.group(1) != "invoke":
+            return "", None, ("malformed",)
+        name = opening.group(2)
+        if name not in schemas:
+            return "", None, ("malformed",)
+        found = _find_attr_function_span(body, opening)
+        if found is None:
+            return "", None, ("incomplete",)
+
+        schema = schemas[name]
+        properties = schema.get("properties", {})
+        if not isinstance(properties, dict):
+            return "", None, ("malformed",)
+        arguments = {}
+        cursor = _skip_ws(found[2], 0)
+        payload = found[2]
+        while cursor < len(payload):
+            param = _ATTR_PARAM_RE.match(payload, cursor)
+            if param is None or param.group(2) not in properties:
+                return "", None, ("malformed",)
+            key = param.group(2)
+            if key in arguments:
+                return "", None, ("malformed",)
+            value = param.group(3) if param.group(3) is not None else param.group(4)
+            property_schema = properties[key]
+            try:
+                if (
+                    isinstance(property_schema, dict)
+                    and property_schema.get("type") == "string"
+                ):
+                    arguments[key] = value
+                else:
+                    arguments[key] = json.loads(value)
+            except (ValueError, RecursionError):
+                return "", None, ("malformed",)
+            cursor = _skip_ws(payload, param.end())
+
+        try:
+            validate(arguments, schema)
+        except (SchemaError, ValidationError, ValueError, RecursionError):
+            return "", None, ("malformed",)
+        call = _build_tool_call(name, arguments)
+        if call is None:
+            return "", None, ("malformed",)
+        calls.append(call)
+        pos = _skip_ws(body, found[1])
+    return "", calls or None, ()
+
+
 def parse_qwen_tool_calls(
     text: str, tokenizer: Any, tools: list, finish_reason: str
 ) -> tuple[str, list[ToolCall] | None, tuple[str, ...]]:
@@ -2401,6 +2488,10 @@ def parse_qwen_tool_calls(
     Report failed envelopes while preserving successfully parsed siblings.
     Never close a parameter value or infer missing argument bytes.
     """
+    bare = _parse_qwen_bare_invokes(text, tools, finish_reason)
+    if bare is not None:
+        return bare
+
     calls, prose, errors = [], [], []
     pos = 0
     while match := _QWEN_OPEN_RE.search(text, pos):
@@ -2538,16 +2629,7 @@ def extract_tool_calls_with_thinking(
     """
     parse_errors = ()
     rejected: list[str] = []
-    parser = getattr(tokenizer, "tool_parser", None)
-    if (
-        finish_reason is not None
-        and tools
-        and getattr(parser, "__module__", None)
-        in (
-            "mlx_lm.tool_parsers.qwen3_coder",
-            "mlx_vlm.tools.parsers.qwen3_coder",
-        )
-    ):
+    if finish_reason is not None and tools and _is_qwen_coder_tokenizer(tokenizer):
         cleaned_text, tool_calls, parse_errors = parse_qwen_tool_calls(
             regular_content, tokenizer, tools, finish_reason
         )
@@ -2760,6 +2842,10 @@ class ToolCallStreamFilter:
         self._bare_invoke = is_mimo_tool_template(
             getattr(tokenizer, "chat_template", None)
         )
+        self._qwen_invoke_probe = bool(tools) and _is_qwen_coder_tokenizer(tokenizer)
+        self._qwen_invoke_hold = False
+        self._qwen_invoke_candidate_payload = False
+        self._qwen_invoke_parts: list[str] = []
         self._attr_func_in_cdata = False
         if marker:
             if marker_end:
@@ -2844,6 +2930,7 @@ class ToolCallStreamFilter:
         """
         candidate = self._recovery_candidate
         self._recovery_candidate = ""
+        self._qwen_invoke_candidate_payload = False
         return candidate
 
     def recovery_candidate_is_payload(self) -> bool:
@@ -2852,7 +2939,9 @@ class ToolCallStreamFilter:
         Unsure cases count as calls, so they keep failing instead of leaking
         call markup. Read it before ``take_recovery_candidate``.
         """
-        return self._tail_is_payload(self._recovery_candidate)
+        return self._qwen_invoke_candidate_payload or self._tail_is_payload(
+            self._recovery_candidate
+        )
 
     def _tail_is_payload(self, tail: str) -> bool:
         if not tail:
@@ -2921,7 +3010,7 @@ class ToolCallStreamFilter:
     @property
     def call_markup_seen(self) -> bool:
         """Whether withheld markup is a tool call, not a marker quoted in prose."""
-        if self._saw_tool_call_envelope:
+        if self._saw_tool_call_envelope or self._qwen_invoke_candidate_payload:
             return True
         if self._suppressing or self._ifm_pending_parts is not None:
             return True
@@ -3675,6 +3764,25 @@ class ToolCallStreamFilter:
         return result
 
     def feed(self, text: str) -> str:
+        if self._qwen_invoke_hold:
+            self._qwen_invoke_parts.append(text)
+            return ""
+        if not self._qwen_invoke_probe:
+            return self._feed_regular(text)
+
+        self._qwen_invoke_parts.append(text)
+        pending = "".join(self._qwen_invoke_parts)
+        stripped = pending.lstrip()
+        if "<invoke".startswith(stripped):
+            return ""
+        self._qwen_invoke_probe = False
+        if _QWEN_BARE_INVOKE_START.match(stripped):
+            self._qwen_invoke_hold = True
+            return ""
+        self._qwen_invoke_parts = []
+        return self._feed_regular(pending)
+
+    def _feed_regular(self, text: str) -> str:
         """Feed a content delta, return the portion safe to emit."""
         if self._opaque_reasoning:
             return text
@@ -3805,6 +3913,25 @@ class ToolCallStreamFilter:
         return result
 
     def finish(self) -> str:
+        if self._qwen_invoke_hold:
+            self._recovery_candidate = "".join(self._qwen_invoke_parts)
+            self._qwen_invoke_parts = []
+            self._qwen_invoke_hold = False
+            self._qwen_invoke_probe = False
+            self._qwen_invoke_candidate_payload = True
+            return ""
+        if self._qwen_invoke_probe:
+            pending = "".join(self._qwen_invoke_parts)
+            self._qwen_invoke_parts = []
+            self._qwen_invoke_probe = False
+            if pending.lstrip() == "<invoke":
+                self._recovery_candidate = pending
+                self._qwen_invoke_candidate_payload = True
+                return ""
+            return self._feed_regular(pending) + self._finish_regular()
+        return self._finish_regular()
+
+    def _finish_regular(self) -> str:
         """Flush remaining safe buffer content.
 
         In clean-output strict mode, unresolved marker-like suffixes are dropped
