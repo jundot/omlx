@@ -997,6 +997,102 @@ def test_lora_adapter_conflicts_raise_and_profile_merges_drop_them(tmp_path):
     assert (loaded.lora_adapter, loaded.dflash_enabled) == ("/a", False)
 
 
+def test_lora_adapters_dict_upgrades_and_syncs():
+    # A lone string is promoted to a named set under "default".
+    s = ModelSettings(lora_adapter="/a")
+    assert s.lora_adapters == {"default": "/a"}
+    # A dict without "default" leaves the plain base for the bare model id.
+    s = ModelSettings(lora_adapters={"tone": "/t", "pi": "/p"})
+    assert s.lora_adapter is None
+    # A dict with "default" keeps the legacy reader in sync.
+    s = ModelSettings(lora_adapters={"default": "/d"})
+    assert s.lora_adapter == "/d"
+    # The dict wins over a stale string.
+    s = ModelSettings(lora_adapter="/a", lora_adapters={"tone": "/t"})
+    assert s.lora_adapter is None
+    # Conflicts fire for a set too.
+    with pytest.raises(ValueError, match="DFlash"):
+        ModelSettings(lora_adapters={"tone": "/t"}, dflash_enabled=True)
+    resolved, names = resolve_lora_conflicts(
+        {"lora_adapters": {"tone": "/t"}, "dflash_enabled": True}
+    )
+    assert names == ["dflash_enabled"] and resolved["dflash_enabled"] is False
+
+
+@pytest.mark.parametrize("saved, expected", [({}, None), (None, "/old")])
+def test_empty_lora_map_clears_default_but_null_preserves_legacy_file(
+    tmp_path, saved, expected
+):
+    (tmp_path / "model_settings.json").write_text(
+        json.dumps(
+            {
+                "version": SETTINGS_VERSION,
+                "models": {
+                    "m": {
+                        "lora_adapter": "/old",
+                        "lora_adapters": saved,
+                        "dflash_enabled": True,
+                    }
+                },
+            }
+        )
+    )
+    loaded = ModelSettingsManager(tmp_path).get_settings("m")
+    assert loaded.lora_adapter == expected
+    assert loaded.lora_adapters == ({"default": expected} if expected else None)
+    assert loaded.dflash_enabled == (expected is None)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"lora_adapters": {"tone": None}, "lora_adapter": "/stale"},
+        {"lora_adapters": {"tone": "/a", "Tone": "/b"}},
+        {"lora_adapters": {"bad/name": "/a"}},
+        {"lora_adapters": {"Default": "/a"}},
+        {"lora_adapters": [["tone", "/a"]]},
+        {"lora_adapters": {"tone": "  "}},
+        {"lora_adapter": 3},
+        {"lora_adapter": "a\x00b"},
+    ],
+)
+def test_malformed_lora_file_keeps_other_settings(tmp_path, fields):
+    models = {
+        "bad": {**fields, "top_k": 17, "dflash_enabled": True},
+        "ok": {"lora_adapter": "/valid"},
+    }
+    path = tmp_path / "model_settings.json"
+    path.write_text(json.dumps({"version": SETTINGS_VERSION, "models": models}))
+    manager = ModelSettingsManager(tmp_path)
+
+    bad = manager.get_settings("bad")
+    assert bad.top_k == 17 and bad.dflash_enabled
+    assert bad.lora_adapters is None and bad.lora_adapter is None
+    assert "Invalid LoRA settings" in manager.lora_settings_error("bad")
+    assert manager.get_settings("ok").lora_adapters == {"default": "/valid"}
+    manager.set_settings("other", ModelSettings(temperature=0.1))
+    stored = json.loads(path.read_text())["models"]["bad"]
+    assert {key: stored[key] for key in fields} == fields
+    assert ModelSettingsManager(tmp_path).lora_settings_error("bad")
+    with pytest.raises(ValueError, match="LoRA"):
+        ModelSettings.from_dict(fields)
+
+
+def test_lora_maps_are_independent_settings_snapshots(tmp_path):
+    manager = ModelSettingsManager(tmp_path)
+    paths = {"tone": "/first"}
+    settings = ModelSettings(lora_adapters=paths)
+    manager.set_settings("m", settings)
+
+    paths["tone"] = "/other"
+    settings.to_dict()["lora_adapters"].clear()
+    assert settings.lora_adapters == {"tone": "/first"}
+    settings.lora_adapters["tone"] = "/edited"
+    manager.get_settings("m").lora_adapters.clear()
+    manager.get_all_settings()["m"].lora_adapters["new"] = "/other"
+    assert manager.get_settings("m").lora_adapters == {"tone": "/first"}
+
+
 def test_a_saved_profile_with_both_accelerators_still_loads(tmp_path):
     """The load path has to survive a settings file written by an older build
     or hand-edited: the model keeps its settings, minus the losing toggle."""

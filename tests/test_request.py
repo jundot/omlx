@@ -133,6 +133,24 @@ class TestSamplingParams:
 class TestRequest:
     """Test cases for Request dataclass."""
 
+    @pytest.mark.parametrize("segmented", [False, True])
+    def test_adapter_keys_cover_text_before_images(self, segmented):
+        request = Request(
+            request_id="images",
+            prompt=[1] * 32,
+            sampling_params=SamplingParams(),
+            adapter="tone",
+            vlm_image_hash="last",
+            vlm_cache_key_start=8,
+            vlm_cache_key_ranges=[(8, "first"), (16, "last")] if segmented else None,
+        )
+        assert request.cache_extra_keys == ("lora", "tone", "last")
+        expected = [(0, ("lora", "tone"))]
+        if segmented:
+            expected.append((8, ("lora", "tone", "first")))
+        expected.append((16 if segmented else 8, ("lora", "tone", "last")))
+        assert request.cache_extra_key_ranges == expected
+
     def test_basic_creation(self):
         """Test basic request creation."""
         request = Request(

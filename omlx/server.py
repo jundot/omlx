@@ -68,6 +68,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import Receive, Scope, Send
 
 from omlx._version import __version__
 
@@ -248,9 +249,11 @@ from .exceptions import (
     SchedulerQueueFullError,
 )
 from .model_settings import (
+    InvalidLoRASettingsError,
     ModelSettings,
     forced_ct_keys,
     merge_chat_template_request_kwargs,
+    model_id_candidates,
     specprefill_draft,
 )
 from .models.decision import DecisionContextLengthError, DecisionRequestError
@@ -1501,8 +1504,7 @@ def _wake_process_memory_enforcer(*, active: bool = False) -> None:
 async def get_engine(
     model_id: str | None = None,
     engine_type: EngineType = EngineType.LLM,
-    _lease: bool = False,
-    _leased_out: list | None = None,
+    _lease: "_LLMEngineLease | None" = None,
     _allow_embedding: bool = False,
 ) -> Union[BaseEngine, EmbeddingEngine, RerankerEngine, DecisionEngine]:
     """
@@ -1515,13 +1517,8 @@ async def get_engine(
         model_id: Model ID to get engine for, or None for default (LLM only)
         engine_type: Type of engine to retrieve (LLM, EMBEDDING, RERANKER, or
             DECISION)
-        _lease: When True, take an atomic in-use lease on the engine that the
-            pool actually loaded (eviction-proof until released). The caller
-            MUST release exactly one lease per successful leased call.
-        _leased_out: When _lease is True, the EXACT pool model_id that was
-            leased is appended to this list. Release using that id (not the
-            request model) so the lease/release ids always match even when the
-            pool falls back to the default model.
+        _lease: Hold the physical engine until the caller releases the lease.
+            The handle also records the selected adapter for generation.
         _allow_embedding: With EngineType.LLM, also accept an EmbeddingEngine
             (for /tokenize and /detokenize). Model resolution stays LLM.
 
@@ -1553,38 +1550,41 @@ async def get_engine(
     # mutating the base model's persisted settings.
     requested_model_id = model_id
     runtime_settings = None
+    adapter = None
     sm = _server_state.settings_manager
+    runtime = None
     if (
         engine_type == EngineType.LLM
         and sm is not None
         and hasattr(sm, "get_exposed_profile_runtime_settings_for_request")
     ):
-        runtime = sm.get_exposed_profile_runtime_settings_for_request(
-            requested_model_id
-        )
-        if runtime is not None:
-            model_id, runtime_settings = runtime
-        else:
-            model_id = _pool_resolve_model_id(
-                pool, model_id, sm, get_claude_tier_aliases()
-            )
+        try:
+            runtime = sm.get_exposed_profile_runtime_settings_for_request(model_id)
+        except InvalidLoRASettingsError as exc:
+            raise HTTPException(
+                status_code=409, detail=f"Invalid profile '{model_id}': {exc}"
+            ) from exc
+    if runtime is not None:
+        model_id, runtime_settings = runtime
+    elif engine_type == EngineType.LLM:
+        model_id, adapter = _resolve_llm_route(pool, model_id)
     else:
         model_id = _pool_resolve_model_id(pool, model_id, sm, get_claude_tier_aliases())
     _wake_process_memory_enforcer(active=True)
 
     # Only thread optional kwargs through when they are needed, so the common
     # path keeps the original pool.get_engine(model_id) call shape.
-    _lease_kwargs = {"_lease": True} if _lease else {}
+    _lease_kwargs = {"_lease": True} if _lease is not None else {}
     if runtime_settings is not None:
         _lease_kwargs["runtime_settings"] = runtime_settings
     try:
         engine = await pool.get_engine(model_id, **_lease_kwargs)
-        if _lease and _leased_out is not None:
-            _leased_out.append(model_id)
     except ModelNotFoundError as e:
-        # Fallback to default model if enabled (LLM only)
+        # A misspelled selector must never run against an unrelated default.
         if (
             engine_type == EngineType.LLM
+            and requested_model_id != _server_state.default_model
+            and ":" not in requested_model_id
             and _server_state.global_settings
             and _server_state.global_settings.model.model_fallback
             and _server_state.default_model
@@ -1593,17 +1593,12 @@ async def get_engine(
                 f"Model '{model_id}' not found, falling back to "
                 f"default model '{_server_state.default_model}'"
             )
-            try:
-                _wake_process_memory_enforcer(active=True)
-                _fallback_kwargs = {"_lease": True} if _lease else {}
-                fb_engine = await pool.get_engine(
-                    _server_state.default_model, **_fallback_kwargs
-                )
-                if _lease and _leased_out is not None:
-                    _leased_out.append(_server_state.default_model)
-                return fb_engine
-            except Exception:
-                pass  # Fall through to original 404
+            engine = await get_engine(
+                None, engine_type, _lease=_lease, _allow_embedding=_allow_embedding
+            )
+            if _lease is not None:
+                _lease.fallback_model_id = _lease.model_id
+            return engine
 
         # Show aliases instead of directory names for user-friendly display
         available = e.available_models
@@ -1673,11 +1668,22 @@ async def get_engine(
                         f"{_endpoint_hint}"
                     ),
                 )
+            # Distributed and Transformers subclasses bypass the local scheduler.
+            if adapter is not None and type(engine) is not BatchedEngine:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Model '{model_id}' does not support named LoRA adapters.",
+                )
     except BaseException:
-        if _lease and _leased_out:
-            await pool.release_engine(_leased_out.pop())
+        if _lease is not None:
+            await pool.release_engine(model_id)
         raise
 
+    if _lease is not None:
+        _lease.model_id = model_id
+        _lease.adapter = adapter
+        _lease.profile_id = requested_model_id if runtime is not None else None
+        _lease.pool = pool
     return engine
 
 
@@ -1731,6 +1737,14 @@ class _LLMEngineLease:
     model_id: str | None = None
     released: bool = False
     gpu_power_w: int | None = None
+    adapter: str | None = None
+    profile_id: str | None = None
+    fallback_model_id: str | None = None
+    pool: EnginePool | None = None
+
+    def settings_id(self, requested_model: str | None) -> str | None:
+        """Use the leased base settings for adapters and retain profile overrides."""
+        return self.profile_id or self.model_id or requested_model
 
     def limit_gpu_power(self, watts: int | None) -> None:
         limiter = _server_state.gpu_power_limiter
@@ -1749,7 +1763,7 @@ class _LLMEngineLease:
                 limiter.release(self.gpu_power_w)
         finally:
             if self.model_id is not None:
-                await get_engine_pool().release_engine(self.model_id)
+                await (self.pool or get_engine_pool()).release_engine(self.model_id)
 
     def abort_requested(self) -> bool:
         return self.abort_reason() is not None
@@ -1757,7 +1771,7 @@ class _LLMEngineLease:
     def abort_reason(self) -> str | None:
         if self.model_id is None or self.released:
             return None
-        pool = _server_state.engine_pool
+        pool = self.pool or _server_state.engine_pool
         if pool is None:
             return None
         get_reason = getattr(pool, "get_abort_requested_reason", None)
@@ -1787,16 +1801,60 @@ async def _raise_if_llm_lease_abort_requested(lease: _LLMEngineLease) -> None:
         )
 
 
-async def _release_after_stream(
-    generator: AsyncIterator[str],
-    lease: _LLMEngineLease,
-) -> AsyncIterator[str]:
-    try:
-        await _raise_if_llm_lease_abort_requested(lease)
-        async for chunk in generator:
-            yield chunk
-    finally:
-        await lease.release()
+async def _cancel_pending_generation(task: asyncio.Future) -> None:
+    if not task.done():
+        task.cancel()
+        with anyio.CancelScope(shield=True):
+            with suppress(asyncio.CancelledError, StopAsyncIteration):
+                await task
+
+
+class _InferenceStreamingResponse(StreamingResponse):
+    def __init__(
+        self,
+        content: AsyncIterator[str],
+        *,
+        lease: _LLMEngineLease | None,
+        task: asyncio.Future | None = None,
+        media_type: str = "text/event-stream",
+        headers: dict[str, str] | None = None,
+    ):
+        self._lease = lease
+        self._task = task
+        self._started = False
+        super().__init__(self._stream(content), media_type=media_type, headers=headers)
+
+    async def _release(self) -> None:
+        try:
+            if self._task is not None:
+                await _cancel_pending_generation(self._task)
+        finally:
+            if self._lease is not None:
+                await self._lease.release()
+
+    async def _stream(self, content: AsyncIterator[str]) -> AsyncIterator[str]:
+        self._started = True
+        try:
+            if self._lease is not None:
+                await _raise_if_llm_lease_abort_requested(self._lease)
+            async for chunk in content:
+                yield chunk
+        finally:
+            try:
+                with anyio.CancelScope(shield=True):
+                    await _aclose_async_iterator(content)
+            finally:
+                await self._release()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Starlette sends headers before iteration. Closing an unstarted
+            # async generator cannot run its finally block.
+            await _aclose_async_iterator(self.body_iterator)
+            if not self._started:
+                await self._release()
 
 
 async def get_engine_for_model(
@@ -1820,20 +1878,9 @@ async def get_engine_for_model(
     Raises:
         HTTPException: If model not found or memory error
     """
-    if lease is None:
-        return await get_engine(model, EngineType.LLM, _allow_embedding=allow_embedding)
-
-    leased: list[str] = []
-    engine = await get_engine(
-        model,
-        EngineType.LLM,
-        _lease=True,
-        _leased_out=leased,
-        _allow_embedding=allow_embedding,
+    return await get_engine(
+        model, EngineType.LLM, _lease=lease, _allow_embedding=allow_embedding
     )
-    if leased:
-        lease.model_id = leased[0]
-    return engine
 
 
 def _serving_model_id(
@@ -1842,15 +1889,6 @@ def _serving_model_id(
 ) -> str | None:
     """Return the exact pool model selected for an LLM request."""
     return lease.model_id or resolve_model_id(requested_model) or requested_model
-
-
-def _serving_attribution(
-    resolved_model: str | None,
-    requested_model: str | None,
-) -> str | None:
-    if resolved_model == resolve_model_id(requested_model):
-        return None
-    return resolved_model
 
 
 async def get_embedding_engine(model: str) -> EmbeddingEngine:
@@ -1898,15 +1936,12 @@ async def acquire_embedding_engine(model: str):
     lease on the EXACT pool model_id the pool loaded (handles default-model
     fallback) in finally.
     """
-    leased: list = []
-    engine = await get_engine(
-        model, EngineType.EMBEDDING, _lease=True, _leased_out=leased
-    )
+    lease = _LLMEngineLease()
+    engine = await get_engine(model, EngineType.EMBEDDING, _lease=lease)
     try:
         yield engine
     finally:
-        if leased:
-            await get_engine_pool().release_engine(leased[0])
+        await lease.release()
 
 
 @asynccontextmanager
@@ -1915,15 +1950,12 @@ async def acquire_reranker_engine(model: str):
 
     See acquire_embedding_engine for the lease/release contract.
     """
-    leased: list = []
-    engine = await get_engine(
-        model, EngineType.RERANKER, _lease=True, _leased_out=leased
-    )
+    lease = _LLMEngineLease()
+    engine = await get_engine(model, EngineType.RERANKER, _lease=lease)
     try:
         yield engine
     finally:
-        if leased:
-            await get_engine_pool().release_engine(leased[0])
+        await lease.release()
 
 
 async def get_decision_engine(model: str, lease: _LLMEngineLease) -> DecisionEngine:
@@ -1931,12 +1963,7 @@ async def get_decision_engine(model: str, lease: _LLMEngineLease) -> DecisionEng
 
     See get_engine for errors.
     """
-    leased: list[str] = []
-    engine = await get_engine(
-        model, EngineType.DECISION, _lease=True, _leased_out=leased
-    )
-    if leased:
-        lease.model_id = leased[0]
+    engine = await get_engine(model, EngineType.DECISION, _lease=lease)
     lease.limit_gpu_power(_resolve_gpu_power_limit(None, model))
     return engine
 
@@ -2279,9 +2306,28 @@ def _pool_resolve_model_id(
     """Resolve via the pool, threading Claude tier aliases when present."""
     if not tier_aliases:
         return pool.resolve_model_id(model_id, settings_manager)
-    return pool.resolve_model_id(
-        model_id, settings_manager, claude_tier_aliases=tier_aliases
-    )
+    try:
+        return pool.resolve_model_id(
+            model_id, settings_manager, claude_tier_aliases=tier_aliases
+        )
+    except ModelNotFoundError as exc:
+        raise HTTPException(
+            status_code=404, detail=f"Model not found: {model_id}"
+        ) from exc
+
+
+def _resolve_llm_route(pool: EnginePool, model_id: str) -> tuple[str, str | None]:
+    settings = _server_state.settings_manager
+    tiers = get_claude_tier_aliases()
+    if ":" not in model_id or settings is None:
+        return _pool_resolve_model_id(pool, model_id, settings, tiers), None
+
+    try:
+        return pool.resolve_adapter_variant(model_id, settings, tiers)
+    except ModelNotFoundError as exc:
+        raise HTTPException(
+            status_code=404, detail=f"Model not found: {model_id}"
+        ) from exc
 
 
 def resolve_model_id(model_id: str | None) -> str | None:
@@ -2294,9 +2340,8 @@ def resolve_model_id(model_id: str | None) -> str | None:
     pool = _server_state.engine_pool
     if pool is None:
         return model_id
-    return _pool_resolve_model_id(
-        pool, model_id, _server_state.settings_manager, get_claude_tier_aliases()
-    )
+    resolved, _ = _resolve_llm_route(pool, model_id)
+    return resolved
 
 
 async def _ensure_tokenizer_for_system_probe(
@@ -3368,9 +3413,9 @@ async def _with_json_keepalive(
     task = asyncio.ensure_future(coro_or_task)
     keepalive_elapsed = 0.0
 
-    yield " "
-
     try:
+        yield " "
+
         while not task.done():
             done, _ = await asyncio.wait({task}, timeout=disconnect_poll)
             if done:
@@ -3382,11 +3427,6 @@ async def _with_json_keepalive(
                         logger.info(
                             "Client disconnected during non-streaming response, cancelling"
                         )
-                        task.cancel()
-                        try:
-                            await task
-                        except (asyncio.CancelledError, StopAsyncIteration):
-                            pass
                         return
                 except Exception:
                     pass
@@ -3427,14 +3467,7 @@ async def _with_json_keepalive(
         if result is not None:
             yield result
     finally:
-        if not task.done():
-            task.cancel()
-            # Same shielded drain as _with_sse_keepalive.
-            with anyio.CancelScope(shield=True):
-                try:
-                    await task
-                except (asyncio.CancelledError, StopAsyncIteration):
-                    pass
+        await _cancel_pending_generation(task)
 
 
 async def _json_response_or_keepalive(
@@ -3491,10 +3524,13 @@ async def _json_response_or_keepalive(
             )
         return Response(content=result, media_type=media_type, headers=headers)
 
-    generator = _with_json_keepalive(http_request, task)
-    if lease is not None:
-        generator = _release_after_stream(generator, lease)
-    return StreamingResponse(generator, media_type=media_type, headers=headers)
+    return _InferenceStreamingResponse(
+        _with_json_keepalive(http_request, task),
+        lease=lease,
+        task=task,
+        media_type=media_type,
+        headers=headers,
+    )
 
 
 @app.get("/health")
@@ -3951,13 +3987,21 @@ async def _list_visible_models() -> list[ModelInfo]:
                         referenced_drafts.add(ref)
 
         excluded_model_ids: set[str] = set()
+        variants: list[tuple[ModelInfo, str]] = []
+        profile_ids = (
+            settings_manager.get_exposed_profile_model_ids()
+            if settings_manager
+            else set()
+        )
         for m in status["models"]:
             model_id = m["id"]
             display_id = model_id
             ms = None
             if settings_manager:
                 ms = settings_manager.get_settings(model_id)
-                if ms.model_alias:
+                if ms.model_alias and profile_ids.isdisjoint(
+                    model_id_candidates(ms.model_alias)
+                ):
                     display_id = ms.model_alias
             # Per-model hide: user-selected, always applied.
             is_hidden = ms is not None and ms.is_hidden
@@ -3979,14 +4023,25 @@ async def _list_visible_models() -> list[ModelInfo]:
                 continue
             if ms is not None and ms.is_favorite:
                 favorite_ids.add(display_id)
-            models.append(
-                ModelInfo(
-                    id=display_id,
-                    owned_by="omlx",
-                    model_type=m.get("model_type"),
-                    max_model_len=get_max_context_window(model_id),
-                )
+            base = ModelInfo(
+                id=display_id,
+                owned_by="omlx",
+                model_type=m.get("model_type"),
+                max_model_len=get_max_context_window(model_id),
             )
+            models.append(base)
+            if (
+                m.get("engine_type") == "batched"
+                and not m.get("distributed")
+                and not m.get("external_engine")
+                and m.get("model_format") != "gguf"
+                and ms is not None
+                and not ms.external_engine
+            ):
+                for name in ms.lora_adapters or {}:
+                    if name != "default" and name.strip() and ":" not in name:
+                        variants.append((base, name))
+
         # Both sets are needed by the exposed-profile and Claude tier-alias
         # blocks below, and the latter runs with or without a settings manager,
         # so they are built here rather than inside the settings guard.
@@ -4020,12 +4075,14 @@ async def _list_visible_models() -> list[ModelInfo]:
         # value to pool.get_engine, which only accepts physical model IDs, so
         # a stale or aliased tier would list a slot no request can serve.
         tier_aliases = get_claude_tier_aliases()
+        custom_aliases = set()
+        if settings_manager and (tier_aliases or variants):
+            custom_aliases = {
+                saved.model_alias
+                for saved in settings_manager.get_all_settings().values()
+                if saved.model_alias
+            }
         if tier_aliases:
-            custom_aliases = set()
-            if settings_manager:
-                for _ms in settings_manager.get_all_settings().values():
-                    if _ms.model_alias:
-                        custom_aliases.add(_ms.model_alias)
             created_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             for slot_id, tier_model in tier_aliases.items():
                 if (
@@ -4065,6 +4122,22 @@ async def _list_visible_models() -> list[ModelInfo]:
                     )
                 )
                 existing_ids.add(slot_id)
+
+        if variants:
+            # Hidden models still resolve. Only complete routes can shadow a
+            # provider-prefixed adapter, not an adapter on another base.
+            reserved = physical_ids | custom_aliases | existing_ids | profile_ids
+            reserved_keys = {name.casefold() for name in reserved}
+            listed_variants = set()
+            for base, name in variants:
+                variant_id = f"{base.id}:{name}"
+                if variant_id.casefold() in listed_variants or any(
+                    candidate.casefold() in reserved_keys
+                    for candidate in model_id_candidates(variant_id)
+                ):
+                    continue
+                models.append(base.model_copy(update={"id": variant_id}))
+                listed_variants.add(variant_id.casefold())
 
     if _markitdown_is_visible() and not any(
         m.id == MARKITDOWN_MODEL_ID for m in models
@@ -4685,13 +4758,16 @@ async def _chat_model_decisions(
 ):
     """Lease the chat model and return the readout runner for ``request``."""
     engine = await get_engine_for_model(request.model, lease=lease)
-    lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
+    settings_id = lease.settings_id(request.model)
+    lease.limit_gpu_power(_resolve_gpu_power_limit(request, settings_id))
     multimodal = isinstance(engine, VLMBatchedEngine) or getattr(
         engine, "supports_multimodal_fallback", False
     )
     chat_kwargs = _specprefill_kwargs(
-        engine, request.model, _serving_model_id(lease, request.model)
+        engine, settings_id, _serving_model_id(lease, request.model)
     )
+    if lease.adapter is not None:
+        chat_kwargs["adapter"] = lease.adapter
 
     def _prepare_readout(messages):
         try:
@@ -4707,7 +4783,7 @@ async def _chat_model_decisions(
                     status_code=400, detail=f"Chat template error: {e}"
                 ) from e
             raise
-        validate_context_window(num_prompt_tokens, request.model)
+        validate_context_window(num_prompt_tokens, settings_id)
         if prepared is None:
             return chat_kwargs
         return {**chat_kwargs, "_prepared_prompt": prepared}
@@ -4798,7 +4874,8 @@ async def create_completion(
         engine = await get_engine_for_model(request.model, lease=lease)
         model_load_duration = time.perf_counter() - load_start
         logit_bias_kwargs = _parse_logit_bias(request, engine)
-        lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
+        settings_id = lease.settings_id(request.model)
+        lease.limit_gpu_power(_resolve_gpu_power_limit(request, settings_id))
         resolved_model = _serving_model_id(lease, request.model)
 
         # Handle single prompt or list of prompts
@@ -4811,7 +4888,7 @@ async def create_completion(
         for prompt in prompts:
             prompt_token_ids = list(engine.tokenizer.encode(prompt))
             prompt_token_ids_by_prompt.append(prompt_token_ids)
-            validate_context_window(len(prompt_token_ids), request.model)
+            validate_context_window(len(prompt_token_ids), settings_id)
 
         # Pre-flight prefill memory guard — see create_chat_completion for
         # the reason this must precede any StreamingResponse return.
@@ -4835,33 +4912,32 @@ async def create_completion(
             keepalive = _resolve_keepalive("openai_completion")
             if keepalive == _KEEPALIVE_COMPLETION_CHUNK:
                 keepalive = _completion_keepalive_chunk(response_id, request.model)
-            return StreamingResponse(
-                _release_after_stream(
-                    _with_request_disconnect_abort(
-                        _with_sse_keepalive(
-                            stream_completion(
-                                engine,
-                                prompts[0],
-                                request,
-                                model_load_duration=model_load_duration,
-                                prompt_token_ids=prompt_token_ids_by_prompt[0],
-                                resolved_model=resolved_model,
-                                response_id=response_id,
-                                inference_request_id=inference_request_id,
-                                skip_cache_store=bool(_cache_store_kwargs(http_request)),
-                                compiled_grammar=compiled_grammar,
-                                logit_bias=logit_bias_kwargs.get("logit_bias"),
-                            ),
-                            http_request=http_request,
-                            keepalive_chunk=keepalive,
+            return _InferenceStreamingResponse(
+                _with_request_disconnect_abort(
+                    _with_sse_keepalive(
+                        stream_completion(
+                            engine,
+                            prompts[0],
+                            request,
+                            model_load_duration=model_load_duration,
+                            prompt_token_ids=prompt_token_ids_by_prompt[0],
+                            resolved_model=resolved_model,
+                            response_id=response_id,
+                            inference_request_id=inference_request_id,
+                            adapter=lease.adapter,
+                            settings_id=settings_id,
+                            skip_cache_store=bool(_cache_store_kwargs(http_request)),
+                            compiled_grammar=compiled_grammar,
+                            logit_bias=logit_bias_kwargs.get("logit_bias"),
                         ),
-                        http_request,
-                        engine,
-                        inference_request_id,
+                        http_request=http_request,
+                        keepalive_chunk=keepalive,
                     ),
-                    lease,
+                    http_request,
+                    engine,
+                    inference_request_id,
                 ),
-                media_type="text/event-stream",
+                lease=lease,
                 headers={
                     "X-Accel-Buffering": "no",
                     "Cache-Control": "no-cache",
@@ -4892,7 +4968,7 @@ async def create_completion(
             ) = get_sampling_params(
                 request.temperature,
                 request.top_p,
-                request.model,
+                settings_id,
                 req_top_k=getattr(request, "top_k", None),
                 req_repetition_penalty=getattr(request, "repetition_penalty", None),
                 req_min_p=getattr(request, "min_p", None),
@@ -4904,12 +4980,14 @@ async def create_completion(
             )
 
             gen_kwargs = {}
-            thinking_budget = _resolve_thinking_budget(request, request.model)
+            thinking_budget = _resolve_thinking_budget(request, settings_id)
             if thinking_budget is not None:
                 gen_kwargs["thinking_budget"] = thinking_budget
             # A list prompt runs one engine request per prompt, so no single id.
             if len(prompts) == 1:
                 gen_kwargs["_request_id"] = inference_request_id
+            if lease.adapter is not None:
+                gen_kwargs["adapter"] = lease.adapter
             # Widen the repetition-penalty look-back window when the client
             # asks for it (mlx-lm default window is 20 tokens).
             repetition_context_size = getattr(
@@ -4923,9 +5001,7 @@ async def create_completion(
                 gen_kwargs["compiled_grammar"] = compiled_grammar
             gen_kwargs.update(logit_bias_kwargs)
             gen_kwargs.update(_cache_store_kwargs(http_request))
-            gen_kwargs.update(
-                _specprefill_kwargs(engine, request.model, resolved_model)
-            )
+            gen_kwargs.update(_specprefill_kwargs(engine, settings_id, resolved_model))
 
             # First prompt's first-token timestamp only: later prompts start
             # after earlier generations, so their first_token_at would count
@@ -5022,7 +5098,7 @@ async def create_completion(
         completion_headers = None
         if len(prompts) == 1:
             completion_headers = {_REQUEST_ID_HEADER: inference_request_id}
-            serving_attribution = _serving_attribution(resolved_model, request.model)
+            serving_attribution = lease.fallback_model_id
             if serving_attribution:
                 completion_headers["x-omlx-serving-model"] = serving_attribution
         return await _json_response_or_keepalive(
@@ -5037,7 +5113,7 @@ async def create_completion(
 
 
 def _merge_chat_template_kwargs(
-    request: ChatCompletionRequest, ms
+    request: ChatCompletionRequest, ms, settings_id: str | None
 ) -> tuple[dict, int | None]:
     """Return the merged chat template kwargs and the thinking budget."""
     merged_ct_kwargs = merge_chat_template_request_kwargs(
@@ -5053,7 +5129,7 @@ def _merge_chat_template_kwargs(
     # templates (e.g. Gemma 4) explicitly suppress thinking unless this
     # kwarg is True.  Set it before grammar compilation, which reads the
     # thinking state to build the reasoning phase.
-    thinking_budget = _resolve_thinking_budget(request, request.model)
+    thinking_budget = _resolve_thinking_budget(request, settings_id)
     if (
         thinking_budget is not None
         and thinking_budget > 0
@@ -5269,22 +5345,25 @@ async def create_chat_completion(
         load_start = time.perf_counter()
         engine = await get_engine_for_model(request.model, lease=lease)
         model_load_duration = time.perf_counter() - load_start
-        lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
+        settings_id = lease.settings_id(request.model)
+        lease.limit_gpu_power(_resolve_gpu_power_limit(request, settings_id))
 
         # Use the exact model selected by the pool, including fallback.
         resolved_model = _serving_model_id(lease, request.model)
-        serving_attribution = _serving_attribution(resolved_model, request.model)
+        serving_attribution = lease.fallback_model_id
 
         # Get per-model settings
         max_tool_result_tokens = None
         reasoning_parser = None
         settings_guided_grammar = None
-        ms = get_model_settings_for_request(request.model)
+        ms = get_model_settings_for_request(settings_id)
         if ms:
             max_tool_result_tokens = ms.max_tool_result_tokens
             reasoning_parser = ms.reasoning_parser
             settings_guided_grammar = _settings_guided_grammar(ms)
-        merged_ct_kwargs, thinking_budget = _merge_chat_template_kwargs(request, ms)
+        merged_ct_kwargs, thinking_budget = _merge_chat_template_kwargs(
+            request, ms, settings_id
+        )
 
         chat_messages = _extract_chat_messages(
             request, engine, resolved_model, max_tool_result_tokens
@@ -5387,7 +5466,7 @@ async def create_chat_completion(
             if _is_chat_template_error(e):
                 raise HTTPException(status_code=400, detail=f"Chat template error: {e}")
             raise
-        validate_context_window(num_prompt_tokens, request.model)
+        validate_context_window(num_prompt_tokens, settings_id)
 
         # Prepare kwargs
         (
@@ -5404,7 +5483,7 @@ async def create_chat_completion(
         ) = get_sampling_params(
             request.temperature,
             request.top_p,
-            request.model,
+            settings_id,
             req_top_k=getattr(request, "top_k", None),
             req_repetition_penalty=getattr(request, "repetition_penalty", None),
             req_min_p=getattr(request, "min_p", None),
@@ -5426,6 +5505,8 @@ async def create_chat_completion(
             "xtc_probability": xtc_probability,
             "xtc_threshold": xtc_threshold,
         }
+        if lease.adapter is not None:
+            chat_kwargs["adapter"] = lease.adapter
 
         # Widen the repetition-penalty look-back window when the client
         # asks for it (mlx-lm default window is 20 tokens).
@@ -5438,7 +5519,7 @@ async def create_chat_completion(
         chat_kwargs.update(_ignore_eos_kwargs(request))
         chat_kwargs.update(logit_bias_kwargs)
         chat_kwargs.update(_cache_store_kwargs(http_request))
-        chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
+        chat_kwargs.update(_specprefill_kwargs(engine, settings_id, resolved_model))
 
         # Add seed for reproducible generation (best-effort)
         if request.seed is not None:
@@ -5532,29 +5613,26 @@ async def create_chat_completion(
                 sse_headers["x-omlx-serving-model"] = serving_attribution
             if response_format_warning:
                 sse_headers["Warning"] = response_format_warning
-            return StreamingResponse(
-                _release_after_stream(
-                    _with_request_disconnect_abort(
-                        _with_sse_keepalive(
-                            stream_chat_completion(
-                                engine,
-                                messages,
-                                request,
-                                model_load_duration=model_load_duration,
-                                resolved_model=resolved_model,
-                                response_id=response_id,
-                                **chat_kwargs,
-                            ),
-                            http_request=http_request,
-                            keepalive_chunk=keepalive,
+            return _InferenceStreamingResponse(
+                _with_request_disconnect_abort(
+                    _with_sse_keepalive(
+                        stream_chat_completion(
+                            engine,
+                            messages,
+                            request,
+                            model_load_duration=model_load_duration,
+                            resolved_model=resolved_model,
+                            response_id=response_id,
+                            **chat_kwargs,
                         ),
-                        http_request,
-                        engine,
-                        inference_request_id,
+                        http_request=http_request,
+                        keepalive_chunk=keepalive,
                     ),
-                    lease,
+                    http_request,
+                    engine,
+                    inference_request_id,
                 ),
-                media_type="text/event-stream",
+                lease=lease,
                 headers=sse_headers,
             )
 
@@ -6374,8 +6452,11 @@ async def stream_completion(
     skip_cache_store: bool = False,
     compiled_grammar=None,
     logit_bias: dict[int, float] | None = None,
+    adapter: str | None = None,
+    settings_id: str | None = None,
 ) -> AsyncIterator[str]:
     """Stream completion response."""
+    settings_id = settings_id or request.model
     response_id = response_id or f"cmpl-{uuid.uuid4().hex[:8]}"
     start_time = time.perf_counter()
     first_token_time = None
@@ -6401,7 +6482,7 @@ async def stream_completion(
     ) = get_sampling_params(
         request.temperature,
         request.top_p,
-        request.model,
+        settings_id,
         req_top_k=getattr(request, "top_k", None),
         req_repetition_penalty=getattr(request, "repetition_penalty", None),
         req_min_p=getattr(request, "min_p", None),
@@ -6412,7 +6493,9 @@ async def stream_completion(
         req_xtc_threshold=getattr(request, "xtc_threshold", None),
     )
     gen_kwargs = {}
-    thinking_budget = _resolve_thinking_budget(request, request.model)
+    if adapter is not None:
+        gen_kwargs["adapter"] = adapter
+    thinking_budget = _resolve_thinking_budget(request, settings_id)
     if thinking_budget is not None:
         gen_kwargs["thinking_budget"] = thinking_budget
     if inference_request_id is not None:
@@ -6437,7 +6520,7 @@ async def stream_completion(
     if skip_cache_store:
         gen_kwargs["skip_cache_store"] = True
     gen_kwargs.update(
-        _specprefill_kwargs(engine, request.model, resolved_model or request.model)
+        _specprefill_kwargs(engine, settings_id, resolved_model or request.model)
     )
     outputs = engine.stream_generate(
         prompt=prompt,
@@ -8121,6 +8204,7 @@ async def _prepare_anthropic_prompt(
     request: AnthropicMessagesRequest,
     engine: BaseEngine,
     resolved_model: str | None,
+    settings_id: str | None,
 ) -> _AnthropicPrompt:
     """Build the messages, tools and template kwargs /v1/messages renders.
 
@@ -8128,7 +8212,7 @@ async def _prepare_anthropic_prompt(
     prompt generation would see.
     """
     max_tool_result_tokens = None
-    ms = get_model_settings_for_request(request.model)
+    ms = get_model_settings_for_request(settings_id)
     if ms:
         max_tool_result_tokens = ms.max_tool_result_tokens
     effort = request.output_config.effort if request.output_config else None
@@ -8218,7 +8302,7 @@ async def _prepare_anthropic_prompt(
     # Auto-set enable_thinking in chat template kwargs when a positive thinking
     # budget is active but enable_thinking was not already set (e.g. via
     # the Anthropic thinking.type field above or model settings).
-    thinking_budget = _resolve_thinking_budget(request, request.model)
+    thinking_budget = _resolve_thinking_budget(request, settings_id)
     if (
         thinking_budget is not None
         and thinking_budget > 0
@@ -8346,12 +8430,15 @@ async def create_anthropic_message(
     lease = _LLMEngineLease()
     try:
         engine = await get_engine_for_model(request.model, lease=lease)
-        lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
+        settings_id = lease.settings_id(request.model)
+        lease.limit_gpu_power(_resolve_gpu_power_limit(request, settings_id))
 
         # Use the exact model selected by the pool, including fallback.
         resolved_model = _serving_model_id(lease, request.model)
 
-        prompt = await _prepare_anthropic_prompt(request, engine, resolved_model)
+        prompt = await _prepare_anthropic_prompt(
+            request, engine, resolved_model, settings_id
+        )
         messages = prompt.messages
         internal_tools = prompt.tools
         merged_ct_kwargs = prompt.chat_template_kwargs
@@ -8372,7 +8459,7 @@ async def create_anthropic_message(
         ) = get_sampling_params(
             request.temperature,
             request.top_p,
-            request.model,
+            settings_id,
             req_top_k=getattr(request, "top_k", None),
             req_repetition_penalty=getattr(request, "repetition_penalty", None),
             req_max_tokens=request.max_tokens,
@@ -8390,6 +8477,8 @@ async def create_anthropic_message(
             "xtc_probability": xtc_probability,
             "xtc_threshold": xtc_threshold,
         }
+        if lease.adapter is not None:
+            chat_kwargs["adapter"] = lease.adapter
 
         # Widen the repetition-penalty look-back window when the client
         # asks for it (mlx-lm default window is 20 tokens).
@@ -8423,13 +8512,13 @@ async def create_anthropic_message(
             chat_template_kwargs=merged_ct_kwargs,
         )
         chat_kwargs.update(_cache_store_kwargs(http_request))
-        chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
+        chat_kwargs.update(_specprefill_kwargs(engine, settings_id, resolved_model))
 
         # Validate context window before sending to model
         num_prompt_tokens, prepared_prompt = await _prepare_prompt_off_loop(
             engine, _count_anthropic_prompt, prompt
         )
-        validate_context_window(num_prompt_tokens, request.model)
+        validate_context_window(num_prompt_tokens, settings_id)
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt
@@ -8453,27 +8542,24 @@ async def create_anthropic_message(
         chat_kwargs["_request_id"] = inference_request_id
 
         if request.stream:
-            return StreamingResponse(
-                _release_after_stream(
-                    _with_request_disconnect_abort(
-                        _with_sse_keepalive(
-                            stream_anthropic_messages(
-                                engine,
-                                messages,
-                                request,
-                                resolved_model=resolved_model,
-                                **chat_kwargs,
-                            ),
-                            http_request=http_request,
-                            keepalive_chunk=_resolve_keepalive("anthropic"),
+            return _InferenceStreamingResponse(
+                _with_request_disconnect_abort(
+                    _with_sse_keepalive(
+                        stream_anthropic_messages(
+                            engine,
+                            messages,
+                            request,
+                            resolved_model=resolved_model,
+                            **chat_kwargs,
                         ),
-                        http_request,
-                        engine,
-                        inference_request_id,
+                        http_request=http_request,
+                        keepalive_chunk=_resolve_keepalive("anthropic"),
                     ),
-                    lease,
+                    http_request,
+                    engine,
+                    inference_request_id,
                 ),
-                media_type="text/event-stream",
+                lease=lease,
                 headers={
                     "X-Accel-Buffering": "no",
                     "Cache-Control": "no-cache",
@@ -8638,7 +8724,9 @@ async def count_anthropic_tokens(
             thinking=request.thinking,
             output_config=request.output_config,
         )
-        prompt = await _prepare_anthropic_prompt(temp_request, engine, resolved_model)
+        prompt = await _prepare_anthropic_prompt(
+            temp_request, engine, resolved_model, lease.settings_id(request.model)
+        )
         input_tokens, _ = await _prepare_prompt_off_loop(
             engine, _count_anthropic_prompt, prompt
         )
@@ -8740,16 +8828,17 @@ async def _tokenize_chat_messages(
     request: TokenizeChatRequest,
     engine: BaseEngine,
     resolved_model: str | None,
+    settings_id: str | None,
 ) -> list[int]:
     chat_request = ChatCompletionRequest(
-        model=request.model or resolved_model,
+        model=settings_id,
         messages=request.messages,
         tools=request.tools,
         chat_template_kwargs=request.chat_template_kwargs,
     )
     ms = get_model_settings_for_request(chat_request.model)
     max_tool_result_tokens = ms.max_tool_result_tokens if ms else None
-    merged_ct_kwargs, _ = _merge_chat_template_kwargs(chat_request, ms)
+    merged_ct_kwargs, _ = _merge_chat_template_kwargs(chat_request, ms, settings_id)
     chat_messages = _extract_chat_messages(
         chat_request, engine, resolved_model, max_tool_result_tokens
     )
@@ -8843,9 +8932,10 @@ async def tokenize(
             )
         else:
             tokenizer = engine.tokenizer
+            settings_id = lease.settings_id(request.model) or resolved_model
             if isinstance(request, TokenizeChatRequest):
                 token_ids = await _tokenize_chat_messages(
-                    request, engine, resolved_model
+                    request, engine, resolved_model, settings_id
                 )
                 token_strs = (
                     _token_strings(tokenizer, token_ids)
@@ -8854,7 +8944,7 @@ async def tokenize(
                 )
             else:
                 token_ids, token_strs = _encode_prompt(tokenizer, request)
-            max_model_len = get_max_context_window(request.model or resolved_model)
+            max_model_len = get_max_context_window(settings_id)
         return TokenizeResponse(
             count=len(token_ids),
             max_model_len=max_model_len,
@@ -8972,7 +9062,8 @@ async def create_response(
     try:
         engine = await get_engine_for_model(request.model, lease=lease)
         model_load_duration = time.perf_counter() - load_start
-        lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
+        settings_id = lease.settings_id(request.model)
+        lease.limit_gpu_power(_resolve_gpu_power_limit(request, settings_id))
 
         resolved_model = _serving_model_id(lease, request.model)
 
@@ -9026,7 +9117,7 @@ async def create_response(
 
         # Get per-model settings
         reasoning_parser = None
-        ms = get_model_settings_for_request(request.model)
+        ms = get_model_settings_for_request(settings_id)
         if ms:
             reasoning_parser = ms.reasoning_parser
         merged_ct_kwargs = merge_chat_template_request_kwargs(
@@ -9043,7 +9134,7 @@ async def create_response(
 
         # Auto-set enable_thinking when a positive thinking budget is active.
         # Set it before grammar compilation, which reads the thinking state.
-        thinking_budget = _resolve_thinking_budget(request, request.model)
+        thinking_budget = _resolve_thinking_budget(request, settings_id)
         if (
             thinking_budget is not None
             and thinking_budget > 0
@@ -9167,7 +9258,7 @@ async def create_response(
             ):
                 raise HTTPException(status_code=400, detail=f"Chat template error: {e}")
             raise
-        validate_context_window(num_prompt_tokens, request.model)
+        validate_context_window(num_prompt_tokens, settings_id)
 
         # Build sampling kwargs
         (
@@ -9184,7 +9275,7 @@ async def create_response(
         ) = get_sampling_params(
             request.temperature,
             request.top_p,
-            request.model,
+            settings_id,
             req_top_k=getattr(request, "top_k", None),
             req_repetition_penalty=getattr(request, "repetition_penalty", None),
             req_max_tokens=request.max_output_tokens,
@@ -9201,6 +9292,8 @@ async def create_response(
             "xtc_probability": xtc_probability,
             "xtc_threshold": xtc_threshold,
         }
+        if lease.adapter is not None:
+            chat_kwargs["adapter"] = lease.adapter
 
         # Widen the repetition-penalty look-back window when the client
         # asks for it (mlx-lm default window is 20 tokens).
@@ -9250,7 +9343,7 @@ async def create_response(
             chat_template_kwargs=merged_ct_kwargs,
         )
         chat_kwargs.update(_cache_store_kwargs(http_request))
-        chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
+        chat_kwargs.update(_specprefill_kwargs(engine, settings_id, resolved_model))
 
         # Pre-flight prefill memory guard — must precede any StreamingResponse
         # return so PrefillMemoryExceededError can be mapped to HTTP 400.
@@ -9273,35 +9366,32 @@ async def create_response(
             if response_format_warning:
                 sse_headers["Warning"] = response_format_warning
             stream_state = _ResponsesStreamState()
-            return StreamingResponse(
-                _release_after_stream(
-                    _with_request_disconnect_abort(
-                        _with_sse_keepalive(
-                            stream_responses_api(
-                                engine,
-                                messages,
-                                request,
-                                input_messages=current_input_messages,
-                                store_response=_should_store_response(request.store),
-                                model_load_duration=model_load_duration,
-                                resolved_model=resolved_model,
-                                response_format=response_format,
-                                namespace_aliases=namespace_aliases,
-                                stream_state=stream_state,
-                                **chat_kwargs,
-                            ),
-                            http_request=http_request,
-                            keepalive_chunk=_resolve_keepalive(
-                                "openai_responses", responses_state=stream_state
-                            ),
+            return _InferenceStreamingResponse(
+                _with_request_disconnect_abort(
+                    _with_sse_keepalive(
+                        stream_responses_api(
+                            engine,
+                            messages,
+                            request,
+                            input_messages=current_input_messages,
+                            store_response=_should_store_response(request.store),
+                            model_load_duration=model_load_duration,
+                            resolved_model=resolved_model,
+                            response_format=response_format,
+                            namespace_aliases=namespace_aliases,
+                            stream_state=stream_state,
+                            **chat_kwargs,
                         ),
-                        http_request,
-                        engine,
-                        inference_request_id,
+                        http_request=http_request,
+                        keepalive_chunk=_resolve_keepalive(
+                            "openai_responses", responses_state=stream_state
+                        ),
                     ),
-                    lease,
+                    http_request,
+                    engine,
+                    inference_request_id,
                 ),
-                media_type="text/event-stream",
+                lease=lease,
                 headers=sse_headers,
             )
 

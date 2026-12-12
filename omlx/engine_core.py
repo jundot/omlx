@@ -810,6 +810,7 @@ class EngineCore:
         benchmark_trace: bool = False,
         benchmark_ane_sequence_length: int = 0,
         tools: list[dict[str, Any]] | None = None,
+        adapter: str | None = None,
     ) -> str:
         """
         Add a request for processing.
@@ -841,6 +842,7 @@ class EngineCore:
             prompt=prompt,
             sampling_params=sampling_params,
             tools=tools,
+            adapter=adapter,
             images=images,
             videos=videos,
             vlm_inputs_embeds=vlm_inputs_embeds,
@@ -1319,6 +1321,7 @@ class EngineCore:
         self,
         prompts: List[Union[str, List[int]]],
         sampling_params: Optional[SamplingParams] = None,
+        adapter: str | None = None,
     ) -> List[RequestOutput]:
         """
         Generate responses synchronously for maximum throughput.
@@ -1330,25 +1333,23 @@ class EngineCore:
         Args:
             prompts: List of input prompts
             sampling_params: Generation parameters (same for all)
+            adapter: Named LoRA adapter shared by all prompts in the batch
 
         Returns:
             List of RequestOutput in same order as prompts
         """
-        import uuid as uuid_module
-
-        from .request import Request
-
         if sampling_params is None:
             sampling_params = SamplingParams()
 
         # Add all requests to scheduler
         request_ids = []
         for prompt in prompts:
-            request_id = str(uuid_module.uuid4())
+            request_id = str(uuid.uuid4())
             request = Request(
                 request_id=request_id,
                 prompt=prompt,
                 sampling_params=sampling_params,
+                adapter=adapter,
             )
             self.scheduler.add_request(request)
             request_ids.append(request_id)

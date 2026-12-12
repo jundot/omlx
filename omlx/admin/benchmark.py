@@ -28,6 +28,7 @@ from ..model_settings import (
     a8_prefill_on,
     ced_prefill_on,
     dflash_draft_quant_on,
+    configured_lora_adapters,
     oq_a8_model_supported,
 )
 from ..prefill_helper.manager import PrefillHelperManager
@@ -1400,6 +1401,10 @@ async def _run_batch_test(
         ignore_eos=True,
     )
 
+    # Batch requests bypass stream_generate, which supplies the loaded default.
+    adapter = getattr(engine, "_default_lora_adapter", None)
+    adapter_kwargs = {"adapter": adapter} if adapter is not None else {}
+
     async def _single_request(prompt: list[int]) -> dict:
         """Run a single request within the batch."""
         start = time.perf_counter()
@@ -1413,6 +1418,7 @@ async def _run_batch_test(
             prompt=prompt,
             sampling_params=sampling_params,
             skip_cache_store=True,
+            **adapter_kwargs,
         )
 
         async for output in engine_core.stream_outputs(request_id):
@@ -2160,9 +2166,8 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             request.context_profile,
             None,
         )
-        # Snapshot experimental flags at run start. Settings can change mid-run,
-        # and the produced numbers are tied to whatever was active when
-        # generation actually ran.
+        # A settings save can race the unload. Pin the same snapshot for engine
+        # construction, feature flags and upload eligibility.
         model_settings = None
         entry = engine_pool.get_entry(request.model_id)
         model_type = (
@@ -2170,8 +2175,8 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
         )
         sm = getattr(engine_pool, "_settings_manager", None)
         if sm is not None:
+            model_settings = sm.get_settings(request.model_id)
             try:
-                model_settings = sm.get_settings(request.model_id)
                 run.experimental_features.extend(
                     _detect_experimental_features(model_settings)
                 )
@@ -2185,7 +2190,8 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
                     f"Benchmark: failed to read experimental flags for "
                     f"{request.model_id}: {e}"
                 )
-        lora_adapter = getattr(model_settings, "lora_adapter", None)
+        # Even a bare request shares the loaded adapter set's memory footprint.
+        has_lora = bool(configured_lora_adapters(model_settings))
 
         # Phase 1: Unload all loaded models
         loaded_ids = engine_pool.get_loaded_model_ids()
@@ -2237,7 +2243,7 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
         )
         # Splash fixes its context window at launch and rejects longer
         # requests, so grow a saved window that this run outgrows.
-        runtime_settings = None
+        runtime_settings = model_settings
         saved_window = getattr(model_settings, "max_context_window", None)
         if saved_window and engine_pool.external_engine_id(
             request.model_id, model_settings
@@ -2667,9 +2673,8 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             )
             return
 
-        if lora_adapter:
-            # The leaderboard files results under the base checkpoint, which
-            # an adapter run does not measure.
+        if has_lora:
+            # The leaderboard attributes every result to the base checkpoint.
             run.upload_state["phase"] = "skipped"
             run.upload_state["skipped_reason"] = "lora_adapter"
             await _send_event(

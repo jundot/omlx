@@ -134,9 +134,9 @@
                                                     <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
                                                           :title="window.t('settings.models.table.gguf_tooltip')">GGUF</span>
                                                 </template>
-                                                <template x-if="managerModelInfo(model.name)?.settings?.lora_adapter">
+                                                <template x-if="managerModelInfo(model.name)?.settings?.lora_adapter || Object.keys(managerModelInfo(model.name)?.settings?.lora_adapters || {}).length">
                                                     <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
-                                                          :title="managerModelInfo(model.name)?.settings?.lora_adapter">LoRA</span>
+                                                          :title="Object.entries(managerModelInfo(model.name)?.settings?.lora_adapters || {default: managerModelInfo(model.name)?.settings?.lora_adapter}).map(([n]) => n).join(', ')">LoRA</span>
                                                 </template>
                                                 <button x-data="{ copied: false }" x-show="model.model_format !== 'lora'"
                                                         @click.stop="copyToClipboard(apiModelName(model.name)); copied = true; setTimeout(() => copied = false, 2000)"

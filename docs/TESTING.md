@@ -236,7 +236,17 @@ Run `python -m pytest tests/test_dflash_batched.py tests/test_mlx_lm_mtp_patch.p
 
 ### LoRA adapters
 
-Run `python -m pytest -q tests/test_lora_adapters.py tests/test_oqh.py -k "lora or adapter"` after `make kernels`, plus `tests/test_admin_model_settings.py tests/test_model_settings.py tests/test_model_discovery.py tests/test_accuracy_upload.py -k "lora or adapter"`. Tiny models check that PEFT and mlx-format adapters add the scaled update (per-module `alpha_pattern` included) on dense and quantized projections, that a refused adapter leaves the model unchanged, which PEFT options and targets are refused, and that the SSD cache numerics change with the adapter. The oQh case wraps the MLP projections of a tiny oQh Qwen3.5 checkpoint and requires the fused MLP to be released and the output to match the float twin with the same adapter. The settings cases cover the conflicting accelerators, profile merges that drop them, and a save path that checks the adapter only when it changes. Real adapters need a local checkpoint: compare each wrapped projection with the PEFT tensors read by key, then compare base and adapter logprobs through the API.
+After `make kernels`, exercise projection updates, request routing, settings and cache isolation with the following checks.
+
+```bash
+python -m pytest -q tests/test_lora_adapters.py tests/test_oqh.py
+python -m pytest -q tests/test_admin_model_settings.py tests/test_model_settings.py tests/test_model_discovery.py tests/test_accuracy_upload.py tests/test_benchmark.py tests/test_engine_pool.py tests/test_scheduler.py tests/test_v1_models_visibility.py -k "lora or adapter or variant"
+node --test apps/omlx-web/tests/lora_adapter_label_ui.test.cjs
+```
+
+Tiny models cover PEFT and MLX factors, per-module scaling, quantized projections, untied Qwen4 output heads, and changes to the SSD cache revision. A rejected adapter must leave the model unchanged. The oQh test compares the wrapped MLP to its floating-point twin after releasing the fused path.
+
+For a hardware check, record separate base and static-adapter outputs for prompts that distinguish them. Load the adapter under a non-default name, then alternate bare and named requests, including streaming, concurrent calls and cancellation. Compare each route with its own control. Check cached-token counts as well as output after a restart. Changing the adapter weights under the same name must invalidate the old prefix. A repeat on unchanged weights should reuse the new prefix.
 
 # VLM cache boundary tests
 

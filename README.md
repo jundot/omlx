@@ -221,7 +221,8 @@ Configure sampling parameters, chat template kwargs, TTL, model alias, model typ
 - **Model alias**: set a custom API-visible name. `/v1/models` returns the alias, and requests accept both the alias and directory name.
 - **Model type override**: manually set a model as LLM or VLM regardless of auto-detection.
 - **External engine**: serve the models [Splash](https://github.com/incoai/splash) supports, including GGUF files, from your model directories on Splash's Metal engine in its own process. See [docs/Splash.md](docs/Splash.md) for the supported models and Splash versions.
-- **Profiles**: save named bundles of per-model settings and switch between them from the admin panel. A profile can optionally be exposed as its own model: `/v1/models` then also lists `<model>:<profile>` (e.g. `qwen3-8b:thinking`), which serves on the same engine as the base model with the profile's settings overlaid per request — no extra memory, no reload. When the base model has an alias, the exposed ID is advertised as `<alias>:<profile>`; the directory-name form keeps working, just like for the base model.
+- **[LoRA adapters](docs/admin-api.md#lora-adapters)**: in the web admin panel, open **LoRA Adapter** for a local MLX text model, name an adapter and request it as `model:name`. Switch between loaded adapters without reloading the base model. Name an adapter `default` to use it for requests without a suffix.
+- **Profiles**: save a bundle of settings and optionally expose it as `model:profile` (for example, `qwen3-8b:thinking`). Sampling changes apply per request. Settings that change how the engine is built can trigger a reload. Profiles and adapters accept either the model alias or its directory name.
 
 <p align="center">
   <img src="docs/images/omlx_ChatTemplateKwargs.png" alt="oMLX Chat Template Kwargs" width="480">

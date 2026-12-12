@@ -8,7 +8,10 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from omlx.cluster import routes
+from omlx.cluster.planner import ModelLayout
+from omlx.cluster.registry import configure_cluster_registry
 from omlx.exceptions import ModelBusyError
+from omlx.model_settings import ModelSettings, ModelSettingsManager
 
 
 def _client() -> TestClient:
@@ -81,6 +84,17 @@ class _ReadyClusterPool:
         self.cluster_registered = False
         self.entry = SimpleNamespace(engine=None)
         self.reloads = 0
+
+    def get_status(self):
+        return {
+            "models": [
+                {
+                    "id": self.model_id,
+                    "model_path": self.model_path,
+                    "model_type": "llm",
+                }
+            ]
+        }
 
     def resolve_cluster_model_id(self, model_path):
         assert model_path == self.model_path
@@ -770,22 +784,14 @@ def test_cluster_deployment_keeps_memory_plan_when_benchmark_is_unavailable(
     assert payload["deployment"]["performance_profiles"] == []
 
 
-# reload_busy: rank telemetry still counts the failed canary, so the rollback
-# cannot unload the engine. The canary error must still reach the caller.
-@pytest.mark.parametrize("reload_busy", [False, True])
-def test_cluster_activation_rolls_back_when_canary_fails(
-    tmp_path, monkeypatch, reload_busy
-):
-    from omlx.cluster.planner import ModelLayout
-    from omlx.cluster.registry import configure_cluster_registry
-
+def _activation_case(tmp_path, monkeypatch, *, fail_canary=False, reload_busy=False):
     registry = configure_cluster_registry(tmp_path)
     model_path = tmp_path / "models" / "canary-failure"
     model_path.mkdir(parents=True)
     pool = _install_ready_pool(
         monkeypatch,
         model_path,
-        fail_canary=True,
+        fail_canary=fail_canary,
         reload_busy=reload_busy,
     )
     monkeypatch.setattr(
@@ -827,6 +833,65 @@ def test_cluster_activation_rolls_back_when_canary_fails(
         ],
     }
     body["approved_placement"] = _approval_for(body)
+    return body, pool, registry
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [ModelSettings(lora_adapter="/tone"), ModelSettings(lora_adapters={"tone": "/a"})],
+    ids=["legacy", "named"],
+)
+@pytest.mark.parametrize("reload", [False, True], ids=["activate", "reload"])
+def test_cluster_activation_preserves_local_adapter(
+    tmp_path, monkeypatch, settings, reload
+):
+    body, pool, registry = _activation_case(tmp_path, monkeypatch)
+    api = "/admin/api/cluster/deployments"
+    client = _client()
+    if reload:
+        assert client.post(api, json=body).status_code == 200
+    previous = registry.list()
+    reloads = pool.reloads
+    manager = ModelSettingsManager(tmp_path)
+    manager.set_settings(pool.model_id, settings)
+    monkeypatch.setattr(routes, "_get_settings_manager", lambda: manager)
+    local = pool.entry.engine = SimpleNamespace(runtime_failed_reason="stale")
+
+    if reload:
+        response = client.post(f"{api}/{body['deployment_id']}/load")
+    else:
+        response = client.post(api, json=body)
+
+    assert response.status_code == 409
+    assert "LoRA" in response.json()["detail"]
+    assert pool.entry.engine is local
+    assert pool.reloads == reloads
+    assert registry.list() == previous
+
+
+def test_cluster_rejection_does_not_leave_a_staged_model(tmp_path, monkeypatch):
+    body, pool, registry = _activation_case(tmp_path, monkeypatch)
+    pool.remote_only = True
+    manager = ModelSettingsManager(tmp_path)
+    manager.set_settings(pool.model_id, ModelSettings(lora_adapter="/tone"))
+    monkeypatch.setattr(routes, "_get_settings_manager", lambda: manager)
+
+    response = _client().post("/admin/api/cluster/deployments", json=body)
+
+    assert response.status_code == 409
+    assert pool.cluster_registered is False
+    assert registry.list() == ()
+
+
+# reload_busy: rank telemetry still counts the failed canary, so the rollback
+# cannot unload the engine. The canary error must still reach the caller.
+@pytest.mark.parametrize("reload_busy", [False, True])
+def test_cluster_activation_rolls_back_when_canary_fails(
+    tmp_path, monkeypatch, reload_busy
+):
+    body, pool, registry = _activation_case(
+        tmp_path, monkeypatch, fail_canary=True, reload_busy=reload_busy
+    )
     response = _client().post("/admin/api/cluster/deployments", json=body)
 
     assert response.status_code == 503

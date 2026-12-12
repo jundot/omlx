@@ -67,6 +67,27 @@ The same endpoints accept an `X-oMLX-Cache-Store: off` request header. The reque
 
 `POST /v1/models/{model_id}/load` and `/unload` do the same as the admin load and unload, and accept the main key or a sub key.
 
+#### LoRA adapters
+
+In the admin panel, open the model settings and select **LoRA Adapter**. To configure the same model through the API, send a `PUT` to `/admin/api/models/{model_id}/settings` with paths on the server. For example, to keep the base model available alongside two adapters, send this body.
+
+```json
+{
+  "lora_adapters": {
+    "code": "/models/adapters/code",
+    "notes": "/models/adapters/notes"
+  }
+}
+```
+
+After the model reloads, check `GET /v1/models` for the available IDs. For a model named `writer`, use `writer:code` or `writer:notes` in the inference request's `model` field. Requesting `writer` uses the base weights unless an adapter is named `default`. Registered adapters share one model load. Requests for different adapters can queue together, but each forward pass uses one selection.
+
+Named adapters require a local MLX text engine. A local MLX vision-language model accepts a single default adapter. Use distinct names for adapters and exposed profiles. Existing full model IDs, aliases and profiles take precedence. Select only one suffix. An unknown adapter on a known model returns 404.
+
+- Sending `lora_adapters` replaces the entire map. Send `{}` or `null` as its value to clear all assignments. Omit the field to retain the map. The legacy `lora_adapter` field edits only the default when no map is supplied.
+- `GET /admin/api/models/{model_id}/lora-adapters` returns available adapters, saved `selections` and any `settings_error`. A malformed saved map blocks inference for that model with 409. Replace the map or explicitly clear it in the panel. Unrelated edits preserve the rejected settings.
+- Throughput and accuracy results for models with configured adapters stay local, including when a bare request uses the original weights.
+
 ### Downloads and uploads
 
 | Endpoint | Description |

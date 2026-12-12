@@ -39,6 +39,9 @@ from omlx.admin.benchmark import (
     get_run,
     run_benchmark,
 )
+from omlx.engine.batched import BatchedEngine
+from omlx.model_settings import ModelSettings
+from omlx.request import RequestOutput
 
 # =============================================================================
 # BenchmarkRequest validation tests
@@ -901,6 +904,117 @@ class TestBenchmarkEngineSelection:
         assert pool.force_lm_values == [True]
         assert run.experimental_features == []
         assert run.status == "completed"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("adapters", "expected"),
+        [
+            ({"default": "a", "tone": "b"}, "default"),
+            ({"default": "a"}, "default"),
+            ({"tone": "b"}, None),
+        ],
+    )
+    async def test_warmup_single_and_batch_use_same_adapter(self, adapters, expected):
+        selected = []
+
+        class Core:
+            async def add_request(self, prompt, adapter=None, **kwargs):
+                selected.append(adapter)
+                return str(len(selected))
+
+            async def stream_outputs(self, request_id):
+                yield RequestOutput(
+                    request_id=request_id,
+                    prompt_tokens=1024,
+                    completion_tokens=1,
+                    finished=True,
+                    finish_reason="length",
+                )
+
+        settings = ModelSettings(lora_adapters=adapters)
+        engine = BatchedEngine("model", model_settings=settings)
+        engine._loaded = True
+        engine._tokenizer = _FakeBenchTokenizer()
+        engine._default_lora_adapter = "default" if settings.lora_adapter else None
+        engine._engine = Core()
+        run = _batch_run([2])
+        with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
+            await run_benchmark(run, _FakeBenchEnginePool(settings, engine))
+
+        assert run.status == "completed"
+        assert selected == [expected] * 4
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("start_with_adapter", [False, True])
+    async def test_settings_edit_during_unload_cannot_relabel_run(
+        self, start_with_adapter
+    ):
+        plain = ModelSettings()
+        adapted = ModelSettings(lora_adapters={"tone": "private"}, mtp_enabled=True)
+        initial, edited = (adapted, plain) if start_with_adapter else (plain, adapted)
+
+        class Pool(_FakeBenchEnginePool):
+            def get_loaded_model_ids(self):
+                return ["previous"]
+
+            async def _unload_engine(self, model_id):
+                if model_id == "previous":
+                    self._settings_manager.settings = edited
+
+            async def get_engine(self, model_id, force_lm=False, runtime_settings=None):
+                self.loaded = runtime_settings or self._settings_manager.get_settings(
+                    model_id
+                )
+                return self._engine
+
+        pool = Pool(initial)
+        run = BenchmarkRun(
+            bench_id="bench-snapshot",
+            request=BenchmarkRequest(model_id="model", prompt_lengths=[1024]),
+        )
+        with patch("omlx.admin.benchmark._upload_to_omlx_ai") as upload:
+            await run_benchmark(run, pool)
+
+        assert run.status == "completed"
+        assert pool.loaded.lora_adapters == initial.lora_adapters
+        assert run.model_settings_snapshot["mtp_enabled"] == initial.mtp_enabled
+        assert upload.await_count == (0 if start_with_adapter else 1)
+
+    @pytest.mark.asyncio
+    async def test_unreadable_settings_cannot_upload(self):
+        pool = _FakeBenchEnginePool(ModelSettings())
+        pool._settings_manager.get_settings = MagicMock(
+            side_effect=OSError("unreadable")
+        )
+        run = BenchmarkRun(
+            bench_id="bench-settings-error",
+            request=BenchmarkRequest(model_id="model", prompt_lengths=[1024]),
+        )
+        with patch("omlx.admin.benchmark._upload_to_omlx_ai") as upload:
+            await run_benchmark(run, pool)
+
+        upload.assert_not_awaited()
+        assert run.status == "error"
+        assert run.error_message == "unreadable"
+
+    @pytest.mark.asyncio
+    async def test_named_adapter_benchmark_stays_local(self):
+        settings = ModelSettings(lora_adapters={"custom-tone": "private-adapter"})
+        pool = _FakeBenchEnginePool(settings)
+        run = BenchmarkRun(
+            bench_id="bench-test",
+            request=BenchmarkRequest(model_id="test-model", prompt_lengths=[1024]),
+        )
+        with patch("omlx.admin.benchmark._upload_to_omlx_ai") as upload:
+            await run_benchmark(run, pool)
+
+        assert run.status == "completed"
+        upload.assert_not_awaited()
+        assert run.upload_state["skipped_reason"] == "lora_adapter"
+        assert run.events[-1]["type"] == "upload_skipped"
+        serialized = json.dumps(run.model_settings_snapshot)
+        assert "private-adapter" not in serialized
+        assert "custom-tone" not in serialized
 
     @pytest.mark.asyncio
     async def test_run_benchmark_pins_throughput_modes_and_restores(self):

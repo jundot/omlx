@@ -28,7 +28,6 @@ from typing import TYPE_CHECKING, Literal
 if TYPE_CHECKING:
     from .cluster.deployment import ClusterDeployment
     from .cluster.registry import ClusterRegistry
-    from .model_settings import ModelSettingsManager
 
 import mlx.core as mx
 
@@ -72,7 +71,7 @@ from .exceptions import (
     describe_ceiling_binding,
     is_metal_out_of_memory,
 )
-from .lora_adapters import adapter_info
+from .lora_adapters import adapter_engine_problem, adapter_info
 from .model_discovery import (
     VLM_NATIVE_TEXT_MODEL_TYPES,
     detect_model_type,
@@ -82,11 +81,13 @@ from .model_discovery import (
 from .custom_kernels.quant_matmul import fast as quant_fast
 from .model_settings import (
     ModelSettings,
+    ModelSettingsManager,
     a8_prefill_on,
     ced_prefill_on,
     dflash_draft_quant_on,
     ane_prefill_backend,
     ane_prefill_fraction,
+    configured_lora_adapters,
     is_qwen4_exp_model_type,
     specprefill_draft,
     validate_ane_prefill,
@@ -316,6 +317,25 @@ def _qwen35_cpu_share_estimated_bytes(
     return int(extra * _CPU_SHARE_MATERIALIZATION_HEADROOM)
 
 
+def _adapter_allocation_bytes(model_path: str, fp16_bytes: int) -> int:
+    # The adapter file dtype is independent of the target's activation dtype.
+    try:
+        config = json.loads((Path(model_path) / "config.json").read_text())
+    except (OSError, ValueError):
+        return fp16_bytes
+    if not isinstance(config, dict):
+        return fp16_bytes
+
+    for section in (config.get("text_config"), config):
+        if isinstance(section, dict):
+            dtype = section.get("dtype") or section.get("torch_dtype")
+            if dtype:
+                if dtype in ("float32", "torch.float32", "fp32"):
+                    return fp16_bytes * 2
+                return fp16_bytes
+    return fp16_bytes
+
+
 # Re-reads of a dynamic-bound ceiling before a load is refused (1s in total).
 _ADMISSION_CEILING_RECHECKS = 4
 _ADMISSION_CEILING_RECHECK_S = 0.25
@@ -424,7 +444,9 @@ class EngineEntry:
     # produced the engine, even when an optional accelerator fails soft and the
     # engine falls back, so identical requests keep reusing that fallback.
     runtime_settings_signature: tuple[tuple[str, str], ...] | None = None
-    load_failed: bool = False  # Sticky until the next discovery refresh
+    # A failed profile can coexist with a healthy engine for the same model.
+    load_failed: bool = False
+    load_failure_signature: tuple[tuple[str, str], ...] | None = None
     load_failure_message: str | None = None
     load_failure_at: float | None = None
 
@@ -765,9 +787,14 @@ class EnginePool:
             and entry.config_model_type == "ernie5_5_moe"
         ):
             extra += ernie5_5_draft_head_bytes(entry.model_path)
-        lora_path = getattr(runtime_settings, "lora_adapter", None)
-        if lora_path and (info := adapter_info(lora_path)) is not None:
-            extra += info.resident_bytes
+        # Each registered name loads its own factors, even for repeated paths.
+        adapter_bytes = sum(
+            info.resident_bytes
+            for path in configured_lora_adapters(runtime_settings).values()
+            if (info := adapter_info(path)) is not None
+        )
+        if adapter_bytes:
+            extra += _adapter_allocation_bytes(entry.model_path, adapter_bytes)
         return base + extra
 
     def _dflash_drafter_estimated_bytes(
@@ -1522,7 +1549,7 @@ class EnginePool:
             add("vlm_mtp_draft_model", data.get("vlm_mtp_draft_model"))
             add("vlm_mtp_draft_block_size", data.get("vlm_mtp_draft_block_size"))
 
-        add("lora_adapter", data.get("lora_adapter") or None)
+        add("lora_adapters", configured_lora_adapters(settings) or None)
 
         loopcd_active = bool(data.get("loopcd_enabled", False))
         add("loopcd_enabled", loopcd_active)
@@ -1656,10 +1683,10 @@ class EnginePool:
             if existing is not None and (
                 existing.engine is not None or existing.is_loading
             ):
-                # Loaded or loading model: preserve runtime state, only
-                # update the pinned flag. Replacing an in-flight entry would
-                # orphan the engine the load attaches on completion (#2307).
+                # Replacing an in-flight entry would orphan the engine
+                # the load attaches on completion (#2307).
                 existing.is_pinned = model_id in pinned_set
+                self._clear_load_failure(existing)
             else:
                 # New or unloaded model: create fresh entry
                 self._entries[model_id] = EngineEntry(
@@ -2014,11 +2041,18 @@ class EnginePool:
 
     def _clear_load_failure(self, entry: EngineEntry) -> None:
         entry.load_failed = False
+        entry.load_failure_signature = None
         entry.load_failure_message = None
         entry.load_failure_at = None
 
-    def _mark_load_failure(self, entry: EngineEntry, exc: BaseException) -> None:
+    def _mark_load_failure(
+        self,
+        entry: EngineEntry,
+        exc: BaseException,
+        signature: tuple[tuple[str, str], ...] | None,
+    ) -> None:
         entry.load_failed = True
+        entry.load_failure_signature = signature
         entry.load_failure_message = str(exc) or type(exc).__name__
         entry.load_failure_at = time.time()
 
@@ -2040,9 +2074,16 @@ class EnginePool:
         available = [mid for mid in self._entries if mid != model_id]
         raise ModelNotFoundError(model_id, available)
 
-    def _raise_if_load_failed(self, model_id: str, entry: EngineEntry) -> None:
-        if not entry.load_failed:
+    def _raise_if_load_failed(
+        self,
+        model_id: str,
+        entry: EngineEntry,
+        signature: tuple[tuple[str, str], ...] | None,
+    ) -> None:
+        if not entry.load_failed or entry.load_failure_signature != signature:
             return
+        if entry.engine is None:
+            self._raise_if_model_path_missing_locked(model_id, entry)
         detail = entry.load_failure_message or "previous load attempt failed"
         logger.warning(
             "Skipping load retry for '%s' after cached failure: %s",
@@ -2082,6 +2123,74 @@ class EnginePool:
             if mid.lower() == lower:
                 return mid
         return None
+
+    def get_adapter_variant_ids(self, settings_manager) -> dict[str, list[str]]:
+        """Base model IDs with named adapter sets, mapped to their variant names."""
+        if settings_manager is None:
+            return {}
+        variants = {}
+        for mid, ms in settings_manager.get_all_settings().items():
+            if ms.lora_adapters:
+                variants[mid] = list(ms.lora_adapters)
+        return variants
+
+    def _require_adapter(self, requested: str, base_id: str, settings_manager) -> str:
+        name = requested.rpartition(":")[2]
+        if name and settings_manager is not None:
+            adapters = settings_manager.get_settings(base_id).lora_adapters
+            if adapters and name in adapters:
+                return name
+        raise ModelNotFoundError(requested, list(self._entries))
+
+    def resolve_adapter_variant(
+        self,
+        model_id_or_alias: str,
+        settings_manager,
+        claude_tier_aliases: dict[str, str] | None = None,
+    ) -> tuple[str, str | None]:
+        """Resolve complete IDs, aliases and profiles before trying a named adapter.
+
+        Reject unknown adapters on a known base. Leave unknown models untouched
+        so the caller can apply its ordinary model fallback policy.
+        """
+        resolved = self.resolve_model_id(
+            model_id_or_alias, settings_manager, claude_tier_aliases
+        )
+        if resolved in self._entries or resolved != model_id_or_alias:
+            return resolved, None
+
+        base = model_id_or_alias.rpartition(":")[0]
+        if not base:
+            return resolved, None
+
+        # Profiles carry runtime settings that cannot travel in an adapter ID.
+        if (
+            ":" in base
+            and self._case_insensitive_entry_match(base) is None
+            and settings_manager is not None
+            and settings_manager.get_exposed_profile_source_model_id(base) is not None
+        ):
+            raise ModelNotFoundError(model_id_or_alias, list(self._entries))
+
+        base_id = self.resolve_model_id(base, settings_manager, claude_tier_aliases)
+        if base_id not in self._entries:
+            return resolved, None
+        adapter = self._require_adapter(model_id_or_alias, base_id, settings_manager)
+        return base_id, adapter
+
+    def _lease_owner_id(self, model_id: str) -> str:
+        # Direct pool callers use physical IDs or physical_id:adapter. Settings
+        # can change before release, so only acquisition validates the name.
+        if model_id in self._entries:
+            return model_id
+        base = model_id.rpartition(":")[0]
+        return base if base in self._entries else model_id
+
+    def _tier_target(self, slot: str, aliases: dict[str, str]) -> str | None:
+        target = aliases.get(slot)
+        if target is not None and target not in self._entries:
+            raise ModelNotFoundError(slot, list(self._entries))
+        return target
 
     def resolve_model_id(
         self,
@@ -2141,7 +2250,7 @@ class EnginePool:
         # Claude Desktop tier aliases are derived at runtime and resolve only
         # after exact directory matches and custom aliases.
         if claude_tier_aliases:
-            tier_target = claude_tier_aliases.get(model_id_or_alias)
+            tier_target = self._tier_target(model_id_or_alias, claude_tier_aliases)
             if tier_target is not None:
                 return tier_target
 
@@ -2158,7 +2267,7 @@ class EnginePool:
                 if alias_target is not None:
                     return alias_target
             if claude_tier_aliases:
-                tier_target = claude_tier_aliases.get(stripped)
+                tier_target = self._tier_target(stripped, claude_tier_aliases)
                 if tier_target is not None:
                     return tier_target
 
@@ -2929,6 +3038,14 @@ class EnginePool:
             InsufficientMemoryError: If can't free enough memory (all pinned)
             ModelLoadingError: If model is already being loaded
         """
+        owner_id = self._lease_owner_id(model_id)
+        if owner_id != model_id:
+            self._require_adapter(model_id, owner_id, self._settings_manager)
+            model_id = owner_id
+        if isinstance(self._settings_manager, ModelSettingsManager):
+            problem = self._settings_manager.lora_settings_error(model_id)
+            if problem:
+                raise ModelUnavailableError(model_id, problem)
         entry = self._entries.get(model_id)
         if force_lm and entry is not None and not self._has_mlx_lm_path(entry):
             # The VLM engine is the only text engine for these families.
@@ -2952,6 +3069,7 @@ class EnginePool:
                 model_id,
                 runtime_settings,
             )
+            self._raise_if_load_failed(model_id, entry, expected_signature)
             ngram_admission_ceiling = None
             model_type = (entry.config_model_type or "").replace("-", "_").lower()
             if is_qwen4_exp_model_type(model_type) or model_type == "deepseek_v41":
@@ -3028,7 +3146,6 @@ class EnginePool:
                     return entry.engine
 
             self._raise_if_model_path_missing_locked(model_id, entry)
-            self._raise_if_load_failed(model_id, entry)
 
             # Pre-load admission against the memory ceiling from the
             # process memory enforcer (min of static and dynamic). Try
@@ -3256,6 +3373,9 @@ class EnginePool:
                 model_id,
                 force_lm=force_lm,
                 runtime_settings=runtime_load_settings,
+                requested_signature=(
+                    expected_signature if runtime_load_settings is not None else None
+                ),
             )
             self._latest_model_id = model_id
 
@@ -3271,6 +3391,7 @@ class EnginePool:
             return loaded.engine
 
     async def _release_engine_lease(self, model_id: str) -> None:
+        model_id = self._lease_owner_id(model_id)
         # A normal completed request need not wait behind unrelated teardown.
         entry = self._entries.get(model_id)
         if entry is not None and not entry.pending_unload_reason:
@@ -3372,11 +3493,13 @@ class EnginePool:
         released in finally, so the engine cannot be evicted mid-request even
         on exception.
         """
+        # A rescan can introduce a physical ID matching the variant mid-lease.
+        owner_id = self._lease_owner_id(model_id)
         engine = await self.get_engine(model_id, force_lm=force_lm, _lease=True)
         try:
             yield engine
         finally:
-            await self.release_engine(model_id)
+            await self.release_engine(owner_id)
 
     def _find_lru_victim(self, exclude_model_id: str = "") -> str | None:
         """
@@ -4319,6 +4442,7 @@ class EnginePool:
         model_id: str,
         force_lm: bool = False,
         runtime_settings: object | None = None,
+        requested_signature: tuple[tuple[str, str], ...] | None = None,
     ) -> None:
         """
         Load an engine for the specified model.
@@ -4356,6 +4480,10 @@ class EnginePool:
             model_settings = runtime_settings
             if model_settings is None and self._settings_manager is not None:
                 model_settings = self._settings_manager.get_settings(model_id)
+            if requested_signature is None and model_settings is not None:
+                requested_signature = self._engine_runtime_signature(
+                    model_id, model_settings
+                )
             # A status read may have logged a forced offload long before this
             # load. Log it again next to the load.
             for kind in ("qwen4_ple_ssd_offload", "deepseek_v41_engram_ssd_offload"):
@@ -4373,13 +4501,16 @@ class EnginePool:
                 validate_ane_prefill(model_settings.to_dict(), entry.config_model_type)
 
             deployment = self._distributed_deployment_for_entry(entry)
-            if getattr(model_settings, "lora_adapter", None) and (
-                deployment is not None or effective_type not in ("batched", "vlm")
-            ):
-                raise ValueError(
-                    "A LoRA adapter applies only to a language or vision-language "
-                    f"model served on this Mac; remove it from {model_id}'s settings"
+            adapters = configured_lora_adapters(model_settings)
+            if adapters:
+                problem = adapter_engine_problem(
+                    effective_type,
+                    named=any(name != "default" for name in adapters),
+                    distributed=deployment is not None,
+                    model_format=entry.model_format,
                 )
+                if problem:
+                    raise ValueError(problem)
             base_resident_size = self._entry_resident_size(entry)
             if (
                 deployment is None
@@ -4708,7 +4839,8 @@ class EnginePool:
             entry.last_access = time.time()
             self._current_model_memory += resident_size
             load_completed = True
-            self._clear_load_failure(entry)
+            if entry.load_failure_signature == requested_signature:
+                self._clear_load_failure(entry)
             self._ensure_gpu_keep_warm_task()
 
             # Batched DFlash: load the block drafter and attach it to the
@@ -4963,7 +5095,7 @@ class EnginePool:
                     ),
                 ) from exc
             if not entry.abort_loading and not entry_detached:
-                self._mark_load_failure(entry, exc)
+                self._mark_load_failure(entry, exc, requested_signature)
                 logger.exception(
                     "Model load failed for '%s'; caching failure until next discovery refresh",
                     model_id,

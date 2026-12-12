@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+from omlx.engine_pool import EnginePool
 from omlx.integrations.base import IntegrationContext
 from omlx.integrations.copilot import copilot_provider_config
 from omlx.model_settings import ModelSettings, ModelSettingsManager
@@ -116,6 +117,104 @@ def test_public_model_types_support_copilot_discovery(tmp_path):
     assert all(
         model["capabilities"]["supports"]["vision"] for model in config["models"][1:]
     )
+
+
+def test_adapter_listing_uses_visible_alias_and_respects_existing_ids(tmp_path):
+    state = _state(
+        [
+            _model("chat", engine_type="batched", model_type="llm"),
+            _model("short:physical", engine_type="batched"),
+            _model("hidden", engine_type="batched"),
+            _model("vision", engine_type="vlm"),
+            _model("cluster", engine_type="batched", distributed=True),
+        ],
+        tmp_path,
+    )
+    manager = state.settings_manager
+    manager.save_profile(
+        "chat", "fast", "Fast", None, {"temperature": 0.1}, expose_as_model=True
+    )
+    manager.set_settings(
+        "chat",
+        ModelSettings(
+            model_alias="short",
+            lora_adapters={
+                "tone": "a",
+                "physical": "b",
+                "fast": "c",
+                "default": "d",
+                "private": "e",
+            },
+        ),
+    )
+    manager.set_settings(
+        "hidden",
+        ModelSettings(
+            is_hidden=True, model_alias="short:private", lora_adapters={"tone": "a"}
+        ),
+    )
+    manager.set_settings("vision", ModelSettings(lora_adapters={"tone": "a"}))
+    manager.set_settings("cluster", ModelSettings(lora_adapters={"tone": "a"}))
+    assert sorted(_list_ids(state)) == [
+        "cluster",
+        "short",
+        "short:fast",
+        "short:physical",
+        "short:tone",
+        "vision",
+    ]
+
+
+def test_provider_fallback_reserves_hidden_alias_before_adapter(tmp_path):
+    state = _state([_model("chat", engine_type="batched"), _model("hidden")], tmp_path)
+    state.settings_manager.set_settings(
+        "chat",
+        ModelSettings(model_alias="org/mini", lora_adapters={"tone": "a", "pi": "b"}),
+    )
+    state.settings_manager.set_settings(
+        "hidden", ModelSettings(is_hidden=True, model_alias="mini:tone")
+    )
+    assert _list_ids(state) == ["org/mini", "org/mini:pi"]
+
+
+def test_profile_shadowing_prefixed_alias_lists_physical_route(tmp_path):
+    state = _state([_model("chat", engine_type="batched"), _model("mini")], tmp_path)
+    manager = state.settings_manager
+    manager.save_profile(
+        "mini", "small", "Small", None, {"max_tokens": 12}, expose_as_model=True
+    )
+    manager.set_settings(
+        "chat", ModelSettings(model_alias="org/mini:small", lora_adapters={"go": "a"})
+    )
+
+    assert _list_ids(state) == ["chat", "mini", "mini:small", "chat:go"]
+
+
+def test_provider_prefixed_variants_resolve_independently(tmp_path):
+    models = [
+        _model("chat", engine_type="batched"),
+        _model("code", engine_type="batched"),
+    ]
+    state = _state(models, tmp_path)
+    manager = state.settings_manager
+    pool = EnginePool()
+    pool._entries = {"chat": object(), "code": object()}
+    manager.set_settings(
+        "chat", ModelSettings(model_alias="mini", lora_adapters={"go": "a"})
+    )
+    manager.set_settings(
+        "code", ModelSettings(model_alias="org/mini", lora_adapters={"go": "b"})
+    )
+
+    for order in (models, models[::-1]):
+        state.engine_pool = _Pool(order)
+        variants = [name for name in _list_ids(state) if ":" in name]
+        assert {
+            name: pool.resolve_adapter_variant(name, manager) for name in variants
+        } == {
+            "mini:go": ("chat", "go"),
+            "org/mini:go": ("code", "go"),
+        }
 
 
 def test_per_model_hidden_excluded(tmp_path):

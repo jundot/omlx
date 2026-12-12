@@ -352,6 +352,7 @@
             loadingGenDefaults: false,
             reasoningParsers: [],
             loraAdapters: [],
+            loraSettingsError: '',
             aneTuning: {
                 tuningId: null,
                 modelId: null,
@@ -1852,6 +1853,11 @@
                         if (g) out.guided_grammar = g;
                         continue;
                     }
+                    if (k === 'lora_adapter') {
+                        const path = ms.lora_adapters?.default;
+                        if (path) out.lora_adapter = path;
+                        continue;
+                    }
                     // Standard field: omit unset values entirely — the server
                     // treats absent universal keys as "reset to default" when
                     // the profile is applied (snapshot semantics).
@@ -1969,23 +1975,88 @@
                 return this.matchingProfileTemplate(profile)?.name || null;
             },
             async loadLoraAdapters(modelId) {
+                const seq = this._applySeq;
                 this.loraAdapters = [];
+                this.loraSettingsError = '';
                 try {
                     const r = await fetch(`/admin/api/models/${encodeURIComponent(modelId)}/lora-adapters`);
-                    if (r.ok) this.loraAdapters = (await r.json()).adapters || [];
-                    else if (r.status === 401) window.location.href = '/admin';
+                    if (r.ok) {
+                        const data = await r.json();
+                        if (seq !== this._applySeq) return;
+                        this.loraAdapters = data.adapters || [];
+                        this.loraSettingsError = data.settings_error || '';
+                    } else if (r.status === 401) window.location.href = '/admin';
                 } catch (_) { /* network error */ }
             },
-            loraAdapterOptions() {
-                const current = this.modelSettings.lora_adapter;
+            loraAdapterOptions(selectedPath) {
                 // A saved path outside the model folders still shows as selected.
-                if (current && !this.loraAdapters.some(a => a.path === current)) {
-                    return [{ id: current, path: current, problem: null }, ...this.loraAdapters];
-                }
-                return this.loraAdapters;
+                const saved = Object.values(this.modelSettings.lora_adapters || {});
+                const extras = [...new Set(saved)]
+                    .filter(p => p && !this.loraAdapterRow(p))
+                    .map(p => ({ id: p, path: p, problem: null }));
+                const options = this.loraAdapters.map(a => a.aliases?.includes(selectedPath)
+                    ? {...a, path: selectedPath} : a);
+                return [...extras, ...options];
             },
             loraAdapterDisabled(a) {
-                return !!a.problem && a.path !== this.modelSettings.lora_adapter;
+                const saved = Object.values(this.modelSettings.lora_adapters || {});
+                return !!a.problem && !saved.includes(a.path);
+            },
+            get loraAdapterUnavailable() {
+                const engine = this.selectedModel?.engine_type;
+                return this.modelSettings.is_diffusion_model || this.selectedModel?.distributed
+                    || this.isGgufModel() || !!this.effectiveExternalEngine()
+                    || (engine && engine !== 'batched' && engine !== 'vlm');
+            },
+            get onlyDefaultLoraAdapter() {
+                const type = this.modelSettings.model_type_override
+                    || this.selectedModel?.engine_type || this.selectedModel?.model_type;
+                return type === 'vlm';
+            },
+            addLoraAdapter() {
+                if (this.loraAdapterUnavailable) return;
+                const first = this.loraAdapters.find(a => !a.problem && a.path?.trim());
+                if (!first) return;
+
+                const set = this.modelSettings.lora_adapters || {};
+                const names = new Set(Object.keys(set).map(name => name.toLowerCase()));
+                if (this.onlyDefaultLoraAdapter && names.has('default')) return;
+                let name = this.onlyDefaultLoraAdapter ? 'default' : 'adapter';
+                let index = 1;
+                while (names.has(name)) name = 'adapter-' + (++index);
+                this.modelSettings.lora_adapters = {...set, [name]: first.path};
+            },
+            deleteLoraAdapter(name) {
+                delete this.modelSettings.lora_adapters[name];
+            },
+            renameLoraAdapter(oldName, newName) {
+                if (this.onlyDefaultLoraAdapter || !newName || newName === oldName) return oldName;
+                if (/[\s\p{C}:\/\\#?]/u.test(newName)
+                    || ['__proto__', 'constructor', 'prototype'].includes(newName)) return oldName;
+
+                const set = this.modelSettings.lora_adapters;
+                const candidate = newName.toLowerCase();
+                if (candidate === 'default' && newName !== 'default') return oldName;
+                if (Object.keys(set).some(name => name !== oldName && name.toLowerCase() === candidate)) {
+                    return oldName;
+                }
+                set[newName] = set[oldName];
+                delete set[oldName];
+                return newName;
+            },
+            setLoraAdapterPath(name, path) {
+                if (!path.trim()) {
+                    this.deleteLoraAdapter(name);
+                    return;
+                }
+                this.modelSettings.lora_adapters[name] = path;
+            },
+            loraAdapterRow(path) {
+                if (!path) return null;
+                return this.loraAdapters.find(a => a.path === path || a.aliases?.includes(path)) || null;
+            },
+            loraAdapterProblemFor(path) {
+                return this.loraAdapterRow(path)?.problem || '';
             },
             loraAdapterLabel(a) {
                 if (this.loraAdapterDisabled(a)) {
@@ -1995,13 +2066,6 @@
                 if (a.rank) parts.push('r' + a.rank);
                 if (a.size_formatted) parts.push(a.size_formatted);
                 return parts.join(' · ');
-            },
-            selectedLoraAdapter() {
-                const current = this.modelSettings.lora_adapter;
-                return current ? this.loraAdapters.find(a => a.path === current) || null : null;
-            },
-            loraAdapterProblem() {
-                return this.selectedLoraAdapter()?.problem || '';
             },
             async loadProfilesForModel(modelId) {
                 const seq = this._applySeq;
@@ -2409,7 +2473,9 @@
                     vlm_mtp_enabled: s.vlm_mtp_enabled || false,
                     vlm_mtp_draft_model: s.vlm_mtp_draft_model || '',
                     vlm_mtp_draft_block_size: s.vlm_mtp_draft_block_size ?? null,
-                    lora_adapter: isDiffusion ? '' : (s.lora_adapter || ''),
+                    lora_adapters: isDiffusion ? {} : {
+                        ...(s.lora_adapters ?? (s.lora_adapter ? {default: s.lora_adapter} : {})),
+                    },
                     loopcd_enabled: s.loopcd_enabled === true,
                     loopcd_skip_thinking: s.loopcd_skip_thinking === true,
                     ctKwargEntries,
@@ -3162,6 +3228,8 @@
                     ? null
                     : ((model.settings && model.settings.active_profile_name) || null);
                 if (isDiffusion) {
+                    this.loraAdapters = [];
+                    this.loraSettingsError = '';
                     this.profiles = [];
                     this.templates = [];
                     this.profilesDrift = false;
@@ -3790,7 +3858,8 @@
                         && ms.vlm_mtp_draft_block_size
                         ? parseInt(ms.vlm_mtp_draft_block_size)
                         : null,
-                    lora_adapter: ms.lora_adapter || null,
+                    // An explicit null clears an invalid registry whose form starts empty.
+                    lora_adapters: ms.lora_adapters,
                     loopcd_enabled: !!ms.loopcd_enabled,
                     loopcd_skip_thinking: !!ms.loopcd_skip_thinking,
                     trust_remote_code: ms.trust_remote_code,
@@ -3857,7 +3926,6 @@
                         vlm_mtp_enabled: false,
                         vlm_mtp_draft_model: null,
                         vlm_mtp_draft_block_size: null,
-                        lora_adapter: null,
                     });
                 }
                 if (this.selectedModel?.embedding_audio_supported) {
