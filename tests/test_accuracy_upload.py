@@ -117,10 +117,6 @@ class TestBuildUploadContext:
         entry.model_path = "/models/Qwen3-4bit"
         pool = MagicMock()
         pool.get_entry.return_value = entry
-        if settings is None:
-            pool._settings_manager = None
-        else:
-            pool._settings_manager.get_settings.return_value = settings
 
         with (
             patch.object(accuracy_upload, "get_chip_name", return_value="Apple M4 Max"),
@@ -140,7 +136,7 @@ class TestBuildUploadContext:
                 accuracy_upload, "_detect_quantization", return_value="4bit"
             ),
         ):
-            ctx = build_upload_context(request, pool)
+            ctx = build_upload_context(request, pool, settings)
 
         assert ctx["chip_name"] == "M4"
         assert ctx["chip_variant"] == "Max"
@@ -174,7 +170,6 @@ class TestBuildUploadContext:
         entry.source_repo_id = None
         pool = MagicMock()
         pool.get_entry.return_value = entry
-        pool._settings_manager = None
         pool._model_dirs = [Path("/models")]
 
         with (
@@ -188,7 +183,7 @@ class TestBuildUploadContext:
                 accuracy_upload, "_detect_quantization", return_value="4bit"
             ),
         ):
-            ctx = build_upload_context(request, pool)
+            ctx = build_upload_context(request, pool, None)
 
         assert ctx["model_repo"] == "mlx-community/Qwen3-4bit"
         assert ctx["model_name"] == "Qwen3-4bit"

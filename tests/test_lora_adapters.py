@@ -75,13 +75,13 @@ def _factors():
     }
 
 
-def _write(path, fmt, factors, **config):
+def _write(path, fmt, factors, *, prefix="model.", **config):
     """Write factors given as PEFT [r, in] / [out, r] in the requested format."""
     path.mkdir()
     if fmt == "peft":
         tensors = {}
         for name, (a, b) in factors.items():
-            key = f"base_model.model.model.{name}"
+            key = f"base_model.model.{prefix}{name}"
             tensors[f"{key}.lora_A.weight"] = a
             tensors[f"{key}.lora_B.weight"] = b
         weights = "adapter_model.safetensors"
@@ -89,8 +89,8 @@ def _write(path, fmt, factors, **config):
     else:
         tensors = {}
         for name, (a, b) in factors.items():
-            tensors[f"model.{name}.lora_a"] = a.T
-            tensors[f"model.{name}.lora_b"] = b.T
+            tensors[f"{prefix}{name}.lora_a"] = a.T
+            tensors[f"{prefix}{name}.lora_b"] = b.T
         weights = "adapters.safetensors"
         params = {"rank": RANK, "scale": 0.5, "dropout": 0.0}
         config = {"fine_tune_type": "lora", "lora_parameters": params, **config}
@@ -298,6 +298,7 @@ def test_adapter_info_and_compatibility(tmp_path):
         ({"modules_to_save": ["lm_head"]}, None, "modules_to_save"),
         ({"init_lora_weights": "pissa_niter_4"}, None, "residual base"),
         ({"loftq_config": {"loftq_bits": 4}}, None, "LoftQ"),
+        ({}, "embed_tokens", "decoder layers"),
         ({}, "lm_head", "decoder layers"),
         ({}, "visual.layers.0.qkv", "decoder layers"),
     ],
@@ -310,6 +311,109 @@ def test_unsupported_adapters_report_why(tmp_path, config, extra, problem):
     assert problem in info.problem
     with pytest.raises(AdapterError):
         apply_adapter(_Model(), tmp_path / "a")
+
+
+def test_lm_head_adapters_apply_only_to_qwen4(tmp_path):
+    a = mx.random.normal((RANK, DIMS)) * 0.1
+    b = mx.random.normal((HIDDEN, RANK)) * 0.1
+    tmp_path.joinpath("adapter_config.json").write_text(
+        json.dumps({"peft_type": "LORA", "r": RANK, "lora_alpha": 8})
+    )
+    mx.save_safetensors(
+        str(tmp_path / "adapter_model.safetensors"),
+        {
+            "base_model.model.lm_head.lora_A.weight": a,
+            "base_model.model.lm_head.lora_B.weight": b,
+        },
+    )
+    info = adapter_info(tmp_path)
+    config = {"model_type": "qwen4_moe", "num_hidden_layers": 2, "hidden_size": DIMS}
+    model = _Model()
+    model.lm_head = nn.Linear(DIMS, HIDDEN, bias=False)
+    x = mx.random.normal((1, 3, DIMS))
+    want = model.lm_head(x) + 2.0 * (x @ a.T) @ b.T
+
+    assert (info.targets, info.num_layers) == (("lm_head",), 0)
+    assert compatibility_problem(info, config) is None
+    tied = {**config, "tie_word_embeddings": True}
+    assert "embeddings" in compatibility_problem(info, tied)
+    assert "LM head" in compatibility_problem(info, {**config, "model_type": "llama"})
+    with pytest.raises(AdapterError, match="LM head"):
+        apply_adapter(model, tmp_path)
+    model.model_type = "qwen4_moe_text"
+    assert apply_adapter_set(model, {"default": tmp_path}) == 1
+    assert set_adapter(model, "default") == 0
+    assert _rel(model.lm_head(x), want) < 0.02
+    assert numerics_revision_for_model(model) is None
+
+
+def test_single_named_qwen4_head_keeps_decoder_cache_valid(tmp_path):
+    pair = _factors()["layers.1.self_attn.q_proj"]
+    path = _write(tmp_path / "head", "peft", {"lm_head": pair}, prefix="")
+    model = _Model()
+    model.model_type = "qwen4_moe_text"
+    with pytest.raises(AdapterError, match="no projection lm_head"):
+        apply_adapter_set(model, {"tone": path})
+
+    model.lm_head = nn.Linear(DIMS, DIMS, bias=False)
+    x = mx.random.normal((1, 3, DIMS))
+    plain = model.lm_head(x)
+    a, b = pair
+    assert apply_adapter_set(model, {"tone": path}) == 1
+    assert set_adapter(model, "tone") == 1
+    assert _rel(model.lm_head(x), plain + 2 * (x @ a.T) @ b.T) < 0.02
+    assert numerics_revision_for_model(model) is None
+    assert set_adapter(model, None) == 1
+    assert mx.array_equal(model.lm_head(x), plain).item()
+
+
+def test_named_qwen4_head_can_share_a_model_with_decoder_adapters(tmp_path):
+    factors = _factors()
+    head = "language_model.lm_head"
+    a, b = factors["layers.1.self_attn.q_proj"]
+    head_path = _write(tmp_path / "head", "mlx", {head: (a, b)}, prefix="")
+    model = nn.Module()
+    lm = _Model()
+    model.language_model = lm
+    lm.model_type = "qwen4_exp_text"
+    lm.lm_head = nn.Linear(DIMS, DIMS, bias=False)
+    x = mx.random.normal((1, 3, DIMS)).astype(mx.bfloat16)
+    plain = lm.lm_head(x)
+    projected = lm.layers[1].self_attn.q_proj(x)
+
+    decoder = _write(tmp_path / "decoder", "peft", factors)
+    both = _write(tmp_path / "both", "peft", {**factors, head: (a, b)}, prefix="")
+    adapters = {"head": head_path, "decoder": decoder, "both": both}
+    assert apply_adapter_set(model, adapters) == 3
+    revision = numerics_revision_for_model(model, include_active_adapter=False)
+    assert revision.startswith("lora-set-")
+    delta = (x @ a.T) @ b.T
+    for name, head_scale, decoder_scale in (
+        ("head", 0.5, 0),
+        ("decoder", 0, 2),
+        ("both", 2, 2),
+        (None, 0, 0),
+    ):
+        assert set_adapter(model, name) == 3
+        assert _rel(lm.lm_head(x), plain + head_scale * delta) < 0.02
+        q = lm.layers[1].self_attn.q_proj
+        assert _rel(q(x), projected + decoder_scale * delta) < 0.02
+        assert (
+            numerics_revision_for_model(model, include_active_adapter=False) == revision
+        )
+
+
+def test_qwen4_head_aliases_cannot_overwrite_each_other(tmp_path):
+    pair = _factors()["layers.1.self_attn.q_proj"]
+    targets = {"lm_head": pair, "language_model.lm_head": pair}
+    path = _write(tmp_path / "duplicate", "peft", targets, prefix="")
+    model = _Model()
+    model.model_type = "qwen4_moe_text"
+    model.lm_head = nn.Linear(DIMS, DIMS, bias=False)
+    head = model.lm_head
+    with pytest.raises(AdapterError, match="duplicate"):
+        apply_adapter_set(model, {"tone": path})
+    assert model.lm_head is head
 
 
 _INKLING_ARGS = TextArgs(

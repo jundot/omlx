@@ -1396,6 +1396,10 @@ async def _run_batch_test(
         ignore_eos=True,
     )
 
+    # Batch requests bypass stream_generate, which supplies the loaded default.
+    adapter = getattr(engine, "_default_lora_adapter", None)
+    adapter_kwargs = {"adapter": adapter} if adapter is not None else {}
+
     async def _single_request(prompt: list[int]) -> dict:
         """Run a single request within the batch."""
         start = time.perf_counter()
@@ -1409,6 +1413,7 @@ async def _run_batch_test(
             prompt=prompt,
             sampling_params=sampling_params,
             skip_cache_store=True,
+            **adapter_kwargs,
         )
 
         async for output in engine_core.stream_outputs(request_id):
@@ -2154,9 +2159,8 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             request.context_profile,
             None,
         )
-        # Snapshot experimental flags at run start. Settings can change mid-run,
-        # and the produced numbers are tied to whatever was active when
-        # generation actually ran.
+        # A settings save can race the unload. Pin the same snapshot for engine
+        # construction, feature flags and upload eligibility.
         model_settings = None
         entry = engine_pool.get_entry(request.model_id)
         model_type = (
@@ -2164,8 +2168,8 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
         )
         sm = getattr(engine_pool, "_settings_manager", None)
         if sm is not None:
+            model_settings = sm.get_settings(request.model_id)
             try:
-                model_settings = sm.get_settings(request.model_id)
                 run.experimental_features.extend(
                     _detect_experimental_features(model_settings)
                 )
@@ -2232,7 +2236,7 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
         )
         # Splash fixes its context window at launch and rejects longer
         # requests, so grow a saved window that this run outgrows.
-        runtime_settings = None
+        runtime_settings = model_settings
         saved_window = getattr(model_settings, "max_context_window", None)
         if saved_window and engine_pool.external_engine_id(
             request.model_id, model_settings

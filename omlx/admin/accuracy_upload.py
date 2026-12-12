@@ -24,7 +24,7 @@ from typing import Any
 import requests
 
 from .._version import __version__
-from ..model_settings import configured_lora_adapters
+from ..model_settings import ModelSettings, configured_lora_adapters
 from ..utils.hardware import (
     compute_owner_hash,
     get_chip_name,
@@ -68,12 +68,10 @@ _MIN_UPLOAD_QUESTIONS = 100
 _MAX_CATEGORY_KEYS = 250
 
 
-def build_upload_context(request: Any, engine_pool: Any) -> dict:
-    """Snapshot everything upload-relevant at run start (local runs only).
-
-    Settings can change mid-run; scores are tied to whatever was active when
-    the run began, same rationale as the throughput bench snapshot.
-    """
+def build_upload_context(
+    request: Any, engine_pool: Any, settings: ModelSettings | None
+) -> dict:
+    """Build local upload metadata from the settings used to lease the engine."""
     chip_string = get_chip_name()
     chip_name, chip_variant = parse_chip_info(chip_string)
     memory_gb = round(get_total_memory_gb())
@@ -97,34 +95,22 @@ def build_upload_context(request: Any, engine_pool: Any) -> dict:
 
     feature_flags: list[dict] = []
     model_settings: dict | None = None
-    has_lora = False
-    sm = getattr(engine_pool, "_settings_manager", None)
-    if sm is not None:
-        try:
-            ms = sm.get_settings(request.model_id)
-            has_lora = bool(configured_lora_adapters(ms))
-            model_type = (
-                str(getattr(entry, "config_model_type", "") or "")
-                .replace("-", "_")
-                .lower()
+    if settings is not None:
+        model_type = (
+            str(getattr(entry, "config_model_type", "") or "").replace("-", "_").lower()
+        )
+        helper = _prefill_helper_details(getattr(entry, "engine", None))
+        feature_flags = _derive_feature_flags(settings) + _setting_feature_flags(
+            settings, model_type, helper_a8=bool(helper and helper["a8"])
+        )
+        model_settings = _filter_uploaded_settings(settings, model_type)
+        if helper is not None and model_settings is not None:
+            feature_flags.append(
+                {"key": "prefill_accelerator", "label": "Prefill Accelerator"}
             )
-            helper = _prefill_helper_details(getattr(entry, "engine", None))
-            feature_flags = _derive_feature_flags(ms) + _setting_feature_flags(
-                ms, model_type, helper_a8=bool(helper and helper["a8"])
-            )
-            model_settings = _filter_uploaded_settings(ms, model_type)
-            if helper is not None and model_settings is not None:
-                feature_flags.append(
-                    {"key": "prefill_accelerator", "label": "Prefill Accelerator"}
-                )
-                model_settings["prefill_accelerator"] = {
-                    key: value for key, value in helper.items() if key != "a8"
-                }
-        except Exception as e:  # noqa: BLE001
-            logger.warning(
-                f"Accuracy upload: failed to read settings for "
-                f"{request.model_id}: {e}"
-            )
+            model_settings["prefill_accelerator"] = {
+                key: value for key, value in helper.items() if key != "a8"
+            }
 
     return {
         "chip_name": chip_name,
@@ -145,7 +131,7 @@ def build_upload_context(request: Any, engine_pool: Any) -> dict:
         "submission_group": str(uuid.uuid4()),
         "owner_hash_full": owner_hash_full,
         # Not uploaded: the leaderboard files scores under the base checkpoint.
-        "lora_adapter": has_lora,
+        "lora_adapter": bool(configured_lora_adapters(settings)),
     }
 
 
