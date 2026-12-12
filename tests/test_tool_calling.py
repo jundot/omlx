@@ -2209,6 +2209,281 @@ def _qwen_parser_tokenizer(parser_module):
     )
 
 
+class TestQwenLeadingBareInvokes:
+    TOOL = {
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "count": {"type": "integer"},
+                },
+                "required": ["command"],
+                "additionalProperties": False,
+            },
+        },
+    }
+    PARAM_CLOSE = "</" + "parameter>"
+    INVOKE_CLOSE = "</" + "invoke>"
+
+    @classmethod
+    def invoke(cls, command="echo hi", extra="", name="bash"):
+        return (
+            f'<invoke name="{name}"><parameter name="command">'
+            f"{command}{cls.PARAM_CLOSE}{extra}{cls.INVOKE_CLOSE}"
+        )
+
+    @pytest.mark.parametrize(
+        "parser_module",
+        ["mlx_lm.tool_parsers.qwen3_coder", "mlx_vlm.tools.parsers.qwen3_coder"],
+    )
+    def test_valid_group_and_all_stream_splits(self, parser_module):
+        tokenizer = _qwen_parser_tokenizer(parser_module)
+        text = (
+            self.invoke(extra='<parameter name="count">2' + self.PARAM_CLOSE)
+            + "\n"
+            + self.invoke("echo again")
+        )
+
+        cleaned, calls, errors = parse_qwen_tool_calls(
+            text, tokenizer, [self.TOOL], "stop"
+        )
+
+        assert cleaned == ""
+        assert errors == ()
+        assert [call.function.name for call in calls] == ["bash", "bash"]
+        assert [json.loads(call.function.arguments) for call in calls] == [
+            {"command": "echo hi", "count": 2},
+            {"command": "echo again"},
+        ]
+
+        for split in range(len(text) + 1):
+            stream = ToolCallStreamFilter(tokenizer, tools=[self.TOOL])
+            visible = stream.feed(text[:split]) + stream.feed(text[split:])
+            visible += stream.finish()
+            assert visible == ""
+
+    @pytest.mark.parametrize(
+        "suffix",
+        [
+            '<parameter name="unknown">x' + PARAM_CLOSE,
+            '<parameter name="command">repeat' + PARAM_CLOSE,
+        ],
+    )
+    def test_invalid_parameter_rejects_whole_group(self, suffix):
+        tokenizer = _qwen_parser_tokenizer("mlx_lm.tool_parsers.qwen3_coder")
+
+        cleaned, calls, errors = parse_qwen_tool_calls(
+            self.invoke(extra=suffix), tokenizer, [self.TOOL], "stop"
+        )
+
+        assert cleaned == ""
+        assert calls is None
+        assert errors == ("malformed",)
+
+    @pytest.mark.parametrize(
+        ("additional", "value", "expected"),
+        [
+            (True, "7", 7),
+            (True, "hello", "hello"),
+            ({}, "hello", "hello"),
+            ({"type": "integer"}, "7", 7),
+            ({"type": "integer"}, "not-an-integer", None),
+        ],
+    )
+    def test_explicit_additional_properties(self, additional, value, expected):
+        tokenizer = _qwen_parser_tokenizer("mlx_lm.tool_parsers.qwen3_coder")
+        tool = json.loads(json.dumps(self.TOOL))
+        tool["function"]["parameters"]["additionalProperties"] = additional
+        text = self.invoke(extra='<parameter name="extra">' + value + self.PARAM_CLOSE)
+
+        _, calls, errors = parse_qwen_tool_calls(text, tokenizer, [tool], "stop")
+
+        if expected is None:
+            assert calls is None
+            assert errors == ("malformed",)
+        else:
+            assert errors == ()
+            arguments = json.loads(calls[0].function.arguments)
+            assert arguments["extra"] == expected
+
+    def test_additional_properties_are_allowed_by_default(self):
+        tokenizer = _qwen_parser_tokenizer("mlx_lm.tool_parsers.qwen3_coder")
+        tool = json.loads(json.dumps(self.TOOL))
+        del tool["function"]["parameters"]["additionalProperties"]
+        text = self.invoke(extra='<parameter name="extra">7' + self.PARAM_CLOSE)
+
+        _, calls, errors = parse_qwen_tool_calls(text, tokenizer, [tool], "stop")
+
+        assert errors == ()
+        assert json.loads(calls[0].function.arguments)["extra"] == 7
+
+    def test_unresolved_property_ref_returns_parse_error(self):
+        tokenizer = _qwen_parser_tokenizer("mlx_lm.tool_parsers.qwen3_coder")
+        tool = {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"$ref": "#/$defs/missing"}},
+                },
+            },
+        }
+
+        _, calls, errors = parse_qwen_tool_calls(
+            self.invoke(command="3"), tokenizer, [tool], "stop"
+        )
+
+        assert calls is None
+        assert errors == ("malformed",)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "<invoke> is an XML tag",
+            "<invoke is not a tool call",
+            "<invoke name=bash>unquoted names are not accepted",
+        ],
+    )
+    def test_non_call_invoke_prose_is_preserved(self, text):
+        tokenizer = _qwen_parser_tokenizer("mlx_lm.tool_parsers.qwen3_coder")
+
+        cleaned, calls, errors = parse_qwen_tool_calls(
+            text, tokenizer, [self.TOOL], "stop"
+        )
+        assert cleaned == text
+        assert calls in (None, [])
+        assert errors == ()
+        for split in range(len(text) + 1):
+            stream = ToolCallStreamFilter(tokenizer, tools=[self.TOOL])
+            visible = stream.feed(text[:split]) + stream.feed(text[split:])
+            visible += stream.finish()
+            assert visible == text, split
+            assert stream.recovery_candidate_is_payload() is False
+            assert stream.take_recovery_candidate() == ""
+
+    @pytest.mark.parametrize(
+        "prefix",
+        ["<invoke", "<invoke ", "<invoke name=", '<invoke name="bash"'],
+    )
+    def test_incomplete_open_prefix_stays_payload(self, prefix):
+        tokenizer = _qwen_parser_tokenizer("mlx_lm.tool_parsers.qwen3_coder")
+        stream = ToolCallStreamFilter(tokenizer, tools=[self.TOOL])
+
+        assert stream.feed(prefix) + stream.finish() == ""
+        assert stream.recovery_candidate_is_payload() is True
+        assert stream.take_recovery_candidate() == prefix
+
+    def test_gt_inside_quoted_tool_name_does_not_release_stream(self):
+        tokenizer = _qwen_parser_tokenizer("mlx_lm.tool_parsers.qwen3_coder")
+        tool = json.loads(json.dumps(self.TOOL))
+        tool["function"]["name"] = "bad>name"
+        text = self.invoke(name="bad>name")
+        cut = text.index(">") + 1
+
+        for split in range(cut, len('<invoke name="bad>name"') + 1):
+            stream = ToolCallStreamFilter(tokenizer, tools=[tool])
+            visible = stream.feed(text[:split]) + stream.feed(text[split:])
+            visible += stream.finish()
+            assert visible == "", split
+            assert stream.take_recovery_candidate() == text
+
+    def test_invalid_later_call_discards_valid_prefix(self):
+        tokenizer = _qwen_parser_tokenizer("mlx_lm.tool_parsers.qwen3_coder")
+        text = self.invoke() + self.invoke(name="unknown")
+
+        _, calls, errors = parse_qwen_tool_calls(text, tokenizer, [self.TOOL], "stop")
+
+        assert calls is None
+        assert errors == ("malformed",)
+
+    def test_truncated_and_length_do_not_emit_calls(self):
+        tokenizer = _qwen_parser_tokenizer("mlx_lm.tool_parsers.qwen3_coder")
+        for text, reason in [
+            (self.invoke()[:-12], "stop"),
+            (self.invoke(), "length"),
+        ]:
+            _, calls, errors = parse_qwen_tool_calls(
+                text, tokenizer, [self.TOOL], reason
+            )
+            assert calls is None
+            assert errors == ("incomplete",)
+
+    def test_truncated_stream_candidate_is_payload(self):
+        tokenizer = _qwen_parser_tokenizer("mlx_lm.tool_parsers.qwen3_coder")
+        text = self.invoke()[:-12]
+        stream = ToolCallStreamFilter(tokenizer, tools=[self.TOOL])
+
+        assert stream.feed(text) + stream.finish() == ""
+        assert stream.call_markup_seen is True
+        assert stream.recovery_candidate_is_payload() is True
+        assert stream.take_completed_envelopes() == []
+        assert stream.take_recovery_candidate() == text
+
+    def test_incomplete_invoke_prefix_does_not_leak(self):
+        tokenizer = _qwen_parser_tokenizer("mlx_lm.tool_parsers.qwen3_coder")
+        stream = ToolCallStreamFilter(tokenizer, tools=[self.TOOL])
+
+        assert stream.feed("<invoke") + stream.finish() == ""
+        assert stream.recovery_candidate_is_payload() is True
+        assert stream.take_recovery_candidate() == "<invoke"
+
+    @pytest.mark.parametrize(
+        "properties",
+        [None, {"command": None}, {"command": False}],
+    )
+    def test_invalid_parameter_schema_returns_parse_error(self, properties):
+        tokenizer = _qwen_parser_tokenizer("mlx_lm.tool_parsers.qwen3_coder")
+        tool = {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {"type": "object", "properties": properties},
+            },
+        }
+
+        _, calls, errors = parse_qwen_tool_calls(
+            self.invoke(), tokenizer, [tool], "stop"
+        )
+
+        assert calls is None
+        assert errors == ("malformed",)
+
+    def test_missing_parameter_schema_accepts_empty_arguments(self):
+        tokenizer = _qwen_parser_tokenizer("mlx_lm.tool_parsers.qwen3_coder")
+        tool = {"type": "function", "function": {"name": "bash"}}
+        text = '<invoke name="bash">' + self.INVOKE_CLOSE
+
+        _, calls, errors = parse_qwen_tool_calls(text, tokenizer, [tool], "stop")
+
+        assert errors == ()
+        assert json.loads(calls[0].function.arguments) == {}
+
+    def test_prose_other_parser_and_no_tools_keep_existing_paths(self):
+        text = "Example: " + self.invoke()
+        tokenizer = _qwen_parser_tokenizer("mlx_lm.tool_parsers.qwen3_coder")
+
+        for candidate, tools in [(text, [self.TOOL]), (self.invoke(), [])]:
+            cleaned, calls, errors = parse_qwen_tool_calls(
+                candidate, tokenizer, tools, "stop"
+            )
+            assert calls in (None, [])
+            assert "<invoke" in cleaned
+            assert errors == ()
+
+        other = SimpleNamespace(
+            has_tool_calling=False,
+            tool_call_start="<tool_call>",
+            tool_call_end="</tool_call>",
+        )
+        cleaned, calls = parse_tool_calls(self.invoke(), other, [self.TOOL])
+        assert not calls
+        assert "<invoke" in cleaned
+
+
 class TestParameterOpenTagMissingGt:
     """Empty Qwen parameters whose open tag lost its ``>``."""
 
