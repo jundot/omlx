@@ -2244,6 +2244,21 @@ class TestStepBurst:
         finally:
             engine.close()
 
+    @pytest.mark.parametrize("prefilling", [False, True])
+    def test_yields_decode_before_prefill(self, mock_model, mock_tokenizer, prefilling):
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=2)
+        token = RequestOutput(request_id="a", new_token_ids=[7], completion_tokens=2)
+        ready = SchedulerOutput(has_work=True, outputs=[token])
+        try:
+            if not prefilling:
+                engine.scheduler.waiting.append(Request("b", [1], SamplingParams()))
+            outputs = self._run_timed_burst(
+                engine, [0.01, 1.0], [ready, None], prefilling=prefilling
+            )
+            assert outputs == [ready]
+        finally:
+            engine.close()
+
     def test_budget_zero_disables_bursting(self, mock_model, mock_tokenizer):
         """budget<=0 (with max_steps>1) still runs a single step."""
         engine = self._make_engine(mock_model, mock_tokenizer, max_steps=8, budget=0.0)

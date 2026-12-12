@@ -563,8 +563,8 @@ class EngineCore:
         scheduler.step() services aborts/admission/finish every step, so
         correctness is unchanged; the only cost is event-loop responsiveness,
         bounded by decode_burst_budget_s. Stops early when no work remains, a
-        request has not yet produced visible text, a request finishes while a
-        chunked prefill is in flight, a prefill eviction needs the (async)
+        request has not yet produced visible text, output is ready before
+        more prefill, a prefill eviction needs the (async)
         callback, or the budget elapses — the budget also ends the burst when
         a slow prefill-chunk step lands, including the first one.
 
@@ -599,11 +599,16 @@ class EngineCore:
             # No short-circuit: every item must update its request.
             if any([self._awaits_first_text(item, running) for item in last.outputs]):
                 break
-            # A finished request's last output (finish reason, usage) would
-            # otherwise wait for the rest of the burst, which can be a whole
-            # prefill chunk while a prefill is in flight.
-            if last.finished_request_ids and getattr(
-                self.scheduler, "prefilling", None
+            # The next step can block on a prefix restore or a prefill chunk.
+            if (
+                self.scheduler.prefilling
+                or (
+                    self.scheduler.waiting
+                    and not self.scheduler._admission_paused
+                    and len(running) < self.scheduler._effective_max_num_seqs()
+                )
+            ) and (
+                last.finished_request_ids or any(o.new_token_ids for o in last.outputs)
             ):
                 break
             if (
