@@ -432,6 +432,33 @@ class TestEngineCoreAddRequest:
                 engine.close()
 
 
+@pytest.mark.parametrize("adapter", [None, "tone"])
+def test_sync_batch_forwards_adapter_to_every_request(mock_model, mock_tokenizer, adapter):
+    engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+    scheduler = engine.scheduler
+
+    def finish_batch():
+        outputs = []
+        while scheduler.waiting:
+            request = scheduler.waiting.pop()
+            assert request.adapter == adapter
+            outputs.append(
+                RequestOutput(
+                    request_id=request.request_id,
+                    output_text=request.prompt,
+                    finished=True,
+                )
+            )
+        return SchedulerOutput(outputs=outputs)
+
+    try:
+        with patch.object(scheduler, "step", side_effect=finish_batch):
+            results = engine.generate_batch_sync(["first", "second"], adapter=adapter)
+        assert [result.output_text for result in results] == ["first", "second"]
+    finally:
+        engine.close()
+
+
 class TestEngineCoreAbortRequest:
     """Tests for EngineCore.abort_request()."""
 

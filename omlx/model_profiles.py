@@ -103,6 +103,8 @@ EXCLUDED_FROM_PROFILES = frozenset(
         "display_name",
         "description",
         "model_alias",
+        # Named routes belong to the physical model, not to an exposed profile.
+        "lora_adapters",
         "model_type_override",
         "active_profile_name",
         "ttl_seconds",

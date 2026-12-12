@@ -127,6 +127,29 @@ class TestDisconnectGuard:
             )
 
     @pytest.mark.asyncio
+    async def test_stream_close_drains_generator_before_lease_release(self):
+        events = []
+
+        async def generate():
+            try:
+                yield "first"
+            finally:
+                events.append("closed")
+
+        async def release(model_id):
+            events.append(("released", model_id))
+
+        pool = MagicMock()
+        pool.get_abort_requested_reason.return_value = None
+        pool.release_engine = release
+        lease = server._LLMEngineLease(model_id="base", adapter="tone", pool=pool)
+        source = generate()
+        stream = server._release_after_stream(source, lease)
+        assert await anext(stream) == "first"
+        await stream.aclose()
+        assert events == ["closed", ("released", "base")]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("pending_unload", [False, True])
     async def test_stream_disconnect_releases_lease_with_pool_lock_held(
         self, pending_unload, monkeypatch

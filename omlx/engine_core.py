@@ -1333,26 +1333,23 @@ class EngineCore:
         Args:
             prompts: List of input prompts
             sampling_params: Generation parameters (same for all)
+            adapter: Named LoRA adapter shared by all prompts in the batch
 
         Returns:
             List of RequestOutput in same order as prompts
         """
-        import uuid as uuid_module
-
-        from .request import Request
-
         if sampling_params is None:
             sampling_params = SamplingParams()
 
         # Add all requests to scheduler
         request_ids = []
         for prompt in prompts:
-            request_id = str(uuid_module.uuid4())
+            request_id = str(uuid.uuid4())
             request = Request(
                 request_id=request_id,
                 prompt=prompt,
                 sampling_params=sampling_params,
-                adapter=kwargs.get("adapter"),
+                adapter=adapter,
             )
             self.scheduler.add_request(request)
             request_ids.append(request_id)

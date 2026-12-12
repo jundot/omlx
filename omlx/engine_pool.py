@@ -1516,7 +1516,10 @@ class EnginePool:
             add("vlm_mtp_draft_model", data.get("vlm_mtp_draft_model"))
             add("vlm_mtp_draft_block_size", data.get("vlm_mtp_draft_block_size"))
 
-        add("lora_adapter", data.get("lora_adapter") or None)
+        adapters = data.get("lora_adapters")
+        if not adapters and data.get("lora_adapter"):
+            adapters = {"default": data["lora_adapter"]}
+        add("lora_adapters", adapters or None)
 
         loopcd_active = bool(data.get("loopcd_enabled", False))
         add("loopcd_enabled", loopcd_active)
@@ -2088,27 +2091,48 @@ class EnginePool:
                 variants[mid] = list(ms.lora_adapters)
         return variants
 
+    def _require_adapter(self, requested: str, base_id: str, settings_manager) -> str:
+        name = requested.rpartition(":")[2]
+        if name and settings_manager is not None:
+            adapters = settings_manager.get_settings(base_id).lora_adapters
+            if adapters and name in adapters:
+                return name
+        raise ModelNotFoundError(requested, list(self._entries))
+
     def resolve_adapter_variant(
         self,
         model_id_or_alias: str,
         settings_manager,
         claude_tier_aliases: dict[str, str] | None = None,
     ) -> tuple[str, str | None]:
-        """Split a ``base:adapter`` request into (base model ID, adapter name).
+        """Resolve complete IDs, aliases and profiles before trying a named adapter.
 
-        The adapter name is kept only when the base exists and its
-        ``lora_adapters`` set contains it; otherwise the request resolves to
-        the base with no adapter (or the alias resolves as usual).
+        Reject unknown adapters on a known base. Leave unknown models untouched
+        so the caller can apply its ordinary model fallback policy.
         """
-        base, sep, suffix = model_id_or_alias.rpartition(":")
-        if sep and base and settings_manager is not None:
-            resolved = self.resolve_model_id(base, settings_manager, claude_tier_aliases)
-            if resolved in self._entries:
-                adapters = settings_manager.get_settings(resolved).lora_adapters
-                if adapters and suffix in adapters:
-                    return resolved, suffix
-                return resolved, None
-        return self.resolve_model_id(model_id_or_alias, settings_manager, claude_tier_aliases), None
+        resolved = self.resolve_model_id(
+            model_id_or_alias, settings_manager, claude_tier_aliases
+        )
+        if resolved in self._entries or resolved != model_id_or_alias:
+            return resolved, None
+
+        base = model_id_or_alias.rpartition(":")[0]
+        if not base:
+            return resolved, None
+
+        base_id = self.resolve_model_id(base, settings_manager, claude_tier_aliases)
+        if base_id not in self._entries:
+            return resolved, None
+        adapter = self._require_adapter(model_id_or_alias, base_id, settings_manager)
+        return base_id, adapter
+
+    def _lease_owner_id(self, model_id: str) -> str:
+        # Direct pool callers use physical IDs or physical_id:adapter. Settings
+        # can change before release, so only acquisition validates the name.
+        if model_id in self._entries:
+            return model_id
+        base = model_id.rpartition(":")[0]
+        return base if base in self._entries else model_id
 
     def resolve_model_id(
         self,
@@ -2949,8 +2973,10 @@ class EnginePool:
             InsufficientMemoryError: If can't free enough memory (all pinned)
             ModelLoadingError: If model is already being loaded
         """
-        # A "base:adapter" variant shares the base engine and its weights.
-        model_id = model_id.rpartition(":")[0] or model_id
+        owner_id = self._lease_owner_id(model_id)
+        if owner_id != model_id:
+            self._require_adapter(model_id, owner_id, self._settings_manager)
+            model_id = owner_id
         entry = self._entries.get(model_id)
         if force_lm and entry is not None and not self._has_mlx_lm_path(entry):
             # The VLM engine is the only text engine for these families.
@@ -3288,11 +3314,7 @@ class EnginePool:
             return loaded.engine
 
     async def _release_engine_lease(self, model_id: str) -> None:
-        # A "base:adapter" variant holds its lease on the base model entry.
-        if self._settings_manager is not None and ":" in model_id:
-            base, adapter = self.resolve_adapter_variant(model_id, self._settings_manager)
-            if adapter is not None:
-                model_id = base
+        model_id = self._lease_owner_id(model_id)
         # A normal completed request need not wait behind unrelated teardown.
         entry = self._entries.get(model_id)
         if entry is not None and not entry.pending_unload_reason:

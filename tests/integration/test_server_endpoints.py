@@ -344,6 +344,9 @@ class MockEnginePool:
     def resolve_model_id(self, model_id_or_alias, settings_manager=None):
         return model_id_or_alias
 
+    def resolve_adapter_variant(self, model_id, settings_manager, claude_tier_aliases=None):
+        return self.resolve_model_id(model_id, settings_manager), None
+
     def get_model_ids(self) -> List[str]:
         return [m["id"] for m in self._models]
 

@@ -118,6 +118,52 @@ def test_public_model_types_support_copilot_discovery(tmp_path):
     )
 
 
+def test_adapter_listing_uses_visible_alias_and_respects_existing_ids(tmp_path):
+    state = _state(
+        [
+            _model("chat", engine_type="batched", model_type="llm"),
+            _model("short:physical", engine_type="batched"),
+            _model("hidden", engine_type="batched"),
+            _model("vision", engine_type="vlm"),
+            _model("cluster", engine_type="batched", distributed=True),
+        ],
+        tmp_path,
+    )
+    manager = state.settings_manager
+    manager.set_settings(
+        "chat",
+        ModelSettings(
+            model_alias="short",
+            lora_adapters={
+                "tone": "a",
+                "physical": "b",
+                "fast": "c",
+                "default": "d",
+                "private": "e",
+            },
+        ),
+    )
+    manager.save_profile(
+        "chat", "fast", "Fast", None, {"temperature": 0.1}, expose_as_model=True
+    )
+    manager.set_settings(
+        "hidden",
+        ModelSettings(
+            is_hidden=True, model_alias="short:private", lora_adapters={"tone": "a"}
+        ),
+    )
+    manager.set_settings("vision", ModelSettings(lora_adapters={"tone": "a"}))
+    manager.set_settings("cluster", ModelSettings(lora_adapters={"tone": "a"}))
+    assert sorted(_list_ids(state)) == [
+        "cluster",
+        "short",
+        "short:fast",
+        "short:physical",
+        "short:tone",
+        "vision",
+    ]
+
+
 def test_per_model_hidden_excluded(tmp_path):
     state = _state([_model("chat-a"), _model("chat-b")], tmp_path)
     state.settings_manager.set_settings("chat-b", ModelSettings(is_hidden=True))

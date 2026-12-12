@@ -1655,6 +1655,52 @@ class TestEnginePoolAsync:
         await pool.release_engine("model-a:tone")
         assert entry.in_use == 0
 
+    async def test_variant_lease_survives_adapter_removal(
+        self, pool_with_mock_engines, tmp_path
+    ):
+        pool = pool_with_mock_engines
+        manager = ModelSettingsManager(tmp_path)
+        pool._settings_manager = manager
+        manager.set_settings("model-a", ModelSettings(lora_adapters={"tone": "/tone"}))
+        base = pool.get_entry("model-a")
+        base.engine = MagicMock()
+
+        async with pool.acquire("model-a:tone") as engine:
+            assert engine is base.engine
+            assert base.in_use == 1
+            manager.set_settings("model-a", ModelSettings())
+        assert base.in_use == 0
+
+        with pytest.raises(ModelNotFoundError):
+            await pool.get_engine("model-a:tone", _lease=True)
+        assert base.in_use == 0
+
+    async def test_physical_colon_id_owns_lease(self, pool_with_mock_engines, tmp_path):
+        pool = pool_with_mock_engines
+        manager = ModelSettingsManager(tmp_path)
+        pool._settings_manager = manager
+        manager.set_settings("model-a", ModelSettings(lora_adapters={"q8": "/q8"}))
+        base = pool.get_entry("model-a")
+        base.engine = MagicMock()
+        physical = EngineEntry(
+            model_id="model-a:q8",
+            model_path=str(tmp_path / "quantized"),
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=1000,
+            engine=MagicMock(),
+        )
+        pool._entries[physical.model_id] = physical
+
+        assert pool.resolve_adapter_variant("omlx/MODEL-A:Q8", manager) == (
+            physical.model_id,
+            None,
+        )
+        async with pool.acquire(physical.model_id) as engine:
+            assert engine is physical.engine
+            assert (base.in_use, physical.in_use) == (0, 1)
+        assert (base.in_use, physical.in_use) == (0, 0)
+
     @pytest.mark.asyncio
     async def test_get_engine_loads_model(self, pool_with_mock_engines):
         """Test that get_engine loads the model."""
@@ -1784,6 +1830,55 @@ class TestEnginePoolAsync:
 
         assert mock_engine.start.await_count == 2
         assert pool.get_entry("model-a").load_failed is False
+
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        [
+            (None, {"tone": "/first"}),
+            ({"tone": "/first"}, {"tone": "/second"}),
+            ({"tone": "/first"}, None),
+        ],
+        ids=["add", "swap", "remove"],
+    )
+    async def test_adapter_change_reloads_only_after_lease_drains(
+        self, pool_with_mock_engines, tmp_path, before, after
+    ):
+        pool = pool_with_mock_engines
+        manager = ModelSettingsManager(tmp_path)
+        pool._settings_manager = manager
+        manager.set_settings("model-a", ModelSettings(lora_adapters=before))
+        original = MagicMock(start=AsyncMock(), stop=AsyncMock())
+        replacement = MagicMock(start=AsyncMock(), stop=AsyncMock())
+
+        with patch(
+            "omlx.engine_pool.BatchedEngine", side_effect=[original, replacement]
+        ):
+            async with pool.acquire("model-a") as leased:
+                assert leased is original
+                manager.set_settings("model-a", ModelSettings(lora_adapters=after))
+                with pytest.raises(ModelBusyError, match="runtime settings variant"):
+                    await pool.get_engine("model-a")
+                original.stop.assert_not_awaited()
+
+            assert await pool.get_engine("model-a") is replacement
+            original.stop.assert_awaited_once()
+            assert await pool.get_engine("model-a") is replacement
+
+    def test_equivalent_adapter_settings_share_a_signature(
+        self, pool_with_mock_engines
+    ):
+        pool = pool_with_mock_engines
+        legacy = ModelSettings(lora_adapter="/first")
+        default = ModelSettings(lora_adapters={"default": "/first"})
+        named = ModelSettings(lora_adapters={"tone": "/first", "other": "/second"})
+        reordered = ModelSettings(lora_adapters={"other": "/second", "tone": "/first"})
+
+        assert pool._engine_runtime_signature("model-a", legacy) == (
+            pool._engine_runtime_signature("model-a", default)
+        )
+        assert pool._engine_runtime_signature("model-a", named) == (
+            pool._engine_runtime_signature("model-a", reordered)
+        )
 
     @pytest.mark.asyncio
     async def test_runtime_settings_signature_reload(self, pool_with_mock_engines):
@@ -6079,8 +6174,41 @@ def test_resolve_adapter_variant(tmp_path):
 
     assert pool.resolve_adapter_variant("sicario:tone", sm) == ("sicario", "tone")
     assert pool.resolve_adapter_variant("sicario", sm) == ("sicario", None)
-    # Unknown suffix: the base model still answers, unadapted.
-    assert pool.resolve_adapter_variant("sicario:nope", sm) == ("sicario", None)
+    with pytest.raises(ModelNotFoundError) as missing:
+        pool.resolve_adapter_variant("sicario:nope", sm)
+    assert missing.value.model_id == "sicario:nope"
     # Settings survive the manager round-trip through model_settings.json.
     assert pool.resolve_adapter_variant("sicario:pi", ModelSettingsManager(tmp_path)) == ("sicario", "pi")
     assert pool.get_adapter_variant_ids(sm) == {"sicario": ["tone", "pi"]}
+
+
+def test_adapter_variant_match_precedence(small_mock_model_dir, tmp_path):
+    manager = ModelSettingsManager(tmp_path)
+    manager.set_settings(
+        "model-a",
+        ModelSettings(
+            model_alias="short", lora_adapters={"tone": "/tone", "pi": "/pi"}
+        ),
+    )
+    manager.set_settings("model-b", ModelSettings(model_alias="model-a:tone"))
+    manager.save_profile(
+        model_id="model-a",
+        name="pi",
+        display_name="Pi",
+        description=None,
+        settings={"max_tokens": 12},
+        expose_as_model=True,
+    )
+    pool = _make_pool()
+    pool.discover_models(str(small_mock_model_dir))
+
+    assert pool.resolve_adapter_variant("model-a:tone", manager) == ("model-b", None)
+    assert pool.resolve_adapter_variant("omlx/short:pi", manager) == ("model-a", None)
+    assert pool.resolve_adapter_variant("omlx/short:tone", manager) == (
+        "model-a",
+        "tone",
+    )
+    assert pool.resolve_adapter_variant("MODEL-A:tone", manager) == ("model-a", "tone")
+    assert pool.resolve_adapter_variant("absent:tone", manager) == ("absent:tone", None)
+    with pytest.raises(ModelNotFoundError):
+        pool.resolve_adapter_variant("model-b:nope", manager)
