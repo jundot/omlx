@@ -38,6 +38,7 @@ from omlx.admin.benchmark import (
     get_run,
     run_benchmark,
 )
+from omlx.model_settings import ModelSettings
 
 # =============================================================================
 # BenchmarkRequest validation tests
@@ -879,6 +880,25 @@ class TestBenchmarkEngineSelection:
         assert pool.force_lm_values == [True]
         assert run.experimental_features == []
         assert run.status == "completed"
+
+    @pytest.mark.asyncio
+    async def test_named_adapter_benchmark_stays_local(self):
+        settings = ModelSettings(lora_adapters={"custom-tone": "private-adapter"})
+        pool = _FakeBenchEnginePool(settings)
+        run = BenchmarkRun(
+            bench_id="bench-test",
+            request=BenchmarkRequest(model_id="test-model", prompt_lengths=[1024]),
+        )
+        with patch("omlx.admin.benchmark._upload_to_omlx_ai") as upload:
+            await run_benchmark(run, pool)
+
+        assert run.status == "completed"
+        upload.assert_not_awaited()
+        assert run.upload_state["skipped_reason"] == "lora_adapter"
+        assert run.events[-1]["type"] == "upload_skipped"
+        serialized = json.dumps(run.model_settings_snapshot)
+        assert "private-adapter" not in serialized
+        assert "custom-tone" not in serialized
 
     @pytest.mark.asyncio
     async def test_run_benchmark_pins_throughput_modes_and_restores(self):

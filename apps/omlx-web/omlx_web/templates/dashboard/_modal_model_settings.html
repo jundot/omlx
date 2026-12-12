@@ -1345,26 +1345,30 @@
                         </div>
 
                         <!-- LoRA Adapter -->
-                        <div class="px-4 py-3.5 space-y-2" x-show="!modelSettings.is_diffusion_model" x-cloak>
+                        <div class="px-4 py-3.5 space-y-2" x-show="!loraAdapterUnavailable || Object.keys(modelSettings.lora_adapters || {}).length" x-cloak>
                             <div class="flex items-center justify-between gap-2">
                                 <div class="min-w-0">
                                     <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.lora_adapter') }}</span>
-                                    <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.lora_adapter_hint') }}</p>
+                                    <p x-show="onlyDefaultLoraAdapter" class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.lora_adapter_hint') }}</p>
+                                    <p x-show="!onlyDefaultLoraAdapter" class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.lora_adapter_names_hint') }}</p>
                                 </div>
                                 <button type="button" @click="addLoraAdapter()"
+                                        :disabled="loraAdapterUnavailable || !loraAdapters.some(a => !a.problem && a.path?.trim()) || (onlyDefaultLoraAdapter && !!modelSettings.lora_adapters?.default)"
                                         class="text-xs px-2 py-1 rounded border border-neutral-300 text-neutral-600 hover:bg-neutral-50">
                                     + {{ t('modal.model_settings.lora_adapter_add') }}
                                 </button>
                             </div>
                             <template x-for="(adapterPath, adapterName) in (modelSettings.lora_adapters || {})" :key="adapterName">
                                 <div class="flex items-center gap-2 sm:gap-4">
-                                    <input type="text" :value="adapterName" @change="renameLoraAdapter(adapterName, $event.target.value)"
+                                    <input type="text" :value="adapterName" :readonly="onlyDefaultLoraAdapter || loraAdapterUnavailable"
+                                           @change="$event.target.value = renameLoraAdapter(adapterName, $event.target.value)"
                                            class="w-28 text-sm px-2 py-1 border border-neutral-300 rounded"
                                            :placeholder="t('modal.model_settings.lora_adapter_name')">
-                                    <select :value="adapterPath" @change="setLoraAdapterPath(adapterName, $event.target.value)" class="{{ ms_field }}">
+                                    <select :value="adapterPath" :disabled="loraAdapterUnavailable" @change="setLoraAdapterPath(adapterName, $event.target.value)" class="{{ ms_field }}">
                                         <option value="">{{ t('modal.model_settings.lora_adapter_none') }}</option>
                                         <template x-for="a in loraAdapterOptions()" :key="a.path">
-                                            <option :value="a.path" :disabled="loraAdapterDisabled(a) && a.path !== adapterPath"
+                                            <option :value="a.path" :selected="a.path === adapterPath"
+                                                    :disabled="!!a.problem && a.path !== adapterPath"
                                                     x-text="loraAdapterLabel(a)"></option>
                                         </template>
                                     </select>

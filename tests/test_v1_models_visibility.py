@@ -130,6 +130,9 @@ def test_adapter_listing_uses_visible_alias_and_respects_existing_ids(tmp_path):
         tmp_path,
     )
     manager = state.settings_manager
+    manager.save_profile(
+        "chat", "fast", "Fast", None, {"temperature": 0.1}, expose_as_model=True
+    )
     manager.set_settings(
         "chat",
         ModelSettings(
@@ -142,9 +145,6 @@ def test_adapter_listing_uses_visible_alias_and_respects_existing_ids(tmp_path):
                 "private": "e",
             },
         ),
-    )
-    manager.save_profile(
-        "chat", "fast", "Fast", None, {"temperature": 0.1}, expose_as_model=True
     )
     manager.set_settings(
         "hidden",

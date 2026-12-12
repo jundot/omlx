@@ -27,6 +27,7 @@ from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
     a8_prefill_on,
     ced_prefill_on,
+    configured_lora_adapters,
     oq_a8_model_supported,
 )
 from ..prefill_helper.manager import PrefillHelperManager
@@ -2178,7 +2179,8 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
                     f"Benchmark: failed to read experimental flags for "
                     f"{request.model_id}: {e}"
                 )
-        lora_adapter = getattr(model_settings, "lora_adapter", None)
+        # Even a bare request shares the loaded adapter set's memory footprint.
+        has_lora = bool(configured_lora_adapters(model_settings))
 
         # Phase 1: Unload all loaded models
         loaded_ids = engine_pool.get_loaded_model_ids()
@@ -2656,9 +2658,8 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             )
             return
 
-        if lora_adapter:
-            # The leaderboard files results under the base checkpoint, which
-            # an adapter run does not measure.
+        if has_lora:
+            # The leaderboard attributes every result to the base checkpoint.
             run.upload_state["phase"] = "skipped"
             run.upload_state["skipped_reason"] = "lora_adapter"
             await _send_event(

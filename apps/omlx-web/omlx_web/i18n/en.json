@@ -1548,6 +1548,7 @@
   "modal.model_settings.no_kwargs": "No kwargs configured",
   "modal.model_settings.lora_adapter": "LoRA Adapter",
   "modal.model_settings.lora_adapter_hint": "Apply a LoRA adapter from the model folders on top of these weights. Applies after the model reloads.",
+  "modal.model_settings.lora_adapter_names_hint": "After the model reloads, use model:name to select an adapter. Name it default to apply it when you request the model without a suffix.",
   "modal.model_settings.lora_adapter_none": "None",
   "modal.model_settings.lora_adapter_add": "Adapter",
   "modal.model_settings.lora_adapter_name": "name",

@@ -72,7 +72,7 @@ from .exceptions import (
     describe_ceiling_binding,
     is_metal_out_of_memory,
 )
-from .lora_adapters import adapter_info
+from .lora_adapters import adapter_engine_problem, adapter_info
 from .model_discovery import (
     VLM_NATIVE_TEXT_MODEL_TYPES,
     detect_model_type,
@@ -86,6 +86,7 @@ from .model_settings import (
     ced_prefill_on,
     ane_prefill_backend,
     ane_prefill_fraction,
+    configured_lora_adapters,
     is_qwen4_exp_model_type,
     specprefill_draft,
     validate_ane_prefill,
@@ -762,9 +763,10 @@ class EnginePool:
             and entry.config_model_type == "ernie5_5_moe"
         ):
             extra += ernie5_5_draft_head_bytes(entry.model_path)
-        lora_path = getattr(runtime_settings, "lora_adapter", None)
-        if lora_path and (info := adapter_info(lora_path)) is not None:
-            extra += info.resident_bytes
+        # Each registered name loads its own factors, even for repeated paths.
+        for path in configured_lora_adapters(runtime_settings).values():
+            if (info := adapter_info(path)) is not None:
+                extra += info.resident_bytes
         return base + extra
 
     def _dflash_drafter_estimated_bytes(
@@ -1516,10 +1518,7 @@ class EnginePool:
             add("vlm_mtp_draft_model", data.get("vlm_mtp_draft_model"))
             add("vlm_mtp_draft_block_size", data.get("vlm_mtp_draft_block_size"))
 
-        adapters = data.get("lora_adapters")
-        if not adapters and data.get("lora_adapter"):
-            adapters = {"default": data["lora_adapter"]}
-        add("lora_adapters", adapters or None)
+        add("lora_adapters", configured_lora_adapters(settings) or None)
 
         loopcd_active = bool(data.get("loopcd_enabled", False))
         add("loopcd_enabled", loopcd_active)
@@ -4409,13 +4408,16 @@ class EnginePool:
                 validate_ane_prefill(model_settings.to_dict(), entry.config_model_type)
 
             deployment = self._distributed_deployment_for_entry(entry)
-            if getattr(model_settings, "lora_adapter", None) and (
-                deployment is not None or effective_type not in ("batched", "vlm")
-            ):
-                raise ValueError(
-                    "A LoRA adapter applies only to a language or vision-language "
-                    f"model served on this Mac; remove it from {model_id}'s settings"
+            adapters = configured_lora_adapters(model_settings)
+            if adapters:
+                problem = adapter_engine_problem(
+                    effective_type,
+                    named=any(name != "default" for name in adapters),
+                    distributed=deployment is not None,
+                    model_format=entry.model_format,
                 )
+                if problem:
+                    raise ValueError(problem)
             base_resident_size = self._entry_resident_size(entry)
             if (
                 deployment is None

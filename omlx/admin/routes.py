@@ -72,7 +72,12 @@ from ..exceptions import (
     ModelUnavailableError,
 )
 from ..logging_config import console_log_level, is_console_handler
-from ..lora_adapters import adapter_info, compatibility_problem, is_adapter_dir
+from ..lora_adapters import (
+    adapter_engine_problem,
+    adapter_info,
+    compatibility_problem,
+    is_adapter_dir,
+)
 from ..model_discovery import (
     REASONING_EFFORT_LEVELS,
     _is_hf_cache_mlx_compatible,
@@ -90,7 +95,10 @@ from ..model_settings import (
     ModelSettingsManager,
     ane_prefill_backend,
     ane_prefill_fraction,
+    configured_lora_adapters,
     lora_adapter_conflict,
+    merge_lora_adapters,
+    merge_profile_overlay,
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
@@ -417,18 +425,17 @@ def _draft_usability_problem(
         if settings.get(enabled_key) and draft and _draft_path_is_unusable(draft):
             return f"Draft model has no config.json: {draft}"
     # The adapter path is its own toggle, so the same rule checks it when named.
-    named = settings.get("lora_adapters") or (
-        {"default": settings["lora_adapter"]} if settings.get("lora_adapter") else {}
-    )
+    named = configured_lora_adapters(settings)
     if named and ("lora_adapter" in touched or "lora_adapters" in touched):
+        config = _model_config(entry) if entry is not None else None
         for name, path in named.items():
             info = adapter_info(path)
             label = path if name == "default" else f"{name} ({path})"
             if info is None:
                 return f"No LoRA adapter (adapter_config.json) at {label}"
             problem = info.problem
-            if problem is None and entry is not None:
-                problem = compatibility_problem(info, _model_config(entry))
+            if problem is None and config is not None:
+                problem = compatibility_problem(info, config)
             if problem:
                 return f"LoRA adapter {label}: {problem}"
     return None
@@ -443,7 +450,7 @@ def _profile_draft_problem(mgr, model_id: str, settings: dict, exposed) -> str |
     merged = dict(settings)
     if exposed:
         base = mgr.get_settings(model_id).to_dict()
-        merged = {**base, **filter_profile_fields(settings)}
+        merged = merge_profile_overlay(base, filter_profile_fields(settings))
     pool = _get_engine_pool()
     entry = pool.get_entry(model_id) if pool is not None else None
     return _draft_usability_problem(merged, set(settings), entry)
@@ -555,6 +562,26 @@ class ModelSettingsRequest(BaseModel):
     trust_remote_code: bool | None = None
     embedding_audio_enabled: bool | None = None
     embedding_audio_max_seconds: float | None = Field(default=None, gt=0)
+
+    @field_validator("lora_adapters")
+    @classmethod
+    def validate_lora_adapters(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        seen = set()
+        for name, path in (value or {}).items():
+            if name.casefold() in seen:
+                raise ValueError(f"Duplicate LoRA adapter name: {name!r}")
+            seen.add(name.casefold())
+            if (
+                not name
+                or not name.isprintable()
+                or (name.casefold() == "default" and name != "default")
+                or re.search(r"[\s:/\\?#]", name)
+                or name in {"__proto__", "constructor", "prototype"}
+            ):
+                raise ValueError(f"Invalid LoRA adapter name: {name!r}")
+            if not path.strip():
+                raise ValueError(f"Missing path for LoRA adapter {name!r}")
+        return value
 
     @field_validator("turboquant_kv_bits")
     @classmethod
@@ -2873,18 +2900,16 @@ async def list_lora_adapters(model_id: str, is_admin: bool = Depends(require_adm
     """LoRA adapters in the model folders, each with why it does not fit this model."""
     entry = _require_model(model_id)
     config = _model_config(entry)
-    engine_problem = (
-        None
-        if entry.engine_type in ("batched", "vlm")
-        else "LoRA adapters apply only to language and VLM models"
+    engine_problem = adapter_engine_problem(
+        entry.engine_type,
+        named=False,
+        distributed=_get_engine_pool()._distributed_deployment_for_entry(entry) is not None,
+        model_format=entry.model_format,
     )
 
     manager = _get_settings_manager()
     saved = manager.get_settings(model_id) if manager else None
-    selected = saved.lora_adapter if saved else None
-    selections = (saved.lora_adapters if saved else None) or (
-        {"default": selected} if selected else {}
-    )
+    selections = configured_lora_adapters(saved)
 
     def _row(adapter_id: str, path: str) -> dict[str, Any] | None:
         info = adapter_info(path)
@@ -2903,7 +2928,7 @@ async def list_lora_adapters(model_id: str, is_admin: bool = Depends(require_adm
             if (row := _row(adapter_id, path)) is not None
         ]
         # A saved adapter may live elsewhere or be gone; the picker shows why.
-        for path in dict.fromkeys([selected, *selections.values()]):
+        for path in dict.fromkeys(selections.values()):
             if not path or any(row["path"] == path for row in rows):
                 continue
             row = _row(Path(path).name, path) or {
@@ -3218,6 +3243,7 @@ async def update_model_settings(
     )
     prev_specprefill_draft = specprefill_draft(current_settings)
     is_diffusion_model = _entry_is_diffusion_model(entry)
+    previous_alias = current_settings.model_alias
     if "model_alias" in sent:
         alias_value = request.model_alias.strip() if request.model_alias else None
         if alias_value == "":
@@ -3231,7 +3257,7 @@ async def update_model_settings(
                         detail=f"Alias '{alias_value}' is already used by model '{mid}'",
                     )
             for mid in engine_pool._entries:
-                if mid != model_id and mid == alias_value:
+                if mid != model_id and mid.casefold() == alias_value.casefold():
                     raise HTTPException(
                         status_code=400,
                         detail=f"Alias '{alias_value}' conflicts with model directory name '{mid}'",
@@ -3243,6 +3269,7 @@ async def update_model_settings(
                 engine_pool=engine_pool,
             )
         current_settings.model_alias = alias_value
+    live_entry = entry
     if "model_type_override" in sent:
         valid_types = {
             "llm",
@@ -3267,7 +3294,8 @@ async def update_model_settings(
                 detail=f"Invalid model_type_override: {request.model_type_override}",
             )
         current_settings.model_type_override = override_value
-        # Update engine pool entry type immediately
+        # A rejected settings change must leave the running engine untouched.
+        entry = copy.copy(live_entry)
         type_to_engine = {
             "llm": "batched",
             "vlm": "vlm",
@@ -3721,17 +3749,21 @@ async def update_model_settings(
     if "loopcd_skip_thinking" in sent:
         current_settings.loopcd_skip_thinking = bool(request.loopcd_skip_thinking)
     touched = set(sent)
-    if "lora_adapter" in sent:
-        new_adapter = None if is_diffusion_model else request.lora_adapter or None
-        if new_adapter == current_settings.lora_adapter:
-            # Whole-payload saves resend it; only a change is checked (#4217).
-            touched.discard("lora_adapter")
-        current_settings.lora_adapter = new_adapter
-    if "lora_adapters" in sent:
-        new_set = None if is_diffusion_model else request.lora_adapters or None
-        if new_set == current_settings.lora_adapters:
-            touched.discard("lora_adapters")
-        current_settings.lora_adapters = new_set
+    adapter_fields = {"lora_adapter", "lora_adapters"}
+    if sent & adapter_fields:
+        adapters = merge_lora_adapters(
+            current_settings.lora_adapters,
+            request.model_dump(include=adapter_fields, exclude_unset=True),
+        )
+        if is_diffusion_model and adapters:
+            raise HTTPException(status_code=400, detail="Diffusion models do not support LoRA.")
+        if adapters == current_settings.lora_adapters:
+            touched -= adapter_fields
+        current_settings.lora_adapters = adapters
+        current_settings.lora_adapter = (adapters or {}).get("default")
+
+    if touched & adapter_fields or previous_alias != current_settings.model_alias:
+        _validate_adapter_routes(model_id, current_settings, settings_manager, engine_pool)
 
     # Draft usability is only enforced for a feature that is on: the admin UI
     # re-sends the whole payload, so a draft directory deleted from disk (or a
@@ -3754,7 +3786,11 @@ async def update_model_settings(
     if "guided_grammar" in sent:
         grammar = request.guided_grammar.strip() if request.guided_grammar else None
         current_settings.guided_grammar = grammar or None
-    _validate_model_settings(entry, current_settings.to_dict())
+    _validate_model_settings(entry, current_settings.to_dict(), pool=engine_pool)
+    if "model_type_override" in sent:
+        live_entry.model_type = entry.model_type
+        live_entry.engine_type = entry.engine_type
+        entry = live_entry
     if request.is_pinned is not None:
         current_settings.is_pinned = request.is_pinned
         # Also update the engine pool entry
@@ -3960,6 +3996,39 @@ def _model_aliases(
     }
 
 
+def _validate_adapter_routes(model_id, settings, manager, pool) -> None:
+    alias = settings.model_alias
+    if alias and ":" in alias:
+        base, _, suffix = alias.rpartition(":")
+        for mid, saved in manager.get_all_settings().items():
+            if mid == model_id or not saved.lora_adapters:
+                continue
+            if base.casefold() not in {mid.casefold(), (saved.model_alias or "").casefold()}:
+                continue
+            if suffix.casefold() in {name.casefold() for name in saved.lora_adapters}:
+                raise HTTPException(
+                    status_code=400, detail=f"Alias '{alias}' conflicts with a LoRA adapter."
+                )
+
+    if not settings.lora_adapters:
+        return
+
+    reserved = {mid.casefold() for mid in pool.get_model_ids()}
+    reserved.update(name.casefold() for name in _model_aliases(manager, exclude_model_id=model_id))
+    reserved.update(name.casefold() for name in manager.get_exposed_profile_model_ids())
+    if alias:
+        reserved.add(alias.casefold())
+    for base in {model_id, alias or model_id}:
+        for name in settings.lora_adapters:
+            candidate = f"{base}:{name}"
+            if candidate.casefold() in reserved:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"LoRA adapter '{candidate}' conflicts with an existing model, "
+                    "alias or exposed profile.",
+                )
+
+
 def _raise_if_profile_id_conflicts_model_id(
     candidate_id: str,
     *,
@@ -4025,15 +4094,21 @@ def _raise_if_alias_conflicts_exposed_profiles(
             )
 
 
-def _validate_model_settings(entry, settings):
+def _validate_model_settings(entry, settings, *, pool=None):
     from ..model_settings import validate_moe_expert_offload
 
-    if settings.get("lora_adapter"):
-        if getattr(entry, "engine_type", None) not in ("batched", "vlm"):
-            raise HTTPException(
-                status_code=400,
-                detail="A LoRA adapter applies only to language and VLM models.",
-            )
+    adapters = configured_lora_adapters(settings)
+    if adapters:
+        problem = adapter_engine_problem(
+            entry.engine_type,
+            named=any(name != "default" for name in adapters),
+            distributed=(
+                pool is not None and pool._distributed_deployment_for_entry(entry) is not None
+            ),
+            model_format=entry.model_format,
+        )
+        if problem:
+            raise HTTPException(status_code=400, detail=problem)
         conflict = lora_adapter_conflict(settings)
         if conflict:
             raise HTTPException(
@@ -4122,7 +4197,7 @@ async def create_model_profile(
     # Profiles never carry the helper Mac; A8 checks need the model's own.
     helper = mgr.get_settings(model_id).prefill_helper_node_id
     settings = {"prefill_helper_node_id": helper, **(request.settings or {})}
-    _validate_model_settings(entry, settings)
+    _validate_model_settings(entry, settings, pool=_get_engine_pool())
     # A profile that turns a feature on owns its draft: an exposed profile is
     # applied at request time, so its content must be loadable too. A profile
     # that only parks a draft stays editable unless it is exposed over a base
@@ -4178,17 +4253,19 @@ async def update_model_profile(
     entry = _require_model(model_id)
     # Profiles never carry the helper Mac; A8 checks need the model's own.
     helper = mgr.get_settings(model_id).prefill_helper_node_id
-    _validate_model_settings(
-        entry, {"prefill_helper_node_id": helper, **(request.settings or {})}
-    )
     stored = mgr.get_profile(model_id, name) or {}
-    draft_problem = _profile_draft_problem(
-        mgr,
-        model_id,
-        (stored.get("settings") or {}) if request.settings is None else request.settings,
-        stored.get("expose_as_model") if request.expose_as_model is None
-        else request.expose_as_model,
+    settings = stored.get("settings", {}) if request.settings is None else request.settings
+    exposed = (
+        stored.get("expose_as_model")
+        if request.expose_as_model is None
+        else request.expose_as_model
     )
+    _validate_model_settings(
+        entry,
+        {"prefill_helper_node_id": helper, **(settings if exposed else request.settings or {})},
+        pool=_get_engine_pool(),
+    )
+    draft_problem = _profile_draft_problem(mgr, model_id, settings, exposed)
     if draft_problem:
         raise HTTPException(status_code=422, detail=draft_problem)
     engine_pool = _get_engine_pool()
@@ -4261,7 +4338,7 @@ async def apply_model_profile(
     def sanitizer(settings):
         if is_diffusion_model:
             _sanitize_diffusion_settings_dict(settings)
-        _validate_model_settings(entry, settings)
+        _validate_model_settings(entry, settings, pool=_get_engine_pool())
         draft_problem = _draft_usability_problem(settings, touched, entry)
         if draft_problem:
             raise HTTPException(status_code=422, detail=draft_problem)
@@ -4290,7 +4367,7 @@ async def apply_model_template(
     def sanitizer(settings):
         if _entry_is_diffusion_model(entry):
             _sanitize_diffusion_settings_dict(settings)
-        _validate_model_settings(entry, settings)
+        _validate_model_settings(entry, settings, pool=_get_engine_pool())
 
     try:
         applied = mgr.apply_template(model_id, name, settings_sanitizer=sanitizer)
@@ -9737,7 +9814,9 @@ async def start_ane_tuning(
             detail=f"Model {tuning_request.model_id} is not a supported language model",
         )
     manager = _get_settings_manager()
-    if manager is not None and manager.get_settings(tuning_request.model_id).lora_adapter:
+    if manager is not None and configured_lora_adapters(
+        manager.get_settings(tuning_request.model_id)
+    ):
         raise HTTPException(
             status_code=400,
             detail="ANE prefill cannot run with a LoRA adapter; remove the adapter to tune.",

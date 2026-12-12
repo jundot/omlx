@@ -1548,6 +1548,7 @@
   "modal.model_settings.no_kwargs": "Параметры шаблона чата не настроены",
   "modal.model_settings.lora_adapter": "LoRA-адаптер",
   "modal.model_settings.lora_adapter_hint": "Применить LoRA-адаптер из папок моделей поверх этих весов. Применяется после перезагрузки модели.",
+  "modal.model_settings.lora_adapter_names_hint": "После перезагрузки модели выберите адаптер в формате модель:имя. Если указать только модель, применяется адаптер с именем default.",
   "modal.model_settings.lora_adapter_none": "Нет",
   "modal.model_settings.lora_adapter_add": "Adapter",
   "modal.model_settings.lora_adapter_name": "name",

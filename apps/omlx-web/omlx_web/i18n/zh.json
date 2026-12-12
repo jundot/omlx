@@ -1548,6 +1548,7 @@
   "modal.model_settings.no_kwargs": "暂无配置的参数",
   "modal.model_settings.lora_adapter": "LoRA 适配器",
   "modal.model_settings.lora_adapter_hint": "在这些权重之上应用模型文件夹中的 LoRA 适配器。重新加载模型后生效。",
+  "modal.model_settings.lora_adapter_names_hint": "重新加载模型后，使用“模型名:适配器名”选择适配器。仅指定模型名时，将使用名为 default 的适配器。",
   "modal.model_settings.lora_adapter_none": "无",
   "modal.model_settings.lora_adapter_add": "Adapter",
   "modal.model_settings.lora_adapter_name": "name",

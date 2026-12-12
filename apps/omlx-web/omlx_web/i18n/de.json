@@ -1548,6 +1548,7 @@
   "modal.model_settings.no_kwargs": "Keine Kwargs konfiguriert",
   "modal.model_settings.lora_adapter": "LoRA-Adapter",
   "modal.model_settings.lora_adapter_hint": "Einen LoRA-Adapter aus den Modellordnern auf diese Gewichte anwenden. Wirkt nach dem Neuladen des Modells.",
+  "modal.model_settings.lora_adapter_names_hint": "Nach dem Neuladen des Modells wählen Sie einen Adapter mit Modell:Name aus. Der Adapter mit dem Namen default gilt für Anfragen ohne Namenszusatz.",
   "modal.model_settings.lora_adapter_none": "Keiner",
   "modal.model_settings.lora_adapter_add": "Adapter",
   "modal.model_settings.lora_adapter_name": "name",

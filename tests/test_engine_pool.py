@@ -637,6 +637,35 @@ class TestEngineEntry:
         assert entry.is_pinned is True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "extra_bytes"),
+    [
+        (ModelSettings(lora_adapter="first"), 128),
+        (ModelSettings(lora_adapters={"tone": "first"}), 128),
+        (ModelSettings(lora_adapters={"default": "first", "tone": "second"}), 384),
+        (ModelSettings(lora_adapters={"tone": "first", "style": "first"}), 256),
+    ],
+    ids=["legacy", "named", "default-and-named", "same-file-two-allocations"],
+)
+async def test_lora_admission_counts_each_loaded_adapter(
+    small_mock_model_dir, settings, extra_bytes
+):
+    pool = _make_pool(ceiling=1)
+    pool.discover_models(str(small_mock_model_dir))
+    base = pool.get_entry("model-a").estimated_size
+    sizes = {
+        "first": SimpleNamespace(resident_bytes=128),
+        "second": SimpleNamespace(resident_bytes=256),
+    }
+    with (
+        patch("omlx.engine_pool.adapter_info", side_effect=sizes.__getitem__),
+        pytest.raises(ModelTooLargeError) as exc,
+    ):
+        await pool.get_engine("model-a", runtime_settings=settings)
+    assert exc.value.model_size == base + extra_bytes
+
+
 class TestQwenCpuShareMemoryEstimate:
     @staticmethod
     def _write_config(path):
@@ -6184,13 +6213,6 @@ def test_resolve_adapter_variant(tmp_path):
 
 def test_adapter_variant_match_precedence(small_mock_model_dir, tmp_path):
     manager = ModelSettingsManager(tmp_path)
-    manager.set_settings(
-        "model-a",
-        ModelSettings(
-            model_alias="short", lora_adapters={"tone": "/tone", "pi": "/pi"}
-        ),
-    )
-    manager.set_settings("model-b", ModelSettings(model_alias="model-a:tone"))
     manager.save_profile(
         model_id="model-a",
         name="pi",
@@ -6199,6 +6221,13 @@ def test_adapter_variant_match_precedence(small_mock_model_dir, tmp_path):
         settings={"max_tokens": 12},
         expose_as_model=True,
     )
+    manager.set_settings(
+        "model-a",
+        ModelSettings(
+            model_alias="short", lora_adapters={"tone": "/tone", "pi": "/pi"}
+        ),
+    )
+    manager.set_settings("model-b", ModelSettings(model_alias="model-a:tone"))
     pool = _make_pool()
     pool.discover_models(str(small_mock_model_dir))
 

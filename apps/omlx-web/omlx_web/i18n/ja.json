@@ -1548,6 +1548,7 @@
   "modal.model_settings.no_kwargs": "設定された引数はありません",
   "modal.model_settings.lora_adapter": "LoRA アダプター",
   "modal.model_settings.lora_adapter_hint": "モデルフォルダーにある LoRA アダプターをこの重みの上に適用します。モデルの再読み込み後に適用されます。",
+  "modal.model_settings.lora_adapter_names_hint": "モデルの再読み込み後、モデル名:アダプター名 でアダプターを選択できます。default という名前のアダプターはモデル名だけを指定した場合に適用されます。",
   "modal.model_settings.lora_adapter_none": "なし",
   "modal.model_settings.lora_adapter_add": "Adapter",
   "modal.model_settings.lora_adapter_name": "name",

@@ -361,12 +361,15 @@ def _cached_info(path: str, stamps: tuple) -> AdapterInfo | None:
 
 def adapter_info(path: str | Path) -> AdapterInfo | None:
     """read_adapter_info, cached until the adapter config or weights change."""
-    path = Path(path).expanduser()
+    try:
+        path = Path(path).expanduser()
+    except RuntimeError:
+        return None
     stamps = []
     for name in (CONFIG_FILE, PEFT_WEIGHTS, MLX_WEIGHTS):
         try:
             stat = (path / name).stat()
-        except OSError:
+        except (OSError, ValueError):
             if name == CONFIG_FILE:
                 return None
             continue
@@ -377,6 +380,17 @@ def adapter_info(path: str | Path) -> AdapterInfo | None:
 def _text_config(config: dict) -> dict:
     text = config.get("text_config")
     return text if isinstance(text, dict) else config
+
+
+def adapter_engine_problem(
+    engine_type: str, *, named: bool, distributed: bool, model_format: str | None
+) -> str | None:
+    """Return why this engine cannot apply the selected adapters."""
+    if distributed or model_format == "gguf" or engine_type not in ("batched", "vlm"):
+        return "LoRA adapters require a local MLX language or vision-language model."
+    if named and engine_type != "batched":
+        return "Named LoRA adapters require a local MLX text engine."
+    return None
 
 
 def compatibility_problem(info: AdapterInfo, model_config: dict) -> str | None:

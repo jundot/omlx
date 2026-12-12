@@ -13,6 +13,7 @@ from omlx.admin.accuracy_upload import (
     trim_question_results,
     upload_intelligence_result,
 )
+from omlx.model_settings import ModelSettings
 
 
 def _question(i: int = 0, raw: str = "B", **overrides) -> dict:
@@ -97,7 +98,16 @@ class TestTrimQuestionResults:
 
 
 class TestBuildUploadContext:
-    def test_context_fields(self):
+    @pytest.mark.parametrize(
+        "settings",
+        [
+            None,
+            ModelSettings(lora_adapter="private-adapter"),
+            ModelSettings(lora_adapters={"custom-tone": "private-adapter"}),
+        ],
+        ids=["base", "default", "named"],
+    )
+    def test_context_fields(self, settings):
         request = MagicMock()
         request.model_id = "models/Qwen3-4bit"
         request.sampling_profile = "deterministic"
@@ -107,7 +117,10 @@ class TestBuildUploadContext:
         entry.model_path = "/models/Qwen3-4bit"
         pool = MagicMock()
         pool.get_entry.return_value = entry
-        pool._settings_manager = None
+        if settings is None:
+            pool._settings_manager = None
+        else:
+            pool._settings_manager.get_settings.return_value = settings
 
         with (
             patch.object(accuracy_upload, "get_chip_name", return_value="Apple M4 Max"),
@@ -143,6 +156,10 @@ class TestBuildUploadContext:
         assert ctx["owner_hash_full"] == "h" * 64 + "a"
         assert ctx["feature_flags"] == []
         assert len(ctx["submission_group"]) == 36
+        assert ctx["lora_adapter"] is (settings is not None)
+        serialized = json.dumps(ctx)
+        assert "private-adapter" not in serialized
+        assert "custom-tone" not in serialized
 
     def test_org_layout_fills_model_repo(self):
         from pathlib import Path

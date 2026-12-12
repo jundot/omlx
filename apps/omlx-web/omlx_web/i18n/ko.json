@@ -1548,6 +1548,7 @@
   "modal.model_settings.no_kwargs": "설정된 인자 없음",
   "modal.model_settings.lora_adapter": "LoRA 어댑터",
   "modal.model_settings.lora_adapter_hint": "모델 폴더에 있는 LoRA 어댑터를 이 가중치 위에 적용합니다. 모델을 다시 로드하면 적용됩니다.",
+  "modal.model_settings.lora_adapter_names_hint": "모델을 다시 로드한 후 모델명:어댑터명 형식으로 어댑터를 선택하세요. 모델명만 요청하면 default라는 이름의 어댑터가 적용됩니다.",
   "modal.model_settings.lora_adapter_none": "없음",
   "modal.model_settings.lora_adapter_add": "Adapter",
   "modal.model_settings.lora_adapter_name": "name",

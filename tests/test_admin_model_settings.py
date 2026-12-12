@@ -15,7 +15,7 @@ from fastapi import HTTPException
 import omlx.server  # noqa: F401 - ensure server module is imported first
 from omlx.admin import routes as admin_routes
 from omlx.engine_pool import EngineEntry, EnginePool
-from omlx.model_settings import ModelSettings
+from omlx.model_settings import ModelSettings, ModelSettingsManager
 
 
 def _failed_pool() -> tuple[EnginePool, EngineEntry]:
@@ -1242,3 +1242,174 @@ async def test_lora_adapter_set_saves_and_validates(tmp_path):
         )
     assert broken.value.status_code == 422
     assert "ghost" in str(broken.value.detail)
+
+
+@pytest.fixture
+def adapter_admin(tmp_path, monkeypatch):
+    pool, entry = _failed_pool()
+    entry.model_path = str(tmp_path)
+    config = {"num_hidden_layers": 1, "hidden_size": 2}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    manager = ModelSettingsManager(tmp_path)
+    pool._settings_manager = manager
+    monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
+    monkeypatch.setattr(admin_routes, "_get_settings_manager", lambda: manager)
+    monkeypatch.setattr(admin_routes, "_get_server_state", lambda: None)
+    return pool, entry, manager, str(_write_lora_adapter(tmp_path / "tone"))
+
+
+async def _save_adapter_settings(**fields):
+    request = admin_routes.ModelSettingsRequest(**fields)
+    return await admin_routes.update_model_settings("ling", request, is_admin=True)
+
+
+@pytest.mark.asyncio
+async def test_legacy_edits_only_change_the_default_adapter(adapter_admin, tmp_path):
+    _, _, manager, first = adapter_admin
+    second = str(_write_lora_adapter(tmp_path / "other"))
+    await _save_adapter_settings(lora_adapters={"tone": first, "default": first})
+    await _save_adapter_settings(lora_adapter=second)
+    saved = ModelSettingsManager(tmp_path).get_settings("ling")
+    assert saved.lora_adapters == {"tone": first, "default": second}
+    assert saved.lora_adapter == second
+
+    await _save_adapter_settings(lora_adapter=None)
+    assert manager.get_settings("ling").lora_adapters == {"tone": first}
+    await _save_adapter_settings(lora_adapter=second)
+    await _save_adapter_settings(lora_adapters={})
+    saved = ModelSettingsManager(tmp_path).get_settings("ling")
+    assert saved.lora_adapter is None
+    assert saved.lora_adapters is None
+
+
+@pytest.mark.parametrize(
+    "name", ["", "  ", "a b", "a:b", "a/b", "a?b", "a#b", "Default", "__proto__", "constructor"]
+)
+def test_reject_unaddressable_adapter_names(name):
+    with pytest.raises(pydantic.ValidationError, match="adapter name"):
+        admin_routes.ModelSettingsRequest(lora_adapters={name: "adapter"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collision", ["profile", "model", "alias"])
+async def test_adapter_name_must_not_shadow_existing_routes(adapter_admin, collision):
+    pool, _, manager, path = adapter_admin
+    manager.set_settings("ling", ModelSettings(model_alias="short"))
+    if collision == "profile":
+        manager.save_profile(
+            "ling", "tone", "Tone", None, {"top_k": 8}, expose_as_model=True
+        )
+    elif collision == "model":
+        pool._entries["LING:TONE"] = copy.copy(pool.get_entry("ling"))
+    else:
+        manager.set_settings("other", ModelSettings(model_alias="short:tone"))
+
+    with pytest.raises(HTTPException, match="conflict") as exc:
+        await _save_adapter_settings(lora_adapters={"tone": path})
+    assert exc.value.status_code == 400
+    assert manager.get_settings("ling").lora_adapters is None
+
+
+@pytest.mark.asyncio
+async def test_alias_cannot_take_an_existing_adapter_id(adapter_admin):
+    _, _, manager, path = adapter_admin
+    manager.set_settings("other", ModelSettings(lora_adapters={"tone": path}))
+    with pytest.raises(HTTPException, match="conflict"):
+        await _save_adapter_settings(model_alias="other:tone")
+    assert manager.get_settings("ling").model_alias is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("override", ["embedding", "vlm"])
+async def test_invalid_named_adapter_save_leaves_engine_type_unchanged(
+    adapter_admin, override
+):
+    _, entry, manager, path = adapter_admin
+    with pytest.raises(HTTPException, match="LoRA"):
+        await _save_adapter_settings(
+            model_type_override=override, lora_adapters={"tone": path}
+        )
+    assert (entry.model_type, entry.engine_type) == ("llm", "batched")
+    assert manager.get_settings("ling").lora_adapters is None
+
+
+@pytest.mark.asyncio
+async def test_exposed_profile_checks_its_new_default_path(adapter_admin, tmp_path):
+    _, _, manager, path = adapter_admin
+    manager.set_settings("ling", ModelSettings(lora_adapters={"tone": path}))
+    request = admin_routes.CreateProfileRequest(
+        name="missing",
+        display_name="Missing",
+        settings={"lora_adapter": str(tmp_path / "absent")},
+        expose_as_model=True,
+    )
+    with pytest.raises(HTTPException) as exc:
+        await admin_routes.create_model_profile("ling", request, is_admin=True)
+    assert exc.value.status_code == 422
+    assert manager.get_profile("ling", "missing") is None
+
+
+def test_adapter_names_must_be_distinct_in_model_discovery():
+    with pytest.raises(pydantic.ValidationError, match="Duplicate"):
+        admin_routes.ModelSettingsRequest(lora_adapters={"tone": "a", "Tone": "b"})
+
+
+@pytest.mark.asyncio
+async def test_distributed_model_rejects_local_adapter(adapter_admin, monkeypatch):
+    pool, _, manager, path = adapter_admin
+    deployment = MagicMock(tensor_parallel_size=2)
+    monkeypatch.setattr(pool, "_distributed_deployment_for_entry", lambda entry: deployment)
+    with pytest.raises(HTTPException, match="local MLX"):
+        await _save_adapter_settings(lora_adapters={"tone": path})
+    assert manager.get_settings("ling").lora_adapters is None
+
+
+@pytest.mark.asyncio
+async def test_vision_model_can_use_a_default_adapter(adapter_admin):
+    _, entry, manager, path = adapter_admin
+    entry.engine_type = "vlm"
+    entry.model_type = "vlm"
+    await _save_adapter_settings(lora_adapters={"default": path})
+    assert manager.get_settings("ling").lora_adapter == path
+
+
+@pytest.mark.asyncio
+async def test_resending_unchanged_adapter_set_keeps_loaded_engine(adapter_admin):
+    pool, entry, _, path = adapter_admin
+    await _save_adapter_settings(lora_adapters={"tone": path})
+    entry.engine = object()
+    shutil.rmtree(path)
+    with patch.object(pool, "request_unload", new=AsyncMock()) as unload:
+        result = await _save_adapter_settings(lora_adapters={"tone": path}, top_k=12)
+    assert result["requires_reload"] is False
+    unload.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_exposing_saved_lora_profile_rechecks_engine_type(adapter_admin):
+    _, entry, manager, path = adapter_admin
+    manager.save_profile("ling", "alt", "Alt", None, {"lora_adapter": path})
+    entry.engine_type = "embedding"
+    with pytest.raises(HTTPException, match="LoRA"):
+        await admin_routes.update_model_profile(
+            "ling", "alt", admin_routes.UpdateProfileRequest(expose_as_model=True),
+            is_admin=True,
+        )
+    assert not manager.get_profile("ling", "alt")["expose_as_model"]
+
+
+@pytest.mark.asyncio
+async def test_adapter_alias_cannot_shadow_physical_model_case_insensitively(adapter_admin):
+    pool, _, manager, path = adapter_admin
+    pool._entries["other"] = copy.copy(pool.get_entry("ling"))
+    with pytest.raises(HTTPException, match="conflicts with model directory"):
+        await _save_adapter_settings(model_alias="OTHER", lora_adapters={"tone": path})
+    assert manager.get_settings("ling").model_alias is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["bad\x00path", "~missing-omlx-test-user/adapter"])
+async def test_unresolvable_adapter_path_is_a_validation_error(adapter_admin, path):
+    with pytest.raises(HTTPException) as exc:
+        await _save_adapter_settings(lora_adapters={"tone": path})
+    assert exc.value.status_code == 422
