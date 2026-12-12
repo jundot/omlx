@@ -53,6 +53,7 @@ from mlx_lm.tokenizer_utils import _byte_decoder
 from mlx_vlm.models import cache as _vlm_cache
 
 from .api.thinking import final_turn_start
+from .cache.deepseek_v41_delta import CACHE_CLASS as V41_CACHE_CLASS
 from .cache.deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .cache.deepseek_v41_delta import is_delta as is_deepseek_v41_delta
 from .cache.observability import BoundarySnapshotDiagnostics, CacheRateTracker
@@ -2549,6 +2550,7 @@ class Scheduler:
     _DEFERRED_CLEAR_DELAY: int = 8
     _GENERATION_OVERFLOW_PATTERN = "__next_prime overflow"
     _MAX_GENERATION_OVERFLOW_RETRIES = 1
+    _v41_cache = False
 
     def __init__(
         self,
@@ -11590,6 +11592,8 @@ class Scheduler:
 
         result = False
         for layer in layers:
+            if type(layer).__name__ == V41_CACHE_CLASS:
+                self._v41_cache = True
             if not self._cache_layer_is_reconstructible(layer):
                 logger.info(
                     "Prefix cache storage and reuse disabled: unsupported %s layers",
@@ -11620,9 +11624,11 @@ class Scheduler:
             # Use paged cache
             fetch_started = time.perf_counter()
             with self._phase_timer("prefix_cache_lookup"):
+                # V4.1 cannot rewind an exact hit for the first decode logit.
+                tokens = request.prompt_token_ids
                 block_table, remaining = self.block_aware_cache.fetch_cache(
                     request.request_id,
-                    request.prompt_token_ids,
+                    tokens[:-1] if self._v41_cache else tokens,
                     extra_keys=request.vlm_extra_keys_for_cache,
                     extra_key_token_start=(request.vlm_extra_key_token_start_for_cache),
                     extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
