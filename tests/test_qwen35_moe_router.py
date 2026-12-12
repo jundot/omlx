@@ -14,7 +14,11 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
-from omlx.patches.qwen35_moe_router import fused_router_topk, router_eligible
+from omlx.patches.qwen35_moe_router import (
+    fused_router_topk,
+    router_eligible,
+    router_gemv,
+)
 
 K = 8
 NE = 256
@@ -354,7 +358,7 @@ def test_router_gemv_matches_mlx_linear(experts, width, dtype):
         scale = 0.02 * (1 + seed % 4)
         weight = (mx.random.normal((experts, width)) * scale).astype(dtype)
         x = (mx.random.normal((1, 1, width)) * (1 + seed % 3)).astype(dtype)
-        out = router.router_logits_row(x, weight)
+        out = router.router_gemv(weight)(x)
         assert mx.array_equal(out.view(mx.uint16), (x @ weight.T).view(mx.uint16)).item()
         sums = probe(
             inputs=[x, weight],
@@ -369,14 +373,8 @@ def test_router_gemv_matches_mlx_linear(experts, width, dtype):
 
 
 def test_router_gemv_declines_layouts_mlx_reduces_differently():
-    from omlx.patches.qwen35_moe_router import router_logits_row
-
-    x = mx.zeros((1, 1, 2048), mx.bfloat16)
     # K >= 16 * N: MLX splits K over eight simdgroups.
-    assert router_logits_row(x, mx.zeros((128, 2048), mx.bfloat16)) is None
+    assert router_gemv(mx.zeros((128, 2048), mx.bfloat16)) is None
     # K % 128: MLX's guarded tail block.
-    assert router_logits_row(x[..., :2000], mx.zeros((512, 2000), mx.bfloat16)) is None
-    f32, f16 = x.astype(mx.float32), x.astype(mx.float16)
-    assert router_logits_row(f32, mx.zeros((512, 2048), mx.float32)) is None
-    # The weight sets the kernel dtype: rows of another dtype stay stock.
-    assert router_logits_row(f16, mx.zeros((512, 2048), mx.bfloat16)) is None
+    assert router_gemv(mx.zeros((512, 2000), mx.bfloat16)) is None
+    assert router_gemv(mx.zeros((512, 2048), mx.float32)) is None

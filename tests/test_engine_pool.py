@@ -2096,7 +2096,24 @@ class TestEnginePoolAsync:
             )
 
         assert load.call_args.args[0] == pool.get_entry("model-b").model_path
+        assert load.call_args.kwargs["quant_enabled"] is True
         engine.set_dflash_drafter.assert_called_once_with(load.return_value)
+
+    def test_dflash_drafter_estimate_shrinks_only_a_draft_that_load_quantizes(
+        self, tmp_path
+    ):
+        pool = _make_pool()
+        (tmp_path / "model.safetensors").write_bytes(bytes(1_000_000))
+
+        def estimate(config, **fields):
+            (tmp_path / "config.json").write_text(json.dumps(config))
+            return pool._dflash_drafter_estimated_bytes(
+                str(tmp_path), ModelSettings(**fields)
+            )
+
+        full = estimate({}, dflash_draft_quant_enabled=False)
+        assert estimate({}) == full - 660_000
+        assert estimate({"quantization": {"bits": 4, "group_size": 64}}) == full
 
     @pytest.mark.asyncio
     async def test_runtime_settings_reload_rejected_while_leased(
@@ -4122,6 +4139,59 @@ class TestEnginePoolStatusIsLoading:
             assert model["is_loading"] is False
 
 
+class TestSingleModelMode:
+    @pytest.fixture
+    def pool(self, small_mock_model_dir):
+        pool = _make_pool()
+        pool.discover_models(str(small_mock_model_dir))
+        pool.single_model_mode = True
+        return pool
+
+    @staticmethod
+    def _engine_factory():
+        engines = {}
+
+        def create_engine(*args, **kwargs):
+            name = str(kwargs.get("model_name", args[0] if args else ""))
+            engine = MagicMock()
+            engine.start = AsyncMock()
+            engine.stop = AsyncMock()
+            engine.has_active_requests.return_value = False
+            engines["model-a" if "model-a" in name else "model-b"] = engine
+            return engine
+
+        return engines, create_engine
+
+    @pytest.mark.asyncio
+    async def test_unloads_idle_model_before_loading_another(self, pool):
+        engines, create_engine = self._engine_factory()
+        with patch("omlx.engine_pool.BatchedEngine", side_effect=create_engine):
+            await pool.get_engine("model-a")
+            await pool.get_engine("model-b")
+
+        engines["model-a"].stop.assert_awaited_once()
+        assert pool.get_loaded_model_ids() == ["model-b"]
+
+    @pytest.mark.asyncio
+    async def test_busy_model_unloads_after_it_finishes(self, pool):
+        engines, create_engine = self._engine_factory()
+        with patch("omlx.engine_pool.BatchedEngine", side_effect=create_engine):
+            await pool.get_engine("model-a")
+            engines["model-a"].has_active_requests.return_value = True
+            await pool.get_engine("model-b")
+
+        engines["model-a"].stop.assert_not_awaited()
+        assert pool.get_loaded_model_ids() == ["model-a", "model-b"]
+
+        settings_manager = MagicMock()
+        settings_manager.get_settings.return_value.ttl_seconds = None
+        engines["model-a"].has_active_requests.return_value = False
+        expired = await pool.check_ttl_expirations(settings_manager)
+
+        assert expired == ["model-a"]
+        assert pool.get_loaded_model_ids() == ["model-b"]
+
+
 class TestEnginePoolTTL:
     """Tests for TTL expiration checking."""
 
@@ -4367,35 +4437,25 @@ class TestResolveModelId:
         result = pool.resolve_model_id("model-a", settings_manager=None)
         assert result == "model-a"
 
-    def test_alias_match(self, small_mock_model_dir):
+    def test_alias_match(self, small_mock_model_dir, tmp_path):
         """Test alias resolution returns real model_id."""
         pool = _make_pool(ceiling=10 * 1024**3)
         pool.discover_models(str(small_mock_model_dir))
 
-        settings_manager = MagicMock()
-        settings_manager.get_exposed_profile_source_model_id.return_value = None
-        from omlx.model_settings import ModelSettings
-
-        settings_manager.get_all_settings.return_value = {
-            "model-a": ModelSettings(model_alias="gpt-4"),
-            "model-b": ModelSettings(),
-        }
+        settings_manager = ModelSettingsManager(tmp_path)
+        settings_manager.set_settings("model-a", ModelSettings(model_alias="gpt-4"))
+        settings_manager.set_settings("model-b", ModelSettings())
 
         result = pool.resolve_model_id("gpt-4", settings_manager)
         assert result == "model-a"
 
-    def test_no_match_returns_original(self, small_mock_model_dir):
+    def test_no_match_returns_original(self, small_mock_model_dir, tmp_path):
         """Test unresolved name returns original string."""
         pool = _make_pool(ceiling=10 * 1024**3)
         pool.discover_models(str(small_mock_model_dir))
 
-        settings_manager = MagicMock()
-        settings_manager.get_exposed_profile_source_model_id.return_value = None
-        from omlx.model_settings import ModelSettings
-
-        settings_manager.get_all_settings.return_value = {
-            "model-a": ModelSettings(),
-        }
+        settings_manager = ModelSettingsManager(tmp_path)
+        settings_manager.set_settings("model-a", ModelSettings())
 
         result = pool.resolve_model_id("nonexistent", settings_manager)
         assert result == "nonexistent"
@@ -4408,19 +4468,14 @@ class TestResolveModelId:
         result = pool.resolve_model_id("some-alias", settings_manager=None)
         assert result == "some-alias"
 
-    def test_provider_prefix_alias_match(self, small_mock_model_dir):
+    def test_provider_prefix_alias_match(self, small_mock_model_dir, tmp_path):
         """Test alias resolution with provider prefix (e.g. omlx/alias)."""
         pool = _make_pool(ceiling=10 * 1024**3)
         pool.discover_models(str(small_mock_model_dir))
 
-        settings_manager = MagicMock()
-        settings_manager.get_exposed_profile_source_model_id.return_value = None
-        from omlx.model_settings import ModelSettings
-
-        settings_manager.get_all_settings.return_value = {
-            "model-a": ModelSettings(model_alias="gpt-4"),
-            "model-b": ModelSettings(),
-        }
+        settings_manager = ModelSettingsManager(tmp_path)
+        settings_manager.set_settings("model-a", ModelSettings(model_alias="gpt-4"))
+        settings_manager.set_settings("model-b", ModelSettings())
 
         result = pool.resolve_model_id("omlx/gpt-4", settings_manager)
         assert result == "model-a"
@@ -4433,18 +4488,13 @@ class TestResolveModelId:
         result = pool.resolve_model_id("provider/model-a", settings_manager=None)
         assert result == "model-a"
 
-    def test_provider_prefix_no_match(self, small_mock_model_dir):
+    def test_provider_prefix_no_match(self, small_mock_model_dir, tmp_path):
         """Test prefix strip still returns original when no match found."""
         pool = _make_pool(ceiling=10 * 1024**3)
         pool.discover_models(str(small_mock_model_dir))
 
-        settings_manager = MagicMock()
-        settings_manager.get_exposed_profile_source_model_id.return_value = None
-        from omlx.model_settings import ModelSettings
-
-        settings_manager.get_all_settings.return_value = {
-            "model-a": ModelSettings(),
-        }
+        settings_manager = ModelSettingsManager(tmp_path)
+        settings_manager.set_settings("model-a", ModelSettings())
 
         result = pool.resolve_model_id("omlx/nonexistent", settings_manager)
         assert result == "omlx/nonexistent"
@@ -4466,15 +4516,14 @@ class TestResolveModelId:
         assert result == "model-b"
 
     def test_claude_tier_alias_never_shadows_models_or_aliases(
-        self, small_mock_model_dir
+        self, small_mock_model_dir, tmp_path
     ):
         pool = _make_pool(ceiling=10 * 1024**3)
         pool.discover_models(str(small_mock_model_dir))
-        settings_manager = MagicMock()
-        settings_manager.get_exposed_profile_source_model_id.return_value = None
-        settings_manager.get_all_settings.return_value = {
-            "model-a": ModelSettings(model_alias="claude-haiku"),
-        }
+        settings_manager = ModelSettingsManager(tmp_path)
+        settings_manager.set_settings(
+            "model-a", ModelSettings(model_alias="claude-haiku")
+        )
         tiers = {
             "claude-sonnet": "model-b",
             "claude-haiku": "model-b",

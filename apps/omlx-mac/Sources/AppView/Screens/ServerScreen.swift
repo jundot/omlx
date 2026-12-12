@@ -100,8 +100,7 @@ struct ServerScreen: View {
             ListGroup {
                 Row(label: String(localized: "server.row.log_level",
                                   defaultValue: "Log Level",
-                                  comment: "Row label for the log level picker"),
-                    isLast: true) {
+                                  comment: "Row label for the log level picker")) {
                     Popup(
                         selection: vm.bind($vm.logLevel, save: vm.saveLogLevel),
                         width: .controlCompact,
@@ -123,6 +122,17 @@ struct ServerScreen: View {
                                                 comment: "Log level popup option")),
                         ]
                     )
+                }
+                Row(
+                    label: String(localized: "server.row.save_logs",
+                                  defaultValue: "Save logs to disk",
+                                  comment: "Row label for the switch that saves server logs to disk"),
+                    sublabel: String(localized: "server.row.save_logs.sub",
+                                     defaultValue: "Off: no log files are written, and server output is discarded. Existing logs are kept. Takes effect after a server restart.",
+                                     comment: "Sublabel explaining the switch that saves server logs to disk"),
+                    isLast: true
+                ) {
+                    RowSwitch(isOn: vm.bind($vm.saveLogsToDisk, save: vm.saveSaveLogsToDisk))
                 }
             }
 

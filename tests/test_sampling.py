@@ -25,6 +25,7 @@ from omlx.utils.sampling import (
     apply_xtc,
     categorical_sampling,
     fused_topk_logprobs,
+    make_logit_bias_processor,
     make_sampler,
     make_shared_sampler,
     select_logprobs,
@@ -429,6 +430,21 @@ def test_select_logprobs_reads_batch_rows_on_host(dtype, tol):
     assert select_logprobs(rows[1], 5, 0)[1] == []
     forced = mx.array([-float("inf"), 0.0, -float("inf")])
     assert select_logprobs(forced, 1, 3) == (0.0, [(1, 0.0)])
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+def test_logit_bias_processor_adds_bias_and_bans_at_minus_100(dtype):
+    proc = make_logit_bias_processor({0: 2.5, 2: -100.0, 4: -1.25})
+    logits = mx.array([[1.0, 2.0, 3.0, 4.0, 5.0]], dtype=dtype)
+    out = proc(mx.array([1]), logits)
+    mx.eval(out)
+    assert out.dtype == dtype
+    vals = out.astype(mx.float32)[0].tolist()
+    assert vals[0] == pytest.approx(3.5, abs=0.05)
+    assert vals[1] == pytest.approx(2.0, abs=0.05)
+    assert vals[2] == -float("inf")
+    assert vals[3] == pytest.approx(4.0, abs=0.05)
+    assert vals[4] == pytest.approx(3.75, abs=0.05)
 
 
 def _nucleus_rows(rows, vocab, dtype, scale, seed):
