@@ -1549,6 +1549,29 @@ class TestClaudeDesktopTierAliases:
         return {m["id"]: m for m in json.loads(bytes(response.body))["data"]}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("target", ["opus-phys:tone", "opus-phys:absent", "gone"])
+    async def test_invalid_tier_cannot_fall_back_to_base(
+        self, state, target, monkeypatch
+    ):
+        state.global_settings.claude_code.desktop_enabled = True
+        state.global_settings.claude_code.haiku_model = target
+        state.global_settings.model.model_fallback = True
+        monkeypatch.setattr(state, "default_model", "opus-phys")
+        state.settings_manager.set_settings(
+            "opus-phys", ModelSettings(lora_adapters={"tone": "/tone"})
+        )
+        pool = EnginePool()
+        pool._entries["opus-phys"] = object()
+        pool.get_engine = AsyncMock(return_value=MagicMock(spec=BatchedEngine))
+        state.engine_pool = pool
+
+        for name in ("claude-haiku", "omlx/claude-haiku"):
+            with pytest.raises(HTTPException) as exc:
+                await get_engine(name, EngineType.LLM)
+            assert exc.value.status_code == 404
+        pool.get_engine.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_slots_follow_desktop_toggle(self, state):
         models = await self._listed()
         assert "claude-opus" not in models

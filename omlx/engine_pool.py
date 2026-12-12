@@ -424,7 +424,9 @@ class EngineEntry:
     # produced the engine, even when an optional accelerator fails soft and the
     # engine falls back, so identical requests keep reusing that fallback.
     runtime_settings_signature: tuple[tuple[str, str], ...] | None = None
-    load_failed: bool = False  # Sticky until the next discovery refresh
+    # A failed profile can coexist with a healthy engine for the same model.
+    load_failed: bool = False
+    load_failure_signature: tuple[tuple[str, str], ...] | None = None
     load_failure_message: str | None = None
     load_failure_at: float | None = None
 
@@ -1653,10 +1655,10 @@ class EnginePool:
             if existing is not None and (
                 existing.engine is not None or existing.is_loading
             ):
-                # Loaded or loading model: preserve runtime state, only
-                # update the pinned flag. Replacing an in-flight entry would
-                # orphan the engine the load attaches on completion (#2307).
+                # Replacing an in-flight entry would orphan the engine
+                # the load attaches on completion (#2307).
                 existing.is_pinned = model_id in pinned_set
+                self._clear_load_failure(existing)
             else:
                 # New or unloaded model: create fresh entry
                 self._entries[model_id] = EngineEntry(
@@ -2011,11 +2013,18 @@ class EnginePool:
 
     def _clear_load_failure(self, entry: EngineEntry) -> None:
         entry.load_failed = False
+        entry.load_failure_signature = None
         entry.load_failure_message = None
         entry.load_failure_at = None
 
-    def _mark_load_failure(self, entry: EngineEntry, exc: BaseException) -> None:
+    def _mark_load_failure(
+        self,
+        entry: EngineEntry,
+        exc: BaseException,
+        signature: tuple[tuple[str, str], ...] | None,
+    ) -> None:
         entry.load_failed = True
+        entry.load_failure_signature = signature
         entry.load_failure_message = str(exc) or type(exc).__name__
         entry.load_failure_at = time.time()
 
@@ -2037,9 +2046,16 @@ class EnginePool:
         available = [mid for mid in self._entries if mid != model_id]
         raise ModelNotFoundError(model_id, available)
 
-    def _raise_if_load_failed(self, model_id: str, entry: EngineEntry) -> None:
-        if not entry.load_failed:
+    def _raise_if_load_failed(
+        self,
+        model_id: str,
+        entry: EngineEntry,
+        signature: tuple[tuple[str, str], ...] | None,
+    ) -> None:
+        if not entry.load_failed or entry.load_failure_signature != signature:
             return
+        if entry.engine is None:
+            self._raise_if_model_path_missing_locked(model_id, entry)
         detail = entry.load_failure_message or "previous load attempt failed"
         logger.warning(
             "Skipping load retry for '%s' after cached failure: %s",
@@ -2119,6 +2135,15 @@ class EnginePool:
         if not base:
             return resolved, None
 
+        # Profiles carry runtime settings that cannot travel in an adapter ID.
+        if (
+            ":" in base
+            and self._case_insensitive_entry_match(base) is None
+            and settings_manager is not None
+            and settings_manager.get_exposed_profile_source_model_id(base) is not None
+        ):
+            raise ModelNotFoundError(model_id_or_alias, list(self._entries))
+
         base_id = self.resolve_model_id(base, settings_manager, claude_tier_aliases)
         if base_id not in self._entries:
             return resolved, None
@@ -2132,6 +2157,12 @@ class EnginePool:
             return model_id
         base = model_id.rpartition(":")[0]
         return base if base in self._entries else model_id
+
+    def _tier_target(self, slot: str, aliases: dict[str, str]) -> str | None:
+        target = aliases.get(slot)
+        if target is not None and target not in self._entries:
+            raise ModelNotFoundError(slot, list(self._entries))
+        return target
 
     def resolve_model_id(
         self,
@@ -2193,7 +2224,7 @@ class EnginePool:
         # Claude Desktop tier aliases are derived at runtime and resolve only
         # after exact directory matches and custom aliases.
         if claude_tier_aliases:
-            tier_target = claude_tier_aliases.get(model_id_or_alias)
+            tier_target = self._tier_target(model_id_or_alias, claude_tier_aliases)
             if tier_target is not None:
                 return tier_target
 
@@ -2210,7 +2241,7 @@ class EnginePool:
                     if ms.model_alias and ms.model_alias == stripped:
                         return mid
             if claude_tier_aliases:
-                tier_target = claude_tier_aliases.get(stripped)
+                tier_target = self._tier_target(stripped, claude_tier_aliases)
                 if tier_target is not None:
                     return tier_target
 
@@ -2999,6 +3030,7 @@ class EnginePool:
                 model_id,
                 runtime_settings,
             )
+            self._raise_if_load_failed(model_id, entry, expected_signature)
             ngram_admission_ceiling = None
             model_type = (entry.config_model_type or "").replace("-", "_").lower()
             if is_qwen4_exp_model_type(model_type) or model_type == "deepseek_v41":
@@ -3075,7 +3107,6 @@ class EnginePool:
                     return entry.engine
 
             self._raise_if_model_path_missing_locked(model_id, entry)
-            self._raise_if_load_failed(model_id, entry)
 
             # Pre-load admission against the memory ceiling from the
             # process memory enforcer (min of static and dynamic). Try
@@ -3299,6 +3330,9 @@ class EnginePool:
                 model_id,
                 force_lm=force_lm,
                 runtime_settings=runtime_load_settings,
+                requested_signature=(
+                    expected_signature if runtime_load_settings is not None else None
+                ),
             )
 
             loaded = self._entries[model_id]
@@ -3415,11 +3449,13 @@ class EnginePool:
         released in finally, so the engine cannot be evicted mid-request even
         on exception.
         """
+        # A rescan can introduce a physical ID matching the variant mid-lease.
+        owner_id = self._lease_owner_id(model_id)
         engine = await self.get_engine(model_id, force_lm=force_lm, _lease=True)
         try:
             yield engine
         finally:
-            await self.release_engine(model_id)
+            await self.release_engine(owner_id)
 
     def _find_lru_victim(self) -> str | None:
         """
@@ -4354,6 +4390,7 @@ class EnginePool:
         model_id: str,
         force_lm: bool = False,
         runtime_settings: object | None = None,
+        requested_signature: tuple[tuple[str, str], ...] | None = None,
     ) -> None:
         """
         Load an engine for the specified model.
@@ -4391,6 +4428,10 @@ class EnginePool:
             model_settings = runtime_settings
             if model_settings is None and self._settings_manager is not None:
                 model_settings = self._settings_manager.get_settings(model_id)
+            if requested_signature is None and model_settings is not None:
+                requested_signature = self._engine_runtime_signature(
+                    model_id, model_settings
+                )
             # A status read may have logged a forced offload long before this
             # load. Log it again next to the load.
             for kind in ("qwen4_ple_ssd_offload", "deepseek_v41_engram_ssd_offload"):
@@ -4746,7 +4787,8 @@ class EnginePool:
             entry.last_access = time.time()
             self._current_model_memory += resident_size
             load_completed = True
-            self._clear_load_failure(entry)
+            if entry.load_failure_signature == requested_signature:
+                self._clear_load_failure(entry)
             self._ensure_gpu_keep_warm_task()
 
             # Batched DFlash: load the block drafter and attach it to the
@@ -5003,7 +5045,7 @@ class EnginePool:
                     ),
                 ) from exc
             if not entry.abort_loading and not entry_detached:
-                self._mark_load_failure(entry, exc)
+                self._mark_load_failure(entry, exc, requested_signature)
                 logger.exception(
                     "Model load failed for '%s'; caching failure until next discovery refresh",
                     model_id,

@@ -1311,6 +1311,64 @@ async def test_adapter_name_must_not_shadow_existing_routes(adapter_admin, colli
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", ["alias", "directory", "profile"])
+async def test_prefixed_adapter_checks_provider_fallback(adapter_admin, conflict):
+    pool, entry, manager, path = adapter_admin
+    if conflict == "directory":
+        pool._entries["MINI:TONE"] = copy.copy(entry)
+    elif conflict == "alias":
+        manager.set_settings("other", ModelSettings(model_alias="mini:tone"))
+    else:
+        manager.save_profile(
+            "mini", "tone", "Tone", None, {"top_k": 8}, expose_as_model=True
+        )
+
+    with pytest.raises(HTTPException, match="conflict") as exc:
+        await _save_adapter_settings(
+            model_alias="org/mini", lora_adapters={"tone": path}
+        )
+    assert exc.value.status_code == 400
+    assert manager.get_settings("ling").lora_adapters is None
+
+
+@pytest.mark.asyncio
+async def test_provider_fallback_cannot_take_existing_adapter_id(adapter_admin):
+    _, _, manager, path = adapter_admin
+    manager.set_settings(
+        "other", ModelSettings(model_alias="org/ling", lora_adapters={"tone": path})
+    )
+    with pytest.raises(HTTPException, match="conflict"):
+        await _save_adapter_settings(model_alias="ling:tone")
+    with pytest.raises(ValueError, match="conflict"):
+        manager.save_profile(
+            "ling", "tone", "Tone", None, {"top_k": 8}, expose_as_model=True
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("profile_first", [True, False])
+async def test_prefixed_alias_cannot_resolve_to_a_profile(adapter_admin, profile_first):
+    _, _, manager, path = adapter_admin
+    if profile_first:
+        manager.save_profile(
+            "mini", "small", "Small", None, {"top_k": 8}, expose_as_model=True
+        )
+        with pytest.raises(HTTPException, match="conflict") as exc:
+            await _save_adapter_settings(
+                model_alias="org/mini:small", lora_adapters={"go": path}
+            )
+        assert exc.value.status_code == 400
+    else:
+        await _save_adapter_settings(
+            model_alias="org/mini:small", lora_adapters={"go": path}
+        )
+        with pytest.raises(ValueError, match="conflict"):
+            manager.save_profile(
+                "mini", "small", "Small", None, {"top_k": 8}, expose_as_model=True
+            )
+
+
+@pytest.mark.asyncio
 async def test_alias_cannot_take_an_existing_adapter_id(adapter_admin):
     _, _, manager, path = adapter_admin
     manager.set_settings("other", ModelSettings(lora_adapters={"tone": path}))

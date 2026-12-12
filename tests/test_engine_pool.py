@@ -1704,6 +1704,32 @@ class TestEnginePoolAsync:
             await pool.get_engine("model-a:tone", _lease=True)
         assert base.in_use == 0
 
+    async def test_variant_lease_keeps_owner_across_rediscovery(
+        self, pool_with_mock_engines, small_mock_model_dir
+    ):
+        pool = pool_with_mock_engines
+        manager = ModelSettingsManager(small_mock_model_dir)
+        manager.set_settings("model-a", ModelSettings(lora_adapters={"tone": "/tone"}))
+        pool._settings_manager = manager
+        base = pool.get_entry("model-a")
+        base.engine = MagicMock()
+        variant = "model-a:tone"
+
+        async with pool.acquire(variant) as engine:
+            assert engine is base.engine
+            shutil.copytree(
+                small_mock_model_dir / "model-b", small_mock_model_dir / variant
+            )
+            pool.discover_models(str(small_mock_model_dir))
+            physical = pool.get_entry(variant)
+            physical.engine = MagicMock()
+            assert await pool.get_engine(variant, _lease=True) is physical.engine
+            assert (base.in_use, physical.in_use) == (1, 1)
+
+        assert (base.in_use, physical.in_use) == (0, 1)
+        await pool.release_engine(variant)
+        assert physical.in_use == 0
+
     async def test_physical_colon_id_owns_lease(self, pool_with_mock_engines, tmp_path):
         pool = pool_with_mock_engines
         manager = ModelSettingsManager(tmp_path)
@@ -1834,6 +1860,58 @@ class TestEnginePoolAsync:
         refreshed = pool.get_entry("model-a")
         assert refreshed is not None
         assert refreshed.load_failed is False
+
+    @pytest.mark.asyncio
+    async def test_failed_profile_does_not_block_base_or_corrected_profile(
+        self, pool_with_mock_engines, tmp_path
+    ):
+        pool = pool_with_mock_engines
+        manager = ModelSettingsManager(tmp_path)
+        pool._settings_manager = manager
+        manager.set_settings("model-a", ModelSettings(lora_adapters={"tone": "/tone"}))
+        manager.save_profile(
+            model_id="model-a",
+            name="alt",
+            display_name="alt",
+            description=None,
+            settings={"lora_adapter": "/missing"},
+            expose_as_model=True,
+        )
+
+        async def request_profile():
+            owner, settings = manager.get_exposed_profile_runtime_settings_for_request(
+                "model-a:alt"
+            )
+            return await pool.get_engine(owner, runtime_settings=settings, _lease=True)
+
+        broken = MagicMock(
+            start=AsyncMock(side_effect=RuntimeError("missing adapter")),
+            stop=AsyncMock(),
+        )
+        base = MagicMock(start=AsyncMock(), stop=AsyncMock())
+        fixed = MagicMock(start=AsyncMock(), stop=AsyncMock())
+        entry = pool.get_entry("model-a")
+
+        with patch("omlx.engine_pool.BatchedEngine", side_effect=[broken, base, fixed]):
+            with pytest.raises(ModelUnavailableError, match="missing adapter"):
+                await request_profile()
+            assert entry.in_use == 0
+            assert await pool.get_engine("model-a") is base
+            assert await pool.get_engine("model-a:tone") is base
+
+            with pytest.raises(ModelUnavailableError, match="previous load failure"):
+                await request_profile()
+            base.stop.assert_not_awaited()
+            assert entry.in_use == 0
+
+            manager.update_profile(
+                "model-a", "alt", settings={"lora_adapter": "/fixed"}
+            )
+            assert await request_profile() is fixed
+            base.stop.assert_awaited_once()
+            assert entry.in_use == 1
+            await pool.release_engine("model-a")
+            assert entry.in_use == 0
 
     @pytest.mark.asyncio
     async def test_metal_oom_load_failure_is_not_cached(self, pool_with_mock_engines):
@@ -6209,6 +6287,30 @@ def test_resolve_adapter_variant(tmp_path):
     # Settings survive the manager round-trip through model_settings.json.
     assert pool.resolve_adapter_variant("sicario:pi", ModelSettingsManager(tmp_path)) == ("sicario", "pi")
     assert pool.get_adapter_variant_ids(sm) == {"sicario": ["tone", "pi"]}
+
+
+def test_adapter_cannot_drop_a_profile_overlay(tmp_path):
+    manager = ModelSettingsManager(tmp_path)
+    manager.set_settings(
+        "model", ModelSettings(model_alias="short", lora_adapters={"tone": "/tone"})
+    )
+    manager.save_profile(
+        "model", "tiny", "Tiny", None, {"max_tokens": 12}, expose_as_model=True
+    )
+    pool = _make_pool()
+    pool._entries["model"] = object()
+
+    for name in ("model:tiny:tone", "short:tiny:tone", "omlx/short:tiny:tone"):
+        with pytest.raises(ModelNotFoundError) as exc:
+            pool.resolve_adapter_variant(name, manager)
+        assert exc.value.model_id == name
+
+    pool._entries["model:tag"] = object()
+    manager.set_settings("model:tag", ModelSettings(lora_adapters={"tone": "/tone"}))
+    assert pool.resolve_adapter_variant("model:tag:tone", manager) == (
+        "model:tag",
+        "tone",
+    )
 
 
 def test_adapter_variant_match_precedence(small_mock_model_dir, tmp_path):

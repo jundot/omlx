@@ -836,6 +836,23 @@ class ModelSettings:
         return cls(**filtered_data)
 
 
+def model_id_candidates(model_id: str) -> tuple[str, ...]:
+    """Return the full request ID, then its provider-stripped fallback."""
+    if "/" in model_id:
+        return model_id, model_id.split("/", 1)[1]
+    return (model_id,)
+
+
+def adapter_route_keys(model_id: str, settings: ModelSettings) -> set[str]:
+    """Return case-folded IDs that could shadow this model's adapter routes."""
+    return {
+        candidate.casefold()
+        for base in {model_id, settings.model_alias or model_id}
+        for name in settings.lora_adapters or {}
+        for candidate in model_id_candidates(f"{base}:{name}")
+    }
+
+
 class ModelSettingsManager:
     """Manager for per-model settings with file persistence.
 
@@ -1172,10 +1189,7 @@ class ModelSettingsManager:
         physical model.
         """
         with self._lock:
-            candidates = [model_id]
-            if "/" in model_id:
-                candidates.append(model_id.split("/", 1)[1])
-            for candidate in candidates:
+            for candidate in model_id_candidates(model_id):
                 profile_match = self._find_exposed_profile_locked(candidate)
                 if profile_match is not None:
                     base_model_id, profile = profile_match
@@ -1486,10 +1500,7 @@ class ModelSettingsManager:
     def get_exposed_profile_source_model_id(self, model_id: str) -> Optional[str]:
         """Return the base model for an exposed profile model ID, if any."""
         with self._lock:
-            candidates = [model_id]
-            if "/" in model_id:
-                candidates.append(model_id.split("/", 1)[1])
-            for candidate in candidates:
+            for candidate in model_id_candidates(model_id):
                 match = self._find_exposed_profile_locked(candidate)
                 if match is not None:
                     return match[0]
@@ -1506,10 +1517,7 @@ class ModelSettingsManager:
         loading and never mutates the base model's persisted settings.
         """
         with self._lock:
-            candidates = [model_id]
-            if "/" in model_id:
-                candidates.append(model_id.split("/", 1)[1])
-            for candidate in candidates:
+            for candidate in model_id_candidates(model_id):
                 match = self._find_exposed_profile_locked(candidate)
                 if match is not None:
                     base_model_id, profile = match
@@ -1571,21 +1579,16 @@ class ModelSettingsManager:
             return
         candidate_ids = self._profile_request_ids_locked(model_id, profile)
         api_name = self._profile_api_name(profile)
-        if api_name in self._adapter_names_locked(model_id):
-            previous = (
-                self._profiles[model_id][exclude_profile_name]
-                if exclude_profile_name is not None
-                else None
-            )
-            if not (
-                previous
-                and previous.get("expose_as_model")
-                and self._profile_api_name(previous) == api_name
-            ):
-                raise ValueError(
-                    f"Exposed profile model ID '{model_id}:{api_name}' "
-                    "conflicts with a LoRA adapter"
-                )
+        previous = (
+            self._profiles[model_id][exclude_profile_name]
+            if exclude_profile_name is not None
+            else None
+        )
+        same_route = (
+            previous
+            and previous.get("expose_as_model")
+            and self._profile_api_name(previous) == api_name
+        )
 
         if reserved_model_ids:
             for candidate_id in candidate_ids:
@@ -1595,8 +1598,16 @@ class ModelSettingsManager:
                         "with a model directory name"
                     )
 
+        candidate_keys = {name.casefold() for name in candidate_ids}
         for mid, settings in self._settings.items():
-            if settings.model_alias and settings.model_alias in candidate_ids:
+            if not same_route and candidate_keys & adapter_route_keys(mid, settings):
+                raise ValueError(
+                    f"Exposed profile model ID '{model_id}:{api_name}' "
+                    f"conflicts with a LoRA adapter for '{mid}'"
+                )
+            if settings.model_alias and not candidate_ids.isdisjoint(
+                model_id_candidates(settings.model_alias)
+            ):
                 raise ValueError(
                     f"Exposed profile model ID '{settings.model_alias}' "
                     f"conflicts with model alias for '{mid}'"

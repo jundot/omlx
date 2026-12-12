@@ -93,12 +93,14 @@ from ..model_settings import (
     MAX_LIGHTNING_MTP_DRAFT_TOKENS,
     ModelSettings,
     ModelSettingsManager,
+    adapter_route_keys,
     ane_prefill_backend,
     ane_prefill_fraction,
     configured_lora_adapters,
     lora_adapter_conflict,
     merge_lora_adapters,
     merge_profile_overlay,
+    model_id_candidates,
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
@@ -3998,35 +4000,37 @@ def _model_aliases(
 
 def _validate_adapter_routes(model_id, settings, manager, pool) -> None:
     alias = settings.model_alias
-    if alias and ":" in alias:
-        base, _, suffix = alias.rpartition(":")
+    if alias:
+        alias_keys = {alias.casefold()}
+        alias_keys.update(
+            f"{alias}:{profile.get('api_name') or profile['name']}".casefold()
+            for profile in manager.list_profiles(model_id)
+            if profile.get("expose_as_model")
+        )
         for mid, saved in manager.get_all_settings().items():
-            if mid == model_id or not saved.lora_adapters:
-                continue
-            if base.casefold() not in {mid.casefold(), (saved.model_alias or "").casefold()}:
-                continue
-            if suffix.casefold() in {name.casefold() for name in saved.lora_adapters}:
+            if mid != model_id and alias_keys & adapter_route_keys(mid, saved):
                 raise HTTPException(
-                    status_code=400, detail=f"Alias '{alias}' conflicts with a LoRA adapter."
+                    status_code=400,
+                    detail=f"Alias '{alias}' conflicts with a LoRA adapter for '{mid}'.",
                 )
 
     if not settings.lora_adapters:
         return
 
     reserved = {mid.casefold() for mid in pool.get_model_ids()}
-    reserved.update(name.casefold() for name in _model_aliases(manager, exclude_model_id=model_id))
+    reserved.update(
+        name.casefold() for name in _model_aliases(manager, exclude_model_id=model_id)
+    )
     reserved.update(name.casefold() for name in manager.get_exposed_profile_model_ids())
     if alias:
         reserved.add(alias.casefold())
-    for base in {model_id, alias or model_id}:
-        for name in settings.lora_adapters:
-            candidate = f"{base}:{name}"
-            if candidate.casefold() in reserved:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"LoRA adapter '{candidate}' conflicts with an existing model, "
-                    "alias or exposed profile.",
-                )
+    conflict = reserved & adapter_route_keys(model_id, settings)
+    if conflict:
+        raise HTTPException(
+            status_code=400,
+            detail=f"LoRA adapter route '{min(conflict)}' conflicts with an existing "
+            "model, alias or exposed profile.",
+        )
 
 
 def _raise_if_profile_id_conflicts_model_id(
@@ -4054,13 +4058,19 @@ def _raise_if_alias_conflicts_exposed_profiles(
     engine_pool,
 ):
     exposed_ids = settings_manager.get_exposed_profile_model_ids()
-    if alias_value in exposed_ids:
+    if not exposed_ids.isdisjoint(model_id_candidates(alias_value)):
         raise HTTPException(
             status_code=400,
             detail=f"Alias '{alias_value}' conflicts with an exposed profile model ID",
         )
 
-    aliases = _model_aliases(settings_manager, exclude_model_id=model_id)
+    aliases = {
+        candidate: mid
+        for alias, mid in _model_aliases(
+            settings_manager, exclude_model_id=model_id
+        ).items()
+        for candidate in model_id_candidates(alias)
+    }
     for profile in settings_manager.list_profiles(model_id):
         if not profile.get("expose_as_model"):
             continue

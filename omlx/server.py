@@ -67,6 +67,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import Receive, Scope, Send
 
 from omlx._version import __version__
 
@@ -250,6 +251,7 @@ from .model_settings import (
     ModelSettings,
     forced_ct_keys,
     merge_chat_template_request_kwargs,
+    model_id_candidates,
     specprefill_draft,
 )
 from .models.decision import DecisionContextLengthError, DecisionRequestError
@@ -1782,20 +1784,60 @@ async def _raise_if_llm_lease_abort_requested(lease: _LLMEngineLease) -> None:
         )
 
 
-async def _release_after_stream(
-    generator: AsyncIterator[str],
-    lease: _LLMEngineLease,
-) -> AsyncIterator[str]:
-    try:
-        await _raise_if_llm_lease_abort_requested(lease)
-        async for chunk in generator:
-            yield chunk
-    finally:
+async def _cancel_pending_generation(task: asyncio.Future) -> None:
+    if not task.done():
+        task.cancel()
+        with anyio.CancelScope(shield=True):
+            with suppress(asyncio.CancelledError, StopAsyncIteration):
+                await task
+
+
+class _InferenceStreamingResponse(StreamingResponse):
+    def __init__(
+        self,
+        content: AsyncIterator[str],
+        *,
+        lease: _LLMEngineLease | None,
+        task: asyncio.Future | None = None,
+        media_type: str = "text/event-stream",
+        headers: dict[str, str] | None = None,
+    ):
+        self._lease = lease
+        self._task = task
+        self._started = False
+        super().__init__(self._stream(content), media_type=media_type, headers=headers)
+
+    async def _release(self) -> None:
         try:
-            with anyio.CancelScope(shield=True):
-                await _aclose_async_iterator(generator)
+            if self._task is not None:
+                await _cancel_pending_generation(self._task)
         finally:
-            await lease.release()
+            if self._lease is not None:
+                await self._lease.release()
+
+    async def _stream(self, content: AsyncIterator[str]) -> AsyncIterator[str]:
+        self._started = True
+        try:
+            if self._lease is not None:
+                await _raise_if_llm_lease_abort_requested(self._lease)
+            async for chunk in content:
+                yield chunk
+        finally:
+            try:
+                with anyio.CancelScope(shield=True):
+                    await _aclose_async_iterator(content)
+            finally:
+                await self._release()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Starlette sends headers before iteration. Closing an unstarted
+            # async generator cannot run its finally block.
+            await _aclose_async_iterator(self.body_iterator)
+            if not self._started:
+                await self._release()
 
 
 async def get_engine_for_model(
@@ -2205,9 +2247,14 @@ def _pool_resolve_model_id(
     """Resolve via the pool, threading Claude tier aliases when present."""
     if not tier_aliases:
         return pool.resolve_model_id(model_id, settings_manager)
-    return pool.resolve_model_id(
-        model_id, settings_manager, claude_tier_aliases=tier_aliases
-    )
+    try:
+        return pool.resolve_model_id(
+            model_id, settings_manager, claude_tier_aliases=tier_aliases
+        )
+    except ModelNotFoundError as exc:
+        raise HTTPException(
+            status_code=404, detail=f"Model not found: {model_id}"
+        ) from exc
 
 
 def _resolve_llm_route(pool: EnginePool, model_id: str) -> tuple[str, str | None]:
@@ -3282,8 +3329,6 @@ async def _with_json_keepalive(
     coro_or_task,
     interval: float = 10.0,
     disconnect_poll: float = 2.0,
-    *,
-    lease: _LLMEngineLease | None = None,
 ) -> AsyncIterator[str]:
     """Send keepalive spaces while waiting for a coroutine or task.
 
@@ -3305,9 +3350,6 @@ async def _with_json_keepalive(
     keepalive_elapsed = 0.0
 
     try:
-        # The task is already running when the response iterator starts.
-        if lease is not None:
-            await _raise_if_llm_lease_abort_requested(lease)
         yield " "
 
         while not task.done():
@@ -3361,15 +3403,7 @@ async def _with_json_keepalive(
         if result is not None:
             yield result
     finally:
-        try:
-            if not task.done():
-                task.cancel()
-                with anyio.CancelScope(shield=True):
-                    with suppress(asyncio.CancelledError, StopAsyncIteration):
-                        await task
-        finally:
-            if lease is not None:
-                await lease.release()
+        await _cancel_pending_generation(task)
 
 
 async def _json_response_or_keepalive(
@@ -3426,8 +3460,13 @@ async def _json_response_or_keepalive(
             )
         return Response(content=result, media_type=media_type, headers=headers)
 
-    generator = _with_json_keepalive(http_request, task, lease=lease)
-    return StreamingResponse(generator, media_type=media_type, headers=headers)
+    return _InferenceStreamingResponse(
+        _with_json_keepalive(http_request, task),
+        lease=lease,
+        task=task,
+        media_type=media_type,
+        headers=headers,
+    )
 
 
 @app.get("/health")
@@ -3885,16 +3924,21 @@ async def _list_visible_models() -> list[ModelInfo]:
 
         excluded_model_ids: set[str] = set()
         variants: list[tuple[ModelInfo, str]] = []
-        reserved_ids = {name.casefold() for name in model_types}
+        profile_ids = (
+            settings_manager.get_exposed_profile_model_ids()
+            if settings_manager
+            else set()
+        )
         for m in status["models"]:
             model_id = m["id"]
             display_id = model_id
             ms = None
             if settings_manager:
                 ms = settings_manager.get_settings(model_id)
-                if ms.model_alias:
+                if ms.model_alias and profile_ids.isdisjoint(
+                    model_id_candidates(ms.model_alias)
+                ):
                     display_id = ms.model_alias
-                    reserved_ids.add(display_id.casefold())
             # Per-model hide: user-selected, always applied.
             is_hidden = ms is not None and ms.is_hidden
             # Global helper hide: skip drafters when the toggle is on. A model
@@ -3943,7 +3987,6 @@ async def _list_visible_models() -> list[ModelInfo]:
             for profile in settings_manager.list_exposed_profile_models():
                 source_model_id = profile["source_model_id"]
                 profile_model_id = profile["model_id"]
-                reserved_ids.add(profile_model_id.casefold())
                 if (
                     source_model_id not in physical_ids
                     or source_model_id in excluded_model_ids
@@ -3968,12 +4011,14 @@ async def _list_visible_models() -> list[ModelInfo]:
         # value to pool.get_engine, which only accepts physical model IDs, so
         # a stale or aliased tier would list a slot no request can serve.
         tier_aliases = get_claude_tier_aliases()
+        custom_aliases = set()
+        if settings_manager and (tier_aliases or variants):
+            custom_aliases = {
+                saved.model_alias
+                for saved in settings_manager.get_all_settings().values()
+                if saved.model_alias
+            }
         if tier_aliases:
-            custom_aliases = set()
-            if settings_manager:
-                for _ms in settings_manager.get_all_settings().values():
-                    if _ms.model_alias:
-                        custom_aliases.add(_ms.model_alias)
             created_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             for slot_id, tier_model in tier_aliases.items():
                 if (
@@ -4014,14 +4059,21 @@ async def _list_visible_models() -> list[ModelInfo]:
                 )
                 existing_ids.add(slot_id)
 
-        # Hidden physical IDs, aliases and profiles still take precedence at lookup.
-        reserved_ids.update(name.casefold() for name in existing_ids)
-        for base, name in variants:
-            variant_id = f"{base.id}:{name}"
-            if variant_id.casefold() in reserved_ids:
-                continue
-            models.append(base.model_copy(update={"id": variant_id}))
-            reserved_ids.add(variant_id.casefold())
+        if variants:
+            # Hidden models still resolve. Only complete routes can shadow a
+            # provider-prefixed adapter, not an adapter on another base.
+            reserved = physical_ids | custom_aliases | existing_ids | profile_ids
+            reserved_keys = {name.casefold() for name in reserved}
+            listed_variants = set()
+            for base, name in variants:
+                variant_id = f"{base.id}:{name}"
+                if variant_id.casefold() in listed_variants or any(
+                    candidate.casefold() in reserved_keys
+                    for candidate in model_id_candidates(variant_id)
+                ):
+                    continue
+                models.append(base.model_copy(update={"id": variant_id}))
+                listed_variants.add(variant_id.casefold())
 
     if _markitdown_is_visible() and not any(
         m.id == MARKITDOWN_MODEL_ID for m in models
@@ -4784,33 +4836,30 @@ async def create_completion(
             keepalive = _resolve_keepalive("openai_completion")
             if keepalive == _KEEPALIVE_COMPLETION_CHUNK:
                 keepalive = _completion_keepalive_chunk(response_id, request.model)
-            return StreamingResponse(
-                _release_after_stream(
-                    _with_request_disconnect_abort(
-                        _with_sse_keepalive(
-                            stream_completion(
-                                engine,
-                                prompts[0],
-                                request,
-                                model_load_duration=model_load_duration,
-                                prompt_token_ids=prompt_token_ids_by_prompt[0],
-                                resolved_model=resolved_model,
-                                response_id=response_id,
-                                inference_request_id=inference_request_id,
-                                adapter=lease.adapter,
-                                settings_id=settings_id,
-                                skip_cache_store=bool(_cache_store_kwargs(http_request)),
-                            ),
-                            http_request=http_request,
-                            keepalive_chunk=keepalive,
+            return _InferenceStreamingResponse(
+                _with_request_disconnect_abort(
+                    _with_sse_keepalive(
+                        stream_completion(
+                            engine,
+                            prompts[0],
+                            request,
+                            model_load_duration=model_load_duration,
+                            prompt_token_ids=prompt_token_ids_by_prompt[0],
+                            resolved_model=resolved_model,
+                            response_id=response_id,
+                            inference_request_id=inference_request_id,
+                            adapter=lease.adapter,
+                            settings_id=settings_id,
+                            skip_cache_store=bool(_cache_store_kwargs(http_request)),
                         ),
-                        http_request,
-                        engine,
-                        inference_request_id,
+                        http_request=http_request,
+                        keepalive_chunk=keepalive,
                     ),
-                    lease,
+                    http_request,
+                    engine,
+                    inference_request_id,
                 ),
-                media_type="text/event-stream",
+                lease=lease,
                 headers={
                     "X-Accel-Buffering": "no",
                     "Cache-Control": "no-cache",
@@ -5473,29 +5522,26 @@ async def create_chat_completion(
                 sse_headers["x-omlx-serving-model"] = serving_attribution
             if response_format_warning:
                 sse_headers["Warning"] = response_format_warning
-            return StreamingResponse(
-                _release_after_stream(
-                    _with_request_disconnect_abort(
-                        _with_sse_keepalive(
-                            stream_chat_completion(
-                                engine,
-                                messages,
-                                request,
-                                model_load_duration=model_load_duration,
-                                resolved_model=resolved_model,
-                                response_id=response_id,
-                                **chat_kwargs,
-                            ),
-                            http_request=http_request,
-                            keepalive_chunk=keepalive,
+            return _InferenceStreamingResponse(
+                _with_request_disconnect_abort(
+                    _with_sse_keepalive(
+                        stream_chat_completion(
+                            engine,
+                            messages,
+                            request,
+                            model_load_duration=model_load_duration,
+                            resolved_model=resolved_model,
+                            response_id=response_id,
+                            **chat_kwargs,
                         ),
-                        http_request,
-                        engine,
-                        inference_request_id,
+                        http_request=http_request,
+                        keepalive_chunk=keepalive,
                     ),
-                    lease,
+                    http_request,
+                    engine,
+                    inference_request_id,
                 ),
-                media_type="text/event-stream",
+                lease=lease,
                 headers=sse_headers,
             )
 
@@ -8350,27 +8396,24 @@ async def create_anthropic_message(
         chat_kwargs["_request_id"] = inference_request_id
 
         if request.stream:
-            return StreamingResponse(
-                _release_after_stream(
-                    _with_request_disconnect_abort(
-                        _with_sse_keepalive(
-                            stream_anthropic_messages(
-                                engine,
-                                messages,
-                                request,
-                                resolved_model=resolved_model,
-                                **chat_kwargs,
-                            ),
-                            http_request=http_request,
-                            keepalive_chunk=_resolve_keepalive("anthropic"),
+            return _InferenceStreamingResponse(
+                _with_request_disconnect_abort(
+                    _with_sse_keepalive(
+                        stream_anthropic_messages(
+                            engine,
+                            messages,
+                            request,
+                            resolved_model=resolved_model,
+                            **chat_kwargs,
                         ),
-                        http_request,
-                        engine,
-                        inference_request_id,
+                        http_request=http_request,
+                        keepalive_chunk=_resolve_keepalive("anthropic"),
                     ),
-                    lease,
+                    http_request,
+                    engine,
+                    inference_request_id,
                 ),
-                media_type="text/event-stream",
+                lease=lease,
                 headers={
                     "X-Accel-Buffering": "no",
                     "Cache-Control": "no-cache",
@@ -9181,35 +9224,32 @@ async def create_response(
             if response_format_warning:
                 sse_headers["Warning"] = response_format_warning
             stream_state = _ResponsesStreamState()
-            return StreamingResponse(
-                _release_after_stream(
-                    _with_request_disconnect_abort(
-                        _with_sse_keepalive(
-                            stream_responses_api(
-                                engine,
-                                messages,
-                                request,
-                                input_messages=current_input_messages,
-                                store_response=_should_store_response(request.store),
-                                model_load_duration=model_load_duration,
-                                resolved_model=resolved_model,
-                                response_format=response_format,
-                                namespace_aliases=namespace_aliases,
-                                stream_state=stream_state,
-                                **chat_kwargs,
-                            ),
-                            http_request=http_request,
-                            keepalive_chunk=_resolve_keepalive(
-                                "openai_responses", responses_state=stream_state
-                            ),
+            return _InferenceStreamingResponse(
+                _with_request_disconnect_abort(
+                    _with_sse_keepalive(
+                        stream_responses_api(
+                            engine,
+                            messages,
+                            request,
+                            input_messages=current_input_messages,
+                            store_response=_should_store_response(request.store),
+                            model_load_duration=model_load_duration,
+                            resolved_model=resolved_model,
+                            response_format=response_format,
+                            namespace_aliases=namespace_aliases,
+                            stream_state=stream_state,
+                            **chat_kwargs,
                         ),
-                        http_request,
-                        engine,
-                        inference_request_id,
+                        http_request=http_request,
+                        keepalive_chunk=_resolve_keepalive(
+                            "openai_responses", responses_state=stream_state
+                        ),
                     ),
-                    lease,
+                    http_request,
+                    engine,
+                    inference_request_id,
                 ),
-                media_type="text/event-stream",
+                lease=lease,
                 headers=sse_headers,
             )
 
