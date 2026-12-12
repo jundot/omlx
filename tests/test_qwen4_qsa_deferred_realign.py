@@ -299,6 +299,48 @@ def test_served_shape_matches_the_stock_roll(monkeypatch, rolled):
     pair.assert_same_rows()
 
 
+def _fold(pair, sizes):
+    """The MTP head's ragged fold: each row appends ``sizes[r]`` tokens of a
+    right-padded block. The reference runs it as the stock
+    ``prepare(right_padding)`` + forward + ``finalize()``; the deferred side
+    appends the padded block and rolls each row's padding back."""
+
+    width = max(sizes)
+    padding = [width - size for size in sizes]
+    batch = len(sizes)
+    x = mx.random.normal((batch, width, pair.config.hidden_size))
+    before = len(pair.rolled)
+    actual = pair.forward(pair.fast, x, width > 1)
+    pair.fast.trim_right(padding)
+    pair.moved.append(sum(pair.rolled[before:]))
+    pair.reference.prepare(right_padding=padding)
+    expected = pair.forward(pair.reference, x, width > 1)
+    pair.reference.finalize()
+    for row, size in enumerate(sizes):
+        assert mx.array_equal(actual[row, :size], expected[row, :size]).item()
+    assert pair.fast.offset.tolist() == pair.reference.offset.tolist()
+
+
+def test_head_folds_move_no_bank_bytes_and_match_the_stock_roll(
+    monkeypatch, rolled
+):
+    """The batched MTP head folds ragged accepted histories every cycle."""
+
+    rng = random.Random(5)
+    pair = _Pair(monkeypatch, prefixes=(24, 37, 15), rolled=rolled)
+    pair.step()
+    folds = 0
+    for _ in range(16):
+        sizes = [rng.randint(1, 4) for _ in range(3)]
+        _fold(pair, sizes)
+        folds += len(set(sizes)) > 1
+        tails = pair.fast.ragged_tails()
+        assert tails is None or max(tails) <= deferred._MAX_TAIL
+        pair.step()
+    assert folds and not any(pair.moved)
+    pair.assert_same_rows()
+
+
 def _model_batch(model, prefixes):
     from mlx_vlm.models.cache import ArraysCache
 
