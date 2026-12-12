@@ -1075,7 +1075,10 @@ def _constants(code: str) -> dict:
 @functools.cache
 def _launch(code: str) -> dict:
     gen = re.search(r"g(\d+)", mx.device_info().get("architecture", ""))
-    return _LAUNCH[17 if gen and int(gen[1]) >= 17 else 15][code]
+    launch = _LAUNCH[17 if gen and int(gen[1]) >= 17 else 15][code]
+    if gen and int(gen[1]) == 14 and launch["threads"] > 512:
+        return {**launch, "threads": 512}
+    return launch
 
 
 @functools.cache

@@ -1705,6 +1705,16 @@ _SEARCH_DIGESTS = {
 }
 
 
+def test_trellis_search_fits_g14_threadgroups(monkeypatch):
+    monkeypatch.setattr(mx, "device_info", lambda: {"architecture": "applegpu_g14s"})
+    encode._launch.cache_clear()
+    try:
+        assert encode._launch("t2")["threads"] == 512
+        assert encode._launch("t3")["threads"] == 128
+    finally:
+        encode._launch.cache_clear()
+
+
 @pytest.mark.parametrize("code", sorted(_SEARCH_DIGESTS))
 def test_trellis_search_keeps_its_states(code):
     rng = np.random.default_rng(0)
