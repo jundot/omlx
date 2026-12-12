@@ -5190,12 +5190,7 @@ class EnginePool:
                 await self._unload_engine(model_id)
                 expired.append(model_id)
 
-            latest = self._entries.get(self._latest_model_id)
-            if (
-                self.single_model_mode
-                and latest is not None
-                and latest.engine is not None
-            ):
-                expired += await self._unload_idle_models_except(latest.model_id)
+            if self.single_model_mode:
+                expired += await self._unload_idle_models_except(self._latest_model_id)
 
         return expired

@@ -3946,6 +3946,21 @@ class TestSingleModelMode:
         assert expired == ["model-a"]
         assert pool.get_loaded_model_ids() == ["model-b"]
 
+    @pytest.mark.asyncio
+    async def test_busy_model_unloads_after_newer_model_expires(self, pool, tmp_path):
+        settings = ModelSettingsManager(tmp_path)
+        settings.set_settings("model-b", ModelSettings(ttl_seconds=60))
+        _, create_engine = self._engine_factory()
+        with patch("omlx.engine_pool.BatchedEngine", side_effect=create_engine):
+            async with pool.acquire("model-a"):
+                await pool.get_engine("model-b")
+                pool.get_entry("model-b").last_access = 0.0
+                assert await pool.check_ttl_expirations(settings) == ["model-b"]
+                assert pool.get_loaded_model_ids() == ["model-a"]
+
+        assert await pool.check_ttl_expirations(settings) == ["model-a"]
+        assert pool.get_loaded_model_ids() == []
+
 
 class TestEnginePoolTTL:
     """Tests for TTL expiration checking."""
