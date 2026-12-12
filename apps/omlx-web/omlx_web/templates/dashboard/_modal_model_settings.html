@@ -1345,7 +1345,7 @@
                         </div>
 
                         <!-- LoRA Adapter -->
-                        <div class="px-4 py-3.5 space-y-2" x-show="!loraAdapterUnavailable || Object.keys(modelSettings.lora_adapters || {}).length" x-cloak>
+                        <div class="px-4 py-3.5 space-y-2" x-show="loraSettingsError || !loraAdapterUnavailable || Object.keys(modelSettings.lora_adapters || {}).length" x-cloak>
                             <div class="flex items-center justify-between gap-2">
                                 <div class="min-w-0">
                                     <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.lora_adapter') }}</span>
@@ -1358,6 +1358,16 @@
                                     + {{ t('modal.model_settings.lora_adapter_add') }}
                                 </button>
                             </div>
+                            <template x-if="loraSettingsError && !Object.keys(modelSettings.lora_adapters || {}).length">
+                                <div class="space-y-2 text-xs">
+                                    <p class="text-amber-700" role="alert" x-text="loraSettingsError"></p>
+                                    <label class="flex items-center gap-2">
+                                        <input type="checkbox" :checked="modelSettings.lora_adapters === null"
+                                               @change="modelSettings.lora_adapters = $event.target.checked ? null : {}">
+                                        {{ t('status.clear') }}
+                                    </label>
+                                </div>
+                            </template>
                             <template x-for="(adapterPath, adapterName) in (modelSettings.lora_adapters || {})" :key="adapterName">
                                 <div class="flex items-center gap-2 sm:gap-4">
                                     <input type="text" :value="adapterName" :readonly="onlyDefaultLoraAdapter || loraAdapterUnavailable"
@@ -1366,7 +1376,7 @@
                                            :placeholder="t('modal.model_settings.lora_adapter_name')">
                                     <select :value="adapterPath" :disabled="loraAdapterUnavailable" @change="setLoraAdapterPath(adapterName, $event.target.value)" class="{{ ms_field }}">
                                         <option value="">{{ t('modal.model_settings.lora_adapter_none') }}</option>
-                                        <template x-for="a in loraAdapterOptions()" :key="a.path">
+                                        <template x-for="a in loraAdapterOptions(adapterPath)" :key="a.path">
                                             <option :value="a.path" :selected="a.path === adapterPath"
                                                     :disabled="!!a.problem && a.path !== adapterPath"
                                                     x-text="loraAdapterLabel(a)"></option>

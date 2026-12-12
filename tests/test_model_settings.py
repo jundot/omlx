@@ -1033,6 +1033,41 @@ def test_empty_lora_map_clears_default_but_null_preserves_legacy_file(
     assert loaded.dflash_enabled == (expected is None)
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"lora_adapters": {"tone": None}, "lora_adapter": "/stale"},
+        {"lora_adapters": {"tone": "/a", "Tone": "/b"}},
+        {"lora_adapters": {"bad/name": "/a"}},
+        {"lora_adapters": {"Default": "/a"}},
+        {"lora_adapters": [["tone", "/a"]]},
+        {"lora_adapters": {"tone": "  "}},
+        {"lora_adapter": 3},
+        {"lora_adapter": "a\x00b"},
+    ],
+)
+def test_malformed_lora_file_keeps_other_settings(tmp_path, fields):
+    models = {
+        "bad": {**fields, "top_k": 17, "dflash_enabled": True},
+        "ok": {"lora_adapter": "/valid"},
+    }
+    path = tmp_path / "model_settings.json"
+    path.write_text(json.dumps({"version": SETTINGS_VERSION, "models": models}))
+    manager = ModelSettingsManager(tmp_path)
+
+    bad = manager.get_settings("bad")
+    assert bad.top_k == 17 and bad.dflash_enabled
+    assert bad.lora_adapters is None and bad.lora_adapter is None
+    assert "Invalid LoRA settings" in manager.lora_settings_error("bad")
+    assert manager.get_settings("ok").lora_adapters == {"default": "/valid"}
+    manager.set_settings("other", ModelSettings(temperature=0.1))
+    stored = json.loads(path.read_text())["models"]["bad"]
+    assert {key: stored[key] for key in fields} == fields
+    assert ModelSettingsManager(tmp_path).lora_settings_error("bad")
+    with pytest.raises(ValueError, match="LoRA"):
+        ModelSettings.from_dict(fields)
+
+
 def test_lora_maps_are_independent_settings_snapshots(tmp_path):
     manager = ModelSettingsManager(tmp_path)
     paths = {"tone": "/first"}

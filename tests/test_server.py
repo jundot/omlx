@@ -1405,6 +1405,34 @@ class TestExposedProfileModels:
         assert temperature == 0.9
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("invalid_path", [42, False])
+    async def test_invalid_saved_profile_adapter_does_not_affect_base(
+        self, manager, invalid_path
+    ):
+        routes = {"tone": "/tone", "default": "/default"}
+        manager.set_settings("qwen-base", ModelSettings(lora_adapters=routes))
+        self._save_exposed_profile(manager, {"lora_adapter": "/profile"})
+        saved = json.loads(manager.profiles_file.read_text())
+        profile = saved["profiles"]["qwen-base"]["thinking"]
+        profile["settings"]["lora_adapter"] = invalid_path
+        manager.profiles_file.write_text(json.dumps(saved))
+        manager = ModelSettingsManager(manager.base_path)
+        srv._server_state.settings_manager = manager
+        pool = self._FakePool()
+        engine = MagicMock(spec=BatchedEngine)
+        pool.get_engine = AsyncMock(return_value=engine)
+        srv._server_state.engine_pool = pool
+
+        with pytest.raises(HTTPException, match="LoRA") as exc:
+            await get_engine("qwen-base:thinking")
+        assert exc.value.status_code == 409
+        with pytest.raises(ValueError, match="LoRA"):
+            manager.apply_profile("qwen-base", "thinking")
+        assert manager.get_settings("qwen-base").lora_adapters == routes
+        assert await get_engine("qwen-base") is engine
+        pool.get_engine.assert_awaited_once_with("qwen-base")
+
+    @pytest.mark.asyncio
     async def test_get_engine_passes_exposed_profile_runtime_settings(self, manager):
         import omlx.server as server_module
 

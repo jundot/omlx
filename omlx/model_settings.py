@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 from dataclasses import dataclass, field, fields
@@ -69,6 +70,38 @@ _LORA_CONFLICTS = (
     ("prefill_helper_node_id", "a Prefill Accelerator"),
     ("external_engine", "an external engine"),
 )
+
+
+class InvalidLoRASettingsError(ValueError):
+    """An adapter name or path cannot be used for this model or profile."""
+
+
+def validate_lora_adapters(
+    adapters: dict[str, str] | None, legacy: str | None = None
+) -> None:
+    """Validate the effective registry before it reaches model discovery or loading."""
+    if adapters is None:
+        if legacy is None or legacy == "":
+            return
+        adapters = {"default": legacy}
+    if not isinstance(adapters, dict):
+        raise InvalidLoRASettingsError("LoRA adapters must be a map of names to paths")
+    seen = set()
+    for name, path in adapters.items():
+        if (
+            not isinstance(name, str)
+            or not name
+            or not name.isprintable()
+            or (name.casefold() == "default" and name != "default")
+            or re.search(r"[\s:/\\?#]", name)
+            or name in {"__proto__", "constructor", "prototype"}
+        ):
+            raise InvalidLoRASettingsError(f"Invalid LoRA adapter name: {name!r}")
+        if name.casefold() in seen:
+            raise InvalidLoRASettingsError(f"Duplicate LoRA adapter name: {name!r}")
+        seen.add(name.casefold())
+        if not isinstance(path, str) or not path.strip() or "\x00" in path:
+            raise InvalidLoRASettingsError(f"Invalid path for LoRA adapter {name!r}")
 
 
 def merge_lora_adapters(
@@ -355,6 +388,7 @@ def merge_profile_overlay(base: dict, overlay: dict) -> dict:
     """Merge filtered profile fields without replacing other named adapters."""
     merged = {**base, **overlay}
     if "lora_adapter" in overlay:
+        validate_lora_adapters(None, overlay["lora_adapter"])
         merged["lora_adapters"] = merge_lora_adapters(base.get("lora_adapters"), overlay)
     merged, _ = resolve_lora_conflicts(merged)
     return merged
@@ -720,6 +754,7 @@ class ModelSettings:
     active_profile_name: Optional[str] = None  # Name of the currently-applied profile
 
     def __post_init__(self) -> None:
+        validate_lora_adapters(self.lora_adapters, self.lora_adapter)
         # Profiles retain raw JSON types; engine signatures use repr().
         self.turboquant_kv_bits = normalize_turboquant_kv_bits(self.turboquant_kv_bits)
         # The ddtree verify mode was removed; stored settings run as adaptive.
@@ -876,6 +911,7 @@ class ModelSettingsManager:
         self.templates_file = self.base_path / "global_templates.json"
         self._lock = threading.Lock()
         self._settings: Dict[str, ModelSettings] = {}
+        self._invalid_lora: dict[str, tuple[str, dict]] = {}
         self._profiles: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._templates: Dict[str, Dict[str, Any]] = {}
 
@@ -1005,6 +1041,7 @@ class ModelSettingsManager:
 
         If the file doesn't exist or is invalid, starts with empty settings.
         """
+        self._invalid_lora.clear()
         if not self.settings_file.exists():
             logger.debug(f"Settings file not found: {self.settings_file}")
             self._settings = {}
@@ -1055,6 +1092,22 @@ class ModelSettingsManager:
                         model_id,
                         ", ".join(prefill_conflicts),
                     )
+                try:
+                    validate_lora_adapters(
+                        model_data.get("lora_adapters"), model_data.get("lora_adapter")
+                    )
+                except InvalidLoRASettingsError as exc:
+                    error = (
+                        f"Invalid LoRA settings for '{model_id}': {exc}. "
+                        "Replace or clear the adapters in model settings."
+                    )
+                    logger.warning("%s", error)
+                    raw = {
+                        key: model_data.pop(key)
+                        for key in ("lora_adapters", "lora_adapter")
+                        if key in model_data
+                    }
+                    self._invalid_lora[model_id] = error, raw
                 model_data, lora_conflicts = resolve_lora_conflicts(model_data)
                 if lora_conflicts:
                     logger.warning(
@@ -1079,7 +1132,23 @@ class ModelSettingsManager:
             logger.error(f"Failed to load settings file: {e}")
             self._settings = {}
 
-    def _save(self) -> None:
+    def lora_settings_error(self, model_id: str) -> str | None:
+        """Return a persisted configuration error that blocks model loading."""
+        with self._lock:
+            problem = self._invalid_lora.get(model_id)
+            return problem[0] if problem else None
+
+    def validate_lora_default_edit(self, model_id: str) -> None:
+        """A default-only edit cannot safely reconstruct a broken named registry."""
+        with self._lock:
+            self._validate_lora_default_edit_locked(model_id)
+
+    def _validate_lora_default_edit_locked(self, model_id: str) -> None:
+        problem = self._invalid_lora.get(model_id)
+        if problem and problem[1].get("lora_adapters") is not None:
+            raise InvalidLoRASettingsError(problem[0])
+
+    def _save(self, *, replace_lora_for: str | None = None) -> None:
         """Save settings to the JSON file.
 
         Must be called while holding the lock.
@@ -1091,7 +1160,13 @@ class ModelSettingsManager:
                 for model_id, settings in self._settings.items()
             },
         }
+        # Preserve rejected fields on disk until an explicit repair or deletion.
+        for model_id, (_, raw) in self._invalid_lora.items():
+            if model_id != replace_lora_for and model_id in data["models"]:
+                data["models"][model_id].update(raw)
         self._write_settings_file(data)
+        if replace_lora_for is not None:
+            self._invalid_lora.pop(replace_lora_for, None)
         logger.debug(f"Saved settings for {len(self._settings)} models")
 
     def _write_settings_file(self, data: dict) -> None:
@@ -1197,7 +1272,9 @@ class ModelSettingsManager:
 
         return self.get_settings(resolved_model_id or model_id)
 
-    def set_settings(self, model_id: str, settings: ModelSettings) -> None:
+    def set_settings(
+        self, model_id: str, settings: ModelSettings, *, replace_lora: bool = False
+    ) -> None:
         """Set settings for a specific model.
 
         If the new settings have is_default=True, clears is_default from all
@@ -1206,8 +1283,12 @@ class ModelSettingsManager:
         Args:
             model_id: The model identifier.
             settings: The settings to apply.
+            replace_lora: An explicit adapter edit, including clearing all adapters.
         """
         with self._lock:
+            problem = self._invalid_lora.get(model_id)
+            if problem and not replace_lora and configured_lora_adapters(settings):
+                raise InvalidLoRASettingsError(problem[0])
             # Handle exclusive default constraint
             if settings.is_default:
                 for mid, s in self._settings.items():
@@ -1222,7 +1303,7 @@ class ModelSettingsManager:
             self._settings[model_id] = ModelSettings.from_dict(settings.to_dict())
             logger.info(f"Updated settings for model '{model_id}'")
 
-            self._save()
+            self._save(replace_lora_for=model_id if replace_lora else None)
 
     def delete_settings(self, model_id: str) -> bool:
         """Remove all persisted state for a model (settings + profiles).
@@ -1240,7 +1321,7 @@ class ModelSettingsManager:
             removed = False
             if model_id in self._settings:
                 del self._settings[model_id]
-                self._save()
+                self._save(replace_lora_for=model_id)
                 removed = True
             if model_id in self._profiles:
                 del self._profiles[model_id]
@@ -1860,9 +1941,14 @@ class ModelSettingsManager:
             new_settings = self._applied_profile_settings_locked(
                 model_id, name, profile_settings, settings_sanitizer
             )
+            replace_default = bool(
+                profile_settings.get("lora_adapter") and new_settings.lora_adapter
+            )
+            if replace_default:
+                self._validate_lora_default_edit_locked(model_id)
             self._settings[model_id] = new_settings
             try:
-                self._save()
+                self._save(replace_lora_for=model_id if replace_default else None)
             except Exception:
                 self._settings = settings_snapshot
                 raise

@@ -91,6 +91,7 @@ from ..model_profiles import (
 )
 from ..model_settings import (
     MAX_LIGHTNING_MTP_DRAFT_TOKENS,
+    InvalidLoRASettingsError,
     ModelSettings,
     ModelSettingsManager,
     adapter_route_keys,
@@ -106,6 +107,7 @@ from ..model_settings import (
     resolve_vlm_mtp_conflicts,
     specprefill_draft,
     validate_ane_prefill,
+    validate_lora_adapters,
     validate_moe_expert_offload,
     MOE_OFFLOAD_MTP_MODEL_TYPES,
     is_qwen4_exp_model_type,
@@ -567,23 +569,17 @@ class ModelSettingsRequest(BaseModel):
 
     @field_validator("lora_adapters")
     @classmethod
-    def validate_lora_adapters(cls, value: dict[str, str] | None) -> dict[str, str] | None:
-        seen = set()
-        for name, path in (value or {}).items():
-            if name.casefold() in seen:
-                raise ValueError(f"Duplicate LoRA adapter name: {name!r}")
-            seen.add(name.casefold())
-            if (
-                not name
-                or not name.isprintable()
-                or (name.casefold() == "default" and name != "default")
-                or re.search(r"[\s:/\\?#]", name)
-                or name in {"__proto__", "constructor", "prototype"}
-            ):
-                raise ValueError(f"Invalid LoRA adapter name: {name!r}")
-            if not path.strip():
-                raise ValueError(f"Missing path for LoRA adapter {name!r}")
+    def validate_adapter_map(
+        cls, value: dict[str, str] | None
+    ) -> dict[str, str] | None:
+        validate_lora_adapters(value)
         return value
+
+    @field_validator("lora_adapter")
+    @classmethod
+    def validate_adapter_path(cls, value: str | None) -> str | None:
+        validate_lora_adapters(None, value)
+        return value or None
 
     @field_validator("turboquant_kv_bits")
     @classmethod
@@ -635,7 +631,6 @@ class ModelSettingsRequest(BaseModel):
         "specprefill_draft_model",
         "dflash_draft_model",
         "vlm_mtp_draft_model",
-        "lora_adapter",
     )
     @classmethod
     def validate_draft_path(cls, value: str | None) -> str | None:
@@ -2924,26 +2919,40 @@ async def list_lora_adapters(model_id: str, is_admin: bool = Depends(require_adm
         return row
 
     def _rows() -> list[dict[str, Any]]:
-        rows = [
-            row
-            for adapter_id, path in sorted(_get_engine_pool().lora_adapters().items())
-            if (row := _row(adapter_id, path)) is not None
-        ]
-        # A saved adapter may live elsewhere or be gone; the picker shows why.
-        for path in dict.fromkeys(selections.values()):
-            if not path or any(row["path"] == path for row in rows):
-                continue
-            row = _row(Path(path).name, path) or {
-                "id": Path(path).name,
-                "path": path,
-                "rank": 0,
-                "targets": [],
-                "problem": "the adapter folder was not found",
-            }
-            rows.append(row)
-        return rows
+        rows = {}
+        for adapter_id, path in sorted(_get_engine_pool().lora_adapters().items()):
+            if row := _row(adapter_id, path):
+                rows.setdefault(row["path"], row)
 
-    return {"adapters": await asyncio.to_thread(_rows), "selections": selections}
+        # Metadata expands "~", but clients bind options to the saved strings.
+        saved_paths: dict[str, list[str]] = {}
+        for path in dict.fromkeys(selections.values()):
+            if path:
+                key = str(Path(os.path.expanduser(path)))
+                saved_paths.setdefault(key, []).append(path)
+
+        default_path = selections.get("default", "")
+        for key, paths in saved_paths.items():
+            path = default_path if default_path in paths else paths[0]
+            row = rows.get(key) or _row(Path(path).name, path)
+            if row is None:
+                row = {
+                    "id": Path(path).name,
+                    "rank": 0,
+                    "targets": [],
+                    "problem": "the adapter folder was not found",
+                }
+            row["path"] = path
+            if len(paths) > 1:
+                row["aliases"] = [alias for alias in paths if alias != path]
+            rows[key] = row
+        return list(rows.values())
+
+    return {
+        "settings_error": manager.lora_settings_error(model_id) if manager else None,
+        "adapters": await asyncio.to_thread(_rows),
+        "selections": selections,
+    }
 
 
 @router.post("/api/models/{model_id}/unload")
@@ -3753,6 +3762,11 @@ async def update_model_settings(
     touched = set(sent)
     adapter_fields = {"lora_adapter", "lora_adapters"}
     if sent & adapter_fields:
+        if "lora_adapters" not in sent:
+            try:
+                settings_manager.validate_lora_default_edit(model_id)
+            except InvalidLoRASettingsError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
         adapters = merge_lora_adapters(
             current_settings.lora_adapters,
             request.model_dump(include=adapter_fields, exclude_unset=True),
@@ -3871,7 +3885,9 @@ async def update_model_settings(
                     )
 
     # Persist settings
-    settings_manager.set_settings(model_id, current_settings)
+    settings_manager.set_settings(
+        model_id, current_settings, replace_lora=bool(sent & adapter_fields)
+    )
     _release_unused_helper(settings_manager, dropped_helper)
     helper_fields = {"prefill_helper_node_id", "prefill_helper_layers"}
     if not _oq_a8_kernels_available():
@@ -4264,7 +4280,13 @@ async def update_model_profile(
     # Profiles never carry the helper Mac; A8 checks need the model's own.
     helper = mgr.get_settings(model_id).prefill_helper_node_id
     stored = mgr.get_profile(model_id, name) or {}
-    settings = stored.get("settings", {}) if request.settings is None else request.settings
+    settings = request.settings
+    if settings is None:
+        settings = filter_profile_fields(stored.get("settings") or {})
+        try:
+            validate_lora_adapters(None, settings.get("lora_adapter"))
+        except InvalidLoRASettingsError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     exposed = (
         stored.get("expose_as_model")
         if request.expose_as_model is None

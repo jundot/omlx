@@ -19,6 +19,7 @@ import inspect
 import logging
 import threading
 import time
+import uuid
 from array import array
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection, Container
@@ -17441,37 +17442,47 @@ class Scheduler:
         if manager is None:
             return None
 
-        inferred = self._infer_live_layer_cache_types()
-        if inferred is None:
-            if self._turboquant_kv_bits is not None:
+        # Async stores can outlive a switch. The request keys select the
+        # adapter, while the loaded weights identify the entire SSD session.
+        try:
+            numerics = numerics_revision_for_model(
+                self.model, include_active_adapter=False
+            )
+        except Exception as exc:
+            numerics = f"session-{uuid.uuid4().hex}"
+            logger.warning("Using a session-only SSD cache revision: %s", exc)
+
+        layer_cache_types = None
+        try:
+            inferred = self._infer_live_layer_cache_types()
+            if inferred is not None:
+                layer_cache_types, turboquant_kv_bits, cachelist_subtypes = inferred
+                set_signature = getattr(manager, "set_expected_layer_signature", None)
+                if callable(set_signature):
+                    set_signature(
+                        layer_cache_types,
+                        turboquant_kv_bits=turboquant_kv_bits,
+                        cachelist_subtypes=cachelist_subtypes,
+                        numerics=numerics,
+                    )
+                else:
+                    manager.adopt_layer_signature_if_unset(layer_cache_types)
+            elif self._turboquant_kv_bits is not None:
                 logger.warning(
                     "Could not infer the SSD cache layer signature; "
                     "TurboQuant bit-depth compatibility checks stay disabled "
                     "for this session (stale-depth blocks are not swept)."
                 )
-            return None
-        layer_cache_types, turboquant_kv_bits, cachelist_subtypes = inferred
+        except Exception as exc:
+            logger.warning("Failed to refresh SSD layer cache signature: %s", exc)
+            layer_cache_types = None
 
+        if layer_cache_types is None:
+            manager.set_expected_numerics(numerics)
         try:
-            set_signature = getattr(manager, "set_expected_layer_signature", None)
-            if callable(set_signature):
-                set_signature(
-                    layer_cache_types,
-                    turboquant_kv_bits=turboquant_kv_bits,
-                    cachelist_subtypes=cachelist_subtypes,
-                    # Async stores can outlive a switch. Hash the selection into
-                    # each block and keep the SSD signature stable across requests.
-                    numerics=numerics_revision_for_model(
-                        self.model, include_active_adapter=False
-                    ),
-                )
-            else:
-                manager.adopt_layer_signature_if_unset(layer_cache_types)
             manager.invalidate_stale_layer_signature()
-        except Exception as e:
-            logger.warning("Failed to refresh SSD layer cache signature: %s", e)
-            return None
-
+        except Exception as exc:
+            logger.warning("Failed to sweep stale SSD cache blocks: %s", exc)
         return layer_cache_types
 
     def _init_tiered_cache(self) -> bool:

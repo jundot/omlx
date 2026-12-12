@@ -10,11 +10,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pydantic
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 
 import omlx.server  # noqa: F401 - ensure server module is imported first
 from omlx.admin import routes as admin_routes
 from omlx.engine_pool import EngineEntry, EnginePool
+from omlx.exceptions import ModelUnavailableError
 from omlx.model_settings import ModelSettings, ModelSettingsManager
 
 
@@ -73,9 +75,11 @@ async def _update_settings(
 ) -> dict:
     manager = MagicMock()
     manager.get_settings.return_value = copy.deepcopy(settings)
-    manager.set_settings.side_effect = lambda _, updated: settings.__dict__.update(
-        updated.__dict__
-    )
+
+    def save(_, updated, *, replace_lora):
+        settings.__dict__.update(updated.__dict__)
+
+    manager.set_settings.side_effect = save
     state = MagicMock()
 
     with (
@@ -87,7 +91,11 @@ async def _update_settings(
             "ling", request, is_admin=True
         )
 
-    manager.set_settings.assert_called_once_with("ling", settings)
+    manager.set_settings.assert_called_once_with(
+        "ling",
+        settings,
+        replace_lora=bool(request.model_fields_set & {"lora_adapter", "lora_adapters"}),
+    )
     return result
 
 
@@ -1184,9 +1192,11 @@ async def test_turning_a_helper_off_tells_that_mac_to_forget_this_one():
     ):
         manager = manager_getter.return_value
         manager.get_settings.return_value = copy.deepcopy(settings)
-        manager.set_settings.side_effect = lambda _, s: settings.__dict__.update(
-            s.__dict__
-        )
+
+        def save(_, updated, *, replace_lora):
+            settings.__dict__.update(updated.__dict__)
+
+        manager.set_settings.side_effect = save
         manager.get_all_settings.return_value = {"ling": settings}
         await admin_routes.update_model_settings(
             "ling",
@@ -1261,6 +1271,120 @@ def adapter_admin(tmp_path, monkeypatch):
 async def _save_adapter_settings(**fields):
     request = admin_routes.ModelSettingsRequest(**fields)
     return await admin_routes.update_model_settings("ling", request, is_admin=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [2, 4])
+async def test_picker_preserves_saved_paths_for_one_adapter(
+    adapter_admin, tmp_path, monkeypatch, width
+):
+    pool, _, manager, path = adapter_admin
+    monkeypatch.setenv("HOME", str(tmp_path))
+    pool._lora_adapters = {"discovered": path}
+    selected = {"tone": path, "default": "~/tone"}
+    manager.set_settings("ling", ModelSettings(lora_adapters=selected))
+    config = {"num_hidden_layers": 1, "hidden_size": width}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    listed = await admin_routes.list_lora_adapters("ling", is_admin=True)
+
+    assert listed["selections"] == selected
+    (row,) = listed["adapters"]
+    assert row["id"] == "discovered"
+    assert row["path"] == "~/tone"
+    assert row["aliases"] == [path]
+    if width == 2:
+        assert row["problem"] is None
+    else:
+        assert "model width 4" in row["problem"]
+
+
+@pytest.mark.asyncio
+async def test_picker_reports_invalid_settings_until_explicit_clear(adapter_admin):
+    _, _, manager, _ = adapter_admin
+    manager.settings_file.write_text(
+        json.dumps({"models": {"ling": {"lora_adapters": {"tone": None}}}})
+    )
+    manager._load()
+
+    listed = await admin_routes.list_lora_adapters("ling", is_admin=True)
+    assert listed["selections"] == {}
+    assert listed["adapters"] == []
+    assert "Invalid LoRA settings" in listed["settings_error"]
+
+    await _save_adapter_settings(lora_adapters=None)
+    cleared = await admin_routes.list_lora_adapters("ling", is_admin=True)
+    assert cleared["settings_error"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("clear", [True, False])
+async def test_repair_invalid_saved_lora_without_losing_settings(adapter_admin, clear):
+    pool, entry, manager, adapter = adapter_admin
+    manager.settings_file.write_text(
+        json.dumps({"models": {"ling": {"lora_adapters": {"tone": None}}}})
+    )
+    manager._load()
+    await _save_adapter_settings(top_k=17)
+    with pytest.raises(ModelUnavailableError, match="Invalid LoRA settings"):
+        await pool.get_engine("ling", _lease=True)
+    assert entry.in_use == 0
+
+    routes = {} if clear else {"tone": adapter}
+    await _save_adapter_settings(lora_adapters=routes)
+    assert manager.lora_settings_error("ling") is None
+    restored = ModelSettingsManager(manager.base_path)
+    assert restored.lora_settings_error("ling") is None
+    assert restored.get_settings("ling").lora_adapters == (routes or None)
+    assert restored.get_settings("ling").top_k == 17
+
+
+@pytest.mark.asyncio
+async def test_default_edit_cannot_discard_invalid_named_registry(adapter_admin):
+    _, _, manager, adapter = adapter_admin
+    invalid = {"tone": None, "keep": adapter}
+    manager.settings_file.write_text(
+        json.dumps({"models": {"ling": {"lora_adapters": invalid}}})
+    )
+    manager._load()
+    with pytest.raises(HTTPException, match="LoRA") as exc:
+        await _save_adapter_settings(lora_adapter=adapter)
+    assert exc.value.status_code == 409
+    assert manager.lora_settings_error("ling")
+    stored = json.loads(manager.settings_file.read_text())["models"]["ling"]
+    assert stored["lora_adapters"] == invalid
+
+
+@pytest.mark.asyncio
+async def test_invalid_saved_profile_requires_repair_before_rename(adapter_admin):
+    _, _, manager, adapter = adapter_admin
+    manager.save_profile(
+        "ling", "alt", "Alt", None, {"lora_adapter": adapter}, expose_as_model=True
+    )
+    saved = json.loads(manager.profiles_file.read_text())
+    saved["profiles"]["ling"]["alt"]["settings"] = {
+        "lora_adapter": False,
+        "lora_adapters": {},
+    }
+    manager.profiles_file.write_text(json.dumps(saved))
+    manager._load_profiles()
+
+    with pytest.raises(HTTPException, match="LoRA") as exc:
+        await admin_routes.update_model_profile(
+            "ling",
+            "alt",
+            admin_routes.UpdateProfileRequest(display_name="Rename"),
+            True,
+        )
+    assert exc.value.status_code == 400
+    await admin_routes.update_model_profile(
+        "ling",
+        "alt",
+        admin_routes.UpdateProfileRequest(settings={"lora_adapter": adapter}),
+        True,
+    )
+    restored = ModelSettingsManager(manager.base_path)
+    assert restored.apply_profile("ling", "alt").lora_adapter == adapter
 
 
 @pytest.mark.asyncio
@@ -1465,9 +1589,15 @@ async def test_adapter_alias_cannot_shadow_physical_model_case_insensitively(ada
     assert manager.get_settings("ling").model_alias is None
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["bad\x00path", "~missing-omlx-test-user/adapter"])
-async def test_unresolvable_adapter_path_is_a_validation_error(adapter_admin, path):
-    with pytest.raises(HTTPException) as exc:
-        await _save_adapter_settings(lora_adapters={"tone": path})
-    assert exc.value.status_code == 422
+def test_unresolvable_adapter_path_is_a_validation_error(adapter_admin, path):
+    app = FastAPI()
+    app.put("/models/{model_id}/settings")(admin_routes.update_model_settings)
+    app.dependency_overrides[admin_routes.require_admin] = lambda: True
+    with TestClient(app) as client:
+        response = client.put(
+            "/models/ling/settings", json={"lora_adapters": {"tone": path}}
+        )
+    assert response.status_code == 422
+    assert "tone" in response.text
+    assert adapter_admin[2].get_settings("ling").lora_adapters is None

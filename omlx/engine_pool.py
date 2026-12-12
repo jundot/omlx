@@ -28,7 +28,6 @@ from typing import TYPE_CHECKING, Literal
 if TYPE_CHECKING:
     from .cluster.deployment import ClusterDeployment
     from .cluster.registry import ClusterRegistry
-    from .model_settings import ModelSettingsManager
 
 import mlx.core as mx
 
@@ -82,6 +81,7 @@ from .model_discovery import (
 from .custom_kernels.quant_matmul import fast as quant_fast
 from .model_settings import (
     ModelSettings,
+    ModelSettingsManager,
     a8_prefill_on,
     ced_prefill_on,
     ane_prefill_backend,
@@ -314,6 +314,25 @@ def _qwen35_cpu_share_estimated_bytes(
         extra += gdn_layers * gdn_rows * hidden * _FP16_BYTES
 
     return int(extra * _CPU_SHARE_MATERIALIZATION_HEADROOM)
+
+
+def _adapter_allocation_bytes(model_path: str, fp16_bytes: int) -> int:
+    # The adapter file dtype is independent of the target's activation dtype.
+    try:
+        config = json.loads((Path(model_path) / "config.json").read_text())
+    except (OSError, ValueError):
+        return fp16_bytes
+    if not isinstance(config, dict):
+        return fp16_bytes
+
+    for section in (config.get("text_config"), config):
+        if isinstance(section, dict):
+            dtype = section.get("dtype") or section.get("torch_dtype")
+            if dtype:
+                if dtype in ("float32", "torch.float32", "fp32"):
+                    return fp16_bytes * 2
+                return fp16_bytes
+    return fp16_bytes
 
 
 # Re-reads of a dynamic-bound ceiling before a load is refused (1s in total).
@@ -766,9 +785,13 @@ class EnginePool:
         ):
             extra += ernie5_5_draft_head_bytes(entry.model_path)
         # Each registered name loads its own factors, even for repeated paths.
-        for path in configured_lora_adapters(runtime_settings).values():
-            if (info := adapter_info(path)) is not None:
-                extra += info.resident_bytes
+        adapter_bytes = sum(
+            info.resident_bytes
+            for path in configured_lora_adapters(runtime_settings).values()
+            if (info := adapter_info(path)) is not None
+        )
+        if adapter_bytes:
+            extra += _adapter_allocation_bytes(entry.model_path, adapter_bytes)
         return base + extra
 
     def _dflash_drafter_estimated_bytes(
@@ -3007,6 +3030,10 @@ class EnginePool:
         if owner_id != model_id:
             self._require_adapter(model_id, owner_id, self._settings_manager)
             model_id = owner_id
+        if isinstance(self._settings_manager, ModelSettingsManager):
+            problem = self._settings_manager.lora_settings_error(model_id)
+            if problem:
+                raise ModelUnavailableError(model_id, problem)
         entry = self._entries.get(model_id)
         if force_lm and entry is not None and not self._has_mlx_lm_path(entry):
             # The VLM engine is the only text engine for these families.

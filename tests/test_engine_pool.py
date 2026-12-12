@@ -666,6 +666,27 @@ async def test_lora_admission_counts_each_loaded_adapter(
     assert exc.value.model_size == base + extra_bytes
 
 
+@pytest.mark.parametrize(
+    ("config", "extra"),
+    [
+        ({"torch_dtype": "float32"}, 256),
+        ({"dtype": "bfloat16", "text_config": {"dtype": "float32"}}, 256),
+        ({"dtype": "float32", "text_config": {"dtype": "bfloat16"}}, 128),
+    ],
+)
+def test_lora_admission_uses_text_model_dtype(small_mock_model_dir, config, extra):
+    pool = _make_pool()
+    pool.discover_models(str(small_mock_model_dir))
+    entry = pool.get_entry("model-a")
+    (small_mock_model_dir / "model-a" / "config.json").write_text(json.dumps(config))
+    settings = ModelSettings(lora_adapters={"tone": "/tone"})
+
+    info = SimpleNamespace(resident_bytes=128)
+    with patch("omlx.engine_pool.adapter_info", return_value=info):
+        estimate = pool._entry_runtime_resident_size(entry, settings, base_size=1000)
+    assert estimate == 1000 + extra
+
+
 class TestQwenCpuShareMemoryEstimate:
     @staticmethod
     def _write_config(path):

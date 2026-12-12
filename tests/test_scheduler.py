@@ -38,7 +38,7 @@ from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
 from omlx.cache.stats import PrefixCacheStats
 from omlx.exceptions import InvalidRequestError
-from omlx.lora_adapters import MultiLoRALinear
+from omlx.lora_adapters import LoRALinear, MultiLoRALinear
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.deepseek_v41 import output_parser as dsv41_output_parser
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
@@ -9631,11 +9631,20 @@ def test_finished_quantized_row_copy_can_still_be_stored(mock_model, mock_tokeni
 
 
 class _AdapterMarkerModel(nn.Module):
-    def __init__(self):
+
+    def __init__(self, gain=1, *, static=False):
         super().__init__()
         one = mx.ones((1, 1))
-        self.projection = MultiLoRALinear(nn.Identity(), {"tone": (one, one)})
-        object.__setattr__(self.projection, "_omlx_lora_adapters", {"tone": "abc"})
+        if static:
+            self.projection = LoRALinear(nn.Identity(), one, gain * one)
+            object.__setattr__(self.projection, "_omlx_lora_signature", str(gain))
+        else:
+            self.projection = MultiLoRALinear(
+                nn.Identity(), {"tone": (one, gain * one)}
+            )
+            object.__setattr__(
+                self.projection, "_omlx_lora_adapters", {"tone": str(gain)}
+            )
 
     def make_cache(self):
         return [KVCache()]
@@ -9757,6 +9766,101 @@ class TestSchedulerAdapterGrouping:
             assert base_again.output_token_ids == [11, 11]
             assert adapted_again.output_token_ids == [12, 12]
         finally:
+            scheduler.shutdown()
+
+    @pytest.mark.parametrize(
+        "adapter, failure, gain, hits",
+        [
+            ("tone", "layout", 3, 0),
+            ("default", "layout", 3, 0),
+            ("tone", "registration", 3, 0),
+            ("tone", "numerics", 1, 0),
+            ("tone", "layout", 1, 16),
+        ],
+    )
+    def test_ssd_restart_with_unknown_signature(
+        self, mock_tokenizer, tmp_path, monkeypatch, adapter, failure, gain, hits
+    ):
+        config = SchedulerConfig(
+            model_name="marker",
+            paged_ssd_cache_dir=str(tmp_path),
+            paged_cache_block_size=8,
+            paged_ssd_cache_max_size=16 << 20,
+        )
+
+        def unavailable(*args, **kwargs):
+            raise RuntimeError("signature unavailable")
+
+        def run(weight, restart):
+            model = _AdapterMarkerModel(weight, static=adapter == "default")
+            scheduler = Scheduler(model, mock_tokenizer, config)
+            manager = scheduler.paged_ssd_cache_manager
+            try:
+                if restart:
+                    if failure == "layout":
+                        monkeypatch.setattr(
+                            scheduler, "_infer_live_layer_cache_types", lambda: None
+                        )
+                    elif failure == "registration":
+                        monkeypatch.setattr(
+                            manager, "set_expected_layer_signature", unavailable
+                        )
+                    else:
+                        monkeypatch.setattr(
+                            scheduler_module, "numerics_revision_for_model", unavailable
+                        )
+                scheduler.refresh_ssd_layer_signature()
+                request = self._enqueue(scheduler, "first", adapter)
+                self._drain(scheduler)
+                assert request.cached_tokens == (hits if restart else 0)
+                assert request.output_token_ids == [11 + weight] * 2
+                assert manager.wait_for_pending_writes(5)
+                if restart:
+                    warm = self._enqueue(scheduler, "warm", adapter)
+                    self._drain(scheduler)
+                    assert warm.cached_tokens == 16
+                    assert warm.output_token_ids == request.output_token_ids
+            finally:
+                scheduler.shutdown()
+
+        run(1, restart=False)
+        run(gain, restart=True)
+
+    def test_store_completes_after_adapter_switch(self, mock_tokenizer, tmp_path):
+        scheduler = Scheduler(
+            _AdapterMarkerModel(),
+            mock_tokenizer,
+            SchedulerConfig(
+                model_name="marker",
+                paged_ssd_cache_dir=str(tmp_path),
+                paged_cache_block_size=8,
+                paged_ssd_cache_max_size=16 << 20,
+            ),
+        )
+        release = threading.Event()
+        try:
+            scheduler.refresh_ssd_layer_signature()
+            scheduler._store_cache_executor.submit(release.wait)
+            adapted = self._enqueue(scheduler, "adapted", "tone")
+            self._enqueue(scheduler, "plain", None)
+            for _ in range(16):
+                if "plain" in scheduler.step().scheduled_request_ids:
+                    break
+            else:
+                pytest.fail("base request was blocked by the adapter store")
+            assert adapted.output_token_ids == [12, 12]
+            assert not scheduler._inflight_store_futures["adapted"].done()
+            release.set()
+            self._drain(scheduler)
+            assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(5)
+            warm_adapted = self._enqueue(scheduler, "warm-adapted", "tone")
+            warm_base = self._enqueue(scheduler, "warm-plain", None)
+            self._drain(scheduler)
+            assert warm_adapted.cached_tokens == warm_base.cached_tokens == 16
+            assert warm_adapted.output_token_ids == [12, 12]
+            assert warm_base.output_token_ids == [11, 11]
+        finally:
+            release.set()
             scheduler.shutdown()
 
     def test_missing_adapter_only_rejects_its_own_request(self, mock_tokenizer):

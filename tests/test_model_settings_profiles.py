@@ -784,6 +784,38 @@ class TestExposedProfilePersistence:
 
 
 class TestExposedProfileRequestSettings:
+
+    def test_profile_repairs_a_bad_legacy_default(self, tmp_path):
+        path = tmp_path / "model_settings.json"
+        path.write_text(json.dumps({"models": {"m": {"lora_adapter": 42}}}))
+        manager = ModelSettingsManager(tmp_path)
+        _save_exposed_profile(manager, "m", "alt", {"lora_adapter": "/fixed"})
+        assert manager.apply_profile("m", "alt").lora_adapter == "/fixed"
+        assert manager.lora_settings_error("m") is None
+        restored = ModelSettingsManager(tmp_path)
+        assert restored.lora_settings_error("m") is None
+        assert restored.get_settings("m").lora_adapters == {"default": "/fixed"}
+
+    def test_profile_cannot_replace_an_invalid_named_registry(self, tmp_path):
+        path = tmp_path / "model_settings.json"
+        invalid = {"tone": None, "keep": "/keep"}
+        path.write_text(json.dumps({"models": {"m": {"lora_adapters": invalid}}}))
+        manager = ModelSettingsManager(tmp_path)
+        _save_exposed_profile(manager, "m", "alt", {"lora_adapter": "/default"})
+        with pytest.raises(ValueError, match="LoRA"):
+            manager.apply_profile("m", "alt")
+        assert manager.get_settings("m").lora_adapters is None
+        _save_exposed_profile(manager, "m", "sample", {"temperature": 0.9})
+        manager.apply_profile("m", "sample")
+        assert manager.lora_settings_error("m")
+        assert json.loads(path.read_text())["models"]["m"]["lora_adapters"] == invalid
+        repaired = ModelSettings(lora_adapters={"tone": "/tone", "keep": "/keep"})
+        with pytest.raises(ValueError, match="LoRA"):
+            manager.set_settings("m", repaired)
+        manager.set_settings("m", repaired, replace_lora=True)
+        assert manager.lora_settings_error("m") is None
+        assert ModelSettingsManager(tmp_path).get_settings("m") == repaired
+
     def test_legacy_profile_overrides_only_the_lora_default(self, mgr, tmp_path):
         original = {"default": "/a", "tone": "/tone"}
         mgr.set_settings("m", ModelSettings(lora_adapters=original))

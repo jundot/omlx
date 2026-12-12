@@ -248,6 +248,7 @@ from .exceptions import (
     SchedulerQueueFullError,
 )
 from .model_settings import (
+    InvalidLoRASettingsError,
     ModelSettings,
     forced_ct_keys,
     merge_chat_template_request_kwargs,
@@ -1546,7 +1547,12 @@ async def get_engine(
         and sm is not None
         and hasattr(sm, "get_exposed_profile_runtime_settings_for_request")
     ):
-        runtime = sm.get_exposed_profile_runtime_settings_for_request(model_id)
+        try:
+            runtime = sm.get_exposed_profile_runtime_settings_for_request(model_id)
+        except InvalidLoRASettingsError as exc:
+            raise HTTPException(
+                status_code=409, detail=f"Invalid profile '{model_id}': {exc}"
+            ) from exc
     if runtime is not None:
         model_id, runtime_settings = runtime
     elif engine_type == EngineType.LLM:

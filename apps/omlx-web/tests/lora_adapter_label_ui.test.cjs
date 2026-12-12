@@ -70,6 +70,47 @@ test('unchanged adapters survive an unrelated edit after discovery fails', async
     assert.deepEqual(await save(app), {});
 });
 
+test('the same adapter can have different saved paths without duplicate options', async () => {
+    const absolute = '/models/tone';
+    const app = panel({lora_adapters: {default: '~/tone', tone: absolute}});
+    app.loraAdapters = [
+        {id: 'tone', path: '~/tone', aliases: [absolute], problem: 'wrong model width'},
+        {id: 'other', path: '/other'},
+    ];
+
+    for (const saved of ['~/tone', absolute]) {
+        const options = app.loraAdapterOptions(saved);
+        assert.equal(options.length, 2);
+        assert.equal(options[0].path, saved);
+        assert.equal(options[0].problem, 'wrong model width');
+        assert.equal(app.loraAdapterProblemFor(saved), 'wrong model width');
+    }
+
+    app.modelSettings.temperature = 0.3;
+    assert.equal(await save(app), undefined);
+    app.setLoraAdapterPath('default', '/other');
+    assert.deepEqual(await save(app), {default: '/other', tone: absolute});
+});
+
+test('invalid adapter settings are only cleared on explicit request', async () => {
+    const app = panel({});
+    context.fetch = async () => ({ok: true, json: async () => ({
+        adapters: [], settings_error: 'Invalid LoRA settings',
+    })});
+    await app.loadLoraAdapters('base');
+    assert.equal(app.loraSettingsError, 'Invalid LoRA settings');
+    app.modelSettings.top_k = 17;
+    assert.equal(await save(app), undefined);
+
+    app.modelSettings.lora_adapters = null;
+    assert.equal(await save(app), null);
+    app.modelSettings.lora_adapters = {};
+    assert.equal(await save(app), undefined);
+    context.fetch = async () => ({ok: false, status: 503});
+    await app.loadLoraAdapters('next');
+    assert.equal(app.loraSettingsError, '');
+});
+
 test('late discovery for a previous model cannot replace the current choices', async () => {
     const app = panel({});
     let complete;
@@ -78,8 +119,9 @@ test('late discovery for a previous model cannot replace the current choices', a
     app._applySeq++;
     context.fetch = async () => ({ok: true, json: async () => ({adapters: [{path: '/second'}]})});
     await app.loadLoraAdapters('second');
-    complete({ok: true, json: async () => ({adapters: [{path: '/first'}]})});
+    complete({ok: true, json: async () => ({adapters: [{path: '/first'}], settings_error: 'stale'})});
     await first;
+    assert.equal(app.loraSettingsError, '');
 
     app.addLoraAdapter();
     assert.deepEqual(await save(app), {adapter: '/second'});
