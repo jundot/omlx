@@ -121,11 +121,20 @@ def draft(batch, jobs):
         if not head_clone:
             for layer in cache:
                 layer.trim(owned.speculative)
+    padding = [width - size for size in sizes]
+    # Caches with ``trim_right`` take the ragged fold as an append of the
+    # padded block followed by a rollback of each row's padding, which does
+    # not roll the whole bank every cycle (``prepare(right_padding)`` +
+    # ``finalize()`` does).
+    deferred = (
+        not head_clone
+        and any(padding)
+        and all(callable(getattr(layer, "trim_right", None)) for layer in cache)
+    )
     for layer in cache:
-        padding = [width - size for size in sizes]
         if head_clone:
             layer.prepare(lengths=sizes, right_padding=padding)
-        else:
+        elif not deferred:
             layer.prepare(right_padding=padding)
     positions = mx.array(sizes)[:, None, None] - 1
     if head_prenorm or head_clone:
@@ -144,7 +153,10 @@ def draft(batch, jobs):
             else host.lm_head(selected)
         )
     for layer in cache:
-        layer.finalize()
+        if deferred:
+            layer.trim_right(padding)
+        else:
+            layer.finalize()
     chain_cache = (
         bg._clone_mtp_head_cache(cache) if head_clone and depth > 1 else cache
     )

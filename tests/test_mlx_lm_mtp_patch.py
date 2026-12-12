@@ -6100,6 +6100,29 @@ def test_batched_head_matches_row_caches_across_depth_changes(size, family, stoc
         mlx_lm_mtp.set_mtp_active(active)
 
 
+def test_qwen4_batched_head_folds_ragged_rows_without_finalize(monkeypatch):
+    """qwen4 head caches have ``trim_right``: a ragged fold appends the padded
+    block and rolls each row's padding back instead of ``finalize()``, which
+    rolls the whole bank; drafts and row caches still match the row path."""
+    from test_mlx_vlm_qwen4_exp_compat import _tiny_config
+
+    _tiny_config()
+    from mlx_vlm.models.qwen4_exp import language
+
+    calls = {"finalize": 0, "trim_right": 0}
+    cls = language.BatchQSAKVCache
+    for name in calls:
+        original = getattr(cls, name)
+
+        def spy(self, *args, _name=name, _original=original, **kwargs):
+            calls[_name] += 1
+            return _original(self, *args, **kwargs)
+
+        monkeypatch.setattr(cls, name, spy)
+    test_batched_head_matches_row_caches_across_depth_changes(4, "qwen4", False)
+    assert calls["trim_right"] and not calls["finalize"]
+
+
 @pytest.mark.parametrize("family", ["qwen_vlm", "qwen4"])
 def test_batched_head_survives_join_and_staggered_finish(monkeypatch, family):
     active = mlx_lm_mtp.is_mtp_active()
