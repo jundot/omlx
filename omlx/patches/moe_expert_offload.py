@@ -470,14 +470,20 @@ class ExpertCache:
         self._resize(capacity)
         return freed
 
-    def restore_slots(self) -> int:
-        """Grow back to the full capacity, keeping the resident experts.
+    def restore_slots(self, capacity: int | None = None) -> int:
+        """Grow to ``capacity`` slots (default the full capacity), keeping the
+        resident experts.
 
         Returns the bytes the slots grew by."""
-        if self.capacity >= self.full_capacity:
+        capacity = (
+            self.full_capacity
+            if capacity is None
+            else min(capacity, self.full_capacity)
+        )
+        if capacity <= self.capacity:
             return 0
-        added = (self.full_capacity - self.capacity) * self.expert_bytes
-        self._resize(self.full_capacity)
+        added = (capacity - self.capacity) * self.expert_bytes
+        self._resize(capacity)
         return added
 
     def _plans(self, e: int) -> list:
@@ -1396,6 +1402,13 @@ def moe_offload_caches(model) -> list:
 _RELEASE_STEPS = (0.25, 0.5, 0.75, 1.0)
 
 
+def _step_targets(caches, step: float) -> list[int]:
+    """Every cache's capacity with ``step`` of its slots above the floor given up."""
+    return [
+        c.full_capacity - math.ceil(step * (c.full_capacity - c.floor)) for c in caches
+    ]
+
+
 def release_moe_offload_slots(caches, need_bytes=None, reclaim=None) -> int:
     """Shrink the caches for a prefill; return the bytes given up.
 
@@ -1410,10 +1423,7 @@ def release_moe_offload_slots(caches, need_bytes=None, reclaim=None) -> int:
         return 0
     else:
         for step in _RELEASE_STEPS:
-            targets = [
-                c.full_capacity - math.ceil(step * (c.full_capacity - c.floor))
-                for c in caches
-            ]
+            targets = _step_targets(caches, step)
             covered = sum(
                 max(0, c.capacity - t) * c.expert_bytes
                 for c, t in zip(caches, targets)
@@ -1438,13 +1448,41 @@ def releasable_moe_offload_bytes(caches) -> int:
     )
 
 
-def restore_moe_offload_slots(caches, reclaim=None) -> None:
-    """Return every cache shrunk by :func:`release_moe_offload_slots` to full size.
+def restore_moe_offload_slots(caches, reclaim=None, budget_bytes=None) -> bool:
+    """Grow the caches shrunk by :func:`release_moe_offload_slots` back toward full size.
 
-    ``reclaim`` runs after each cache that grew, as in the release."""
-    for c in caches:
-        if hasattr(c, "restore_slots") and c.restore_slots() and reclaim is not None:
+    Without ``budget_bytes`` every cache returns to full size. With it, every
+    cache grows to the largest :data:`_RELEASE_STEPS` share whose growth fits
+    the budget, or not at all. ``reclaim`` runs after each cache that grew, as
+    in the release. Returns whether every cache is at full size."""
+    caches = [c for c in caches if hasattr(c, "restore_slots")]
+    if all(c.capacity >= c.full_capacity for c in caches):
+        return True
+    targets = [c.full_capacity for c in caches]
+    if budget_bytes is not None:
+        for step in (0.0, *_RELEASE_STEPS[:-1]):
+            targets = _step_targets(caches, step)
+            # A resize gathers the kept slots and materializes the new ones
+            # before it drops the old ones.
+            peak = max(
+                (
+                    (t + c.capacity) * c.expert_bytes
+                    for c, t in zip(caches, targets)
+                    if t > c.capacity
+                ),
+                default=0,
+            )
+            growth = sum(
+                max(0, t - c.capacity) * c.expert_bytes for c, t in zip(caches, targets)
+            )
+            if growth + peak <= budget_bytes:
+                break
+        else:
+            return False
+    for c, target in zip(caches, targets):
+        if c.restore_slots(target) and reclaim is not None:
             reclaim()
+    return all(c.capacity >= c.full_capacity for c in caches)
 
 
 def moe_offload_stats(model=None, caches=None) -> dict:

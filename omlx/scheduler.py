@@ -3099,7 +3099,7 @@ class Scheduler:
         # Set by the engine when MoE expert offload wrapped the model.
         self.moe_offload_stats: Callable[[], dict] | None = None
         self.moe_offload_release: Callable[..., int] | None = None
-        self.moe_offload_restore: Callable[..., None] | None = None
+        self.moe_offload_restore: Callable[..., bool] | None = None
         self.moe_offload_releasable: Callable[[], int] | None = None
         self._moe_offload_slots_released = False
 
@@ -6761,7 +6761,9 @@ class Scheduler:
 
         ``need_bytes`` is the prefill's shortfall: the release covers it in
         coarse steps instead of shrinking every cache to its floor. Skipped
-        while another request runs; the next decode step restores them."""
+        while another request runs; decode steps with no prefill in progress
+        restore what fits under the admission limit until every cache is back
+        to full size."""
         if self.moe_offload_release is None or any(
             rid != request_id for rid in self.running
         ):
@@ -16519,9 +16521,12 @@ class Scheduler:
             if (
                 self.batch_generator is not None or self._vlm_mtp_active
             ) and self.running:
-                if self._moe_offload_slots_released:
-                    self._moe_offload_slots_released = False
-                    self.moe_offload_restore(lambda: Scheduler._clear_cache(self))
+                if self._moe_offload_slots_released and not self.prefilling:
+                    limit = self._admission_limit_bytes()
+                    self._moe_offload_slots_released = not self.moe_offload_restore(
+                        lambda: Scheduler._clear_cache(self),
+                        limit - self._current_usage_bytes() if limit > 0 else None,
+                    )
                 _t_decode_start = time.perf_counter()
                 if self.batch_generator is not None:
                     responses = list(self.batch_generator.next_generated())

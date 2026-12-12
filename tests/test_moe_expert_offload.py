@@ -815,6 +815,26 @@ class TestSlotRelease:
         restore_moe_offload_slots(caches)
         assert release_moe_offload_slots(caches) == 2 * 16 * b  # unsized: floor
 
+    def test_budgeted_restore_grows_the_largest_step_that_fits(self, tmp_path):
+        """A budgeted restore grows every cache to the largest quarter step whose
+        growth, plus the gathered and new slots one resize holds, fits."""
+        model, _ = self._switch(tmp_path, seed=44, n_layers=2)
+        caches = moe_offload_caches(model)
+        for c in caches:
+            c.ensure(mx.arange(24))
+        b = caches[0].expert_bytes
+        assert release_moe_offload_slots(caches) == 2 * 16 * b
+
+        def restore(budget):
+            done = restore_moe_offload_slots(caches, budget_bytes=budget)
+            return done, [c.capacity for c in caches]
+
+        assert restore(2 * 4 * b + (12 + 8) * b - 1) == (False, [8, 8])
+        assert restore(2 * 8 * b + (16 + 8) * b) == (False, [16, 16])
+        assert restore(2 * 4 * b + (20 + 16) * b) == (False, [20, 20])
+        assert restore(None) == (True, [24, 24])
+        assert restore(-1) == (True, [24, 24])
+
     def test_random_release_restore_matches_resident(self, tmp_path):
         """Releases and restores interleaved with decode and prefill calls keep
         the slot state consistent and every output equal to the resident model."""
