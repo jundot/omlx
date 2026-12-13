@@ -223,8 +223,9 @@ class _GLUStoreView:
     file. The view hides the difference from :class:`ExpertCache`.
     """
 
-    def __init__(self, store: CheckpointExpertStore, prefix: str,
-                 per_expert: bool = False):
+    def __init__(
+        self, store: CheckpointExpertStore, prefix: str, per_expert: bool = False
+    ):
         self._store = store
         self._prefix = prefix  # stacked: the GLU path; per-expert: its parent
         self._per_expert = per_expert
@@ -1119,15 +1120,26 @@ def apply_moe_expert_offload(
         return 0
     minimum = _minimum_experts(model_dir)
     config_path = Path(model_dir) / "config.json"
-    kind = (
-        json.loads(config_path.read_text()).get("model_type")
-        if config_path.exists()
-        else None
-    )
+    config = json.loads(config_path.read_text()) if config_path.exists() else {}
+    kind = config.get("model_type")
     store = CheckpointExpertStore(model_dir)
     if not store:
         logger.warning("moe expert offload: no safetensors under %s", model_dir)
         return 0
+
+    if kind == "flint" and "omlx_oqh" in config:
+        from .flint_expert_offload import OffloadedFlintExperts, trellis_layout
+
+        layout = trellis_layout(config, store)
+        modules = dict(model.named_modules())
+        capacity = max(minimum, round(config["num_experts"] * resident_fraction))
+        for path in layout:
+            parent, name = path.rsplit(".", 1)
+            view = _GLUStoreView(store, path)
+            wrapper = OffloadedFlintExperts(modules[path], capacity, view)
+            setattr(modules[parent], name, wrapper)
+            _sync_and_clear_cache()
+        return len(layout)
 
     # GLM DSA blocks have their own adapter (fused gate/up, native weighted
     # sum); it shares this store format and the same wrap-before-materialize
@@ -1259,13 +1271,21 @@ def estimate_offload_admission_bytes(
         config_path = Path(model_dir) / "config.json"
         projs, nvfp4_ok = _PROJS, False
         if config_path.exists():
-            kind = json.loads(config_path.read_text()).get("model_type", "")
+            config = json.loads(config_path.read_text())
+            kind = config.get("model_type", "")
+            if kind == "flint" and "omlx_oqh" in config:
+                from .flint_expert_offload import trellis_layout
+
+                layout = trellis_layout(config, CheckpointExpertStore(model_dir))
+                count = config["num_experts"]
+                capacity = min(count, max(minimum, round(count * resident_fraction)))
+                return full_size - (count - capacity) * sum(layout.values())
             if kind == "deepseek_v41":
                 # V4.1 admission is owned by its own adapter's estimator.
                 return full_size
             if kind == "inkling2_loop":
                 projs, nvfp4_ok = ("w13", "w2"), True
-            if kind in ("qwen3_5_moe", "qwen4_moe", "inkling2_loop"):
+            if kind in ("qwen3_5_moe", "qwen4_moe", "inkling2_loop", "flint"):
                 from .moe_offload_compat import moe_offload_compatibility
 
                 if not moe_offload_compatibility(model_dir)[0]:
@@ -1311,8 +1331,10 @@ def estimate_offload_admission_bytes(
                     nvfp4.add(name.rsplit(".", 2)[0])
                 elif len(shape) == 3:
                     parts = name.rsplit(".", 2)
-                    if len(parts) == 3 and parts[1] in projs and parts[2] in (
-                        "weight", "scales", "biases"
+                    if (
+                        len(parts) == 3
+                        and parts[1] in projs
+                        and parts[2] in ("weight", "scales", "biases")
                     ):
                         b = stacked.setdefault(
                             parts[0], {"bytes": 0, "fields": set(), "e": set()}
@@ -1415,8 +1437,7 @@ def release_moe_offload_slots(caches, need_bytes=None, reclaim=None) -> int:
                 for c in caches
             ]
             covered = sum(
-                max(0, c.capacity - t) * c.expert_bytes
-                for c, t in zip(caches, targets)
+                max(0, c.capacity - t) * c.expert_bytes for c, t in zip(caches, targets)
             )
             if covered >= need_bytes:
                 break

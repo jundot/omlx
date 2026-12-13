@@ -24,17 +24,19 @@ class SlotCache:
 
     moe_offload_cache = True
 
-    def __init__(self, glu, capacity: int, view: _GLUStoreView, projs):
+    def __init__(self, glu, capacity: int, view: _GLUStoreView, projs, fields=None):
         self.glu = glu
         self.view = view
-        self.n_experts = glu[projs[0]]["weight"].shape[0]
+        if fields is None:
+            fields = {p: _fields(glu[p]) for p in projs}
+        self.n_experts = glu[projs[0]][fields[projs[0]][0]].shape[0]
         self.capacity = min(capacity, self.n_experts)
         self.resident: dict[str, list] = {}
         self.global_scales: dict[str, mx.array] = {}
         for proj in projs:
             lin = glu[proj]
             arrays = []
-            for field in _fields(lin):
+            for field in fields[proj]:
                 src = lin[field]
                 slots = mx.zeros((self.capacity, *src.shape[1:]), dtype=src.dtype)
                 setattr(lin, field, slots)
@@ -51,9 +53,7 @@ class SlotCache:
         self.hits = self.misses = 0
         self.fetched_bytes = 0
         self.warm = False
-        self._writes = [
-            (proj, field, proj) for proj in projs for field in _fields(glu[proj])
-        ]
+        self._writes = [(proj, field, proj) for proj in projs for field in fields[proj]]
         self.expert_bytes = sum(
             view.plan(src, field, 0).nbytes for _, field, src in self._writes
         )
