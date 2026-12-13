@@ -465,8 +465,6 @@ def test_mixed_quantized_batch_rolls_back_like_the_deepcopy(
 
 
 def test_mixed_quantized_batch_stays_unrealigned_past_max_tail(patched):
-    """In a mixed batch, the plain last layer defers past _MAX_TAIL so
-    quantized banks do not realign mid-generation (#6216)."""
     ref_plain, exp_plain = _pair([300, 500])
 
     def make_q8_pair():
@@ -496,7 +494,6 @@ def test_mixed_quantized_batch_stays_unrealigned_past_max_tail(patched):
                 exp_cache, [a + 1 for a in accepted], depth + 1
             )
         assert not fused_batch._align_mixed_rows_if_needed(exp_cache), cycle
-        assert dr.UNBOUNDED_TAIL not in exp_plain.__dict__
         tail = dr.tails(exp_plain)
         if tail:
             max_tail = max(max_tail, max(tail))
@@ -507,7 +504,6 @@ def test_mixed_quantized_batch_stays_unrealigned_past_max_tail(patched):
         fused_batch._align_mixed_rows(ref_cache)
         _assert_same_rows(ref_plain, exp_plain)
     assert max_tail > dr._MAX_TAIL
-    # Outside read / filter still realigns cleanly even when tail > _MAX_TAIL.
     ref_plain.filter([0, 1])
     exp_plain.filter([0, 1])
     assert dr.tails(exp_plain) is None

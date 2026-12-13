@@ -159,9 +159,6 @@ def _ragged_trim_rows(cache, accepted, depth):
     """Trim each row of the ragged-trim caches to ``accepted[b] + 1`` kept tokens.
 
     They read as speculating meanwhile, so the model's own rollback skips them.
-    Plain ``BatchKVCache`` layers in a mixed batch keep their deferred tail
-    unbounded during rollback so crossing ``_MAX_TAIL`` does not force a
-    mixed-row realignment across every quantized bank (#6216).
     """
     all_leaves = _cache_leaves(cache)
     leaves = [
@@ -177,21 +174,15 @@ def _ragged_trim_rows(cache, accepted, depth):
     for entry in leaves:
         entry.trim_rows(drops)
         entry.is_speculating = True
-    unbounded = None
-    if plain:
-        from .. import qwen35_deferred_realign as deferred
-
-        unbounded = deferred.UNBOUNDED_TAIL
-        for entry in plain:
-            entry.__dict__[unbounded] = True
+    for entry in plain:
+        entry.__dict__["_omlx_unbounded_tail"] = True
     try:
         yield
     finally:
         for entry in leaves:
             entry.__dict__.pop("is_speculating", None)
-        if unbounded is not None:
-            for entry in plain:
-                entry.__dict__.pop(unbounded, None)
+        for entry in plain:
+            entry.__dict__.pop("_omlx_unbounded_tail", None)
 
 
 def _independent_verify(model):
