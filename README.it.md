@@ -333,7 +333,9 @@ Supporta tutti i formati di function calling disponibili in mlx-lm, la validazio
 
 I modelli non elencati qui sopra possono funzionare comunque, se il loro chat template accetta `tools` e il loro output usa un formato XML `<tool_call>` riconosciuto. Nello streaming con i tool attivi, il testo dell'assistente viene emesso in modo incrementale, mentre il markup di controllo noto delle chiamate ai tool viene escluso dal contenuto visibile; le chiamate ai tool strutturate vengono emesse dopo il parsing del turno completo.
 
-Una grammatica JSON, EBNF o regex usata da sola vincola la risposta fin dal primo token generato, quindi `thinking_budget` viene ignorato. Per combinare l'output vincolato con una fase di ragionamento separata e soggetta a budget, configura un `reasoning_parser` compatibile.
+Quando i tool sono combinati con `response_format` o `structured_outputs`, i modelli con marcatori dichiarati per le chiamate ai tool possono chiamare i tool prima di restituire la risposta testuale finale nel formato richiesto; `tool_choice="none"` li disattiva. Gli argomenti dei tool mantengono la validazione esistente del parser. Le istruzioni sul formato JSON restano nel messaggio di sistema iniziale per tutti i turni con i tool, quindi i client non devono ripetere lo schema nel prompt. Le richieste senza tool, i modelli senza marcatori dichiarati e i modelli Inkling 2 e Harmony, che scrivono le chiamate ai tool come messaggi separati, mantengono il prompt e la grammatica attuali.
+
+Una grammatica JSON, EBNF o regex usata da sola vincola la risposta fin dal primo token generato, quindi `thinking_budget` viene ignorato. Per combinare l'output vincolato con una fase di ragionamento separata e soggetta a budget, configura un `reasoning_parser` compatibile. Se non è configurato alcun parser, Qwen4 (`qwen4_moe`) usa automaticamente il suo structural tag nativo `qwen4`. Questo chiude il blocco di ragionamento già aperto dall'encoder della chat, anche quando il ragionamento è vuoto, e vincola la risposta subito dopo `</think>` senza richiedere ritorni a capo di riempimento. Con `enable_thinking=false` o `reasoning_effort="off"` la risposta viene vincolata direttamente, perché l'encoder precompila il blocco chiuso. I parser selezionati esplicitamente hanno la precedenza.
 
 ## Modelli
 
@@ -398,9 +400,18 @@ omlx serve --model-dir ~/models --api-key your-secret-key
 # L'accesso dalla rete richiede l'autenticazione
 omlx serve --model-dir ~/models --host 0.0.0.0 --api-key your-secret-key
 
+# Servi l'API e la dashboard via HTTPS sull'host configurato
+omlx serve --model-dir ~/models \
+  --host 0.0.0.0 --api-key your-secret-key \
+  --tls-port 8443 \
+  --tls-cert ~/certs/chain.pem \
+  --tls-key ~/certs/key.pem
+
 # Solo API di inferenza e di amministrazione, senza l'interfaccia web (non viene salvato nelle impostazioni)
 omlx serve --model-dir ~/models --headless
 ```
+
+Con TLS attivo, `--host` e `--tls-port` (predefinita `8443`) servono HTTPS, mentre l'HTTP in chiaro su `--port` passa a `127.0.0.1` per l'app macOS e gli altri strumenti locali. `chain.pem` inizia con il certificato del server, seguito dagli eventuali certificati intermedi. Il certificato deve elencare ogni nome DNS o IP usato dai client remoti, e quei client devono avere la sua CA nel proprio archivio dei certificati attendibili. TLS non può ancora essere combinato con l'inferenza distribuita.
 
 Il limite predefinito della cache SSD, `auto`, usa il 50% della somma tra lo spazio libero su disco e i file della cache SSD già esistenti, sidecar GDN compresi. Il budget viene ricalcolato durante l'uso e non si riduce per il solo fatto che la cache cresce o che il server viene riavviato. Può invece cambiare se varia lo spazio occupato da altri dati sul disco. Per un limite fisso, imposta `--paged-ssd-cache-max-size 20GB`.
 
@@ -505,7 +516,10 @@ I contributi sono benvenuti! Per i dettagli, vedi la [guida per i contributori](
 - [MTPLX](https://github.com/youssofal/mtplx) - I kernel Metal verify-shape di Lightning MTP si basano su MTPLX di Youssof Altoukhi, che ha ispirato anche la pipeline depth-k
 - [mlx-serve](https://github.com/ddalcu/mlx-serve) - I kernel GDN e QSA di Qwen (uno tramite il suo port di mlxfast-challenge), i kernel degli expert dell'helper Linux e le patch CUDA di MLX sono adattati dal suo codice con licenza MIT
 - [TensorFold](https://github.com/ashhart/TensorFold) - I kernel CUDA di sparse attention e Gated DeltaNet dell'helper Linux per MiniMax M3, GLM-5.3 e Qwen3.8 Flash-Next sono adattati dai suoi kernel con licenza Apache-2.0
+- [QTIP](https://arxiv.org/abs/2406.11235) - oQh si basa sulla quantizzazione trellis di QTIP per gli LLM, di Albert Tseng, Qingyao Sun, David Hou e Christopher De Sa
+- [FITQ](https://github.com/Morrowmake/fitq) - oQh usa i tipi di codice trellis di FITQ (specifica di Morrowmake, CC BY 4.0); le sue regole di ricerca dei tile e l'arrotondamento sono adattati dal convertitore FITQ (Apache-2.0) e riscritti per Metal
 - [Splash](https://github.com/incoai/splash) - I kernel lineari e di attention verify-shape e il caricamento del tokenizer GGUF sono adattati dal suo codice con licenza Apache-2.0, e Splash può servire i modelli come motore esterno
 - [SiliconScope](https://github.com/kennss/SiliconScope) - Le statistiche nella barra dei menu riprendono il design e l'approccio al rendering di SiliconScope di Kennt Kim, che ha ispirato anche il meccanismo che limita i re-render per ridurre il consumo energetico
 - [m5gpu](https://github.com/beamivalice/m5gpu) - Il limite di potenza della GPU scrive il target di potenza della GPU AGX documentato da m5gpu di beamivalice (`SetMaxGPUAbsolutePower` con `AbsoluteTarget`, e `-1000` per rimuoverlo)
 - [ming-tts-serve](https://github.com/sbusso/ming-tts-serve) - Il ciclo di decodifica in pipeline di Ming-3.0-tts segue ming-tts-serve di Stéphane Busso, e i suoi kernel DiT fusi sono adattati da `ming_fused.zig` di ming-tts-serve, con licenza MIT
+- [Wikipedia](https://www.wikipedia.org) - Parti del testo di calibrazione integrato per oQ e oQe sono estratti troncati di articoli di Wikipedia, con licenza [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)
