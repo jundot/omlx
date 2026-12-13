@@ -3225,9 +3225,29 @@ def _dspark_host(model: Any) -> Optional[Any]:
     return None
 
 
+def _make_depth_sizer(gen_batch, drafter, depth: int):
+    maker = getattr(drafter, "depth_sizer", None) or getattr(
+        _dspark_host(gen_batch.model), "make_mtp_depth_sizer", None
+    )
+    sizer = maker(gen_batch, depth) if maker is not None else None
+    if sizer is None:
+        return None
+    if sizer.reads:
+        # Invariant: cluster ranks share one depth plan, so no rank clips alone.
+        return None if _cluster_mtp(gen_batch.model) is not None else sizer
+    return sizer if _live_window_ready(gen_batch) else None
+
+
+def _next_draft_depth(state) -> int:
+    sizer = state.depth_sizer
+    if sizer is not None and sizer.reads and state.verifies_alone:
+        return state.depth
+    return state.controller.cur if state.controller is not None else state.depth
+
+
 def _dspark_draft_depth(host, state, depth=None):
     if depth is None:
-        depth = state.controller.cur if state.controller is not None else state.depth
+        depth = _next_draft_depth(state)
     return min(int(depth), int(getattr(host.args, "dspark_block_size", depth)))
 
 
@@ -3362,7 +3382,7 @@ def _dspark_draft_jobs(jobs: List[tuple]) -> None:
             _mtp_head_trim_to(state.mtp_cache, state.hist_offset)
         committed_ids = [int(t) for t in committed.tolist()]
         copied = _context_copy_drafts(gen_batch, state, committed_ids)
-        depth = state.controller.cur if state.controller is not None else state.depth
+        depth = _next_draft_depth(state)
         if copied or depth <= 0:
             _chain_next_drafts(gen_batch, state, hidden_rows, committed, prev_buf, depth=0 if copied else None)
             if copied:
@@ -3379,7 +3399,7 @@ def _dspark_draft_jobs(jobs: List[tuple]) -> None:
     depths = {}
     for job in shared:
         state = job[1]
-        depth = state.controller.cur if state.controller is not None else state.depth
+        depth = _next_draft_depth(state)
         depth = min(int(depth), int(getattr(host.args, "dspark_block_size", depth)))
         depths.setdefault(depth, []).append(job)
     for depth, group in depths.items():
@@ -3496,7 +3516,7 @@ def _chain_next_drafts(
     procs = _proc_list(gen_batch)
 
     if depth is None:
-        depth = state.controller.cur if state.controller is not None else state.depth
+        depth = _next_draft_depth(state)
     if depth == 0 and not state.mtp_cache:
         # Depth-0 with a stateless head (no cache to keep warm, e.g. the
         # gemma4 assistant): skip the fold entirely — on fast backbones its
@@ -3732,10 +3752,8 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
             )
             if factory is None and hasattr(drafter, "depth_controller_factory"):
                 factory = drafter.depth_controller_factory(gen_batch)
-            maker = getattr(drafter, "depth_sizer", None)
-            if maker is not None and _live_window_ready(gen_batch):
-                state.depth_sizer = maker(gen_batch, depth)
-            if state.depth_sizer is not None:
+            state.depth_sizer = _make_depth_sizer(gen_batch, drafter, depth)
+            if state.depth_sizer is not None and not state.depth_sizer.reads:
                 depth = state.depth_sizer.base_depth
             if factory is not None:
                 state.controller = factory(depth)
@@ -3883,11 +3901,12 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
         for state in states:
             state.controller = None
             state.depth = requested
+    for state in states:
+        state.verifies_alone = len(states) == 1
     if _drafter_for(gen_batch.model) is not None or _shared_verify_width(gen_batch.model):
         # Clip before grouping so rows that share a window verify together. A shared
         # verify host also drops drafts made deeper than the policy's (capped) depth.
         for state in states:
-            state.verifies_alone = len(states) == 1
             if state.verifies_alone and state.depth_sizer is not None:
                 continue
             if state.chain:
@@ -4391,6 +4410,39 @@ def _dense_q_rows(draft_accept_lps) -> list:
     return list(draft_accept_lps)
 
 
+def _block_confidence(state: _MtpState) -> list | None:
+    conf = getattr(state.draft_accept_lps, "conf", None)
+    if conf is not None:
+        return conf.tolist()
+    width = int(state.drafts.shape[0])
+    if not state.draft_lps or len(state.draft_lps) < width:
+        return None
+    tops = [lp.max() for lp in state.draft_lps[:width]]
+    return [math.exp(float(top)) for top in tops]
+
+
+def _read_block_depth(state: _MtpState, sizer, sync) -> bool:
+    width = int(state.drafts.shape[0])
+    conf = None
+    reading = getattr(sizer, "reading", None)
+    if not (state.copy_drafts or sync is not None or width < 2) and state.verifies_alone:
+        if reading is not None and not reading(width):
+            if not sizer.whole_block():
+                state.earlier_conf = None
+                return False
+            sizer.interrupt()
+            state.earlier_conf = None
+            return True
+        conf = _block_confidence(state)
+    if conf is None:
+        state.earlier_conf = None
+        return False
+    earlier, state.earlier_conf = state.earlier_conf, conf
+    sizer.begin(earlier, width)
+    _clip_block_drafts(state, sizer.choose(conf))
+    return True
+
+
 def _live_window_ready(gen_batch) -> bool:
     return _proc_list(gen_batch) is None and bool(
         _is_greedy(gen_batch) or _sparse_top_k(_resolve_sampler(gen_batch))
@@ -4824,16 +4876,23 @@ def _run_verify_cycle_chain(
     is_greedy = _is_greedy(gen_batch)
     drafter = _drafter_for(gen_batch.model)
     state.live_depth = None
+    sizer = state.depth_sizer
+    reads = sizer is not None and sizer.reads
+    clipped = (
+        reads and verify_result is None and _read_block_depth(state, sizer, sync)
+    )
     if (
-        drafter is not None
+        not clipped
+        and drafter is not None
         and verify_result is None
         and not (state.copy_drafts and int(state.drafts.shape[0]) > drafter.depth)
     ):
         # A shared verify was already built from the drafts it was given. A
         # copy longer than the block is not the drafter's block to clip.
         limit = state.controller.cur if state.controller is not None else state.depth
-        sizer = state.depth_sizer
-        if sizer is not None:
+        if reads:
+            sizer.interrupt()
+        elif sizer is not None:
             conf = getattr(state.draft_accept_lps, "conf", None)
             if (
                 conf is None
@@ -4853,8 +4912,8 @@ def _run_verify_cycle_chain(
                 state.live_depth = sizer.depth(conf)
                 limit = sizer.max_depth
         _clip_block_drafts(state, limit)
-    elif state.depth_sizer is not None:
-        state.depth_sizer.interrupt()
+    elif not clipped and sizer is not None:
+        sizer.interrupt()
         state.earlier_conf = None
     # Adaptive depth: the chain may have drafted fewer than state.depth
     # tokens this cycle — the verify window follows the actual drafts.

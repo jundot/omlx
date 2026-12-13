@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-import time
-
 import mlx.core as mx
 
 # ``_grouped_dynamic_convolve`` for one of the two kernel sets in
@@ -348,33 +346,3 @@ def block_attention(
         output_dtypes=[queries.dtype],
     )
     return out
-
-
-_FASTER: dict = {}
-_FASTER_MARGIN = 0.9
-_FASTER_ROUNDS = 3
-
-
-def faster_on_this_gpu(key, candidate, stock) -> bool:
-    """Whether ``candidate()`` beats ``stock()`` on the running GPU.
-
-    Both are lazy arrays of the same shape. Timed once per ``key``, on the
-    caller's own inputs; later calls return the verdict.
-    """
-    verdict = _FASTER.get(key)
-    if verdict is None:
-
-        def best(build):
-            fastest = float("inf")
-            for _ in range(_FASTER_ROUNDS):
-                array = build()
-                mx.synchronize()
-                started = time.perf_counter()
-                mx.eval(array)
-                mx.synchronize()
-                fastest = min(fastest, time.perf_counter() - started)
-            return fastest
-
-        mx.eval(candidate(), stock())
-        verdict = _FASTER[key] = best(candidate) < _FASTER_MARGIN * best(stock)
-    return verdict
