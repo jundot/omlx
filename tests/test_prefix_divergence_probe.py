@@ -220,8 +220,6 @@ class TestJunctionEnd:
         "second_image,expected",
         [
             ("img-a+b", 5000),
-            # A different second image: identical tokens, but nothing past it
-            # hashes alike, so the shared tail ends where that image starts.
             ("img-a+c", 3000),
         ],
     )
