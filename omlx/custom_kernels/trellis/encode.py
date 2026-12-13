@@ -58,6 +58,15 @@ _SPILL = {
     "t6": 12288,
 }
 _LAUNCH = {
+    14: {
+        "t2": dict(threads=576, buf=1280, jc=2, bal=1, trigs=128),
+        "t2p5": dict(threads=256, buf=1024, jc=2, bal=1, trigs=32),
+        "t3": dict(threads=128, buf=512, jc=1, bal=1, trigs=32),
+        "t3p5": dict(threads=768, buf=1280, jc=2, bal=0, trigs=128),
+        "t4": dict(threads=768, buf=1280, jc=2, bal=1, trigs=128),
+        "t5": dict(threads=768, buf=1280, jc=2, bal=1, trigs=128),
+        "t6": dict(threads=704, buf=1280, jc=2, bal=1, trigs=128),
+    },
     15: {
         "t2": dict(threads=1024, buf=1280, jc=2, bal=1, trigs=128),
         "t2p5": dict(threads=256, buf=1024, jc=2, bal=1, trigs=32),
@@ -1074,11 +1083,9 @@ def _constants(code: str) -> dict:
 
 @functools.cache
 def _launch(code: str) -> dict:
-    gen = re.search(r"g(\d+)", mx.device_info().get("architecture", ""))
-    launch = _LAUNCH[17 if gen and int(gen[1]) >= 17 else 15][code]
-    if gen and int(gen[1]) == 14 and launch["threads"] > 512:
-        return {**launch, "threads": 512}
-    return launch
+    found = re.search(r"g(\d+)", mx.device_info().get("architecture", ""))
+    gen = int(found[1]) if found else 15
+    return _LAUNCH[17 if gen >= 17 else 15 if gen >= 15 else 14][code]
 
 
 @functools.cache
