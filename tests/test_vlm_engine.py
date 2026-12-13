@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import pytest
+from PIL import Image
 from transformers.processing_utils import ProcessorMixin
 
 from omlx.exceptions import InvalidRequestError
@@ -1802,8 +1803,6 @@ class TestPrepareVisionInputs:
     @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
     @patch("mlx_vlm.utils.prepare_inputs")
     def test_literal_image_token_in_text_leaves_one_placeholder(self, mock_prepare):
-        from PIL import Image
-
         engine = self._setup_engine_for_vision(model_type="qwen3_vl")
         engine._processor.image_token = "<|image_pad|>"
         engine._literal_media_pattern = vlm_module._literal_media_token_pattern(

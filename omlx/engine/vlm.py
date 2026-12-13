@@ -1835,8 +1835,6 @@ def _literal_media_token_pattern(
 
 def _escape_literal_media_tokens(value: Any, pattern: re.Pattern[str]) -> Any:
     if isinstance(value, str):
-        # Processors count these strings to place media; a zero-width space
-        # keeps the text readable but no longer a placeholder.
         return pattern.sub(lambda match: f"{match[0][0]}\u200b{match[0][1:]}", value)
     if isinstance(value, dict):
         escaped = {
