@@ -33,6 +33,7 @@ import inspect
 import itertools
 import json
 import logging
+import re
 import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -1805,6 +1806,50 @@ def wire_moe_offload_slot_hooks(scheduler, model) -> bool:
     return True
 
 
+_MEDIA_TOKEN = re.compile(r"\W.*(?:image|img|video|audio|vision).*\W", re.IGNORECASE)
+_KEEPS_LITERAL_MEDIA_TOKENS = INKLING2_MODEL_TYPES | {
+    "deepseek_v41",
+    "qwen4_moe",
+    "unlimited-ocr",
+}
+
+
+def _literal_media_token_pattern(
+    processor: Any, tokenizer: Any, model_type: str | None
+) -> re.Pattern[str] | None:
+    if model_type in _KEEPS_LITERAL_MEDIA_TOKENS:
+        return None
+    tokens = {
+        token.content
+        for token in getattr(tokenizer, "added_tokens_decoder", {}).values()
+        if _MEDIA_TOKEN.fullmatch(token.content)
+    }
+    for attr in ("image_token", "video_token", "audio_token"):
+        token = getattr(processor, attr, None)
+        if isinstance(token, str) and re.fullmatch(r"\W.*\W", token):
+            tokens.add(token)
+    if not tokens:
+        return None
+    return re.compile("|".join(map(re.escape, sorted(tokens, key=len, reverse=True))))
+
+
+def _escape_literal_media_tokens(value: Any, pattern: re.Pattern[str]) -> Any:
+    if isinstance(value, str):
+        return pattern.sub(lambda match: f"{match[0][0]}\u200b{match[0][1:]}", value)
+    if isinstance(value, dict):
+        escaped = {
+            key: _escape_literal_media_tokens(item, pattern)
+            for key, item in value.items()
+        }
+        changed = any(escaped[key] is not item for key, item in value.items())
+        return escaped if changed else value
+    if isinstance(value, list):
+        escaped_items = [_escape_literal_media_tokens(item, pattern) for item in value]
+        changed = any(new is not old for new, old in zip(escaped_items, value))
+        return escaped_items if changed else value
+    return value
+
+
 class VLMBatchedEngine(BaseEngine):
     """
     VLM engine with continuous batching, tiered KV cache, and boundary snapshots.
@@ -1838,6 +1883,7 @@ class VLMBatchedEngine(BaseEngine):
         # Set after load for checkpoints that take native video input.
         self._native_video = False
         self._tokenizer = None
+        self._literal_media_pattern: re.Pattern[str] | None = None
         self._prefix_tokens = None
         self._adapter = None
         self._engine = None
@@ -2626,6 +2672,9 @@ class VLMBatchedEngine(BaseEngine):
                 f"VLM processor for {self._model_name} did not provide a usable tokenizer"
             )
         self._prefix_tokens = prefix_token_cache_for(self._tokenizer)
+        self._literal_media_pattern = _literal_media_token_pattern(
+            self._processor, self._tokenizer, self.model_type
+        )
 
         if self.is_diffusion_model:
             self._inject_tool_calling(self._tokenizer)
@@ -4247,6 +4296,7 @@ class VLMBatchedEngine(BaseEngine):
         num_videos = len(videos) if videos else 0
 
         model_type = self.model_type or _read_config_model_type(self._model_name) or ""
+        messages, tools = self._escape_request_media_tokens(messages, tools)
         literal_image_guard = self._inkling_literal_image_guard(messages, tools)
         if literal_image_guard is not None:
             messages = literal_image_guard.protect(messages)
@@ -5554,6 +5604,9 @@ class VLMBatchedEngine(BaseEngine):
         if prepared is not None:
             num_tokens = len(prepared[1])
         else:
+            text_messages, template_tools = self._escape_request_media_tokens(
+                text_messages, template_tools
+            )
             guard = self._inkling_literal_image_guard(text_messages, template_tools)
             if guard is not None:
                 text_messages = guard.protect(text_messages)
@@ -5842,6 +5895,15 @@ class VLMBatchedEngine(BaseEngine):
             )
         return media_messages, text_messages, images, audio, videos
 
+    def _escape_request_media_tokens(self, messages, tools):
+        pattern = self._literal_media_pattern
+        if pattern is None:
+            return messages, tools
+        return (
+            _escape_literal_media_tokens(messages, pattern),
+            _escape_literal_media_tokens(tools, pattern),
+        )
+
     def _inkling_literal_image_guard(self, messages, tools):
         model_type = self.model_type or _read_config_model_type(self._model_name) or ""
         if model_type not in INKLING2_MODEL_TYPES:
@@ -6003,6 +6065,7 @@ class VLMBatchedEngine(BaseEngine):
     ) -> str | list[int]:
         from mlx_vlm.prompt_utils import apply_chat_template
 
+        messages, tools = self._escape_request_media_tokens(messages, tools)
         num_images = len(images)
         model_type = self.model_type or ""
         if num_images > 1 and model_type in SINGLE_IMAGE_ONLY_MODELS:
@@ -6395,6 +6458,9 @@ class VLMBatchedEngine(BaseEngine):
         _, text_messages, _, _, _ = self._extract_request_media(messages)
 
         template_tools = convert_tools_for_template(tools) if tools else None
+        text_messages, template_tools = self._escape_request_media_tokens(
+            text_messages, template_tools
+        )
         guard = self._inkling_literal_image_guard(text_messages, template_tools)
         if guard is not None:
             text_messages = guard.protect(text_messages)
