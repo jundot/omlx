@@ -32,7 +32,7 @@ from omlx.oqh.trellis import (  # noqa: E402
     fold_shared,
     install,
 )
-from omlx.patches import mlx_lm_mtp  # noqa: E402
+from omlx.patches import live_rows, mlx_lm_mtp  # noqa: E402
 from omlx.patches.deepseek_v41.loading import load as load_v41  # noqa: E402
 from omlx.patches.deepseek_v41.oq import quantize as quantize_v41  # noqa: E402
 from omlx.patches.deepseek_v41.sharding import ShardWriter  # noqa: E402
@@ -962,6 +962,35 @@ def test_trellis_linear_matches_its_decoded_weights(code, k):
         set_verify_qmm_armed(False)
 
 
+def _live(count):
+    return mx.array([count], dtype=mx.uint32)
+
+
+@pytest.mark.parametrize("total", [5, 8, 9])
+def test_trellis_linear_window_skips_the_passes_past_the_live_rows(total):
+    tensors, _ = _trellis_matrix(np.random.default_rng(7), "t4", 256, 2048)
+    linear = TrellisLinear("p", {f"p.{n}": mx.array(v) for n, v in tensors.items()})
+    x = mx.random.normal((1, total, 2048)).astype(mx.bfloat16)
+    each = -(-total // gemv.passes(total))
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        want = linear(x)
+        rows = [linear(r) for r in mx.split(x, total, axis=1)]
+        assert mx.array_equal(want, mx.concatenate(rows, axis=1))
+        for live in range(1, total + 1):
+            with live_rows.window(_live(live), total):
+                got = linear(x)
+            assert mx.array_equal(got[:, :live], want[:, :live])
+            first_dead = -(-live // each) * each
+            assert not mx.any(got[:, first_dead:] != 0)
+        with live_rows.window(_live(1), total + 1):
+            assert mx.array_equal(linear(x), want)
+        with live_rows.window(_live(1), total), live_rows.paused():
+            assert mx.array_equal(linear(x), want)
+    finally:
+        set_verify_qmm_armed(False)
+
+
 def test_trellis_launches_keep_no_state_between_calls():
     tensors, _ = _trellis_matrix(np.random.default_rng(5), "t4", 256, 2048)
     linear = TrellisLinear("p", {f"p.{n}": mx.array(v) for n, v in tensors.items()})
@@ -997,11 +1026,23 @@ def test_stacked_siblings_decode_like_each_matrix():
         )
     xs = [mx.random.normal((1, rows, 2048)).astype(mx.bfloat16) for rows in (1, 3)]
     want = [[getattr(siblings, name)(x) for name in "qkvi"] for x in xs]
+    wide = mx.random.normal((1, 9, 2048)).astype(mx.bfloat16)
+    with exact_rows():
+        want_wide = [getattr(siblings, name)(wide) for name in "qkvi"]
+    mx.eval(want_wide)
     install(siblings)
     assert len({id(getattr(siblings, name)._group[0]) for name in "qkvi"}) == 1
     for x, expected in zip(xs, want):
         for name, y in zip("qkvi", expected):
             assert mx.array_equal(getattr(siblings, name)(x), y)
+    with exact_rows():
+        for name, y in zip("qkvi", want_wide):
+            assert mx.array_equal(getattr(siblings, name)(wide), y)
+        for live in (2, 4, 6):
+            with live_rows.window(_live(live), 9):
+                got = [getattr(siblings, name)(wide) for name in "qkvi"]
+            for y, expected in zip(got, want_wide):
+                assert mx.array_equal(y[:, :live], expected[:, :live])
 
 
 def test_dense_rows_gives_every_row_the_one_row_result():
@@ -1013,6 +1054,9 @@ def test_dense_rows_gives_every_row_the_one_row_result():
         rows, mx.concatenate([dense(x[:, i : i + 1]) for i in range(3)], axis=1)
     )
     assert _rel(rows, x @ weight.T) < 0.01
+    for live in (1, 2, 3):
+        with live_rows.window(_live(live), 3):
+            assert mx.array_equal(dense(x)[:, :live], rows[:, :live])
 
 
 def _tiny_qwen4_exp(tmp_path, **text):
@@ -1422,8 +1466,7 @@ def test_trellis_moe_adds_a_float16_residual_without_bf16_rounding():
         assert mx.max(mx.abs(got.astype(mx.float32) - want)).item() <= 2.0**-10
 
 
-def test_trellis_moe_verify_rows_route_like_decode_rows():
-    rng = np.random.default_rng(17)
+def _routed_trellis_moe(rng):
     experts, hidden, inter, w = 128, 512, 128, codes.SPEC["t3"]["W"]
 
     def stack(lead, n, k, isign=None):
@@ -1455,7 +1498,12 @@ def test_trellis_moe_verify_rows_route_like_decode_rows():
     for linear in (block.gate, block.shared_expert_gate):
         linear.weight = mx.array(rng.normal(0, 0.05, linear.weight.shape), mx.bfloat16)
     block.top_k, block.norm_topk_prob = 8, True
-    moe = TrellisMoE(block, "m", weights)
+    return TrellisMoE(block, "m", weights), block, hidden
+
+
+def test_trellis_moe_verify_rows_route_like_decode_rows():
+    rng = np.random.default_rng(17)
+    moe, block, hidden = _routed_trellis_moe(rng)
     x = mx.array(rng.normal(0, 1, (1, 12, hidden)), mx.bfloat16)
     router = router_gemv(block.gate.weight)
     rows = [
@@ -1463,6 +1511,31 @@ def test_trellis_moe_verify_rows_route_like_decode_rows():
         for r in mx.split(x, 12, axis=1)
     ]
     assert mx.array_equal(moe(x), mx.concatenate(rows, axis=1)).item()
+
+
+@pytest.mark.parametrize("routed", [True, False])
+def test_trellis_moe_window_computes_only_the_live_rows(routed):
+    rng = np.random.default_rng(23)
+    moe, block, hidden = _routed_trellis_moe(rng)
+    x = mx.array(rng.normal(0, 1, (1, 8, hidden)), mx.bfloat16)
+    residual = mx.array(rng.normal(0, 1, (1, 8, hidden)), mx.bfloat16)
+    if routed:
+        run = moe
+    else:
+        route = moe._route(moe._logits(x))
+        mx.eval(route)
+
+        def run(x, residual):
+            return moe.kernels()(x, *route, residual)
+
+    want = run(x, residual)
+    for live in range(1, 9):
+        with live_rows.window(_live(live), 8):
+            got = run(x, residual)
+        assert mx.array_equal(got[:, :live], want[:, :live])
+        assert not mx.any(got[:, live:] != 0)
+    with live_rows.window(_live(1), 4):
+        assert mx.array_equal(run(x, residual), want)
 
 
 def test_trellis_moe_down_launch_can_reread_one_gate_up_output():
