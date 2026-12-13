@@ -694,10 +694,10 @@ def _qwen4_language():
     return importlib.import_module("mlx_vlm.models.qwen4_exp.language")
 
 
-def test_right_padding_finalize_does_not_leave_decode_pads_behind(patched):
-    # MLX ``+=`` keeps the array object. A finalize that added the right padding
-    # to left_padding that way would slip past the once-per-object check, so the
-    # finalize this cache runs has to bind a new array.
+@pytest.mark.parametrize("in_place", [False, True])
+def test_decode_pads_follow_left_padding_after_they_were_checked(patched, in_place):
+    # Pads that matched once must still be dropped when left_padding moves,
+    # whether that binds a new array or, like MLX ``+=``, rewrites the old one.
     cache = _qwen4_language().BatchQSAKVCache([400, 200, 0])
     mx.random.seed(0)
 
@@ -710,12 +710,15 @@ def test_right_padding_finalize_does_not_leave_decode_pads_behind(patched):
     q = mx.random.normal((3, Q_HEADS, 1, D)).astype(DTYPE)
     keys, values = append(1)
     _call(q, keys, values, cache, None)
-    checked = cache.left_padding
 
-    cache.prepare(right_padding=[3, 0, 5])
-    append(6)
-    cache.finalize()
-    assert cache.left_padding is not checked
+    if in_place:
+        checked = cache.left_padding
+        cache.kv_cache.left_padding += mx.array([3, 0, 5])
+        assert cache.left_padding is checked
+    else:
+        cache.prepare(right_padding=[3, 0, 5])
+        append(6)
+        cache.finalize()
 
     keys, values = append(1)
     pads = cache.left_padding.tolist()

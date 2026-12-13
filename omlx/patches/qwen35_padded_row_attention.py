@@ -68,9 +68,6 @@ _MAX_VERIFY_WIDTH = MAX_LIGHTNING_MTP_DRAFT_TOKENS + 1
 # below this many keys that kernel already serves the batch.
 _VERIFY_KERNEL_MAX_KEYS = 8192
 _ENGAGED_LOGGED: set[tuple[int, int]] = set()
-# mlx-vlm's decode pads, and the left_padding object they were last compared with.
-_PADS_ATTR = "_qwen3_5_decode_left_padding"
-_PADS_CHECKED = "_omlx_decode_pads_checked"
 
 
 def _log_engaged(rows: int, q_len: int) -> None:
@@ -209,24 +206,15 @@ def _drop_stale_decode_pads(cache) -> None:
     stores the pads on that layer's cache, but the forward only refreshes them
     on the first full-attention layer. After a row joins or leaves, the other
     layers still carry the old list. A row that joins as another leaves keeps
-    the count, so only the values tell.
-
-    Join, leave, realignment and ``finalize`` (the capacity-ladder one, which
-    replaces the stock ``+=``) rebind ``left_padding`` on these caches, so the
-    pads are compared once per object, not once per layer and step. Quantized
-    batch caches still pad in place; no qwen4_exp layer of that kind stores pads.
+    the count, so the values are compared, on every call: MLX ``+=`` changes
+    ``left_padding`` without changing the object.
     """
-    pads = getattr(cache, _PADS_ATTR, None)
+    pads = getattr(cache, "_qwen3_5_decode_left_padding", None)
     if pads is None:
         return
     left = getattr(cache, "left_padding", None)
-    if isinstance(left, mx.array):
-        if cache.__dict__.get(_PADS_CHECKED) is left:
-            return
-        if list(pads) == left.tolist():
-            cache.__dict__[_PADS_CHECKED] = left
-            return
-    delattr(cache, _PADS_ATTR)
+    if not isinstance(left, mx.array) or list(pads) != left.tolist():
+        delattr(cache, "_qwen3_5_decode_left_padding")
 
 
 def apply_qwen35_padded_row_attention_patch() -> bool:
