@@ -38,7 +38,6 @@ _MTP_PREFIXES = (
 # mlx-lm: its Qwen4 conversion saves the text model at the top level.
 _MLX_LM_PREFIXES = (
     ("model.vision_tower.", "vision_tower."),
-    # Straight to the MTP module path, so its norms are recentered below.
     ("model.mtp.", "mtp."),
     ("model.", "language_model.model."),
     ("lm_head.", "language_model.lm_head."),
