@@ -785,14 +785,9 @@ class BatchQSAKVCache:
         self.index_position_ids = None
         self.index_offset = 0
 
-    # A ragged speculative rollback (``trim_right``) defers the realignment
-    # the stock ``prepare(right_padding=...)`` + ``finalize()`` does, as
-    # ``omlx.patches.qwen35_deferred_realign`` does for qwen3_5: row ``r``
-    # keeps its tokens in ``[left_padding[r], _idx - tail[r])`` of both the
-    # K/V bank and the raw indexer bank, and appends write each row at its
-    # own end. The tails live on ``kv_cache`` (``_deferred.TAIL``). Only the
-    # gathered batch arm reads them; every other consumer realigns first
-    # (one roll for all accumulated tails).
+    # Invariant: after a deferred ragged rollback row ``r`` holds its tokens in
+    # ``[left_padding[r], _idx - tail[r])`` of the K/V and raw indexer banks.
+    # Only the gathered batch arm reads tails; every other reader realigns first.
 
     def ragged_tails(self) -> Optional[list[int]]:
         """Per-row tails of a deferred ragged rollback, or None."""
@@ -817,11 +812,9 @@ class BatchQSAKVCache:
             for row, tokens in enumerate(rows):
                 if tokens:
                     self._pooled_bank.drop_tail(row, tokens)
-        # The stock finalize minus the roll: RoPE offsets still drop.
         kv.offset = kv.offset - mx.array(rows, dtype=kv.offset.dtype)
         prior = kv.__dict__.get(_deferred.TAIL) or [0] * len(rows)
         tails = [a + b for a, b in zip(prior, rows)]
-        # Columns every row has dropped are free: cut them off the width.
         common = min(tails)
         if common:
             kv._idx -= common
@@ -835,11 +828,7 @@ class BatchQSAKVCache:
             self.realign_tails()
 
     def realign_tails(self) -> None:
-        """Roll every row right by its tail, as the stock finalize would have.
-
-        Rows keep their content relative to their first real token, so the
-        pooled bank stays valid; its watermarks were clamped at rollback.
-        """
+        """Roll every row right by its tail, as the stock finalize would have."""
         tails = self.ragged_tails()
         if tails is None:
             self.kv_cache.__dict__.pop(_deferred.TAIL, None)
@@ -925,7 +914,6 @@ class BatchQSAKVCache:
     def keys(self):
         # Parent vector rollback uses this to select prepare/finalize, which
         # restore both the KV rows and their raw QSA indexer positions.
-        # Outside readers expect every row to end at ``_idx``.
         self.realign_tails()
         return self.kv_cache.keys
 
@@ -970,8 +958,6 @@ class BatchQSAKVCache:
         start = self.index_offset
         length = int(keys.shape[1])
         out = self._append_indexer(keys, position_ids)
-        # The append wrote every row at ``start``; move each lagging row's
-        # block to its own end. Its stale copy lies inside its tail.
         positions = _promote_indexer_positions(self._index_position_ids, position_ids)[1]
         for row, tail in enumerate(tails):
             if not tail:
@@ -1450,7 +1436,6 @@ class BatchQSAKVCache:
         return trimmed
 
     def _cut_index_width(self, n: int) -> None:
-        """Drop the last ``n`` columns of the raw indexer bank."""
         self.index_offset = max(0, self.index_offset - n)
         # Cut an exact-width bank like the singleton trim, or stale draft columns
         # desync the indexer from the KV. A capacity buffer is read via index_offset.
@@ -2048,12 +2033,6 @@ def _indexer_fast_select_allowed(indexer: Qwen4ExpQSAIndexer) -> bool:
 
 
 def _realigned_mask(x: mx.array, cache: "BatchQSAKVCache", mask):
-    """The batch's own mask, rebuilt for the realigned layout.
-
-    The model builds one mask per forward from the shared padding; after a
-    realignment that padding moved, so a mask of that kind is built again.
-    A caller-supplied mask of any other kind is kept.
-    """
     batch, length = x.shape[:2]
     if (
         mask is None
@@ -2843,8 +2822,6 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             q_proj_output, keys, values, cache, position_ids, None, None
         )
 
-        # Row ``i`` ends ``tails[i]`` columns before the bank width after a
-        # deferred ragged rollback.
         tails = cache.ragged_tails() or [0] * batch
         output = batched_rows_attention(
             index_queries,
@@ -2929,8 +2906,6 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         target_verify: bool = False,
     ) -> mx.array:
         if type(cache) is BatchQSAKVCache and cache.ragged_tails() is not None:
-            # Rows end at different columns after a deferred ragged rollback.
-            # Only the gathered batch arm reads that layout.
             paddings = self._gathered_batch_paddings(
                 x, mask, cache, position_ids, position_embeddings, target_verify
             )

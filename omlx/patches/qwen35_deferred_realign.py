@@ -11,9 +11,6 @@ it serves) and Inkling 2's flash decode read tails.
 The bank is realigned (the stock roll, all tails at once) when a tail exceeds
 ``_MAX_TAIL`` or before anything else touches the cache: ``filter``,
 ``extend``, ``extract`` and outside reads of ``keys`` / ``values``.
-
-qwen4_exp's vendored ``BatchQSAKVCache`` keeps the same per-row tails on its
-inner K/V cache through ``realign`` and ``append_with_tails``.
 """
 
 from __future__ import annotations
@@ -70,10 +67,7 @@ def realign(cache) -> None:
 
 
 def append_with_tails(cache, keys, values, t) -> tuple:
-    """The capacity update with row ``r`` written at ``_idx - t[r]``.
-
-    Growth keeps columns ``[0, base)`` in place, so tails survive it.
-    """
+    """The capacity update with row ``r`` written at ``_idx - t[r]``."""
     prev_internal = _internal()
     _state.internal = True
     try:
