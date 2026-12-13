@@ -11637,7 +11637,9 @@ class Scheduler:
         self._unreconstructible_cache_model = result
         return result
 
-    def _prepare_prefix_cache_for_request(self, request: Request) -> None:
+    def _prepare_prefix_cache_for_request(
+        self, request: Request, admitted: int = 0
+    ) -> None:
         if request.request_id in self._prefix_cache_prepared:
             return
 
@@ -11654,6 +11656,10 @@ class Scheduler:
             and not self._model_has_unreconstructible_cache()
         ):
             # Use paged cache
+            if request.block_table is not None:
+                # A request the guard paused below kept its table.
+                self.paged_cache_manager.delete_block_table(request.request_id)
+                request.block_table = None
             fetch_started = time.perf_counter()
             with self._phase_timer("prefix_cache_lookup"):
                 block_table, remaining = self.block_aware_cache.fetch_cache(
@@ -11699,6 +11705,21 @@ class Scheduler:
                     self.paged_cache_manager.delete_block_table(request.request_id)
                 block_table = None
             if block_table and block_table.num_tokens > 0:
+                if admitted:
+                    # A restored prefix is new KV. Next to admitted requests
+                    # the guard prices it before it is allocated.
+                    try:
+                        rejection = self._preflight_memory_check(request)
+                    except _PrefillEvictionNeeded:
+                        request.block_table = block_table
+                        raise
+                    if rejection is not None:
+                        raise PrefillMemoryExceededError(
+                            message=rejection.message,
+                            request_id=request.request_id,
+                            estimated_bytes=rejection.estimated_bytes,
+                            limit_bytes=rejection.limit_bytes,
+                        )
                 bypass_hot_cache = self._bypass_hot_cache_under_pressure()
                 if bypass_hot_cache:
                     logger.info(
@@ -14053,8 +14074,26 @@ class Scheduler:
             # MLX_METAL_FAST_SYNCH=1 while the async store-cache worker keeps
             # gpu,0 busy — the #2330 twin-prefill hang. Same class as the
             # #2183/#2197 chunk-view and #2235 batch-KV-mutation fixes.
-            with mx.stream(self._stream):
-                self._prepare_prefix_cache_for_request(request)
+            try:
+                with mx.stream(self._stream):
+                    self._prepare_prefix_cache_for_request(request, admitted)
+            except _PrefillEvictionNeeded as e:
+                self._pause_for_prefill_eviction(request, e.request)
+                break
+            except PrefillMemoryExceededError as e:
+                logger.warning(
+                    "Request %s rejected by prefill memory guard before its "
+                    "cached prefix was restored: %s",
+                    request.request_id,
+                    e,
+                )
+                self._release_paged_cache_for_request(request.request_id)
+                self.requests.pop(request.request_id, None)
+                self._clear_request_admission_bookkeeping(request.request_id)
+                rejected_outputs.append(
+                    _prefill_memory_exception_output(request.request_id, e)
+                )
+                continue
 
             # Determine tokens to process and cache to use
             # Note: Don't use `remaining_tokens or prompt_token_ids` because empty list
