@@ -34,7 +34,7 @@ import numpy as np
 try:
     import mlx.core as mx
     import mlx.nn as nn
-    from mlx.utils import tree_flatten, tree_unflatten
+    from mlx.utils import tree_flatten, tree_map, tree_unflatten
     from mlx_lm.models.base import create_attention_mask
     from mlx_lm.utils import _get_classes
 
@@ -12525,6 +12525,7 @@ def _refine_slots(
     # stay in the collector; drop them with the layer.
     collector.switch_rows.clear()
     collector.grams.clear()
+    collector.begin_forward()
     del collector
     writer.layer_done(layer_idx)
     mx.synchronize()
@@ -12608,6 +12609,9 @@ def _refine_oqe_resident(
             last=visits_left[id(block)] == 0,
             skip=config.get("_oq_imatrix_capture_skip", frozenset()),
         )
+        if visits_left[id(block)] == 0:
+            # mlx: an evaluated lazy weight stays resident while the module holds it.
+            block.update(tree_map(lambda _: mx.array([]), block.parameters()))
         progress(layer_idx + 1, len(layers))
 
     # Dict states and hyper-connection streams build the head input differently.

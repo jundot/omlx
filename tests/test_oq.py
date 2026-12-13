@@ -10026,6 +10026,44 @@ class TestStreamedCalibration:
             if not key.startswith("language_model.lm_head."):
                 assert mx.array_equal(streamed[key], want), key
 
+    def test_resident_refine_walk_releases_finished_layers(self, tmp_path, monkeypatch):
+        monkeypatch.setitem(_QWEN3_5_STREAM_TEXT, "num_hidden_layers", 16)
+        monkeypatch.setitem(_QWEN3_5_STREAM_TEXT, "hidden_size", 512)
+        monkeypatch.setitem(_QWEN3_5_STREAM_TEXT, "intermediate_size", 512)
+        source = tmp_path / "source"
+        config = _qwen3_5_stream_source(source, "qwen3_5", vlm=False, mtp=False)
+        tokens = (mx.arange(16).reshape(4, 4) * 7 % 120 + 1).astype(mx.int32)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        layer_bytes = sum(
+            v.nbytes
+            for f in source.glob("*.safetensors")
+            for k, v in mx.load(str(f)).items()
+            if ".layers." in k
+        )
+
+        class Writer:
+            def spec(self, name):
+                return None
+
+            def process(self, collector, modules, stats):
+                pass
+
+            def layer_done(self, layer_idx):
+                pass
+
+        mx.synchronize()
+        mx.clear_cache()
+        mx.reset_peak_memory()
+        oq._refine_oqe_resident(
+            str(source),
+            config,
+            Writer(),
+            {"skipped_layers": 0},
+            trust_remote_code=False,
+            progress=lambda *a: None,
+        )
+        assert mx.get_peak_memory() < layer_bytes / 2
+
     @pytest.mark.parametrize("model_type", ["qwen3_5_moe", "qwen3_5"])
     def test_qwen3_5_vlm_mtp_rows_keep_their_positions(self, tmp_path, model_type):
         """Two identical rows give the MTP head twice one row's statistics."""
