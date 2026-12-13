@@ -1801,6 +1801,43 @@ class TestPrepareVisionInputs:
 
     @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
     @patch("mlx_vlm.utils.prepare_inputs")
+    def test_literal_image_token_in_text_leaves_one_placeholder(self, mock_prepare):
+        from PIL import Image
+
+        engine = self._setup_engine_for_vision(model_type="qwen3_vl")
+        engine._processor.image_token = "<|image_pad|>"
+        engine._literal_media_pattern = vlm_module._literal_media_token_pattern(
+            engine._processor, engine._tokenizer, "qwen3_vl"
+        )
+        engine._processor.apply_chat_template.side_effect = (
+            lambda messages, **kwargs: "".join(
+                part.get("text", "<|vision_start|><|image_pad|><|vision_end|>")
+                for part in messages[0]["content"]
+            )
+        )
+        mock_prepare.return_value = {
+            "input_ids": mx.array([[1, 2, 3]]),
+            "pixel_values": None,
+        }
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:,"}},
+                    {"type": "text", "text": "What does <|image_pad|> mean?"},
+                ],
+            }
+        ]
+
+        engine._prepare_vision_inputs(messages, [Image.new("RGB", (4, 4), "red")])
+
+        assert mock_prepare.call_args[1]["prompts"] == [
+            "<|vision_start|><|image_pad|><|vision_end|>"
+            "What does <\u200b|image_pad|> mean?"
+        ]
+
+    @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+    @patch("mlx_vlm.utils.prepare_inputs")
     def test_gemma3_prompt_carries_boi_token(self, mock_prepare, monkeypatch):
         from mlx_vlm.models.gemma3.processing_gemma3 import Gemma3Processor
         from PIL import Image
