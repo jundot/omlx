@@ -2492,6 +2492,13 @@ class EnginePool:
             target.binary.version,
             target.binary.path,
         )
+        lora_adapter = getattr(model_settings, "lora_adapter", None)
+        if lora_adapter and not target.binary.accepts_lora:
+            # Serving without it would silently change the model's answers.
+            raise ValueError(
+                f"The LoRA adapter of {entry.model_id} needs Splash 1.8.1 or "
+                f"later (installed: {target.binary.version})"
+            )
         settings = get_global_settings()
         integrations = settings.integrations
         cfg = self._scheduler_config
@@ -2564,6 +2571,7 @@ class EnginePool:
                     (integrations.splash_sparse_kv_memory_gb or 0) * 1024**3
                 ),
                 strict_thinking=integrations.splash_strict_thinking,
+                lora_adapter=lora_adapter,
             ),
         )
 

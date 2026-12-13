@@ -72,12 +72,20 @@ _LORA_CONFLICTS = (
 )
 
 
+def _lora_conflicts(settings: dict) -> list[tuple[str, str]]:
+    """The enabled settings, as (key, label), that cannot run with an adapter."""
+    return [
+        (key, label)
+        for key, label in _LORA_CONFLICTS
+        if settings.get(key)
+        # Splash applies the adapter itself (--lora).
+        and (key, settings[key]) != ("external_engine", "splash")
+    ]
+
+
 def lora_adapter_conflict(settings: dict) -> str | None:
     """Name the first enabled setting that cannot run with a LoRA adapter."""
-    for key, label in _LORA_CONFLICTS:
-        if settings.get(key):
-            return label
-    return None
+    return next((label for _, label in _lora_conflicts(settings)), None)
 
 
 def resolve_lora_conflicts(data: dict) -> tuple:
@@ -89,7 +97,7 @@ def resolve_lora_conflicts(data: dict) -> tuple:
     """
     if not data.get("lora_adapter"):
         return data, []
-    names = [key for key, _ in _LORA_CONFLICTS if data.get(key)]
+    names = [key for key, _ in _lora_conflicts(data)]
     if not names:
         return data, []
     resolved = dict(data)
