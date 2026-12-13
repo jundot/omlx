@@ -19,7 +19,7 @@ final class ModelsScreenVM {
     private(set) var updateStatus: String?
     /// Results of the last update check, keyed by lowercased repo id.
     private var updates: [String: HFModelUpdateDTO] = [:]
-    private var repoByModel: [String: String] = [:]
+    private var localModelsByID: [String: HFLocalModelDTO] = [:]
 
     @ObservationIgnored
     private weak var client: OMLXClient?
@@ -32,12 +32,18 @@ final class ModelsScreenVM {
     var libraryModels: [ModelDTO] { allModels }
 
     func update(for id: String) -> HFModelUpdateDTO? {
-        repoByModel[id].flatMap { updates[$0.lowercased()] }
+        guard let model = localModelsByID[id], let repo = model.repoId,
+              let update = updates[repo.lowercased()] else { return nil }
+        if let checkpoint = model.checkpoint {
+            return update.checkpoints?[checkpoint]
+        }
+        return update
     }
 
     func showUpdate(for id: String) {
-        guard let repo = repoByModel[id] else { return }
-        updateTarget = ModelCardTarget(repoId: repo, source: .huggingFace, startTab: .files)
+        guard let model = localModelsByID[id], let repo = model.repoId else { return }
+        updateTarget = ModelCardTarget(repoId: repo, source: .huggingFace, startTab: .files,
+                                       checkpoint: model.checkpoint)
     }
 
     func checkForUpdates(client: OMLXClient) async {
@@ -45,12 +51,10 @@ final class ModelsScreenVM {
         defer { isCheckingUpdates = false }
         do {
             // The server skips repos it did not download or still downloads.
-            var repos: [String: String] = [:]
-            for m in try await client.listHFLocalModels().models where m.sourceType == "local" {
-                if let repo = m.repoId { repos[m.name] = repo }
-            }
-            repoByModel = repos
-            let result = try await client.checkHFModelUpdates(repoIds: Set(repos.values).sorted())
+            let models = try await client.listHFLocalModels().models.filter { $0.sourceType == "local" }
+            localModelsByID = Dictionary(models.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+            let repos = Set(models.compactMap(\.repoId)).sorted()
+            let result = try await client.checkHFModelUpdates(repoIds: repos)
             if result.checked == 0 {
                 updates = [:]
                 updateStatus = String(localized: "models.updates.nothing",

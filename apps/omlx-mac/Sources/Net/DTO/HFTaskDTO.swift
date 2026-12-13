@@ -10,6 +10,7 @@ struct HFLocalModelDTO: Decodable, Sendable {
     let name: String
     let repoId: String?
     let sourceType: String?
+    let checkpoint: String?
 }
 
 struct HFUpdateCheckRequest: Encodable, Sendable {
@@ -26,6 +27,7 @@ struct HFUpdateCheckResponse: Decodable, Equatable, Sendable {
 struct HFModelUpdateDTO: Decodable, Equatable, Sendable {
     let files: Int
     let size: Int64
+    let checkpoints: [String: HFModelUpdateDTO]?
 }
 
 struct HFTaskListResponse: Codable, Sendable {
