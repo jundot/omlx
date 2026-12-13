@@ -106,19 +106,17 @@ class TrellisLinear(_Tensors):
         rows = x.size // x.shape[-1]
         if rows == 0:
             return mx.zeros((*x.shape[:-1], decode.n), x.dtype)
-        if rows <= gemv.MAX_ROWS:
+        if rows <= gemv.MAX_ROWS or (
+            rows <= QMV_MAX_ROWS
+            and (
+                _EXACT.depth
+                or is_row_exact_armed()
+                or (not prefill.nax and rows <= _SIMD_CHUNKED_ROWS)
+            )
+        ):
             return self._decoded(x, decode).astype(x.dtype)
         flat = x.reshape(rows, -1).astype(mx.bfloat16)
-        if rows <= QMV_MAX_ROWS and (
-            _EXACT.depth
-            or is_row_exact_armed()
-            or (not prefill.nax and rows <= _SIMD_CHUNKED_ROWS)
-        ):
-            step = gemv.MAX_ROWS
-            y = mx.concatenate(
-                [decode(flat[r : r + step]) for r in range(0, rows, step)]
-            )
-        elif prefill.expands(rows):
+        if prefill.expands(rows):
             y = flat @ prefill.weight().T
         else:
             y = prefill(flat, self._rotated(x, flat, prefill))
