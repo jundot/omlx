@@ -1523,6 +1523,16 @@ def test_drafter_kept_for_bf16_target_or_out_of_range_weights():
     assert big.weight.dtype == mx.bfloat16
 
 
+def test_drafter_kept_for_mxfp4_target():
+    model = _bf16_drafter()
+    target = _target(mx.float16)
+    target.language_model.model.embed_tokens = nn.QuantizedEmbedding(
+        8, 32, group_size=32, bits=4, mode="mxfp4"
+    )
+    assert dd.match_target_dtype(model, target) == 0
+    assert model.weight.dtype == mx.bfloat16
+
+
 def _as_dtype(drafter, dtype):
     drafter.model.update(
         nn.utils.tree_map(
