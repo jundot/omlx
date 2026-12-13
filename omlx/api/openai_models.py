@@ -62,6 +62,7 @@ class ContentPart(BaseModel):
     Supports:
     - text: Plain text content
     - image_url: Image input for vision models
+    - image: Hugging Face style image input (``{"type": "image", "image": url}``)
     - input_audio: Audio input for multimodal audio models
     - video_url: Video input for supported multimodal models
     - file: Document or text input for attachment preprocessing
@@ -70,6 +71,7 @@ class ContentPart(BaseModel):
     type: str  # "text", "image_url", "video_url", "input_audio", or "file"
     text: Optional[str] = None
     image_url: Optional[ImageURL] = None
+    image: Optional[str] = None
     video_url: Optional[ImageURL] = None
     input_video: Optional[Union[ImageURL, str]] = None
     input_audio: Optional[InputAudio] = None
@@ -395,6 +397,7 @@ class ChatCompletionRequest(BaseModel):
     # Per-token log probabilities of the generated tokens
     logprobs: Optional[bool] = None
     top_logprobs: Optional[int] = Field(default=None, ge=0, le=20)
+    logit_bias: dict[str, Any] | None = None
 
     @field_validator("stop", mode="before")
     @classmethod
@@ -516,6 +519,7 @@ class ChatCompletionResponse(BaseModel):
     model: str
     choices: List[ChatCompletionChoice]
     usage: Usage = Field(default_factory=Usage)
+    serving_model_id: Optional[str] = None
 
 
 # =============================================================================
@@ -539,6 +543,10 @@ class CompletionRequest(BaseModel):
     # The model's own stop tokens don't end generation: only max_tokens and the
     # request's stop strings do.
     ignore_eos: bool = False
+    grammar: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("grammar", "guided_grammar"),
+    )
     max_tokens: Optional[int] = Field(default=None, gt=0)
     stream: bool = False
     stream_options: Optional[StreamOptions] = None
@@ -555,6 +563,9 @@ class CompletionRequest(BaseModel):
     # Cap reasoning/thinking tokens (parity with /v1/chat/completions)
     thinking_budget: Optional[int] = Field(default=None, ge=0)
     gpu_power_limit_w: Optional[int] = Field(default=None, ge=2, le=1000)
+    logprobs: Optional[int] = None
+    echo: Optional[bool] = None
+    logit_bias: dict[str, Any] | None = None
 
     @field_validator("stop", mode="before")
     @classmethod

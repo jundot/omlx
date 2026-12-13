@@ -2,13 +2,11 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
-#include <nanobind/stl/tuple.h>
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
 #include "affine_qmm.h"
 #include "ane/ane_hybrid.h"
-#include "command_buffer_caps.h"
 #include "command_queue.h"
 #include "gather_qmm.h"
 #include "grouped_expert.h"
@@ -94,6 +92,14 @@ NB_MODULE(_ext, m) {
       "variant"_a = 0,
       "stream"_a = nb::none());
   m.def(
+      "nvfp4_gather_qmm_rhs",
+      &omlx::quant_matmul::nvfp4_gather_qmm_rhs,
+      "x"_a,
+      "weight"_a,
+      "scales"_a,
+      "indices"_a,
+      "stream"_a = nb::none());
+  m.def(
       "affine_gather_qmm_blocks",
       &omlx::quant_matmul::affine_gather_qmm_blocks,
       "x"_a,
@@ -128,11 +134,6 @@ NB_MODULE(_ext, m) {
 
   omlx::moe_staging::register_bindings(m);
 
-  m.def(
-      "set_command_buffer_caps",
-      &omlx::quant_matmul::set_command_buffer_caps,
-      "ops"_a,
-      "mb"_a);
   m.def(
       "share_command_queue",
       &omlx::quant_matmul::share_command_queue,

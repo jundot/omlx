@@ -88,6 +88,7 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     var prefillHelper: PrefillHelperStatusDTO? = nil
     /// "hf_cache" for models found in the shared Hugging Face Hub cache.
     var sourceType: String? = nil
+    var sourceRepoId: String? = nil
     /// "gguf" for a GGUF file, which only an external engine serves.
     var modelFormat: String? = nil
     /// True for builtin virtual entries (e.g. the MarkItDown document
@@ -116,6 +117,7 @@ struct ExternalEngineOption: Codable, Equatable, Sendable, Identifiable {
     let label: String
     let compatible: Bool
     let reason: String?
+    var note: String? = nil
     /// Hugging Face repo of the draft the engine lacks, when one provides it.
     var draftRepo: String? = nil
 }
@@ -135,7 +137,6 @@ struct ModelSettingsDTO: Codable, Equatable, Sendable {
     let maxToolResultTokens: Int?
     let enableThinking: Bool?
     let qwen4PleSsdOffload: Bool?
-    var qwen4GdnDecodeWideProj: Bool? = nil
     var activationFp16Enabled: Bool? = nil
     var deepseekV41EngramSsdOffload: Bool? = nil
     var deepseekV41CedPrefillEnabled: Bool? = nil
@@ -166,6 +167,8 @@ struct ModelSettingsDTO: Codable, Equatable, Sendable {
     var guidedGrammar: String? = nil
     var moeExpertOffloadEnabled: Bool? = nil
     var moeExpertOffloadResidentFraction: Double? = nil
+    var loopcdEnabled: Bool? = nil
+    var loopcdSkipThinking: Bool? = nil
     // Experimental: TurboQuant KV cache
     let turboquantKvEnabled: Bool?
     let turboquantKvScheme: String?
@@ -214,14 +217,16 @@ struct ModelSettingsDTO: Codable, Equatable, Sendable {
     let vlmMtpEnabled: Bool?
     let vlmMtpDraftModel: String?
     let vlmMtpDraftBlockSize: Int?
+    // LoRA adapter folder applied on top of the weights at load.
+    let loraAdapter: String?
 }
 
 /// Patch body for PUT /admin/api/models/{id}/settings. Flat snake-cased
 /// keys (Encoder converts via `.convertToSnakeCase`). `nil` fields are
 /// omitted by `encodeIfPresent` so the server merges instead of resetting.
 struct ModelSettingsPatch: Encodable, Equatable, Sendable {
-    var modelAlias: String? = nil
-    var modelTypeOverride: String? = nil
+    var modelAlias: String?? = nil
+    var modelTypeOverride: String?? = nil
     var maxContextWindow: Int? = nil
     var maxTokens: Int? = nil
     var temperature: Double? = nil
@@ -233,7 +238,6 @@ struct ModelSettingsPatch: Encodable, Equatable, Sendable {
     var ttlSeconds: Int? = nil
     var enableThinking: Bool?? = nil // nil omits the key. .some(nil) sends JSON null.
     var qwen4PleSsdOffload: Bool? = nil
-    var qwen4GdnDecodeWideProj: Bool? = nil
     var activationFp16Enabled: Bool? = nil
     var deepseekV41EngramSsdOffload: Bool? = nil
     var deepseekV41CedPrefillEnabled: Bool? = nil
@@ -298,12 +302,13 @@ struct ModelSettingsPatch: Encodable, Equatable, Sendable {
     var dflashVerifyMode: String? = nil
     // Experimental: native MTP
     var mtpEnabled: Bool? = nil
-    var mtpAdaptiveMaxDepth: Int? = nil
+    var mtpAdaptiveMaxDepth: Int?? = nil // .some(nil) sends JSON null (model default).
     var mtpFixedDepth: Int?? = nil // .some(nil) sends JSON null (adaptive).
     // Experimental: VLM MTP
     var vlmMtpEnabled: Bool? = nil
     var vlmMtpDraftModel: String? = nil
     var vlmMtpDraftBlockSize: Int? = nil
+    var loraAdapter: String? = nil // "" clears the adapter.
 }
 
 /// GET /admin/api/models/{id}/generation_config: the sampling values a new
@@ -315,6 +320,22 @@ struct GenerationConfigDTO: Decodable, Equatable, Sendable {
     var topP: Double? = nil
     var topK: Int? = nil
     var repetitionPenalty: Double? = nil
+}
+
+/// GET /admin/api/models/{id}/lora-adapters: adapters in the model folders.
+/// `problem` says why one does not fit this model; nil when it does.
+struct LoRAAdapterDTO: Decodable, Equatable, Sendable, Identifiable {
+    let id: String
+    let path: String
+    let baseModel: String?
+    let rank: Int
+    let targets: [String]
+    let sizeFormatted: String?
+    let problem: String?
+}
+
+struct LoRAAdapterListResponse: Decodable, Sendable {
+    let adapters: [LoRAAdapterDTO]
 }
 
 /// Body for POST /admin/api/models/{id}/settings/recipe.
@@ -447,6 +468,7 @@ struct PrefillHelperCandidatesDTO: Codable, Equatable, Sendable {
         var onBattery: Bool? = nil
         /// What the Mac helps now, when it is another model.
         var lending: Lending? = nil
+        var searching: Bool? = nil
 
         struct Lending: Codable, Equatable, Sendable {
             var host: String? = nil

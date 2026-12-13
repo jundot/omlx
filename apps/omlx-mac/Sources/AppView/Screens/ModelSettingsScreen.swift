@@ -1223,7 +1223,7 @@ private struct AdvancedPage: View {
         // server excludes them from profiles) and save on commit. The other
         // rows are profile fields that auto-save after a short pause.
         ListGroup {
-            if showsLLMRows, let engines = vm.model?.externalEngines, !engines.isEmpty {
+            if !vm.isDiffusionModel, let engines = vm.model?.externalEngines, !engines.isEmpty {
                 ExternalEngineRow(vm: vm, client: client, engines: engines)
             }
             // Security-sensitive row — flagged red to match the HTML
@@ -1359,6 +1359,30 @@ private struct AdvancedPage: View {
                                  comment: "Subtitle for the chat-template kwargs section")
             )
             ChatTemplateKwargsEditor(vm: vm, client: client)
+        }
+
+        if showsLLMRows {
+            SectionHeader(
+                String(localized: "settings.advanced.lora_adapter.section",
+                       defaultValue: "LoRA Adapter",
+                       comment: "Section header above the LoRA adapter picker"),
+                subtitle: String(localized: "settings.advanced.lora_adapter.subtitle",
+                                 defaultValue: "Apply a LoRA adapter from the model folders on top of these weights.",
+                                 comment: "Subtitle for the LoRA adapter section")
+            )
+            ListGroup {
+                Row(label: String(localized: "settings.advanced.lora_adapter.label",
+                                  defaultValue: "Adapter",
+                                  comment: "Row label for the LoRA adapter picker"),
+                    sublabel: vm.loraAdapterDetail,
+                    isLast: true) {
+                    Popup(
+                        selection: vm.bindProfile($vm.loraAdapter),
+                        width: .controlWide,
+                        options: vm.loraAdapterOptions()
+                    )
+                }
+            }
         }
 
         if vm.embeddingAudioSupported {
@@ -1590,6 +1614,11 @@ private struct PrefillAcceleratorGroup: View {
         guard let device = vm.prefillHelperCandidates.first(where: { $0.nodeId == vm.prefillHelperNodeID }),
               let lending = device.lending else { return nil }
         let name = device.name
+        if device.searching == true {
+            return String(localized: "settings.acceleration.prefill_helper.waits_for_search",
+                          defaultValue: "\(name) is running an oQh search for \(lending.host ?? "another Mac"). It starts helping here when that ends.",
+                          comment: "Warning when the chosen helper runs an oQh search for another Mac and helps once it ends")
+        }
         return String(localized: "settings.acceleration.prefill_helper.takes_over",
                       defaultValue: "\(name) is helping \(lending.host ?? "another Mac") with \(lending.model ?? "another model"). Using it here stops that.",
                       comment: "Warning when the chosen helper Mac already helps another model")
@@ -1884,8 +1913,19 @@ private struct ExternalEngineRow: View {
         if let selected, !selected.compatible, let reason = selected.reason, !reason.isEmpty {
             return reason
         }
-        if usableEngine == nil, let reason = engines.first?.reason, !reason.isEmpty {
-            return reason
+        if usableEngine == nil {
+            let reasons = engines.compactMap { engine in
+                engine.reason.flatMap { $0.isEmpty ? nil : engines.count > 1 ? "\(engine.label): \($0)" : $0 }
+            }
+            if !reasons.isEmpty { return reasons.joined(separator: " ") }
+        }
+        if let selected, let note = selected.note, !note.isEmpty {
+            return note
+        }
+        if (selected?.id ?? engines.first?.id) == "transformers" {
+            return String(localized: "settings.advanced.external_engine.transformers",
+                          defaultValue: "Experimental. Run this model with Hugging Face Transformers on PyTorch instead of MLX. Turn on the engine in Settings → Integrations first.",
+                          comment: "Sublabel for the engine toggle when the Transformers engine is picked or is the only engine")
         }
         if isGGUF {
             return String(localized: "settings.advanced.external_engine.gguf",
@@ -1893,7 +1933,7 @@ private struct ExternalEngineRow: View {
                           comment: "Sublabel for the external engine toggle of a GGUF model")
         }
         return String(localized: "settings.advanced.external_engine.sub",
-                      defaultValue: "Serve this model with another inference engine in its own process instead of oMLX's MLX engines.",
+                      defaultValue: "Serve this model with another inference engine instead of oMLX's MLX engines.",
                       comment: "Sublabel for the external engine toggle")
     }
 
@@ -2263,66 +2303,16 @@ private struct AccelerationSection: View {
                     Popup(
                         selection: vm.bindProfile($vm.dflashDraftModel),
                         width: .controlWide,
-                        options: vm.draftModelOptions()
+                        options: vm.dflashDraftModelOptions()
                     )
                 }
-                Row(label: String(localized: "settings.experimental.dflash.draft_quant.label",
-                                  defaultValue: "Draft Quantization",
-                                  comment: "Row label for the DFlash draft quantization toggle"),
-                    sublabel: String(localized: "settings.experimental.dflash.draft_quant.sub",
-                                     defaultValue: "Enable quantization for the draft model (weight bits & group size).",
-                                     comment: "Sublabel for the DFlash draft quantization toggle")) {
+                Row(label: String(localized: "settings.experimental.dflash.quantized_draft.label",
+                                  defaultValue: "Use a Quantized Draft Model for Faster Decoding",
+                                  comment: "Row label for the DFlash quantized draft model switch"),
+                    sublabel: String(localized: "settings.experimental.dflash.quantized_draft.sub",
+                                     defaultValue: "Loads the draft model as 4-bit. The draft also uses less memory.",
+                                     comment: "Sublabel for the DFlash quantized draft model switch")) {
                     RowSwitch(isOn: vm.bindProfile($vm.dflashDraftQuantEnabled))
-                }
-                if vm.dflashDraftQuantEnabled {
-                    Row(label: String(localized: "settings.experimental.dflash.draft_quant_weight.label",
-                                      defaultValue: "Weight Bits",
-                                      comment: "Row label for the DFlash draft quantization weight bits picker")) {
-                        Popup(
-                            selection: vm.bindProfile($vm.dflashDraftQuantWeightBits),
-                            width: .controlCompact,
-                            options: ModelSettingsScreenVM.dflashDraftQuantWeightBitsOptions
-                        )
-                    }
-                    Row(label: String(localized: "settings.experimental.dflash.draft_quant_group.label",
-                                      defaultValue: "Group Size",
-                                      comment: "Row label for the DFlash draft quantization group size picker")) {
-                        Popup(
-                            selection: vm.bindProfile($vm.dflashDraftQuantGroupSize),
-                            width: .controlCompact,
-                            options: ModelSettingsScreenVM.dflashDraftQuantGroupSizeOptions
-                        )
-                    }
-                }
-                Row(label: String(localized: "settings.experimental.dflash.verify_mode.label",
-                                  defaultValue: "Verify Mode",
-                                  comment: "Row label for the DFlash verifier algorithm picker"),
-                    sublabel: String(localized: "settings.experimental.dflash.verify_mode.sub",
-                                     defaultValue: "Verifier algorithm. \"adaptive\" picks how many drafts to verify each cycle from measured cost and acceptance; \"dflash\" and \"off\" verify the whole block.",
-                                     comment: "Sublabel for the DFlash verify mode picker")) {
-                    Popup(
-                        selection: vm.bindProfile($vm.dflashVerifyMode),
-                        width: .controlMedium,
-                        options: ModelSettingsScreenVM.dflashVerifyModeOptions
-                    )
-                }
-                Row(label: String(localized: "settings.experimental.dflash.window_size.label",
-                                  defaultValue: "Draft Window Size",
-                                  comment: "Row label for the DFlash draft sliding-attention window size field"),
-                    sublabel: String(localized: "settings.experimental.dflash.window_size.sub",
-                                     defaultValue: "Draft model sliding-attention window. Empty = dflash default (2048).",
-                                     comment: "Sublabel for the DFlash draft window size field")) {
-                    TextInput(text: vm.bindProfile($vm.dflashDraftWindowSize),
-                              placeholder: "2048", mono: true, width: .controlCompact)
-                }
-                Row(label: String(localized: "settings.experimental.dflash.block_size.label",
-                                  defaultValue: "Runtime Block Size",
-                                  comment: "Row label for the DFlash runtime block size field"),
-                    sublabel: String(localized: "settings.experimental.dflash.block_size.sub",
-                                     defaultValue: "Maximum draft and verify tokens per cycle. Empty = checkpoint default.",
-                                     comment: "Sublabel for the DFlash runtime block size field")) {
-                    TextInput(text: vm.bindProfile($vm.dflashBlockSize),
-                              placeholder: "checkpoint", mono: true, width: .controlCompact)
                 }
             }
 
@@ -2362,8 +2352,6 @@ private struct AccelerationSection: View {
                 }
             }
 
-            // Family-specific kernels. CED prefill and extended fused decode
-            // are per-model choices outside profiles, so they save on commit.
             if vm.isDeepseekV41 {
                 Row(label: String(localized: "settings.acceleration.ced_prefill.label",
                                   defaultValue: "CED Prefill Acceleration (DeepSeek V4.1)",
@@ -2371,22 +2359,9 @@ private struct AccelerationSection: View {
                     sublabel: String(localized: "settings.acceleration.ced_prefill.sub",
                                      defaultValue: "Improves prefill speed by approximately 74–79% in tested configurations. Uses the model’s Causal Encoder–Decoder architecture to reduce decoder prefill computation.",
                                      comment: "Sublabel for the DeepSeek V4.1 CED prefill toggle"),
-                    isLast: !vm.isQwen4Exp && !vm.showsA8Prefill) {
+                    isLast: !vm.showsA8Prefill) {
                     RowSwitch(isOn: vm.bind($vm.deepseekV41CedPrefillEnabled, save: {
                         Task { await vm.save(.deepseekV41CedPrefill, client: client) }
-                    }))
-                }
-            }
-            if vm.isQwen4Exp {
-                Row(label: String(localized: "settings.acceleration.qwen4_wide_decode.label",
-                                  defaultValue: "Qwen4 Extended Fused Decode",
-                                  comment: "Row label for the Qwen4 extended fused decode toggle"),
-                    sublabel: String(localized: "settings.acceleration.qwen4_wide_decode.sub",
-                                     defaultValue: "Speeds up decode on Qwen4 oQ8e and other GDN layouts, such as some older oQ downloads and community models (up to 1.5 GiB more memory). No effect on current oQ2.5e to oQ6e or fp16 builds, and little effect with Lightning MTP on.",
-                                     comment: "Sublabel for the Qwen4 extended fused decode toggle"),
-                    isLast: !vm.showsA8Prefill) {
-                    RowSwitch(isOn: vm.bind($vm.qwen4GdnDecodeWideProj, save: {
-                        Task { await vm.save(.qwen4GdnDecodeWideProj, client: client) }
                     }))
                 }
             }
@@ -2423,7 +2398,7 @@ private struct AccelerationSection: View {
     }
 
     private var hasFamilyRows: Bool {
-        vm.isDeepseekV41 || vm.isQwen4Exp || vm.showsA8Prefill
+        vm.isDeepseekV41 || vm.showsA8Prefill
     }
 
     private var a8PrefillSublabel: String {
@@ -2811,6 +2786,27 @@ private struct ExperimentalSection: View {
                                       placeholder: "4", mono: true, width: .controlNarrow)
                         }
                         RowSwitch(isOn: vm.bindProfile($vm.indexCacheEnabled))
+                    }
+                }
+            }
+
+            if vm.loopcdSupported {
+                Row(label: String(localized: "settings.experimental.loopcd.label",
+                                  defaultValue: "LoopCD",
+                                  comment: "Row label for the LoopCD toggle"),
+                    sublabel: String(localized: "settings.experimental.loopcd.sub",
+                                     defaultValue: "Contrast the last loop pass with the first to choose tokens. Can improve answers, but is slower and uses more memory.",
+                                     comment: "Sublabel describing LoopCD")) {
+                    RowSwitch(isOn: vm.bindProfile($vm.loopcdEnabled))
+                }
+                if vm.loopcdEnabled {
+                    Row(label: String(localized: "settings.experimental.loopcd.skip_thinking.label",
+                                      defaultValue: "Exclude Thinking Blocks",
+                                      comment: "Row label for the toggle that keeps LoopCD out of thinking blocks"),
+                        sublabel: String(localized: "settings.experimental.loopcd.skip_thinking.sub",
+                                         defaultValue: "Apply LoopCD only to the answer and tool calls. Recommended by its authors for coding agents.",
+                                         comment: "Sublabel for the toggle that keeps LoopCD out of thinking blocks")) {
+                        RowSwitch(isOn: vm.bindProfile($vm.loopcdSkipThinking))
                     }
                 }
             }

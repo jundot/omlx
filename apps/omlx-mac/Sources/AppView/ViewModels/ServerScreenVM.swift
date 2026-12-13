@@ -18,9 +18,12 @@ final class ServerScreenVM {
     var basePathText: String = AppConfig.defaultBasePath()
     var modelDirTexts: [String] = [""]
     var hfCacheEnabled: Bool = true
+    var hfTokenText: String = ""
+    private(set) var hfTokenSet = false
     /// Live switch; commits through `saveUsageHistory()` like the other
     /// auto-apply rows rather than the Apply button.
     var usageHistoryEnabled: Bool = true
+    var saveLogsToDisk: Bool = true
     private(set) var hasPendingDefaults = false
     @ObservationIgnored
     private var restoreBeforeReset: (() -> Void)?
@@ -83,6 +86,7 @@ final class ServerScreenVM {
             serverAliasesText: serverAliasesText,
             hfCacheEnabled: hfCacheEnabled,
             usageHistoryEnabled: usageHistoryEnabled,
+            saveLogsToDisk: saveLogsToDisk,
             samplingContextText: samplingContextText,
             samplingMaxTokensText: samplingMaxTokensText,
             samplingTemperatureText: samplingTemperatureText,
@@ -105,6 +109,7 @@ final class ServerScreenVM {
                 self.serverAliasesText = previous.serverAliasesText
                 self.hfCacheEnabled = previous.hfCacheEnabled
                 self.usageHistoryEnabled = previous.usageHistoryEnabled
+                self.saveLogsToDisk = previous.saveLogsToDisk
                 self.samplingContextText = previous.samplingContextText
                 self.samplingMaxTokensText = previous.samplingMaxTokensText
                 self.samplingTemperatureText = previous.samplingTemperatureText
@@ -123,6 +128,7 @@ final class ServerScreenVM {
             self.serverAliasesText = dto.server.serverAliases.joined(separator: ", ")
             self.hfCacheEnabled = dto.huggingface?.hfCacheEnabled ?? true
             self.usageHistoryEnabled = dto.usage?.usageHistory ?? true
+            self.saveLogsToDisk = dto.logging?.saveToDisk ?? true
             if let s = dto.sampling {
                 self.samplingContextText = String(s.maxContextWindow)
                 self.samplingMaxTokensText = String(s.maxTokens)
@@ -174,7 +180,9 @@ final class ServerScreenVM {
                 self.modelDirTexts = modelDirs
             }
             self.hfCacheEnabled = dto.huggingface?.hfCacheEnabled ?? true
+            self.hfTokenSet = dto.huggingface?.tokenSet ?? false
             self.usageHistoryEnabled = dto.usage?.usageHistory ?? true
+            self.saveLogsToDisk = dto.logging?.saveToDisk ?? true
             if let s = dto.sampling {
                 self.samplingContextText = String(s.maxContextWindow)
                 self.samplingMaxTokensText = String(s.maxTokens)
@@ -228,6 +236,7 @@ final class ServerScreenVM {
         if parseAliases(serverAliasesText) != parseAliases(baselineServerAliasesText) { return true }
         if t(maxAudioUploadSizeText) != baselineMaxAudioUploadSizeText { return true }
         if hfCacheEnabled != baselineHfCacheEnabled { return true }
+        if !t(hfTokenText).isEmpty { return true }
         return hasPendingStorageChanges(services: services)
     }
 
@@ -249,6 +258,7 @@ final class ServerScreenVM {
             patch.sseKeepaliveMode = sseKeepaliveMode
             patch.autoStartOnLaunch = autoStartOnLaunch
             patch.usageHistory = usageHistoryEnabled
+            patch.saveLogsToDisk = saveLogsToDisk
         }
 
         if t(portText) != baselinePortText {
@@ -335,6 +345,9 @@ final class ServerScreenVM {
         if hfCacheEnabled != baselineHfCacheEnabled {
             patch.hfCacheEnabled = hfCacheEnabled
         }
+        if !t(hfTokenText).isEmpty {
+            patch.hfToken = t(hfTokenText)
+        }
 
         let diff = storageDiff(services: services)
         if diff.baseChanged && diff.normalizedBase.isEmpty {
@@ -363,6 +376,7 @@ final class ServerScreenVM {
             || patch.maxAudioUploadSize != nil
             || patch.serverAliases != nil
             || patch.hfCacheEnabled != nil
+            || patch.hfToken != nil
             || patch.modelDirs != nil
 
         if !patchHasFields && !diff.hasChanges {
@@ -447,6 +461,10 @@ final class ServerScreenVM {
                 if let nextHost {
                     self.appliedBindAddress = nextHost
                     self.effectiveHost = AppConfig.connectableHost(for: nextHost)
+                }
+                if patch.hfToken != nil {
+                    self.hfTokenSet = true
+                    self.hfTokenText = ""
                 }
                 self.lastError = nil
                 self.snapshotApplyBaselines()
@@ -695,8 +713,20 @@ final class ServerScreenVM {
         Task { await commit(GlobalSettingsPatch(sseKeepaliveMode: sseKeepaliveMode)) }
     }
 
+    func clearHfToken() {
+        Task {
+            guard await commit(GlobalSettingsPatch(hfToken: "")) else { return }
+            self.hfTokenSet = false
+            self.hfTokenText = ""
+        }
+    }
+
     func saveUsageHistory() {
         Task { await commit(GlobalSettingsPatch(usageHistory: usageHistoryEnabled)) }
+    }
+
+    func saveSaveLogsToDisk() {
+        Task { await commit(GlobalSettingsPatch(saveLogsToDisk: saveLogsToDisk)) }
     }
 
     func saveAutoStartOnLaunch(services: AppServices) {

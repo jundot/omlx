@@ -13,8 +13,21 @@ duty bound on heavy models.
 
 import math
 import random
+from types import SimpleNamespace
+
+import mlx.core as mx
+import numpy as np
+import pytest
 
 from omlx.patches.mlx_lm_mtp.batch_generator import _DepthController
+from omlx.speculative.dflash import depth as draft_depth
+from omlx.speculative.dflash.depth import (
+    AcceptanceRates,
+    ConfidenceSizer,
+    DepthStats,
+    DraftDepthController,
+    SizerStats,
+)
 
 
 def _simulate(controller, cycles, p_by_depth, ms_by_depth, seed=0):
@@ -552,3 +565,223 @@ def test_seed_revalidation_waits_for_a_valid_timing_sample():
     assert c.t[2] == 15.0
     assert c.t_age[2] == 0.0
     assert c.cur == 1
+
+
+def _note_block(controller, k, accepted, tokens, emitted):
+    controller.note_block(
+        SimpleNamespace(block_drafts=np.array(tokens)), k, accepted, emitted
+    )
+
+
+def test_draft_depth_explores_after_settling_and_reprices_a_slow_sample():
+    stats = DepthStats(3)
+    stats.acceptance = AcceptanceRates(3, (0.38,), (0.38,))
+    first = DraftDepthController(stats, 3)
+    ms = {0: 9.0, 1: 9.5, 2: 10.8, 3: 12.2}
+    for _ in range(80):
+        first.observe(first.cur, 0, ms[first.cur])
+    table = stats.table(0)
+    assert table.samples[0] >= 2 and table.samples[1] >= 2
+    table.clean[1] = 1.4 * table.costs[2]
+    later = DraftDepthController(stats, 3)
+    later.observe(later.cur, 0, ms[later.cur])
+    assert later.cur == 2
+    for _ in range(800):
+        later.observe(later.cur, 0, ms[later.cur])
+    assert table.costs[1] < table.costs[2]
+
+
+def test_full_block_deepens_the_next_verify_and_labels_its_unverified_row():
+    stats = DepthStats(4)
+    stats.table(0).clean.update({0: 0.8, 1: 1.0, 2: 1.25, 3: 1.5, 4: 1.75})
+    stats.acceptance = AcceptanceRates(4, (0.6, 0.69), (0.88,))
+    c = DraftDepthController(stats, 4)
+    _note_block(c, 1, 1, [5, 6, 7], emitted=6)
+    assert c.after_full and sum(map(len, c.rates._labels.values())) == 2
+    c.observe(1, 1, 10.0)
+    assert c.cur == 4
+    _note_block(c, 4, 0, [5, 6, 7, 8, 9], emitted=3)
+    c.observe(4, 0, 17.5)
+    assert not c.after_full and c.cur == 2
+
+
+def test_probe_past_the_drafted_rows_runs_until_a_steady_sample():
+    stats = DepthStats(6)
+    stats.acceptance = AcceptanceRates(6, (0.6,), (0.97,))
+    table = stats.table(0)
+    for d in range(7):
+        table.clean[d] = 7.0 + 0.2 * d
+        table.samples[d] = 1 if d == 4 else 5
+        table.measured_at[d] = 0.0
+    c = DraftDepthController(stats, 6)
+    c.after_full = True
+    c.cur = c._best()
+    c._last_used = 2
+    assert c.cur == 6 and c._probe_plan() == [4, 4, 4]
+
+
+def test_draft_depth_checks_shared_costs_before_parking():
+    stats = DepthStats(3)
+    stats.acceptance = AcceptanceRates(3, (0.7,), (0.7,))
+    table = stats.table(0)
+    for d, ms in {0: 9.0, 1: 30.0, 2: 33.0, 3: 36.0}.items():
+        table.clean[d] = ms
+        table.samples[d] = 20
+        table.counts[(d, False)] = 20
+        table.measured_at[d] = 0.0
+    c = DraftDepthController(stats, 3)
+    ms = {0: 9.0, 1: 10.0, 2: 11.0, 3: 12.0}
+    for _ in range(c.SETTLE_CYCLES):
+        c.observe(c.cur, 1, ms[c.cur])
+    assert c._warmup and not c.should_exit()
+
+
+def _priced_stats(row_ms=1.1):
+    stats = SizerStats()
+    stats.table(0)[1].update({d: [10.0 + row_ms * d, 16] for d in range(1, 8)})
+    return stats
+
+
+def _depth(sizer, conf):
+    return int(sizer.depth(mx.array(conf)).item())
+
+
+def test_wide_blocks_follow_the_running_mean_of_accepted_drafts():
+    sizer = ConfidenceSizer(SizerStats(), 7, 3, greedy=True)
+    assert not sizer.sizes_next
+    sizer.note(3, 3)
+    assert not sizer.sizes_next
+    for _ in range(5):
+        sizer.note(3, 3)
+    assert sizer.sizes_next
+    sizer.note(2, 0)
+    assert sizer.sizes_next
+    for _ in range(6):
+        sizer.note(2, 0)
+    assert not sizer.sizes_next
+
+
+def test_accepted_drafts_past_the_fixed_depth_count_no_more_than_it():
+    deep = ConfidenceSizer(SizerStats(), 7, 3, greedy=True)
+    full = ConfidenceSizer(SizerStats(), 7, 3, greedy=True)
+    for _ in range(8):
+        deep.note(7, 7)
+        full.note(3, 3)
+    assert deep._accepted == full._accepted
+
+
+def test_greedy_depth_takes_the_most_expected_tokens_per_ms():
+    sizer = ConfidenceSizer(_priced_stats(), 7, 3, greedy=True)
+    assert _depth(sizer, [0.99] * 7) == 7
+    assert _depth(sizer, [0.99, 0.99, 0.05, 0.99, 0.99, 0.99, 0.99]) == 2
+    assert _depth(sizer, [0.05] * 7) == 1
+    costly = ConfidenceSizer(_priced_stats(row_ms=9.0), 7, 3, greedy=True)
+    assert _depth(costly, [0.9] * 7) < _depth(sizer, [0.9] * 7)
+
+
+def test_depth_before_any_measured_cost_uses_the_row_cost_prior():
+    sizer = ConfidenceSizer(SizerStats(), 7, 3, greedy=True)
+    assert _depth(sizer, [0.99] * 7) == 7
+    assert _depth(sizer, [0.05] * 7) == 1
+
+
+def test_live_cycles_price_their_own_depths(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(draft_depth.time, "monotonic", lambda: clock[0])
+    stats = SizerStats()
+    sure = [0.97] * 7
+    for _ in range(2):
+        sizer = ConfidenceSizer(stats, 7, 3, greedy=True)
+        for cycle in range(6):
+            sizer.begin(sure if cycle else None)
+            clock[0] += 0.030
+            sizer.note(7, 7)
+    wide = stats.table(0)[1]
+    assert wide[7][0] == pytest.approx(30.0)
+    assert wide[7][1] == 8
+    assert stats.tokens > 0 and stats.ms > 0
+
+
+def test_confidence_is_sharpened_when_it_overstates_acceptance(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(draft_depth.time, "monotonic", lambda: clock[0])
+    stats = SizerStats()
+    sizer = ConfidenceSizer(stats, 7, 3, greedy=True)
+    sure = [0.97] * 7
+    for _ in range(40):
+        sizer.begin(sure)
+        clock[0] += 0.02
+        sizer.note(7, 1)
+    assert stats.sharp > 1.0
+
+
+def test_sampled_verify_length_ignores_the_rows_it_cuts():
+    stats = SizerStats()
+    stats.table(0)[1].update({d: [10.0 + 1.5 * d, 8] for d in range(1, 8)})
+    stats.tokens, stats.ms = 64.0, 256.0
+    sizer = ConfidenceSizer(stats, 7, 3, greedy=False)
+    rng = random.Random(3)
+    depths = set()
+    for _ in range(100):
+        conf = [rng.choice((0.99, 0.9, 0.6, 0.2)) for _ in range(7)]
+        depth = _depth(sizer, conf)
+        depths.add(depth)
+        other = conf[: depth + 1] + [rng.random() for _ in conf[depth + 1 :]]
+        assert _depth(sizer, other) == depth
+    assert len(depths) > 3
+
+
+def test_interrupted_cycle_is_not_timed(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(draft_depth.time, "monotonic", lambda: clock[0])
+    stats = _priced_stats()
+    sizer = ConfidenceSizer(stats, 7, 3, greedy=True)
+    sizer.begin(None)
+    sizer.note(3, 3)
+    sizer.begin(None)
+    sizer.note(3, 3)
+    sizer.interrupt()
+    clock[0] += 5.0
+    sizer.note(3, 3)
+    sizer.begin(None)
+    assert stats.table(0)[1][3] == [13.3, 16] and stats.ms == 0.0
+
+
+def _accepting(sizer, cycles=8):
+    for _ in range(cycles):
+        sizer.note(3, 3)
+    return sizer.sizes_next
+
+
+def test_wide_blocks_stop_where_a_live_window_costs_far_more_than_a_fixed_cycle():
+    cheap, costly = SizerStats(), SizerStats()
+    for stats, window_ms in ((cheap, 11.0), (costly, 20.0)):
+        fixed, wide = stats.table(0)
+        fixed[3] = [10.0, 4]
+        wide.update({d: [window_ms + 1.1 * (d - 3), 4] for d in range(3, 8)})
+    assert _accepting(ConfidenceSizer(cheap, 7, 3, greedy=True))
+    assert not _accepting(ConfidenceSizer(costly, 7, 3, greedy=True))
+    assert _accepting(ConfidenceSizer(costly, 7, 3, greedy=True, context=70000))
+
+
+def test_wide_blocks_are_tried_until_both_cycle_kinds_are_timed():
+    stats = SizerStats()
+    stats.table(0)[1].update({d: [40.0, 4] for d in range(3, 8)})
+    assert _accepting(ConfidenceSizer(stats, 7, 3, greedy=True))
+    stats.table(0)[0][3] = [10.0, 1]
+    assert not _accepting(ConfidenceSizer(stats, 7, 3, greedy=True))
+
+
+def test_fixed_cycles_are_timed_apart_from_live_windows(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(draft_depth.time, "monotonic", lambda: clock[0])
+    stats = SizerStats()
+    sizer = ConfidenceSizer(stats, 7, 3, greedy=True)
+    for _ in range(3):
+        sizer.begin_fixed()
+        clock[0] += 0.012
+        sizer.note(3, 1)
+    sizer.begin(None)
+    fixed, wide = stats.table(0)
+    assert fixed[3][0] == pytest.approx(12.0) and fixed[3][1] == 2
+    assert wide == {}

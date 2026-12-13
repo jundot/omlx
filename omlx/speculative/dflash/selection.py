@@ -8,6 +8,7 @@ import math
 import mlx.core as mx
 
 from ...patches.mlx_lm_mtp import batch_generator as bg
+from ...patches.mlx_lm_mtp import batched_head
 from ...utils.sampling import top_k_indices
 from .kernels import select_kernel
 
@@ -51,6 +52,11 @@ def select_markov(markov, logits, anchors, samplers) -> list[tuple]:
         step_logits = markov.apply_step_logits(logits[:, step], prev)
         if all(sampler is None for sampler in samplers):
             prev = mx.argmax(step_logits, axis=-1)
+        elif all(sampler is not None for sampler in samplers):
+            lp = step_logits - mx.logsumexp(step_logits, axis=-1, keepdims=True)
+            prev, density = batched_head._sample_rows(samplers, lp)
+            for index in range(batch):
+                accepts[index].append(density[index])
         else:
             lp = step_logits - mx.logsumexp(step_logits, axis=-1, keepdims=True)
             picks = []
@@ -119,22 +125,44 @@ def fused_select_eligible(selector, hidden) -> bool:
     )
 
 
-def select_fused(selector, hidden, logits, anchors, samplers) -> list[tuple]:
-    """``select_sampled`` in one launch with sparse q over the candidates."""
+def select_fused(
+    selector,
+    hidden,
+    logits,
+    anchors,
+    samplers,
+    *,
+    post_softcap: float | None = None,
+    valid_vocab_size: int | None = None,
+    rows=None,
+) -> list[tuple]:
+    """``select_sampled`` in one launch with sparse q over the candidates.
+
+    With ``rows`` (a ``vocabulary.Selection``), ``logits`` holds those head
+    rows alone and the candidates are mapped back to token ids.
+    """
     batch, length, vocab = logits.shape
-    candidates = top_k_indices(logits, selector.top_k).astype(mx.int32)
-    unary = mx.take_along_axis(logits, candidates, axis=-1)
+    search_logits = (
+        logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
+    )
+    candidates = top_k_indices(search_logits, selector.top_k).astype(mx.int32)
+    unary = mx.take_along_axis(search_logits, candidates, axis=-1)
+    if rows is not None:
+        candidates = mx.take(rows.ids, candidates)
+        vocab = rows.vocab
     projected = selector.hidden_projection(hidden)
+    cap = float(post_softcap or 0.0)
     params = mx.array(
         [
             (
-                [0.0, 0.0, 0.0, 0.0]
+                [0.0, 0.0, 0.0, 0.0, cap]
                 if sampler is None
                 else [
                     float(getattr(sampler, "temp", 1.0) or 1.0),
                     float(getattr(sampler, "top_p", 0.0) or 0.0),
                     float(int(getattr(sampler, "top_k", 0) or 0)),
                     float(getattr(sampler, "min_p", 0.0) or 0.0),
+                    cap,
                 ]
             )
             for sampler in samplers
@@ -142,7 +170,7 @@ def select_fused(selector, hidden, logits, anchors, samplers) -> list[tuple]:
         dtype=mx.float32,
     )
     pcb = selector.predecessor_codebook.weight
-    tokens, logq = select_kernel()(
+    tokens, logq, conf = select_kernel()(
         inputs=[
             candidates,
             unary,
@@ -156,29 +184,58 @@ def select_fused(selector, hidden, logits, anchors, samplers) -> list[tuple]:
         template=[("P", length), ("R", pcb.shape[-1])],
         grid=(32 * selector.top_k * batch, 1, 1),
         threadgroup=(32 * selector.top_k, 1, 1),
-        output_shapes=[(batch, length), (batch, length, selector.top_k)],
-        output_dtypes=[mx.int32, mx.float32],
+        output_shapes=[
+            (batch, length),
+            (batch, length, selector.top_k),
+            (batch, length),
+        ],
+        output_dtypes=[mx.int32, mx.float32, mx.float32],
     )
     return [
         (
             tokens[index : index + 1],
             (
-                []
+                GreedyDraft(conf[index])
                 if sampler is None
-                else bg.SparseDraftQ(candidates[index], logq[index], vocab)
+                else _sparse_q(candidates[index], logq[index], vocab, conf[index])
             ),
         )
         for index, sampler in enumerate(samplers)
     ]
 
 
+class GreedyDraft(list):
+    """The empty q of a greedy block, with the block's confidence per position."""
+
+    def __init__(self, conf: mx.array):
+        super().__init__()
+        self.conf = conf
+
+
+def _sparse_q(candidates, logq, vocab, conf):
+    q = bg.SparseDraftQ(candidates, logq, vocab)
+    q.conf = conf
+    return q
+
+
 def q_arrays(accept_lps) -> list:
+    conf = getattr(accept_lps, "conf", None)
+    extra = [] if conf is None else [conf]
     if isinstance(accept_lps, bg.SparseDraftQ):
-        return accept_lps.arrays()
-    return list(accept_lps)
+        return accept_lps.arrays() + extra
+    return list(accept_lps) + extra
 
 
-def select_sampled(selector, hidden, logits, anchors, samplers) -> list[tuple]:
+def select_sampled(
+    selector,
+    hidden,
+    logits,
+    anchors,
+    samplers,
+    *,
+    post_softcap: float | None = None,
+    valid_vocab_size: int | None = None,
+) -> list[tuple]:
     """DFlash2 selector path with per-row sampling over the candidate set.
 
     Mirrors ``CandidateSelector.select``: top-k candidates per position, a
@@ -187,8 +244,11 @@ def select_sampled(selector, hidden, logits, anchors, samplers) -> list[tuple]:
     candidate scores and expose that sparse distribution as q.
     """
     batch, length, vocab = logits.shape
-    candidates = top_k_indices(logits, selector.top_k)
-    unary = mx.take_along_axis(logits, candidates, axis=-1)
+    search_logits = (
+        logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
+    )
+    candidates = top_k_indices(search_logits, selector.top_k)
+    unary = mx.take_along_axis(search_logits, candidates, axis=-1)
     projected = selector.hidden_projection(hidden)
     predecessor = anchors.reshape(-1)
     tokens = [[] for _ in range(batch)]
@@ -201,6 +261,8 @@ def select_sampled(selector, hidden, logits, anchors, samplers) -> list[tuple]:
             axis=-1,
         )
         scores = unary[:, position] + edges  # (batch, top_k)
+        if post_softcap:
+            scores = post_softcap * mx.tanh(scores / post_softcap)
         chosen = []
         for index, sampler in enumerate(samplers):
             if sampler is None:

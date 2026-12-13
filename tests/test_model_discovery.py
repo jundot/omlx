@@ -165,6 +165,13 @@ class TestDetectModelType:
 
         assert detect_model_type(tmp_path) == "llm"
 
+    def test_detect_kimi_k31_with_a_vision_tower_as_llm(self, tmp_path):
+        (tmp_path / "config.json").write_text(
+            json.dumps({"model_type": "kimi_k31", "vision_config": {"depth": 28}})
+        )
+
+        assert detect_model_type(tmp_path) == "llm"
+
     def test_detect_embedding_model_by_type(self, tmp_path):
         """Test detection of embedding model by model_type."""
         config = {
@@ -379,7 +386,11 @@ class TestDetectModelType:
 
     @pytest.mark.parametrize(
         "model_type,architecture",
-        [("cohere2_moe", "Cohere2MoeForCausalLM"), ("flint", "FlintForCausalLM")],
+        [
+            ("cohere2_moe", "Cohere2MoeForCausalLM"),
+            ("flint", "FlintForCausalLM"),
+            ("ernie5_5_moe", "Ernie5_5_MoeForCausalLM"),
+        ],
     )
     def test_detect_native_text_model_as_vlm(self, tmp_path, model_type, architecture):
         """Text-only families implemented by mlx-vlm route to the VLM engine."""
@@ -1614,7 +1625,7 @@ class TestAdapterDetection:
         assert _is_adapter_dir(tmp_path) is False
 
     def test_discover_skips_lora_adapter(self, tmp_path):
-        """discover_models should skip LoRA adapter directories."""
+        """discover_models collects LoRA adapters apart from the models."""
         # Normal model
         model_dir = tmp_path / "llama-3b"
         model_dir.mkdir()
@@ -1628,12 +1639,14 @@ class TestAdapterDetection:
         (adapter_dir / "adapter_config.json").write_text("{}")
         (adapter_dir / "adapters.safetensors").write_bytes(b"0" * 100)
 
-        models = discover_models(tmp_path)
+        adapters = {}
+        models = discover_models(tmp_path, adapters=adapters)
         assert "llama-3b" in models
         assert "my-lora" not in models
+        assert adapters == {"my-lora": str(adapter_dir)}
 
     def test_discover_skips_nested_lora_adapter(self, tmp_path):
-        """discover_models should skip LoRA adapters in org folders."""
+        """discover_models collects LoRA adapters in org folders too."""
         org_dir = tmp_path / "my-org"
         org_dir.mkdir()
 
@@ -1649,9 +1662,11 @@ class TestAdapterDetection:
         (adapter_dir / "config.json").write_text(json.dumps({"model_type": "qwen2"}))
         (adapter_dir / "adapter_config.json").write_text("{}")
 
-        models = discover_models(tmp_path)
+        adapters = {}
+        models = discover_models(tmp_path, adapters=adapters)
         assert "llama-3b" in models
         assert "my-lora" not in models
+        assert adapters == {"my-lora": str(adapter_dir)}
 
 
 class TestDiscoveredModel:
@@ -2080,6 +2095,23 @@ class TestHfCacheDiscovery:
         assert result is not None
         assert result.snapshot_path == snapshot
 
+    def test_resolve_corrupt_refs_main_falls_back_with_warning(self, tmp_path, caplog):
+        """Non-UTF-8 byte in refs/main falls back to snapshot with a warning.
+
+        Minefield 131: read_text() on a refs file holding a stray byte raised
+        UnicodeDecodeError out of discovery; resolution must instead fall back
+        and warn, naming the ref file.
+        """
+        entry, snapshot = self._make_hf_cache_entry(tmp_path, "mlx-community", "Qwen3-8B")
+        (entry / "refs" / "main").write_bytes(b"\xff")
+
+        with caplog.at_level(logging.WARNING):
+            result = _resolve_hf_cache_entry(entry)
+
+        assert result is not None
+        assert result.snapshot_path == snapshot
+        assert "refs/main" in caplog.text
+
     def test_discover_hf_cache_model(self, tmp_path):
         """HF cache entries are discovered as models."""
         self._make_hf_cache_model(tmp_path, "mlx-community", "Qwen3-8B-4bit")
@@ -2327,6 +2359,65 @@ class TestHfCacheDiscovery:
         assert ("Jundot--DeepSeek-V4.1-oQ3e-mtp" in discover_models(tmp_path)) is (
             discovered
         )
+
+    @pytest.mark.parametrize(
+        "org, name, config, discovered",
+        [
+            (
+                "thinkingmachines",
+                "Inkling-2-Mini",
+                {
+                    "model_type": "inkling2_loop",
+                    "quantization_config": {"quant_method": "modelopt"},
+                },
+                True,
+            ),
+            (
+                "baidu",
+                "ERNIE-5.5-Flash-Preview",
+                {
+                    "model_type": "ernie5_5_moe",
+                    "quantization_config": {
+                        "quant_method": "fp8",
+                        "weight_block_size": [128, 128],
+                    },
+                },
+                True,
+            ),
+            (
+                "acme",
+                "ERNIE-5.5-Channel-FP8",
+                {
+                    "model_type": "ernie5_5_moe",
+                    "quantization_config": {
+                        "quant_method": "fp8",
+                        "weight_block_size": [1, 128],
+                    },
+                },
+                False,
+            ),
+            (
+                "deepseek-ai",
+                "DeepSeek-V4-Flash-DSpark",
+                {
+                    "model_type": "deepseek_v4",
+                    "quantization_config": {
+                        "quant_method": "fp8",
+                        "weight_block_size": [128, 128],
+                    },
+                },
+                False,
+            ),
+        ],
+    )
+    def test_hf_cache_repackable_release_needs_no_mlx_metadata(
+        self, tmp_path, org, name, config, discovered
+    ):
+        _, snapshot = self._make_hf_cache_entry(tmp_path, org, name)
+        (snapshot / "config.json").write_text(json.dumps(config))
+        (snapshot / "model.safetensors").write_bytes(b"0" * 64)
+
+        assert (f"{org}--{name}" in discover_models(tmp_path)) is discovered
 
     def test_hf_cache_mlx_metadata_is_discovered(self, tmp_path):
         """HF cache entries with safetensors format=mlx metadata are discovered."""
@@ -2669,6 +2760,30 @@ class TestGgufDiscovery:
         models = discover_models(tmp_path / "models", tmp_path / "gguf")
 
         assert sorted(models) == ["Q-UD-Q4_K_XL", "Tiny-4bit"]
+
+    def test_split_variant_projector_inside_the_variant_folder(
+        self, tmp_path, write_gguf
+    ):
+        org = tmp_path / "models" / "unsloth"
+        for variant in ("Q8_0", "UD-Q4_K_XL"):
+            for part in (1, 2):
+                write_gguf(
+                    org / variant / f"Q-{variant}-{part:05d}-of-00002.gguf",
+                    QWEN_GGUF,
+                )
+            write_gguf(org / variant / "mmproj-BF16.gguf", PROJECTOR_GGUF)
+        write_gguf(org / "Text-Q4_K_M.gguf", QWEN_GGUF)
+
+        models = discover_models(tmp_path / "models", tmp_path / "gguf")
+
+        assert {
+            model_id: [path.resolve() for path in Path(info.model_path).glob("mmproj*")]
+            for model_id, info in models.items()
+        } == {
+            "Q-Q8_0": [(org / "Q8_0" / "mmproj-BF16.gguf").resolve()],
+            "Q-UD-Q4_K_XL": [(org / "UD-Q4_K_XL" / "mmproj-BF16.gguf").resolve()],
+            "Text-Q4_K_M": [],
+        }
 
     def test_gguf_folder_lists_one_model_per_gguf(self, tmp_path, write_gguf):
         models_dir = tmp_path / "models"

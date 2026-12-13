@@ -127,6 +127,7 @@ struct PythonRuntime {
         if let home = pythonHome {
             env["PYTHONHOME"] = home.path
             env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["PYTHONNOUSERSITE"] = "1"
         }
 
         return env

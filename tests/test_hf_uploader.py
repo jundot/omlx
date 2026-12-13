@@ -12,8 +12,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import mlx.core as mx
 import pytest
+from huggingface_hub.errors import LocalTokenNotFoundError
 
 from omlx._version import __version__
+from omlx.admin import routes as admin_routes
 from omlx.admin.hf_uploader import (
     HFUploader,
     UploadStatus,
@@ -23,6 +25,7 @@ from omlx.admin.hf_uploader import (
     _has_meaningful_readme,
     _is_oq_model,
 )
+from omlx.admin.routes import HFValidateTokenRequest
 
 
 def _write_safetensors_stub(path: Path, size: int) -> None:
@@ -485,6 +488,27 @@ class TestHFUploaderValidateToken:
             MockApi.return_value.whoami.side_effect = Exception("Unauthorized")
             with pytest.raises(ValueError, match="Invalid token"):
                 await HFUploader.validate_token("bad_token")
+
+
+class TestHFUploaderStoredToken:
+    @pytest.mark.asyncio
+    async def test_blank_request_token_reaches_hub_as_none(self, monkeypatch):
+        monkeypatch.setattr(admin_routes, "_hf_uploader", HFUploader(model_dirs=[]))
+        mock_info = {"name": "u", "orgs": [], "auth": {"accessToken": {"role": "write"}}}
+        with patch("huggingface_hub.HfApi") as mock_api:
+            mock_api.return_value.whoami.return_value = mock_info
+            result = await admin_routes.validate_upload_token(
+                HFValidateTokenRequest(), is_admin=True
+            )
+        mock_api.return_value.whoami.assert_called_once_with(token=None)
+        assert result["username"] == "u"
+
+    @pytest.mark.asyncio
+    async def test_validate_without_any_credential(self):
+        with patch("huggingface_hub.HfApi") as mock_api:
+            mock_api.return_value.whoami.side_effect = LocalTokenNotFoundError("none")
+            with pytest.raises(ValueError, match="No Hugging Face token is configured"):
+                await HFUploader.validate_token(None)
 
 
 class TestHFUploaderTaskLifecycle:

@@ -87,6 +87,7 @@ final class MenubarController: NSObject {
     private var systemStatsTimer: Timer?
     private var systemStatsTimerInterval: TimeInterval = 0
     private var systemStatsSubmenuOpen = false
+    private var mainMenuOpen = false
     private var lastSystemTickAt: Date?
     private var cpuPanelHost: NSHostingView<AnyView>?
     private var gpuPanelHost: NSHostingView<AnyView>?
@@ -844,11 +845,10 @@ final class MenubarController: NSObject {
             serverRunning: serverIsRunning && tickOK
         )
         metricItemsController.sync()
-        // Stats only need to redraw if the submenu is open or about to open;
-        // menuWillOpen (NSMenuDelegate) handles the latter, so for now we
-        // rebuild eagerly — the next render will pick up fresh values.
         refreshMenuState()
-        rebuildStatsSubmenu()
+        if mainMenuOpen {
+            rebuildStatsSubmenu()
+        }
     }
 
     @objc private func updateStateChanged(_ note: Notification) {
@@ -937,6 +937,8 @@ final class MenubarController: NSObject {
         } ?? String(localized: "menubar.alert.pid_unknown",
                     defaultValue: "unknown PID",
                     comment: "Substring used when the conflicting process PID couldn't be determined")
+
+        let canAct = conflict.isOMLX && conflict.pid != nil
         alert.informativeText = conflict.isOMLX
             ? String(localized: "menubar.alert.port_in_use.omlx",
                      defaultValue: "Another oMLX server is already running on this port (\(pidStr)). Stop it before starting a new instance, or change the port in Settings.",
@@ -944,11 +946,38 @@ final class MenubarController: NSObject {
             : String(localized: "menubar.alert.port_in_use.other",
                      defaultValue: "Another process (\(pidStr)) is listening on port \(String(port)). Choose a different port in Settings or terminate that process.",
                      comment: "Port-conflict alert body when an unrelated process owns the port")
-        alert.addButton(withTitle: String(localized: "menubar.alert.ok",
-                                          defaultValue: "OK",
-                                          comment: "Default dismiss button on the port-conflict alert"))
+
+        if canAct {
+            alert.addButton(withTitle: String(localized: "menubar.alert.take_over",
+                                              defaultValue: "Take Over",
+                                              comment: "Port-conflict alert button that adopts the already-running oMLX server instead of starting a new one"))
+            alert.addButton(withTitle: String(localized: "menubar.alert.stop_it",
+                                              defaultValue: "Stop It",
+                                              comment: "Port-conflict alert button that terminates the conflicting oMLX server"))
+            alert.addButton(withTitle: String(localized: "common.cancel", defaultValue: "Cancel"))
+        } else {
+            alert.addButton(withTitle: String(localized: "menubar.alert.ok",
+                                              defaultValue: "OK",
+                                              comment: "Default dismiss button on the port-conflict alert"))
+        }
         alert.window.level = .floating
-        alert.runModal()
+
+        guard canAct else {
+            alert.runModal()
+            return
+        }
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            _ = server?.adoptExternal(conflict)
+        case .alertSecondButtonReturn:
+            guard let server else { break }
+            _ = server.adoptExternal(conflict)
+            Task { @MainActor in
+                await server.stop()
+            }
+        default:
+            lastPresentedPortConflictKey = nil
+        }
     }
 
     private func presentServerFailureAlert(message: String, logURL: URL) {
@@ -1496,6 +1525,7 @@ extension MenubarController: NSMenuDelegate {
         // on a click that lands on our own main status item.
         metricItemsController.closeAllPopovers()
         systemItemsController.closeAllPopovers()
+        mainMenuOpen = true
         refreshMenuState()
         rebuildStatsSubmenu()
         rebuildModelsSubmenu()
@@ -1503,6 +1533,9 @@ extension MenubarController: NSMenuDelegate {
     }
 
     func menuDidClose(_ menu: NSMenu) {
+        if menu === self.menu {
+            mainMenuOpen = false
+        }
         // The submenu posts its own close; the main-menu close is the
         // belt-and-suspenders for teardown paths that skip it.
         if menu === systemStatsSubmenu || menu === self.menu {

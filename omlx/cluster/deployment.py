@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from .coordinator_route import COORDINATOR_ADDRESSES_ENV
 from .performance import (
     ExecutionSettings,
     NodePerformanceProfile,
@@ -24,8 +25,8 @@ from .planner import (
     PipelineAssignment,
     normalize_memory_guard_tier,
     normalize_node_role,
+    tensor_split_from_dict,
 )
-from .rdma.stage_plan import StageLink, validate_stage_links
 
 DistributedBackend = Literal["ring", "jaccl", "jaccl-ring"]
 
@@ -51,7 +52,10 @@ _MAX_PLAN_BYTES = 256 * 1024
 # keeps their value, and everyone else gets the default.
 #
 # Match MLX's disabled fast-sync default: fast fences can deadlock across
-# CPU/GPU streams (https://github.com/ml-explore/mlx/pull/4005).
+# CPU/GPU streams (https://github.com/ml-explore/mlx/pull/4005), and a TCP ring
+# stalled in long prefill with them. JACCL tensor parallelism turns them on:
+# every layer hands its all_sum to the CPU stream, and the default fence made
+# two-Mac DeepSeek V4.1 decode about 1.6x slower.
 #
 # MLX_MAX_OPS_PER_BUFFER / MLX_MAX_MB_PER_BUFFER bound how much work lands in
 # one Metal command buffer. An unbounded buffer overruns the GPU driver's
@@ -75,10 +79,13 @@ _RANK_ENV_DEFAULTS = (
 )
 
 
-def _hostfile_envs() -> list[str]:
+def _hostfile_envs(fast_synch: bool = False) -> list[str]:
+    defaults = dict(_RANK_ENV_DEFAULTS)
+    if fast_synch:
+        defaults["MLX_METAL_FAST_SYNCH"] = "1"
     return [
         f"{name}={os.environ.get(name) or default}"
-        for name, default in _RANK_ENV_DEFAULTS
+        for name, default in defaults.items()
     ]
 
 
@@ -127,6 +134,14 @@ def _hostfile_ips(host: ClusterHost) -> list[str]:
 
     routable = [ip for ip in host.ips if not _link_local(ip)]
     return routable + [ip for ip in host.ips if _link_local(ip)]
+
+
+def _validate_coordinator_ip(value: str) -> str:
+    value = value.strip()
+    try:
+        return str(ipaddress.IPv4Address(value))
+    except ValueError as exc:
+        raise ValueError(f"invalid coordinator IP: {value!r}") from exc
 
 
 def _validate_rdma_path(value: Any) -> RDMAPath:
@@ -198,6 +213,7 @@ class ClusterHost:
     ips: tuple[str, ...]
     rdma: tuple[RDMAPath, ...] = ()
     python_executable: str | None = None
+    coordinator_ip: str | None = None
 
     def __post_init__(self) -> None:
         if _NODE_ID.fullmatch(self.node_id) is None:
@@ -215,6 +231,10 @@ class ClusterHost:
             if not path.is_absolute() or "\x00" in executable or len(executable) > 4096:
                 raise ValueError("cluster host Python executable must be absolute")
             object.__setattr__(self, "python_executable", executable)
+        if self.coordinator_ip is not None:
+            object.__setattr__(
+                self, "coordinator_ip", _validate_coordinator_ip(self.coordinator_ip)
+            )
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -227,6 +247,8 @@ class ClusterHost:
         }
         if self.python_executable:
             payload["python_executable"] = self.python_executable
+        if self.coordinator_ip:
+            payload["coordinator_ip"] = self.coordinator_ip
         return payload
 
     @classmethod
@@ -244,12 +266,16 @@ class ClusterHost:
         python_executable = payload.get("python_executable")
         if python_executable is not None and not isinstance(python_executable, str):
             raise ValueError("cluster host Python executable must be a string")
+        coordinator_ip = payload.get("coordinator_ip")
+        if coordinator_ip is not None and not isinstance(coordinator_ip, str):
+            raise ValueError("cluster host coordinator IP must be a string")
         return cls(
             node_id=node_id,
             ssh=ssh,
             ips=tuple(ips),
             rdma=tuple(rdma),
             python_executable=python_executable,
+            coordinator_ip=coordinator_ip,
         )
 
 
@@ -314,6 +340,9 @@ def _assignment_from_dict(payload: dict[str, Any]) -> PipelineAssignment:
             kv_cache_bytes=int(payload.get("kv_cache_bytes", 0)),
             kv_bytes_per_token=int(payload.get("kv_bytes_per_token", 0)),
             max_context_tokens=int(payload.get("max_context_tokens", 0)),
+            tensor_parallel_split=tensor_split_from_dict(
+                payload.get("tensor_parallel_split")
+            ),
             **predicted,
         )
     except (TypeError, ValueError) as exc:
@@ -360,11 +389,9 @@ class ClusterDeployment:
     tensor_parallel_size: int = 1
     target_context_tokens: int = 8192
     # node_id → absolute model path on that node. Empty means every node uses
-    # ``model`` — the pre-v2 same-absolute-path requirement. Entries override
+    # ``model``, the original same-absolute-path requirement. Entries override
     # only the nodes they name; the coordinator path stays the fallback.
     path_map: dict[str, str] = field(default_factory=dict)
-    # RDMA stage edges for one launch only; never stored or compared.
-    stage_links: tuple[StageLink, ...] = field(default=(), compare=False)
 
     def __post_init__(self) -> None:
         if _NODE_ID.fullmatch(self.deployment_id) is None:
@@ -396,6 +423,8 @@ class ClusterDeployment:
             raise ValueError("host count must match pipeline assignment count")
         if self.hosts[0].ssh != "127.0.0.1":
             raise ValueError("rank 0 must use SSH target 127.0.0.1")
+        if self.hosts[0].coordinator_ip is not None:
+            raise ValueError("rank 0 is the coordinator and takes no coordinator IP")
         if len({host.node_id for host in self.hosts}) != len(self.hosts):
             raise ValueError("cluster node IDs must be unique")
         object.__setattr__(
@@ -410,9 +439,6 @@ class ClusterDeployment:
             char not in "0123456789abcdef" for char in self.plan_hash
         ):
             raise ValueError("plan_hash must be a lowercase SHA-256 digest")
-        object.__setattr__(
-            self, "stage_links", validate_stage_links(self.stage_links, len(self.hosts))
-        )
 
         assignments = sorted(self.assignments, key=lambda item: item.rank)
         if [item.rank for item in assignments] != list(range(len(self.hosts))):
@@ -473,10 +499,26 @@ class ClusterDeployment:
 
         return self.path_map.get(node_id, self.model)
 
+    @property
+    def coordinator_addresses(self) -> tuple[str, ...]:
+        """Each rank's address for rank zero, or empty when one serves all."""
+
+        if not any(host.coordinator_ip for host in self.hosts):
+            return ()
+        announced = _hostfile_ips(self.hosts[0])[0]
+        return tuple(host.coordinator_ip or announced for host in self.hosts)
+
     def hostfile_dict(self) -> dict[str, Any]:
+        envs = _hostfile_envs(
+            fast_synch=self.backend == "jaccl" and self.tensor_parallel_size > 1
+        )
+        if self.coordinator_addresses:
+            envs.append(
+                f"{COORDINATOR_ADDRESSES_ENV}={','.join(self.coordinator_addresses)}"
+            )
         return {
             "backend": self.backend,
-            "envs": _hostfile_envs(),
+            "envs": envs,
             "hosts": [
                 {
                     "ssh": host.ssh,
@@ -571,7 +613,6 @@ class ClusterDeployment:
                 ],
                 "tensor_parallel_size": self.tensor_parallel_size,
                 "path_map": dict(sorted(self.path_map.items())),
-                "stage_links": [link.to_dict() for link in self.stage_links],
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -672,17 +713,3 @@ def decode_worker_path_map(encoded: str) -> dict[str, str]:
     return validate_model_path_map(payload.get("path_map"))
 
 
-def decode_worker_stage_links(encoded: str) -> tuple[StageLink, ...]:
-    """Stage edges this launch verified onto RDMA; older contracts carry none."""
-
-    payload = _decode_worker_payload(encoded)
-    return validate_stage_links(
-        payload.get("stage_links"), len(payload.get("assignments", []))
-    )
-
-
-def decode_worker_plan(encoded: str) -> tuple[str, tuple[PipelineAssignment, ...]]:
-    """Backward-compatible assignment-only worker plan decoder."""
-
-    plan_hash, assignments, _, _ = decode_worker_contract(encoded)
-    return plan_hash, assignments

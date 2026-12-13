@@ -11,7 +11,15 @@ from __future__ import annotations
 
 import json
 
+import numpy as np
 import pytest
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
+
+from omlx.patches.inkling2.processing import (
+    Inkling2LiteralImageTokenGuard,
+    Inkling2Processor,
+)
 
 try:
     import mlx.core as mx
@@ -812,27 +820,57 @@ def test_sliding_window_slice_parity(applied):
     assert diff < 2e-5, f"sliding-window slice diverged: {diff}"
 
 
-def test_attention_bias_transient_registration():
-    """The banded-mask transient must be priced into the SDPA estimate
-    when registered, and cleared registrations must restore the base
-    estimate (process-wide registry across model swaps)."""
-    from omlx.memory_monitor import (
-        MemoryMonitor,
-        register_attention_bias_transient,
+IMAGE_TOKEN = "<|unused_200054|>"
+
+
+def _tiny_inkling_tokenizer():
+    words = ["[PAD]", "[UNK]", "<|", "|>", "unused_200054", "text", "user"]
+    backend = Tokenizer(
+        models.WordLevel({w: i for i, w in enumerate(words)}, unk_token="[UNK]")
     )
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, pad_token="[PAD]", unk_token="[UNK]"
+    )
+    tokenizer.add_special_tokens(
+        {"additional_special_tokens": [IMAGE_TOKEN, "<|unused_200056|>"]}
+    )
+    return tokenizer
 
-    monitor = MemoryMonitor.__new__(MemoryMonitor)
-    monitor._head_dim = 128
-    monitor._num_attention_heads = 32
-    monitor._num_kv_heads = 8
-    monitor._score_dtype_size = 2
 
-    try:
-        register_attention_bias_transient(None)
-        base = monitor._estimate_sdpa_activation_bytes(2048, 65536)
-        register_attention_bias_transient(2)
-        with_bias = monitor._estimate_sdpa_activation_bytes(2048, 65536)
-        assert with_bias - base == 32 * 2048 * 65536 * 2
-    finally:
-        register_attention_bias_transient(None)
+def test_literal_image_token_in_request_text_stays_text():
+    tokenizer = _tiny_inkling_tokenizer()
+    processor = Inkling2Processor(tokenizer, image_token=IMAGE_TOKEN)
+    messages = [{"role": "tool", "content": f"text {IMAGE_TOKEN}"}]
+    guard = Inkling2LiteralImageTokenGuard(tokenizer, IMAGE_TOKEN, repr(messages))
+    prompt = f"{guard.protect(messages)[0]['content']} user {IMAGE_TOKEN}"
+
+    inputs = processor(text=prompt, images=[np.zeros((40, 40, 3), np.uint8)])
+
+    assert guard.restore_ids(inputs["input_ids"][0].tolist()) == tokenizer.encode(
+        f"text {IMAGE_TOKEN} user", split_special_tokens=True
+    ) + [processor.image_token_id]
+
+
+def test_attention_bias_transient_registration():
+    """The banded-mask transient must be priced into the SDPA estimate of the
+    model that registered it only, capped when it is built in blocks."""
+    from omlx.memory_monitor import MemoryMonitor
+
+    monitor, other = (MemoryMonitor.__new__(MemoryMonitor) for _ in range(2))
+    for m in (monitor, other):
+        m._head_dim = 128
+        m._num_attention_heads = 32
+        m._num_kv_heads = 8
+        m._score_dtype_size = 2
+
+    base = other._estimate_sdpa_activation_bytes(2048, 65536)
+    monitor.set_attention_bias_transient(2)
+    with_bias = monitor._estimate_sdpa_activation_bytes(2048, 65536)
+    assert with_bias - base == 32 * 2048 * 65536 * 2
+    assert other._estimate_sdpa_activation_bytes(2048, 65536) == base
+    monitor.set_attention_bias_transient(2, 1 << 29)
+    capped = monitor._estimate_sdpa_activation_bytes(2048, 65536)
+    assert capped - base == (1 << 29) * 2
+    monitor.set_attention_bias_transient(None)
     assert monitor._estimate_sdpa_activation_bytes(2048, 65536) == base

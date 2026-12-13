@@ -4,6 +4,8 @@
 import asyncio
 import copy
 import json
+import shutil
+import struct
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pydantic
@@ -87,6 +89,95 @@ async def _update_settings(
 
     manager.set_settings.assert_called_once_with("ling", settings)
     return result
+
+
+def _write_lora_adapter(path):
+    """An mlx-format adapter; only its config and safetensors header are read."""
+    path.mkdir()
+    (path / "adapter_config.json").write_text(
+        json.dumps({"lora_parameters": {"rank": 1, "scale": 1.0}})
+    )
+    header = {
+        f"model.layers.0.self_attn.q_proj.lora_{name}": {
+            "dtype": "F32",
+            "shape": shape,
+            "data_offsets": offsets,
+        }
+        for name, shape, offsets in (("a", [2, 1], [0, 8]), ("b", [1, 2], [8, 16]))
+    }
+    raw = json.dumps(header).encode()
+    (path / "adapters.safetensors").write_bytes(
+        struct.pack("<Q", len(raw)) + raw + bytes(16)
+    )
+    return path
+
+
+@pytest.mark.asyncio
+async def test_lora_adapter_is_checked_when_it_changes(tmp_path):
+    pool, entry = _failed_pool()
+    entry.model_path = str(tmp_path)
+    config = {"num_hidden_layers": 1, "hidden_size": 4}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    settings = ModelSettings()
+
+    with pytest.raises(HTTPException) as missing:
+        await _update_settings(
+            pool,
+            settings,
+            admin_routes.ModelSettingsRequest(lora_adapter=str(tmp_path / "none")),
+        )
+    assert missing.value.status_code == 422
+
+    adapter = _write_lora_adapter(tmp_path / "adapter")
+    request = admin_routes.ModelSettingsRequest(lora_adapter=str(adapter))
+    with pytest.raises(HTTPException, match="model width 4") as misfit:
+        await _update_settings(pool, settings, request)
+    assert misfit.value.status_code == 422
+
+    (tmp_path / "config.json").write_text(json.dumps({**config, "hidden_size": 2}))
+    await _update_settings(pool, settings, request)
+    assert settings.lora_adapter == str(adapter)
+    # A new adapter is a new load-time variant.
+    assert entry.load_failed is False
+
+    # Whole-payload saves resend the path; a removed folder must not block them.
+    shutil.rmtree(adapter)
+    request = admin_routes.ModelSettingsRequest(lora_adapter=str(adapter), top_k=20)
+    await _update_settings(pool, settings, request)
+    assert settings.top_k == 20
+
+    with pytest.raises(HTTPException) as conflict:
+        admin_routes._validate_model_settings(
+            entry, {"lora_adapter": str(adapter), "dflash_enabled": True}
+        )
+    assert conflict.value.status_code == 400
+
+    # The picker still lists the saved adapter, with why it cannot load.
+    manager = MagicMock()
+    manager.get_settings.return_value = settings
+    with (
+        patch("omlx.admin.routes._get_engine_pool", return_value=pool),
+        patch("omlx.admin.routes._get_settings_manager", return_value=manager),
+    ):
+        listed = await admin_routes.list_lora_adapters("ling", is_admin=True)
+    assert [(a["path"], a["problem"]) for a in listed["adapters"]] == [
+        (str(adapter), "the adapter folder was not found")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_loopcd_needs_a_looped_checkpoint_and_reloads_it():
+    pool, entry = _failed_pool()
+    settings = ModelSettings()
+    request = admin_routes.ModelSettingsRequest(loopcd_enabled=True)
+    await _update_settings(pool, settings, request)
+    assert settings.loopcd_enabled is False
+    entry.config_model_type = "inkling2_loop"
+    await _update_settings(pool, settings, request)
+    assert settings.loopcd_enabled is True
+    loaded = pool._engine_runtime_signature(entry.model_id, settings)
+    settings.loopcd_skip_thinking = True
+    assert pool._engine_runtime_signature(entry.model_id, settings) != loaded
 
 
 @pytest.mark.asyncio
@@ -331,6 +422,37 @@ async def test_qwen_ane_prefill_change_unloads_a_loaded_engine():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "before, change, reloads",
+    [
+        (False, {"specprefill_enabled": True}, False),
+        (True, {"specprefill_keep_pct": 0.4, "specprefill_threshold": 1024}, False),
+        (True, {"specprefill_enabled": False}, True),
+    ],
+)
+async def test_specprefill_change_unloads_only_to_release_the_draft(
+    tmp_path, before, change, reloads
+):
+    (tmp_path / "config.json").write_text('{"model_type": "llama"}')
+    pool, entry = _failed_pool()
+    entry.engine = _idle_engine()
+    entry.engine.specprefill_draft_path = str(tmp_path)
+    entry.load_failed = False
+    pool._unload_engine = AsyncMock()
+
+    result = await _update_settings(
+        pool,
+        ModelSettings(
+            specprefill_enabled=before, specprefill_draft_model=str(tmp_path)
+        ),
+        admin_routes.ModelSettingsRequest(**change),
+    )
+
+    assert result["requires_reload"] is reloads
+    assert pool._unload_engine.await_count == int(reloads)
+
+
+@pytest.mark.asyncio
 async def test_reload_setting_on_busy_engine_defers_unload():
     """A save during a benchmark run must not abort it (#3961)."""
     pool, entry = _failed_pool()
@@ -362,9 +484,10 @@ async def test_reload_setting_on_busy_engine_defers_unload():
 
 
 @pytest.mark.asyncio
-async def test_qwen_ane_prefill_accepts_qwen38_config_type():
+@pytest.mark.parametrize("config_type", ["qwen3_8", "qwen4_exp", "qwen4_moe"])
+async def test_qwen_ane_prefill_accepts_supported_config_types(config_type):
     pool, entry = _failed_pool()
-    entry.config_model_type = "qwen3_8"
+    entry.config_model_type = config_type
     settings = ModelSettings()
 
     await _update_settings(
@@ -507,6 +630,7 @@ async def test_oq_a8_for_qwen4_exp_still_conflicts_with_ane_prefill(tmp_path):
         ("qwen3_8", True),
         ("qwen4_exp", True),
         ("Qwen4-Exp", True),
+        ("qwen4_moe", True),
         ("qwen4", False),
         ("qwen4_exp_x", False),
         ("deepseek_v41", True),
@@ -530,6 +654,33 @@ def test_model_options_report_oq_a8_support(config_type, kernels, expected):
     with patch.object(admin_routes, "_oq_a8_kernels_available", return_value=kernels):
         options = admin_routes._model_options({"config_model_type": config_type}, None)
     assert options["a8_prefill_supported"] is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["a8_prefill_enabled", "qwen35_ane_prefill_enabled"])
+async def test_oqh_checkpoint_refuses_a8_and_ane_prefill(tmp_path, field):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "qwen3_5", "omlx_oqh": {"version": 1}})
+    )
+    pool, entry = _failed_pool()
+    entry.config_model_type = "qwen3_5"
+    entry.model_path = str(tmp_path)
+    settings = ModelSettings()
+
+    with patch.object(admin_routes, "_oq_a8_kernels_available", return_value=True):
+        options = admin_routes._model_options(
+            {"config_model_type": "qwen3_5", "model_path": str(tmp_path)}, None
+        )
+        with pytest.raises(admin_routes.HTTPException) as excinfo:
+            await _update_settings(
+                pool, settings, admin_routes.ModelSettingsRequest(**{field: True})
+            )
+
+    assert options["a8_prefill_supported"] is False
+    assert options["ane_prefill_backend"] is None
+    assert excinfo.value.status_code == 400
+    assert "oQh" in excinfo.value.detail
+    assert getattr(settings, field) in (None, False)
 
 
 @pytest.mark.asyncio
@@ -600,24 +751,6 @@ async def test_qwen4_ple_ssd_offload_is_ignored_for_other_models():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("model_type", "expected"), [("qwen4_exp", True), ("qwen3_5_moe", False)]
-)
-async def test_qwen4_wide_decode_is_persisted_for_qwen4_only(model_type, expected):
-    pool, entry = _failed_pool()
-    entry.config_model_type = model_type
-    settings = ModelSettings()
-
-    await _update_settings(
-        pool,
-        settings,
-        admin_routes.ModelSettingsRequest(qwen4_gdn_decode_wide_proj=True),
-    )
-
-    assert settings.qwen4_gdn_decode_wide_proj is expected
-
-
-@pytest.mark.asyncio
 async def test_deepseek_v41_engram_ssd_offload_is_persisted_for_v41_only():
     pool, entry = _failed_pool()
     entry.config_model_type = "deepseek_v41"
@@ -644,6 +777,23 @@ async def test_deepseek_v41_engram_ssd_offload_is_ignored_for_other_models():
     )
 
     assert settings.deepseek_v41_engram_ssd_offload is False
+
+
+@pytest.mark.asyncio
+async def test_auto_type_keeps_text_only_qwen4_on_the_vlm_engine(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    pool, entry = _failed_pool()
+    entry.model_path = str(tmp_path)
+    entry.config_model_type = "qwen4_moe"
+    entry.engine_type = "vlm"
+
+    await _update_settings(
+        pool,
+        ModelSettings(),
+        admin_routes.ModelSettingsRequest(model_type_override=None),
+    )
+
+    assert (entry.model_type, entry.engine_type) == ("llm", "vlm")
 
 
 @pytest.mark.asyncio
@@ -936,6 +1086,26 @@ def test_runtime_signature_gates_mtp_depth_on_lightning_mtp():
     ) == pool._engine_runtime_signature("m", depth_8_off)
 
 
+def test_runtime_signature_treats_an_unset_draft_quant_as_4_bit():
+    pool = EnginePool()
+
+    def signature(**fields):
+        settings = ModelSettings(
+            dflash_enabled=True, dflash_draft_model="/draft", **fields
+        )
+        return dict(pool._engine_runtime_signature("m", settings))
+
+    unset = signature()
+    assert unset == signature(
+        dflash_draft_quant_enabled=True,
+        dflash_draft_quant_weight_bits=4,
+        dflash_draft_quant_group_size=64,
+    )
+    off = signature(dflash_draft_quant_enabled=False)
+    assert unset != off
+    assert "dflash_draft_quant_weight_bits" not in off
+
+
 def test_runtime_signature_reloads_qwen35_family_for_a_yarn_window():
     pool = EnginePool()
     pool._entries["q"] = EngineEntry(
@@ -1034,3 +1204,48 @@ async def test_paroquant_dflash_allows_only_qwen_targets(
             await _update_settings(pool, settings, request)
         assert exc.value.status_code == 400
         assert exc.value.detail == admin_routes._PAROQUANT_REASON
+
+
+@pytest.mark.asyncio
+async def test_turning_a_helper_off_tells_that_mac_to_forget_this_one():
+    pool, entry = _failed_pool()
+    entry.config_model_type = "qwen4_exp"
+    settings = ModelSettings(prefill_helper_node_id="m5")
+    released = []
+    with (
+        patch.object(admin_routes, "prepare_prefill_helper"),
+        patch.object(admin_routes, "release_prefill_helper", released.append),
+        patch("omlx.admin.routes._get_settings_manager") as manager_getter,
+        patch("omlx.admin.routes._get_engine_pool", return_value=pool),
+        patch("omlx.admin.routes._get_server_state", return_value=MagicMock()),
+    ):
+        manager = manager_getter.return_value
+        manager.get_settings.return_value = copy.deepcopy(settings)
+        manager.set_settings.side_effect = lambda _, s: settings.__dict__.update(
+            s.__dict__
+        )
+        manager.get_all_settings.return_value = {"ling": settings}
+        await admin_routes.update_model_settings(
+            "ling",
+            admin_routes.ModelSettingsRequest(prefill_helper_node_id=None),
+            is_admin=True,
+        )
+        await asyncio.get_running_loop().shutdown_default_executor()
+    assert settings.prefill_helper_node_id is None
+    assert released == ["m5"]
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_model_releases_its_helper():
+    manager = MagicMock()
+    manager.get_settings.return_value = ModelSettings(prefill_helper_node_id="m5")
+    manager.get_all_settings.return_value = {"other": ModelSettings()}
+    released = []
+    with (
+        patch("omlx.admin.routes._get_settings_manager", return_value=manager),
+        patch.object(admin_routes, "release_prefill_helper", released.append),
+    ):
+        admin_routes._refresh_pool_after_delete("ling", MagicMock(), MagicMock())
+        await asyncio.get_running_loop().shutdown_default_executor()
+    manager.delete_settings.assert_called_once_with("ling")
+    assert released == ["m5"]

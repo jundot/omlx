@@ -5,6 +5,8 @@ from functools import cache
 
 import mlx.core as mx
 
+from . import decode_nax
+
 # Each output row: KL lanes stride the K dimension four elements at a time and reduce with
 # simd_shuffle_down. All NQ query rows share each weight load (the weight matrix is read once
 # per call); every query keeps that same per-row accumulation order, so a row's logits do
@@ -29,7 +31,7 @@ _SOURCE = r"""
     }
     if (lane == 0) for (int q = 0; q < NQ; ++q) y[q * N + row] = sum[q];
 """
-MAX_ROWS = 16
+MAX_ROWS = decode_nax.MAX_ROWS
 
 
 @cache
@@ -44,6 +46,9 @@ def _kernel():
 
 def project_logits(x, weight):
     """Keep the full logits contract for prefill and multi-token verification."""
+    y = decode_nax.head_bf16_nax(x, weight)
+    if y is not None:
+        return y
     rows, width = weight.shape
     if (
         weight.dtype != mx.bfloat16
@@ -51,7 +56,6 @@ def project_logits(x, weight):
         or not 1 <= x.size // width <= MAX_ROWS
         or width % 4
         or width < 256
-        or rows < 4096
         or mx.default_device() == mx.cpu
     ):
         return x.astype(mx.float32) @ weight.astype(mx.float32).T

@@ -19,7 +19,7 @@ const state = create();
 
 for (const config_model_type of [
     'qwen3_5', 'qwen3_5_moe', 'qwen3_6', 'qwen3_8', 'Qwen3-8',
-    'qwen4_exp', 'Qwen4-Exp', 'deepseek_v41', 'minimax_m3', 'minimax_m3_vl',
+    'qwen4_exp', 'Qwen4-Exp', 'qwen4_moe', 'deepseek_v41', 'minimax_m3', 'minimax_m3_vl',
 ]) {
     assert.equal(state.isA8PrefillModel({config_model_type}), true);
 }
@@ -71,8 +71,10 @@ console.log('oQ A8 visibility and ANE conflict checks passed');
     };
     context.alert = message => { throw Error(message); };
     app.modelSettings = app.buildModelSettingsState(app.selectedModel, {mtp_enabled: true, mtp_fixed_depth: 2});
-    assert.equal(app.modelSettings.mtp_adaptive_max_depth, '3');
-    for (const depth of [3, 4, 5, 6]) {
+    assert.equal(app.modelSettings.mtp_adaptive_max_depth, '');
+    await app.saveModelSettings();
+    assert.equal(payload.mtp_adaptive_max_depth, null);
+    for (const depth of [3, 4, 5, 6, 7, 8]) {
         app.modelSettings.mtp_adaptive_max_depth = String(depth);
         await app.saveModelSettings();
         assert.equal(payload.mtp_adaptive_max_depth, depth);

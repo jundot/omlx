@@ -24,6 +24,9 @@ struct OQModelInfo: Codable, Equatable, Sendable, Identifiable {
     let isQuantized: Bool
     let isVlm: Bool
     let hasMtpHeads: Bool
+    let oqhSupported: Bool?
+    /// oQh levels must stay below this one (DeepSeek V4.1: 4).
+    let oqhMaxLevel: Double?
 
     // Only populated on `source_models` rows.
     let numLayers: Int?
@@ -68,15 +71,32 @@ struct OQStartRequest: Encodable, Sendable {
     let textOnly: Bool
     let dtype: String
     let preserveMtp: Bool
+    let preserveNgramTable: Bool
     let enhanced: Bool
+    let hadamard: Bool
     let imatrixCachePath: String
     let imatrixReuseCache: Bool
     let imatrixStrict: Bool
+    var searchHelpers: [String]? = nil
 }
 
 struct OQStartResponse: Decodable, Sendable {
     let success: Bool
     let task: OQTaskDTO?
+}
+
+struct OQSearchHelper: Codable, Equatable, Sendable, Identifiable {
+    let nodeId: String
+    let name: String
+    let gpus: Int
+    let available: Bool
+    let reason: String?
+
+    var id: String { nodeId }
+}
+
+struct OQSearchHelpersResponse: Codable, Sendable {
+    let helpers: [OQSearchHelper]
 }
 
 // MARK: - Tasks

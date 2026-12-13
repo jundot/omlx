@@ -16,9 +16,13 @@ import mlx.nn as nn
 from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.qwen35_verify_qmm import set_verify_qmm_armed
 from . import kernels, selection, variants
+from .depth import ConfidenceSizer, DepthStats, DraftDepthController, SizerStats
+from .vocabulary import RECENT_TOKENS, DraftVocabulary
 
 # Finished requests whose drafter context stays available for prefix hits.
-_KEPT_REQUESTS = 8
+_KEPT_REQUESTS = 32
+_KEPT_QUANT_BITS = 4
+_KEPT_QUANT_GROUP_SIZE = 64
 # Released rows waiting for the scheduler to name their tokens.
 _RELEASED_ROWS = 32
 
@@ -58,8 +62,9 @@ class _KeptContext:
     """Projected context of a finished request, for its prefix-cache hits."""
 
     tokens: list[int]
-    context: mx.array
+    context: mx.array | tuple[mx.array, mx.array, mx.array]
     end: int
+    dtype: mx.Dtype
 
 
 @dataclass
@@ -86,6 +91,15 @@ class _Predraft:
     contexts: list[mx.array] = field(default_factory=list)
 
 
+def _pad_ring(array: mx.array, capacity: int, axis: int, fill: int = 0) -> mx.array:
+    missing = capacity - array.shape[axis]
+    if not missing:
+        return array
+    widths = [(0, 0)] * array.ndim
+    widths[axis] = (0, missing)
+    return mx.pad(array, widths, constant_values=fill)
+
+
 def _concat_captured(captured: Sequence[mx.array]) -> mx.array:
     """Join per-layer captures ``[(1, n, H), ...]`` into ``(1, n, K*H)``."""
     if len(captured) == 1:
@@ -101,11 +115,15 @@ class DFlashDrafter:
         model: nn.Module,
         *,
         block_size: int,
+        sized_block: int | None = None,
         source_path: str,
         adaptive: bool = True,
         window_size: int | None = None,
         value_scale: float | None = None,
         mask_embedding: mx.array | None = None,
+        post_softcap: float | None = None,
+        valid_vocab_size: int | None = None,
+        vocabulary: DraftVocabulary | None = None,
     ):
         self.model = model
         self.source_path = source_path
@@ -114,10 +132,14 @@ class DFlashDrafter:
         # a trained vector instead of the mask token's embedding.
         self.value_scale = value_scale
         self.mask_embedding = mask_embedding
+        self.post_softcap = float(post_softcap) if post_softcap else None
+        self.valid_vocab_size = int(valid_vocab_size) if valid_vocab_size else None
+        self.vocabulary = vocabulary
         self.target_layer_ids: list[int] = [
             int(i) for i in model.config.target_layer_ids
         ]
-        self.block_size = int(block_size)
+        self.fixed_block = int(block_size)
+        self.block_size = max(self.fixed_block, int(sized_block or 0))
         # Lightning MTP reads this as the maximum draft depth.
         self.depth = self.block_size - 1
         # Adaptive: Lightning MTP's depth controllers choose how many drafts
@@ -126,9 +148,14 @@ class DFlashDrafter:
         attn = model.layers[0].self_attn
         # Laguna drafts with causal block attention; DFlash v1/v2 blocks
         # attend both ways unless the checkpoint says otherwise.
-        self.causal = bool(getattr(attn, "causal", getattr(attn, "is_causal", False)))
+        causal_dflash2 = self.kind == "dflash2" and getattr(
+            model.config, "is_causal", False
+        )
+        self.causal = causal_dflash2 or bool(getattr(attn, "causal", getattr(attn, "is_causal", False)))
         self._rows: dict[Any, _RowContext] = {}
         self._cohort: _Cohort | None = None
+        self._depth_stats: DepthStats | None = None
+        self._sizer_stats: dict[bool, SizerStats] = {}
         # Prefill captures wait under the request id until the scheduler
         # learns the row uid at insert time.
         self._request_seeds: dict[str, list[mx.array]] = {}
@@ -146,7 +173,7 @@ class DFlashDrafter:
         self._predraft: _Predraft | None = None
         # Sliding-window draft layers: block query j attends the context
         # window ending at its own position instead of the block's start.
-        self.query_windows = False
+        self.query_windows = causal_dflash2
         # A context copy that fills the block may replace the drafted block
         # (Lightning MTP's prompt lookup); the target still verifies it.
         self.context_copy = False
@@ -170,9 +197,84 @@ class DFlashDrafter:
         """Drafts the row's depth controller asks to verify next."""
         count = min(self.depth, int(getattr(state, "depth", 0) or self.depth))
         controller = getattr(state, "controller", None)
-        if controller is not None:
+        if controller is not None and not self._sizes_next(state):
             count = max(0, min(count, int(controller.cur)))
         return count
+
+    @staticmethod
+    def _sizes_next(state) -> bool:
+        sizer = getattr(state, "depth_sizer", None)
+        return sizer is not None and sizer.sizes_next
+
+    def depth_controller_factory(self, gen_batch):
+        """Depth controller maker for greedy requests of a causal DFlash2 checkpoint."""
+        causal = getattr(self.model.config, "is_causal", False)
+        if not (self.kind == "dflash2" and causal and bg._is_greedy(gen_batch)):
+            return None
+        if self._depth_stats is None:
+            self._depth_stats = DepthStats(self.fixed_block - 1)
+        stats = self._depth_stats
+        margin = bg._effective_loop_tax(gen_batch.model)
+        offsets = bg._prompt_priming._row_offsets(gen_batch.prompt_cache, 1)
+        context = int(offsets[0]) if offsets else 0
+        return lambda depth: DraftDepthController(
+            stats, depth, context=context, exit_margin=margin
+        )
+
+    def depth_sizer(self, gen_batch, depth: int):
+        """What sizes this request's verifies from the block's confidences, or None.
+
+        The drafter needs a block wider than the one it verifies by default.
+        """
+        if self.block_size <= self.fixed_block:
+            return None
+        greedy = bool(bg._is_greedy(gen_batch))
+        stats = self._sizer_stats.setdefault(greedy, SizerStats())
+        offsets = bg._prompt_priming._row_offsets(gen_batch.prompt_cache, 1)
+        return ConfidenceSizer(
+            stats,
+            depth,
+            self.fixed_block - 1,
+            greedy=greedy,
+            context=int(offsets[0]) if offsets else 0,
+        )
+
+    def _block_attention(
+        self, attn, queries, ring_keys, ring_values, block_keys, block_values, mask
+    ):
+        sinks = getattr(attn, "attention_sink_bias", None)
+
+        def stock():
+            return mx.fast.scaled_dot_product_attention(
+                queries,
+                mx.concatenate([ring_keys, block_keys], axis=2),
+                mx.concatenate([ring_values, block_values], axis=2),
+                scale=attn.scale,
+                mask=mask,
+                sinks=sinks,
+            )
+
+        block = int(queries.shape[2])
+        if not (
+            block > self.fixed_block
+            and sinks is None
+            and kernels.block_attention_eligible(queries, mask)
+        ):
+            return stock()
+
+        def fused():
+            return kernels.block_attention(
+                queries,
+                ring_keys,
+                ring_values,
+                block_keys,
+                block_values,
+                mask[0, 0],
+                attn.scale,
+            )
+
+        key = ("block_attention", block, int(ring_keys.shape[2]) // 512, queries.dtype)
+        return fused() if kernels.faster_on_this_gpu(key, fused, stock) else stock()
 
     def _commit_proposals(self, state, tokens, accept_lps) -> None:
         """Hand the row its drafts and their draft distributions."""
@@ -189,6 +291,7 @@ class DFlashDrafter:
         state.drafts = tokens.reshape(-1).astype(mx.uint32)
         state.draft_lps = []
         state.draft_accept_lps = accept_lps
+        state.block_drafts = state.drafts
 
     def _row(self, uid: Any) -> _RowContext:
         row = self._rows.get(uid)
@@ -294,13 +397,31 @@ class DFlashDrafter:
         prefix = list(prompt_tokens[:cached])
         for key in reversed(self._kept):
             kept = self._kept[key]
-            start = kept.end - int(kept.context.shape[1])
+            ctx_len = (
+                int(kept.context[0].shape[1])
+                if isinstance(kept.context, tuple)
+                else int(kept.context.shape[1])
+            )
+            start = kept.end - ctx_len
             if not start < cached <= kept.end or kept.tokens[:cached] != prefix:
                 continue
             take = min(self.ring_slots, cached - start)
             offset = cached - start
+            if isinstance(kept.context, tuple):
+                w, s, b = kept.context
+                sl = slice(offset - take, offset)
+                restored_ctx = mx.dequantize(
+                    w[:, sl],
+                    s[:, sl],
+                    b[:, sl],
+                    group_size=_KEPT_QUANT_GROUP_SIZE,
+                    bits=_KEPT_QUANT_BITS,
+                    dtype=kept.dtype,
+                )
+            else:
+                restored_ctx = kept.context[:, offset - take : offset]
             self._request_restored[request_id] = (
-                kept.context[:, offset - take : offset],
+                restored_ctx,
                 cached - take,
             )
             self._kept.move_to_end(key)
@@ -350,12 +471,24 @@ class DFlashDrafter:
         context = history[0] if len(history) == 1 else mx.concatenate(history, axis=1)
         if int(context.shape[1]) > self.ring_slots:
             context = mx.contiguous(context[:, -self.ring_slots :])
-        # A lazy view would keep the full history or batch buffer alive.
-        mx.async_eval(context)
+        ctx_dtype = context.dtype
+        if int(context.shape[-1]) % _KEPT_QUANT_GROUP_SIZE == 0:
+            stored: mx.array | tuple[mx.array, mx.array, mx.array] = tuple(
+                mx.quantize(
+                    context,
+                    group_size=_KEPT_QUANT_GROUP_SIZE,
+                    bits=_KEPT_QUANT_BITS,
+                )
+            )
+            mx.async_eval(*stored)
+        else:
+            stored = context
+            mx.async_eval(stored)
         self._kept[request_id] = _KeptContext(
             tokens=list(tokens[:end]),
-            context=context,
+            context=stored,
             end=end,
+            dtype=ctx_dtype,
         )
         while len(self._kept) > _KEPT_REQUESTS:
             self._kept.popitem(last=False)
@@ -422,6 +555,29 @@ class DFlashDrafter:
         row = self._rows.get(uid)
         return 0 if row is None else row.fed
 
+    def _head_rows_for(self, pairs: Sequence[tuple]):
+        # Invariant: a predraft is built before the host reads its cycle's tokens.
+        # - The rows come from the tokens of the cycles before it.
+        # - The target verifies the whole head, so a late choice only costs acceptance.
+        if self.vocabulary is None:
+            return None
+        histories = []
+        for gen_batch, state in pairs:
+            emitted = getattr(gen_batch, "tokens", None)
+            if not emitted:
+                return None
+            queued = [int(entry[0]) for entry in getattr(state, "queue", ())]
+            recent = [*emitted[0][-RECENT_TOKENS:], *queued][-RECENT_TOKENS:]
+            if not recent:
+                return None
+            histories.append(recent)
+        rows = self.vocabulary.select(histories)
+        if rows is not None and rows.first_use:
+            rows.first_use = False
+            for _gen_batch, state in pairs:
+                state.draft_untimed = True
+        return rows
+
     def draft(self, jobs: Sequence[tuple]) -> None:
         """Draft the next block for every job after its cycle committed.
 
@@ -454,9 +610,10 @@ class DFlashDrafter:
         # The drafter's projections see rows x block inputs like a verify
         # forward, so the same small-M kernels apply.
         started = time.perf_counter()
+        head_rows = self._head_rows_for([(job[0], job[1]) for job in jobs])
         set_verify_qmm_armed(True)
         try:
-            proposals = self._draft_batched(rows)
+            proposals = self._draft_batched(rows, head_rows=head_rows)
         finally:
             set_verify_qmm_armed(False)
         for (state, *_), (tokens, accept_lps) in zip(rows, proposals):
@@ -478,37 +635,7 @@ class DFlashDrafter:
         drafts while the host settles the cycle; ``adopt_predraft`` then keeps
         the block if the host commits the same count.
         """
-        if not captured:
-            return False
-        row = self._row(state.uid)
-        if row.restored is not None:
-            return False
-        unfed = row.pending_len
-        context = mx.concatenate([*row.pending, _concat_captured(captured)], axis=1)
-        if int(context.shape[1]) > self.ring_slots:
-            return False
-        sampler = None
-        if gen_batch is not None and not bg._is_greedy(gen_batch):
-            sampler = bg._resolve_draft_sampler(gen_batch, state)
-        set_verify_qmm_armed(True)
-        try:
-            proposals = self._draft_batched(
-                [(state, row, context, anchor.reshape(1).astype(mx.int32), sampler)],
-                counts=[count.reshape(1) + unfed],
-                commit=False,
-            )
-        finally:
-            set_verify_qmm_armed(False)
-        self._predraft.unfed = [unfed]
-        tokens, accept_lps = proposals[0]
-        if isinstance(tokens, list):
-            # The controller picks the next depth after this cycle. Start the
-            # positions its current depth needs; adopting evaluates the rest
-            # only if it asks for more.
-            count = self._proposal_count(state)
-            tokens, accept_lps = tokens[:count], accept_lps[:count]
-        mx.async_eval(tokens, *selection.q_arrays(accept_lps))
-        return True
+        return self.predraft_batch([(gen_batch, state, captured, count, anchor)])
 
     def extend_context(self, state, captured) -> None:
         """Queue committed rows as context without drafting a block."""
@@ -516,20 +643,79 @@ class DFlashDrafter:
 
     def adopt_predraft(self, state, count: int) -> None:
         """Commit the queued block: ``count`` verify rows entered the context."""
+        self.adopt_predraft_batch([state], [count])
+
+    def predraft_batch(
+        self, items: Sequence[tuple]
+    ) -> bool:
+        """Queue the next block for a multi-row cohort before host sync."""
+        if not items:
+            return False
+        draft_rows = []
+        counts = []
+        unfed_list = []
+        for gen_batch, state, captured, count, anchor in items:
+            if not captured:
+                return False
+            row = self._row(state.uid)
+            if row.restored is not None:
+                return False
+            unfed = row.pending_len
+            context = mx.concatenate(
+                [*row.pending, _concat_captured(captured)], axis=1
+            )
+            if int(context.shape[1]) > self.ring_slots:
+                return False
+            sampler = None
+            if gen_batch is not None and not bg._is_greedy(gen_batch):
+                sampler = bg._resolve_draft_sampler(gen_batch, state)
+            draft_rows.append(
+                (state, row, context, anchor.reshape(1).astype(mx.int32), sampler)
+            )
+            counts.append(count.reshape(1) + unfed)
+            unfed_list.append(unfed)
+        head_rows = self._head_rows_for([(item[0], item[1]) for item in items])
+        set_verify_qmm_armed(True)
+        try:
+            proposals = self._draft_batched(
+                draft_rows, counts=counts, commit=False, head_rows=head_rows
+            )
+        finally:
+            set_verify_qmm_armed(False)
+        self._predraft.unfed = unfed_list
+        to_eval = []
+        for (state, *_), (tokens, accept_lps) in zip(draft_rows, proposals):
+            if isinstance(tokens, list):
+                n = self._proposal_count(state)
+                tokens, accept_lps = tokens[:n], accept_lps[:n]
+            to_eval.append(tokens)
+            to_eval.extend(selection.q_arrays(accept_lps))
+        mx.async_eval(*to_eval)
+        return True
+
+    def adopt_predraft_batch(
+        self, states: Sequence[Any], counts: Sequence[int]
+    ) -> None:
+        """Commit a queued multi-row predraft block."""
         pre = self._predraft
         self._predraft = None
         cohort = self._cohort
         if pre is None or cohort is None or cohort.uids != pre.uids:
             raise RuntimeError("DFlash predraft does not match the drafting cohort")
+        if len(states) != len(pre.uids):
+            raise RuntimeError("DFlash predraft batch size mismatch")
         cohort.keys, cohort.values, cohort.pos = pre.keys, pre.values, pre.pos
-        row = self._row(state.uid)
-        row.fed = pre.bases[0] + pre.unfed[0] + int(count)
-        self._take_pending(row)
-        if row.end is not None:
-            row.end += int(count)
-        self._remember(row, pre.contexts[0][:, : pre.unfed[0] + int(count)])
-        tokens, accept_lps = pre.proposals[0]
-        self._commit_proposals(state, tokens, accept_lps)
+        for idx, (state, count) in enumerate(zip(states, counts)):
+            row = self._row(state.uid)
+            row.fed = pre.bases[idx] + pre.unfed[idx] + int(count)
+            self._take_pending(row)
+            if row.end is not None:
+                row.end += int(count)
+            self._remember(
+                row, pre.contexts[idx][:, : pre.unfed[idx] + int(count)]
+            )
+            tokens, accept_lps = pre.proposals[idx]
+            self._commit_proposals(state, tokens, accept_lps)
 
     def discard_predraft(self) -> None:
         self._predraft = None
@@ -548,26 +734,34 @@ class DFlashDrafter:
                 row.pos = cohort.pos[index]
         self._cohort = None
 
-    def _assemble_cohort(self, uids: Sequence[Any], dtype) -> _Cohort:
+    def _assemble_cohort(self, uids: Sequence[Any], dtype, capacity: int) -> _Cohort:
         uids = tuple(uids)
         cohort = self._cohort
-        if cohort is not None and cohort.uids == uids:
+        if (
+            cohort is not None
+            and cohort.uids == uids
+            and cohort.pos.shape[-1] >= capacity
+        ):
             return cohort
         self._detach_cohort()
+        rows = [self._rows[uid] for uid in uids]
+        for row in rows:
+            if row.pos is not None:
+                capacity = max(capacity, row.pos.shape[-1])
         layers = self.model.layers
         attn = layers[0].self_attn
-        shape = (attn.n_kv_heads, self.capacity, attn.head_dim)
+        shape = (attn.n_kv_heads, capacity, attn.head_dim)
         keys, values = [], []
         for layer_index in range(len(layers)):
             keys.append(
                 mx.stack(
                     [
                         (
-                            self._rows[uid].keys[layer_index]
-                            if self._rows[uid].keys is not None
+                            _pad_ring(row.keys[layer_index], capacity, -2)
+                            if row.keys is not None
                             else mx.zeros(shape, dtype=dtype)
                         )
-                        for uid in uids
+                        for row in rows
                     ]
                 )
             )
@@ -575,25 +769,27 @@ class DFlashDrafter:
                 mx.stack(
                     [
                         (
-                            self._rows[uid].values[layer_index]
-                            if self._rows[uid].values is not None
+                            _pad_ring(row.values[layer_index], capacity, -2)
+                            if row.values is not None
                             else mx.zeros(shape, dtype=dtype)
                         )
-                        for uid in uids
+                        for row in rows
                     ]
                 )
             )
-        empty = mx.full((self.capacity,), -1, dtype=mx.int32)
+        empty = mx.full((capacity,), -1, dtype=mx.int32)
         pos = mx.stack(
             [
-                self._rows[uid].pos if self._rows[uid].pos is not None else empty
-                for uid in uids
+                _pad_ring(row.pos, capacity, -1, -1) if row.pos is not None else empty
+                for row in rows
             ]
         )
         self._cohort = _Cohort(uids=uids, keys=keys, values=values, pos=pos)
         return self._cohort
 
-    def _draft_batched(self, rows: Sequence[tuple], counts=None, commit=True):
+    def _draft_batched(
+        self, rows: Sequence[tuple], counts=None, commit=True, head_rows=None
+    ):
         """One draft forward for every row; mirrors DFlashAttention rowwise math.
 
         ``counts`` optionally gives each row's committed context rows as a lazy
@@ -606,6 +802,12 @@ class DFlashDrafter:
         capacity = self.capacity
         batch = len(rows)
         block = self.block_size
+        if self.kind == "dflash2" and getattr(model.config, "is_causal", False):
+            # Invariant: a causal block's leading proposals do not depend on its later rows.
+            verify_next = max(self._proposal_count(state) for state, *_ in rows)
+            block = min(block, max(1, verify_next) + 2)
+            if not any(self._sizes_next(state) for state, *_ in rows):
+                block = min(block, self.fixed_block)
         dtype = getattr(model, "context_dtype", None)
         if dtype is None:
             fc = model.encoder.fc if hasattr(model, "encoder") else model.fc
@@ -701,7 +903,18 @@ class DFlashDrafter:
 
         if wide:
             h = h.astype(mx.float32)
-        cohort = self._assemble_cohort(uids, dtype)
+        if (
+            self.kind == "dflash2"
+            and self.causal
+            and self.query_windows
+            and batch == 1
+            and rows[0][-1] is None
+        ):
+            # Invariant: an unwrapped ring keeps each position in its own slot.
+            end = max(1, bases[0] + lengths[0])
+            capacity = min(capacity, ((end + 127) // 128) * 128)
+        cohort = self._assemble_cohort(uids, dtype, capacity)
+        capacity = cohort.pos.shape[-1]
         base_arr = mx.array(bases, dtype=mx.int32)
         if counts is None:
             totals = mx.array([b + n for b, n in zip(bases, lengths)], dtype=mx.int32)
@@ -724,27 +937,19 @@ class DFlashDrafter:
         ring_valid = (
             (pos >= 0) & (pos >= (totals - slots)[:, None]) & (pos < totals[:, None])
         )
-        if self.causal:
-            # Each block query sees the context and the block rows up to it.
+        if self.causal or self.query_windows:
+            history = mx.broadcast_to(ring_valid[:, None, :], (batch, block, capacity))
+            positions = mx.arange(block)
+            block_mask = mx.ones((block, block), dtype=mx.bool_)
+            if self.query_windows:
+                lower = totals[:, None] + positions - slots
+                history = history & (pos[:, None, :] >= lower[:, :, None])
+            if self.causal:
+                block_mask = positions[None, :] <= positions[:, None]
+                if self.query_windows:
+                    block_mask = block_mask & (positions[None, :] >= positions[:, None] - slots)
             mask = mx.concatenate(
-                [
-                    mx.broadcast_to(ring_valid[:, None, :], (batch, block, capacity)),
-                    mx.broadcast_to(
-                        mx.tril(mx.ones((block, block), dtype=mx.bool_)),
-                        (batch, block, block),
-                    ),
-                ],
-                axis=2,
-            )[:, None]
-        elif self.query_windows:
-            lower = totals[:, None] + mx.arange(block, dtype=mx.int32) - slots
-            windowed = (
-                (pos[:, None, :] >= 0)
-                & (pos[:, None, :] >= lower[:, :, None])
-                & (pos[:, None, :] < totals[:, None, None])
-            )
-            mask = mx.concatenate(
-                [windowed, mx.ones((batch, block, block), dtype=mx.bool_)], axis=2
+                [history, mx.broadcast_to(block_mask, (batch, block, block))], axis=2
             )[:, None]
         else:
             mask = mx.concatenate(
@@ -803,15 +1008,8 @@ class DFlashDrafter:
                 prop_values = prop_values * self.value_scale
             queries = model.rope(queries, offset=query_offsets)
             prop_keys = model.rope(prop_keys, offset=query_offsets)
-            keys = mx.concatenate([ring_keys, prop_keys], axis=2)
-            values = mx.concatenate([ring_values, prop_values], axis=2)
-            attended = mx.fast.scaled_dot_product_attention(
-                queries,
-                keys,
-                values,
-                scale=attn.scale,
-                mask=mask,
-                sinks=getattr(attn, "attention_sink_bias", None),
+            attended = self._block_attention(
+                attn, queries, ring_keys, ring_values, prop_keys, prop_values, mask
             )
             attended = attended.transpose(0, 2, 1, 3).reshape(batch, block, -1)
             attended = attn.o_proj(variants.gate_output(attn, x, attended))
@@ -847,33 +1045,73 @@ class DFlashDrafter:
         draft_hidden = model.norm(h) if anchor_slot else model.norm(h)[:, 1:]
         if wide:
             draft_hidden = draft_hidden.astype(dtype)
-        logits = model._logits(draft_hidden)
-        samplers = [sampler for *_, sampler in rows]
         selector = getattr(model, "candidate_selector", None)
+        if head_rows is not None and not (
+            selector is not None
+            and getattr(model, "markov_head", None) is None
+            and selection.fused_select_eligible(selector, draft_hidden)
+        ):
+            head_rows = None
+        if head_rows is not None:
+            logits = self.vocabulary.logits(draft_hidden, head_rows) * float(
+                getattr(model.config, "output_multiplier", 1.0)
+            )
+        elif self.post_softcap:
+            logits = model.lm_head(draft_hidden) * float(
+                getattr(model.config, "output_multiplier", 1.0)
+            )
+        else:
+            logits = model._logits(draft_hidden)
+        samplers = [sampler for *_, sampler in rows]
         if markov is not None:
             prepare = getattr(markov, "prepare_block", None)
             if prepare is not None:
                 # Recurrent Markov heads start each block from the newest
-                # committed context row.
-                prepare(draft_hidden, h_ctx, lengths, uids)
+                # committed context row. A predraft's context holds every
+                # verify row, and only ``counts`` of them commit: the head
+                # must not read the row of a draft the target rejected.
+                newest, held = h_ctx, lengths
+                if counts is not None:
+                    last = mx.concatenate(counts).astype(mx.int32) - 1
+                    newest = mx.take_along_axis(h_ctx, last[:, None, None], axis=1)
+                    held = [1] * batch
+                prepare(draft_hidden, newest, held, uids)
             proposals = selection.select_markov(markov, logits, anchors, samplers)
         elif selector is not None and selection.fused_select_eligible(
             selector, draft_hidden
         ):
             proposals = selection.select_fused(
-                selector, draft_hidden, logits, anchors, samplers
+                selector,
+                draft_hidden,
+                logits,
+                anchors,
+                samplers,
+                post_softcap=self.post_softcap,
+                valid_vocab_size=self.valid_vocab_size,
+                rows=head_rows,
             )
         elif all(sampler is None for sampler in samplers):
             if selector is not None:
+                search_logits = (
+                    logits[..., : self.valid_vocab_size]
+                    if self.valid_vocab_size is not None
+                    else logits
+                )
                 tokens = selector.select(
-                    draft_hidden, logits, anchors, selection.greedy_proposals
+                    draft_hidden, search_logits, anchors, selection.greedy_proposals
                 )
             else:
                 tokens = selection.greedy_proposals(logits)
             proposals = [(tokens[i : i + 1], []) for i in range(batch)]
         elif selector is not None:
             proposals = selection.select_sampled(
-                selector, draft_hidden, logits, anchors, samplers
+                selector,
+                draft_hidden,
+                logits,
+                anchors,
+                samplers,
+                post_softcap=self.post_softcap,
+                valid_vocab_size=self.valid_vocab_size,
             )
         else:
             proposals = selection.sample_positions(logits, samplers)

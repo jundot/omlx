@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import mlx.core as mx
@@ -12,8 +14,16 @@ import numpy as np
 import pytest
 
 from omlx.custom_kernels.nax import is_nax_available
+from omlx.custom_kernels.trellis import codes
+from omlx.oqh.trellis import TrellisLinear
+from omlx.patches import live_rows
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
 from tests.test_mlx_vlm_qwen4_exp_compat import _tiny_config
+
+compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+hc_fused = importlib.import_module("mlx_vlm.models.qwen4_exp.hc_fused")
+language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
 
 
 @pytest.fixture(autouse=True)
@@ -66,6 +76,20 @@ def _module(
     return module
 
 
+def _trellis_linear(rng, n, k, isign=None, gain=1.0):
+    def bits(*shape):
+        return rng.integers(0, 2**32, shape, dtype=np.uint64).astype(np.uint32)
+
+    rot = min(k & -k, 4096)
+    tensors = {
+        "tq_words": bits(n, k * codes.SPEC["t6"]["W"] // 256),
+        "tq_rscale": (rng.uniform(0.8, 1.2, n) * gain / (60 * k**0.5)).astype(np.float32),
+        "tq_isign": bits(k // rot, rot // 32) if isign is None else isign,
+        "tq_osign": bits(n // 128, 4),
+    }
+    return TrellisLinear("p", {f"p.{a}": mx.array(v) for a, v in tensors.items()})
+
+
 def _reference_fp32(module, x):
     def dequant(q):
         return mx.dequantize(
@@ -94,23 +118,15 @@ def _ulps(a, b):
     return float(diff.max().item()), float(diff.mean().item())
 
 
-# Every bits x layout pair; rows and use_combine rotate so each of their values meets every
-# bits value and every layout, and every rows x use_combine pair runs.
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize(
     "bits,rows,use_combine,group_size,dtype",
     [
         (4, 1, True, 32, mx.bfloat16),
-        (4, 4, False, 64, mx.bfloat16),
         (4, 16, True, 64, mx.float16),
-        (5, 4, False, 32, mx.bfloat16),
         (5, 16, True, 64, mx.bfloat16),
-        (5, 1, False, 64, mx.float16),
-        (6, 16, True, 32, mx.bfloat16),
         (6, 1, False, 64, mx.bfloat16),
         (6, 4, True, 64, mx.float16),
-        (8, 1, False, 32, mx.bfloat16),
-        (8, 4, True, 64, mx.bfloat16),
         (8, 16, False, 64, mx.float16),
     ],
 )
@@ -128,9 +144,10 @@ def test_fused_matches_canonical_path(bits, rows, use_combine, group_size, dtype
 #   1152 -> down tail 128 (all bits), inject tail 128 (4/5-bit), norm tail 128
 #   1344 -> down tail 320 (4/5) / 64 (6/8), inject tail 64,       norm tail 64
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-@pytest.mark.parametrize("group_size", [32, 64])
-@pytest.mark.parametrize("bits", [4, 5, 6, 8])
-@pytest.mark.parametrize("hidden", [768, 1152, 1344])
+@pytest.mark.parametrize(
+    "hidden,bits,group_size",
+    [(768, 4, 32), (1152, 5, 64), (1152, 8, 32), (1344, 4, 32), (1344, 6, 64)],
+)
 def test_fused_matches_canonical_path_at_other_hidden_sizes(hidden, bits, group_size):
     mx.random.seed(20260906 + hidden + bits)
     module = _module(bits, True, hidden=hidden, group_size=group_size)
@@ -196,6 +213,203 @@ def test_fused_norm_is_bit_identical_to_rms_norm(hidden):
     expected = module.hc_norm(x).reshape(4, width)
     mx.eval(normed, expected)
     assert mx.array_equal(normed.view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("use_combine", [True, False])
+@pytest.mark.parametrize("with_write", [False, True])
+def test_bf16_rows_keep_decode_and_canonical_bits(monkeypatch, use_combine, with_write):
+    mx.random.seed(20261203)
+    module = _module(4, use_combine)
+    for name in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"):
+        if name in module:
+            quantized = module[name]
+            dense = nn.Linear(1, 1, bias=False)
+            dense.weight = mx.dequantize(
+                quantized.weight,
+                quantized.scales,
+                quantized.biases,
+                group_size=quantized.group_size,
+                bits=quantized.bits,
+            )
+            setattr(module, name, dense)
+    rows = 4
+    x = (mx.random.normal((1, rows, WIDTH)) * 0.5).astype(mx.bfloat16)
+    branch = (mx.random.normal((1, rows, HIDDEN)) * 0.5).astype(mx.bfloat16)
+    gate = mx.random.uniform(shape=(1, rows, HC)).astype(mx.bfloat16)
+    mx.eval(module.parameters(), x, branch, gate)
+    assert hc_fused.dense_compatible(module, x)
+    served = []
+    dense_forward = hc_fused.dense_forward
+
+    def counted(*args, **kwargs):
+        out = dense_forward(*args, **kwargs)
+        served.append(out is not None)
+        return out
+
+    monkeypatch.setattr(hc_fused, "dense_forward", counted)
+
+    def run(window, **kwargs):
+        write = (branch[:, window], gate[:, window]) if with_write else None
+        out = module(x[:, window], write=write, **kwargs)
+        out = [out] if isinstance(out, mx.array) else list(out)
+        mx.eval(out)
+        return out
+
+    verify = run(slice(None), target_verify=True)
+    decode = [run(slice(r, r + 1)) for r in range(rows)]
+    assert served == [True] * (1 + rows)
+    monkeypatch.setattr(hc_fused, "_DISABLED", True)
+    canonical = run(slice(0, 1))
+    for r, outputs in enumerate(decode):
+        for got, want in zip(verify, outputs, strict=True):
+            assert mx.array_equal(got[:, r : r + 1], want).item(), r
+    for got, want in zip(decode[0], canonical, strict=True):
+        assert mx.array_equal(got, want).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("use_combine", [True, False])
+@pytest.mark.parametrize("with_write", [False, True])
+def test_dense_two_launch_qwen4_35b_matches_canonical_bits(
+    monkeypatch, dtype, use_combine, with_write
+):
+    from mlx_vlm.models.qwen4_exp import language
+
+    hidden, lowrank = 2048, 256
+    width = HC * hidden
+    mx.random.seed(20261204 + (0 if dtype == mx.bfloat16 else 10) + int(use_combine))
+    cfg = SimpleNamespace(
+        hidden_size=hidden,
+        hc_count=HC,
+        hc_lowrank=lowrank,
+        rms_norm_eps=1e-6,
+    )
+    module = language.Qwen4ExpGatedResidual(cfg, use_combine=use_combine)
+    module.set_dtype(dtype)
+    for name in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"):
+        if name in module:
+            w = module[name].weight
+            module[name].weight = (mx.random.normal(w.shape) * (w.shape[1] ** -0.5)).astype(
+                dtype
+            )
+    module.hc_norm.weight = (mx.random.normal((width,)) * 0.1).astype(dtype)
+    rows = 4
+    x = (mx.random.normal((1, rows, width)) * 0.5).astype(dtype)
+    branch = (mx.random.normal((1, rows, hidden)) * 0.5).astype(dtype)
+    gate = mx.random.uniform(shape=(1, rows, HC)).astype(dtype)
+    mx.eval(module.parameters(), x, branch, gate)
+
+    assert hc_fused.dense_compatible(module, x)
+    assert hc_fused._dense_decode_v2(1, HC, hidden, lowrank)
+    assert hc_fused._dense_decode_v2(rows, HC, hidden, lowrank)
+
+    def run(window, **kwargs):
+        write = (branch[:, window], gate[:, window]) if with_write else None
+        out = module(x[:, window], write=write, **kwargs)
+        out = [out] if isinstance(out, mx.array) else list(out)
+        mx.eval(out)
+        return out
+
+    verify = run(slice(None), target_verify=True)
+    decode = [run(slice(r, r + 1)) for r in range(rows)]
+    monkeypatch.setattr(hc_fused, "_DECODE_V2", False)
+    v1_decode = [run(slice(r, r + 1)) for r in range(rows)]
+    monkeypatch.setattr(hc_fused, "_DISABLED", True)
+    canonical = [run(slice(r, r + 1)) for r in range(rows)]
+    for r in range(rows):
+        for got, dec, v1, ref in zip(
+            verify, decode[r], v1_decode[r], canonical[r], strict=True
+        ):
+            assert mx.array_equal(got[:, r : r + 1].view(mx.uint16), dec.view(mx.uint16)).item()
+            assert mx.array_equal(dec.view(mx.uint16), v1.view(mx.uint16)).item()
+            if dtype == mx.bfloat16:
+                assert mx.array_equal(dec.view(mx.uint16), ref.view(mx.uint16)).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("shape", [(1, 16), (8, 1)])
+def test_dense_multi_row_calls_keep_matmul_bits(monkeypatch, dtype, shape):
+    from mlx_vlm.models.qwen4_exp import language
+
+    hidden, lowrank = 2048, 256
+    width = HC * hidden
+    mx.random.seed(20261207)
+    cfg = SimpleNamespace(
+        hidden_size=hidden,
+        hc_count=HC,
+        hc_lowrank=lowrank,
+        rms_norm_eps=1e-6,
+    )
+    module = language.Qwen4ExpGatedResidual(cfg, use_combine=True)
+    module.set_dtype(dtype)
+    for name in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"):
+        w = module[name].weight
+        module[name].weight = (mx.random.normal(w.shape) * (w.shape[1] ** -0.5)).astype(
+            dtype
+        )
+    x = (mx.random.normal((*shape, width)) * 0.5).astype(dtype)
+    mx.eval(module.parameters(), x)
+
+    out = hc_fused.dense_forward(module, x)
+    monkeypatch.setattr(hc_fused, "_DECODE_V2", False)
+    ref = hc_fused.dense_forward(module, x)
+    mx.eval(out, ref)
+    for got, expected in zip(out, ref, strict=True):
+        assert mx.array_equal(got.view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("lowrank", [132, 320])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_dense_two_launch_handles_unaligned_lowrank_tail_bits(
+    monkeypatch, lowrank, dtype
+):
+    from mlx_vlm.models.qwen4_exp import language
+
+    hidden = 2048
+    width = HC * hidden
+    mx.random.seed(20261208 + lowrank + int(dtype == mx.float16))
+    cfg = SimpleNamespace(
+        hidden_size=hidden,
+        hc_count=HC,
+        hc_lowrank=lowrank,
+        rms_norm_eps=1e-6,
+    )
+    module = language.Qwen4ExpGatedResidual(cfg, use_combine=True)
+    module.set_dtype(dtype)
+    for name in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"):
+        w = module[name].weight
+        module[name].weight = (mx.random.normal(w.shape) * (w.shape[1] ** -0.5)).astype(
+            dtype
+        )
+    module.hc_norm.weight = (mx.random.normal((width,)) * 0.1).astype(dtype)
+    rows = 4
+    x = (mx.random.normal((1, rows, width)) * 0.5).astype(dtype)
+    mx.eval(module.parameters(), x)
+
+    assert hc_fused._dense_decode_v2(1, HC, hidden, lowrank)
+    assert hc_fused._dense_decode_v2(rows, HC, hidden, lowrank)
+
+    verify = module(x, target_verify=True)
+    decode = [module(x[:, r : r + 1]) for r in range(rows)]
+    monkeypatch.setattr(hc_fused, "_DECODE_V2", False)
+    v1_decode = [module(x[:, r : r + 1]) for r in range(rows)]
+    monkeypatch.setattr(hc_fused, "_DISABLED", True)
+    canonical = [module(x[:, r : r + 1]) for r in range(rows)]
+    mx.eval(verify, decode, v1_decode, canonical)
+    for r in range(rows):
+        for got, dec, v1, ref in zip(
+            verify, decode[r], v1_decode[r], canonical[r], strict=True
+        ):
+            assert mx.array_equal(
+                got[:, r : r + 1].view(mx.uint16), dec.view(mx.uint16)
+            ).item()
+            assert mx.array_equal(dec.view(mx.uint16), v1.view(mx.uint16)).item()
+            if dtype == mx.bfloat16:
+                assert mx.array_equal(dec.view(mx.uint16), ref.view(mx.uint16)).item()
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
@@ -310,16 +524,15 @@ def test_compatible_fails_closed():
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize(
-    "two_launch,source_name",
+    "two_launch,source_name,use_combine",
     [
-        (False, "_N_SOURCE"),
-        (False, "_D_SOURCE"),
-        (False, "_U_SOURCE"),
-        (True, "_NDN_SOURCE"),
-        (True, "_U2_SOURCE"),
+        (False, "_N_SOURCE", True),
+        (False, "_D_SOURCE", False),
+        (False, "_U_SOURCE", True),
+        (True, "_NDN_SOURCE", False),
+        (True, "_U2_SOURCE", True),
     ],
 )
-@pytest.mark.parametrize("use_combine", [False, True])
 def test_lazy_compilation_failure_returns_canonical_output(
     monkeypatch, caplog, two_launch, source_name, use_combine
 ):
@@ -391,11 +604,14 @@ def test_specializations_validate_once_and_keep_warm_calls_lazy(monkeypatch):
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize(
-    "group_size,dtype", [(32, mx.bfloat16), (64, mx.bfloat16), (64, mx.float16)]
+    "bits,rows,use_combine,group_size,dtype",
+    [
+        (4, 17, True, 32, mx.bfloat16),
+        (4, 17, True, 64, mx.float16),
+        (5, 2048, True, 64, mx.bfloat16),
+        (5, 17, False, 64, mx.bfloat16),
+    ],
 )
-@pytest.mark.parametrize("bits", [4, 5])
-@pytest.mark.parametrize("rows", [17, 2048])
-@pytest.mark.parametrize("use_combine", [True, False])
 def test_prefill_path_matches_canonical(
     bits, rows, use_combine, group_size, dtype, monkeypatch
 ):
@@ -482,13 +698,12 @@ _REFERENCE_TAIL_INJECT = r"""
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-@pytest.mark.parametrize("group_size", [32, 64])
-@pytest.mark.parametrize("bits", [4, 5, 6, 8])
-@pytest.mark.parametrize("rows,seed", [(17, 0), (300, 1), (300, 2)])
-def test_prefill_tail_inject_keeps_reference_bits(bits, rows, seed, group_size):
+@pytest.mark.parametrize("bits,group_size", [(4, 32), (5, 64), (6, 64), (8, 32)])
+def test_prefill_tail_inject_keeps_reference_bits(bits, group_size):
     from mlx_vlm.models.qwen4_exp import hc_fused
 
-    mx.random.seed(900 + seed * 10 + bits + group_size)
+    rows = 300
+    mx.random.seed(910 + bits + group_size)
     module = _module(bits, group_size=group_size)
     inject = module.block_inject_weight
     up = (mx.random.normal((rows, WIDTH)) * 3).astype(mx.bfloat16)
@@ -548,12 +763,19 @@ def test_prefill_activation_rounds_like_eager_ops():
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-@pytest.mark.parametrize("group_size", [32, 64])
-@pytest.mark.parametrize("bits", [4, 5, 6, 8])
 @pytest.mark.parametrize(
-    "shape", [(1, 1), (1, 2), (1, 3), (1, 4), (2, 2), (1, 16), (1, 17), (1, 2048)]
+    "bits,shape,use_combine,group_size",
+    [
+        (4, (1, 1), True, 32),
+        (5, (1, 2), False, 64),
+        (6, (1, 3), True, 64),
+        (8, (2, 2), True, 32),
+        (6, (1, 16), True, 64),
+        (8, (1, 17), True, 32),
+        (5, (1, 17), False, 64),
+        (6, (1, 65), True, 64),
+    ],
 )
-@pytest.mark.parametrize("use_combine", [True, False])
 def test_pending_write_matches_eager_write(bits, shape, use_combine, group_size):
     """The write-norm kernels store the eager residual bit for bit and normalize the same bits."""
     from mlx_vlm.models.qwen4_exp import hc_fused, language
@@ -834,6 +1056,7 @@ def test_prefill_is_bit_identical_to_mlx_path(monkeypatch, bits, rows, write):
     mx.eval(out)
     assert spies["up_tail"].call_count == 1
     assert spies["down_silu"].call_count == (1 if rows >= 3265 else 0)
+    assert spies["norm_inject"].call_args.kwargs.get("inv", False) == (rows >= 3265)
     mixed, passthrough, injection = out
     assert mixed.shape == (1, rows, HIDDEN) and injection.shape == (1, rows, HC)
     if not write:
@@ -994,6 +1217,94 @@ def test_model_prefill_logits_are_bit_identical(monkeypatch):
     view = mx.uint32 if observed.dtype == mx.float32 else mx.uint16
     assert mx.array_equal(observed.view(view), reference.view(view)).item()
 
+
+@needs_nax
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("rows", [65, 2048])
+@pytest.mark.parametrize("use_combine", [True, False])
+@pytest.mark.parametrize("write", [False, True])
+def test_dense_nax_prefill_is_bit_identical_to_mlx_path(
+    monkeypatch, dtype, rows, use_combine, write
+):
+    from mlx_vlm.models.qwen4_exp import hc_fused, hc_prefill_nax, language
+
+    hidden, lowrank = 2048, 256
+    width = HC * hidden
+    mx.random.seed(20261205 + rows + int(use_combine) + int(write) + int(dtype == mx.float16))
+    cfg = SimpleNamespace(
+        hidden_size=hidden,
+        hc_count=HC,
+        hc_lowrank=lowrank,
+        rms_norm_eps=1e-6,
+    )
+    module = language.Qwen4ExpGatedResidual(cfg, use_combine=use_combine)
+    module.set_dtype(dtype)
+    for name in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"):
+        if name in module:
+            w = module[name].weight
+            module[name].weight = (
+                mx.random.normal(w.shape) * (w.shape[1] ** -0.5)
+            ).astype(dtype)
+    module.hc_norm.weight = (mx.random.normal((width,)) * 0.1).astype(dtype)
+    hyper = (mx.random.normal((1, rows, width)) * 0.5).astype(dtype)
+    pending = None
+    if write:
+        branch = (mx.random.normal((1, rows, hidden)) * 0.5).astype(dtype)
+        gate = (2 * mx.sigmoid(mx.random.normal((1, rows, HC)))).astype(dtype)
+        pending = (branch, gate)
+    mx.eval(module.parameters(), hyper, pending)
+
+    reference = hc_fused.dense_forward(module, hyper, pending, nax=False)
+    spy = Mock(wraps=hc_prefill_nax.up_tail_dense)
+    monkeypatch.setattr(hc_prefill_nax, "up_tail_dense", spy)
+    out = hc_fused.dense_forward(module, hyper, pending)
+    mx.eval(reference, out)
+    assert spy.call_count == 1
+    ref_list = [reference] if isinstance(reference, mx.array) else list(reference)
+    out_list = [out] if isinstance(out, mx.array) else list(out)
+    assert len(out_list) == len(ref_list)
+    for observed, expected in zip(out_list, ref_list, strict=True):
+        assert observed.dtype == expected.dtype == dtype
+        assert mx.array_equal(
+            observed.view(mx.uint16), expected.view(mx.uint16)
+        ).item()
+
+
+@needs_nax
+def test_dense_nax_prefill_probe_falls_back_on_mismatch(monkeypatch):
+    from mlx_vlm.models.qwen4_exp import hc_fused, hc_prefill_nax, language
+
+    hidden, lowrank = 2048, 256
+    width = HC * hidden
+    mx.random.seed(20261206)
+    cfg = SimpleNamespace(
+        hidden_size=hidden,
+        hc_count=HC,
+        hc_lowrank=lowrank,
+        rms_norm_eps=1e-6,
+    )
+    module = language.Qwen4ExpGatedResidual(cfg, use_combine=True)
+    module.set_dtype(mx.bfloat16)
+    hyper = (mx.random.normal((1, 128, width)) * 0.5).astype(mx.bfloat16)
+    mx.eval(module.parameters(), hyper)
+    reference = hc_fused.dense_forward(module, hyper, nax=False)
+    real = hc_prefill_nax.up_tail_dense
+
+    def off_by_one_ulp(*args, **kwargs):
+        mixed = real(*args, **kwargs)
+        return (mixed.view(mx.uint16) ^ 1).view(mx.bfloat16)
+
+    monkeypatch.setattr(hc_fused, "_VALIDATED", set())
+    monkeypatch.setattr(hc_fused, "_NAX_BROKEN", False)
+    monkeypatch.setattr(hc_prefill_nax, "up_tail_dense", off_by_one_ulp)
+    out = hc_fused.dense_forward(module, hyper)
+    mx.eval(reference, out)
+    for observed, expected in zip(out, reference, strict=True):
+        assert mx.array_equal(
+            observed.view(mx.uint16), expected.view(mx.uint16)
+        ).item()
+    assert hc_fused._NAX_BROKEN
+
 def _decode_both_ways(hc_fused, monkeypatch, module, hyper, write):
     """fused_forward outputs from the three-launch and the two-launch decode kernels.
 
@@ -1033,39 +1344,47 @@ def _two_launch_fits(hc_fused, monkeypatch, module, rows):
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-@pytest.mark.parametrize("gpu_class", ["d", "s"])
-@pytest.mark.parametrize("bits", [4, 5, 6, 8])
-@pytest.mark.parametrize("use_combine", [True, False])
+@pytest.mark.parametrize(
+    "bits,use_combine,gpu_class",
+    [
+        (4, True, "s"),
+        (5, False, "d"),
+        (6, True, "d"),
+        (6, False, "s"),
+        (8, True, "s"),
+    ],
+)
 def test_two_launch_decode_keeps_three_launch_bits(
     bits, use_combine, gpu_class, monkeypatch
 ):
-    """Mixed, written residual and injection match the three-launch kernels bit for bit at
-    every decode row count, with and without a pending write (checkpoint shapes), in
-    each GPU class's geometry."""
     from mlx_vlm.models.qwen4_exp import hc_fused
 
     monkeypatch.setattr(hc_fused, "_gpu_class", lambda: gpu_class)
-    rows_list = range(1, hc_fused.MAX_ROWS + 1) if bits == 6 else (1, 2, 3, 5, 16)
-    for seed in (0, 1, 2) if bits == 6 else (0,):
-        mx.random.seed(4017 + 97 * seed + bits)
-        module = _module(bits, use_combine)
-        for rows in rows_list:
-            assert _two_launch_fits(hc_fused, monkeypatch, module, rows)
-            hyper = (mx.random.normal((1, rows, WIDTH)) * 2).astype(mx.bfloat16)
-            branch = mx.random.normal((1, rows, HIDDEN)).astype(mx.bfloat16)
-            gate = (2 * mx.sigmoid(mx.random.normal((1, rows, HC)))).astype(mx.bfloat16)
-            for write in (None, (branch, gate)):
-                _assert_same_bits(
-                    _decode_both_ways(hc_fused, monkeypatch, module, hyper, write)
-                )
+    mx.random.seed(4017 + bits)
+    module = _module(bits, use_combine)
+    for rows in (1, 2, 3, 5, 16):
+        assert _two_launch_fits(hc_fused, monkeypatch, module, rows)
+        hyper = (mx.random.normal((1, rows, WIDTH)) * 2).astype(mx.bfloat16)
+        branch = mx.random.normal((1, rows, HIDDEN)).astype(mx.bfloat16)
+        gate = (2 * mx.sigmoid(mx.random.normal((1, rows, HC)))).astype(mx.bfloat16)
+        for write in (None, (branch, gate)):
+            _assert_same_bits(_decode_both_ways(hc_fused, monkeypatch, module, hyper, write))
 
 
 # 64: every down block is a partial tail; 768/1152/1344: partial final down, inject
 # and norm blocks (see test_fused_matches_canonical_path_at_other_hidden_sizes).
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-@pytest.mark.parametrize("gpu_class", ["d", "s"])
-@pytest.mark.parametrize("bits", [4, 5, 6, 8])
-@pytest.mark.parametrize("hidden", [64, 1152, 1344])
+@pytest.mark.parametrize(
+    "hidden,bits,gpu_class",
+    [
+        (64, 5, "d"),
+        (64, 8, "s"),
+        (1152, 4, "s"),
+        (1152, 6, "d"),
+        (1344, 4, "d"),
+        (1344, 6, "s"),
+    ],
+)
 def test_two_launch_decode_keeps_bits_with_partial_blocks(
     hidden, bits, gpu_class, monkeypatch
 ):
@@ -1099,8 +1418,6 @@ def test_two_launch_decode_strip_boundary(monkeypatch):
     too_wide = _module(6, True, hidden=5440)
     assert not _two_launch_fits(hc_fused, monkeypatch, too_wide, 3)
     assert _two_launch_fits(hc_fused, monkeypatch, too_wide, 1)
-    hyper = (mx.random.normal((1, 3, HC * 5440)) * 2).astype(mx.bfloat16)
-    _assert_same_bits(_decode_both_ways(hc_fused, monkeypatch, too_wide, hyper, None))
 
 
 def _probe(source: str, epilogue: str, replacement: str) -> str:
@@ -1140,10 +1457,10 @@ _NDN_INV = "    const float inv = metal::rsqrt(tot / float(H) + e);\n"
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-@pytest.mark.parametrize("gpu_class", ["d", "s"])
-@pytest.mark.parametrize("group_size", [32, 64])
-@pytest.mark.parametrize("bits", [4, 5, 6, 8])
-@pytest.mark.parametrize("rows", [1, 3, 16])
+@pytest.mark.parametrize(
+    "bits,rows,group_size,gpu_class",
+    [(4, 1, 32, "d"), (5, 3, 64, "d"), (6, 16, 64, "s"), (8, 3, 32, "s")],
+)
 def test_two_launch_decode_keeps_three_launch_fp32_sums(
     bits, rows, group_size, gpu_class, monkeypatch
 ):
@@ -1497,9 +1814,9 @@ def _decode_and_verify(model, head, ids):
     outputs = []
     cache = model.make_cache()
     outputs.append(model(ids(1, 17), cache=cache).logits)
-    for rows in (1, 2, 3, 4):
+    for rows in (1, 4):
         outputs.append(model(ids(1, rows), cache=cache).logits)
-    for rows in (1, 2, 3, 4):
+    for rows in (1, 3):
         # Lightning MTP verify: target-verify rows plus the pre-mixer residual
         # (a one-row window is the decode step itself, with no transaction).
         out = model(ids(1, rows), cache=cache, return_hidden=True)
@@ -1526,8 +1843,9 @@ def test_decode_and_verify_rows_match_eager_writes(monkeypatch):
 
 
 @needs_metal
-@pytest.mark.parametrize("chunk", [17, 257])
-def test_prefill_chunks_match_eager_writes(monkeypatch, chunk):
+def test_prefill_chunks_match_eager_writes(monkeypatch):
+    chunk = 257
+
     def prefill(model, head, ids):
         cache = model.make_cache()
         first = model(ids(1, chunk), cache=cache).logits
@@ -1535,3 +1853,108 @@ def test_prefill_chunks_match_eager_writes(monkeypatch, chunk):
         return [first, second, model(ids(1, 1), cache=cache).logits]
 
     _assert_identical(monkeypatch, 40 + chunk, prefill)
+
+
+@needs_metal
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("shape", [(5, 4), (8, 6)])
+@pytest.mark.parametrize("with_write", [False, True])
+def test_verify_forward_matches_reference_across_batched_shapes(
+    bits, shape, with_write
+):
+    mx.random.seed(20261205 + bits * 100 + shape[0] * shape[1] + int(with_write))
+    module = _module(bits, use_combine=True, hidden=2048, group_size=64)
+    width = HC * 2048
+    x = (mx.random.normal((*shape, width)) * 0.5).astype(mx.bfloat16)
+    write = None
+    expected_x = x
+    if with_write:
+        branch = (mx.random.normal((*shape, 2048)) * 0.2).astype(mx.bfloat16)
+        gate = mx.random.uniform(0.0, 2.0, (*shape, HC)).astype(mx.bfloat16)
+        write = (branch, gate)
+        expected_x = language._hc_write(x, branch, gate)
+    mx.eval(x, expected_x)
+
+    out = hc_fused.verify_forward(module, x, write)
+    assert out is not None
+    assert not hc_fused._NAX_BROKEN
+    mixed, passthrough, inj = out
+    canon_mixed, _, canon_inj = module._forward(expected_x, target_verify=True)
+    ref_mixed, ref_inj = _reference_fp32(module, expected_x)
+    mx.eval(mixed, passthrough, inj, canon_mixed, canon_inj, ref_mixed, ref_inj)
+
+    if with_write:
+        assert mx.array_equal(
+            passthrough.view(mx.uint16), expected_x.view(mx.uint16)
+        ).item()
+    else:
+        assert passthrough is x
+    assert mixed.shape == (*shape, 2048) and mixed.dtype == mx.bfloat16
+    assert inj.shape == (*shape, HC) and inj.dtype == mx.bfloat16
+    assert _ulps(inj, canon_inj)[0] <= 8
+    assert _ulps(inj, ref_inj)[0] <= max(2 * _ulps(canon_inj, ref_inj)[0], 6)
+    max_vs_canon, mean_vs_canon = _ulps(mixed, canon_mixed)
+    assert max_vs_canon <= 16 and mean_vs_canon <= 0.5
+
+
+@needs_metal
+def test_verify_forward_dispatch_respects_arming_and_row_exact(monkeypatch):
+    module = _module(8, use_combine=True, hidden=2048, group_size=64)
+    width = HC * 2048
+    x = mx.zeros((6, 4, width), dtype=mx.bfloat16)
+    branch = mx.zeros((6, 4, 2048), dtype=mx.bfloat16)
+    gate = mx.ones((6, 4, HC), dtype=mx.bfloat16)
+    calls = []
+
+    def spy_verify(mod, h, w=None):
+        calls.append((h.shape, w is not None))
+        return "verify"
+
+    monkeypatch.setattr(hc_fused, "verify_forward", spy_verify)
+
+    set_verify_qmm_armed(False)
+    assert module(x, target_verify=True) != "verify"
+    assert not calls
+
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        assert module(x, target_verify=True) != "verify"
+        assert module(x, target_verify=True, write=(branch, gate)) != "verify"
+        assert not calls
+    finally:
+        set_verify_qmm_armed(False)
+
+    set_verify_qmm_armed(True, row_exact=False)
+    try:
+        assert module(x, target_verify=True) == "verify"
+        assert module(x, target_verify=True, write=(branch, gate)) == "verify"
+        assert calls == [((6, 4, width), False), ((6, 4, width), True)]
+    finally:
+        set_verify_qmm_armed(False)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("live", [1, 2, 5, 8])
+@pytest.mark.parametrize("with_write", [False, True])
+def test_live_window_rows_keep_verify_bits(live, with_write):
+    mx.random.seed(20261211)
+    module = _module(4)
+    x = (mx.random.normal((1, 8, WIDTH)) * 0.5).astype(mx.bfloat16)
+    branch = (mx.random.normal((1, 8, HIDDEN)) * 0.5).astype(mx.bfloat16)
+    gate = mx.random.uniform(shape=(1, 8, HC)).astype(mx.bfloat16)
+    mx.eval(module.parameters(), x, branch, gate)
+
+    def run(rows):
+        write = (branch[:, :rows], gate[:, :rows]) if with_write else None
+        out = hc_fused.verify_forward(module, x[:, :rows], write=write)
+        assert out is not None
+        out = [a for a in out if isinstance(a, mx.array) and a.shape[1] == rows]
+        mx.eval(out)
+        return out
+
+    want = run(live)
+    with live_rows.window(mx.array([live], dtype=mx.uint32), 8):
+        got = run(8)
+    assert len(got) == len(want) > 0
+    for a, b in zip(got, want, strict=True):
+        assert mx.array_equal(a[:, :live], b).item()

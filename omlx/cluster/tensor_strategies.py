@@ -73,6 +73,11 @@ MUSE_SPARK = TensorStrategy(
     model_types=("muse_spark",),
     source="oMLX adapter for MLX-LM's Muse Spark attention and experts",
 )
+KIMI_K31 = TensorStrategy(
+    name="kimi_k31",
+    model_types=("kimi_k31",),
+    source="MLX-LM's Kimi K3 shard() per layer",
+)
 
 
 def registered_model_types() -> frozenset[str]:
@@ -643,14 +648,20 @@ def _shard_nemotron_h(
 
 def _glm5_rows(path: str, weight: Any) -> Any:
     # Per-expert NVFP4 tensor scales stay whole: every rank keeps every expert.
-    if path.endswith("global_scale"):
+    # oQh input signs stay whole; its row scales split with the rows.
+    if path.endswith(("global_scale", "oqh_signs")):
         return None
+    if path.endswith("rscale"):
+        return -1
     return -1 if path.endswith("bias") else max(weight.ndim - 2, 0)
 
 
 def _glm5_columns(path: str, weight: Any) -> Any:
-    if path.endswith(("bias", "global_scale")):
+    # An input split keeps every oQh row scale and whole blocks of signs.
+    if path.endswith(("bias", "global_scale", "rscale")):
         return None
+    if path.endswith("oqh_signs"):
+        return 0
     return -1
 
 
@@ -844,6 +855,19 @@ def _shard_ministral3(
         type(model).shard(view, group)
 
     _shard_layers(list(model.model.layers), shard_layer, mx, progress, MINISTRAL3)
+
+
+@_register(KIMI_K31)
+def _shard_kimi_k31(
+    model: Any,
+    group: Any,
+    mx: Any,
+    progress: ProgressCallback | None,
+) -> None:
+    def shard_layer(layer: Any) -> None:
+        type(model).shard(SimpleNamespace(layers=[layer]), group)
+
+    _shard_layers(list(model.layers), shard_layer, mx, progress, KIMI_K31)
 
 
 @_register(MUSE_SPARK)

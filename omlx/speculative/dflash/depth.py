@@ -1,0 +1,573 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Verify depth for a block drafter from shared costs and acceptance rates."""
+
+from __future__ import annotations
+
+import math
+import time
+from collections import deque
+
+import mlx.core as mx
+
+from ...patches.mlx_lm_mtp import batch_generator as bg
+
+
+class AcceptanceRates:
+    """Acceptance rate per position, apart after a block accepted in full."""
+
+    LABELS = 512
+    PRIOR_LABELS = 8.0
+
+    def __init__(self, positions: int, after_reject: tuple, after_full: tuple):
+        self.positions = int(positions)
+        self._prior = {}
+        self._labels = {}
+        self._accepted = {}
+        for full, rates in ((False, after_reject), (True, after_full)):
+            for j in range(self.positions):
+                key = (full, j)
+                self._prior[key] = rates[min(j, len(rates) - 1)]
+                self._labels[key] = deque(maxlen=self.LABELS)
+                self._accepted[key] = 0
+
+    def _key(self, position: int, full: bool) -> tuple:
+        return bool(full), min(int(position), self.positions - 1)
+
+    def rate(self, position: int, full: bool) -> float:
+        key = self._key(position, full)
+        labels = self._labels[key]
+        return (self._accepted[key] + self.PRIOR_LABELS * self._prior[key]) / (
+            len(labels) + self.PRIOR_LABELS
+        )
+
+    def add(self, position: int, full: bool, accepted: bool) -> None:
+        key = self._key(position, full)
+        labels = self._labels[key]
+        if len(labels) == labels.maxlen:
+            self._accepted[key] -= labels[0]
+        labels.append(1 if accepted else 0)
+        self._accepted[key] += labels[-1]
+
+
+class CostTable:
+    """Cycle time per verify depth over one context range."""
+
+    def __init__(self, costs: dict | None = None, rollback: float = 0.0):
+        self.clean: dict[int, float] = dict(costs or {})
+        self.after_reject: dict[int, float] = {}
+        self.counts: dict[tuple, int] = {}
+        self.samples: dict[int, int] = {}
+        self.measured_at: dict[int, float] = {}
+        self.rollback = rollback
+
+    @property
+    def costs(self) -> dict:
+        """Each measured depth's time without the rollback a rejection adds."""
+        rollback = max(0.0, self.rollback)
+        costs = {}
+        for d in set(self.clean) | set(self.after_reject):
+            clean = self.counts.get((d, False), 0) if d in self.clean else 0
+            rejected = self.counts.get((d, True), 0) if d in self.after_reject else 0
+            total = clean + rejected
+            if not total:
+                costs[d] = self.clean.get(d, self.after_reject.get(d, 0.0) - rollback)
+                continue
+            costs[d] = (
+                clean * self.clean.get(d, 0.0)
+                + rejected * (self.after_reject.get(d, 0.0) - rollback)
+            ) / total
+        return costs
+
+
+class DepthStats:
+    """Costs and acceptance one drafter's requests share."""
+
+    RATES = ((0.72, 0.7, 0.69, 0.75), (0.91, 0.86, 0.82))
+    CONTEXT_STEP = 4096
+    CONTEXT_RANGES = 4
+
+    def __init__(self, positions: int):
+        self.positions = int(positions)
+        self.tables: dict[int, CostTable] = {}
+        self.clock_ms = 0.0
+        self.acceptance = AcceptanceRates(self.positions, *self.RATES)
+
+    @classmethod
+    def context_range(cls, context: int) -> int:
+        """Index of ``context``'s range; each range is 4x wider."""
+        index = 0
+        while index < cls.CONTEXT_RANGES - 1 and context >= cls.CONTEXT_STEP * 4**index:
+            index += 1
+        return index
+
+    def table(self, context: int) -> CostTable:
+        """The cost table of ``context``'s range."""
+        index = self.context_range(context)
+        table = self.tables.get(index)
+        if table is None:
+            near = min(self.tables, key=lambda k: abs(k - index), default=None)
+            table = (
+                CostTable()
+                if near is None
+                else CostTable(self.tables[near].costs, self.tables[near].rollback)
+            )
+            self.tables[index] = table
+        return table
+
+
+class DraftDepthController:
+    """Lightning MTP depth controller for a block drafter's greedy requests.
+
+    Per-depth cycle times and per-position acceptance rates are shared by the
+    drafter's requests, so a request does not sweep every depth; a depth is
+    probed only while it could still win or its estimate has gone stale.
+    """
+
+    TAU_MS = bg._DepthController.TAU_MS
+    SPIKE_RATIO = bg._DepthController.SPIKE_RATIO
+    SPIKE_DAMP = bg._DepthController.SPIKE_DAMP
+    ROW_COST = 0.15
+    SETTLE_CYCLES = 16
+    MIN_SAMPLES = 3
+    PROBE_GAP = 8
+    STALE_MS = 4000.0
+    PROBE_WEIGHT = 0.5
+    ROLLBACK_RATE = 0.02
+    REQUEST_PRIOR = 8.0
+    REQUEST_MEMORY = 0.97
+    EXIT_MARGIN = bg._DepthController.EXIT_MARGIN
+    EXIT_STREAK = bg._DepthController.EXIT_STREAK
+    EXIT_CONFIRM = bg._DepthController.EXIT_CONFIRM
+
+    def __init__(
+        self,
+        stats: DepthStats,
+        max_depth: int,
+        *,
+        context: int = 0,
+        exit_margin=None,
+    ):
+        if exit_margin:
+            self.EXIT_MARGIN = min(bg._STD_TAX_MAX, max(1.0, float(exit_margin)))
+        self.stats = stats
+        self.max_depth = max(1, min(int(max_depth), stats.positions))
+        self.rates = stats.acceptance
+        self.started_ts = time.monotonic()
+        self.cycles = 0
+        self.exit_streak = 0
+        self._streak_spec = 0
+        self._warmup: list = [self.max_depth]
+        self._plan: list = []
+        self._last_probe = 0
+        self._last_used = -1
+        self._rejected = False
+        self._rejecting = False
+        self.context = int(context)
+        self.table = stats.table(self.context)
+        self.after_full = False
+        self._own: dict[tuple, list] = {}
+        self.cur = self._best()
+
+    @property
+    def t(self) -> dict:
+        return dict(self.table.costs)
+
+    def note_block(self, state, k: int, accepted, emitted: int) -> None:
+        """Label the verified rows and the first unverified one."""
+        self.context += 1 + (int(k) if accepted is None else accepted)
+        self.table = self.stats.table(self.context)
+        drafts = getattr(state, "block_drafts", None)
+        full = False
+        if drafts is not None and accepted is not None:
+            tokens = drafts.tolist()
+            k = min(int(k), len(tokens))
+            for j in range(min(k, accepted + 1, self.max_depth)):
+                self._label(j, j < accepted)
+            if accepted == k < len(tokens):
+                full = tokens[k] == emitted
+                if k < self.max_depth:
+                    self._label(k, full)
+        self.after_full = full
+        self._rejecting = accepted is not None and accepted < int(k)
+
+    def _label(self, position: int, accepted: bool) -> None:
+        own = self._own.setdefault((self.after_full, position), [0.0, 0.0])
+        own[0] = own[0] * self.REQUEST_MEMORY + (1.0 if accepted else 0.0)
+        own[1] = own[1] * self.REQUEST_MEMORY + 1.0
+        self.rates.add(position, self.after_full, accepted)
+
+    def _chance(self, position: int) -> float:
+        shared = self.rates.rate(position, self.after_full)
+        accepted, seen = self._own.get((self.after_full, position), (0.0, 0.0))
+        return (accepted + self.REQUEST_PRIOR * shared) / (seen + self.REQUEST_PRIOR)
+
+    def observe(
+        self, used: int, accepted: int, cycle_ms: float, time_sample: bool = True
+    ) -> None:
+        self.cycles += 1
+        used = max(0, min(int(used), self.max_depth))
+        if time_sample:
+            self._measure(used, max(0.0, float(cycle_ms)))
+        self._rejected = self._rejecting
+        if self._losing():
+            self.exit_streak += 1
+            if used > 0 and time_sample:
+                self._streak_spec += 1
+        else:
+            self.exit_streak = 0
+            self._streak_spec = 0
+        if self._plan:
+            self._plan.pop(0)
+            if self._plan:
+                self.cur = self._plan[0]
+                return
+            self._last_probe = self.cycles
+        self.cur = self._best()
+        if (
+            self.cycles >= self.SETTLE_CYCLES
+            and self.cycles - self._last_probe >= self.PROBE_GAP
+        ):
+            self._plan = self._probe_plan()
+            if self._plan:
+                self.cur = self._plan[0]
+        if not self._plan and self.cycles >= self.SETTLE_CYCLES:
+            self._warmup = []
+
+    def _probe_plan(self) -> list:
+        table = self.table
+        unmeasured = [
+            d for d in range(self.max_depth, 0, -1) if not table.samples.get(d)
+        ]
+        plain = table.samples.get(0, 0)
+        if unmeasured or not plain:
+            plan = unmeasured[:1] + [d for d in unmeasured for _ in range(2)]
+            return plan + [0] * (0 if plain >= 2 else 3 - plain)
+        costs = table.costs
+        shallower = list(range(self.cur - 1, 0, -1))
+        candidates = shallower + [d for d in self._plausible() if d > self.cur or not d]
+        stale = [
+            d
+            for d in candidates
+            if table.samples.get(d, 0) < self.MIN_SAMPLES
+            or self.stats.clock_ms - table.measured_at.get(d, -math.inf) > self.STALE_MS
+            or (d < self.cur and costs.get(d, 0.0) > costs.get(self.cur, math.inf))
+        ]
+        if not stale:
+            return []
+        d = stale[0]
+        return [d] * (3 if d > self._last_used + 1 else 2)
+
+    def _plausible(self) -> list:
+        expected, costs = self._expected(), self._costs()
+        best = max(expected[d] / costs[d] for d in range(1, self.max_depth + 1))
+        floor = [min(costs[1], costs[0]) if self.table.samples.get(0) else costs[1]]
+        for d in range(2, self.max_depth + 1):
+            floor.append(min(costs[d], max(costs[1:d])))
+        hopes = {
+            d: expected[d] / max(1e-6, floor[d - 1])
+            for d in range(1, self.max_depth + 1)
+        }
+        depths = sorted(
+            (d for d in hopes if hopes[d] >= best), key=hopes.get, reverse=True
+        )
+        return depths + [0]
+
+    def _measure(self, depth: int, ms: float) -> None:
+        table = self.table
+        self.stats.clock_ms += ms
+        steady, self._last_used = depth == self._last_used, depth
+        if not steady:
+            return
+        count = table.samples.get(depth, 0)
+        table.samples[depth] = count + 1
+        table.measured_at[depth] = self.stats.clock_ms
+        book = table.after_reject if self._rejected else table.clean
+        key = (depth, self._rejected)
+        seen = table.counts.get(key, 0)
+        table.counts[key] = seen + 1
+        if not seen or depth not in book:
+            book[depth] = ms
+        else:
+            rate = max(1.0 - math.exp(-ms / self.TAU_MS), 1.0 / (seen + 1))
+            if self._plan:
+                rate = max(rate, self.PROBE_WEIGHT)
+            if ms > self.SPIKE_RATIO * book[depth]:
+                rate *= self.SPIKE_DAMP
+            book[depth] += rate * (ms - book[depth])
+        if depth in table.clean and depth in table.after_reject:
+            gap = table.after_reject[depth] - table.clean[depth]
+            table.rollback += self.ROLLBACK_RATE * (gap - table.rollback)
+
+    def _cost(self, depth: int, costs: dict) -> float:
+        if depth in costs:
+            return costs[depth]
+        known = sorted(d for d in costs if d > 0)
+        if depth == 0:
+            return min((costs[d] for d in known), default=1.0)
+        lower = [d for d in known if d < depth]
+        upper = [d for d in known if d > depth]
+        if lower and upper:
+            lo, hi = lower[-1], upper[0]
+            return costs[lo] + (costs[hi] - costs[lo]) * (depth - lo) / (hi - lo)
+        side = lower[-2:] if lower else upper[:2]
+        if len(side) == 2 and costs[side[1]] > costs[side[0]]:
+            slope = (costs[side[1]] - costs[side[0]]) / (side[1] - side[0])
+        elif side:
+            slope = self.ROW_COST * costs[side[0]]
+        else:
+            return 1.0 + self.ROW_COST * (depth - 1)
+        ref = side[-1] if lower else side[0]
+        return max(1e-3, costs[ref] + slope * (depth - ref))
+
+    def _expected(self) -> list:
+        expected = [1.0]
+        run = 1.0
+        for j in range(self.max_depth):
+            run *= self._chance(j)
+            expected.append(expected[-1] + run)
+        return expected
+
+    def _costs(self) -> list:
+        costs = self.table.costs
+        return [max(1e-6, self._cost(d, costs)) for d in range(self.max_depth + 1)]
+
+    def _scores(self) -> list:
+        costs = self._costs()
+        rollback = max(0.0, self.table.rollback)
+        scores = [1.0 / costs[0]]
+        expected = run = 1.0
+        for j in range(self.max_depth):
+            run *= self._chance(j)
+            expected += run
+            scores.append(expected / (costs[j + 1] + rollback * (1.0 - run)))
+        return scores
+
+    def _best(self) -> int:
+        scores = self._scores()
+        return max(range(1, self.max_depth + 1), key=scores.__getitem__)
+
+    def _losing(self) -> bool:
+        if not self.table.samples.get(0):
+            return False
+        scores = self._scores()
+        return max(scores[1:]) < scores[0] * self.EXIT_MARGIN
+
+    def should_exit(self) -> bool:
+        return (
+            not self._warmup
+            and self.exit_streak >= self.EXIT_STREAK
+            and self._streak_spec >= self.EXIT_CONFIRM
+        )
+
+
+class SizerStats:
+    """What one drafter's requests of a kind (greedy or sampled) share about
+    sizing a verify from the block's confidences."""
+
+    def __init__(self):
+        self.costs: dict[int, tuple[dict, dict]] = {}
+        self.sharp = 1.0
+        self.expected = 0.0
+        self.accepted = 0.0
+        self.tokens = 0.0
+        self.ms = 0.0
+
+    def table(self, context: int) -> tuple[dict, dict]:
+        """Cycle ms by depth in ``context``'s range: fixed cycles, live windows."""
+        return self.costs.setdefault(DepthStats.context_range(context), ({}, {}))
+
+
+class ConfidenceSizer:
+    """Sizes a verify from its draft block's confidences on text that drafts well.
+
+    The drafter reports, per position, how sure its candidates are before the
+    position's draw. Verifying only the rows that are likely to be accepted
+    spends more rows on a sure block and fewer on an unsure one. The depth is
+    computed on the GPU and handed to a live verify window, so the host never
+    waits for the confidences before it builds the verify.
+
+    That needs a block wider than the fixed depth verifies, and a window as
+    wide as that block, which cost more than the fixed cycle when few rows end
+    up live. Text keeps its kind over many blocks and the drafts a cycle
+    accepts tell the kinds apart, so the wide block is drafted while the
+    running mean of accepted drafts is high and the fixed cycle runs otherwise.
+    Where a live window at the fixed depth costs much more than the fixed
+    cycle itself, as on a target whose attention computes every row of a long
+    context, no acceptance pays for it and the fixed cycle stays.
+
+    A greedy verify takes the depth with the most expected tokens per ms. A
+    sampled one takes rows while the chance that a row is reached and accepted
+    covers its measured cost at the rate the request already runs at. That
+    chance is the product of the confidences up to the row, none of which
+    depends on the row's own draw, and whether a block is wide is settled
+    before it is drafted, so a sampled verify's length does not depend on the
+    tokens it would cut.
+    """
+
+    COST_RATE = 0.05
+    COST_WEIGHT = 32
+    OUTLIER_RATIO = 2.0
+    ROW_COST = 0.11
+    RATE_MEMORY = 0.99
+    SHARP_RANGE = (0.5, 1.8)
+    SHARP_RATE = 0.05
+    SHARP_PRIOR = 16.0
+    SHARP_MEMORY = 0.98
+    ACCEPTED_RATE = 0.15
+    ACCEPTED_START = 1.5
+    WIDE_FROM = 1.9
+    WIDE_UNTIL = 1.6
+    WIDE_OVERHEAD = 1.25
+    WIDE_SAMPLES = 8
+
+    def __init__(
+        self,
+        stats: SizerStats,
+        max_depth: int,
+        base_depth: int,
+        greedy: bool = False,
+        context: int = 0,
+    ):
+        self.stats = stats
+        self.greedy = bool(greedy)
+        self.context = int(context)
+        self.max_depth = max(1, int(max_depth))
+        self.base_depth = max(1, min(int(base_depth), self.max_depth))
+        self.sizes_next = False
+        self._accepted = self.ACCEPTED_START
+        self._started: tuple | None = None
+        self._block: tuple | None = None
+        self._seen: set = set()
+
+    def begin(self, earlier) -> None:
+        """Start a cycle that verifies a wide block in a live window.
+
+        ``earlier`` holds the confidences of the block the cycle before this
+        one verified the same way, or None.
+        """
+        closed = self._start(True)
+        if closed is None:
+            return
+        block, ms, was_wide = closed
+        if earlier is not None:
+            self._calibrate(self._shares(earlier), block)
+        if ms is not None and was_wide:
+            stats = self.stats
+            stats.tokens = stats.tokens * self.RATE_MEMORY + min(block) + 1
+            stats.ms = stats.ms * self.RATE_MEMORY + ms
+
+    def begin_fixed(self) -> None:
+        """Start a cycle that verifies the fixed depth without a live window."""
+        self._start(False)
+
+    def _start(self, wide: bool):
+        now = time.monotonic()
+        started, self._started = self._started, (wide, now)
+        block, self._block = self._block, None
+        if started is None or block is None:
+            return None
+        was_wide, at = started
+        return block, self._timed(was_wide, block[0], (now - at) * 1000), was_wide
+
+    def depth(self, conf):
+        """Lazy ``(1,)`` verify depth for the block with the confidences ``conf``."""
+        count = self.max_depth
+        costs = self._costs()
+        shares = mx.clip(conf[:count].astype(mx.float32), 0.0, 1.0) ** self.stats.sharp
+        reach = mx.cumprod(shares)
+        if self.greedy:
+            expected = 1.0 + mx.cumsum(reach)
+            depth = mx.argmax(expected / mx.array(costs[1:])) + 1
+        else:
+            stats = self.stats
+            rate = (
+                stats.tokens / stats.ms
+                if stats.ms > 0.0
+                else 1.0 / costs[self.base_depth]
+            )
+            floors = [0.0] + [
+                rate * max(costs[j] - costs[j - 1], 1e-3) for j in range(2, count + 1)
+            ]
+            covered = (reach >= mx.array(floors)).astype(mx.int32)
+            depth = mx.cumprod(covered).sum()
+        return depth.reshape(1).astype(mx.int32)
+
+    def note(self, verified: int, accepted: int) -> None:
+        """The cycle verified ``verified`` drafts and accepted ``accepted``."""
+        self._block = (int(verified), int(accepted))
+        self.context += 1 + int(accepted)
+        self._accepted += self.ACCEPTED_RATE * (
+            min(int(accepted), self.base_depth) - self._accepted
+        )
+        bar = self.WIDE_UNTIL if self.sizes_next else self.WIDE_FROM
+        self.sizes_next = self._accepted >= bar and self._affordable()
+
+    def _affordable(self) -> bool:
+        fixed, wide = self.stats.table(self.context)
+        known = fixed.get(self.base_depth)
+        if known is None or sum(n for _, n in wide.values()) < self.WIDE_SAMPLES:
+            return True
+        return self._costs()[self.base_depth] <= self.WIDE_OVERHEAD * known[0]
+
+    def interrupt(self) -> None:
+        """A cycle ran that was not a live window over a wide block."""
+        self._started = None
+        self._block = None
+
+    def _timed(self, wide: bool, depth: int, ms: float):
+        if (wide, depth) not in self._seen:
+            # mlx: the first verify of a depth in a request may compile kernels.
+            self._seen.add((wide, depth))
+            return None
+        table = self.stats.table(self.context)[int(wide)]
+        known = table.get(depth)
+        if known is None:
+            table[depth] = [ms, 1]
+        elif ms <= self.OUTLIER_RATIO * known[0]:
+            known[0] += max(self.COST_RATE, 1.0 / (known[1] + 1)) * (ms - known[0])
+            known[1] += 1
+        else:
+            return None
+        return ms
+
+    def _calibrate(self, shares, block) -> None:
+        stats = self.stats
+        verified, accepted = block
+        expected = self._expected(shares, verified) - 1.0
+        stats.expected = stats.expected * self.SHARP_MEMORY + expected
+        stats.accepted = stats.accepted * self.SHARP_MEMORY + min(accepted, verified)
+        ratio = (stats.accepted + self.SHARP_PRIOR) / (
+            stats.expected + self.SHARP_PRIOR
+        )
+        low, high = self.SHARP_RANGE
+        stats.sharp = min(high, max(low, stats.sharp * ratio**-self.SHARP_RATE))
+
+    def _shares(self, conf) -> list:
+        sharp = self.stats.sharp
+        return [min(1.0, max(0.0, float(p))) ** sharp for p in conf[: self.max_depth]]
+
+    def _costs(self) -> list:
+        wide = self.stats.table(self.context)[1]
+        points = [(d, c, min(n, self.COST_WEIGHT)) for d, (c, n) in wide.items()]
+        if not points:
+            return [1.0 + self.ROW_COST * (d - 1) for d in range(self.max_depth + 1)]
+        weight = sum(w for _, _, w in points)
+        mean_d = sum(d * w for d, _, w in points) / weight
+        mean_c = sum(c * w for _, c, w in points) / weight
+        spread = sum(w * (d - mean_d) ** 2 for d, _, w in points)
+        prior = self.ROW_COST * mean_c / (1.0 + self.ROW_COST * (mean_d - 1.0))
+        slope = prior
+        if spread > 0.0 and len(points) > 1:
+            slope = sum(w * (d - mean_d) * (c - mean_c) for d, c, w in points) / spread
+            slope = min(3.0 * prior, max(0.3 * prior, slope))
+        return [
+            max(1e-3, mean_c + slope * (d - mean_d)) for d in range(self.max_depth + 1)
+        ]
+
+    @staticmethod
+    def _expected(shares, depth: int) -> float:
+        total = run = 1.0
+        for share in shares[:depth]:
+            run *= share
+            total += run
+        return total

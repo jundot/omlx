@@ -166,7 +166,12 @@ class Integration:
         these they crash with init_fs_encoding errors.
         """
         env = os.environ.copy()
-        for key in ("PYTHONHOME", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE"):
+        for key in (
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "PYTHONDONTWRITEBYTECODE",
+            "PYTHONNOUSERSITE",
+        ):
             env.pop(key, None)
         return env
 

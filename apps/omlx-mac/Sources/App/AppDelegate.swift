@@ -364,6 +364,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let server = ServerProcess(
                 runtime: runtime,
                 bindAddress: config.bindAddress,
+                tlsEnabled: config.tlsEnabled,
                 port: config.port,
                 basePath: URL(fileURLWithPath: config.basePath, isDirectory: true)
             )
