@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import importlib
 import random
 import types
 
@@ -466,8 +467,8 @@ def test_mixed_quantized_batch_rolls_back_like_the_deepcopy(
 
 
 @pytest.mark.parametrize("leaves", [0, 1])
-def test_decode_pads_left_by_the_verifier_do_not_outlive_a_join(patched, leaves):
-    # The verifier stores the pads on every layer's cache; a forward that
+def test_decode_pads_left_on_a_later_layer_do_not_outlive_a_join(patched, leaves):
+    # Pads stored on a layer's cache; a forward that
     # refreshes only the first full-attention layer leaves the rest stale
     # once the rows change. A join alone raised KeyError in the per-row
     # fallback; a row leaving as another joins keeps the count and would
@@ -581,8 +582,8 @@ def test_padded_batch_matches_solo_rows_through_batch_changes(patched, seed):
 def _swapped_layer_pair(first_lengths, kept, joined, seed):
     """Two full-attention layers whose batch changed at the same count.
 
-    The second layer keeps the pads the verifier stored before the swap, the way
-    the qwen4_exp forward leaves every layer but the first.
+    The second layer keeps the pads stored before the swap, the way the
+    qwen4_exp forward leaves every layer but the first.
     """
     layers = [_bank(first_lengths, seed=seed + n) for n in range(2)]
     stale = layers[1].left_padding.tolist()
@@ -684,3 +685,103 @@ def test_mixed_quantized_batch_stays_unrealigned_past_max_tail(patched):
     exp_plain.filter([0, 1])
     assert dr.tails(exp_plain) is None
     _assert_same_rows(ref_plain, exp_plain)
+
+
+def _qwen4_language():
+    from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    return importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+
+
+def test_right_padding_finalize_does_not_leave_decode_pads_behind(patched):
+    # MLX ``+=`` keeps the array object. A finalize that added the right padding
+    # to left_padding that way would slip past the once-per-object check, so the
+    # finalize this cache runs has to bind a new array.
+    cache = _qwen4_language().BatchQSAKVCache([400, 200, 0])
+    mx.random.seed(0)
+
+    def append(length):
+        kk = mx.random.normal((3, KV_HEADS, length, D)).astype(DTYPE)
+        return cache.update_and_fetch(kk, kk)
+
+    append(700)
+    cache._qwen3_5_decode_left_padding = [400, 200, 0]
+    q = mx.random.normal((3, Q_HEADS, 1, D)).astype(DTYPE)
+    keys, values = append(1)
+    _call(q, keys, values, cache, None)
+    checked = cache.left_padding
+
+    cache.prepare(right_padding=[3, 0, 5])
+    append(6)
+    cache.finalize()
+    assert cache.left_padding is not checked
+
+    keys, values = append(1)
+    pads = cache.left_padding.tolist()
+    assert pads == [403, 200, 5]
+    got = _call(q, keys, values, cache, None)
+    want = _solo(patched.original, q, keys, values, pads)
+    assert mx.allclose(got, want, atol=3e-2, rtol=3e-2).item()
+
+
+@pytest.mark.parametrize("leaves", [0, 1])
+def test_qwen4_pads_left_by_a_realigning_layer_do_not_outlive_a_join(patched, leaves):
+    """The path that stores pads past the first layer, with no hand-set state.
+
+    Below the QSA block budget a decode step over ragged tails realigns inside
+    each full-attention layer and rebuilds that layer's mask there.
+    """
+    from test_mlx_vlm_qwen4_exp_compat import _tiny_config
+
+    language = _qwen4_language()
+    config = _tiny_config("qwen_sparse_attention")
+    text = config.text_config
+    text.num_hidden_layers = 3
+    text.layer_types = ["linear_attention"] + ["qwen_sparse_attention"] * 2
+    text.ple_layer_ids = []
+    text.indexer_budget = 4096
+    mx.random.seed(0)
+    model = language.LanguageModel(text, config)
+    mx.eval(model.parameters())
+    rng = random.Random(5)
+
+    def tokens(rows, length):
+        return [[rng.randrange(2, 64) for _ in range(length)] for _ in range(rows)]
+
+    def batch_of(prompts):
+        rows = []
+        for prompt in prompts:
+            cache = model.make_cache()
+            mx.eval(model(mx.array([prompt]), cache=cache).logits)
+            rows.append(cache)
+        return [type(layer[0]).merge(list(layer)) for layer in zip(*rows)]
+
+    def run(block, **kwargs):
+        out = model(mx.array(block), cache=batch, **kwargs)
+        mx.eval(out.logits)
+        return out
+
+    histories = [tokens(1, n)[0] for n in (21, 14, 17)]
+    batch = batch_of(histories)
+    block, accepted = tokens(3, 3), [2, 0, 1]
+    out = run(block, return_hidden=True)
+    model.rollback_speculative_cache(batch, out.gdn_states, accepted, 3)
+    histories = [h + b[: a + 1] for h, b, a in zip(histories, block, accepted)]
+    step = tokens(3, 1)
+    run(step)
+    histories = [h + t for h, t in zip(histories, step)]
+    assert batch[2]._qwen3_5_decode_left_padding == batch[2].left_padding.tolist()
+
+    if leaves:
+        for cache in batch:
+            cache.filter([0, 2])
+        del histories[1]
+    histories.append(tokens(1, 12)[0])
+    for cache, extra in zip(batch, batch_of(histories[-1:])):
+        cache.extend(extra)
+    step = tokens(len(histories), 1)
+    got = run(step).logits
+    for row, (history, token) in enumerate(zip(histories, step)):
+        want = model(mx.array([history + token]), cache=model.make_cache()).logits
+        assert mx.allclose(got[row, -1], want[0, -1], atol=1e-4, rtol=1e-4).item(), row

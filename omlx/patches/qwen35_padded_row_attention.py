@@ -205,13 +205,16 @@ def _per_row(original, queries, keys, values, pads, scale, tails=None):
 def _drop_stale_decode_pads(cache) -> None:
     """Forget decode pads that no longer describe the cache's rows.
 
-    mlx-vlm's verifier stores the pads on every layer's cache, but the qwen4_exp
-    forward only refreshes them on the first full-attention layer. After a row
-    joins or leaves, the other layers still carry the old list. A row that
-    joins as another leaves keeps the count, so only the values tell.
+    A qwen4_exp layer that realigns ragged tails rebuilds its own mask, which
+    stores the pads on that layer's cache, but the forward only refreshes them
+    on the first full-attention layer. After a row joins or leaves, the other
+    layers still carry the old list. A row that joins as another leaves keeps
+    the count, so only the values tell.
 
-    Every join, leave and realignment rebinds ``left_padding``, so the pads are
-    compared once per ``left_padding`` object, not once per layer and step.
+    Join, leave, realignment and ``finalize`` (the capacity-ladder one, which
+    replaces the stock ``+=``) rebind ``left_padding`` on these caches, so the
+    pads are compared once per object, not once per layer and step. Quantized
+    batch caches still pad in place; no qwen4_exp layer of that kind stores pads.
     """
     pads = getattr(cache, _PADS_ATTR, None)
     if pads is None:
