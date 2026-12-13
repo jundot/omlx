@@ -717,6 +717,25 @@ class BatchedEngine(BaseEngine):
                             "qwen35_ane_prefill_cpu_shared_resource",
                             True,
                         ),
+                        causal_pipeline=bool(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_causal_pipeline",
+                                False,
+                            )
+                        ),
+                        attn_mlp_fraction=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_attn_mlp_fraction",
+                            None,
+                        ),
+                        attn_q_gate=bool(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_attn_q_gate",
+                                False,
+                            )
+                        ),
                     )
 
                 ane_count = await loop.run_in_executor(
@@ -801,6 +820,9 @@ class BatchedEngine(BaseEngine):
             configure_qwen35_ane_prefill_scheduler(
                 scheduler,
                 ane_prefill_sequence_length,
+                causal_pipeline=bool(
+                    getattr(self._model, "_omlx_ane_causal_pipeline", False)
+                ),
             )
         if self._model_settings is not None:
             tq_enabled = getattr(self._model_settings, "turboquant_kv_enabled", False)

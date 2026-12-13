@@ -3671,9 +3671,37 @@ class Scheduler:
             )
             self.config.paged_cache_block_size = block_size
 
+    def _detect_qwen35_ane_causal_prefill_floor(self) -> int:
+        """Return 2 * sequence_length when Qwen ANE causal 2-chunk pipelining is active."""
+        for candidate in (
+            self.model,
+            getattr(self.model, "_vlm_model", None),
+            getattr(self.model, "_language_model", None),
+            getattr(self.model, "language_model", None),
+        ):
+            if candidate is None or not getattr(
+                candidate, "_omlx_ane_causal_pipeline", False
+            ):
+                continue
+            seq_len = int(
+                getattr(candidate, "_omlx_ane_causal_pipeline_sequence_length", 0) or 0
+            )
+            if seq_len <= 0:
+                cfg = getattr(candidate, "_omlx_ane_causal_pipeline_config", None)
+                if cfg is None:
+                    inner = getattr(candidate, "model", None)
+                    cfg = getattr(inner, "_omlx_ane_causal_pipeline_config", None)
+                seq_len = int(getattr(cfg, "sequence_length", 0) or 0)
+            if seq_len > 0:
+                return 2 * seq_len
+        return 0
+
     def _detect_qwen35_prefill_floor(self) -> int:
         """Return the wide-prefill floor for Qwen/GLM hybrid architectures."""
         try:
+            causal_floor = self._detect_qwen35_ane_causal_prefill_floor()
+            if causal_floor > 0:
+                return causal_floor
             model_type = str(getattr(self.model, "model_type", "") or "")
             if not model_type:
                 model_type = str(

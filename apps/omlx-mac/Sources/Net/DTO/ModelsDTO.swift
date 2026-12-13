@@ -180,6 +180,9 @@ struct ModelSettingsDTO: Codable, Equatable, Sendable {
     let qwen35AnePrefillTailPaddingMinTokens: Int?
     let qwen35AnePrefillFraction: Double?
     let qwen35AnePrefillFusedDown: Bool?
+    var qwen35AnePrefillCausalPipeline: Bool? = nil
+    var qwen35AnePrefillAttnMlpFraction: Double? = nil
+    var qwen35AnePrefillAttnQGate: Bool? = nil
     let qwen35AnePrefillMaxLayers: Int?
     let qwen35AnePrefillDualAne: Bool?
     let qwen35AnePrefillGdn: Bool?
@@ -270,6 +273,9 @@ struct ModelSettingsPatch: Encodable, Equatable, Sendable {
     var qwen35AnePrefillTailPaddingMinTokens: Int? = nil
     var qwen35AnePrefillFraction: Double? = nil
     var qwen35AnePrefillFusedDown: Bool? = nil
+    var qwen35AnePrefillCausalPipeline: Bool? = nil
+    var qwen35AnePrefillAttnMlpFraction: Double? = nil
+    var qwen35AnePrefillAttnQGate: Bool? = nil
     var qwen35AnePrefillMaxLayers: Int? = nil
     var qwen35AnePrefillDualAne: Bool? = nil
     var qwen35AnePrefillGdn: Bool? = nil

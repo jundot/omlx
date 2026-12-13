@@ -269,6 +269,7 @@ struct ANETuningStartRequest: Encodable, Sendable {
     let allowAneGdn: Bool
     let allowCpuGdn: Bool
     let allowCpuSharedResource: Bool
+    var allowCausalPipeline: Bool = true
 }
 
 struct ANETuningStartResponse: Codable, Sendable {
@@ -290,6 +291,9 @@ struct ANETuningCandidateDTO: Codable, Equatable, Identifiable, Sendable {
     let cpuDownFraction: Double?
     let cpuGdnFraction: Double?
     let fusedDown: Bool?
+    var causalPipeline: Bool? = nil
+    var attnMlpFraction: Double? = nil
+    var attnQGate: Bool? = nil
     let state: String?
     let processingTps: Double?
     let latencyMs: Double?
@@ -312,6 +316,9 @@ struct ANETuningRecommendationDTO: Codable, Equatable, Sendable {
     let cpuDownFraction: Double?
     let cpuGdnFraction: Double?
     let fusedDown: Bool?
+    var causalPipeline: Bool? = nil
+    var attnMlpFraction: Double? = nil
+    var attnQGate: Bool? = nil
     let cpuThreads: Int?
     let cpuSharedResource: Bool?
     // Null when the tuner returned a verdict without measuring, e.g. the

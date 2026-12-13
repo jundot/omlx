@@ -40,7 +40,7 @@ def test_dual_ane_ticket_acquisition_rolls_back_the_first_ticket():
     helper = helper.split("bool ane_available()", 1)[0]
 
     assert "first->cancel_ticket(first_ticket);" in helper
-    assert source.count("begin_ane_ticket_pair(") == 3
+    assert source.count("begin_ane_ticket_pair(") == 4
 
 
 def test_ane_dispatch_guard_transfers_each_ticket_after_thread_spawn():
@@ -91,10 +91,10 @@ def test_hybrid_merge_waits_for_gpu_suffix_completion():
         assert block.index(ane_wait) < block.rindex(
             "[qmm_buffer waitUntilCompleted];"
         )
-        assert block.rindex("[qmm_buffer waitUntilCompleted];") < block.index(
+        assert block.rindex("[qmm_buffer waitUntilCompleted];") < block.rindex(
             "auto merge ="
         )
-        assert block.rindex("[qmm_buffer release];") < block.index("auto merge =")
+        assert block.rindex("[qmm_buffer release];") < block.rindex("auto merge =")
 
 
 @pytest.fixture(autouse=True)
@@ -2554,6 +2554,8 @@ def test_prefill_status_reports_configured_layers():
         "shed": False,
         "mlp_layers": 12,
         "gdn_layers": 4,
+        "qgate_layers": 0,
+        "causal_pipeline": False,
         "dual_ane_layers": 8,
         "resident_programs": 24,
         "tail_padding_min_tokens": 0,
@@ -3516,3 +3518,284 @@ def test_tuner_floor_delegates_to_the_patch_rule():
     assert ane_tuning._min_viable_gdn_fraction(
         patch, gdn, 128
     ) == patch._min_viable_gdn_fraction(gdn, 128)
+
+
+def test_configure_scheduler_raises_floor_for_causal_pipeline():
+    scheduler = SimpleNamespace(
+        config=SimpleNamespace(prefill_step_size=2048, paged_cache_block_size=4096),
+        _qwen35_prefill_floor=0,
+        block_aware_cache=None,
+    )
+    ok = ane_patch.configure_qwen35_ane_prefill_scheduler(
+        scheduler, 2048, causal_pipeline=True
+    )
+    assert ok is True
+    assert scheduler._qwen35_prefill_floor == 4096
+
+
+def test_bank_split_ladder_proactively_caps_oversized_initial_bank(monkeypatch):
+    monkeypatch.setattr(ane_patch, "_ane_bank_memory_headroom_ok", lambda: True)
+    seen_spans: list[tuple[int, int]] = []
+
+    def compile_span(start: int, stop: int):
+        seen_spans.append((start, stop))
+        count = stop - start
+        return [object()] * count, [object()] * count
+
+    # 20 GiB total fp32 source bytes exceeds the 12 GiB initial cap -> 2 balanced banks.
+    source_bytes = [1 << 30] * 20
+    result = ane_patch._bank_split_ladder(source_bytes, compile_span)
+    assert result is not None
+    models0, models1, program_count = result
+    assert len(models0) == 20 and len(models1) == 20
+    assert len(seen_spans) == 2
+    assert program_count == 4
+
+
+def test_prepare_attn_q_gate_splits_interleaved_query_and_gate():
+    class _FakeAttn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.num_attention_heads = 4
+            self.head_dim = 64
+            self.q_proj = nn.QuantizedLinear(
+                256, 4 * 2 * 64, bias=False, group_size=128, bits=4
+            )
+            self.k_proj = nn.QuantizedLinear(
+                256, 256, bias=False, group_size=128, bits=4
+            )
+            self.v_proj = nn.QuantizedLinear(
+                256, 256, bias=False, group_size=128, bits=4
+            )
+            self.o_proj = nn.QuantizedLinear(
+                256, 256, bias=False, group_size=128, bits=4
+            )
+
+    attn = _FakeAttn()
+    attn.q_proj.scales = attn.q_proj.scales.astype(mx.bfloat16)
+    attn.q_proj.biases = attn.q_proj.biases.astype(mx.bfloat16)
+    mx.eval(attn.parameters())
+    assert ane_patch._eligible_attn_q_gate(attn) is True
+
+    cfg = ane_patch._AnePrefillConfig(
+        sequence_length=2048, fraction=0.85, variant=8, dual_ane=True, attn_q_gate=True
+    )
+    prepared = ane_patch._prepare_attn_q_gate_for_bank(attn, cfg)
+    assert prepared is not None
+    state, dense0, dense1 = prepared
+    assert state.gate_outputs == 256
+    assert dense0.shape == (128, 256)
+    assert dense1.shape == (128, 256)
+    assert state.q_weight.shape[0] == 256
+
+    # Verify extracted q_only + dense gate exactly reconstruct full q_proj.
+    x = mx.random.normal((1, 4, 256)).astype(attn.q_proj.scales.dtype)
+    full = attn.q_proj(x).reshape(1, 4, 4, 2, 64)
+    q_ref = full[:, :, :, 0, :].reshape(1, 4, 256)
+    g_ref = full[:, :, :, 1, :].reshape(1, 4, 256)
+    q_got = mx.quantized_matmul(
+        x,
+        state.q_weight,
+        scales=state.q_scales,
+        biases=state.q_biases,
+        transpose=True,
+        group_size=state.group_size,
+        bits=state.bits,
+    )
+    g_got = mx.matmul(
+        x.astype(mx.float32),
+        mx.concatenate([dense0, dense1], axis=0).T,
+    ).astype(x.dtype)
+    mx.eval(q_ref, g_ref, q_got, g_got)
+    assert mx.max(mx.abs(q_ref - q_got)).item() == 0.0
+    assert mx.max(mx.abs(g_ref.astype(mx.float32) - g_got.astype(mx.float32))).item() < 1e-2
+
+
+@pytest.mark.skipif(
+    not (fast.ane_available() and fast.ane_fw_events_available()),
+    reason="Live ANE firmware shared events unavailable",
+)
+def test_live_dual_ane_shared_input_and_causal_pipeline():
+    import numpy as np
+    from mlx_lm.models.qwen3_5 import TextModel, TextModelArgs
+
+    mx.random.seed(7)
+    args = TextModelArgs(
+        model_type="qwen3_5",
+        vocab_size=256,
+        hidden_size=512,
+        intermediate_size=1024,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        rms_norm_eps=1e-6,
+        linear_num_key_heads=4,
+        linear_key_head_dim=64,
+        linear_num_value_heads=8,
+        linear_value_head_dim=64,
+        linear_conv_kernel_dim=4,
+        full_attention_interval=4,
+        num_experts=0,
+    )
+    model = TextModel(args)
+    for _, mod in model.named_modules():
+        if isinstance(mod, nn.Linear):
+            o, i = mod.weight.shape
+            mod.weight = (mx.random.normal((o, i)) * (0.5 / np.sqrt(i))).astype(mx.bfloat16)
+        elif isinstance(mod, nn.Conv1d):
+            mod.weight = (mx.random.normal(mod.weight.shape) * 0.25).astype(mx.bfloat16)
+        elif isinstance(mod, nn.RMSNorm):
+            mod.weight = mx.ones(mod.weight.shape, dtype=mx.bfloat16)
+        elif isinstance(mod, nn.Embedding):
+            mod.weight = (mx.random.normal(mod.weight.shape) * 0.05).astype(mx.bfloat16)
+    for layer in model.layers:
+        if layer.is_linear:
+            layer.linear_attn.norm.weight = mx.ones(
+                layer.linear_attn.norm.weight.shape, dtype=mx.bfloat16
+            )
+            layer.linear_attn.dt_bias = mx.zeros(
+                layer.linear_attn.dt_bias.shape, dtype=mx.bfloat16
+            )
+            layer.linear_attn.A_log = mx.log(
+                mx.random.uniform(0.5, 4.0, shape=layer.linear_attn.A_log.shape)
+            ).astype(mx.float32)
+    nn.quantize(model.model, group_size=128, bits=4)
+    model.eval()
+    mx.eval(model.parameters())
+
+    tokens = mx.random.randint(0, 256, (1, 2048))
+    c_gpu = model.make_cache()
+    h_gpu = model.model(tokens, cache=c_gpu)
+    mx.eval(h_gpu)
+
+    count = ane_patch.enable_qwen35_ane_prefill(
+        model,
+        sequence_length=1024,
+        fraction=0.75,
+        gdn=True,
+        gdn_fraction=0.50,
+        dual_ane=True,
+        causal_pipeline=True,
+        attn_mlp_fraction=1.0,
+        attn_q_gate=True,
+    )
+    assert count == 4
+    status = ane_patch.qwen35_ane_prefill_status(model)
+    assert status["causal_pipeline"] is True
+    assert status["qgate_layers"] == 1
+    assert model.layers[0].mlp._omlx_ane_prefill_state.model.shares_input_with(
+        model.layers[0].mlp._omlx_ane_prefill_state.model1
+    )
+
+    c_ane = model.make_cache()
+    h_ane = model.model(tokens, cache=c_ane)
+    mx.eval(h_ane)
+    mx.synchronize()
+
+    a = np.asarray(h_gpu.astype(mx.float32)).reshape(-1)
+    b = np.asarray(h_ane.astype(mx.float32)).reshape(-1)
+    cos = float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
+    assert cos > 0.99
+    assert c_ane[3].offset == 2048
+
+    released, _ = ane_patch.release_qwen35_ane_prefill(model)
+    assert released == 8
+    assert ane_patch.qwen35_ane_prefill_status(model)["causal_pipeline"] is False
+
+
+def test_enable_qwen35_ane_prefill_prioritizes_backbone_over_mtp_head(monkeypatch):
+    """MTP head MLPs visited earlier by model.modules() must not steal backbone slots."""
+    mtp_mlp = SimpleNamespace(gate_proj=object(), up_proj=object(), down_proj=object())
+    backbone_mlps = [
+        SimpleNamespace(gate_proj=object(), up_proj=object(), down_proj=object())
+        for _ in range(4)
+    ]
+    layers = [SimpleNamespace(is_linear=(i < 3), mlp=m) for i, m in enumerate(backbone_mlps)]
+    text_model = SimpleNamespace(layers=layers, norm=object(), embed_tokens=object())
+
+    class FakeModel:
+        def modules(self):
+            # Mirror mlx.nn.Module LIFO traversal where mtp.layers[0].mlp is
+            # yielded before the backbone text_model.layers[0..N-1].
+            return [self, mtp_mlp, text_model, *backbone_mlps]
+
+    captured_candidates = []
+
+    monkeypatch.setattr(fast, "ane_available", lambda: True)
+    monkeypatch.setattr(ane_patch, "install_qwen35_ane_prefill_dispatch", lambda: True)
+    monkeypatch.setattr(ane_patch, "_eligible_pair", lambda m: True)
+
+    def _fake_enable_dual(model, mlp_candidates, config, **kwargs):
+        captured_candidates.extend(mlp_candidates)
+        return (len(mlp_candidates), 0, len(mlp_candidates), 2)
+
+    monkeypatch.setattr(ane_patch, "_enable_dual_procedure_banks", _fake_enable_dual)
+
+    count = ane_patch.enable_qwen35_ane_prefill(
+        FakeModel(),
+        sequence_length=2048,
+        fraction=0.96,
+        max_layers=4,
+        gdn=False,
+        dual_ane=True,
+    )
+    assert count == 4
+    assert captured_candidates == backbone_mlps
+    assert mtp_mlp not in captured_candidates
+
+
+def test_wrap_text_model_class_preserves_mtp_marker_and_prenorm(monkeypatch):
+    """Wrapping an MTP-patched Qwen3_5TextModel keeps its marker and pre-norm contract."""
+
+    class Qwen3_5TextModel:
+        def __init__(self):
+            self.layers = [
+                SimpleNamespace(is_linear=True),
+                SimpleNamespace(is_linear=False),
+            ]
+            self.fa_idx = 1
+            self.ssm_idx = 0
+            self.embed_tokens = lambda x: mx.ones((1, int(x.shape[1]), 4), dtype=mx.bfloat16)
+            self.norm = lambda h: h * 2.0
+            self._omlx_ane_causal_pipeline_config = ane_patch._AneCausalPipelineConfig(
+                sequence_length=4, variant=8, attn_q_gate=False
+            )
+
+        def __call__(
+            self,
+            inputs,
+            cache=None,
+            input_embeddings=None,
+            n_confirmed=0,
+            capture_layer_ids=None,
+            capture_sink=None,
+        ):
+            return mx.full((1, int(inputs.shape[1]), 4), -1.0, dtype=mx.bfloat16)
+
+    Qwen3_5TextModel.__call__._omlx_mtp_call_marker = True
+
+    monkeypatch.setattr(
+        ane_patch, "_causal_pipeline_layers_ready", lambda layers, dtype, seq: True
+    )
+    monkeypatch.setattr(
+        ane_patch,
+        "run_qwen35_causal_pipeline_layers",
+        lambda layers, h, cache, **kw: mx.full(h.shape, 3.0, dtype=h.dtype),
+    )
+
+    ane_patch._wrap_text_model_class(Qwen3_5TextModel)
+    assert getattr(Qwen3_5TextModel.__call__, "_omlx_ane_causal_call_marker", False) is True
+    assert getattr(Qwen3_5TextModel.__call__, "_omlx_mtp_call_marker", False) is True
+
+    inst = Qwen3_5TextModel()
+    tokens = mx.zeros((1, 8), dtype=mx.int32)
+    # Normal causal prefill returns pre-norm (3.0, NOT 6.0 from self.norm).
+    out = inst(tokens)
+    assert float(out[0, 0, 0].item()) == 3.0
+
+    # Verify / capture calls with n_confirmed or capture_sink fall back to original (-1.0).
+    out_verify = inst(tokens, n_confirmed=2)
+    assert float(out_verify[0, 0, 0].item()) == -1.0
+    out_capture = inst(tokens, capture_sink=[])
+    assert float(out_capture[0, 0, 0].item()) == -1.0
