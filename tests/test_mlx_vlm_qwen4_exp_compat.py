@@ -165,6 +165,43 @@ def test_segment_chat_keeps_encoder_ids_and_rejects_partial():
         processor.apply_chat_template(messages, continue_final_message=True)
 
 
+def test_segment_chat_continues_decision_prefix_after_image():
+    class DecisionTokenizer(_SegmentTokenizer):
+        def apply_chat_template(self, messages, tokenize=False, **kwargs):
+            if messages == [user] and kwargs.get("add_generation_prompt"):
+                return [7, 1000, 8] if tokenize else "image <|im_end|> assistant "
+            return super().apply_chat_template(messages, tokenize, **kwargs)
+
+        def tokenize_segment(self, text, *, allow_special=False):
+            return [99] if allow_special else list(text.encode())
+
+    processor = SimpleNamespace(tokenizer=DecisionTokenizer())
+    install_segment_chat(processor)
+    user = vlm_prompt_utils.get_message_json(
+        "qwen4_moe", "inspect", "user", num_images=1, skip_image_token=False
+    )
+    kwargs = dict(
+        continue_final_message=True, add_generation_prompt=False, enable_thinking=False
+    )
+    for prefix in ("Answer:", " <|im_end|> "):
+        messages = [user, {"role": "assistant", "content": prefix}]
+        prompt = processor.apply_chat_template(messages, **kwargs)
+        expected = [7, 1000, 8, *prefix.encode()]
+        assert str(prompt) == "image <|im_end|> assistant " + prefix
+        assert prompt.token_ids == tuple(expected)
+        ids = processor.apply_chat_template(messages, tokenize=True, **kwargs)
+        assert ids == expected
+
+    for unsupported in (
+        {"content": [{"type": "image"}]},
+        {"tool_calls": [{"type": "function"}]},
+        {"reasoning_content": "unfinished"},
+    ):
+        final = {"role": "assistant", "content": "Answer:", **unsupported}
+        with pytest.raises(InvalidRequestError):
+            processor.apply_chat_template([user, final], **kwargs)
+
+
 def test_segment_chat_takes_ids_from_a_compat_tokenizer():
     vocab = {"<|im_start|>": 0, "<|im_end|>": 1, "user": 2, "assistant": 3, "hi": 4}
     backend = Tokenizer(models.WordLevel({**vocab, "[UNK]": 5}, unk_token="[UNK]"))
