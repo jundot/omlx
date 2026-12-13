@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import weakref
+from collections.abc import Sequence
 from pathlib import Path
 
 import mlx.core as mx
@@ -103,13 +104,17 @@ def _post_with_eager_moe(layer):
 
 
 def apply_inkling2_moe_expert_offload(
-    model, model_dir: Path, resident_fraction: float = 0.25
+    model,
+    model_dir: Path,
+    resident_fraction: float = 0.25,
+    *,
+    mirrors: Sequence[str | Path] = (),
 ) -> int:
     """Wrap every Inkling 2 layer's routed experts; returns the number wrapped."""
     layers = [m for m in model.modules() if isinstance(m, Inkling2Layer)]
     if not layers:
         return 0
-    store = CheckpointExpertStore(model_dir)
+    store = CheckpointExpertStore(model_dir, mirrors)
     minimum = _minimum_experts(model_dir)
     total_bytes = resident_bytes = 0
     for layer in layers:
