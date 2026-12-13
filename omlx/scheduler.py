@@ -12888,17 +12888,23 @@ class Scheduler:
         """Ask the inference thread to store and requeue every live request.
 
         Called by ProcessMemoryEnforcer on the asyncio thread in place of an
-        abort-all at hard pressure. Returns how many requests will be
-        requeued, or 0 when they cannot all be kept, in which case the caller
-        aborts as before. Only flags and GIL-atomic reads happen here.
+        abort-all at hard pressure. Returns how many requests are kept: the
+        live ones it will requeue, or the waiting ones when none has left the
+        queue. 0 means they cannot all be kept and the caller aborts as
+        before. Only flags and GIL-atomic reads happen here.
         """
         if self._pending_memory_requeue:
             return len(self.running) + len(self.prefilling)
-        if not self._memory_requeue_storage_ready():
-            return 0
         try:
             live = [*self.running.values(), *self.prefilling]
+            unfinished = [r for r in self.requests.values() if not r.is_finished()]
+            queued = {r.request_id for r in self.waiting}
         except RuntimeError:  # The inference thread changed a queue mid-read.
+            return 0
+        # A request being admitted is in no queue, so it is found by exclusion.
+        if queued and all(r.request_id in queued for r in unfinished):
+            return len(queued)
+        if not self._memory_requeue_storage_ready():
             return 0
         # A lone request is re-admitted at once and needs the same memory.
         if len(live) < 2 or any(self._memory_requeue_blocker(r) for r in live):
