@@ -2264,10 +2264,7 @@ class EnginePool:
         model_settings: object | None,
         engine_type: str | None = None,
     ) -> tuple[SplashTarget | None, str]:
-        """Whether Splash can serve ``model_id``, and with what; else why not.
-
-        ``engine_type`` checks a type change the caller has not applied yet.
-        """
+        """Whether Splash can serve ``model_id``, and with what; else why not."""
         entry = self._entries.get(model_id)
         if entry is None:
             return None, f"Model '{model_id}' not found"

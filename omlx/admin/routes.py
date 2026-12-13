@@ -3197,8 +3197,6 @@ async def update_model_settings(
             status_code=400,
             detail="vlm_mtp_enabled and KV cache compression cannot both be enabled.",
         )
-    # A type override is checked on this copy and reaches the pool entry only
-    # when the settings are saved, so a rejected update leaves the entry as is.
     staged = copy.copy(entry)
     prev_engine_type = entry.engine_type  # Track for requires_reload check
     prev_load_signature = engine_pool._engine_runtime_signature(
@@ -3821,8 +3819,9 @@ async def update_model_settings(
 
     # Persist settings
     settings_manager.set_settings(model_id, current_settings)
-    entry.model_type = staged.model_type
-    entry.engine_type = staged.engine_type
+    if "model_type_override" in sent:
+        entry.model_type = staged.model_type
+        entry.engine_type = staged.engine_type
     _release_unused_helper(settings_manager, dropped_helper)
     helper_fields = {"prefill_helper_node_id", "prefill_helper_layers"}
     if not _oq_a8_kernels_available():
