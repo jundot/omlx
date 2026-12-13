@@ -1355,6 +1355,7 @@ _MTP_WEIGHT_PREFIXES = (
     "language_model.mtp.",
     "model.mtp.",
     "model.language_model.mtp.",
+    "language_model.model.mtp.",
     "model.dfly_layers.",
     "language_model.dfly.",
 )
