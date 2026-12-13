@@ -999,7 +999,6 @@ def test_lora_adapter_conflicts_raise_and_profile_merges_drop_them(tmp_path):
 
 
 def test_lora_adapter_runs_on_splash_but_not_on_other_external_engines():
-    """Splash applies the adapter itself; other external engines would skip it."""
     splash = {"lora_adapter": "/a", "external_engine": "splash"}
     assert lora_adapter_conflict(splash) is None
     assert resolve_lora_conflicts(splash) == (splash, [])

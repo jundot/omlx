@@ -1341,16 +1341,6 @@ class TestRequestTranslation:
 
         assert ("--strict-thinking" in engine._serve_command(9000)) == sent
 
-    @pytest.mark.parametrize("adapter", ["/models/ko-lora", None])
-    def test_serve_command_lora_adapter(self, tmp_path, adapter):
-        command = _engine(
-            tmp_path, version="1.8.1", lora_adapter=adapter
-        )._serve_command(9000)
-
-        assert ("--lora" in command) == bool(adapter)
-        if adapter:
-            assert command[command.index("--lora") + 1] == adapter
-
     def test_serve_command_leaves_unset_limits_to_splash(self, tmp_path):
         command = _engine(tmp_path)._serve_command(9000)
 
@@ -2080,7 +2070,8 @@ class TestEnginePool:
 
         engine = pool._external_engine_for(entry, settings, "vlm")
 
-        assert engine._options.lora_adapter == "/a"
+        command = engine._serve_command(9000)
+        assert command[command.index("--lora") + 1] == "/a"
 
     def test_lora_adapter_needs_a_splash_that_applies_it(
         self, tmp_path, launchers, global_settings

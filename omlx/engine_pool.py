@@ -2494,7 +2494,6 @@ class EnginePool:
         )
         lora_adapter = getattr(model_settings, "lora_adapter", None)
         if lora_adapter and not target.binary.accepts_lora:
-            # Serving without it would silently change the model's answers.
             raise ValueError(
                 f"The LoRA adapter of {entry.model_id} needs Splash 1.8.1 or "
                 f"later (installed: {target.binary.version})"

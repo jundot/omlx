@@ -73,12 +73,10 @@ _LORA_CONFLICTS = (
 
 
 def _lora_conflicts(settings: dict) -> list[tuple[str, str]]:
-    """The enabled settings, as (key, label), that cannot run with an adapter."""
     return [
         (key, label)
         for key, label in _LORA_CONFLICTS
         if settings.get(key)
-        # Splash applies the adapter itself (--lora).
         and (key, settings[key]) != ("external_engine", "splash")
     ]
 
