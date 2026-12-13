@@ -546,7 +546,7 @@
             hfRecommendedLoading: false,
             hfRecommendedTab: 'trending',
             // Downloader repo filter: 'mlx', 'gguf' or 'all'.
-            hfModelFormat: ['mlx', 'gguf', 'all'].includes(localStorage.getItem('hfModelFormat'))
+            hfModelFormat: ['mlx', 'gguf', 'oqh', 'all'].includes(localStorage.getItem('hfModelFormat'))
                 ? localStorage.getItem('hfModelFormat') : 'mlx',
 
             // Pagination state
