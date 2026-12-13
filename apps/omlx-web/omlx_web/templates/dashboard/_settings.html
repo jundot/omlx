@@ -593,7 +593,7 @@
                                     <div>
                                         <div class="flex items-center gap-2">
                                             <label class="text-sm text-neutral-700">{{ t('settings.resource.prefill_memory_guard') }}</label>
-                                            <span class="badge bg-amber-50 text-amber-700 border-amber-200">{{ t('settings.resource.restart_badge') }}</span>
+                                            <span class="badge bg-amber-50 text-amber-700 border-amber-200">{{ t('settings.global.restart_badge') }}</span>
                                         </div>
                                         <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.resource.prefill_memory_guard_description') }}</p>
                                         <p class="text-xs text-neutral-500 mt-1"
@@ -734,7 +734,7 @@
                                             <!-- Applied live, except to distributed (cluster) engines -->
                                             <span x-show="globalSettings.server.distributed_inference_active" x-cloak
                                                   class="badge bg-amber-50 text-amber-700 border-amber-200">
-                                                {{ t('settings.resource.restart_badge') }}
+                                                {{ t('settings.global.restart_badge') }}
                                             </span>
                                         </div>
                                         <p class="text-xs text-neutral-400 mt-0.5">{{ t('settings.resource.max_concurrent_requests_hint') }}</p>
@@ -1001,7 +1001,7 @@
                                     </button>
                                 </div>
                                 <span class="badge bg-amber-50 text-amber-700 border-amber-200">
-                                    {{ t('settings.mcp.restart_badge') }}
+                                    {{ t('settings.global.restart_badge') }}
                                 </span>
                             </div>
                             <div class="divide-y divide-neutral-100">
@@ -1131,7 +1131,7 @@
                                 </div>
                                 <div class="flex items-center gap-2">
                                     <span class="badge bg-amber-50 text-amber-700 border-amber-200">
-                                        {{ t('settings.advanced.restart_badge') }}
+                                        {{ t('settings.global.restart_badge') }}
                                     </span>
                                     <i data-lucide="chevron-down" class="w-4 h-4 text-neutral-400 transition-transform duration-200"
                                        :class="advancedOpen && 'rotate-180'"></i>
