@@ -9102,7 +9102,7 @@ def _flint_config(window=513):
     )
 
 
-def _flint_checkpoint(path, window=513):
+def _flint_checkpoint(path, window=513, *, args=None):
     """Save a BF16 Flint checkpoint in the original one-tensor-per-expert layout."""
     from dataclasses import asdict
 
@@ -9114,7 +9114,8 @@ def _flint_checkpoint(path, window=513):
     from transformers import PreTrainedTokenizerFast
 
     mx.random.seed(17)
-    args = _flint_config(window)
+    if args is None:
+        args = _flint_config(window)
     model = Model(args)
     model.set_dtype(mx.bfloat16)
     weights = {}
