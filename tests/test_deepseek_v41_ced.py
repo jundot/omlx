@@ -397,18 +397,21 @@ def test_packed_prefill_packs_moe_above_min_row_tokens_and_requires_skip_logits(
     monkeypatch, trellis
 ):
     if trellis:
-        language_model = build_fused_decode_model(fmt="trellis", ced_prefill=False)
+        language_model = build_fused_decode_model(
+            fmt="trellis", ced_prefill=False, max_seq_len=128
+        )
         model = Model(language_model._config)
         model.language_model = language_model
+        # Trellis uses decode kernels for calls of up to 64 tokens.
+        len_a, len_b = 68, 72
     else:
         model = make_model(ced_prefill=False)
+        len_a, len_b = 36, 40
     adapter = VLMModelAdapter(model)
     assert install_packed_prefill(adapter)
 
-    # tiny_ced has 8 routed / 2 active experts -> exact_min = 32; rows of 36 and 40
-    # exercise the packed MoE branch with per-row Gate.
-    seq_a = [3 + (i * 7) % 50 for i in range(36)]
-    seq_b = [5 + (i * 11) % 50 for i in range(40)]
+    seq_a = [3 + (i * 7) % 50 for i in range(len_a)]
+    seq_b = [5 + (i * 11) % 50 for i in range(len_b)]
     ref_a, ref_b = adapter.make_cache(), adapter.make_cache()
     adapter._omlx_prefill(mx.array([seq_a], dtype=mx.int32), cache=ref_a, skip_lm_head=True)
     adapter._omlx_prefill(mx.array([seq_b], dtype=mx.int32), cache=ref_b, skip_lm_head=True)
@@ -431,7 +434,7 @@ def test_packed_prefill_packs_moe_above_min_row_tokens_and_requires_skip_logits(
         ],
     )
     mx.eval([x.state for x in ca_a], [x.state for x in ca_b])
-    assert seen_moe_widths == [(76, True)] * model.config.n_layers
+    assert seen_moe_widths == [(len_a + len_b, True)] * model.config.n_layers
     for actual, expected in ((ca_a, ref_a), (ca_b, ref_b)):
         for a, b in zip(actual, expected):
             for x, y in zip(a.cache, b.cache):
