@@ -21,6 +21,7 @@ import numpy as np
 import pytest
 
 from omlx.oqh import trellis
+from omlx.patches import live_rows
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches.qwen35_yarn import apply_qwen35_yarn_patch
 from tests.test_qwen4_hc_fused import _trellis_linear
@@ -512,3 +513,22 @@ def test_decode_prep_matches_mlx_path(monkeypatch, context, positions):
     want_state = _state(cache)
     assert _bit_equal(got, want)
     assert all(_bit_equal(g, w) for g, w in zip(got_state, want_state))
+
+
+@requires_kernels
+@pytest.mark.parametrize("context", [700, 1500, 2060])
+@pytest.mark.parametrize("live", [2, 5, 8])
+def test_live_window_rows_equal_a_window_of_the_live_rows(context, live):
+    attn = _attention(seed=7)
+    cache = _prefill_chunked(attn, context, seed=8)
+    mx.random.seed(context + live)
+    x = (mx.random.normal((1, 8, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+    want = _step(attn, cache, x[:, :live])
+    want_state = _state(cache)
+    cache.trim(live)
+    with live_rows.window(mx.array([live], dtype=mx.uint32), 8):
+        got = _step(attn, cache, x)
+    cache.trim(8 - live)
+    assert _bit_equal(got[:, :live], want)
+    for a, b in zip(_state(cache), want_state):
+        assert _bit_equal(a, b)

@@ -4976,6 +4976,39 @@ def test_sparse_stochastic_acceptance_preserves_filtered_target_marginal():
         mx.set_default_device(previous_device)
 
 
+def test_sparse_acceptance_stops_at_the_live_drafts():
+    previous_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        mx.random.seed(791)
+        first_target = mx.array([0.1, 0.3, 0.6])
+        second_target = mx.array([0.7, 0.2, 0.1])
+        q = mx.log(mx.array([0.3, 0.4, 0.3]))
+        ids = mx.broadcast_to(mx.arange(3, dtype=mx.int32), (3, 3))
+        logp = mx.log(mx.stack([first_target, second_target, first_target]))
+        limit = mx.array([1], dtype=mx.int32)
+        first = mx.zeros((3,), dtype=mx.int32)
+        second = mx.zeros((3,), dtype=mx.int32)
+        for _ in range(64):
+            packets = []
+            for _ in range(64):
+                drafts = mx.random.categorical(mx.broadcast_to(q, (2, 3)))
+                packets.append(bg._verify_on_support(ids, logp, drafts, [q, q], limit))
+            packets = mx.stack(packets)
+            accepted = packets[:, 0]
+            assert mx.all(accepted <= 1).item()
+            emitted = mx.where(accepted > 0, packets[:, 1], packets[:, 3])
+            first += (emitted[:, None] == mx.arange(3)).sum(axis=0)
+            reached = (accepted == 1)[:, None] & (packets[:, 4:5] == mx.arange(3))
+            second += reached.sum(axis=0)
+            mx.eval(first, second)
+        assert mx.all(mx.abs(first / 4096 - first_target) < 0.03), first.tolist()
+        share = second / second.sum()
+        assert mx.all(mx.abs(share - second_target) < 0.04), second.tolist()
+    finally:
+        mx.set_default_device(previous_device)
+
+
 @pytest.mark.parametrize("top_k", [0, 3])
 def test_copied_drafts_preserve_filtered_target_marginal(top_k):
     from omlx.utils.sampling import make_sampler

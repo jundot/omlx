@@ -595,7 +595,7 @@ MemoryGuardTier = Literal["safe", "balanced", "aggressive", "custom"]
 VALID_MEMORY_GUARD_TIERS: set[str] = {"safe", "balanced", "aggressive", "custom"}
 
 # KV cache storage formats `splash serve --kv-format` accepts.
-SPLASH_KV_FORMATS = frozenset({"int8", "bf16"})
+SPLASH_KV_FORMATS = frozenset({"int8", "bf16", "nvfp4"})
 # Activation precisions `splash serve --activations` accepts (Splash 1.6.1+).
 SPLASH_ACTIVATIONS = frozenset({"auto", "bf16"})
 # `splash serve --max-concurrent-requests` accepts 1-8.
@@ -910,6 +910,7 @@ class LoggingSettings:
 
     log_dir: str | None = None  # None means {base_path}/logs
     retention_days: int = 7  # Number of days to keep rotated log files
+    save_to_disk: bool = True
 
     def get_log_dir(self, base_path: Path) -> Path:
         """
@@ -930,6 +931,7 @@ class LoggingSettings:
         return {
             "log_dir": self.log_dir,
             "retention_days": self.retention_days,
+            "save_to_disk": self.save_to_disk,
         }
 
     @classmethod
@@ -938,6 +940,7 @@ class LoggingSettings:
         return cls(
             log_dir=data.get("log_dir"),
             retention_days=data.get("retention_days", 7),
+            save_to_disk=data.get("save_to_disk", True),
         )
 
 
@@ -1058,7 +1061,7 @@ class IntegrationSettings:
     # External engines: Splash (omlx/engine/splash.py). An empty path means
     # oMLX looks for an installed launcher itself.
     splash_path: str | None = None
-    splash_kv_format: str = "int8"  # "int8" | "bf16"
+    splash_kv_format: str = "int8"  # "int8" | "bf16" | "nvfp4"
     splash_activations: str = "bf16"  # "auto" | "bf16" (Splash 1.6.1+)
     splash_max_memory_gb: float | None = None  # None = what the ceiling leaves
     splash_ssd_cache_gb: float | None = None  # None = oMLX's SSD cache size

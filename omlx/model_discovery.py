@@ -72,6 +72,7 @@ VLM_MODEL_TYPES = {
     "unlimited_ocr",
     "dots_ocr",
     "glm_ocr",
+    "paddleocr_vl",
     "minimax_m3_vl",
     "minicpmv",
     "minicpmv4_7",

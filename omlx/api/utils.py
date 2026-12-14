@@ -354,6 +354,16 @@ _MID_SYSTEM_USER_MARKER = "__OMLX_MID_SYSTEM_PROBE_USER__"
 _MID_SYSTEM_TOOL_MARKER = "__OMLX_MID_SYSTEM_PROBE_TOOL__"
 _MID_SYSTEM_MARKER = "__OMLX_MID_SYSTEM_PROBE_SYSTEM__"
 _MID_SYSTEM_ASSISTANT_MARKER = "__OMLX_MID_SYSTEM_PROBE_ASSISTANT__"
+_MID_SYSTEM_NEXT_USER_MARKER = "__OMLX_MID_SYSTEM_PROBE_NEXT_USER__"
+_MID_SYSTEM_PROBE_PLACEMENTS = frozenset(
+    {
+        ("user", "tail"),
+        ("user", "between"),
+        ("tool", "tail"),
+        ("tool", "between"),
+        ("assistant", "before_user"),
+    }
+)
 _MID_SYSTEM_PROBE_TOOL_CALL_ID = "omlx_mid_system_probe_call"
 _MID_SYSTEM_PROBE_TOOL = [
     {
@@ -489,9 +499,7 @@ def chat_template_preserves_mid_system(
     """
     if tokenizer is None or not hasattr(tokenizer, "apply_chat_template"):
         return False
-    if placement not in {"tail", "between"}:
-        return False
-    if preceding_role not in {"user", "tool"}:
+    if (preceding_role, placement) not in _MID_SYSTEM_PROBE_PLACEMENTS:
         return False
 
     explicit_capability = getattr(tokenizer, "_omlx_supports_mid_system_messages", None)
@@ -541,11 +549,18 @@ def chat_template_preserves_mid_system(
             ]
         )
         preceding_marker = _MID_SYSTEM_TOOL_MARKER
+    elif preceding_role == "assistant":
+        probe_messages.append(
+            {"role": "assistant", "content": _MID_SYSTEM_ASSISTANT_MARKER}
+        )
+        preceding_marker = _MID_SYSTEM_ASSISTANT_MARKER
     probe_messages.append({"role": "system", "content": _MID_SYSTEM_MARKER})
     if placement == "between":
         probe_messages.append(
             {"role": "assistant", "content": _MID_SYSTEM_ASSISTANT_MARKER}
         )
+    elif placement == "before_user":
+        probe_messages.append({"role": "user", "content": _MID_SYSTEM_NEXT_USER_MARKER})
 
     try:
         rendered = _apply_mid_system_probe_template(
@@ -566,6 +581,10 @@ def chat_template_preserves_mid_system(
     supported = preceding_idx >= 0 and system_idx > preceding_idx
     if placement == "between":
         supported = supported and assistant_idx > system_idx
+    elif placement == "before_user":
+        supported = (
+            supported and rendered.find(_MID_SYSTEM_NEXT_USER_MARKER) > system_idx
+        )
 
     _MID_SYSTEM_PROBE_CACHE[cache_key] = supported
     return supported
@@ -633,6 +652,9 @@ def _mid_system_placement_kinds(
 
         prev_role = messages[start - 1].get("role") if start > 0 else None
         next_role = messages[i].get("role") if i < len(messages) else None
+        if prev_role == "assistant" and next_role == "user":
+            placements.add((prev_role, "before_user"))
+            continue
         if prev_role not in ("user", "tool"):
             return None
         if next_role is None:

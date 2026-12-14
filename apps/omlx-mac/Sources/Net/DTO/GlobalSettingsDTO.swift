@@ -53,6 +53,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
     let mcp: MCPSettings?
     let usage: UsageSettings?
     let otel: OtelSettings?
+    let logging: LoggingSettings?
 
     struct ServerSettings: Codable, Equatable, Sendable {
         let host: String
@@ -310,6 +311,12 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let endpointHeaders: String?
     }
 
+    /// Mirrors `omlx.settings.LoggingSettings`. Patched via the flat
+    /// `save_logs_to_disk` key; the server reads it at start.
+    struct LoggingSettings: Codable, Equatable, Sendable {
+        let saveToDisk: Bool?
+    }
+
     /// Mirrors `omlx.settings.ModelScopeSettings`. Empty string means
     /// "use the default" (modelscope.cn). Patched via `ms_endpoint`.
     struct ModelScopeDTO: Codable, Equatable, Sendable {
@@ -421,6 +428,9 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     var otelSampleRatio: Double? = nil
     var otelCaptureContent: Bool? = nil
     var otelEndpointHeaders: String? = nil
+
+    /// Write server logs to disk. Takes effect after a server restart.
+    var saveLogsToDisk: Bool? = nil
 
     // Auth (PR 9)
     var skipApiKeyVerification: Bool? = nil

@@ -169,7 +169,7 @@ def _binary(version="1.3.1", path="/opt/homebrew/bin/splash") -> SplashBinary:
     return SplashBinary(Path(path), version, auto_detected=True)
 
 
-def _engine(tmp_path, version="1.3.1", **options) -> SplashEngine:
+def _engine(tmp_path, version="1.3.1", *, logs=True, **options) -> SplashEngine:
     model = tmp_path / "models" / "Qwen3.8-27B-4bit"
     target = SplashTarget(_binary(version), "Qwen3.8-27B", tmp_path / "draft")
     return SplashEngine(
@@ -177,7 +177,7 @@ def _engine(tmp_path, version="1.3.1", **options) -> SplashEngine:
         model_id="Qwen3.8-27B-4bit",
         target=target,
         hub_dir=tmp_path / "hub",
-        log_dir=tmp_path / "logs",
+        log_dir=tmp_path / "logs" if logs else None,
         options=SplashOptions(**options),
     )
 
@@ -435,7 +435,7 @@ class TestBinary:
 
 class TestCompatibility:
 
-    def test_qwen4_uses_radixark_draft_and_native_1m_context_on_splash_1_7_6(
+    def test_qwen4_uses_its_dflash2_draft_and_native_1m_context_on_splash_1_7_6(
         self, tmp_path, launchers
     ):
         text = {
@@ -444,7 +444,7 @@ class TestCompatibility:
         }
         model = _write_model(tmp_path / "Qwen4-35B-A3B", text)
         qwen36 = _write_draft(tmp_path / "Qwen3.6-draft", text)
-        draft = _write_draft(tmp_path / "RadixArk-draft", text)
+        draft = _write_draft(tmp_path / "Qwen4-draft", text)
         config = json.loads((draft / "config.json").read_text())
         (draft / "config.json").write_text(
             json.dumps({**config, "num_target_layers": None})
@@ -458,7 +458,7 @@ class TestCompatibility:
 
         launchers("splash", version="1.7.6")
         assert splash_mod.splash_draft_to_download(model, None, [str(qwen36)]) == (
-            "RadixArk/Qwen4-35B-A3B-Dflash2"
+            "incoai/Qwen4-35B-A3B-DFlash2"
         )
         target, reason = resolve_splash_target(model, None, [str(qwen36), str(draft)])
         assert reason == ""
@@ -1278,10 +1278,11 @@ class TestRequestTranslation:
 
         assert "--activations" not in engine._serve_command(9000)
 
-    def test_serve_command_leaves_auto_activations_to_splash(self, tmp_path):
-        engine = _engine(tmp_path, version="1.6.1", activations="auto")
+    def test_serve_command_sends_auto_activations(self, tmp_path):
+        engine = _engine(tmp_path, version="1.8.0", activations="auto")
 
-        assert "--activations" not in engine._serve_command(9000)
+        command = engine._serve_command(9000)
+        assert command[command.index("--activations") + 1] == "auto"
 
     def test_default_activation_precision_keeps_bf16(self):
         assert SplashOptions().activations == "bf16"
@@ -1315,6 +1316,21 @@ class TestRequestTranslation:
 
         flag = "--sparse-kv-memory"
         assert (command[command.index(flag) + 1] if flag in command else None) == sent
+
+    @pytest.mark.parametrize(
+        ("family", "version", "requested", "sent"),
+        [
+            ("Qwen4-35B-A3B", "1.8.0", "nvfp4", "nvfp4"),
+            ("Qwen4-35B-A3B", "1.7.8", "nvfp4", "int8"),
+            ("Qwen3.8-27B", "1.8.0", "nvfp4", "int8"),
+        ],
+    )
+    def test_nvfp4_kv_needs_qwen4_and_splash_1_8(
+        self, tmp_path, family, version, requested, sent
+    ):
+        target = SplashTarget(_binary(version), family, tmp_path / "draft")
+
+        assert target.kv_format_for(requested) == sent
 
     @pytest.mark.parametrize(
         ("version", "strict", "sent"),
@@ -1746,9 +1762,9 @@ def lifecycle(tmp_path, monkeypatch, launchers):
     )
     _write_model(tmp_path / "models" / "Qwen3.8-27B-4bit")
 
-    def install(body: str) -> SplashEngine:
+    def install(body: str, logs: bool = True) -> SplashEngine:
         launcher = launchers("splash", body=body)
-        engine = _engine(tmp_path)
+        engine = _engine(tmp_path, logs=logs)
         engine._target = SplashTarget(
             SplashBinary(launcher, "1.3.1", True), "Qwen3.8-27B", tmp_path / "draft"
         )
@@ -1812,6 +1828,18 @@ class TestLifecycle:
             await engine.start()
         assert "Installing" not in str(error.value)
         assert engine._process is None
+
+    async def test_exit_during_start_without_a_log_dir_writes_no_log(
+        self, tmp_path, lifecycle
+    ):
+        engine = lifecycle("echo \"error: device check failed\" >&2\nexit 1\n", logs=False)
+
+        with pytest.raises(
+            RuntimeError, match=r"exited with code 1 .*\(logs are not saved to disk\)"
+        ):
+            await engine.start()
+        assert not (tmp_path / "logs").exists()
+        assert engine.get_stats()["log_path"] is None
 
     async def test_stop_waits_for_splash_and_kills_a_stuck_one(
         self, tmp_path, monkeypatch
@@ -2020,6 +2048,20 @@ class TestEnginePool:
 
         with pytest.raises(ModelLoadingError, match="DFlash2 draft"):
             await pool.get_engine(entry.model_id)
+
+    def test_nvfp4_kv_stays_int8_for_a_model_splash_did_not_train_with(
+        self, tmp_path, launchers, global_settings
+    ):
+        launchers("splash", version="1.8.0")
+        pool, entry = _pool(tmp_path)
+        global_settings.integrations.splash_kv_format = "nvfp4"
+
+        engine = pool._external_engine_for(
+            entry, ModelSettings(external_engine="splash"), "vlm"
+        )
+
+        command = engine._serve_command(9000)
+        assert command[command.index("--kv-format") + 1] == "int8"
 
     def test_options_follow_omlx_settings(self, tmp_path, launchers, global_settings):
         launchers("splash")
@@ -2648,6 +2690,8 @@ class TestMemoryEstimate:
         assert int8 - fixed == 33_280 * 262144
         bf16 = splash_memory_estimate(model, draft, 65536, "bf16")
         assert bf16 - fixed == 65_536 * 65536
+        nvfp4 = splash_memory_estimate(model, draft, 65536, "nvfp4")
+        assert nvfp4 - fixed == 65_536 * 18_432
         # No limit means the whole native window.
         assert splash_memory_estimate(model, draft, None, "int8") == int8
 

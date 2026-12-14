@@ -99,6 +99,19 @@ def resolve_block_size(
     return min(block, limit)
 
 
+def reports_confidence(model: nn.Module) -> bool:
+    """Whether the drafter's selection reports how sure it is of each position.
+
+    That is the fused candidate selection of a causal DFlash2 checkpoint.
+    """
+    selector = getattr(model, "candidate_selector", None)
+    return (
+        bool(getattr(model.config, "is_causal", False))
+        and getattr(model, "markov_head", None) is None
+        and getattr(selector, "top_k", None) == 16
+    )
+
+
 def resolve_verify_mode(mode: str | None) -> bool:
     """Whether ``dflash_verify_mode`` lets the verified part of a block adapt."""
     if mode in (None, "adaptive"):
@@ -339,11 +352,11 @@ def load_dflash_drafter(
     language_model = getattr(target_model, "language_model", target_model)
     if inkling2_target:
         model.lm_head = language_model.lm_head
-    block = resolve_block_size(
-        model,
-        block_size,
-        getattr(language_model, "_omlx_mtp_max_verify_rows", None),
-    )
+    max_rows = getattr(language_model, "_omlx_mtp_max_verify_rows", None)
+    block = resolve_block_size(model, block_size, max_rows)
+    sized_block = None
+    if adaptive and block_size is None and reports_confidence(model):
+        sized_block = resolve_block_size(model, model.config.block_size, max_rows)
     mx.eval(model.parameters())
     if qwen35_packed_linear.enabled(target_model):
         packed = qwen35_packed_linear.pack_drafter(model)
@@ -367,6 +380,7 @@ def load_dflash_drafter(
     drafter = DFlashDrafter(
         model,
         block_size=block,
+        sized_block=sized_block,
         source_path=path,
         adaptive=adaptive,
         window_size=window_size,

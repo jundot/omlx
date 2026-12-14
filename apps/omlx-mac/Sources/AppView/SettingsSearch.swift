@@ -74,7 +74,10 @@ enum SettingsSearch {
         add(.server, ["server.section.startup"], [
             ("server.row.auto_start_on_launch", "startup automatic launch"),
         ])
-        add(.server, ["server.section.logging"], [("server.row.log_level", "debug trace verbosity")])
+        add(.server, ["server.section.logging"], [
+            ("server.row.log_level", "debug trace verbosity"),
+            ("server.row.save_logs", "privacy file disk"),
+        ])
         add(.server, ["server.section.usage"], [("server.row.usage_history", "statistics metrics requests")])
         add(.server, ["server.section.storage"], [
             ("server.row.base_path", "directory folder data settings logs"),

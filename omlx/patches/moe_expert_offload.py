@@ -1164,7 +1164,9 @@ def apply_moe_expert_offload(
             logger.info("moe expert offload: keeping MTP head resident: %s", path)
             continue
         checkpoint_path = (
-            _qwen35_checkpoint_prefix(store, path) if kind == "qwen3_5_moe" else path
+            _qwen35_checkpoint_prefix(store, path)
+            if kind in ("qwen3_5_moe", "qwen4_moe")
+            else path
         )
         view, reason = _resolve_store_view(glu, store, checkpoint_path)
         if view is None:
@@ -1263,7 +1265,7 @@ def estimate_offload_admission_bytes(
                 return full_size
             if kind == "inkling2_loop":
                 projs, nvfp4_ok = ("w13", "w2"), True
-            if kind in ("qwen3_5_moe", "inkling2_loop"):
+            if kind in ("qwen3_5_moe", "qwen4_moe", "inkling2_loop"):
                 from .moe_offload_compat import moe_offload_compatibility
 
                 if not moe_offload_compatibility(model_dir)[0]:

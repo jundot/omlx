@@ -10,6 +10,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from omlx.api.systemone_models import SystemOneRequest
+
 mx = pytest.importorskip("mlx.core")
 
 import mlx.nn as nn  # noqa: E402
@@ -934,6 +936,62 @@ def test_d1_layer_steps_match_mlx_vlm_forward(tiny_d1):
             hidden = np.array(stop.value)
         assert sum(counts) == len(ids)
         assert np.array_equal(hidden, full)
+
+
+def test_d1_text_span_reads_the_state():
+    class Tokenizer:
+        def encode(self, text, add_special_tokens=False):
+            return _chars(text)
+
+        def decode(self, ids):
+            return _text(ids)
+
+        def __call__(
+            self, text, add_special_tokens=False, return_offsets_mapping=False
+        ):
+            return {
+                "input_ids": self.encode(text),
+                "offset_mapping": [(i, i + 1) for i in range(len(text))],
+            }
+
+    class Reader(d1.SystemOne):
+        def _read(self, group, ends, hidden, positions):
+            city = positions.read(
+                positions.offsets.index((2, 3)), positions.offsets.index((5, 6))
+            )
+            return [{**city, "found": 0.9}]
+
+    request = SystemOneRequest.model_validate(
+        {
+            "model": "d1",
+            "state": "🚆 Lyon via Paris",
+            "questions": {
+                "city": {"type": "text", "instructions": "Extract the first city."}
+            },
+        }
+    )
+    model = d1.D1Model("unused")
+    config = SimpleNamespace(
+        d1_codes=1,
+        d1_numbers=None,
+        d1_box_edges="median",
+        d1_prompt=1,
+        d1_vision_max_pixels=1024,
+        d1_set_size=16,
+    )
+    model._engine = model._requests = Reader(
+        SimpleNamespace(config=config), SimpleNamespace(tokenizer=Tokenizer())
+    )
+    model._hidden = lambda *args: iter(())
+    answers = _drain(model.run(model.encode(request.model_dump()), lambda: 1024))[
+        "answers"
+    ]
+    assert answers["city"] == {
+        "type": "text",
+        "text": "Lyon",
+        "span": [2, 6],
+        "found": 0.9,
+    }
 
 
 def test_d1_rejects_media_instructions_and_videos():

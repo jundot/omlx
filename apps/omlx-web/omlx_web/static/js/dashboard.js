@@ -191,6 +191,7 @@
                 mcp: { config_path: '', expose_tools: true },
                 usage: { usage_history: true },
                 otel: { enabled: false, exporter_otlp_endpoint: '', exporter_otlp_protocol: 'http/protobuf', sample_ratio: 1.0, capture_content: false, endpoint_headers: '' },
+                logging: { save_to_disk: true },
                 huggingface: { endpoint: '', hf_cache_enabled: true, hf_cache_path: '', token_set: false },
                 network: { http_proxy: '', https_proxy: '', no_proxy: '', ca_bundle: '' },
                 auth: { api_key_set: false, api_key: '', skip_api_key_verification: false, allow_unauthenticated_inference: false, sub_keys: [] },
@@ -1292,7 +1293,8 @@
                     this.globalResetSnapshot = previous;
                     const s = this.globalSettings;
                     for (const section of ['server', 'model', 'memory', 'scheduler', 'cache',
-                        'sampling', 'mcp', 'usage', 'huggingface', 'network', 'auth', 'idle_timeout']) {
+                        'sampling', 'mcp', 'usage', 'huggingface', 'network', 'auth', 'idle_timeout',
+                        'logging']) {
                         for (const key of Object.keys(s[section])) {
                             if (['base_path', 'model_dirs', 'model_dir', 'effective_model_dirs',
                                 'ssd_cache_dir', 'config_path', 'hf_cache_path', 'ca_bundle',
@@ -1353,6 +1355,7 @@
                             mcp: { ...this.globalSettings.mcp, ...data.mcp },
                             usage: { ...this.globalSettings.usage, ...data.usage },
                             otel: { ...this.globalSettings.otel, ...data.otel },
+                            logging: { ...this.globalSettings.logging, ...data.logging },
                             huggingface: { ...this.globalSettings.huggingface, ...data.huggingface },
                             network: { ...this.globalSettings.network, ...data.network },
                             auth: { ...this.globalSettings.auth, ...data.auth, api_key: '' },
@@ -1562,6 +1565,7 @@
                             otel_sample_ratio: this.globalSettings.otel.sample_ratio,
                             otel_capture_content: this.globalSettings.otel.capture_content,
                             otel_endpoint_headers: this.globalSettings.otel.endpoint_headers,
+                            save_logs_to_disk: this.globalSettings.logging.save_to_disk,
                             hf_cache_enabled: this.globalSettings.huggingface.hf_cache_enabled,
                             network_http_proxy: this.globalSettings.network.http_proxy,
                             network_https_proxy: this.globalSettings.network.https_proxy,

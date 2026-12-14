@@ -15678,7 +15678,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "int8 holds about twice the context of bf16 in the same memory."
+            "value" : "int8 holds about twice the context of bf16 in the same memory. nvfp4 holds about 1.7 times int8's on Qwen4-35B-A3B alone, the KV that model was trained with; other Splash models stay on int8. Needs Splash 1.8.0 or later."
           }
         },
         "it" : {
@@ -36232,6 +36232,30 @@
         }
       }
     },
+    "server.row.save_logs" : {
+      "comment" : "Row label for the switch that saves server logs to disk",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Save logs to disk"
+          }
+        }
+      }
+    },
+    "server.row.save_logs.sub" : {
+      "comment" : "Sublabel explaining the switch that saves server logs to disk",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Off: no log files are written, and server output is discarded. Existing logs are kept. Takes effect after a server restart."
+          }
+        }
+      }
+    },
     "server.row.usage_history" : {
       "comment" : "Row label for the switch that records local hourly usage history",
       "extractionState" : "manual",
@@ -46588,41 +46612,23 @@
             "state" : "translated",
             "value" : "GPU 使用率"
           }
-        }
-      }
-    },
-    "status.row.gpu_utilization.sub" : {
-      "comment" : "Sublabel for GPU utilization row",
-      "extractionState" : "manual",
-      "localizations" : {
-        "de" : {
+        },
+        "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ungefähr · Last aktiver Anfragen"
+            "value" : "GPU使用率"
           }
         },
-        "en" : {
+        "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Approximate · active request load"
+            "value" : "GPU 사용률"
           }
         },
-        "it" : {
+        "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Approssimativo · carico delle richieste attive"
-          }
-        },
-        "ru" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Приблизительно · нагрузка активных запросов"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "近似值 · 活跃请求负载"
+            "value" : "GPU 使用率"
           }
         }
       }
