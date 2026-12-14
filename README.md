@@ -418,6 +418,8 @@ Set the main API key before changing the server host to a LAN address or `0.0.0.
 
 For keyless inference on a network bind, turn on "Allow inference without API key" in the web admin settings or the Security screen of the macOS app. It sets `auth.allow_unauthenticated_inference`, defaults to `false`, and applies without a restart. This allows anyone who can reach the server to use inference (including stored Responses and audio), MCP tools, and web search. Management endpoints still require the main API key or an admin login.
 
+At startup, `omlx serve` sets its process title to `omlx-server` (via `setproctitle`), replacing the original `omlx serve` command line in `ps`, `pgrep -f`, and `pkill -f`. When managing `omlx serve` with a custom script or supervisor instead of `omlx start`/`omlx stop`, track the process PID or match `omlx-server` (for example, `pgrep -fx omlx-server`) rather than `omlx serve` to avoid leaving a running server bound to the port.
+
 <details>
 <summary>Architecture</summary>
 
