@@ -148,6 +148,16 @@ class Processor:
         self.chat_template = "deepseek_v41_python_reference"
         # Both oMLX's text and image paths must use the same encoder.
         tokenizer.apply_chat_template = self.apply_chat_template
+        if hasattr(tokenizer, "backend_tokenizer"):
+            self._encode_text = tokenizer.encode
+            tokenizer.encode = self._encode
+
+    def _encode(self, text, *args, **kwargs):
+        from .encoding import _Prompt, tokenize_prompt
+
+        if isinstance(text, _Prompt):
+            return tokenize_prompt(text, self.tokenizer)
+        return self._encode_text(text, *args, **kwargs)
 
     def apply_chat_template(
         self,
@@ -163,7 +173,7 @@ class Processor:
     ):
         from copy import deepcopy
 
-        from .encoding import encode_messages
+        from .encoding import _Prompt, encode_messages
 
         messages = deepcopy(messages)
         if tools:
@@ -178,7 +188,9 @@ class Processor:
         )
         header = "<｜Assistant｜>" + ("<think>" if mode == "thinking" else "</think>")
         if not add_generation_prompt and prompt.endswith(header):
-            prompt = prompt[: -len(header)]
+            end = len(prompt) - len(header)
+            spans = tuple(span for span in prompt.special_spans if span[1] <= end)
+            prompt = _Prompt(prompt[:end], spans)
         return (
             self.tokenizer.encode(prompt, add_special_tokens=False)
             if tokenize
