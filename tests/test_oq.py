@@ -10049,6 +10049,7 @@ class TestStreamedCalibration:
         stats = {"skipped_layers": 0}
         mx.synchronize()
         mx.clear_cache()
+        base = mx.get_active_memory()
         mx.reset_peak_memory()
         oq._refine_oqe_resident(
             str(source),
@@ -10059,7 +10060,7 @@ class TestStreamedCalibration:
             progress=lambda *a: None,
         )
         assert stats["skipped_layers"] == 0
-        assert mx.get_peak_memory() < sum(layer_bytes.values()) / 2
+        assert mx.get_peak_memory() - base < sum(layer_bytes.values()) / 2
 
     @pytest.mark.parametrize("model_type", ["qwen3_5_moe", "qwen3_5"])
     def test_qwen3_5_vlm_mtp_rows_keep_their_positions(self, tmp_path, model_type):
