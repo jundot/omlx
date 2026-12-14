@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import time
 from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
@@ -637,7 +636,6 @@ class DFlashDrafter:
             rows.append((state, row, context, anchor, sampler))
         # The drafter's projections see rows x block inputs like a verify
         # forward, so the same small-M kernels apply.
-        started = time.perf_counter()
         head_rows = self._head_rows_for([(job[0], job[1]) for job in jobs])
         set_verify_qmm_armed(True)
         try:
@@ -647,13 +645,6 @@ class DFlashDrafter:
         for (state, *_), (tokens, accept_lps) in zip(rows, proposals):
             self._commit_proposals(state, tokens, accept_lps)
             mx.async_eval(state.drafts)
-        # Dispatch time shared across the rows; the GPU work overlaps the
-        # next verify like the MTP head's async draft.
-        share = (time.perf_counter() - started) * 1000 / max(1, len(rows))
-        for state, *_ in rows:
-            stats = getattr(state, "stats", None)
-            if stats is not None:
-                stats.mtp_head_ms += share
 
     def predraft(self, gen_batch, state, captured, count, anchor) -> bool:
         """Queue the next block before the host reads this cycle's acceptance.

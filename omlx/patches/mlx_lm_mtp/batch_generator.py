@@ -4854,17 +4854,21 @@ def _stochastic_verify_tokens(sampler, combined_lp, drafts, draft_accept_lps):
     )
 
 
-def _predraft(gen_batch, state, drafter, captured, host_arr, m_arr, anchor) -> bool:
+def _predraft(
+    gen_batch, state, drafter, captured, host_arr, m_arr, anchor
+) -> tuple[bool, float]:
     """Queue the next block draft behind this cycle's acceptance, pre-sync."""
     import mlx.core as mx
 
     predraft = getattr(drafter, "predraft", None)
     if predraft is None or captured is None:
-        return False
+        return False, 0.0
     # Scheduled alone, the host read gets its own completion event; read as
     # an input of the draft it would wait for the whole draft.
     mx.async_eval(host_arr)
-    return bool(predraft(gen_batch, state, captured, m_arr + 1, anchor))
+    t0 = time.perf_counter()
+    predrafted = bool(predraft(gen_batch, state, captured, m_arr + 1, anchor))
+    return predrafted, (time.perf_counter() - t0) * 1000
 
 
 def _max_verify_rows(model: Any) -> Optional[int]:
@@ -5117,6 +5121,7 @@ def _run_verify_cycle_chain(
         and not defer_commit
     )
     predrafted = False
+    predraft_ms = 0.0
     prepared_block = None
     dspark = None
     prepare_block = None
@@ -5160,7 +5165,7 @@ def _run_verify_cycle_chain(
                 [m_arr, targets, state.drafts.astype(mx.int32), *tail]
             )
             if can_predraft:
-                predrafted = _predraft(
+                predrafted, predraft_ms = _predraft(
                     gen_batch,
                     state,
                     drafter,
@@ -5188,7 +5193,8 @@ def _run_verify_cycle_chain(
         m = int(host[0])
         target_ids = host[1 : k + 2]
         draft_ids = host[k + 2 :]
-        state.stats.backbone_ms += (time.perf_counter() - t0) * 1000
+        state.stats.backbone_ms += (time.perf_counter() - t0) * 1000 - predraft_ms
+        state.stats.mtp_head_ms += predraft_ms
         t0 = time.perf_counter()
         emit_last_id = target_ids[m] if m < k else target_ids[k]
         emit_last_lp = combined_lp[m if m < k else k]
@@ -5228,7 +5234,7 @@ def _run_verify_cycle_chain(
                     mx.take(result[k + 1 : 2 * k + 1], mx.minimum(m_arr, k - 1)),
                     result[2 * k + 1 : 2 * k + 2],
                 )
-                predrafted = _predraft(
+                predrafted, predraft_ms = _predraft(
                     gen_batch, state, drafter, captured, result, m_arr, anchor
                 )
             elif prepare_block is not None:
@@ -5262,7 +5268,8 @@ def _run_verify_cycle_chain(
         draft_ids = host[1 : k + 1]
         res_ids = host[k + 1 : 2 * k + 1]
         bonus_id = host[2 * k + 1]
-        state.stats.backbone_ms += (time.perf_counter() - t0) * 1000
+        state.stats.backbone_ms += (time.perf_counter() - t0) * 1000 - predraft_ms
+        state.stats.mtp_head_ms += predraft_ms
         t0 = time.perf_counter()
         if m < k:
             emit_last_id = res_ids[m]
@@ -5355,14 +5362,14 @@ def _run_verify_cycle_chain(
             pad = depth - len(state.stats.depth_drafted)
             state.stats.depth_drafted.extend([0] * pad)
             state.stats.depth_accepted.extend([0] * pad)
-        for j in range(k):
+        for j in range(verified):
             state.stats.depth_drafted[j] += 1
             if j < m:
                 state.stats.depth_accepted[j] += 1
             else:
                 break
         state.stats.accepts += m
-    if m < k:
+    if m < verified:
         state.stats.rejects += 1
     state.stats.sample_ms += (time.perf_counter() - t0) * 1000
 
@@ -5452,7 +5459,7 @@ def _run_verify_cycle_chain(
             # Report the target row each accepted draft was verified against.
             state.queue.append((int(draft_ids[j]), combined_lp[j], "draft"))
         state.queue.append(
-            (int(emit_last_id), emit_last_lp, "bonus" if m == k else "verify")
+            (int(emit_last_id), emit_last_lp, "bonus" if m == verified else "verify")
         )
         if m < k and procs is not None:
             _trim_token_buffer(gen_batch, k - m)
