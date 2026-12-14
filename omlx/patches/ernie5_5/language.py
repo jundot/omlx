@@ -280,12 +280,16 @@ class LatentMoE(nn.Module):
 
     def __call__(self, x):
         routed = None
-        if isinstance(self.switch_mlp, TrellisExperts):
+        switch = self.switch_mlp
+        if isinstance(switch, TrellisExperts) or hasattr(switch, "cache"):
             ids, weights = self.gate(x, self.e_score_correction_bias)
             latent = _linear(self.fc1_latent_proj, x)
-            routed = self.latent_norm(
-                self.switch_mlp(latent, ids, scores=weights, weighted_sum=True)
-            )
+            if isinstance(switch, TrellisExperts):
+                mixed = switch(latent, ids, scores=weights, weighted_sum=True)
+            else:
+                out = switch(latent, ids).astype(mx.float32)
+                mixed = (out * weights[..., None]).sum(axis=-2).astype(latent.dtype)
+            routed = self.latent_norm(mixed)
         elif x.size // x.shape[-1] <= _DECODE_ROWS:
             routed = self._routed_rows(x)
         if routed is None:

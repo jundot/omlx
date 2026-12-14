@@ -287,7 +287,13 @@ def test_fused_blocks_hold_wo_a_once_as_mxfp8():
     mx.random.seed(7)
     draw = mx.random.uniform(shape=(4,))
     mx.random.seed(7)
+    size = sum(layer.attn.wo_a.weight.nbytes for layer in model.layers)
     assert all(decode_fused.supported(layer, c) for layer in model.layers)
+    packed = sum(
+        layer.attn.wo_a.weight.nbytes + layer.attn.wo_a.scales.nbytes
+        for layer in model.layers
+    )
+    assert model.repacked_bytes == size - packed > 0
     assert mx.array_equal(mx.random.uniform(shape=(4,)), draw).item()
     assert all(layer.attn.wo_a.mode == "mxfp8" for layer in model.layers)
     assert mx.array_equal(model(ids, cache=model.make_cache()), ref).item()

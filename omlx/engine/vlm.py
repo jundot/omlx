@@ -1790,12 +1790,14 @@ def wire_moe_offload_slot_hooks(scheduler, model) -> bool:
         return False
     from ..patches.moe_expert_offload import (
         moe_offload_caches,
+        moe_offload_stats,
         releasable_moe_offload_bytes,
         release_moe_offload_slots,
         restore_moe_offload_slots,
     )
 
     banks = [*moe_offload_caches(model), *slots]
+    scheduler.moe_offload_stats = functools.partial(moe_offload_stats, caches=banks)
     scheduler.moe_offload_release = functools.partial(
         release_moe_offload_slots, banks
     )
@@ -2248,6 +2250,9 @@ class VLMBatchedEngine(BaseEngine):
                 if model_type == "ernie5_5_moe":
                     return ernie5_5_loading.load(
                         self._model_name,
+                        lazy=getattr(
+                            self._model_settings, "moe_expert_offload_enabled", False
+                        ),
                         trust_remote_code=self._trust_remote_code,
                     )
                 if model_type in INKLING2_MODEL_TYPES:

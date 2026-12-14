@@ -19,7 +19,8 @@ from omlx.cache.type_registry import CacheTypeRegistry
 from mlx_lm.generate_utils import BatchCounters
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models import qwen3, qwen3_5
-from mlx_lm.models.cache import KVCache, make_prompt_cache
+from mlx_lm.models.cache import KVCache, RotatingKVCache, make_prompt_cache
+from mlx_vlm.models import cache as vlm_cache
 from mlx_vlm.models.cache import BatchPoolingCache
 from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
@@ -2821,6 +2822,29 @@ class TestRotatingCacheMtpUndo:
         assert cache.trim(1) == 1
         assert cache.offset == 3
 
+    @pytest.mark.parametrize(
+        "cache_cls",
+        [RotatingKVCache, vlm_cache.RotatingKVCache],
+        ids=["mlx_lm", "mlx_vlm"],
+    )
+    def test_verify_before_the_window_fills_writes_in_place(self, cache_cls):
+        cache_rollback.apply()
+        cache, ref = cache_cls(max_size=1024), cache_cls(max_size=1024)
+        prompt = mx.random.normal((1, 2, 20, 4))
+        cache.update_and_fetch(prompt, prompt)
+        ref.update_and_fetch(prompt, prompt)
+        for _ in range(3):
+            verify = mx.random.normal((1, 2, 5, 4))
+            cache_rollback.set_undo_armed(True)
+            try:
+                got = cache.update_and_fetch(verify, verify)
+            finally:
+                cache_rollback.set_undo_armed(False)
+            want = ref.update_and_fetch(verify, verify)
+            assert all(mx.array_equal(g, w).item() for g, w in zip(got, want))
+            assert cache.trim(2) == ref.trim(2) == 2
+        assert cache.keys.shape[2] == cache.step
+
 
 class TestReversiblePerformancePark:
     """Performance parking must be scoped and reversible for one sequence.
@@ -4115,6 +4139,23 @@ def test_block_drafter_depth_controller_narrows_verify_window(adaptive, rows):
     else:
         # The cohort policy measures each depth three times, deepest first.
         assert widths[:6] == [8, 8, 8, 7, 7, 7]
+
+
+def test_batch_probes_reachable_depths_and_reopens_wide_blocks():
+    model = _drafted_counting_model(7, wrong_from=0, adaptive=True)
+    drafter = model._omlx_drafter
+    draft = drafter.draft
+
+    def vary_width(jobs):
+        drafter.depth = 3 if drafter.jobs < 16 else 7
+        draft(jobs)
+
+    drafter.draft = vary_width
+    drafter.batch_depth_limit = lambda states: drafter.depth
+    generate(model, [[1, 2], [10, 11]], [24, 24])
+    widths = [width for _, width in _verify_widths(model)]
+    assert 3 in widths[:8]
+    assert 8 in widths[8:]
 
 
 def test_block_drafter_clips_sampled_draft_distributions():

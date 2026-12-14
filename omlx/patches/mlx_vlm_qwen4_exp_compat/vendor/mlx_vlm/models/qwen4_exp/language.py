@@ -5647,6 +5647,9 @@ class Qwen4ExpModel(nn.Module):
         hidden_states = mx.tile(hidden_states, (1, 1, self.args.hc_count))
         if cache is None:
             cache = [None] * len(self.layers)
+        for layer_cache in cache:
+            if hasattr(layer_cache, "_qwen3_5_decode_left_padding"):
+                delattr(layer_cache, "_qwen3_5_decode_left_padding")
 
         fa_mask = _create_qwen3_5_attention_mask(hidden_states, cache[self.fa_idx])
         ssm_mask = q35_language._create_qwen3_5_ssm_mask(

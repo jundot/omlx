@@ -2,6 +2,7 @@ import gc
 import hashlib
 import json
 import shutil
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -11,7 +12,7 @@ mx = pytest.importorskip("mlx.core")
 nn = pytest.importorskip("mlx.nn")
 
 from mlx.utils import tree_flatten  # noqa: E402
-from mlx_lm.models import qwen3_5, qwen3_5_moe  # noqa: E402
+from mlx_lm.models import qwen3_5, qwen3_5_moe, switch_layers  # noqa: E402
 from mlx_lm.models.cache import make_prompt_cache  # noqa: E402
 from mlx_lm.utils import load_model  # noqa: E402
 from mlx_vlm.utils import load_model as load_vlm_model  # noqa: E402
@@ -36,6 +37,7 @@ from omlx.patches import live_rows, mlx_lm_mtp  # noqa: E402
 from omlx.patches.deepseek_v41.loading import load as load_v41  # noqa: E402
 from omlx.patches.deepseek_v41.oq import quantize as quantize_v41  # noqa: E402
 from omlx.patches.deepseek_v41.sharding import ShardWriter  # noqa: E402
+from omlx.patches.flint_decode import apply_flint_decode_patch  # noqa: E402
 from omlx.patches.hy_v4 import verify_dispatch  # noqa: E402
 from omlx.patches.mlx_lm_mtp import cache_rollback  # noqa: E402
 from omlx.patches.mlx_vlm_qwen4_exp_compat import (  # noqa: E402
@@ -44,6 +46,12 @@ from omlx.patches.mlx_vlm_qwen4_exp_compat import (  # noqa: E402
 from omlx.patches.mlx_vlm_glm5_next_compat import (  # noqa: E402
     decode_kernels as glm_kernels,
 )
+from omlx.patches.moe_expert_offload import (  # noqa: E402
+    apply_moe_expert_offload,
+    estimate_offload_admission_bytes,
+    moe_offload_stats,
+)
+from omlx.patches.moe_offload_compat import moe_offload_compatibility  # noqa: E402
 from omlx.patches.qwen35_moe_router import (  # noqa: E402
     router_gemv,
     softmax_topk_row,
@@ -60,6 +68,7 @@ from tests.test_mlx_vlm_glm5_next_compat import (  # noqa: E402
     _kda_layer,
     _tiny_config,
 )
+from tests.test_oq import _flint_checkpoint, _flint_config  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not fast.has_native(), reason="oQh kernels not built")
 
@@ -1501,6 +1510,78 @@ def _routed_trellis_moe(rng):
     return TrellisMoE(block, "m", weights), block, hidden
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_trellis_expert_offload(tmp_path, mixed):
+    ref, _, hidden = _routed_trellis_moe(np.random.default_rng(17))
+    model = nn.Module()
+    model.model = nn.Module()
+    model.model.layers = [nn.Module()]
+    model.model.layers[0].mlp = moe = _routed_trellis_moe(np.random.default_rng(17))[0]
+    base = "model.layers.0.mlp.switch_mlp"
+    weights = {f"{base}.{k}": v for k, v in tree_flatten(moe.switch_mlp.parameters())}
+    if mixed:
+        layer = nn.Module()
+        layer.mlp = nn.Module()
+        layer.mlp.switch_mlp = affine = switch_layers.SwitchGLU(hidden, 128, 128)
+        nn.quantize(affine, group_size=64, bits=8)
+        model.model.layers.append(layer)
+        prefix = "model.layers.1.mlp.switch_mlp"
+        weights.update(
+            {f"{prefix}.{k}": v for k, v in tree_flatten(affine.parameters())}
+        )
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    config = {
+        "model_type": "qwen4_moe",
+        "num_experts": 128,
+        "num_experts_per_tok": 8,
+        "num_hidden_layers": len(model.model.layers),
+        "quantization": {"bits": 8, "group_size": 64, "mode": "affine"},
+        "hidden_size": hidden,
+        "moe_intermediate_size": 128,
+        fmt.CONFIG_KEY: {
+            "version": 2,
+            "tensors": {f"{base}.{p}": {"code": "t3"} for p in moe.switch_mlp},
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    assert moe_offload_compatibility(tmp_path) == (True, "")
+    full = sum(v.nbytes for v in weights.values())
+    shared = weights[base + ".gate_up_proj.tq_isign"].nbytes
+    assert estimate_offload_admission_bytes(tmp_path, full, 0.125) == (
+        shared + (full - shared) // 8
+    )
+    install(model)
+    assert apply_moe_expert_offload(model, tmp_path, 0.125) == len(model.model.layers)
+    actual = sum(v.nbytes for _, v in tree_flatten(moe.switch_mlp.parameters()))
+    if mixed:
+        x = mx.random.normal((1, 64, hidden)).astype(mx.bfloat16)
+        ids = (mx.arange(512) % 127).reshape(1, 64, 8).astype(mx.uint32)
+        switched = layer.mlp.switch_mlp
+        assert mx.array_equal(switched(x, ids), affine(x, ids)).item()
+        actual += switched.cache.expert_bytes * switched.cache.capacity
+    assert actual == shared + (full - shared) // 8
+    mx.random.seed(23)
+    x = mx.random.normal((65, hidden)).astype(mx.bfloat16)
+    ids = mx.arange(65 * 8, dtype=mx.uint32).reshape(65, 8) % 16
+    ids[-1, -1] = 16
+    scores = mx.full(ids.shape, 0.125, mx.bfloat16)
+    assert mx.array_equal(
+        moe.kernels()(x, ids, scores), ref.kernels()(x, ids, scores)
+    ).item()
+    for rows in (1, 12, 97, 1):
+        x = mx.random.normal((1, rows, hidden)).astype(mx.bfloat16)
+        before = moe_offload_stats(model)["misses"]
+        got, want = moe(x, residual=x), ref(x, residual=x)
+        assert mx.array_equal(got, want).item()
+        if rows > 64:
+            assert moe_offload_stats(model)["misses"] - before <= 128
+    assert moe_offload_stats(model)["misses"] > 16
+    del weights[prefix + ".up_proj.scales" if mixed else base + ".down_proj.tq_isign"]
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    assert not moe_offload_compatibility(tmp_path)[0]
+    assert estimate_offload_admission_bytes(tmp_path, full, 0.125) == full
+
+
 def test_trellis_moe_verify_rows_route_like_decode_rows():
     rng = np.random.default_rng(17)
     moe, block, hidden = _routed_trellis_moe(rng)
@@ -1906,11 +1987,6 @@ def test_oqh_build_writes_trellis_tensors_that_load(tmp_path, monkeypatch, moe):
 
 @pytest.mark.parametrize("level", [2, 6])
 def test_flint_routed_experts_round_trip(tmp_path, monkeypatch, level):
-    from dataclasses import replace
-
-    from omlx.patches.flint_decode import apply_flint_decode_patch
-    from tests.test_oq import _flint_checkpoint, _flint_config
-
     source = tmp_path / "source"
     args = replace(
         _flint_config(),
@@ -1958,95 +2034,11 @@ def test_flint_routed_experts_round_trip(tmp_path, monkeypatch, level):
         axis=1,
     )
     assert _rel(step, full) < 0.01
-
-
-@pytest.mark.parametrize("level", [2, 6])
-def test_flint_routed_experts_offload(tmp_path, monkeypatch, level):
-    from dataclasses import replace
-
-    from omlx.patches.flint_decode import apply_flint_decode_patch
-    from omlx.patches.moe_expert_offload import (
-        apply_moe_expert_offload,
-        estimate_offload_admission_bytes,
-        moe_offload_stats,
-    )
-    from omlx.patches.moe_offload_compat import moe_offload_compatibility
-    from tests.test_oq import _flint_checkpoint, _flint_config
-
-    source = tmp_path / "source"
-    args = replace(
-        _flint_config(),
-        hidden_size=256,
-        moe_intermediate_size=128,
-        num_experts=16,
-        mlp_only_layers=[0, 1],
-    )
-    _flint_checkpoint(source, args=args)
-    tokens = mx.arange(64).reshape(2, 32)
-    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
-    out = tmp_path / "out"
-    oq.quantize_oq_streaming(
-        str(source),
-        str(out),
-        level,
-        hadamard=True,
-        stream_calibration=True,
-        imatrix_num_samples=2,
-        imatrix_seq_length=32,
-        sensitivity_map_override={0: 1, 1: 1, 2: 1},
-    )
-    config = json.loads((out / "config.json").read_text())
-    assert config[fmt.CONFIG_KEY]["version"] == fmt.TRELLIS_VERSION
-    entries = config[fmt.CONFIG_KEY]["tensors"]
-    assert set(entries) == {
-        f"language_model.model.layers.2.mlp.switch_mlp.{proj}"
-        for proj in ("gate_up_proj", "down_proj")
-    }
-    if level == 6:
-        assert {spec["code"] for spec in entries.values()} == {"t6"}
-    require_native(config)
-    assert moe_offload_compatibility(out) == (True, "")
-    install_load_hook()
-    apply_flint_decode_patch()
-    resident = load_vlm_model(out, strict=True)
-    streamed = load_vlm_model(out, strict=True, lazy=True)
-    assert apply_moe_expert_offload(streamed, out, 0.5) == 1
-    full_size = sum(f.stat().st_size for f in out.glob("*.safetensors"))
-    switch = resident.layers[2].mlp.switch_mlp
-    paged_bytes = sum(
-        v.nbytes
-        for k, v in tree_flatten(switch.parameters())
-        if k != "gate_up_proj.tq_isign"
-    )
-    assert estimate_offload_admission_bytes(out, full_size, 0.5) == (
-        full_size - paged_bytes // 2
-    )
-    resident_cache = resident.make_cache()
-    streamed_cache = streamed.make_cache()
-    twin = load_vlm_model(_decoded_twin(out, tmp_path / "twin"), strict=True)
-    assert _rel(resident(tokens).logits, twin(tokens).logits) < 0.05
-    prefill = mx.concatenate((tokens, tokens), axis=1)
-    for ids in (prefill, tokens[:, :1], tokens[:, 1:2]):
-        actual = streamed(ids, cache=streamed_cache).logits
-        expected = resident(ids, cache=resident_cache).logits
-        assert _rel(actual, expected) < 0.01
-    assert moe_offload_stats(streamed)["misses"] > 8
+    _check_flint_offload(out, model, tokens, 0.01)
 
 
 @pytest.mark.parametrize("enhanced", [False, True])
 def test_flint_affine_routed_experts_offload(tmp_path, monkeypatch, enhanced):
-    """oQ and oQe Flint builds stream their affine experts with the shared cache."""
-    from dataclasses import replace
-
-    from omlx.patches.flint_decode import apply_flint_decode_patch
-    from omlx.patches.moe_expert_offload import (
-        apply_moe_expert_offload,
-        estimate_offload_admission_bytes,
-        moe_offload_stats,
-    )
-    from omlx.patches.moe_offload_compat import moe_offload_compatibility
-    from tests.test_oq import _flint_checkpoint, _flint_config
-
     source = tmp_path / "source"
     args = replace(
         _flint_config(),
@@ -2071,20 +2063,28 @@ def test_flint_affine_routed_experts_offload(tmp_path, monkeypatch, enhanced):
     )
     config = json.loads((out / "config.json").read_text())
     assert fmt.CONFIG_KEY not in config
-    assert moe_offload_compatibility(out) == (True, "")
     apply_flint_decode_patch()
-    resident = load_vlm_model(out, strict=True)
+    _check_flint_offload(out, load_vlm_model(out, strict=True), tokens, 1e-6)
+
+
+def _check_flint_offload(out, model, tokens, tolerance):
+    assert moe_offload_compatibility(out) == (True, "")
     streamed = load_vlm_model(out, strict=True, lazy=True)
     assert apply_moe_expert_offload(streamed, out, 0.5) == 1
-    full_size = sum(f.stat().st_size for f in out.glob("*.safetensors"))
-    assert estimate_offload_admission_bytes(out, full_size, 0.5) < full_size
-    resident_cache = resident.make_cache()
-    streamed_cache = streamed.make_cache()
+    size = sum(f.stat().st_size for f in out.glob("*.safetensors"))
+    switch = model.layers[2].mlp.switch_mlp
+    paged = sum(
+        v.nbytes
+        for name, v in tree_flatten(switch.parameters())
+        if name != "gate_up_proj.tq_isign"
+    )
+    assert estimate_offload_admission_bytes(out, size, 0.5) == size - paged // 2
     prefill = mx.concatenate((tokens, tokens), axis=1)
+    resident_cache, streamed_cache = model.make_cache(), streamed.make_cache()
     for ids in (prefill, tokens[:, :1], tokens[:, 1:2]):
         actual = streamed(ids, cache=streamed_cache).logits
-        expected = resident(ids, cache=resident_cache).logits
-        assert _rel(actual, expected) < 1e-6
+        expected = model(ids, cache=resident_cache).logits
+        assert _rel(actual, expected) < tolerance
     assert moe_offload_stats(streamed)["misses"] > 8
 
 
@@ -2154,6 +2154,11 @@ def test_oqh_build_serves_each_family(
     for ids in (tokens, tokens[:1, :1], tokens[:, :1]):
         want = models["twin"](ids).logits
         assert _rel(models["v2"](ids).logits, want) < 0.05
+    assert moe_offload_compatibility(out) == (True, "")
+    streamed = load_vlm_model(out, lazy=True, strict=True)
+    assert apply_moe_expert_offload(streamed, out, 0.5) > 0
+    assert _rel(streamed(tokens).logits, models["v2"](tokens).logits) < 0.01
+    assert moe_offload_stats(streamed)["misses"] > 0
     exact = [
         m
         for _, m in models["v2"].named_modules()
@@ -2343,6 +2348,26 @@ def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):
             lp = want - mx.logsumexp(want, -1, keepdims=True)
             lq = got - mx.logsumexp(got, -1, keepdims=True)
             assert mx.mean(mx.sum(mx.exp(lp) * (lp - lq), -1)).item() < 0.05
+        assert moe_offload_compatibility(out) == (True, "")
+        streamed, _ = load_v41(out, moe_expert_offload_resident_fraction=0.75)
+        try:
+            slots = streamed._moe_offload_slots[0]
+            layer = streamed.language_model.layers[0]
+            x = mx.random.normal((1, 12, 256)).astype(mx.bfloat16)
+            want = built.language_model.layers[0].ffn(x, None)
+            assert mx.array_equal(layer.ffn(x, None), want).item()
+            assert slots.misses > 0
+            first = layer.ffn.experts(x[:, :1], mx.array([[[0, 1]]]))
+            second = layer.ffn.experts(x[:, :1], mx.array([[[2, 3]]]))
+            for i, actual in enumerate((first, second)):
+                ids = mx.array([[[2 * i, 2 * i + 1]]])
+                assert mx.array_equal(actual, experts(x[:, :1], ids)).item()
+            slots.release_slots(slots.floor)
+            assert mx.array_equal(layer.ffn(x, None), want).item()
+            slots.restore_slots()
+            assert mx.array_equal(layer.ffn(x, None), want).item()
+        finally:
+            streamed.close()
         staged = adapter_for("deepseek_v41").load_first(str(out), 3)
         assert mx.array_equal(
             staged.layers[2].ffn.experts["gate_up_proj"]["tq_words"],
