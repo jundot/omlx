@@ -19,7 +19,8 @@ from omlx.cache.type_registry import CacheTypeRegistry
 from mlx_lm.generate_utils import BatchCounters
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models import qwen3, qwen3_5
-from mlx_lm.models.cache import KVCache, make_prompt_cache
+from mlx_lm.models.cache import KVCache, RotatingKVCache, make_prompt_cache
+from mlx_vlm.models import cache as vlm_cache
 from mlx_vlm.models.cache import BatchPoolingCache
 from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
@@ -2820,6 +2821,29 @@ class TestRotatingCacheMtpUndo:
         assert cache.is_trimmable()
         assert cache.trim(1) == 1
         assert cache.offset == 3
+
+    @pytest.mark.parametrize(
+        "cache_cls",
+        [RotatingKVCache, vlm_cache.RotatingKVCache],
+        ids=["mlx_lm", "mlx_vlm"],
+    )
+    def test_verify_before_the_window_fills_writes_in_place(self, cache_cls):
+        cache_rollback.apply()
+        cache, ref = cache_cls(max_size=1024), cache_cls(max_size=1024)
+        prompt = mx.random.normal((1, 2, 20, 4))
+        cache.update_and_fetch(prompt, prompt)
+        ref.update_and_fetch(prompt, prompt)
+        for _ in range(3):
+            verify = mx.random.normal((1, 2, 5, 4))
+            cache_rollback.set_undo_armed(True)
+            try:
+                got = cache.update_and_fetch(verify, verify)
+            finally:
+                cache_rollback.set_undo_armed(False)
+            want = ref.update_and_fetch(verify, verify)
+            assert all(mx.array_equal(g, w).item() for g, w in zip(got, want))
+            assert cache.trim(2) == ref.trim(2) == 2
+        assert cache.keys.shape[2] == cache.step
 
 
 class TestReversiblePerformancePark:
