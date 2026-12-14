@@ -1416,6 +1416,7 @@ def apply_qwen35_moe_routed_decode_patch() -> bool:
     the body it replaces."""
     if not mx.metal.is_available():
         return False
+    _apply_mlm_split_routed_decode_patch()
     try:
         from mlx_vlm.models.qwen3_5_moe import language as vlm_moe
     except ImportError:
@@ -1429,7 +1430,7 @@ def apply_qwen35_moe_routed_decode_patch() -> bool:
 
     def patched_call(self, x):
         global _DISABLED, _PROVEN
-        if self.sharding_group is not None:
+        if getattr(self, "sharding_group", None) is not None:
             return orig_call(self, x)
         plan = routed_decode_plan(self, x)
         if plan is None and x.ndim == 3 and x.shape[1] == 1 and x.shape[0] > 1:
@@ -1484,11 +1485,18 @@ def apply_qwen35_moe_routed_decode_patch() -> bool:
     cls._omlx_routed_decode = True
     _ensure_verify_window_patch(cls)
     logger.info("Qwen MoE fused routed-expert decode patch applied")
+    return True
 
-    # mlx-lm's split-projection SwitchGLU (qwen3_moe and siblings): the same
-    # two-launch decode without a shared expert. The no-shared down kernel
-    # still reads a composed shared output and gate; zeros fold them out
-    # (sigmoid(0) * 0 adds +0.0 to every lane).
+
+def _apply_mlm_split_routed_decode_patch() -> bool:
+    """Wrap the router-fused mlx-lm ``Qwen3MoeSparseMoeBlock`` call.
+
+    Split-projection SwitchGLU (qwen3_moe and siblings): the same two-launch
+    decode without a shared expert. The no-shared down kernel still reads a
+    composed shared output and gate; zeros fold them out (sigmoid(0) * 0
+    adds +0.0 to every lane). Runs on every ``apply`` call — it is not
+    behind the vlm arm's early returns, so a block whose mark was removed
+    is re-patched."""
     try:
         from mlx_lm.models import qwen3_moe as q3m
     except ImportError:
@@ -1502,7 +1510,7 @@ def apply_qwen35_moe_routed_decode_patch() -> bool:
 
     def patched_mlm_call(self, x):
         global _DISABLED, _PROVEN
-        if self.sharding_group is not None:
+        if getattr(self, "sharding_group", None) is not None:
             return m_orig_call(self, x)
         plan = routed_decode_plan(self, x)
         if (
