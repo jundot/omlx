@@ -154,7 +154,10 @@ def _cache_buffers(cache, keys, values):
     make them contiguous allocates the current context length every verify
     cycle, and the MLX buffer pool cannot reuse those growing sizes.
     """
-    if type(cache) not in (BatchKVCache, KVCache, LMBatchKVCache, LMKVCache):
+    if (
+        type(cache) not in (BatchKVCache, KVCache, LMBatchKVCache, LMKVCache)
+        and not getattr(cache, "_omlx_mtp_verify_attention_cache", False)
+    ):
         return None
     key_buffer = getattr(cache, "keys", None)
     value_buffer = getattr(cache, "values", None)

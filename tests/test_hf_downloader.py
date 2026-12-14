@@ -2185,6 +2185,25 @@ class TestGetRecommendedModels:
         assert len(result["popular"]) == 1
 
     @pytest.mark.asyncio
+    async def test_oqh_format_lists_new_trellis_uploads(self):
+        model = _make_mock_model(
+            "Jundot/model-oQ2h", disk_size_bytes=4 * 1024**3, downloads=3
+        )
+        model.tags = ["mlx", "oqh-trellis"]
+
+        with patch("omlx.admin.hf_downloader.HfApi") as mock_api_cls:
+            mock_api = MagicMock()
+            mock_api.list_models.return_value = [model]
+            mock_api_cls.return_value = mock_api
+
+            result = await HFDownloader.get_recommended_models(
+                max_memory_bytes=16 * 1024**3, model_format="oqh"
+            )
+
+        assert mock_api.list_models.call_args[1]["filter"] == "oqh-trellis"
+        assert [m["repo_id"] for m in result["trending"]] == ["Jundot/model-oQ2h"]
+
+    @pytest.mark.asyncio
     async def test_filters_by_memory(self):
         """Only models that fit in the given memory should be returned."""
         small_model = _make_mock_model(
@@ -2556,6 +2575,35 @@ class TestSearchModels:
         assert item["params"] == 3_000_000_000  # 6GB BF16 = 3B params
         assert item["params_formatted"] == "3.0B"
         mock_api.model_info.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_search_flags_oqh_trellis_repos(self):
+        trellis = _make_mock_model("org/model-oQ2h", disk_size_bytes=4_000_000_000)
+        trellis.tags = ["mlx", "oqh-trellis"]
+        plain = _make_mock_model("org/model-oQ2e", disk_size_bytes=4_000_000_000)
+        plain.tags = ["mlx", "oq"]
+
+        with patch("omlx.admin.hf_downloader.HfApi") as mock_api_cls:
+            mock_api = MagicMock()
+            mock_api.list_models.return_value = [trellis, plain]
+            mock_api_cls.return_value = mock_api
+
+            result = await HFDownloader.search_models(query="model")
+
+        assert "tags" in mock_api.list_models.call_args[1]["expand"]
+        flags = {m["repo_id"]: m["oqh_trellis"] for m in result["models"]}
+        assert flags == {"org/model-oQ2h": True, "org/model-oQ2e": False}
+
+    @pytest.mark.asyncio
+    async def test_search_oqh_format_filters_by_trellis_tag(self):
+        with patch("omlx.admin.hf_downloader.HfApi") as mock_api_cls:
+            mock_api = MagicMock()
+            mock_api.list_models.return_value = []
+            mock_api_cls.return_value = mock_api
+
+            await HFDownloader.search_models(query="qwen", model_format="oqh")
+
+        assert mock_api.list_models.call_args[1]["filter"] == "oqh-trellis"
 
     @pytest.mark.asyncio
     async def test_search_handles_no_safetensors(self):

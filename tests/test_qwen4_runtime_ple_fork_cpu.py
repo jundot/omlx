@@ -1,6 +1,7 @@
 """Host-only real-fork regressions for the vendored runtime PLE reader."""
 
 import ast
+import ctypes
 import json
 import logging
 import math
@@ -53,6 +54,7 @@ def load_runtime():
         ):
             selected.append(node)
     namespace = dict(
+        ctypes=ctypes,
         os=os,
         Lock=threading.Lock,
         RLock=threading.RLock,
@@ -221,7 +223,7 @@ class RuntimePLEForkTests(unittest.TestCase):
                 lambda: e(object()),
                 lambda: self.reader.rows_np("weight", [0]),
                 lambda: NS["_SafeTensorMMap"](self.path),
-                lambda: NS["DiskBackedShardedEmbedding"]("", "", 16, 4, 1),
+                lambda: NS["DiskBackedShardedEmbedding"]("", "", (16,), 4),
             ):
                 with self.assertRaisesRegex(RuntimeError, "after fork"):
                     call()
@@ -411,6 +413,104 @@ class RuntimePLEForkTests(unittest.TestCase):
         bad.write_bytes(b"no")
         with self.assertRaises(struct.error):
             NS["_SafeTensorMMap"](bad)
+
+    def test_batched_assemble_drains_peer_reads_before_close_and_unmarks_pages(self):
+        path2 = Path(self.temp.name) / "rows2.safetensors"
+        values2 = (np.arange(64, dtype=np.float32) + 100.0).reshape(16, 4)
+        header2 = json.dumps(
+            {
+                "weight2": {
+                    "shape": [16, 4],
+                    "dtype": "F32",
+                    "data_offsets": [0, values2.nbytes],
+                }
+            }
+        ).encode()
+        path2.write_bytes(struct.pack("<Q", len(header2)) + header2 + values2.tobytes())
+        reader2 = NS["_SafeTensorMMap"](path2)
+        e = self.embedding()
+        e._readers = {"a": self.reader, "b": reader2}
+        e._tensor_readers = {"weight": self.reader, "weight2": reader2}
+        e._shard_specs = {
+            0: ("weight", None, None, None, None),
+            1: ("weight2", None, None, None, None),
+        }
+        e.shard_offsets = (0, 16, 32)
+
+        entered, release, finished, closed = (threading.Event() for _ in range(4))
+        real_pread = os.pread
+        fd1 = self.reader._file.fileno()
+        errors = []
+
+        def pread(fd, size, offset):
+            if fd == fd1:
+                if not entered.wait(2):
+                    raise AssertionError("peer reader did not start")
+                raise OSError("injected batched shard failure")
+            entered.set()
+            if not release.wait(2):
+                raise AssertionError("peer reader not released")
+            return real_pread(fd, size, offset)
+
+        host = np.array(list(range(10)) + list(range(16, 26)), dtype=np.int64)
+        plan = e._plan(host)
+
+        def run():
+            try:
+                e._assemble(host, plan)
+            except OSError as exc:
+                errors.append(exc)
+            finally:
+                finished.set()
+
+        os.pread = pread
+        worker = threading.Thread(target=run)
+        closer = threading.Thread(target=lambda: (reader2.close(), closed.set()))
+        try:
+            worker.start()
+            self.assertTrue(entered.wait(1))
+            closer.start()
+            self.assertFalse(finished.wait(0.03))
+            self.assertFalse(closed.is_set())
+            release.set()
+            worker.join(2)
+            closer.join(2)
+            self.assertTrue(finished.is_set())
+            self.assertTrue(closed.is_set())
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], OSError)
+            self.assertEqual(str(errors[0]), "injected batched shard failure")
+            self.assertFalse(any(self.reader._seen_pages))
+            self.assertFalse(any(reader2._seen_pages))
+        finally:
+            release.set()
+            worker.join(2)
+            if closer.ident is not None:
+                closer.join(2)
+            os.pread = real_pread
+            reader2.close()
+            e._readers.clear()
+            e.close()
+
+    def test_batched_assemble_rearms_seen_pages_after_a_slow_warm_gather(self):
+        e = self.embedding()
+        e._shard_specs = {
+            0: ("weight", None, None, None, None),
+            1: ("weight", None, None, None, None),
+        }
+        e.shard_offsets = (0, 16, 32)
+        host = np.array(list(range(10)) + list(range(16, 26)), dtype=np.int64)
+        e._assemble(host, e._plan(host))
+        ticks = iter([0.0, 1.0] * 2)
+        slow = types.SimpleNamespace(
+            perf_counter=lambda: next(ticks), monotonic=time.monotonic
+        )
+        with patch.dict(NS, {"time": slow}):
+            buffers = e._assemble(host, e._plan(host))
+        np.testing.assert_array_equal(buffers[0], self.values[host % 16])
+        self.assertEqual(self.reader._rearm_count, 1)
+        e._readers.clear()
+        e.close()
 
 
 if __name__ == "__main__":

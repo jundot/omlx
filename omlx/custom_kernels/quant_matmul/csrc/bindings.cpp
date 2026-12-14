@@ -2,13 +2,11 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
-#include <nanobind/stl/tuple.h>
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
 #include "affine_qmm.h"
 #include "ane/ane_hybrid.h"
-#include "command_buffer_caps.h"
 #include "command_queue.h"
 #include "gather_qmm.h"
 #include "grouped_expert.h"
@@ -94,6 +92,14 @@ NB_MODULE(_ext, m) {
       "variant"_a = 0,
       "stream"_a = nb::none());
   m.def(
+      "nvfp4_gather_qmm_rhs",
+      &omlx::quant_matmul::nvfp4_gather_qmm_rhs,
+      "x"_a,
+      "weight"_a,
+      "scales"_a,
+      "indices"_a,
+      "stream"_a = nb::none());
+  m.def(
       "affine_gather_qmm_blocks",
       &omlx::quant_matmul::affine_gather_qmm_blocks,
       "x"_a,
@@ -129,11 +135,6 @@ NB_MODULE(_ext, m) {
   omlx::moe_staging::register_bindings(m);
 
   m.def(
-      "set_command_buffer_caps",
-      &omlx::quant_matmul::set_command_buffer_caps,
-      "ops"_a,
-      "mb"_a);
-  m.def(
       "share_command_queue",
       &omlx::quant_matmul::share_command_queue,
       "stream"_a,
@@ -147,6 +148,15 @@ NB_MODULE(_ext, m) {
   m.def(
       "ane_available",
       &omlx::quant_matmul::ane_available);
+  m.def(
+      "ane_fw_events_available",
+      &omlx::quant_matmul::ane_fw_events_available);
+  m.def(
+      "ane_pair_shared_inputs",
+      &omlx::quant_matmul::ane_pair_shared_inputs,
+      "model0"_a,
+      "model1"_a,
+      nb::call_guard<nb::gil_scoped_release>());
   m.def(
       "ane_hybrid_nax_enabled",
       &omlx::quant_matmul::ane_hybrid_nax_enabled);
@@ -179,7 +189,11 @@ NB_MODULE(_ext, m) {
           nb::call_guard<nb::gil_scoped_release>())
       .def(
           "has_error",
-          &omlx::quant_matmul::AneLinearModel::has_error);
+          &omlx::quant_matmul::AneLinearModel::has_error)
+      .def(
+          "shares_input_with",
+          &omlx::quant_matmul::AneLinearModel::shares_input_with,
+          "other"_a);
   nb::class_<omlx::quant_matmul::AneLinearBankBuilder>(
       m, "AneLinearBankBuilder")
       .def(nb::init<int>(), "sequence_length"_a)
@@ -491,6 +505,36 @@ NB_MODULE(_ext, m) {
       "group_size"_a = 128,
       "cpu_threads"_a = 0,
       "cpu_shared_resource"_a = false,
+      "stream"_a = nb::none());
+  m.def(
+      "ane_dual_only_t",
+      &omlx::quant_matmul::ane_dual_only_t,
+      "x"_a,
+      "ane_model0"_a,
+      "ane_model1"_a,
+      "fuse_swiglu"_a = false,
+      "profile_category"_a = 0,
+      "stream"_a = nb::none());
+  m.def(
+      "ane_dual_launch",
+      &omlx::quant_matmul::ane_dual_launch,
+      "x"_a,
+      "ane_model0"_a,
+      "ane_model1"_a,
+      "slot"_a = 0,
+      "profile_category"_a = 0,
+      "stream"_a = nb::none());
+  m.def(
+      "ane_dual_consume",
+      &omlx::quant_matmul::ane_dual_consume,
+      "token"_a,
+      "ane_model0"_a,
+      "ane_model1"_a,
+      "slot"_a = 0,
+      "fuse_swiglu"_a = false,
+      "profile_category"_a = 0,
+      "gpu_suffix"_a = nb::none(),
+      "output_dtype"_a = mlx::core::bfloat16,
       "stream"_a = nb::none());
   m.def(
       "affine_q2_qmm_t",

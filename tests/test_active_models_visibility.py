@@ -491,7 +491,7 @@ class FakeCorelessPool:
         }
 
 
-def _build_with_pool(pool):
+def _build_with_pool(pool, tracker=None):
     with (
         patch.object(admin_routes, "_get_engine_pool", return_value=pool),
         patch("omlx.admin.routes._get_server_state", return_value=None),
@@ -499,7 +499,7 @@ def _build_with_pool(pool):
         patch.object(admin_routes, "_get_global_settings", return_value=None),
         patch(
             "omlx.prefill_progress.get_prefill_tracker",
-            return_value=EmptyPrefillTracker(),
+            return_value=tracker or EmptyPrefillTracker(),
         ),
         patch("time.monotonic", return_value=110.0),
     ):
@@ -581,13 +581,42 @@ def test_active_models_includes_engine_live_request_rows():
         def get_live_requests(self):
             return {"prefilling": [prefill_row], "generating": [generating_row]}
 
-    data = _build_with_pool(FakeLivePool(Engine()))
+    class Tracker:
+        def get_model_progress(self, model_id):
+            return [{**prefill_row, "processed": 30, "total": 80}]
+
+    data = _build_with_pool(FakeLivePool(Engine()), Tracker())
 
     model = data["models"][0]
     assert data["total_active_requests"] == 2
     assert model["active_requests"] == 2
     assert model["prefilling"] == [prefill_row]
     assert model["generating"] == [generating_row]
+
+
+def test_generating_row_reports_recent_rate_not_lifetime_average():
+    running_request = SimpleNamespace(
+        request_id="gen-1",
+        generation_started_at=100.0,
+        last_activity_at=110.0,
+        num_output_tokens=200,
+        num_prompt_tokens=12,
+        max_tokens=64,
+        decode_marks=((100.0, 0), (107.0, 110), (109.5, 185)),
+    )
+
+    class Engine:
+        scheduler = SimpleNamespace(
+            snapshot_for_admin=lambda: {
+                "running_by_id": {"gen-1": running_request},
+                "waiting": [],
+            }
+        )
+
+    data = _build_with_pool(FakeCorelessPool(Engine()))
+
+    # 200 tokens in 10 s is 20 tok/s overall; the last 3 s ran at 30 tok/s.
+    assert data["models"][0]["generating"][0]["tokens_per_second"] == 30.0
 
 
 def test_active_models_resolves_scheduler_property_without_async_core():

@@ -68,6 +68,14 @@ class TestFormulaReleaseUpdate:
         assert f'sha256 "{SPACY_MODEL_SHA256}"' in resource_block
 
 
+class TestFormulaService:
+    def test_service_runs_as_interactive_process(self, formula):
+        service_start = formula.index("  service do")
+        service_block = formula[service_start : formula.index("\n  end", service_start)]
+
+        assert "process_type :interactive" in service_block
+
+
 class TestMacOS27Workarounds:
     def test_tokenizers_built_from_source_on_macos_27(self, formula):
         """Rust wheels with 4-byte-aligned LINKEDIT must be rebuilt natively."""
@@ -106,8 +114,10 @@ class TestSharedPipFlags:
 
     def test_audio_extra_is_the_only_mlx_audio_source(self, formula):
         """spaCy for the model check comes only from omlx's [audio] extra, and a
-        separate mlx-audio resource pins a second revision that drifts (#4942)."""
-        assert '"#{buildpath}[audio,grammar]" : "#{buildpath}[audio]"' in formula
+        separate mlx-audio resource pins a second revision that drifts (#4942).
+        [cluster] comes along for zeroconf, which finds NVIDIA prefill helpers."""
+        assert '"audio,cluster,grammar" : "audio,cluster"' in formula
+        assert 'install_spec = "#{buildpath}[#{extras}]"' in formula
         assert 'resource "mlx-audio"' not in formula
 
     def test_no_bare_pip_install_besides_spacy_wheel(self, formula):

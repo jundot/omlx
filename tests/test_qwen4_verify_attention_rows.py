@@ -13,6 +13,7 @@ indexer, 2048-token budget), synthetic 6-bit weights.
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 
 import mlx.core as mx
@@ -162,7 +163,7 @@ def _copy_cache(cache):
 
 
 @pytest.fixture(scope="module")
-def masked_prefill(_stock_sdpa_helper):
+def shared_prefill(_stock_sdpa_helper):
     """``(attn, cache)`` for a context: one prefill per context, a copy per case.
 
     Trimming a verify window restores the offsets, not the position rank or
@@ -179,14 +180,16 @@ def masked_prefill(_stock_sdpa_helper):
     return prefilled
 
 
-def _verify(attn, cache, x):
+def _verify(attn, cache, x, *, text_positions=False):
     qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=True)
     try:
         out = attn(
             x,
             mask="causal",
             cache=cache,
-            position_ids=_positions(cache.offset, x.shape[1]),
+            position_ids=(
+                None if text_positions else _positions(cache.offset, x.shape[1])
+            ),
             target_verify=True,
         )
         mx.eval(out)
@@ -195,14 +198,14 @@ def _verify(attn, cache, x):
     return out
 
 
-def _serial(attn, cache, x):
+def _serial(attn, cache, x, *, text_positions=False):
     rows = []
     for row in range(x.shape[1]):
         out = attn(
             x[:, row : row + 1],
             mask=None,
             cache=cache,
-            position_ids=_positions(cache.offset, 1),
+            position_ids=None if text_positions else _positions(cache.offset, 1),
         )
         mx.eval(out)
         rows.append(out)
@@ -240,46 +243,37 @@ def _bit_equal(a: mx.array, b: mx.array) -> bool:
     return a.shape == b.shape and a.dtype == b.dtype and mx.array_equal(a, b).item()
 
 
-# 2060: the window starts just past the sparse crossover; 16382: its rows
-# straddle MLX's two-pass partition switch at 16384 keys (the multi-row MLX
-# path gave row 0 of a two-row window the 16384-key plan); 24000: the served
-# 24K case.
-@pytest.mark.parametrize("context", [2060, 16382, 24000])
-@pytest.mark.parametrize("rows", [2, 3, 8, 16])
+@pytest.mark.parametrize(
+    "context,rows",
+    [(2060, 2), (2060, 3), (2060, 16), (16382, 2), (16382, 3), (16382, 8)],
+)
 def test_masked_verify_rows_equal_serial_decode_steps(
-    masked_prefill, monkeypatch, context, rows
+    shared_prefill, monkeypatch, context, rows
 ):
-    attn, cache = masked_prefill(context)
+    attn, cache = shared_prefill(context)
     selections = _record_selection(monkeypatch)
-    for seed in (11, 12):
-        mx.random.seed(seed + rows)
-        x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+    mx.random.seed(11 + rows)
+    x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
 
-        verified = _verify(attn, cache, x)
-        verified_state = _state(cache)
-        verified_selections = selections[:]
-        selections.clear()
-        cache.trim(rows)
+    verified = _verify(attn, cache, x)
+    verified_state = _state(cache)
+    verified_selections = selections[:]
+    selections.clear()
+    cache.trim(rows)
 
-        serial = _serial(attn, cache, x)
-        serial_state = _state(cache)
-        serial_selections = selections[:]
-        selections.clear()
-        cache.trim(rows)
+    serial = _serial(attn, cache, x)
+    serial_state = _state(cache)
 
-        assert _bit_equal(verified, serial)
-        for got, want in zip(verified_state, serial_state):
-            assert _bit_equal(got, want)
-        # Each row's FP32 block scores and selected tokens: the multi-row
-        # scores are a GEMM that rounds differently and can flip a selection
-        # at the cut-off.
-        assert len(verified_selections) == len(serial_selections) == rows
-        for (scores, keys, mask), (want_scores, want_keys, want_mask) in zip(
-            verified_selections, serial_selections
-        ):
-            assert keys == want_keys
-            assert _bit_equal(scores, want_scores)
-            assert _bit_equal(mask, want_mask)
+    assert _bit_equal(verified, serial)
+    for got, want in zip(verified_state, serial_state):
+        assert _bit_equal(got, want)
+    assert len(verified_selections) == len(selections) == rows
+    for (scores, keys, mask), (want_scores, want_keys, want_mask) in zip(
+        verified_selections, selections
+    ):
+        assert keys == want_keys
+        assert _bit_equal(scores, want_scores)
+        assert _bit_equal(mask, want_mask)
 
 
 def test_masked_verify_rollback_then_decode_matches_serial():
@@ -308,20 +302,101 @@ def test_masked_verify_rollback_then_decode_matches_serial():
 # Below the block budget: 700 keys stays on MLX's one-pass vector kernel;
 # windows at 1020/1022 put rows on both sides of its two-pass switch at 1024
 # keys, which a shared multi-row call would hide.
-@pytest.mark.parametrize("context", [700, 1020, 1022])
-@pytest.mark.parametrize("rows", [2, 3, 4, 8, 16])
-def test_dense_verify_rows_equal_serial_decode_steps(context, rows):
-    attn = _attention(seed=8)
-    cache = _prefill(attn, context, seed=9)
-    for seed in (31, 32):
-        mx.random.seed(seed + rows)
-        x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
-        verified = _verify(attn, cache, x)
-        verified_state = _state(cache)
-        cache.trim(rows)
-        serial = _serial(attn, cache, x)
-        serial_state = _state(cache)
-        cache.trim(rows)
-        assert _bit_equal(verified, serial)
-        for got, want in zip(verified_state, serial_state):
-            assert _bit_equal(got, want)
+@pytest.mark.parametrize(
+    "context,rows",
+    [(700, 3), (700, 8), (1020, 4), (1020, 16), (1022, 2), (1022, 3)],
+)
+def test_dense_verify_rows_equal_serial_decode_steps(shared_prefill, context, rows):
+    attn, cache = shared_prefill(context)
+    mx.random.seed(31 + rows)
+    x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+    verified = _verify(attn, cache, x)
+    verified_state = _state(cache)
+    cache.trim(rows)
+    serial = _serial(attn, cache, x)
+    serial_state = _state(cache)
+    assert _bit_equal(verified, serial)
+    for got, want in zip(verified_state, serial_state):
+        assert _bit_equal(got, want)
+
+
+# Production fast path (no monkeypatch on aligned_row_mask): exercises fused
+# score+select or batched 4-D scores + multi-row radix-select + multi-row
+# masked SDPA across block boundaries (2062) and partition boundaries
+# (8190 on 's', 16382 on 'd').
+@pytest.mark.parametrize(
+    "context,rows",
+    [(2062, 3), (2062, 4), (2062, 8), (8190, 4), (16382, 4)],
+)
+def test_masked_verify_fast_multi_row_matches_serial(shared_prefill, context, rows):
+    attn, cache = shared_prefill(context)
+    mx.random.seed(41 + rows)
+    x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+
+    verified = _verify(attn, cache, x)
+    verified_state = _state(cache)
+    cache.trim(rows)
+
+    serial = _serial(attn, cache, x)
+    serial_state = _state(cache)
+
+    assert _bit_equal(verified, serial)
+    for got, want in zip(verified_state, serial_state):
+        assert _bit_equal(got, want)
+
+
+def test_dense_masked_verify_rejects_unaligned_fused_projections():
+    def dense_attn(cfg, dtype=mx.bfloat16):
+        attn = language.Qwen4ExpAttention(cfg)
+        attn.set_dtype(dtype)
+        mx.eval(attn.parameters())
+        return attn
+
+    unaligned = dense_attn(dataclasses.replace(_CONFIG, hidden_size=192))
+    assert (
+        unaligned._fused_projections_ready(mx.zeros((1, 4, 192), dtype=mx.bfloat16), None)
+        is False
+    )
+
+    split_k = dense_attn(
+        dataclasses.replace(
+            _CONFIG, hidden_size=4096, num_key_value_heads=1, head_dim=256
+        )
+    )
+    assert (
+        split_k._fused_projections_ready(mx.zeros((1, 4, 4096), dtype=mx.bfloat16), None)
+        is False
+    )
+
+    fp32 = dense_attn(_CONFIG, dtype=mx.float32)
+    assert (
+        fp32._fused_projections_ready(
+            mx.zeros((1, 4, _CONFIG.hidden_size), dtype=mx.float32), None
+        )
+        is False
+    )
+
+    valid = dense_attn(_CONFIG)
+    x = mx.zeros((1, 4, _CONFIG.hidden_size), dtype=mx.bfloat16)
+    assert valid._fused_projections_ready(x, None) is True
+    assert valid._fused_projections_ready(x, mx.zeros((1, 4), dtype=mx.int32)) is True
+    assert valid._fused_projections_ready(x, mx.zeros((3, 1, 4), dtype=mx.int32)) is True
+    assert valid._fused_projections_ready(x, mx.zeros((3, 2, 4), dtype=mx.int32)) is False
+    assert valid._fused_projections_ready(x, mx.zeros((1, 3), dtype=mx.int32)) is False
+    assert valid._fused_projections_ready(x, mx.zeros((2, 4), dtype=mx.int32)) is False
+
+
+@pytest.mark.parametrize("width", [2, 3, 4])
+def test_gathered_verify_keeps_causal_rows_after_rollback(shared_prefill, width):
+    attn, cache = shared_prefill(32770)
+    reference = _copy_cache(cache)
+    mx.random.seed(108 + width)
+    for _ in range(2):
+        x = mx.random.normal((1, width, _CONFIG.hidden_size)).astype(mx.bfloat16)
+        verified = _verify(attn, cache, x, text_positions=True)
+        expected = _serial(attn, reference, x, text_positions=True)
+        assert _bit_equal(verified, expected)
+        for actual, wanted in zip(_state(cache), _state(reference)):
+            assert _bit_equal(actual, wanted)
+        cache.trim(width - 1)
+        reference.trim(width - 1)

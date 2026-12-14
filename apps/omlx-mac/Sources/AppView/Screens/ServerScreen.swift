@@ -100,8 +100,7 @@ struct ServerScreen: View {
             ListGroup {
                 Row(label: String(localized: "server.row.log_level",
                                   defaultValue: "Log Level",
-                                  comment: "Row label for the log level picker"),
-                    isLast: true) {
+                                  comment: "Row label for the log level picker")) {
                     Popup(
                         selection: vm.bind($vm.logLevel, save: vm.saveLogLevel),
                         width: .controlCompact,
@@ -123,6 +122,17 @@ struct ServerScreen: View {
                                                 comment: "Log level popup option")),
                         ]
                     )
+                }
+                Row(
+                    label: String(localized: "server.row.save_logs",
+                                  defaultValue: "Save logs to disk",
+                                  comment: "Row label for the switch that saves server logs to disk"),
+                    sublabel: String(localized: "server.row.save_logs.sub",
+                                     defaultValue: "Off: no log files are written, and server output is discarded. Existing logs are kept. Takes effect after a server restart.",
+                                     comment: "Sublabel explaining the switch that saves server logs to disk"),
+                    isLast: true
+                ) {
+                    RowSwitch(isOn: vm.bind($vm.saveLogsToDisk, save: vm.saveSaveLogsToDisk))
                 }
             }
 
@@ -174,10 +184,40 @@ struct ServerScreen: View {
                                   comment: "Row label for enabling standard Hugging Face Hub cache model discovery"),
                     sublabel: String(localized: "server.row.hf_cache.sub",
                                      defaultValue: "Discover MLX-compatible models from the standard Hugging Face Hub cache.",
-                                     comment: "Sublabel for enabling Hugging Face local cache discovery"),
-                    isLast: true
+                                     comment: "Sublabel for enabling Hugging Face local cache discovery")
                 ) {
                     RowSwitch(isOn: $vm.hfCacheEnabled)
+                }
+                Row(
+                    label: String(localized: "server.row.hf_token",
+                                  defaultValue: "Hugging Face token",
+                                  comment: "Row label for the write-only Hugging Face access token input"),
+                    sublabel: String(localized: "server.row.hf_token.sub",
+                                     defaultValue: "Used to download gated or private models and to upload models.",
+                                     comment: "Sublabel for the Hugging Face access token input"),
+                    isLast: true
+                ) {
+                    HStack(spacing: 6) {
+                        TextInput(
+                            text: $vm.hfTokenText,
+                            placeholder: vm.hfTokenSet
+                                ? String(localized: "server.row.hf_token.saved",
+                                         defaultValue: "Saved",
+                                         comment: "Placeholder in the Hugging Face token input when a token is already stored")
+                                : "hf_…",
+                            isSecure: true,
+                            mono: true,
+                            width: .controlMedium
+                        )
+                        if vm.hfTokenSet {
+                            Button(String(localized: "server.row.hf_token.clear",
+                                          defaultValue: "Clear",
+                                          comment: "Button that removes the stored Hugging Face token")) {
+                                vm.clearHfToken()
+                            }
+                            .buttonStyle(.omlx(.normal, size: .small))
+                        }
+                    }
                 }
             }
             ServerAdvancedSection(vm: vm)

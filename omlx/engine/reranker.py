@@ -11,13 +11,15 @@ or chat completion.
 import asyncio
 import gc
 import logging
+from concurrent.futures import Executor
 from typing import Any, Dict
 
 import mlx.core as mx
 
-from ..engine_core import get_mlx_executor
+from ..engine_core import get_mlx_executor, get_torch_executor
 from ..models.reranker import MLXRerankerModel, RerankOutput
 from .base import BaseNonStreamingEngine
+from .transformers_engine import TorchRerankerModel
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +35,12 @@ class RerankerEngine(BaseNonStreamingEngine):
     since reranking is computed in a single forward pass.
     """
 
-    def __init__(self, model_name: str, trust_remote_code: bool = False):
+    def __init__(
+        self,
+        model_name: str,
+        trust_remote_code: bool = False,
+        transformers: bool = False,
+    ):
         """
         Initialize the reranker engine.
 
@@ -45,7 +52,11 @@ class RerankerEngine(BaseNonStreamingEngine):
         super().__init__()
         self._model_name = model_name
         self._trust_remote_code = trust_remote_code
+        self._transformers = transformers
         self._model: MLXRerankerModel | None = None
+
+    def _executor(self) -> Executor:
+        return get_torch_executor() if self._transformers else get_mlx_executor()
 
     @property
     def model_name(self) -> str:
@@ -72,11 +83,12 @@ class RerankerEngine(BaseNonStreamingEngine):
             return
 
         logger.info(f"Starting reranker engine: {self._model_name}")
-        self._model = MLXRerankerModel(
+        model_class = TorchRerankerModel if self._transformers else MLXRerankerModel
+        self._model = model_class(
             self._model_name, trust_remote_code=self._trust_remote_code
         )
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(get_mlx_executor(), self._model.load)
+        await loop.run_in_executor(self._executor(), self._model.load)
         logger.info(f"Reranker engine started: {self._model_name}")
 
     async def stop(self) -> None:
@@ -89,7 +101,7 @@ class RerankerEngine(BaseNonStreamingEngine):
         loop = asyncio.get_running_loop()
         close = getattr(model, "close", None)
         if callable(close):
-            await loop.run_in_executor(get_mlx_executor(), close)
+            await loop.run_in_executor(self._executor(), close)
         self._model = None
 
         gc.collect()
@@ -144,9 +156,7 @@ class RerankerEngine(BaseNonStreamingEngine):
         )
         try:
             loop = asyncio.get_running_loop()
-            output = await loop.run_in_executor(
-                get_mlx_executor(), _rerank_sync
-            )
+            output = await loop.run_in_executor(self._executor(), _rerank_sync)
             self._update_activity(activity_id, token_count=output.total_tokens)
 
             # Apply top_n filtering if specified

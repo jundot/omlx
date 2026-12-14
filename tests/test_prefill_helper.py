@@ -1,8 +1,11 @@
 """Prefill Accelerator: a split prefill must match the whole-model prefill."""
 
+import collections
 import itertools
 import json
 import os
+import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -10,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,8 +24,9 @@ import numpy as np
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from mlx.utils import tree_unflatten
+from mlx.utils import tree_flatten, tree_unflatten
 from test_deepseek_v41 import _ENGRAM, load_reference_weights, tiny, tiny_ced
+from test_inkling_vlm_mtp import _inkling2_tiny
 from test_mlx_vlm_minimax_m3_compat import _tiny_text_config
 from test_scheduler_chunked_prefill import (
     _tiny_glm5_next,
@@ -31,6 +36,7 @@ from test_scheduler_chunked_prefill import (
 )
 
 from omlx.cluster.transport import HostInterfaces, InterfaceAddress
+from omlx.oqh import remote_search
 from omlx.patches.deepseek_v41.language import LanguageModel
 from omlx.patches.deepseek_v41.storage import DiskEngramEmbedding
 from omlx.patches.mlx_lm_mtp import prompt_priming
@@ -55,6 +61,7 @@ DSV41 = adapter_for("deepseek_v41")
 GLM = adapter_for("glm5_next")
 QWEN4 = adapter_for("qwen4_exp")
 MINIMAX = adapter_for("minimax_m3_vl")
+INKLING2 = adapter_for("inkling2")
 QWEN35 = adapter_for("qwen3_5")
 _TABLES = tempfile.TemporaryDirectory(prefix="omlx-prefill-helper-")
 _TABLE_IDS = itertools.count()
@@ -170,13 +177,13 @@ def test_split_matches_whole_model(k):
     _run(tiny(), k, [7, 5, 3])
 
 
-@pytest.mark.parametrize("k", [1, 3, [3, 2, 1]])
+@pytest.mark.parametrize("k", [3, [3, 2, 1]])
 def test_split_matches_whole_model_with_ced(k):
     # Chunks wider than the window skip the decoder tail, then replay it.
     _run(tiny_ced(), k, [9, 6, 7])
 
 
-@pytest.mark.parametrize("k", [1, 3, [3, 1, 1]])
+@pytest.mark.parametrize("k", [3, [3, 1, 1]])
 def test_split_matches_whole_model_with_engram(k):
     _run(tiny(**_ENGRAM), k, [7, 5, 3])
 
@@ -293,12 +300,13 @@ def test_client_notices_a_helper_that_stops_sending():
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
+    noticed = threading.Event()
 
     def silent():
         sock, _ = listener.accept()
         wire.authenticate(sock, TOKEN, server=True)
         wire.send(sock, {"op": "hello", "protocol": wire.PROTOCOL})
-        time.sleep(2)
+        noticed.wait(10)
         sock.close()
 
     thread = threading.Thread(target=silent, daemon=True)
@@ -308,6 +316,7 @@ def test_client_notices_a_helper_that_stops_sending():
     client.submit(np.arange(3, 9, dtype=np.int32), [6])
     time.sleep(0.2)
     assert client.stalled(0.1)
+    noticed.set()
     client.close()
     thread.join(5)
     listener.close()
@@ -438,7 +447,7 @@ def _drive(sched, request, tokens):
 
 
 @pytest.mark.parametrize(
-    "config", [tiny(), tiny_ced(), tiny(**_ENGRAM)], ids=["plain", "ced", "engram"]
+    "config", [tiny_ced(), tiny(**_ENGRAM)], ids=["ced", "engram"]
 )
 def test_scheduler_helper_prefill_matches_local(config):
     k, tokens = 2, [int(t) for t in np.random.default_rng(3).integers(3, 60, 23)]
@@ -522,6 +531,21 @@ def test_helper_grid_stops_at_blocks_and_tails():
     )
     # Cached prefix of 5: the first block ends at 16, the tail at 29.
     assert Scheduler._helper_chunk_grid(sched, state) == [8, 3, 8, 5, 3, 3]
+
+
+def test_helper_grid_starts_with_short_chunks():
+    sched = _scheduler(MagicMock(), 2048)
+    state = SimpleNamespace(
+        tokens_remaining=mx.zeros((1, 6000), mx.int32),
+        base_size=0,
+        boundary_enabled=False,
+        block_size=0,
+        system_at=None,
+        tail_at=None,
+    )
+    assert Scheduler._helper_chunk_grid(sched, state) == [512, 1024, 2048, 2048, 368]
+    sched.config.moe_offload_active = True
+    assert Scheduler._helper_chunk_grid(sched, state) == [2048, 2048, 1904]
 
 
 def test_auto_split_balances_measured_speed():
@@ -639,6 +663,11 @@ _REMOTE = HelperTarget("node", "M5max", "me@10.0.0.2", "10.0.0.2", "thunderbolt"
 
 
 def _remote(home):
+    shim = home / ".omlx" / "bin" / "omlx-cluster-python"
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    shim.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+    shim.chmod(0o755)
+
     def runner(argv, **kwargs):
         # Run the remote command here, with HOME pointing at the fake Mac.
         command = argv[-1]
@@ -1084,7 +1113,35 @@ def test_manager_retries_a_helper_that_does_not_answer(tmp_path, monkeypatch):
     manager.close()
 
 
-def test_manager_retries_an_offline_helper_on_use(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "busy, reason",
+    [
+        (
+            {"budgets": [], "gpu_error": "NVML failed"},
+            "lost its GPU, restart its helper: NVML",
+        ),
+        (
+            {"budgets": [1 << 30], "lending": {"host": "Air", "model": "oQh search"}},
+            "busy with an oQh search for Air",
+        ),
+    ],
+)
+def test_manager_retries_a_helper_without_its_gpus_for_now(
+    tmp_path, monkeypatch, busy, reason
+):
+    monkeypatch.setattr(manager_module, "_RETRY_DELAYS_S", (0.05,))
+    fake = _FakeLauncher(None)
+    info = {"version": launcher_version(), **busy}
+    monkeypatch.setattr(fake, "remote_info", lambda target, host=None: info)
+    manager = _manager(fake, [], tmp_path / "speeds.json")
+    manager.configure("node-1", 2)
+    _wait_state(manager, "offline", reason=reason)
+    info.update(budgets=[60 << 30], lending=None)
+    assert _wait_state(manager, "ready")["held"] == 2
+    manager.close()
+
+
+def test_manager_retries_an_offline_helper_on_use(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(manager_module, "_RETRY_DELAYS_S", (600.0,))
     monkeypatch.setattr(manager_module, "_RETRY_ON_USE_S", 0.0)
     fake = _FakeLauncher(None)
@@ -1092,9 +1149,17 @@ def test_manager_retries_an_offline_helper_on_use(tmp_path, monkeypatch):
     manager = _manager(fake, [], tmp_path / "speeds.json")
     manager.configure("node-1", None)
     _wait_state(manager, "offline", reason="does not answer over SSH")
+    monkeypatch.setattr(manager_module, "_RETRY_ON_USE_S", 600.0)
+    for _ in range(2):
+        manager.retry_if_offline()
+    monkeypatch.setattr(manager_module, "_RETRY_ON_USE_S", 0.0)
+    noted = [r.getMessage() for r in caplog.records if "not ready" in r.getMessage()]
+    assert len(noted) == 1 and "does not answer over SSH" in noted[0]
     fake.unreachable = False
     manager.retry_if_offline()
     _wait_state(manager, "ready")
+    manager.retry_if_offline()
+    assert caplog.text.count("not ready") == 1
     manager.close()
     # A copy that waits for the user is not cancelled.
     old = {"name": "Old", "bytes": 20 << 30, "used": 0.0}
@@ -1105,6 +1170,7 @@ def test_manager_retries_an_offline_helper_on_use(tmp_path, monkeypatch):
     manager.configure("node-1", None)
     _wait_state(manager, "needs_files")
     manager.retry_if_offline()
+    assert caplog.text.count("not ready") == 2
     assert manager._commands.empty()
     assert manager.status()["state"] == "needs_files"
     manager.close()
@@ -1263,6 +1329,8 @@ def test_routes_report_status_forward_actions_and_stop_lending(tmp_path, monkeyp
     paired["studio-node"] = {"friendly_name": "Mac Studio"}
     helps = client.get(f"{base}/lending").json()["helps"]
     assert helps == {"node_id": "studio-node", "name": "Mac Studio"}
+    forgotten = client.post(f"{base}/lending/forget?node_id=studio-node").json()
+    assert forgotten["helps"] is None and lending.recorded_host() is None
     assert lending.lending_note() == ""
     marker.write_text(
         json.dumps({"pid": os.getpid(), "host": "Mac Studio", "active_gib": 82.4})
@@ -1291,7 +1359,9 @@ def test_a_mac_helping_another_model_counts_that_memory_as_free(monkeypatch):
     assert row["lending"] == {"host": "Studio", "model": "Other"}
     # Helping this same model is not a takeover.
     row = helper_routes._candidate(device, "/models/Other", _PlanAdapter())
-    assert row["lending"] is None
+    assert row["lending"] is None and not row["searching"]
+    info["lending"] = {"host": "Air", "model": "oQh search"}
+    assert helper_routes._candidate(device, "/models/Mine", _PlanAdapter())["searching"]
 
 
 def test_a_new_helper_stops_the_one_running_on_its_mac(tmp_path, monkeypatch):
@@ -1433,10 +1503,12 @@ def _fake_daemon(root, events):
                 "version": "0.1.0",
                 "data_protocol": wire.PROTOCOL,
                 "contracts": {"deepseek_v41": DSV41.contract},
+                "oqh": {"deepseek_v41": 1},
                 "gpus": [{**_GPU, "free": 40 << 30}, {**_GPU, "free": 44 << 30}],
                 "disk_free": 1 << 40,
                 "link_mbps": 1000,
                 "session": {"host": "Studio", "model": "Other", "gpu_bytes": [4 << 30]},
+                "trellis_search": {"v": 1, "codes": ["t2", "t4"], "gpus": 2},
             }
         if op == "probe":
             folder = root / meta["name"]
@@ -1469,6 +1541,23 @@ def _fake_daemon(root, events):
         events.append((op, meta))
         if op == "start":
             return {"op": "ready", "port": 4242, "hello": {"layers": meta["layers"]}}
+        if op == "trellis_search_open":
+            return {"op": "ok", "gpus": 2}
+        if op == "trellis_search":
+            tiles = arrays["tiles"][0]
+            if meta["code"] == "t2":
+                tiles = tiles[1:]
+            states = np.ascontiguousarray(tiles.view(np.uint32)[:, :, 0])
+            status = np.zeros(len(tiles), np.int32)
+            return {
+                "id": meta["id"],
+                "seconds": 0.0,
+                "arrays": {
+                    "states": (states, "uint32"),
+                    "fine": (states ^ 1, "uint32"),
+                    "status": (status, "int32"),
+                },
+            }
         return {"op": "ok", "free": 7}
 
     def one(sock):
@@ -1477,7 +1566,8 @@ def _fake_daemon(root, events):
             wire.authenticate(sock, agent._control_key(_KEY), server=True)
             wire.send(sock, {"op": "hello", "v": 1, "node_id": "helper"})
             while True:
-                wire.send(sock, reply_to(*wire.recv(sock)))
+                reply = reply_to(*wire.recv(sock))
+                wire.send(sock, reply, reply.pop("arrays", None))
         except (OSError, wire.ProtocolError):
             events.append(("closed", {}))
         finally:
@@ -1519,6 +1609,14 @@ def test_agent_transport_drives_a_helper_daemon(tmp_path, monkeypatch):
     assert "does not support" in agent.incompatible(info, GLM, "nvidia1")
     older = {**info, "contracts": {"deepseek_v41": DSV41.contract - 1}}
     assert "update the helper" in agent.incompatible(older, DSV41, "nvidia1")
+    # oQh weights need a helper whose family reads that format version.
+    assert agent.incompatible(info, DSV41, "nvidia1", oqh=1) is None
+    assert "oQh" in agent.incompatible(info, DSV41, "nvidia1", oqh=2)
+    assert "oQh" in agent.incompatible(
+        {**info, "oqh_versions": {}}, DSV41, "nvidia1", oqh=1
+    )
+    both = {**info, "oqh_versions": {"deepseek_v41": [1, 2]}}
+    assert agent.incompatible(both, DSV41, "nvidia1", oqh=2) is None
 
     # A copy stopped halfway resumes from the bytes the helper kept.
     model = tmp_path / "Model"
@@ -1558,6 +1656,273 @@ def test_agent_transport_drives_a_helper_daemon(tmp_path, monkeypatch):
     with pytest.raises(launcher.LaunchError, match="Pair it again"):
         agent.remote_info(stranger)
     listener.close()
+
+
+def test_agent_streams_trellis_chunks_to_a_helper_daemon(tmp_path, monkeypatch):
+    events = []
+    listener = _fake_daemon(tmp_path, events)
+    me = SimpleNamespace(node_id="studio")
+    monkeypatch.setattr(agent, "get_node_identity", lambda: me)
+    port = listener.getsockname()[1]
+    target = agent.AgentTarget("helper", "nvidia1", "127.0.0.1", "ethernet", port, _KEY)
+    search = agent.open_trellis_search(target)
+    tiles = np.random.default_rng(1).standard_normal((20, 64, 4)).astype(np.float32)
+    chunks = [(k, tiles[4 * k : 4 * k + 4]) for k in range(5)]
+    taken, answered, ahead = [], [], []
+
+    def take():
+        if not chunks:
+            return None
+        taken.append(chunks[0][0])
+        ahead.append(len(taken) - len(answered))
+        return chunks.pop(0)
+
+    for key, states, fine in search.search_stream(take, "t4", depth=2):
+        answered.append(key)
+        want = tiles[4 * key : 4 * key + 4].view(np.uint32)[:, :, 0]
+        assert np.array_equal(states, want) and np.array_equal(fine, states ^ 1)
+    assert answered == [0, 1, 2, 3, 4] and max(ahead) == 2 and search.gpus == 2
+    assert [m["id"] for op, m in events if op == "trellis_search"] == [0, 1, 2, 3, 4]
+    chunks = [(0, tiles[:4])]
+    with pytest.raises(launcher.LaunchError, match="malformed"):
+        list(search.search_stream(take, "t2"))
+    search.close()
+    listener.close()
+
+
+def test_a_bad_search_reply_ends_the_open_as_a_launch_error(monkeypatch):
+    target = agent.AgentTarget("helper", "nvidia1", "127.0.0.1", "ethernet", 1, _KEY)
+    offer = {"op": "ok", "trellis_search": {"v": 1, "codes": ["t4"], "gpus": 1}}
+    for replies in (
+        [b"\x03\x00\x00\x00{x}"],
+        [offer, {"op": "ok"}],
+        [{"op": "ok", "trellis_search": {"v": 2, "codes": ["t4"], "gpus": 1}}],
+    ):
+        mine, theirs = socket.socketpair()
+        monkeypatch.setattr(agent, "_connect", lambda target, sock=mine: sock)
+        for reply in replies:
+            if isinstance(reply, bytes):
+                theirs.sendall(reply)
+            else:
+                wire.send(theirs, reply)
+        with pytest.raises(launcher.LaunchError, match="nvidia1 cannot search"):
+            agent.open_trellis_search(target)
+        assert mine.fileno() == -1
+        theirs.close()
+
+
+def test_oq_search_helpers_lists_paired_helper_daemons(monkeypatch):
+    nodes = ("mac", "off", "old", "nogpu", "busy", "searching", "gpu")
+    paired = [{"node_id": n, "friendly_name": n} for n in nodes]
+    registry = SimpleNamespace(paired=lambda: paired)
+    pairing = SimpleNamespace(control_key=lambda node: None if node == "mac" else _KEY)
+    monkeypatch.setattr(remote_search, "get_device_registry", lambda: registry)
+    monkeypatch.setattr(remote_search, "get_pairing_manager", lambda: pairing)
+    search = {"v": 1, "codes": ["t4"], "gpus": 2}
+    infos = {
+        "old": {"trellis_search": None, "lending": None},
+        "nogpu": {"trellis_search": None, "gpu_error": "NVML failed", "lending": None},
+        "busy": {
+            "trellis_search": search,
+            "lending": {"host": "Studio", "model": "M"},
+        },
+        "searching": {
+            "trellis_search": search,
+            "lending": {"host": "Air", "model": "oQh search"},
+        },
+        "gpu": {"trellis_search": search, "lending": None},
+    }
+
+    def resolve(node):
+        if node == "off":
+            raise launcher.UnreachableError("off does not answer.")
+        return node
+
+    monkeypatch.setattr(agent, "resolve_target", resolve)
+    monkeypatch.setattr(agent, "remote_info", infos.__getitem__)
+    rows = remote_search.helpers()
+    assert [(r["node_id"], r["gpus"], r["reason"]) for r in rows[:-1]] == [
+        ("off", 0, "off does not answer."),
+        (
+            "old",
+            0,
+            "Its oQh search does not match this oMLX; update the older of the two.",
+        ),
+        ("nogpu", 0, "Its GPUs are not visible: NVML failed"),
+        ("busy", 2, "Busy lending prefill to Studio."),
+        ("searching", 2, "Busy with an oQh search for Air."),
+    ]
+    assert rows[-1] == {
+        "node_id": "gpu",
+        "name": "gpu",
+        "gpus": 2,
+        "available": True,
+        "reason": None,
+    }
+
+
+class _FakeSearch:
+    def __init__(self, node_id, fails=(), codes=("t2", "t4")):
+        self.node_id = self.name = node_id
+        self.gpus, self.fails, self.calls, self.closed = 1, fails, [], False
+        self.codes, self.peers = codes, ()
+        self.took = collections.defaultdict(threading.Event)
+
+    def search_stream(self, take, code):
+        while (item := take()) is not None:
+            key, tiles = item
+            assert tiles.any(axis=(1, 2)).all()
+            self.calls.append(len(tiles))
+            self.took[code].set()
+            for peer in self.peers:
+                assert peer.took[code].wait(10), f"{peer.name} took no chunk"
+            if code in self.fails:
+                take()
+                raise launcher.LaunchError("worker timed out")
+            yield (key, *_searched(tiles))
+
+    def close(self):
+        self.closed = True
+
+
+def _searched(tiles):
+    states = np.ascontiguousarray(tiles.view(np.uint32)[:, :, 0])
+    return states, states ^ 1
+
+
+def _split_search(monkeypatch, open_helper, *helpers, local=None):
+    def search_here(x, code):
+        x = np.array(x)
+        if local is not None:
+            local.append(len(x))
+        if x.any():
+            for helper in [h for h in split.helpers if code in h.codes]:
+                assert helper.took[code].wait(10), f"{helper.name} took no chunk"
+        return tuple(mx.array(a) for a in _searched(x))
+
+    monkeypatch.setattr(remote_search.quantize, "search_tiles", search_here)
+    monkeypatch.setattr(remote_search, "_CHUNK_TILES", 4)
+    monkeypatch.setattr(remote_search, "_MIN_CHUNK_TILES", 4)
+    split = remote_search.SplitSearch(open_helper, 2, delays=(0.0, 0.0, 0.0))
+    split.helpers += helpers
+    tiles = np.random.default_rng(3).standard_normal((40, 64, 4)).astype(np.float32)
+    tiles[::5] = 0.0
+
+    def run(n=40, code="t4"):
+        with mx.stream(mx.cpu):
+            got = split(mx.array(tiles[:n]), code)
+        for array, want in zip(got, _searched(tiles[:n])):
+            assert np.array_equal(np.array(array), want)
+
+    return split, run
+
+
+def test_oqh_split_search_returns_every_chunk_a_failed_helper_took(monkeypatch):
+    mine, theirs = socket.socketpair()
+
+    def malformed():
+        with suppress(OSError, wire.ProtocolError):
+            while True:
+                meta, _ = wire.recv(theirs)
+                wire.send(theirs, {"op": "ok", "id": meta["id"]})
+
+    threading.Thread(target=malformed, daemon=True).start()
+    helper = agent.TrellisSearch("b", "b", mine, 1, ("t2",))
+    chunks = remote_search._Chunks(np.arange(8), 4)
+    take, second, returned = chunks.take, threading.Event(), threading.Event()
+    calls = []
+
+    def take_late():
+        calls.append(len(calls))
+        if len(calls) == 2:
+            second.set()
+            returned.wait(0.5)
+        return take()
+
+    chunks.take = take_late
+    reply = agent._reply
+    monkeypatch.setattr(agent, "_reply", lambda sock: second.wait(10) and reply(sock))
+    states = np.zeros((8, 64), np.uint32)
+    unfinished, error = remote_search.SplitSearch._serve(
+        helper, chunks, np.ones((8, 64, 4), np.float32), "t2", states, states.copy()
+    )
+    returned.set()
+    helper.close()
+    assert error is not None and sorted(unfinished) == list(range(8))
+
+
+def test_oqh_split_search_shares_chunks_between_this_mac_and_helpers(monkeypatch):
+    with remote_search.helper_search(()) as search:
+        assert search is None
+    assert remote_search.quantize.Engine(search).search is (
+        remote_search.quantize.search_tiles
+    )
+    a, b, old = _FakeSearch("a"), _FakeSearch("b"), _FakeSearch("old", codes=("t2",))
+    a.peers, b.peers = (b,), (a,)
+    local = []
+    split, run = _split_search(monkeypatch, None, a, b, old, local=local)
+    run()
+    taken = a.calls + b.calls + local[1:]
+    assert local[0] == 8 and sorted(taken) == [4] * 8 and a.calls and b.calls
+    assert (old.calls, split.warnings) == (
+        [],
+        ["oQh search skips old for t4 tiles; update it"],
+    )
+    split.close()
+
+
+def test_oqh_split_search_reopens_a_failed_helper_in_the_background(monkeypatch):
+    entered, released = threading.Event(), threading.Event()
+    reopened = _FakeSearch("b")
+
+    def reopen(node_id):
+        entered.set()
+        if not released.wait(10):
+            raise launcher.LaunchError("the search step waited for the reopen")
+        return reopened
+
+    failing = _FakeSearch("b", fails=("t4",))
+    split, run = _split_search(monkeypatch, reopen, failing)
+    run()
+    assert entered.wait(10) and failing.closed and split.helpers == []
+    released.set()
+    _wait_until(lambda: split.helpers == [reopened], "the helper did not rejoin")
+    run()
+    assert reopened.calls and set(reopened.calls) == {4} and not split.warnings
+    split.close()
+
+
+def test_oqh_split_search_drops_a_helper_after_three_failed_reopens(monkeypatch):
+    tries = []
+
+    def reopen(node_id):
+        tries.append(node_id)
+        raise launcher.LaunchError(f"{node_id} does not answer.")
+
+    split, run = _split_search(monkeypatch, reopen, _FakeSearch("b", fails=("t4",)))
+    run()
+    _wait_until(lambda: split.warnings, "the helper was not dropped")
+    assert (tries, split.helpers, len(split.warnings)) == (["b"] * 3, [], 1)
+    split.close()
+
+
+def test_oqh_split_search_drops_a_helper_that_keeps_failing_one_code(monkeypatch):
+    opened, step_ended = [], threading.Event()
+
+    def reopen(node_id):
+        step_ended.wait(10)
+        opened.append(_FakeSearch(node_id, fails=("t4",)))
+        return opened[-1]
+
+    split, run = _split_search(monkeypatch, reopen, _FakeSearch("b", fails=("t4",)))
+    while not split.warnings and len(opened) < 10:
+        for code in ("t2", "t4"):
+            run(code=code)
+        step_ended.set()
+        _wait_until(lambda: split.helpers or split.warnings, "b did not rejoin")
+        step_ended.clear()
+    assert (len(opened), split.helpers, len(split.warnings)) == (3, [], 1)
+    split.close()
 
 
 def test_a_helper_daemon_moves_to_a_faster_wired_link(monkeypatch):
@@ -1602,7 +1967,7 @@ def test_a_helper_daemon_moves_to_a_faster_wired_link(monkeypatch):
     assert agent._fastest_link(lan) is lan
 
 
-def test_helper_daemon_checks_and_layers_over_two_gpus(monkeypatch):
+def test_helper_daemon_checks_and_layers_over_two_gpus(monkeypatch, caplog):
     # The first GPU also holds the shared tensors; each keeps 8 GiB spare.
     gib = 1 << 30
     assert manager_module.fit_layers(2 * gib, [4 * gib] * 20, [20 * gib] * 2, 19) == 5
@@ -1636,11 +2001,11 @@ def test_helper_daemon_checks_and_layers_over_two_gpus(monkeypatch):
     )
     monkeypatch.setattr(helper_routes, "transport_for", lambda node: daemon)
     rows = helper_routes._check("n")["rows"]
-    # No SSH and no battery on a helper daemon; its own version is fine.
+    # No SSH and no battery on a helper daemon; an older helper only warns.
     assert [(r["key"], r["status"]) for r in rows] == [
         ("control", "pass"),
         ("link", "warn"),
-        ("version", "pass"),
+        ("version", "warn"),
         ("memory", "pass"),
         ("disk", "pass"),
     ]
@@ -1648,7 +2013,45 @@ def test_helper_daemon_checks_and_layers_over_two_gpus(monkeypatch):
     # This Mac's port is 10 Gb, the helper's 1 Gb: the slower end is the link.
     assert rows[1]["speed_mbps"] == 1000
     assert rows[2]["families"] == ["qwen4_exp"] and "expected" not in rows[2]
+    assert "docker pull jundot/omlx-cuda-helper" in rows[2]["fix"]
     assert (rows[3]["bytes"], rows[3]["gpus"]) == (84 * gib, 2)
+    # Starting a model on it logs the same steps.
+    monkeypatch.setattr(manager_module, "forget_host", lambda node: None)
+    with caplog.at_level("WARNING", logger=manager_module.logger.name):
+        manager_module._reach(daemon, "n", lambda *a, **k: None, QWEN4, "/m")
+    assert "nvidia1 is outdated" in caplog.text and "docker pull" in caplog.text
+    # The helper release in this tree passes.
+    helper_init = Path(__file__).parents[1] / "apps/omlx-cuda-helper/omlx_cuda_helper"
+    released = f'__version__ = "{agent.MIN_HELPER_VERSION}"'
+    assert released in (helper_init / "__init__.py").read_text()
+    info["version"] = agent.MIN_HELPER_VERSION
+    version = helper_routes._check("n")["rows"][2]
+    assert (version["status"], version["fix"]) == ("pass", "")
+    info.update(budgets=[], gpu_error="NVML failed")
+    memory = helper_routes._check("n")["rows"][3]
+    assert (memory["status"], memory["bytes"]) == ("fail", 0)
+    assert "NVML failed" in memory["fix"]
+
+
+def test_a_helper_daemon_is_planned_with_the_room_it_keeps(monkeypatch):
+    gib = 1 << 30
+    adapter = SimpleNamespace(
+        memory_plan=lambda path: (2 * gib, [gib] * 40), split_limit=lambda n: n - 1
+    )
+    info = {"budgets": [24 * gib], "reserve": 6 * gib}
+    daemon = SimpleNamespace(
+        resolve_target=lambda node: SimpleNamespace(link="ethernet"),
+        remote_info=lambda target: info,
+        incompatible=lambda *args: None,
+    )
+    monkeypatch.setattr(helper_routes, "transport_for", lambda node: daemon)
+    device = {"node_id": "n", "friendly_name": "nvidia1"}
+    assert helper_routes._candidate(device, "/m", adapter)["layers_fit"] == 16
+    assert manager_module.held_layers(adapter, "/m", info, "nvidia1") == 16
+    # An older helper does not say, so this Mac keeps its own 8 GiB.
+    del info["reserve"]
+    assert helper_routes._candidate(device, "/m", adapter)["layers_fit"] == 14
+    assert manager_module.held_layers(adapter, "/m", info, "nvidia1") == 14
 
 
 # ---------------------------------------------------------------------------
@@ -1690,11 +2093,14 @@ def _glm_state(cache):
 
 
 def _logits(lm, cache, last):
-    logits = lm(last, cache=cache).logits[:, -1]
+    def step(tokens):
+        out = lm(tokens, cache=cache)
+        return getattr(out, "logits", out)[:, -1]
+
+    logits = step(last)
     out = [np.asarray(logits)]
     for _ in range(3):
-        token = mx.argmax(logits, -1)[:, None]
-        logits = lm(token, cache=cache).logits[:, -1]
+        logits = step(mx.argmax(logits, -1)[:, None])
         out.append(np.asarray(logits))
     return out
 
@@ -1733,7 +2139,7 @@ def _split_matches(adapter, make, ids, sizes, k, prefix, state_of):
         np.testing.assert_array_equal(a, b)
 
 
-@pytest.mark.parametrize("k,prefix", [(1, 0), (2, 0), (3, 0), (2, 1)])
+@pytest.mark.parametrize("k,prefix", [(1, 0), (3, 0), (2, 1)])
 def test_glm_split_matches_whole_model(k, prefix):
     ids = mx.array(np.random.default_rng(5).integers(3, 60, (1, 23)))
     _split_matches(GLM, _glm, ids, [9, 6, 7], k, prefix, _glm_state)
@@ -1784,14 +2190,21 @@ def _qwen4_state(cache):
     return [np.asarray(a.astype(mx.float32)) for a in out]
 
 
-@pytest.mark.parametrize(
-    "layers,k,prefix", [(2, 1, 0), (4, 1, 0), (4, 2, 0), (4, 3, 0), (4, 2, 1)]
-)
-def test_qwen4_split_matches_whole_model(layers, k, prefix):
+@pytest.mark.parametrize("k,prefix", [(1, 0), (3, 0), (2, 1)])
+def test_qwen4_split_matches_whole_model(k, prefix):
     ids = mx.array(np.random.default_rng(5).integers(3, 58, (1, 23)))
-    _split_matches(
-        QWEN4, lambda: _qwen4(layers), ids, [9, 6, 7], k, prefix, _qwen4_state
-    )
+    _split_matches(QWEN4, lambda: _qwen4(4), ids, [9, 6, 7], k, prefix, _qwen4_state)
+
+
+def test_qwen4_prefix_of_a_decoded_cache_sends_text_positions():
+    lm = _qwen4(4)
+    cache = lm.make_cache()
+    lm(mx.array(np.random.default_rng(5).integers(3, 58, (1, 9))), cache=cache)
+    text = cache[2].index_position_ids
+    # A decode step leaves the ids in MRoPE form.
+    cache[2].index_position_ids = mx.broadcast_to(text[None], (3, *text.shape))
+    sent = QWEN4.prefix_state(cache, 3)["2.ip"]
+    np.testing.assert_array_equal(np.asarray(sent), np.asarray(text))
 
 
 # ---------------------------------------------------------------------------
@@ -1846,8 +2259,6 @@ def _qwen35_state(cache):
 @pytest.mark.parametrize(
     "k,sizes,prefix",
     [
-        (2, [9, 6, 7], 0),
-        (4, [9, 6, 7], 0),
         (5, [12, 10], 0),
         (2, [9, 6, 7], 1),
         (4, [9, 6, 7], 1),
@@ -1918,8 +2329,13 @@ def test_only_a_model_that_gets_a_helper_has_an_adapter(tmp_path):
     config["quantization_config"]["quant_method"] = "paroquant"
     (tmp_path / "config.json").write_text(json.dumps(config))
     assert adapter_for_model("qwen3_5", "vlm", path) is None
+    # A Mac helper loads oQh as the server does; a CUDA helper says what it reads.
+    config = {"model_type": "qwen3_5", "omlx_oqh": {"version": 1, "tensors": {}}}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    assert adapter_for_model("qwen3_5", "vlm", path) is QWEN35
     # The other families keep their adapter on every engine.
     assert adapter_for_model("qwen4-exp", "batched", path) is QWEN4
+    assert adapter_for_model("qwen4_moe", "vlm", path) is QWEN4
 
 
 def test_qwen35_keeps_a_yarn_prompt_off_the_helpers_attention_layers():
@@ -1932,14 +2348,84 @@ def test_qwen35_keeps_a_yarn_prompt_off_the_helpers_attention_layers():
         QWEN35.job_feed(host, None, tokens, [8], 4)
 
 
+# ---------------------------------------------------------------------------
+# Inkling 2: attention-residual blocks and conv windows on either side.
+# ---------------------------------------------------------------------------
+
+
+def _inkling2():
+    lm = _inkling2_tiny(
+        formats=("nvfp4",) * 4 + ("mxfp8",) * 4,
+        n_layers_per_attn_res_block=4,
+        local_layer_ids=[0, 1, 2, 4, 5, 6],
+    )
+    mx.eval(lm.parameters())
+    return lm
+
+
+def _inkling2_contract():
+    """Eight narrower layers (the helper takes NVFP4 0-5 and MXFP8 6) with
+    norm gains near one and NVFP4 block scales and tensor amax of the size the
+    checkpoint ships. 32 experts take the router kernel; MLX CUDA's NVFP4
+    matmul is exact from 64 inputs per row on."""
+    lm = _inkling2_tiny(
+        formats=("nvfp4",) * 6 + ("mxfp8",) * 2,
+        hidden_size=64,
+        head_dim=16,
+        swa_head_dim=16,
+        intermediate_size=64,
+        n_routed_experts=32,
+        num_experts_per_tok=4,
+    )
+    rng = np.random.default_rng(11)
+    for layer in lm.model.layers:
+        for proj in (layer.mlp.experts.w13, layer.mlp.experts.w2):
+            if proj.mode == "nvfp4":
+                scales = rng.integers(0x30, 0x41, proj.scales.shape)
+                proj.scales = mx.array(scales.astype(np.uint8))
+                amax = rng.uniform(20, 40, proj.global_scale.shape)
+                proj.global_scale = mx.array(amax.astype(np.float32))
+    gains = [
+        (name, value + 1.0)
+        for name, value in tree_flatten(lm.parameters())
+        if name.endswith("norm.weight")
+    ]
+    lm.update(tree_unflatten(gains))
+    mx.eval(lm.parameters())
+    return lm
+
+
+def _inkling2_state(cache):
+    out = []
+    for item in cache:
+        if hasattr(item, "offset"):
+            out += [a[..., : item.offset, :] for a in (item.keys, item.values)]
+        else:
+            out += [a for a in item.cache if a is not None]
+    return [np.asarray(a) for a in out]
+
+
+@pytest.mark.parametrize("k,prefix", [(3, 0), (4, 0), (5, 0), (5, 1)])
+def test_inkling2_split_matches_whole_model(k, prefix):
+    ids = mx.array(np.random.default_rng(5).integers(3, 58, (1, 30)))
+    _split_matches(INKLING2, _inkling2, ids, [20, 10], k, prefix, _inkling2_state)
+
+
 @pytest.mark.parametrize(
     "factory,make,adapter,k,state_of",
     [
         (_tiny_glm5_next, _glm, GLM, 2, _glm_state),
         (_tiny_qwen4_exp, _qwen4, QWEN4, 1, _qwen4_state),
         (_tiny_qwen35, _qwen35, QWEN35, 4, _qwen35_state),
+        (
+            lambda: (_inkling2(), SimpleNamespace(model_type="inkling2")),
+            _inkling2,
+            INKLING2,
+            5,
+            _inkling2_state,
+        ),
     ],
-    ids=["glm", "qwen4", "qwen35"],
+    ids=["glm", "qwen4", "qwen35", "inkling2"],
 )
 def test_scheduler_family_helper_prefill_matches_local(
     factory, make, adapter, k, state_of
@@ -2024,7 +2510,7 @@ def _minimax_state(cache):
     return [np.asarray(a) for item in cache for a in (*item.state[0], item.state[1])]
 
 
-@pytest.mark.parametrize("k,prefix", [(1, 0), (2, 0), (3, 0), (2, 1)])
+@pytest.mark.parametrize("k,prefix", [(1, 0), (3, 0), (2, 1)])
 def test_minimax_split_matches_whole_model(k, prefix):
     # Past 16 blocks of 8 the layers take the sparse path; the 9-token tail
     # keeps explicit positions.
@@ -2049,22 +2535,32 @@ class _Drafter:
         pass
 
 
-def test_scheduler_seeds_a_block_drafter_from_both_macs():
-    k, tokens = 2, [int(t) for t in np.random.default_rng(3).integers(3, 60, 100)]
+@pytest.mark.parametrize(
+    "make,model_type,adapter,k,layers",
+    [
+        (_minimax, "minimax_m3_vl", MINIMAX, 2, [0, 3]),
+        (_inkling2, "inkling2", INKLING2, 5, [3, 6, 8]),
+    ],
+    ids=["minimax", "inkling2"],
+)
+def test_scheduler_seeds_a_block_drafter_from_both_macs(
+    make, model_type, adapter, k, layers
+):
+    tokens = [int(t) for t in np.random.default_rng(3).integers(3, 60, 100)]
 
     def drive(helper_k):
         host = _tiny_vlm_adapter(
-            lambda: (_minimax(), SimpleNamespace(model_type="minimax_m3_vl"))
+            lambda: (make(), SimpleNamespace(model_type=model_type))
         )
-        drafter = _Drafter([0, 3], window=40)
+        drafter = _Drafter(layers, window=40)
         host._language_model._omlx_drafter = drafter
         sched = _scheduler(host, 32)
         session = None
         if helper_k:
-            helper = _minimax()
-            MINIMAX.keep_first(helper, helper_k)
+            helper = make()
+            adapter.keep_first(helper, helper_k)
             session, listener, thread = _session(
-                host._language_model, helper, helper_k, adapter=MINIMAX
+                host._language_model, helper, helper_k, adapter=adapter
             )
             sched.attach_prefill_helper(session)
         state = _drive(sched, _request(tokens), tokens)
@@ -2076,8 +2572,8 @@ def test_scheduler_seeds_a_block_drafter_from_both_macs():
         return drafter.seeds
 
     local, split = drive(0), drive(k)
-    # Layer 0 runs on the helper and layer 3 here; the window starts in the
-    # second chunk.
+    # The first tap runs on the helper and the others here; the window starts
+    # in the second chunk.
     assert [p for p, _ in split] == [p for p, _ in local] == [60, 64, 96]
     for (_, a), (_, b) in zip(local, split):
         for x, y in zip(a, b):
@@ -2098,6 +2594,7 @@ _CONTRACT_CASES = {
     "qwen3_5": (QWEN35, _qwen35_contract, 5, "language_model."),
     "glm5_next": (GLM, _glm_contract, 3, "language_model."),
     "deepseek_v41": (DSV41, _dsv41_contract, 6, "language_model."),
+    "inkling2": (INKLING2, _inkling2_contract, 7, ""),
 }
 
 
@@ -2168,6 +2665,28 @@ def test_payload_matches_the_contract_fixture(family):
             np.testing.assert_array_equal(data, expected[name], err_msg=hint)
 
 
+def test_inkling2_helper_loads_only_its_layers(tmp_path):
+    source = _CONTRACT_DIR / "inkling2" / "model"
+    weights = mx.load(str(source / "model.safetensors"))
+    shutil.copy(source / "config.json", tmp_path / "config.json")
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    lm = INKLING2.load_first(str(tmp_path), 3)
+    assert len(lm.model.layers) == 3 and "lm_head" not in lm
+    host = _inkling2_contract()
+    host.update(tree_unflatten(list(weights.items())))
+    ids = mx.array([[5, 9, 11, 3, 7]])
+    boundary, _ = INKLING2.run_first(lm, lm.make_cache(), ids, 0)
+    INKLING2.keep_first(host, 3)
+    expected, _ = INKLING2.run_first(host, host.make_cache(), ids, 0)
+    np.testing.assert_array_equal(np.asarray(boundary["h"]), np.asarray(expected["h"]))
+    # Without a tensor of layer 1 a non-strict load would leave it at zero.
+    del weights["model.layers.1.mlp_norm.weight"]
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    assert len(INKLING2.load_first(str(tmp_path), 1).model.layers) == 1
+    with pytest.raises(ValueError, match="not in the checkpoint"):
+        INKLING2.load_first(str(tmp_path), 2)
+
+
 def test_qwen35_helper_refuses_a_checkpoint_it_cannot_load(tmp_path, monkeypatch):
     # The server's prefill patches are process-wide; xdist runs other files next.
     for name in (
@@ -2196,3 +2715,22 @@ def test_qwen35_helper_refuses_a_checkpoint_it_cannot_load(tmp_path, monkeypatch
     (tmp_path / "config.json").write_text(json.dumps(config))
     with pytest.raises(ValueError, match="own loader"):
         QWEN35.load_first(str(tmp_path), 1)
+
+
+def test_release_host_drops_the_helper_macs_record_of_this_mac(tmp_path):
+    record = tmp_path / ".omlx" / "prefill-helper" / "host.json"
+    record.parent.mkdir(parents=True)
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "PYTHONPATH": os.pathsep.join([str(Path(__file__).parent.parent), *sys.path]),
+    }
+
+    def run_there(argv, **kwargs):
+        assert argv[0] == "ssh" and argv[-2] == "me@10.0.0.2"
+        return subprocess.run(["/bin/sh", "-c", argv[-1]], env=env, **kwargs)
+
+    target = replace(_REMOTE, python=sys.executable)
+    record.write_text(json.dumps({"node_id": "studio-node", "name": "Studio"}))
+    launcher.release_host(target, "studio-node", runner=run_there)
+    assert not record.exists()

@@ -1034,3 +1034,77 @@ instantiate_deepseek_affine_pair_concat_blocks(bfloat16_t, 32, 32, 32, 1, 2, 64,
 instantiate_deepseek_affine_pair_concat_blocks(bfloat16_t, 32, 32, 32, 1, 2, 64, 4);
 instantiate_deepseek_affine_pair_concat_blocks(bfloat16_t, 32, 32, 32, 1, 2, 64, 6);
 instantiate_deepseek_affine_pair_concat_blocks(bfloat16_t, 32, 32, 32, 1, 2, 64, 8);
+
+// Adapted from MLX fp_gather_qmm_rhs (fp_quantized.h), Copyright © 2025-2026 Apple Inc., MIT License (MLX_LICENSE.txt).
+[[kernel]] void nvfp4_gather_qmm_rhs(
+    const device bfloat16_t* x [[buffer(0)]],
+    const device uint32_t* w [[buffer(1)]],
+    const device uint8_t* scales [[buffer(2)]],
+    const device int32_t* offsets [[buffer(3)]],
+    device bfloat16_t* y [[buffer(4)]],
+    const constant int& M [[buffer(5)]],
+    const constant int& N [[buffer(6)]],
+    const constant int& K [[buffer(7)]],
+    const constant int& num_groups [[buffer(8)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint simd_lane_id [[thread_index_in_simdgroup]]) {
+  using T = bfloat16_t;
+  constexpr int BM = 16;
+  constexpr int BN = 32;
+  constexpr int BK = 32;
+  constexpr int WM = 1;
+  constexpr int WN = 2;
+  constexpr int group_size = 16;
+  constexpr int BK_padded = (BK + 16 / sizeof(T));
+
+  using mma_t = mlx::steel::
+      BlockMMA<T, T, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
+  using loader_x_t =
+      mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
+  using loader_w_t =
+      Fp4HalfLoader<BN, BK, BK_padded, WM * WN * SIMD_SIZE, group_size>;
+
+  threadgroup T Xs[BM * BK_padded];
+  threadgroup half Ws[BN * BK_padded];
+
+  int y_row;
+  int group;
+  short tgp_bm;
+  if (!schedule_row_tile<BM>(
+          offsets, num_groups, M, tid.y, simd_lane_id, y_row, group, tgp_bm)) {
+    return;
+  }
+  const int y_col = tid.x * BN;
+  const int K_it = K / BK;
+
+  x += size_t(y_row) * K;
+  y += size_t(y_row) * N + y_col;
+  const device uint8_t* wl = (const device uint8_t*)w +
+      (size_t(group) * N + y_col) * (K / 2);
+  const device uint8_t* sl =
+      scales + (size_t(group) * N + y_col) * (K / group_size);
+
+  thread mma_t mma_op(simd_group_id, simd_lane_id);
+  thread loader_x_t loader_x(x, K, Xs, simd_group_id, simd_lane_id);
+  thread loader_w_t loader_w(wl, sl, K, Ws, simd_group_id, simd_lane_id);
+
+  for (int k = 0; k < K_it; k++) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tgp_bm == BM) {
+      loader_x.load_unsafe();
+    } else {
+      loader_x.load_safe(short2(BK, tgp_bm));
+    }
+    loader_w.load_unsafe();
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mma_op.mma(Xs, Ws);
+    loader_x.next();
+    loader_w.next();
+  }
+  if (tgp_bm == BM) {
+    mma_op.store_result(y, N);
+  } else {
+    mma_op.store_result_safe(y, N, short2(BN, tgp_bm));
+  }
+}

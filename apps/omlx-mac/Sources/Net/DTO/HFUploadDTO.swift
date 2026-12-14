@@ -13,9 +13,7 @@ import Foundation
 
 // MARK: - Token validation
 
-struct HFValidateTokenRequest: Encodable, Sendable {
-    let hfToken: String
-}
+struct HFValidateTokenRequest: Encodable, Sendable {}
 
 struct HFOrgInfo: Codable, Equatable, Sendable, Identifiable {
     let name: String
@@ -56,7 +54,6 @@ struct HFUploadModelsResponse: Codable, Sendable {
 struct HFUploadStartRequest: Encodable, Sendable {
     let modelPath: String
     let repoId: String
-    let hfToken: String
     let readmeSourcePath: String
     let autoReadme: Bool
     let redownloadNotice: Bool
