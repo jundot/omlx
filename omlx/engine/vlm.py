@@ -2595,6 +2595,25 @@ class VLMBatchedEngine(BaseEngine):
                             "qwen35_ane_prefill_cpu_shared_resource",
                             True,
                         ),
+                        causal_pipeline=bool(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_causal_pipeline",
+                                False,
+                            )
+                        ),
+                        attn_mlp_fraction=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_attn_mlp_fraction",
+                            None,
+                        ),
+                        attn_q_gate=bool(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_attn_q_gate",
+                                False,
+                            )
+                        ),
                         install_dispatch=False,
                         packed_projections=qwen35_packed_linear.enabled(
                             self._vlm_model
@@ -2964,6 +2983,10 @@ class VLMBatchedEngine(BaseEngine):
                     configure_qwen35_ane_prefill_scheduler(
                         scheduler,
                         requested_ane_sequence_length,
+                        causal_pipeline=getattr(
+                            self._vlm_model, "_omlx_ane_causal_pipeline_config", None
+                        )
+                        is not None,
                     )
                     # Price the compiled program weights off the full model
                     # so admission charges them while the banks are resident.

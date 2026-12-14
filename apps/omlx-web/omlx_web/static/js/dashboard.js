@@ -36,6 +36,9 @@
         'qwen35_ane_prefill_tail_padding_min_tokens',
         'qwen35_ane_prefill_fraction',
         'qwen35_ane_prefill_fused_down',
+        'qwen35_ane_prefill_causal_pipeline',
+        'qwen35_ane_prefill_attn_mlp_fraction',
+        'qwen35_ane_prefill_attn_q_gate',
         'qwen35_ane_prefill_max_layers',
         'qwen35_ane_prefill_dual_ane',
         'qwen35_ane_prefill_gdn',
@@ -324,6 +327,9 @@
                 qwen35_ane_prefill_tail_padding_min_tokens: 0,
                 qwen35_ane_prefill_fraction: 0.53,
                 qwen35_ane_prefill_fused_down: false,
+                qwen35_ane_prefill_causal_pipeline: false,
+                qwen35_ane_prefill_attn_mlp_fraction: null,
+                qwen35_ane_prefill_attn_q_gate: false,
                 qwen35_ane_prefill_max_layers: 64,
                 qwen35_ane_prefill_dual_ane: true,
                 qwen35_ane_prefill_gdn: true,
@@ -370,6 +376,7 @@
                 allowAneGdn: true,
                 allowCpuGdn: true,
                 allowCpuSharedResource: true,
+                allowCausalPipeline: true,
             },
             _aneTuningPollTimer: null,
             // Prefill Accelerator: paired Macs that can help the open model,
@@ -2373,6 +2380,9 @@
                     qwen35_ane_prefill_tail_padding_min_tokens: s.qwen35_ane_prefill_tail_padding_min_tokens ?? 0,
                     qwen35_ane_prefill_fraction: s.qwen35_ane_prefill_fraction ?? model?.ane_prefill_default_fraction ?? 0.53,
                     qwen35_ane_prefill_fused_down: s.qwen35_ane_prefill_fused_down || false,
+                    qwen35_ane_prefill_causal_pipeline: s.qwen35_ane_prefill_causal_pipeline || false,
+                    qwen35_ane_prefill_attn_mlp_fraction: s.qwen35_ane_prefill_attn_mlp_fraction ?? null,
+                    qwen35_ane_prefill_attn_q_gate: s.qwen35_ane_prefill_attn_q_gate || false,
                     qwen35_ane_prefill_max_layers: s.qwen35_ane_prefill_max_layers || 64,
                     qwen35_ane_prefill_dual_ane: s.qwen35_ane_prefill_dual_ane !== false,
                     qwen35_ane_prefill_gdn: s.qwen35_ane_prefill_gdn !== false,
@@ -2879,14 +2889,20 @@
                         + speedSuffix;
                 }
                 const parts = [
-                    (recommendation.fused_down
-                        ? window.t('js.ane_tune.fused_mlp')
-                        : window.t('js.ane_tune.mlp')
+                    (recommendation.causal_pipeline
+                        ? 'Causal 2-chunk · ' + window.t('js.ane_tune.mlp')
+                        : (recommendation.fused_down
+                            ? window.t('js.ane_tune.fused_mlp')
+                            : window.t('js.ane_tune.mlp')
+                        )
                     ).replace(
                         '{pct}',
                         Math.round(Number(recommendation.mlp_fraction) * 100),
                     ),
                 ];
+                if (recommendation.causal_pipeline && recommendation.attn_q_gate) {
+                    parts.push('q_gate on');
+                }
                 if (recommendation.gdn_enabled) {
                     parts.push(
                         window.t('js.ane_tune.gdn').replace(
@@ -2976,6 +2992,8 @@
                                 && this.aneTuningOverrides.allowCpuGdn,
                             allow_cpu_shared_resource: this.aneTuningOverrides.allowCpu
                                 && this.aneTuningOverrides.allowCpuSharedResource,
+                            allow_causal_pipeline: this.aneTuningOverrides.allowCausalPipeline
+                                && this.aneTuningOverrides.allowAneGdn,
                         }),
                     });
                     const data = await response.json().catch(() => ({}));
@@ -3074,6 +3092,17 @@
                     patch.qwen35_ane_prefill_tail_padding_min_tokens = Number(recommendation.tail_padding_min_tokens || 0);
                     if (recommendation.enabled) {
                         patch.qwen35_ane_prefill_fused_down = !!recommendation.fused_down;
+                        patch.qwen35_ane_prefill_causal_pipeline = !!recommendation.causal_pipeline;
+                        patch.qwen35_ane_prefill_attn_mlp_fraction = (
+                            recommendation.causal_pipeline
+                            && recommendation.attn_mlp_fraction !== null
+                            && recommendation.attn_mlp_fraction !== undefined
+                        )
+                            ? Number(recommendation.attn_mlp_fraction)
+                            : null;
+                        patch.qwen35_ane_prefill_attn_q_gate = !!(
+                            recommendation.causal_pipeline && recommendation.attn_q_gate
+                        );
                         patch.qwen35_ane_prefill_gdn = !!recommendation.gdn_enabled;
                         if (recommendation.gdn_enabled) {
                             patch.qwen35_ane_prefill_gdn_fraction = Number(
@@ -3592,7 +3621,8 @@
                 if (Number(this.modelSettings.qwen35_ane_prefill_tail_padding_min_tokens) >= sequenceLength) {
                     return window.t('js.error.ane_tail_padding_lt_prompt_block');
                 }
-                error = fraction(this.modelSettings.qwen35_ane_prefill_fraction, window.t('js.error.field.mlp_ane_fraction'), 0.05, 0.90);
+                const maxMlpFraction = this.modelSettings.qwen35_ane_prefill_causal_pipeline ? 1.0 : 0.90;
+                error = fraction(this.modelSettings.qwen35_ane_prefill_fraction, window.t('js.error.field.mlp_ane_fraction'), 0.05, maxMlpFraction);
                 if (error) return error;
                 error = integer(this.modelSettings.qwen35_ane_prefill_max_layers, window.t('js.error.field.ane_mlp_layers'), 1);
                 if (error) return error;
@@ -3727,6 +3757,18 @@
                         ? Number(ms.qwen35_ane_prefill_tail_padding_min_tokens)
                         : 0,
                     qwen35_ane_prefill_fraction: Number(ms.qwen35_ane_prefill_fraction),
+                    qwen35_ane_prefill_fused_down: !!ms.qwen35_ane_prefill_fused_down,
+                    qwen35_ane_prefill_causal_pipeline: !!ms.qwen35_ane_prefill_causal_pipeline,
+                    qwen35_ane_prefill_attn_mlp_fraction: (
+                        ms.qwen35_ane_prefill_causal_pipeline
+                        && ms.qwen35_ane_prefill_attn_mlp_fraction !== null
+                        && ms.qwen35_ane_prefill_attn_mlp_fraction !== undefined
+                    )
+                        ? Number(ms.qwen35_ane_prefill_attn_mlp_fraction)
+                        : null,
+                    qwen35_ane_prefill_attn_q_gate: !!(
+                        ms.qwen35_ane_prefill_causal_pipeline && ms.qwen35_ane_prefill_attn_q_gate
+                    ),
                     qwen35_ane_prefill_max_layers: Number(ms.qwen35_ane_prefill_max_layers) || 64,
                     qwen35_ane_prefill_dual_ane: !!ms.qwen35_ane_prefill_dual_ane,
                     qwen35_ane_prefill_gdn: !!ms.qwen35_ane_prefill_gdn,
@@ -3827,6 +3869,10 @@
                         qwen35_ane_prefill_sequence_length: 2048,
                         qwen35_ane_prefill_tail_padding_min_tokens: 0,
                         qwen35_ane_prefill_fraction: 0.53,
+                        qwen35_ane_prefill_fused_down: false,
+                        qwen35_ane_prefill_causal_pipeline: false,
+                        qwen35_ane_prefill_attn_mlp_fraction: null,
+                        qwen35_ane_prefill_attn_q_gate: false,
                         qwen35_ane_prefill_max_layers: 64,
                         qwen35_ane_prefill_dual_ane: true,
                         qwen35_ane_prefill_gdn: true,
@@ -4142,6 +4188,10 @@
                         this.modelSettings.qwen35_ane_prefill_sequence_length = 2048;
                         this.modelSettings.qwen35_ane_prefill_tail_padding_min_tokens = 0;
                         this.modelSettings.qwen35_ane_prefill_fraction = this.selectedModel?.ane_prefill_default_fraction ?? 0.53;
+                        this.modelSettings.qwen35_ane_prefill_fused_down = false;
+                        this.modelSettings.qwen35_ane_prefill_causal_pipeline = false;
+                        this.modelSettings.qwen35_ane_prefill_attn_mlp_fraction = null;
+                        this.modelSettings.qwen35_ane_prefill_attn_q_gate = false;
                         this.modelSettings.qwen35_ane_prefill_max_layers = 64;
                         this.modelSettings.qwen35_ane_prefill_dual_ane = true;
                         this.modelSettings.qwen35_ane_prefill_gdn = true;

@@ -149,6 +149,15 @@ NB_MODULE(_ext, m) {
       "ane_available",
       &omlx::quant_matmul::ane_available);
   m.def(
+      "ane_fw_events_available",
+      &omlx::quant_matmul::ane_fw_events_available);
+  m.def(
+      "ane_pair_shared_inputs",
+      &omlx::quant_matmul::ane_pair_shared_inputs,
+      "model0"_a,
+      "model1"_a,
+      nb::call_guard<nb::gil_scoped_release>());
+  m.def(
       "ane_hybrid_nax_enabled",
       &omlx::quant_matmul::ane_hybrid_nax_enabled);
   m.def(
@@ -180,7 +189,11 @@ NB_MODULE(_ext, m) {
           nb::call_guard<nb::gil_scoped_release>())
       .def(
           "has_error",
-          &omlx::quant_matmul::AneLinearModel::has_error);
+          &omlx::quant_matmul::AneLinearModel::has_error)
+      .def(
+          "shares_input_with",
+          &omlx::quant_matmul::AneLinearModel::shares_input_with,
+          "other"_a);
   nb::class_<omlx::quant_matmul::AneLinearBankBuilder>(
       m, "AneLinearBankBuilder")
       .def(nb::init<int>(), "sequence_length"_a)
@@ -492,6 +505,36 @@ NB_MODULE(_ext, m) {
       "group_size"_a = 128,
       "cpu_threads"_a = 0,
       "cpu_shared_resource"_a = false,
+      "stream"_a = nb::none());
+  m.def(
+      "ane_dual_only_t",
+      &omlx::quant_matmul::ane_dual_only_t,
+      "x"_a,
+      "ane_model0"_a,
+      "ane_model1"_a,
+      "fuse_swiglu"_a = false,
+      "profile_category"_a = 0,
+      "stream"_a = nb::none());
+  m.def(
+      "ane_dual_launch",
+      &omlx::quant_matmul::ane_dual_launch,
+      "x"_a,
+      "ane_model0"_a,
+      "ane_model1"_a,
+      "slot"_a = 0,
+      "profile_category"_a = 0,
+      "stream"_a = nb::none());
+  m.def(
+      "ane_dual_consume",
+      &omlx::quant_matmul::ane_dual_consume,
+      "token"_a,
+      "ane_model0"_a,
+      "ane_model1"_a,
+      "slot"_a = 0,
+      "fuse_swiglu"_a = false,
+      "profile_category"_a = 0,
+      "gpu_suffix"_a = nb::none(),
+      "output_dtype"_a = mlx::core::bfloat16,
       "stream"_a = nb::none());
   m.def(
       "affine_q2_qmm_t",
