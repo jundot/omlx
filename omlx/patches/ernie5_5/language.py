@@ -39,6 +39,7 @@ from ..deepseek_v41.head import project_logits
 from ..glm_moe_dsa.indexer_nax import indexer_scores_nax, max_rows_per_call
 from ..glm_moe_dsa.sparse_mla_nax import sparse_mla_attention_nax
 from ...oqh.trellis import TrellisExperts
+from ...utils.hardware import get_apple_gpu_generation
 from ..mimo_v2.decode_fast import combine_rms
 from ..mlx_lm_mtp.cache_rollback import stage_functional_rotating_update
 from ..moe_routes import sort_routes
@@ -193,9 +194,16 @@ def _dense_mxfp8(module, dtype):
     )
 
 
-def _prefill_linear(module, x, rows):
-    # mxfp8 converts to bf16 exactly; at this width a dense matmul is faster.
+def _use_dense_prefill(module, rows):
     if rows < _DENSE_PREFILL_ROWS or getattr(module, "mode", None) != "mxfp8":
+        return False
+    # M2–M4 support native BF16. M5 introduced Neural Accelerators, and
+    # the relative cost of dense and quantized matmuls there is unmeasured.
+    return 14 <= get_apple_gpu_generation() <= 16
+
+
+def _prefill_linear(module, x, rows):
+    if not _use_dense_prefill(module, rows):
         return module(x)
     y = x @ _dense_mxfp8(module, x.dtype).swapaxes(-1, -2)
     return y + module.bias if "bias" in module else y
@@ -485,7 +493,7 @@ class GatedAttention(LocalAttention):
         if batch * length <= _DECODE_ROWS or "scales" not in wq_b:
             q = _linear(wq_b, qr).reshape(batch, length, self.n_heads, -1)
             return q.transpose(0, 2, 1, 3)
-        if batch * length >= _DENSE_PREFILL_ROWS and wq_b.mode == "mxfp8":
+        if _use_dense_prefill(wq_b, batch * length):
             w = _dense_mxfp8(wq_b, qr.dtype)
             w = w.reshape(self.n_heads, self.head_dim, -1)
             return qr[:, None] @ w.swapaxes(-1, -2)

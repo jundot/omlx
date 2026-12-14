@@ -1390,7 +1390,8 @@ def _prefill_rows(rows, width=1024):
     return mx.random.normal((1, rows, width)).astype(mx.bfloat16)
 
 
-def _count_dense(monkeypatch):
+def _count_dense(monkeypatch, gpu_generation=14):
+    monkeypatch.setattr(language, "get_apple_gpu_generation", lambda: gpu_generation)
     modules = []
     real = language._dense_mxfp8
 
@@ -1431,6 +1432,13 @@ def test_dense_prefill_skips_non_mxfp8_modules(monkeypatch):
     assert not dense
 
 
+@pytest.mark.parametrize("gpu_generation", [0, 13, 14, 15, 16, 17, 18])
+def test_dense_prefill_gpu_gate(monkeypatch, gpu_generation):
+    monkeypatch.setattr(language, "get_apple_gpu_generation", lambda: gpu_generation)
+    module = _mxfp8_linear()
+    assert language._use_dense_prefill(module, 1024) == (14 <= gpu_generation <= 16)
+
+
 @pytest.mark.parametrize("rows", [language._DENSE_PREFILL_ROWS, 2048])
 def test_long_prefill_linear_uses_dense_mxfp8(monkeypatch, rows):
     dense = _count_dense(monkeypatch)
@@ -1452,7 +1460,8 @@ def test_long_prefill_latent_projection_uses_dense_mxfp8(monkeypatch):
     assert _rel(out, ref) < 1e-2
 
 
-def test_long_prefill_queries_and_groups_use_dense_mxfp8(monkeypatch):
+@pytest.mark.parametrize("gpu_generation", [16, 17])
+def test_long_prefill_queries_and_groups_follow_gpu_gate(monkeypatch, gpu_generation):
     mx.random.seed(8)
     config = ModelConfig(
         hidden_size=256, q_lora_rank=256, num_attention_heads=8, o_groups=2
@@ -1473,8 +1482,8 @@ def test_long_prefill_queries_and_groups_use_dense_mxfp8(monkeypatch):
         transpose=True, group_size=32, bits=8, mode="mxfp8",
     )
     g_ref = attn.wo_a(grouped.reshape(2, 1, rows, 2048).swapaxes(0, 1)).swapaxes(1, 2)
-    dense = _count_dense(monkeypatch)
+    dense = _count_dense(monkeypatch, gpu_generation)
     q, g = attn._queries(qr), attn._project_groups(grouped, 1, rows)
-    assert dense == [attn.wq_b, attn.wo_a]
+    assert dense == ([attn.wq_b, attn.wo_a] if gpu_generation == 16 else [])
     assert q.shape == q_ref.shape and g.shape == g_ref.shape
     assert _rel(q, q_ref) < 2e-3 and _rel(g, g_ref) < 2e-3
