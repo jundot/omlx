@@ -751,6 +751,44 @@ def _row_slice(proj: nn.QuantizedLinear, start: int, end: int | None):
     return sub
 
 
+def _fused_qt_slice(
+    proj: nn.QuantizedLinear, c0: int, c2: int, *, eval_now: bool = False
+) -> nn.QuantizedLinear:
+    """Fused ``[0:c0]`` + ``[c2:]`` view of a quantized sliding ``in_proj``.
+
+    On looped passes, ``q`` and the ``r | gate | sink`` tail share ``xq``.
+    Concatenating their output rows once outside ``mx.compile`` lets both run
+    in a single ``QuantizedLinear`` call instead of two separate launches.
+    """
+    source = (proj["weight"], proj["scales"])
+    cache = proj.__dict__.get("_omlx_row_slices")
+    if cache is None or any(a is not b for a, b in zip(cache[0], source)):
+        cache = (source, {})
+        object.__setattr__(proj, "_omlx_row_slices", cache)
+    key = ("qt", c0, c2)
+    sub = cache[1].get(key)
+    if sub is None:
+        sub = nn.QuantizedLinear.__new__(nn.QuantizedLinear)
+        nn.Module.__init__(sub)
+        sub.group_size, sub.bits, sub.mode = proj.group_size, proj.bits, proj.mode
+        sub.weight = mx.contiguous(
+            mx.concatenate([proj.weight[:c0], proj.weight[c2:]], axis=0)
+        )
+        sub.scales = mx.contiguous(
+            mx.concatenate([proj.scales[:c0], proj.scales[c2:]], axis=0)
+        )
+        arrays = [sub.weight, sub.scales]
+        if proj.get("biases") is not None:
+            sub.biases = mx.contiguous(
+                mx.concatenate([proj.biases[:c0], proj.biases[c2:]], axis=0)
+            )
+            arrays.append(sub.biases)
+        if eval_now:
+            mx.eval(*arrays)
+        cache[1][key] = sub
+    return sub
+
+
 def _kv_tails(kv):
     return deferred.tails(kv) if deferred else None
 
@@ -852,9 +890,19 @@ class Inkling2Attention(nn.Module):
                 q = self._lora("q_proj", xq, q)
                 k = self._lora("k_proj", xq, k)
                 v = self._lora("v_proj", xq, v)
-            elif type(self.in_proj) in (nn.Linear, nn.QuantizedLinear):
-                # Looped passes give q, k and v their own inputs; project only
-                # the row slices of ``in_proj`` that each input uses.
+            elif type(self.in_proj) is nn.QuantizedLinear:
+                # Looped passes give q, k and v their own inputs; q and the
+                # r | gate | sink tail share xq, so project them in one fused
+                # QuantizedLinear call and slice k/v separately.
+                c0, c1, c2 = self._cuts[:3]
+                qt = _linear(_fused_qt_slice(self.in_proj, c0, c2), xq)
+                q = self._lora("q_proj", xq, qt[..., :c0])
+                k = self._lora("k_proj", xk, _project_slice(self.in_proj, xk, c0, c1))
+                v = self._lora("v_proj", xv, _project_slice(self.in_proj, xv, c1, c2))
+                r, gate, sink = mx.split(qt[..., c0:], self._tail_cuts, axis=-1)
+            elif type(self.in_proj) is nn.Linear:
+                # Plain Linear slices are zero-copy views; project each input
+                # against only the rows of ``in_proj`` it uses.
                 c0, c1, c2 = self._cuts[:3]
                 q = self._lora("q_proj", xq, _project_slice(self.in_proj, xq, 0, c0))
                 k = self._lora("k_proj", xk, _project_slice(self.in_proj, xk, c0, c1))
@@ -1322,6 +1370,9 @@ class Inkling2Layer(nn.Module):
         )
         if bank is not None:
             _bf16_loop_weights(self)
+            if self.sliding and type(self.attn.in_proj) is nn.QuantizedLinear:
+                c0, _, c2 = self.attn._cuts[:3]
+                _fused_qt_slice(self.attn.in_proj, c0, c2, eval_now=True)
         compiled = length <= _COMPILED_MAX_TOKENS
         if compiled and length > 1 and is_row_exact_armed():
             pre, post = self._pre_exact, self._post_exact
