@@ -1496,6 +1496,66 @@ def test_minimax_dspark_depth_verifies_a_prefix_of_the_trained_block():
     assert states[1].drafts.tolist() == states[0].drafts.tolist()[:2]
 
 
+def test_dspark_slices_draft_hidden_to_active_depth_before_lm_head():
+    # Bidirectional DSpark layers still run on the full trained block, so
+    # slicing draft_hidden before lm_head saves tail vocabulary projections
+    # without changing any leading proposal.
+    captured, anchor = _captured(5, seed=34), mx.array([7], dtype=mx.uint32)
+    full = _tiny_minimax_dspark()
+    capped = _tiny_minimax_dspark(depth=2, fixed=True)
+
+    seen_rows = []
+    orig_logits = capped.model._logits
+
+    def spy_logits(hidden):
+        seen_rows.append(int(hidden.shape[1]))
+        return orig_logits(hidden)
+
+    capped.model._logits = spy_logits
+
+    s_full = SimpleNamespace(uid=0, depth=BLOCK, controller=None)
+    full.draft([(None, s_full, captured, anchor, None)])
+
+    s_cap = SimpleNamespace(uid=0, depth=BLOCK, controller=None)
+    capped.draft([(None, s_cap, captured, anchor, None)])
+
+    assert seen_rows == [2]
+    assert s_cap.drafts.tolist() == s_full.drafts.tolist()[:2]
+
+    # Adaptive controller narrowing on a committed draft also narrows lm_head,
+    # while predraft keeps the full depth ceiling in case controller.cur grows.
+    adaptive = _tiny_minimax_dspark()
+    adaptive_rows = []
+    orig_adaptive_logits = adaptive.model._logits
+
+    def spy_adaptive_logits(hidden):
+        adaptive_rows.append(int(hidden.shape[1]))
+        return orig_adaptive_logits(hidden)
+
+    adaptive.model._logits = spy_adaptive_logits
+
+    ctrl = SimpleNamespace(cur=1)
+    s_adapt = SimpleNamespace(uid=0, depth=BLOCK, controller=ctrl)
+    adaptive.draft([(None, s_adapt, captured, anchor, None)])
+    assert adaptive_rows == [1]
+    assert s_adapt.drafts.tolist() == s_full.drafts.tolist()[:1]
+
+    # Predraft with controller.cur=1 still computes up to min(drafter.depth, state.depth)
+    # so adopt_predraft can commit more tokens if the controller raises cur.
+    adaptive_rows.clear()
+    assert adaptive.predraft(
+        None,
+        s_adapt,
+        _captured(2, seed=35),
+        mx.array([1], dtype=mx.int32),
+        mx.array([3], dtype=mx.int32),
+    )
+    assert adaptive_rows == [min(adaptive.depth, s_adapt.depth)]
+    ctrl.cur = min(adaptive.depth, s_adapt.depth)
+    adaptive.adopt_predraft(s_adapt, 1)
+    assert len(s_adapt.drafts.tolist()) == ctrl.cur
+
+
 def test_dspark_context_only_cycles_queue_at_most_one_ring():
     drafter = _tiny_minimax_dspark()
     state = SimpleNamespace(uid=0, depth=BLOCK, controller=None)

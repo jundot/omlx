@@ -2435,6 +2435,76 @@ def test_inkling2_dspark_fold_dequantizes_the_head_in_chunks():
         assert mx.array_equal(head._fold_bias[start:end], expected)
 
 
+def test_inkling2_dspark_fold_quantizes_rank_multiple_of_64_to_8bit():
+    # When markov_rank is a multiple of 64 (the production rank is 256), fold()
+    # quantizes each 16384-row chunk inline to 8-bit affine, frees the BF16 copy,
+    # and matches whole-matrix 8-bit quantization bit-for-bit.
+    import mlx.nn as nn
+
+    from omlx.patches.inkling2.dspark import Inkling2DSparkConfig, Inkling2MarkovHead
+
+    mx.random.seed(11)
+    vocab = 16896
+    rank = 64
+    lm_head = nn.QuantizedLinear.from_linear(
+        nn.Linear(64, vocab, bias=False), group_size=64, bits=8
+    )
+    head = Inkling2MarkovHead(
+        Inkling2DSparkConfig(
+            hidden_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=32,
+            intermediate_size=128,
+            rms_norm_eps=1e-6,
+            rope_theta=1e6,
+            local_layer_ids=[],
+            sliding_window=64,
+            block_size=4,
+            markov_rank=rank,
+            target_layer_ids=[1],
+            vocab_size=vocab,
+            unpadded_vocab_size=vocab,
+            final_logit_softcapping=30.0,
+        )
+    )
+    head._alpha = mx.array([1.0])
+    head.fold(lm_head)
+
+    assert head._fold_weight is None
+    assert head._fold_q is not None
+    qw, qs, qb = head._fold_q
+
+    weight = mx.dequantize(lm_head.weight, lm_head.scales, lm_head.biases, 64, 8)
+    proj = head.hidden_out.weight.astype(mx.float32)
+    bias = head.hidden_out.bias.astype(mx.float32)
+    full_bf16 = (weight.astype(mx.float32) @ proj).astype(mx.bfloat16)
+    ref_qw, ref_qs, ref_qb = mx.quantize(full_bf16, group_size=64, bits=8)
+    assert mx.array_equal(qw, ref_qw)
+    assert mx.array_equal(qs, ref_qs)
+    assert mx.array_equal(qb, ref_qb)
+    assert mx.array_equal(head._fold_bias, (weight.astype(mx.float32) @ bias).astype(mx.bfloat16))
+
+    # apply_step_logits with Q8 fold tracks the BF16 fold closely and runs cleanly.
+    draft_hidden = (mx.random.normal((1, 2, 64)) * 0.5).astype(mx.bfloat16)
+    ctx = (mx.random.normal((1, 1, 64)) * 0.5).astype(mx.bfloat16)
+    base_logits = (mx.random.normal((1, vocab)) * 2.0).astype(mx.bfloat16)
+    prev = mx.array([7], dtype=mx.int32)
+
+    head.prepare_block(draft_hidden, ctx, [1], [0])
+    q8_logits = head.apply_step_logits(base_logits, prev)
+
+    head._fold_q = None
+    head._fold_weight = full_bf16
+    head.prepare_block(draft_hidden, ctx, [1], [0])
+    bf16_logits = head.apply_step_logits(base_logits, prev)
+
+    diff = float(mx.max(mx.abs(q8_logits - bf16_logits)).item())
+    assert diff < 0.05, f"Q8 fold diverged from BF16 fold: max_abs={diff}"
+    assert int(mx.argmax(q8_logits, axis=-1).item()) == int(mx.argmax(bf16_logits, axis=-1).item())
+
+
 def _attention_inputs(length, keys, hq=8, hkv=2, d=128, r=16):
     mx.random.seed(length)
     q = (mx.random.normal((1, hq, length, d)) * 3).astype(mx.bfloat16)
