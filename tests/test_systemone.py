@@ -1343,3 +1343,29 @@ def test_decision_engine_prefix_cache_budget():
         ),
     )
     assert explicit._prefix_cache_bytes == 3 * 1024**3
+
+
+def test_openjev_option_logits_avoid_bf16_ulp_ties():
+    backbone = DecisionBackbone("tiny-fp32")
+    head = nn.Linear(64, 4, bias=False)
+    # Row 0 sums to ~24.0; row 1 is 0.0 -> logits sit in [16, 32) where bf16 ULP is 0.125.
+    w = np.zeros((4, 64), dtype=np.float32)
+    w[0, :32] = 0.75
+    w[0, 32:] = 0.000625
+    head.weight = mx.array(w).astype(mx.bfloat16)
+    backbone._lm_head = head
+
+    model = openjev.OpenJevModel("tiny-fp32")
+    model.backbone = backbone
+    model._letter_ids = [0, 1]
+
+    h_a = mx.ones((1, 64), dtype=mx.bfloat16)
+    h_b = mx.concatenate(
+        [mx.ones((1, 32), dtype=mx.bfloat16), mx.full((1, 32), 2.0, dtype=mx.bfloat16)],
+        axis=1,
+    )
+    # In bf16, both dot products round to the same 0.125 bucket (24.0).
+    assert float(head(h_a)[0, 0]) == float(head(h_b)[0, 0])
+    p_a = model._scores_to_probs(h_a, [2])[0][0]
+    p_b = model._scores_to_probs(h_b, [2])[0][0]
+    assert p_b > p_a

@@ -547,13 +547,15 @@ class OpenJevModel:
     def _scores_to_probs(
         self, hidden: mx.array, counts: list[int]
     ) -> list[list[float]]:
-        logits = self.backbone.logits(hidden).astype(mx.float32)
-        logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-        max_count = max(counts)
-        table = np.asarray(
-            logprobs[:, mx.array(self._letter_ids[:max_count])].tolist(),
-            dtype=np.float64,
-        )
+        ids = mx.array(self._letter_ids[: max(counts)])
+        # Invariant: accumulate option logits in fp32 so bf16 ULP steps (0.125
+        # in [16, 32)) do not quantize probabilities into discrete tie plateaus.
+        rows = self.backbone.output_rows(ids).astype(mx.float32)
+        logits = hidden.astype(mx.float32) @ rows.T
+        bias = getattr(self.backbone._lm_head, "bias", None)
+        if bias is not None:
+            logits = logits + bias[ids].astype(mx.float32)
+        table = np.asarray(logits.tolist(), dtype=np.float64)
         probs = []
         for row, count in enumerate(counts):
             scores = table[row, :count]
