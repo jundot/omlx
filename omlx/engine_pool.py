@@ -1375,6 +1375,11 @@ class EnginePool:
                     "hy4_engram_ssd_offload",
                     bool(data.get("hy4_engram_ssd_offload", False)),
                 )
+            if entry.config_model_type == "deepseek_v41":
+                add(
+                    "deepseek_v41_grouped_decode",
+                    bool(data.get("deepseek_v41_grouped_decode", False)),
+                )
             add(
                 "deepseek_v41_ced_prefill_enabled",
                 ced_prefill_on(settings),

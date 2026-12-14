@@ -127,6 +127,7 @@ def load(
     engram_ssd_offload=False,
     preserve_mtp=None,
     moe_expert_offload_resident_fraction=None,
+    grouped_decode=False,
     ced_prefill=False,
     a8_prefill=False,
     a8_prefill_min_tokens=128,
@@ -192,6 +193,7 @@ def load(
         # Drop unused draft weights to keep the offload memory saving.
         if not is_mtp_active():
             config.preserve_mtp = False
+    config.grouped_decode = grouped_decode
     if ced_prefill:
         if config.ced_layout_supported():
             config.ced_prefill = True

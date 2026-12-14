@@ -2239,6 +2239,9 @@ class VLMBatchedEngine(BaseEngine):
                                 False,
                             )
                         ),
+                        grouped_decode=bool(
+                            getattr(self._model_settings, "deepseek_v41_grouped_decode", False)
+                        ),
                         ced_prefill=ced_prefill_on(self._model_settings),
                         a8_prefill=a8_prefill_on(self._model_settings),
                         a8_prefill_min_tokens=int(
