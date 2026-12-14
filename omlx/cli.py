@@ -24,9 +24,13 @@ import os
 import socket
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ._version import __version__
 from .torch_runtime import latest_transformers, torch_runtime
+
+if TYPE_CHECKING:
+    import uvicorn
 
 
 def _positive_float(value: str) -> float:
@@ -190,10 +194,21 @@ def _is_local_address(host: str) -> bool:
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     with socket.socket(family) as probe:
         try:
-            probe.bind((host, 0))
+            probe.bind(socket.getaddrinfo(host, 0, family)[0][4])
         except OSError as exc:
             return exc.errno != errno.EADDRNOTAVAIL
     return True
+
+
+def _bind_socket(config: "uvicorn.Config") -> socket.socket:
+    if "%" not in config.host:
+        return config.bind_socket()
+    # uvicorn binds (host, port), which drops the zone of a scoped IPv6 address.
+    sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(socket.getaddrinfo(config.host, config.port, socket.AF_INET6)[0][4])
+    sock.set_inheritable(True)
+    return sock
 
 
 def _with_https_listener(http_config, https_config, https_sockets):
@@ -423,7 +438,7 @@ def serve_command(args):
             timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT_S,
             **options,
         )
-        sockets = [config.bind_socket()]
+        sockets = [_bind_socket(config)]
         for h in hosts[1:]:
             extra_cfg = uvicorn.Config(
                 "omlx.server:app",
@@ -432,7 +447,7 @@ def serve_command(args):
                 log_level=uvicorn_level,
                 access_log=show_access_log,
             )
-            sockets.append(extra_cfg.bind_socket())
+            sockets.append(_bind_socket(extra_cfg))
         return config, sockets
 
     uvicorn_config, serve_sockets = bind_listener(http_hosts, settings.server.port)

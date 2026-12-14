@@ -1445,6 +1445,17 @@ class TestServeCommandFunctions:
         assert _is_local_address("127.0.0.1")
         assert not _is_local_address("192.0.2.1")
 
+    def test_scoped_link_local_bind_address_keeps_its_zone(self):
+        import uvicorn
+
+        from omlx.cli import _bind_socket, _is_local_address
+
+        host = "fe80::1%lo0"
+        assert _is_local_address(host)
+        config = uvicorn.Config("omlx.server:app", host=host, port=0)
+        with _bind_socket(config) as sock:
+            assert sock.getsockname()[3] == socket.if_nametoindex("lo0")
+
     @pytest.mark.parametrize("headless", [False, True])
     def test_serve_hands_prebound_socket_to_uvicorn(
         self, tmp_path, monkeypatch, headless
