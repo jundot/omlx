@@ -22,6 +22,7 @@ from .type_handlers import (
     Qwen4BatchQSAKVCacheHandler,
     Qwen4QSAKVCacheHandler,
     Qwen4QSAQuantizedKVCacheHandler,
+    Qwen4QSATurboQuantKVCacheHandler,
     RotatingKVCacheHandler,
     SizedArraysCache,
 )
@@ -84,6 +85,7 @@ class CacheTypeRegistry:
         "MiniMaxM3BatchKVCache": CacheType.MINIMAX_M3_BATCH_KVCACHE,
         "QSAKVCache": CacheType.QWEN4_QSA_KVCACHE,
         "QSAQuantizedKVCache": CacheType.QWEN4_QSA_QUANTIZED_KVCACHE,
+        "QSATurboQuantKVCache": CacheType.QWEN4_QSA_TURBOQUANT_KVCACHE,
         "BatchQSAKVCache": CacheType.QWEN4_BATCH_QSA_KVCACHE,
     }
 
@@ -278,6 +280,7 @@ def _initialize_default_handlers() -> None:
     CacheTypeRegistry.register(MiniMaxM3BatchKVCacheHandler())
     CacheTypeRegistry.register(Qwen4QSAKVCacheHandler())
     CacheTypeRegistry.register(Qwen4QSAQuantizedKVCacheHandler())
+    CacheTypeRegistry.register(Qwen4QSATurboQuantKVCacheHandler())
     CacheTypeRegistry.register(Qwen4BatchQSAKVCacheHandler())
 
 

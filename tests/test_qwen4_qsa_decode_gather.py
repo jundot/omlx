@@ -1509,7 +1509,9 @@ class _GatherPair:
     """One attention layer and the same batch twice: gathered (fast) and the
     dense masked path (reference)."""
 
-    def __init__(self, monkeypatch, prefixes=_GATHER_PREFIXES, seed=7, **config):
+    def __init__(
+        self, monkeypatch, prefixes=_GATHER_PREFIXES, seed=7, bits=None, **config
+    ):
         self.monkeypatch = monkeypatch
         self.language = _language()
         self.config = _tiny_text_config(**config)
@@ -1519,8 +1521,14 @@ class _GatherPair:
         self.inputs = [
             mx.random.normal((1, n, self.config.hidden_size)) for n in prefixes
         ]
-        self.fast = self.language.BatchQSAKVCache.merge(self.rows())
-        self.reference = self.language.BatchQSAKVCache.merge(self.rows())
+        self.bits = bits
+        batch = (
+            self.language.BatchQSAKVCache
+            if bits is None
+            else self.language.BatchQSATurboQuantKVCache
+        )
+        self.fast = batch.merge(self.rows())
+        self.reference = batch.merge(self.rows())
         self.calls = []
         original = self.language.Qwen4ExpAttention._gathered_batch
 
@@ -1533,7 +1541,11 @@ class _GatherPair:
     def rows(self):
         rows = []
         for prefix in self.inputs:
-            row = self.language.QSAKVCache()
+            row = (
+                self.language.QSAKVCache()
+                if self.bits is None
+                else self.language.QSATurboQuantKVCache(self.bits)
+            )
             mx.eval(self.attention(prefix, mask="causal", cache=row))
             rows.append(row)
         return rows
@@ -1610,6 +1622,26 @@ def test_batch_gather_decode_verify_and_rollback_match_the_dense_path(
     for _ in range(2):
         pair.step(positions=positions)
     assert pair.fast._omlx_last_prefill_gathered is True
+
+
+@pytest.mark.parametrize("bits", [8, 4])
+def test_packed_batch_gather_matches_the_dense_path(monkeypatch, bits):
+    """TurboQuant rows: the gathered arm unpacks only the rows it selects and
+    attends as the dense path does over the whole unpacked bank, down to the
+    one row a finished batch mate leaves, row-exact verify included."""
+    pair = _GatherPair(monkeypatch, bits=bits)
+    for _ in range(3):
+        pair.step()
+    pair.step(length=3, target_verify=True)
+    pair.both(_ragged_rollback([3, 1, 2], 3))
+    for _ in range(2):
+        pair.step()
+    pair.both(lambda cache: cache.filter(mx.array([1, 2])))
+    pair.step()
+    pair.both(lambda cache: cache.filter(mx.array([0])))
+    pair.step()
+    monkeypatch.setattr(pair.language, "_row_exact_verify_armed", lambda: True)
+    pair.step(length=3, target_verify=True)
 
 
 @pytest.mark.parametrize("length", [1, 3])

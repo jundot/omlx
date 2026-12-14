@@ -2050,7 +2050,7 @@ _ROTATING_CACHE_CLASS_NAMES = frozenset(
 # Scheduler._cache_tree_has_arrays_cache plus mlx-lm's MambaCache.
 _ARRAYS_CACHE_CLASS_NAMES = frozenset({"ArraysCache", "SizedArraysCache", "MambaCache"})
 _FULL_KV_CACHE_CLASS_NAMES = frozenset(
-    {"QSAKVCache", "QSAQuantizedKVCache", "BatchQSAKVCache"}
+    {"QSAKVCache", "QSAQuantizedKVCache", "QSATurboQuantKVCache", "BatchQSAKVCache"}
 )
 
 
@@ -2131,8 +2131,13 @@ def estimate_qwen4_exp_kv_bytes_per_token(
     config: Any,
     cache_list: Any,
     dtype_size: float,
+    kv_dtype_size: float | None = None,
 ) -> float | None:
-    """Price Qwen4 QSA K/V plus its raw index keys and MRoPE positions."""
+    """Price Qwen4 QSA K/V plus its raw index keys and MRoPE positions.
+
+    ``kv_dtype_size`` prices one K or V element of packed layers; the index
+    keys stay at ``dtype_size``.
+    """
     if not is_qwen4_exp_model_type(_cfg_get(config, "model_type", "")):
         return None
     if cache_list is None:
@@ -2142,8 +2147,7 @@ def estimate_qwen4_exp_kv_bytes_per_token(
         qsa_layers = sum(
             1
             for cache in cache_list
-            if type(cache).__name__
-            in {"QSAKVCache", "QSAQuantizedKVCache", "BatchQSAKVCache"}
+            if type(cache).__name__ in _FULL_KV_CACHE_CLASS_NAMES
         )
     except Exception:
         return None
@@ -2162,7 +2166,7 @@ def estimate_qwen4_exp_kv_bytes_per_token(
     # MRoPE coordinates for every cached token. Text-only positions use one
     # coordinate, but charging all three keeps image requests conservative.
     per_layer = (
-        2 * num_kv_heads * head_dim * float(dtype_size)
+        2 * num_kv_heads * head_dim * float(kv_dtype_size or dtype_size)
         + indexer_head_dim * float(dtype_size)
         + 3 * 8
     )

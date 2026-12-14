@@ -44,6 +44,7 @@ class CacheType(Enum):
     MINIMAX_M3_BATCH_KVCACHE = "MiniMaxM3BatchKVCache"
     QWEN4_QSA_KVCACHE = "QSAKVCache"
     QWEN4_QSA_QUANTIZED_KVCACHE = "QSAQuantizedKVCache"
+    QWEN4_QSA_TURBOQUANT_KVCACHE = "QSATurboQuantKVCache"
     QWEN4_BATCH_QSA_KVCACHE = "BatchQSAKVCache"
 
 
@@ -1841,6 +1842,129 @@ class Qwen4QSAQuantizedKVCacheHandler(Qwen4QSAKVCacheHandler):
         )
         self._validate_serialized_state(elements)
         return elements
+
+
+class Qwen4QSATurboQuantKVCacheHandler(Qwen4QSAKVCacheHandler):
+    """Handler for Qwen4 QSA caches with TurboQuant-packed K/V rows.
+
+    Blocks keep the packed rows, so a restored cache attends the same codes
+    the live cache held. The meta state carries the codec: ``(offset, bits,
+    seed, head_dim, dtype)``.
+    """
+
+    @property
+    def cache_type(self) -> CacheType:
+        return CacheType.QWEN4_QSA_TURBOQUANT_KVCACHE
+
+    def get_state_axis_info(self) -> tuple[CacheStateAxisInfo, ...]:
+        return (
+            CacheStateAxisInfo("packed", 2, True),
+            CacheStateAxisInfo("index_keys", 1, True),
+            CacheStateAxisInfo("index_position_ids", 2, True),
+        )
+
+    @staticmethod
+    def _validate_serialized_state(elements: tuple[Any, ...]) -> int:
+        """Validate one complete, serialized packed QSA cache state."""
+        if len(elements) != 3:
+            raise ValueError(
+                "Serialized packed QSA cache state requires packed rows, index "
+                "keys, and index positions"
+            )
+        present = tuple(element is not None for element in elements)
+        if not any(present):
+            return 0
+        if not all(present):
+            raise ValueError(
+                "Non-empty QSA cache blocks require complete QSA auxiliary state"
+            )
+        packed, index_keys, position_ids = elements
+        if (
+            packed.ndim != 4
+            or packed.dtype != mx.uint32
+            or index_keys.ndim != 3
+            or position_ids.ndim != 3
+            or int(position_ids.shape[1]) not in (1, 3)
+        ):
+            raise ValueError(
+                "Serialized packed QSA state requires [B, H, S, W] uint32 rows, "
+                f"[B, S, D] index keys and [B, C, S] positions, got "
+                f"{packed.shape} {packed.dtype}, {index_keys.shape}, "
+                f"{position_ids.shape}."
+            )
+        lengths = (
+            int(packed.shape[2]),
+            int(index_keys.shape[1]),
+            int(position_ids.shape[2]),
+        )
+        batches = (
+            int(packed.shape[0]),
+            int(index_keys.shape[0]),
+            int(position_ids.shape[0]),
+        )
+        if len(set(lengths)) != 1 or len(set(batches)) != 1:
+            raise ValueError(
+                "Serialized packed QSA rows and auxiliary state must share batch "
+                f"and sequence length, got {batches} and {lengths}."
+            )
+        return lengths[0]
+
+    def serialize_state(self, cache_obj: Any) -> tuple[Any, ...]:
+        packed, index_keys, position_ids = cache_obj.state
+        elements = (packed, index_keys, _serialize_qsa_positions(position_ids))
+        self._validate_serialized_state(elements)
+        return elements
+
+    def extract_state(self, cache_obj: Any) -> dict[str, Any]:
+        elements = self.serialize_state(cache_obj)
+        return {
+            **{
+                info.name: element
+                for info, element in zip(self.get_state_axis_info(), elements)
+            },
+            "states": elements,
+            "offset": cache_obj.offset,
+            "cache_type": self.cache_type.value,
+        }
+
+    def get_seq_len(self, state: dict[str, Any]) -> int:
+        packed = state.get("packed")
+        return int(packed.shape[2]) if packed is not None else 0
+
+    def deserialize_state(
+        self,
+        elements: tuple[Any, ...],
+        meta_state: Any | None = None,
+    ) -> Any:
+        from ..patches.mlx_vlm_qwen4_exp_compat import (
+            apply_mlx_vlm_qwen4_exp_compat_patch,
+        )
+
+        apply_mlx_vlm_qwen4_exp_compat_patch()
+        from mlx_vlm.models.qwen4_exp.language import QSATurboQuantKVCache
+
+        elements = tuple(elements)
+        tokens = self._validate_serialized_state(elements)
+        if not isinstance(meta_state, (list, tuple)) or len(meta_state) != 5:
+            raise ValueError(
+                f"Packed QSA blocks need (offset, bits, seed, head_dim, dtype), "
+                f"got {meta_state!r}"
+            )
+        _, bits, seed, head_dim, dtype = meta_state
+        cache = QSATurboQuantKVCache(float(bits), int(seed))
+        if not tokens:
+            return cache
+        if dtype not in ("bfloat16", "float16", "float32"):
+            raise ValueError(f"Packed QSA blocks hold bf16/fp16/fp32 K/V, got {dtype}")
+        packed, index_keys, position_ids = elements
+        cache.build_codecs(int(head_dim), getattr(mx, dtype))
+        if cache.row_words[2] != int(packed.shape[3]):
+            raise ValueError(
+                f"Packed QSA rows are {packed.shape[3]} words; {bits}-bit "
+                f"head_dim {head_dim} rows are {cache.row_words[2]}."
+            )
+        cache.state = (packed, index_keys, _deserialize_qsa_positions(position_ids))
+        return cache
 
 
 class Qwen4BatchQSAKVCacheHandler(CacheTypeHandler):

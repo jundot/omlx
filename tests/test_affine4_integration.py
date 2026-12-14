@@ -236,13 +236,13 @@ def test_specprefill_cache_lifecycle_stays_affine(
     scheduler._turboquant_kv_bits = bits
     cold = [KVCache(), KVCache()]
 
-    scheduler._prepare_affine_prefill_cache(cold)
+    scheduler._prepare_packed_prefill_cache(cold)
 
     assert [type(cache) for cache in cold] == [cache_class, KVCache]
     cold[0].update_and_fetch(mx.ones((1, 2, 8, 64)), mx.ones((1, 2, 8, 64)))
     restored = [cache_class.from_state(cold[0].state, cold[0].meta_state), KVCache()]
 
-    scheduler._prepare_affine_prefill_cache(restored)
+    scheduler._prepare_packed_prefill_cache(restored)
 
     assert type(restored[0]) is cache_class
     assert restored[0].offset == 8
@@ -364,7 +364,7 @@ def test_incremental_prefill_matches_explicit_cache_updates(
     prompt = [i % 64 for i in range(513)]
     request = Request("incremental", prompt=prompt, sampling_params=SamplingParams())
     reference = make_prompt_cache(model)
-    scheduler._prepare_affine_prefill_cache(reference)
+    scheduler._prepare_packed_prefill_cache(reference)
     for start in range(0, 512, 128):
         mx.eval(model(mx.array([prompt[start : start + 128]]), cache=reference))
     expected = model(mx.array([prompt[-1:]]), cache=reference)

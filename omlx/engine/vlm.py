@@ -84,6 +84,7 @@ from ..reasoning_effort import (
     _harmony_effort,
     apply_chat_template_with_reasoning_effort_fallback,
 )
+from ..scheduler import _qsa_turboquant_supported
 from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import attach_drafter, detach_drafter
 from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
@@ -2790,6 +2791,10 @@ class VLMBatchedEngine(BaseEngine):
                 scheduler._turboquant_skip_last = getattr(
                     self._model_settings, "turboquant_skip_last", True
                 )
+                if is_qwen4_exp_model_type(self.model_type) and (
+                    _qsa_turboquant_supported(scheduler)
+                ):
+                    self._vlm_model.language_model.mtp_turboquant_bits = tq_bits
                 scheduler._set_model_info_for_monitor()
                 logger.info(
                     "KV cache compression enabled for VLM: %s, %s bits",

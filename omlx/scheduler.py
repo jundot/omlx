@@ -1456,6 +1456,7 @@ _KNOWN_SLICEABLE_CACHE_TYPES = frozenset(
         # index state must not be copied into every boundary snapshot.
         "QSAKVCache",
         "QSAQuantizedKVCache",
+        "QSATurboQuantKVCache",
     }
 )
 
@@ -1480,11 +1481,49 @@ def _is_turboquant_kv_cache(cache_obj: Any) -> bool:
     return type(cache_obj).__name__ in _TURBOQUANT_KV_CACHE_TYPES
 
 
+# Widths QSATurboQuantKVCache packs and attends without dequantizing.
+_QSA_TURBOQUANT_BITS = (4.0, 8.0)
+
+
+def _is_qsa_turboquant_source(cache_obj: Any) -> bool:
+    return type(cache_obj).__name__ in ("QSAKVCache", "QSATurboQuantKVCache")
+
+
+def _qsa_turboquant_supported(scheduler: Any) -> bool:
+    if getattr(scheduler, "_turboquant_kv_scheme", "turboquant") != "turboquant":
+        return False
+    return float(scheduler._turboquant_kv_bits) in _QSA_TURBOQUANT_BITS
+
+
+def _convert_qsa_turboquant(scheduler: Any, prompt_cache: list[Any]) -> int:
+    if not _qsa_turboquant_supported(scheduler):
+        return 0
+    qsa_indices = [
+        i for i, c in enumerate(prompt_cache) if _is_qsa_turboquant_source(c)
+    ]
+    skip = (
+        qsa_indices[-1]
+        if scheduler._turboquant_skip_last and len(qsa_indices) > 1
+        else -1
+    )
+    bits = float(scheduler._turboquant_kv_bits)
+    converted = 0
+    for i in qsa_indices:
+        cache_obj = prompt_cache[i]
+        if i == skip or type(cache_obj).__name__ == "QSATurboQuantKVCache":
+            continue
+        prompt_cache[i] = cache_obj.to_turboquant(bits)
+        converted += 1
+    return converted
+
+
 def _is_turboquant_kv_family_cache(cache_obj: Any) -> bool:
     """Cache layer counted by TurboQuant's skip-last full-attention rule."""
-    return isinstance(
-        cache_obj, (_MLXKVCache, _vlm_cache.KVCache)
-    ) or _is_turboquant_kv_cache(cache_obj)
+    return (
+        isinstance(cache_obj, (_MLXKVCache, _vlm_cache.KVCache))
+        or _is_turboquant_kv_cache(cache_obj)
+        or _is_qsa_turboquant_source(cache_obj)
+    )
 
 
 class _BoundaryStoreUnavailable(Exception):
@@ -4345,6 +4384,9 @@ class Scheduler:
             return False
 
         def _ok(c: Any) -> bool:
+            # QSATurboQuantKVCache keeps the QSA indexer state beside K/V.
+            if _is_qsa_turboquant_source(c):
+                return _qsa_turboquant_supported(self)
             # Unlimited-OCR's DASH caches keep router state beside K/V and its
             # R-SWA cache overwrites a decode ring. A packed cache drops both.
             if getattr(c, "preserve_auxiliary_kv_state", False) or (
@@ -4420,7 +4462,7 @@ class Scheduler:
         skip_last = self._turboquant_skip_last and len(kv_indices) > 1
         last_kv_idx = kv_indices[-1] if skip_last else -1
 
-        converted = 0
+        converted = _convert_qsa_turboquant(self, prompt_cache)
         bits = float(self._turboquant_kv_bits)
         for i, cache_obj in enumerate(prompt_cache):
             if isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
@@ -4464,7 +4506,7 @@ class Scheduler:
         skip_last = self._turboquant_skip_last and len(kv_indices) > 1
         last_kv_idx = kv_indices[-1] if skip_last else -1
 
-        converted = 0
+        converted = _convert_qsa_turboquant(self, prompt_cache)
         bits = float(self._turboquant_kv_bits)
         for i, cache_obj in enumerate(prompt_cache):
             if isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
@@ -4618,9 +4660,9 @@ class Scheduler:
                 for cache in prompt_cache
                 if callable(getattr(cache, "reserve_index_capacity", None))
             ]
-            # Runtime gathers only on the exact float QSAKVCache type.
+            # Runtime gathers only on the float and TurboQuant QSA caches.
             if not qsa_caches or any(
-                type(cache).__name__ != "QSAKVCache" for cache in qsa_caches
+                not _is_qsa_turboquant_source(cache) for cache in qsa_caches
             ):
                 return False
         monitor = getattr(self, "memory_monitor", None)
@@ -4631,16 +4673,20 @@ class Scheduler:
             return True
         return qwen4_text_mrope_broadcast(position_ids, query_tokens) is True
 
-    def _prepare_affine_prefill_cache(self, prompt_cache: list[Any]) -> None:
-        """Keep full-attention history packed throughout affine prefill."""
-        if (
-            getattr(self, "_turboquant_kv_bits", None) is not None
-            and getattr(self, "_turboquant_kv_scheme", "turboquant")
-            in ("affine4", "affine8")
-            and self._turboquant_eligible(prompt_cache)
-        ):
-            with mx.stream(self._stream):
+    def _prepare_packed_prefill_cache(self, prompt_cache: list[Any]) -> None:
+        """Keep attention history packed throughout prefill: every
+        full-attention layer under affine formats, QSA layers under
+        TurboQuant."""
+        if getattr(
+            self, "_turboquant_kv_bits", None
+        ) is None or not self._turboquant_eligible(prompt_cache):
+            return
+        scheme = getattr(self, "_turboquant_kv_scheme", "turboquant")
+        with mx.stream(self._stream):
+            if scheme in ("affine4", "affine8"):
                 self._apply_turboquant_kv_convert(prompt_cache)
+            elif _qsa_turboquant_supported(self):
+                _convert_qsa_turboquant(self, prompt_cache)
 
     @staticmethod
     def _qwen4_actual_gathered_pricing(
@@ -4740,7 +4786,7 @@ class Scheduler:
         Scheduler._dequantize_restored_turboquant_prefix(
             self, prompt_cache, n_tokens - 1, request.request_id
         )
-        Scheduler._prepare_affine_prefill_cache(self, prompt_cache)
+        Scheduler._prepare_packed_prefill_cache(self, prompt_cache)
 
         # Clear stale mRoPE position state for text-only requests.
         if vlm_embeds is None and hasattr(self.model, "clear_vlm_position_state"):
@@ -7219,7 +7265,7 @@ class Scheduler:
         Scheduler._dequantize_restored_turboquant_prefix(
             self, prompt_cache, len(tokens) - 1, request.request_id
         )
-        Scheduler._prepare_affine_prefill_cache(self, prompt_cache)
+        Scheduler._prepare_packed_prefill_cache(self, prompt_cache)
 
         block_size = self.config.paged_cache_block_size
         boundary_enabled = (
@@ -14368,7 +14414,7 @@ class Scheduler:
                         promote_static_prefix_to_hot_cache=(
                             not self._bypass_hot_cache_under_pressure()
                         ),
-                        prepare_prompt_cache=self._prepare_affine_prefill_cache,
+                        prepare_prompt_cache=self._prepare_packed_prefill_cache,
                     )
 
                     # An exact static-prefix restore can supersede a shorter
@@ -17310,6 +17356,7 @@ class Scheduler:
                     config,
                     cache_list_for_tq,
                     base_dtype_size,
+                    kv_dtype_size=dtype_size,
                 )
             if (
                 kv_bytes_per_token is None
@@ -17487,9 +17534,14 @@ class Scheduler:
             "affine4": "Affine4KVCache",
             "affine8": "Affine8KVCache",
         }.get(scheme, "TurboQuantKVCache")
+        qsa = _qsa_turboquant_supported(self)
         for idx in kv_indices:
             if idx != last_kv_idx and idx < len(layer_cache_types):
-                layer_cache_types[idx] = packed_type
+                layer_cache_types[idx] = (
+                    "QSATurboQuantKVCache"
+                    if qsa and _is_qsa_turboquant_source(cache_list[idx])
+                    else packed_type
+                )
 
         # The depth is keyed off the same eligibility gate the request path
         # uses, not the rewritten names: models whose convertible caches sit

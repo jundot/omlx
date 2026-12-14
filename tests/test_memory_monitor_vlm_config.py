@@ -133,6 +133,17 @@ def test_qwen4_qsa_memory_includes_indexer_and_mrope_state():
     assert estimate == 12 * (2 * 2 * 128 * 2 + 128 * 2 + 3 * 8)
 
 
+def test_qwen4_qsa_memory_prices_packed_kv_apart_from_index_keys():
+    estimate = estimate_qwen4_exp_kv_bytes_per_token(
+        _Qwen4Config(),
+        [QSAKVCache() for _ in range(12)],
+        dtype_size=2,
+        kv_dtype_size=1.0,
+    )
+
+    assert estimate == 12 * (2 * 2 * 128 * 1.0 + 128 * 2 + 3 * 8)
+
+
 def test_qwen4_prefill_profile_gathered_core_caps_score_matrix():
     from omlx.memory_monitor import MemoryMonitor, make_prefill_memory_profile
 

@@ -527,7 +527,7 @@ def _block_turboquant_bits(
     if not layer_cache_types or not layer_meta_states:
         return None
     for i, cache_type in enumerate(layer_cache_types):
-        if cache_type not in _PACKED_CACHE_TYPES:
+        if cache_type not in (*_PACKED_CACHE_TYPES, "QSATurboQuantKVCache"):
             continue
         if i >= len(layer_meta_states):
             continue
