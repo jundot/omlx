@@ -1778,3 +1778,28 @@ def test_qwen4_native_experts_stream_original_weights(tmp_path, layout):
     _save_checkpoint(tmp_path, tensors)
     assert not moe_offload_compatibility(tmp_path)[0]
     assert estimate_offload_admission_bytes(tmp_path, streamed, 0.5) == streamed
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "omlx.patches.moe_slot_cache",
+        "omlx.patches.qwen4_exp_expert_offload",
+        "omlx.patches.moe_expert_offload",
+    ],
+)
+def test_offload_modules_import_in_any_order(module):
+    # Each module must import first in a fresh interpreter; moe_slot_cache,
+    # moe_expert_offload and qwen4_exp_expert_offload import one another.
+    import subprocess
+    from pathlib import Path
+    import sys
+
+    root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, "-c", f"import {module}"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr

@@ -12,7 +12,6 @@ from mlx_vlm.models.linear import DECODE_BLOCK_SIZE
 from ..oqh.format import MAX_BLOCK, SUPPORTED_BITS, is_oqh_config, oqh_paths
 from ..oqh.modules import QMV_MAX_ROWS
 from . import moe_expert_offload as offload
-from .moe_slot_cache import SlotCache
 
 
 def supports_layout(config):
@@ -149,6 +148,10 @@ class OffloadedQwenSwitch(nn.Module):
     def __init__(self, glu, capacity, view):
         super().__init__()
         self.switch = glu
+        # Imported here: moe_slot_cache imports moe_expert_offload, which
+        # imports this module, so a top-level import is circular.
+        from .moe_slot_cache import SlotCache
+
         self.cache = SlotCache(glu, capacity, view, offload._PROJS, fields=view.sources)
 
     def __call__(self, x, indices):
