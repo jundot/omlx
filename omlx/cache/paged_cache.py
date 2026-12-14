@@ -131,6 +131,37 @@ def compute_block_hash(
     return BlockHash(hasher.digest())
 
 
+def compute_chain_hashes(
+    token_ids: List[int],
+    block_size: int,
+    *,
+    extra_keys: Optional[Tuple[Any, ...]] = None,
+    model_name: Optional[str] = None,
+) -> List[BlockHash]:
+    """Per-block chain hashes for a token sequence, computed in one pass.
+
+    The last entry covers the trailing partial block (if any); callers that
+    only walk full blocks simply ignore it. Identical digests to calling
+    compute_block_hash block by block - this just lets a caller that needs
+    the chain for more than one lookup (shared-prefix scan + prefix index)
+    pay for the pass once.
+    """
+    hashes: List[BlockHash] = []
+    parent_hash: Optional[BlockHash] = None
+    for start in range(0, len(token_ids), block_size):
+        block_tokens = token_ids[start : start + block_size]
+        if not block_tokens:
+            break
+        parent_hash = compute_block_hash(
+            parent_hash,
+            block_tokens,
+            extra_keys=extra_keys,
+            model_name=model_name,
+        )
+        hashes.append(parent_hash)
+    return hashes
+
+
 # =============================================================================
 # KVCacheBlock - Following vLLM's design
 # =============================================================================
@@ -1003,6 +1034,7 @@ class PagedCacheManager(CacheManager):
         extra_keys: Optional[Tuple[Any, ...]] = None,
         extra_key_token_start: Optional[int] = None,
         extra_key_ranges: Optional[List[Tuple[int, Tuple[Any, ...]]]] = None,
+        precomputed_hashes: Optional[List[BlockHash]] = None,
     ) -> Tuple[List[CacheBlock], int]:
         """
         Find cached blocks for a token prefix (vLLM style).
@@ -1028,18 +1060,24 @@ class PagedCacheManager(CacheManager):
                 start = i * self.block_size
                 end = start + self.block_size
                 block_tokens = token_ids[start:end]
-                block_extra_keys = resolve_block_extra_keys(
-                    end,
-                    extra_keys=extra_keys,
-                    extra_key_token_start=extra_key_token_start,
-                    extra_key_ranges=extra_key_ranges,
-                )
+                if precomputed_hashes is None:
+                    block_extra_keys = resolve_block_extra_keys(
+                        end,
+                        extra_keys=extra_keys,
+                        extra_key_token_start=extra_key_token_start,
+                        extra_key_ranges=extra_key_ranges,
+                    )
+                else:
+                    block_extra_keys = None
 
-                # Compute expected hash
-                block_hash = compute_block_hash(
-                    parent_hash, block_tokens,
-                    extra_keys=block_extra_keys, model_name=self.model_name,
-                )
+                # Compute expected hash, or reuse the caller's chain pass
+                if precomputed_hashes is not None:
+                    block_hash = precomputed_hashes[i]
+                else:
+                    block_hash = compute_block_hash(
+                        parent_hash, block_tokens,
+                        extra_keys=block_extra_keys, model_name=self.model_name,
+                    )
 
                 # Look up in cache
                 cached_block = self.cached_block_hash_to_block.get_block(block_hash)
@@ -1316,6 +1354,7 @@ class PagedCacheManager(CacheManager):
         extra_keys: Optional[Tuple[Any, ...]] = None,
         extra_key_token_start: Optional[int] = None,
         extra_key_ranges: Optional[List[Tuple[int, Tuple[Any, ...]]]] = None,
+        precomputed_hashes: Optional[List[BlockHash]] = None,
     ) -> Tuple[List[int], List[Optional[BlockHash]], List[int]]:
         """
         Find shared prefix blocks for a token sequence.
@@ -1334,6 +1373,7 @@ class PagedCacheManager(CacheManager):
             extra_keys=extra_keys,
             extra_key_token_start=extra_key_token_start,
             extra_key_ranges=extra_key_ranges,
+            precomputed_hashes=precomputed_hashes,
         )
 
         shared_block_ids = [b.block_id for b in cached_blocks]

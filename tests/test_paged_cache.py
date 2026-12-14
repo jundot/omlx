@@ -19,6 +19,7 @@ from omlx.cache.paged_cache import (
     FreeKVCacheBlockQueue,
     PagedCacheManager,
     compute_block_hash,
+    compute_chain_hashes,
     resolve_block_extra_keys,
 )
 
@@ -71,6 +72,23 @@ class TestComputeBlockHash:
         """Hash should be 32 bytes (SHA256)."""
         hash_val = compute_block_hash(None, [1, 2, 3])
         assert len(hash_val) == 32
+
+    def test_chain_hashes_matches_per_block_chain(self):
+        """compute_chain_hashes equals the block-by-block chain, incl. tail."""
+        tokens = [1, 2, 3, 4, 5, 6, 7, 8, 9]  # block_size 4 -> 2 full + 1 partial
+        chain = compute_chain_hashes(tokens, 4, model_name="m")
+        parent = None
+        manual = []
+        for start in range(0, len(tokens), 4):
+            parent = compute_block_hash(
+                parent, tokens[start : start + 4], model_name="m"
+            )
+            manual.append(parent)
+        assert chain == manual
+        assert len(chain) == 3  # trailing partial block included
+
+    def test_chain_hashes_empty(self):
+        assert compute_chain_hashes([], 4) == []
 
     def test_chain_hash(self):
         """Test chain hashing (each block depends on previous)."""
@@ -1028,6 +1046,31 @@ class TestPagedCacheManager:
             manager.cached_block_hash_to_block.insert(tail_hash, block)
         manager.register_tail_block(parent_hash, tail_hash, len(tokens))
         return tail_hash
+
+    def test_get_computed_blocks_with_precomputed_hashes(self):
+        """precomputed_hashes must give identical results to hashing inline."""
+        manager = PagedCacheManager(
+            block_size=4, max_blocks=100, model_name="test-model", initial_blocks=100
+        )
+        h1 = self._register_full(manager, None, [1, 2, 3, 4])
+        h2 = self._register_full(manager, h1, [5, 6, 7, 8])
+
+        tokens = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        plain = manager.get_computed_blocks(tokens)
+        chain = compute_chain_hashes(tokens, 4, model_name="test-model")
+        pre = manager.get_computed_blocks(tokens, precomputed_hashes=chain)
+        assert [b.block_hash for b in pre[0]] == [b.block_hash for b in plain[0]]
+        assert pre[1] == plain[1] == 8
+
+        # A miss past the chain behaves the same with or without precompute.
+        _, n_plain = manager.get_computed_blocks([1, 2, 3, 4, 9, 9, 9, 9, 9, 9])
+        _, n_pre = manager.get_computed_blocks(
+            [1, 2, 3, 4, 9, 9, 9, 9, 9, 9],
+            precomputed_hashes=compute_chain_hashes(
+                [1, 2, 3, 4, 9, 9, 9, 9, 9, 9], 4, model_name="test-model"
+            ),
+        )
+        assert n_pre == n_plain == 4
 
     def test_get_computed_blocks_matches_tail_after_full_chain(self):
         """A tail under the last matched block extends the hit past the grid."""
