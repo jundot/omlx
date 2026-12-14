@@ -189,7 +189,8 @@ def _keep_fp32_weight(norm: nn.Module) -> None:
     held = norm.__dict__.get("_omlx_fp32_weight")
     if held is None or held[0] is not weight:
         copy = weight.astype(mx.float32)
-        mx.eval(copy)
+        if not kernels.is_differentiable():
+            mx.eval(copy)
         object.__setattr__(norm, "_omlx_fp32_weight", (weight, copy))
 
 
@@ -206,7 +207,8 @@ def _fp32_norm_stack(owner: nn.Module, norms, tag: str) -> mx.array | None:
     cached = owner.__dict__.get(attr)
     if cached is None or any(a is not b for a, b in zip(cached[0], copies)):
         stacked = mx.stack(copies)
-        mx.eval(stacked)
+        if not kernels.is_differentiable():
+            mx.eval(stacked)
         cached = (tuple(copies), stacked)
         object.__setattr__(owner, attr, cached)
     return cached[1]
@@ -362,7 +364,7 @@ class ExpertProj(nn.Module):
         # mlx: gather_qmm takes its sorted kernel from 16 pairs and 4 per expert.
         min_pairs = max(16, verify_experts.PAIRS_PER_EXPERT * self.weight.shape[0])
         return (
-            mx.default_device() == mx.gpu
+            kernels._use_metal()
             and self.mode == "nvfp4"
             and x.dtype == mx.bfloat16
             and not is_nax_available()
@@ -373,7 +375,11 @@ class ExpertProj(nn.Module):
         )
 
     def __call__(self, x, idx, sorted_indices, token_rows=None):
-        if token_rows is not None and not self.scales_in_kernel(x.dtype):
+        if (
+            token_rows is not None
+            and not self.scales_in_kernel(x.dtype)
+            and not kernels.is_differentiable()
+        ):
             out = sorted_gather_qmm_rows(
                 *token_rows,
                 self.weight,
@@ -473,7 +479,8 @@ class Inkling2Experts(nn.Module):
         size, rows, experts = call
         per_pair = size < verify_experts.PAIRS_PER_EXPERT * experts
         fused = (
-            (per_pair or (armed and rows <= verify_experts.MAX_ROWS))
+            not kernels.is_differentiable()
+            and (per_pair or (armed and rows <= verify_experts.MAX_ROWS))
             and verify_experts.supported(self.w13, x.dtype)
             and verify_experts.supported(self.w2, x.dtype)
         )
@@ -481,7 +488,8 @@ class Inkling2Experts(nn.Module):
         # row-exact verify rows keep the per-pair gather of a decode step.
         do_sort = not fused and size >= 64 and not armed
         if (
-            do_sort
+            not kernels.is_differentiable()
+            and do_sort
             and not per_pair
             and size <= expert_mma.MAX_PAIRS
             and expert_mma.supported(self.w13, x.dtype)
@@ -651,7 +659,8 @@ def _bf16_loop_weights(layer: nn.Module):
             mx.contiguous(d_bf[3:].transpose(0, 1, 3, 2)),
             mx.contiguous(g_bf4[3:].transpose(0, 3, 2, 1)),
         )
-        mx.eval(*pre, *post)
+        if not kernels.is_differentiable():
+            mx.eval(*pre, *post)
         packed = (pre, post)
     object.__setattr__(layer, "_omlx_loop_bf16", (down, gf, packed))
     return packed
@@ -995,7 +1004,8 @@ class Inkling2Attention(nn.Module):
     def _long_attention(self, q, k, v, rel, sink, left_padding):
         length, s = q.shape[2], k.shape[2]
         if (
-            self.window
+            kernels.is_differentiable()
+            or self.window
             or length > _COMPILED_MAX_TOKENS
             or s < _LONG_ATTENTION_MIN_KEYS
             or not fused.long_attention_supported(q, k, v)
@@ -1300,7 +1310,7 @@ class Inkling2Layer(nn.Module):
         )
         if bank is not None:
             _bf16_loop_weights(self)
-        compiled = length <= _COMPILED_MAX_TOKENS
+        compiled = length <= _COMPILED_MAX_TOKENS and not kernels.is_differentiable()
         if compiled and length > 1 and is_row_exact_armed():
             pre, post = self._pre_exact, self._post_exact
         elif compiled:
@@ -1400,7 +1410,11 @@ class Inkling2TextModel(nn.Module):
             h = self.embed_norm(self.embed(inputs))
         order = self._visit_order()
         visits = [None] * len(order) if cache is None else self.visit_caches(cache)
-        eval_every = _EVAL_EVERY if h.shape[1] <= _COMPILED_MAX_TOKENS else 0
+        eval_every = (
+            0
+            if kernels.is_differentiable()
+            else (_EVAL_EVERY if h.shape[1] <= _COMPILED_MAX_TOKENS else 0)
+        )
         last = len(visits) - 1
         blocks: list = []
         prelude = bank = tau = first_pass = None
@@ -1530,7 +1544,9 @@ class Model(nn.Module):
             if cache is not None:
                 cache[-1][0] = thinking[:, -1:]
                 cache[-1]._omlx_verify_xp = thinking
-        compiled = h.shape[-2] <= _COMPILED_MAX_TOKENS
+        compiled = (
+            h.shape[-2] <= _COMPILED_MAX_TOKENS and not kernels.is_differentiable()
+        )
         guide = loopcd.guide_compiled if compiled else loopcd.guide
         return guide(
             _linear(self.lm_head, h),

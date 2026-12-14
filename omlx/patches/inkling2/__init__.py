@@ -29,3 +29,4 @@ def apply_inkling2_patch() -> bool:
 
 
 __all__ = ["INKLING2_MODEL_TYPES", "apply_inkling2_patch"]
+from .kernels import differentiable_tail, is_differentiable
