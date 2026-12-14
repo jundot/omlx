@@ -7,7 +7,13 @@ import gc
 import mlx.core as mx
 import numpy as np
 
-from omlx.patches.inkling2.cache import KEYS, PADDING, VALUES, ArraysCache
+from omlx.patches.inkling2.cache import (
+    KEYS,
+    PADDING,
+    VALUES,
+    ArraysCache,
+    realign,
+)
 
 
 def _bits(a):
@@ -30,30 +36,39 @@ def _bank(rows, width, key=0):
     return c
 
 
-def test_single_row_extract_returns_views_not_copies():
-    bank = _bank(1, 1024)
-    mx.eval(bank.cache[KEYS], bank.cache[VALUES])
+def _active_bytes():
     gc.collect()
-    mx.reset_peak_memory()
+    mx.eval(mx.zeros(8))
+    return mx.get_active_memory()
+
+
+def _kv_bytes(cache):
+    return sum(int(np.prod(c.shape)) * c.dtype.size for c in cache if c is not None)
+
+
+def test_single_row_extract_returns_views_not_copies():
+    bank = _bank(1, 4096)
+    realign(bank)
+    mx.eval(bank.cache[KEYS], bank.cache[VALUES])
+    a0 = _active_bytes()
     row = bank.extract(0)
     mx.eval(row.cache[KEYS], row.cache[VALUES])
-    # A copy would add the row's full KV bytes (~512 KB).
-    assert mx.get_peak_memory() < (1 << 20)
+    # A view aliases the bank; a copy would add the row's full KV bytes.
+    assert _active_bytes() - a0 < _kv_bytes(row.cache) // 4
 
 
 def test_multi_row_extract_still_copies():
-    bank = _bank(2, 1024)
+    bank = _bank(2, 4096)
+    realign(bank)
     mx.eval(bank.cache[KEYS], bank.cache[VALUES])
-    gc.collect()
-    mx.reset_peak_memory()
+    a0 = _active_bytes()
     row = bank.extract(0)
     mx.eval(row.cache[KEYS], row.cache[VALUES])
-    assert mx.get_peak_memory() > (
-        bank.cache[KEYS].nbytes + bank.cache[VALUES].nbytes
-    ) // 4
+    # The extracted row owns its storage so sibling rows can be freed.
+    assert _active_bytes() - a0 >= _kv_bytes(row.cache) // 2
     del bank
     gc.collect()
-    ref = _bank(2, 1024)
+    ref = _bank(2, 4096)
     np.testing.assert_array_equal(
         _bits(row.cache[KEYS]), _bits(ref.cache[KEYS][0:1])
     )

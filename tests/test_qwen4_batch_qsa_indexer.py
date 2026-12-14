@@ -235,35 +235,41 @@ def _row_bytes(row):
     ) * v.dtype.size
 
 
+def _active_bytes():
+    gc.collect()
+    mx.eval(mx.zeros(8))
+    return mx.get_active_memory()
+
+
 def test_single_row_extract_returns_views_not_copies():
-    batch = BatchQSAKVCache.merge([_row(700, 1)])
+    batch = BatchQSAKVCache.merge([_row(8192, 1)])
+    batch.realign_tails()
     mx.eval(
         batch.kv_cache.keys,
         batch.kv_cache.values,
         batch.index_keys,
         batch.index_position_ids,
     )
-    gc.collect()
-    mx.reset_peak_memory()
+    a0 = _active_bytes()
     row = batch.extract(0)
     mx.eval(row.keys, row.values, row.index_keys, row.index_position_ids)
-    # A view keeps the bank; a copy would add the row's full KV bytes.
-    assert mx.get_peak_memory() < (1 << 20)
+    # A view aliases the bank; a copy would add the row's full KV bytes.
+    assert _active_bytes() - a0 < _row_bytes(row) // 4
 
 
 def test_multi_row_extract_still_copies():
-    batch = BatchQSAKVCache.merge([_row(700, 1), _row(697, 11)])
+    batch = BatchQSAKVCache.merge([_row(8192, 1), _row(8190, 11)])
+    batch.realign_tails()
     mx.eval(batch.kv_cache.keys, batch.kv_cache.values)
-    gc.collect()
-    mx.reset_peak_memory()
+    a0 = _active_bytes()
     row = batch.extract(0)
     mx.eval(row.keys, row.values, row.index_keys, row.index_position_ids)
     # The extracted row must own its memory so the bank can be freed.
-    assert mx.get_peak_memory() > _row_bytes(row) // 2
+    assert _active_bytes() - a0 >= _row_bytes(row) // 2
     del batch
     gc.collect()
     mx.eval(row.keys, row.values)
-    ref = _row(700, 1)
+    ref = _row(8192, 1)
     _assert_same(row.keys[..., : row.offset, :], ref.keys[..., : row.offset, :])
     _assert_same(
         row.values[..., : row.offset, :], ref.values[..., : row.offset, :]
@@ -271,13 +277,12 @@ def test_multi_row_extract_still_copies():
 
 
 def test_single_row_qsa_extract_returns_views_not_copies():
-    src = _row(700, 1)
+    src = _row(8192, 1)
     mx.eval(src.keys, src.values, src.index_keys, src.index_position_ids)
-    gc.collect()
-    mx.reset_peak_memory()
+    a0 = _active_bytes()
     row = src.extract(0)
     mx.eval(row.keys, row.values, row.index_keys, row.index_position_ids)
-    assert mx.get_peak_memory() < (1 << 20)
+    assert _active_bytes() - a0 < _row_bytes(row) // 4
 
 
 def test_extract_single_row_outlives_bank_and_matches():
@@ -312,10 +317,12 @@ def test_qsa_quantized_single_row_extract_returns_views():
     src.update_indexer(
         _rnd((1, 8192, 64), 3), mx.arange(8192, dtype=mx.int32)[None]
     )
-    mx.eval(src.keys, src.values, src.index_keys)
-    gc.collect()
-    mx.reset_peak_memory()
+    mx.eval(*src.keys, *src.values, src.index_keys)
+    row_bytes = sum(
+        int(np.prod(x.shape)) * x.dtype.size for x in (*src.keys, *src.values)
+    )
+    a0 = _active_bytes()
     row = src.extract(0)
     mx.eval(*row.keys, *row.values, row.index_keys, row.index_position_ids)
     # A copy of the quantized row plus the index bank would add ~6 MB.
-    assert mx.get_peak_memory() < (3 << 20)
+    assert _active_bytes() - a0 < row_bytes // 4
