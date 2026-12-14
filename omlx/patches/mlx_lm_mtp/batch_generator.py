@@ -3903,7 +3903,8 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
             state.depth = requested
     for state in states:
         state.verifies_alone = len(states) == 1
-    if _drafter_for(gen_batch.model) is not None or _shared_verify_width(gen_batch.model):
+    drafter = _drafter_for(gen_batch.model)
+    if drafter is not None or _shared_verify_width(gen_batch.model):
         # Clip before grouping so rows that share a window verify together. A shared
         # verify host also drops drafts made deeper than the policy's (capped) depth.
         for state in states:
@@ -3959,6 +3960,9 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
         accepted = [
             state.stats.accepts - count for state, (_, count) in zip(states, previous)
         ]
+        limit = getattr(drafter, "batch_depth_limit", None)
+        if limit is not None and not policy.fixed:
+            policy.limit_depth(limit(states))
         policy.observe_mtp(depths[0], accepted, elapsed, stable=depths[0] == requested)
         if elapsed is not None:
             logger.debug(

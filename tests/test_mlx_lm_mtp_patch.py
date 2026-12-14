@@ -4117,6 +4117,23 @@ def test_block_drafter_depth_controller_narrows_verify_window(adaptive, rows):
         assert widths[:6] == [8, 8, 8, 7, 7, 7]
 
 
+def test_batch_probes_reachable_depths_and_reopens_wide_blocks():
+    model = _drafted_counting_model(7, wrong_from=0, adaptive=True)
+    drafter = model._omlx_drafter
+    draft = drafter.draft
+
+    def vary_width(jobs):
+        drafter.depth = 3 if drafter.jobs < 16 else 7
+        draft(jobs)
+
+    drafter.draft = vary_width
+    drafter.batch_depth_limit = lambda states: drafter.depth
+    generate(model, [[1, 2], [10, 11]], [24, 24])
+    widths = [width for _, width in _verify_widths(model)]
+    assert 3 in widths[:8]
+    assert 8 in widths[8:]
+
+
 def test_block_drafter_clips_sampled_draft_distributions():
     """A narrowed window verifies against the matching prefix of q."""
     from omlx.utils.sampling import make_sampler
