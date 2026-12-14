@@ -162,12 +162,15 @@ class DraftTree(bg.SparseDraftQ):
             )
         step.settle(logits, bg._resolve_sampler(gen_batch))
         mx.async_eval(step.packet)
+        t0 = time.perf_counter()
         predrafted = drafter.predraft_batch(
             [(gen_batch, state, None, step.count, step.anchor)],
             packed=(mx.concatenate(captured, axis=-1), step),
         )
+        predraft_ms = (time.perf_counter() - t0) * 1000
         slots, picks = step.kept_rows()
-        verify_ms = (time.perf_counter() - started) * 1000
+        verify_ms = (time.perf_counter() - started) * 1000 - predraft_ms
+        state.stats.mtp_head_ms += predraft_ms
         rows, jobs = mx.array(slots), []
         # Invariant: the cycle sees the kept path as a chain whose last draft fails.
         state.drafts = mx.array(picks, dtype=mx.uint32)
