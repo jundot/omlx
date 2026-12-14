@@ -426,13 +426,13 @@ def numerics_revision_for_model(model: Any) -> str | None:
         for module in modules
         if (signature := getattr(module, "_omlx_lora_signature", None))
     )
-    # DeepSeek V4.1 CED prefill stores approximate decoder states.
+    # DeepSeek V4.1 CED prefill runs the decoder half on a bounded tail of rows.
     if any(
         type(module).__module__ == _DEEPSEEK_V41_LANGUAGE_MODULE
         and getattr(getattr(module, "_config", None), "ced_prefill", False)
         for module in modules
     ):
-        revisions.add("ced-prefill-1")
+        revisions.add("ced-prefill-2")
     # A8 prefill computes KV from INT8 activations. apply_qwen35_oq_a8_patch
     # tags the modules of a model; DeepSeek V4.1 keeps the flag in its config.
     # MiniMax M3 tags its projections and expert banks (minimax_m3_compat.a8).

@@ -331,6 +331,12 @@ class ModelConfig:
             * split.experts[rank],
         )
 
+    def ced_tail(self) -> int:
+        """Prompt rows the CED decoder half runs on: each windowed layer from the
+        midpoint up reaches window_size - 1 rows back, so the last row and the
+        stored windows match a full prefill."""
+        return (self.n_layers - self.n_layers // 2) * (self.window_size - 1) + 1
+
     def ced_layout_supported(self) -> bool:
         # CED requires an even split whose midpoint CSA2 layer owns the whole
         # ratio-1 decoder half: it projects global KV from encoder-final
