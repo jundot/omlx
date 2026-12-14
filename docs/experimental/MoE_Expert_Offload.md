@@ -114,9 +114,9 @@ In decode, a slow read no longer leaves the GPU idle. The routing readback class
 
 The experimental toggle is available for `deepseek_v41`, `deepseek_v4`, `qwen4_exp`, `qwen3_5_moe` (Qwen3.5/3.6), `gemma4` MoE, `olmoe`, `glm_moe_dsa`, and `glm5_next` checkpoints whose expert tensor layout passes validation. Dense Gemma models do not show the toggle. The settings API and model loader use the same eligibility check.
 
-For oQh v2, the same toggle works on MoE builds of Qwen3.5/3.6, Qwen4, Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash, ERNIE 5.5 Flash and Inkling 2 Mini. Every routed backbone layer needs both trellis projections. A checkpoint with missing tensors or a mix of trellis and affine experts does not qualify.
+For oQh v2, the same toggle works on MoE builds of Qwen3.5/3.6, Qwen4, Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash, ERNIE 5.5 Flash and Inkling 2 Mini. The loader checks the routed experts in each backbone layer separately. Qwen4 oQ6h can mix trellis and affine layers, and Inkling 2 Mini oQ4h can mix trellis and NVFP4 layers. Each layer needs a complete set of projections in its own format. The format of the hyper-connection projections does not affect eligibility.
 
-Each slot holds the selected expert's packed codes, row scales, output signs and down projection input signs. The gate and up projections share one input sign vector across experts. This vector and any shared experts stay in memory.
+Each trellis slot holds the selected expert's packed codes, row scales, output signs and down projection input signs. The gate and up projections share one input sign vector across experts. This vector and any shared experts stay in memory.
 
 Qwen3.5/3.6 supports stacked expert projections under `language_model.model.layers.*.mlp.switch_mlp` and `model.layers.*.mlp.switch_mlp`. The offload adapter resolves the original checkpoint path after the loader normalizes the text-only naming layout.
 

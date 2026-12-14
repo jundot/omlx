@@ -23,9 +23,11 @@ from ..moe_expert_offload import (
     CheckpointExpertStore,
     _GLUStoreView,
     _minimum_experts,
+    _pad_floor,
+    _sorted_qmm,
 )
 from ..moe_slot_cache import SlotCache, expert_groups
-from .model import _NVFP4_DENOMINATOR, Inkling2Layer
+from .model import _NVFP4_DENOMINATOR, Inkling2Experts, Inkling2Layer
 
 logger = logging.getLogger(__name__)
 
@@ -67,13 +69,19 @@ class OffloadedInkling2Experts(nn.Module):
             return self._weighted(z, inds, weights, sorted_rows)
 
         order, sorted_ids, cuts = expert_groups(c, np.asarray(ids))
+        floor = _pad_floor(c.capacity) if _sorted_qmm(inds.size, c.n_experts) else 0
         outs = []
         for start, end in zip(cuts[:-1], cuts[1:]):
             chunk = sorted_ids[start:end]
             c.ensure_ids(np.unique(chunk).tolist())
+            rows = order[start:end] // k
+            if len(chunk) < floor:
+                pad = floor - len(chunk)
+                chunk = np.pad(chunk, (0, pad), mode="edge")
+                rows = np.pad(rows, (0, pad), mode="edge")
             slots = mx.take(c.map, mx.array(chunk, dtype=mx.int32))
-            xe = mx.take(x, mx.array(order[start:end] // k, dtype=mx.int32), axis=0)
-            o = c.glu.routes(xe, slots[:, None], call)[:, 0]
+            xe = mx.take(x, mx.array(rows, dtype=mx.int32), axis=0)
+            o = c.glu.routes(xe, slots[:, None], call)[: end - start, 0]
             mx.eval(o)
             outs.append(o)
         inverse = mx.array(np.argsort(order, kind="stable"), dtype=mx.int32)
@@ -85,7 +93,11 @@ def apply_inkling2_moe_expert_offload(
     model, model_dir: Path, resident_fraction: float = 0.25
 ) -> int:
     """Wrap every Inkling 2 layer's routed experts; returns the number wrapped."""
-    layers = [m for m in model.modules() if isinstance(m, Inkling2Layer)]
+    layers = [
+        m
+        for m in model.modules()
+        if isinstance(m, Inkling2Layer) and isinstance(m.mlp.experts, Inkling2Experts)
+    ]
     if not layers:
         return 0
     store = CheckpointExpertStore(model_dir)

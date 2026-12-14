@@ -479,7 +479,12 @@ class Inkling2Experts(nn.Module):
         )
         # Sorting regroups the pairs by expert and changes their arithmetic;
         # row-exact verify rows keep the per-pair gather of a decode step.
-        do_sort = not fused and size >= 64 and not armed
+        do_sort = (
+            not fused
+            and size >= 64
+            and not armed
+            and (not per_pair or experts == self.w13.weight.shape[0])
+        )
         if (
             do_sort
             and not per_pair

@@ -10264,7 +10264,7 @@ def inkling2_loop_source(tmp_path_factory):
 @pytest.fixture(scope="module")
 def inkling2_loop_trellis_source(tmp_path_factory):
     source = tmp_path_factory.mktemp("inkling2_loop_trellis") / "source"
-    dims = {**_INK2_DIMS, "hidden": 128, "inter": 128}
+    dims = {**_INK2_DIMS, "hidden": 128, "inter": 128, "experts": 16}
     _inkling2_source(source, looped=True, dims=dims)
     return source
 
@@ -10591,15 +10591,16 @@ class TestInkling2OQ:
             assert mx.allclose(gram, expected, rtol=1e-3, atol=1e-3).item(), name
 
     @pytest.mark.skipif(not fast.has_native(), reason="oQh kernels not built")
+    @pytest.mark.parametrize("level", [3, 4])
     def test_looped_oqh_output_runs_on_trellis_experts(
-        self, inkling2_loop_trellis_source, tmp_path, monkeypatch
+        self, inkling2_loop_trellis_source, tmp_path, monkeypatch, level
     ):
         _calibrate_inkling2_with(monkeypatch)
-        output = tmp_path / "oqh3"
+        output = tmp_path / f"oq{level}h"
         oq.quantize_oq_streaming(
             str(inkling2_loop_trellis_source),
             str(output),
-            3,
+            level,
             enhanced=True,
             hadamard=True,
             imatrix_cache_path=str(tmp_path / "imatrix.npz"),
@@ -10608,9 +10609,10 @@ class TestInkling2OQ:
             sensitivity_map_override={i: 1.0 for i in range(_INK2_LAYERS)},
         )
         config = json.loads((output / "config.json").read_text())
+        first = _INK2_NVFP4_LAYERS if level == 4 else 0
         assert set(config["omlx_oqh"]["tensors"]) == {
             f"model.layers.{i}.mlp.experts.{proj}"
-            for i in range(_INK2_LAYERS)
+            for i in range(first, _INK2_LAYERS)
             for proj in ("gate_up_proj", "down_proj")
         }
         oqh_loading.install_load_hook()
@@ -10619,10 +10621,10 @@ class TestInkling2OQ:
         assert moe_offload_compatibility(output) == (True, "")
         streamed = _inkling2_model(output)
         assert apply_moe_expert_offload(streamed, output, 0.5) == _INK2_LAYERS
-        ids = mx.array([[3, 4, 5]])
-        assert mx.allclose(streamed(ids), built(ids), rtol=0.01, atol=0.01).item()
+        ids = ((mx.arange(33) * 3 + 5) % 33)[None, :]
+        assert mx.array_equal(streamed(ids), built(ids)).item()
         x = mx.random.normal((40, 128), key=mx.random.key(0)).astype(mx.bfloat16)
-        for want, got in zip(source.model.layers, built.model.layers):
+        for want, got in zip(source.model.layers[first:], built.model.layers[first:]):
             assert isinstance(got.mlp.experts, TrellisExperts)
             ref = want.mlp(x)
             err = mx.linalg.norm(got.mlp(x) - ref) / mx.linalg.norm(ref)

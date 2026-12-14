@@ -11,7 +11,7 @@ mx = pytest.importorskip("mlx.core")
 nn = pytest.importorskip("mlx.nn")
 
 from mlx.utils import tree_flatten  # noqa: E402
-from mlx_lm.models import qwen3_5, qwen3_5_moe  # noqa: E402
+from mlx_lm.models import qwen3_5, qwen3_5_moe, switch_layers  # noqa: E402
 from mlx_lm.models.cache import make_prompt_cache  # noqa: E402
 from mlx_lm.utils import load_model  # noqa: E402
 from mlx_vlm.utils import load_model as load_vlm_model  # noqa: E402
@@ -1507,7 +1507,8 @@ def _routed_trellis_moe(rng):
     return TrellisMoE(block, "m", weights), block, hidden
 
 
-def test_trellis_expert_offload(tmp_path):
+@pytest.mark.parametrize("mixed", [False, True])
+def test_trellis_expert_offload(tmp_path, mixed):
     ref, _, hidden = _routed_trellis_moe(np.random.default_rng(17))
     model = nn.Module()
     model.model = nn.Module()
@@ -1515,12 +1516,23 @@ def test_trellis_expert_offload(tmp_path):
     model.model.layers[0].mlp = moe = _routed_trellis_moe(np.random.default_rng(17))[0]
     base = "model.layers.0.mlp.switch_mlp"
     weights = {f"{base}.{k}": v for k, v in tree_flatten(moe.switch_mlp.parameters())}
+    if mixed:
+        layer = nn.Module()
+        layer.mlp = nn.Module()
+        layer.mlp.switch_mlp = affine = switch_layers.SwitchGLU(hidden, 128, 128)
+        nn.quantize(affine, group_size=64, bits=8)
+        model.model.layers.append(layer)
+        prefix = "model.layers.1.mlp.switch_mlp"
+        weights.update(
+            {f"{prefix}.{k}": v for k, v in tree_flatten(affine.parameters())}
+        )
     mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
     config = {
         "model_type": "qwen4_moe",
         "num_experts": 128,
         "num_experts_per_tok": 8,
-        "num_hidden_layers": 1,
+        "num_hidden_layers": len(model.model.layers),
+        "quantization": {"bits": 8, "group_size": 64, "mode": "affine"},
         "hidden_size": hidden,
         "moe_intermediate_size": 128,
         fmt.CONFIG_KEY: {
@@ -1536,8 +1548,14 @@ def test_trellis_expert_offload(tmp_path):
         shared + (full - shared) // 8
     )
     install(model)
-    assert apply_moe_expert_offload(model, tmp_path, 0.125) == 1
+    assert apply_moe_expert_offload(model, tmp_path, 0.125) == len(model.model.layers)
     actual = sum(v.nbytes for _, v in tree_flatten(moe.switch_mlp.parameters()))
+    if mixed:
+        x = mx.random.normal((1, 64, hidden)).astype(mx.bfloat16)
+        ids = (mx.arange(512) % 127).reshape(1, 64, 8).astype(mx.uint32)
+        switched = layer.mlp.switch_mlp
+        assert mx.array_equal(switched(x, ids), affine(x, ids)).item()
+        actual += switched.cache.expert_bytes * switched.cache.capacity
     assert actual == shared + (full - shared) // 8
     mx.random.seed(23)
     x = mx.random.normal((65, hidden)).astype(mx.bfloat16)
@@ -1555,7 +1573,7 @@ def test_trellis_expert_offload(tmp_path):
         if rows > 64:
             assert moe_offload_stats(model)["misses"] - before <= 128
     assert moe_offload_stats(model)["misses"] > 16
-    del weights[base + ".down_proj.tq_isign"]
+    del weights[prefix + ".up_proj.scales" if mixed else base + ".down_proj.tq_isign"]
     mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
     assert not moe_offload_compatibility(tmp_path)[0]
     assert estimate_offload_admission_bytes(tmp_path, full, 0.125) == full

@@ -11,6 +11,7 @@ PAGED_FIELDS = {"gate_up_proj": _FIELDS, "down_proj": (*_FIELDS, "tq_isign")}
 SWITCH_TYPES = frozenset(
     {
         "qwen3_5_moe",
+        "qwen3_5_moe_text",
         "qwen4_exp",
         "qwen4_moe",
         "glm5_next",
@@ -64,8 +65,8 @@ def expert_bytes(config, prefix, count, hidden, inter, spec):
     return size
 
 
-def switch_layout(config, store):
-    """Return the expert count and pageable bytes per expert by checkpoint path."""
+def switch_geometry(config):
+    """Return the dimensions and paths of routed backbone layers."""
     kind = config["model_type"]
     if kind not in SWITCH_TYPES:
         raise ValueError(f"Unsupported trellis expert layout: {kind}")
@@ -89,12 +90,6 @@ def switch_layout(config, store):
         if not isinstance(types, list) or len(types) != layers:
             raise ValueError("Invalid trellis layer count")
         indices = [i for i, t in enumerate(types) if t == "sparse"]
-    sizes = {}
-    for i in indices:
-        prefix = f"model.layers.{i}.{path}"
-        if not store.has(f"{prefix}.gate_up_proj.tq_words"):
-            prefix = f"language_model.{prefix}"
-        sizes[prefix] = expert_bytes(config, prefix, count, hidden, inter, store.spec)
-    if not sizes:
-        raise ValueError("No routed trellis experts")
-    return count, sizes
+    if not indices or count <= 0 or min(hidden, inter) <= 0:
+        raise ValueError("Invalid routed expert geometry")
+    return count, hidden, inter, [f"model.layers.{i}.{path}" for i in indices]
