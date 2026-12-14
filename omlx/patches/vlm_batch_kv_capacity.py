@@ -536,6 +536,14 @@ class _CapacityMethods:
             cache.values = row_values
             views = self.__dict__.setdefault("_views", [])
             views += [weakref.ref(row_keys), weakref.ref(row_values)]
+        elif int(self.keys.shape[0]) == 1:
+            # A single-row bank has no siblings to free, so views are enough.
+            # _own_views still copies them if the bank is written again.
+            cache = KVCache()
+            cache.keys = row_keys
+            cache.values = row_values
+            views = self.__dict__.setdefault("_views", [])
+            views += [weakref.ref(row_keys), weakref.ref(row_values)]
         else:
             capacity = _ladder_capacity(length + self.step, self.step)
             cache = KVCache()

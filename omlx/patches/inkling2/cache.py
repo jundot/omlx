@@ -73,7 +73,13 @@ class ArraysCache(_ArraysCache):
             row.cache[VALUES] = row.cache[VALUES][:, :, pad:]
         if row.cache[KEYS] is not None:
             row.cache[PADDING] = mx.zeros((1,), dtype=mx.int32)
-        row.cache = list(row.snapshot_state())
+        bank_rows = next(
+            (int(c.shape[0]) for c in self.cache if c is not None), 1
+        )
+        if bank_rows > 1:
+            # A multi-row bank keeps the copy so the row does not pin its
+            # siblings' memory; a single-row bank has nothing to free.
+            row.cache = list(row.snapshot_state())
         return row
 
     def filter(self, batch_indices):
