@@ -1376,3 +1376,105 @@ def test_requests_draft_and_verify_together(monkeypatch, temp):
         generator.close()
     assert [len(tokens) for tokens in out.values()] == [24, 24]
     assert max(shared) == 2
+
+
+def _mxfp8_linear(width=1024, out=2048):
+    mx.random.seed(3)
+    return nn.QuantizedLinear.from_linear(
+        nn.Linear(width, out, bias=False), group_size=32, bits=8, mode="mxfp8"
+    )
+
+
+def _prefill_rows(rows, width=1024):
+    mx.random.seed(4)
+    return mx.random.normal((1, rows, width)).astype(mx.bfloat16)
+
+
+def _count_dense(monkeypatch):
+    modules = []
+    real = language._dense_mxfp8
+
+    def counted(module, dtype):
+        modules.append(module)
+        return real(module, dtype)
+
+    monkeypatch.setattr(language, "_dense_mxfp8", counted)
+    return modules
+
+
+def test_dense_mxfp8_weight_is_exact():
+    module = _mxfp8_linear()
+    ref = mx.dequantize(
+        module.weight, module.scales, None, group_size=32, bits=8, mode="mxfp8",
+        dtype=mx.float32,
+    )
+    dense = language._dense_mxfp8(module, mx.bfloat16)
+    assert mx.array_equal(dense.astype(mx.float32), ref).item()
+
+
+@pytest.mark.parametrize("rows", [9, 512, language._DENSE_PREFILL_ROWS - 1])
+def test_short_prefill_keeps_the_quantized_matmul(monkeypatch, rows):
+    dense = _count_dense(monkeypatch)
+    module, x = _mxfp8_linear(), _prefill_rows(rows)
+    assert mx.array_equal(language._linear(module, x), module(x)).item()
+    assert not dense
+
+
+def test_dense_prefill_skips_non_mxfp8_modules(monkeypatch):
+    dense = _count_dense(monkeypatch)
+    mx.random.seed(3)
+    module = nn.QuantizedLinear.from_linear(
+        nn.Linear(1024, 2048), group_size=64, bits=4
+    )
+    x = _prefill_rows(2048)
+    assert mx.array_equal(language._linear(module, x), module(x)).item()
+    assert not dense
+
+
+@pytest.mark.parametrize("rows", [language._DENSE_PREFILL_ROWS, 2048])
+def test_long_prefill_linear_uses_dense_mxfp8(monkeypatch, rows):
+    dense = _count_dense(monkeypatch)
+    module, x = _mxfp8_linear(), _prefill_rows(rows)
+    out = language._linear(module, x)
+    assert dense == [module]
+    assert out.dtype == x.dtype and out.shape == module(x).shape
+    assert _rel(out, module(x)) < 2e-3
+
+
+def test_long_prefill_latent_projection_uses_dense_mxfp8(monkeypatch):
+    moe, x = _latent_moe("mxfp8")
+    rows = language._DENSE_PREFILL_ROWS
+    x = mx.concatenate([x] * (rows // x.shape[-2] + 1), axis=-2)[..., :rows, :]
+    ref = moe(x)
+    dense = _count_dense(monkeypatch)
+    out = moe(x)
+    assert any(m is moe.fc1_latent_proj for m in dense)
+    assert _rel(out, ref) < 1e-2
+
+
+def test_long_prefill_queries_and_groups_use_dense_mxfp8(monkeypatch):
+    mx.random.seed(8)
+    config = ModelConfig(
+        hidden_size=256, q_lora_rank=256, num_attention_heads=8, o_groups=2
+    )
+    attn = _real_shape_layer(HCAAttention(config, 0))
+    nn.quantize(
+        attn, group_size=32, bits=8, mode="mxfp8",
+        class_predicate=lambda path, _: path in ("wo_a", "wq_b"),
+    )
+    rows = language._DENSE_PREFILL_ROWS
+    qr = mx.random.normal((1, rows, 256)).astype(mx.bfloat16)
+    grouped = mx.random.normal((2, rows, 2048)).astype(mx.bfloat16)
+    wq_b = attn.wq_b
+    q_ref = mx.quantized_matmul(
+        qr[:, None],
+        wq_b.weight.reshape(attn.n_heads, attn.head_dim, -1),
+        wq_b.scales.reshape(attn.n_heads, attn.head_dim, -1),
+        transpose=True, group_size=32, bits=8, mode="mxfp8",
+    )
+    g_ref = attn.wo_a(grouped.reshape(2, 1, rows, 2048).swapaxes(0, 1)).swapaxes(1, 2)
+    dense = _count_dense(monkeypatch)
+    q, g = attn._queries(qr), attn._project_groups(grouped, 1, rows)
+    assert dense == [attn.wq_b, attn.wo_a]
+    assert q.shape == q_ref.shape and g.shape == g_ref.shape
+    assert _rel(q, q_ref) < 2e-3 and _rel(g, g_ref) < 2e-3

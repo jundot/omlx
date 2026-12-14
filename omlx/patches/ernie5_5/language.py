@@ -47,6 +47,7 @@ from .config import ModelConfig
 from .mtp import DSparkHost
 
 _DECODE_ROWS = 8
+_DENSE_PREFILL_ROWS = 1024
 _VERIFY = threading.local()
 
 
@@ -180,11 +181,31 @@ def _per_row(module, x):
     return (x[..., None, :] @ module.weight.swapaxes(-1, -2)[:, None])[..., 0, :]
 
 
+def _dense_mxfp8(module, dtype):
+    return mx.dequantize(
+        module.weight,
+        module.scales,
+        None,
+        group_size=module.group_size,
+        bits=module.bits,
+        mode="mxfp8",
+        dtype=dtype,
+    )
+
+
+def _prefill_linear(module, x, rows):
+    # mxfp8 converts to bf16 exactly; at this width a dense matmul is faster.
+    if rows < _DENSE_PREFILL_ROWS or getattr(module, "mode", None) != "mxfp8":
+        return module(x)
+    y = x @ _dense_mxfp8(module, x.dtype).swapaxes(-1, -2)
+    return y + module.bias if "bias" in module else y
+
+
 def _linear(module, x):
     width = x.shape[-1]
     rows = x.size // width
     if rows > _DECODE_ROWS:
-        return module(x)
+        return _prefill_linear(module, x, rows)
     flat = x.reshape(rows, width)
     if getattr(module, "mode", None) == "mxfp8":
         y = mxfp8_gemv_each(flat, module.weight, module.scales)
@@ -291,7 +312,11 @@ class LatentMoE(nn.Module):
         if routed is None:
             ids, weights = self.gate(x, self.e_score_correction_bias)
             routed = self.latent_norm(
-                self._routed_sorted(self.fc1_latent_proj(x), ids, weights)
+                self._routed_sorted(
+                    _prefill_linear(self.fc1_latent_proj, x, x.size // x.shape[-1]),
+                    ids,
+                    weights,
+                )
             )
         return self.shared_experts(x) + _linear(self.fc2_latent_proj, routed)
 
@@ -460,6 +485,10 @@ class GatedAttention(LocalAttention):
         if batch * length <= _DECODE_ROWS or "scales" not in wq_b:
             q = _linear(wq_b, qr).reshape(batch, length, self.n_heads, -1)
             return q.transpose(0, 2, 1, 3)
+        if batch * length >= _DENSE_PREFILL_ROWS and wq_b.mode == "mxfp8":
+            w = _dense_mxfp8(wq_b, qr.dtype)
+            w = w.reshape(self.n_heads, self.head_dim, -1)
+            return qr[:, None] @ w.swapaxes(-1, -2)
         return mx.quantized_matmul(
             qr[:, None],
             wq_b.weight.reshape(self.n_heads, self.head_dim, -1),
@@ -474,8 +503,8 @@ class GatedAttention(LocalAttention):
         groups, rows, width = grouped.shape
         wo_a = self.wo_a
         if rows > _DECODE_ROWS:
-            out = wo_a(grouped.reshape(groups, batch, length, width).swapaxes(0, 1))
-            return out.swapaxes(1, 2)
+            x = grouped.reshape(groups, batch, length, width).swapaxes(0, 1)
+            return _prefill_linear(wo_a, x, rows).swapaxes(1, 2)
         if getattr(wo_a, "mode", None) == "mxfp8" and width % 512 == 0:
             out = exact_verify_multi_qmv(wo_a, grouped)
         else:
