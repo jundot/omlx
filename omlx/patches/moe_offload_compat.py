@@ -7,7 +7,8 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
-from ..oqh.format import is_oqh_config
+from ..oqh import offload as trellis_offload
+from ..oqh.format import CONFIG_KEY, is_oqh_config
 
 _SUPPORTED_TYPES = frozenset(
     {
@@ -15,6 +16,7 @@ _SUPPORTED_TYPES = frozenset(
         "deepseek_v4",
         "qwen4_exp",
         "qwen4_moe",
+        "flint",
         "qwen3_5_moe",
         "gemma4",
         "olmoe",
@@ -26,8 +28,6 @@ _SUPPORTED_TYPES = frozenset(
     }
 )
 
-_OQH_TYPES = frozenset({"deepseek_v41"})
-
 
 def moe_offload_compatibility(model_path):
     """Return eligibility and a reason without loading any model tensors."""
@@ -35,9 +35,13 @@ def moe_offload_compatibility(model_path):
         path = Path(model_path).expanduser().resolve()
         config = path / "config.json"
         raw = json.loads(config.read_text())
-        if raw.get("model_type") not in _SUPPORTED_TYPES:
+        kind = raw.get("model_type")
+        trellis = trellis_offload.is_trellis(raw)
+        if kind not in _SUPPORTED_TYPES and not (
+            trellis and kind in trellis_offload.SWITCH_TYPES
+        ):
             return False, "MoE expert offload is not supported for this model type."
-        if is_oqh_config(raw) and raw.get("model_type") not in _OQH_TYPES:
+        if is_oqh_config(raw) and kind != "deepseek_v41" and not trellis:
             return (
                 False,
                 "MoE expert offload does not read oQh experts of this model type.",
@@ -71,6 +75,13 @@ def _inspect(path, signature):
         return False, "The checkpoint has no offloadable routed experts."
 
     from .moe_expert_offload import CheckpointExpertStore, _qwen35_checkpoint_prefix
+
+    if trellis_offload.is_trellis(raw):
+        try:
+            oqh_switch_layout(raw, CheckpointExpertStore(path))
+        except (KeyError, ValueError) as error:
+            return False, f"Could not read the expert layout: {error}"
+        return True, ""
 
     text = raw.get("text_config", raw)
     if kind == "bailing_hybrid":
@@ -107,12 +118,14 @@ def _inspect(path, signature):
         sparse_layers = {i for i, t in enumerate(types) if t == "sparse"}
         if not sparse_layers:
             return False, "The model does not have the supported MoE geometry."
-    quant = raw.get("quantization", text.get("quantization"))
-    if not isinstance(quant, dict):
-        return False, "Expert offload requires an MLX quantized checkpoint."
+    if kind == "flint":
+        sparse_layers = trellis_offload.flint_expert_layers(text, layers)
+        if not sparse_layers:
+            return False, "The checkpoint has no routed expert layers."
     store = CheckpointExpertStore(path)
     if min(layers - first_moe, moe_freq) <= 0:
         return False, "The model does not have the supported MoE geometry."
+    paths = []
     for layer in range(layers):
         if layer < first_moe or layer % moe_freq:
             continue  # dense layer (GLM's first_k_dense_replace)
@@ -127,7 +140,7 @@ def _inspect(path, signature):
         elif kind == "deepseek_v4":
             parent = f"model.layers.{layer}.ffn"
             prefix = parent + ".switch_mlp"
-        elif kind == "glm5_next":
+        elif kind in ("flint", "glm5_next"):
             parent = f"language_model.model.layers.{layer}.mlp"
             prefix = parent + ".switch_mlp"
         elif kind == "inkling2_loop":
@@ -138,61 +151,99 @@ def _inspect(path, signature):
             prefix = parent + ".switch_glu"
         if kind in ("qwen3_5_moe", "qwen4_moe", "minicpmv4_7"):
             prefix = _qwen35_checkpoint_prefix(store, prefix)
-        projs = (
-            (("w13", 2 * intermediate, hidden), ("w2", hidden, intermediate))
-            if kind == "inkling2_loop"
-            else (
-                ("gate_proj", intermediate, hidden),
-                ("up_proj", intermediate, hidden),
-                ("down_proj", hidden, intermediate),
+        paths.append(prefix)
+    try:
+        _quantized_sizes(store, raw, count, hidden, intermediate, paths)
+    except ValueError as error:
+        return False, str(error)
+    return True, ""
+
+
+def oqh_switch_layout(raw, store):
+    """Validate v2 routed layers and count each expert's pageable bytes."""
+    count, hidden, intermediate, paths = trellis_offload.switch_geometry(raw)
+    entries = raw[CONFIG_KEY]["tensors"]
+    if not isinstance(entries, dict) or not entries:
+        raise ValueError("Invalid trellis tensor metadata")
+    sizes, quantized = {}, []
+    first = "w13" if raw["model_type"] == "inkling2_loop" else "gate_proj"
+    for prefix in paths:
+        if first == "gate_proj" and not (
+            store.has(f"{prefix}.gate_up_proj.tq_words")
+            or store.has(f"{prefix}.gate_proj.weight")
+        ):
+            prefix = f"language_model.{prefix}"
+        if store.has(f"{prefix}.gate_up_proj.tq_words") or any(
+            f"{prefix}.{proj}" in entries for proj in trellis_offload.PAGED_FIELDS
+        ):
+            if store.has(f"{prefix}.{first}.weight"):
+                raise ValueError(f"Conflicting expert formats: {prefix}")
+            sizes[prefix] = trellis_offload.expert_bytes(
+                raw, prefix, count, hidden, intermediate, store.spec
             )
+        else:
+            quantized.append(prefix)
+    if quantized:
+        sizes.update(
+            _quantized_sizes(store, raw, count, hidden, intermediate, quantized)
         )
-        first = f"{prefix}.{projs[0][0]}.weight"
-        if kind in (
-            "deepseek_v4",
-            "glm5_next",
-            "qwen3_5_moe",
-            "qwen4_moe",
-            "minicpmv4_7",
-            "inkling2_loop",
-            "bailing_hybrid",
-        ) and not store.has(first):
-            # These adapters read the stacked slabs positionally; a
-            # per-expert layout wraps nothing.
-            return False, f"Checkpoint is missing expert tensor: {first}"
-        per_expert = not store.has(first)
+    return count, sizes
+
+
+def _quantized_sizes(store, raw, count, hidden, intermediate, paths):
+    kind = raw["model_type"]
+    quant = raw.get("quantization", raw.get("text_config", {}).get("quantization"))
+    if not isinstance(quant, dict):
+        raise ValueError("Expert offload requires an MLX quantized checkpoint.")
+    sizes = {}
+    projs = (
+        (("w13", 2 * intermediate, hidden), ("w2", hidden, intermediate))
+        if kind == "inkling2_loop"
+        else (
+            ("gate_proj", intermediate, hidden),
+            ("up_proj", intermediate, hidden),
+            ("down_proj", hidden, intermediate),
+        )
+    )
+    for prefix in paths:
+        parent = prefix.rsplit(".", 1)[0]
+        per_expert = not store.has(f"{prefix}.{projs[0][0]}.weight")
+        if per_expert and (
+            trellis_offload.is_trellis(raw)
+            or kind not in ("qwen4_exp", "gemma4", "olmoe", "glm_moe_dsa")
+        ):
+            raise ValueError(
+                f"Checkpoint is missing expert tensor: {prefix}.{projs[0][0]}.weight"
+            )
+        size = 0
         for proj, output, width in projs:
             key = prefix + "." + proj
             spec = quant.get(key, quant)
             if not isinstance(spec, dict):
-                return False, f"Unsupported expert quantization: {key}"
+                raise ValueError(f"Unsupported expert quantization: {key}")
             bits = spec.get("bits", 4)
             group = spec.get("group_size", 64)
             mode = spec.get("mode", "affine")
-            modes = ("affine", "mxfp4", "mxfp8") + (
-                ("nvfp4",) if kind == "inkling2_loop" else ()
-            )
-            if mode not in modes or bits not in (
-                2,
-                3,
-                4,
-                5,
-                6,
-                8,
-            ):
-                return False, f"Unsupported expert quantization: {key}"
+            if mode == "affine":
+                valid = bits in (2, 3, 4, 5, 6, 8)
+            elif mode == "nvfp4":
+                valid = kind == "inkling2_loop" and (bits, group) == (4, 16)
+            else:
+                valid = (bits, group) == {"mxfp4": (4, 32), "mxfp8": (8, 32)}.get(mode)
+            if not valid:
+                raise ValueError(f"Unsupported expert quantization: {key}")
             if mode == "nvfp4" and (
                 not store.has(key + ".global_scale")
                 or store.spec(key + ".global_scale") != ((count,), "F32")
             ):
-                return False, f"Unsupported expert tensor shape or dtype: {key}"
+                raise ValueError(f"Unsupported expert tensor shape or dtype: {key}")
             if (
                 not isinstance(group, int)
                 or group <= 0
                 or width % group
                 or width * bits % 32
             ):
-                return False, f"Unsupported expert packing: {key}"
+                raise ValueError(f"Unsupported expert packing: {key}")
             fields = (
                 ("weight", "scales", "biases")
                 if mode == "affine"
@@ -201,7 +252,7 @@ def _inspect(path, signature):
             for expert in range(count) if per_expert else (None,):
                 base = f"{parent}.experts.{expert}.{proj}" if per_expert else key
                 if store.has(base + ".bias"):
-                    return False, "Per-expert linear bias is not supported."
+                    raise ValueError("Per-expert linear bias is not supported.")
                 for field in fields:
                     name = base + "." + field
                     shape = (
@@ -215,12 +266,15 @@ def _inspect(path, signature):
                         if field == "weight"
                         else ({"F16", "BF16", "F32"} if mode == "affine" else {"U8"})
                     )
-                    if not store.has(name):
-                        return False, f"Checkpoint is missing expert tensor: {name}"
-                    actual_shape, dtype = store.spec(name)
-                    if actual_shape != shape or dtype not in dtypes:
-                        return (
-                            False,
-                            f"Unsupported expert tensor shape or dtype: {name}",
-                        )
-    return True, ""
+                    size += _tensor_bytes(store, name, shape, dtypes)
+        sizes[prefix] = size // count
+    return sizes
+
+
+def _tensor_bytes(store, name, shape, dtypes):
+    if not store.has(name):
+        raise ValueError(f"Checkpoint is missing expert tensor: {name}")
+    actual_shape, dtype = store.spec(name)
+    if actual_shape != shape or dtype not in dtypes:
+        raise ValueError(f"Unsupported expert tensor shape or dtype: {name}")
+    return store.plan_tensor(name).nbytes

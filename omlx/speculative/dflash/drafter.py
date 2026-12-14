@@ -15,6 +15,7 @@ import mlx.nn as nn
 
 from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.qwen35_verify_qmm import set_verify_qmm_armed
+from ...utils.gpu_timing import faster_on_this_gpu
 from . import kernels, selection, variants
 from .depth import ConfidenceSizer, DepthStats, DraftDepthController, SizerStats
 from .vocabulary import RECENT_TOKENS, DraftVocabulary
@@ -116,6 +117,7 @@ class DFlashDrafter:
         *,
         block_size: int,
         sized_block: int | None = None,
+        sizes_verify: bool = False,
         source_path: str,
         adaptive: bool = True,
         window_size: int | None = None,
@@ -140,8 +142,7 @@ class DFlashDrafter:
         ]
         self.fixed_block = int(block_size)
         self.block_size = max(self.fixed_block, int(sized_block or 0))
-        # Lightning MTP reads this as the maximum draft depth.
-        self.depth = self.block_size - 1
+        self.sizes_verify = bool(sizes_verify)
         # Adaptive: Lightning MTP's depth controllers choose how many drafts
         # of each block to verify. Otherwise the whole block is verified.
         self.adaptive = bool(adaptive)
@@ -152,6 +153,8 @@ class DFlashDrafter:
             model.config, "is_causal", False
         )
         self.causal = causal_dflash2 or bool(getattr(attn, "causal", getattr(attn, "is_causal", False)))
+        self.reads_block = self.sizes_verify and not causal_dflash2
+        self.depth = (self.fixed_block if self.reads_block else self.block_size) - 1
         self._rows: dict[Any, _RowContext] = {}
         self._cohort: _Cohort | None = None
         self._depth_stats: DepthStats | None = None
@@ -206,6 +209,26 @@ class DFlashDrafter:
         sizer = getattr(state, "depth_sizer", None)
         return sizer is not None and sizer.sizes_next
 
+    def batch_depth_limit(self, states) -> int:
+        if any(self._sizes_next(state) for state in states):
+            return self.depth
+        return self.fixed_block - 1
+
+    def _next_block(self, states) -> int:
+        block = self.block_size
+        if self.reads_block:
+            lone = states[0] if len(states) == 1 else None
+            if not getattr(getattr(lone, "depth_sizer", None), "wide_block", False):
+                return self.fixed_block
+            # Invariant: the depth controller times cycles that draft the fixed block.
+            lone.draft_untimed = True
+            return block
+        if self.kind == "dflash2" and getattr(self.model.config, "is_causal", False):
+            # Invariant: a causal block's leading proposals do not depend on its later rows.
+            verify_next = max(self._proposal_count(state) for state in states)
+            block = min(self.batch_depth_limit(states) + 1, max(1, verify_next) + 2)
+        return block
+
     def depth_controller_factory(self, gen_batch):
         """Depth controller maker for greedy requests of a causal DFlash2 checkpoint."""
         causal = getattr(self.model.config, "is_causal", False)
@@ -224,19 +247,24 @@ class DFlashDrafter:
     def depth_sizer(self, gen_batch, depth: int):
         """What sizes this request's verifies from the block's confidences, or None.
 
-        The drafter needs a block wider than the one it verifies by default.
+        A causal drafter with a block wider than the one it verifies by default
+        gets live windows. Any other drafter that reports confidences has the
+        host read them and clip its block, the wide one where the sizer asks
+        for it.
         """
-        if self.block_size <= self.fixed_block:
+        wide = self.block_size > self.fixed_block
+        if not (wide or self.sizes_verify):
             return None
         greedy = bool(bg._is_greedy(gen_batch))
         stats = self._sizer_stats.setdefault(greedy, SizerStats())
         offsets = bg._prompt_priming._row_offsets(gen_batch.prompt_cache, 1)
         return ConfidenceSizer(
             stats,
-            depth,
+            self.block_size - 1 if wide else depth,
             self.fixed_block - 1,
             greedy=greedy,
             context=int(offsets[0]) if offsets else 0,
+            reads=self.reads_block or not wide,
         )
 
     def _block_attention(
@@ -274,7 +302,7 @@ class DFlashDrafter:
             )
 
         key = ("block_attention", block, int(ring_keys.shape[2]) // 512, queries.dtype)
-        return fused() if kernels.faster_on_this_gpu(key, fused, stock) else stock()
+        return fused() if faster_on_this_gpu(key, fused, stock) else stock()
 
     def _commit_proposals(self, state, tokens, accept_lps) -> None:
         """Hand the row its drafts and their draft distributions."""
@@ -801,13 +829,7 @@ class DFlashDrafter:
         slots = self.ring_slots
         capacity = self.capacity
         batch = len(rows)
-        block = self.block_size
-        if self.kind == "dflash2" and getattr(model.config, "is_causal", False):
-            # Invariant: a causal block's leading proposals do not depend on its later rows.
-            verify_next = max(self._proposal_count(state) for state, *_ in rows)
-            block = min(block, max(1, verify_next) + 2)
-            if not any(self._sizes_next(state) for state, *_ in rows):
-                block = min(block, self.fixed_block)
+        block = self._next_block([state for state, *_ in rows])
         dtype = getattr(model, "context_dtype", None)
         if dtype is None:
             fc = model.encoder.fc if hasattr(model, "encoder") else model.fc
@@ -1053,8 +1075,15 @@ class DFlashDrafter:
         ):
             head_rows = None
         if head_rows is not None:
-            logits = self.vocabulary.logits(draft_hidden, head_rows) * float(
-                getattr(model.config, "output_multiplier", 1.0)
+            logits = self.vocabulary.logits(
+                draft_hidden,
+                head_rows,
+                float(getattr(model.config, "output_multiplier", 1.0)),
+                softcap=(
+                    None
+                    if self.post_softcap
+                    else getattr(model.config, "final_logit_softcapping", None)
+                ),
             )
         elif self.post_softcap:
             logits = model.lm_head(draft_hidden) * float(

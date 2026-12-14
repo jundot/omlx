@@ -166,6 +166,7 @@ MAX_CONCURRENT_REQUESTS_VERSION = (1, 7, 1)
 SPARSE_KV_MEMORY_VERSION = (1, 4, 0)
 STRICT_THINKING_VERSION = (1, 7, 8)
 NVFP4_KV_VERSION = (1, 8, 0)
+LORA_VERSION = (1, 8, 1)
 _PRUNED_EXPERTS_MULTIPLE = 8
 _MODELOPT_ALGOS = frozenset({"NVFP4", "W4A16_NVFP4", "FP8"})
 _COMPRESSED_TENSORS_FORMATS = frozenset({"nvfp4-pack-quantized", "float-quantized"})
@@ -371,6 +372,10 @@ class SplashBinary:
     @property
     def accepts_nvfp4_kv(self) -> bool:
         return self.version_tuple >= NVFP4_KV_VERSION
+
+    @property
+    def accepts_lora(self) -> bool:
+        return self.version_tuple >= LORA_VERSION
 
 
 def _version_tuple(version: str) -> tuple[int, int, int] | None:
@@ -1368,6 +1373,7 @@ class SplashOptions:
     max_concurrent_requests: int | None = None
     sparse_kv_memory_bytes: int = 0
     strict_thinking: bool = False
+    lora_adapter: str | None = None
 
 
 # -- engine -------------------------------------------------------------------------
@@ -1552,6 +1558,8 @@ class SplashEngine(BaseEngine):
             and self._target.binary.accepts_sparse_kv_memory
         ):
             command += ["--sparse-kv-memory", str(options.sparse_kv_memory_bytes)]
+        if options.lora_adapter:
+            command += ["--lora", options.lora_adapter]
         if options.cache_disk_bytes > 0 and options.cache_dir is not None:
             command += [
                 "--max-cache-disk",

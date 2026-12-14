@@ -50,6 +50,7 @@ from omlx.scheduler import (
     SchedulerOutput,
     SchedulingPolicy,
     _BoundarySnapshotProvider,
+    _CacheKeys,
     _PrefillState,
     _PreflightRejection,
     _StoreCacheGate,
@@ -959,6 +960,12 @@ class TestSchedulerAddRequest:
         scheduler._inflight_store_info["req-prev"] = (
             scheduler_module._InflightStoreInfo(tokens=list(range(9000)))
         )
+
+        bypass = Request("bypass", prompt, SamplingParams(), bypass_prefix_cache=True)
+        scheduler.add_request(bypass)
+        assert not scheduler._should_defer_for_cache_freshness(bypass)
+        scheduler._prepare_prefix_cache_for_request(bypass)
+        assert not scheduler._abort_keeps_cache(bypass)
 
         request = Request(
             request_id="req-next",
@@ -3614,7 +3621,7 @@ class TestSchedulerBoundarySnapshots:
         config = SchedulerConfig(paged_cache_block_size=4)
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
         scheduler._cache_probe_seqs.append(
-            ("stored-a", [1, 2, 3, 4, 5, 6, 7, 8])
+            ("stored-a", [1, 2, 3, 4, 5, 6, 7, 8], _CacheKeys(None, None, None))
         )
         request = Request(
             request_id="lookup-a",

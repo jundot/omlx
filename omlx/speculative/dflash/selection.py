@@ -143,7 +143,9 @@ def select_fused(
     """
     batch, length, vocab = logits.shape
     search_logits = (
-        logits[..., :valid_vocab_size] if valid_vocab_size is not None else logits
+        logits[..., :valid_vocab_size]
+        if valid_vocab_size is not None and rows is None
+        else logits
     )
     candidates = top_k_indices(search_logits, selector.top_k).astype(mx.int32)
     unary = mx.take_along_axis(search_logits, candidates, axis=-1)

@@ -56,7 +56,7 @@ from .api.thinking import final_turn_start
 from .cache.deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .cache.deepseek_v41_delta import is_delta as is_deepseek_v41_delta
 from .cache.observability import BoundarySnapshotDiagnostics, CacheRateTracker
-from .cache.paged_cache import PagedCacheManager
+from .cache.paged_cache import PagedCacheManager, resolve_block_extra_keys
 from .cache.pooling_delta import compact_pooling_cache_snapshot
 from .cache.prefix_cache import (
     _RESTORE_POOL_FLUSH_BYTES,
@@ -712,6 +712,24 @@ class _InflightStoreInfo:
     extra_key_token_start: int | None = None
     extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None
     shared_prefix_len: int = 0  # Shared system-prefix tail the store also writes
+
+
+class _CacheKeys(NamedTuple):
+    extra_keys: tuple[Any, ...] | None
+    extra_key_token_start: int | None
+    extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None
+
+
+def _can_reuse_drafter_context(request: Request) -> bool:
+    return not request.bypass_prefix_cache and not request.vlm_extra_keys_for_cache
+
+
+def _cache_keys(request: Request) -> _CacheKeys:
+    return _CacheKeys(
+        request.vlm_extra_keys_for_cache,
+        request.vlm_extra_key_token_start_for_cache,
+        request.vlm_extra_key_ranges_for_cache,
+    )
 
 
 @dataclass
@@ -2852,7 +2870,9 @@ class Scheduler:
         # token where the new prompt diverges from what was cached.
         # Always maintained (int32 arrays, maxlen=4) so large re-prefills
         # can log their divergence point at INFO (#2333).
-        self._cache_probe_seqs: deque[tuple[str, array | list[int]]] = deque(maxlen=4)
+        self._cache_probe_seqs: deque[tuple[str, array | list[int], _CacheKeys]] = (
+            deque(maxlen=4)
+        )
 
         # Hybrid models whose recurrent state is REBOUND per decode step
         # (ArraysCache/SizedArraysCache: MiniMax, Qwen3.5-Next, GLM-5.3, ...)
@@ -3656,9 +3676,26 @@ class Scheduler:
             )
             self.config.paged_cache_block_size = block_size
 
+    def _detect_qwen35_ane_causal_prefill_floor(self) -> int:
+        """Return 2 * sequence_length when Qwen ANE causal 2-chunk pipelining is active."""
+        for candidate in (
+            self.model,
+            getattr(self.model, "_vlm_model", None),
+            getattr(self.model, "_language_model", None),
+            getattr(self.model, "language_model", None),
+        ):
+            pipeline = getattr(candidate, "_omlx_ane_causal_pipeline_config", None)
+            if getattr(pipeline, "active", False) is True:
+                self._qwen35_ane_pipeline = pipeline
+                return 2 * pipeline.sequence_length
+        return 0
+
     def _detect_qwen35_prefill_floor(self) -> int:
         """Return the wide-prefill floor for Qwen/GLM hybrid architectures."""
         try:
+            causal_floor = self._detect_qwen35_ane_causal_prefill_floor()
+            if causal_floor > 0:
+                return causal_floor
             model_type = str(getattr(self.model, "model_type", "") or "")
             if not model_type:
                 model_type = str(
@@ -6252,7 +6289,7 @@ class Scheduler:
         media requests keep no context.
         """
         drafter = _block_drafter_for(self.model)
-        if drafter is None or getattr(request, "vlm_extra_keys_for_cache", None):
+        if drafter is None or not _can_reuse_drafter_context(request):
             return
         if cached > max(len(request.prompt_token_ids) - drafter.window, 0):
             drafter.prepare_request(
@@ -7128,6 +7165,10 @@ class Scheduler:
         adaptive_prefill = getattr(self, "_minimax_m3_adaptive_prefill", None)
         if adaptive_prefill is None:
             size = self.config.prefill_step_size
+            pipeline = getattr(self, "_qwen35_ane_pipeline", None)
+            if pipeline is not None and not pipeline.active:
+                self._qwen35_ane_pipeline = None
+                self._qwen35_prefill_floor = self._detect_qwen35_prefill_floor()
             floor = getattr(self, "_qwen35_prefill_floor", 0)
             if floor and size < floor:
                 size = floor
@@ -11197,6 +11238,23 @@ class Scheduler:
                 return i
         return n
 
+    @staticmethod
+    def _common_key_prefix_len(n: int, a: _CacheKeys, b: _CacheKeys) -> int:
+        starts: set[int] = set()
+        for extra_keys, key_start, key_ranges in (a, b):
+            if key_ranges:
+                starts.update(start for start, _ in key_ranges)
+            elif extra_keys is not None:
+                starts.add(key_start or 0)
+        for start in sorted(starts):
+            if start >= n:
+                break
+            if resolve_block_extra_keys(start + 1, *a) != resolve_block_extra_keys(
+                start + 1, *b
+            ):
+                return start
+        return n
+
     # A re-prefill this large is a seconds-long event worth one INFO line
     # when a recently stored sequence shared at least a full block with the
     # prompt (i.e. the cache was relevant but could not cover the request).
@@ -11246,9 +11304,12 @@ class Scheduler:
                 "unreused_common_prefix_tokens": 0,
             }
             return
+        keys = _cache_keys(request)
         best_id, best_seq, best_p = None, None, -1
-        for ref_id, seq in list(self._cache_probe_seqs):
-            p = self._common_prefix_len(prompt, seq)
+        for ref_id, seq, seq_keys in list(self._cache_probe_seqs):
+            p = self._common_key_prefix_len(
+                self._common_prefix_len(prompt, seq), keys, seq_keys
+            )
             if p > best_p:
                 best_id, best_seq, best_p = ref_id, seq, p
         if best_seq is None:
@@ -11388,9 +11449,13 @@ class Scheduler:
 
         return best_rid, best_future, best_common
 
+    def _prefix_cache_for(self, request: Request) -> BlockAwarePrefixCache | None:
+        return None if request.bypass_prefix_cache else self.block_aware_cache
+
     def _should_defer_for_ssd_prefetch(self, request: Request) -> bool:
         # mlx: mx.load() is lazy, so a cold block is read inside the restore's eval.
-        if self.block_aware_cache is None or self.paged_ssd_cache_manager is None:
+        prefix_cache = self._prefix_cache_for(request)
+        if prefix_cache is None or self.paged_ssd_cache_manager is None:
             return False
         rid = request.request_id
         if rid in self._prefix_cache_prepared:
@@ -11418,7 +11483,7 @@ class Scheduler:
         self._ssd_prefetches[rid] = None
         if self._model_has_unreconstructible_cache():
             return False
-        files = self.block_aware_cache.ssd_prefetch_candidates(
+        files = prefix_cache.ssd_prefetch_candidates(
             request.prompt_token_ids,
             extra_keys=request.vlm_extra_keys_for_cache,
             extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
@@ -11465,7 +11530,7 @@ class Scheduler:
         return immediately, so running decode rows and chunked prefills continue
         on subsequent steps while the waiting head holds admission order.
         """
-        if self.block_aware_cache is None:
+        if self._prefix_cache_for(request) is None:
             return False
 
         now = time.monotonic()
@@ -11613,15 +11678,11 @@ class Scheduler:
         if not isinstance(minimum_prefix, int):
             minimum_prefix = 0
 
-        # Check support before lookup, including partial prefix hits.
-        if (
-            self.block_aware_cache is not None
-            and not self._model_has_unreconstructible_cache()
-        ):
-            # Use paged cache
+        prefix_cache = self._prefix_cache_for(request)
+        if prefix_cache is not None and not self._model_has_unreconstructible_cache():
             fetch_started = time.perf_counter()
             with self._phase_timer("prefix_cache_lookup"):
-                block_table, remaining = self.block_aware_cache.fetch_cache(
+                block_table, remaining = prefix_cache.fetch_cache(
                     request.request_id,
                     request.prompt_token_ids,
                     extra_keys=request.vlm_extra_keys_for_cache,
@@ -11682,7 +11743,7 @@ class Scheduler:
                 original_tokens = block_table.num_tokens
                 reconstruct_started = time.perf_counter()
                 with self._phase_timer("prefix_cache_reconstruct"):
-                    reconstructed = self.block_aware_cache.reconstruct_cache(
+                    reconstructed = prefix_cache.reconstruct_cache(
                         block_table,
                         promote_to_hot_cache=not bypass_hot_cache,
                     )
@@ -11811,7 +11872,6 @@ class Scheduler:
             if not _request_count(request, "memory_requeues"):
                 request.pending_prefix_cache_tokens = request.cached_tokens
         else:
-            # No paged SSD cache configured - process all tokens
             request.remaining_tokens = request.prompt_token_ids
 
         # Lightning-MTP has a small prompt-history cache separate from the
@@ -11828,7 +11888,7 @@ class Scheduler:
                 request_id=request.request_id,
                 prompt_tokens=request.prompt_token_ids,
                 cached_tokens=request.cached_tokens,
-                prefix_cache=self.block_aware_cache,
+                prefix_cache=prefix_cache,
                 extra_keys=request.vlm_extra_keys_for_cache,
                 extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
                 extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
@@ -11840,11 +11900,9 @@ class Scheduler:
                 exc,
             )
 
-        # Trace where this prompt diverges from recently stored cache
-        # sequences: one INFO line for large re-prefills (#2333/#2349
-        # triage), decoded token context at DEBUG (issue #1003).
-        self._log_prefix_divergence(request)
-        self._resolve_junction_end(request)
+        if not request.bypass_prefix_cache:
+            self._log_prefix_divergence(request)
+            self._resolve_junction_end(request)
 
         # SpecPrefill: score remaining tokens with draft model if applicable.
         # Must run AFTER prefix cache check (scoring applies only to uncached suffix).
@@ -12575,7 +12633,9 @@ class Scheduler:
             request=request,
             plan=plan,
             draft_model=self._specprefill_draft_model,
-            draft_prefix_cache=self._draft_prefix_cache,
+            draft_prefix_cache=(
+                None if request.bypass_prefix_cache else self._draft_prefix_cache
+            ),
             model_id=self.config.model_name,
             prefill_step_size=self.config.prefill_step_size,
             stream=self._stream,
@@ -14301,7 +14361,7 @@ class Scheduler:
                         # beyond the static boundary; exact restoration is only
                         # useful while some system/tool tokens remain.
                         exact_prefix_cache=(
-                            self.block_aware_cache
+                            self._prefix_cache_for(request)
                             if target_plan.system_token_count > 0
                             else None
                         ),
@@ -15187,10 +15247,7 @@ class Scheduler:
             request = self.running.get(request_id)
             finished_drafter = _block_drafter_for(self.model)
             if finished_drafter is not None:
-                # The token list keeps the drafter context for prefix hits.
-                keep = request is not None and not getattr(
-                    request, "vlm_extra_keys_for_cache", None
-                )
+                keep = request is not None and _can_reuse_drafter_context(request)
                 finished_drafter.release_request(
                     request_id,
                     (
@@ -15353,6 +15410,7 @@ class Scheduler:
                                     (
                                         request.request_id,
                                         array("i", token_sequence_to_store),
+                                        _cache_keys(request),
                                     )
                                 )
                                 with self._phase_timer("store_cache_main_collect"):
@@ -16249,6 +16307,8 @@ class Scheduler:
 
     def _store_for_memory_requeue(self, request: "Request") -> int:
         """Write a live request's KV to the paged SSD cache; returns tokens kept."""
+        if request.bypass_prefix_cache:
+            return 0
         request_id = request.request_id
         state = self._prefill_states.get(request_id)
         if state is not None:

@@ -12613,6 +12613,60 @@
         }
       }
     },
+    "downloads.format.oqh" : {
+      "comment" : "Downloader filter option: show oQh trellis repos only",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nur oQh hohe Qualität"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh high-quality only"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Solo oQh alta qualità"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh 高品質のみ"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh 고품질만"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Только oQh высокого качества"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅 oQh 高质量"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "僅 oQh 高品質"
+          }
+        }
+      }
+    },
     "downloads.format.mlx" : {
       "comment" : "Downloader filter option: show MLX repos only",
       "extractionState" : "manual",
@@ -13545,6 +13599,60 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "按可用 RAM 筛选"
+          }
+        }
+      }
+    },
+    "downloads.row.oqh_trellis" : {
+      "comment" : "Tag on a Hugging Face search row for a model in the oQh trellis format",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh trellis · hohe Qualität"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh trellis · high-quality"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh trellis · alta qualità"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh trellis · 高品質"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh trellis · 고품질"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh trellis · высокое качество"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh trellis · 高质量"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh trellis · 高品質"
           }
         }
       }

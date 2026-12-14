@@ -311,8 +311,20 @@ def _ane_prefill_budget_error(settings: dict, model_type: str | None) -> str | N
         settings.get("qwen35_ane_prefill_fraction"), model_type
     )
     fused_down = bool(settings.get("qwen35_ane_prefill_fused_down"))
+    causal_pipeline = bool(settings.get("qwen35_ane_prefill_causal_pipeline"))
+    dual_ane = settings.get("qwen35_ane_prefill_dual_ane", True)
     cpu_enabled = bool(settings.get("qwen35_ane_prefill_cpu_enabled"))
     cpu_fraction = settings.get("qwen35_ane_prefill_cpu_fraction", 0.135) or 0.0
+    gdn = settings.get("qwen35_ane_prefill_gdn", True)
+    if causal_pipeline:
+        if fused_down:
+            return "Causal 2-chunk ANE pipeline cannot be combined with fused MLP/down offload."
+        if cpu_enabled:
+            return "Causal 2-chunk ANE pipeline cannot be combined with CPU prefill sharing."
+        if not dual_ane:
+            return "Causal 2-chunk ANE pipeline requires dual ANE."
+        if not gdn:
+            return "Causal 2-chunk ANE pipeline requires ANE GDN offload."
     if fused_down and fraction > 0.50:
         # The fused loader reuses the MLP fraction for the down projection and
         # rejects anything above 0.50.
@@ -323,7 +335,6 @@ def _ane_prefill_budget_error(settings: dict, model_type: str | None) -> str | N
             if fused_down
             else "MLP ANE and CPU fractions must total less than 1.0."
         )
-    gdn = settings.get("qwen35_ane_prefill_gdn", True)
     gdn_fraction = settings.get("qwen35_ane_prefill_gdn_fraction", 0.5) or 0.0
     cpu_gdn_fraction = settings.get("qwen35_ane_prefill_cpu_gdn_fraction", 0.0) or 0.0
     if cpu_enabled and gdn and gdn_fraction + cpu_gdn_fraction >= 1.0:
@@ -512,6 +523,9 @@ class ModelSettingsRequest(BaseModel):
     qwen35_ane_prefill_cpu_gdn_fraction: float | None = None
     qwen35_ane_prefill_cpu_threads: int | None = None
     qwen35_ane_prefill_cpu_shared_resource: bool | None = None
+    qwen35_ane_prefill_causal_pipeline: bool | None = None
+    qwen35_ane_prefill_attn_mlp_fraction: float | None = None
+    qwen35_ane_prefill_attn_q_gate: bool | None = None
     # A8 prefill (Qwen3.5/3.6/3.8, Qwen3.8 Flash-Next, DeepSeek V4.1, MiniMax M3)
     a8_prefill_enabled: bool | None = None
     a8_prefill_min_tokens: int | None = None
@@ -3206,6 +3220,7 @@ async def update_model_settings(
             status_code=400,
             detail="vlm_mtp_enabled and KV cache compression cannot both be enabled.",
         )
+    staged = copy.copy(entry)
     prev_engine_type = entry.engine_type  # Track for requires_reload check
     prev_load_signature = engine_pool._engine_runtime_signature(
         model_id, current_settings
@@ -3261,7 +3276,6 @@ async def update_model_settings(
                 detail=f"Invalid model_type_override: {request.model_type_override}",
             )
         current_settings.model_type_override = override_value
-        # Update engine pool entry type immediately
         type_to_engine = {
             "llm": "batched",
             "vlm": "vlm",
@@ -3273,8 +3287,8 @@ async def update_model_settings(
             "decision": "decision",
         }
         if override_value:
-            entry.model_type = override_value
-            entry.engine_type = type_to_engine.get(override_value, "batched")
+            staged.model_type = override_value
+            staged.engine_type = type_to_engine.get(override_value, "batched")
         else:
             # Reset to auto-detected type
             from pathlib import Path
@@ -3282,10 +3296,10 @@ async def update_model_settings(
             from ..model_discovery import detect_model_type
 
             detected_type = detect_model_type(Path(entry.model_path))
-            entry.model_type = detected_type
-            entry.engine_type = type_to_engine.get(detected_type, "batched")
+            staged.model_type = detected_type
+            staged.engine_type = type_to_engine.get(detected_type, "batched")
             if detected_type == "llm" and not engine_pool._has_mlx_lm_path(entry):
-                entry.engine_type = "vlm"
+                staged.engine_type = "vlm"
     if "max_context_window" in sent:
         current_settings.max_context_window = request.max_context_window
     if "max_tokens" in sent:
@@ -3322,7 +3336,7 @@ async def update_model_settings(
     dropped_helper = None
     if "prefill_helper_node_id" in sent:
         supported = stage_adapter_for(
-            entry.config_model_type, entry.engine_type, entry.model_path
+            entry.config_model_type, staged.engine_type, entry.model_path
         )
         dropped_helper = current_settings.prefill_helper_node_id
         current_settings.prefill_helper_node_id = (
@@ -3524,6 +3538,24 @@ async def update_model_settings(
         current_settings.qwen35_ane_prefill_cpu_shared_resource = bool(
             request.qwen35_ane_prefill_cpu_shared_resource
         )
+    if "qwen35_ane_prefill_causal_pipeline" in sent:
+        current_settings.qwen35_ane_prefill_causal_pipeline = bool(
+            request.qwen35_ane_prefill_causal_pipeline
+        )
+    if "qwen35_ane_prefill_attn_mlp_fraction" in sent:
+        value = request.qwen35_ane_prefill_attn_mlp_fraction
+        if value is not None and not 0.05 <= float(value) <= 1.0:
+            raise HTTPException(
+                status_code=400,
+                detail="Full-Attention MLP ANE fraction must be between 0.05 and 1.0.",
+            )
+        current_settings.qwen35_ane_prefill_attn_mlp_fraction = (
+            None if value is None else float(value)
+        )
+    if "qwen35_ane_prefill_attn_q_gate" in sent:
+        current_settings.qwen35_ane_prefill_attn_q_gate = bool(
+            request.qwen35_ane_prefill_attn_q_gate
+        )
     # INT8-activation (A8) prefill. Load-time like the ANE controls above: the
     # runtime signature re-creates a loaded model when this changes.
     if "a8_prefill_enabled" in sent:
@@ -3570,7 +3602,7 @@ async def update_model_settings(
         if engine_id is not None and engine_id != current_settings.external_engine:
             if engine_id == TRANSFORMERS_ENGINE:
                 reason = transformers_engine_problem(
-                    entry.engine_type,
+                    staged.engine_type,
                     _get_global_settings().integrations.transformers_engine_enabled,
                     entry.model_path,
                 )
@@ -3582,7 +3614,10 @@ async def update_model_settings(
                 )
             else:
                 target, reason = await asyncio.to_thread(
-                    engine_pool.splash_target, model_id, current_settings
+                    engine_pool.splash_target,
+                    model_id,
+                    current_settings,
+                    staged.engine_type,
                 )
                 if target is None:
                     raise HTTPException(status_code=400, detail=reason)
@@ -3597,7 +3632,7 @@ async def update_model_settings(
                 {
                     "model_path": entry.model_path,
                     "config_model_type": entry.config_model_type,
-                    "engine_type": entry.engine_type,
+                    "engine_type": staged.engine_type,
                 }
             )
             if not compat_ok:
@@ -3647,7 +3682,7 @@ async def update_model_settings(
                 {
                     "model_path": entry.model_path,
                     "config_model_type": entry.config_model_type,
-                    "engine_type": entry.engine_type,
+                    "engine_type": staged.engine_type,
                 }
             )
             if not compat_ok:
@@ -3745,7 +3780,7 @@ async def update_model_settings(
     if "guided_grammar" in sent:
         grammar = request.guided_grammar.strip() if request.guided_grammar else None
         current_settings.guided_grammar = grammar or None
-    _validate_model_settings(entry, current_settings.to_dict())
+    _validate_model_settings(staged, current_settings.to_dict())
     if request.is_pinned is not None:
         current_settings.is_pinned = request.is_pinned
         # Also update the engine pool entry
@@ -3825,6 +3860,9 @@ async def update_model_settings(
 
     # Persist settings
     settings_manager.set_settings(model_id, current_settings)
+    if "model_type_override" in sent:
+        entry.model_type = staged.model_type
+        entry.engine_type = staged.engine_type
     _release_unused_helper(settings_manager, dropped_helper)
     helper_fields = {"prefill_helper_node_id", "prefill_helper_layers"}
     if not _oq_a8_kernels_available():
@@ -4622,7 +4660,7 @@ async def list_optimal_candidates(
     picks one to apply.
     """
     _require_model(model_id)
-    device = _local_device_info()
+    device = await asyncio.to_thread(_local_device_info)
     chip_name = device["chip_name"]
     chip_variant = device["chip_variant"] or ""
     model_name = _upload_model_name(model_id)
@@ -10405,7 +10443,7 @@ async def get_device_info(
     is_admin: bool = Depends(require_admin),
 ):
     """Get device hardware info and owner_hash for omlx.ai integration."""
-    device = _local_device_info()
+    device = await asyncio.to_thread(_local_device_info)
     owner_hash = None
     io_uuid = get_io_platform_uuid()
     if io_uuid:
