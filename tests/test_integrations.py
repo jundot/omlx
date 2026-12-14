@@ -1737,6 +1737,30 @@ class TestClaudeCodeIntegration:
         assert "unavailable" in output
         assert "Cannot select small-model" in output
 
+    def test_select_model_eof_exits_with_error(self, capsys):
+        cc = ClaudeCodeIntegration()
+
+        with (
+            patch("omlx.integrations.base.sys.stdout.isatty", return_value=False),
+            patch(
+                "builtins.input",
+                side_effect=[EOFError, AssertionError("EOF was retried")],
+            ) as mock_input,
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            cc.select_model(
+                [
+                    {"id": "model-a"},
+                    {"id": "model-b"},
+                ]
+            )
+
+        assert exc_info.value.code == 1
+        assert mock_input.call_count == 1
+        captured = capsys.readouterr()
+        assert captured.err == "\nNo input; model selection cancelled.\n"
+        assert captured.out.count("Please enter 1-2") == 0
+
     def test_launch_rejects_max_context_tokens_below_48k(self, capsys):
         cc = ClaudeCodeIntegration()
 
