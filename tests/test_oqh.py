@@ -2,6 +2,7 @@ import gc
 import hashlib
 import json
 import shutil
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -36,6 +37,7 @@ from omlx.patches import live_rows, mlx_lm_mtp  # noqa: E402
 from omlx.patches.deepseek_v41.loading import load as load_v41  # noqa: E402
 from omlx.patches.deepseek_v41.oq import quantize as quantize_v41  # noqa: E402
 from omlx.patches.deepseek_v41.sharding import ShardWriter  # noqa: E402
+from omlx.patches.flint_decode import apply_flint_decode_patch  # noqa: E402
 from omlx.patches.hy_v4 import verify_dispatch  # noqa: E402
 from omlx.patches.mlx_lm_mtp import cache_rollback  # noqa: E402
 from omlx.patches.mlx_vlm_qwen4_exp_compat import (  # noqa: E402
@@ -60,6 +62,7 @@ from tests.test_mlx_vlm_glm5_next_compat import (  # noqa: E402
     _kda_layer,
     _tiny_config,
 )
+from tests.test_oq import _flint_checkpoint, _flint_config  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not fast.has_native(), reason="oQh kernels not built")
 
@@ -1906,11 +1909,6 @@ def test_oqh_build_writes_trellis_tensors_that_load(tmp_path, monkeypatch, moe):
 
 @pytest.mark.parametrize("level", [2, 6])
 def test_flint_routed_experts_round_trip(tmp_path, monkeypatch, level):
-    from dataclasses import replace
-
-    from omlx.patches.flint_decode import apply_flint_decode_patch
-    from tests.test_oq import _flint_checkpoint, _flint_config
-
     source = tmp_path / "source"
     args = replace(
         _flint_config(),
