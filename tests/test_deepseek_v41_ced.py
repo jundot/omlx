@@ -9,6 +9,7 @@ from omlx.cache.paged_ssd_cache import (
     PagedSSDCacheManager,
     numerics_revision_for_model,
 )
+from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.deepseek_v41 import language as v41_lang
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
@@ -22,6 +23,7 @@ from omlx.prefill.packed import (
     install_packed_prefill,
     run_packed_prefill,
 )
+from tests.test_deepseek_v41_fused_decode import build as build_fused_decode_model
 
 
 def make_model(mtp=False, targets=(3, 4, 5), **config):
@@ -378,10 +380,29 @@ def test_packed_prefill_ced_and_dspark_priming_match_single_chunks(mtp):
                 np.testing.assert_array_equal(x, y)
 
 
+@pytest.mark.parametrize(
+    "trellis",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                mx.default_device() != mx.gpu or not oqh_fast.has_native(),
+                reason="Trellis requires native oQh Metal kernels",
+            ),
+            id="trellis",
+        ),
+    ],
+)
 def test_packed_prefill_packs_moe_above_min_row_tokens_and_requires_skip_logits(
-    monkeypatch,
+    monkeypatch, trellis
 ):
-    model = make_model(ced_prefill=False)
+    if trellis:
+        language_model = build_fused_decode_model(fmt="trellis", ced_prefill=False)
+        model = Model(language_model._config)
+        model.language_model = language_model
+    else:
+        model = make_model(ced_prefill=False)
     adapter = VLMModelAdapter(model)
     assert install_packed_prefill(adapter)
 
