@@ -622,6 +622,10 @@ class _PrefillEvictionNeeded(Exception):
         self.request = request
 
 
+class _PrefillYieldNeeded(Exception):
+    """Raised inside scheduler.step() to pause prefill for decode repayment."""
+
+
 def _prefill_memory_error_output(
     request_id: str,
     message: str,
@@ -5161,8 +5165,7 @@ class Scheduler:
 
             # Reclaim Metal intermediates between prefill chunks.
             Scheduler._clear_cache(self)
-            if vlm_embeds is None:
-                self._accrue_decode_debt(time.perf_counter() - _trace_chunk_start)
+            self._accrue_decode_debt(time.perf_counter() - _trace_chunk_start)
             if getattr(request, "benchmark_trace", False):
                 _trace_total_ms = (
                     time.perf_counter() - _trace_chunk_start
@@ -5196,6 +5199,31 @@ class Scheduler:
                     _trace_total_ms,
                     max(0.0, _trace_total_ms - _trace_model_ms),
                 )
+
+            # Decode fairness for the monolithic path: this loop runs the
+            # whole prompt inside one step(), so accrued decode debt can only
+            # be repaid if the prefill pauses and requeues. The resume keeps
+            # prompt_cache/cached_tokens and re-derives the VLM embed slice
+            # from the advanced offset, like the eviction pause (#6307).
+            # DeepSeek V4's atomic image prefix cannot split across a resume,
+            # so the yield only fires past minimum_prefill_prefix.
+            if (
+                input_arr.shape[1] > 0
+                and processed_tokens >= minimum_prefix
+                and self.running
+                and self._decode_time_owed_s > 0.0
+            ):
+                if processed_tokens > 0:
+                    if existing_cache is None:
+                        request.prompt_cache = prompt_cache
+                    request.cached_tokens += processed_tokens
+                    request.prefill_resumed_tokens += processed_tokens
+                    request.remaining_tokens = tokens[processed_tokens:]
+                request._prefill_resumed = True
+                if vlm_embeds is not None and _saved_rope_deltas is not None:
+                    self.model._language_model._rope_deltas = _saved_rope_deltas
+                    request._prefill_saved_rope_deltas = None
+                raise _PrefillYieldNeeded
 
         # Emit final boundary snapshot if prompt lands exactly on boundary,
         # otherwise capture the tail state the prefill just produced.
@@ -14576,6 +14604,15 @@ class Scheduler:
                 except _PrefillAbortedError:
                     self._cleanup_prefill_abort_request(request, temp_uid=temp_uid)
                     continue
+                except _PrefillYieldNeeded:
+                    # Paused so the decode batch can repay fairness debt;
+                    # prompt_cache/cached_tokens carry the prefix and the
+                    # retry resumes mid-prompt (#6307).
+                    self.uid_to_request_id.pop(temp_uid, None)
+                    self.request_id_to_uid.pop(request.request_id, None)
+                    get_prefill_tracker().remove(request.request_id)
+                    self._pause_for_decode_yield(request)
+                    break
                 except _PrefillEvictionNeeded as e:
                     # The paused request keeps its prefix blocks (#2180).
                     self.uid_to_request_id.pop(temp_uid, None)
@@ -16404,6 +16441,24 @@ class Scheduler:
         request._extracted_cache = None
         request._model_cache_config = None
         request.specprefill_indices = None
+
+    def _pause_for_decode_yield(self, request: "Request") -> None:
+        """Requeue a paused external prefill so decode debt can repay.
+
+        Mirrors _pause_for_prefill_eviction minus the eviction request:
+        prompt_cache / cached_tokens / remaining_tokens carry the prefix,
+        so the retry resumes the prefill where it stopped instead of
+        recomputing the prompt cold. The request goes back to the head of
+        waiting; _prefill_gate_open keeps it there until repaid (#6307).
+        """
+        request.status = RequestStatus.WAITING
+        request.batch_uid = None
+        self.waiting.appendleft(request)
+        logger.info(
+            "Paused request %s for decode-debt repayment (%d tokens done)",
+            request.request_id,
+            request.prefill_resumed_tokens,
+        )
 
     def _pause_for_prefill_eviction(
         self,
