@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time as _time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional, Union
@@ -1940,8 +1941,6 @@ def _build_quant_plan(
         current_bpw = total_bits_f / total_params
 
     if boost_map:
-        from collections import Counter
-
         bits_dist = Counter(v["bits"] for v in boost_map.values())
         route_dist = Counter()
         layer_bits = {}
@@ -12525,6 +12524,7 @@ def _refine_slots(
     # stay in the collector; drop them with the layer.
     collector.switch_rows.clear()
     collector.grams.clear()
+    collector.begin_forward()
     del collector
     writer.layer_done(layer_idx)
     mx.synchronize()
@@ -12547,7 +12547,17 @@ def _refine_oqe_resident(
     if calib is None or embed_fn is None or layers is None:
         logger.warning("oQe refine: no calibration data or decoder layers, skipped")
         return
-    paths = {id(module): path for path, module in model.named_modules()}
+    paths = {}
+    references = Counter()
+    for path, module in model.named_modules():
+        paths[id(module)] = path
+        references[id(module)] += 1
+
+    def releasable(module, key, value):
+        return references[id(module)] == 0 and nn.Module.valid_parameter_filter(
+            module, key, value
+        )
+
     plan = _oqe_calibration_batch_plan(
         config,
         requested_samples=int(calib.shape[0]),
@@ -12565,9 +12575,7 @@ def _refine_oqe_resident(
         mx.eval(hidden)
         slots.append([hidden, masks, state])
 
-    visits_left = {}
-    for block in layers:
-        visits_left[id(block)] = visits_left.get(id(block), 0) + 1
+    visits_left = Counter(map(id, layers))
     looped = len(visits_left) < len(layers)
     held = {}
     for layer_idx, block in enumerate(layers):
@@ -12608,6 +12616,12 @@ def _refine_oqe_resident(
             last=visits_left[id(block)] == 0,
             skip=config.get("_oq_imatrix_capture_skip", frozenset()),
         )
+        if visits_left[id(block)] == 0:
+            # mlx: an evaluated lazy weight stays resident while the module holds it.
+            block_paths = references[id(block)]
+            for module in block.modules():
+                references[id(module)] -= block_paths
+            block.apply(lambda _: mx.array([]), releasable)
         progress(layer_idx + 1, len(layers))
 
     # Dict states and hyper-connection streams build the head input differently.
