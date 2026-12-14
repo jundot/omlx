@@ -1429,6 +1429,8 @@ def apply_qwen35_moe_routed_decode_patch() -> bool:
 
     def patched_call(self, x):
         global _DISABLED, _PROVEN
+        if self.sharding_group is not None:
+            return orig_call(self, x)
         plan = routed_decode_plan(self, x)
         if plan is None and x.ndim == 3 and x.shape[1] == 1 and x.shape[0] > 1:
             # Batched one-token decode: every row runs the one-token
@@ -1500,6 +1502,8 @@ def apply_qwen35_moe_routed_decode_patch() -> bool:
 
     def patched_mlm_call(self, x):
         global _DISABLED, _PROVEN
+        if self.sharding_group is not None:
+            return m_orig_call(self, x)
         plan = routed_decode_plan(self, x)
         if (
             plan is None

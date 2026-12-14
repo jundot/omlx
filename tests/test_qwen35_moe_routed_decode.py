@@ -480,6 +480,27 @@ def test_apply_is_idempotent(_patched_block):
     assert cls.__call__ is call
 
 
+def test_sharded_block_delegates_before_routing(_patched_block):
+    """A sharded block must reach the composed call: the fused path skips
+    the distributed.all_sum that the stock body ends with."""
+    cls = _patched_block
+    block = _block(1024, 640)
+    block.sharding_group = object()   # sentinel: the call must not plan a route
+    marker = mx.zeros((1,), mx.bfloat16)
+    seen = []
+
+    def spy(self, x):
+        seen.append(x.shape)
+        return marker
+
+    cls.__call__ = spy
+    delattr(cls, "_omlx_routed_decode")
+    assert routed.apply_qwen35_moe_routed_decode_patch()
+    y = block(mx.zeros((1, 1024), mx.bfloat16))
+    assert seen == [(1, 1024)]
+    assert y is marker
+
+
 def test_reload_after_mtp_keeps_the_verify_window(monkeypatch, _patched_block):
     """A model without MTP loads first, then one with MTP applies the router again."""
     from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
@@ -597,6 +618,27 @@ def test_split_apply_is_idempotent(_patched_mlm_block):
     call = cls.__call__
     assert routed.apply_qwen35_moe_routed_decode_patch()
     assert cls.__call__ is call
+
+
+def test_split_sharded_block_delegates_before_routing(_patched_mlm_block):
+    """A sharded block must reach the composed call: the fused path skips
+    mlx-lm's distributed.all_sum that the stock body ends with."""
+    cls = _patched_mlm_block
+    block = _mlm_block(1024, 640)
+    block.sharding_group = object()   # sentinel: the call must not plan a route
+    marker = mx.zeros((1,), mx.bfloat16)
+    seen = []
+
+    def spy(self, x):
+        seen.append(x.shape)
+        return marker
+
+    cls.__call__ = spy
+    delattr(cls, "_omlx_routed_decode")
+    assert routed.apply_qwen35_moe_routed_decode_patch()
+    y = block(mx.zeros((1, 1024), mx.bfloat16))
+    assert seen == [(1, 1024)]
+    assert y is marker
 
 
 @pytest.mark.parametrize(
