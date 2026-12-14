@@ -24,13 +24,9 @@ import os
 import socket
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from ._version import __version__
 from .torch_runtime import latest_transformers, torch_runtime
-
-if TYPE_CHECKING:
-    import uvicorn
 
 
 def _positive_float(value: str) -> float:
@@ -200,10 +196,10 @@ def _is_local_address(host: str) -> bool:
     return True
 
 
-def _bind_socket(config: "uvicorn.Config") -> socket.socket:
+def _bind_socket(config) -> socket.socket:
     if "%" not in config.host:
         return config.bind_socket()
-    # uvicorn binds (host, port), which drops the zone of a scoped IPv6 address.
+    # uvicorn: bind_socket() binds (host, port), which drops the IPv6 zone.
     sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind(socket.getaddrinfo(config.host, config.port, socket.AF_INET6)[0][4])
