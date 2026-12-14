@@ -26,6 +26,8 @@ try:
     from omlx.oqh.trellis import TrellisExperts
     from omlx.patches import mlx_vlm_qwen4_exp_compat
     from omlx.patches.inkling2.vision import VisionArgs, VisionTower
+    from omlx.patches.moe_expert_offload import apply_moe_expert_offload
+    from omlx.patches.moe_offload_compat import moe_offload_compatibility
 
     HAS_MLX = True
 except ImportError:
@@ -10614,6 +10616,11 @@ class TestInkling2OQ:
         oqh_loading.install_load_hook()
         source = _inkling2_model(inkling2_loop_trellis_source)
         built = _inkling2_model(output)
+        assert moe_offload_compatibility(output) == (True, "")
+        streamed = _inkling2_model(output)
+        assert apply_moe_expert_offload(streamed, output, 0.5) == _INK2_LAYERS
+        ids = mx.array([[3, 4, 5]])
+        assert mx.allclose(streamed(ids), built(ids), rtol=0.01, atol=0.01).item()
         x = mx.random.normal((40, 128), key=mx.random.key(0)).astype(mx.bfloat16)
         for want, got in zip(source.model.layers, built.model.layers):
             assert isinstance(got.mlp.experts, TrellisExperts)

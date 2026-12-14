@@ -31,6 +31,8 @@ from omlx.models.vlm import VLMModelAdapter
 from omlx.oqh import format as oqh_format
 from omlx.oqh.loading import install_load_hook
 from omlx.patches import fp4_expert_rows
+from omlx.patches.moe_expert_offload import apply_moe_expert_offload
+from omlx.patches.moe_offload_compat import moe_offload_compatibility
 from omlx.patches.deepseek_v4 import apply_pooling_cache_support
 from omlx.patches.ernie5_5 import kernels, language, loading, sparse_prefill_available
 from omlx.patches.ernie5_5 import oq as ernie_oq
@@ -990,6 +992,10 @@ def test_oqh_build_serves_rotated_experts(tmp_path, monkeypatch):
     reference, _ = loading.load(fp4, trust_remote_code=True)
     built, _ = loading.load(output, trust_remote_code=True)
     assert _kl(_logits(reference, tokens), _logits(built, tokens)) < 0.1
+    assert moe_offload_compatibility(output) == (True, "")
+    streamed, _ = loading.load(output, processor=False, lazy=True)
+    assert apply_moe_expert_offload(streamed, output, 0.5) == 2
+    assert _rel(_logits(streamed, tokens[:1])[0], _logits(built, tokens[:1])[0]) < 0.01
     x = mx.random.normal((1, 48, 128), key=mx.random.key(2)).astype(mx.bfloat16)
     for layer in built.language_model.layers[1:]:
         assert _rel(layer.ffn(x[:, :1]), layer.ffn(x)[:, :1]) < 0.03

@@ -65,7 +65,7 @@ class DecoderLayer(nn.Module):
             return False
         switch = mlp.switch_mlp
         if isinstance(switch, TrellisExperts):
-            return True
+            return not hasattr(switch, "cache")
         if not isinstance(switch, SwitchGLU) or "gate_up_proj" in switch:
             return False
         projs = switch.projections()

@@ -12,7 +12,6 @@ and takes the w2 post-scale from the full ``global_scale`` table.
 from __future__ import annotations
 
 import logging
-import weakref
 from pathlib import Path
 
 import mlx.core as mx
@@ -25,7 +24,7 @@ from ..moe_expert_offload import (
     _GLUStoreView,
     _minimum_experts,
 )
-from ..moe_slot_cache import SlotCache
+from ..moe_slot_cache import SlotCache, expert_groups
 from .model import _NVFP4_DENOMINATOR, Inkling2Layer
 
 logger = logging.getLogger(__name__)
@@ -67,13 +66,7 @@ class OffloadedInkling2Experts(nn.Module):
             z = c.glu.routes(x, mx.take(c.map, inds), call)
             return self._weighted(z, inds, weights, sorted_rows)
 
-        ids_np = np.asarray(ids, dtype=np.int64)
-        resident = np.zeros(c.n_experts, dtype=bool)
-        resident[list(c.slot_of)] = True
-        order = np.argsort(ids_np + c.n_experts * ~resident[ids_np], kind="stable")
-        sorted_ids = ids_np[order]
-        run_starts = np.concatenate(([0], np.flatnonzero(np.diff(sorted_ids)) + 1))
-        cuts = run_starts[:: c.capacity].tolist() + [len(ids)]
+        order, sorted_ids, cuts = expert_groups(c, np.asarray(ids))
         outs = []
         for start, end in zip(cuts[:-1], cuts[1:]):
             chunk = sorted_ids[start:end]
@@ -86,20 +79,6 @@ class OffloadedInkling2Experts(nn.Module):
         inverse = mx.array(np.argsort(order, kind="stable"), dtype=mx.int32)
         z = mx.take(mx.concatenate(outs), inverse, axis=0).reshape(n_tok, k, -1)
         return self._weighted(z, inds, weights, sorted_rows)
-
-
-def _post_with_eager_moe(layer):
-    proxy = weakref.proxy(layer)
-    attn = mx.compile(lambda *a: Inkling2Layer._post_attn(proxy, *a))
-    mlp = mx.compile(lambda *a: Inkling2Layer._post_mlp(proxy, *a))
-
-    def post(out, gate, h, mlp_blocks, s2, s3, messages=None):
-        residual, x, x32, s2 = attn(out, gate, h, mlp_blocks, s2, messages)
-        z, zw = proxy.mlp.unreduced(x, x32)
-        h_out, s3 = mlp(residual, z, zw, s3, h)
-        return h_out, s2, s3
-
-    return post
 
 
 def apply_inkling2_moe_expert_offload(
@@ -125,8 +104,7 @@ def apply_inkling2_moe_expert_offload(
         layer.mlp.experts = OffloadedInkling2Experts(
             experts, capacity, _GLUStoreView(store, path)
         )
-        layer._post_compiled = _post_with_eager_moe(layer)
-        layer._post_exact = _post_with_eager_moe(layer)
+        layer.compile_around_experts()
         _sync_and_clear_cache()
     logger.info(
         "inkling2 moe expert offload: wrapped %d layers at %.1f%% residency "

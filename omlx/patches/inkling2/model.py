@@ -1180,6 +1180,23 @@ class Inkling2Layer(nn.Module):
             xv = _norm(self.v_input_norm, xv).astype(dtype)
         return (*self.attn.project(xq, xk, xv, ks, vs, tau), h_n)
 
+    def compile_around_experts(self):
+        self._post_compiled = self._post_with_eager_moe()
+        self._post_exact = self._post_with_eager_moe()
+
+    def _post_with_eager_moe(self):
+        proxy = weakref.proxy(self)
+        attn = mx.compile(lambda *a: Inkling2Layer._post_attn(proxy, *a))
+        mlp = mx.compile(lambda *a: Inkling2Layer._post_mlp(proxy, *a))
+
+        def post(out, gate, h, mlp_blocks, s2, s3, messages=None):
+            residual, x, x32, s2 = attn(out, gate, h, mlp_blocks, s2, messages)
+            z, zw = proxy.mlp.unreduced(x, x32)
+            h_out, s3 = mlp(residual, z, zw, s3, h)
+            return h_out, s2, s3
+
+        return post
+
     def _post(self, out, gate, h, mlp_blocks, s2, s3, messages=None):
         residual, x, x32, s2 = self._post_attn(out, gate, h, mlp_blocks, s2, messages)
         z, zw, rows = self.mlp.unreduced(x, x32, sorted_rows=True)

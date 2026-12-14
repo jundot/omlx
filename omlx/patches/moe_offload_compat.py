@@ -7,6 +7,7 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
+from ..oqh import offload as trellis_offload
 from ..oqh.format import is_oqh_config
 
 _SUPPORTED_TYPES = frozenset(
@@ -26,8 +27,6 @@ _SUPPORTED_TYPES = frozenset(
     }
 )
 
-_OQH_TYPES = frozenset({"deepseek_v41"})
-
 
 def moe_offload_compatibility(model_path):
     """Return eligibility and a reason without loading any model tensors."""
@@ -35,9 +34,13 @@ def moe_offload_compatibility(model_path):
         path = Path(model_path).expanduser().resolve()
         config = path / "config.json"
         raw = json.loads(config.read_text())
-        if raw.get("model_type") not in _SUPPORTED_TYPES:
+        kind = raw.get("model_type")
+        trellis = trellis_offload.is_trellis(raw)
+        if kind not in _SUPPORTED_TYPES and not (
+            trellis and kind in trellis_offload.SWITCH_TYPES
+        ):
             return False, "MoE expert offload is not supported for this model type."
-        if is_oqh_config(raw) and raw.get("model_type") not in _OQH_TYPES:
+        if is_oqh_config(raw) and kind != "deepseek_v41" and not trellis:
             return (
                 False,
                 "MoE expert offload does not read oQh experts of this model type.",
@@ -71,6 +74,13 @@ def _inspect(path, signature):
         return False, "The checkpoint has no offloadable routed experts."
 
     from .moe_expert_offload import CheckpointExpertStore, _qwen35_checkpoint_prefix
+
+    if trellis_offload.is_trellis(raw):
+        try:
+            trellis_offload.switch_layout(raw, CheckpointExpertStore(path))
+        except (KeyError, ValueError) as error:
+            return False, f"Could not read the expert layout: {error}"
+        return True, ""
 
     text = raw.get("text_config", raw)
     if kind == "bailing_hybrid":

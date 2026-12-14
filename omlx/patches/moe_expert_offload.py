@@ -54,7 +54,9 @@ from mlx_lm.models.switch_layers import (
 from ..custom_kernels.moe_staging import EXPERTS, MAX_BYTES, Staging
 from ..custom_kernels.moe_staging import NATIVE_AVAILABLE as STAGING_AVAILABLE
 from ..model_settings import is_qwen4_exp_model_type
+from ..oqh import offload as trellis_offload
 from ..scheduler import _sync_and_clear_cache
+from .moe_slot_cache import SlotCache
 
 logger = logging.getLogger(__name__)
 
@@ -120,19 +122,31 @@ class CheckpointExpertStore:
         self._specs: dict[str, tuple[Path, str, tuple[int, ...], int]] = {}
         self._fds: dict[Path, int] = {}
         model_path = Path(model_path)
-        for shard in sorted(model_path.glob("*.safetensors")):
+        shards = sorted(model_path.glob("*.safetensors"))
+        index = model_path / "model.safetensors.index.json"
+        if index.exists():
+            names = set(json.loads(index.read_text())["weight_map"].values())
+            shards = [shard for shard in shards if shard.name in names]
+        for shard in shards:
             with open(shard, "rb") as f:
                 header_len = struct.unpack("<Q", f.read(8))[0]
                 header = json.loads(f.read(header_len))
             data_base = 8 + header_len
+            data_size = shard.stat().st_size - data_base
             for name, spec in header.items():
                 if name == "__metadata__":
                     continue
+                start, end = spec["data_offsets"]
+                if ".tq_" in name and (
+                    not 0 <= start <= end <= data_size
+                    or end - start != 4 * math.prod(spec["shape"])
+                ):
+                    raise ValueError(f"Invalid trellis tensor byte range: {name}")
                 self._specs[name] = (
                     shard,
                     spec["dtype"],
                     tuple(spec["shape"]),
-                    data_base + spec["data_offsets"][0],
+                    data_base + start,
                 )
             # Opened once here, read-only and never mutated afterwards: the
             # store is fully populated before any fetch, which is what makes
@@ -228,6 +242,9 @@ class _GLUStoreView:
         self._store = store
         self._prefix = prefix  # stacked: the GLU path; per-expert: its parent
         self._per_expert = per_expert
+
+    def reader(self):
+        return self._store, _io_pool(), _io_batch()
 
     def _name(self, proj: str, field: str, expert: int) -> str:
         if self._per_expert:
@@ -1119,15 +1136,35 @@ def apply_moe_expert_offload(
         return 0
     minimum = _minimum_experts(model_dir)
     config_path = Path(model_dir) / "config.json"
-    kind = (
-        json.loads(config_path.read_text()).get("model_type")
-        if config_path.exists()
-        else None
-    )
+    config = json.loads(config_path.read_text()) if config_path.exists() else {}
+    kind = config.get("model_type")
+    if kind == "deepseek_v41":
+        return 0
     store = CheckpointExpertStore(model_dir)
     if not store:
         logger.warning("moe expert offload: no safetensors under %s", model_dir)
         return 0
+
+    if trellis_offload.is_trellis(config):
+        count, layout = trellis_offload.switch_layout(config, store)
+        capacity = min(count, max(minimum, round(count * resident_fraction)))
+        modules = dict(model.named_modules())
+        for path in layout:
+            target = path if path in modules else f"language_model.{path}"
+            glu = modules[target]
+            fields = trellis_offload.PAGED_FIELDS
+            cache = SlotCache(
+                {p: glu[p] for p in fields},
+                capacity,
+                _GLUStoreView(store, path),
+                fields,
+            )
+            object.__setattr__(glu, "cache", cache)
+            if kind == "inkling2_loop":
+                layer = modules[target.rsplit(".", 2)[0]]
+                layer.compile_around_experts()
+            _sync_and_clear_cache()
+        return len(layout)
 
     # GLM DSA blocks have their own adapter (fused gate/up, native weighted
     # sum); it shares this store format and the same wrap-before-materialize
@@ -1259,10 +1296,17 @@ def estimate_offload_admission_bytes(
         config_path = Path(model_dir) / "config.json"
         projs, nvfp4_ok = _PROJS, False
         if config_path.exists():
-            kind = json.loads(config_path.read_text()).get("model_type", "")
+            config = json.loads(config_path.read_text())
+            kind = config.get("model_type", "")
             if kind == "deepseek_v41":
                 # V4.1 admission is owned by its own adapter's estimator.
                 return full_size
+            if trellis_offload.is_trellis(config):
+                count, layout = trellis_offload.switch_layout(
+                    config, CheckpointExpertStore(model_dir)
+                )
+                capacity = min(count, max(minimum, round(count * resident_fraction)))
+                return full_size - (count - capacity) * sum(layout.values())
             if kind == "inkling2_loop":
                 projs, nvfp4_ok = ("w13", "w2"), True
             if kind in ("qwen3_5_moe", "qwen4_moe", "inkling2_loop"):
