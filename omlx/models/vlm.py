@@ -192,6 +192,7 @@ class VLMModelAdapter(nn.Module):
         mtp_cache,
         return_hidden: bool = False,
         logits_keep: int = 0,
+        **kwargs,
     ):
         return self._language_model.mtp_forward(
             hidden_states,
@@ -199,6 +200,7 @@ class VLMModelAdapter(nn.Module):
             mtp_cache,
             return_hidden=return_hidden,
             logits_keep=logits_keep,
+            **kwargs,
         )
 
     def make_mtp_cache(self):
