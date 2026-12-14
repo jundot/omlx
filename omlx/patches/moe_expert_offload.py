@@ -1324,7 +1324,7 @@ def estimate_offload_admission_bytes(
                 return full_size - (count - capacity) * sum(layout.values())
             if kind == "inkling2_loop":
                 projs, nvfp4_ok = ("w13", "w2"), True
-            if kind in ("qwen3_5_moe", "qwen4_moe", "inkling2_loop"):
+            if kind in ("qwen3_5_moe", "qwen4_moe", "inkling2_loop", "flint"):
                 from .moe_offload_compat import moe_offload_compatibility
 
                 if not moe_offload_compatibility(model_dir)[0]:

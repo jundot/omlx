@@ -2034,6 +2034,58 @@ def test_flint_routed_experts_round_trip(tmp_path, monkeypatch, level):
         axis=1,
     )
     assert _rel(step, full) < 0.01
+    _check_flint_offload(out, model, tokens, 0.01)
+
+
+@pytest.mark.parametrize("enhanced", [False, True])
+def test_flint_affine_routed_experts_offload(tmp_path, monkeypatch, enhanced):
+    source = tmp_path / "source"
+    args = replace(
+        _flint_config(),
+        hidden_size=256,
+        moe_intermediate_size=128,
+        num_experts=16,
+        mlp_only_layers=[0, 1],
+    )
+    _flint_checkpoint(source, args=args)
+    tokens = mx.arange(64).reshape(2, 32)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    out = tmp_path / "out"
+    oq.quantize_oq_streaming(
+        str(source),
+        str(out),
+        4,
+        enhanced=enhanced,
+        stream_calibration=True,
+        imatrix_num_samples=2,
+        imatrix_seq_length=32,
+        sensitivity_map_override={0: 1, 1: 1, 2: 1},
+    )
+    config = json.loads((out / "config.json").read_text())
+    assert fmt.CONFIG_KEY not in config
+    apply_flint_decode_patch()
+    _check_flint_offload(out, load_vlm_model(out, strict=True), tokens, 1e-6)
+
+
+def _check_flint_offload(out, model, tokens, tolerance):
+    assert moe_offload_compatibility(out) == (True, "")
+    streamed = load_vlm_model(out, strict=True, lazy=True)
+    assert apply_moe_expert_offload(streamed, out, 0.5) == 1
+    size = sum(f.stat().st_size for f in out.glob("*.safetensors"))
+    switch = model.layers[2].mlp.switch_mlp
+    paged = sum(
+        v.nbytes
+        for name, v in tree_flatten(switch.parameters())
+        if name != "gate_up_proj.tq_isign"
+    )
+    assert estimate_offload_admission_bytes(out, size, 0.5) == size - paged // 2
+    prefill = mx.concatenate((tokens, tokens), axis=1)
+    resident_cache, streamed_cache = model.make_cache(), streamed.make_cache()
+    for ids in (prefill, tokens[:, :1], tokens[:, 1:2]):
+        actual = streamed(ids, cache=streamed_cache).logits
+        expected = model(ids, cache=resident_cache).logits
+        assert _rel(actual, expected) < tolerance
+    assert moe_offload_stats(streamed)["misses"] > 8
 
 
 _FAMILIES = {

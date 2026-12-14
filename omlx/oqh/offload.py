@@ -19,6 +19,7 @@ SWITCH_TYPES = frozenset(
         "hy_v4_flash",
         "ernie5_5_moe",
         "inkling2_loop",
+        "flint",
     }
 )
 
@@ -65,6 +66,11 @@ def expert_bytes(config, prefix, count, hidden, inter, spec):
     return size
 
 
+def flint_expert_layers(text, layers):
+    """Return the Flint layers that route tokens to experts."""
+    return set(range(layers)).difference(text.get("mlp_only_layers") or ())
+
+
 def switch_geometry(config):
     """Return the dimensions and paths of routed backbone layers."""
     kind = config["model_type"]
@@ -77,7 +83,9 @@ def switch_geometry(config):
     path = "mlp.switch_mlp"
     hidden = text["hidden_size"]
     inter = text.get("moe_intermediate_size")
-    if kind == "inkling2_loop":
+    if kind == "flint":
+        indices = sorted(flint_expert_layers(text, layers))
+    elif kind == "inkling2_loop":
         inter, path = text["intermediate_size"], "mlp.experts"
     elif kind == "ernie5_5_moe":
         hidden, path = text["moe_latent_size"], "ffn.switch_mlp"

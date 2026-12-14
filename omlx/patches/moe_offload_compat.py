@@ -16,6 +16,7 @@ _SUPPORTED_TYPES = frozenset(
         "deepseek_v4",
         "qwen4_exp",
         "qwen4_moe",
+        "flint",
         "qwen3_5_moe",
         "gemma4",
         "olmoe",
@@ -117,6 +118,10 @@ def _inspect(path, signature):
         sparse_layers = {i for i, t in enumerate(types) if t == "sparse"}
         if not sparse_layers:
             return False, "The model does not have the supported MoE geometry."
+    if kind == "flint":
+        sparse_layers = trellis_offload.flint_expert_layers(text, layers)
+        if not sparse_layers:
+            return False, "The checkpoint has no routed expert layers."
     store = CheckpointExpertStore(path)
     if min(layers - first_moe, moe_freq) <= 0:
         return False, "The model does not have the supported MoE geometry."
@@ -135,7 +140,7 @@ def _inspect(path, signature):
         elif kind == "deepseek_v4":
             parent = f"model.layers.{layer}.ffn"
             prefix = parent + ".switch_mlp"
-        elif kind == "glm5_next":
+        elif kind in ("flint", "glm5_next"):
             parent = f"language_model.model.layers.{layer}.mlp"
             prefix = parent + ".switch_mlp"
         elif kind == "inkling2_loop":
