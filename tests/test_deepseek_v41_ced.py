@@ -438,6 +438,9 @@ def test_packed_prefill_packs_moe_above_min_row_tokens_and_requires_skip_logits(
     for actual, expected in ((ca_a, ref_a), (ca_b, ref_b)):
         for a, b in zip(actual, expected):
             for x, y in zip(a.cache, b.cache):
+                if x is not None and x.dtype == mx.bfloat16:
+                    assert y.dtype == mx.bfloat16
+                    x, y = x.view(mx.uint16), y.view(mx.uint16)
                 np.testing.assert_array_equal(x, y)
 
     # Direct packed forward without skip_logits must fail rather than return zeros.
