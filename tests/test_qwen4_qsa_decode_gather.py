@@ -2177,3 +2177,41 @@ def test_model_rollback_cycles_match_the_stock_roll(monkeypatch, rolled, gathere
         assert mx.array_equal(a.logits, b.logits).item()
     if gathered:
         assert deferred_rollbacks == 4
+
+
+@pytest.mark.parametrize("leaves", [0, 1])
+def test_decode_pads_follow_the_rows_after_a_join(leaves):
+    config = _tiny_config("qwen_sparse_attention")
+    text = config.text_config
+    text.num_hidden_layers = 3
+    text.layer_types = ["linear_attention"] + ["qwen_sparse_attention"] * 2
+    text.ple_layer_ids = []
+    text.indexer_budget = 4096
+    mx.random.seed(0)
+    model = _language().LanguageModel(text, config)
+    mx.eval(model.parameters())
+    rng = random.Random(5)
+
+    def tokens(*lengths):
+        return [[rng.randrange(2, 64) for _ in range(n)] for n in lengths]
+
+    rows = tokens(21, 14, 17)
+    batch = _model_batch(model, rows)
+    block, accepted = tokens(3, 3, 3), [2, 0, 1]
+    out = model(mx.array(block), cache=batch, return_hidden=True)
+    model.rollback_speculative_cache(batch, out.gdn_states, accepted, 3)
+    step = tokens(1, 1, 1)
+    mx.eval(model(mx.array(step), cache=batch).logits)
+    rows = [r + b[: a + 1] + s for r, b, a, s in zip(rows, block, accepted, step)]
+    if leaves:
+        for cache in batch:
+            cache.filter([0, 2])
+        del rows[1]
+    rows += tokens(12)
+    for cache, extra in zip(batch, _model_batch(model, rows[-1:])):
+        cache.extend(extra)
+    step = tokens(*[1] * len(rows))
+    got = model(mx.array(step), cache=batch).logits
+    for row, (prefix, token) in enumerate(zip(rows, step)):
+        want = model(mx.array([prefix + token]), cache=model.make_cache()).logits
+        assert mx.allclose(got[row, -1], want[0, -1], atol=1e-4, rtol=1e-4).item(), row
