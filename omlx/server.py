@@ -4728,6 +4728,12 @@ async def _inkling_segment_decisions(
     missing = store.missing_segments(model_key, segment_ids, frame)
     if missing:
         raise SegmentMissingError(missing)
+    gs = _server_state.global_settings
+    max_image_side = (
+        getattr(getattr(gs, "server", None), "max_image_side_length", None)
+        if gs is not None
+        else None
+    )
 
     async def _decide():
         start_time = time.perf_counter()
@@ -4742,6 +4748,8 @@ async def _inkling_segment_decisions(
                     segment_ids,
                     decision_request.questions,
                     trailing_text=trailing_text,
+                    images=request.images,
+                    max_image_side=max_image_side,
                     frame=frame,
                 ),
             )

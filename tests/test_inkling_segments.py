@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for Inkling 2 NoPE KV segment storage, stitching, and endpoints."""
 
+import base64
+import io
 import json
 import os
 from types import SimpleNamespace
+
+from PIL import Image
 
 import pytest
 
@@ -574,3 +578,76 @@ def test_base_model_plain_text_fallback_without_chat_template():
         [PredicateQuestion(type="predicate", name="ok", instructions="Compiles?")],
     )
     assert res["answers"][0]["type"] == "predicate"
+def _make_png_data_uri(color: tuple[int, int, int], size: tuple[int, int] = (80, 40)) -> str:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def test_decide_segments_with_multiple_images(tmp_path):
+    class _MultimodalTinyModel(_TinyInklingModel):
+        def __init__(self, vocab: int = 128, head_dim: int = 64, window: int = 8):
+            super().__init__(vocab=vocab, head_dim=head_dim, window=window)
+            self.args = SimpleNamespace(
+                text=SimpleNamespace(sliding_window_size=window),
+                image_token_id=127,
+            )
+            self.encoded_grids: list[list[list[int]]] = []
+
+        def encode_image(self, pixel_values: mx.array, image_grid_thw) -> mx.array:
+            self.encoded_grids.append(image_grid_thw.tolist())
+            mean_rgb = float(mx.mean(pixel_values).item())
+            return mx.full((pixel_values.shape[0], self.head_dim), mean_rgb, dtype=mx.bfloat16)
+
+        def embed_inputs(self, inputs, pixel_values=None, image_grid_thw=None, features=None):
+            base = self.embed[inputs % self.vocab]
+            if features is None:
+                return base
+            mask = inputs == self.args.image_token_id
+            rows = mx.cumsum(mask.flatten()).reshape(mask.shape) - 1
+            rows = features[mx.maximum(rows, 0)].astype(base.dtype)
+            return mx.where(mask[..., None], rows, base)
+
+        def __call__(self, inputs, cache=None, input_embeddings=None, **kwargs):
+            x = input_embeddings if input_embeddings is not None else self.embed[inputs % self.vocab]
+            batch = x.shape[0]
+            k_in = x[:, None, :, :]
+            v_in = x[:, None, :, :]
+            if cache is not None:
+                _, v_all = cache[0].update_and_fetch(k_in, v_in)
+                cache[1].cache[0] = x[:, -1:, :]
+                prev_k = cache[2].cache[inkling_cache.KEYS]
+                win_k = (
+                    k_in[:, :, -self.window :, :]
+                    if prev_k is None
+                    else mx.concatenate([prev_k, k_in], axis=2)[:, :, -self.window :, :]
+                )
+                cache[2].cache[inkling_cache.KEYS] = win_k
+                cache[2].cache[inkling_cache.VALUES] = win_k
+                cache[2].cache[inkling_cache.PADDING] = mx.zeros((batch,), dtype=mx.int32)
+                h = x + 0.5 * mx.mean(v_all, axis=2) + 0.5 * mx.mean(win_k, axis=2)
+            else:
+                h = x
+            return h @ self.proj
+
+    model = _MultimodalTinyModel(window=8)
+    tok = _TinyInklingTokenizer()
+    store = InklingSegmentStore(max_bytes=16 * 1024 * 1024, disk_dir=tmp_path)
+    seg, _ = store.build_segment(
+        model, tok, "inkling-test", "docs/ui_rules.md", "Banner must stay green."
+    )
+
+    before_uri = _make_png_data_uri((20, 200, 60), size=(80, 40))
+    after_uri = _make_png_data_uri((220, 20, 20), size=(80, 40))
+    res = store.decide_segments(
+        model,
+        tok,
+        "inkling-test",
+        [seg.segment_id],
+        [PredicateQuestion(type="predicate", name="regressed", instructions="Did the banner turn red?")],
+        trailing_text="Compare before and after screenshots.",
+        images=[before_uri, after_uri],
+    )
+    assert len(res["answers"]) == 1
+    assert model.encoded_grids == [[[1, 1, 2], [1, 1, 2]]]
+    assert res["input_tokens"] > seg.tokens

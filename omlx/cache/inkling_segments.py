@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
 import json
 import os
 import re
@@ -16,6 +18,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+from PIL import Image
 
 from ..api.decisions import (
     ANSWER_PREFIX,
@@ -27,6 +30,7 @@ from ..api.decisions import (
 )
 from ..models.openjev import compose_groups
 from ..patches.inkling2 import cache as inkling_cache
+from ..patches.inkling2.processing import Inkling2ImageProcessor
 
 DEFAULT_SEGMENT_FRAME = "inkling-file-v1"
 CODEC_AFFINE4_G64 = "affine4_g64"
@@ -277,6 +281,82 @@ def _prefill_tokens(inner: Any, token_ids: list[int], cache: list) -> mx.array:
         mx.eval(logits[:, -1:], [c.state for c in cache])
         pos = end
     return logits[:, -1, :]
+
+
+def _prefill_embeds(inner: Any, embeds: mx.array, cache: list) -> None:
+    total = int(embeds.shape[1])
+    pos = 0
+    while pos < total:
+        end = min(total, pos + _PREFILL_STEP)
+        inner(None, cache=cache, input_embeddings=embeds[:, pos:end, :])
+        mx.eval([c.state for c in cache])
+        pos = end
+
+
+def _decode_data_uri_image(uri: str, max_side: int | None = None) -> Image.Image:
+    if not uri.startswith("data:image/") or ";base64," not in uri:
+        raise ValueError("images must be base64 data URLs (data:image/...;base64,...)")
+    raw = base64.b64decode(uri.split(";base64,", 1)[1], validate=True)
+    img = Image.open(io.BytesIO(raw))
+    img.load()
+    if max_side and max(img.size) > max_side:
+        scale = max_side / max(img.size)
+        img = img.resize(
+            (max(1, int(round(img.width * scale))), max(1, int(round(img.height * scale)))),
+            Image.Resampling.BICUBIC,
+        )
+    return img
+
+
+def _special_id(tokenizer: Any, token: str, fallback: int) -> int:
+    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if callable(convert):
+        tid = convert(token)
+        if isinstance(tid, int) and tid >= 0:
+            return tid
+    encoded = tokenizer.encode(token, add_special_tokens=False)
+    return int(encoded[0]) if encoded else fallback
+
+
+def _build_tail_inputs(
+    inner: Any,
+    tokenizer: Any,
+    trailing_text: str,
+    images: list[str] | None,
+    max_image_side: int | None = None,
+) -> tuple[list[int], mx.array | None]:
+    text_ids = (
+        list(tokenizer.encode(f"\n{trailing_text}\n", add_special_tokens=False))
+        if trailing_text
+        else []
+    )
+    if not images:
+        return text_ids, None
+    pil_images = [_decode_data_uri_image(uri, max_side=max_image_side) for uri in images]
+    processed = Inkling2ImageProcessor().preprocess(pil_images)
+    features = inner.encode_image(
+        mx.array(processed["pixel_values"]), mx.array(processed["image_grid_thw"])
+    )
+    counts = [int(r * c) for _, r, c in processed["image_grid_thw"].tolist()]
+
+    image_tok_id = int(getattr(getattr(inner, "args", None), "image_token_id", 200054))
+    end_msg = _special_id(tokenizer, "<|end_message|>", 200010)
+    msg_user = _special_id(tokenizer, "<|message_user|>", 200000)
+    content_img = _special_id(tokenizer, "<|content_image|>", 200005)
+    content_txt = _special_id(tokenizer, "<|content_text|>", 200004)
+
+    # Invariant: wrap each image in Inkling 2's native <|content_image|> message
+    # block and reopen <|content_text|> so question tails continue seamlessly.
+    tail_ids = list(text_ids)
+    for count in counts:
+        tail_ids.extend((end_msg, msg_user, content_img))
+        tail_ids.extend([image_tok_id] * count)
+        tail_ids.append(end_msg)
+    tail_ids.extend((msg_user, content_txt))
+
+    embeds = inner.embed_inputs(mx.array(tail_ids, dtype=mx.int32)[None], features=features)
+    mx.eval(embeds)
+    return tail_ids, embeds
 
 
 def _lm_head_rows(head: Any, ids: mx.array) -> mx.array:
@@ -836,14 +916,14 @@ class InklingSegmentStore:
         questions: list[Any],
         *,
         trailing_text: str = "",
+        images: list[str] | None = None,
+        max_image_side: int | None = None,
         frame: str = DEFAULT_SEGMENT_FRAME,
     ) -> dict[str, Any]:
-        """Score typed decision questions over stitched segments in batched tail passes."""
+        """Score typed decision questions over stitched segments with optional images."""
         inner = _unwrap_inkling(model)
-        trailing_ids = (
-            list(tokenizer.encode(f"\n{trailing_text}\n", add_special_tokens=False))
-            if trailing_text
-            else []
+        trailing_ids, trailing_embeds = _build_tail_inputs(
+            inner, tokenizer, trailing_text, images, max_image_side=max_image_side
         )
         base_cache, reprefill_ids, prefix_tokens, reused_prefix = self.assemble_cache(
             inner,
@@ -853,9 +933,14 @@ class InklingSegmentStore:
             frame=frame,
             trailing_tokens=len(trailing_ids),
         )
-        extra_ids = reprefill_ids + trailing_ids
-        if extra_ids:
-            _prefill_tokens(inner, extra_ids, base_cache)
+        if trailing_embeds is not None:
+            if reprefill_ids:
+                _prefill_tokens(inner, reprefill_ids, base_cache)
+            _prefill_embeds(inner, trailing_embeds, base_cache)
+        else:
+            extra_ids = reprefill_ids + trailing_ids
+            if extra_ids:
+                _prefill_tokens(inner, extra_ids, base_cache)
 
         letter_ids = letter_token_ids(tokenizer)
         full_prefix = prefix_tokens + len(trailing_ids)
