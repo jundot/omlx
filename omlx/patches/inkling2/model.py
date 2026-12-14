@@ -832,7 +832,21 @@ class Inkling2Attention(nn.Module):
 
     def _lora(self, name, x, base):
         sidecar = getattr(self, "lora_" + name, None)
-        return base if sidecar is None else sidecar(x, base)
+        if sidecar is not None:
+            base = sidecar(x, base)
+        alora = getattr(self, "_omlx_alora", None)
+        if alora is not None:
+            pair = alora.get(name)
+            if pair is not None:
+                a, b = pair
+                if a.ndim == 3:
+                    # Invariant: stacked [B, r_max, in] / [B, r_max, out] dispatches
+                    # heterogeneous per-slot adapters in one dense 3D matmul pass.
+                    out = base + mx.matmul(mx.matmul(x, a.swapaxes(-1, -2)), b)
+                else:
+                    out = mx.addmm(base, x @ a.T, b)
+                base = out if out.dtype == base.dtype else out.astype(base.dtype)
+        return base
 
     def project(self, xq, xk, xv, ks, vs, tau):
         """Projections, short convs and clips. Returns head-major q/k/v, the
@@ -1033,9 +1047,12 @@ class Inkling2Attention(nn.Module):
         return mx.concatenate(outs, axis=2)
 
     def output(self, out, gate):
-        if out.shape[2] > _COMPILED_MAX_TOKENS:
-            return _linear(self.o_proj, kernels.output_gate(out, gate))
-        return _linear(self.o_proj, kernels.output_gate_reference(out, gate))
+        gated = (
+            kernels.output_gate(out, gate)
+            if out.shape[2] > _COMPILED_MAX_TOKENS
+            else kernels.output_gate_reference(out, gate)
+        )
+        return self._lora("o_proj", gated, _linear(self.o_proj, gated))
 
 
 def _row_picks(starts: list[int], width: int) -> mx.array | int:
@@ -1300,7 +1317,12 @@ class Inkling2Layer(nn.Module):
         )
         if bank is not None:
             _bf16_loop_weights(self)
-        compiled = length <= _COMPILED_MAX_TOKENS
+        # Invariant: bypass compiled trace while a resident aLoRA is attached so
+        # adapter weights never leak into or read stale base-model graphs.
+        compiled = (
+            length <= _COMPILED_MAX_TOKENS
+            and getattr(self.attn, "_omlx_alora", None) is None
+        )
         if compiled and length > 1 and is_row_exact_armed():
             pre, post = self._pre_exact, self._post_exact
         elif compiled:

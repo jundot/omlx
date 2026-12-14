@@ -146,7 +146,7 @@ def is_adapter_dir(path: Path) -> bool:
     return (path / CONFIG_FILE).is_file()
 
 
-def _read_spec(path: Path) -> _Spec:
+def _read_spec(path: Path, *, allow_alora: bool = False) -> _Spec:
     try:
         config = json.loads((path / CONFIG_FILE).read_text())
     except (OSError, ValueError) as e:
@@ -159,6 +159,8 @@ def _read_spec(path: Path) -> _Spec:
         if peft_type.upper() != "LORA":
             raise AdapterError(f"PEFT type {peft_type} is not supported, only LoRA")
         for key, label in _PEFT_UNSUPPORTED.items():
+            if allow_alora and key == "alora_invocation_tokens":
+                continue
             if config.get(key):
                 raise AdapterError(f"{label} are not supported")
         init = config.get("init_lora_weights")
@@ -440,13 +442,13 @@ def _target(layer: nn.Module, name: str) -> nn.Module:
     return module
 
 
-def fingerprint(path: str | Path) -> str:
+def fingerprint(path: str | Path, *, allow_alora: bool = False) -> str:
     """Hash of the adapter config, the weights header, size and modification time.
 
     It keys the SSD cache, so a replaced weights file gets a new one without
     reading every tensor a second time.
     """
-    spec = _read_spec(Path(path).expanduser())
+    spec = _read_spec(Path(path).expanduser(), allow_alora=allow_alora)
     stat = spec.weights.stat()
     digest = hashlib.blake2b(digest_size=8)
     digest.update(json.dumps(spec.config, sort_keys=True).encode())
@@ -556,3 +558,113 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
     oqh_runtime.release_wrapped(model)
     mx.eval([(entry[3], entry[4]) for entry in plan + sidecars])
     return len(plan) + len(sidecars)
+
+
+_INKLING_ATTN_ALIASES = {
+    "self_attn.q_proj.linear": "q_proj",
+    "self_attn.k_proj.linear": "k_proj",
+    "self_attn.v_proj.linear": "v_proj",
+    "self_attn.o_proj.linear": "o_proj",
+    "self_attn.q_proj": "q_proj",
+    "self_attn.k_proj": "k_proj",
+    "self_attn.v_proj": "v_proj",
+    "self_attn.o_proj": "o_proj",
+    "attn.q_proj": "q_proj",
+    "attn.k_proj": "k_proj",
+    "attn.v_proj": "v_proj",
+    "attn.o_proj": "o_proj",
+    "attn.wq_du": "q_proj",
+    "attn.wk_dv": "k_proj",
+    "attn.wv_dv": "v_proj",
+    "attn.wo": "o_proj",
+}
+
+
+@dataclass(frozen=True)
+class ResidentInklingAdapter:
+    """Unmerged Inkling 2 attention LoRA tensors held resident in unified RAM."""
+
+    path: str
+    fingerprint: str
+    layers: dict[int, dict[str, tuple[mx.array, mx.array]]]
+    ranks: tuple[int, ...]
+    nbytes: int
+
+
+def load_inkling_resident_adapter(
+    model: nn.Module, path: str | Path
+) -> ResidentInklingAdapter:
+    """Load an Inkling 2 attention LoRA into resident tensors without mutating base weights."""
+    folder = Path(path).expanduser()
+    if not folder.is_dir():
+        raise AdapterError(f"LoRA adapter folder not found: {folder}")
+    spec = _read_spec(folder, allow_alora=True)
+    weights = mx.load(str(spec.weights))
+    pairs = _pairs(spec, {key: list(value.shape) for key, value in weights.items()})
+    layers = _decoder_layers(model)
+
+    layer_deltas: dict[int, dict[str, tuple[mx.array, mx.array]]] = {}
+    ranks: set[int] = set()
+    to_eval: list[mx.array] = []
+    nbytes = 0
+    for module_path, pair in pairs.items():
+        index, name = _location(module_path)
+        if index is None:
+            raise AdapterError("resident Inkling aLoRA does not support lm_head targets")
+        if index >= len(layers):
+            raise AdapterError(
+                f"the adapter targets layer {index}; the model has {len(layers)}"
+            )
+        target = _INKLING_ATTN_ALIASES.get(name)
+        if target is None:
+            raise AdapterError(
+                f"resident Inkling aLoRA supports attention QKVO projections only, not {name}"
+            )
+        attn = getattr(layers[index], "attn", None)
+        if not isinstance(attn, Inkling2Attention):
+            raise AdapterError(f"layer {index} does not expose Inkling2Attention")
+        base = (
+            attn.o_proj
+            if target == "o_proj"
+            else (attn.in_proj if attn.sliding else getattr(attn, target))
+        )
+        a, b = weights[pair["a"][0]], weights[pair["b"][0]]
+        if spec.format == "peft":
+            b = b.T
+        else:
+            a = a.T
+        dtype = _activation_dtype(base)
+        dims = _linear_dims(base) or (
+            a.shape[1],
+            _probe_out_dims(base, a.shape[1], dtype),
+        )
+        if target == "q_proj":
+            dims = (dims[0], attn.n_heads * attn.head_dim)
+        elif target in ("k_proj", "v_proj"):
+            dims = (dims[0], attn.dkv)
+        if dims != (a.shape[1], b.shape[1]):
+            raise AdapterError(
+                f"{module_path} is {dims[0]} -> {dims[1]}; the adapter "
+                f"expects {a.shape[1]} -> {b.shape[1]}"
+            )
+        rank = int(a.shape[0])
+        scale = _scale_for(spec, module_path, rank)
+        a = mx.contiguous(a.astype(dtype))
+        b = mx.contiguous((b * scale).astype(dtype))
+        layer_map = layer_deltas.setdefault(index, {})
+        if target in layer_map:
+            raise AdapterError(f"duplicate adapter target layer {index}.{target}")
+        layer_map[target] = (a, b)
+        ranks.add(rank)
+        to_eval.extend((a, b))
+        nbytes += a.nbytes + b.nbytes
+
+    if to_eval:
+        mx.eval(to_eval)
+    return ResidentInklingAdapter(
+        path=str(folder),
+        fingerprint=fingerprint(folder, allow_alora=True),
+        layers=layer_deltas,
+        ranks=tuple(sorted(ranks)),
+        nbytes=nbytes,
+    )

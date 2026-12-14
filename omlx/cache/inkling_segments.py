@@ -9,6 +9,7 @@ import os
 import re
 import threading
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,11 @@ from ..api.decisions import (
     question_options,
     render_question,
 )
+from ..lora_adapters import (
+    ResidentInklingAdapter,
+    fingerprint as adapter_fingerprint,
+    load_inkling_resident_adapter,
+)
 from ..models.openjev import compose_groups
 from ..patches.inkling2 import cache as inkling_cache
 
@@ -40,6 +46,7 @@ _TAIL_BATCH_MEMORY_LIMIT = 2 * 1024**3
 _MIN_STORE_BYTES = 1024**3
 _MAX_AUTO_STORE_BYTES = 16 * 1024**3
 _DEFAULT_MAX_DISK_BYTES = 16 * 1024**3
+_DEFAULT_ADAPTER_BYTES = 2 * 1024**3
 _SENTINEL = "<<OMLX_SEGMENT_BODY>>"
 
 
@@ -277,6 +284,172 @@ def _prefill_tokens(inner: Any, token_ids: list[int], cache: list) -> mx.array:
         mx.eval(logits[:, -1:], [c.state for c in cache])
         pos = end
     return logits[:, -1, :]
+
+
+def _gather_inkling_cache(cache: list, row_indices: list[int]) -> list:
+    idx_arr = mx.array(row_indices, dtype=mx.int32)
+    gathered = []
+    for entry in cache:
+        if hasattr(entry, "keys") and hasattr(entry, "offset"):
+            c = type(entry)()
+            c.keys = (
+                None
+                if entry.keys is None
+                else entry.keys[..., : entry.offset, :][idx_arr]
+            )
+            c.values = (
+                None
+                if entry.values is None
+                else entry.values[..., : entry.offset, :][idx_arr]
+            )
+            c.offset = entry.offset
+            gathered.append(c)
+        else:
+            c = (
+                inkling_cache.ArraysCache(len(entry.cache), window=entry.window)
+                if isinstance(entry, inkling_cache.ArraysCache)
+                else type(entry)(len(entry.cache))
+            )
+            c.cache = [
+                None if arr is None else arr[idx_arr] for arr in entry.cache
+            ]
+            gathered.append(c)
+    return gathered
+
+
+def _stack_adapters_for_slots(
+    slot_adapters: list[ResidentInklingAdapter | None],
+) -> dict[int, dict[str, tuple[mx.array, mx.array]]] | None:
+    if not slot_adapters or all(a is None for a in slot_adapters):
+        return None
+    first = slot_adapters[0]
+    if all(a is first for a in slot_adapters):
+        return first.layers
+    targets: dict[tuple[int, str], tuple[int, int, int, mx.Dtype]] = {}
+    for adapter in slot_adapters:
+        if adapter is None:
+            continue
+        for layer_idx, deltas in adapter.layers.items():
+            for name, (a, b) in deltas.items():
+                key = (layer_idx, name)
+                rank, in_d = int(a.shape[0]), int(a.shape[1])
+                out_d = int(b.shape[1])
+                prev = targets.get(key)
+                if prev is None or rank > prev[0]:
+                    targets[key] = (rank, in_d, out_d, a.dtype)
+    stacked: dict[int, dict[str, tuple[mx.array, mx.array]]] = {}
+    for (layer_idx, name), (r_max, in_d, out_d, dtype) in targets.items():
+        a_slots: list[mx.array] = []
+        b_slots: list[mx.array] = []
+        for adapter in slot_adapters:
+            pair = (
+                None
+                if adapter is None
+                else adapter.layers.get(layer_idx, {}).get(name)
+            )
+            if pair is None:
+                a_slots.append(mx.zeros((r_max, in_d), dtype=dtype))
+                b_slots.append(mx.zeros((r_max, out_d), dtype=dtype))
+            else:
+                a, b = pair
+                pad = r_max - int(a.shape[0])
+                if pad > 0:
+                    a = mx.pad(a, [(0, pad), (0, 0)])
+                    b = mx.pad(b, [(0, pad), (0, 0)])
+                a_slots.append(a)
+                b_slots.append(b)
+        stacked.setdefault(layer_idx, {})[name] = (
+            mx.stack(a_slots, axis=0),
+            mx.stack(b_slots, axis=0),
+        )
+    return stacked
+
+
+def _prefill_tokens_batched(inner: Any, token_ids: list[int], cache: list, batch_size: int) -> None:
+    arr = mx.broadcast_to(mx.array(token_ids, dtype=mx.int32)[None], (batch_size, len(token_ids)))
+    pos = 0
+    while pos < len(token_ids):
+        end = min(len(token_ids), pos + _PREFILL_STEP)
+        inner(arr[:, pos:end], cache=cache)
+        mx.eval([c.state for c in cache])
+        pos = end
+
+
+@contextmanager
+def active_inkling_adapter(
+    inner: Any,
+    adapter: ResidentInklingAdapter | dict[int, dict[str, tuple[mx.array, mx.array]]] | None,
+):
+    """Temporarily activate an unmerged resident or stacked 3D aLoRA on Inkling 2 attention layers."""
+    if adapter is None:
+        yield
+        return
+    layer_map = adapter.layers if hasattr(adapter, "layers") else adapter
+    if not layer_map:
+        yield
+        return
+    layers = inner.model.layers
+    touched = []
+    try:
+        for idx, deltas in layer_map.items():
+            attn = layers[idx].attn
+            object.__setattr__(attn, "_omlx_alora", deltas)
+            touched.append(attn)
+        yield
+    finally:
+        for attn in touched:
+            object.__setattr__(attn, "_omlx_alora", None)
+
+
+class InklingAdapterRegistry:
+    """Thread-safe LRU cache of resident unmerged Inkling 2 aLoRA adapters."""
+
+    def __init__(self, max_bytes: int = _DEFAULT_ADAPTER_BYTES):
+        self.max_bytes = max(0, int(max_bytes))
+        self.nbytes = 0
+        self._entries: OrderedDict[tuple[str, str], ResidentInklingAdapter] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(
+        self, model: Any, model_key: str, adapter_name: str, path: str | Path
+    ) -> ResidentInklingAdapter:
+        """Return a resident adapter, hot-reloading from disk whenever its fingerprint changes."""
+        fp = adapter_fingerprint(path, allow_alora=True)
+        key = (model_key, adapter_name)
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None and cached.fingerprint == fp:
+                self._entries.move_to_end(key)
+                return cached
+        inner = _unwrap_inkling(model)
+        loaded = load_inkling_resident_adapter(inner, path)
+        with self._lock:
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self.nbytes -= old.nbytes
+            if loaded.nbytes <= self.max_bytes:
+                while self._entries and self.nbytes + loaded.nbytes > self.max_bytes:
+                    _, evicted = self._entries.popitem(last=False)
+                    self.nbytes -= evicted.nbytes
+                self._entries[key] = loaded
+                self.nbytes += loaded.nbytes
+        return loaded
+
+    def list_entries(self) -> list[dict[str, Any]]:
+        """Describe resident adapters currently loaded in unified RAM."""
+        with self._lock:
+            return [
+                {
+                    "model": model_key,
+                    "name": name,
+                    "path": adapter.path,
+                    "fingerprint": adapter.fingerprint,
+                    "ranks": list(adapter.ranks),
+                    "layers": sorted(adapter.layers),
+                    "nbytes": adapter.nbytes,
+                }
+                for (model_key, name), adapter in self._entries.items()
+            ]
 
 
 def _lm_head_rows(head: Any, ids: mx.array) -> mx.array:
@@ -836,86 +1009,242 @@ class InklingSegmentStore:
         questions: list[Any],
         *,
         trailing_text: str = "",
+        adapters: dict[str | None, ResidentInklingAdapter | None] | None = None,
+        question_adapters: list[str | None] | None = None,
         frame: str = DEFAULT_SEGMENT_FRAME,
     ) -> dict[str, Any]:
-        """Score typed decision questions over stitched segments in batched tail passes."""
+        """Score typed decision questions over stitched segments with optional suffix aLoRA."""
         inner = _unwrap_inkling(model)
-        trailing_ids = (
+        tail_ids = (
             list(tokenizer.encode(f"\n{trailing_text}\n", add_special_tokens=False))
             if trailing_text
             else []
         )
-        base_cache, reprefill_ids, prefix_tokens, reused_prefix = self.assemble_cache(
-            inner,
-            tokenizer,
-            model_key,
-            segment_ids,
-            frame=frame,
-            trailing_tokens=len(trailing_ids),
-        )
-        extra_ids = reprefill_ids + trailing_ids
-        if extra_ids:
-            _prefill_tokens(inner, extra_ids, base_cache)
+        # Invariant: mounted segments, KVLink separators, and sliding-window
+        # reprefill always run under unadapted base weights W_0 (delta_W = 0).
+        if segment_ids:
+            mounted_cache, reprefill_ids, prefix_tokens, reused_prefix = (
+                self.assemble_cache(
+                    inner,
+                    tokenizer,
+                    model_key,
+                    segment_ids,
+                    frame=frame,
+                    trailing_tokens=len(tail_ids),
+                )
+            )
+            if reprefill_ids:
+                _prefill_tokens(inner, reprefill_ids, mounted_cache)
+        else:
+            sink_len, sink_cache = self._get_or_build_sink(
+                inner, tokenizer, model_key, frame
+            )
+            mounted_cache = clone_inkling_cache(sink_cache)
+            prefix_tokens = sink_len
+            reused_prefix = sink_len
 
         letter_ids = letter_token_ids(tokenizer)
-        full_prefix = prefix_tokens + len(trailing_ids)
+        full_prefix = prefix_tokens + len(tail_ids)
+        q_adapters = (
+            list(question_adapters)
+            if question_adapters is not None
+            else [None] * len(questions)
+        )
+        grouped: OrderedDict[str | None, list[int]] = OrderedDict()
+        for q_idx, adapter_key in enumerate(q_adapters):
+            grouped.setdefault(adapter_key, []).append(q_idx)
 
-        plan_items = []
-        first_tails: list[list[int]] = []
-        first_counts: list[int] = []
-        for question in questions:
-            instructions, options = question_options(question)
-            groups = option_groups(len(options))
-            for group in groups:
-                q_text = render_question(instructions, [options[i] for i in group])
-                first_tails.append(_question_tail_ids(tokenizer, q_text))
-                first_counts.append(len(group))
-            plan_items.append((question, instructions, options, groups))
-
-        first_probs = self._score_tails(
-            inner, base_cache, first_tails, first_counts, letter_ids
+        max_batch = min(
+            _MAX_TAIL_BATCH,
+            max(1, _TAIL_BATCH_MEMORY_LIMIT // max(1, _cache_nbytes(mounted_cache))),
+        )
+        group_keys = list(grouped)
+        group_of_key = {key: i for i, key in enumerate(group_keys)}
+        group_adapter_objs = [
+            None if adapters is None else adapters.get(key) for key in group_keys
+        ]
+        # Invariant: when distinct adapters fit in one memory-bounded batch,
+        # stack their LoRA weights as 3D [B, r_max, dim] so all adapters + base
+        # slots run in a single dense batched forward pass over shared cartridges.
+        use_stacked = (
+            len(group_keys) > 1
+            and len(group_keys) <= max_batch
+            and all(
+                a is None or isinstance(a, ResidentInklingAdapter)
+                for a in group_adapter_objs
+            )
         )
 
-        answers = []
-        total_input_tokens = sum(full_prefix + len(t) for t in first_tails)
-        total_readouts = len(first_tails)
-        offset = 0
-        for question, instructions, options, groups in plan_items:
-            num_groups = len(groups)
-            parts = first_probs[offset : offset + num_groups]
-            offset += num_groups
-            if any(p is None for p in parts):
-                probs = None
-            elif num_groups == 1:
-                probs = parts[0]
+        if use_stacked:
+            if tail_ids:
+                stem_cache = clone_inkling_cache(mounted_cache, batch_size=len(group_keys))
+                stacked_stem = _stack_adapters_for_slots(group_adapter_objs)
+                with active_inkling_adapter(inner, stacked_stem):
+                    _prefill_tokens_batched(inner, tail_ids, stem_cache, len(group_keys))
             else:
-                winners = [
-                    options[group[int(np.argmax(p))]]
-                    for group, p in zip(groups, parts, strict=True)
-                ]
-                final_tail = _question_tail_ids(
-                    tokenizer, render_question(instructions, winners)
-                )
-                (final_probs,) = self._score_tails(
-                    inner, base_cache, [final_tail], [len(winners)], letter_ids
-                )
-                total_input_tokens += full_prefix + len(final_tail)
-                total_readouts += 1
-                probs = (
-                    None
-                    if final_probs is None
-                    else compose_groups(parts, final_probs)
-                )
-            answers.append(
-                {"type": "refusal", "name": question.name}
-                if probs is None
-                else build_answer(question, probs)
+                stem_cache = mounted_cache
+
+            plan_items = []
+            first_tails: list[list[int]] = []
+            first_counts: list[int] = []
+            first_slot_groups: list[int] = []
+            first_slot_adapters: list[ResidentInklingAdapter | None] = []
+            for q_idx, question in enumerate(questions):
+                instructions, options = question_options(question)
+                groups = option_groups(len(options))
+                g_idx = group_of_key[q_adapters[q_idx]]
+                a_obj = group_adapter_objs[g_idx]
+                for group in groups:
+                    subset = [options[i] for i in group]
+                    first_tails.append(
+                        _question_tail_ids(
+                            tokenizer, render_question(instructions, subset)
+                        )
+                    )
+                    first_counts.append(len(subset))
+                    first_slot_groups.append(g_idx if tail_ids else 0)
+                    first_slot_adapters.append(a_obj)
+                plan_items.append((q_idx, question, instructions, options, groups, g_idx, a_obj))
+
+            first_probs = self._score_tails(
+                inner,
+                stem_cache,
+                first_tails,
+                first_counts,
+                letter_ids,
+                slot_cache_rows=first_slot_groups,
+                slot_adapters=first_slot_adapters,
             )
+            answers: list[dict[str, Any] | None] = [None] * len(questions)
+            total_input_tokens = sum(full_prefix + len(t) for t in first_tails)
+            group_readouts = [0] * len(group_keys)
+            for g_idx in first_slot_groups:
+                group_readouts[g_idx if tail_ids else 0] += 1
+
+            offset = 0
+            for q_idx, question, instructions, options, groups, g_idx, a_obj in plan_items:
+                num_groups = len(groups)
+                parts = first_probs[offset : offset + num_groups]
+                offset += num_groups
+                if any(p is None for p in parts):
+                    probs = None
+                elif num_groups == 1:
+                    probs = parts[0]
+                else:
+                    winners = [
+                        options[group[int(np.argmax(p))]]
+                        for group, p in zip(groups, parts, strict=True)
+                    ]
+                    final_tail = _question_tail_ids(
+                        tokenizer, render_question(instructions, winners)
+                    )
+                    (final_probs,) = self._score_tails(
+                        inner,
+                        stem_cache,
+                        [final_tail],
+                        [len(winners)],
+                        letter_ids,
+                        slot_cache_rows=[g_idx if tail_ids else 0],
+                        slot_adapters=[a_obj],
+                    )
+                    total_input_tokens += full_prefix + len(final_tail)
+                    group_readouts[g_idx] += 1
+                    probs = (
+                        None
+                        if final_probs is None
+                        else compose_groups(parts, final_probs)
+                    )
+                answers[q_idx] = (
+                    {"type": "refusal", "name": question.name}
+                    if probs is None
+                    else build_answer(question, probs)
+                )
+
+            total_cached_tokens = reused_prefix + (len(group_keys) - 1) * prefix_tokens
+            total_cached_tokens += sum(max(0, r - 1) for r in group_readouts) * full_prefix
+            return {
+                "answers": answers,
+                "input_tokens": total_input_tokens,
+                "cached_tokens": total_cached_tokens,
+            }
+
+        answers = [None] * len(questions)
+        total_input_tokens = 0
+        total_cached_tokens = reused_prefix
+        multi_group = len(grouped) > 1
+
+        for group_idx, (adapter_key, q_indices) in enumerate(grouped.items()):
+            group_cache = (
+                clone_inkling_cache(mounted_cache) if multi_group else mounted_cache
+            )
+            adapter_obj = None if adapters is None else adapters.get(adapter_key)
+            with active_inkling_adapter(inner, adapter_obj):
+                if tail_ids:
+                    _prefill_tokens(inner, tail_ids, group_cache)
+
+                plan_items = []
+                first_tails = []
+                first_counts = []
+                for q_idx in q_indices:
+                    question = questions[q_idx]
+                    instructions, options = question_options(question)
+                    groups = option_groups(len(options))
+                    for group in groups:
+                        subset = [options[i] for i in group]
+                        first_tails.append(
+                            _question_tail_ids(
+                                tokenizer, render_question(instructions, subset)
+                            )
+                        )
+                        first_counts.append(len(subset))
+                    plan_items.append((q_idx, question, instructions, options, groups))
+
+                first_probs = self._score_tails(
+                    inner, group_cache, first_tails, first_counts, letter_ids
+                )
+                group_readouts = len(first_tails)
+                total_input_tokens += sum(full_prefix + len(t) for t in first_tails)
+
+                offset = 0
+                for q_idx, question, instructions, options, groups in plan_items:
+                    num_groups = len(groups)
+                    parts = first_probs[offset : offset + num_groups]
+                    offset += num_groups
+                    if any(p is None for p in parts):
+                        probs = None
+                    elif num_groups == 1:
+                        probs = parts[0]
+                    else:
+                        winners = [
+                            options[group[int(np.argmax(p))]]
+                            for group, p in zip(groups, parts, strict=True)
+                        ]
+                        final_tail = _question_tail_ids(
+                            tokenizer, render_question(instructions, winners)
+                        )
+                        (final_probs,) = self._score_tails(
+                            inner, group_cache, [final_tail], [len(winners)], letter_ids
+                        )
+                        total_input_tokens += full_prefix + len(final_tail)
+                        group_readouts += 1
+                        probs = (
+                            None
+                            if final_probs is None
+                            else compose_groups(parts, final_probs)
+                        )
+                    answers[q_idx] = (
+                        {"type": "refusal", "name": question.name}
+                        if probs is None
+                        else build_answer(question, probs)
+                    )
+            if group_idx > 0:
+                total_cached_tokens += prefix_tokens
+            total_cached_tokens += max(0, group_readouts - 1) * full_prefix
 
         return {
             "answers": answers,
             "input_tokens": total_input_tokens,
-            "cached_tokens": reused_prefix + max(0, total_readouts - 1) * full_prefix,
+            "cached_tokens": total_cached_tokens,
         }
 
     def _score_tails(
@@ -925,11 +1254,18 @@ class InklingSegmentStore:
         tails: list[list[int]],
         counts: list[int],
         letter_ids: list[list[int]],
+        *,
+        slot_cache_rows: list[int] | None = None,
+        slot_adapters: list[ResidentInklingAdapter | None] | None = None,
     ) -> list[list[float] | None]:
         order = sorted(range(len(tails)), key=lambda i: len(tails[i]))
+        row_bytes = max(1, _cache_nbytes(base_cache))
+        if slot_cache_rows is not None:
+            n_rows = max(1, len(set(slot_cache_rows)))
+            row_bytes = max(1, row_bytes // n_rows)
         max_batch = min(
             _MAX_TAIL_BATCH,
-            max(1, _TAIL_BATCH_MEMORY_LIMIT // max(1, _cache_nbytes(base_cache))),
+            max(1, _TAIL_BATCH_MEMORY_LIMIT // row_bytes),
         )
         max_count = max(counts)
         flat_list = [t for ids in letter_ids[:max_count] for t in ids]
@@ -943,10 +1279,22 @@ class InklingSegmentStore:
         for start in range(0, len(order), max_batch):
             indices = order[start : start + max_batch]
             batch_tails = [tails[i] for i in indices]
-            work_cache = clone_inkling_cache(base_cache, batch_size=len(batch_tails))
-            option_logits = _prefill_batched_option_logits(
-                inner, batch_tails, work_cache, option_ids
-            )
+            if slot_cache_rows is not None:
+                work_cache = _gather_inkling_cache(
+                    base_cache, [slot_cache_rows[i] for i in indices]
+                )
+            else:
+                work_cache = clone_inkling_cache(base_cache, batch_size=len(batch_tails))
+            if slot_adapters is not None:
+                stacked = _stack_adapters_for_slots([slot_adapters[i] for i in indices])
+                with active_inkling_adapter(inner, stacked):
+                    option_logits = _prefill_batched_option_logits(
+                        inner, batch_tails, work_cache, option_ids
+                    )
+            else:
+                option_logits = _prefill_batched_option_logits(
+                    inner, batch_tails, work_cache, option_ids
+                )
             table = np.asarray(option_logits.tolist(), dtype=np.float64)
             for row, idx in enumerate(indices):
                 count = counts[idx]

@@ -193,10 +193,12 @@ from .api.decisions_models import DecisionRequest
 from .api.systemone_models import SegmentCreateRequest, SystemOneRequest
 from .cache.inkling_segments import (
     DEFAULT_SEGMENT_FRAME,
+    InklingAdapterRegistry,
     InklingSegmentStore,
     SegmentMissingError,
     is_inkling_model,
 )
+from .lora_adapters import AdapterError
 from .engine_core import get_mlx_executor
 from .api.thinking import (
     ThinkingParser,
@@ -345,6 +347,7 @@ class ServerState:
     gpu_power_limiter: Optional[gpu_power.GpuPowerLimiter] = None
     responses_store: ResponseStore = field(default_factory=ResponseStore)
     inkling_segment_store: Optional[InklingSegmentStore] = None
+    inkling_adapter_registry: Optional[InklingAdapterRegistry] = None
     oq_manager: Optional[object] = None  # OQManager
     hf_uploader: Optional[object] = None  # HFUploader
     # False while the startup pinned-model preload is still running.
@@ -388,6 +391,37 @@ def get_inkling_segment_store() -> InklingSegmentStore:
             max_bytes=max_bytes, disk_dir=disk_dir, max_disk_bytes=max_disk_bytes
         )
     return _server_state.inkling_segment_store
+
+
+def get_inkling_adapter_registry() -> InklingAdapterRegistry:
+    if _server_state.inkling_adapter_registry is None:
+        _server_state.inkling_adapter_registry = InklingAdapterRegistry()
+    return _server_state.inkling_adapter_registry
+
+
+def _resolve_inkling_adapters(names: set[str]) -> dict[str, Path]:
+    if not names:
+        return {}
+    pool = get_engine_pool()
+    discovered = pool.lora_adapters()
+    if any(name not in discovered for name in names):
+        pool.discover_models()
+        discovered = pool.lora_adapters()
+    missing = sorted(name for name in names if name not in discovered)
+    if missing:
+        raise HTTPException(
+            status_code=404,
+            detail=f"LoRA adapter not found: {', '.join(missing)}",
+        )
+    return {name: Path(discovered[name]) for name in names}
+
+
+def _requested_systemone_adapters(request: SystemOneRequest) -> tuple[list[str | None], set[str]]:
+    per_question = [
+        q.adapter if q.adapter is not None else request.adapter
+        for q in request.questions.values()
+    ]
+    return per_question, {name for name in per_question if name is not None}
 
 
 def _is_segment_state(state: object) -> bool:
@@ -4579,8 +4613,14 @@ async def create_systemone(
     # The lease keeps the model loaded from encode() to the response.
     lease = _LLMEngineLease()
     reads_text = any(question.type == "text" for question in request.questions.values())
+    question_adapters, adapter_names = _requested_systemone_adapters(request)
     try:
         if _is_decision_model(request.model):
+            if adapter_names:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Dynamic aLoRA adapters on /v1/systemone require an Inkling 2 model.",
+                )
             engine = await get_decision_engine(request.model, lease)
             if reads_text and engine.kind != "d1":
                 raise HTTPException(400, detail="Text questions require a d1 model.")
@@ -4610,9 +4650,13 @@ async def create_systemone(
                 decision_request = decisions_request(request)
             except DecisionsRequestError as e:
                 raise HTTPException(status_code=400, detail=str(e)) from e
-            if _is_segment_state(request.state):
+            if _is_segment_state(request.state) or adapter_names:
                 _decide = await _inkling_segment_decisions(
-                    request, decision_request, lease
+                    request,
+                    decision_request,
+                    lease,
+                    question_adapters=question_adapters,
+                    adapter_names=adapter_names,
                 )
             else:
                 # System One has no refusal answer.
@@ -4713,39 +4757,61 @@ async def _inkling_segment_decisions(
     request: SystemOneRequest,
     decision_request: DecisionRequest,
     lease: _LLMEngineLease,
+    *,
+    question_adapters: list[str | None] | None = None,
+    adapter_names: set[str] | None = None,
 ):
     engine = await get_engine_for_model(request.model, lease=lease)
     model = _require_inkling_model(
-        engine, "Mounted segments require an Inkling 2 model."
+        engine, "Mounted segments and dynamic aLoRA adapters require an Inkling 2 model."
     )
     model_key = _serving_model_id(lease, request.model)
-    segment_ids = [str(s) for s in request.state["segments"]]
-    if not segment_ids:
-        raise HTTPException(status_code=400, detail="segments must not be empty")
-    trailing_text = str(request.state.get("text") or "")
-    frame = str(request.state.get("frame") or DEFAULT_SEGMENT_FRAME)
+    has_segments = _is_segment_state(request.state)
+    if has_segments:
+        segment_ids = [str(s) for s in request.state["segments"]]
+        if not segment_ids:
+            raise HTTPException(status_code=400, detail="segments must not be empty")
+        trailing_text = str(request.state.get("text") or "")
+        frame = str(request.state.get("frame") or DEFAULT_SEGMENT_FRAME)
+    else:
+        segment_ids = []
+        trailing_text = (
+            request.state
+            if isinstance(request.state, str)
+            else json.dumps(request.state, ensure_ascii=False)
+        )
+        frame = DEFAULT_SEGMENT_FRAME
     store = get_inkling_segment_store()
-    missing = store.missing_segments(model_key, segment_ids, frame)
-    if missing:
-        raise SegmentMissingError(missing)
+    if segment_ids:
+        missing = store.missing_segments(model_key, segment_ids, frame)
+        if missing:
+            raise SegmentMissingError(missing)
+    adapter_paths = _resolve_inkling_adapters(adapter_names or set())
+    registry = get_inkling_adapter_registry()
 
     async def _decide():
         start_time = time.perf_counter()
         loop = asyncio.get_running_loop()
-        try:
-            result = await loop.run_in_executor(
-                get_mlx_executor(),
-                lambda: store.decide_segments(
-                    model,
-                    engine.tokenizer,
-                    model_key,
-                    segment_ids,
-                    decision_request.questions,
-                    trailing_text=trailing_text,
-                    frame=frame,
-                ),
+
+        def _run():
+            resolved = {
+                name: registry.get(model, model_key, name, path)
+                for name, path in adapter_paths.items()
+            }
+            return store.decide_segments(
+                model,
+                engine.tokenizer,
+                model_key,
+                segment_ids,
+                decision_request.questions,
+                trailing_text=trailing_text,
+                adapters=resolved or None,
+                question_adapters=question_adapters,
+                frame=frame,
             )
-        except (DecisionsRequestError, ValueError) as e:
+        try:
+            result = await loop.run_in_executor(get_mlx_executor(), _run)
+        except (AdapterError, DecisionsRequestError, ValueError) as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         return (
             systemone_answers(request, result["answers"]),
@@ -4755,6 +4821,20 @@ async def _inkling_segment_decisions(
         )
 
     return _decide
+
+
+@app.get("/v1/adapters")
+async def list_resident_adapters(_: bool = Depends(verify_inference_api_key)):
+    """List discovered LoRA adapters and currently resident Inkling aLoRA entries."""
+    pool = get_engine_pool()
+    pool.discover_models()
+    return {
+        "discovered": [
+            {"name": name, "path": path}
+            for name, path in sorted(pool.lora_adapters().items())
+        ],
+        "resident": get_inkling_adapter_registry().list_entries(),
+    }
 
 
 def _is_decision_model(model: str) -> bool:

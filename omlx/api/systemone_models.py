@@ -28,6 +28,9 @@ class SystemOneQuestion(BaseModel):
     """choice: option -> description or null. score: ordered level
     descriptions. noul: optional {"true": ..., "false": ...} descriptions."""
 
+    adapter: str | None = None
+    """Optional resident aLoRA adapter name for this question (overrides request.adapter)."""
+
 
 class SystemOneRequest(BaseModel):
     """Request for ``POST /v1/systemone``."""
@@ -49,6 +52,9 @@ class SystemOneRequest(BaseModel):
 
     truncate: bool = True
     """Clef only: cut the state to fit the context instead of returning 413."""
+
+    adapter: str | None = None
+    """Optional resident aLoRA adapter name activated on tail and question tokens."""
 
     @field_validator("state")
     @classmethod

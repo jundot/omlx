@@ -3,8 +3,11 @@
 
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
+import numpy as np
 import pytest
 
 mx = pytest.importorskip("mlx.core")
@@ -21,15 +24,20 @@ from omlx.api.decisions_models import (  # noqa: E402
 )
 from omlx.cache.inkling_segments import (  # noqa: E402
     CODEC_AFFINE4_G64,
+    InklingAdapterRegistry,
     InklingSegmentStore,
     SegmentMissingError,
     _prefill_batched_option_logits,
     _question_tail_ids,
     _sink_prefix_ids,
+    _stack_adapters_for_slots,
+    active_inkling_adapter,
     is_inkling_model,
 )
 from omlx.engine.base import BaseEngine  # noqa: E402
+from omlx.lora_adapters import AdapterError, load_inkling_resident_adapter  # noqa: E402
 from omlx.patches.inkling2 import cache as inkling_cache  # noqa: E402
+from omlx.patches.inkling2.model import Inkling2Attention, Inkling2TextModel, TextArgs  # noqa: E402
 
 
 class _TinyInklingTokenizer:
@@ -574,3 +582,375 @@ def test_base_model_plain_text_fallback_without_chat_template():
         [PredicateQuestion(type="predicate", name="ok", instructions="Compiles?")],
     )
     assert res["answers"][0]["type"] == "predicate"
+def _tiny_inkling_attn_model():
+    text_args = TextArgs(
+        hidden_size=32,
+        num_hidden_layers=2,
+        vocab_size=256,
+        unpadded_vocab_size=256,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        swa_num_attention_heads=2,
+        swa_num_key_value_heads=1,
+        swa_head_dim=16,
+        sliding_window_size=8,
+        d_rel=4,
+        rel_extent=8,
+        local_layer_ids=[0],
+        sconv_kernel_size=2,
+        n_layers_per_attn_res_block=2,
+        n_routed_experts=2,
+        num_experts_per_tok=1,
+        intermediate_size=16,
+    )
+    layers = [
+        SimpleNamespace(attn=Inkling2Attention(text_args, 0)),
+        SimpleNamespace(attn=Inkling2Attention(text_args, 1)),
+    ]
+    return SimpleNamespace(layers=layers, model=SimpleNamespace(layers=layers))
+
+
+def _write_peft_inkling_adapter(
+    folder: Path,
+    *,
+    swa_rank: int = 2,
+    global_rank: int = 4,
+    fill: float = 0.25,
+    alora: bool = True,
+) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "peft_type": "LORA",
+        "r": swa_rank,
+        "lora_alpha": swa_rank * 2,
+        "alpha_pattern": {"layers\\.1\\..*": global_rank * 2},
+        "bias": "none",
+    }
+    if alora:
+        cfg["alora_invocation_tokens"] = [1, 2, 3]
+    (folder / "adapter_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    tensors = {}
+    for layer_idx, rank in ((0, swa_rank), (1, global_rank)):
+        for name, in_d, out_d in (
+            ("q_proj", 32, 32),
+            ("k_proj", 32, 16),
+            ("v_proj", 32, 16),
+            ("o_proj", 32, 32),
+        ):
+            base = f"base_model.model.model.layers.{layer_idx}.self_attn.{name}.linear"
+            tensors[f"{base}.lora_A.weight"] = mx.full((rank, in_d), fill, dtype=mx.bfloat16)
+            tensors[f"{base}.lora_B.weight"] = mx.full((out_d, rank), fill, dtype=mx.bfloat16)
+    mx.save_safetensors(str(folder / "adapter_model.safetensors"), tensors)
+    return folder
+
+
+def test_resident_inkling_alora_load_hot_reload_and_unmerged_base(tmp_path):
+    model = _tiny_inkling_attn_model()
+    adapter_dir = _write_peft_inkling_adapter(tmp_path / "rust-v1", fill=0.25)
+
+    in_proj_before = np.asarray(model.layers[0].attn.in_proj.weight.tolist())
+    o_proj_before = np.asarray(model.layers[1].attn.o_proj.weight.tolist())
+
+    registry = InklingAdapterRegistry(max_bytes=16 * 1024 * 1024)
+    a1 = registry.get(model, "inkling-test", "rust-v1", adapter_dir)
+    assert a1.ranks == (2, 4)
+    assert sorted(a1.layers) == [0, 1]
+    assert set(a1.layers[0]) == {"q_proj", "k_proj", "v_proj", "o_proj"}
+
+    assert np.array_equal(in_proj_before, np.asarray(model.layers[0].attn.in_proj.weight.tolist()))
+    assert np.array_equal(o_proj_before, np.asarray(model.layers[1].attn.o_proj.weight.tolist()))
+
+    x = mx.ones((2, 3, 32), dtype=mx.bfloat16)
+    base_q = mx.zeros((2, 3, 32), dtype=mx.bfloat16)
+    assert float(mx.max(mx.abs(model.layers[1].attn._lora("q_proj", x, base_q))).item()) == 0.0
+    with active_inkling_adapter(model, a1):
+        assert float(mx.max(mx.abs(model.layers[1].attn._lora("q_proj", x, base_q))).item()) > 0.0
+    assert float(mx.max(mx.abs(model.layers[1].attn._lora("q_proj", x, base_q))).item()) == 0.0
+
+    _write_peft_inkling_adapter(tmp_path / "rust-v1", fill=0.5)
+    a2 = registry.get(model, "inkling-test", "rust-v1", adapter_dir)
+    assert a2.fingerprint != a1.fingerprint
+    assert len(registry.list_entries()) == 1
+
+    bad_dir = tmp_path / "bad-moe"
+    bad_dir.mkdir()
+    (bad_dir / "adapter_config.json").write_text(
+        json.dumps({"peft_type": "LORA", "r": 2, "lora_alpha": 4, "bias": "none"}),
+        encoding="utf-8",
+    )
+    mx.save_safetensors(
+        str(bad_dir / "adapter_model.safetensors"),
+        {
+            "model.layers.0.mlp.gate.lora_A.weight": mx.ones((2, 32), dtype=mx.bfloat16),
+            "model.layers.0.mlp.gate.lora_B.weight": mx.ones((32, 2), dtype=mx.bfloat16),
+        },
+    )
+    with pytest.raises(AdapterError):
+        load_inkling_resident_adapter(model, bad_dir)
+
+
+def test_decide_segments_suffix_alora_and_domain_grouping(tmp_path):
+    class _AloraMultimodalTinyModel(_TinyInklingModel):
+        def __init__(self, vocab: int = 128, head_dim: int = 64, window: int = 8):
+            super().__init__(vocab=vocab, head_dim=head_dim, window=window)
+            self.args = SimpleNamespace(
+                text=SimpleNamespace(sliding_window_size=window),
+                image_token_id=127,
+            )
+            self.model.layers = [SimpleNamespace(attn=SimpleNamespace())]
+            self.encoded_image_calls = 0
+            self.batch_calls: list[tuple[int, Any]] = []
+
+        def encode_image(self, pixel_values: mx.array, image_grid_thw) -> mx.array:
+            self.encoded_image_calls += 1
+            mean_rgb = float(mx.mean(pixel_values).item())
+            return mx.full((pixel_values.shape[0], self.head_dim), mean_rgb, dtype=mx.bfloat16)
+
+        def embed_inputs(self, inputs, pixel_values=None, image_grid_thw=None, features=None):
+            base = self.embed[inputs % self.vocab]
+            if features is None:
+                return base
+            mask = inputs == self.args.image_token_id
+            rows = mx.cumsum(mask.flatten()).reshape(mask.shape) - 1
+            rows = features[mx.maximum(rows, 0)].astype(base.dtype)
+            return mx.where(mask[..., None], rows, base)
+
+        def __call__(self, inputs, cache=None, input_embeddings=None, **kwargs):
+            alora = getattr(self.model.layers[0].attn, "_omlx_alora", None)
+            x = input_embeddings if input_embeddings is not None else self.embed[inputs % self.vocab]
+            batch, length, _ = x.shape
+            tag = None if alora is None else float(alora["q_proj"][1][0, 0].item())
+            self.batch_calls.append((batch, tag))
+            if alora is not None:
+                x = x + tag
+            k_in = x[:, None, :, :]
+            v_in = x[:, None, :, :]
+            if cache is not None:
+                _, v_all = cache[0].update_and_fetch(k_in, v_in)
+                cache[1].cache[0] = x[:, -1:, :]
+                prev_k = cache[2].cache[inkling_cache.KEYS]
+                win_k = (
+                    k_in[:, :, -self.window :, :]
+                    if prev_k is None
+                    else mx.concatenate([prev_k, k_in], axis=2)[:, :, -self.window :, :]
+                )
+                cache[2].cache[inkling_cache.KEYS] = win_k
+                cache[2].cache[inkling_cache.VALUES] = win_k
+                cache[2].cache[inkling_cache.PADDING] = mx.zeros((batch,), dtype=mx.int32)
+                h = x + 0.5 * mx.mean(v_all, axis=2) + 0.5 * mx.mean(win_k, axis=2)
+            else:
+                h = x
+            return h @ self.proj
+
+    model = _AloraMultimodalTinyModel(window=8)
+    tok = _TinyInklingTokenizer()
+    store = InklingSegmentStore(max_bytes=16 * 1024 * 1024, disk_dir=tmp_path)
+    seg, _ = store.build_segment(
+        model, tok, "inkling-test", "src/ui.tsx", "export const Banner = () => <div/>;"
+    )
+
+    a1 = SimpleNamespace(layers={0: {"q_proj": (mx.ones((1, 1)), mx.full((1, 1), 0.7))}})
+    a2 = SimpleNamespace(layers={0: {"q_proj": (mx.ones((1, 1)), mx.full((1, 1), -0.7))}})
+    questions = [
+        PredicateQuestion(type="predicate", name="q1", instructions="Passes rust check?"),
+        PredicateQuestion(type="predicate", name="q2", instructions="Looks clean?"),
+        PredicateQuestion(type="predicate", name="q3", instructions="No missing imports?"),
+        PredicateQuestion(type="predicate", name="q4", instructions="Base check?"),
+    ]
+    model.batch_calls.clear()
+    res = store.decide_segments(
+        model,
+        tok,
+        "inkling-test",
+        [seg.segment_id],
+        questions,
+        trailing_text="diff: updated Banner",
+        adapters={"rust": a1, "taste": a2},
+        question_adapters=["rust", "taste", "rust", None],
+    )
+    assert [a["name"] for a in res["answers"]] == ["q1", "q2", "q3", "q4"]
+    assert getattr(model.model.layers[0].attn, "_omlx_alora", None) is None
+    assert (2, pytest.approx(0.7, abs=1e-4)) in model.batch_calls
+
+
+def test_server_systemone_alora_and_adapters_endpoint(monkeypatch, tmp_path):
+    tiny_real = _tiny_inkling_attn_model()
+    adapter_dir = _write_peft_inkling_adapter(tmp_path / "adapters" / "rust-v1")
+
+    model = _TinyInklingModel(window=8)
+    model.model.layers = tiny_real.layers
+    model.layers = tiny_real.layers
+    tok = _TinyInklingTokenizer()
+
+    class _FakeEngine(BaseEngine):
+        def __init__(self, m, t):
+            self.model = m
+            self._model = m
+            self._tok = t
+
+        @property
+        def model_name(self) -> str:
+            return "inkling-test"
+
+        @property
+        def tokenizer(self):
+            return self._tok
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+        async def generate(self, *args, **kwargs):
+            raise NotImplementedError
+
+        async def stream_generate(self, *args, **kwargs):
+            raise NotImplementedError
+
+        async def chat(self, *args, **kwargs):
+            raise NotImplementedError
+
+        async def stream_chat(self, *args, **kwargs):
+            raise NotImplementedError
+
+        @property
+        def model_type(self) -> str:
+            return "llm"
+
+        def get_stats(self):
+            return {}
+
+        def get_cache_stats(self):
+            return {}
+
+        def get_model_info(self):
+            return {}
+
+    engine = _FakeEngine(model, tok)
+
+    class _FakePool:
+        _entries = {}
+        _scheduler_config = None
+
+        def resolve_model_id(self, model_id, settings_manager=None):
+            del settings_manager
+            return model_id
+
+        def get_entry(self, model_id):
+            del model_id
+            return SimpleNamespace(engine_type="llm")
+
+        async def get_engine(self, model_id, **kwargs):
+            return engine
+
+        async def release_engine(self, model_id):
+            del model_id
+
+        def lora_adapters(self):
+            return {"rust-v1": str(adapter_dir)}
+
+        def discover_models(self):
+            return None
+
+    monkeypatch.setattr(server._server_state, "engine_pool", _FakePool())
+    monkeypatch.setattr(
+        server._server_state,
+        "inkling_segment_store",
+        InklingSegmentStore(max_bytes=16 * 1024 * 1024, disk_dir=tmp_path / "segs"),
+    )
+    monkeypatch.setattr(
+        server._server_state,
+        "inkling_adapter_registry",
+        InklingAdapterRegistry(max_bytes=16 * 1024 * 1024),
+    )
+    monkeypatch.setattr(server._server_state, "api_key", None)
+
+    client = TestClient(server.app)
+    r_seg = client.post(
+        "/v1/segments",
+        json={"model": "inkling-test", "path": "a.rs", "content": "fn main() {}"},
+    )
+    assert r_seg.status_code == 200
+    seg_id = r_seg.json()["segment"]
+
+    r_ok = client.post(
+        "/v1/systemone",
+        json={
+            "model": "inkling-test",
+            "adapter": "rust-v1",
+            "state": {"segments": [seg_id], "text": "fn main() { println!(); }"},
+            "questions": {"ok": {"type": "noul", "instructions": "Compiles?"}},
+        },
+    )
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["usage"]["cached_tokens"] > 0
+
+    r_list = client.get("/v1/adapters")
+    assert r_list.status_code == 200
+    listed = r_list.json()
+    assert listed["discovered"] == [{"name": "rust-v1", "path": str(adapter_dir)}]
+    assert len(listed["resident"]) == 1
+    assert listed["resident"][0]["ranks"] == [2, 4]
+
+    r_missing = client.post(
+        "/v1/systemone",
+        json={
+            "model": "inkling-test",
+            "adapter": "no-such-adapter",
+            "state": {"segments": [seg_id]},
+            "questions": {"ok": {"type": "noul", "instructions": "Compiles?"}},
+        },
+    )
+    assert r_missing.status_code == 404
+
+
+def test_inkling_stacked_3d_per_slot_alora(tmp_path):
+    mx.random.seed(19)
+    text_args = TextArgs(
+        hidden_size=32,
+        num_hidden_layers=2,
+        vocab_size=64,
+        unpadded_vocab_size=64,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        swa_num_attention_heads=2,
+        swa_num_key_value_heads=1,
+        swa_head_dim=16,
+        sliding_window_size=8,
+        d_rel=4,
+        rel_extent=8,
+        local_layer_ids=[0],
+        sconv_kernel_size=2,
+        n_layers_per_attn_res_block=2,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        intermediate_size=16,
+        expert_formats=["nvfp4", "nvfp4"],
+    )
+    body = Inkling2TextModel(text_args)
+    wrapper = SimpleNamespace(model=body, layers=body.layers)
+    mx.eval(body.parameters())
+
+    a1 = load_inkling_resident_adapter(
+        wrapper, _write_peft_inkling_adapter(tmp_path / "a1", swa_rank=2, global_rank=4, fill=0.1)
+    )
+    a2 = load_inkling_resident_adapter(
+        wrapper, _write_peft_inkling_adapter(tmp_path / "a2", swa_rank=2, global_rank=2, fill=-0.15)
+    )
+
+    x = mx.ones((3, 4, 32), dtype=mx.bfloat16)
+    base = mx.zeros((3, 4, 32), dtype=mx.bfloat16)
+    stacked = _stack_adapters_for_slots([a1, a2, None])
+    with active_inkling_adapter(wrapper, stacked):
+        got_3d = body.layers[1].attn._lora("q_proj", x, base)
+    refs = []
+    for slot, adapter in enumerate((a1, a2, None)):
+        with active_inkling_adapter(wrapper, adapter):
+            refs.append(body.layers[1].attn._lora("q_proj", x[slot : slot + 1], base[slot : slot + 1]))
+    ref_3d = mx.concatenate(refs, axis=0)
+    mx.eval(got_3d, ref_3d)
+    assert np.allclose(np.asarray(got_3d.tolist()), np.asarray(ref_3d.tolist()), atol=1e-3)
