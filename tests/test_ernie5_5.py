@@ -1436,7 +1436,7 @@ def test_dense_prefill_skips_non_mxfp8_modules(monkeypatch):
 def test_dense_prefill_gpu_gate(monkeypatch, gpu_generation):
     monkeypatch.setattr(language, "get_apple_gpu_generation", lambda: gpu_generation)
     module = _mxfp8_linear()
-    assert language._use_dense_prefill(module, 1024) == (14 <= gpu_generation <= 16)
+    assert language._use_dense_prefill(module, 1024) == (13 <= gpu_generation <= 16)
 
 
 @pytest.mark.parametrize("rows", [language._DENSE_PREFILL_ROWS, 2048])

@@ -197,9 +197,9 @@ def _dense_mxfp8(module, dtype):
 def _use_dense_prefill(module, rows):
     if rows < _DENSE_PREFILL_ROWS or getattr(module, "mode", None) != "mxfp8":
         return False
-    # M2–M4 support native BF16. M5 introduced Neural Accelerators, and
-    # the relative cost of dense and quantized matmuls there is unmeasured.
-    return 14 <= get_apple_gpu_generation() <= 16
+    # M1–M4 precede the M5 Neural Accelerators. Only M2 was benchmarked,
+    # and M1 has no native BF16 matrix arithmetic.
+    return 13 <= get_apple_gpu_generation() <= 16
 
 
 def _prefill_linear(module, x, rows):
