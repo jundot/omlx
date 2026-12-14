@@ -2231,15 +2231,15 @@ def _specprefill_kwargs(
     }
 
 
-# `off` keeps a one-shot request out of the prefix cache; lookups still run.
-_CACHE_STORE_HEADER = "X-oMLX-Cache-Store"
-
-
-def _cache_store_kwargs(http_request: FastAPIRequest | None) -> dict[str, bool]:
+def _cache_kwargs(http_request: FastAPIRequest | None) -> dict[str, bool]:
     if http_request is None:
         return {}
-    value = http_request.headers.get(_CACHE_STORE_HEADER, "").strip().lower()
-    return {"skip_cache_store": True} if value == "off" else {}
+    headers = http_request.headers
+    if headers.get("X-oMLX-Cache", "").strip().lower() == "off":
+        return {"bypass_prefix_cache": True}
+    if headers.get("X-oMLX-Cache-Store", "").strip().lower() == "off":
+        return {"skip_cache_store": True}
+    return {}
 
 
 def get_model_settings_for_request(model_id: str | None):
@@ -4848,7 +4848,7 @@ async def create_completion(
                                 resolved_model=resolved_model,
                                 response_id=response_id,
                                 inference_request_id=inference_request_id,
-                                skip_cache_store=bool(_cache_store_kwargs(http_request)),
+                                cache_kwargs=_cache_kwargs(http_request),
                                 compiled_grammar=compiled_grammar,
                                 logit_bias=logit_bias_kwargs.get("logit_bias"),
                             ),
@@ -4922,7 +4922,7 @@ async def create_completion(
             if compiled_grammar is not None:
                 gen_kwargs["compiled_grammar"] = compiled_grammar
             gen_kwargs.update(logit_bias_kwargs)
-            gen_kwargs.update(_cache_store_kwargs(http_request))
+            gen_kwargs.update(_cache_kwargs(http_request))
             gen_kwargs.update(
                 _specprefill_kwargs(engine, request.model, resolved_model)
             )
@@ -5437,7 +5437,7 @@ async def create_chat_completion(
         chat_kwargs.update(_no_repeat_ngram_kwargs(request))
         chat_kwargs.update(_ignore_eos_kwargs(request))
         chat_kwargs.update(logit_bias_kwargs)
-        chat_kwargs.update(_cache_store_kwargs(http_request))
+        chat_kwargs.update(_cache_kwargs(http_request))
         chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
 
         # Add seed for reproducible generation (best-effort)
@@ -6371,7 +6371,7 @@ async def stream_completion(
     resolved_model: str | None = None,
     response_id: str | None = None,
     inference_request_id: str | None = None,
-    skip_cache_store: bool = False,
+    cache_kwargs: dict[str, bool] | None = None,
     compiled_grammar=None,
     logit_bias: dict[int, float] | None = None,
 ) -> AsyncIterator[str]:
@@ -6434,8 +6434,7 @@ async def stream_completion(
         gen_kwargs["compiled_grammar"] = compiled_grammar
     if logit_bias:
         gen_kwargs["logit_bias"] = logit_bias
-    if skip_cache_store:
-        gen_kwargs["skip_cache_store"] = True
+    gen_kwargs.update(cache_kwargs or {})
     gen_kwargs.update(
         _specprefill_kwargs(engine, request.model, resolved_model or request.model)
     )
@@ -8422,7 +8421,7 @@ async def create_anthropic_message(
             native_reasoning=prompt.native_reasoning,
             chat_template_kwargs=merged_ct_kwargs,
         )
-        chat_kwargs.update(_cache_store_kwargs(http_request))
+        chat_kwargs.update(_cache_kwargs(http_request))
         chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
 
         # Validate context window before sending to model
@@ -9249,7 +9248,7 @@ async def create_response(
             ),
             chat_template_kwargs=merged_ct_kwargs,
         )
-        chat_kwargs.update(_cache_store_kwargs(http_request))
+        chat_kwargs.update(_cache_kwargs(http_request))
         chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
 
         # Pre-flight prefill memory guard — must precede any StreamingResponse

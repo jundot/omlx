@@ -803,8 +803,9 @@ def test_client_cancel_keeps_external_prefill_progress(
         scheduler.shutdown()
 
 
+@pytest.mark.parametrize("bypass", [False, True])
 def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
-    mock_tokenizer, tmp_path, monkeypatch
+    mock_tokenizer, tmp_path, monkeypatch, bypass
 ):
     model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
     monkeypatch.setattr(Scheduler, "_SSD_PREFETCH_MIN_BYTES", 1)
@@ -829,8 +830,9 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
         )
         other = Request(
             request_id="other",
-            prompt=[40, 41, 42, 43, 44],
+            prompt=cached.prompt if bypass else [40, 41, 42, 43, 44],
             sampling_params=SamplingParams(max_tokens=2, temperature=0),
+            bypass_prefix_cache=bypass,
         )
         scheduler.add_request(cached)
         scheduler.add_request(other)
@@ -839,6 +841,7 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
             if other.is_finished():
                 break
         assert other.num_output_tokens == 2
+        assert other.cached_tokens == 0
         assert [request.request_id for request in scheduler.waiting] == ["cached"]
 
         release.set()

@@ -961,6 +961,12 @@ class TestSchedulerAddRequest:
             scheduler_module._InflightStoreInfo(tokens=list(range(9000)))
         )
 
+        bypass = Request("bypass", prompt, SamplingParams(), bypass_prefix_cache=True)
+        scheduler.add_request(bypass)
+        assert not scheduler._should_defer_for_cache_freshness(bypass)
+        scheduler._prepare_prefix_cache_for_request(bypass)
+        assert not scheduler._abort_keeps_cache(bypass)
+
         request = Request(
             request_id="req-next",
             prompt=prompt,
