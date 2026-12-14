@@ -9,7 +9,6 @@ from omlx.cache.paged_ssd_cache import (
     PagedSSDCacheManager,
     numerics_revision_for_model,
 )
-from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.deepseek_v41 import language as v41_lang
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
@@ -387,8 +386,8 @@ def test_packed_prefill_ced_and_dspark_priming_match_single_chunks(mtp):
         pytest.param(
             True,
             marks=pytest.mark.skipif(
-                mx.default_device() != mx.gpu or not oqh_fast.has_native(),
-                reason="Trellis requires native oQh Metal kernels",
+                mx.default_device() != mx.gpu,
+                reason="Trellis kernels are Metal-only",
             ),
             id="trellis",
         ),
