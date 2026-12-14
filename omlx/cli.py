@@ -482,6 +482,7 @@ def serve_command(args):
         scheduler_config = settings.to_scheduler_config()
         if args.no_cache:
             scheduler_config.paged_ssd_cache_dir = None
+            scheduler_config.decision_prefix_cache_bytes = 0
         paged_ssd_cache_dir = scheduler_config.paged_ssd_cache_dir
         if paged_ssd_cache_dir:
             cache_max_size_bytes = scheduler_config.paged_ssd_cache_max_size

@@ -19,11 +19,14 @@ from mlx.utils import tree_flatten  # noqa: E402
 
 from omlx.exceptions import InvalidRequestError  # noqa: E402
 from omlx.models import clef, d1, d3, decision, openjev  # noqa: E402
+from omlx.engine.decision import DecisionEngine  # noqa: E402
 from omlx.models.decision import (  # noqa: E402
     DecisionBackbone,
     DecisionContextLengthError,
     DecisionRequestError,
+    PrefixCache,
 )
+from omlx.scheduler import SchedulerConfig  # noqa: E402
 
 
 def _chars(text: str) -> list[int]:
@@ -1130,3 +1133,213 @@ def test_base_layout_weights_sanitize_once():
     twice = model.sanitize(dict(once))
     assert set(twice) == set(once)
     assert twice["language_model.model.norm.weight"].tolist() == [1.0] * 64
+
+
+def test_prefix_cache_shared_blocks_eviction_and_images(tiny_backbone):
+    ids_a, pixels_a, grid = _image_prompt(40)
+    ids_b = ids_a.copy()
+    ids_b[36:] = np.arange(120, 120 + len(ids_b) - 36, dtype=np.int32)
+    pixels_other = pixels_a * -1.0 + 0.25
+
+    def uncached_hidden(ids, pixels):
+        embeds, pos = tiny_backbone.embed(ids, pixels, grid)
+        return _drain(
+            tiny_backbone.prefill(
+                ids, embeds, pos, tiny_backbone.make_cache(), lambda: 16, keep_all=True
+            )
+        )
+
+    ref_a = uncached_hidden(ids_a, pixels_a)
+    ref_b = uncached_hidden(ids_b, pixels_a)
+    ref_other = uncached_hidden(ids_a, pixels_other)
+
+    tiny_backbone.prefix_cache = PrefixCache(max_bytes=16 * 1024 * 1024, block_size=16)
+
+    cold = _drain(
+        tiny_backbone.prefill_prefix(ids_a, pixels_a, grid, lambda: 16, keep_all=True)
+    )
+    assert cold.cached_tokens == 0
+    assert np.allclose(np.array(cold.hidden), np.array(ref_a), atol=1e-4)
+
+    partial = _drain(
+        tiny_backbone.prefill_prefix(ids_b, pixels_a, grid, lambda: 16, keep_all=True)
+    )
+    assert partial.cached_tokens == 32
+    assert np.allclose(np.array(partial.hidden), np.array(ref_b), atol=1e-4)
+
+    exact = _drain(
+        tiny_backbone.prefill_prefix(ids_a, pixels_a, grid, lambda: 16, keep_all=True)
+    )
+    assert exact.cached_tokens == len(ids_a)
+    assert np.allclose(np.array(exact.hidden), np.array(ref_a), atol=1e-4)
+
+    other = _drain(
+        tiny_backbone.prefill_prefix(
+            ids_a, pixels_other, grid, lambda: 16, keep_all=True
+        )
+    )
+    assert other.cached_tokens == 0
+    assert np.allclose(np.array(other.hidden), np.array(ref_other), atol=1e-4)
+
+    # Tight budget: evicting leaves must never break the shared root chain.
+    node_bytes = tiny_backbone.prefix_cache.nbytes // len(tiny_backbone.prefix_cache)
+    tight = PrefixCache(max_bytes=node_bytes * 4, block_size=16)
+    tiny_backbone.prefix_cache = tight
+    _drain(
+        tiny_backbone.prefill_prefix(ids_a, pixels_a, grid, lambda: 16, keep_all=True)
+    )
+    _drain(
+        tiny_backbone.prefill_prefix(ids_b, pixels_a, grid, lambda: 16, keep_all=True)
+    )
+    assert tight.nbytes <= tight.max_bytes
+    for node in tight._nodes.values():
+        assert node.parent_key is None or node.parent_key in tight._nodes
+    replay = _drain(
+        tiny_backbone.prefill_prefix(ids_b, pixels_a, grid, lambda: 16, keep_all=True)
+    )
+    assert replay.cached_tokens >= 16
+    assert np.allclose(np.array(replay.hidden), np.array(ref_b), atol=1e-4)
+
+
+def test_openjev_prefix_cache_partial_hit_batched_tails_and_cached_tokens(
+    tiny_backbone,
+):
+    tiny_backbone.tokenizer = _CharTokenizer()
+    model = openjev.OpenJevModel("tiny")
+    model.backbone = tiny_backbone
+    model._letter_ids = [tiny_backbone.tokenize(c)[0] for c in openjev.LETTERS]
+
+    shared_crate = "pub struct Engine { pub count: usize }\n" * 3
+    questions = {
+        "compile": {"type": "noul", "instructions": "Does it compile?"},
+        "team": {
+            "type": "choice",
+            "instructions": "Which subsystem?",
+            "criteria": {"core": None, "net": None, "ui": None},
+        },
+        "risk": {
+            "type": "score",
+            "instructions": "Risk level?",
+            "criteria": ["low", "medium", "high"],
+        },
+    }
+    req_a = {"state": shared_crate + "fn alpha() -> usize { 1 }", "questions": questions}
+    req_b = {"state": shared_crate + "fn beta() -> usize { 2 }", "questions": questions}
+    req_a_one = {
+        "state": req_a["state"],
+        "questions": {"compile": questions["compile"]},
+    }
+
+    ref_a = _drain(model.run(model.encode(req_a), lambda: 32))
+    ref_b = _drain(model.run(model.encode(req_b), lambda: 32))
+
+    tiny_backbone.prefix_cache = PrefixCache(max_bytes=16 * 1024 * 1024, block_size=32)
+
+    plan_a = model.encode(req_a)
+    res_a = _drain(model.run(plan_a, lambda: 32))
+    prefix_len = plan_a.state_prefix_length
+    assert prefix_len is not None and prefix_len >= 64
+    assert res_a["cached_tokens"] == 2 * prefix_len
+    assert res_a["answers"]["compile"]["noul"] == pytest.approx(
+        ref_a["answers"]["compile"]["noul"], abs=2e-4
+    )
+    assert np.allclose(
+        list(res_a["answers"]["team"]["probabilities"].values()),
+        list(ref_a["answers"]["team"]["probabilities"].values()),
+        atol=2e-4,
+    )
+
+    plan_b = model.encode(req_b)
+    res_b = _drain(model.run(plan_b, lambda: 32))
+    assert res_b["cached_tokens"] > 2 * plan_b.state_prefix_length
+    assert res_b["answers"]["compile"]["noul"] == pytest.approx(
+        ref_b["answers"]["compile"]["noul"], abs=2e-4
+    )
+
+    steps = model.run(model.encode(req_a_one), lambda: 32)
+    yielded = []
+    while True:
+        try:
+            yielded.append(next(steps))
+        except StopIteration as stop:
+            res_one = stop.value
+            break
+    assert res_one["cached_tokens"] == prefix_len
+    assert sum(yielded) == res_one["input_tokens"] - prefix_len
+    assert res_one["answers"]["compile"]["noul"] == pytest.approx(
+        res_a["answers"]["compile"]["noul"], abs=1e-4
+    )
+
+
+def test_clef_prefix_cache_partial_and_exact_hits(tiny_backbone):
+    tiny_backbone.tokenizer = _CharTokenizer()
+    model = clef.ClefModel("tiny")
+    model.backbone = tiny_backbone
+    mx.random.seed(7)
+    head = clef.JointSchemaHead(
+        hidden_size=64, width=16, routing_layers=1, layers=2, heads=2, feedforward=32
+    )
+    head.eval()
+    mx.eval(head.parameters())
+    model.head = head
+
+    shared_crate = "module shared header block " * 4
+    q1 = {"urgent": {"type": "noul", "instructions": "Is it urgent?"}}
+    q2 = {
+        "team": {
+            "type": "choice",
+            "instructions": "Which team?",
+            "criteria": {"billing": None, "infra": None},
+        }
+    }
+    req_a1 = {"state": shared_crate + "file_alpha", "questions": q1}
+    req_b1 = {"state": shared_crate + "file_beta", "questions": q1}
+    req_a2 = {"state": shared_crate + "file_alpha", "questions": q2}
+
+    ref_b1 = _drain(model.run(model.encode(req_b1), lambda: 32))
+    ref_a2 = _drain(model.run(model.encode(req_a2), lambda: 32))
+
+    tiny_backbone.prefix_cache = PrefixCache(max_bytes=16 * 1024 * 1024, block_size=32)
+
+    res_a1 = _drain(model.run(model.encode(req_a1), lambda: 32))
+    assert res_a1["cached_tokens"] == 0
+
+    plan_b1 = model.encode(req_b1)
+    res_b1 = _drain(model.run(plan_b1, lambda: 32))
+    assert 0 < res_b1["cached_tokens"] < plan_b1.prefix_length
+    assert res_b1["answers"]["urgent"]["noul"] == pytest.approx(
+        ref_b1["answers"]["urgent"]["noul"], abs=2e-4
+    )
+
+    plan_a2 = model.encode(req_a2)
+    res_a2 = _drain(model.run(plan_a2, lambda: 32))
+    assert res_a2["cached_tokens"] == plan_a2.prefix_length
+    assert np.allclose(
+        list(res_a2["answers"]["team"]["probabilities"].values()),
+        list(ref_a2["answers"]["team"]["probabilities"].values()),
+        atol=2e-4,
+    )
+
+
+def test_decision_engine_prefix_cache_budget():
+    default_engine = DecisionEngine("m", scheduler_config=SchedulerConfig())
+    assert default_engine._prefix_cache_bytes >= 1024**3
+
+    disabled = DecisionEngine(
+        "m", scheduler_config=SchedulerConfig(decision_prefix_cache_bytes=0)
+    )
+    assert disabled._prefix_cache_bytes == 0
+
+    from_hot = DecisionEngine(
+        "m", scheduler_config=SchedulerConfig(hot_cache_max_size=2 * 1024**3)
+    )
+    assert from_hot._prefix_cache_bytes == 2 * 1024**3
+
+    explicit = DecisionEngine(
+        "m",
+        scheduler_config=SchedulerConfig(
+            hot_cache_max_size=2 * 1024**3,
+            decision_prefix_cache_bytes=3 * 1024**3,
+        ),
+    )
+    assert explicit._prefix_cache_bytes == 3 * 1024**3
