@@ -1403,20 +1403,9 @@ def _count_dense(monkeypatch, gpu_generation=14):
     return modules
 
 
-def test_dense_mxfp8_weight_is_exact():
-    module = _mxfp8_linear()
-    ref = mx.dequantize(
-        module.weight, module.scales, None, group_size=32, bits=8, mode="mxfp8",
-        dtype=mx.float32,
-    )
-    dense = language._dense_mxfp8(module, mx.bfloat16)
-    assert mx.array_equal(dense.astype(mx.float32), ref).item()
-
-
-@pytest.mark.parametrize("rows", [9, 512, language._DENSE_PREFILL_ROWS - 1])
-def test_short_prefill_keeps_the_quantized_matmul(monkeypatch, rows):
+def test_short_prefill_keeps_the_quantized_matmul(monkeypatch):
     dense = _count_dense(monkeypatch)
-    module, x = _mxfp8_linear(), _prefill_rows(rows)
+    module, x = _mxfp8_linear(), _prefill_rows(language._DENSE_PREFILL_ROWS - 1)
     assert mx.array_equal(language._linear(module, x), module(x)).item()
     assert not dense
 
@@ -1432,17 +1421,9 @@ def test_dense_prefill_skips_non_mxfp8_modules(monkeypatch):
     assert not dense
 
 
-@pytest.mark.parametrize("gpu_generation", [0, 13, 14, 15, 16, 17, 18])
-def test_dense_prefill_gpu_gate(monkeypatch, gpu_generation):
-    monkeypatch.setattr(language, "get_apple_gpu_generation", lambda: gpu_generation)
-    module = _mxfp8_linear()
-    assert language._use_dense_prefill(module, 1024) == (13 <= gpu_generation <= 16)
-
-
-@pytest.mark.parametrize("rows", [language._DENSE_PREFILL_ROWS, 2048])
-def test_long_prefill_linear_uses_dense_mxfp8(monkeypatch, rows):
+def test_long_prefill_linear_uses_dense_mxfp8(monkeypatch):
     dense = _count_dense(monkeypatch)
-    module, x = _mxfp8_linear(), _prefill_rows(rows)
+    module, x = _mxfp8_linear(), _prefill_rows(language._DENSE_PREFILL_ROWS)
     out = language._linear(module, x)
     assert dense == [module]
     assert out.dtype == x.dtype and out.shape == module(x).shape

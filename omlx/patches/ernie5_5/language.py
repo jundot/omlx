@@ -197,8 +197,6 @@ def _dense_mxfp8(module, dtype):
 def _use_dense_prefill(module, rows):
     if rows < _DENSE_PREFILL_ROWS or getattr(module, "mode", None) != "mxfp8":
         return False
-    # M1–M4 precede the M5 Neural Accelerators. Only M2 was benchmarked,
-    # and M1 has no native BF16 matrix arithmetic.
     return 13 <= get_apple_gpu_generation() <= 16
 
 
