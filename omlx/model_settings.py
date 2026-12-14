@@ -448,8 +448,9 @@ class ModelSettings:
             applies only to a Prefill Accelerator Mac's layers. Off unless
             saved on. Decode is unaffected. Changes numerics: activations
             are quantized to INT8.
-            Also covers the routed-expert gate/up of Qwen3.8-Flash-Next
-            (affine Q4 / GS64 experts); the MTP draft layer and the down
+            Also covers the routed-expert gate/up of Qwen3.8-Flash-Next,
+            Qwen4 MoE and Qwen3.5/3.6 MoE (affine GS64 experts of 2, 3, 4, 6
+            or 8 bits); the MTP draft layer and the down
             projection stay on the A16 path. DeepSeek V4.1 covers its affine
             GS64 routed experts, shared expert and dense projections. MiniMax
             M3/M3.1 covers its affine GS64 routed experts (NVFP4 experts stay
