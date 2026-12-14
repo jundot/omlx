@@ -455,7 +455,7 @@ GEMM_SIMD = r"""
     if (int(lid) < BM) {
         const int pr = start + min(int(lid), len - 1);
         float t = 0.0f;
-        const device float* xp = xsum + size_t(DN ? pr : int(order[pr]) / TOPK1) * (K / XG);
+        const auto xp = xsum + size_t(DN ? pr : int(order[pr]) / TOPK1) * (K / XG);
         for (int bb = 0; bb < K / XG; ++bb) t += xp[bb];
         xsr_t[lid] = t * cen;
     }
@@ -578,7 +578,7 @@ GEMM_NAX = r"""
     if (int(lid) < BM) {
         float t = 0.0f;
         const int pr = DN ? start + int(lid) : int(order[start + min(int(lid), len - 1)]) / TOPK1;
-        const device float* xp = xsum + size_t(pr) * (K / XG);
+        const auto xp = xsum + size_t(pr) * (K / XG);
         for (int bb = 0; bb < K / XG; ++bb) t += xp[bb];
         xsr_t[lid] = t * cen;
     }
@@ -1313,8 +1313,12 @@ class MoEBlock:
         """Any number of rows: ``x`` [M, hidden], ``inds`` / ``scores`` [M, top_k].
 
         The output has ``dtype``."""
-        h, m = self.hidden, x.shape[0]
         contrib, inv = self._prefill_contributions(x, inds, scores)
+        return self.combine(residual, contrib, inv, self.nsel, dtype)
+
+    @staticmethod
+    def combine(residual, contrib, inv, nsel, dtype):
+        m, h = residual.shape
         out = _METAL_TYPE[dtype]
         (y,) = _kernel(
             f"omlx_trellis_moe_prefill_combine_{out}",
@@ -1323,7 +1327,7 @@ class MoEBlock:
             source=PREFILL_COMBINE.replace("bfloat(a.", f"{out}(a."),
         )(
             inputs=[residual, contrib, inv],
-            template=[("N", h), ("TOPK1", self.nsel)],
+            template=[("N", h), ("TOPK1", nsel)],
             grid=(m * h // 4, 1, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[(m, h)],
