@@ -3679,21 +3679,10 @@ class Scheduler:
             getattr(self.model, "_language_model", None),
             getattr(self.model, "language_model", None),
         ):
-            if candidate is None or not getattr(
-                candidate, "_omlx_ane_causal_pipeline", False
-            ):
-                continue
-            seq_len = int(
-                getattr(candidate, "_omlx_ane_causal_pipeline_sequence_length", 0) or 0
-            )
-            if seq_len <= 0:
-                cfg = getattr(candidate, "_omlx_ane_causal_pipeline_config", None)
-                if cfg is None:
-                    inner = getattr(candidate, "model", None)
-                    cfg = getattr(inner, "_omlx_ane_causal_pipeline_config", None)
-                seq_len = int(getattr(cfg, "sequence_length", 0) or 0)
-            if seq_len > 0:
-                return 2 * seq_len
+            pipeline = getattr(candidate, "_omlx_ane_causal_pipeline_config", None)
+            if getattr(pipeline, "active", False) is True:
+                self._qwen35_ane_pipeline = pipeline
+                return 2 * pipeline.sequence_length
         return 0
 
     def _detect_qwen35_prefill_floor(self) -> int:
@@ -7171,6 +7160,10 @@ class Scheduler:
         adaptive_prefill = getattr(self, "_minimax_m3_adaptive_prefill", None)
         if adaptive_prefill is None:
             size = self.config.prefill_step_size
+            pipeline = getattr(self, "_qwen35_ane_pipeline", None)
+            if pipeline is not None and not pipeline.active:
+                self._qwen35_ane_pipeline = None
+                self._qwen35_prefill_floor = self._detect_qwen35_prefill_floor()
             floor = getattr(self, "_qwen35_prefill_floor", 0)
             if floor and size < floor:
                 size = floor

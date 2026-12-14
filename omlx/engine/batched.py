@@ -820,9 +820,10 @@ class BatchedEngine(BaseEngine):
             configure_qwen35_ane_prefill_scheduler(
                 scheduler,
                 ane_prefill_sequence_length,
-                causal_pipeline=bool(
-                    getattr(self._model, "_omlx_ane_causal_pipeline", False)
-                ),
+                causal_pipeline=getattr(
+                    self._model, "_omlx_ane_causal_pipeline_config", None
+                )
+                is not None,
             )
         if self._model_settings is not None:
             tq_enabled = getattr(self._model_settings, "turboquant_kv_enabled", False)

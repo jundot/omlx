@@ -19,7 +19,10 @@ from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx_lm.models import cache as lm_cache
 from mlx_lm.models.activations import swiglu
+from mlx_lm.models.base import create_attention_mask, create_ssm_mask
+from mlx_lm.models.gated_delta import gated_delta_update, normalize_qk
 
 from omlx.patches import qwen35_packed_linear
 from omlx.utils import hardware, proc_memory
@@ -106,16 +109,18 @@ class _AnePrefillConfig:
     fused_down: bool = False
     tail_padding_min_tokens: int = 0
     gpu_suffix_views: bool = False
-    causal_pipeline: bool = False
+    pipeline: _AneCausalPipelineConfig | None = None
     attn_mlp_fraction: float | None = None
     attn_q_gate: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass
 class _AneCausalPipelineConfig:
     sequence_length: int
     variant: int
     attn_q_gate: bool = False
+    active: bool = True
+    pairs: int = 0
 
 
 @dataclass(frozen=True)
@@ -141,6 +146,7 @@ class _AneGDNConfig:
     cpu_threads: int = 8
     cpu_shared_resource: bool = True
     tail_padding_min_tokens: int = 0
+    pipeline: _AneCausalPipelineConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -1791,6 +1797,8 @@ def _gdn_backend_exact(
         return mixed_qkv, z, b, a
     except Exception:
         gdn._omlx_ane_gdn_failed = True
+        if config.pipeline is not None:
+            config.pipeline.active = False
         logger.warning(
             "Disabling ANE GDN prefill after a runtime failure", exc_info=True
         )
@@ -2170,6 +2178,8 @@ def _backend_exact(
         )
     except Exception:
         mlp._omlx_ane_prefill_failed = True
+        if config.pipeline is not None:
+            config.pipeline.active = False
         logger.warning(
             "Disabling ANE prefill for one Qwen MLP after a runtime failure",
             exc_info=True,
@@ -2343,6 +2353,15 @@ def _prepare_attn_q_gate_for_bank(
     )
 
 
+def _clear_causal_pipeline(model, text_models):
+    pipeline = getattr(model, "_omlx_ane_causal_pipeline_config", None)
+    if pipeline is not None:
+        pipeline.active = False
+    model._omlx_ane_causal_pipeline_config = None
+    for text_model in text_models:
+        text_model._omlx_ane_causal_pipeline_config = None
+
+
 def _find_qwen35_text_models(model: Any) -> list[Any]:
     """Return dense Qwen3.5/3.6/3.8 text model backbones inside ``model``."""
     found: list[Any] = []
@@ -2454,6 +2473,16 @@ def _causal_gdn_gpu_part1(
         conv_state = mx.zeros(
             (B, gdn.conv_kernel_size - 1, gdn.conv_dim), dtype=x_norm.dtype
         )
+    is_vlm = gdn.__class__.__module__.startswith("mlx_vlm")
+    if is_vlm:
+        vlm_mod = importlib.import_module("mlx_vlm.models.qwen3_5.language")
+        mask = vlm_mod._create_qwen3_5_ssm_mask(x_norm, cache)
+        update = vlm_mod.gated_delta_update
+    else:
+        mask = create_ssm_mask(x_norm, cache)
+        update = gated_delta_update
+    if mask is not None:
+        qkv = mx.where(mask[..., None], qkv, 0)
     conv_input = mx.concatenate([conv_state, qkv], axis=1)
     if cache is not None:
         n_keep = gdn.conv_kernel_size - 1
@@ -2477,17 +2506,12 @@ def _causal_gdn_gpu_part1(
     state = cache[1] if cache is not None else None
     if state is not None and state.shape[0] != B:
         state = None
-    inv_scale = k.shape[-1] ** -0.5
-    q = (inv_scale**2) * mx.fast.rms_norm(q, None, 1e-6)
-    k = inv_scale * mx.fast.rms_norm(k, None, 1e-6)
-
-    is_vlm = gdn.__class__.__module__.startswith("mlx_vlm")
     if is_vlm:
-        from mlx_vlm.models.qwen3_5.gated_delta import gated_delta_update
+        q, k = gdn._normalize_qk(q, k)
     else:
-        from mlx_lm.models.gated_delta import gated_delta_update
+        q, k = normalize_qk(q, k, inv_scale=k.shape[-1] ** -0.5, eps=1e-6)
 
-    out, state = gated_delta_update(
+    out, state = update(
         q,
         k,
         v,
@@ -2496,7 +2520,7 @@ def _causal_gdn_gpu_part1(
         gdn.A_log,
         gdn.dt_bias,
         state,
-        None,
+        mask,
         use_kernel=not getattr(gdn, "training", False),
     )
     if cache is not None:
@@ -2504,7 +2528,6 @@ def _causal_gdn_gpu_part1(
         if hasattr(cache, "advance"):
             cache.advance(S)
             if is_vlm:
-                vlm_mod = importlib.import_module("mlx_vlm.models.qwen3_5.language")
                 adv_lp = getattr(vlm_mod, "_qwen3_5_advance_left_padding_info", None)
                 adv_len = getattr(vlm_mod, "_qwen3_5_advance_lengths_info", None)
                 if adv_lp is not None:
@@ -2668,7 +2691,7 @@ def _causal_mlp_down_and_norm(
 
 
 def _causal_pipeline_layers_ready(
-    layers: list[Any], dtype: mx.Dtype, sequence_length: int
+    layers: list[Any], dtype: mx.Dtype | None, sequence_length: int
 ) -> bool:
     """Verify every layer in ``layers`` has healthy dual-ANE state for pipelining."""
     if len(layers) < 2 or not getattr(layers[0], "is_linear", False):
@@ -2699,6 +2722,8 @@ def _causal_pipeline_layers_ready(
             if mlp_state.dtype is not None
             else getattr(mlp_state.scales, "dtype", None)
         )
+        if dtype is None:
+            dtype = mlp_dtype
         if mlp_dtype != dtype:
             return False
         _raise_if_latched(mlp_state.model, mlp_state.model1)
@@ -2920,6 +2945,7 @@ def _run_causal_staggered_pair(
             act1 = consume_mlp(
                 layer, tok_mlp1, h1_norm, slot=2, precomputed_suffix=suf1
             )
+            mx.async_eval(act1)
             out1, _ = _causal_mlp_down_and_norm(layer, act1, h1, None, variant)
             return mx.concatenate([out0, out1], axis=1)
 
@@ -3112,7 +3138,7 @@ def _wrap_text_model_class(cls: type) -> None:
         if (
             cfg is None
             or getattr(self, "_omlx_ane_prefill_shed", False)
-            or getattr(self, "_omlx_ane_causal_pipeline_failed", False)
+            or not cfg.active
             or getattr(self, "pipeline_size", 1) > 1
         ):
             return original(self, inputs, *args, **kwargs)
@@ -3186,7 +3212,11 @@ def _wrap_text_model_class(cls: type) -> None:
             return original(self, inputs, *args, **kwargs)
 
         if cache is None:
-            active_cache = [None] * len(layers)
+            caches = lm_cache if is_lm else importlib.import_module("mlx_vlm.models.cache")
+            active_cache = [
+                caches.ArraysCache(size=2) if layer.is_linear else caches.KVCache()
+                for layer in layers
+            ]
         else:
             active_cache = cache
             fa_idx = getattr(self, "fa_idx", None)
@@ -3214,7 +3244,7 @@ def _wrap_text_model_class(cls: type) -> None:
         try:
             ready = _causal_pipeline_layers_ready(layers, h.dtype, seq_len)
         except Exception:
-            self._omlx_ane_causal_pipeline_failed = True
+            cfg.active = False
             logger.warning(
                 "Disabling Qwen causal ANE pipeline after detecting a latched procedure",
                 exc_info=True,
@@ -3247,6 +3277,7 @@ def _wrap_text_model_class(cls: type) -> None:
             ),
         )
 
+        cfg.pairs += paired_len // pair_len
         returns_pre_norm = bool(is_lm and is_lm_mtp_original)
 
         if paired_len == total_len:
@@ -3261,8 +3292,6 @@ def _wrap_text_model_class(cls: type) -> None:
                 position_embeddings, paired_len, total_len
             )
             if is_lm:
-                from mlx_lm.models.base import create_attention_mask, create_ssm_mask
-
                 fa_mask = (
                     create_attention_mask(tail_h, active_cache[self.fa_idx])
                     if self.fa_idx is not None
@@ -3740,6 +3769,7 @@ def _enable_dual_procedure_banks(
         cpu_threads=config.cpu_threads,
         cpu_shared_resource=config.cpu_shared_resource,
         tail_padding_min_tokens=config.tail_padding_min_tokens,
+        pipeline=config.pipeline,
     )
     with _COMPILE_LOCK:
         # Incremental staging (issue #2781): with the native builder each fp32
@@ -4114,6 +4144,10 @@ def _enable_dual_procedure_banks(
         state.down_ane is not None for state in assigned_mlp_states
     )
     model._omlx_ane_qgate_prefill_count = len(prepared_qgates)
+    if config.pipeline is not None:
+        config.pipeline.attn_q_gate = any(
+            not module._omlx_ane_qgate_failed for module, _ in prepared_qgates
+        )
 
     # Return the staging buffers to the OS now that compilation and warmup
     # are done. Synchronize first so no in-flight command buffer still
@@ -4507,7 +4541,11 @@ def enable_qwen35_ane_prefill(
             "Qwen ANE causal 2-chunk pipeline requires dual_ane without CPU/fused-down "
             "splits and firmware shared events; falling back to sequential ANE prefill"
         )
-    effective_attn_q_gate = bool(attn_q_gate and effective_causal_pipeline)
+    pipeline = (
+        _AneCausalPipelineConfig(sequence_length, variant)
+        if effective_causal_pipeline
+        else None
+    )
     config = _AnePrefillConfig(
         sequence_length=sequence_length,
         fraction=fraction,
@@ -4520,17 +4558,14 @@ def enable_qwen35_ane_prefill(
         ane_down_fraction=ane_down_fraction if dual_ane else 0.0,
         fused_down=fused_down and dual_ane,
         tail_padding_min_tokens=tail_padding_min_tokens,
-        causal_pipeline=effective_causal_pipeline,
-        attn_mlp_fraction=attn_mlp_fraction,
-        attn_q_gate=effective_attn_q_gate,
+        pipeline=pipeline,
+        attn_mlp_fraction=attn_mlp_fraction if effective_causal_pipeline else None,
+        attn_q_gate=attn_q_gate and effective_causal_pipeline,
     )
     model._omlx_ane_tail_padding_min_tokens = tail_padding_min_tokens
-    model._omlx_ane_causal_pipeline = False
-    model._omlx_ane_causal_pipeline_sequence_length = 0
     model._omlx_ane_qgate_prefill_count = 0
-    for text_model in _find_qwen35_text_models(model):
-        text_model._omlx_ane_causal_pipeline_config = None
-        text_model._omlx_ane_causal_pipeline_failed = False
+    text_models = _find_qwen35_text_models(model)
+    _clear_causal_pipeline(model, text_models)
     if ane_down_fraction > 0 and not dual_ane:
         logger.warning(
             "Experimental ANE down projection currently requires dual ANE; "
@@ -4543,7 +4578,6 @@ def enable_qwen35_ane_prefill(
     # decode-only heads (e.g. Lightning MTP's mtp.layers[0].mlp, which
     # mlx.nn.Module.modules() visits before backbone layers) never steal a
     # slot from the 64-layer prefill backbone.
-    text_models = _find_qwen35_text_models(model)
     for text_model in text_models:
         for layer in getattr(text_model, "layers", ()):
             module = getattr(layer, "mlp", None)
@@ -4730,17 +4764,13 @@ def enable_qwen35_ane_prefill(
         down_count = int(getattr(model, "_omlx_ane_down_prefill_count", 0))
         qgate_count = int(getattr(model, "_omlx_ane_qgate_prefill_count", 0))
         model._omlx_ane_procedure_count = count + gdn_count + down_count + qgate_count
-        if effective_causal_pipeline and count and gdn_count:
-            pipeline_cfg = _AneCausalPipelineConfig(
-                sequence_length=sequence_length,
-                variant=variant,
-                attn_q_gate=bool(qgate_count),
-            )
-            for text_model in _find_qwen35_text_models(model):
-                text_model._omlx_ane_causal_pipeline_config = pipeline_cfg
-                text_model._omlx_ane_causal_pipeline_failed = False
-            model._omlx_ane_causal_pipeline = True
-            model._omlx_ane_causal_pipeline_sequence_length = int(sequence_length)
+        if pipeline is not None and text_models and all(
+            _causal_pipeline_layers_ready(text.layers, None, sequence_length)
+            for text in text_models
+        ):
+            model._omlx_ane_causal_pipeline_config = pipeline
+            for text_model in text_models:
+                text_model._omlx_ane_causal_pipeline_config = pipeline
         _warn_gdn_below_floor(
             model, bool(gdn and gdn_max_layers), gdn_count, gdn_fraction, dual_ane
         )
@@ -4754,7 +4784,7 @@ def enable_qwen35_ane_prefill(
                 qgate_count,
                 resident_programs,
                 sequence_length,
-                bool(getattr(model, "_omlx_ane_causal_pipeline", False)),
+                model._omlx_ane_causal_pipeline_config is not None,
             )
         else:
             logger.warning(
@@ -4935,6 +4965,7 @@ def ane_prefill_transient_bytes(model: Any) -> int:
 
 def qwen35_ane_prefill_status(model: Any) -> dict:
     """Return JSON-serialisable ANE prefill configuration counters."""
+    pipeline = getattr(model, "_omlx_ane_causal_pipeline_config", None)
     attempted = hasattr(model, "_omlx_ane_mlp_prefill_count")
     mlp = int(getattr(model, "_omlx_ane_mlp_prefill_count", 0) or 0)
     gdn = int(getattr(model, "_omlx_ane_gdn_prefill_count", 0) or 0)
@@ -4947,9 +4978,7 @@ def qwen35_ane_prefill_status(model: Any) -> dict:
         "qgate_layers": int(
             getattr(model, "_omlx_ane_qgate_prefill_count", 0) or 0
         ),
-        "causal_pipeline": bool(
-            getattr(model, "_omlx_ane_causal_pipeline", False)
-        ),
+        "causal_pipeline": bool(pipeline and pipeline.active),
         "dual_ane_layers": int(
             getattr(model, "_omlx_ane_dual_prefill_count", 0) or 0
         ),
@@ -4982,10 +5011,7 @@ def release_qwen35_ane_prefill(model: Any) -> tuple[int, int]:
     programs_before = int(
         getattr(model, "_omlx_ane_resident_program_count", 0) or 0
     )
-    for text_model in _find_qwen35_text_models(model):
-        if getattr(text_model, "_omlx_ane_causal_pipeline_config", None) is not None:
-            text_model._omlx_ane_causal_pipeline_config = None
-            text_model._omlx_ane_causal_pipeline_failed = True
+    _clear_causal_pipeline(model, _find_qwen35_text_models(model))
     for module in model.modules() if hasattr(model, "modules") else ():
         for state_attr, failed_attr in (
             ("_omlx_ane_prefill_state", "_omlx_ane_prefill_failed"),
@@ -5013,8 +5039,6 @@ def release_qwen35_ane_prefill(model: Any) -> tuple[int, int]:
         # load-time compile failure, and a shed changes serving behavior
         # until the next load.
         model._omlx_ane_prefill_shed = True
-        model._omlx_ane_causal_pipeline = False
-        model._omlx_ane_causal_pipeline_sequence_length = 0
         for counter in (
             "_omlx_ane_mlp_prefill_count",
             "_omlx_ane_gdn_prefill_count",

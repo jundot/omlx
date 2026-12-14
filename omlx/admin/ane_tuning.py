@@ -25,6 +25,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, field_validator
 
+from ..utils import hardware
 from .benchmark import (
     BenchmarkContextProfile,
     _generate_prompt,
@@ -110,6 +111,7 @@ class _CalibrationChoice:
     attn_q_gate: bool = False
     alternate_mlp_fraction: float | None = None
     alternate_cpu_fraction: float | None = None
+    alternate_cpu_down_fraction: float = 0.0
     alternate_cpu_threads: int | None = None
     alternate_gdn_fraction: float | None = None
     alternate_cpu_gdn_fraction: float | None = None
@@ -466,6 +468,7 @@ async def _measure_result_slot(
 
 def _settings_for_candidate(base: Any, request: ANETuningRequest, candidate: _Candidate):
     settings = replace(base)
+    settings.a8_prefill_enabled = False
     settings.qwen35_ane_prefill_enabled = candidate.enabled
     settings.qwen35_ane_prefill_sequence_length = request.sequence_length
     if candidate.backend == "k2":
@@ -650,6 +653,14 @@ async def _measure_candidate(
             "The ANE candidate loaded, but no eligible ANE layers were compiled"
         )
 
+    pipeline = None
+    if candidate.causal_pipeline:
+        model = _loaded_model(engine)
+        pipeline = getattr(model, "_omlx_ane_causal_pipeline_config", None)
+        if pipeline is None or not pipeline.active:
+            raise RuntimeError("ANE did not process two chunks together")
+        candidate = replace(candidate, attn_q_gate=pipeline.attn_q_gate)
+
     tokenizer = engine.tokenizer
     warmup_length = (
         run.request.sequence_length * 2 + 1
@@ -708,6 +719,7 @@ async def _measure_candidate(
         )
         for sample_index in range(measurement_repeats):
             _check_k2_budget(run)
+            pairs = pipeline.pairs if pipeline else 0
             metrics = await _run_single_test(
                 engine=engine,
                 prompt=prompt,
@@ -727,6 +739,8 @@ async def _measure_candidate(
                     else None
                 ),
             )
+            if pipeline and (not pipeline.active or pipeline.pairs == pairs):
+                raise RuntimeError("ANE did not process two chunks together")
             samples.append(float(metrics["processing_tps"]))
             if candidate.backend == "k2" and (
                 not math.isfinite(samples[-1]) or samples[-1] <= 0
@@ -2141,6 +2155,7 @@ def _calibrate_causal_pipeline_sync(
         attn_q_gate=best_qgate,
         alternate_mlp_fraction=alt_mlp,
         alternate_cpu_fraction=alt_cpu,
+        alternate_cpu_down_fraction=0.0 if alt_causal else base_choice.cpu_down_fraction,
         alternate_cpu_threads=alt_threads,
         alternate_gdn_fraction=alt_gdn,
         alternate_cpu_gdn_fraction=alt_gdn_cpu,
@@ -2593,6 +2608,8 @@ async def run_tuning(run: ANETuningRun, engine_pool: Any) -> None:
         if settings_manager is None:
             raise RuntimeError("Model settings are unavailable")
         base_settings = settings_manager.get_settings(run.request.model_id)
+        if hardware.parse_chip_info(hardware.get_chip_name())[1] != "Ultra":
+            base_settings = replace(base_settings, qwen35_ane_prefill_dual_ane=False)
 
         run.phase = "unloading"
         run.message = "Unloading models before tuning…"
@@ -2672,10 +2689,11 @@ async def run_tuning(run: ANETuningRun, engine_pool: Any) -> None:
                     else candidate.gdn_fraction
                 ),
                 cpu_enabled=bool(
-                    not alt_is_causal and (alt_cpu > 0 or alt_gdn_cpu > 0)
+                    not alt_is_causal
+                    and (alt_cpu or alt_gdn_cpu or choice.alternate_cpu_down_fraction)
                 ),
                 cpu_fraction=0.0 if alt_is_causal else alt_cpu,
-                cpu_down_fraction=0.0,
+                cpu_down_fraction=choice.alternate_cpu_down_fraction,
                 cpu_gdn_fraction=0.0 if alt_is_causal else alt_gdn_cpu,
                 fused_down=alt_is_fused,
                 cpu_threads=choice.alternate_cpu_threads or choice.cpu_threads,
@@ -2814,6 +2832,7 @@ async def run_tuning(run: ANETuningRun, engine_pool: Any) -> None:
         )
         run.recommendation = {
             "enabled": bool(best["enabled"]),
+            "dual_ane": base_settings.qwen35_ane_prefill_dual_ane,
             "mlp_fraction": best["mlp_fraction"],
             "gdn_enabled": gdn_enabled,
             "gdn_fraction": gdn_fraction,

@@ -3290,10 +3290,6 @@ public:
 
       uint64_t ready_val = 0;
       void *ready_ev = model0_->alloc_ready_signal(ready_val);
-      model0_->submit_fw_async(slot, ready_ev, ready_val, profile_category,
-                               false);
-      model1_->submit_fw_async(slot, ready_ev, ready_val, profile_category,
-                               true);
 
       const bool shared_input = model0_->shares_input_with(*model1_);
       if (shared_input) {
@@ -3326,6 +3322,10 @@ public:
       model0_->encode_signal_ready(pack_cb, ready_ev, ready_val);
       model0_->attach_pack_error_guard(pack_cb, ready_ev, ready_val);
       encoder.commit();
+      model0_->submit_fw_async(slot, ready_ev, ready_val, profile_category,
+                               false);
+      model1_->submit_fw_async(slot, ready_ev, ready_val, profile_category,
+                               true);
       if (profiling) {
         profile_add(profile_category, kPackNs,
                     profile_now_ns() - operation_start);
@@ -4884,10 +4884,6 @@ public:
 
       uint64_t ready_val = 0;
       void *ready_ev = model0_->alloc_ready_signal(ready_val);
-      model0_->submit_fw_async(slot, ready_ev, ready_val, profile_category_,
-                               false);
-      model1_->submit_fw_async(slot, ready_ev, ready_val, profile_category_,
-                               true);
 
       if (model0_->shares_input_with(*model1_)) {
         auto pack = device.get_kernel(
@@ -4919,6 +4915,10 @@ public:
       model0_->encode_signal_ready(pack_cb, ready_ev, ready_val);
       model0_->attach_pack_error_guard(pack_cb, ready_ev, ready_val);
       encoder.commit();
+      model0_->submit_fw_async(slot, ready_ev, ready_val, profile_category_,
+                               false);
+      model1_->submit_fw_async(slot, ready_ev, ready_val, profile_category_,
+                               true);
       if (profiling) {
         profile_add(profile_category_, kPackNs,
                     profile_now_ns() - operation_start);
@@ -5089,10 +5089,6 @@ public:
 
     uint64_t ready_val = 0;
     void *ready_ev = model0_->alloc_ready_signal(ready_val);
-    model0_->submit_fw_async(slot_, ready_ev, ready_val, profile_category_,
-                             false);
-    model1_->submit_fw_async(slot_, ready_ev, ready_val, profile_category_,
-                             true);
 
     if (model0_->shares_input_with(*model1_)) {
       auto pack = device.get_kernel(
@@ -5124,6 +5120,10 @@ public:
     model0_->encode_signal_ready(pack_cb, ready_ev, ready_val);
     model0_->attach_pack_error_guard(pack_cb, ready_ev, ready_val);
     encoder.commit();
+    model0_->submit_fw_async(slot_, ready_ev, ready_val, profile_category_,
+                             false);
+    model1_->submit_fw_async(slot_, ready_ev, ready_val, profile_category_,
+                             true);
     if (profiling) {
       profile_add(profile_category_, kPackNs,
                   profile_now_ns() - operation_start);

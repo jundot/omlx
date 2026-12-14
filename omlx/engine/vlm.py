@@ -2974,9 +2974,10 @@ class VLMBatchedEngine(BaseEngine):
                     configure_qwen35_ane_prefill_scheduler(
                         scheduler,
                         requested_ane_sequence_length,
-                        causal_pipeline=bool(
-                            getattr(self._vlm_model, "_omlx_ane_causal_pipeline", False)
-                        ),
+                        causal_pipeline=getattr(
+                            self._vlm_model, "_omlx_ane_causal_pipeline_config", None
+                        )
+                        is not None,
                     )
                     # Price the compiled program weights off the full model
                     # so admission charges them while the banks are resident.

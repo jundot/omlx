@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
+from mlx_lm.models.cache import ArraysCache
+from mlx_lm.models.qwen3_5 import GatedDeltaNet, TextModelArgs
 
 import omlx.patches.qwen35_ane_prefill as ane_patch
 from omlx.custom_kernels.quant_matmul import ane as fast
@@ -3745,6 +3747,27 @@ def test_enable_qwen35_ane_prefill_prioritizes_backbone_over_mtp_head(monkeypatc
     assert mtp_mlp not in captured_candidates
 
 
+def test_causal_gdn_keeps_the_same_state_as_masked_prefill():
+    args = TextModelArgs(
+        model_type="qwen3_5",
+        hidden_size=64,
+        linear_num_key_heads=1,
+        linear_num_value_heads=1,
+        linear_key_head_dim=64,
+        linear_value_head_dim=64,
+    )
+    layer = GatedDeltaNet(args)
+    x = mx.full((1, 8, 64), 0.01)
+    expected, actual = ArraysCache(size=2), ArraysCache(size=2)
+    for cache in (expected, actual):
+        cache.prepare(lengths=[6])
+
+    layer(x, mask=expected.make_mask(8), cache=expected)
+    ane_patch._causal_gdn_gpu_part1(layer, x, actual, 8)
+
+    assert mx.allclose(actual[1], expected[1]).item()
+
+
 def test_wrap_text_model_class_preserves_mtp_marker_and_prenorm(monkeypatch):
     """Wrapping an MTP-patched Qwen3_5TextModel keeps its marker and pre-norm contract."""
 
@@ -3778,11 +3801,12 @@ def test_wrap_text_model_class_preserves_mtp_marker_and_prenorm(monkeypatch):
     monkeypatch.setattr(
         ane_patch, "_causal_pipeline_layers_ready", lambda layers, dtype, seq: True
     )
-    monkeypatch.setattr(
-        ane_patch,
-        "run_qwen35_causal_pipeline_layers",
-        lambda layers, h, cache, **kw: mx.full(h.shape, 3.0, dtype=h.dtype),
-    )
+
+    def run_layers(layers, h, cache, **kw):
+        assert all(entry is not None for entry in cache)
+        return mx.full(h.shape, 3.0, dtype=h.dtype)
+
+    monkeypatch.setattr(ane_patch, "run_qwen35_causal_pipeline_layers", run_layers)
 
     ane_patch._wrap_text_model_class(Qwen3_5TextModel)
     assert getattr(Qwen3_5TextModel.__call__, "_omlx_ane_causal_call_marker", False) is True
