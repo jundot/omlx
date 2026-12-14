@@ -11,6 +11,8 @@ import mlx.core as mx
 import mlx_lm.utils as mlx_lm_utils
 import mlx_vlm.utils as mlx_vlm_utils
 import pytest
+from jinja2.exceptions import SecurityError
+from mlx_vlm.models.phi3_v.processing_phi3_v import Phi3VProcessor
 
 from omlx.utils import model_loading
 from omlx.utils.model_loading import (
@@ -81,6 +83,24 @@ class TestRemoteCodePreflight:
         with pytest.raises(error):
             mlx_vlm_utils.load_model(tmp_path, trust_remote_code=trusted)
         assert (tmp_path / "ran").exists() is trusted
+
+    def test_vlm_chat_template_cannot_run_code(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            Phi3VProcessor, "apply_chat_template", Phi3VProcessor.apply_chat_template
+        )
+        maybe_apply_pre_load_patches(
+            _write_config(tmp_path, '{"model_type": "phi3_v"}'), for_vlm=True
+        )
+        processor = object.__new__(Phi3VProcessor)
+        messages = [{"role": "user", "content": "hi"}]
+        escape = "{{ cycler.__init__.__globals__.os.popen('touch %s') }}"
+        with pytest.raises(SecurityError):
+            processor.apply_chat_template(
+                messages, chat_template=escape % (tmp_path / "ran")
+            )
+        assert not (tmp_path / "ran").exists()
+        content = "{{ messages[0].content }}"
+        assert processor.apply_chat_template(messages, chat_template=content) == "hi"
 
     def test_tokenizer_trust_failure_happens_before_mlx_lm_load(
         self, tmp_path, monkeypatch

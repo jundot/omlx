@@ -374,6 +374,8 @@ final class ServerProcess: @unchecked Sendable {
         consecutiveFailures = 0
         lastAuxiliaryHealthyAt = nil
 
+        ServerLogRotation.rotateIfNeeded(at: logURL)
+
         if !FileManager.default.fileExists(atPath: logURL.path) {
             FileManager.default.createFile(atPath: logURL.path, contents: nil)
         }
@@ -701,6 +703,49 @@ final class ServerProcess: @unchecked Sendable {
 
     static func defaultLogURL() -> URL {
         AppConfig.appSupportURL().appendingPathComponent("logs/server.log")
+    }
+}
+
+// MARK: - Startup log rotation
+
+enum ServerLogRotation {
+    static let archiveLimit = 7
+
+    private static let stampRegex = try! NSRegularExpression(
+        pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}$"
+    )
+
+    static func rotateIfNeeded(at logURL: URL) {
+        do {
+            let fm = FileManager.default
+            let size = (try? fm.attributesOfItem(atPath: logURL.path))?[.size] as? Int ?? 0
+            guard size > 0 else { return }
+
+            let dir = logURL.deletingLastPathComponent()
+            let prefix = logURL.lastPathComponent + "."
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyy-MM-dd-HHmmss"
+            try fm.moveItem(
+                at: logURL,
+                to: dir.appendingPathComponent(prefix + formatter.string(from: Date()))
+            )
+
+            let archives = try fm.contentsOfDirectory(atPath: dir.path)
+                .filter { name in
+                    guard name.hasPrefix(prefix) else { return false }
+                    let stamp = String(name.dropFirst(prefix.count))
+                    return stampRegex.firstMatch(
+                        in: stamp, range: NSRange(stamp.startIndex..., in: stamp)
+                    ) != nil
+                }
+                .sorted()
+            for stale in archives.prefix(max(0, archives.count - archiveLimit)) {
+                try fm.removeItem(atPath: dir.appendingPathComponent(stale).path)
+            }
+        } catch {
+            NSLog("oMLX: server log rotation failed — \(error.localizedDescription)")
+        }
     }
 }
 

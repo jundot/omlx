@@ -1449,7 +1449,8 @@
                     <div class="message-fade-in" x-show="isMessageVisible(msg, index)"
                         :data-msg-index="index">
                         <!-- User Message -->
-                        <div x-show="msg.role === 'user'" class="flex justify-end">
+                        <template x-if="msg.role === 'user'">
+                        <div class="flex justify-end">
                             <div class="user-message" :class="{ 'is-editing': editingIndex === index }">
                                 <div x-show="editingIndex !== index" class="user-message-actions" x-data="{ contextOpen: false }">
                                     <button @click="copyMessage(msg.content)" class="user-message-action-btn"
@@ -1592,9 +1593,11 @@
                                 </template>
                             </div>
                         </div>
+                        </template>
 
                         <!-- Intermediate tool-round turn: keeps per-round reasoning/content in the transcript -->
-                        <div x-show="msg.role === 'assistant' && msg._toolRound" class="assistant-message">
+                        <template x-if="msg.role === 'assistant' && msg._toolRound">
+                        <div class="assistant-message">
                             <template x-if="hasVisibleThinking(msg._thinking)">
                                 <div class="thinking-container mt-2">
                                     <div class="thinking-header" @click="msg._thinkingOpen = !msg._thinkingOpen">
@@ -1619,11 +1622,13 @@
                                 :data-math-version="typeof msg.content === 'string' ? String(msg.content.length) : '0'"
                                 x-html="renderMarkdown(msg.content)"></div>
                         </div>
+                        </template>
 
                         <!-- Built-in web tool activity card (search sources / fetched page).
                              Plain container (no assistant bubble) so the gray card sits
                              directly on the chat background. -->
-                        <div x-show="msg.role === 'tool' && msg._web" class="max-w-3xl">
+                        <template x-if="msg.role === 'tool' && msg._web">
+                        <div class="max-w-3xl">
                             <div class="my-1 rounded-xl border border-line bg-surface-muted px-3.5 py-2.5">
                                 <div class="flex items-center gap-2 text-xs" style="color: var(--text-secondary);">
                                     <span x-show="msg._web?.ok && msg._web?.tool === 'web_search'"
@@ -1682,12 +1687,13 @@
                                     style="color: var(--text-danger);" x-text="msg._web?.error"></div>
                             </div>
                         </div>
+                        </template>
 
                         <!-- Images returned by an MCP tool. Same plain container as
                              the web card above: the tool message itself stays out of
                              the transcript, but renderable content it carried does not. -->
-                        <div x-show="msg.role === 'tool' && (msg._images?.length || msg._imagesStripped)"
-                            class="max-w-3xl">
+                        <template x-if="msg.role === 'tool' && (msg._images?.length || msg._imagesStripped)">
+                        <div class="max-w-3xl">
                             <div x-show="msg._images?.length" class="my-1 flex flex-wrap gap-2">
                                 <template x-for="(imgUrl, ii) in (msg._images || [])" :key="ii">
                                     <img :src="imgUrl" @click="openImageModal(imgUrl)"
@@ -1700,9 +1706,11 @@
                                 x-text="window.t('chat.tool_images_stripped').replace('{count}', msg._imagesStripped)">
                             </div>
                         </div>
+                        </template>
 
                         <!-- Assistant Message -->
-                        <div x-show="msg.role === 'assistant' && !msg._toolRound && msg._ui !== false" class="assistant-message">
+                        <template x-if="msg.role === 'assistant' && !msg._toolRound && msg._ui !== false">
+                        <div class="assistant-message">
                             <div class="message-header">
                                 <div class="flex items-center gap-2 text-sm font-medium"
                                     style="color: var(--text-primary);">
@@ -1833,6 +1841,7 @@
                                 :data-math-version="typeof msg.content === 'string' ? String(msg.content.length) : '0'"
                                 x-html="renderMarkdown(msg.content)"></div>
                         </div>
+                        </template>
                     </div>
                 </template>
 
@@ -4706,7 +4715,7 @@
         const modelId = stream.sourceModel || session?.model;
         if (!modelId) return;
         try {
-            const resp = await fetch('/admin/api/stats', { credentials: 'same-origin' });
+            const resp = await fetch('/admin/api/activity', { credentials: 'same-origin' });
             if (!resp.ok) return;
             const data = await resp.json();
             if (this.anyChatStreaming()) {
@@ -5421,7 +5430,7 @@
     // Poll stats during generation (per-stream request_id claims avoid bleed across chats/models)
     async fetchStats() {
         try {
-            const resp = await fetch('/admin/api/stats', { credentials: 'same-origin' });
+            const resp = await fetch('/admin/api/activity', { credentials: 'same-origin' });
             if (!resp.ok) return;
             const data = await resp.json();
 

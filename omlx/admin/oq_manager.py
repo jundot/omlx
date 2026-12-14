@@ -27,6 +27,8 @@ except ImportError:
     HAS_MLX = False
 
 from ..model_discovery import _decode_hf_cache_model_id, _has_vision_subconfig
+from ..model_settings import is_qwen4_exp_model_type
+from ..oqh import format as oqh_format
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +95,7 @@ class QuantTask:
     mtp_assistant_model_path: str = ""
     preserve_ngram_table: bool = False
     hadamard: bool = False
+    search_helpers: tuple[str, ...] = ()
     trust_remote_code: bool = False
 
     @property
@@ -336,6 +339,7 @@ class OQManager:
         mtp_assistant_model_path: str = "",
         preserve_ngram_table: bool = False,
         hadamard: bool = False,
+        search_helpers: tuple[str, ...] = (),
         trust_remote_code: bool = False,
     ) -> QuantTask:
         """Start a quantization job.
@@ -351,7 +355,10 @@ class OQManager:
                 Qwen3.5/3.6 mtp.* head (same-geometry, same-tokenizer
                 pairs only). Validated at submission.
             preserve_ngram_table: Keep DeepSeek V4.1 Engram tables in their
-                original FP8 storage instead of 4-bit affine.
+                original FP8 storage, or a Qwen4 checkpoint's n-gram PLE
+                table at checkpoint precision, instead of quantizing them.
+            search_helpers: Node ids of paired CUDA helpers that share the oQh
+                trellis search.
 
         Returns:
             The created QuantTask.
@@ -386,10 +393,12 @@ class OQManager:
             config = json.load(f)
         if config.get("model_type") == "deepseek_v41":
             _validate_v41_oq_settings(oq_level, dtype, group_size)
-        elif preserve_ngram_table:
+        elif preserve_ngram_table and not is_qwen4_exp_model_type(
+            config.get("model_type")
+        ):
             raise ValueError(
                 "Keeping the original Engram tables is only available for "
-                "DeepSeek V4.1"
+                "DeepSeek V4.1 and Qwen4 models"
             )
         _validate_oq_dtype_for_model(config, dtype)
 
@@ -447,7 +456,9 @@ class OQManager:
             output_name += "-mtp"
         output_path = self._output_dir / output_name
 
-        if output_path.exists():
+        if output_path.exists() and not (
+            hadamard and oqh_format.is_unfinished_build(output_path)
+        ):
             raise ValueError(
                 f"Output directory already exists: {output_path}. "
                 "Delete it first via the Manager tab."
@@ -513,6 +524,7 @@ class OQManager:
             mtp_assistant_model_path=mtp_assistant_model_path,
             preserve_ngram_table=preserve_ngram_table,
             hadamard=hadamard,
+            search_helpers=search_helpers,
             trust_remote_code=trust_remote_code,
         )
         self._tasks[task_id] = task
@@ -696,6 +708,7 @@ class OQManager:
                     imatrix_seq_length=task.imatrix_seq_length,
                     preserve_ngram_table=task.preserve_ngram_table,
                     hadamard=task.hadamard,
+                    search_helpers=task.search_helpers,
                 )
 
                 if task_id in self._cancelled:
@@ -818,6 +831,9 @@ class OQManager:
             "oqh": "Writing oQh tensors...",
             "saving": "Saving quantized model...",
         }
+        if phase.startswith("oqh|"):
+            _, pct, eta = phase.split("|")
+            return f"Writing oQh tensors: {pct}% ({eta} remaining)"
         # Handle progress: "quantizing_eta|792|879|0:02"
         if phase.startswith("quantizing_eta|"):
             parts = phase.split("|")
