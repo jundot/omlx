@@ -42,6 +42,7 @@ logger = logging.getLogger(__name__)
 
 _FP16_MAX = 65504.0
 _CAUSAL_DFLASH2_BLOCK = 4
+_READ_WIDE_BLOCK = 16
 
 
 _qwen4_target_depth = ContextVar("qwen4_dflash2_target_depth", default=None)
@@ -102,12 +103,11 @@ def resolve_block_size(
 def reports_confidence(model: nn.Module) -> bool:
     """Whether the drafter's selection reports how sure it is of each position.
 
-    That is the fused candidate selection of a causal DFlash2 checkpoint.
+    That is the fused candidate selection of a DFlash2 checkpoint.
     """
     selector = getattr(model, "candidate_selector", None)
     return (
-        bool(getattr(model.config, "is_causal", False))
-        and getattr(model, "markov_head", None) is None
+        getattr(model, "markov_head", None) is None
         and getattr(selector, "top_k", None) == 16
     )
 
@@ -189,7 +189,8 @@ def match_target_dtype(model: nn.Module, target_model: Any) -> int:
     narrower mantissa than the target produced them. Parameters that do not
     fit fp16 leave the drafter unchanged. Returns the number of cast arrays.
     """
-    if _target_float_dtype(target_model) != mx.float16:
+    target_dtype = _target_float_dtype(target_model)
+    if target_dtype is None or target_dtype != mx.float16:
         return 0
     params = [
         p for _, p in tree_flatten(model.parameters()) if p.dtype == mx.bfloat16
@@ -354,9 +355,12 @@ def load_dflash_drafter(
         model.lm_head = language_model.lm_head
     max_rows = getattr(language_model, "_omlx_mtp_max_verify_rows", None)
     block = resolve_block_size(model, block_size, max_rows)
+    sizes_verify = adaptive and block_size is None and reports_confidence(model)
     sized_block = None
-    if adaptive and block_size is None and reports_confidence(model):
+    if sizes_verify and getattr(model.config, "is_causal", False):
         sized_block = resolve_block_size(model, model.config.block_size, max_rows)
+    elif sizes_verify:
+        sized_block = min(_READ_WIDE_BLOCK, int(max_rows or _READ_WIDE_BLOCK))
     mx.eval(model.parameters())
     if qwen35_packed_linear.enabled(target_model):
         packed = qwen35_packed_linear.pack_drafter(model)
@@ -370,17 +374,15 @@ def load_dflash_drafter(
         else None
     )
     vocabulary = None
-    if (
-        tokenizer is not None
-        and valid_vocab_size is None
-        and hasattr(model, "candidate_selector")
-        and getattr(model.config, "final_logit_softcapping", None) is None
-    ):
-        vocabulary = DraftVocabulary.build(getattr(model, "lm_head", None), tokenizer)
+    if tokenizer is not None and hasattr(model, "candidate_selector"):
+        vocabulary = DraftVocabulary.build(
+            getattr(model, "lm_head", None), tokenizer, valid_vocab_size
+        )
     drafter = DFlashDrafter(
         model,
         block_size=block,
         sized_block=sized_block,
+        sizes_verify=sizes_verify,
         source_path=path,
         adaptive=adaptive,
         window_size=window_size,

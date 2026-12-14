@@ -26,6 +26,7 @@ from functools import cache
 
 import mlx.core as mx
 
+from ...patches import live_rows
 from ...patches.qwen35_moe_router import TOPK_HEADER
 from ..nax import is_nax_available
 from ..nax_tiles import NAX_TILE_HEADER
@@ -454,7 +455,7 @@ GEMM_SIMD = r"""
     if (int(lid) < BM) {
         const int pr = start + min(int(lid), len - 1);
         float t = 0.0f;
-        const device float* xp = xsum + size_t(DN ? pr : int(order[pr]) / TOPK1) * (K / XG);
+        const auto xp = xsum + size_t(DN ? pr : int(order[pr]) / TOPK1) * (K / XG);
         for (int bb = 0; bb < K / XG; ++bb) t += xp[bb];
         xsr_t[lid] = t * cen;
     }
@@ -577,7 +578,7 @@ GEMM_NAX = r"""
     if (int(lid) < BM) {
         float t = 0.0f;
         const int pr = DN ? start + int(lid) : int(order[start + min(int(lid), len - 1)]) / TOPK1;
-        const device float* xp = xsum + size_t(pr) * (K / XG);
+        const auto xp = xsum + size_t(pr) * (K / XG);
         for (int bb = 0; bb < K / XG; ++bb) t += xp[bb];
         xsr_t[lid] = t * cen;
     }
@@ -838,6 +839,22 @@ def _gemm_kernel(code: str, shared_code: str, nax: bool):
     )
 
 
+_TG = "int(threadgroup_position_in_grid.x)"
+_M = "int(mrows[0])"
+_LIVE_ROW = {
+    "gu": f"(HAS_SH && {_TG} < {_M} ? {_TG} : ({_TG} - (HAS_SH ? {_M} : 0)) % {_M})",
+    "gu_route": f"({_TG} < {_M} ? {_TG} : ({_TG} - {_M}) % {_M})",
+    "dn": f"{_TG} % {_M}",
+}
+
+
+def _launch_rows(launch) -> int:
+    t = dict(launch["template"])
+    lead = int("LT" in t or (t["HAS_SH"] and "NSPG" not in t))
+    per_row = lead + t["NSEL"] * (t["N"] // 128) * (t["K"] // t["KR"])
+    return launch["grid"][0] // 256 // per_row
+
+
 @cache
 def _decode_kernel(
     mode: str, code: str, shared_code: str, activation=("silu",), small=False
@@ -862,7 +879,9 @@ def _decode_kernel(
         inputs = ["w", "rs", "os", "isx", "wsh", "h", "idx", "scores", "mrows"]
         inputs += ["res"] if mode == "dn_sum" else []
     tag = "_".join(str(v).replace(".", "p") for v in activation)
-    return mx.fast.metal_kernel(
+    return live_rows.kernel(
+        row=_LIVE_ROW.get(mode, _LIVE_ROW["dn"]),
+        rows=_launch_rows,
         name=f"omlx_trellis_moe_{mode}_{code}_{shared_code}_{tag}{'_s' if small else ''}",
         input_names=inputs,
         output_names=outputs,
@@ -1294,8 +1313,12 @@ class MoEBlock:
         """Any number of rows: ``x`` [M, hidden], ``inds`` / ``scores`` [M, top_k].
 
         The output has ``dtype``."""
-        h, m = self.hidden, x.shape[0]
         contrib, inv = self._prefill_contributions(x, inds, scores)
+        return self.combine(residual, contrib, inv, self.nsel, dtype)
+
+    @staticmethod
+    def combine(residual, contrib, inv, nsel, dtype):
+        m, h = residual.shape
         out = _METAL_TYPE[dtype]
         (y,) = _kernel(
             f"omlx_trellis_moe_prefill_combine_{out}",
@@ -1304,7 +1327,7 @@ class MoEBlock:
             source=PREFILL_COMBINE.replace("bfloat(a.", f"{out}(a."),
         )(
             inputs=[residual, contrib, inv],
-            template=[("N", h), ("TOPK1", self.nsel)],
+            template=[("N", h), ("TOPK1", nsel)],
             grid=(m * h // 4, 1, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[(m, h)],

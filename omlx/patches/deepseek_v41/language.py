@@ -1142,6 +1142,10 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         if self._config.engram_layer_ids:
             self._hasher = NgramHash(self._config, token_map)
 
+    @property
+    def repacked_bytes(self):
+        return sum(getattr(layer.attn, "_woa_saved_bytes", 0) for layer in self.layers)
+
     def make_cache(self):
         return [
             DeepseekV41Cache(

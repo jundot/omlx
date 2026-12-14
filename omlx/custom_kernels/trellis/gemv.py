@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Decode-time trellis matrix-vector kernels (1 to 4 input rows).
+"""Decode-time trellis matrix-vector kernels (1 to 4 input rows a pass).
 
 One launch computes ``y = osign * H128(s_row * unit * (q - centre) @ x~)``
 with ``x~ = H_rot(isign * x)``: every threadgroup rotates its slice of the
 input (Kronecker split of the Hadamard block), decodes 128 output rows x KR
 inputs of trellis words, and the last threadgroup of a row block to finish
 sums the K splits and applies the row scale, output Hadamard and signs.
+More rows run as passes of one launch, each with its own threadgroups.
 """
 
 from __future__ import annotations
@@ -17,11 +18,12 @@ import math
 import mlx.core as mx
 import mlx.nn as nn
 
+from ...patches import live_rows
 from . import codes
 
 ROTATE = r"""
     for (int mt = 0; mt < MT; ++mt) {
-        const device uint16_t* xm = (const device uint16_t*)x + size_t(mt) * K;
+        const device uint16_t* xm = (const device uint16_t*)x + size_t(PASSES > 1 ? min(prow + mt, RT - 1) : mt) * K;
         {
             float u[PPT];
             const int jl = (int(tid) >> 5) * M8 + int(lane) * PPT;
@@ -94,7 +96,7 @@ ROTATE = r"""
 
 ROTATE_SMALL = r"""
     for (int mt = 0; mt < MT; ++mt) {
-        const device uint16_t* xm = (const device uint16_t*)x + size_t(mt) * K;
+        const device uint16_t* xm = (const device uint16_t*)x + size_t(PASSES > 1 ? min(prow + mt, RT - 1) : mt) * K;
         constexpr int VPL = ROT / 32;
         float part = 0.0f;
         for (int b = int(sg); b < KR / ROT; b += T / 32) {
@@ -270,7 +272,6 @@ SOURCE = r"""
     constexpr int M8 = KR / 8;
     constexpr int MPT = (M8 + T - 1) / T;
     #define BWORDG(tp, i, gw) (((const device uint*)((tp) + (4 + ((i) >> 2)) * (gw)))[(i) & 3])
-    device float* scratch = (device float*)(y + MT * N);
     threadgroup float xs[KR];
     threadgroup half xh[MT * KR];
     threadgroup float zp[MT * ROWS];
@@ -279,7 +280,12 @@ SOURCE = r"""
     const uint tid = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
-    const int tg = int(threadgroup_position_in_grid.x);
+    const int tg0 = int(threadgroup_position_in_grid.x);
+    const int pass = PASSES > 1 ? tg0 / (N / ROWS * NSPLIT) : 0;
+    const int tg = PASSES > 1 ? tg0 % (N / ROWS * NSPLIT) : tg0;
+    const int prow = pass * MT;
+    device float* scratch = (device float*)(y + RT * N)
+        + size_t(pass) * (NBLK4 + N / ROWS * NSPLIT * MT * ROWS);
     const int blk = tg / NSPLIT, split = tg % NSPLIT;
     const int k0 = split * KR;
     const int rbase = (k0 / ROT) * ROT;
@@ -330,9 +336,11 @@ MAIN
         fwht128_simd(zz, lane);
         #pragma unroll
         for (int q = 0; q < 4; ++q) zz[q] = ((sbo >> q) & 1u) ? -zz[q] : zz[q];
-        device uint* o = (device uint*)(y + size_t(mt) * N + row0);
-        o[0] = f2bf(zz[0]) | (f2bf(zz[1]) << 16);
-        o[1] = f2bf(zz[2]) | (f2bf(zz[3]) << 16);
+        device uint* o = (device uint*)(y + size_t(prow + mt) * N + row0);
+        if (PASSES == 1 || prow + mt < RT) {
+            o[0] = f2bf(zz[0]) | (f2bf(zz[1]) << 16);
+            o[1] = f2bf(zz[2]) | (f2bf(zz[3]) << 16);
+        }
     }
 """
 
@@ -355,13 +363,14 @@ DENSE_ROWS = r"""
 """
 
 MAX_ROWS = 4
+MAX_PASSES = 4
 _KERNELS: dict = {}
 
 
 _PART_OUTPUT = {
-    2: "row0 < N0 ? (device uint*)(y + size_t(mt) * N0 + row0) : (device uint*)(y + MT * N0 + size_t(mt) * (N - N0) + row0 - N0)",
-    3: "row0 < N0 ? (device uint*)(y + size_t(mt) * N0 + row0) : row0 < N0 + N1 ? (device uint*)(y + MT * N0 + size_t(mt) * N1 + row0 - N0) : (device uint*)(y + MT * (N0 + N1) + size_t(mt) * (N - N0 - N1) + row0 - N0 - N1)",
-    4: "row0 < N0 ? (device uint*)(y + size_t(mt) * N0 + row0) : row0 < N0 + N1 ? (device uint*)(y + MT * N0 + size_t(mt) * N1 + row0 - N0) : row0 < N0 + N1 + N2 ? (device uint*)(y + MT * (N0 + N1) + size_t(mt) * N2 + row0 - N0 - N1) : (device uint*)(y + MT * (N0 + N1 + N2) + size_t(mt) * (N - N0 - N1 - N2) + row0 - N0 - N1 - N2)",
+    2: "row0 < N0 ? (device uint*)(y + size_t(prow + mt) * N0 + row0) : (device uint*)(y + RT * N0 + size_t(prow + mt) * (N - N0) + row0 - N0)",
+    3: "row0 < N0 ? (device uint*)(y + size_t(prow + mt) * N0 + row0) : row0 < N0 + N1 ? (device uint*)(y + RT * N0 + size_t(prow + mt) * N1 + row0 - N0) : (device uint*)(y + RT * (N0 + N1) + size_t(prow + mt) * (N - N0 - N1) + row0 - N0 - N1)",
+    4: "row0 < N0 ? (device uint*)(y + size_t(prow + mt) * N0 + row0) : row0 < N0 + N1 ? (device uint*)(y + RT * N0 + size_t(prow + mt) * N1 + row0 - N0) : row0 < N0 + N1 + N2 ? (device uint*)(y + RT * (N0 + N1) + size_t(prow + mt) * N2 + row0 - N0 - N1) : (device uint*)(y + RT * (N0 + N1 + N2) + size_t(prow + mt) * (N - N0 - N1 - N2) + row0 - N0 - N1 - N2)",
 }
 
 
@@ -371,6 +380,13 @@ def replace_once(source: str, old: str, new: str) -> str:
     if count != 1:
         raise ValueError(f"trellis kernel source has {count} copies of {old!r}")
     return source.replace(old, new)
+
+
+def passes(rows: int) -> int:
+    """How many passes of at most ``MAX_ROWS`` rows one launch runs for ``rows``
+    rows, or 0 for more rows than one launch takes."""
+    count = -(-rows // MAX_ROWS)
+    return count if count <= MAX_PASSES else 0
 
 
 def _kernel(code: str, rows: int, parts: int = 1, small: bool = False):
@@ -385,9 +401,13 @@ def _kernel(code: str, rows: int, parts: int = 1, small: bool = False):
         )
         if parts > 1:
             source = replace_once(
-                source, "(device uint*)(y + size_t(mt) * N + row0)", _PART_OUTPUT[parts]
+                source,
+                "(device uint*)(y + size_t(prow + mt) * N + row0)",
+                _PART_OUTPUT[parts],
             )
-        _KERNELS[key] = mx.fast.metal_kernel(
+        _KERNELS[key] = live_rows.kernel(
+            row="int(threadgroup_position_in_grid.x) / (N / 128 * (K / KR)) * MT",
+            rows=live_rows.template_rows("RT"),
             name=f"omlx_trellis_gemv_{code}_m{rows}_p{parts}{'_s' if small else ''}",
             input_names=["w", "x", "signs", "rs"],
             output_names=["y"],
@@ -414,7 +434,10 @@ def int_input(*values: int) -> mx.array:
 
 
 class DenseDecode:
-    """``x [..., K] bf16 -> y [..., N] bf16`` for at most 4 rows through one trellis matrix."""
+    """``x [..., K] bf16 -> y [..., N] bf16`` through one trellis matrix, for
+    the row counts ``passes`` accepts. Every pass decodes the matrix for its
+    own rows (the last pass may hold fewer), and in a live verify window a pass
+    past the live rows is skipped."""
 
     def __init__(self, code, n, k, words, rs, isign, osign, rot_in, parts=None):
         self.parts = parts or (n,)
@@ -448,8 +471,11 @@ class DenseDecode:
         plan = self._plans.get(rows)
         if plan is None:
             nblk, nsplit = self.n // 128, self.k // self.kr
+            count = passes(rows)
+            each = -(-rows // count)
+            floats = (nblk + 3) // 4 * 4 + nblk * nsplit * each * 128
             plan = self._plans[rows] = (
-                _kernel(self.code, rows, len(self.parts), self.rot_in < 512),
+                _kernel(self.code, each, len(self.parts), self.rot_in < 512),
                 [
                     ("N", self.n),
                     ("K", self.k),
@@ -457,13 +483,15 @@ class DenseDecode:
                     ("ROT", self.rot_in),
                     ("REM", self.k // 16 % 32),
                     ("W", codes.SPEC[self.code]["W"]),
-                    ("MT", rows),
+                    ("MT", each),
+                    ("RT", rows),
+                    ("PASSES", count),
                     ("N0", self.parts[0]),
                     ("N1", self.parts[1] if len(self.parts) > 2 else 0),
                     ("N2", self.parts[2] if len(self.parts) > 3 else 0),
                 ],
-                (nblk * nsplit * 256, 1, 1),
-                (nblk + 3) // 4 * 4 + nblk * nsplit * rows * 128 if nsplit > 1 else 0,
+                (count * nblk * nsplit * 256, 1, 1),
+                count * floats if nsplit > 1 else 0,
             )
         return plan
 
@@ -515,7 +543,9 @@ class DenseRows(nn.Module):
                 if len(parts) == 1
                 else "*(n < N0 ? y + size_t(r) * N0 + n : y1 + size_t(r) * (N - N0) + n - N0)"
             )
-            _KERNELS[key] = mx.fast.metal_kernel(
+            _KERNELS[key] = live_rows.kernel(
+                row="int(threadgroup_position_in_grid.y)",
+                rows=live_rows.grid_rows(1),
                 name=f"omlx_trellis_dense_rows_p{len(parts)}",
                 input_names=["x", "w"],
                 output_names=["y", "y1"][: len(parts)],

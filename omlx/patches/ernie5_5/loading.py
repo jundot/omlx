@@ -102,10 +102,11 @@ def _quantization(weights):
     return specs
 
 
-def _load_oq_build(model, path, quantization, draft):
+def _load_oq_build(model, path, quantization, draft, lazy):
     weights, draft_weights = {}, {}
     for shard in sorted(path.glob("*.safetensors")):
-        for key, value in _load_shard(shard).items():
+        values = mx.load(str(shard)) if lazy else _load_shard(shard)
+        for key, value in values.items():
             if not key.startswith(_OQ_DRAFT_PREFIX):
                 weights[key] = value
             elif draft:
@@ -125,7 +126,7 @@ def _load_oq_build(model, path, quantization, draft):
     model.load_weights(list(weights.items()), strict=True)
 
 
-def load(path, *, trust_remote_code=False, processor=True):
+def load(path, *, trust_remote_code=False, processor=True, lazy=False):
     """Load the FP4 or FP8 release repacked to mxfp4 and mxfp8, or an oQ build."""
     path = Path(path)
     raw_config = json.loads((path / "config.json").read_text())
@@ -143,8 +144,8 @@ def load(path, *, trust_remote_code=False, processor=True):
     if draft:
         model.language_model.dspark = DSpark(config)
     if oq_build is not None:
-        _load_oq_build(model, path, oq_build, draft)
-        return _finish(model, path, processor)
+        _load_oq_build(model, path, oq_build, draft, lazy)
+        return _finish(model, path, processor, lazy=lazy)
     weight_map = json.loads((path / "model.safetensors.index.json").read_text())[
         "weight_map"
     ]
@@ -182,13 +183,14 @@ def draft_head_bytes(path):
     return values // 2 + values // _MX_GROUP
 
 
-def _finish(model, path, processor):
+def _finish(model, path, processor, *, lazy=False):
     language_model = model.language_model
     if "dspark" in language_model:
         language_model.dspark.head = nn.QuantizedLinear.from_linear(
             language_model.lm_head, group_size=_MX_GROUP, bits=4, mode="mxfp4"
         )
-    mx.eval(model.parameters())
+    if not lazy:
+        mx.eval(model.parameters())
     model.eval()
     language_model.configure_mtp(True, get_mtp_depth())
     language_model._omlx_mtp_depth_fixed = is_mtp_depth_fixed()

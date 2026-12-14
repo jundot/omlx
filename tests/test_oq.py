@@ -30,6 +30,8 @@ try:
     from omlx.patches.bailing_moe_v3_vl import model as ling_vl
     from omlx.patches.inkling2.vision import VisionArgs, VisionTower
     from omlx.patches.mlx_lm_mtp import set_mtp_active
+    from omlx.patches.moe_expert_offload import apply_moe_expert_offload
+    from omlx.patches.moe_offload_compat import moe_offload_compatibility
     from omlx.utils.model_loading import maybe_apply_pre_load_patches
     from tests.test_bailing_hybrid_patch import (
         _checkpoint_weights as _ling_checkpoint_weights,
@@ -9146,7 +9148,7 @@ def _flint_config(window=513):
     )
 
 
-def _flint_checkpoint(path, window=513):
+def _flint_checkpoint(path, window=513, *, args=None):
     """Save a BF16 Flint checkpoint in the original one-tensor-per-expert layout."""
     from dataclasses import asdict
 
@@ -9158,7 +9160,8 @@ def _flint_checkpoint(path, window=513):
     from transformers import PreTrainedTokenizerFast
 
     mx.random.seed(17)
-    args = _flint_config(window)
+    if args is None:
+        args = _flint_config(window)
     model = Model(args)
     model.set_dtype(mx.bfloat16)
     weights = {}
@@ -10070,6 +10073,42 @@ class TestStreamedCalibration:
             if not key.startswith("language_model.lm_head."):
                 assert mx.array_equal(streamed[key], want), key
 
+    def test_resident_refine_walk_releases_finished_layers(self, tmp_path, monkeypatch):
+        monkeypatch.setitem(_QWEN3_5_STREAM_TEXT, "num_hidden_layers", 16)
+        monkeypatch.setitem(_QWEN3_5_STREAM_TEXT, "hidden_size", 512)
+        monkeypatch.setitem(_QWEN3_5_STREAM_TEXT, "intermediate_size", 512)
+        source = tmp_path / "source"
+        config = _qwen3_5_stream_source(source, "qwen3_5", vlm=False, mtp=False)
+        tokens = (mx.arange(16).reshape(4, 4) * 7 % 120 + 1).astype(mx.int32)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        model, tokenizer = oq._load_calibration_model(str(source), config)
+        layers = model.model.layers
+        for first, second in zip(layers[::2], layers[1::2]):
+            second.mlp = first.mlp
+        layer_bytes = {
+            id(w): w.nbytes
+            for layer in layers
+            for _, w in tree_flatten(layer.parameters())
+        }
+        monkeypatch.setattr(
+            oq, "_load_calibration_model", lambda *a, **kw: (model, tokenizer)
+        )
+        stats = {"skipped_layers": 0}
+        mx.synchronize()
+        mx.clear_cache()
+        base = mx.get_active_memory()
+        mx.reset_peak_memory()
+        oq._refine_oqe_resident(
+            str(source),
+            config,
+            _OQRefineWriter(tmp_path, {}, {}),
+            stats,
+            trust_remote_code=False,
+            progress=lambda *a: None,
+        )
+        assert stats["skipped_layers"] == 0
+        assert mx.get_peak_memory() - base < sum(layer_bytes.values()) / 2
+
     @pytest.mark.parametrize("model_type", ["qwen3_5_moe", "qwen3_5"])
     def test_qwen3_5_vlm_mtp_rows_keep_their_positions(self, tmp_path, model_type):
         """Two identical rows give the MTP head twice one row's statistics."""
@@ -10608,7 +10647,7 @@ def inkling2_loop_source(tmp_path_factory):
 @pytest.fixture(scope="module")
 def inkling2_loop_trellis_source(tmp_path_factory):
     source = tmp_path_factory.mktemp("inkling2_loop_trellis") / "source"
-    dims = {**_INK2_DIMS, "hidden": 128, "inter": 128}
+    dims = {**_INK2_DIMS, "hidden": 128, "inter": 128, "experts": 16}
     _inkling2_source(source, looped=True, dims=dims)
     return source
 
@@ -10935,15 +10974,16 @@ class TestInkling2OQ:
             assert mx.allclose(gram, expected, rtol=1e-3, atol=1e-3).item(), name
 
     @pytest.mark.skipif(not fast.has_native(), reason="oQh kernels not built")
+    @pytest.mark.parametrize("level", [3, 4])
     def test_looped_oqh_output_runs_on_trellis_experts(
-        self, inkling2_loop_trellis_source, tmp_path, monkeypatch
+        self, inkling2_loop_trellis_source, tmp_path, monkeypatch, level
     ):
         _calibrate_inkling2_with(monkeypatch)
-        output = tmp_path / "oqh3"
+        output = tmp_path / f"oq{level}h"
         oq.quantize_oq_streaming(
             str(inkling2_loop_trellis_source),
             str(output),
-            3,
+            level,
             enhanced=True,
             hadamard=True,
             imatrix_cache_path=str(tmp_path / "imatrix.npz"),
@@ -10952,16 +10992,22 @@ class TestInkling2OQ:
             sensitivity_map_override={i: 1.0 for i in range(_INK2_LAYERS)},
         )
         config = json.loads((output / "config.json").read_text())
+        first = _INK2_NVFP4_LAYERS if level == 4 else 0
         assert set(config["omlx_oqh"]["tensors"]) == {
             f"model.layers.{i}.mlp.experts.{proj}"
-            for i in range(_INK2_LAYERS)
+            for i in range(first, _INK2_LAYERS)
             for proj in ("gate_up_proj", "down_proj")
         }
         oqh_loading.install_load_hook()
         source = _inkling2_model(inkling2_loop_trellis_source)
         built = _inkling2_model(output)
+        assert moe_offload_compatibility(output) == (True, "")
+        streamed = _inkling2_model(output)
+        assert apply_moe_expert_offload(streamed, output, 0.5) == _INK2_LAYERS
+        ids = ((mx.arange(33) * 3 + 5) % 33)[None, :]
+        assert mx.array_equal(streamed(ids), built(ids)).item()
         x = mx.random.normal((40, 128), key=mx.random.key(0)).astype(mx.bfloat16)
-        for want, got in zip(source.model.layers, built.model.layers):
+        for want, got in zip(source.model.layers[first:], built.model.layers[first:]):
             assert isinstance(got.mlp.experts, TrellisExperts)
             ref = want.mlp(x)
             err = mx.linalg.norm(got.mlp(x) - ref) / mx.linalg.norm(ref)

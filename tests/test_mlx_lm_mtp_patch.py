@@ -19,7 +19,8 @@ from omlx.cache.type_registry import CacheTypeRegistry
 from mlx_lm.generate_utils import BatchCounters
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models import qwen3, qwen3_5
-from mlx_lm.models.cache import KVCache, make_prompt_cache
+from mlx_lm.models.cache import KVCache, RotatingKVCache, make_prompt_cache
+from mlx_vlm.models import cache as vlm_cache
 from mlx_vlm.models.cache import BatchPoolingCache
 from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
@@ -2821,6 +2822,29 @@ class TestRotatingCacheMtpUndo:
         assert cache.trim(1) == 1
         assert cache.offset == 3
 
+    @pytest.mark.parametrize(
+        "cache_cls",
+        [RotatingKVCache, vlm_cache.RotatingKVCache],
+        ids=["mlx_lm", "mlx_vlm"],
+    )
+    def test_verify_before_the_window_fills_writes_in_place(self, cache_cls):
+        cache_rollback.apply()
+        cache, ref = cache_cls(max_size=1024), cache_cls(max_size=1024)
+        prompt = mx.random.normal((1, 2, 20, 4))
+        cache.update_and_fetch(prompt, prompt)
+        ref.update_and_fetch(prompt, prompt)
+        for _ in range(3):
+            verify = mx.random.normal((1, 2, 5, 4))
+            cache_rollback.set_undo_armed(True)
+            try:
+                got = cache.update_and_fetch(verify, verify)
+            finally:
+                cache_rollback.set_undo_armed(False)
+            want = ref.update_and_fetch(verify, verify)
+            assert all(mx.array_equal(g, w).item() for g, w in zip(got, want))
+            assert cache.trim(2) == ref.trim(2) == 2
+        assert cache.keys.shape[2] == cache.step
+
 
 class TestReversiblePerformancePark:
     """Performance parking must be scoped and reversible for one sequence.
@@ -4115,6 +4139,23 @@ def test_block_drafter_depth_controller_narrows_verify_window(adaptive, rows):
     else:
         # The cohort policy measures each depth three times, deepest first.
         assert widths[:6] == [8, 8, 8, 7, 7, 7]
+
+
+def test_batch_probes_reachable_depths_and_reopens_wide_blocks():
+    model = _drafted_counting_model(7, wrong_from=0, adaptive=True)
+    drafter = model._omlx_drafter
+    draft = drafter.draft
+
+    def vary_width(jobs):
+        drafter.depth = 3 if drafter.jobs < 16 else 7
+        draft(jobs)
+
+    drafter.draft = vary_width
+    drafter.batch_depth_limit = lambda states: drafter.depth
+    generate(model, [[1, 2], [10, 11]], [24, 24])
+    widths = [width for _, width in _verify_widths(model)]
+    assert 3 in widths[:8]
+    assert 8 in widths[8:]
 
 
 def test_block_drafter_clips_sampled_draft_distributions():
@@ -7267,3 +7308,87 @@ def test_rows_rebuilt_under_a_lowered_policy_depth_keep_tokens(monkeypatch):
     actual, _ = generate(model, prompts, limits)
     assert fired
     assert actual == expected
+
+
+def _reading_state(tops, **fields):
+    rows = []
+    for top in tops:
+        rest = (1.0 - top) / 3
+        rows.append(mx.log(mx.array([top, rest, rest, rest])))
+    return bg._MtpState(
+        uid=1,
+        chain=True,
+        depth=len(tops),
+        mtp_cache=[],
+        next_main=mx.array([15], dtype=mx.uint32),
+        drafts=mx.array(list(range(1, len(tops) + 1)), dtype=mx.uint32),
+        draft_lps=rows,
+        **fields,
+    )
+
+
+class _RecordingSizer:
+    reads = True
+
+    def __init__(self, depth):
+        self.depth = depth
+        self.seen = []
+
+    def begin(self, earlier, drafts):
+        self.seen.append(("begin", earlier, drafts))
+
+    def choose(self, conf):
+        self.seen.append(("choose", [round(value, 3) for value in conf]))
+        return self.depth
+
+
+def test_reading_sizer_clips_a_lone_block_by_its_draft_probabilities():
+    state = _reading_state([0.9, 0.8, 0.5, 0.25])
+    sizer = _RecordingSizer(2)
+    assert bg._read_block_depth(state, sizer, None)
+    assert state.drafts.tolist() == [1, 2] and len(state.draft_lps) == 2
+    assert sizer.seen == [("begin", None, 4), ("choose", [0.9, 0.8, 0.5, 0.25])]
+    sizer.reading = lambda drafts: False
+    sizer.whole_block = lambda: False
+    assert not bg._read_block_depth(_reading_state([0.9, 0.8]), sizer, None)
+    assert len(sizer.seen) == 2
+    sizer.whole_block = lambda: True
+    sizer.interrupt = lambda: sizer.seen.append(("interrupt",))
+    whole = _reading_state([0.9, 0.8, 0.5, 0.25])
+    assert bg._read_block_depth(whole, sizer, None)
+    assert whole.drafts.shape[0] == 4 and sizer.seen[-1] == ("interrupt",)
+    assert [round(value, 3) for value in state.earlier_conf] == [0.9, 0.8, 0.5, 0.25]
+
+
+def test_reading_sizer_leaves_shared_and_copied_blocks_alone():
+    for fields in ({"verifies_alone": False}, {"copy_drafts": True}):
+        state = _reading_state([0.9, 0.8, 0.5, 0.25], **fields)
+        sizer = _RecordingSizer(1)
+        assert not bg._read_block_depth(state, sizer, None)
+        assert state.drafts.shape[0] == 4 and sizer.seen == []
+
+
+def test_a_lone_request_with_a_reading_sizer_drafts_its_full_depth():
+    state = _reading_state([0.9] * 5)
+    state.controller = SimpleNamespace(cur=2)
+    assert bg._next_draft_depth(state) == 2
+    state.depth_sizer = _RecordingSizer(1)
+    assert bg._next_draft_depth(state) == 5
+    state.verifies_alone = False
+    assert bg._next_draft_depth(state) == 2
+
+
+def test_a_cluster_rank_gets_no_reading_sizer(monkeypatch):
+    reader = _RecordingSizer(1)
+    live = SimpleNamespace(reads=False)
+    gen_batch = SimpleNamespace(model=SimpleNamespace())
+    monkeypatch.setattr(bg, "_dspark_host", lambda model: None)
+    monkeypatch.setattr(bg, "_live_window_ready", lambda gen_batch: True)
+    for sizer in (reader, live):
+        drafter = SimpleNamespace(depth_sizer=lambda gen_batch, depth, s=sizer: s)
+        monkeypatch.setattr(bg, "_cluster_mtp", lambda model: None)
+        assert bg._make_depth_sizer(gen_batch, drafter, 4) is sizer
+        monkeypatch.setattr(bg, "_cluster_mtp", lambda model: object())
+        kept = bg._make_depth_sizer(gen_batch, drafter, 4)
+        assert kept is (None if sizer.reads else sizer)
+    assert bg._make_depth_sizer(gen_batch, SimpleNamespace(), 4) is None
