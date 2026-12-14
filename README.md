@@ -384,6 +384,9 @@ omlx serve --model-dir ~/models --hot-cache-max-size 20%
 # Adjust max concurrent requests (default: 8)
 omlx serve --model-dir ~/models --max-concurrent-requests 16
 
+# Process long prompts in smaller steps to reduce peak memory (this run only)
+omlx serve --model-dir ~/models --prefill-step-size 512
+
 # With MCP tools
 omlx serve --model-dir ~/models --mcp-config mcp.json
 
