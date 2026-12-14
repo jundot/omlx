@@ -1338,6 +1338,9 @@ class DebugRequestLoggingMiddleware:
             scope["type"] != "http"
             or not logger.isEnabledFor(5)
             or scope.get("method") != "POST"
+            or scope["path"].startswith(
+                ("/admin/", scope.get("root_path", "") + "/admin/")
+            )
         ):
             await self.app(scope, receive, send)
             return
@@ -1348,10 +1351,6 @@ class DebugRequestLoggingMiddleware:
         }
         content_type = headers.get("content-type", "")
         if not _is_textual_body(content_type):
-            # Multipart / binary uploads (audio files can be 100 MB):
-            # dumping the raw bytes garbles the terminal and buffering
-            # the whole body just for logging wastes memory — log a
-            # summary and stream the body through untouched.
             logger.log(
                 5,
                 "Incoming %s %s — body: <%s, %s bytes omitted>",
@@ -1363,7 +1362,6 @@ class DebugRequestLoggingMiddleware:
             await self.app(scope, receive, send)
             return
 
-        # Read and cache the request body for logging
         body_parts = []
         while True:
             message = await receive()
@@ -1380,7 +1378,6 @@ class DebugRequestLoggingMiddleware:
             body.decode("utf-8", errors="replace"),
         )
 
-        # Replay cached body for inner app, then forward real receive
         body_sent = False
 
         async def cached_receive():
