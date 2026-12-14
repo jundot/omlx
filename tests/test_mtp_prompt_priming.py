@@ -342,6 +342,41 @@ def test_pooled_head_keeps_older_snapshot_when_newer_boundary_cannot_rewind():
     assert _pooled_state(snapshot.mtp_cache) == _pooled_state(_pooled_reference(15))
 
 
+class IndexedHead:
+    _omlx_mtp_decode_enabled = True
+    _omlx_mtp_chain = True
+    mtp = object()
+
+    def make_mtp_cache(self):
+        cache = KVCache()
+        cache.index_keys = mx.zeros((1, 0, 8))
+        return [cache]
+
+    def mtp_forward(self, hidden, tokens, cache, logits_keep=0):
+        x = hidden + tokens[..., None].astype(hidden.dtype)
+        cache[0].update_and_fetch(x[:, None, :, :1], x[:, None, :, :1])
+        cache[0].index_keys = mx.concatenate([cache[0].index_keys, x[..., :8]], axis=1)
+
+
+def test_prefill_priming_frees_each_chunk_hidden_of_an_indexed_head():
+    host = IndexedHead()
+    chunk, width, chunks = 512, 4096, 16
+    mx.synchronize()
+    mx.clear_cache()
+    base = mx.get_active_memory()
+    for end in range(chunk, chunk * chunks + 1, chunk):
+        tokens = mx.arange(end - chunk, end)[None]
+        hidden = mx.random.normal((1, chunk, width))
+        prompt_priming.maybe_capture(
+            host, tokens, hidden, [SimpleNamespace(offset=end)]
+        )
+        del hidden
+    mx.synchronize()
+    head = prompt_priming._find_ctx(host).mtp_cache[0]
+    held = head.keys.nbytes + head.values.nbytes + head.index_keys.nbytes
+    assert mx.get_active_memory() - base < held + 2 * chunk * width * 4
+
+
 @pytest.fixture(autouse=True)
 def _apply_patch():
     try:

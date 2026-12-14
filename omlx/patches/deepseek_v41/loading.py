@@ -17,6 +17,8 @@ from omlx.custom_kernels.quant_matmul import fast as quant_fast
 
 from ...oqh import format as oqh_format
 from ...oqh.modules import from_tensors as oqh_module
+from ...oqh.trellis import WORDS, TrellisExperts, TrellisLinear
+from ...oqh.trellis import install as install_trellis
 from ..mlx_lm_mtp import get_mtp_depth
 from .a8 import MIN_TOKENS_FLOOR, tag_dense_a8
 from .config import ModelConfig
@@ -88,6 +90,22 @@ def tensor_slice(key, value, rank, size, split=None):
     view = [slice(None)] * value.ndim
     view[axis] = slice(start, end)
     return mx.contiguous(value[tuple(view)])
+
+
+def _swap_trellis(model, values) -> set[str]:
+    paths = {key[: -len(WORDS)] for key in values if key.endswith(WORDS)}
+    experts = {
+        p.removesuffix(".gate_up_proj") for p in paths if p.endswith(".gate_up_proj")
+    }
+    for name in experts:
+        module = model
+        for part in name.split("."):
+            module = module[int(part)] if isinstance(module, list) else getattr(module, part)
+        set_module(model, name, TrellisExperts(module, name, values))
+    owned = {f"{e}.{p}" for e in experts for p in ("gate_up_proj", "down_proj")}
+    for name in paths - owned:
+        set_module(model, name, TrellisLinear(name, values))
+    return paths
 
 
 def set_module(model, path, module):
@@ -219,6 +237,13 @@ def load(
             held is None
             or key in held
             or (name in siblings and f"{module}.weight" in held)
+            or (
+                name.startswith("tq_")
+                and (
+                    f"{module}.weight" in held
+                    or f"{module.rpartition('.')[0]}.w1.weight" in held
+                )
+            )
         )
 
     if config.engram_layer_ids:
@@ -368,6 +393,7 @@ def load(
 
         oqh = oqh_format.oqh_paths(raw)
         seen, replaced, all_quantized = set(), set(), {}
+        has_trellis = False
         loaded_bytes = 0
         with closing(batches()) as stream:
             for number, (values, quantized) in enumerate(stream):
@@ -414,16 +440,23 @@ def load(
                 for name in oqh:
                     if name + ".oqh_signs" in values:
                         set_module(model, name, oqh_module(name, values))
+                trellis = _swap_trellis(model, values)
+                has_trellis = has_trellis or bool(trellis)
                 for key, value in values.items():
                     module_name = key.rsplit(".", 1)[0]
-                    if module_name in oqh:
+                    if module_name in oqh or module_name in trellis:
                         continue
                     if module_name not in quantized and (
                         key not in expected_shapes
                         or value.shape != expected_shapes[key]
                     ):
                         raise ValueError(f"Unexpected target tensor shape: {key}")
-                model.load_weights(list(values.items()), strict=False)
+                plain = [
+                    (k, v)
+                    for k, v in values.items()
+                    if k.rsplit(".", 1)[0] not in trellis
+                ]
+                model.load_weights(plain, strict=False)
                 mx.eval(values)
                 if tensor is not None:
                     # Release the whole tensors this rank sliced its part from.
@@ -438,6 +471,8 @@ def load(
                         mx.get_active_memory() / 1024**3,
                         mx.get_cache_memory() / 1024**3,
                     )
+        if has_trellis:
+            install_trellis(model)
         expected = {name for name, _ in tree_flatten(model.parameters())}
         scope_keys = {key for key in mapping if in_scope(key)}
         if (

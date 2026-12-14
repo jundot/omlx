@@ -10,6 +10,7 @@ Covers:
 - Scheduler grammar path (_build_sampler_and_processors)
 """
 
+import importlib
 import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -30,8 +31,10 @@ from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler
 from omlx.server import (
     _compile_bare_grammar,
+    _compile_grammar_for_request,
     _compile_with_structural_tag,
     _grammar_reasoning_parser,
+    _json_instruction_for_request,
     _patch_output_format,
 )
 
@@ -856,6 +859,146 @@ class TestCompileGrammarForRequest:
         assert self._call(engine, response_format=self._strict_rf(True)) is None
 
 
+_TOOL_SCHEMA = {
+    "type": "object",
+    "properties": {"answer": {"enum": ["yes", "no"]}},
+    "required": ["answer"],
+    "additionalProperties": False,
+}
+_TOOLS = [{"type": "function", "function": {"name": "check"}}]
+_TOOL_FINAL = '{"answer":"yes"}'
+_TOOL_CALL = (
+    "<tool_call>\n<function=check>\n<parameter=second>\n1\n</parameter>\n"
+    "<parameter=first>\nhello\n</parameter>\n</function>\n</tool_call>"
+)
+_TOOL_VOCAB = [bytes([i]) for i in range(256)] + [b"</s>"]
+
+
+@pytest.fixture(scope="module")
+def tool_compiler():
+    return xgr.GrammarCompiler(
+        xgr.TokenizerInfo(_TOOL_VOCAB, stop_token_ids=[256]), max_threads=1
+    )
+
+
+@requires_xgrammar
+class TestToolCallAlternative:
+    @staticmethod
+    def _compile(compiler, parser="qwen3_coder", **kwargs):
+        module = importlib.import_module(f"mlx_lm.tool_parsers.{parser}")
+        tokenizer = SimpleNamespace(
+            tool_call_start=module.tool_call_start,
+            tool_call_end=module.tool_call_end,
+        )
+        kwargs.setdefault("structured_outputs", {"json": _TOOL_SCHEMA})
+        return _compile_grammar_for_request(
+            _make_engine(grammar_compiler=compiler, tokenizer=tokenizer),
+            tools=_TOOLS,
+            **kwargs,
+        )
+
+    @staticmethod
+    def _accepts(grammar, text):
+        matcher = xgr.GrammarMatcher(grammar)
+        return matcher.accept_string(text) and matcher.accept_token(256)
+
+    @pytest.mark.parametrize(
+        "parser,payload",
+        [
+            (
+                "json_tools",
+                '<tool_call>{"name":"check","arguments":'
+                '{"second":1,"first":"a </tool_call> b"}}</tool_call>',
+            ),
+            ("mistral", '[TOOL_CALLS]check[ARGS]{"second":1,"first":"hello"}'),
+        ],
+    )
+    def test_tool_arguments_do_not_change_final_schema(
+        self, tool_compiler, parser, payload
+    ):
+        grammar = self._compile(tool_compiler, parser)
+        for valid in (payload, "\n\n" + payload, _TOOL_FINAL, "\n\n" + _TOOL_FINAL):
+            assert self._accepts(grammar, valid)
+        for invalid in (
+            '{"answer":"invalid"}',
+            "{}",
+            "plain text",
+            "\n\n",
+            " " * 33 + _TOOL_FINAL,
+        ):
+            assert not self._accepts(grammar, invalid)
+
+    def test_json_object_final_answer_stays_object_or_array(self, tool_compiler):
+        grammar = self._compile(
+            tool_compiler,
+            structured_outputs=None,
+            response_format={"type": "json_object"},
+        )
+        for valid in ('{"a":1}', "[1]", _TOOL_CALL):
+            assert self._accepts(grammar, valid)
+        for invalid in ("123", '"abc"'):
+            assert not self._accepts(grammar, invalid)
+
+    @pytest.mark.parametrize("thinking", [False, True])
+    def test_reasoning_keeps_tools_and_final_json(self, tool_compiler, thinking):
+        grammar = self._compile(
+            tool_compiler,
+            reasoning_parser="qwen_3_5",
+            chat_template_kwargs={"enable_thinking": thinking},
+        )
+        prefix = "Checked.</think>\n\n" if thinking else ""
+        assert self._accepts(grammar, prefix + _TOOL_CALL * 2)
+        assert self._accepts(grammar, prefix + _TOOL_FINAL)
+
+    def test_missing_markers_preserve_enforcement(self, tool_compiler):
+        grammar = _compile_grammar_for_request(
+            _make_engine(grammar_compiler=tool_compiler, tokenizer=SimpleNamespace()),
+            tools=_TOOLS,
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"schema": _TOOL_SCHEMA},
+            },
+        )
+        assert self._accepts(grammar, _TOOL_FINAL)
+        assert not self._accepts(grammar, '{"answer":"invalid"}')
+
+    @pytest.mark.parametrize(
+        "parser,begin,end,answer",
+        [
+            (
+                "inkling2",
+                "<|message_model|>",
+                "<|end_message|>",
+                "<|message_model|><|content_text|>",
+            ),
+            (
+                "harmony",
+                "<|channel|>commentary to=",
+                "<|call|>",
+                "<|channel|>final<|message|>",
+            ),
+        ],
+    )
+    def test_separate_tool_messages_keep_answer_grammar(
+        self, tool_compiler, parser, begin, end, answer
+    ):
+        tokenizer = SimpleNamespace(tool_call_start=begin, tool_call_end=end)
+        grammar = _compile_grammar_for_request(
+            _make_engine(grammar_compiler=tool_compiler, tokenizer=tokenizer),
+            tools=_TOOLS,
+            structured_outputs={"json": _TOOL_SCHEMA},
+            reasoning_parser=parser,
+            chat_template_kwargs={"enable_thinking": False},
+        )
+        matcher = xgr.GrammarMatcher(grammar)
+        assert matcher.accept_string(answer)
+        assert not matcher.accept_string(begin)
+
+    def test_schemaless_json_schema_adds_no_instruction(self):
+        rf = {"type": "json_schema"}
+        assert _json_instruction_for_request(None, None, response_format=rf) is None
+
+
 class TestResponseFormatRequestsStrict:
     """Tests for _response_format_requests_strict."""
 
@@ -1371,6 +1514,82 @@ class TestGrammarThinkingBudget:
             xgr.TokenizerInfo(
                 _BUDGET_VOCAB, xgr.VocabType.RAW, stop_token_ids=[_BUDGET_STOP]
             )
+        )
+
+    @pytest.mark.parametrize(
+        "schema",
+        [
+            {},
+            {
+                "type": "object",
+                "properties": {"n": {"type": "integer"}},
+                "required": ["n"],
+                "additionalProperties": False,
+            },
+        ],
+    )
+    @pytest.mark.parametrize(
+        "kwargs, reasoning",
+        [
+            ({}, "Check."),
+            ({"reasoning_effort": "high"}, ""),
+            ({"enable_thinking": False}, None),
+            ({"reasoning_effort": "off"}, None),
+            ({"enable_thinking": False, "reasoning_effort": "high"}, "Check."),
+            ({"reasoning_effort": "none"}, None),
+        ],
+    )
+    def test_qwen4_answer_starts_without_padding(self, compiler, schema, kwargs, reasoning):
+        engine = SimpleNamespace(model_type="qwen4_moe", grammar_compiler=compiler)
+        response_format = (
+            {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}}
+            if schema
+            else {"type": "json_object"}
+        )
+        compiled = _compile_grammar_for_request(
+            engine,
+            response_format=response_format,
+            chat_template_kwargs=kwargs,
+            reasoning_parser=_grammar_reasoning_parser(engine, None),
+        )
+        matcher = xgr.GrammarMatcher(compiled)
+        if reasoning is not None:
+            assert matcher.accept_string(reasoning)
+            assert matcher.accept_token(_THINK_END)
+        assert matcher.accept_string('{"n":')
+        assert not matcher.accept_string("not JSON")
+        if schema:
+            assert not matcher.accept_string('"wrong type"')
+        assert matcher.accept_string("791}")
+        assert matcher.accept_token(_BUDGET_STOP)
+        assert matcher.is_terminated()
+        assert getattr(compiled, "_omlx_has_thinking_phase", False) is (
+            reasoning is not None
+        )
+        assert not getattr(compiled, "_omlx_thinking_phase_optional", False)
+
+        matcher = xgr.GrammarMatcher(compiled)
+        assert not matcher.accept_token(_THINK_START)
+        if reasoning is not None:
+            assert matcher.accept_token(_THINK_END)
+        assert matcher.accept_string('\n\n{"n":791}')
+        assert matcher.accept_token(_BUDGET_STOP)
+        assert matcher.is_terminated()
+
+    @pytest.mark.parametrize("thinking", [False, True])
+    def test_qwen4_budget_close_needs_no_padding(self, compiler, thinking):
+        engine = SimpleNamespace(model_type="qwen4_moe", grammar_compiler=compiler)
+        compiled = _compile_grammar_for_request(
+            engine,
+            structured_outputs={"regex": "abc"},
+            chat_template_kwargs={"enable_thinking": thinking},
+            reasoning_parser=_grammar_reasoning_parser(engine, None),
+        )
+        prefix = [_THINK_END] if thinking else []
+        _sample_through(
+            _budget_processors(compiled),
+            [*prefix, *b"abc", _BUDGET_STOP],
+            preferred=lambda token: ord("x") if token == _THINK_END else token,
         )
 
     @pytest.mark.parametrize(

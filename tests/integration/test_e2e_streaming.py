@@ -14,7 +14,10 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 
 import pytest
 
+from omlx.api.responses_models import ResponsesRequest
 from omlx.engine.base import BaseEngine
+from omlx.server import stream_responses_api
+from omlx.server_metrics import ServerMetrics
 
 
 @dataclass
@@ -3991,6 +3994,41 @@ class TestStreamingHelperFunctions:
         assert caplog.text.count("Unclosed tool-call envelope at end of stream") == 1
 
     @pytest.mark.asyncio
+    async def test_responses_tool_only_stream_records_timing(self, monkeypatch):
+        metrics = ServerMetrics()
+        monkeypatch.setattr("omlx.server.get_server_metrics", lambda: metrics)
+        ticks = iter([100.0, 102.0])
+        monkeypatch.setattr("omlx.server.time.perf_counter", lambda: next(ticks))
+        engine = MockBaseEngine()
+        engine.set_stream_outputs(
+            [
+                MockGenerationOutput(
+                    new_text="",
+                    first_token_at=100.5,
+                    completion_tokens=1,
+                    finished=True,
+                    finish_reason="tool_calls",
+                    tool_calls=[
+                        {"id": "call_1", "name": "read_file", "arguments": "{}"}
+                    ],
+                )
+            ]
+        )
+        request = ResponsesRequest(model="test-model", input="Hi", stream=True)
+
+        async for _ in stream_responses_api(
+            engine,
+            [{"role": "user", "content": "Hi"}],
+            request,
+            store_response=False,
+        ):
+            pass
+
+        assert metrics.total_requests == 1
+        assert metrics.total_prefill_duration == 0.5
+        assert metrics.total_generation_duration == 1.5
+
+    @pytest.mark.asyncio
     async def test_stream_responses_api_recovers_unclosed_paired_envelope(self, caplog):
         """Responses deltas and terminal text should agree after recovery."""
         from omlx.api.responses_models import ResponsesRequest
@@ -5855,18 +5893,35 @@ async def test_stream_thinking_length_channels(api, with_tools):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
-async def test_stream_unclosed_thinking_tool_turn_keeps_reasoning(api):
-    text = "<think>Need the lookup tool."
+@pytest.mark.parametrize(
+    ("text", "finish_reason", "tool_calls"),
+    [
+        (
+            "<think>Need the lookup tool.",
+            "tool_calls",
+            [{"name": "lookup", "arguments": "{}"}],
+        ),
+        (
+            "<think>Need the lookup tool.<tool_call>\n<function=lookup>\n"
+            "</function>\n</tool_call>",
+            "stop",
+            None,
+        ),
+    ],
+)
+async def test_stream_unclosed_thinking_tool_turn_keeps_reasoning(
+    api, text, finish_reason, tool_calls
+):
     engine = MockBaseEngine()
     engine.set_stream_outputs(
         [
             MockGenerationOutput(
                 text=text,
                 new_text=text,
-                finish_reason="tool_calls",
+                finish_reason=finish_reason,
                 completion_tokens=8,
                 finished=True,
-                tool_calls=[{"name": "lookup", "arguments": "{}"}],
+                tool_calls=tool_calls,
             )
         ]
     )

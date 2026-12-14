@@ -728,11 +728,6 @@ def _project_slice(
 
 
 def _row_slice(proj: nn.QuantizedLinear, start: int, end: int | None):
-    """A QuantizedLinear over output rows ``[start:end]`` of ``proj``.
-
-    Calling it rather than ``quantized_matmul`` lets the row-exact verify
-    patch of ``QuantizedLinear`` serve the slice. Cached per weight arrays.
-    """
     source = (proj["weight"], proj["scales"])
     cache = proj.__dict__.get("_omlx_row_slices")
     if cache is None or any(a is not b for a, b in zip(cache[0], source)):
@@ -766,7 +761,10 @@ def _trim_kv_rows(kv, extra) -> None:
     kv._idx -= common
     kv.offset = kv.offset - mx.array(extra, dtype=kv.offset.dtype)
     kv.__dict__[deferred.TAIL] = [end - common for end in ends]
-    if max(ends) - common > deferred._MAX_TAIL:
+    if (
+        max(ends) - common > deferred._MAX_TAIL
+        and not kv.__dict__.get(deferred.UNBOUNDED_TAIL)
+    ):
         deferred.realign(kv)
 
 

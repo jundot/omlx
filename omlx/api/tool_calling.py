@@ -2814,6 +2814,7 @@ class ToolCallStreamFilter:
         self._pending_envelope_parts: List[str] = []
         self._pending_start_marker: Optional[str] = None
         self._recovery_candidate = ""
+        self._saw_tool_call_envelope = False
         self._completed_envelopes: List[str] = []
         self._completed_envelope_bytes = 0
         self._completed_envelope_overflowed = False
@@ -2851,7 +2852,9 @@ class ToolCallStreamFilter:
         Unsure cases count as calls, so they keep failing instead of leaking
         call markup. Read it before ``take_recovery_candidate``.
         """
-        tail = self._recovery_candidate
+        return self._tail_is_payload(self._recovery_candidate)
+
+    def _tail_is_payload(self, tail: str) -> bool:
         if not tail:
             return False
         if self._opens_payload_at(tail, 0):
@@ -2915,6 +2918,18 @@ class ToolCallStreamFilter:
             or self._ifm_pending_parts is not None
         )
 
+    @property
+    def call_markup_seen(self) -> bool:
+        """Whether withheld markup is a tool call, not a marker quoted in prose."""
+        if self._saw_tool_call_envelope:
+            return True
+        if self._suppressing or self._ifm_pending_parts is not None:
+            return True
+        if self._suppressing_until is None:
+            return False
+        tail = "".join(self._pending_envelope_parts) + self._buffer
+        return self._tail_is_payload(tail)
+
     def _record_content(self, out: List[str], text: str) -> None:
         if not text:
             return
@@ -2923,6 +2938,8 @@ class ToolCallStreamFilter:
             self._ordered_segments.append(ToolCallStreamSegment("content", text))
 
     def _record_completed_envelope(self, completed: str) -> None:
+        if self._tail_is_payload(completed):
+            self._saw_tool_call_envelope = True
         if not self._capture_ordered_segments:
             return
         if self._completed_envelope_overflowed:
@@ -4158,15 +4175,19 @@ def parse_json_output(
 
 def build_json_system_prompt(
     response_format: Optional[Union[ResponseFormat, Dict[str, Any]]] = None,
+    *,
+    tools_available: bool = False,
 ) -> Optional[str]:
     """
     Build a system prompt instruction for JSON output.
 
-    For models without native JSON mode support, this adds instructions
-    to the prompt to encourage proper JSON formatting.
+    Local grammar enforcement constrains tokens but does not tell the model
+    what its final answer should contain. Make that contract visible while
+    leaving reasoning and intermediate tool calls available.
 
     Args:
         response_format: ResponseFormat specification
+        tools_available: Whether the model can call tools before its final answer
 
     Returns:
         System prompt instruction string, or None if not needed
@@ -4193,24 +4214,42 @@ def build_json_system_prompt(
         return None
 
     if format_type == "json_object":
-        return (
-            "You must respond with valid JSON only. "
-            "Do not include any explanation or text outside the JSON object."
+        if not tools_available:
+            return (
+                "You must respond with valid JSON only. "
+                "Do not include any explanation or text outside the JSON object."
+            )
+        prompt = (
+            "Your final answer must be valid JSON only. "
+            "Do not include Markdown or text outside the final JSON object."
         )
-
-    if format_type == "json_schema":
+    elif format_type == "json_schema":
         json_schema_spec = rf_dict.get("json_schema") or {}
         schema = json_schema_spec.get("schema", {})
         name = json_schema_spec.get("name", "response")
         description = json_schema_spec.get("description", "")
 
-        prompt = f"You must respond with valid JSON matching the '{name}' schema."
+        if tools_available:
+            prompt = f"Your final answer must be valid JSON matching the '{name}' schema."
+        else:
+            prompt = f"You must respond with valid JSON matching the '{name}' schema."
         if description:
             prompt += f" {description}"
-        prompt += (
-            f"\n\nJSON Schema:\n```json\n{json.dumps(schema, indent=2)}\n```\n\n"
-            "Respond with only the JSON object, no additional text or explanation."
-        )
-        return prompt
+        prompt += f"\n\nJSON Schema:\n```json\n{json.dumps(schema, indent=2)}\n```\n\n"
+        if tools_available:
+            prompt += (
+                "For the final answer, return only the JSON value, "
+                "with no Markdown or text outside it."
+            )
+        else:
+            prompt += "Respond with only the JSON object, no additional text or explanation."
+    else:
+        return None
 
-    return None
+    if tools_available:
+        prompt += (
+            "\nYou may call available tools as needed before your final answer. "
+            "The JSON format requirement applies only to the final answer, "
+            "not to tool calls or tool results."
+        )
+    return prompt

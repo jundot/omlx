@@ -27,9 +27,11 @@ from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
     a8_prefill_on,
     ced_prefill_on,
+    dflash_draft_quant_on,
     oq_a8_model_supported,
 )
 from ..prefill_helper.manager import PrefillHelperManager
+from ..utils.model_loading import dflash_draft_for
 from ..utils.proc_memory import get_lifetime_max_phys_footprint
 from ..utils.system_sampler import SystemSampler
 from .external_api import ExternalAPIClient, ExternalEndpointConfig
@@ -490,6 +492,10 @@ def _filter_uploaded_settings(
             filtered.pop("a8_prefill_min_tokens", None)
         if model_type == "deepseek_v41":
             filtered["deepseek_v41_ced_prefill_enabled"] = ced_prefill_on(
+                model_settings
+            )
+        if filtered.get("dflash_enabled"):
+            filtered["dflash_draft_quant_enabled"] = dflash_draft_quant_on(
                 model_settings
             )
 
@@ -1820,10 +1826,12 @@ def _sanitize_upload_error(resp: Any) -> str:
         or "just a moment" in body_head
         or "cf-chl" in body_head
     ):
+        ray = headers.get("cf-ray")
+        ray_note = f", Ray ID {ray}" if ray else ""
         return (
-            f"Upload blocked by Cloudflare (HTTP {status}). "
-            f"This is a server-side issue with omlx.ai — retry later or "
-            f"report it to the maintainer."
+            f"Cloudflare challenged this request to omlx.ai "
+            f"(HTTP {status}{ray_note}). The block applies to your network, "
+            f"so retrying will not help. Report it to the maintainer."
         )
 
     try:
@@ -2221,8 +2229,11 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
         lightning_mtp_active = model_settings is not None and getattr(
             model_settings, "mtp_enabled", False
         )
+        dflash_active = dflash_draft_for(
+            model_settings, getattr(entry, "model_path", None)
+        )
         force_lm = request.force_lm_engine or not (
-            external_vlm_mtp_active or lightning_mtp_active
+            external_vlm_mtp_active or lightning_mtp_active or dflash_active
         )
         # Splash fixes its context window at launch and rejects longer
         # requests, so grow a saved window that this run outgrows.
@@ -2269,6 +2280,28 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             )
 
         chat = _ChatBenchmark.for_engine(engine, request.context_profile)
+        draft_path = None
+        unattached = []
+        if chat is None:
+            draft_paths = {
+                key: drafter.source_path
+                for key, drafter in (
+                    ("dflash", getattr(engine, "dflash_drafter", None)),
+                    ("vlm_mtp", getattr(engine, "vlm_mtp_drafter", None)),
+                )
+                if drafter is not None
+            }
+            draft_path = draft_paths.get("dflash", draft_paths.get("vlm_mtp"))
+            detached = {"dflash", "vlm_mtp"} - draft_paths.keys()
+            unattached = [flag for flag in run.feature_flags if flag["key"] in detached]
+            run.feature_flags = [
+                flag for flag in run.feature_flags if flag["key"] not in detached
+            ]
+            run.experimental_features = [
+                feature
+                for feature in run.experimental_features
+                if feature not in detached
+            ]
 
         # Generate prompts for all needed lengths
         tokenizer = engine.tokenizer
@@ -2442,6 +2475,19 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             getattr(effective_scheduler, "max_num_batched_tokens", None),
         )
         del runtime_scheduler
+        await _send_event(
+            run,
+            {
+                "type": "features",
+                "features": run.feature_flags,
+                "drafter": (
+                    os.path.basename(draft_path.rstrip("/"))
+                    if draft_path is not None
+                    else None
+                ),
+                "unattached": [flag["label"] for flag in unattached],
+            },
+        )
 
         for pp_len in single_prompt_lengths:
             current_test += 1

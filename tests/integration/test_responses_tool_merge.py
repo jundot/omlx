@@ -26,6 +26,7 @@ tests/integration/.
 """
 
 from typing import Any, Dict, List, Optional
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -312,6 +313,58 @@ class TestMCPMergeOrderingResponses:
         matching = [t for t in tools if t["function"]["name"] == "weather__get_weather"]
         assert len(matching) == 1
         assert matching[0]["function"]["description"] == "client override"
+
+
+@pytest.mark.parametrize("endpoint", ["responses", "chat/completions"])
+@pytest.mark.parametrize("tools", [None, "unmarked", "marked"])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_structured_output_prompt(
+    client_with_mcp, engine, monkeypatch, endpoint, tools, fallback
+):
+    compiled_grammar = None
+    if not fallback:
+        compiled_grammar = object()
+        compiler = Mock(spec_set=["compile_json_schema", "compile_structural_tag"])
+        compiler.compile_json_schema.return_value = compiled_grammar
+        compiler.compile_structural_tag.return_value = compiled_grammar
+        engine._grammar_compiler = compiler
+    if tools == "marked":
+        engine.tokenizer.tool_call_start = "<tool_call>"
+        engine.tokenizer.tool_call_end = "</tool_call>"
+
+    async def chat(messages, **kwargs):
+        engine.recorded_chat_kwargs.append(kwargs)
+        return MockGenerationOutput(text='{"answer":"done"}')
+
+    monkeypatch.setattr(engine, "chat", chat)
+    schema = {"type": "object", "properties": {"answer": {"type": "string"}}}
+    messages = [{"role": "user", "content": "Check the weather."}]
+    payload = {
+        "model": "test-model",
+        "tool_choice": "auto" if tools else "none",
+    }
+    format_spec = {"name": "answer", "schema": schema}
+    if endpoint == "responses":
+        payload["input"] = messages
+        payload["text"] = {"format": {"type": "json_schema", **format_spec}}
+    else:
+        payload["messages"] = messages
+        payload["response_format"] = {"type": "json_schema", "json_schema": format_spec}
+    response = client_with_mcp.post(f"/v1/{endpoint}", json=payload)
+    assert response.status_code == 200, response.text
+    prepared = engine.recorded_count_calls[-1]["messages"]
+    if tools == "marked" or fallback:
+        instruction = prepared[0]
+        assert instruction["role"] == "system"
+        assert "JSON Schema:" in instruction["content"]
+        prefix = "Your final answer" if tools else "You must respond"
+        assert instruction["content"].startswith(prefix)
+    else:
+        assert prepared == messages
+    kwargs = engine.recorded_chat_kwargs[-1]
+    assert bool(kwargs.get("tools")) == bool(tools)
+    assert kwargs.get("compiled_grammar") is compiled_grammar
+    assert ("Warning" in response.headers) == fallback
 
 
 class TestToolChoiceNoneSuppressesTemplateExposure:

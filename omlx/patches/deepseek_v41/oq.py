@@ -29,14 +29,14 @@ from ...oq import (
     _refine_expert_grams,
 )
 from ...oqh import format as oqh_format
+from ...oqh import remote_search
 from .convert import iter_source_weights, source_engram_tables, strip_draft_config
 from .oq_inventory import projection_inventory
 from .oqh import (
-    expert_layer,
-    iter_expert_grams,
+    iter_layer_grams,
     plan_widths,
     planned_bytes,
-    write_experts,
+    write_oqh,
 )
 from .sharding import ShardWriter
 from .storage import TensorFile, decode_array
@@ -396,31 +396,14 @@ def refine_experts(source, destination, weight_map, quantized, progress=None):
     }
     if not names:
         return {"status": "skipped", "reason": "no affine routed experts"}
-    grams = iter_expert_grams(
+    grams = iter_layer_grams(
         source,
-        {expert_layer(name) for name in names},
+        names,
         num_samples=_OQE_REFINE_SAMPLES,
         seq_length=_OQE_REFINE_SEQ_LENGTH,
     )
     return _refine_expert_grams(
-        destination,
-        weight_map,
-        quantized,
-        names,
-        (
-            (
-                i,
-                {
-                    f"language_model.layers.{i}.ffn.experts.{part}": getattr(
-                        experts, part
-                    )
-                    for part in ("w1", "w3", "w2")
-                },
-                collector,
-            )
-            for i, experts, collector in grams
-        ),
-        progress,
+        destination, weight_map, quantized, names, grams, progress
     )
 
 
@@ -446,6 +429,7 @@ def quantize(
     imatrix_seq_length=512,
     preserve_ngram_table=False,
     hadamard=False,
+    search_helpers=(),
 ):
     from ...oq import (
         _OQ_BPW_TARGETS,
@@ -524,7 +508,7 @@ def quantize(
             + budget["engram"]["tensor_bytes"]
         )
     # oQh experts: the bytes their affine plan holds buy the widths.
-    widths, oqh_planned = {}, 0
+    widths, oqh_planned, shapes, scores = {}, 0, {}, {}
     if hadamard:
         inventory = projection_inventory(
             source, config, mapping, preserve_mtp=preserve_mtp
@@ -532,6 +516,7 @@ def quantize(
         scores = {str(k): v for k, v in (preparation.get("sensitivity") or {}).items()}
         widths = plan_widths(inventory, allocation, scores)
         oqh_planned = planned_bytes(inventory, allocation, widths)
+        shapes = {name: tuple(inventory[name]["shape"]) for name in widths}
     destination.parent.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(destination.parent).free < budget["tensor_bytes"] + 1024**3:
         raise OSError("Insufficient space for V4.1 export plus 1 GiB headroom")
@@ -692,19 +677,26 @@ def quantize(
                 )
     oqh_report = None
     if widths:
-        oqh_report = write_experts(
-            source,
-            writer,
-            widths,
-            num_samples=imatrix_num_samples,
-            seq_length=imatrix_seq_length,
-            progress=lambda done, total: _emit_progress(
-                progress_callback,
-                "oqh",
-                99,
-                f"V4.1 oQh experts: layer {done}/{total}",
-            ),
-        )
+        with remote_search.helper_search(search_helpers) as search:
+            oqh_report = write_oqh(
+                source,
+                writer,
+                widths,
+                shapes,
+                scores,
+                num_samples=imatrix_num_samples,
+                seq_length=imatrix_seq_length,
+                progress=lambda done, total: _emit_progress(
+                    progress_callback,
+                    "oqh",
+                    99,
+                    remote_search.progress_detail(
+                        f"V4.1 oQh trellis encode {100 * done / max(total, 1):.0f}%",
+                        search,
+                    ),
+                ),
+                search=search,
+            )
         if oqh_report["bytes"] > oqh_planned:
             raise ValueError("V4.1 oQh experts exceed their affine budget")
         report["oqh"] = {k: v for k, v in oqh_report.items() if k != "entries"}
@@ -747,7 +739,7 @@ def quantize(
     }
     if oqh_report is not None:
         config[oqh_format.CONFIG_KEY] = {
-            "version": oqh_format.FORMAT_VERSION,
+            "version": oqh_format.TRELLIS_VERSION,
             "tensors": oqh_report["entries"],
         }
     for name in (

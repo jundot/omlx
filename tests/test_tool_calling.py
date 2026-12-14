@@ -876,6 +876,7 @@ class TestToolCallStreamFilter:
         )
         assert f.feed("<tool_call><function=get_weather>") == ""
         assert f.envelope_open
+        assert f.call_markup_seen
         assert f.take_completed_envelopes() == []
         assert (
             f.feed(
@@ -915,6 +916,13 @@ class TestToolCallStreamFilter:
         assert f.feed(envelope) == ""
         assert f.take_completed_envelopes() == []
         assert f.take_ordered_segments() == []
+
+    def test_call_markup_seen_ignores_quoted_marker_prose(self):
+        f = ToolCallStreamFilter(_make_tokenizer())
+        f.feed("The tag <tool_call> is how qwen calls a tool.")
+        assert not f.call_markup_seen
+        f.feed("</tool_call>")
+        assert not f.call_markup_seen
 
     def test_seventeenth_queued_envelope_latches_off_eighteenth(self):
         f = ToolCallStreamFilter(
