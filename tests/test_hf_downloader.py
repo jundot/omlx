@@ -980,6 +980,31 @@ class TestHFDownloader:
         assert not partial.exists()
 
     @pytest.mark.asyncio
+    async def test_download_that_cannot_fit_fails_before_the_transfer(self, model_dir):
+        model_dir.mkdir(parents=True, exist_ok=True)
+        downloader = HFDownloader(model_dir=str(model_dir))
+        task = DownloadTask(task_id="t-full", repo_id="owner/model")
+        downloader._tasks[task.task_id] = task
+        dry_result = [
+            SimpleNamespace(filename="a.safetensors", file_size=300, will_download=True),
+            SimpleNamespace(filename="b.safetensors", file_size=900, will_download=False),
+        ]
+
+        with patch(
+            "omlx.admin.hf_downloader._get_hf_api",
+            return_value=(MagicMock(), None),
+        ), patch(
+            "omlx.admin.hf_downloader.snapshot_download", return_value=dry_result
+        ) as mock_download, patch(
+            "omlx.admin.hf_downloader._free_disk_bytes", return_value=200
+        ):
+            await downloader._run_download(task.task_id, "")
+
+        assert task.status == DownloadStatus.FAILED
+        assert "Not enough free space" in task.error
+        assert [c.kwargs.get("dry_run") for c in mock_download.call_args_list] == [True]
+
+    @pytest.mark.asyncio
     async def test_download_uses_owner_model_layout(self, model_dir):
         """snapshot_download must receive local_dir under the org subfolder."""
         model_dir.mkdir(parents=True, exist_ok=True)
