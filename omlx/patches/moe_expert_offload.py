@@ -127,7 +127,8 @@ class CheckpointExpertStore:
         index = model_path / "model.safetensors.index.json"
         if index.exists():
             names = set(json.loads(index.read_text())["weight_map"].values())
-            shards = [shard for shard in shards if shard.name in names]
+            paths = {model_path / name for name in names}
+            shards = [shard for shard in shards if shard in paths]
         for shard in shards:
             with open(shard, "rb") as f:
                 header_len = struct.unpack("<Q", f.read(8))[0]
