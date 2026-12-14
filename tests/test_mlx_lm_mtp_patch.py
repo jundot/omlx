@@ -4160,6 +4160,46 @@ def test_block_drafter_drops_predraft_when_verify_is_redrawn(monkeypatch, rows):
     assert "adopt" not in calls
 
 
+def test_block_drafter_skips_empty_draft_jobs_on_shared_commit_boundary():
+    model = _drafted_counting_model(2)
+    model._omlx_mtp_commit_align = 4
+    drafter = model._omlx_drafter
+    orig_draft = drafter.draft
+    empty_calls = []
+    discards = []
+
+    def checked_draft(jobs):
+        if not jobs:
+            empty_calls.append(jobs)
+            raise ValueError("max() arg is an empty sequence")
+        return orig_draft(jobs)
+
+    queued = []
+
+    def predraft_batch(items):
+        queued[:] = items
+        return True
+
+    def adopt_predraft_batch(states, counts):
+        orig_draft(
+            [
+                (row, state, [c[:, :n] for c in cap], mx.repeat(anchor.reshape(-1), n), None)
+                for (row, state, cap, _, anchor), n in zip(queued, counts)
+            ]
+        )
+
+    drafter.draft = checked_draft
+    drafter.predraft_batch = predraft_batch
+    drafter.adopt_predraft_batch = adopt_predraft_batch
+    drafter.discard_predraft = lambda: discards.append(1)
+    output, terminal = generate(model, [[1, 2], [10, 11]], [12, 12])
+    assert not empty_calls
+    assert discards
+    assert output[0] == list(range(3, 15))
+    assert output[1] == list(range(12, 24))
+    assert {r.finish_reason for r in terminal.values()} == {"length"}
+
+
 def _tiny_qwen3(seed=0, layers=6, hidden=32, vocab=64):
     mx.random.seed(seed)
     model = qwen3.Model(
@@ -4932,6 +4972,39 @@ def test_sparse_stochastic_acceptance_preserves_filtered_target_marginal():
         # though the draft proposes it.
         assert counts[0].item() == 0
         assert mx.all(mx.abs(counts / 4096 - filtered) < 0.03)
+    finally:
+        mx.set_default_device(previous_device)
+
+
+def test_sparse_acceptance_stops_at_the_live_drafts():
+    previous_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        mx.random.seed(791)
+        first_target = mx.array([0.1, 0.3, 0.6])
+        second_target = mx.array([0.7, 0.2, 0.1])
+        q = mx.log(mx.array([0.3, 0.4, 0.3]))
+        ids = mx.broadcast_to(mx.arange(3, dtype=mx.int32), (3, 3))
+        logp = mx.log(mx.stack([first_target, second_target, first_target]))
+        limit = mx.array([1], dtype=mx.int32)
+        first = mx.zeros((3,), dtype=mx.int32)
+        second = mx.zeros((3,), dtype=mx.int32)
+        for _ in range(64):
+            packets = []
+            for _ in range(64):
+                drafts = mx.random.categorical(mx.broadcast_to(q, (2, 3)))
+                packets.append(bg._verify_on_support(ids, logp, drafts, [q, q], limit))
+            packets = mx.stack(packets)
+            accepted = packets[:, 0]
+            assert mx.all(accepted <= 1).item()
+            emitted = mx.where(accepted > 0, packets[:, 1], packets[:, 3])
+            first += (emitted[:, None] == mx.arange(3)).sum(axis=0)
+            reached = (accepted == 1)[:, None] & (packets[:, 4:5] == mx.arange(3))
+            second += reached.sum(axis=0)
+            mx.eval(first, second)
+        assert mx.all(mx.abs(first / 4096 - first_target) < 0.03), first.tolist()
+        share = second / second.sum()
+        assert mx.all(mx.abs(share - second_target) < 0.04), second.tolist()
     finally:
         mx.set_default_device(previous_device)
 
@@ -7194,3 +7267,87 @@ def test_rows_rebuilt_under_a_lowered_policy_depth_keep_tokens(monkeypatch):
     actual, _ = generate(model, prompts, limits)
     assert fired
     assert actual == expected
+
+
+def _reading_state(tops, **fields):
+    rows = []
+    for top in tops:
+        rest = (1.0 - top) / 3
+        rows.append(mx.log(mx.array([top, rest, rest, rest])))
+    return bg._MtpState(
+        uid=1,
+        chain=True,
+        depth=len(tops),
+        mtp_cache=[],
+        next_main=mx.array([15], dtype=mx.uint32),
+        drafts=mx.array(list(range(1, len(tops) + 1)), dtype=mx.uint32),
+        draft_lps=rows,
+        **fields,
+    )
+
+
+class _RecordingSizer:
+    reads = True
+
+    def __init__(self, depth):
+        self.depth = depth
+        self.seen = []
+
+    def begin(self, earlier, drafts):
+        self.seen.append(("begin", earlier, drafts))
+
+    def choose(self, conf):
+        self.seen.append(("choose", [round(value, 3) for value in conf]))
+        return self.depth
+
+
+def test_reading_sizer_clips_a_lone_block_by_its_draft_probabilities():
+    state = _reading_state([0.9, 0.8, 0.5, 0.25])
+    sizer = _RecordingSizer(2)
+    assert bg._read_block_depth(state, sizer, None)
+    assert state.drafts.tolist() == [1, 2] and len(state.draft_lps) == 2
+    assert sizer.seen == [("begin", None, 4), ("choose", [0.9, 0.8, 0.5, 0.25])]
+    sizer.reading = lambda drafts: False
+    sizer.whole_block = lambda: False
+    assert not bg._read_block_depth(_reading_state([0.9, 0.8]), sizer, None)
+    assert len(sizer.seen) == 2
+    sizer.whole_block = lambda: True
+    sizer.interrupt = lambda: sizer.seen.append(("interrupt",))
+    whole = _reading_state([0.9, 0.8, 0.5, 0.25])
+    assert bg._read_block_depth(whole, sizer, None)
+    assert whole.drafts.shape[0] == 4 and sizer.seen[-1] == ("interrupt",)
+    assert [round(value, 3) for value in state.earlier_conf] == [0.9, 0.8, 0.5, 0.25]
+
+
+def test_reading_sizer_leaves_shared_and_copied_blocks_alone():
+    for fields in ({"verifies_alone": False}, {"copy_drafts": True}):
+        state = _reading_state([0.9, 0.8, 0.5, 0.25], **fields)
+        sizer = _RecordingSizer(1)
+        assert not bg._read_block_depth(state, sizer, None)
+        assert state.drafts.shape[0] == 4 and sizer.seen == []
+
+
+def test_a_lone_request_with_a_reading_sizer_drafts_its_full_depth():
+    state = _reading_state([0.9] * 5)
+    state.controller = SimpleNamespace(cur=2)
+    assert bg._next_draft_depth(state) == 2
+    state.depth_sizer = _RecordingSizer(1)
+    assert bg._next_draft_depth(state) == 5
+    state.verifies_alone = False
+    assert bg._next_draft_depth(state) == 2
+
+
+def test_a_cluster_rank_gets_no_reading_sizer(monkeypatch):
+    reader = _RecordingSizer(1)
+    live = SimpleNamespace(reads=False)
+    gen_batch = SimpleNamespace(model=SimpleNamespace())
+    monkeypatch.setattr(bg, "_dspark_host", lambda model: None)
+    monkeypatch.setattr(bg, "_live_window_ready", lambda gen_batch: True)
+    for sizer in (reader, live):
+        drafter = SimpleNamespace(depth_sizer=lambda gen_batch, depth, s=sizer: s)
+        monkeypatch.setattr(bg, "_cluster_mtp", lambda model: None)
+        assert bg._make_depth_sizer(gen_batch, drafter, 4) is sizer
+        monkeypatch.setattr(bg, "_cluster_mtp", lambda model: object())
+        kept = bg._make_depth_sizer(gen_batch, drafter, 4)
+        assert kept is (None if sizer.reads else sizer)
+    assert bg._make_depth_sizer(gen_batch, SimpleNamespace(), 4) is None

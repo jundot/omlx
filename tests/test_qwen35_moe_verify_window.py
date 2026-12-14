@@ -14,8 +14,8 @@ import mlx.nn as nn
 import pytest
 
 import omlx.patches.qwen35_moe_routed_decode as routed
+from omlx.patches import live_rows, qwen35_verify_qmm
 from omlx.patches import qwen35_moe_router as router
-from omlx.patches import qwen35_verify_qmm
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
@@ -509,3 +509,13 @@ def test_mxfp8_dense_shared_verify_window_is_bit_identical(engaged):
     ref = _serial(block, batched)
     assert engaged[count:] == [True]
     assert _same_bits(got, ref.reshape(got.shape))
+
+
+@pytest.mark.parametrize("live", [1, 2, 5, 8])
+def test_live_window_rows_equal_one_token_decode(live, engaged):
+    block = _block(0)
+    x = _inputs(8, 1)
+    with live_rows.window(mx.array([live], dtype=mx.uint32), 8):
+        new = _verify(block, x, window=True)
+    assert engaged == [True]
+    assert _same_bits(new[:, :live], _serial(block, x[:, :live]))

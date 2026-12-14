@@ -11,7 +11,7 @@ import pytest
 
 mx = pytest.importorskip("mlx.core")
 
-from omlx_cuda_helper import checkpoint, oqh, tensors  # noqa: E402
+from omlx_cuda_helper import checkpoint, oqh, tensors, trellis  # noqa: E402
 from omlx_cuda_helper.families import qwen3_5  # noqa: E402
 from omlx_cuda_helper.families.qwen3_5.stage import load_stage  # noqa: E402
 
@@ -317,3 +317,232 @@ def test_the_next_conv_window_does_not_hold_the_chunk():
     del outputs
     mx.synchronize()
     assert mx.get_active_memory() - before < qkv.nbytes // 16
+
+
+_U32 = np.uint64(0xFFFFFFFF)
+_SYAV = (0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED)
+_STEP = (
+    (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423),
+    (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37),
+)
+
+
+def _fine(wf, t, bits):
+    u = np.uint64
+    if bits == 2:
+        return (wf[:, t >> 2] >> u(2 * (t & 3))) & u(0x03030303)
+    if bits == 4:
+        return (wf[:, t >> 1] >> u(4 * (t & 1))) & u(0x0F0F0F0F)
+    a, b, c = (wf[:, 3 * (t >> 3) + i] for i in range(3))
+    m7, m3 = u(0x07070707), u(0x03030303)
+    return [
+        a & m7,
+        (a >> u(3)) & m7,
+        b & m7,
+        (b >> u(3)) & m7,
+        c & m7,
+        (c >> u(3)) & m7,
+        ((a >> u(6)) & m3) | ((b >> u(4)) & u(0x04040404)),
+        ((b >> u(7)) & u(0x01010101)) | ((c >> u(5)) & u(0x06060606)),
+    ][t & 7]
+
+
+def _tiles(words, code):
+    s, u = trellis.SPEC[code], np.uint64
+    w = words.reshape(-1, s["W"]).astype(np.uint64)
+    ring = w if s["kind"] == "syav" else w[:, : 2 * s["KS"]]
+    q = np.zeros((len(w), 64), np.uint64)
+    for t in range(64):
+        b = ((t + 1) * s["KS"] - 32) % (32 * ring.shape[1])
+        hi, lo = ring[:, b >> 5], ring[:, ((b >> 5) + 1) % ring.shape[1]]
+        x = ((hi << u(b & 31)) | (lo >> u(32 - (b & 31)))) & _U32
+        if s["kind"] == "syav":
+            r = (x * u(_SYAV[t & 3])) & _U32
+            q[:, t] = ((r & u(0x87878787)) * u(0x11) + r) & _U32
+            continue
+        x &= u((1 << s["L"]) - 1)
+        a, nib = (x * u(_STEP[0][t & 3])) & _U32, u(0x0F0F0F0F)
+        c = (a & nib) + ((a >> u(4)) & nib)
+        if s["NN"] == 3:
+            c += ((x * u(_STEP[1][t & 3])) & _U32) & nib
+        fine = _fine(w[:, 2 * s["KS"] :], t, s["F"])
+        q[:, t] = (c * u(s["SC"]) + fine * u(s["DELTA"])) & _U32
+    return q.astype(np.uint32).view(np.uint8).reshape(-1, 16, 16)
+
+
+def _kernel_order(words, code, n, k):
+    s = trellis.SPEC[code]
+    if s["kind"] == "step":
+        fine, coarse = 2 * s["F"], s["KS"] // 2
+        groups = [
+            [2 * s["KS"] + fine * g + i for i in range(fine)]
+            + [coarse * g + i for i in range(coarse)]
+            for g in range(4)
+        ]
+    else:
+        groups = [[s["W"] // 4 * g + i for i in range(s["W"] // 4)] for g in range(4)]
+    order = [x for g in groups for x in g[:4]] + [x for g in groups for x in g[4:]]
+    w = words.reshape(n // 16, k // 16, s["W"])[..., order]
+    parts = [w[:, c : c + 32] for c in range(0, k // 16, 32)]
+    parts = [
+        p.reshape(n // 16, -1, s["W"] // 4, 4).transpose(0, 2, 1, 3) for p in parts
+    ]
+    return np.concatenate([p.reshape(n // 16, -1) for p in parts], 1).reshape(n, -1)
+
+
+def _hadamard(b):
+    h = np.ones((1, 1))
+    while len(h) < b:
+        h = np.block([[h, h], [h, -h]])
+    return h / np.sqrt(b)
+
+
+def _signs(bits):
+    return 1.0 - 2.0 * np.unpackbits(bits.view(np.uint8), bitorder="little")
+
+
+def _bits(rng, n):
+    return rng.integers(0, 2**32, n // 32, dtype=np.uint64).astype(np.uint32)
+
+
+def _trellis_matrix(rng, code, n, k, rot, isign=None):
+    words = rng.integers(
+        0, 2**32, n * k * trellis.SPEC[code]["W"] // 256, dtype=np.uint64
+    ).astype(np.uint32)
+    q = _tiles(words, code).reshape(n // 16, k // 16, 16, 16).transpose(0, 2, 1, 3)
+    rscale = rng.uniform(0.5, 1.5, n).astype(np.float32) * 0.002
+    isign = _bits(rng, k).reshape(k // rot, -1) if isign is None else isign
+    osign = _bits(rng, n).reshape(n // 128, 4)
+    w = (q.reshape(n, k) - trellis.CENTRE[code]) * rscale[:, None].astype(np.float64)
+    w = (w.reshape(-1, rot) @ _hadamard(rot)).reshape(n, k) * _signs(isign)
+    w = (_hadamard(128) @ w.reshape(n // 128, 128, k)).reshape(n, k)
+    stored = {
+        "tq_words": _kernel_order(words, code, n, k),
+        "tq_rscale": rscale,
+        "tq_isign": isign,
+        "tq_osign": osign,
+    }
+    return stored, w * _signs(osign)[:, None]
+
+
+def _rel(got, want):
+    return np.linalg.norm(got - want) / np.linalg.norm(want)
+
+
+@pytest.mark.skipif(not mx.cuda.is_available(), reason="trellis kernels run on CUDA")
+@pytest.mark.parametrize(
+    "code, k, rot",
+    [(code, 2048, 1024) for code in sorted(trellis.SPEC)]
+    + [("t3", 640, 128), ("t4", 2304, 256)],
+)
+def test_a_trellis_linear_equals_its_decoded_weights(monkeypatch, code, k, rot):
+    rng = np.random.default_rng(len(code))
+    stored, plain = _trellis_matrix(rng, code, 256, k, rot)
+    weights = {f"p.{name}": mx.array(v) for name, v in stored.items()}
+    x = _bf16(rng.normal(0, 1, (300, k)))
+    want = np.array(x.astype(mx.float32)) @ plain.T
+    for packed in (False, True):
+        monkeypatch.setattr(tensors, "packed_weights", packed)
+        linear = tensors.Linear(weights, "p", None)
+        assert (linear.trellis is not None) is packed
+        assert _rel(np.array(linear(x).astype(mx.float32)), want) < 5e-3
+
+
+@pytest.mark.skipif(not mx.cuda.is_available(), reason="trellis kernels run on CUDA")
+def test_the_trellis_rotation_keeps_the_host_butterfly_order():
+    bits = _bits(np.random.default_rng(0), 4096)
+    signs = _bf16(_signs(bits))
+    x = (mx.random.normal((64, 4096), key=mx.random.key(0)) * 3).astype(mx.bfloat16)
+    for block in (512, 2048, 4096):
+        got, _ = trellis.rotate(x, mx.array(bits), block)
+        want = oqh.reference_rotate(x, signs, block, mx.float16)
+        assert mx.array_equal(got, want).item()
+
+
+def _bf16_np(a):
+    return np.array(_bf16(a).astype(mx.float32)).astype(np.float64)
+
+
+@pytest.mark.skipif(not mx.cuda.is_available(), reason="trellis kernels run on CUDA")
+@pytest.mark.parametrize(
+    "case, inner",
+    [
+        ("down-weighted-with-shared", 512),
+        ("input-weighted-clamped", 2304),
+        ("unweighted", 640),
+    ],
+)
+def test_routed_trellis_experts_equal_their_decoded_weights(case, inner):
+    rng = np.random.default_rng(7)
+    count, hidden, k, m = 4, 512, 2, 200
+    signs = _bits(rng, hidden).reshape(1, -1)
+    weights, plain = {}, {}
+    for name, code, n, width, isign in (
+        ("gu", "t3", 2 * inner, hidden, signs),
+        ("dn", "t3", hidden, inner, None),
+    ):
+        rot = min(width & -width, 4096)
+        mats = [_trellis_matrix(rng, code, n, width, rot, isign) for _ in range(count)]
+        for part in mats[0][0]:
+            weights[f"{name}.{part}"] = mx.array(np.stack([s[part] for s, _ in mats]))
+        if isign is not None:
+            weights[f"{name}.tq_isign"] = mx.array(isign)
+        plain[name] = [w for _, w in mats]
+    for name, n, width, isign in (
+        ("sgu", 2 * inner, hidden, signs),
+        ("sdn", hidden, inner, None),
+    ):
+        rot = min(width & -width, 4096)
+        stored, plain[name] = _trellis_matrix(rng, "t4", n, width, rot, isign)
+        weights.update({f"{name}.{part}": mx.array(v) for part, v in stored.items()})
+    limit = 2.0 if case == "input-weighted-clamped" else None
+    shared = case == "down-weighted-with-shared"
+    routed = trellis.Routed(
+        trellis.load_experts(weights, "gu"),
+        trellis.load_experts(weights, "dn"),
+        limit=limit,
+        weight_input=case == "input-weighted-clamped",
+        shared=(
+            (trellis.Matrix(weights, "sgu"), trellis.Matrix(weights, "sdn"))
+            if shared
+            else None
+        ),
+    )
+    x = _bf16_np(rng.normal(0, 1, (m, hidden)))
+    chosen = np.stack([rng.choice(count, k, replace=False) for _ in range(m)])
+    scores = _bf16_np(rng.uniform(0.1, 0.9, (m, k)))
+    gate = rng.uniform(0.2, 0.8, m).astype(np.float32)
+    weighted = case != "unweighted"
+    y, inverse = routed(
+        _bf16(x),
+        mx.array(chosen),
+        mx.array(scores.astype(np.float32)) if weighted else None,
+        mx.array(gate) if shared else None,
+    )
+    want = []
+    for t in range(m):
+        pairs = [
+            (plain["gu"][e], plain["dn"][e], scores[t, j])
+            for j, e in enumerate(chosen[t])
+        ]
+        if shared:
+            pairs.append((plain["sgu"], plain["sdn"], float(gate[t])))
+        for w_gu, w_dn, w in pairs:
+            w = w if weighted else 1.0
+            both = _bf16_np(x[t] @ w_gu.T)
+            g, u = both[:inner], both[inner:]
+            if limit is not None:
+                g, u = np.minimum(g, limit), np.clip(u, -limit, limit)
+            act = g / (1 + np.exp(-g)) * u
+            if limit is not None:
+                act = _bf16_np(act * w)
+            out = act @ w_dn.T
+            want.append(out if limit is not None else out * w)
+    kk = k + shared
+    got = np.array(y.astype(mx.float32))[np.array(inverse)].reshape(m, kk, hidden)
+    want = np.array(want).reshape(m, kk, hidden)
+    assert _rel(got, want) < 5e-3
+    if weighted:
+        residual = _bf16_np(rng.normal(0, 1, (m, hidden)))
+        total = trellis.combine(y, inverse, kk, _bf16(residual))
+        assert _rel(np.array(total.astype(mx.float32)), residual + want.sum(1)) < 5e-3

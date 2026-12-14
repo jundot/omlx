@@ -4442,6 +4442,8 @@ class PagedSSDCacheManager(CacheManager):
 
             # Update access time
             self._index.touch(block_hash)
+            with contextlib.suppress(OSError):
+                os.utime(file_path, None)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
 
@@ -4650,6 +4652,8 @@ class PagedSSDCacheManager(CacheManager):
 
             # Update access time
             self._index.touch(block_hash)
+            with contextlib.suppress(OSError):
+                os.utime(file_path, None)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
 
@@ -5692,7 +5696,7 @@ class PagedSSDCacheManager(CacheManager):
         # Flush hot cache entries to SSD before shutdown.
         # Dirty blocks wait for queue space first; sustained saturation falls
         # back to an inline write on this thread.
-        if self._hot_cache_enabled:
+        if self._hot_cache_enabled and not self._hot_cache_only:
             with self._hot_cache_lock:
                 entries_to_flush = list(self._hot_cache.items())
             flushed = 0

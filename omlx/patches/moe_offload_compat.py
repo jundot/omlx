@@ -136,7 +136,7 @@ def _inspect(path, signature):
         else:
             parent = f"language_model.model.layers.{layer}.experts"
             prefix = parent + ".switch_glu"
-        if kind in ("qwen3_5_moe", "minicpmv4_7"):
+        if kind in ("qwen3_5_moe", "qwen4_moe", "minicpmv4_7"):
             prefix = _qwen35_checkpoint_prefix(store, prefix)
         projs = (
             (("w13", 2 * intermediate, hidden), ("w2", hidden, intermediate))
@@ -152,6 +152,7 @@ def _inspect(path, signature):
             "deepseek_v4",
             "glm5_next",
             "qwen3_5_moe",
+            "qwen4_moe",
             "minicpmv4_7",
             "inkling2_loop",
             "bailing_hybrid",

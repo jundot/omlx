@@ -19,8 +19,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import mlx.core as mx
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+
+from omlx.engine.tts import TTSEngine
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -250,6 +253,63 @@ class TestTTSPresetVoiceRouting:
             pass
 
         assert captured == ["ryan", "ryan"]
+
+
+class TestTTSCfgScale:
+    @staticmethod
+    def _engine(captured: list, declares_cfg_scale: bool):
+        audio = [SimpleNamespace(audio=np.zeros(100, dtype=np.float32))]
+
+        class GuidedTTS:
+            sample_rate = 24000
+
+            def generate(
+                self,
+                *,
+                text,
+                verbose=False,
+                stream=False,
+                streaming_interval=2.0,
+                cfg_scale=1.3,
+                **kw,
+            ):
+                captured.append(cfg_scale)
+                return audio
+
+        class PlainTTS:
+            sample_rate = 24000
+
+            def generate(
+                self,
+                *,
+                text,
+                verbose=False,
+                stream=False,
+                streaming_interval=2.0,
+                **kw,
+            ):
+                captured.append(kw.get("cfg_scale"))
+                return audio
+
+        engine = TTSEngine("tts")
+        engine._model = GuidedTTS() if declares_cfg_scale else PlainTTS()
+        return engine
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("declares_cfg_scale", "expected"), [(True, 2.0), (False, None)]
+    )
+    async def test_cfg_scale_reaches_only_models_that_declare_it(
+        self, declares_cfg_scale, expected
+    ):
+        captured: list = []
+        engine = self._engine(captured, declares_cfg_scale)
+
+        await engine.synthesize("hello", cfg_scale=2.0)
+        async for _ in engine.stream_synthesize_pcm("hello", cfg_scale=2.0):
+            pass
+
+        assert captured == [expected, expected]
 
 
 class TestTTSEndpointBasic:
@@ -609,6 +669,7 @@ class TestTTSStreaming:
                 "top_p": 0.9,
                 "repetition_penalty": 1.05,
                 "max_tokens": 512,
+                "cfg_scale": 2.0,
                 "stream": True,
             },
         )
@@ -621,6 +682,7 @@ class TestTTSStreaming:
             assert call.kwargs.get("top_p") == 0.9
             assert call.kwargs.get("repetition_penalty") == 1.05
             assert call.kwargs.get("max_tokens") == 512
+            assert call.kwargs.get("cfg_scale") == 2.0
 
     def test_streaming_rejects_non_wav_response_format(self, server_tts_client):
         """The response_format guard covers the streaming path too."""
@@ -687,6 +749,7 @@ class TestTTSStreaming:
                 "input": long_input,
                 "voice": "Vivian",
                 "language": "English",
+                "cfg_scale": 2.0,
                 "stream": True,
                 "streaming_interval": 0.25,
             },
@@ -698,6 +761,7 @@ class TestTTSStreaming:
         assert calls[0][0] == long_input
         assert calls[0][1]["voice"] == "Vivian"
         assert calls[0][1]["language"] == "English"
+        assert calls[0][1]["cfg_scale"] == 2.0
         assert calls[0][1]["streaming_interval"] == 0.25
 
     def test_native_streaming_uses_low_latency_default_interval(
@@ -1563,6 +1627,7 @@ class TestTTSGenParamsEndpoint:
                 "top_p": 0.95,
                 "repetition_penalty": 1.1,
                 "max_tokens": 1024,
+                "cfg_scale": 2.0,
             },
         )
         synthesize: AsyncMock = mock_pool.get_engine.return_value.synthesize
@@ -1573,6 +1638,7 @@ class TestTTSGenParamsEndpoint:
         assert call_kwargs.get("top_p") == 0.95
         assert call_kwargs.get("repetition_penalty") == 1.1
         assert call_kwargs.get("max_tokens") == 1024
+        assert call_kwargs.get("cfg_scale") == 2.0
 
     def test_gen_params_default_none(self, server_tts_client):
         """Without gen params in request, they're passed as None."""
@@ -1671,6 +1737,37 @@ class TestMing3Patches:
             assert got_last == want_last
             assert mx.array_equal(got, want).item()
 
+    def test_pipelined_loop_compiles_once_across_cfg(self, monkeypatch):
+        from omlx.patches.mlx_audio_ming3 import apply_ming3_patches
+
+        bm = pytest.importorskip("mlx_audio.tts.models.bailingmm.bailingmm")
+        assert apply_ming3_patches()
+        model = _tiny_ming3_model([-20.0, 20.0])
+
+        def run(sample, cfg):
+            mx.random.seed(0)
+            steps = sample(
+                model,
+                "p",
+                "t",
+                max_decode_steps=3,
+                temperature=0.5,
+                flow_steps=3,
+                cfg=cfg,
+            )
+            return mx.concatenate([latent for latent, _ in steps])
+
+        expected = [run(bm.Model.sample._omlx_original, cfg) for cfg in (2.0, 1.5)]
+        compile_ = mx.compile
+        compiled = []
+        monkeypatch.setattr(
+            mx, "compile", lambda *a, **kw: compiled.append(a) or compile_(*a, **kw)
+        )
+        actual = [run(bm.Model.sample, cfg) for cfg in (2.0, 1.5)]
+        assert len(compiled) == 2
+        for got, want in zip(actual, expected):
+            assert mx.array_equal(got, want).item()
+
     @pytest.mark.parametrize(
         "cfg, temperature", [(2.0, 0.5), (1.0, 0.5), (0.0, 0.0)]
     )
@@ -1701,6 +1798,37 @@ class TestMing3Patches:
         got = run(tiny_flow.FlowLoss.sample)
         assert got.dtype == want.dtype == mx.float32
         assert mx.array_equal(got, want).item()
+
+    def test_tiny_compiled_flow_compiles_once_across_cfg(self, monkeypatch):
+        from omlx.patches.mlx_audio_ming3 import apply_ming3_patches
+
+        tiny_flow = pytest.importorskip("mlx_audio.tts.models.lingv3_tts.flow")
+        assert apply_ming3_patches()
+        mx.random.seed(5)
+        dit = {"hidden_size": 64, "depth": 2, "num_heads": 4, "mlp_ratio": 4}
+        flow = tiny_flow.FlowLoss(latent_dim=4, hidden_size=32, config=dit)
+        flow.set_dtype(mx.bfloat16)
+        hidden = mx.random.normal((1, 1, 32)).astype(mx.bfloat16)
+        history = mx.random.normal((1, 1, 4))
+
+        def run(sample, cfg):
+            mx.random.seed(0)
+            return sample(flow, hidden, history, cfg=cfg, temperature=0.5, steps=3)
+
+        full, compile_ = mx.full, mx.compile
+        with monkeypatch.context() as m:
+            m.setattr(mx, "full", lambda shape, value, dtype=None: full(shape, value))
+            want = [
+                run(tiny_flow.FlowLoss.sample._omlx_original, c) for c in (2.0, 1.5)
+            ]
+        compiled = []
+        monkeypatch.setattr(
+            mx, "compile", lambda *a, **kw: compiled.append(a) or compile_(*a, **kw)
+        )
+        got = [run(tiny_flow.FlowLoss.sample, cfg) for cfg in (2.0, 1.5)]
+        assert len(compiled) == 1
+        for actual, expected in zip(got, want):
+            assert mx.array_equal(actual, expected).item()
 
     def test_tiny_fused_flow_tracks_eager_flow(self):
         from omlx.patches.mlx_audio_ming3 import _STATE_ATTR, apply_ming3_patches
@@ -1777,7 +1905,8 @@ class TestMing3Patches:
         want = y + dts[3] * (pred + (pred - null_pred) * 2.0)
         want = want + (0.25 * sqs[3]) * sde[3]
         shift = mx.array(0.25, dtype=mx.bfloat16)
-        got = fused.cfm_final(h, dit.final_layer, y, dts, sqs, sde, shift, 3, 2.0)
+        cfg = mx.array(2.0)
+        got = fused.cfm_final(h, dit.final_layer, y, dts, sqs, sde, shift, 3, cfg)
         assert rel(got, want) < 2e-2
 
     def test_builtin_voice_with_instructions_is_request_error(self):

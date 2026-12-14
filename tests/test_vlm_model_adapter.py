@@ -773,7 +773,6 @@ class TestPerRequestMRoPEDecode:
 
 
     def test_qwen4_text_request_steps_use_rank_two_positions(self, monkeypatch):
-        """A scheduler-proven text request keeps (1, T) positions through decode and MTP verify steps."""
         import omlx.models.vlm as vlm_module
 
         monkeypatch.setattr(vlm_module, "_step_text_positions_min_context", lambda: 0)
@@ -796,6 +795,11 @@ class TestPerRequestMRoPEDecode:
         position_ids = vlm.language_model.call_args.kwargs["position_ids"]
         assert position_ids.shape == (1, 4)
         assert position_ids.tolist() == [[64, 65, 66, 67]]
+
+        adapter.register_rope_delta(8, -13.0)
+        adapter.set_step_rope_deltas(mx.array([-13.0]), uids=[8])
+        adapter(mx.zeros((1, 1), dtype=mx.int32), cache=[cache_layer])
+        assert vlm.language_model.call_args.kwargs["position_ids"].tolist() == [[51]]
 
     def test_qwen4_step_positions_stay_rank_three_without_text_proof(self, monkeypatch):
         """Unproven requests and batched steps keep the fail-closed (3, B, T) form."""

@@ -976,6 +976,28 @@ class TestHotCacheWriteBack:
         finally:
             mgr.close()
 
+    def test_close_skips_ssd_flush_in_hot_cache_only_mode(self, tmp_path, caplog):
+        mgr = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ram_only",
+            max_size_bytes=100 * 1024**2,
+            hot_cache_max_bytes=10 * 1024**2,
+            hot_cache_only=True,
+        )
+        assert mgr.save_block(
+            block_hash=b"ram_only_close",
+            cache_data=self._make_cache_data(),
+            token_count=16,
+            model_name="test",
+            layer_cache_types=["KVCache"] * 2,
+        )
+        assert mgr.get_stats().hot_cache_entries == 1
+
+        caplog.clear()
+        mgr.close()
+
+        assert mgr.get_stats().hot_cache_entries == 0
+        assert "Failed to flush" not in caplog.text
+
     def test_close_flushes_hot_cache_to_ssd(self, tmp_path):
         """close() should flush all hot cache entries to SSD."""
         mgr = PagedSSDCacheManager(

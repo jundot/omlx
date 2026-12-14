@@ -761,7 +761,10 @@ def _trim_kv_rows(kv, extra) -> None:
     kv._idx -= common
     kv.offset = kv.offset - mx.array(extra, dtype=kv.offset.dtype)
     kv.__dict__[deferred.TAIL] = [end - common for end in ends]
-    if max(ends) - common > deferred._MAX_TAIL:
+    if (
+        max(ends) - common > deferred._MAX_TAIL
+        and not kv.__dict__.get(deferred.UNBOUNDED_TAIL)
+    ):
         deferred.realign(kv)
 
 

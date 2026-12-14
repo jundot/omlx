@@ -15,8 +15,10 @@ import mlx.nn as nn
 
 from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.qwen35_verify_qmm import set_verify_qmm_armed
+from ...utils.gpu_timing import faster_on_this_gpu
 from . import kernels, selection, variants
-from .depth import DepthStats, DraftDepthController
+from .depth import ConfidenceSizer, DepthStats, DraftDepthController, SizerStats
+from .vocabulary import RECENT_TOKENS, DraftVocabulary
 
 # Finished requests whose drafter context stays available for prefix hits.
 _KEPT_REQUESTS = 32
@@ -114,6 +116,8 @@ class DFlashDrafter:
         model: nn.Module,
         *,
         block_size: int,
+        sized_block: int | None = None,
+        sizes_verify: bool = False,
         source_path: str,
         adaptive: bool = True,
         window_size: int | None = None,
@@ -121,6 +125,7 @@ class DFlashDrafter:
         mask_embedding: mx.array | None = None,
         post_softcap: float | None = None,
         valid_vocab_size: int | None = None,
+        vocabulary: DraftVocabulary | None = None,
     ):
         self.model = model
         self.source_path = source_path
@@ -131,12 +136,13 @@ class DFlashDrafter:
         self.mask_embedding = mask_embedding
         self.post_softcap = float(post_softcap) if post_softcap else None
         self.valid_vocab_size = int(valid_vocab_size) if valid_vocab_size else None
+        self.vocabulary = vocabulary
         self.target_layer_ids: list[int] = [
             int(i) for i in model.config.target_layer_ids
         ]
-        self.block_size = int(block_size)
-        # Lightning MTP reads this as the maximum draft depth.
-        self.depth = self.block_size - 1
+        self.fixed_block = int(block_size)
+        self.block_size = max(self.fixed_block, int(sized_block or 0))
+        self.sizes_verify = bool(sizes_verify)
         # Adaptive: Lightning MTP's depth controllers choose how many drafts
         # of each block to verify. Otherwise the whole block is verified.
         self.adaptive = bool(adaptive)
@@ -147,9 +153,12 @@ class DFlashDrafter:
             model.config, "is_causal", False
         )
         self.causal = causal_dflash2 or bool(getattr(attn, "causal", getattr(attn, "is_causal", False)))
+        self.reads_block = self.sizes_verify and not causal_dflash2
+        self.depth = (self.fixed_block if self.reads_block else self.block_size) - 1
         self._rows: dict[Any, _RowContext] = {}
         self._cohort: _Cohort | None = None
         self._depth_stats: DepthStats | None = None
+        self._sizer_stats: dict[bool, SizerStats] = {}
         # Prefill captures wait under the request id until the scheduler
         # learns the row uid at insert time.
         self._request_seeds: dict[str, list[mx.array]] = {}
@@ -191,9 +200,31 @@ class DFlashDrafter:
         """Drafts the row's depth controller asks to verify next."""
         count = min(self.depth, int(getattr(state, "depth", 0) or self.depth))
         controller = getattr(state, "controller", None)
-        if controller is not None:
+        if controller is not None and not self._sizes_next(state):
             count = max(0, min(count, int(controller.cur)))
         return count
+
+    @staticmethod
+    def _sizes_next(state) -> bool:
+        sizer = getattr(state, "depth_sizer", None)
+        return sizer is not None and sizer.sizes_next
+
+    def _next_block(self, states) -> int:
+        block = self.block_size
+        if self.reads_block:
+            lone = states[0] if len(states) == 1 else None
+            if not getattr(getattr(lone, "depth_sizer", None), "wide_block", False):
+                return self.fixed_block
+            # Invariant: the depth controller times cycles that draft the fixed block.
+            lone.draft_untimed = True
+            return block
+        if self.kind == "dflash2" and getattr(self.model.config, "is_causal", False):
+            # Invariant: a causal block's leading proposals do not depend on its later rows.
+            verify_next = max(self._proposal_count(state) for state in states)
+            block = min(block, max(1, verify_next) + 2)
+            if not any(self._sizes_next(state) for state in states):
+                block = min(block, self.fixed_block)
+        return block
 
     def depth_controller_factory(self, gen_batch):
         """Depth controller maker for greedy requests of a causal DFlash2 checkpoint."""
@@ -201,7 +232,7 @@ class DFlashDrafter:
         if not (self.kind == "dflash2" and causal and bg._is_greedy(gen_batch)):
             return None
         if self._depth_stats is None:
-            self._depth_stats = DepthStats(self.depth)
+            self._depth_stats = DepthStats(self.fixed_block - 1)
         stats = self._depth_stats
         margin = bg._effective_loop_tax(gen_batch.model)
         offsets = bg._prompt_priming._row_offsets(gen_batch.prompt_cache, 1)
@@ -209,6 +240,66 @@ class DFlashDrafter:
         return lambda depth: DraftDepthController(
             stats, depth, context=context, exit_margin=margin
         )
+
+    def depth_sizer(self, gen_batch, depth: int):
+        """What sizes this request's verifies from the block's confidences, or None.
+
+        A causal drafter with a block wider than the one it verifies by default
+        gets live windows. Any other drafter that reports confidences has the
+        host read them and clip its block, the wide one where the sizer asks
+        for it.
+        """
+        wide = self.block_size > self.fixed_block
+        if not (wide or self.sizes_verify):
+            return None
+        greedy = bool(bg._is_greedy(gen_batch))
+        stats = self._sizer_stats.setdefault(greedy, SizerStats())
+        offsets = bg._prompt_priming._row_offsets(gen_batch.prompt_cache, 1)
+        return ConfidenceSizer(
+            stats,
+            self.block_size - 1 if wide else depth,
+            self.fixed_block - 1,
+            greedy=greedy,
+            context=int(offsets[0]) if offsets else 0,
+            reads=self.reads_block or not wide,
+        )
+
+    def _block_attention(
+        self, attn, queries, ring_keys, ring_values, block_keys, block_values, mask
+    ):
+        sinks = getattr(attn, "attention_sink_bias", None)
+
+        def stock():
+            return mx.fast.scaled_dot_product_attention(
+                queries,
+                mx.concatenate([ring_keys, block_keys], axis=2),
+                mx.concatenate([ring_values, block_values], axis=2),
+                scale=attn.scale,
+                mask=mask,
+                sinks=sinks,
+            )
+
+        block = int(queries.shape[2])
+        if not (
+            block > self.fixed_block
+            and sinks is None
+            and kernels.block_attention_eligible(queries, mask)
+        ):
+            return stock()
+
+        def fused():
+            return kernels.block_attention(
+                queries,
+                ring_keys,
+                ring_values,
+                block_keys,
+                block_values,
+                mask[0, 0],
+                attn.scale,
+            )
+
+        key = ("block_attention", block, int(ring_keys.shape[2]) // 512, queries.dtype)
+        return fused() if faster_on_this_gpu(key, fused, stock) else stock()
 
     def _commit_proposals(self, state, tokens, accept_lps) -> None:
         """Hand the row its drafts and their draft distributions."""
@@ -489,6 +580,29 @@ class DFlashDrafter:
         row = self._rows.get(uid)
         return 0 if row is None else row.fed
 
+    def _head_rows_for(self, pairs: Sequence[tuple]):
+        # Invariant: a predraft is built before the host reads its cycle's tokens.
+        # - The rows come from the tokens of the cycles before it.
+        # - The target verifies the whole head, so a late choice only costs acceptance.
+        if self.vocabulary is None:
+            return None
+        histories = []
+        for gen_batch, state in pairs:
+            emitted = getattr(gen_batch, "tokens", None)
+            if not emitted:
+                return None
+            queued = [int(entry[0]) for entry in getattr(state, "queue", ())]
+            recent = [*emitted[0][-RECENT_TOKENS:], *queued][-RECENT_TOKENS:]
+            if not recent:
+                return None
+            histories.append(recent)
+        rows = self.vocabulary.select(histories)
+        if rows is not None and rows.first_use:
+            rows.first_use = False
+            for _gen_batch, state in pairs:
+                state.draft_untimed = True
+        return rows
+
     def draft(self, jobs: Sequence[tuple]) -> None:
         """Draft the next block for every job after its cycle committed.
 
@@ -521,9 +635,10 @@ class DFlashDrafter:
         # The drafter's projections see rows x block inputs like a verify
         # forward, so the same small-M kernels apply.
         started = time.perf_counter()
+        head_rows = self._head_rows_for([(job[0], job[1]) for job in jobs])
         set_verify_qmm_armed(True)
         try:
-            proposals = self._draft_batched(rows)
+            proposals = self._draft_batched(rows, head_rows=head_rows)
         finally:
             set_verify_qmm_armed(False)
         for (state, *_), (tokens, accept_lps) in zip(rows, proposals):
@@ -584,10 +699,11 @@ class DFlashDrafter:
             )
             counts.append(count.reshape(1) + unfed)
             unfed_list.append(unfed)
+        head_rows = self._head_rows_for([(item[0], item[1]) for item in items])
         set_verify_qmm_armed(True)
         try:
             proposals = self._draft_batched(
-                draft_rows, counts=counts, commit=False
+                draft_rows, counts=counts, commit=False, head_rows=head_rows
             )
         finally:
             set_verify_qmm_armed(False)
@@ -696,7 +812,9 @@ class DFlashDrafter:
         self._cohort = _Cohort(uids=uids, keys=keys, values=values, pos=pos)
         return self._cohort
 
-    def _draft_batched(self, rows: Sequence[tuple], counts=None, commit=True):
+    def _draft_batched(
+        self, rows: Sequence[tuple], counts=None, commit=True, head_rows=None
+    ):
         """One draft forward for every row; mirrors DFlashAttention rowwise math.
 
         ``counts`` optionally gives each row's committed context rows as a lazy
@@ -708,11 +826,7 @@ class DFlashDrafter:
         slots = self.ring_slots
         capacity = self.capacity
         batch = len(rows)
-        block = self.block_size
-        if self.kind == "dflash2" and getattr(model.config, "is_causal", False):
-            # Invariant: a causal block's leading proposals do not depend on its later rows.
-            verify_next = max(self._proposal_count(state) for state, *_ in rows)
-            block = min(block, max(1, verify_next) + 2)
+        block = self._next_block([state for state, *_ in rows])
         dtype = getattr(model, "context_dtype", None)
         if dtype is None:
             fc = model.encoder.fc if hasattr(model, "encoder") else model.fc
@@ -913,15 +1027,8 @@ class DFlashDrafter:
                 prop_values = prop_values * self.value_scale
             queries = model.rope(queries, offset=query_offsets)
             prop_keys = model.rope(prop_keys, offset=query_offsets)
-            keys = mx.concatenate([ring_keys, prop_keys], axis=2)
-            values = mx.concatenate([ring_values, prop_values], axis=2)
-            attended = mx.fast.scaled_dot_product_attention(
-                queries,
-                keys,
-                values,
-                scale=attn.scale,
-                mask=mask,
-                sinks=getattr(attn, "attention_sink_bias", None),
+            attended = self._block_attention(
+                attn, queries, ring_keys, ring_values, prop_keys, prop_values, mask
             )
             attended = attended.transpose(0, 2, 1, 3).reshape(batch, block, -1)
             attended = attn.o_proj(variants.gate_output(attn, x, attended))
@@ -957,14 +1064,31 @@ class DFlashDrafter:
         draft_hidden = model.norm(h) if anchor_slot else model.norm(h)[:, 1:]
         if wide:
             draft_hidden = draft_hidden.astype(dtype)
-        if self.post_softcap:
+        selector = getattr(model, "candidate_selector", None)
+        if head_rows is not None and not (
+            selector is not None
+            and getattr(model, "markov_head", None) is None
+            and selection.fused_select_eligible(selector, draft_hidden)
+        ):
+            head_rows = None
+        if head_rows is not None:
+            logits = self.vocabulary.logits(
+                draft_hidden,
+                head_rows,
+                float(getattr(model.config, "output_multiplier", 1.0)),
+                softcap=(
+                    None
+                    if self.post_softcap
+                    else getattr(model.config, "final_logit_softcapping", None)
+                ),
+            )
+        elif self.post_softcap:
             logits = model.lm_head(draft_hidden) * float(
                 getattr(model.config, "output_multiplier", 1.0)
             )
         else:
             logits = model._logits(draft_hidden)
         samplers = [sampler for *_, sampler in rows]
-        selector = getattr(model, "candidate_selector", None)
         if markov is not None:
             prepare = getattr(markov, "prepare_block", None)
             if prepare is not None:
@@ -990,6 +1114,7 @@ class DFlashDrafter:
                 samplers,
                 post_softcap=self.post_softcap,
                 valid_vocab_size=self.valid_vocab_size,
+                rows=head_rows,
             )
         elif all(sampler is None for sampler in samplers):
             if selector is not None:

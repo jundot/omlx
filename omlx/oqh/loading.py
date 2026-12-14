@@ -4,6 +4,7 @@ oQh tensors carry no ``.scales``, so the stock loaders leave their modules as
 plain ``Linear`` / ``SwitchLinear``. ``nn.Module.load_weights`` is wrapped once:
 when the weights hold ``.oqh_signs`` tensors, the matching modules are swapped
 for oQh modules before the weights load, then producer fusion is installed.
+Version 2 weights (``.tq_words`` tensors) get trellis modules instead.
 Weights without oQh tensors take the original path unchanged.
 """
 
@@ -17,7 +18,7 @@ from mlx.utils import tree_flatten, tree_unflatten
 
 from ..custom_kernels.oqh import fast
 from . import format as fmt
-from . import runtime
+from . import runtime, trellis
 from .modules import from_tensors
 
 logger = logging.getLogger(__name__)
@@ -54,6 +55,16 @@ def install_load_hook() -> None:
         if isinstance(weights, str):
             weights = list(mx.load(weights).items())
         as_dict = dict(weights) if not isinstance(weights, dict) else weights
+        if any(k.endswith(trellis.WORDS) for k in as_dict):
+            count = trellis.swap_modules(self, as_dict)
+            result = original(self, list(as_dict.items()), strict=strict)
+            layers = trellis.install(self)
+            logger.info(
+                "oQh v2: %d trellis modules loaded, residual fusion in %d layers",
+                count,
+                layers,
+            )
+            return result
         if not any(k.endswith(_SIGNS) for k in as_dict):
             return original(self, weights, strict=strict)
         count = _swap_modules(self, as_dict)
@@ -75,10 +86,18 @@ def require_native(config: dict) -> None:
     block = config[fmt.CONFIG_KEY]
     version = block.get("version") if isinstance(block, dict) else None
     # ValueError: engines pass it through as a load refusal.
+    if version == fmt.TRELLIS_VERSION:
+        model_type = config.get("model_type")
+        if model_type not in fmt.TRELLIS_TYPES:
+            raise ValueError(
+                f"oQh format version 2 does not support model type {model_type!r}; "
+                f"this oMLX reads it for {', '.join(sorted(fmt.TRELLIS_TYPES))}"
+            )
+        return
     if version != fmt.FORMAT_VERSION:
         raise ValueError(
             f"This checkpoint uses oQh format version {version}; this oMLX reads "
-            f"version {fmt.FORMAT_VERSION}"
+            f"versions {fmt.FORMAT_VERSION} and {fmt.TRELLIS_VERSION}"
         )
     if not fast.has_native():
         raise ValueError(

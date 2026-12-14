@@ -5112,7 +5112,6 @@ class TestManagersShareOneDirectory:
         a = self._open(tmp_path, "a", 1 << 30)
         warm_path = self._save(a, warm)
         cold_path = self._save(a, cold)
-        # File times do not record reads, so only the live LRU protects it.
         assert a.load_block(warm) is not None
         size = warm_path.stat().st_size
 
@@ -5130,6 +5129,25 @@ class TestManagersShareOneDirectory:
         finally:
             a.close()
             b.close()
+
+    @pytest.mark.parametrize("load", ["load_block", "load_block_with_metadata"])
+    def test_read_order_survives_a_restart(self, tmp_path: Path, load: str):
+        warm, cold = b"\x11" * 32, b"\x12" * 32
+        a = self._open(tmp_path, "a", 1 << 30)
+        warm_path = self._save(a, warm)
+        cold_path = self._save(a, cold)
+        os.utime(warm_path, (100, 100))
+        os.utime(cold_path, (101, 101))
+        getattr(a, load)(warm)
+        size = warm_path.stat().st_size
+        a.close()
+
+        reopened = self._open(tmp_path, "a", size * 3 // 2)
+        try:
+            assert warm_path.exists() and reopened.has_block(warm)
+            assert not cold_path.exists() and not reopened.has_block(cold)
+        finally:
+            reopened.close()
 
     def test_auto_limit_includes_blocks_of_other_managers(self, tmp_path: Path):
         free = 1 << 30

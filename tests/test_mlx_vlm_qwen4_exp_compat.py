@@ -44,7 +44,7 @@ qwen4_language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
 qwen4_model = importlib.import_module("mlx_vlm.models.qwen4_exp.qwen4_exp")
 
 
-def _tiny_config():
+def _tiny_config(sparse_layer_type="full_attention"):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models import qwen4_exp
 
@@ -69,7 +69,7 @@ def _tiny_config():
         hc_count=2,
         hc_lowrank=8,
         head_dim=8,
-        layer_types=["linear_attention", "full_attention"],
+        layer_types=["linear_attention", sparse_layer_type],
         ple_layer_ids=[1],
         ple_embed_dim=32,
         ple_conv_kernel_size=3,
@@ -246,8 +246,9 @@ def test_media_markers_expand_in_token_space():
     assert spliced == [50, *image_block, 51, *video_blocks, 52]
 
 
-def test_qwen4_exp_config_normalizes_reference_layer_type():
-    config = _tiny_config()
+@pytest.mark.parametrize("sparse_layer_type", ["full_attention", "indexed_attention"])
+def test_qwen4_exp_config_normalizes_reference_layer_type(sparse_layer_type):
+    config = _tiny_config(sparse_layer_type)
     assert config.text_config.layer_types == [
         "linear_attention",
         "qwen_sparse_attention",
@@ -742,6 +743,50 @@ def test_qwen4_exp_sanitize_recenters_ones_centered_base_and_mtp(tmp_path, caplo
             assert mx.array_equal(second[key], result[key]).item()
     finally:
         configure_mtp_runtime(tmp_path, enabled=False)
+
+
+@pytest.mark.parametrize("mtp_enabled", [True, False])
+def test_qwen4_exp_sanitize_binds_hf_nested_mtp_prefix(tmp_path, mtp_enabled):
+    key = "language_model.model.mtp.fc_hidden.weight"
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "model.safetensors"}}),
+        encoding="utf-8",
+    )
+    runtime = qwen4_language.configure_mtp_runtime(tmp_path, enabled=mtp_enabled)
+    assert runtime.enabled == mtp_enabled
+    try:
+        model, _, weights, _ = _qwen4_rmsnorm_sanitize_fixture()
+        weights[key] = mx.ones((4, 8), dtype=mx.bfloat16)
+        result = qwen4_model.Model.sanitize(model, dict(weights))
+    finally:
+        qwen4_language.configure_mtp_runtime(tmp_path, enabled=False)
+
+    assert not any(".mtp." in key for key in result)
+    assert ("mtp.fc_hidden.weight" in result) == mtp_enabled
+
+
+def test_qwen4_exp_mlx_lm_layout_recenters_mtp_norms(tmp_path):
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"model.mtp.fc_hidden.weight": "model.safetensors"}}),
+        encoding="utf-8",
+    )
+    qwen4_language.configure_mtp_runtime(tmp_path, enabled=True)
+    try:
+        model, _, _, _ = _qwen4_rmsnorm_sanitize_fixture(include_mtp=True)
+        model._renamed_module_paths = set()
+        gamma = mx.array([0.75, 1.0, 1.25, 1.5], dtype=mx.bfloat16)
+        weights = {
+            "model.layers.0.linear_attn.norm.weight": mx.ones((4,), mx.bfloat16),
+            "model.mtp.pre_fc_norm_embedding.weight": gamma,
+        }
+        result = qwen4_model.Model.sanitize(model, weights)
+    finally:
+        qwen4_language.configure_mtp_runtime(tmp_path, enabled=False)
+
+    assert not any(".mtp." in key for key in result)
+    assert mx.array_equal(
+        result["mtp.pre_fc_norm_embedding.weight"], gamma - 1.0
+    ).item()
 
 
 def test_qwen4_exp_sanitize_leaves_ambiguous_rmsnorms_unchanged(caplog):
@@ -1369,6 +1414,55 @@ def test_qwen4_rank_two_text_positions_match_identical_mrope_plane_logits(
         rtol=2e-5,
         atol=2e-5,
     ).item()
+
+
+def test_qwen4_rank_two_steps_match_broadcast_mrope_after_media(monkeypatch):
+    monkeypatch.setattr(qwen4_language, "_row_exact_verify_armed", lambda: True)
+    mx.random.seed(831)
+    config = _tiny_config()
+    attention = qwen4_language.Qwen4ExpAttention(config.text_config)
+    hidden = mx.random.normal((1, 21, config.text_config.hidden_size))
+    prefix = mx.arange(18, dtype=mx.int32)[None]
+    media_positions = mx.stack([prefix, prefix // 2, prefix % 2])
+    fast_cache = qwen4_language.QSAKVCache()
+    reference_cache = qwen4_language.QSAKVCache()
+    for cache in (fast_cache, reference_cache):
+        attention(
+            hidden[:, :18], mask="causal", cache=cache, position_ids=media_positions
+        )
+
+    for span, position, verify, eligible in (
+        (slice(18, 19), [[18]], False, attention._gathered_text_decode_eligible),
+        (
+            slice(19, 21),
+            [[19, 20]],
+            True,
+            attention._row_exact_gathered_verify_eligible,
+        ),
+    ):
+        query = hidden[:, span]
+        text = mx.array(position, dtype=mx.int32)
+        broadcast = mx.broadcast_to(text[None], (3, 1, text.shape[-1]))
+        assert eligible(query, "causal", fast_cache, text, None, verify)
+        assert not eligible(query, "causal", reference_cache, broadcast, None, verify)
+        actual = attention(
+            query,
+            mask="causal",
+            cache=fast_cache,
+            position_ids=text,
+            target_verify=verify,
+        )
+        expected = attention(
+            query,
+            mask="causal",
+            cache=reference_cache,
+            position_ids=broadcast,
+            target_verify=verify,
+        )
+        assert mx.allclose(actual, expected, rtol=2e-5, atol=2e-5).item()
+        assert mx.array_equal(
+            fast_cache.index_position_ids, reference_cache.index_position_ids
+        ).item()
 
 
 def test_qwen4_gathered_qsa_fails_closed_for_multimodal_positions(monkeypatch):

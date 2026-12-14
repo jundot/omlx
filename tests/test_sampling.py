@@ -26,6 +26,7 @@ from omlx.utils.sampling import (
     apply_xtc,
     categorical_sampling,
     fused_topk_logprobs,
+    make_logit_bias_processor,
     make_sampler,
     make_shared_sampler,
     select_logprobs,
@@ -432,6 +433,21 @@ def test_select_logprobs_reads_batch_rows_on_host(dtype, tol):
     assert select_logprobs(forced, 1, 3) == (0.0, [(1, 0.0)])
 
 
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+def test_logit_bias_processor_adds_bias_and_bans_at_minus_100(dtype):
+    proc = make_logit_bias_processor({0: 2.5, 2: -100.0, 4: -1.25})
+    logits = mx.array([[1.0, 2.0, 3.0, 4.0, 5.0]], dtype=dtype)
+    out = proc(mx.array([1]), logits)
+    mx.eval(out)
+    assert out.dtype == dtype
+    vals = out.astype(mx.float32)[0].tolist()
+    assert vals[0] == pytest.approx(3.5, abs=0.05)
+    assert vals[1] == pytest.approx(2.0, abs=0.05)
+    assert vals[2] == -float("inf")
+    assert vals[3] == pytest.approx(4.0, abs=0.05)
+    assert vals[4] == pytest.approx(3.75, abs=0.05)
+
+
 def _nucleus_rows(rows, vocab, dtype, scale, seed):
     mx.random.seed(seed)
     logits = (mx.random.normal((rows, vocab)) * scale).astype(dtype)
@@ -512,6 +528,16 @@ def test_nucleus_wider_than_candidates_is_redone_densely():
     assert host == _stochastic_verify_tokens(sampler, lp, drafts, qs).tolist()
 
 
+def test_batched_bf16_verify_respects_top_p_at_the_rounding_boundary():
+    row = mx.array([16.0, 13.125, -100.0], dtype=mx.bfloat16)
+    logits = mx.broadcast_to(row, (2, 2, 3))
+    samplers = [make_sampler(temp=1.0, top_k=2, top_p=p) for p in (0.95, 0.94)]
+    drafts = mx.ones((2, 1), dtype=mx.int32)
+    q = mx.log(mx.array([0.9, 0.05, 0.05]))
+    packet, _ = bg._verify_stochastic_batch(samplers, logits, drafts, [[q], [q]])
+    assert packet[:, 0].tolist() == [1, 0]
+
+
 def test_batched_sparse_support_matches_per_row_mixed_params():
     mx.random.seed(41)
     logits = mx.random.normal((4, 5, 4096)).astype(mx.bfloat16) * 2.0
@@ -524,10 +550,8 @@ def test_batched_sparse_support_matches_per_row_mixed_params():
     ]
     ks = [bg._sparse_top_k(s) for s in samplers]
     b_ids, b_logp = bg._sparse_support(logits, ks, samplers, normalize=True)
-    mx.eval(b_ids, b_logp)
     for i, (sampler, k) in enumerate(zip(samplers, ks)):
         r_ids, r_logp = bg._sparse_support(logits[i], [k], [sampler], normalize=True)
-        mx.eval(r_ids, r_logp)
         assert mx.array_equal(b_ids[i, :, :k], r_ids).item()
         assert mx.array_equal(b_logp[i, :, :k], r_logp).item()
         if k < max(ks):
@@ -553,11 +577,9 @@ def test_batched_nucleus_support_matches_per_row_and_flags_inexact_row():
         :, None, None
     ]
     b_ids, b_logp, b_exact = bg._nucleus_support_core(lp, top_p, inv_temp)
-    mx.eval(b_ids, b_logp, b_exact)
     assert b_exact.tolist() == [True, True, False, True]
     for i, sampler in enumerate(samplers):
         r_ids, r_logp, r_exact = bg._nucleus_support(sampler, lp[i])
-        mx.eval(r_ids, r_logp, r_exact)
         assert b_exact[i].item() == r_exact.item()
         assert mx.array_equal(b_ids[i], r_ids).item()
         assert mx.array_equal(b_logp[i], r_logp).item()

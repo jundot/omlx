@@ -448,13 +448,12 @@ class VLMModelAdapter(nn.Module):
         self._uid_text_positions.add(uid)
 
     def set_step_rope_deltas(self, deltas: mx.array, uids) -> None:
-        """Bind rope deltas for one decode/verify step; a text-proven batch-one
-        request keeps Qwen4's rank-two positions, others stay rank-three."""
+        """Bind rope deltas for one decode/verify step of active requests."""
         self._batch_rope_deltas = deltas
         uids = list(uids) if uids is not None else []
         self._qwen4_text_prefill_positions = False
-        self._qwen4_step_text_positions = bool(
-            len(uids) == 1 and uids[0] in self._uid_text_positions
+        self._qwen4_step_text_positions = len(uids) == 1 and (
+            uids[0] in self._uid_text_positions or uids[0] in self._uid_rope_deltas
         )
 
     def set_batch_rope_deltas(self, deltas: mx.array) -> None:
