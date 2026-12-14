@@ -23,6 +23,7 @@ from omlx.custom_kernels.quant_matmul import fast as quant_fast
 from omlx.prefill.packed import packed_batch_of
 from omlx.utils.hardware import get_max_working_set_bytes
 
+from ...oqh.trellis import TrellisExperts, fold_shared
 from ..deepseek_v4.switch_layers import _block_config, _build_mxfp4_blocks
 from . import decode_fused, growth
 from .a8 import dense_a8_pair, routed_experts_a8, shared_expert_a8
@@ -806,8 +807,33 @@ class MoE(nn.Module):
         )
         self._a8_min_tokens = c.a8_prefill_min_tokens if c.a8_prefill else None
 
+    def trellis_block(self):
+        """The trellis experts with the shared expert folded into their launches, or None."""
+        block = getattr(self, "_trellis_block", None)
+        if block is None:
+            shared = self.shared_experts
+            block = (
+                isinstance(self.experts, TrellisExperts)
+                and fold_shared(
+                    self.experts,
+                    (shared.w1, shared.w3, shared.w2),
+                    self.gate._config.n_activated_experts,
+                )
+            ) or False
+            object.__setattr__(self, "_trellis_block", block)
+        return block or None
+
     def __call__(self, x, image_mask, *, routing=None):
         idx, weights = self.gate(x, image_mask) if routing is None else routing
+        if isinstance(self.experts, TrellisExperts):
+            block = self.trellis_block()
+            if block is not None:
+                return block(x, idx, weights)
+            routed = self.experts(x, idx, scores=weights, weighted_sum=True)
+            shared = self.shared_experts(x)
+            return (routed.astype(mx.float32) + shared.astype(mx.float32)).astype(
+                x.dtype
+            )
         routed_quantized = self.experts.quantizes_input
         shared_quantized = self.shared_experts.quantizes_input
         # Quantization is row-local; reuse it before routing duplicates token rows.
