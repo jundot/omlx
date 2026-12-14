@@ -15,8 +15,6 @@ from mlx_vlm.utils import get_model_path, load_processor
 from . import MODEL_TYPE
 from .model import Model, ModelArgs
 
-# Outside an image block these stay plain text, as in the reference processor;
-# Qwen3-VL's processor would count or expand them as image placeholders.
 _MARKERS = (
     "<|vision_start|>",
     "<|image_pad|>",
@@ -54,7 +52,7 @@ def _register_mlx_vlm() -> None:
     if _REGISTERED:
         return
     install_auto_processor_patch(MODEL_TYPE, Processor)
-    # Without a MODEL_CONFIG entry apply_chat_template drops the image parts.
+    # mlx-vlm: apply_chat_template drops image parts of types missing from MODEL_CONFIG.
     prompt_utils.MODEL_CONFIG.setdefault(
         MODEL_TYPE, prompt_utils.MessageFormat.LIST_WITH_IMAGE_FIRST
     )
@@ -69,7 +67,6 @@ def load(model_path: str | Path):
         path, get_model_classes=lambda config: (Model, ModelArgs)
     )
     text_config = config["text_config"]
-    # The VLM adapter switches to M-RoPE positions when it finds a section.
     rope_parameters = {
         **(text_config.get("rope_parameters") or {}),
         "mrope_section": list(model._mrope_section),

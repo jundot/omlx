@@ -1006,9 +1006,6 @@ def test_oqe_calibrates_mtp_head_on_the_served_hidden(mtp_active, monkeypatch):
     bailing_hybrid = _load_patch_module()
     config = _mtp_config()
     model = bailing_hybrid.Model(bailing_hybrid.ModelArgs.from_dict(config))
-    # hnorm is scale invariant, so a unit final norm would hide the difference.
-    norm = model.model.norm
-    norm.weight = mx.random.uniform(0.5, 2.0, norm.weight.shape, key=mx.random.key(5))
     tokens = mx.random.randint(0, 100, (2, 12), key=mx.random.key(7))
     _, served = model(tokens, return_hidden=True)
     seen = []

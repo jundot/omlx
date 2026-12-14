@@ -38,7 +38,6 @@ class ModelArgs(BaseModelArgs):
     quantization_config: dict | None = None
 
 
-# Ling sets disable_merger_proj: Qwen3-VL's merger keeps only its LayerNorm.
 class _Merger(nn.Module):
     def __init__(self, config: VisionConfig):
         super().__init__()
@@ -50,14 +49,12 @@ class _Merger(nn.Module):
 
 
 class _HeadCache(KVCache):
-    # M-RoPE offset of the head's next row; None keeps Ling's 1-D head rope.
     rope_deltas = None
 
 
 def text_model_args(args: ModelArgs):
     """The Ling 3.x text model arguments of a Ling 3.2 Flash config."""
     text_config = with_nextn_default(vars(args))["text_config"]
-    # The released config omits num_shared_experts; the reference config defaults it to 1.
     text = {
         "num_shared_experts": 1,
         **text_config,
@@ -97,37 +94,24 @@ class Model(bailing_hybrid.Model):
         rope_dims = self.args.qk_rope_head_dim
         if 2 * (temporal + height + width) != rope_dims:
             raise ValueError(f"mrope_section does not cover {rope_dims} rotary dims")
-        # Each rotated pair reads one position plane: H and W alternate over the
-        # first height + width pairs and T covers the rest.
         self._mrope_planes = mx.array(
             [1 + i % 2 for i in range(height + width)] + [0] * temporal
         )
         self._inv_freq = 1.0 / self.args.rope_theta ** (
             mx.arange(0, rope_dims, 2, dtype=mx.float32) / rope_dims
         )
-        # Per-prompt M-RoPE state the VLM engine reads and clears.
-        self._position_ids = None
         self._rope_deltas = None
 
     @property
     def language_model(self) -> Model:
-        # The model is its own text decoder, so Lightning MTP primes on the
-        # object whose forward captures the prompt.
         return self
 
     def __call__(self, inputs, cache=None, *args, position_ids=None, **kwargs):
-        """The text forward; ``position_ids`` are ``(3, batch, length)``.
-
-        Token-only rows hold one consecutive position in all three planes, where
-        M-RoPE is plain RoPE from each row's first position.
-        """
         if position_ids is not None and kwargs.get("rotary") is None:
             if kwargs.get("inputs_embeds") is None:
                 kwargs["rotary"] = position_ids[0, :, 0]
             else:
                 kwargs["rotary"] = self.rotary(position_ids)
-                # Image prompt rows come with their embeddings; the MTP head
-                # continues decode at the last offset, so only these reach it.
                 offset = cache[self.model._attn_idx].offset if cache else 0
                 rows = mx.array(offset).reshape(-1, 1) + mx.arange(inputs.shape[1])
                 kwargs["rope_deltas"] = position_ids - rows

@@ -90,7 +90,6 @@ class _PrimeCtx:
     # Head-input hidden of the newest seen token, (1, 1, ..., H) — pairs
     # with the first token of the next chunk (or main_tok at activation).
     pending_hidden: Optional[Any] = None
-    # M-RoPE offset (3, 1, 1) of pending_hidden's row on an image prompt.
     pending_rope_deltas: Optional[Any] = None
     # Folded (hidden, next_token) pairs == head-cache offset.
     folded: int = 0
@@ -1077,7 +1076,6 @@ def _capture_deferred_history(host, inputs, hidden, cache):
 
 
 def _head_rope_kwargs(ctx):
-    # Every text row after an image shares the pending row's M-RoPE offset.
     if ctx.pending_rope_deltas is None:
         return {}
     return {"rope_deltas": ctx.pending_rope_deltas}
@@ -1122,10 +1120,8 @@ def _capture_single(
     ``host`` is the patched language model (mlx-lm ``TextModel`` or mlx-vlm
     ``LanguageModel``) exposing ``mtp`` / ``model.embed_tokens`` /
     ``make_mtp_cache``. ``normed`` is the trunk-normed hidden for all
-    positions of ``inputs`` (1, S, H). ``rope_deltas`` (3, 1, S), the M-RoPE
-    offsets of an image prompt's rows, reach the head with the hidden rows.
-    Host-side bookkeeping only: the head forward is dispatched lazily and no
-    GPU sync happens here.
+    positions of ``inputs`` (1, S, H). Host-side bookkeeping only — the head
+    forward is dispatched lazily and no GPU sync happens here.
 
     Call sites guard the cheap negatives (return_hidden / n_confirmed /
     inputs_embeds) before calling; everything here re-checks what is
@@ -1195,13 +1191,10 @@ def _capture_single(
         else:
             pairs_hidden = ctx.pending_hidden
         pairs_tokens = inputs
-        # A forward without offsets (the prompt's last token) still folds
-        # the pending prompt row at its own offset.
         pairs_deltas = ctx.pending_rope_deltas
         if rope_deltas is not None:
             pending = ctx.pending_rope_deltas
             if pending is None:
-                # A row folded without offsets precedes the image: plain positions.
                 pending = mx.zeros_like(rope_deltas[..., :1])
             pairs_deltas = mx.concatenate([pending, rope_deltas[..., :-1]], axis=-1)
     else:

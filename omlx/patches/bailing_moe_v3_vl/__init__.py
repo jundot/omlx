@@ -14,7 +14,6 @@ _QUALNAME = f"mlx_lm.models.{MODEL_TYPE}"
 
 def apply_ling_vl_patch() -> None:
     """Make ``mlx_lm.models.bailing_moe_v3_vl`` resolve to oMLX's model."""
-    # Importing the model registers the vendored Ling 3.x text model with mlx-lm.
     from . import model
 
     sys.modules[_QUALNAME] = model

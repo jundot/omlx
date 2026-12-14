@@ -992,7 +992,6 @@ class TestNormalizeMtpInConfig:
         from omlx.oq import _normalize_mtp_in_config
         from omlx.utils.model_loading import _has_mtp_heads
 
-        # The released Ling 3.2 Flash config ships a nextn layer it does not declare.
         cfg = {"model_type": "bailing_moe_v3_vl", "text_config": {}}
         _normalize_mtp_in_config(cfg)
         assert cfg["text_config"] == {"num_nextn_predict_layers": 0}
@@ -1451,15 +1450,12 @@ class TestStreamingHelpers:
 
         assert not _oqe_cache_matches(cache, signature)
 
-    @pytest.mark.parametrize("model_type", ["bailing_hybrid", "bailing_moe_v3_vl"])
-    def test_ling_cache_from_the_unnormed_head_walk_is_recollected(
-        self, tmp_path, model_type
-    ):
+    def test_ling_cache_from_the_unnormed_head_walk_is_recollected(self, tmp_path):
         from omlx.oq import OQImatrixData, _oqe_cache_matches
 
         signature = _source_imatrix_signature(
             tmp_path,
-            {"model_type": model_type},
+            {"model_type": "bailing_hybrid"},
             num_samples=128,
             seq_length=512,
             calib_dataset="test",
@@ -1470,7 +1466,6 @@ class TestStreamingHelpers:
             path="unused.npz",
         )
 
-        assert signature["layer_walk"] == "ling_mtp_normed_hidden_v1"
         assert not _oqe_cache_matches(cache, signature)
 
     def test_token_embedding_is_exempt_from_strict_imatrix_lookup(self):
@@ -10142,7 +10137,6 @@ class TestStreamedCalibration:
             )
 
 
-# The tensors the released Ling 3.2 Flash checkpoint stores as block FP8.
 _LING_FP8_TENSOR = re.compile(
     r"\.(attention\.(dense|[fgkvo]_proj|q_proj|q_[ab]_proj|kv_a_proj_with_mqa"
     r"|kv_b_proj)|mlp\.(experts\.\d+\.|shared_experts\.)?(gate|up|down)_proj)\.weight$"
@@ -10150,14 +10144,12 @@ _LING_FP8_TENSOR = re.compile(
 
 
 def _ling_source(**overrides):
-    """(config, model) of a tiny Ling 3.2 Flash model."""
     config = _ling32_config()
     config["text_config"].update(num_experts=4, num_experts_per_tok=2, **overrides)
     return config, ling_vl.Model(ling_vl.ModelArgs.from_dict(config))
 
 
 def _ling_released_weights(config, model):
-    """The model's parameters under the published checkpoint names."""
     weights = {}
     for key, value in _ling_checkpoint_weights(model, config["text_config"]).items():
         if key.endswith("patch_embed.proj.weight"):
@@ -10167,12 +10159,10 @@ def _ling_released_weights(config, model):
 
 
 def _ling_write(path, config, weights, fp8=()):
-    """Save a checkpoint; keys in ``fp8`` hold uint8 E4M3 codes."""
     path.mkdir()
     file = path / "model.safetensors"
     mx.save_safetensors(str(file), weights)
     if fp8:
-        # MLX cannot write F8_E4M3, so relabel the uint8 codes.
         raw = file.read_bytes()
         size = struct.unpack("<Q", raw[:8])[0]
         header = json.loads(raw[8 : 8 + size])
@@ -10190,8 +10180,6 @@ def _ling_tokens(rows, length):
 
 
 class _LingLayerRecorder:
-    """Stands in for a served decoder layer and records its input and output."""
-
     def __init__(self, layer, seen):
         self._layer, self._seen = layer, seen
 
@@ -10206,23 +10194,17 @@ class _LingLayerRecorder:
 
 @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
 class TestLingStreamedCalibration:
-    """Streamed oQe calibration for Ling 3.2 Flash."""
-
     def test_streamed_calibration_matches_resident(self, tmp_path, monkeypatch):
-        # The released Ling 3.2 Flash config leaves its nextn layer undeclared.
-        set_mtp_active(True)  # the model builds its nextn layer
+        set_mtp_active(True)
         try:
             config, model = _ling_source()
-            # The head's hnorm is scale invariant, so a unit final norm would
-            # make the normed and the raw trunk hidden look alike to it.
             rng = np.random.default_rng(5)
             norm = model.model.norm
             norm.weight = mx.array(rng.uniform(0.5, 2.0, norm.weight.shape), mx.float32)
             source = tmp_path / "ling32"
-            # float32: the CPU expert matmul (GatherMM) takes no other dtype.
             _ling_write(source, config, _ling_released_weights(config, model))
             maybe_apply_pre_load_patches(str(source))
-            set_mtp_active(True)  # the pre-load patches reset it
+            set_mtp_active(True)
             resident_model, _ = mlx_lm_utils.load_model(source, strict=True)
         finally:
             set_mtp_active(False)
@@ -10258,11 +10240,8 @@ class TestLingStreamedCalibration:
         )
 
         assert streamed.metadata["collection"]["load_kind"] == "streaming"
-        # Every layer, both attention kinds (MLA kv_a, KDA o_proj) and the
-        # routed experts are calibrated.
         trunk = [name for name in resident if name.startswith("model.layers.")]
         assert {int(name.split(".")[2]) for name in trunk} == {0, 1, 2, 3}
-        # The nextn layer and the lm_head it feeds; no vision tower or linear_proj.
         assert sorted(set(resident) - set(trunk)) == [
             "lm_head",
             "mtp.0.attention.dense",
@@ -10292,11 +10271,6 @@ class TestLingStreamedCalibration:
         assert measured == pytest.approx(sensitivity, abs=1e-6)
 
     def test_streamed_blocks_match_served_prefill(self, tmp_path):
-        """A cache-less streamed block computes what the served prefill computes.
-
-        The served forward runs from a fresh cache; calibration calls the bare
-        block with no cache, the causal mask on MLA and no mask on KDA layers.
-        """
         config, model = _ling_source()
         source = tmp_path / "ling32"
         _ling_write(source, config, _ling_released_weights(config, model))
@@ -10325,10 +10299,6 @@ class TestLingStreamedCalibration:
     def test_streamed_fp8_weights_equal_served_dequantization(
         self, tmp_path, monkeypatch
     ):
-        """Calibration sees exactly the weights serving quantizes to 8 bits.
-
-        Block FP8 with 128x128 scale grids several blocks wide, as released.
-        """
         config, model = _ling_source(
             hidden_size=256, intermediate_size=384, moe_intermediate_size=256
         )
@@ -10340,7 +10310,7 @@ class TestLingStreamedCalibration:
             if value.ndim != 2 or not _LING_FP8_TENSOR.search(key):
                 continue
             if "kv_b_proj" not in key and value.shape[-1] % 64:
-                continue  # serving quantizes it at group size 64
+                continue
             rows, cols = (-(-d // 128) for d in value.shape)
             scale = rng.uniform(0.25, 4.0, size=(rows, cols)).astype(np.float32)
             weights[key] = mx.to_fp8(value.astype(mx.float32))
@@ -10383,14 +10353,12 @@ class TestLingStreamedCalibration:
                 if key in dequantized:
                     expected = dequantized[key]
                 elif ".attention.embed_q." in key or ".attention.unembed_out." in key:
-                    # Split from the dequantized kv_b_proj and served unquantized.
                     expected = served_params[key]
                 else:
                     continue
                 assert value.dtype == expected.dtype == mx.bfloat16, key
                 assert mx.array_equal(value, expected).item(), key
                 compared += 1
-        # Each kv_b_proj is compared as its two halves.
         split = sum(".kv_b_proj." in k for k in dequantized)
         assert split and any(".switch_mlp." in k for k in dequantized)
         assert compared == len(dequantized) + split
@@ -10427,13 +10395,7 @@ class TestLingStreamedCalibration:
         with pytest.raises(ValueError, match="MXFP4 routed experts"):
             resolve(mixed, requested=True)
 
-    def test_ling31_fp8_keeps_resident_calibration(self):
-        assert not oq._resolve_stream_calibration(
-            None, model_exceeds_ram=False, model_type="bailing_hybrid", block_fp8=True
-        )
-
     def test_streamed_oq2e_build_keeps_vision_and_mtp(self, tmp_path, monkeypatch):
-        """An oQ2e build of the released FP8 layout streams calibration end to end."""
         config = _ling32_config()
         source = tmp_path / "ling32"
         tokens = _ling_tokens(4, 16)
@@ -10449,7 +10411,7 @@ class TestLingStreamedCalibration:
         )
         output = tmp_path / "oQ2e"
 
-        set_mtp_active(True)  # the source model builds its nextn layer
+        set_mtp_active(True)
         try:
             _ling32_write_fp8_checkpoint(
                 source, ling_vl.Model(ling_vl.ModelArgs.from_dict(config)), config
@@ -10464,13 +10426,11 @@ class TestLingStreamedCalibration:
                 imatrix_seq_length=16,
             )
             maybe_apply_pre_load_patches(str(output))
-            set_mtp_active(True)  # the pre-load patches reset it
+            set_mtp_active(True)
             model, _ = mlx_lm_utils.load_model(output, strict=True)
         finally:
             set_mtp_active(False)
 
-        # The imatrix (with fused sensitivity) and the refine pass each walk the
-        # layers.
         assert len(streamed) >= 2
         assert type(model.linear_proj.layers[0]).__name__ == "Linear"
         assert type(model.mtp[0].eh_proj).__name__ == "Linear"

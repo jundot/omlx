@@ -191,12 +191,10 @@ class MLP(nn.Module):
 _ABSORBED_MAX_L = MAX_LIGHTNING_MTP_DRAFT_TOKENS + 1
 
 
-# (cos, sin) of each token's angles, or each row's first position.
 Rotary = Union[mx.array, Tuple[mx.array, mx.array]]
 
 
 def rotate_interleaved(x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
-    """Rotate adjacent channel pairs, as ``mx.fast.rope(traditional=True)`` does."""
     x1, x2 = x[..., 0::2], x[..., 1::2]
     rotated = mx.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], axis=-1)
     return rotated.reshape(x.shape).astype(x.dtype)

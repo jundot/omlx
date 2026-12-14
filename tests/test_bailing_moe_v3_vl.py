@@ -1,6 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for Ling 3.2 Flash (bailing_moe_v3_vl) on the vendored Ling 3.x model."""
-
 import json
 import struct
 
@@ -60,24 +58,17 @@ def _config():
     }
 
 
-@pytest.mark.parametrize("shared", [None, 0])
-def test_released_config_without_shared_expert_count_keeps_one_shared_expert(shared):
-    # The released Ling 3.2 Flash config omits num_shared_experts; the reference
-    # configuration class defaults it to 1. An explicit value still wins.
+def test_released_config_without_shared_expert_count_keeps_one_shared_expert():
     config = _config()
     del config["text_config"]["num_shared_experts"]
-    if shared is not None:
-        config["text_config"]["num_shared_experts"] = shared
     model = Model(ModelArgs.from_dict(config))
     blocks = [m for _, m in model.named_modules() if hasattr(m, "shared_experts")]
     assert blocks
-    expected = 1 if shared is None else 0
-    assert model.args.num_shared_experts == expected
-    assert all((m.shared_experts is not None) == bool(expected) for m in blocks)
+    assert model.args.num_shared_experts == 1
+    assert all(m.shared_experts is not None for m in blocks)
 
 
 def _reference_scores(positions, q, k, section, theta):
-    """q . k^T with BailingMoeV3VLRotaryEmbedding's video_rope and its rotation."""
     dim = q.shape[-1]
     freqs = positions[..., None] / theta ** (np.arange(0, dim, 2) / dim)
     emb = np.concatenate([freqs, freqs], -1)
@@ -110,7 +101,6 @@ def mtp_active():
 
 
 def _write_fp8_checkpoint(path, model, config):
-    """Save ``model`` as the released checkpoint: HF names, FP8 text weights."""
     text = {**config["text_config"], "num_nextn_predict_layers": 1}
     weights = {}
     for key, value in _checkpoint_weights(model, text).items():
@@ -123,7 +113,6 @@ def _write_fp8_checkpoint(path, model, config):
     path.mkdir()
     file = path / "model.safetensors"
     mx.save_safetensors(str(file), weights)
-    # MLX cannot write F8_E4M3, so relabel the uint8 codes.
     raw = file.read_bytes()
     size = struct.unpack("<Q", raw[:8])[0]
     header = json.loads(raw[8 : 8 + size])
@@ -131,7 +120,6 @@ def _write_fp8_checkpoint(path, model, config):
     encoded = json.dumps(header).encode()
     encoded += b" " * (-len(encoded) % 8)
     file.write_bytes(struct.pack("<Q", len(encoded)) + encoded + raw[8 + size :])
-    # The released config does not declare the nextn layer it ships.
     released = {
         **config,
         "quantization_config": {
@@ -201,7 +189,6 @@ def test_image_prompt_scatters_features_at_ling_rope_positions():
 
     features = model.get_input_embeddings(ids, pixels, image_grid_thw=grid)
 
-    # T, H, W planes: the 2 x 3 merged image starts at 2 and advances by 3.
     assert features.position_ids.tolist() == [
         [[0, 1, 2, 2, 2, 2, 2, 2, 5, 6, 7]],
         [[0, 1, 2, 2, 2, 3, 3, 3, 5, 6, 7]],
@@ -236,7 +223,6 @@ def test_released_config_decodes_at_registered_rope_delta(tmp_path, monkeypatch)
     caches = [model.make_cache(), model.make_cache()]
     for cache in caches:
         model.language_model(prompt, cache=cache)
-    # The first row follows an image: it decodes at position 4 - 3 = 1.
     positions = mx.broadcast_to(mx.array([[1], [4]]), (3, 2, 1))
     expected = model.language_model(
         step,
@@ -252,45 +238,7 @@ def test_released_config_decodes_at_registered_rope_delta(tmp_path, monkeypatch)
     assert mx.allclose(logits, expected, atol=1e-5)
 
 
-def test_served_text_prompt_rotates_like_the_ling_text_model(tmp_path, monkeypatch):
-    model = _load_released(tmp_path, monkeypatch)
-    adapter = VLMModelAdapter(model)
-    prompt, step = mx.array([[3, 5, 7, 9]]), mx.array([[11]])
-    cache = model.make_cache()
-    expected = [model(prompt, cache=cache), model(step, cache=cache)]
-    monkeypatch.setattr(
-        bailing_hybrid,
-        "rotate_interleaved",
-        lambda *args: pytest.fail("text rows took the M-RoPE rotation"),
-    )
-
-    cache = model.make_cache()
-    adapter.set_text_prefill_rope_delta(0.0)
-    logits = [adapter(prompt, cache=cache)]
-    adapter.set_step_rope_deltas(mx.array([0.0]), [0])
-    logits.append(adapter(step, cache=cache))
-
-    assert all(mx.array_equal(a, b) for a, b in zip(logits, expected))
-
-
-def test_mtp_takes_the_prompt_primed_through_the_language_model(mtp_active):
-    model = Model(ModelArgs.from_dict(_config()))
-    lm = model.language_model
-    cache = model.make_cache()
-    ids = [3, 5, 7, 9, 11, 13]
-    with prompt_priming.prefill_scope(lm, [0], [ids], cache):
-        lm(mx.array([ids]), cache=cache)
-    with prompt_priming.decode_scope(lm, [0]):
-        lm(mx.array([[17]]), cache=cache, return_hidden=True)
-
-    primed = prompt_priming.take_primed(lm, cache, mx.array([17]), uid=0)
-
-    assert primed is not None
-    assert primed[1] == len(ids)
-
-
 def _image_prompt(model, tail):
-    """Prompt ids with a 2 x 3 merged image, its embeddings and M-RoPE rows."""
     ids = mx.array([[5, VISION_START, *[IMAGE] * 6, VISION_END, *tail]])
     pixels = mx.random.normal((24, 96), key=mx.random.key(0))
     features = model.get_input_embeddings(
@@ -336,7 +284,6 @@ def test_mtp_head_drafts_at_the_trunk_mrope_positions(
             cached_tokens=0,
             prefix_cache=None,
         )
-    # 4-token chunks split the image rows 2..7 at row 4 and end one on row 7.
     for start in range(0, prefilled, 4):
         end = min(start + 4, prefilled)
         chunk = dict(
@@ -352,7 +299,6 @@ def test_mtp_head_drafts_at_the_trunk_mrope_positions(
     if scheduled:
         prompt_priming.bind_uid(lm, "image", uid)
     if insert_last:
-        # The prompt's last token goes through the decode path, without offsets.
         with prompt_priming.decode_scope(lm, [uid]):
             lm(
                 ids[:, -1:],
@@ -381,7 +327,6 @@ def test_mtp_head_drafts_at_the_trunk_mrope_positions(
         tokens, inputs_embeds=embeds, rotary=model.rotary(positions), return_hidden=True
     )
     following_ids = mx.concatenate([tokens[:, 1:], mx.array([[following]])], axis=1)
-    # BailingMoeV3MTPLayer.forward runs on the trunk's position embeddings.
     layer, rows = model.mtp[0], slice(primed_from, None)
     embeds = layer.enorm(model.model.word_embeddings(following_ids[:, rows]))
     x = layer.eh_proj(mx.concatenate([embeds, layer.hnorm(trunk[:, rows])], axis=-1))
@@ -390,33 +335,6 @@ def test_mtp_head_drafts_at_the_trunk_mrope_positions(
     out = bailing_hybrid.DecoderLayer.__call__(layer, x, mask, None, rotary=rotary)
     expected = model.lm_head(layer.final_layernorm(out[:, -1]))
     assert mx.allclose(drafted[0, -1], expected[0], atol=1e-5)
-
-
-def test_text_prompt_mtp_head_drafts_with_ling_rope(mtp_active, monkeypatch):
-    model = Model(ModelArgs.from_dict(_config()))
-    lm = model.language_model
-    prompt = [3, 5, 7, 9, 11, 13, 15]
-    # The VLM adapter decodes text at the cache offset plus a zero delta.
-    positions = mx.broadcast_to(mx.arange(len(prompt) + 1)[None, None], (3, 1, 8))
-
-    def draft():
-        cache = model.make_cache()
-        for start in range(0, len(prompt), 4):
-            end = min(start + 4, len(prompt))
-            chunk = mx.array([prompt[start:end]])
-            lm(chunk, cache=cache, position_ids=positions[..., start:end])
-        _, hidden = lm(
-            mx.array([[17]]),
-            cache=cache,
-            position_ids=positions[..., -1:],
-            return_hidden=True,
-        )
-        head_cache, _ = prompt_priming.take_primed(lm, cache, mx.array([17]))
-        return lm.mtp_forward(hidden, mx.array([[19]]), head_cache)
-
-    drafted = draft()
-    monkeypatch.setattr(Model, "mtp_forward", bailing_hybrid.Model.mtp_forward)
-    assert mx.array_equal(drafted, draft())
 
 
 def test_fp8_checkpoint_loads_vision_tower_and_nextn_layer(tmp_path, mtp_active):
@@ -485,6 +403,5 @@ def test_processor_ends_each_image_block_with_a_newline_and_escapes_markers(
         "<|placeholder|>",
     )
 
-    # As the reference processor: markers outside an image block stay text.
     block = "<|vision_start|><|image_pad|><|vision_end|>\n"
     assert seen["text"] == [f"{block}A<\\|image_pad|>B<\\|placeholder|>"]

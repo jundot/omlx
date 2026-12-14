@@ -1033,7 +1033,6 @@ def universal_quant_predicate(
 
 def _is_vision_tensor(name: str) -> bool:
     """Check if a tensor belongs to the vision encoder/projector."""
-    # Ling 3.2 Flash projects image features with a root-level linear_proj.
     if name.startswith(("mlp1.", "linear_proj.")):
         return True
     return any(
@@ -6492,9 +6491,6 @@ def _source_imatrix_signature(
     ):
         signature["layer_walk"] = "nemotron_h_ssm_mask_lm_head_v1"
     elif model_type in ("bailing_hybrid", LING_VL_MODEL_TYPE):
-        # Ling's nextn head is calibrated on the trunk hidden after the final
-        # norm, as serving feeds it. Older caches hold head and lm_head stats
-        # from the raw last layer output.
         signature["layer_walk"] = "ling_mtp_normed_hidden_v1"
     else:
         # The first layer input from the model's own forward, blocks bound by
@@ -7408,8 +7404,6 @@ def _resolve_stream_calibration(
     """
     supported = _stream_calibration_supported(model_type)
     if mxfp4_routed:
-        # Ling mixed releases keep routed experts in MXFP4 next to block-FP8
-        # weights; the streamed sourcer decodes block FP8 only.
         if stream_calibration:
             raise ValueError(
                 "stream_calibration=True is not supported for checkpoints with "
@@ -10385,7 +10379,6 @@ def _collect_mtp_head_imatrix(
         if isinstance(mtp, (list, tuple)):
             # DeepSeek-V4 style: MTPBlock stack consuming the raw (4D)
             # trunk hidden; Model.mtp_forward wires mask/cache/embedding.
-            # Serving feeds a head marked this way the post-norm trunk hidden.
             h = hidden[:, :-1]
             if getattr(inner, "_omlx_mtp_head_hidden_normed", False):
                 h = inner.model.norm(h)
@@ -10779,8 +10772,6 @@ def _collect_imatrix_from_model(
 _STREAM_TEXT_LAYER_PREFIX = "language_model.model.layers."
 _STREAM_EMBED_KEY = "language_model.model.embed_tokens.weight"
 
-# Ling 3.2 Flash loads through mlx-lm, whose tree has no language_model wrapper
-# and names the token table word_embeddings.
 _LING_STREAM_MODEL_TYPES = frozenset({LING_VL_MODEL_TYPE})
 
 
@@ -10881,7 +10872,6 @@ def _streamed_text_args(model_path, config, *, trust_remote_code: bool = False):
 
 
 def _ling_stream_text_args(config: dict):
-    """Ling 3.2 Flash text arguments and the decoder layer the served model builds."""
     from omlx.patches.bailing_moe_v3_vl import model as ling_vl
 
     args = ling_vl.text_model_args(ling_vl.ModelArgs.from_dict(config))
@@ -11660,7 +11650,6 @@ def _collect_streamed_qwen3_5_mtp(
 def _collect_streamed_ling_mtp(
     source, config, collector, calib_data, working, ranges
 ) -> int:
-    """Streamed counterpart of Ling's mtp_forward in _collect_mtp_head_imatrix."""
     from mlx_lm.models.cache import KVCache
 
     prefix = "mtp.0."
@@ -11680,7 +11669,6 @@ def _collect_streamed_ling_mtp(
     norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
     norm.weight = plan.pop("model.norm.weight")
     mx.eval(head.parameters(), embed_weight, norm.parameters())
-    # mtp_forward feeds the head output to lm_head; the capture reads only its width.
     lm_head = (
         None
         if args.tie_word_embeddings
