@@ -616,13 +616,7 @@ def test_preflight_rejection_path_invokes_release_helper():
     assert req.request_id not in scheduler.requests
 
 
-@pytest.mark.parametrize("admitted,restored_tokens", [(True, 0), (False, 8)])
-def test_guard_pauses_a_request_before_restoring_its_prefix_next_to_another(
-    tmp_path, admitted, restored_tokens
-):
-    """A request the guard pauses next to an admitted one waits without its
-    cached prefix; a lone request restores it first, as before. Its hot-cache
-    blocks stay protected either way."""
+def test_guard_pauses_a_request_before_restoring_its_prefix_next_to_another(tmp_path):
     paged = PagedCacheManager(
         block_size=4, max_blocks=100, model_name="test-model", initial_blocks=100
     )
@@ -649,23 +643,27 @@ def test_guard_pauses_a_request_before_restoring_its_prefix_next_to_another(
     req = _make_request(16)
     scheduler.requests[req.request_id] = req
     scheduler.waiting.append(req)
-    if admitted:
-        scheduler.running["first"] = _make_request(1)
+    scheduler.running["first"] = _make_request(1)
 
     try:
         stored = cache.store_cache("stored", list(range(8)), kv)
         prefix_hashes = {paged.blocks[i].block_hash for i in stored.block_ids}
         cache.clear_request_entry("stored")
+        paged.release_for_eviction(stored.block_ids)
         with (
             patch("omlx.scheduler.mx.get_active_memory", return_value=0),
             patch("omlx.scheduler.get_phys_footprint", return_value=0),
             patch.object(scheduler, "_ensure_batch_generator", return_value=None),
         ):
             scheduler._schedule_waiting()
+            assert list(scheduler.waiting) == [req]
+            assert req.cached_tokens == 0
+            assert scheduler.get_active_hot_cache_block_hashes() == prefix_hashes
 
-        assert list(scheduler.waiting) == [req]
-        assert req.cached_tokens == restored_tokens
-        assert scheduler.get_active_hot_cache_block_hashes() == prefix_hashes
+            scheduler._memory_hard_limit_bytes = 10**18
+            scheduler._prepare_prefix_cache_for_request(req, admitted=1)
+
+        assert req.cached_tokens == 8
     finally:
         ssd.close()
 

@@ -11703,8 +11703,7 @@ class Scheduler:
         prefix_cache = self._prefix_cache_for(request)
         if prefix_cache is not None and not self._model_has_unreconstructible_cache():
             if request.block_table is not None:
-                # A request the guard paused below kept its table.
-                self.paged_cache_manager.delete_block_table(request.request_id)
+                prefix_cache.release_cache(request.request_id)
                 request.block_table = None
             fetch_started = time.perf_counter()
             with self._phase_timer("prefix_cache_lookup"):
@@ -11752,8 +11751,6 @@ class Scheduler:
                 block_table = None
             if block_table and block_table.num_tokens > 0:
                 if admitted:
-                    # A restored prefix is new KV. Next to admitted requests
-                    # the guard prices it before it is allocated.
                     try:
                         rejection = self._preflight_memory_check(request)
                     except _PrefillEvictionNeeded:
