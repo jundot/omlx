@@ -2063,6 +2063,26 @@ class TestEnginePool:
         command = engine._serve_command(9000)
         assert command[command.index("--kv-format") + 1] == "int8"
 
+    def test_lora_adapter_reaches_splash(self, tmp_path, launchers, global_settings):
+        launchers("splash", version="1.8.1")
+        pool, entry = _pool(tmp_path)
+        settings = ModelSettings(external_engine="splash", lora_adapter="/a")
+
+        engine = pool._external_engine_for(entry, settings, "vlm")
+
+        command = engine._serve_command(9000)
+        assert command[command.index("--lora") + 1] == "/a"
+
+    def test_lora_adapter_needs_a_splash_that_applies_it(
+        self, tmp_path, launchers, global_settings
+    ):
+        launchers("splash", version="1.8.0")
+        pool, entry = _pool(tmp_path)
+        settings = ModelSettings(external_engine="splash", lora_adapter="/a")
+
+        with pytest.raises(ValueError, match="Splash 1.8.1 or later"):
+            pool._external_engine_for(entry, settings, "vlm")
+
     def test_options_follow_omlx_settings(self, tmp_path, launchers, global_settings):
         launchers("splash")
         pool, entry = _pool(tmp_path)

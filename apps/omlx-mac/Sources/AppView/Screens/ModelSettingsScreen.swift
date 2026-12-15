@@ -2551,6 +2551,13 @@ private struct ExperimentalSection: View {
                                     isOn: $vm.aneTuningAllowCPUSharedResource
                                 )
                                 .disabled(!vm.aneTuningAllowCPU)
+                                Toggle(
+                                    String(localized: "settings.experimental.qwen_ane.tuner.allow_causal_pipeline",
+                                           defaultValue: "Allow causal 2-chunk pipeline",
+                                           comment: "ANE tuner override: allow causal 2-chunk ANE/GPU staggered pipelining"),
+                                    isOn: $vm.aneTuningAllowCausalPipeline
+                                )
+                                .disabled(!vm.aneTuningAllowANEGDN)
                             }
                             .menuStyle(.borderlessButton)
                             .fixedSize()
@@ -2652,7 +2659,8 @@ private struct ExperimentalSection: View {
                                          comment: "Sublabel explaining the Qwen MLP ANE workload fraction")) {
                         TextInput(text: vm.bindProfile($vm.qwen35AnePrefillFraction),
                                   placeholder: "0.53", mono: true,
-                                  isNumeric: true, range: 0.05...0.90,
+                                  isNumeric: true,
+                                  range: vm.qwen35AnePrefillCausalPipeline ? 0.05...1.0 : 0.05...0.90,
                                   step: 0.005, width: .controlCompact)
                     }
                     Row(label: String(localized: "settings.experimental.qwen_ane.mlp_layers.label",
@@ -2673,6 +2681,40 @@ private struct ExperimentalSection: View {
                                          defaultValue: "Pin one resident procedure bank to each physical ANE. Recommended on M3 Ultra.",
                                          comment: "Sublabel describing dual-ANE Qwen prefill")) {
                         RowSwitch(isOn: vm.bindProfile($vm.qwen35AnePrefillDualAne))
+                            .disabled(vm.qwen35AnePrefillCausalPipeline)
+                    }
+                    Row(label: String(localized: "settings.experimental.qwen_ane.causal_pipeline.label",
+                                      defaultValue: "Causal 2-Chunk Pipeline",
+                                      comment: "Row label for causal 2-chunk staggered ANE/GPU prefill pipelining"),
+                        sublabel: String(localized: "settings.experimental.qwen_ane.causal_pipeline.sub",
+                                         defaultValue: "Stagger two adjacent prompt blocks across both ANEs and GPU (requires dual ANE + GDN; mutually exclusive with CPU sharing). Allows MLP on ANE up to 1.0.",
+                                         comment: "Sublabel describing causal 2-chunk ANE/GPU prefill pipelining")) {
+                        RowSwitch(isOn: Binding(
+                            get: { vm.qwen35AnePrefillCausalPipeline },
+                            set: { enabled in
+                                vm.qwen35AnePrefillCausalPipeline = enabled
+                                if enabled {
+                                    vm.qwen35AnePrefillDualAne = true
+                                    vm.qwen35AnePrefillGdn = true
+                                    vm.qwen35AnePrefillCpuEnabled = false
+                                    vm.qwen35AnePrefillFusedDown = false
+                                } else {
+                                    vm.qwen35AnePrefillAttnQGate = false
+                                    vm.qwen35AnePrefillAttnMlpFraction = nil
+                                }
+                                vm.refreshProfileDirty()
+                            }
+                        ))
+                    }
+                    if vm.qwen35AnePrefillCausalPipeline {
+                        Row(label: String(localized: "settings.experimental.qwen_ane.attn_q_gate.label",
+                                          defaultValue: "Offload Attention Q-Gate to ANE",
+                                          comment: "Row label for offloading Full-Attention q_proj gate to ANE in causal pipeline mode"),
+                            sublabel: String(localized: "settings.experimental.qwen_ane.attn_q_gate.sub",
+                                             defaultValue: "Overlap Full-Attention q_proj gate projections on ANE during causal 2-chunk prefill.",
+                                             comment: "Sublabel explaining Full-Attention q_proj gate ANE offload")) {
+                            RowSwitch(isOn: vm.bindProfile($vm.qwen35AnePrefillAttnQGate))
+                        }
                     }
                     Row(label: String(localized: "settings.experimental.qwen_ane.cpu.label",
                                       defaultValue: "Share MLP Work with CPU",
@@ -2681,6 +2723,7 @@ private struct ExperimentalSection: View {
                                          defaultValue: "Requires a separate q4 checkpoint clone whose floating tensors are FP16. Retune the ANE MLP share when enabled.",
                                          comment: "Constraint and tuning guidance for Qwen CPU prefill sharing")) {
                         RowSwitch(isOn: vm.bindProfile($vm.qwen35AnePrefillCpuEnabled))
+                            .disabled(vm.qwen35AnePrefillCausalPipeline)
                     }
                     if vm.qwen35AnePrefillCpuEnabled {
                         Row(label: String(localized: "settings.experimental.qwen_ane.cpu_fraction.label",
@@ -2743,6 +2786,7 @@ private struct ExperimentalSection: View {
                                          defaultValue: "Also split eligible GDN z+qkv input projections across ANE and GPU.",
                                          comment: "Sublabel describing Qwen GDN ANE acceleration")) {
                         RowSwitch(isOn: vm.bindProfile($vm.qwen35AnePrefillGdn))
+                            .disabled(vm.qwen35AnePrefillCausalPipeline)
                     }
                     if vm.qwen35AnePrefillGdn {
                         Row(label: String(localized: "settings.experimental.qwen_ane.gdn_fraction.label",
@@ -2887,10 +2931,15 @@ private struct ExperimentalSection: View {
         }
         let mlp = Int(((recommendation.mlpFraction ?? 0) * 100).rounded())
         var parts = [
-            recommendation.fusedDown == true
-                ? "Fused MLP per ANE \(mlp)%"
-                : "MLP ANE \(mlp)%"
+            recommendation.causalPipeline == true
+                ? "Causal 2-chunk · MLP ANE \(mlp)%"
+                : (recommendation.fusedDown == true
+                    ? "Fused MLP per ANE \(mlp)%"
+                    : "MLP ANE \(mlp)%")
         ]
+        if recommendation.causalPipeline == true && recommendation.attnQGate == true {
+            parts.append("q_gate on")
+        }
         if recommendation.gdnEnabled {
             let gdn = Int(((recommendation.gdnFraction ?? 0) * 100).rounded())
             parts.append("GDN ANE \(gdn)%")

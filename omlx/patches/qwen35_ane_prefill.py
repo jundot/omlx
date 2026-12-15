@@ -19,7 +19,10 @@ from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx_lm.models import cache as lm_cache
 from mlx_lm.models.activations import swiglu
+from mlx_lm.models.base import create_attention_mask, create_ssm_mask
+from mlx_lm.models.gated_delta import gated_delta_update, normalize_qk
 
 from omlx.patches import qwen35_packed_linear
 from omlx.utils import hardware, proc_memory
@@ -44,6 +47,13 @@ _ANE_SEQUENCE_LENGTH_ALIGNMENT = 64
 # ~4 GiB device address window, so single-die chips reject two monolithic
 # dual banks; 1 GiB spans keep every create well under the window.
 _ANE_BANK_RETRY_MAX_BYTES = 1 << 30
+# Proactive initial split cap for per-instance fp32 source weights (~4x the
+# compiled INT8 bank size). Keeping each initial bank at <= 12 GiB fp32 (~3.0 GiB
+# INT8) stays safely inside each ANE die's ~4 GiB device address window (2 balanced
+# banks per die on a 64-layer 85%/100% 27B model); smooth retry halving falls back
+# to 4 banks if temp space or device address space is tighter.
+_ANE_BANK_INITIAL_MAX_SOURCE_BYTES = 12 << 30
+_PATCHED_TEXT_MODEL_CLASSES: set[type] = set()
 # A failed compile attempt's already-loaded partial banks are dropped
 # (models cleared to []), but the ANE driver's own device-mapping release
 # is asynchronous and sometimes lags the retry (observed directly: kernel
@@ -99,6 +109,31 @@ class _AnePrefillConfig:
     fused_down: bool = False
     tail_padding_min_tokens: int = 0
     gpu_suffix_views: bool = False
+    pipeline: _AneCausalPipelineConfig | None = None
+    attn_mlp_fraction: float | None = None
+    attn_q_gate: bool = False
+
+
+@dataclass
+class _AneCausalPipelineConfig:
+    sequence_length: int
+    variant: int
+    attn_q_gate: bool = False
+    active: bool = True
+    pairs: int = 0
+
+
+@dataclass(frozen=True)
+class _CombinedAttnQGateState:
+    model: Any
+    model1: Any
+    q_weight: mx.array
+    q_scales: mx.array
+    q_biases: mx.array
+    bits: int
+    group_size: int
+    gate_outputs: int
+    dtype: mx.Dtype
 
 
 @dataclass(frozen=True)
@@ -111,6 +146,7 @@ class _AneGDNConfig:
     cpu_threads: int = 8
     cpu_shared_resource: bool = True
     tail_padding_min_tokens: int = 0
+    pipeline: _AneCausalPipelineConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -143,9 +179,9 @@ class _AneDownState:
 @dataclass(frozen=True)
 class _CombinedMLPState:
     model: Any
-    weight: mx.array
-    scales: mx.array
-    biases: mx.array
+    weight: mx.array | None
+    scales: mx.array | None
+    biases: mx.array | None
     ane_outputs: int
     gpu_outputs: int
     model1: Any | None = None
@@ -157,6 +193,7 @@ class _CombinedMLPState:
     down_ane: _AneDownState | None = None
     # Up rows of a view-backed suffix; weight/scales/biases then hold gate rows.
     up_suffix: tuple[mx.array, mx.array, mx.array] | None = None
+    dtype: mx.Dtype | None = None
 
 
 @dataclass(frozen=True)
@@ -319,9 +356,25 @@ def _tail_qmm_or_linear(linear: Any, x: mx.array, variant: int) -> mx.array:
     return _linear_qmm(linear, x, variant)
 
 
+def _pair_dual_models(model0: Any, model1: Any) -> bool:
+    """Share one input IOSurface across a dual-ANE procedure pair when supported."""
+    if model0 is None or model1 is None:
+        return False
+    try:
+        from omlx.custom_kernels.quant_matmul import ane as fast
+
+        if hasattr(fast, "ane_pair_shared_inputs"):
+            return bool(fast.ane_pair_shared_inputs(model0, model1))
+    except Exception:
+        logger.debug("Dual-ANE shared input pairing skipped", exc_info=True)
+    return False
+
+
 def configure_qwen35_ane_prefill_scheduler(
     scheduler: Any,
     sequence_length: int,
+    *,
+    causal_pipeline: bool = False,
 ) -> bool:
     """Keep normal wide prompt chunks; projection backends tile internally."""
     if (
@@ -337,6 +390,13 @@ def configure_qwen35_ane_prefill_scheduler(
         return False
     step = int(getattr(config, "prefill_step_size", 0) or 0)
     floor = int(getattr(scheduler, "_qwen35_prefill_floor", 0) or 0)
+    target_width = 2 * sequence_length if causal_pipeline else sequence_length
+    if causal_pipeline and floor < target_width:
+        try:
+            scheduler._qwen35_prefill_floor = target_width
+            floor = target_width
+        except Exception:
+            pass
     delivered_cap = max(step, floor)
     block_size = int(getattr(config, "paged_cache_block_size", 0) or 0)
     if getattr(scheduler, "block_aware_cache", None) is not None and block_size:
@@ -344,7 +404,7 @@ def configure_qwen35_ane_prefill_scheduler(
         # edge, so the block size caps the delivered width regardless of the
         # configured step or the qwen35 floor.
         delivered_cap = min(delivered_cap, block_size) if delivered_cap else block_size
-    if delivered_cap and sequence_length > delivered_cap:
+    if delivered_cap and target_width > delivered_cap:
         # Round down so the recommended shape passes alignment validation.
         usable = (
             delivered_cap // _ANE_SEQUENCE_LENGTH_ALIGNMENT
@@ -352,16 +412,29 @@ def configure_qwen35_ane_prefill_scheduler(
         if usable < _ANE_MIN_SEQUENCE_LENGTH:
             usable = 0
         if usable:
-            logger.warning(
-                "Qwen ANE prefill sequence_length=%d exceeds the delivered "
-                "prefill chunk width (~%d tokens). Chunks narrower than the "
-                "compiled shape require eligible tail padding to execute on "
-                "ANE. Set sequence_length=%d or a smaller valid shape to "
-                "use unpadded tiles.",
-                sequence_length,
-                delivered_cap,
-                usable,
-            )
+            if causal_pipeline:
+                logger.warning(
+                    "Qwen ANE prefill target chunk width=%d (sequence_length=%d, "
+                    "causal_pipeline=True) exceeds the delivered prefill chunk width "
+                    "(~%d tokens). Chunks narrower than 2 * sequence_length fall back "
+                    "to sequential tiles. Set sequence_length=%d or raise "
+                    "paged_cache_block_size / prefill_step_size to use causal pairs.",
+                    target_width,
+                    sequence_length,
+                    delivered_cap,
+                    usable // 2 if usable >= 2 * _ANE_MIN_SEQUENCE_LENGTH else usable,
+                )
+            else:
+                logger.warning(
+                    "Qwen ANE prefill sequence_length=%d exceeds the delivered "
+                    "prefill chunk width (~%d tokens). Chunks narrower than the "
+                    "compiled shape require eligible tail padding to execute on "
+                    "ANE. Set sequence_length=%d or a smaller valid shape to "
+                    "use unpadded tiles.",
+                    sequence_length,
+                    delivered_cap,
+                    usable,
+                )
         else:
             logger.warning(
                 "Qwen ANE prefill chunk width (~%d tokens) is below the "
@@ -377,8 +450,9 @@ def configure_qwen35_ane_prefill_scheduler(
             )
     logger.info(
         "Qwen ANE prefill preserving scheduler chunks; projection tile=%d "
-        "(step=%d, floor=%d)",
+        "(causal_pipeline=%s, step=%d, floor=%d)",
         sequence_length,
+        causal_pipeline,
         step,
         floor,
     )
@@ -618,7 +692,13 @@ def _compile_pair(mlp: Any, config: _AnePrefillConfig) -> _CombinedMLPState | No
     if bits != 4 and not fast.has_symbol(_fused_swiglu_symbol(bits, dual=dual_ane)):
         return None
     alignment = 128 if dual_ane else 64
-    ane_outputs = (int(output_dim * config.fraction) // alignment) * alignment
+    allow_ane_only = bool(
+        dual_ane and config.cpu_fraction <= 0 and fast.has_symbol("ane_dual_only_t")
+    )
+    if config.fraction >= 0.999 and allow_ane_only:
+        ane_outputs = (output_dim // alignment) * alignment
+    else:
+        ane_outputs = (int(output_dim * config.fraction) // alignment) * alignment
     cpu_enabled = bool(
         config.cpu_fraction > 0
         and gate.scales.dtype == mx.float16
@@ -630,7 +710,9 @@ def _compile_pair(mlp: Any, config: _AnePrefillConfig) -> _CombinedMLPState | No
     )
     gpu_start = ane_outputs + cpu_outputs
     gpu_outputs = output_dim - gpu_start
-    if ane_outputs <= 0 or gpu_outputs <= 0 or gpu_outputs % 64:
+    if ane_outputs <= 0 or gpu_outputs < 0 or gpu_outputs % 64:
+        return None
+    if gpu_outputs == 0 and not allow_ane_only:
         return None
 
     key = (
@@ -691,10 +773,14 @@ def _compile_pair(mlp: Any, config: _AnePrefillConfig) -> _CombinedMLPState | No
                     axis=0,
                 )
             )
-        weight, scales, biases, up_suffix = _gate_up_gpu_suffix(
-            gate, up, gpu_start, config
-        )
-        values = [dense0, weight, scales, biases, *(up_suffix or ())]
+        if gpu_outputs > 0:
+            weight, scales, biases, up_suffix = _gate_up_gpu_suffix(
+                gate, up, gpu_start, config
+            )
+            values = [dense0, weight, scales, biases, *(up_suffix or ())]
+        else:
+            weight = scales = biases = up_suffix = None
+            values = [dense0]
         if cpu_weight is not None:
             values.append(cpu_weight)
         if dense1 is not None:
@@ -710,6 +796,7 @@ def _compile_pair(mlp: Any, config: _AnePrefillConfig) -> _CombinedMLPState | No
             if dense1 is not None
             else None
         )
+        _pair_dual_models(model, model1)
         state = _CombinedMLPState(
             model=model,
             weight=weight,
@@ -726,6 +813,7 @@ def _compile_pair(mlp: Any, config: _AnePrefillConfig) -> _CombinedMLPState | No
                 mlp.down_proj, config.cpu_down_fraction
             ),
             up_suffix=up_suffix,
+            dtype=gate.scales.dtype,
         )
         cache[key] = state
         logger.debug(
@@ -756,7 +844,13 @@ def _prepare_pair_for_bank(
     ):
         return None
     alignment = 128 if dual_ane else 64
-    ane_outputs = (int(output_dim * config.fraction) // alignment) * alignment
+    allow_ane_only = bool(
+        dual_ane and config.cpu_fraction <= 0 and fast.has_symbol("ane_dual_only_t")
+    )
+    if config.fraction >= 0.999 and allow_ane_only:
+        ane_outputs = (output_dim // alignment) * alignment
+    else:
+        ane_outputs = (int(output_dim * config.fraction) // alignment) * alignment
     cpu_enabled = bool(
         config.cpu_fraction > 0
         and gate.scales.dtype == mx.float16
@@ -768,7 +862,9 @@ def _prepare_pair_for_bank(
     )
     gpu_start = ane_outputs + cpu_outputs
     gpu_outputs = output_dim - gpu_start
-    if ane_outputs <= 0 or gpu_outputs <= 0 or gpu_outputs % 64:
+    if ane_outputs <= 0 or gpu_outputs < 0 or gpu_outputs % 64:
+        return None
+    if gpu_outputs == 0 and not allow_ane_only:
         return None
 
     def dense_slice(start: int, end: int) -> mx.array:
@@ -812,8 +908,14 @@ def _prepare_pair_for_bank(
                 axis=0,
             )
         )
-    weight, scales, biases, up_suffix = _gate_up_gpu_suffix(gate, up, gpu_start, config)
-    values = [dense0, weight, scales, biases, *(up_suffix or ())]
+    if gpu_outputs > 0:
+        weight, scales, biases, up_suffix = _gate_up_gpu_suffix(
+            gate, up, gpu_start, config
+        )
+        values = [dense0, weight, scales, biases, *(up_suffix or ())]
+    else:
+        weight = scales = biases = up_suffix = None
+        values = [dense0]
     if dense1 is not None:
         values.append(dense1)
     if cpu_weight is not None:
@@ -842,6 +944,7 @@ def _prepare_pair_for_bank(
             ),
             down_ane=down_ane,
             up_suffix=up_suffix,
+            dtype=gate.scales.dtype,
         ),
         dense0,
         dense1,
@@ -873,7 +976,15 @@ def _prepare_pair_runtime_state(
     bits = int(gate.bits)
     group_size = int(gate.group_size)
     alignment = 128 if config.dual_ane else 64
-    ane_outputs = (int(output_dim * config.fraction) // alignment) * alignment
+    allow_ane_only = bool(
+        config.dual_ane
+        and config.cpu_fraction <= 0
+        and fast.has_symbol("ane_dual_only_t")
+    )
+    if config.fraction >= 0.999 and allow_ane_only:
+        ane_outputs = (output_dim // alignment) * alignment
+    else:
+        ane_outputs = (int(output_dim * config.fraction) // alignment) * alignment
     cpu_enabled = bool(
         config.cpu_fraction > 0
         and gate.scales.dtype == mx.float16
@@ -887,7 +998,9 @@ def _prepare_pair_runtime_state(
     )
     gpu_start = ane_outputs + cpu_outputs
     gpu_outputs = output_dim - gpu_start
-    if ane_outputs <= 0 or gpu_outputs <= 0 or gpu_outputs % 64:
+    if ane_outputs <= 0 or gpu_outputs < 0 or gpu_outputs % 64:
+        return None
+    if gpu_outputs == 0 and not allow_ane_only:
         return None
 
     cpu_weight = None
@@ -907,11 +1020,18 @@ def _prepare_pair_runtime_state(
                 axis=0,
             )
         )
-    weight, scales, biases, up_suffix = _gate_up_gpu_suffix(gate, up, gpu_start, config)
-    values = [weight, scales, biases, *(up_suffix or ())]
+    if gpu_outputs > 0:
+        weight, scales, biases, up_suffix = _gate_up_gpu_suffix(
+            gate, up, gpu_start, config
+        )
+        values = [weight, scales, biases, *(up_suffix or ())]
+    else:
+        weight = scales = biases = up_suffix = None
+        values = []
     if cpu_weight is not None:
         values.append(cpu_weight)
-    mx.eval(*values)
+    if values:
+        mx.eval(*values)
     return _CombinedMLPState(
         model=model,
         weight=weight,
@@ -926,6 +1046,7 @@ def _prepare_pair_runtime_state(
         cpu_outputs=cpu_outputs,
         down_cpu=_prepare_cpu_linear(mlp.down_proj, config.cpu_down_fraction),
         up_suffix=up_suffix,
+        dtype=gate.scales.dtype,
     )
 
 
@@ -1252,6 +1373,7 @@ def _compile_gdn(gdn: Any, config: _AneGDNConfig) -> _CombinedGDNState | None:
             if dense1 is not None
             else None
         )
+        _pair_dual_models(model, model1)
         state = _CombinedGDNState(
             model=model,
             weight=weight,
@@ -1675,6 +1797,8 @@ def _gdn_backend_exact(
         return mixed_qkv, z, b, a
     except Exception:
         gdn._omlx_ane_gdn_failed = True
+        if config.pipeline is not None:
+            config.pipeline.active = False
         logger.warning(
             "Disabling ANE GDN prefill after a runtime failure", exc_info=True
         )
@@ -1835,7 +1959,20 @@ def _backend_exact(
             return None
     if state is None:
         return None
-    if state.scales.dtype != x.dtype or int(state.weight.shape[1]) * 32 != int(
+    state_dtype = (
+        state.dtype
+        if state.dtype is not None
+        else getattr(state.scales, "dtype", None)
+    )
+    if state.gpu_outputs == 0:
+        if (
+            state.model is None
+            or state.model1 is None
+            or state_dtype != x.dtype
+            or int(x.shape[-1]) != int(state.model.input_dim)
+        ):
+            return None
+    elif state_dtype != x.dtype or int(state.weight.shape[1]) * 32 != int(
         x.shape[-1]
     ) * state.bits:
         return None
@@ -1844,6 +1981,21 @@ def _backend_exact(
         from omlx.custom_kernels.quant_matmul import ane as fast
 
         _raise_if_latched(state.model, state.model1, state.down_ane)
+        if state.gpu_outputs == 0 and state.model1 is not None:
+            activation = fast.ane_dual_only_t(
+                x,
+                state.model,
+                state.model1,
+                fuse_swiglu=True,
+                profile_category=0,
+            )
+            return _post_ane_down(
+                mlp.down_proj,
+                activation,
+                state.down_ane,
+                config,
+                state.down_cpu,
+            )
         if state.cpu_weight is not None:
             if state.model1 is not None and state.bits == 4:
                 activation = fast.ane_dual_cpu_fp16_q4_swiglu_t(
@@ -2026,6 +2178,8 @@ def _backend_exact(
         )
     except Exception:
         mlp._omlx_ane_prefill_failed = True
+        if config.pipeline is not None:
+            config.pipeline.active = False
         logger.warning(
             "Disabling ANE prefill for one Qwen MLP after a runtime failure",
             exc_info=True,
@@ -2119,6 +2273,1088 @@ def _wrap_class(cls: type) -> None:
     _PATCHED_CLASSES.add(cls)
 
 
+def _eligible_attn_q_gate(attn: Any) -> bool:
+    """True if ``attn`` has an interleaved affine Q+gate ``q_proj`` suitable for dual ANE."""
+    q_proj = getattr(attn, "q_proj", None)
+    nh = int(getattr(attn, "num_attention_heads", 0) or 0)
+    hd = int(getattr(attn, "head_dim", 0) or 0)
+    if q_proj is None or nh <= 0 or hd <= 0:
+        return False
+    dtype = getattr(getattr(q_proj, "scales", None), "dtype", None)
+    spec = _affine_spec(q_proj, dtype, allowed_bits=(4, 5, 6, 8))
+    if spec is None:
+        return False
+    gate_outputs = nh * hd
+    return bool(
+        int(q_proj.weight.shape[0]) == 2 * gate_outputs
+        and gate_outputs % 128 == 0
+    )
+
+
+def _prepare_attn_q_gate_for_bank(
+    attn: Any,
+    config: _AnePrefillConfig,
+) -> tuple[_CombinedAttnQGateState, mx.array, mx.array] | None:
+    """Split ``attn.q_proj`` into GPU query rows and dual-ANE gate rows.
+
+    Leaves ``attn.q_proj`` untouched so decode, verify, and fallback paths
+    continue using the original projection unchanged.
+    """
+    if not config.dual_ane or not config.attn_q_gate or not _eligible_attn_q_gate(attn):
+        return None
+    q_proj = attn.q_proj
+    nh = int(attn.num_attention_heads)
+    hd = int(attn.head_dim)
+    gate_outputs = nh * hd
+    half_gate = gate_outputs // 2
+    bits = int(q_proj.bits)
+    group_size = int(q_proj.group_size)
+    dtype = q_proj.scales.dtype
+
+    q_weight = mx.contiguous(
+        q_proj.weight.reshape(nh, 2, hd, -1)[:, 0, :, :].reshape(gate_outputs, -1)
+    )
+    q_scales = mx.contiguous(
+        q_proj.scales.reshape(nh, 2, hd, -1)[:, 0, :, :].reshape(gate_outputs, -1)
+    )
+    q_biases = mx.contiguous(
+        q_proj.biases.reshape(nh, 2, hd, -1)[:, 0, :, :].reshape(gate_outputs, -1)
+    )
+    gate_dense = mx.dequantize(
+        mx.contiguous(
+            q_proj.weight.reshape(nh, 2, hd, -1)[:, 1, :, :].reshape(gate_outputs, -1)
+        ),
+        mx.contiguous(
+            q_proj.scales.reshape(nh, 2, hd, -1)[:, 1, :, :].reshape(gate_outputs, -1)
+        ),
+        mx.contiguous(
+            q_proj.biases.reshape(nh, 2, hd, -1)[:, 1, :, :].reshape(gate_outputs, -1)
+        ),
+        group_size=group_size,
+        bits=bits,
+    ).astype(mx.float32)
+    dense0 = mx.contiguous(gate_dense[:half_gate])
+    dense1 = mx.contiguous(gate_dense[half_gate:])
+    mx.eval(q_weight, q_scales, q_biases, dense0, dense1)
+    return (
+        _CombinedAttnQGateState(
+            model=None,
+            model1=None,
+            q_weight=q_weight,
+            q_scales=q_scales,
+            q_biases=q_biases,
+            bits=bits,
+            group_size=group_size,
+            gate_outputs=gate_outputs,
+            dtype=dtype,
+        ),
+        dense0,
+        dense1,
+    )
+
+
+def _clear_causal_pipeline(model, text_models):
+    pipeline = getattr(model, "_omlx_ane_causal_pipeline_config", None)
+    if pipeline is not None:
+        pipeline.active = False
+    model._omlx_ane_causal_pipeline_config = None
+    for text_model in text_models:
+        text_model._omlx_ane_causal_pipeline_config = None
+
+
+def _find_qwen35_text_models(model: Any) -> list[Any]:
+    """Return dense Qwen3.5/3.6/3.8 text model backbones inside ``model``."""
+    found: list[Any] = []
+    seen: set[int] = set()
+    for module in model.modules() if hasattr(model, "modules") else ():
+        if id(module) in seen:
+            continue
+        layers = getattr(module, "layers", None)
+        if (
+            isinstance(layers, list)
+            and len(layers) >= 2
+            and hasattr(module, "norm")
+            and hasattr(module, "embed_tokens")
+            and all(hasattr(layer, "is_linear") for layer in layers)
+        ):
+            seen.add(id(module))
+            found.append(module)
+    return found
+
+
+def _raw_affine_qmm(
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    bits: int,
+    group_size: int,
+    variant: int,
+) -> mx.array:
+    from omlx.custom_kernels.nax import is_nax_available
+    from omlx.patches.qwen35_q4_mlp import (
+        _Q8_MIN_TOKENS,
+        _native_qmm_for_bits,
+        _native_qmm_has_nax,
+        _qmm_supports_group_size,
+    )
+
+    seq_len = int(x.shape[-2])
+    input_dim = int(x.shape[-1])
+    qmm = _native_qmm_for_bits(bits)
+    if (
+        qmm is not None
+        and group_size in (64, 128)
+        and _qmm_supports_group_size(group_size)
+        and not (
+            is_nax_available()
+            and (group_size == 128 or not _native_qmm_has_nax())
+        )
+        and (bits != 8 or seq_len >= _Q8_MIN_TOKENS)
+        and input_dim % 64 == 0
+        and int(weight.shape[0]) % 64 == 0
+    ):
+        return qmm(x, weight, scales, biases, variant, group_size)
+    return mx.quantized_matmul(
+        x,
+        weight,
+        scales=scales,
+        biases=biases,
+        transpose=True,
+        group_size=group_size,
+        bits=bits,
+    )
+
+
+def _mlp_gpu_suffix_for_consume(
+    state: _CombinedMLPState, h_norm: mx.array, variant: int
+) -> mx.array | None:
+    if state.gpu_outputs <= 0:
+        return None
+    if state.up_suffix is None:
+        return _raw_affine_qmm(
+            h_norm,
+            state.weight,
+            state.scales,
+            state.biases,
+            state.bits,
+            state.group_size,
+            variant,
+        )
+    up_w, up_s, up_b = state.up_suffix
+    g = _raw_affine_qmm(
+        h_norm,
+        state.weight,
+        state.scales,
+        state.biases,
+        state.bits,
+        state.group_size,
+        variant,
+    )
+    u = _raw_affine_qmm(
+        h_norm, up_w, up_s, up_b, state.bits, state.group_size, variant
+    )
+    return mx.contiguous(mx.concatenate([g, u], axis=-1))
+
+
+def _causal_gdn_gpu_part1(
+    gdn: Any, x_norm: mx.array, cache: Any, variant: int
+) -> mx.array:
+    from omlx.patches.qwen35_q4_mlp import _post_ane_qmm_or_linear
+
+    B, S, _ = x_norm.shape
+    qkv = _post_ane_qmm_or_linear(gdn.in_proj_qkv, x_norm, variant)
+    b = _post_ane_qmm_or_linear(gdn.in_proj_b, x_norm, variant)
+    a = _post_ane_qmm_or_linear(gdn.in_proj_a, x_norm, variant)
+
+    if cache is not None and cache[0] is not None and cache[0].shape[0] == B:
+        conv_state = cache[0]
+    else:
+        conv_state = mx.zeros(
+            (B, gdn.conv_kernel_size - 1, gdn.conv_dim), dtype=x_norm.dtype
+        )
+    is_vlm = gdn.__class__.__module__.startswith("mlx_vlm")
+    if is_vlm:
+        vlm_mod = importlib.import_module("mlx_vlm.models.qwen3_5.language")
+        mask = vlm_mod._create_qwen3_5_ssm_mask(x_norm, cache)
+        update = vlm_mod.gated_delta_update
+    else:
+        mask = create_ssm_mask(x_norm, cache)
+        update = gated_delta_update
+    if mask is not None:
+        qkv = mx.where(mask[..., None], qkv, 0)
+    conv_input = mx.concatenate([conv_state, qkv], axis=1)
+    if cache is not None:
+        n_keep = gdn.conv_kernel_size - 1
+        if getattr(cache, "lengths", None) is not None:
+            ends = mx.clip(cache.lengths, 0, S)
+            positions = (ends[:, None] + mx.arange(n_keep))[..., None]
+            cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
+        else:
+            cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
+    conv_out = nn.silu(gdn.conv1d(conv_input))
+
+    q, k, v = [
+        t.reshape(B, S, h, d)
+        for t, h, d in zip(
+            mx.split(conv_out, [gdn.key_dim, 2 * gdn.key_dim], -1),
+            [gdn.num_k_heads, gdn.num_k_heads, gdn.num_v_heads],
+            [gdn.head_k_dim, gdn.head_k_dim, gdn.head_v_dim],
+        )
+    ]
+
+    state = cache[1] if cache is not None else None
+    if state is not None and state.shape[0] != B:
+        state = None
+    if is_vlm:
+        q, k = gdn._normalize_qk(q, k)
+    else:
+        q, k = normalize_qk(q, k, inv_scale=k.shape[-1] ** -0.5, eps=1e-6)
+
+    out, state = update(
+        q,
+        k,
+        v,
+        a,
+        b,
+        gdn.A_log,
+        gdn.dt_bias,
+        state,
+        mask,
+        use_kernel=not getattr(gdn, "training", False),
+    )
+    if cache is not None:
+        cache[1] = state
+        if hasattr(cache, "advance"):
+            cache.advance(S)
+            if is_vlm:
+                adv_lp = getattr(vlm_mod, "_qwen3_5_advance_left_padding_info", None)
+                adv_len = getattr(vlm_mod, "_qwen3_5_advance_lengths_info", None)
+                if adv_lp is not None:
+                    adv_lp(cache, S)
+                if adv_len is not None:
+                    adv_len(cache, S)
+    return out
+
+
+def _causal_gdn_gpu_part2(
+    gdn: Any,
+    gdn_out: mx.array,
+    z_flat: mx.array,
+    x: mx.array,
+    post_norm: Any,
+    variant: int,
+) -> tuple[mx.array, mx.array]:
+    from omlx.patches.qwen35_q4_mlp import _post_ane_qmm_or_linear
+
+    B, S, _ = x.shape
+    z = z_flat.reshape(B, S, gdn.num_v_heads, gdn.head_v_dim)
+    out = gdn.norm(gdn_out, z)
+    r = _post_ane_qmm_or_linear(gdn.out_proj, out.reshape(B, S, -1), variant)
+    h = x + r
+    return h, mx.contiguous(post_norm(h))
+
+
+def _causal_attn_gpu_part1_no_gate(
+    attn: Any,
+    q_state: _CombinedAttnQGateState,
+    x_norm: mx.array,
+    cache: Any,
+    variant: int,
+    position_ids: mx.array | None = None,
+    position_embeddings: tuple[mx.array, mx.array] | None = None,
+) -> mx.array:
+    from omlx.patches.qwen35_q4_mlp import _post_ane_qmm_or_linear
+
+    B, L, _ = x_norm.shape
+    queries = _raw_affine_qmm(
+        x_norm,
+        q_state.q_weight,
+        q_state.q_scales,
+        q_state.q_biases,
+        q_state.bits,
+        q_state.group_size,
+        variant,
+    ).reshape(B, L, attn.num_attention_heads, attn.head_dim)
+    keys = _post_ane_qmm_or_linear(attn.k_proj, x_norm, variant)
+    values = _post_ane_qmm_or_linear(attn.v_proj, x_norm, variant)
+
+    queries = attn.q_norm(queries).transpose(0, 2, 1, 3)
+    keys = attn.k_norm(
+        keys.reshape(B, L, attn.num_key_value_heads, -1)
+    ).transpose(0, 2, 1, 3)
+    values = values.reshape(B, L, attn.num_key_value_heads, -1).transpose(
+        0, 2, 1, 3
+    )
+
+    if hasattr(attn, "rotary_emb"):
+        vlm_mod = importlib.import_module("mlx_vlm.models.qwen3_5.language")
+        if position_ids is None:
+            cache_offset = cache.offset if cache is not None else 0
+            if isinstance(cache_offset, mx.array):
+                cache_offset = int(cache_offset.item())
+            pos_ids = mx.arange(cache_offset, cache_offset + L)
+            pos_ids = mx.tile(mx.expand_dims(pos_ids, axis=0), (3, 1, 1))
+        else:
+            pos_ids = position_ids
+        if position_embeddings is None:
+            queries, keys = attn.rotary_emb.apply_rotary(
+                queries, keys, pos_ids, unsqueeze_dim=1
+            )
+        else:
+            cos, sin = position_embeddings
+            queries, keys = vlm_mod.apply_multimodal_rotary_pos_emb(
+                queries, keys, cos, sin
+            )
+        fa_mask = vlm_mod._create_qwen3_5_attention_mask(x_norm, cache)
+        if cache is not None:
+            keys, values = cache.update_and_fetch(keys, values)
+        output = vlm_mod.scaled_dot_product_attention(
+            queries, keys, values, cache=cache, scale=attn.scale, mask=fa_mask
+        )
+    else:
+        from mlx_lm.models.base import (
+            create_attention_mask,
+            scaled_dot_product_attention,
+        )
+
+        fa_mask = create_attention_mask(x_norm, cache)
+        if cache is not None:
+            queries = attn.rope(queries, offset=cache.offset)
+            keys = attn.rope(keys, offset=cache.offset)
+            keys, values = cache.update_and_fetch(keys, values)
+        else:
+            queries = attn.rope(queries)
+            keys = attn.rope(keys)
+        output = scaled_dot_product_attention(
+            queries, keys, values, cache=cache, scale=attn.scale, mask=fa_mask
+        )
+    return output.transpose(0, 2, 1, 3).reshape(B, L, -1)
+
+
+def _causal_attn_gpu_part2_with_gate(
+    attn: Any,
+    sdpa_out: mx.array,
+    gate_flat: mx.array,
+    x: mx.array,
+    post_norm: Any,
+    variant: int,
+) -> tuple[mx.array, mx.array]:
+    from omlx.patches.qwen35_q4_mlp import _post_ane_qmm_or_linear
+
+    r = _post_ane_qmm_or_linear(
+        attn.o_proj, sdpa_out * mx.sigmoid(gate_flat), variant
+    )
+    h = x + r
+    return h, mx.contiguous(post_norm(h))
+
+
+def _causal_attn_full_gpu(
+    attn: Any,
+    x_norm: mx.array,
+    x: mx.array,
+    cache: Any,
+    post_norm: Any,
+    position_ids: mx.array | None = None,
+    position_embeddings: tuple[mx.array, mx.array] | None = None,
+) -> tuple[mx.array, mx.array]:
+    if hasattr(attn, "rotary_emb"):
+        vlm_mod = importlib.import_module("mlx_vlm.models.qwen3_5.language")
+        fa_mask = vlm_mod._create_qwen3_5_attention_mask(x_norm, cache)
+        r = attn(
+            x_norm,
+            mask=fa_mask,
+            cache=cache,
+            position_ids=position_ids,
+            position_embeddings=position_embeddings,
+        )
+    else:
+        from mlx_lm.models.base import create_attention_mask
+
+        fa_mask = create_attention_mask(x_norm, cache)
+        r = attn(x_norm, mask=fa_mask, cache=cache)
+    h = x + r
+    return h, mx.contiguous(post_norm(h))
+
+
+def _causal_mlp_down_and_norm(
+    layer: Any,
+    act: mx.array,
+    h: mx.array,
+    next_in_norm: Any | None,
+    variant: int,
+) -> tuple[mx.array, mx.array | None]:
+    out = h + _post_ane_linear(layer.mlp.down_proj, act, variant)
+    if next_in_norm is not None:
+        return out, mx.contiguous(next_in_norm(out))
+    return out, None
+
+
+def _causal_pipeline_layers_ready(
+    layers: list[Any], dtype: mx.Dtype | None, sequence_length: int
+) -> bool:
+    """Verify every layer in ``layers`` has healthy dual-ANE state for pipelining."""
+    if len(layers) < 2 or not getattr(layers[0], "is_linear", False):
+        return False
+    prev_full = False
+    for layer in layers:
+        is_linear = bool(getattr(layer, "is_linear", False))
+        if not is_linear and prev_full:
+            return False
+        prev_full = not is_linear
+
+        mlp = getattr(layer, "mlp", None)
+        if mlp is None or getattr(mlp, "_omlx_ane_prefill_failed", False):
+            return False
+        mlp_state = getattr(mlp, "_omlx_ane_prefill_state", None)
+        if (
+            mlp_state is None
+            or mlp_state.model is None
+            or mlp_state.model1 is None
+            or mlp_state.cpu_weight is not None
+            or mlp_state.down_ane is not None
+            or mlp_state.down_cpu is not None
+            or int(mlp_state.model.sequence_length) != sequence_length
+        ):
+            return False
+        mlp_dtype = (
+            mlp_state.dtype
+            if mlp_state.dtype is not None
+            else getattr(mlp_state.scales, "dtype", None)
+        )
+        if dtype is None:
+            dtype = mlp_dtype
+        if mlp_dtype != dtype:
+            return False
+        _raise_if_latched(mlp_state.model, mlp_state.model1)
+
+        if is_linear:
+            gdn = getattr(layer, "linear_attn", None)
+            if gdn is None or getattr(gdn, "_omlx_ane_gdn_failed", False):
+                return False
+            gdn_state = getattr(gdn, "_omlx_ane_gdn_state", None)
+            if (
+                gdn_state is None
+                or gdn_state.model is None
+                or gdn_state.model1 is None
+                or gdn_state.cpu_weight is not None
+                or int(gdn_state.model.sequence_length) != sequence_length
+                or getattr(gdn_state.scales, "dtype", None) != dtype
+            ):
+                return False
+            _raise_if_latched(gdn_state.model, gdn_state.model1)
+        else:
+            attn = getattr(layer, "self_attn", None)
+            if attn is None:
+                return False
+            qg_state = getattr(attn, "_omlx_ane_qgate_state", None)
+            if qg_state is not None and not getattr(
+                attn, "_omlx_ane_qgate_failed", False
+            ):
+                if (
+                    qg_state.model is None
+                    or qg_state.model1 is None
+                    or int(qg_state.model.sequence_length) != sequence_length
+                    or qg_state.dtype != dtype
+                ):
+                    return False
+                _raise_if_latched(qg_state.model, qg_state.model1)
+    return True
+
+
+def _slice_position_ids(
+    position_ids: mx.array | None, start: int, stop: int
+) -> mx.array | None:
+    if position_ids is None:
+        return None
+    return position_ids[..., start:stop]
+
+
+def _slice_position_embeddings(
+    position_embeddings: tuple[mx.array, mx.array] | None, start: int, stop: int
+) -> tuple[mx.array, mx.array] | None:
+    if position_embeddings is None:
+        return None
+    cos, sin = position_embeddings
+    return cos[..., start:stop, :], sin[..., start:stop, :]
+
+
+def _run_causal_staggered_pair(
+    layers: list[Any],
+    caches: list[Any],
+    x0: mx.array,
+    x1: mx.array,
+    *,
+    variant: int = 8,
+    pos_ids0: mx.array | None = None,
+    pos_ids1: mx.array | None = None,
+    pos_emb0: tuple[mx.array, mx.array] | None = None,
+    pos_emb1: tuple[mx.array, mx.array] | None = None,
+) -> mx.array:
+    """Execute one causal pair ``(x0, x1)`` of ``2 * sequence_length`` tokens.
+
+    Overlaps dual-ANE projections for one chunk with GPU down-projection, GDN
+    recurrence, and Full-Attention work for the adjacent chunk using hardware
+    firmware shared events and double-buffered ANE I/O slots (zero host waits).
+    """
+    from omlx.custom_kernels.quant_matmul import ane as fast
+
+    n_layers = len(layers)
+    dtype = x0.dtype
+
+    def launch_gdn_z(layer: Any, x_norm: mx.array, slot: int) -> mx.array:
+        st = layer.linear_attn._omlx_ane_gdn_state
+        tok = fast.ane_dual_launch(
+            x_norm, st.model, st.model1, slot=slot, profile_category=1
+        )
+        mx.async_eval(tok)
+        return tok
+
+    def consume_gdn_z(layer: Any, tok: mx.array, slot: int) -> mx.array:
+        st = layer.linear_attn._omlx_ane_gdn_state
+        return fast.ane_dual_consume(
+            tok,
+            st.model,
+            st.model1,
+            slot=slot,
+            fuse_swiglu=False,
+            profile_category=1,
+            gpu_suffix=None,
+            output_dtype=dtype,
+        )
+
+    def launch_mlp(layer: Any, h_norm: mx.array, slot: int) -> mx.array:
+        st = layer.mlp._omlx_ane_prefill_state
+        tok = fast.ane_dual_launch(
+            h_norm, st.model, st.model1, slot=slot, profile_category=0
+        )
+        mx.async_eval(tok)
+        return tok
+
+    def consume_mlp(
+        layer: Any,
+        tok: mx.array,
+        h_norm: mx.array,
+        slot: int,
+        precomputed_suffix: mx.array | None = None,
+    ) -> mx.array:
+        st = layer.mlp._omlx_ane_prefill_state
+        gpu_suffix = (
+            precomputed_suffix
+            if precomputed_suffix is not None
+            else _mlp_gpu_suffix_for_consume(st, h_norm, variant)
+        )
+        return fast.ane_dual_consume(
+            tok,
+            st.model,
+            st.model1,
+            slot=slot,
+            fuse_swiglu=True,
+            profile_category=0,
+            gpu_suffix=gpu_suffix,
+            output_dtype=dtype,
+        )
+
+    def get_qgate_state(layer: Any) -> _CombinedAttnQGateState | None:
+        attn = layer.self_attn
+        if getattr(attn, "_omlx_ane_qgate_failed", False):
+            return None
+        return getattr(attn, "_omlx_ane_qgate_state", None)
+
+    def launch_qgate(
+        qg_state: _CombinedAttnQGateState, x_norm: mx.array, slot: int
+    ) -> mx.array:
+        tok = fast.ane_dual_launch(
+            x_norm, qg_state.model, qg_state.model1, slot=slot, profile_category=1
+        )
+        mx.async_eval(tok)
+        return tok
+
+    def consume_qgate(
+        qg_state: _CombinedAttnQGateState, tok: mx.array, slot: int
+    ) -> mx.array:
+        return fast.ane_dual_consume(
+            tok,
+            qg_state.model,
+            qg_state.model1,
+            slot=slot,
+            fuse_swiglu=False,
+            profile_category=1,
+            gpu_suffix=None,
+            output_dtype=dtype,
+        )
+
+    # Prologue (L0 GDN):
+    # Use 4 distinct I/O slots across the 4-op cycle so launches never stall on
+    # a prior op still sharing the bank's input IOSurface:
+    #   slot 0: mlp(T0), slot 1: z/qgate(T1), slot 2: mlp(T1), slot 3: z/qgate(T0).
+    x0_norm = mx.contiguous(layers[0].input_layernorm(x0))
+    x1_norm = mx.contiguous(layers[0].input_layernorm(x1))
+    tok_z0 = launch_gdn_z(layers[0], x0_norm, slot=3)
+    tok_z1 = launch_gdn_z(layers[0], x1_norm, slot=1)
+    gdn0_out = _causal_gdn_gpu_part1(
+        layers[0].linear_attn, x0_norm, caches[0], variant
+    )
+    mx.async_eval(gdn0_out)
+    z0 = consume_gdn_z(layers[0], tok_z0, slot=3)
+    h0, h0_norm = _causal_gdn_gpu_part2(
+        layers[0].linear_attn,
+        gdn0_out,
+        z0,
+        x0,
+        layers[0].post_attention_layernorm,
+        variant,
+    )
+    # 2) Launch L0.mlp(T0) [slot 0]; run GDN(T1) -> h1, h1_norm.
+    tok_mlp0 = launch_mlp(layers[0], h0_norm, slot=0)
+    gdn1_out = _causal_gdn_gpu_part1(
+        layers[0].linear_attn, x1_norm, caches[0], variant
+    )
+    mx.async_eval(gdn1_out)
+    z1 = consume_gdn_z(layers[0], tok_z1, slot=1)
+    h1, h1_norm = _causal_gdn_gpu_part2(
+        layers[0].linear_attn,
+        gdn1_out,
+        z1,
+        x1,
+        layers[0].post_attention_layernorm,
+        variant,
+    )
+
+    # Symmetric Half-Layer Stagger loop invariant entering layer `i`:
+    #   - `tok_mlp0` is in-flight (or completed) on ANE slot 0 for L{i}.mlp(T0)
+    #   - `h1, h1_norm` are ready for L{i}.mlp(T1), and slot 2 is free.
+    # Every phase overlaps ONE (mlp + z/q_gate) on Dual ANE (~42 ms) with
+    # ONE (down + gdn/self_attn) on GPU (~43-53 ms), eliminating the Step-1
+    # GPU bubble and the Step-2+3 ANE bubble.
+    i = 0
+    while i < n_layers:
+        layer = layers[i]
+        if i + 1 >= n_layers:
+            # Epilogue at final layer (GDN or Full-Attention).
+            tok_mlp1 = launch_mlp(layer, h1_norm, slot=2)
+            act0 = consume_mlp(layer, tok_mlp0, h0_norm, slot=0)
+            out0, _ = _causal_mlp_down_and_norm(layer, act0, h0, None, variant)
+            suf1 = _mlp_gpu_suffix_for_consume(
+                layer.mlp._omlx_ane_prefill_state, h1_norm, variant
+            )
+            if suf1 is not None:
+                mx.async_eval(out0, suf1)
+            else:
+                mx.async_eval(out0)
+            act1 = consume_mlp(
+                layer, tok_mlp1, h1_norm, slot=2, precomputed_suffix=suf1
+            )
+            mx.async_eval(act1)
+            out1, _ = _causal_mlp_down_and_norm(layer, act1, h1, None, variant)
+            return mx.concatenate([out0, out1], axis=1)
+
+        next_layer = layers[i + 1]
+        if next_layer.is_linear:
+            # Phase 1: ANE runs L{i}.mlp(T1)[slot 2] -> L{i+1}.z(T0)[slot 3]
+            #          GPU runs consume L{i}.mlp(T0)[slot 0] -> L{i}.down(T0) -> L{i+1}.gdn(T0)
+            tok_mlp1 = launch_mlp(layer, h1_norm, slot=2)
+            act0 = consume_mlp(layer, tok_mlp0, h0_norm, slot=0)
+            x0, x0_norm = _causal_mlp_down_and_norm(
+                layer, act0, h0, next_layer.input_layernorm, variant
+            )
+            tok_z0 = launch_gdn_z(next_layer, x0_norm, slot=3)
+            gdn0_out = _causal_gdn_gpu_part1(
+                next_layer.linear_attn, x0_norm, caches[i + 1], variant
+            )
+            mx.async_eval(gdn0_out)
+            z0 = consume_gdn_z(next_layer, tok_z0, slot=3)
+            h0, h0_norm = _causal_gdn_gpu_part2(
+                next_layer.linear_attn,
+                gdn0_out,
+                z0,
+                x0,
+                next_layer.post_attention_layernorm,
+                variant,
+            )
+
+            # Phase 2: ANE runs L{i+1}.mlp(T0)[slot 0] -> L{i+1}.z(T1)[slot 1]
+            #          GPU runs consume L{i}.mlp(T1)[slot 2] -> L{i}.down(T1) -> L{i+1}.gdn(T1)
+            tok_mlp0 = launch_mlp(next_layer, h0_norm, slot=0)
+            act1 = consume_mlp(layer, tok_mlp1, h1_norm, slot=2)
+            x1, x1_norm = _causal_mlp_down_and_norm(
+                layer, act1, h1, next_layer.input_layernorm, variant
+            )
+            tok_z1 = launch_gdn_z(next_layer, x1_norm, slot=1)
+            gdn1_out = _causal_gdn_gpu_part1(
+                next_layer.linear_attn, x1_norm, caches[i + 1], variant
+            )
+            mx.async_eval(gdn1_out)
+            z1 = consume_gdn_z(next_layer, tok_z1, slot=1)
+            h1, h1_norm = _causal_gdn_gpu_part2(
+                next_layer.linear_attn,
+                gdn1_out,
+                z1,
+                x1,
+                next_layer.post_attention_layernorm,
+                variant,
+            )
+            i += 1
+        else:
+            fa_layer = next_layer
+            qg_state = get_qgate_state(fa_layer)
+
+            # FA Phase 1: ANE runs L{i}.mlp(T1)[slot 2] (+ L{a}.qgate(T0)[slot 3])
+            #             GPU runs consume L{i}.mlp(T0)[slot 0] -> L{i}.down(T0) -> L{a}.self_attn(T0)
+            tok_mlp1 = launch_mlp(layer, h1_norm, slot=2)
+            act0 = consume_mlp(layer, tok_mlp0, h0_norm, slot=0)
+            x0, x0_norm = _causal_mlp_down_and_norm(
+                layer, act0, h0, fa_layer.input_layernorm, variant
+            )
+            if qg_state is not None:
+                tok_qg0 = launch_qgate(qg_state, x0_norm, slot=3)
+                sdpa0 = _causal_attn_gpu_part1_no_gate(
+                    fa_layer.self_attn,
+                    qg_state,
+                    x0_norm,
+                    caches[i + 1],
+                    variant,
+                    pos_ids0,
+                    pos_emb0,
+                )
+                mx.async_eval(sdpa0)
+                qg0 = consume_qgate(qg_state, tok_qg0, slot=3)
+                h0, h0_norm = _causal_attn_gpu_part2_with_gate(
+                    fa_layer.self_attn,
+                    sdpa0,
+                    qg0,
+                    x0,
+                    fa_layer.post_attention_layernorm,
+                    variant,
+                )
+            else:
+                h0, h0_norm = _causal_attn_full_gpu(
+                    fa_layer.self_attn,
+                    x0_norm,
+                    x0,
+                    caches[i + 1],
+                    fa_layer.post_attention_layernorm,
+                    pos_ids0,
+                    pos_emb0,
+                )
+
+            # FA Phase 2: ANE runs L{a}.mlp(T0)[slot 0] (+ L{a}.qgate(T1)[slot 1])
+            #             GPU runs consume L{i}.mlp(T1)[slot 2] -> L{i}.down(T1) -> L{a}.self_attn(T1)
+            tok_mlp0 = launch_mlp(fa_layer, h0_norm, slot=0)
+            act1 = consume_mlp(layer, tok_mlp1, h1_norm, slot=2)
+            x1, x1_norm = _causal_mlp_down_and_norm(
+                layer, act1, h1, fa_layer.input_layernorm, variant
+            )
+            if qg_state is not None:
+                tok_qg1 = launch_qgate(qg_state, x1_norm, slot=1)
+                sdpa1 = _causal_attn_gpu_part1_no_gate(
+                    fa_layer.self_attn,
+                    qg_state,
+                    x1_norm,
+                    caches[i + 1],
+                    variant,
+                    pos_ids1,
+                    pos_emb1,
+                )
+                mx.async_eval(sdpa1)
+                qg1 = consume_qgate(qg_state, tok_qg1, slot=1)
+                h1, h1_norm = _causal_attn_gpu_part2_with_gate(
+                    fa_layer.self_attn,
+                    sdpa1,
+                    qg1,
+                    x1,
+                    fa_layer.post_attention_layernorm,
+                    variant,
+                )
+            else:
+                h1, h1_norm = _causal_attn_full_gpu(
+                    fa_layer.self_attn,
+                    x1_norm,
+                    x1,
+                    caches[i + 1],
+                    fa_layer.post_attention_layernorm,
+                    pos_ids1,
+                    pos_emb1,
+                )
+            i += 1
+
+    raise RuntimeError("Unexpected termination of causal staggered pipeline")
+
+
+def run_qwen35_causal_pipeline_layers(
+    layers: list[Any],
+    hidden_states: mx.array,
+    caches: list[Any],
+    *,
+    sequence_length: int,
+    variant: int = 8,
+    position_ids: mx.array | None = None,
+    position_embeddings: tuple[mx.array, mx.array] | None = None,
+) -> mx.array:
+    """Run ``hidden_states`` (exact multiple of ``2 * sequence_length``) through ``layers``."""
+    pair_len = 2 * sequence_length
+    total_len = int(hidden_states.shape[1])
+    if total_len < pair_len or total_len % pair_len != 0:
+        raise ValueError(
+            f"Causal pipeline requires an exact multiple of {pair_len} tokens, got {total_len}"
+        )
+    parts: list[mx.array] = []
+    for offset in range(0, total_len, pair_len):
+        mid = offset + sequence_length
+        end = offset + pair_len
+        x0 = mx.contiguous(hidden_states[:, offset:mid, :])
+        x1 = mx.contiguous(hidden_states[:, mid:end, :])
+        parts.append(
+            _run_causal_staggered_pair(
+                layers,
+                caches,
+                x0,
+                x1,
+                variant=variant,
+                pos_ids0=_slice_position_ids(position_ids, offset, mid),
+                pos_ids1=_slice_position_ids(position_ids, mid, end),
+                pos_emb0=_slice_position_embeddings(position_embeddings, offset, mid),
+                pos_emb1=_slice_position_embeddings(position_embeddings, mid, end),
+            )
+        )
+    return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
+
+
+def _wrap_text_model_class(cls: type) -> None:
+    existing = cls.__dict__.get("__call__")
+    if getattr(existing, "_omlx_ane_causal_call_marker", False):
+        return
+    original: Callable[..., mx.array] = cls.__call__
+    is_lm_mtp_original = bool(getattr(original, "_omlx_mtp_call_marker", False))
+    wraps_vlm_mtp_prime = bool(
+        getattr(cls, "_omlx_mtp_prime_capture_patched", False)
+        and getattr(original, "__module__", "").endswith("qwen35_vlm_runtime")
+    )
+
+    def patched(self, inputs, *args, **kwargs):
+        cfg: _AneCausalPipelineConfig | None = getattr(
+            self, "_omlx_ane_causal_pipeline_config", None
+        )
+        if (
+            cfg is None
+            or getattr(self, "_omlx_ane_prefill_shed", False)
+            or not cfg.active
+            or getattr(self, "pipeline_size", 1) > 1
+        ):
+            return original(self, inputs, *args, **kwargs)
+
+        # Inspect positional/keyword arguments for both mlx_vlm and mlx_lm signatures:
+        #   mlx_vlm: (inputs, inputs_embeds=None, mask=None, cache=None, position_ids=None,
+        #             capture_layer_ids=None, hidden_sink=None, gdn_sink=None)
+        #   mlx_lm:  (inputs, cache=None, input_embeddings=None, n_confirmed=0,
+        #             capture_layer_ids=None, capture_sink=None)
+        is_lm = cls.__name__ == "Qwen3_5TextModel"
+        if is_lm:
+            cache = kwargs.get("cache", args[0] if len(args) > 0 else None)
+            inputs_embeds = kwargs.get(
+                "input_embeddings", args[1] if len(args) > 1 else None
+            )
+            n_confirmed = kwargs.get("n_confirmed", args[2] if len(args) > 2 else 0)
+            capture_layer_ids = kwargs.get(
+                "capture_layer_ids", args[3] if len(args) > 3 else None
+            )
+            capture_sink = kwargs.get(
+                "capture_sink", args[4] if len(args) > 4 else None
+            )
+            mask = None
+            position_ids = None
+            hidden_sink = None
+            gdn_sink = None
+        else:
+            inputs_embeds = kwargs.get(
+                "inputs_embeds", args[0] if len(args) > 0 else None
+            )
+            mask = kwargs.get("mask", args[1] if len(args) > 1 else None)
+            cache = kwargs.get("cache", args[2] if len(args) > 2 else None)
+            position_ids = kwargs.get(
+                "position_ids", args[3] if len(args) > 3 else None
+            )
+            capture_layer_ids = kwargs.get(
+                "capture_layer_ids", args[4] if len(args) > 4 else None
+            )
+            hidden_sink = kwargs.get(
+                "hidden_sink", args[5] if len(args) > 5 else None
+            )
+            gdn_sink = kwargs.get("gdn_sink", args[6] if len(args) > 6 else None)
+            n_confirmed = 0
+            capture_sink = None
+
+        if (
+            mask is not None
+            or n_confirmed
+            or capture_layer_ids is not None
+            or capture_sink is not None
+            or hidden_sink is not None
+            or gdn_sink is not None
+        ):
+            return original(self, inputs, *args, **kwargs)
+
+        seq_len = cfg.sequence_length
+        pair_len = 2 * seq_len
+        probe = inputs_embeds if inputs_embeds is not None else inputs
+        if (
+            probe is None
+            or probe.ndim < 2
+            or int(probe.shape[0]) != 1
+            or int(probe.shape[1]) < pair_len
+        ):
+            return original(self, inputs, *args, **kwargs)
+
+        layers = getattr(self, "pipeline_layers", None) or getattr(
+            self, "layers", None
+        )
+        if not layers:
+            return original(self, inputs, *args, **kwargs)
+
+        if cache is None:
+            caches = lm_cache if is_lm else importlib.import_module("mlx_vlm.models.cache")
+            active_cache = [
+                caches.ArraysCache(size=2) if layer.is_linear else caches.KVCache()
+                for layer in layers
+            ]
+        else:
+            active_cache = cache
+            fa_idx = getattr(self, "fa_idx", None)
+            fa_cache = (
+                active_cache[fa_idx]
+                if fa_idx is not None and fa_idx < len(active_cache)
+                else None
+            )
+            # Let original unwrap single-row batch caches (which have a 1-D
+            # mx.array offset) and recurse into patched() with a normal KVCache.
+            fa_offset = getattr(fa_cache, "offset", None)
+            if (
+                fa_cache is not None
+                and isinstance(fa_offset, mx.array)
+                and fa_offset.ndim > 0
+                and hasattr(fa_cache, "extract")
+                and hasattr(fa_cache.__class__, "merge")
+            ):
+                return original(self, inputs, *args, **kwargs)
+
+        h = inputs_embeds if inputs_embeds is not None else self.embed_tokens(inputs)
+        if h.ndim != 3 or int(h.shape[0]) != 1 or h.dtype not in (mx.float16, mx.bfloat16):
+            return original(self, inputs, *args, **kwargs)
+
+        try:
+            ready = _causal_pipeline_layers_ready(layers, h.dtype, seq_len)
+        except Exception:
+            cfg.active = False
+            logger.warning(
+                "Disabling Qwen causal ANE pipeline after detecting a latched procedure",
+                exc_info=True,
+            )
+            return original(self, inputs, *args, **kwargs)
+        if not ready:
+            return original(self, inputs, *args, **kwargs)
+
+        position_embeddings = None
+        if position_ids is not None and not is_lm:
+            for layer in layers:
+                if not layer.is_linear:
+                    if not layer.self_attn.rotary_emb.fused_apply:
+                        position_embeddings = layer.self_attn.rotary_emb(
+                            h, position_ids
+                        )
+                    break
+
+        total_len = int(h.shape[1])
+        paired_len = (total_len // pair_len) * pair_len
+        out_paired = run_qwen35_causal_pipeline_layers(
+            layers,
+            h[:, :paired_len, :],
+            active_cache,
+            sequence_length=seq_len,
+            variant=cfg.variant,
+            position_ids=_slice_position_ids(position_ids, 0, paired_len),
+            position_embeddings=_slice_position_embeddings(
+                position_embeddings, 0, paired_len
+            ),
+        )
+
+        cfg.pairs += paired_len // pair_len
+        returns_pre_norm = bool(is_lm and is_lm_mtp_original)
+
+        if paired_len == total_len:
+            result = out_paired if returns_pre_norm else self.norm(out_paired)
+        else:
+            # Residual tail (< 2 * sequence_length) runs through the standard layer
+            # loop, which still uses Point 2 FW-event dual-ANE kernels for a full
+            # sequence_length tile if present.
+            tail_h = h[:, paired_len:, :]
+            tail_pos_ids = _slice_position_ids(position_ids, paired_len, total_len)
+            tail_pos_emb = _slice_position_embeddings(
+                position_embeddings, paired_len, total_len
+            )
+            if is_lm:
+                fa_mask = (
+                    create_attention_mask(tail_h, active_cache[self.fa_idx])
+                    if self.fa_idx is not None
+                    else None
+                )
+                ssm_mask = (
+                    create_ssm_mask(tail_h, active_cache[self.ssm_idx])
+                    if self.ssm_idx is not None
+                    else None
+                )
+                for layer, c in zip(layers, active_cache):
+                    layer_mask = ssm_mask if layer.is_linear else fa_mask
+                    tail_h = layer(tail_h, mask=layer_mask, cache=c)
+            else:
+                vlm_mod = importlib.import_module("mlx_vlm.models.qwen3_5.language")
+                fa_mask = vlm_mod._create_qwen3_5_attention_mask(
+                    tail_h, active_cache[self.fa_idx]
+                )
+                ssm_mask = vlm_mod._create_qwen3_5_ssm_mask(
+                    tail_h, active_cache[self.ssm_idx]
+                )
+                for layer, c in zip(layers, active_cache):
+                    layer_mask = ssm_mask if layer.is_linear else fa_mask
+                    tail_h = layer(
+                        tail_h,
+                        mask=layer_mask,
+                        cache=c,
+                        position_ids=tail_pos_ids,
+                        position_embeddings=tail_pos_emb,
+                    )
+            combined = mx.concatenate([out_paired, tail_h], axis=1)
+            result = combined if returns_pre_norm else self.norm(combined)
+
+        if (
+            wraps_vlm_mtp_prime
+            and not is_lm
+            and inputs_embeds is None
+            and cache is not None
+        ):
+            host_ref = getattr(self, "_omlx_mtp_prime_host", None)
+            host = host_ref() if host_ref is not None else None
+            if host is not None:
+                try:
+                    from .mlx_lm_mtp import prompt_priming
+
+                    prompt_priming.maybe_capture(host, inputs, result, cache)
+                except Exception:
+                    logger.debug(
+                        "MTP prompt-priming capture failed on causal ANE prefill",
+                        exc_info=True,
+                    )
+        return result
+
+    patched._omlx_ane_causal_call_marker = True
+    if is_lm_mtp_original:
+        # Preserve Lightning MTP's marker so mlx_lm_mtp.qwen35_model.apply()
+        # does not mistake this wrapper for a clobber and overwrite it.
+        patched._omlx_mtp_call_marker = True
+    cls.__call__ = patched
+    cls._omlx_ane_causal_original_call = original
+    _PATCHED_TEXT_MODEL_CLASSES.add(cls)
+
+
 def _install_dispatch() -> bool:
     from omlx.patches.qwen35_q4_mlp import (
         apply_qwen35_vlm_gdn_projection_hook,
@@ -2131,6 +3367,9 @@ def _install_dispatch() -> bool:
         vlm = importlib.import_module("mlx_vlm.models.qwen3_5.language")
         if vlm.Qwen3_5MLP is not None:
             _wrap_class(vlm.Qwen3_5MLP)
+        vlm_model_cls = getattr(vlm, "Qwen3_5Model", None)
+        if vlm_model_cls is not None:
+            _wrap_text_model_class(vlm_model_cls)
         apply_qwen35_vlm_gdn_projection_hook()
         installed = True
     except Exception:
@@ -2141,6 +3380,9 @@ def _install_dispatch() -> bool:
         cls = getattr(lm, "MLP", None)
         if cls is not None:
             _wrap_class(cls)
+        lm_model_cls = getattr(lm, "Qwen3_5TextModel", None)
+        if lm_model_cls is not None:
+            _wrap_text_model_class(lm_model_cls)
         installed = True
     except Exception:
         logger.debug("mlx-lm Qwen ANE dispatch hook unavailable", exc_info=True)
@@ -2201,9 +3443,17 @@ def _bank_split_ladder(
     The per-bank byte cap counts the packed source weights handed to the bank
     compiler, which run about four times the compiled INT8 program size.
     """
-    cap = 0
     total_bytes = sum(source_bytes)
     largest_bytes = max(source_bytes, default=0)
+    cap = 0
+    if total_bytes > _ANE_BANK_INITIAL_MAX_SOURCE_BYTES:
+        n_banks = (
+            total_bytes + _ANE_BANK_INITIAL_MAX_SOURCE_BYTES - 1
+        ) // _ANE_BANK_INITIAL_MAX_SOURCE_BYTES
+        cap = min(
+            _ANE_BANK_INITIAL_MAX_SOURCE_BYTES,
+            max(total_bytes // n_banks + largest_bytes, largest_bytes, 1),
+        )
 
     for attempt in range(4):
         if not _ane_bank_memory_headroom_ok():
@@ -2260,6 +3510,8 @@ def _bank_split_ladder(
                 # bit-stable across greedy reruns at two banks while many
                 # small banks occasionally diverged at a greedy tie.
                 cap = max(total_bytes // 2 + largest_bytes, 1)
+            elif cap > _ANE_BANK_RETRY_MAX_BYTES:
+                cap = max(cap // 2, _ANE_BANK_RETRY_MAX_BYTES)
             else:
                 cap = min(cap // 2, _ANE_BANK_RETRY_MAX_BYTES)
             if cap < 1:
@@ -2494,8 +3746,20 @@ def _enable_dual_procedure_banks(
     ):
         return None
 
-    prepared_mlps: list[tuple[Any, _CombinedMLPState]] = []
+    prepared_mlps: list[tuple[Any, _CombinedMLPState, _AnePrefillConfig]] = []
     prepared_gdns: list[tuple[Any, _CombinedGDNState]] = []
+    prepared_qgates: list[tuple[Any, _CombinedAttnQGateState]] = []
+    full_attn_mlp_ids: set[int] = set()
+    full_attn_modules: list[Any] = []
+    for text_model in _find_qwen35_text_models(model):
+        for layer in getattr(text_model, "layers", ()):
+            if not getattr(layer, "is_linear", True):
+                mlp_mod = getattr(layer, "mlp", None)
+                if mlp_mod is not None:
+                    full_attn_mlp_ids.add(id(mlp_mod))
+                attn_mod = getattr(layer, "self_attn", None)
+                if attn_mod is not None:
+                    full_attn_modules.append(attn_mod)
     gdn_config = _AneGDNConfig(
         config.sequence_length,
         gdn_fraction,
@@ -2505,6 +3769,7 @@ def _enable_dual_procedure_banks(
         cpu_threads=config.cpu_threads,
         cpu_shared_resource=config.cpu_shared_resource,
         tail_padding_min_tokens=config.tail_padding_min_tokens,
+        pipeline=config.pipeline,
     )
     with _COMPILE_LOCK:
         # Incremental staging (issue #2781): with the native builder each fp32
@@ -2546,47 +3811,115 @@ def _enable_dual_procedure_banks(
                 weights0.append(dense0)
                 weights1.append(dense1)
 
-        for module in mlp_candidates:
+        procedure_entries: list[tuple[str, int]] = []
+        staged_mlp_ids: set[int] = set()
+        staged_gdn_ids: set[int] = set()
+        staged_qgate_ids: set[int] = set()
+        mlp_candidate_ids = {id(module) for module in mlp_candidates}
+
+        def _stage_mlp(module: Any) -> None:
+            if id(module) in staged_mlp_ids or id(module) not in mlp_candidate_ids:
+                return
+            layer_config = (
+                replace(config, fraction=config.attn_mlp_fraction)
+                if config.attn_mlp_fraction is not None
+                and id(module) in full_attn_mlp_ids
+                else config
+            )
             try:
-                prepared = _prepare_pair_for_bank(module, config)
+                prepared = _prepare_pair_for_bank(module, layer_config)
             except Exception:
                 logger.warning(
                     "Skipping one Qwen MLP while preparing its ANE procedure",
                     exc_info=True,
                 )
-                continue
+                return
             if prepared is not None:
                 state, dense0, dense1 = prepared
                 _stage(dense0, dense1)
-                prepared_mlps.append((module, state))
+                idx = len(prepared_mlps)
+                prepared_mlps.append((module, state, layer_config))
+                procedure_entries.append(("mlp", idx))
+                staged_mlp_ids.add(id(module))
 
+        def _stage_gdn(module: Any) -> None:
+            if (
+                not (gdn and gdn_max_layers)
+                or len(prepared_gdns) >= gdn_max_layers
+                or id(module) in staged_gdn_ids
+                or not _eligible_gdn(module)
+            ):
+                return
+            try:
+                prepared = _prepare_gdn_for_bank(module, gdn_config)
+            except Exception:
+                logger.warning(
+                    "Skipping one Qwen GDN while preparing its ANE procedure",
+                    exc_info=True,
+                )
+                return
+            if prepared is not None:
+                state, dense0, dense1 = prepared
+                _stage(dense0, dense1)
+                idx = len(prepared_gdns)
+                prepared_gdns.append((module, state))
+                procedure_entries.append(("gdn", idx))
+                staged_gdn_ids.add(id(module))
+
+        def _stage_qgate(attn_mod: Any) -> None:
+            if not config.attn_q_gate or id(attn_mod) in staged_qgate_ids:
+                return
+            try:
+                prepared_qg = _prepare_attn_q_gate_for_bank(attn_mod, config)
+            except Exception:
+                logger.warning(
+                    "Skipping one Qwen Full-Attention q_gate while preparing "
+                    "its ANE procedure",
+                    exc_info=True,
+                )
+                return
+            if prepared_qg is not None:
+                state, dense0, dense1 = prepared_qg
+                _stage(dense0, dense1)
+                idx = len(prepared_qgates)
+                prepared_qgates.append((attn_mod, state))
+                procedure_entries.append(("qgate", idx))
+                staged_qgate_ids.add(id(attn_mod))
+
+        # Stage procedures in layer execution order so split banks keep each
+        # layer's GDN/q_gate and MLP procedures in the same resident ANE bank
+        # instead of thrashing between an MLP bank and a GDN/q_gate bank on
+        # every layer.
+        for text_model in _find_qwen35_text_models(model):
+            for layer in getattr(text_model, "layers", ()):
+                if getattr(layer, "is_linear", False):
+                    gdn_mod = getattr(layer, "linear_attn", None)
+                    if gdn_mod is not None:
+                        _stage_gdn(gdn_mod)
+                else:
+                    attn_mod = getattr(layer, "self_attn", None)
+                    if attn_mod is not None:
+                        _stage_qgate(attn_mod)
+                mlp_mod = getattr(layer, "mlp", None)
+                if mlp_mod is not None:
+                    _stage_mlp(mlp_mod)
+
+        # Stage any remaining standalone modules (e.g. unit-test fixtures).
+        for module in mlp_candidates:
+            _stage_mlp(module)
         if gdn and gdn_max_layers:
             for module in model.modules() if hasattr(model, "modules") else ():
                 if len(prepared_gdns) >= gdn_max_layers:
                     break
-                if not _eligible_gdn(module):
-                    continue
-                try:
-                    prepared = _prepare_gdn_for_bank(module, gdn_config)
-                except Exception:
-                    logger.warning(
-                        "Skipping one Qwen GDN while preparing its ANE procedure",
-                        exc_info=True,
-                    )
-                    continue
-                if prepared is not None:
-                    state, dense0, dense1 = prepared
-                    _stage(dense0, dense1)
-                    prepared_gdns.append((module, state))
+                _stage_gdn(module)
+        if config.attn_q_gate and full_attn_modules:
+            for attn_mod in full_attn_modules:
+                _stage_qgate(attn_mod)
 
         down_entries = [
             (index, state.down_ane)
-            for index, (_, state) in enumerate(prepared_mlps)
+            for index, (_, state, _) in enumerate(prepared_mlps)
             if state.down_ane is not None
-        ]
-        procedure_entries: list[tuple[str, int]] = [
-            *(("mlp", index) for index in range(len(prepared_mlps))),
-            *(("gdn", index) for index in range(len(prepared_gdns))),
         ]
         down_weights0 = [state.compile_weight0 for _, state in down_entries]
         down_weights1 = [state.compile_weight1 for _, state in down_entries]
@@ -2648,28 +3981,37 @@ def _enable_dual_procedure_banks(
             state
             if index in selected_down_layers
             else replace(state, down_ane=None)
-            for index, (_, state) in enumerate(prepared_mlps)
+            for index, (_, state, _) in enumerate(prepared_mlps)
         ]
         assigned_gdn_states = [entry[1] for entry in prepared_gdns]
+        assigned_qgate_states = [entry[1] for entry in prepared_qgates]
         if config.ane_down_fraction > 0 and not down_entries:
             assigned_mlp_states = [
                 replace(state, down_ane=None) for state in assigned_mlp_states
             ]
         for procedure, (kind, index) in enumerate(procedure_entries):
+            _pair_dual_models(models0[procedure], models1[procedure])
             if kind == "mlp":
                 assigned_mlp_states[index] = replace(
                     assigned_mlp_states[index],
                     model=models0[procedure],
                     model1=models1[procedure],
                 )
-            else:
+            elif kind == "gdn":
                 assigned_gdn_states[index] = replace(
                     assigned_gdn_states[index],
                     model=models0[procedure],
                     model1=models1[procedure],
                 )
+            else:
+                assigned_qgate_states[index] = replace(
+                    assigned_qgate_states[index],
+                    model=models0[procedure],
+                    model1=models1[procedure],
+                )
 
         for procedure, (index, down_state) in enumerate(down_entries):
+            _pair_dual_models(down_models0[procedure], down_models1[procedure])
             state = assigned_mlp_states[index]
             down_state = replace(
                 down_state,
@@ -2683,10 +4025,10 @@ def _enable_dual_procedure_banks(
                 down_ane=down_state,
             )
 
-        for (module, _), state in zip(
+        for (module, _, layer_config), state in zip(
             prepared_mlps, assigned_mlp_states, strict=True
         ):
-            module._omlx_ane_prefill_config = config
+            module._omlx_ane_prefill_config = layer_config
             module._omlx_ane_prefill_state = state
         for (module, _), state in zip(
             prepared_gdns, assigned_gdn_states, strict=True
@@ -2694,6 +4036,11 @@ def _enable_dual_procedure_banks(
             module._omlx_ane_gdn_config = gdn_config
             module._omlx_ane_gdn_state = state
             _register_gdn_module(module)
+        for (module, _), state in zip(
+            prepared_qgates, assigned_qgate_states, strict=True
+        ):
+            module._omlx_ane_qgate_state = state
+            module._omlx_ane_qgate_failed = False
 
         # Pay every procedure's first-evaluation cost now, while the model is
         # still loading, so the first user request measures inference rather
@@ -2711,11 +4058,12 @@ def _enable_dual_procedure_banks(
         warmed = 0
         disabled = 0
         for procedure, (kind, index) in enumerate(procedure_entries):
-            module = (
-                prepared_gdns[index][0]
-                if kind == "gdn"
-                else prepared_mlps[index][0]
-            )
+            if kind == "gdn":
+                module = prepared_gdns[index][0]
+            elif kind == "qgate":
+                module = prepared_qgates[index][0]
+            else:
+                module = prepared_mlps[index][0]
             try:
                 for warm_model in (models0[procedure], models1[procedure]):
                     warmup = getattr(warm_model, "warmup", None)
@@ -2726,6 +4074,8 @@ def _enable_dual_procedure_banks(
             except Exception:
                 if kind == "gdn":
                     module._omlx_ane_gdn_failed = True
+                elif kind == "qgate":
+                    module._omlx_ane_qgate_failed = True
                 else:
                     module._omlx_ane_prefill_failed = True
                 disabled += 1
@@ -2733,7 +4083,7 @@ def _enable_dual_procedure_banks(
                     "ANE warmup failed for procedure %d; disabling ANE for "
                     "its %s module and continuing",
                     procedure,
-                    "GDN" if kind == "gdn" else "MLP",
+                    "GDN" if kind == "gdn" else ("q_gate" if kind == "qgate" else "MLP"),
                     exc_info=True,
                 )
         for procedure, (index, _) in enumerate(down_entries):
@@ -2778,7 +4128,7 @@ def _enable_dual_procedure_banks(
         # merged output is discarded. Same soft-failure contract as above.
         cpu_mlps = [
             module
-            for module, state in prepared_mlps
+            for module, state, _ in prepared_mlps
             if getattr(state, "cpu_outputs", 0)
             or getattr(state, "down_cpu", None) is not None
             or getattr(getattr(state, "down_ane", None), "cpu_outputs", 0)
@@ -2793,6 +4143,11 @@ def _enable_dual_procedure_banks(
     model._omlx_ane_down_prefill_count = sum(
         state.down_ane is not None for state in assigned_mlp_states
     )
+    model._omlx_ane_qgate_prefill_count = len(prepared_qgates)
+    if config.pipeline is not None:
+        config.pipeline.attn_q_gate = any(
+            not module._omlx_ane_qgate_failed for module, _ in prepared_qgates
+        )
 
     # Return the staging buffers to the OS now that compilation and warmup
     # are done. Synchronize first so no in-flight command buffer still
@@ -2875,6 +4230,8 @@ def _enable_fused_down_banks(
                 config.sequence_length,
                 2,
             )
+        for m0, m1 in zip(models0, models1, strict=True):
+            _pair_dual_models(m0, m1)
         _warm_ane_models([*models0, *models1])
         for index, (module, state) in enumerate(staged):
             module._omlx_ane_prefill_config = config
@@ -3062,6 +4419,8 @@ def _enable_fused_gdn_banks(
         models0, models1, resident_programs = banked
         if len(models0) != len(prepared) or len(models1) != len(prepared):
             raise RuntimeError("ANE GDN bank returned an incomplete model list")
+        for m0, m1 in zip(models0, models1, strict=True):
+            _pair_dual_models(m0, m1)
         _warm_ane_models([*models0, *models1])
         for index, (module, state, _, _) in enumerate(prepared):
             module._omlx_ane_gdn_config = gdn_config
@@ -3096,6 +4455,9 @@ def enable_qwen35_ane_prefill(
     tail_padding_min_tokens: int = 0,
     install_dispatch: bool = True,
     packed_projections: bool = False,
+    causal_pipeline: bool = False,
+    attn_mlp_fraction: float | None = None,
+    attn_q_gate: bool = False,
 ) -> int:
     """Enable the private ANE backend on eligible MLPs in ``model``.
 
@@ -3115,8 +4477,12 @@ def enable_qwen35_ane_prefill(
             "ANE prefill sequence_length must be a multiple of "
             f"{_ANE_SEQUENCE_LENGTH_ALIGNMENT} >= {_ANE_MIN_SEQUENCE_LENGTH}"
         )
-    if not 0.05 <= fraction <= 0.90:
-        raise ValueError("ANE prefill fraction must be between 0.05 and 0.90")
+    if not 0.05 <= fraction <= 1.0:
+        raise ValueError("ANE prefill fraction must be between 0.05 and 1.0")
+    if attn_mlp_fraction is not None and not 0.05 <= attn_mlp_fraction <= 1.0:
+        raise ValueError(
+            "ANE Full-Attention MLP fraction must be between 0.05 and 1.0"
+        )
     if max_layers < 1:
         raise ValueError("ANE prefill max_layers must be positive")
     if not 0.05 <= gdn_fraction <= 0.90:
@@ -3157,6 +4523,29 @@ def enable_qwen35_ane_prefill(
     if install_dispatch and not install_qwen35_ane_prefill_dispatch():
         return 0
 
+    effective_causal_pipeline = bool(
+        causal_pipeline
+        and dual_ane
+        and not fused_down
+        and cpu_fraction <= 0
+        and cpu_down_fraction <= 0
+        and ane_down_fraction <= 0
+        and cpu_gdn_fraction <= 0
+        and hasattr(fast, "ane_fw_events_available")
+        and fast.ane_fw_events_available()
+        and fast.has_symbol("ane_dual_launch")
+        and fast.has_symbol("ane_dual_consume")
+    )
+    if causal_pipeline and not effective_causal_pipeline:
+        logger.warning(
+            "Qwen ANE causal 2-chunk pipeline requires dual_ane without CPU/fused-down "
+            "splits and firmware shared events; falling back to sequential ANE prefill"
+        )
+    pipeline = (
+        _AneCausalPipelineConfig(sequence_length, variant)
+        if effective_causal_pipeline
+        else None
+    )
     config = _AnePrefillConfig(
         sequence_length=sequence_length,
         fraction=fraction,
@@ -3169,8 +4558,14 @@ def enable_qwen35_ane_prefill(
         ane_down_fraction=ane_down_fraction if dual_ane else 0.0,
         fused_down=fused_down and dual_ane,
         tail_padding_min_tokens=tail_padding_min_tokens,
+        pipeline=pipeline,
+        attn_mlp_fraction=attn_mlp_fraction if effective_causal_pipeline else None,
+        attn_q_gate=attn_q_gate and effective_causal_pipeline,
     )
     model._omlx_ane_tail_padding_min_tokens = tail_padding_min_tokens
+    model._omlx_ane_qgate_prefill_count = 0
+    text_models = _find_qwen35_text_models(model)
+    _clear_causal_pipeline(model, text_models)
     if ane_down_fraction > 0 and not dual_ane:
         logger.warning(
             "Experimental ANE down projection currently requires dual ANE; "
@@ -3178,18 +4573,48 @@ def enable_qwen35_ane_prefill(
         )
     candidates = []
     scanned_mlp = 0
-    modules = model.modules() if hasattr(model, "modules") else ()
-    for module in modules:
-        if not all(
-            hasattr(module, name) for name in ("gate_proj", "up_proj", "down_proj")
-        ):
-            continue
-        scanned_mlp += 1
-        if not _eligible_pair(module):
-            continue
-        candidates.append(module)
+    seen_candidate_ids: set[int] = set()
+    # Collect backbone decoder-layer MLPs in layer order first so auxiliary
+    # decode-only heads (e.g. Lightning MTP's mtp.layers[0].mlp, which
+    # mlx.nn.Module.modules() visits before backbone layers) never steal a
+    # slot from the 64-layer prefill backbone.
+    for text_model in text_models:
+        for layer in getattr(text_model, "layers", ()):
+            module = getattr(layer, "mlp", None)
+            if module is None or id(module) in seen_candidate_ids:
+                continue
+            if not all(
+                hasattr(module, name) for name in ("gate_proj", "up_proj", "down_proj")
+            ):
+                continue
+            scanned_mlp += 1
+            if not _eligible_pair(module):
+                continue
+            seen_candidate_ids.add(id(module))
+            candidates.append(module)
+            if len(candidates) >= max_layers:
+                break
         if len(candidates) >= max_layers:
             break
+
+    # Fall back to scanning all submodules only when no Qwen text backbone was
+    # found (e.g. standalone MLP unit-test fixtures).
+    if not text_models and len(candidates) < max_layers:
+        modules = model.modules() if hasattr(model, "modules") else ()
+        for module in modules:
+            if id(module) in seen_candidate_ids:
+                continue
+            if not all(
+                hasattr(module, name) for name in ("gate_proj", "up_proj", "down_proj")
+            ):
+                continue
+            scanned_mlp += 1
+            if not _eligible_pair(module):
+                continue
+            seen_candidate_ids.add(id(module))
+            candidates.append(module)
+            if len(candidates) >= max_layers:
+                break
 
     # Row-slice suffixes keep the checkpoint gate/up alive, so keep a copy when
     # packed projections replace those layers after this compile.
@@ -3337,19 +4762,29 @@ def enable_qwen35_ane_prefill(
         model._omlx_ane_dual_prefill_count = dual_count
         model._omlx_ane_resident_program_count = resident_programs
         down_count = int(getattr(model, "_omlx_ane_down_prefill_count", 0))
-        model._omlx_ane_procedure_count = count + gdn_count + down_count
+        qgate_count = int(getattr(model, "_omlx_ane_qgate_prefill_count", 0))
+        model._omlx_ane_procedure_count = count + gdn_count + down_count + qgate_count
+        if pipeline is not None and text_models and all(
+            _causal_pipeline_layers_ready(text.layers, None, sequence_length)
+            for text in text_models
+        ):
+            model._omlx_ane_causal_pipeline_config = pipeline
+            for text_model in text_models:
+                text_model._omlx_ane_causal_pipeline_config = pipeline
         _warn_gdn_below_floor(
             model, bool(gdn and gdn_max_layers), gdn_count, gdn_fraction, dual_ane
         )
         _log_gdn_recurrent_safe_cap(model, gdn_fraction, gdn_count, dual_ane)
         if count or gdn_count:
             logger.info(
-                "Eagerly compiled %d MLP and %d GDN procedures into %d "
-                "instance-pinned ANE programs (sequence_length=%d)",
+                "Eagerly compiled %d MLP, %d GDN, and %d q_gate procedures into %d "
+                "instance-pinned ANE programs (sequence_length=%d, causal_pipeline=%s)",
                 count,
                 gdn_count,
+                qgate_count,
                 resident_programs,
                 sequence_length,
+                model._omlx_ane_causal_pipeline_config is not None,
             )
         else:
             logger.warning(
@@ -3502,6 +4937,7 @@ def ane_prefill_transient_bytes(model: Any) -> int:
             "_omlx_ane_prefill_state",
             "_omlx_ane_gdn_state",
             "_omlx_ane_fused_down_state",
+            "_omlx_ane_qgate_state",
         ):
             state = getattr(module, state_attr, None)
             if state is None:
@@ -3529,6 +4965,7 @@ def ane_prefill_transient_bytes(model: Any) -> int:
 
 def qwen35_ane_prefill_status(model: Any) -> dict:
     """Return JSON-serialisable ANE prefill configuration counters."""
+    pipeline = getattr(model, "_omlx_ane_causal_pipeline_config", None)
     attempted = hasattr(model, "_omlx_ane_mlp_prefill_count")
     mlp = int(getattr(model, "_omlx_ane_mlp_prefill_count", 0) or 0)
     gdn = int(getattr(model, "_omlx_ane_gdn_prefill_count", 0) or 0)
@@ -3538,6 +4975,10 @@ def qwen35_ane_prefill_status(model: Any) -> dict:
         "shed": bool(getattr(model, "_omlx_ane_prefill_shed", False)),
         "mlp_layers": mlp,
         "gdn_layers": gdn,
+        "qgate_layers": int(
+            getattr(model, "_omlx_ane_qgate_prefill_count", 0) or 0
+        ),
+        "causal_pipeline": bool(pipeline and pipeline.active),
         "dual_ane_layers": int(
             getattr(model, "_omlx_ane_dual_prefill_count", 0) or 0
         ),
@@ -3570,11 +5011,13 @@ def release_qwen35_ane_prefill(model: Any) -> tuple[int, int]:
     programs_before = int(
         getattr(model, "_omlx_ane_resident_program_count", 0) or 0
     )
+    _clear_causal_pipeline(model, _find_qwen35_text_models(model))
     for module in model.modules() if hasattr(model, "modules") else ():
         for state_attr, failed_attr in (
             ("_omlx_ane_prefill_state", "_omlx_ane_prefill_failed"),
             ("_omlx_ane_fused_down_state", "_omlx_ane_prefill_failed"),
             ("_omlx_ane_gdn_state", "_omlx_ane_gdn_failed"),
+            ("_omlx_ane_qgate_state", "_omlx_ane_qgate_failed"),
         ):
             if getattr(module, state_attr, None) is None:
                 continue
@@ -3599,6 +5042,7 @@ def release_qwen35_ane_prefill(model: Any) -> tuple[int, int]:
         for counter in (
             "_omlx_ane_mlp_prefill_count",
             "_omlx_ane_gdn_prefill_count",
+            "_omlx_ane_qgate_prefill_count",
             "_omlx_ane_dual_prefill_count",
             "_omlx_ane_resident_program_count",
         ):

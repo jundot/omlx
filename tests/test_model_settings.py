@@ -17,6 +17,7 @@ from omlx.model_settings import (
     a8_prefill_on,
     ced_prefill_on,
     dflash_draft_quant_on,
+    lora_adapter_conflict,
     merge_chat_template_request_kwargs,
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
@@ -1091,6 +1092,33 @@ def test_lora_maps_are_independent_settings_snapshots(tmp_path):
     manager.get_settings("m").lora_adapters.clear()
     manager.get_all_settings()["m"].lora_adapters["new"] = "/other"
     assert manager.get_settings("m").lora_adapters == {"tone": "/first"}
+
+
+def test_splash_accepts_only_the_static_default_adapter():
+    settings = ModelSettings(external_engine="splash", lora_adapters={"default": "/a"})
+    assert settings.lora_adapter == "/a"
+    assert settings.external_engine == "splash"
+
+    adapters = {"default": "/a", "tone": "/b"}
+    with pytest.raises(ValueError, match="external engine"):
+        ModelSettings(external_engine="splash", lora_adapters=adapters)
+
+    resolved, dropped = resolve_lora_conflicts(
+        {"external_engine": "splash", "lora_adapters": adapters}
+    )
+    assert dropped == ["external_engine"]
+    assert resolved == {"external_engine": None, "lora_adapters": adapters}
+
+
+def test_lora_adapter_runs_on_splash_but_not_on_other_external_engines():
+    splash = {"lora_adapter": "/a", "external_engine": "splash"}
+    assert lora_adapter_conflict(splash) is None
+    assert resolve_lora_conflicts(splash) == (splash, [])
+
+    other = {"lora_adapter": "/a", "external_engine": "transformers"}
+    assert lora_adapter_conflict(other) == "an external engine"
+    resolved, names = resolve_lora_conflicts(other)
+    assert (resolved["external_engine"], names) == (None, ["external_engine"])
 
 
 def test_a_saved_profile_with_both_accelerators_still_loads(tmp_path):

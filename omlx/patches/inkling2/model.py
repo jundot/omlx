@@ -479,7 +479,12 @@ class Inkling2Experts(nn.Module):
         )
         # Sorting regroups the pairs by expert and changes their arithmetic;
         # row-exact verify rows keep the per-pair gather of a decode step.
-        do_sort = not fused and size >= 64 and not armed
+        do_sort = (
+            not fused
+            and size >= 64
+            and not armed
+            and (not per_pair or experts == self.w13.weight.shape[0])
+        )
         if (
             do_sort
             and not per_pair
@@ -761,7 +766,10 @@ def _trim_kv_rows(kv, extra) -> None:
     kv._idx -= common
     kv.offset = kv.offset - mx.array(extra, dtype=kv.offset.dtype)
     kv.__dict__[deferred.TAIL] = [end - common for end in ends]
-    if max(ends) - common > deferred._MAX_TAIL:
+    if (
+        max(ends) - common > deferred._MAX_TAIL
+        and not kv.__dict__.get(deferred.UNBOUNDED_TAIL)
+    ):
         deferred.realign(kv)
 
 
@@ -1179,6 +1187,23 @@ class Inkling2Layer(nn.Module):
             xk = _norm(self.k_input_norm, xk).astype(dtype)
             xv = _norm(self.v_input_norm, xv).astype(dtype)
         return (*self.attn.project(xq, xk, xv, ks, vs, tau), h_n)
+
+    def compile_around_experts(self):
+        self._post_compiled = self._post_with_eager_moe()
+        self._post_exact = self._post_with_eager_moe()
+
+    def _post_with_eager_moe(self):
+        proxy = weakref.proxy(self)
+        attn = mx.compile(lambda *a: Inkling2Layer._post_attn(proxy, *a))
+        mlp = mx.compile(lambda *a: Inkling2Layer._post_mlp(proxy, *a))
+
+        def post(out, gate, h, mlp_blocks, s2, s3, messages=None):
+            residual, x, x32, s2 = attn(out, gate, h, mlp_blocks, s2, messages)
+            z, zw = proxy.mlp.unreduced(x, x32)
+            h_out, s3 = mlp(residual, z, zw, s3, h)
+            return h_out, s2, s3
+
+        return post
 
     def _post(self, out, gate, h, mlp_blocks, s2, s3, messages=None):
         residual, x, x32, s2 = self._post_attn(out, gate, h, mlp_blocks, s2, messages)

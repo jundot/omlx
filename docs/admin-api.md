@@ -49,6 +49,8 @@ Inference responses (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`, 
 
 The same endpoints accept an `X-oMLX-Cache-Store: off` request header. The request still reuses any cached prefix, but its own prompt and output are not stored in the hot or SSD cache, so one-shot calls such as summaries do not evict prefixes that other requests reuse. Other values, or no header, keep the default behavior. Anthropic `cache_control` blocks and HTTP `Cache-Control` headers do not change what the engine stores.
 
+Send `X-oMLX-Cache: off` on the same endpoints to skip both reading and writing the oMLX prefix cache for one request. This takes precedence over `X-oMLX-Cache-Store`. Other requests can still reuse existing prefixes. Only `off` (case-insensitive) changes the behavior. The header does not control separate engine or image caches or guarantee identical output across requests.
+
 ### Models
 
 | Endpoint | Description |
@@ -82,7 +84,7 @@ In the admin panel, open the model settings and select **LoRA Adapter**. To conf
 
 After the model reloads, check `GET /v1/models` for the available IDs. For a model named `writer`, use `writer:code` or `writer:notes` in the inference request's `model` field. Requesting `writer` uses the base weights unless an adapter is named `default`. Registered adapters share one model load. Requests for different adapters can queue together, but each forward pass uses one selection.
 
-Named adapters require a local MLX text engine. A local MLX vision-language model accepts a single default adapter. Use distinct names for adapters and exposed profiles. Existing full model IDs, aliases and profiles take precedence. Select only one suffix. An unknown adapter on a known model returns 404.
+Named adapters require a local MLX text engine. A local MLX vision-language model accepts a single default adapter. [Splash 1.8.1 or later](Splash.md) accepts a single default PEFT adapter through `--lora`. Use distinct names for adapters and exposed profiles. Existing full model IDs, aliases and profiles take precedence. Select only one suffix. An unknown adapter on a known model returns 404.
 
 - Sending `lora_adapters` replaces the entire map. Send `{}` or `null` as its value to clear all assignments. Omit the field to retain the map. The legacy `lora_adapter` field edits only the default when no map is supplied.
 - `GET /admin/api/models/{model_id}/lora-adapters` returns available adapters, saved `selections` and any `settings_error`. A malformed saved map blocks inference for that model with 409. Replace the map or explicitly clear it in the panel. Unrelated edits preserve the rejected settings.

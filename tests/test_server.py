@@ -1894,8 +1894,9 @@ def prepared_chat_engine():
         ("responses", {"input": "Hi", "store": False}),
     ],
 )
+@pytest.mark.parametrize("bypass", [False, True])
 def test_named_adapter_reaches_generation(
-    monkeypatch, tmp_path, prepared_chat_engine, path, body, stream
+    monkeypatch, tmp_path, prepared_chat_engine, path, body, stream, bypass
 ):
     engine = prepared_chat_engine
     output = RequestOutput(
@@ -1942,12 +1943,15 @@ def test_named_adapter_reaches_generation(
     )
     client = TestClient(srv.app)
     response = client.post(
-        f"/v1/{path}", json={"model": "test-model:tone", "stream": stream, **body}
+        f"/v1/{path}",
+        json={"model": "test-model:tone", "stream": stream, **body},
+        headers={"X-oMLX-Cache": "off"} if bypass else {},
     )
     assert response.status_code == 200, response.text
     generation = engine._engine.add_request if stream else engine._engine.generate
     kwargs = generation.call_args.kwargs
     assert kwargs["adapter"] == "tone"
+    assert kwargs["bypass_prefix_cache"] is bypass
     assert kwargs["sampling_params"].top_k == 17
     assert pool.get_entry("test-model").in_use == 0
     assert '"test-model:tone"' in response.text

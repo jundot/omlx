@@ -5717,7 +5717,7 @@ class PagedSSDCacheManager(CacheManager):
         # Flush hot cache entries to SSD before shutdown.
         # Dirty blocks wait for queue space first; sustained saturation falls
         # back to an inline write on this thread.
-        if self._hot_cache_enabled:
+        if self._hot_cache_enabled and not self._hot_cache_only:
             with self._hot_cache_lock:
                 entries_to_flush = list(self._hot_cache.items())
             flushed = 0

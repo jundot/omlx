@@ -52,6 +52,7 @@ from omlx.scheduler import (
     SchedulerOutput,
     SchedulingPolicy,
     _BoundarySnapshotProvider,
+    _CacheKeys,
     _PrefillState,
     _PreflightRejection,
     _StoreCacheGate,
@@ -945,6 +946,30 @@ class TestSchedulerAddRequest:
         )
         scheduler._current_usage_bytes.assert_not_called()
 
+    @pytest.mark.parametrize("bypass", [False, True])
+    def test_named_adapter_prefix_priming_respects_cache_bypass(
+        self, mock_model, mock_tokenizer, bypass
+    ):
+        scheduler = self._scheduler_with_mock_block_cache(mock_model, mock_tokenizer)
+        tokens = [1, 2, 3, 4]
+        cache = scheduler.block_aware_cache
+        cache.fetch_cache.return_value = (None, tokens)
+        request = Request(
+            "named", tokens, SamplingParams(), adapter="tone", bypass_prefix_cache=bypass
+        )
+        scheduler.add_request(request)
+        with patch("omlx.patches.mlx_lm_mtp.prompt_priming.prepare_prefix_context") as prime:
+            scheduler._prepare_prefix_cache_for_request(request)
+
+        options = prime.call_args.kwargs
+        assert options["prefix_cache"] is (None if bypass else cache)
+        assert options["extra_keys"] == ("lora", "tone")
+        if bypass:
+            cache.fetch_cache.assert_not_called()
+            assert request.skip_cache_store
+        else:
+            assert cache.fetch_cache.call_args.kwargs["extra_keys"] == ("lora", "tone")
+
     def test_admission_defers_for_relevant_inflight_store(
         self, mock_model, mock_tokenizer
     ):
@@ -961,6 +986,12 @@ class TestSchedulerAddRequest:
         scheduler._inflight_store_info["req-prev"] = (
             scheduler_module._InflightStoreInfo(tokens=list(range(9000)))
         )
+
+        bypass = Request("bypass", prompt, SamplingParams(), bypass_prefix_cache=True)
+        scheduler.add_request(bypass)
+        assert not scheduler._should_defer_for_cache_freshness(bypass)
+        scheduler._prepare_prefix_cache_for_request(bypass)
+        assert not scheduler._abort_keeps_cache(bypass)
 
         request = Request(
             request_id="req-next",
@@ -3616,7 +3647,7 @@ class TestSchedulerBoundarySnapshots:
         config = SchedulerConfig(paged_cache_block_size=4)
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
         scheduler._cache_probe_seqs.append(
-            ("stored-a", [1, 2, 3, 4, 5, 6, 7, 8])
+            ("stored-a", [1, 2, 3, 4, 5, 6, 7, 8], _CacheKeys(None, None, None))
         )
         request = Request(
             request_id="lookup-a",

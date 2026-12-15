@@ -179,6 +179,7 @@ def _build_engine_with_stub_scheduler(engine_cls, scheduler):
     # The encoded length drives what we pass to preflight_or_raise.
     tokenizer.encode = MagicMock(return_value=list(range(110_000)))
     engine._tokenizer = tokenizer
+    engine._literal_media_pattern = None
 
     # Wrapper chain that _resolve_scheduler / preflight_chat traverse:
     #   engine._engine.engine.scheduler

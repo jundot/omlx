@@ -219,12 +219,14 @@ def batched_rows_attention(
     compress_ratio: int,
     block_topk: int,
     scale: float,
+    tails: list[int] | None = None,
 ) -> mx.array | None:
     """QSA attention ``[B, L, H, D]`` of a left-padded batch, or None.
 
     ``index_queries`` ``[B, IH, L, ID]``, ``pooled`` ``[B, >= blocks, ID]``,
     ``queries`` ``[B, H, L, D]``, ``keys``/``values`` ``[B, KVH, width, D]``
-    with sequence ``b`` starting at column ``paddings[b]``. None when a row
+    with sequence ``b`` starting at column ``paddings[b]`` and ending
+    ``tails[b]`` columns before ``width`` (0 when omitted). None when a row
     has at most ``block_topk`` completed blocks (it attends every token) or
     the shapes are outside the kernels' range.
     """
@@ -233,7 +235,12 @@ def batched_rows_attention(
     gqa = heads // kv_heads
     if dim % 32 or gqa * 32 > 1024 or index_queries.shape[-1] % 32:
         return None
-    key_lens = [width - pad - length + 1 + r for pad in paddings for r in range(length)]
+    tails = tails or [0] * len(paddings)
+    key_lens = [
+        width - pad - tail - length + 1 + r
+        for pad, tail in zip(paddings, tails)
+        for r in range(length)
+    ]
     blocks = [k // compress_ratio for k in key_lens]
     nmax = max(blocks)
     if min(blocks) <= block_topk:

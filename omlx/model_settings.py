@@ -121,12 +121,21 @@ def merge_lora_adapters(
     return adapters or None
 
 
+def _lora_conflicts(settings: dict) -> list[tuple[str, str]]:
+    static_splash = settings.get("external_engine") == "splash" and not any(
+        name != "default" for name in settings.get("lora_adapters") or ()
+    )
+    return [
+        (key, label)
+        for key, label in _LORA_CONFLICTS
+        if settings.get(key)
+        and not (key == "external_engine" and static_splash)
+    ]
+
+
 def lora_adapter_conflict(settings: dict) -> str | None:
     """Name the first enabled setting that cannot run with a LoRA adapter."""
-    for key, label in _LORA_CONFLICTS:
-        if settings.get(key):
-            return label
-    return None
+    return next((label for _, label in _lora_conflicts(settings)), None)
 
 
 def resolve_lora_conflicts(data: dict) -> tuple:
@@ -141,7 +150,7 @@ def resolve_lora_conflicts(data: dict) -> tuple:
         adapters = data.get("lora_adapter")
     if not adapters:
         return data, []
-    names = [key for key, _ in _LORA_CONFLICTS if data.get(key)]
+    names = [key for key, _ in _lora_conflicts(data)]
     if not names:
         return data, []
     resolved = dict(data)
@@ -215,10 +224,23 @@ def validate_ane_prefill(settings: dict, model_type: str | None) -> None:
     fraction = ane_prefill_fraction(
         settings.get("qwen35_ane_prefill_fraction"), model_type
     )
-    valid_fraction = 0 < fraction <= 1 if backend == "k2" else 0.05 <= fraction <= 0.90
+    causal_pipeline = bool(settings.get("qwen35_ane_prefill_causal_pipeline", False))
+    max_qwen_fraction = 1.0 if causal_pipeline else 0.90
+    valid_fraction = (
+        0 < fraction <= 1
+        if backend == "k2"
+        else 0.05 <= fraction <= max_qwen_fraction
+    )
     if not valid_fraction:
-        bounds = "in (0, 1]" if backend == "k2" else "between 0.05 and 0.90"
+        bounds = (
+            "in (0, 1]"
+            if backend == "k2"
+            else f"between 0.05 and {max_qwen_fraction:.2f}"
+        )
         raise ValueError(f"MLP ANE fraction must be {bounds}.")
+    attn_mlp_fraction = settings.get("qwen35_ane_prefill_attn_mlp_fraction")
+    if attn_mlp_fraction is not None and not 0.05 <= float(attn_mlp_fraction) <= 1.0:
+        raise ValueError("Full-Attention MLP ANE fraction must be between 0.05 and 1.0.")
     shared = settings.get("qwen35_ane_prefill_shared_fraction", 1.0)
     if shared is None or not 0 <= shared <= 1:
         raise ValueError("ANE shared fraction must be in [0, 1].")
@@ -668,6 +690,9 @@ class ModelSettings:
     qwen35_ane_prefill_cpu_gdn_fraction: float = 0.0
     qwen35_ane_prefill_cpu_threads: int = 8
     qwen35_ane_prefill_cpu_shared_resource: bool = True
+    qwen35_ane_prefill_causal_pipeline: bool = False
+    qwen35_ane_prefill_attn_mlp_fraction: Optional[float] = None
+    qwen35_ane_prefill_attn_q_gate: bool = False
 
     # oQ mixed-bit QxA8 prefill kernels for Qwen3.5/3.6/3.8 and Qwen3.8 Flash-Next.
     #

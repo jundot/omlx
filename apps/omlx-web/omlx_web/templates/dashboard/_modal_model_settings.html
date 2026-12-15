@@ -1462,7 +1462,7 @@
                                             <label class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_mlp_fraction') }}</label>
                                             <input type="number"
                                                    x-model.number="modelSettings.qwen35_ane_prefill_fraction"
-                                                   min="0.05" max="0.90" step="0.005" required placeholder="0.53"
+                                                   min="0.05" :max="modelSettings.qwen35_ane_prefill_causal_pipeline ? 1.0 : 0.90" step="0.005" required placeholder="0.53"
                                                    class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                         </div>
                                         <div>
@@ -1480,7 +1480,8 @@
                                         </div>
                                         <button type="button"
                                                 @click="modelSettings.qwen35_ane_prefill_dual_ane = !modelSettings.qwen35_ane_prefill_dual_ane"
-                                                :class="modelSettings.qwen35_ane_prefill_dual_ane ? 'bg-black' : 'bg-neutral-200'"
+                                                :disabled="modelSettings.qwen35_ane_prefill_causal_pipeline"
+                                                :class="[modelSettings.qwen35_ane_prefill_dual_ane ? 'bg-black' : 'bg-neutral-200', modelSettings.qwen35_ane_prefill_causal_pipeline ? 'opacity-40 cursor-not-allowed' : '']"
                                                 role="switch"
                                                 :aria-checked="modelSettings.qwen35_ane_prefill_dual_ane ? 'true' : 'false'"
                                                 class="relative flex-shrink-0 w-11 h-6 mt-0.5 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
@@ -1492,12 +1493,46 @@
                                     <div class="pt-3 border-t border-neutral-200 space-y-3">
                                         <div class="flex items-start justify-between gap-3">
                                             <div class="min-w-0">
+                                                <span class="text-sm font-medium text-neutral-700">Causal 2-Chunk Pipeline</span>
+                                                <p class="text-xs text-neutral-500 mt-0.5">Stagger two adjacent prompt blocks across both ANEs and GPU (requires dual ANE + GDN; mutually exclusive with CPU sharing). Allows MLP on ANE up to 1.0.</p>
+                                            </div>
+                                            <button type="button"
+                                                    @click="modelSettings.qwen35_ane_prefill_causal_pipeline = !modelSettings.qwen35_ane_prefill_causal_pipeline; if (modelSettings.qwen35_ane_prefill_causal_pipeline) { modelSettings.qwen35_ane_prefill_dual_ane = true; modelSettings.qwen35_ane_prefill_gdn = true; modelSettings.qwen35_ane_prefill_cpu_enabled = false; modelSettings.qwen35_ane_prefill_fused_down = false; } else { modelSettings.qwen35_ane_prefill_attn_q_gate = false; modelSettings.qwen35_ane_prefill_attn_mlp_fraction = null; }"
+                                                    :class="modelSettings.qwen35_ane_prefill_causal_pipeline ? 'bg-black' : 'bg-neutral-200'"
+                                                    role="switch"
+                                                    :aria-checked="modelSettings.qwen35_ane_prefill_causal_pipeline ? 'true' : 'false'"
+                                                    class="relative flex-shrink-0 w-11 h-6 mt-0.5 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
+                                                <span :class="modelSettings.qwen35_ane_prefill_causal_pipeline ? 'translate-x-5' : 'translate-x-0'"
+                                                      class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
+                                            </button>
+                                        </div>
+                                        <div x-show="modelSettings.qwen35_ane_prefill_causal_pipeline" x-transition class="flex items-start justify-between gap-3">
+                                            <div class="min-w-0">
+                                                <span class="text-sm font-medium text-neutral-700">Offload Attention Q-Gate to ANE</span>
+                                                <p class="text-xs text-neutral-500 mt-0.5">Overlap Full-Attention q_proj gate projections on ANE during causal 2-chunk prefill.</p>
+                                            </div>
+                                            <button type="button"
+                                                    @click="modelSettings.qwen35_ane_prefill_attn_q_gate = !modelSettings.qwen35_ane_prefill_attn_q_gate"
+                                                    :class="modelSettings.qwen35_ane_prefill_attn_q_gate ? 'bg-black' : 'bg-neutral-200'"
+                                                    role="switch"
+                                                    :aria-checked="modelSettings.qwen35_ane_prefill_attn_q_gate ? 'true' : 'false'"
+                                                    class="relative flex-shrink-0 w-11 h-6 mt-0.5 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
+                                                <span :class="modelSettings.qwen35_ane_prefill_attn_q_gate ? 'translate-x-5' : 'translate-x-0'"
+                                                      class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    <div class="pt-3 border-t border-neutral-200 space-y-3">
+                                        <div class="flex items-start justify-between gap-3">
+                                            <div class="min-w-0">
                                                 <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.qwen_ane_cpu') }}</span>
                                                 <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.qwen_ane_cpu_hint') }}</p>
                                             </div>
                                             <button type="button"
                                                     @click="modelSettings.qwen35_ane_prefill_cpu_enabled = !modelSettings.qwen35_ane_prefill_cpu_enabled"
-                                                    :class="modelSettings.qwen35_ane_prefill_cpu_enabled ? 'bg-black' : 'bg-neutral-200'"
+                                                    :disabled="modelSettings.qwen35_ane_prefill_causal_pipeline"
+                                                    :class="[modelSettings.qwen35_ane_prefill_cpu_enabled ? 'bg-black' : 'bg-neutral-200', modelSettings.qwen35_ane_prefill_causal_pipeline ? 'opacity-40 cursor-not-allowed' : '']"
                                                     role="switch"
                                                     :aria-checked="modelSettings.qwen35_ane_prefill_cpu_enabled ? 'true' : 'false'"
                                                     class="relative flex-shrink-0 w-11 h-6 mt-0.5 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
@@ -1648,6 +1683,12 @@
                                                 <span>{{ t('modal.model_settings.qwen_ane_tune_allow_cpu_scheduler') }}</span>
                                                 <input type="checkbox" x-model="aneTuningOverrides.allowCpuSharedResource"
                                                        :disabled="!aneTuningOverrides.allowCpu" class="rounded border-neutral-300">
+                                            </label>
+                                            <label class="flex items-center justify-between gap-3"
+                                                   :class="!aneTuningOverrides.allowAneGdn ? 'opacity-40' : ''">
+                                                <span>Allow causal 2-chunk pipeline</span>
+                                                <input type="checkbox" x-model="aneTuningOverrides.allowCausalPipeline"
+                                                       :disabled="!aneTuningOverrides.allowAneGdn" class="rounded border-neutral-300">
                                             </label>
                                         </div>
                                     </details>

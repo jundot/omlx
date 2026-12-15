@@ -9,6 +9,7 @@ import pytest
 from omlx.admin import ane_tuning
 from omlx.custom_kernels.quant_matmul import ane as fast
 from omlx.model_settings import ModelSettings
+from omlx.utils import hardware
 
 _REAL_BANK_COMPILER_AVAILABLE = fast.ane_bank_compiler_available
 
@@ -252,6 +253,7 @@ def test_full_model_profile_rebalances_three_way_gdn_prediction(monkeypatch):
 @pytest.mark.asyncio
 async def test_tuner_recommends_best_combined_split(monkeypatch):
     async def measure(run, pool, settings, candidate):
+        assert settings.qwen35_ane_prefill_dual_ane is False
         tps = 100.0 if not candidate.enabled else 125.0
         return {
             "label": candidate.label,
@@ -294,12 +296,14 @@ async def test_tuner_recommends_best_combined_split(monkeypatch):
         ane_tuning.ANETuningRequest(model_id="qwen", repeats=1)
     )
 
+    monkeypatch.setattr(hardware, "get_chip_name", lambda: "Apple M2 Max")
     await ane_tuning.run_tuning(run, pool)
 
     assert run.status == "completed"
     assert run.current == run.total
     assert run.recommendation == {
         "enabled": True,
+        "dual_ane": False,
         "mlp_fraction": 0.5,
         "gdn_enabled": True,
         "gdn_fraction": 0.5,
@@ -308,6 +312,9 @@ async def test_tuner_recommends_best_combined_split(monkeypatch):
         "cpu_down_fraction": 0.2,
         "cpu_gdn_fraction": None,
         "fused_down": False,
+        "causal_pipeline": False,
+        "attn_mlp_fraction": None,
+        "attn_q_gate": False,
         "cpu_threads": 8,
         "cpu_shared_resource": True,
         "processing_tps": 125.0,
@@ -707,6 +714,21 @@ async def test_measure_accepts_candidate_whose_ane_executed(monkeypatch):
 
     assert result["processing_tps"] == 400.0
     assert result["samples"] == [400.0, 400.0, 400.0]
+
+
+@pytest.mark.asyncio
+async def test_sequential_execution_cannot_win_as_two_chunks(monkeypatch):
+    pool = _measure_env(monkeypatch, trace=_trace(mlp_ops=126, gdn_ops=96))
+    run = ane_tuning.create_run(ane_tuning.ANETuningRequest(model_id="qwen"))
+    candidate = ane_tuning._Candidate(
+        "Two chunks", True, 0.88, True, 0.5, causal_pipeline=True
+    )
+    pipeline = SimpleNamespace(active=True, pairs=1, attn_q_gate=False)
+    backbone = SimpleNamespace(_omlx_ane_causal_pipeline_config=pipeline)
+    monkeypatch.setattr(ane_tuning, "_loaded_model", lambda engine: backbone)
+
+    with pytest.raises(RuntimeError, match="two chunks"):
+        await ane_tuning._measure_candidate(run, pool, ModelSettings(), candidate)
 
 
 @pytest.mark.asyncio
@@ -1162,3 +1184,171 @@ async def test_cancelled_tuning_stays_active_until_unload_finishes(monkeypatch):
         await asyncio.wait_for(run.task, 5)
     assert run.status == "cancelled"
     assert ane_tuning.get_active_run() is None
+
+
+def test_causal_pipeline_candidate_settings_and_profile_refinement():
+    base = ModelSettings(a8_prefill_enabled=True)
+    request = ane_tuning.ANETuningRequest(
+        model_id="qwen27b", sequence_length=2048, allow_causal_pipeline=True
+    )
+    candidate = ane_tuning._Candidate(
+        label="Predicted optimum",
+        enabled=True,
+        mlp_fraction=0.85,
+        gdn_enabled=True,
+        gdn_fraction=0.50,
+        causal_pipeline=True,
+        attn_mlp_fraction=1.0,
+        attn_q_gate=True,
+    )
+
+    tuned = ane_tuning._settings_for_candidate(base, request, candidate)
+    assert tuned.qwen35_ane_prefill_enabled is True
+    assert tuned.a8_prefill_enabled is False
+    assert tuned.qwen35_ane_prefill_causal_pipeline is True
+    assert tuned.qwen35_ane_prefill_fraction == 0.85
+    assert tuned.qwen35_ane_prefill_attn_mlp_fraction == 1.0
+    assert tuned.qwen35_ane_prefill_attn_q_gate is True
+    assert tuned.qwen35_ane_prefill_cpu_enabled is False
+
+    # Profile refinement must preserve causal-pipeline high MLP share.
+    refined = ane_tuning._profile_refinement(candidate, {"_profile": {}})
+    assert refined == candidate
+
+
+@pytest.mark.asyncio
+async def test_run_tuning_emits_causal_pipeline_recommendation(monkeypatch):
+    async def calibrate(run, engine, base_settings):
+        return ane_tuning._CalibrationChoice(
+            mlp_fraction=0.85,
+            cpu_fraction=0.0,
+            cpu_down_fraction=0.0,
+            gdn_enabled=True,
+            gdn_fraction=0.50,
+            cpu_enabled=False,
+            cpu_threads=8,
+            cpu_shared_resource=True,
+            fused_down=False,
+            causal_pipeline=True,
+            attn_mlp_fraction=1.0,
+            attn_q_gate=True,
+            alternate_mlp_fraction=0.85,
+            alternate_causal_pipeline=True,
+            alternate_attn_mlp_fraction=1.0,
+            alternate_attn_q_gate=False,
+            alternate_fused_down=False,
+            alternate_gdn_fraction=0.50,
+            alternate_reason="causal pipeline split",
+        )
+
+    async def measure(run, pool, settings, candidate):
+        if not candidate.enabled:
+            tps = 1000.0
+        elif candidate.causal_pipeline and candidate.attn_q_gate:
+            tps = 1750.0
+        else:
+            tps = 1650.0
+        return {
+            **ane_tuning._empty_result(candidate),
+            "processing_tps": tps,
+            "_profile": {
+                "mlp": {"operations": 64},
+                "gdn": {"operations": 48},
+            },
+        }
+
+    async def get_engine(*args, **kwargs):
+        return object()
+
+    async def unload(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(ane_tuning, "_calibrate_components", calibrate)
+    monkeypatch.setattr(ane_tuning, "_measure_candidate", measure)
+    pool = SimpleNamespace(
+        _settings_manager=SimpleNamespace(get_settings=lambda _: ModelSettings()),
+        get_engine=get_engine,
+        get_loaded_model_ids=lambda: [],
+        _unload_engine=unload,
+    )
+    run = ane_tuning.create_run(ane_tuning.ANETuningRequest(model_id="qwen27b"))
+    await ane_tuning.run_tuning(run, pool)
+
+    assert run.status == "completed"
+    assert run.recommendation is not None
+    assert run.recommendation["causal_pipeline"] is True
+    assert run.recommendation["mlp_fraction"] == 0.85
+    assert run.recommendation["attn_mlp_fraction"] == 1.0
+    assert run.recommendation["attn_q_gate"] is True
+    assert run.recommendation["processing_tps"] == 1750.0
+
+
+def test_causal_chunk_width_guard_blocks_narrow_block_aware_cache():
+    narrow_engine = SimpleNamespace(
+        scheduler=SimpleNamespace(
+            block_aware_cache=object(),
+            config=SimpleNamespace(paged_cache_block_size=2048),
+        )
+    )
+    wide_engine = SimpleNamespace(
+        scheduler=SimpleNamespace(
+            block_aware_cache=object(),
+            config=SimpleNamespace(paged_cache_block_size=4096),
+        )
+    )
+    plain_engine = SimpleNamespace(
+        scheduler=SimpleNamespace(
+            block_aware_cache=None,
+            config=SimpleNamespace(paged_cache_block_size=1024),
+        )
+    )
+    assert ane_tuning._causal_chunk_width_supported(narrow_engine, 2048) is False
+    assert ane_tuning._causal_chunk_width_supported(wide_engine, 2048) is True
+    assert ane_tuning._causal_chunk_width_supported(plain_engine, 2048) is True
+
+
+def test_causal_chunk_width_allows_arrays_cache_model_that_aligns_on_reload():
+    class ArraysCache:
+        pass
+
+    class FakeModel:
+        def make_cache(self):
+            return [ArraysCache()]
+
+    baseline_engine = SimpleNamespace(
+        _engine=SimpleNamespace(
+            engine=SimpleNamespace(
+                scheduler=SimpleNamespace(
+                    block_aware_cache=object(),
+                    config=SimpleNamespace(
+                        paged_cache_block_size=2048,
+                        prefill_step_size=2048,
+                    ),
+                    model=FakeModel(),
+                )
+            )
+        )
+    )
+    assert ane_tuning._causal_chunk_width_supported(baseline_engine, 2048) is True
+
+
+def test_scheduler_detects_causal_ane_prefill_floor_for_llm_and_vlm():
+    from omlx.scheduler import Scheduler
+
+    pipeline = SimpleNamespace(active=True, sequence_length=2048)
+    direct = SimpleNamespace(_omlx_ane_causal_pipeline_config=pipeline)
+    vlm_adapter = SimpleNamespace(_vlm_model=direct)
+    plain = SimpleNamespace()
+
+    sched = Scheduler.__new__(Scheduler)
+    sched.model = direct
+    assert sched._detect_qwen35_prefill_floor() == 4096
+
+    sched.model = vlm_adapter
+    assert sched._detect_qwen35_prefill_floor() == 4096
+
+    pipeline.active = False
+    assert sched._detect_qwen35_ane_causal_prefill_floor() == 0
+
+    sched.model = plain
+    assert sched._detect_qwen35_ane_causal_prefill_floor() == 0

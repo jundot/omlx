@@ -174,6 +174,22 @@ async def test_lora_adapter_is_checked_when_it_changes(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_rejected_type_override_leaves_the_pool_entry_type():
+    pool, entry = _failed_pool()
+    settings = ModelSettings(lora_adapter="/tmp/ling-adapter")
+
+    with pytest.raises(HTTPException, match="LoRA adapter") as rejected:
+        await _update_settings(
+            pool,
+            settings,
+            admin_routes.ModelSettingsRequest(model_type_override="embedding"),
+        )
+
+    assert rejected.value.status_code == 400
+    assert (entry.model_type, entry.engine_type) == ("llm", "batched")
+
+
+@pytest.mark.asyncio
 async def test_loopcd_needs_a_looped_checkpoint_and_reloads_it():
     pool, entry = _failed_pool()
     settings = ModelSettings()
@@ -1567,6 +1583,17 @@ async def test_invalid_named_adapter_save_leaves_engine_type_unchanged(
 
 
 @pytest.mark.asyncio
+async def test_failed_adapter_save_keeps_the_live_engine_type(adapter_admin):
+    _, entry, manager, path = adapter_admin
+    with patch.object(manager, "set_settings", side_effect=OSError("disk full")):
+        with pytest.raises(OSError, match="disk full"):
+            await _save_adapter_settings(
+                model_type_override="vlm", lora_adapters={"default": path}
+            )
+    assert (entry.model_type, entry.engine_type) == ("llm", "batched")
+
+
+@pytest.mark.asyncio
 async def test_exposed_profile_checks_its_new_default_path(adapter_admin, tmp_path):
     _, _, manager, path = adapter_admin
     manager.set_settings("ling", ModelSettings(lora_adapters={"tone": path}))
@@ -1658,3 +1685,38 @@ def test_unresolvable_adapter_path_is_a_validation_error(adapter_admin, path):
     assert response.status_code == 422
     assert "tone" in response.text
     assert adapter_admin[2].get_settings("ling").lora_adapters is None
+
+
+def test_ane_prefill_budget_error_rejects_invalid_causal_combinations():
+    base = {
+        "qwen35_ane_prefill_enabled": True,
+        "qwen35_ane_prefill_fraction": 0.96,
+        "qwen35_ane_prefill_dual_ane": True,
+        "qwen35_ane_prefill_gdn": True,
+        "qwen35_ane_prefill_causal_pipeline": True,
+    }
+    assert admin_routes._ane_prefill_budget_error(base, "qwen3_5") is None
+    assert (
+        admin_routes._ane_prefill_budget_error(
+            {**base, "qwen35_ane_prefill_fused_down": True}, "qwen3_5"
+        )
+        is not None
+    )
+    assert (
+        admin_routes._ane_prefill_budget_error(
+            {**base, "qwen35_ane_prefill_cpu_enabled": True}, "qwen3_5"
+        )
+        is not None
+    )
+    assert (
+        admin_routes._ane_prefill_budget_error(
+            {**base, "qwen35_ane_prefill_dual_ane": False}, "qwen3_5"
+        )
+        is not None
+    )
+    assert (
+        admin_routes._ane_prefill_budget_error(
+            {**base, "qwen35_ane_prefill_gdn": False}, "qwen3_5"
+        )
+        is not None
+    )

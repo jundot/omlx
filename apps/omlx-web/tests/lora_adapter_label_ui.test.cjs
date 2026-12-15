@@ -170,6 +170,14 @@ test('VLM accepts only the static default', async () => {
     assert.deepEqual(await save(app), {default: '/first'});
 });
 
+test('Splash can save a default adapter but cannot add a named route', async () => {
+    const app = panel({external_engine: 'splash'});
+    app.addLoraAdapter();
+    app.addLoraAdapter();
+    app.renameLoraAdapter('default', 'tone');
+    assert.deepEqual(await save(app), {default: '/first'});
+});
+
 test('unsupported engines cannot add adapters but stale rows can be removed', async () => {
     for (const options of [{distributed: true}, {engine_type: 'embedding'},
         {model_format: 'gguf'}, {external_engine: 'transformers'}]) {
