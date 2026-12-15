@@ -1103,6 +1103,53 @@ class TestHFDownloader:
         assert task.status == DownloadStatus.COMPLETED
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("safetensors", "expected"),
+        [
+            (
+                {"parameters": {"BF16": 7_000_000_000}, "total": 7_000_000_000},
+                ["*.bin", "original/**", "consolidated.*.pth", "*.gguf"],
+            ),
+            (None, ["*.gguf"]),
+        ],
+    )
+    async def test_run_download_applies_user_ignore_patterns(
+        self, model_dir, safetensors, expected
+    ):
+        model_dir.mkdir(parents=True, exist_ok=True)
+        downloader = HFDownloader(model_dir=str(model_dir))
+        task = DownloadTask(
+            task_id="t-user-ignore",
+            repo_id="owner/model",
+            ignore_patterns=["*.gguf"],
+        )
+        downloader._tasks[task.task_id] = task
+
+        mock_info = MagicMock()
+        mock_info.safetensors = safetensors
+        mock_info.siblings = None
+        mock_api = MagicMock()
+        mock_api.model_info.return_value = mock_info
+        snapshot_calls = []
+
+        def fake_snapshot_download(**kwargs):
+            snapshot_calls.append(kwargs)
+            if kwargs.get("dry_run"):
+                raise RuntimeError("dry_run not supported")
+
+        with patch(
+            "omlx.admin.hf_downloader._get_hf_api",
+            return_value=(mock_api, None),
+        ), patch(
+            "omlx.admin.hf_downloader.snapshot_download",
+            side_effect=fake_snapshot_download,
+        ):
+            await downloader._run_download(task.task_id, "")
+
+        assert snapshot_calls[0]["ignore_patterns"] == expected
+        assert task.status == DownloadStatus.COMPLETED
+
+    @pytest.mark.asyncio
     async def test_dry_run_failure_u32_uses_sibling_blob_size(self, model_dir):
         """U32 histograms must not be billed at 4 bytes/param for the estimate."""
         model_dir.mkdir(parents=True, exist_ok=True)
@@ -1258,6 +1305,28 @@ class TestHFDownloader:
 
 class TestHFDownloaderRoutes:
     """Test admin API endpoints for the HF downloader."""
+
+    @pytest.mark.asyncio
+    async def test_start_download_accepts_ignore_patterns(self, tmp_path, monkeypatch):
+        model_dir = tmp_path / "models"
+        model_dir.mkdir()
+        downloader = HFDownloader(
+            model_dir=str(model_dir), tasks_file=tmp_path / "download_tasks.json"
+        )
+
+        async def no_download(self, task_id, token):
+            return None
+
+        monkeypatch.setattr(admin_routes, "_hf_downloader", downloader)
+        with patch.object(HFDownloader, "_run_download", no_download):
+            data = await admin_routes.start_hf_download(
+                admin_routes.HFDownloadRequest(
+                    repo_id="owner/model", ignore_patterns=["*.gguf"]
+                ),
+                is_admin=True,
+            )
+        await downloader._active_tasks[data["task"]["task_id"]]
+        assert data["task"]["ignore_patterns"] == ["*.gguf"]
 
     @pytest.fixture
     def model_dir_with_models(self, tmp_path):
@@ -5335,6 +5404,26 @@ class TestFileSelection:
             restarted = HFDownloader(model_dir=str(model_dir), tasks_file=tasks_file)
             await restarted.restore_tasks()
         assert [t.files for t in restarted._tasks.values()] == [files]
+
+    @pytest.mark.asyncio
+    async def test_ignore_patterns_survive_retry_and_restart(self, tmp_path, model_dir):
+        tasks_file = tmp_path / "download_tasks.json"
+
+        async def no_download(self, task_id, token):
+            return None
+
+        with patch.object(HFDownloader, "_run_download", no_download):
+            downloader = HFDownloader(model_dir=str(model_dir), tasks_file=tasks_file)
+            task = await downloader.start_download(
+                "unsloth/Q-GGUF", ignore_patterns=["*.gguf"]
+            )
+            task.status = DownloadStatus.FAILED
+            retried = await downloader.retry_download(task.task_id)
+            assert retried.ignore_patterns == ["*.gguf"]
+
+            restarted = HFDownloader(model_dir=str(model_dir), tasks_file=tasks_file)
+            await restarted.restore_tasks()
+        assert [t.ignore_patterns for t in restarted._tasks.values()] == [["*.gguf"]]
 
     def test_model_info_rows_describe_what_to_select(self):
         mlx = [

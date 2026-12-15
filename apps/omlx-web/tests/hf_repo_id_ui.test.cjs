@@ -6,9 +6,17 @@ const assert = require('node:assert/strict');
 
 const root = path.join(__dirname, '..');
 const source = fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js'), 'utf8');
+const template = fs.readFileSync(path.join(root, 'omlx_web/templates/dashboard/_models.html'), 'utf8');
+const calls = {
+    fetch: async () => { throw Error('unexpected fetch'); },
+};
 const context = {
     localStorage: {getItem: () => null}, window: {t: key => key}, console, URL,
     alert: message => {throw Error(message)},
+    AbortController,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    fetch: (url, options) => calls.fetch(url, options),
 };
 const app = vm.runInNewContext(source + '\n dashboard;', context)();
 
@@ -26,6 +34,28 @@ const app = vm.runInNewContext(source + '\n dashboard;', context)();
     ['', ''],
 ].forEach(([input, expected]) => assert.equal(
     app.hfRepoIdFromInput(input), expected, `hfRepoIdFromInput(${JSON.stringify(input)})`));
+
+// Download sends the comma-separated exclusion globs as trimmed patterns.
+(async () => {
+    assert.match(template, /x-model="hfIgnorePatterns"/);
+    app.hfModelDetail = {repo_id: 'mlx-community/Llama-3-8B-4bit'};
+    app.hfIgnorePatterns = ' *.gguf , original/**,, ';
+    let request;
+    calls.fetch = async (url, options) => {
+        assert.equal(url, '/admin/api/hf/download');
+        request = JSON.parse(options.body);
+        return {ok: true};
+    };
+    app.closeModelDetail = () => {};
+    app.loadHFTasks = async () => {};
+    app.startHFRefresh = () => {};
+    await app.submitHFDownload(null);
+    assert.deepEqual(request, {
+        repo_id: 'mlx-community/Llama-3-8B-4bit',
+        files: null,
+        ignore_patterns: ['*.gguf', 'original/**'],
+    });
+})().catch(error => { console.error(error); process.exitCode = 1; });
 
 // Enter and Download use the normalized id for the model lookup and field value.
 let opened;

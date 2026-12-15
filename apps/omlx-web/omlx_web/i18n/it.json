@@ -269,6 +269,7 @@
   "models.downloader.download_section": "Scarica da Hugging Face",
   "models.downloader.repo_id": "ID repository",
   "models.downloader.repo_placeholder": "mlx-community/Llama-3-8B-4bit",
+  "models.downloader.exclude_patterns": "Pattern di esclusione",
   "models.downloader.download_button": "Scarica",
   "models.downloader.token_warning": "Il token Hugging Face salvato è stato rifiutato, quindi i risultati vengono mostrati senza autenticazione. Imposta un token valido in Impostazioni o esegui 'hf auth logout' per rimuovere questo avviso.",
   "models.downloader.ms_download_section": "Scarica da ModelScope",

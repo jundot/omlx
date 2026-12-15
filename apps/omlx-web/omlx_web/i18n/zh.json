@@ -269,6 +269,7 @@
   "models.downloader.download_section": "从 HuggingFace 下载",
   "models.downloader.repo_id": "仓库 ID",
   "models.downloader.repo_placeholder": "mlx-community/Llama-3-8B-4bit",
+  "models.downloader.exclude_patterns": "排除模式",
   "models.downloader.download_button": "下载",
   "models.downloader.token_warning": "你存储的 Hugging Face 令牌被拒绝，因此结果以无认证方式显示。运行 'hf auth logout' 或设置有效的 HF_TOKEN 以消除此警告。",
   "models.downloader.ms_download_section": "从魔搭社区下载",

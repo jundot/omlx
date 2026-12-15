@@ -2185,6 +2185,14 @@
                                         </div>
                                     </div>
                                 </div>
+                                <div class="px-6 py-3 border-t border-neutral-200 shrink-0">
+                                    <label class="block text-xs font-medium text-neutral-500 uppercase tracking-wider mb-1.5">{{ t('models.downloader.exclude_patterns') }}</label>
+                                    <input type="text" x-model="hfIgnorePatterns"
+                                           placeholder="*.gguf, original/**"
+                                           class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm
+                                                  focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all
+                                                  bg-white font-mono text-xs">
+                                </div>
                                 <!-- Footer -->
                                 <div class="px-6 py-4 border-t border-neutral-200 flex items-center justify-between shrink-0 bg-neutral-50">
                                     <a :href="'https://huggingface.co/' + hfModelDetail.repo_id" target="_blank" rel="noopener noreferrer"

@@ -460,6 +460,7 @@ class DownloadTask:
     retry_count: int = 0
     # Repo paths to fetch; None fetches the whole repo.
     files: list[str] | None = None
+    ignore_patterns: list[str] = field(default_factory=list)
 
     def eta_seconds(self) -> int | None:
         """Seconds left at the _ETA_WINDOW rate, or None when unknown."""
@@ -481,6 +482,7 @@ class DownloadTask:
             "speed_bps": round(self.speed_bps, 1),
             "eta_seconds": self.eta_seconds(),
             "error": self.error,
+            "ignore_patterns": self.ignore_patterns,
             "created_at": self.created_at,
             "started_at": self.started_at,
             "completed_at": self.completed_at,
@@ -507,6 +509,7 @@ class DownloadTask:
             completed_at=float(data.get("completed_at", 0.0)),
             retry_count=int(data.get("retry_count", 0)),
             files=data.get("files") or None,
+            ignore_patterns=list(data.get("ignore_patterns") or []),
         )
 
 
@@ -1310,10 +1313,12 @@ class _QueuePersistenceMixin:
                         DownloadStatus.PENDING,
                         DownloadStatus.DOWNLOADING,
                     ):
-                        # Only HF rows carry a file selection.
-                        selection = (
-                            {"files": entry["files"]} if entry.get("files") else {}
-                        )
+                        # Only HF rows carry a selection.
+                        selection: dict[str, list[str]] = {}
+                        if entry.get("files"):
+                            selection["files"] = entry["files"]
+                        if entry.get("ignore_patterns"):
+                            selection["ignore_patterns"] = entry["ignore_patterns"]
                         task = await self.start_download(
                             entry["repo_id"], entry.get("token", ""), **selection
                         )
@@ -1804,6 +1809,7 @@ class HFDownloader(_QueuePersistenceMixin):
         repo_id: str,
         hf_token: str = "",
         files: list[str] | None = None,
+        ignore_patterns: list[str] | None = None,
     ) -> DownloadTask:
         """Start downloading a model from HuggingFace.
 
@@ -1811,6 +1817,7 @@ class HFDownloader(_QueuePersistenceMixin):
             repo_id: HuggingFace repository ID (e.g., "mlx-community/Llama-3-8B-4bit").
             hf_token: Optional HuggingFace token for gated models.
             files: Repo paths to fetch; None fetches the whole repo.
+            ignore_patterns: Optional globs to exclude from this download.
 
         Returns:
             The created DownloadTask.
@@ -1826,6 +1833,11 @@ class HFDownloader(_QueuePersistenceMixin):
                 "Expected format: 'owner/model' (e.g., 'mlx-community/Llama-3-8B-4bit')"
             )
         files = _normalize_files(files)
+        ignore_patterns = list(
+            dict.fromkeys(
+                pattern.strip() for pattern in ignore_patterns or [] if pattern.strip()
+            )
+        )
 
         # One download per repo folder; Hub resolves repo IDs case-insensitively.
         for task in self._tasks.values():
@@ -1838,7 +1850,12 @@ class HFDownloader(_QueuePersistenceMixin):
                 )
 
         task_id = str(uuid.uuid4())
-        task = DownloadTask(task_id=task_id, repo_id=repo_id, files=files)
+        task = DownloadTask(
+            task_id=task_id,
+            repo_id=repo_id,
+            files=files,
+            ignore_patterns=ignore_patterns,
+        )
         task.token = hf_token or ""
         self._tasks[task_id] = task
 
@@ -1965,7 +1982,10 @@ class HFDownloader(_QueuePersistenceMixin):
         # An empty retry token keeps the stored one. If it raises, the old
         # row stays so the user can retry later.
         new_task = await self.start_download(
-            repo_id, hf_token or old_task.token, files=old_task.files
+            repo_id,
+            hf_token or old_task.token,
+            files=old_task.files,
+            ignore_patterns=old_task.ignore_patterns,
         )
         del self._tasks[task_id]
         self._cancelled.discard(task_id)
@@ -2055,7 +2075,7 @@ class HFDownloader(_QueuePersistenceMixin):
 
                 # Skip pytorch format when safetensors exist to
                 # avoid downloading redundant weight files.
-                ignore_patterns = None
+                ignore_patterns = list(task.ignore_patterns)
                 allow_patterns = _file_patterns(task.files) if task.files else None
                 size_estimate = 0
                 # A checkpoint's repo paths, to drop local files it no longer has.
@@ -2087,7 +2107,9 @@ class HFDownloader(_QueuePersistenceMixin):
                     if unsupported:
                         raise _UnsupportedRepoError(unsupported)
                     if st_params and allow_patterns is None:
-                        ignore_patterns = _SAFETENSORS_REPO_IGNORE
+                        ignore_patterns = list(
+                            dict.fromkeys((*_SAFETENSORS_REPO_IGNORE, *ignore_patterns))
+                        )
                     # Blob sizes of every file the snapshot fetches.
                     snapshot_bytes = _sum_snapshot_bytes(
                         getattr(model_info, "siblings", None),

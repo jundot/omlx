@@ -269,6 +269,7 @@
   "models.downloader.download_section": "Stáhnout z HuggingFace",
   "models.downloader.repo_id": "ID repozitáře",
   "models.downloader.repo_placeholder": "mlx-community/Llama-3-8B-4bit",
+  "models.downloader.exclude_patterns": "Vzory k vyloučení",
   "models.downloader.download_button": "Stáhnout",
   "models.downloader.token_warning": "Váš uložený Hugging Face token byl zamítnut, takže výsledky jsou zobrazeny bez ověření. Spusťte 'hf auth logout' nebo nastavte platný HF_TOKEN, čímž tuto výstrahu odstraníte.",
   "models.downloader.ms_download_section": "Stáhnout z ModelScope",

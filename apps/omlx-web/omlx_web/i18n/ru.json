@@ -269,6 +269,7 @@
   "models.downloader.download_section": "Скачать с HuggingFace",
   "models.downloader.repo_id": "Идентификатор репозитория",
   "models.downloader.repo_placeholder": "mlx-community/Llama-3-8B-4bit",
+  "models.downloader.exclude_patterns": "Шаблоны исключений",
   "models.downloader.download_button": "Скачать",
   "models.downloader.token_warning": "Сохранённый токен Hugging Face отклонён, поэтому результаты показаны без аутентификации. Выполните 'hf auth logout' или задайте действительный HF_TOKEN, чтобы убрать это предупреждение.",
   "models.downloader.ms_download_section": "Скачать из ModelScope",
