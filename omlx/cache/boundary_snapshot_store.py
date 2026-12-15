@@ -553,6 +553,8 @@ class BoundarySnapshotSSDStore:
             # removes the directory once the request is done.
             return detached_path
         except Exception as e:
+            with suppress(OSError):
+                detached_path.unlink()
             logger.debug(
                 "Failed to detach staged boundary snapshot %s/%d: %s",
                 request_id,

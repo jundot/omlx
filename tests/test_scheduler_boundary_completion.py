@@ -904,6 +904,54 @@ def test_waiter_restores_prefix_published_by_live_prefill(mock_tokenizer, tmp_pa
         scheduler.shutdown()
 
 
+def _admit_live_prefix_request(scheduler, rid, tokens, **options):
+    request = Request(
+        request_id=rid,
+        prompt=tokens,
+        sampling_params=SamplingParams(max_tokens=8),
+        **options,
+    )
+    scheduler.add_request(request)
+    scheduler._schedule_waiting()
+    return request.cached_tokens
+
+
+def test_live_prefix_extends_after_partial_store(mock_tokenizer, tmp_path):
+    _, scheduler, _ = _chunked_scheduler_rig(
+        mock_tokenizer, tmp_path, "gdn", split=True
+    )
+    scheduler.config.chunked_prefill = False
+    pool = scheduler.paged_cache_manager
+    prompt = list(range(3, 13))
+    try:
+        _admit_live_prefix_request(scheduler, "producer", prompt)
+        held = pool.get_new_blocks(pool.free_blocks - 1)
+        first = _admit_live_prefix_request(
+            scheduler, "first", prompt, skip_cache_store=True
+        )
+        assert first == 4
+        for block in held:
+            pool.free_block(block.block_id)
+        assert _admit_live_prefix_request(scheduler, "second", prompt) == 8
+    finally:
+        scheduler.shutdown()
+
+
+def test_ready_prefix_used_during_turboquant_prefill(mock_tokenizer, tmp_path):
+    _, scheduler, _ = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
+    apply_turboquant_attention_patch()
+    scheduler._turboquant_kv_bits = 4.0
+    scheduler.refresh_ssd_layer_signature()
+    common = list(range(3, 15))
+    try:
+        _admit_live_prefix_request(scheduler, "long", common + [5] * 56)
+        _admit_live_prefix_request(scheduler, "ready", common[:8] + [22])
+        scheduler._advance_chunked_prefills([], [])
+        assert _admit_live_prefix_request(scheduler, "waiter", common + [25]) == 8
+    finally:
+        scheduler.shutdown()
+
+
 def test_skip_cache_store_writes_no_boundary_snapshots(mock_tokenizer, tmp_path):
     _, scheduler, _ = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "rotating")
     request = Request(

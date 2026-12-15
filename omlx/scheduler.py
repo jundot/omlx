@@ -11394,7 +11394,6 @@ class Scheduler:
                 restorable = 0
         ends_on_stored_tail = (
             not exact_hit
-            and common > 0
             and restorable < common
             and common == stored_len
             and self._detect_boundary_snapshot_need()
@@ -11403,7 +11402,7 @@ class Scheduler:
             return common
         if restorable < shared_prefix_len <= common:
             return shared_prefix_len
-        return restorable if restorable >= block else 0
+        return restorable
 
     def _find_relevant_inflight_store(
         self,
@@ -11591,24 +11590,31 @@ class Scheduler:
             *self.running.values(),
             *(state.request for state in self._prefill_states.values()),
         ]
-        best = max(
-            ((self._live_prefix_len(waiter, p), p) for p in producers),
-            key=lambda pair: pair[0],
-            default=None,
-        )
-        if best is None or not best[0]:
+        candidates = [
+            (length, p)
+            for p in producers
+            if (length := self._live_prefix_len(waiter, p))
+        ]
+        if not candidates:
             return
-        length, producer = best
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
         started = time.perf_counter()
         try:
-            cache = self._live_prefix_cache(producer, length)
-            if cache is None:
+            for length, producer in candidates:
+                cache = self._live_prefix_cache(producer, length)
+                if cache is None:
+                    continue
+                prepared = self._prepare_live_cache_store(
+                    producer.request_id, cache, producer.prompt_token_ids[:length]
+                )
+                if prepared is not None:
+                    break
+            else:
                 return
             stored = self._store_live_cache(
                 producer,
                 f"{producer.request_id}#prefix",
-                cache,
-                producer.prompt_token_ids[:length],
+                prepared,
                 hot_cache_write_back=not self._bypass_hot_cache_under_pressure(),
                 keep_staged_files=True,
             )
@@ -16436,11 +16442,13 @@ class Scheduler:
             # to the resumed prefill: an exact hit on a stateful cache cannot
             # step back one token and prefills everything.
             tokens = tokens[:-1]
+        prepared = self._prepare_live_cache_store(request_id, raw_cache, tokens)
+        if prepared is None:
+            return 0
         return self._store_live_cache(
             request,
             f"{request_id}#requeue{request.memory_requeues}",
-            raw_cache,
-            tokens,
+            prepared,
             hot_cache_write_back=False,
         )
 
@@ -16448,15 +16456,11 @@ class Scheduler:
         self,
         request: "Request",
         store_id: str,
-        raw_cache: list[Any],
-        tokens: list[int],
+        prepared: tuple[list[int], list[Any], Any, Any],
         *,
         hot_cache_write_back: bool,
         keep_staged_files: bool = False,
     ) -> int:
-        prepared = self._prepare_live_cache_store(request.request_id, raw_cache, tokens)
-        if prepared is None:
-            return 0
         tokens, cache_to_store, model_cache_config, snapshots = prepared
         if snapshots is not None:
             snapshots.keep_staged_files = keep_staged_files
@@ -16476,13 +16480,13 @@ class Scheduler:
                     hot_cache_write_back=hot_cache_write_back,
                     _store_tail_terminal=tail_terminal == len(tokens),
                 )
+            return table.num_tokens if table else 0
         finally:
             if self.paged_cache_manager is not None:
                 table = self.paged_cache_manager.detach_block_table(store_id) or table
-            if table and self.paged_cache_manager is not None:
-                self.paged_cache_manager.release_for_eviction(table.block_ids)
+                if table:
+                    self.paged_cache_manager.release_for_eviction(table.block_ids)
             self.block_aware_cache.clear_request_entry(store_id)
-        return len(tokens)
 
     @staticmethod
     def _save_requeue_row_state(request: "Request", generation: Any, idx: int) -> None:
