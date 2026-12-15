@@ -1675,6 +1675,21 @@ def _kv_decode_headroom(tokens: int, step: int) -> int:
     return (int(tokens) >> 6) // step * step
 
 
+# Reply budget the QSA indexer reserve adds past the prompt length: the reply
+# the request can still write, capped at an eighth of the context and 32K
+# tokens, never below the prompt/64 convention the KV reserve uses. Indexer
+# entries are a few hundred bytes per token, so the cap that would cost real
+# memory on the K/V reserve is cheap here.
+_QSA_INDEX_HEADROOM_CAP = 32768
+
+
+def _qsa_index_decode_headroom(tokens: int, reply_budget: int) -> int:
+    return max(
+        int(tokens) >> 6,
+        min(int(reply_budget), int(tokens) >> 3, _QSA_INDEX_HEADROOM_CAP),
+    )
+
+
 def _kv_capacity_plan(
     cache_obj: Any, tokens: int, *, headroom: bool = False
 ) -> tuple[int, int]:
@@ -4862,7 +4877,9 @@ class Scheduler:
         # The full prompt length is known here; hand it to the QSA indexer so
         # its arrays are sized once instead of doubling mid-prefill.
         reserve_tokens = _cache_base_sizes(prompt_cache) + n_tokens
-        self._reserve_qsa_index_capacity(prompt_cache, reserve_tokens)
+        self._reserve_qsa_index_capacity(
+            prompt_cache, reserve_tokens, _insert_max_tokens(request)
+        )
 
         Scheduler._announce_first_prefill_chunk(self, input_arr, base_size, boundary_enabled, block_size, embeds_array, prompt_cache)
 
@@ -6022,20 +6039,29 @@ class Scheduler:
                 logger.debug("Failed to read local hot-cache byte counter")
                 return 0
 
-    def _reserve_qsa_index_capacity(self, cache_list: Any, tokens: int) -> int:
-        """Reserve the full prompt length on caches that expose the QSA hook."""
+    def _reserve_qsa_index_capacity(
+        self, cache_list: Any, tokens: int, reply_budget: int = 0
+    ) -> int:
+        """Reserve the full prompt length on caches that expose the QSA hook.
+
+        ``reply_budget`` sizes the decode headroom past the prompt, so the
+        indexer does not regrow mid-decode (see _qsa_index_decode_headroom).
+        """
         if not cache_list or tokens <= 0:
             return 0
+        horizon = int(tokens)
+        if reply_budget > 0:
+            horizon += _qsa_index_decode_headroom(horizon, reply_budget)
         reserved = 0
         for c in cache_list:
             reserve = getattr(c, "reserve_index_capacity", None)
             if reserve is None:
                 continue
-            reserve(int(tokens))
+            reserve(horizon)
             reserved += 1
         if reserved:
             logger.info(
-                f"Reserved QSA indexer capacity for {int(tokens)} tokens "
+                f"Reserved QSA indexer capacity for {horizon} tokens "
                 f"across {reserved} caches"
             )
         return reserved
@@ -7633,11 +7659,13 @@ class Scheduler:
                     Scheduler._announce_first_prefill_chunk(self, state.tokens_remaining, state.base_size, state.boundary_enabled, state.block_size, None, state.cache)
             # Known horizon: size the QSA indexer once instead of doubling
             # mid-prefill (see _reserve_qsa_index_capacity).
-            self._reserve_qsa_index_capacity(
-                state.cache,
+            reserve_tokens = (
                 _cache_base_sizes(state.cache)
                 + int(state.tokens_remaining.shape[1])
-                + len(state.last_token),
+                + len(state.last_token)
+            )
+            self._reserve_qsa_index_capacity(
+                state.cache, reserve_tokens, _insert_max_tokens(state.request)
             )
         # No-op until a chunk has shaped the caches, then sizes them once.
         Scheduler._reserve_prefill_capacity(

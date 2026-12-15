@@ -181,6 +181,39 @@ def test_scheduler_reservation_skips_non_qsa_caches():
     assert Scheduler._reserve_qsa_index_capacity(object(), [qsa_a], 0) == 0
 
 
+def test_scheduler_reservation_covers_the_reply_budget():
+    class _QSA:
+        def __init__(self):
+            self.reserved = 0
+
+        def reserve_index_capacity(self, tokens):
+            self.reserved = tokens
+
+    cache = _QSA()
+    # 400K context, an 8K reply: budget under the prompt/8 and 32K caps.
+    Scheduler._reserve_qsa_index_capacity(object(), [cache], 400_000, 8_192)
+    assert cache.reserved == 400_000 + 8_192
+
+    # A reply budget past the caps reserves 32K, not the whole budget.
+    Scheduler._reserve_qsa_index_capacity(object(), [cache], 400_000, 1_000_000)
+    assert cache.reserved == 400_000 + 32_768
+
+    # A tiny reply still gets the prompt/64 floor the KV reserve uses.
+    Scheduler._reserve_qsa_index_capacity(object(), [cache], 400_000, 100)
+    assert cache.reserved == 400_000 + 6_250
+
+
+def test_decode_inside_the_reserved_horizon_does_not_regrow():
+    cache = _cache()
+    cache.reserve_index_capacity(264)  # 200-token prompt + 64 reply headroom
+    _append(cache, 0, 200)
+    _append(cache, 200, 257)  # decode continues past the prompt
+
+    # One allocation at the horizon; no step while decode stays inside it.
+    assert _capacity(cache) == 320
+    assert int(cache.index_keys.shape[1]) == 257
+
+
 def test_restored_index_reserves_full_horizon_on_first_growth():
     cache = language.QSAKVCache()
     cache.index_step = 64
@@ -213,13 +246,19 @@ def test_chunked_reservation_includes_restored_prefix(snapshots_enabled):
     )
     state = Scheduler._begin_prefill(
         ns,
-        SimpleNamespace(cached_tokens=128, request_id="reservation"),
+        SimpleNamespace(
+            cached_tokens=128,
+            request_id="reservation",
+            sampling_params=SimpleNamespace(max_tokens=32),
+        ),
         [1] * 129,
         [cache, SimpleNamespace(offset=128)],
     )
     ns._prefill_step_size_for_progress = lambda *a: 64
     ns._reserve_qsa_index_capacity = (
-        lambda caches, tokens: Scheduler._reserve_qsa_index_capacity(ns, caches, tokens)
+        lambda caches, tokens, reply_budget=0: Scheduler._reserve_qsa_index_capacity(
+            ns, caches, tokens, reply_budget
+        )
     )
 
     def stop(*args, **kwargs):
