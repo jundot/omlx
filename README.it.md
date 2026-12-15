@@ -337,7 +337,7 @@ Il tipo di ogni modello viene rilevato automaticamente. Puoi anche scaricare i m
 | LLM | Qualsiasi modello supportato da [mlx-lm](https://github.com/ml-explore/mlx-lm) |
 | VLM | Serie Qwen3.5, GLM-4V, Pixtral e altri modelli [mlx-vlm](https://github.com/Neywa-Labs/mlx-vlm) |
 | OCR | DeepSeek-OCR, DOTS-OCR, GLM-OCR |
-| Embedding | BERT, BGE-M3, ModernBERT, EmbeddingGemma 2 |
+| Embedding | BERT, BGE-M3, ModernBERT, EmbeddingGemma 2, QZhou-Embedding-Zh |
 | Reranker | ModernBERT, XLM-RoBERTa |
 | Decisionale | Clef, Clef-Flash, OpenJev, Decision 3.0 (d3, d3-flash, d3-mini, d3-nano, d3-lite, d3-edge) |
 

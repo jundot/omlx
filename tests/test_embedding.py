@@ -2061,6 +2061,84 @@ class TestNativeQwen2Embedding:
         assert first_token_drift(is_causal=False) > 1e-3, "bidirectional did not attend forward"
 
 
+def test_qzhou_uses_declared_dense_projection_with_left_padded_inputs(tmp_path):
+    from mlx_vlm.models.qwen3.config import ModelConfig
+    from mlx_vlm.models.qwen3.language import Qwen3Model
+    from transformers import PreTrainedTokenizerFast
+
+    config = ModelConfig(
+        model_type="qwen3",
+        hidden_size=16,
+        intermediate_size=32,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        num_hidden_layers=8,
+        rms_norm_eps=1e-6,
+        vocab_size=8,
+        max_position_embeddings=16,
+        rope_theta=1_000_000,
+        tie_word_embeddings=False,
+    )
+    (tmp_path / "config.json").write_text(
+        json.dumps({**vars(config), "architectures": ["QZhouModel"]})
+    )
+    model = Qwen3Model(config)
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
+    )
+    pooling = tmp_path / "1_Pooling"
+    pooling.mkdir()
+    (pooling / "config.json").write_text(json.dumps({"pooling_mode_lasttoken": True}))
+    dense = tmp_path / "2_Dense"
+    dense.mkdir()
+    (dense / "config.json").write_text(
+        json.dumps(
+            {
+                "in_features": 16,
+                "out_features": 3,
+                "bias": False,
+                "activation_function": "torch.nn.modules.linear.Identity",
+            }
+        )
+    )
+    mx.save_safetensors(
+        str(dense / "model.safetensors"), {"linear.weight": mx.eye(16)[:3]}
+    )
+    (tmp_path / "modules.json").write_text(
+        json.dumps(
+            [
+                {"type": "sentence_transformers.models.Pooling", "path": pooling.name},
+                {"type": "sentence_transformers.models.Dense", "path": dense.name},
+            ]
+        )
+    )
+
+    vocab = {"<pad>": 0, "<unk>": 1, "<|im_start|>": 2, "a": 3, "cat": 4, "dog": 5}
+    backend = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = Whitespace()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        pad_token="<pad>",
+        unk_token="<unk>",
+        additional_special_tokens=["<|im_start|>"],
+        padding_side="left",
+    )
+    tokenizer.save_pretrained(tmp_path)
+
+    texts = ["<|im_start|> a cat", "<|im_start|> dog"]
+    embedding = MLXEmbeddingModel(str(tmp_path))
+    with patch("omlx.models.qzhou_embedding.PST_TOKEN_ID", vocab["<|im_start|>"]):
+        batch = embedding.embed(texts)
+        individual = [embedding.embed([text]).embeddings[0] for text in texts]
+
+    assert batch.dimensions == 3
+    np.testing.assert_allclose(batch.embeddings, individual, atol=1e-5)
+    np.testing.assert_allclose(
+        np.linalg.norm(batch.embeddings, axis=1), [1, 1], atol=1e-5
+    )
+
+
 class TestDeclaredPoolingMode:
     """Pooling mode declared by sentence-transformers checkpoints (#1817, #2350).
 
