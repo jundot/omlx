@@ -20,7 +20,7 @@ struct ModelSettingsScreen: View {
     let modelID: String
 
     @Environment(AppServices.self) private var services
-    @State private var vm = ModelSettingsScreenVM()
+    let vm: ModelSettingsScreenVM
 
     var body: some View {
         ScrollView {
@@ -2606,10 +2606,10 @@ private struct ExperimentalSection: View {
                             .disabled(vm.qwen35AnePrefillCausalPipeline)
                     }
                     Row(label: String(localized: "settings.experimental.qwen_ane.causal_pipeline.label",
-                                      defaultValue: "Causal 2-Chunk Pipeline",
+                                      defaultValue: "Process two blocks together",
                                       comment: "Row label for causal 2-chunk staggered ANE/GPU prefill pipelining"),
                         sublabel: String(localized: "settings.experimental.qwen_ane.causal_pipeline.sub",
-                                         defaultValue: "Stagger two adjacent prompt blocks across both ANEs and GPU (requires dual ANE + GDN; mutually exclusive with CPU sharing). Allows MLP on ANE up to 1.0.",
+                                         defaultValue: "Uses both ANEs and GDN. CPU sharing and fused down projection are disabled.",
                                          comment: "Sublabel describing causal 2-chunk ANE/GPU prefill pipelining")) {
                         RowSwitch(isOn: Binding(
                             get: { vm.qwen35AnePrefillCausalPipeline },
@@ -2630,10 +2630,10 @@ private struct ExperimentalSection: View {
                     }
                     if vm.qwen35AnePrefillCausalPipeline {
                         Row(label: String(localized: "settings.experimental.qwen_ane.attn_q_gate.label",
-                                          defaultValue: "Offload Attention Q-Gate to ANE",
+                                          defaultValue: "Run attention Q-gate on ANE",
                                           comment: "Row label for offloading Full-Attention q_proj gate to ANE in causal pipeline mode"),
                             sublabel: String(localized: "settings.experimental.qwen_ane.attn_q_gate.sub",
-                                             defaultValue: "Overlap Full-Attention q_proj gate projections on ANE during causal 2-chunk prefill.",
+                                             defaultValue: "Move the attention gate calculation to the ANE.",
                                              comment: "Sublabel explaining Full-Attention q_proj gate ANE offload")) {
                             RowSwitch(isOn: vm.bindProfile($vm.qwen35AnePrefillAttnQGate))
                         }

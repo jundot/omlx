@@ -1147,6 +1147,7 @@ final class ModelSettingsScreenVM {
         lastError = nil
         do {
             await waitForAutoSave()
+            if profileDirty { await saveWorkingToModel(client: client) }
             guard modelID == target else { return }
             guard qwen35AnePrefillEnabled, !profileDirty, lastError == nil else {
                 aneTuningIsRunning = false

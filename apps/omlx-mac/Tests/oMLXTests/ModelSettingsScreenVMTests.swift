@@ -446,6 +446,23 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         }
     }
 
+    func testTuneKeepsTheReasonUnsavedEditsBlockIt() async {
+        let vm = ModelSettingsScreenVM()
+        vm.autoSaveDelay = .zero
+        let client = OMLXClient(host: "127.0.0.1", port: 9)
+        await vm.load(modelID: "qwen", client: client)
+        vm.resetWorkingBaseline()
+        vm.temperature = "-1"
+        vm.refreshProfileDirty()
+        await vm.waitForAutoSave()
+        let invalid = vm.lastError
+        XCTAssertNotNil(invalid)
+
+        await vm.startANETuning(client: client)
+
+        XCTAssertEqual(vm.lastError, invalid)
+    }
+
     func testK2AnePresetsKeepOneThirdAndExistingValues() {
         let vm = ModelSettingsScreenVM()
         vm.model = makeModel(id: "mova", configModelType: "k2_horizon")
