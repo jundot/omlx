@@ -6710,21 +6710,6 @@ def _tool_call_failure(
     return _openai_error_body(message, 500, code=code)
 
 
-def _finish_stream_thinking(
-    parser: ThinkingParser,
-    thinking_filter: ToolCallStreamFilter | None,
-    output: GenerationOutput | None,
-) -> tuple[str, str]:
-    return parser.finish(
-        truncated=output is not None and output.finish_reason == "length",
-        has_tool_calls=bool(output and output.tool_calls)
-        or bool(
-            thinking_filter
-            and (thinking_filter.envelope_open or thinking_filter.call_markup_seen)
-        ),
-    )
-
-
 def _take_recoverable_withheld_text(
     tool_filter: ToolCallStreamFilter | None,
     thinking_filter: ToolCallStreamFilter | None,
@@ -6733,8 +6718,18 @@ def _take_recoverable_withheld_text(
     streamed_tool_calls: list | None = None,
     finish_reason: str | None = None,
 ) -> tuple[str, str, bool]:
+    """Drain withheld envelope text and return (thinking, content, payload).
+
+    A marker quoted in prose fails parsing as "incomplete" like a truncated
+    call. Recover the text only when no call was produced, every error is
+    "incomplete", and no withheld opener in either channel starts a payload.
+    A content payload is never recovered, even when parse_errors is empty
+    (parsers other than qwen3_coder do not populate parse_errors).
+    ``payload`` reports only the content channel: reasoning may quote an
+    opener without making a call. A length cut keeps its own finish reason.
+    """
     content_payload = bool(tool_filter and tool_filter.recovery_candidate_is_payload())
-    thinking_payload = (
+    is_payload = content_payload or bool(
         thinking_filter and thinking_filter.recovery_candidate_is_payload()
     )
     stopped_in_call = content_payload and finish_reason != "length"
@@ -6745,10 +6740,10 @@ def _take_recoverable_withheld_text(
         or streamed_tool_calls
         or stopped_in_call
         or any(error != "incomplete" for error in parse_errors)
-        or (parse_errors and content_payload)
+        or (parse_errors and is_payload)
     ):
         return "", "", stopped_in_call
-    return "" if thinking_payload else thinking, content, False
+    return thinking, content, False
 
 
 def _finalize_withheld_recovery(
@@ -7223,8 +7218,10 @@ async def stream_chat_completion(
 
     # Flush remaining buffered content from thinking/tool-call parsers
     if stream_content:
-        thinking_delta, content_delta = _finish_stream_thinking(
-            thinking_parser, thinking_filter, last_output
+        thinking_delta, content_delta = thinking_parser.finish(
+            truncated=last_output is not None and last_output.finish_reason == "length",
+            has_tool_calls=bool(last_output and last_output.tool_calls)
+            or (thinking_filter is not None and thinking_filter.call_markup_seen),
         )
         if thinking_delta:
             if thinking_filter:
@@ -7845,8 +7842,10 @@ async def stream_anthropic_messages(
         await _aclose_async_iterator(engine_stream)
 
     # Flush remaining buffered content from thinking parser
-    thinking_delta, content_delta = _finish_stream_thinking(
-        thinking_parser, thinking_filter, last_output
+    thinking_delta, content_delta = thinking_parser.finish(
+        truncated=last_output is not None and last_output.finish_reason == "length",
+        has_tool_calls=bool(last_output and last_output.tool_calls)
+        or (thinking_filter is not None and thinking_filter.call_markup_seen),
     )
     if thinking_delta:
         if thinking_filter:
@@ -9861,8 +9860,10 @@ async def stream_responses_api(
 
     # Flush remaining content from parsers
     if stream_content:
-        thinking_delta, content_delta = _finish_stream_thinking(
-            thinking_parser, thinking_filter, last_output
+        thinking_delta, content_delta = thinking_parser.finish(
+            truncated=last_output is not None and last_output.finish_reason == "length",
+            has_tool_calls=bool(last_output and last_output.tool_calls)
+            or (thinking_filter is not None and thinking_filter.call_markup_seen),
         )
         if thinking_delta:
             if thinking_filter:

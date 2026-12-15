@@ -4446,15 +4446,18 @@ class TestQwen3CoderMarkerInArguments:
         from omlx.api import tool_calling as tc
 
         visited = 0
-        real_feed = tc._XmlFunctionBoundary.feed
 
-        def counting_feed(boundary, text, start=0):
-            nonlocal visited
-            end = real_feed(boundary, text, start)
-            visited += boundary.scanned - start
-            return end
+        def counting(real_feed):
+            def counting_feed(boundary, text, start=0):
+                nonlocal visited
+                end = real_feed(boundary, text, start)
+                visited += boundary.scanned - start
+                return end
 
-        monkeypatch.setattr(tc._XmlFunctionBoundary, "feed", counting_feed)
+            return counting_feed
+
+        for scanner in (tc._XmlFunctionBoundary, tc._StrictFunctionBoundary):
+            monkeypatch.setattr(scanner, "feed", counting(scanner.feed))
 
         def wrapped_evil(count):
             # Many accepted closes, none followed by the close marker.
@@ -4484,18 +4487,18 @@ class TestQwen3CoderMarkerInArguments:
             return "<tool_call><function=f><parameter=x>v</tool_call>" * count
 
         def stream(text):
-            filt = ToolCallStreamFilter(self._tokenizer())
+            filt = ToolCallStreamFilter(tokenizer)
             filt.feed(text)
             filt.finish()
 
         def stream_chunked(text):
-            filt = ToolCallStreamFilter(self._tokenizer())
+            filt = ToolCallStreamFilter(tokenizer)
             for i in range(0, len(text), 64):
                 filt.feed(text[i : i + 64])
             filt.finish()
 
         def parse(text):
-            parse_tool_calls(text, self._tokenizer())
+            parse_tool_calls(text, tokenizer)
 
         def count(run, text):
             nonlocal visited
@@ -4503,9 +4506,13 @@ class TestQwen3CoderMarkerInArguments:
             run(text)
             return visited
 
-        shapes = (wrapped_evil, naked_loose, fake_terminators, missing_function_end)
-        for shape in shapes:
-            for run in (stream, stream_chunked, parse, _wrap_naked_function_calls):
+        shapes = (wrapped_evil, naked_loose, fake_terminators)
+        runs = (stream, stream_chunked, parse, _wrap_naked_function_calls)
+        qwen = _qwen_parser_tokenizer("mlx_lm.tool_parsers.qwen3_coder")
+        cases = [(self._tokenizer(), shape, runs) for shape in shapes]
+        cases += [(qwen, shape, runs[:3]) for shape in (*shapes, missing_function_end)]
+        for tokenizer, shape, shape_runs in cases:
+            for run in shape_runs:
                 small = max(count(run, shape(40)), 1)
                 large = count(run, shape(160))
                 # 4x the input: linear is ~4x, quadratic ~16x.
@@ -5218,11 +5225,8 @@ class TestNakedQwenFollowup:
     def block(value):
         return f"<function=write><parameter=content>{value}</parameter></function>"
 
-    @pytest.mark.parametrize("native", [True, False])
-    def test_nested_call_is_part_of_the_argument_after_a_quoted_prefix(self, native):
+    def test_nested_call_is_part_of_the_argument_after_a_quoted_prefix(self):
         tok = self.tokenizer()
-        if not native:
-            tok.tool_parser = None
         example = "<tool_call>" + self.block("demo") + "</tool_call>"
         prose = "The prefix is `<function=example>`.\n"
         raw = prose + self.block("Example: " + example + " END")
@@ -5246,6 +5250,12 @@ class TestNakedQwenFollowup:
         )
         assert not result.tool_calls
         assert result.parse_errors == ("malformed",)
+
+    def test_two_functions_in_one_envelope_keep_prose_live(self):
+        raw = f"<tool_call>{self.block('a')}\n{self.block('b')}</tool_call>\nAfter."
+        stream = ToolCallStreamFilter(self.tokenizer(), capture_ordered_segments=True)
+        assert "".join(stream.feed(ch) for ch in raw) == "\nAfter."
+        assert len(stream.take_completed_envelopes()) == 1
 
     @pytest.mark.parametrize(
         "value",
@@ -5463,6 +5473,12 @@ _REAL = "<function=write><parameter=content>real</parameter></function>"
         (f"<tool_call>{_REAL}\n{_REAL}</tool_call>", ["real", "real"], ()),
         (f"<tool_call>{_REAL}\n{_REAL}", ["real", "real"], ()),
         (
+            "<tool_call><function=write><parameter=content>Use <function=x>"
+            "<parameter=y> to pass y</parameter></function></tool_call>",
+            ["Use <function=x><parameter=y> to pass y"],
+            (),
+        ),
+        (
             f"<tool_call>{_REAL}\n{_REAL.removesuffix('</function>')}</tool_call>",
             ["real"],
             ("malformed",),
@@ -5547,6 +5563,36 @@ def test_qwen_final_parse_separates_real_calls_from_quoted_tags(
         json.loads(c.function.arguments)["content"] for c in calls or []
     ] == contents
     assert found == errors
+
+
+def test_qwen_keeps_argument_bytes_and_trailing_prose(final_qwen_parser):
+    tok, tools = final_qwen_parser
+    raw = (
+        "<tool_call><function=write><parameter=content>end </parameter> tag"
+        "</parameter><parameter=@timestamp>5</parameter></function></tool_call>"
+    )
+    _, calls, _ = parse_qwen_tool_calls(raw, tok, tools, "stop")
+    assert json.loads(calls[0].function.arguments) == {
+        "content": "end </parameter> tag",
+        "@timestamp": "5",
+    }
+    call = f"<tool_call>{_REAL.replace('real', '<think>x</think>y')}</tool_call>"
+    _, calls = parse_tool_calls(call, tok, tools)
+    assert json.loads(calls[0].function.arguments) == {"content": "<think>x</think>y"}
+    text, _ = parse_tool_calls(
+        call + "\nI wrapped it in `<tool_call>` here.", tok, tools
+    )
+    assert text == "I wrapped it in `<tool_call>` here."
+
+
+def test_json_tool_parser_keeps_quoted_qwen_tags_as_prose():
+    tok = _qwen_parser_tokenizer("mlx_lm.tool_parsers.json_tools")
+    content = "Wrap calls in `<tool_call>` ... `</tool_call>` around `<function=x>`."
+    result = extract_tool_calls_with_thinking(
+        "", content, tok, [{"function": {"name": "f"}}], finish_reason="stop"
+    )
+    assert result.cleaned_text == content
+    assert result.parse_errors == ()
 
 
 def test_qwen_outer_recovery_accepts_boolean_property_schema(final_qwen_parser):

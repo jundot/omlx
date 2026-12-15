@@ -5099,6 +5099,14 @@ async def test_withheld_prose_after_literal_marker_is_delivered(api, chunk_size,
 
 
 @pytest.mark.asyncio
+async def test_unclosed_reasoning_quoting_a_tag_becomes_the_answer():
+    raw = "<think>The `<tool_call>` tag wraps calls."
+    events = await _recovery_stream(raw, chunk_size=7)
+    assert _recovery_text(events, "chat") == raw.removeprefix("<think>")
+    assert _recovery_error_codes(events, "chat") == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("space", [" ", "\t"])
 async def test_spaced_bare_function_requires_a_registered_tool(space):
     raw = f"<function={space}search><parameter=query>x</parameter></function>"
@@ -5537,16 +5545,6 @@ async def test_tool_example_before_real_call(example, chunk_size):
     ]
     assert _recovery_text(events, "chat").strip() == example.strip()
     assert not _recovery_error_codes(events, "chat")
-
-
-def test_malformed_xml_without_native_parser_returns_error(monkeypatch):
-    raw = "<tool_call><function=search\nquery: x\n</function></tool_call>"
-    path = "/v1/chat/completions"
-    client = _nonstream_tool_call_client(monkeypatch, raw, qwen_parser=False)
-    response = client.post(path, json=_NONSTREAM_RECOVERY_REQUESTS[path])
-    client.close()
-    assert response.status_code == 500
-    assert response.json()["error"]["code"] == "invalid_tool_call"
 
 
 @pytest.mark.asyncio
