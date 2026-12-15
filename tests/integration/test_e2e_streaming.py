@@ -4727,6 +4727,7 @@ async def _recovery_stream(
     *,
     tools=None,
     qwen_parser=True,
+    markers=("<tool_call>", "</tool_call>"),
 ):
     from omlx.api.anthropic_models import MessagesRequest
     from omlx.api.openai_models import ChatCompletionRequest
@@ -4740,8 +4741,7 @@ async def _recovery_stream(
     engine = MockBaseEngine()
     engine._supports_early_tool_call_streaming = True
     engine.tokenizer.has_tool_calling = True
-    engine.tokenizer.tool_call_start = "<tool_call>"
-    engine.tokenizer.tool_call_end = "</tool_call>"
+    engine.tokenizer.tool_call_start, engine.tokenizer.tool_call_end = markers
     if qwen_parser:
         from mlx_lm.tool_parsers.qwen3_coder import parse_tool_call
 
@@ -5084,11 +5084,68 @@ def _recovery_error_codes(events, api):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
 @pytest.mark.parametrize("chunk_size", [1, 4096])
-async def test_withheld_prose_after_literal_marker_is_delivered(api, chunk_size):
-    events = await _recovery_stream(_RECOVERY_PROSE, api, chunk_size=chunk_size)
+@pytest.mark.parametrize(
+    "raw",
+    [
+        _RECOVERY_PROSE,
+        "The marker is <tool_call>",
+        "<tool_call> is generic. The marker is <tool_call>",
+        "The tag <tool_call> is generic. Write <tool_call> write to call it. END",
+    ],
+)
+async def test_withheld_prose_after_literal_marker_is_delivered(api, chunk_size, raw):
+    events = await _recovery_stream(raw, api, chunk_size=chunk_size)
 
     assert _recovery_error_codes(events, api) == []
-    assert _recovery_text(events, api) == _RECOVERY_PROSE
+    assert _recovery_text(events, api) == raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("space", [" ", "\t"])
+async def test_spaced_bare_function_requires_a_registered_tool(space):
+    raw = f"<function={space}search><parameter=query>x</parameter></function>"
+    events = await _recovery_stream(raw, chunk_size=1)
+    assert not _recovery_calls(events, "chat")
+    assert _recovery_error_codes(events, "chat") == ["invalid_tool_call"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
+@pytest.mark.parametrize("close", ["", "</tool_call>"])
+async def test_qwen_invoke_recovery_preserves_quoted_examples(api, close):
+    example = '<invoke name="write"><parameter name="content">demo</parameter></invoke>'
+    content = f"    {example}\n{example} END"
+    raw = (
+        '<tool_call>function_calls><invoke name="write">'
+        f'<parameter name="content">{content}</parameter></invoke></function_calls>{close}'
+    )
+    events = await _recovery_stream(raw, api, chunk_size=1)
+    assert _recovery_text(events, api) == ""
+    assert _recovery_error_codes(events, api) == []
+    calls = _recovery_calls(events, api)
+    assert [(c["name"], json.loads(c["arguments"])) for c in calls] == [
+        ("write", {"content": content})
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "start,end,close",
+    [
+        ("<tool_call>", "</tool_call>", "<|/tool_call|>"),
+        ("<|tool_call|>", "<|/tool_call|>", "</|tool_call|>"),
+    ],
+)
+async def test_qwen_pipe_wrapper_preserves_only_prose(start, end, close):
+    prefix = "The prefix is <function= here\n\n"
+    body = "<function=write><parameter=content>hello</parameter></function>"
+    raw = prefix + "<|tool_call|>" + body + close
+    events = await _recovery_stream(raw, chunk_size=1, markers=(start, end))
+    assert _recovery_text(events, "chat") == prefix
+    calls = _recovery_calls(events, "chat")
+    assert [(c["name"], json.loads(c["arguments"])) for c in calls] == [
+        ("write", {"content": "hello"})
+    ]
 
 
 @pytest.mark.asyncio
@@ -5461,6 +5518,41 @@ async def test_qwen_cancel_after_early_call_closes_model_generator():
     closed = []
     await _recovery_stream(_RECOVERY_CALL + "more text", closed=closed, cancel=True)
     assert closed == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunk_size", [1, 4096])
+@pytest.mark.parametrize(
+    "example",
+    [
+        "Use <tool_call>\n<function=example>\nRetry with <tool_call>:\n",
+        "Use <tool_call>\n<function=example\nRetry with <tool_call>:\n",
+        "A literal <function=write> appears here.\n",
+        "Example: `{call}`.\n",
+        "Example: ``\n{call}\n``.\n",
+        "Example:\n```xml\n{call}\n```\n",
+        "Example:\n  ~~~~xml\n~~~\n{call}\n~~~~~\n",
+    ],
+)
+async def test_tool_example_before_real_call(example, chunk_size):
+    example = example.format(call=_RECOVERY_CALL.replace("hello", "demo"))
+    events = await _recovery_stream(example + _RECOVERY_CALL, chunk_size=chunk_size)
+    calls = _recovery_calls(events, "chat")
+    assert [(c["name"], json.loads(c["arguments"])) for c in calls] == [
+        ("write", {"content": "hello"})
+    ]
+    assert _recovery_text(events, "chat").strip() == example.strip()
+    assert not _recovery_error_codes(events, "chat")
+
+
+def test_malformed_xml_without_native_parser_returns_error(monkeypatch):
+    raw = "<tool_call><function=search\nquery: x\n</function></tool_call>"
+    path = "/v1/chat/completions"
+    client = _nonstream_tool_call_client(monkeypatch, raw, qwen_parser=False)
+    response = client.post(path, json=_NONSTREAM_RECOVERY_REQUESTS[path])
+    client.close()
+    assert response.status_code == 500
+    assert response.json()["error"]["code"] == "invalid_tool_call"
 
 
 @pytest.mark.asyncio

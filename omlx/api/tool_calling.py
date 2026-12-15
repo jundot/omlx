@@ -518,8 +518,15 @@ def _json_value_end(text: str, start: int) -> Optional[int]:
     return end
 
 
+_PIPE_CALL_OPEN = "<|tool_call|>"
+_PIPE_CALL_CLOSE = "<|/tool_call|>"
+_PIPE_XML_CLOSE = "</|tool_call|>"
 _XML_FUNCTION_OPEN = "<function="
 _XML_FUNCTION_CLOSE = "</function>"
+_XML_FUNCTION_NAME_RE = re.compile(r"[.-]*\w[\w.:/-]*")
+_XML_FUNCTION_TAG_RE = re.compile(
+    rf"<function=[ \t]*({_XML_FUNCTION_NAME_RE.pattern})>"
+)
 _XML_PARAMETER_OPEN = "<parameter="
 _XML_PARAMETER_CLOSE = "</parameter>"
 # How many loose closes (the right shape at the wrong depth) a one-shot scan
@@ -562,10 +569,15 @@ class _XmlFunctionBoundary:
     ``scanned`` is the index just past the last character examined.
     """
 
-    def __init__(self, loose_lookahead: int | None = None):
+    def __init__(
+        self,
+        loose_lookahead: int | None = None,
+        *,
+        bare_function: bool = False,
+    ):
         self._tail = ""
         self._nonspace_tail = ""
-        self._header = True
+        self._header = "start" if bare_function else "wrapped"
         self._empty = False
         self._candidate = False
         self._depth = 0
@@ -575,34 +587,59 @@ class _XmlFunctionBoundary:
         self.scanned = 0
 
     def feed(self, text: str, start: int = 0) -> int | None:
+        if self._header == "invalid":
+            self.scanned = len(text)
+            return None
         for i in range(start, len(text)):
             ch = text[i]
+            if self._header:
+                if self._header == "wrapped":
+                    if ch == "=":
+                        self._header = "start"
+                    continue
+                if ch == ">" and self._header == "name":
+                    self._header = ""
+                    self._empty = True
+                else:
+                    if ch in " \t" and self._header == "start":
+                        continue
+                    if ch.isalnum() or ch == "_":
+                        self._header = "name"
+                    elif ch in ".-" and self._header != "name":
+                        self._header = "prefix"
+                    elif self._header != "name" or ch not in ".-:/":
+                        break
+                continue
             if ch == "<":
                 self._candidate = self._empty or self._nonspace_tail.endswith(
                     _XML_PARAMETER_CLOSE
                 )
-            if self._header:
-                if ch == ">":
-                    self._header = False
-                    self._empty = True
-            elif not ch.isspace():
-                self._empty = False
+            if self._empty:
+                if not self._tail and ch.isspace():
+                    continue
+                prefix = self._tail + ch
+                if not (
+                    _XML_PARAMETER_OPEN.startswith(prefix)
+                    or _XML_FUNCTION_CLOSE.startswith(prefix)
+                ):
+                    break
+                self._empty = prefix != _XML_PARAMETER_OPEN
             self._tail = (self._tail + ch)[-len(_XML_PARAMETER_CLOSE) :]
             if not ch.isspace():
                 self._nonspace_tail = (self._nonspace_tail + ch)[
                     -len(_XML_PARAMETER_CLOSE) :
                 ]
-            if not self._header:
-                if self._tail.endswith(_XML_PARAMETER_OPEN):
-                    self._depth += 1
-                elif self._tail.endswith(_XML_PARAMETER_CLOSE):
-                    self._depth = max(0, self._depth - 1)
-                elif self._depth == 0 and self._tail.endswith(_XML_FUNCTION_OPEN):
-                    # A second call in the same envelope. Outside every value,
-                    # so re-enter the header: its empty-header close counts.
-                    self._header = True
+            if self._tail.endswith(_XML_PARAMETER_OPEN):
+                self._depth += 1
+            elif self._tail.endswith(_XML_PARAMETER_CLOSE):
+                self._depth = max(0, self._depth - 1)
+            elif self._tail.endswith(_XML_FUNCTION_OPEN) and self._depth == 0:
+                break
             if self._candidate and self._tail.endswith(_XML_FUNCTION_CLOSE):
                 if self._depth == 0:
+                    self._header = "wrapped"
+                    self._tail = ""
+                    self._nonspace_tail = ""
                     self.scanned = i + 1
                     return i + 1
                 if self.loose_end is None:
@@ -612,8 +649,39 @@ class _XmlFunctionBoundary:
                     if self._loose_seen >= self._loose_lookahead:
                         self.scanned = i + 1
                         return None
-        self.scanned = len(text)
+        else:
+            self.scanned = len(text)
+            return None
+        self._header = "invalid"
+        self.scanned = i + 1
         return None
+
+
+_XML_FUNCTION_WITH_PARAMS = re.compile(
+    rf"{_XML_FUNCTION_TAG_RE.pattern}\s*{_XML_PARAMETER_OPEN}"
+)
+
+
+def _nested_functions(text: str, start: int) -> Iterator[tuple[int, int]]:
+    while inner := _XML_FUNCTION_WITH_PARAMS.search(text, start):
+        end = _XmlFunctionBoundary(bare_function=True).feed(
+            text, inner.start() + len(_XML_FUNCTION_OPEN)
+        )
+        if end is None:
+            return
+        yield inner.start(), end
+        start = end
+
+
+def _parameter_ends(text: str) -> dict[int, int]:
+    stack = []
+    ends = {}
+    for tag in re.finditer(r"<parameter(?:=|\s+name\s*=)|</parameter>", text):
+        if tag[0] != _XML_PARAMETER_CLOSE:
+            stack.append(tag.start())
+        elif stack:
+            ends[stack.pop()] = tag.start()
+    return ends
 
 
 def _naked_function_end(text: str, start: int) -> int | None:
@@ -623,48 +691,40 @@ def _naked_function_end(text: str, start: int) -> int | None:
     closes it takes the first loose one, which keeps the looping callers
     linear (see the constant).
     """
-    boundary = _XmlFunctionBoundary(loose_lookahead=_XML_LOOSE_CLOSE_LOOKAHEAD)
+    boundary = _XmlFunctionBoundary(
+        loose_lookahead=_XML_LOOSE_CLOSE_LOOKAHEAD,
+        bare_function=True,
+    )
     end = boundary.feed(text, start)
-    return end if end is not None else boundary.loose_end
-
-
-_QWEN_OPEN_RE = re.compile(r"<tool_call>|<function=[^\s>]+>")
-
-
-def _wrap_naked_function_calls(text: str) -> str | None:
-    """Restore missing wrappers, leaving existing envelopes and prose intact."""
-    parts = []
-    pos = 0
-    recovered = False
-    while match := _QWEN_OPEN_RE.search(text, pos):
-        if match.group() == "<tool_call>":
-            found = _find_marker_span_end(text, match.end(), "</tool_call>")
-            if found is None:
-                break
-            end = found[1]
-            parts.append(text[pos:end])
-        else:
-            end = _naked_function_end(text, match.start() + len(_XML_FUNCTION_OPEN))
-            if end is None:
-                break
-            parts.extend(
-                (
-                    text[pos : match.start()],
-                    "<tool_call>",
-                    text[match.start() : end],
-                    "</tool_call>",
-                )
-            )
-            # Only consume an orphan close immediately after this recovered call.
-            after = _skip_ws(text, end)
-            if text.startswith("</tool_call>", after):
-                end = after + len("</tool_call>")
-            recovered = True
-        pos = end
-    if not recovered:
+    if end is not None or boundary.loose_end is None:
+        return end
+    candidate = text[start : boundary.loose_end]
+    if any(stop == len(candidate) for _, stop in _nested_functions(candidate, 0)):
         return None
-    parts.append(text[pos:])
-    return "".join(parts)
+    return boundary.loose_end
+
+
+_QUOTED_PREFIX = re.compile(r"[\w.-]+`")
+_BROKEN_FUNCTION = re.compile(r"<function=[ \t]*[\w.-][^<>]*(?:>\s*)?</function>")
+_ARGUMENT_SYNTAX = re.compile(r"[{\[]|[\w.-]+[ \t]*[:=]|<(?!function=|tool_call>)")
+_PARTIAL_ARGUMENT = re.compile(
+    r"""["'][\w.-]+(?:["']|$|\n)|[^<>`'"\n]*"""
+    r"(?:[={\[]|(?:>\s*|\n?)<(?:parameter=[\w.-]|arg_key>|parameter |\|im_start\|>)"
+    r"|\n[{\[])"
+)
+
+
+def _wrap_naked_function_calls(text: str, tokenizer: object = None) -> str:
+    body = text
+    if text.startswith(_PIPE_CALL_OPEN) and text.endswith(_PIPE_CALL_CLOSE):
+        body = text[len(_PIPE_CALL_OPEN) : -len(_PIPE_CALL_CLOSE)].strip()
+    if not body.startswith(_XML_FUNCTION_OPEN):
+        return text
+    start = getattr(tokenizer, "tool_call_start", None)
+    end = getattr(tokenizer, "tool_call_end", None)
+    if start and end and _uses_xml_calls(tokenizer):
+        return start + body + end
+    return "<tool_call>" + body + "</tool_call>"
 
 
 def _skip_ws(text: str, idx: int) -> int:
@@ -710,7 +770,7 @@ def _xml_function_payload_end(
     # that never closes a parameter would otherwise scan to the end of the
     # text for each envelope that follows it.
     boundary = _XmlFunctionBoundary(loose_lookahead=_XML_LOOSE_CLOSE_LOOKAHEAD)
-    pos = idx + len(_XML_FUNCTION_OPEN)
+    pos = idx
     while (after := boundary.feed(text, pos)) is not None:
         if text.startswith(end_marker, _skip_ws(text, after)):
             return after
@@ -764,15 +824,52 @@ def _iter_xml_parameters(params_text: str) -> Iterator[Tuple[str, str]]:
     early (#2507).
     """
     pos = 0
-    while True:
-        match = _XML_PARAMETER_OPEN_RE.search(params_text, pos)
-        if not match:
-            return
-        value_end = _xml_element_value_end(
+    nested = _nested_functions(params_text, params_text.find(_XML_PARAMETER_OPEN))
+    inner = next(nested, None)
+    while match := _XML_PARAMETER_OPEN_RE.search(params_text, pos):
+        end = _xml_element_value_end(
             params_text, match.end(), _XML_PARAMETER_CLOSE, _XML_PARAMETER_OPEN
         )
-        yield match.group(1), params_text[match.end() : value_end].strip()
-        pos = value_end + len(_XML_PARAMETER_CLOSE)
+        while inner and inner[0] < end:
+            if inner[1] > end:
+                end = _xml_element_value_end(
+                    params_text, inner[1], _XML_PARAMETER_CLOSE, _XML_PARAMETER_OPEN
+                )
+            inner = next(nested, None)
+        yield match.group(1), params_text[match.end() : end]
+        pos = end + len(_XML_PARAMETER_CLOSE)
+
+
+def _native_arguments(
+    tokenizer: object, body: str, arguments: object, name: str, tools: Optional[List]
+) -> object:
+    if not _uses_xml_calls(tokenizer) or not isinstance(arguments, dict):
+        return arguments
+    params = dict(_iter_xml_parameters(body.rstrip().removesuffix(_XML_FUNCTION_CLOSE)))
+    embedded = {
+        key: value.removeprefix("\n").removesuffix("\n")
+        for key, value in params.items()
+        if _XML_PARAMETER_CLOSE in value
+    }
+    if embedded:
+        arguments = {k: v for k, v in arguments.items() if k in params} | embedded
+    props = _tool_param_properties(name, tools)
+    for key, val in params.items():
+        spec = props.get(key)
+        if not isinstance(spec, dict):
+            continue
+        value = arguments.get(key)
+        raw_type = spec["type"] if "type" in spec else _union_keyword_types(spec)
+        if (
+            (
+                isinstance(raw_type, list)
+                and _matches_union_type(value, raw_type) is False
+            )
+            or ("type" not in spec and isinstance(value, str))
+            or (_is_container_type(spec.get("type")) and isinstance(value, str))
+        ):
+            arguments[key] = _coerce_param_value(val.strip(), key, props, name)
+    return arguments
 
 
 _ATTR_FUNCTION_OPEN_RE = re.compile(r'<(function)\s+name="([^"]+)"\s*>')
@@ -957,7 +1054,11 @@ def _strip_marker_spans(text: str, start_marker: str, end_marker: str) -> str:
 
 
 def _parse_xml_tool_calls(
-    text: str, tools: Optional[List] = None
+    text: str,
+    tools: Optional[List] = None,
+    *,
+    start_marker: str = "<tool_call>",
+    end_marker: str = "</tool_call>",
 ) -> Tuple[str, Optional[List[ToolCall]]]:
     """
     Fallback parser for XML-based tool call formats.
@@ -975,7 +1076,7 @@ def _parse_xml_tool_calls(
         Tuple of (cleaned_text, tool_calls or None)
     """
     tool_calls = []
-    matches = _marker_payloads(text, "<tool_call>", "</tool_call>")
+    matches = _marker_payloads(text, start_marker, end_marker)
 
     for match in matches:
         content = match.strip()
@@ -997,7 +1098,7 @@ def _parse_xml_tool_calls(
         # copy inside a parameter value must not end it early (#2507).
         # Preserve existing names while accepting hyphens and dots; this parser
         # does not impose an ASCII-only first-character restriction.
-        func_open = re.match(r"<function=([\w.-]+)>", content)
+        func_open = _XML_FUNCTION_TAG_RE.match(content)
         func_close = content.rfind(_XML_FUNCTION_CLOSE)
         if func_open and func_close >= func_open.end():
             func_name = func_open.group(1)
@@ -1007,7 +1108,7 @@ def _parse_xml_tool_calls(
             props = _tool_param_properties(func_name, tools)
             arguments = {}
             for key, val in _iter_xml_parameters(params_text):
-                arguments[key] = _coerce_param_value(val, key, props, func_name)
+                arguments[key] = _coerce_param_value(val.strip(), key, props, func_name)
             _built = _build_tool_call(func_name, arguments)
             if _built is not None:
                 tool_calls.append(_built)
@@ -1063,7 +1164,7 @@ def _parse_xml_tool_calls(
         return text, None
 
     # Remove tool call tags from text
-    cleaned = _strip_marker_spans(text, "<tool_call>", "</tool_call>").strip()
+    cleaned = _strip_marker_spans(text, start_marker, end_marker).strip()
     return cleaned, tool_calls
 
 
@@ -2032,6 +2133,8 @@ def parse_tool_calls(
     tokenizer: Any,
     tools: Optional[List] = None,
     parse_errors: Optional[List[str]] = None,
+    *,
+    from_thinking: bool = False,
 ) -> Tuple[str, Optional[List[ToolCall]]]:
     """
     Parse tool calls from model output.
@@ -2052,6 +2155,7 @@ def parse_tool_calls(
         tools: Tool definitions for type conversion (optional)
         parse_errors: Collects "malformed" when the native parser yields no
             call from a span that calls a declared tool (optional)
+        from_thinking: Only promote ordinary calls from the reasoning channel.
 
     Returns:
         Tuple of (cleaned_text, tool_calls or None)
@@ -2065,12 +2169,28 @@ def parse_tool_calls(
         ).strip()
         return cleaned_text, tool_calls or None
 
-    cleaned_text, tool_calls = _parse_tool_calls_impl(
-        text, tokenizer, tools, parse_errors
-    )
+    if _needs_xml_scan(text, tokenizer):
+        text = _answer_text(text, tokenizer)
+        cleaned_text, tool_calls, errors = _parse_xml_calls(
+            text, tokenizer, tools, from_thinking=from_thinking
+        )
+        if "malformed" in errors and parse_errors is not None:
+            parse_errors.append("malformed")
+        if not tool_calls and "incomplete" in errors:
+            return text, None
+    else:
+        cleaned_text, tool_calls = _parse_tool_calls_impl(
+            text, tokenizer, tools, parse_errors
+        )
     if tool_calls and getattr(tokenizer, "tool_call_start", None) != "<｜DSML｜ calls>":
         _remap_tool_call_names(tool_calls, tools)
     return cleaned_text, tool_calls
+
+
+def _answer_text(text: str, tokenizer: object) -> str:
+    if leading_thinking_only(tokenizer):
+        return extract_thinking(text, leading_only=True)[1].strip()
+    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
 
 
 def _parse_tool_calls_impl(
@@ -2080,17 +2200,7 @@ def _parse_tool_calls_impl(
     parse_errors: Optional[List[str]] = None,
 ) -> Tuple[str, Optional[List[ToolCall]]]:
     """parse_tool_calls body, pre-remap. See the public wrapper's docstring."""
-    cleaned_text = text
-
-    # Remove thinking tags if present (reasoning models)
-    if leading_thinking_only(tokenizer):
-        # Only a leading block is thinking; later tags are answer text.
-        cleaned_text = extract_thinking(cleaned_text, leading_only=True)[1].strip()
-    else:
-        cleaned_text = re.sub(
-            r"<think>.*?</think>", "", cleaned_text, flags=re.DOTALL
-        ).strip()
-
+    cleaned_text = _answer_text(text, tokenizer)
     bare_invoke = is_mimo_tool_template(getattr(tokenizer, "chat_template", None))
     attr_open_re = _ATTR_ELEMENT_OPEN_RE if bare_invoke else _ATTR_FUNCTION_OPEN_RE
     if tools and attr_open_re.search(cleaned_text):
@@ -2117,11 +2227,6 @@ def _parse_tool_calls_impl(
             tail, calls = _parse_tool_calls_impl(remainder, tokenizer, tools)
             prose.append(remainder[: len(remainder) - len(remainder.lstrip())] + tail)
             return "".join(prose).strip(), attr_calls + (calls or [])
-
-    # Recover missing outer wrappers through the same schema-aware XML path.
-    normalized = _wrap_naked_function_calls(cleaned_text)
-    if normalized is not None:
-        return _parse_xml_tool_calls(normalized, tools)
 
     # Try mlx-lm's native tool parser first
     if getattr(tokenizer, "has_tool_calling", False):
@@ -2155,45 +2260,9 @@ def _parse_tool_calls_impl(
                     items = parsed if isinstance(parsed, list) else [parsed]
                     for p in items:
                         name = p.get("name", "")
-                        arguments = p.get("arguments", {})
-                        if (
-                            getattr(tool_parser, "__module__", None)
-                            in (
-                                "mlx_lm.tool_parsers.qwen3_coder",
-                                "mlx_vlm.tools.parsers.qwen3_coder",
-                            )
-                            and isinstance(arguments, dict)
-                        ):
-                            props = _tool_param_properties(name, tools)
-                            # Use XML values to avoid decoding parsed strings twice.
-                            for key, val in _iter_xml_parameters(match):
-                                spec = props.get(key)
-                                if not isinstance(spec, dict):
-                                    continue
-                                value = arguments.get(key)
-                                raw_type = (
-                                    spec["type"]
-                                    if "type" in spec
-                                    else _union_keyword_types(spec)
-                                )
-                                union_mismatch = (
-                                    isinstance(raw_type, list)
-                                    and _matches_union_type(value, raw_type) is False
-                                )
-                                untyped_string = "type" not in spec and isinstance(
-                                    value, str
-                                )
-                                container_mismatch = _is_container_type(
-                                    spec.get("type")
-                                ) and isinstance(value, str)
-                                if (
-                                    union_mismatch
-                                    or untyped_string
-                                    or container_mismatch
-                                ):
-                                    arguments[key] = _coerce_param_value(
-                                        val, key, props, name
-                                    )
+                        arguments = _native_arguments(
+                            tokenizer, match, p.get("arguments", {}), name, tools
+                        )
                         _built = _build_tool_call(name, arguments)
                         if _built is not None:
                             tool_calls.append(_built)
@@ -2285,7 +2354,23 @@ def _parse_tool_calls_impl(
             ):
                 parse_errors.append("malformed")
 
-    # Fallback: parse XML <tool_call> tags (GLM, Qwen, generic formats)
+    if (
+        getattr(tokenizer, "has_tool_calling", False)
+        and getattr(tokenizer, "tool_parser", None) is None
+    ):
+        _fb_start = getattr(tokenizer, "tool_call_start", None)
+        _fb_end = getattr(tokenizer, "tool_call_end", None)
+        if (
+            _fb_start
+            and _fb_start != "<tool_call>"
+            and _fb_end
+            and _fb_start in cleaned_text
+        ):
+            fb_result = _parse_xml_tool_calls(
+                cleaned_text, tools, start_marker=_fb_start, end_marker=_fb_end
+            )
+            if fb_result[1] is not None:
+                return fb_result
     if "<tool_call>" in cleaned_text:
         return _parse_xml_tool_calls(cleaned_text, tools)
 
@@ -2370,6 +2455,10 @@ def sanitize_tool_call_markup(
     )
     cleaned = stream_filter.feed(text)
     cleaned += stream_filter.finish()
+    if not stream_filter.recovery_candidate_is_payload():
+        literal = stream_filter.take_recovery_candidate()
+        if literal.startswith(_XML_FUNCTION_OPEN) and "\n" not in literal.strip():
+            cleaned += literal
     return cleaned.strip()
 
 
@@ -2396,121 +2485,162 @@ def _opens_call(payload: str, tools: Optional[List]) -> bool:
 def parse_qwen_tool_calls(
     text: str, tokenizer: Any, tools: list, finish_reason: str
 ) -> tuple[str, list[ToolCall] | None, tuple[str, ...]]:
-    """Recover only complete functions missing their outer close at normal EOF.
+    """Parse complete Qwen calls and recover a missing outer close at normal EOF."""
+    if not _needs_xml_scan(text, tokenizer, final=True):
+        cleaned, calls = _parse_tool_calls_impl(text, tokenizer, tools)
+        if calls:
+            _remap_tool_call_names(calls, tools)
+        return cleaned, calls, ()
+    return _parse_xml_calls(text, tokenizer, tools, finish_reason)
 
-    Report failed envelopes while preserving successfully parsed siblings.
-    Never close a parameter value or infer missing argument bytes.
-    """
-    calls, prose, errors = [], [], []
-    pos = 0
-    while match := _QWEN_OPEN_RE.search(text, pos):
-        start = match.start()
-        prose.append(text[pos:start])
-        paired = match.group() == "<tool_call>"
-        found = (
-            _find_marker_span_end(text, match.end(), "</tool_call>") if paired else None
+
+def _needs_xml_scan(text: str, tokenizer: object, *, final: bool = False) -> bool:
+    marker = getattr(tokenizer, "tool_call_start", None)
+    if _XML_FUNCTION_OPEN in text:
+        if not marker or marker == "<tool_call>" or _uses_xml_calls(tokenizer):
+            return True
+        start = text.find(marker)
+        return start < 0 or text.startswith(
+            ("{", _XML_FUNCTION_OPEN), _skip_ws(text, start + len(marker))
         )
-        recovered = False
-        function_start = _skip_ws(text, match.end()) if paired else start
-        function_end = None
-        if text.startswith(_XML_FUNCTION_OPEN, function_start):
-            scan_end = found[0] if found else len(text)
-            relative_end = _naked_function_end(
-                text[function_start:scan_end], len(_XML_FUNCTION_OPEN)
-            )
-            if relative_end is not None:
-                function_end = function_start + relative_end
-                if (
-                    paired
-                    and found is not None
-                    and function_end < found[0]
-                    and _QWEN_OPEN_RE.search(text[function_end : found[0]])
-                ):
-                    # The outer close belongs to a later call. Split here so
-                    # the first call is not merged into the second.
-                    found = None
-            elif (
-                paired
-                and found
-                and finish_reason == "stop"
-                and _QWEN_OPEN_RE.search(text, function_start + len(_XML_FUNCTION_OPEN))
-                is None
-            ):
-                # A literal close tag can hide the last function's missing outer close.
-                # Do not scan through a later call to recover it.
-                relative_end = _naked_function_end(
-                    text[function_start:], len(_XML_FUNCTION_OPEN)
-                )
-                if relative_end is not None:
-                    candidate_end = function_start + relative_end
-                    if not text[candidate_end:].strip():
-                        function_end = candidate_end
-                        found = None
-        if paired and found is not None:
-            end = found[1]
-            envelope = text[start:end]
-        else:
-            end = function_end
-            if end is None or (
-                paired
-                and (
-                    finish_reason != "stop"
-                    or (
-                        bool(text[end:].strip())
-                        and _QWEN_OPEN_RE.match(text[end:].lstrip()) is None
-                    )
-                )
-            ):
-                errors.append("incomplete")
-                pos = len(text)
-                break
-            envelope = "<tool_call>" + text[function_start:end] + "</tool_call>"
-            recovered = paired
-        if (
-            paired
-            and found
-            and text.startswith(_XML_FUNCTION_OPEN, function_start)
-            and (function_end is None or function_end > found[0])
-        ):
-            parsed = None
-        elif recovered:
-            _, parsed = _parse_xml_tool_calls(envelope, tools)
-        else:
-            _, parsed = parse_tool_calls(envelope, tokenizer, tools)
-        if recovered and parsed:
-            # Recovery requires a declared tool and complete, schema-valid arguments.
-            schemas = {
-                t["function"]["name"]: t["function"].get("parameters", {})
-                for t in tools
-                if isinstance(t, dict) and "function" in t
-            }
-            for call in parsed:
-                if call.function.name not in schemas:
-                    parsed = None
-                    break
-                try:
-                    schema = schemas[call.function.name]
-                    properties = schema.get("properties", {})
-                    for key, value in _iter_xml_parameters(text[function_start:end]):
-                        if properties.get(key, {}).get("type") in ("object", "array"):
-                            json.loads(value)
-                    validate(json.loads(call.function.arguments), schema)
-                except (SchemaError, ValidationError, ValueError, RecursionError):
-                    parsed = None
-                    break
-        if not parsed:
-            errors.append("malformed")
-        calls.extend(parsed or [])
-        pos = end
-        if not paired:
-            after = _skip_ws(text, pos)
-            if text.startswith("</tool_call>", after):
-                pos = after + len("</tool_call>")
-    prose.append(text[pos:])
-    if pos == 0:
-        cleaned, parsed = parse_tool_calls(text, tokenizer, tools)
-        return cleaned, parsed, ()
-    return "".join(prose).strip(), calls or None, tuple(errors)
+    if _has_tool_call_pair(tokenizer) and _QWEN_DRIFT.search(text):
+        return True
+    if not _uses_xml_calls(tokenizer):
+        return False
+    has_code = "`" in text or "~~~" in text
+    if has_code and ("[Tool call:" in text or "[Calling tool:" in text):
+        return True
+    return (final or has_code) and (
+        "<tool_call>" in text or bool(marker and marker in text)
+    )
+
+
+def _has_tool_call_pair(tokenizer: object) -> bool:
+    return (
+        getattr(tokenizer, "tool_call_start", None) == "<tool_call>"
+        and getattr(tokenizer, "tool_call_end", None) == "</tool_call>"
+        and getattr(tokenizer, "tool_parser", None) is not None
+    )
+
+
+def _uses_xml_calls(tokenizer: object) -> bool:
+    parser = getattr(tokenizer, "tool_parser", None)
+    return parser is None or getattr(parser, "__module__", None) in (
+        "mlx_lm.tool_parsers.qwen3_coder",
+        "mlx_vlm.tools.parsers.qwen3_coder",
+    )
+
+
+_QWEN_DRIFT = re.compile(
+    rf"<tool_call>\s*(?:function_calls>|function=({_XML_FUNCTION_NAME_RE.pattern})>"
+    rf"|<function=({_XML_FUNCTION_NAME_RE.pattern})\r?\n\s*</parameter>)"
+)
+_INVOKE_OPEN = re.compile(r"""<invoke\s+name\s*=\s*(["'])([\w.:/-]+)\1\s*>""")
+_RECOVERY_PARAM = re.compile(
+    r"""<parameter(?:=([\w.-]+)|\s+name\s*=\s*(["'])([\w.-]+)\2\s*)>"""
+)
+
+
+@dataclass
+class _QwenDrift:
+    end: int
+    calls: list[tuple[str, dict[str, str]]]
+
+
+def _read_qwen_drift(
+    text: str, header: re.Match[str], ends: dict[int, int]
+) -> _QwenDrift | None:
+    function = header[1] or header[2]
+    close = _XML_FUNCTION_CLOSE if function else "</invoke>"
+    pos = _skip_ws(text, header.end())
+    calls = []
+    while True:
+        name = function
+        if not function:
+            invoke = _INVOKE_OPEN.match(text, pos)
+            if not invoke:
+                return None
+            name = invoke[2]
+            pos = _skip_ws(text, invoke.end())
+        params = {}
+        while param := _RECOVERY_PARAM.match(text, pos):
+            key = param[1] or param[3]
+            end = ends.get(param.start())
+            if end is None or key in params:
+                return None
+            value = text[param.end() : end]
+            params[key] = value.removeprefix("\n").removesuffix("\n")
+            pos = _skip_ws(text, end + len(_XML_PARAMETER_CLOSE))
+        if not text.startswith(close, pos):
+            return None
+        calls.append((name, params))
+        pos = _skip_ws(text, pos + len(close))
+        if function or not text.startswith("<invoke", pos):
+            break
+    if not function and text.startswith("</function_calls>", pos):
+        pos = _skip_ws(text, pos + len("</function_calls>"))
+    if text.startswith("</tool_call>", pos):
+        return _QwenDrift(pos + len("</tool_call>"), calls)
+    if pos == len(text) or text.startswith("<tool_call>", pos):
+        return _QwenDrift(pos, calls)
+    return None
+
+
+def _tool_schemas(tools: list) -> dict[str, dict]:
+    return {
+        t["function"]["name"]: t["function"].get("parameters", {})
+        for t in tools
+        if isinstance(t, dict) and "function" in t
+    }
+
+
+def _validated_drift_calls(
+    drift: _QwenDrift, tools: list | None
+) -> list[ToolCall] | None:
+    schemas = _tool_schemas(tools or [])
+    result = []
+    for name, params in drift.calls:
+        if tools is not None and name not in schemas:
+            return None
+        schema = schemas.get(name, {})
+        props = schema.get("properties", {})
+        args = {}
+        try:
+            for key, value in params.items():
+                spec = props.get(key)
+                kind = spec.get("type") if isinstance(spec, dict) else None
+                if kind in ("object", "array"):
+                    args[key] = json.loads(value)
+                elif kind == "string":
+                    args[key] = value
+                else:
+                    args[key] = _coerce_param_value(value, key, props, name)
+            validate(args, schema)
+        except (SchemaError, ValidationError, ValueError, RecursionError):
+            return None
+        call = _build_tool_call(name, args)
+        if call is None:
+            return None
+        result.append(call)
+    return result
+
+
+def _recover_outer_close(body: str, tools: list) -> list[ToolCall] | None:
+    _, parsed = _parse_xml_tool_calls("<tool_call>" + body + "</tool_call>", tools)
+    schemas = _tool_schemas(tools)
+    for call in parsed or ():
+        if call.function.name not in schemas:
+            return None
+        try:
+            schema = schemas[call.function.name]
+            properties = schema.get("properties", {})
+            for key, value in _iter_xml_parameters(body):
+                if properties.get(key, {}).get("type") in ("object", "array"):
+                    json.loads(value)
+            validate(json.loads(call.function.arguments), schema)
+        except (SchemaError, ValidationError, ValueError, RecursionError):
+            return None
+    return parsed
 
 
 def extract_tool_calls_with_thinking(
@@ -2542,10 +2672,10 @@ def extract_tool_calls_with_thinking(
     if (
         finish_reason is not None
         and tools
-        and getattr(parser, "__module__", None)
-        in (
-            "mlx_lm.tool_parsers.qwen3_coder",
-            "mlx_vlm.tools.parsers.qwen3_coder",
+        and _uses_xml_calls(tokenizer)
+        and (
+            parser is not None
+            or (finish_reason == "stop" and _XML_FUNCTION_OPEN in regular_content)
         )
     ):
         cleaned_text, tool_calls, parse_errors = parse_qwen_tool_calls(
@@ -2591,7 +2721,9 @@ def extract_tool_calls_with_thinking(
         and thinking_content
         and getattr(tokenizer, "tool_call_start", None) != "<｜DSML｜ calls>"
     ):
-        _, tool_calls = parse_tool_calls(thinking_content, tokenizer, tools)
+        _, tool_calls = parse_tool_calls(
+            thinking_content, tokenizer, tools, from_thinking=True
+        )
         tool_calls_from_thinking = bool(tool_calls)
 
         # Guard: validate thinking-embedded tool calls.
@@ -2693,6 +2825,69 @@ class ToolCallStreamSegment:
     text: str
 
 
+class _CodeSpan:
+    def __init__(self):
+        self.delimiter = ""
+        self.block = False
+        self._indent = 0
+        self._char = ""
+        self._width = 0
+        self._closing = False
+
+    def advance(self, text: str) -> None:
+        for match in re.finditer(r"`+|~+|[ \t\r]+|\n|[^`~ \t\r\n]+", text):
+            part = match.group()
+            if part[0] != self._char:
+                self._end_run()
+            if part[0] in "`~":
+                self._char = part[0]
+                self._width += len(part)
+            elif part == "\n":
+                if self._closing or (not self.block and self._indent == 0):
+                    self.delimiter = ""
+                    self.block = False
+                self._closing = False
+                self._indent = 0
+            elif not part.isspace():
+                self._closing = False
+                self._indent = 4
+            else:
+                self._indent += len(part.expandtabs())
+
+    def _end_run(self) -> None:
+        if not self._width:
+            return
+        fence = self._indent <= 3 and self._width >= 3
+        run = self._char * self._width
+        self._width = 0
+        self._char = ""
+        self._indent = 4
+        if self.block:
+            self._closing = fence and run.startswith(self.delimiter)
+        elif self.delimiter:
+            if run == self.delimiter:
+                self.delimiter = ""
+        elif fence or run[0] == "`":
+            self.delimiter = run
+            self.block = fence
+
+    def at_marker(self) -> bool:
+        self._end_run()
+        self._closing = False
+        self._indent = 4
+        return bool(self.delimiter)
+
+    def literal_end(self, text: str, pos: int) -> int | None:
+        if not self.at_marker():
+            return None
+        if self.block:
+            return pos
+        delimiter, self.delimiter = self.delimiter, ""
+        close = re.compile(r"(?<!`)" + delimiter + r"(?!`)|\n[ \t\r]*\n")
+        match = close.search(text, pos)
+        return match.end() if match and match.group() == delimiter else None
+
+
 class ToolCallStreamFilter:
     """Streaming filter that suppresses tool-call markup from content deltas.
 
@@ -2720,6 +2915,7 @@ class ToolCallStreamFilter:
             Other filters pay no segment-copying cost.
     """
 
+    _SCAN_CHUNK_SIZE = 4096
     _COMPLETED_ENVELOPE_MAX_COUNT = 16
     _COMPLETED_ENVELOPE_MAX_BYTES = 2 * 1024 * 1024
 
@@ -2747,6 +2943,16 @@ class ToolCallStreamFilter:
             ("<tool_call>", "</tool_call>"),
             (_XML_FUNCTION_OPEN, _XML_FUNCTION_CLOSE),
         ]
+        self._code = _CodeSpan() if _uses_xml_calls(tokenizer) else None
+        self._qwen_drift = _has_tool_call_pair(tokenizer)
+        self._line_has_text = False
+        self._xml_markers = ("<tool_call>",)
+        self._implicit_pipe = self._code is not None and marker != _PIPE_CALL_OPEN
+        if self._implicit_pipe:
+            self._marker_pairs.append((_PIPE_CALL_OPEN, _PIPE_CALL_CLOSE))
+            self._xml_markers += (_PIPE_CALL_OPEN,)
+        if marker and marker_end:
+            self._xml_markers += (marker,)
         self._suppress_after_markers: List[str] = []
         if tools:
             if isinstance(tools, (set, frozenset)):
@@ -2757,6 +2963,16 @@ class ToolCallStreamFilter:
                 self._registered_tool_names = _extract_tool_names(tools)
         else:
             self._registered_tool_names = set()
+        if self._registered_tool_names:
+            alt = "|".join(
+                re.escape(name)
+                for name in sorted(self._registered_tool_names, key=len, reverse=True)
+            )
+            self._registered_tool_at_re: Optional[re.Pattern[str]] = re.compile(
+                rf"\s*[\"']?(?:{alt})(?![\w-])"
+            )
+        else:
+            self._registered_tool_at_re = None
         self._bare_invoke = is_mimo_tool_template(
             getattr(tokenizer, "chat_template", None)
         )
@@ -2791,6 +3007,14 @@ class ToolCallStreamFilter:
         if marker_end and not self._is_xml_close_marker(marker_end):
             self._orphan_close_markers.append(marker_end)
         self._orphan_close_markers = list(dict.fromkeys(self._orphan_close_markers))
+        naked_orphan_closes = ["</tool_call>"]
+        if (
+            marker_end
+            and self._is_xml_close_marker(marker_end)
+            and marker_end not in naked_orphan_closes
+        ):
+            naked_orphan_closes.insert(0, marker_end)
+        self._naked_orphan_closes: Tuple[str, ...] = tuple(naked_orphan_closes)
         self._namespaced_open_re = re.compile(r"<([A-Za-z_][\w.-]*):tool_call>")
         self._bracket_prefixes = ["[Calling tool:", "[Tool call:"]
         self._bracket_call_re = re.compile(
@@ -2860,14 +3084,9 @@ class ToolCallStreamFilter:
         if self._opens_payload_at(tail, 0):
             return True
         start = len(self._opener_at(tail, 0))
-        # A declared tool name is call evidence only in call position, right
-        # after the opener (`<tool_call>write(...`, `<tool_call>name\n<arg_key>`,
-        # MiniCPM5 `<function name="write">`).
-        # Coding-agent tool names are common words (read, write, edit, bash):
-        # anywhere else they are prose, and counting them failed quoted markers.
-        for name in self._registered_tool_names:
-            if re.match(rf"\s*[\"']?{re.escape(name)}(?![\w-])", tail[start:]):
-                return True
+        if start == 0:
+            if ns := self._namespaced_open_re.match(tail, 0):
+                start = len(ns.group(0))
         # One forward cursor per marker keeps marker-heavy tails linear.
         cursors = {
             marker: tail.find(marker, start)
@@ -2879,6 +3098,22 @@ class ToolCallStreamFilter:
             if self._opens_payload_at(tail, index):
                 return True
             cursors[marker] = tail.find(marker, index + len(marker))
+        for ns_match in self._namespaced_open_re.finditer(tail, start):
+            if self._opens_payload_at(
+                tail, ns_match.start(), opener_len=len(ns_match.group(0))
+            ):
+                return True
+        if self._registered_tool_names:
+            attr_re = (
+                _ATTR_ELEMENT_OPEN_RE if self._bare_invoke else _ATTR_FUNCTION_OPEN_RE
+            )
+            for attr_match in attr_re.finditer(tail, start):
+                if attr_match.group(
+                    2
+                ) in self._registered_tool_names and self._opens_payload_at(
+                    tail, attr_match.start(), opener_len=len(attr_match.group())
+                ):
+                    return True
         return False
 
     def take_completed_envelopes(self) -> List[str]:
@@ -2930,9 +3165,16 @@ class ToolCallStreamFilter:
         tail = "".join(self._pending_envelope_parts) + self._buffer
         return self._tail_is_payload(tail)
 
+    def _has_line_prefix(self, text: str) -> bool:
+        _, newline, tail = text.rpartition("\n")
+        return bool(tail.strip()) or (not newline and self._line_has_text)
+
     def _record_content(self, out: List[str], text: str) -> None:
         if not text:
             return
+        if self._code:
+            self._code.advance(text)
+            self._line_has_text = self._has_line_prefix(text)
         out.append(text)
         if self._capture_ordered_segments:
             self._ordered_segments.append(ToolCallStreamSegment("content", text))
@@ -2986,8 +3228,8 @@ class ToolCallStreamFilter:
     # object payloads and ``[{...}]`` array payloads, matching the shapes the
     # non-streaming parser accepts from ``_json_value_end``.
 
-    def _reset_json_scan(self) -> None:
-        self._naked_boundary = _XmlFunctionBoundary()
+    def _reset_json_scan(self, *, bare_function: bool = False) -> None:
+        self._naked_boundary = _XmlFunctionBoundary(bare_function=bare_function)
         self._naked_scan_off = 0
         self._json_state = "undecided"
         self._json_depth = 0
@@ -3158,6 +3400,8 @@ class ToolCallStreamFilter:
         if not marker:
             return -1
 
+        if self._json_state == "withheld":
+            return -1
         if self._pending_start_marker == _XML_FUNCTION_OPEN:
             end = self._naked_boundary.feed(buffer, self._naked_scan_off)
             self._naked_scan_off = len(buffer) if end is None else end
@@ -3202,23 +3446,18 @@ class ToolCallStreamFilter:
         that is followed, after whitespace, by the close marker. Every char is
         fed to the scanner once, so this stays linear on untrusted output.
         """
-        while True:
-            if self._xml_close_off < 0:
-                end = self._naked_boundary.feed(buffer, self._naked_scan_off)
-                if end is None:
-                    self._naked_scan_off = len(buffer)
-                    return -1
-                self._naked_scan_off = end
-                self._xml_close_off = end
-            after = _skip_ws(buffer, self._xml_close_off)
-            if buffer.startswith(marker, after):
-                return after
-            if marker.startswith(buffer[after:]):
-                # Nothing decisive after the close yet.
+        if self._xml_close_off < 0:
+            end = self._naked_boundary.feed(buffer, self._naked_scan_off)
+            if end is None:
+                self._naked_scan_off = len(buffer)
                 return -1
-            # Something else follows, e.g. a second function in the same
-            # envelope, so this close does not end it. Scan on.
-            self._xml_close_off = -1
+            self._naked_scan_off = self._xml_close_off = end
+        after = _skip_ws(buffer, self._xml_close_off)
+        if buffer.startswith(marker, after):
+            return after
+        if not marker.startswith(buffer[after:]):
+            self._json_state = "withheld"
+        return -1
 
     def _find_start_envelope(
         self,
@@ -3563,121 +3802,247 @@ class ToolCallStreamFilter:
             default="",
         )
 
-    def _opens_payload_at(self, text: str, index: int) -> bool:
+    def _function_is_literal(self, text: str, index: int) -> bool:
+        if _BROKEN_FUNCTION.match(text, index):
+            return False
+        start = index + len(_XML_FUNCTION_OPEN)
+        name = _XML_FUNCTION_TAG_RE.match(text, index)
+        if name:
+            pos = _skip_ws(text, name.end())
+            if pos == len(text):
+                return False
+            if text.startswith(self._xml_markers, pos):
+                return True
+            return not _ARGUMENT_SYNTAX.match(text, pos) and not text.startswith(
+                (_XML_FUNCTION_OPEN, "("), pos
+            )
+        pos = _skip_ws(text, start)
+        partial = _XML_FUNCTION_NAME_RE.match(text, pos)
+        if partial:
+            if partial.end() == len(text):
+                return pos > start and text.endswith(".")
+            pos = _skip_ws(text, partial.end())
+        if pos == len(text):
+            return False
+        if text.startswith(self._xml_markers, pos):
+            return True
+        return not _ARGUMENT_SYNTAX.match(text, pos) and not _PARTIAL_ARGUMENT.match(
+            text, pos
+        )
+
+    def _opens_payload_at(
+        self, text: str, index: int, opener_len: int | None = None
+    ) -> bool:
         """Whether the opener at ``index`` starts a call payload, not prose.
 
         A model that quotes a control marker in prose fails parsing the same
         way as a truncated call, so the text after the marker decides.
         """
-        opener = self._opener_at(text, index)
+        opener = "" if opener_len is not None else self._opener_at(text, index)
         if opener == _XML_FUNCTION_OPEN:
+            return not self._function_is_literal(text, index)
+        if self._qwen_drift and _QWEN_DRIFT.match(text, index):
             return True
-        pos = index + len(opener)
-        while pos < len(text) and text[pos].isspace():
-            pos += 1
-        if pos >= len(text) or text[pos] in "<{[":
+        if opener_len is None:
+            if opener:
+                opener_len = len(opener)
+            elif ns := self._namespaced_open_re.match(text, index):
+                opener_len = len(ns.group(0))
+            else:
+                opener_len = 0
+        pos = _skip_ws(text, index + opener_len)
+        if pos == len(text):
+            return opener not in self._xml_markers or not self._has_line_prefix(
+                text[:index]
+            )
+        if text[pos] in "<{[" or text.startswith("call:", pos):
             return True
-        return text.startswith("call:", pos)
+        if self._registered_tool_at_re is None:
+            return False
+        name = self._registered_tool_at_re.match(text, pos)
+        if not name:
+            return False
+        pos = _skip_ws(text, name.end())
+        return (
+            pos == len(text)
+            or text[pos] in "<(=>:\"'"
+            or _ARGUMENT_SYNTAX.match(text, pos) is not None
+        )
+
+    def _after_orphan(self, text: str, end: int) -> int:
+        after = _skip_ws(text, end)
+        for close in self._naked_orphan_closes:
+            if text.startswith(close, after):
+                return after + len(close)
+        return end
+
+    def _resolve_envelope(
+        self, text: str, start: int, pos: int, marker: str, ends: dict[int, int]
+    ) -> tuple[str, int]:
+        naked = text.startswith(_XML_FUNCTION_OPEN, start)
+        body = start if naked else _skip_ws(text, pos)
+        if text.startswith(_XML_FUNCTION_OPEN, body):
+            if not naked and (header := _XML_FUNCTION_WITH_PARAMS.match(text, body)):
+                if header.end() - len(_XML_PARAMETER_OPEN) not in ends:
+                    close = text.find(marker, header.end())
+                    if close >= 0 and text.find(_XML_FUNCTION_CLOSE, body, close) < 0:
+                        return "malformed", close + len(marker)
+            end = _naked_function_end(text, body + len(_XML_FUNCTION_OPEN))
+            if end is not None:
+                if naked:
+                    return "call", end
+                after = _skip_ws(text, end)
+                if text.startswith(marker, after):
+                    return "call", after + len(marker)
+                if marker == _PIPE_CALL_CLOSE and text.startswith(
+                    _PIPE_XML_CLOSE, after
+                ):
+                    return "recover", after + len(_PIPE_XML_CLOSE)
+                if text.startswith(_XML_FUNCTION_OPEN, after):
+                    found = _find_marker_span_end(text, pos, marker)
+                    if found:
+                        return "call", found[1]
+                if after == len(text) or text.startswith(self._xml_markers, after):
+                    return "recover", end
+            broken = _BROKEN_FUNCTION.match(text, body)
+            if broken:
+                after = _skip_ws(text, broken.end())
+                if not naked and text.startswith(marker, after):
+                    after += len(marker)
+                if naked and after == len(text):
+                    return "incomplete", after
+                return "broken", after
+            if self._function_is_literal(text, body):
+                prefix = body + len(_XML_FUNCTION_OPEN)
+                mark = _QUOTED_PREFIX.match(text, prefix)
+                if mark:
+                    prefix = mark.end()
+                return "literal", prefix
+            close = -1 if naked else text.find(marker, body)
+            if close != -1:
+                return "malformed", close + len(marker)
+            return "incomplete", len(text)
+        if self._implicit_pipe and text.startswith(_PIPE_CALL_OPEN, start):
+            return "code", pos
+        if text.startswith("<tool_call>", start) and not self._opens_payload_at(
+            text, start
+        ):
+            next_tag = text.find("<", pos)
+            if next_tag >= 0 and (
+                text.startswith(_XML_FUNCTION_OPEN, next_tag)
+                or text.startswith(self._xml_markers, next_tag)
+            ):
+                return "literal", pos
+        found = _find_marker_span_end(text, pos, marker)
+        if found:
+            return "call", found[1]
+        return "incomplete", len(text)
+
+    def _record_span(
+        self, kind: str, raw: str, drift: _QwenDrift | None = None
+    ) -> None:
+        if kind == "incomplete":
+            logger.warning(
+                "Unclosed tool-call envelope at end of stream; "
+                "withheld %d characters are available for content recovery "
+                "(start_marker=%.80r)",
+                len(raw),
+                self._opener_at(raw, 0),
+            )
+        elif kind == "call" and (
+            self._suppressing_until or raw.startswith(_XML_FUNCTION_OPEN)
+        ):
+            self._record_completed_envelope(raw)
+        elif self._tail_is_payload(raw):
+            self._saw_tool_call_envelope = True
 
     def _unwind_withheld_at_eof(
         self, candidate: str, marker: str, start_marker: str
     ) -> str:
-        """Single pass over text withheld at end of stream, first-marker split.
-
-        ``candidate`` starts with the opening marker of an envelope whose
-        payload scan never confirmed a structural end.  For such malformed
-        payloads there is no reliable way to tell an embedded close marker
-        from the real one, so match the historical (pre-#2507) behaviour:
-        the FIRST close marker ends the envelope, which preserves prose the
-        model resumed afterwards, including any later literal marker text.
-
-        Runs as one forward scan with monotone offsets rather than re-feeding
-        tails through ``feed``: a re-feed loop re-copies the remaining text
-        once per malformed envelope, which is quadratic when output repeats
-        the marker (the superlinear-work-on-model-output trap from
-        #1854/#1905).
-
-        Trailing prose after the last envelope is staged in ``self._buffer``
-        so the caller's end-of-stream tail rules still apply to it.
-        """
-        out: List[str] = []
-        cache: Dict[Any, Any] = {}
-        # The close search must not match inside the opening marker itself.
-        pos = min(len(start_marker), len(candidate))
-        env_start = 0
-        while True:
-            if marker == "__suppress_permanently__":
+        out = []
+        cache = {}
+        cursor = visible = 0
+        held = None
+        ends = _parameter_ends(candidate)
+        entry = (0, len(start_marker), marker)
+        while entry:
+            start, size, close = entry
+            pos = start + size
+            if self._code:
+                prefix = candidate[cursor:start]
+                self._code.advance(prefix)
+                self._line_has_text = self._has_line_prefix(prefix)
+            drift = None
+            literal_end = self._code.literal_end(candidate, pos) if self._code else None
+            if literal_end is not None:
+                kind, end = "code", literal_end
+            elif close == "__suppress_permanently__":
                 self._suppressing = True
-                break
-            # Same span primitive as the non-streaming parser: a valid JSON or
-            # XML payload ends at its structural boundary (so an embedded
-            # close marker cannot cut it, #2507), and a malformed payload
-            # falls back to the historical first close marker.  Keeping the
-            # two paths identical means the content shown at EOF always
-            # matches what the final parse extracts.
-            if marker == _XML_FUNCTION_CLOSE:
-                end = _naked_function_end(candidate, pos)
-                found = None if end is None else (end - len(marker), end)
+                out.append(candidate[visible:start])
+                return "".join(out)
+            elif close is None:
+                kind = "call" if candidate[start] == "[" else "skip"
+                end = pos
+            elif self._qwen_drift and (header := _QWEN_DRIFT.match(candidate, start)):
+                drift = _read_qwen_drift(candidate, header, ends)
+                if drift:
+                    kind = "code" if self._line_has_text else "call"
+                    end = drift.end
+                else:
+                    stop = candidate.find(close, pos)
+                    kind = "incomplete" if stop < 0 else "malformed"
+                    end = len(candidate) if stop < 0 else stop + len(close)
             else:
-                found = _find_marker_span_end(candidate, pos, marker)
-            if found is None:
-                withheld = candidate[env_start:]
-                if withheld:
-                    self._recovery_candidate = withheld
-                    logger.warning(
-                        "Unclosed tool-call envelope at end of stream; "
-                        "withheld %d characters are available for content "
-                        "recovery (start_marker=%.80r)",
-                        len(withheld),
-                        candidate[env_start : env_start + 80],
-                    )
+                kind, end = self._resolve_envelope(candidate, start, pos, close, ends)
+            if kind == "literal" or (
+                kind == "code"
+                and candidate.startswith(_XML_FUNCTION_OPEN, start)
+                and not self._opens_payload_at(candidate, start)
+            ):
+                if held is None:
+                    held = start
+            elif kind == "incomplete":
+                held = start if held is None else held
                 break
-            pos = found[1]
-            if marker == _XML_FUNCTION_CLOSE:
-                # A complete naked call reaches EOF recovery when its value held
-                # an unclosed `<parameter=`, so the depth scan never closed it
-                # live. It is still a complete call: record it as the live path would, and
-                # swallow the orphan wrapper close it may carry, as the live
-                # path does via ``_after_naked_function``.
-                self._record_completed_envelope(candidate[env_start:pos])
-                after = _skip_ws(candidate, pos)
-                if candidate.startswith("</tool_call>", after):
-                    pos = after + len("</tool_call>")
-            # Between envelopes now: emit prose until the next opening
-            # envelope, swallowing self-contained ones (bracket calls,
-            # orphan closes) along the way.
-            entered_envelope = False
-            while True:
-                nxt = self._find_start_envelope(candidate, pos, cache)
-                if nxt is None:
-                    self._buffer = candidate[pos:]
-                    break
-                idx, consume_len, close = nxt
-                if idx > pos:
-                    out.append(
-                        self._sanitize_prefix_before_suppression(
-                            candidate[pos:idx]
-                        )
-                    )
-                env_start = idx
-                pos = idx + consume_len
-                if close is not None:
-                    marker = close
-                    entered_envelope = True
-                    break
-            if not entered_envelope:
-                break
+            elif kind != "code":
+                out.append(
+                    self._sanitize_prefix_before_suppression(candidate[visible:start])
+                )
+                held = None
+                if kind != "skip":
+                    self._record_span(kind, candidate[start:end], drift)
+                if kind == "call" and candidate.startswith(_XML_FUNCTION_OPEN, start):
+                    end = self._after_orphan(candidate, end)
+                visible = end
+            cursor = end
+            entry = self._find_start_envelope(candidate, cursor, cache)
 
-        result = "".join(out)
-        for close in self._stray_close_markers:
-            if close in result:
-                result = result.replace(close, "")
-        return result
+        if held is not None:
+            tail = candidate[held:]
+            if not (
+                self._saw_tool_call_envelope
+                and tail.startswith(_XML_FUNCTION_OPEN)
+                and not self._tail_is_payload(tail)
+            ):
+                self._recovery_candidate = tail
+                self._record_span("incomplete", tail)
+                out.append(candidate[visible:held])
+                return "".join(out)
+        self._buffer = candidate[visible:]
+        return "".join(out)
 
     def feed(self, text: str) -> str:
         """Feed a content delta, return the portion safe to emit."""
         if self._opaque_reasoning:
             return text
+        size = self._SCAN_CHUNK_SIZE
+        if len(text) > size and not self._marker_trigger_chars.isdisjoint(text):
+            return "".join(
+                self._feed(text[i : i + size]) for i in range(0, len(text), size)
+            )
+        return self._feed(text)
+
+    def _feed(self, text: str) -> str:
         if self._suppressing or not text:
             return ""
         if self._ifm_pending_parts is not None:
@@ -3703,10 +4068,12 @@ class ToolCallStreamFilter:
             if self._after_naked_function:
                 # Wait only for an adjacent orphan wrapper, including splits.
                 stripped = self._buffer.lstrip(" \t\r\n")
-                if not stripped or "</tool_call>".startswith(stripped):
+                if not stripped or any(
+                    close.startswith(stripped) and stripped != close
+                    for close in self._naked_orphan_closes
+                ):
                     break
-                if stripped.startswith("</tool_call>"):
-                    self._buffer = stripped[len("</tool_call>") :]
+                self._buffer = self._buffer[self._after_orphan(self._buffer, 0) :]
                 self._after_naked_function = False
                 if not self._buffer:
                     break
@@ -3718,6 +4085,18 @@ class ToolCallStreamFilter:
 
             if self._suppressing_until is not None:
                 end_idx = self._find_suppression_end(self._buffer)
+                if (
+                    self._implicit_pipe
+                    and self._pending_start_marker == _PIPE_CALL_OPEN
+                    and self._json_state not in ("undecided", "xml", "withheld")
+                ):
+                    self._record_content(out, _PIPE_CALL_OPEN)
+                    self._buffer = (
+                        "".join(self._pending_envelope_parts[1:]) + self._buffer
+                    )
+                    self._suppressing_until = None
+                    self._clear_pending_envelope()
+                    continue
                 if end_idx < 0:
                     if (
                         self._suppressing_until in ("</function>", "</invoke>")
@@ -3755,9 +4134,29 @@ class ToolCallStreamFilter:
                     "".join(self._pending_envelope_parts)
                     + self._buffer[: end_idx + len(self._suppressing_until)]
                 )
+                drift = None
+                if self._qwen_drift and (header := _QWEN_DRIFT.match(completed)):
+                    drift = _read_qwen_drift(
+                        completed, header, _parameter_ends(completed)
+                    )
+                    withhold = (
+                        self._line_has_text or not drift or drift.end != len(completed)
+                    )
+                else:
+                    withhold = (
+                        self._json_state == "not_json"
+                        and self._pending_start_marker in self._xml_markers
+                        and _XML_FUNCTION_OPEN in completed
+                        and not self._opens_payload_at(completed, 0)
+                    )
+                if withhold:
+                    self._json_state = "withheld"
+                    self._pending_envelope_parts.append(self._buffer)
+                    self._buffer = ""
+                    break
                 if self._pending_start_marker == _XML_FUNCTION_OPEN:
                     self._after_naked_function = True
-                self._record_completed_envelope(completed)
+                self._record_span("call", completed, drift)
                 self._buffer = self._buffer[end_idx + len(self._suppressing_until) :]
                 self._suppressing_until = None
                 self._clear_pending_envelope()
@@ -3772,11 +4171,24 @@ class ToolCallStreamFilter:
                         out,
                         self._sanitize_prefix_before_suppression(self._buffer[:idx])
                     )
+                if self._code and self._code.at_marker():
+                    if self._code.block or close_marker is None:
+                        self._record_content(out, opening_marker)
+                        self._buffer = self._buffer[idx + consume_len :]
+                        continue
+                    self._pending_envelope_parts = [self._buffer[idx:]]
+                    self._pending_start_marker = opening_marker
+                    self._suppressing_until = close_marker
+                    self._json_state = "withheld"
+                    self._buffer = ""
+                    break
                 self._buffer = self._buffer[idx + consume_len :]
                 if close_marker == "</ifm|tool_calls>":
                     self._ifm_pending_parts = [opening_marker, self._buffer]
                     self._buffer = ""
                     break
+                if close_marker is None and opening_marker.startswith("["):
+                    self._record_span("call", opening_marker)
                 if close_marker is not None:
                     self._suppressing_until = close_marker
                     if close_marker != "__suppress_permanently__":
@@ -3785,7 +4197,9 @@ class ToolCallStreamFilter:
                         self._pending_envelope_parts = [opening_marker]
                         self._pending_start_marker = opening_marker
                         # Fresh envelope: start the payload scan from scratch.
-                        self._reset_json_scan()
+                        self._reset_json_scan(
+                            bare_function=(opening_marker == _XML_FUNCTION_OPEN)
+                        )
                 continue
 
             keep = self._partial_suffix_len(self._buffer)
@@ -3812,11 +4226,6 @@ class ToolCallStreamFilter:
         """
         if self._opaque_reasoning:
             return ""
-        if self._after_naked_function:
-            stripped = self._buffer.lstrip(" \t\r\n")
-            if stripped == "</tool_call>":
-                self._buffer = ""
-            self._after_naked_function = False
         if self._ifm_pending_parts is not None:
             raw = "".join(self._ifm_pending_parts)
             self._ifm_pending_parts = None
@@ -3866,6 +4275,75 @@ class ToolCallStreamFilter:
             if close in buf:
                 buf = buf.replace(close, "")
         return recovered + buf
+
+
+class _FinalToolCalls(ToolCallStreamFilter):
+    def __init__(self, tokenizer: object, tools: Optional[List]):
+        super().__init__(tokenizer, tools=tools)
+        self.spans: list[tuple[str, str, _QwenDrift | None]] = []
+
+    def _record_span(
+        self, kind: str, raw: str, drift: _QwenDrift | None = None
+    ) -> None:
+        if (
+            kind == "call"
+            and self._registered_tool_names
+            and (tag := _XML_FUNCTION_TAG_RE.match(raw))
+            and tag.start(1) > len(_XML_FUNCTION_OPEN)
+            and tag[1] not in self._registered_tool_names
+        ):
+            kind = "malformed"
+        if kind != "incomplete":
+            self.spans.append((kind, raw, drift))
+            self._saw_tool_call_envelope = True
+
+
+def _parse_xml_calls(
+    text: str,
+    tokenizer: object,
+    tools: Optional[List],
+    finish_reason: str | None = None,
+    *,
+    from_thinking: bool = False,
+) -> tuple[str, list[ToolCall] | None, tuple[str, ...]]:
+    parser = _FinalToolCalls(tokenizer, tools)
+    if not parser._code and parser._qwen_drift and _QWEN_DRIFT.search(text):
+        parser._code = _CodeSpan()
+    visible = parser.feed(text) + parser.finish()
+    payload = parser.recovery_candidate_is_payload()
+    tail = parser.take_recovery_candidate()
+    calls, errors = [], []
+    for i, (kind, raw, drift) in enumerate(parser.spans):
+        if kind == "broken" and (i + 1 < len(parser.spans) or payload):
+            continue
+        if drift:
+            if from_thinking:
+                continue
+            if not raw.endswith("</tool_call>") and finish_reason != "stop":
+                errors.append("incomplete")
+                continue
+            parsed = _validated_drift_calls(drift, tools)
+        elif kind == "recover":
+            if finish_reason != "stop":
+                errors.append("incomplete")
+                continue
+            body = raw[raw.index(_XML_FUNCTION_OPEN) :].removesuffix(_PIPE_XML_CLOSE)
+            parsed = _recover_outer_close(body, tools)
+        elif kind == "call":
+            envelope = _wrap_naked_function_calls(raw, tokenizer)
+            _, parsed = _parse_tool_calls_impl(envelope, tokenizer, tools)
+        else:
+            parsed = None
+        if not parsed:
+            errors.append("malformed")
+        calls.extend(parsed or ())
+    if payload or (parser.spans and tail):
+        errors.append("incomplete")
+    else:
+        visible += tail
+    if finish_reason is not None and calls:
+        _remap_tool_call_names(calls, tools)
+    return visible.strip(), calls or None, tuple(errors)
 
 
 def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:
