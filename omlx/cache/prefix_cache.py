@@ -38,6 +38,7 @@ from .paged_cache import (
     CacheBlock,
     PagedCacheManager,
     compute_block_hash,
+    compute_chain_hashes,
     resolve_block_extra_keys,
 )
 from .paged_ssd_cache import (
