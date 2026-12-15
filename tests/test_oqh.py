@@ -1073,7 +1073,6 @@ def test_dense_rows_gives_every_row_the_one_row_result():
 def _isolate_qwen4_runtime(monkeypatch):
     apply_mlx_vlm_qwen4_exp_compat_patch()
     language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
-    # Quantization binds the temporary checkpoint to the next model constructor.
     monkeypatch.setattr(language, "_PLE_RUNTIME_MODEL_PATH", None)
     monkeypatch.setattr(language, "_PLE_RUNTIME_MODE", "resident")
     monkeypatch.setattr(language, "_MTP_RUNTIME", language.Qwen4ExpMTPRuntime())
