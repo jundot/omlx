@@ -193,6 +193,7 @@ class MLP(nn.Module):
 
 # Verify-sized forwards skip expanding per-head K/V over the whole cache.
 _ABSORBED_MAX_L = MAX_LIGHTNING_MTP_DRAFT_TOKENS + 1
+_DECODE_EVAL_EVERY = 8
 
 
 Rotary = Union[mx.array, Tuple[mx.array, mx.array]]
@@ -913,6 +914,7 @@ class LanguageModel(nn.Module):
     ) -> mx.array:
         h = self.word_embeddings(inputs) if inputs_embeds is None else inputs_embeds
 
+        has_cache = cache is not None
         if cache is None:
             cache = [None] * len(self.layers)
 
@@ -924,9 +926,15 @@ class LanguageModel(nn.Module):
         if hasattr(offset, "dtype"):
             offset = offset + 0
 
-        for layer, c in zip(self.layers, cache):
+        eval_every = (
+            _DECODE_EVAL_EVERY if has_cache and h.shape[1] <= _ABSORBED_MAX_L else 0
+        )
+        n_layers = len(self.layers)
+        for idx, (layer, c) in enumerate(zip(self.layers, cache)):
             mask = attn_mask if layer.is_global else gla_mask
             h = layer(h, mask, c, offset=offset, n_confirmed=n_confirmed, rotary=rotary)
+            if eval_every and (idx + 1) % eval_every == 0 and idx + 1 < n_layers:
+                mx.async_eval(h)
 
         return self.norm(h)
 

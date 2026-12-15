@@ -1385,3 +1385,58 @@ def test_kda_fused_decode_model_matches_reference_with_rollback(
     for actual, expected in zip(fused[0] + fused[1], reference[0] + reference[1]):
         assert actual.shape == expected.shape
         assert mx.allclose(actual, expected, rtol=2e-2, atol=2e-2).item()
+
+
+def test_decode_early_async_eval_schedules_without_changing_outputs(monkeypatch):
+    bailing_hybrid = _load_patch_module()
+    mx.random.seed(23)
+    model = bailing_hybrid.Model(bailing_hybrid.ModelArgs.from_dict(_mtp_config()))
+    model.eval()
+    mx.eval(model.parameters())
+
+    calls = []
+    real_async_eval = mx.async_eval
+
+    def counting_async_eval(*args):
+        calls.append(len(args))
+        return real_async_eval(*args)
+
+    monkeypatch.setattr(bailing_hybrid, "_DECODE_EVAL_EVERY", 2)
+    monkeypatch.setattr(mx, "async_eval", counting_async_eval)
+
+    # Uncached short forward and cached long prefill must not trigger early eval.
+    mx.eval(model(mx.array([[1]], dtype=mx.int32)))
+    assert calls == []
+
+    prompt = mx.array([list(range(1, 13))], dtype=mx.int32)
+    c_early = model.make_cache()
+    mx.eval(model(prompt, cache=c_early))
+    assert calls == []
+
+    c_lazy = model.make_cache()
+    monkeypatch.setattr(bailing_hybrid, "_DECODE_EVAL_EVERY", 0)
+    mx.eval(model(prompt, cache=c_lazy))
+
+    for step_ids in (
+        mx.array([[13]], dtype=mx.int32),
+        mx.array([[14, 15, 16, 17]], dtype=mx.int32),
+    ):
+        monkeypatch.setattr(bailing_hybrid, "_DECODE_EVAL_EVERY", 0)
+        lazy_out = model(step_ids, cache=c_lazy)
+        mx.eval(lazy_out)
+
+        calls.clear()
+        monkeypatch.setattr(bailing_hybrid, "_DECODE_EVAL_EVERY", 2)
+        early_out = model(step_ids, cache=c_early)
+        mx.eval(early_out)
+
+        assert len(calls) == 1
+        assert mx.array_equal(early_out, lazy_out).item()
+
+    for a, b in zip(c_early, c_lazy):
+        if isinstance(a, bailing_hybrid.KVCache):
+            assert mx.array_equal(a.keys, b.keys).item()
+            assert mx.array_equal(a.values, b.values).item()
+        else:
+            for sa, sb in zip(a.cache, b.cache):
+                assert mx.array_equal(sa, sb).item()
