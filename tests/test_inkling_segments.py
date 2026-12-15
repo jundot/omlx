@@ -954,3 +954,30 @@ def test_inkling_stacked_3d_per_slot_alora(tmp_path):
     ref_3d = mx.concatenate(refs, axis=0)
     mx.eval(got_3d, ref_3d)
     assert np.allclose(np.asarray(got_3d.tolist()), np.asarray(ref_3d.tolist()), atol=1e-3)
+
+
+
+def test_server_adapters_reload_endpoint(monkeypatch, tmp_path):
+    tiny_real = _tiny_inkling_attn_model()
+    adapter_dir = _write_peft_inkling_adapter(tmp_path / "adapters" / "rust-v1")
+    reg = InklingAdapterRegistry(max_bytes=16 * 1024 * 1024)
+    reg.get(tiny_real, "inkling-test", "rust-v1", adapter_dir)
+
+    class _Pool:
+        def discover_models(self):
+            return None
+
+        def lora_adapters(self):
+            return {"rust-v1": str(adapter_dir)}
+
+    monkeypatch.setattr(server._server_state, "engine_pool", _Pool())
+    monkeypatch.setattr(server._server_state, "inkling_adapter_registry", reg)
+    monkeypatch.setattr(server._server_state, "api_key", None)
+
+    client = TestClient(server.app)
+    r = client.post("/v1/adapters/reload", json={"name": "rust-v1"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["evicted"] == 1
+    assert body["resident"] == []
+    assert body["discovered"] == [{"name": "rust-v1", "path": str(adapter_dir)}]

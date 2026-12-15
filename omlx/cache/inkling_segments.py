@@ -435,6 +435,17 @@ class InklingAdapterRegistry:
                 self.nbytes += loaded.nbytes
         return loaded
 
+    def invalidate(self, adapter_name: str | None = None) -> int:
+        """Evict one named adapter or all resident adapters from unified RAM."""
+        with self._lock:
+            keys = [
+                k for k in self._entries if adapter_name is None or k[1] == adapter_name
+            ]
+            for key in keys:
+                evicted = self._entries.pop(key)
+                self.nbytes -= evicted.nbytes
+            return len(keys)
+
     def list_entries(self) -> list[dict[str, Any]]:
         """Describe resident adapters currently loaded in unified RAM."""
         with self._lock:

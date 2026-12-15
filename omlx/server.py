@@ -4837,6 +4837,28 @@ async def list_resident_adapters(_: bool = Depends(verify_inference_api_key)):
     }
 
 
+@app.post("/v1/adapters/reload")
+async def reload_resident_adapters(
+    body: dict[str, object] | None = None,
+    _: bool = Depends(verify_inference_api_key),
+):
+    """Rescan adapter directories and evict stale resident Inkling aLoRA entries."""
+    name = body.get("name") if isinstance(body, dict) else None
+    if name is not None and not isinstance(name, str):
+        raise HTTPException(status_code=400, detail="name must be a string")
+    pool = get_engine_pool()
+    pool.discover_models()
+    evicted = get_inkling_adapter_registry().invalidate(name)
+    return {
+        "evicted": evicted,
+        "discovered": [
+            {"name": n, "path": path}
+            for n, path in sorted(pool.lora_adapters().items())
+        ],
+        "resident": get_inkling_adapter_registry().list_entries(),
+    }
+
+
 def _is_decision_model(model: str) -> bool:
     pool = get_engine_pool()
     entry = pool.get_entry(pool.resolve_model_id(model, _server_state.settings_manager))
