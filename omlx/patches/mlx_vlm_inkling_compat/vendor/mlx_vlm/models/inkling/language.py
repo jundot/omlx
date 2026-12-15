@@ -117,6 +117,13 @@ _mask_kernel = mx.fast.metal_kernel(
 )
 
 
+# Bound each dense mask/score tensor independently of the prefill token budget.
+# A whole-chunk [B, H, L, S] additive mask is the dominant prefill allocation at
+# long context; query blocks keep every key visible and carry their own banded
+# offset, so causality does not move.
+_ATTENTION_TILE_BYTES = 256 * 1024**2
+
+
 def _rup(a, m):
     return ((a + m - 1) // m) * m
 
@@ -450,10 +457,6 @@ class InklingAttention(nn.Module):
             S = k.shape[2]
             offset = S - L
 
-        mask = banded_additive_mask(
-            r, self.rel_proj.astype(x.dtype), offset, S, self.sliding, self.rel_extent
-        )
-
         # OMLX: mask padded key positions per sequence. Right-padded
         # prefill chunks carry ``lengths`` on the conv cache (remaining
         # valid tokens; the absolute valid end in buffer coordinates is
@@ -472,11 +475,8 @@ class InklingAttention(nn.Module):
             # into the sliced coordinate frame.
             lower = mx.arange(S) >= (left_padding - cut)[:, None]
             valid_k = lower if valid_k is None else (valid_k & lower)
-        if valid_k is not None:
-            mask = mx.where(
-                valid_k[:, None, None, :], mask, mx.array(-1e30, mask.dtype)
-            )
 
+        tau = None
         if self.log_floor is not None:
             qpos = (mx.arange(L) + offset + 1).astype(mx.float32)
             if left_padding is not None:
@@ -487,12 +487,44 @@ class InklingAttention(nn.Module):
                 tau_shape = (1, 1, L, 1)
             tau = 1.0 + self.log_alpha * mx.log(mx.maximum(qpos / self.log_floor, 1.0))
             tau = tau.reshape(tau_shape).astype(x.dtype)
-            q = q * tau
-            mask = mx.where(mask > -1e29, mask * tau, mask)
 
-        out = scaled_dot_product_attention(
-            q, k, v, cache=None, scale=self.scale, mask=mask
+        # Evaluate independent query blocks so no dense mask/score tensor spans
+        # the whole chunk. Every key stays visible to the original query
+        # positions: the banded offset moves with the block start. Unlike the
+        # upstream inkling2 fix this always tiles, because oMLX never puts the
+        # model in eval mode and mlx.nn.Module.training defaults to True, so a
+        # training guard would make the bound inert here.
+        proj = self.rel_proj.astype(x.dtype)
+        rows = max(
+            1, _ATTENTION_TILE_BYTES // (B * self.n_heads * (S + 1) * q.itemsize)
         )
+        step = min(L, rows)
+        outs = []
+        for start in range(0, L, step):
+            end = min(L, start + step)
+            mask = banded_additive_mask(
+                r[:, start:end],
+                proj,
+                offset + start,
+                S,
+                self.sliding,
+                self.rel_extent,
+            )
+            if valid_k is not None:
+                mask = mx.where(
+                    valid_k[:, None, None, :], mask, mx.array(-1e30, mask.dtype)
+                )
+            q_blk = q[:, :, start:end]
+            if tau is not None:
+                tau_blk = tau[..., start:end, :]
+                q_blk = q_blk * tau_blk
+                mask = mx.where(mask > -1e29, mask * tau_blk, mask)
+            outs.append(
+                scaled_dot_product_attention(
+                    q_blk, k, v, cache=None, scale=self.scale, mask=mask
+                )
+            )
+        out = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
         out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
         return self.o_proj(out)
 

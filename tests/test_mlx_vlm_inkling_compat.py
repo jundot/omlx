@@ -344,6 +344,23 @@ def test_tiny_model_single_forward(applied):
     assert all(s is not None for s in conv_slots)
 
 
+def test_prefill_query_tiling_matches_the_untiled_path(applied, monkeypatch):
+    """Query-axis tiling must keep every key visible and not move causality."""
+    import mlx_vlm.models.inkling.language as inkling_language
+
+    tokens = mx.array([[1, 5, 9, 13, 17]])
+
+    model = _tiny_language_model()
+    untiled = model(tokens, cache=model.make_cache()).logits
+
+    # One query row per block: the smallest tile the byte budget can produce.
+    monkeypatch.setattr(inkling_language, "_ATTENTION_TILE_BYTES", 1)
+    model = _tiny_language_model()
+    tiled = model(tokens, cache=model.make_cache()).logits
+
+    assert mx.allclose(untiled, tiled, atol=1e-5).item()
+
+
 def test_dense_intermediate_size_required(applied):
     from mlx_vlm.models.inkling.language import LanguageModel
 
