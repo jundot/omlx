@@ -257,9 +257,8 @@ def _generate_model_card(
     """Generate a HuggingFace model card with the oQ bit distribution."""
     from omlx._version import __version__
 
-    # MiniMax M3.1 keeps its DSpark draft, with its own config, in a
-    # subfolder. Inkling 2 keeps it beside the model as mtp.safetensors,
-    # described by the model config's mtp_config.
+    # MiniMax M3.1 keeps its DSpark draft in a subfolder; Inkling 2 keeps it
+    # beside the model as mtp.safetensors.
     draft = bundled_dspark_path(model_path)
     root_draft = bundled_inkling2_dspark_path(model_path)
     shards = None
@@ -273,13 +272,13 @@ def _generate_model_card(
     total_b = sum(row[1] for row in formats.values())
     gib = 1024**3
     draft_w = draft_b = 0
-    if root_draft is not None:
-        draft_formats, _ = _storage_summary(model_path, {}, [root_draft])
-    elif draft is not None:
-        draft_formats, _ = _storage_summary(
-            draft, json.loads((draft / "config.json").read_text())
-        )
     if draft is not None:
+        if root_draft is not None:
+            draft_formats, _ = _storage_summary(model_path, {}, [root_draft])
+        else:
+            draft_formats, _ = _storage_summary(
+                draft, json.loads((draft / "config.json").read_text())
+            )
         draft_w = sum(row[0] for row in draft_formats.values())
         draft_b = sum(row[1] for row in draft_formats.values())
 
