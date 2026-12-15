@@ -262,34 +262,34 @@ def _extract_multimodal_content_list(content: list) -> list:
             if item_type in ("text", "input_text"):
                 text = item.get("text") or item.get("content") or ""
                 parts.append({"type": "text", "text": text})
-            elif item_type == "image_url":
-                image_url_value = item.get("image_url")
+            elif item_type in ("image_url", "input_image"):
+                if item_type == "image_url":
+                    image_url_value = item.get("image_url")
+                else:
+                    image_url_value = item.get("image_url", item.get("input_image"))
                 url = None
+                # detail and max_soft_tokens choose an image's token budget
+                # (Splash's Gemma 4); a Responses part carries them on itself.
+                options = {k: item.get(k) for k in ("detail", "max_soft_tokens")}
                 if isinstance(image_url_value, str):
                     url = image_url_value
                 elif isinstance(image_url_value, dict):
                     url = image_url_value.get("url")
-                if url:
-                    parts.append(
+                    options.update(
                         {
-                            "type": "image_url",
-                            "image_url": {"url": url},
+                            k: image_url_value[k]
+                            for k in ("detail", "max_soft_tokens")
+                            if image_url_value.get(k) is not None
                         }
                     )
-            elif item_type == "input_image":
-                image_url_value = item.get("image_url", item.get("input_image"))
-                url = None
-                if isinstance(image_url_value, str):
-                    url = image_url_value
-                elif isinstance(image_url_value, dict):
-                    url = image_url_value.get("url")
+                if options["detail"] == "auto":
+                    options["detail"] = None  # the default; dropped as before
                 if url:
-                    parts.append(
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": url},
-                        }
+                    image_url = {"url": url}
+                    image_url.update(
+                        {k: v for k, v in options.items() if v is not None}
                     )
+                    parts.append({"type": "image_url", "image_url": image_url})
             elif item_type == "image":
                 image_value = item.get("image")
                 source = item.get("source", {})

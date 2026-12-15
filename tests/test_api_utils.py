@@ -3548,6 +3548,27 @@ class TestExtractMultimodalContent:
         assert "text" not in img_part
         assert "detail" not in img_part.get("image_url", {})
 
+    def test_keeps_image_token_budget_fields(self):
+        """detail low/high and max_soft_tokens reach the engine (Splash's
+        Gemma 4 picks the image's token budget from them); auto is dropped."""
+        parts = _extract_multimodal_content_list(
+            [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:a", "max_soft_tokens": 560},
+                },
+                {"type": "image_url", "image_url": {"url": "data:b", "detail": "high"}},
+                {"type": "image_url", "image_url": {"url": "data:c", "detail": "auto"}},
+                {"type": "input_image", "image_url": "data:d", "detail": "low"},
+            ]
+        )
+        assert [p["image_url"] for p in parts] == [
+            {"url": "data:a", "max_soft_tokens": 560},
+            {"url": "data:b", "detail": "high"},
+            {"url": "data:c"},
+            {"url": "data:d", "detail": "low"},
+        ]
+
     def test_normalizes_image_url_string_form(self):
         """image_url with string value (not nested dict) should be normalized."""
         parts = _extract_multimodal_content_list(
