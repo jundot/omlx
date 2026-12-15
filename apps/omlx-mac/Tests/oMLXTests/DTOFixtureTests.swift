@@ -103,7 +103,6 @@ final class DTOFixtureTests: XCTestCase {
     }
 
     func testOQModelInfoDecodesBundledDspark() throws {
-        // Shape of an Inkling 2 row from /admin/api/oq/models.
         let json = """
         {"path": "/Users/test/models/Inkling-2-Mini", "name": "Inkling-2-Mini",
          "size": 20161820584, "size_formatted": "18.8 GB",
@@ -114,7 +113,6 @@ final class DTOFixtureTests: XCTestCase {
         XCTAssertEqual(info.hasBundledDspark, true)
         XCTAssertFalse(info.hasMtpHeads)
 
-        // Older servers do not send the field.
         let legacy = json.replacingOccurrences(of: ", \"has_bundled_dspark\": true", with: "")
         let old = try Self.makeDecoder().decode(OQModelInfo.self, from: Data(legacy.utf8))
         XCTAssertNil(old.hasBundledDspark)
