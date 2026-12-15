@@ -136,10 +136,27 @@ class LoRALinear(nn.Module):
         self.freeze()
 
     def __call__(self, x: mx.array) -> mx.array:
-        y = self.base(x)
+        return self.add_delta(x, self.base(x))
+
+    def add_delta(self, x: mx.array, y: mx.array) -> mx.array:
+        """``y + x @ lora_a.T @ lora_b``, where ``y`` already holds ``base(x)``.
+
+        Fused kernels that compute the base projection themselves add the
+        adapter term through this, so they keep running with an adapter.
+        """
         # One kernel for the up-projection and the add: decode is launch-bound.
         out = mx.addmm(y, x @ self.lora_a.T, self.lora_b)
         return out if out.dtype == y.dtype else out.astype(y.dtype)
+
+
+def lora_base(module: nn.Module) -> nn.Module:
+    """The projection a ``LoRALinear`` wraps, else ``module`` itself."""
+    return module.base if isinstance(module, LoRALinear) else module
+
+
+def lora_add(module: nn.Module, x: mx.array, y: mx.array) -> mx.array:
+    """``y = lora_base(module)(x)`` plus ``module``'s adapter term, if it has one."""
+    return module.add_delta(x, y) if isinstance(module, LoRALinear) else y
 
 
 def is_adapter_dir(path: Path) -> bool:

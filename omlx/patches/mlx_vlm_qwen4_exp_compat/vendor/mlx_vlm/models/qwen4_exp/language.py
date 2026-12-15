@@ -3256,7 +3256,11 @@ class Qwen4ExpAttention(Qwen3_5Attention):
 
     def _fused_output(self, output: mx.array, rows: int) -> mx.array:
         """``o_proj`` of the gated rows in one launch (each row's one-row bits)."""
-        if isinstance(self.o_proj, nn.QuantizedLinear):
+        from omlx.lora_adapters import lora_base
+
+        # quantized_linears_tiled also takes a LoRA-wrapped projection: it runs
+        # the wrapped base and adds the adapter term.
+        if isinstance(lora_base(self.o_proj), nn.QuantizedLinear):
             projected = row_exact_qmv.quantized_linears_tiled(
                 (self.o_proj,), output, *_fused_tile(rows)
             )

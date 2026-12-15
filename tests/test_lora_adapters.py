@@ -348,3 +348,17 @@ def test_refused_inkling_adapter_leaves_the_model_unchanged(tmp_path):
     assert numerics_revision_for_model(model) is None
     for got, want in zip(_project(attn, x), before, strict=True):
         assert mx.array_equal(got, want)
+
+
+def test_add_delta_matches_the_call_and_helpers_pass_plain_modules_through():
+    from omlx.lora_adapters import LoRALinear, lora_add, lora_base
+
+    mx.random.seed(0)
+    base = nn.Linear(16, 8, bias=False)
+    wrapped = LoRALinear(base, mx.random.normal((2, 16)), mx.random.normal((2, 8)))
+    x = mx.random.normal((1, 3, 16))
+    assert mx.array_equal(wrapped.add_delta(x, base(x)), wrapped(x)).item()
+    assert lora_base(wrapped) is base and lora_base(base) is base
+    assert mx.array_equal(lora_add(wrapped, x, base(x)), wrapped(x)).item()
+    y = base(x)
+    assert lora_add(base, x, y) is y

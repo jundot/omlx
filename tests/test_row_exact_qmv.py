@@ -456,3 +456,38 @@ def test_live_window_of_another_size_or_paused_runs_every_row():
     with live_rows.window(_live(2), 8), live_rows.paused():
         assert _bit_equal(row_exact_qmv.quantized_linear(linear, x), want)
     assert not live_rows.active(8)
+
+
+def _lora(linear, seed, rank=1):
+    from omlx.lora_adapters import LoRALinear
+
+    mx.random.seed(seed)
+    k = linear.weight.shape[1] * 32 // linear.bits
+    n = linear.weight.shape[0]
+    a = (mx.random.normal((rank, k)) * 0.05).astype(mx.bfloat16)
+    b = (mx.random.normal((rank, n)) * 0.05).astype(mx.bfloat16)
+    return LoRALinear(linear, a, b)
+
+
+# A LoRA-wrapped projection (o_proj, out_proj, down_proj of the shared expert)
+# keeps the row-exact launches: each row equals the wrapper's one-row call.
+@pytest.mark.parametrize("rows", [2, 3, 8])
+@pytest.mark.parametrize("rank", [1, 8])
+def test_lora_wrapped_rows_equal_one_row_calls(rows, rank):
+    wrapped = _lora(_linear(6144, 2560, 5, 128, seed=rows), seed=rows + rank, rank=rank)
+    x = (mx.random.normal((1, rows, 6144)) * 0.5).astype(mx.bfloat16)
+    assert _bit_equal(row_exact_qmv.quantized_linear(wrapped, x), _serial(wrapped, x))
+
+
+@pytest.mark.parametrize("rows", [1, 2, 3, 4])
+def test_lora_wrapped_grouped_and_tiled_rows_equal_one_row_calls(rows):
+    plain = _linear(2560, 1024, 4, 64, seed=1)
+    wrapped = _lora(_linear(2560, 512, 4, 64, seed=2), seed=3)
+    x = (mx.random.normal((1, rows, 2560)) * 0.5).astype(mx.bfloat16)
+    grouped = row_exact_qmv.quantized_linears((plain, wrapped), x)
+    tile = (1, 2, False) if rows == 1 else ((2, 4, True) if rows % 2 == 0 else (1, 4, True))
+    tiled = row_exact_qmv.quantized_linears_tiled((plain, wrapped), x, *tile)
+    assert tiled is not None
+    for outputs in (grouped, tiled):
+        assert _bit_equal(outputs[0], _serial(plain, x))
+        assert _bit_equal(outputs[1], _serial(wrapped, x))
