@@ -709,6 +709,7 @@ def _naked_function_end(text: str, start: int) -> int | None:
 
 
 _QUOTED_PREFIX = re.compile(r"[\w.-]+`")
+_FENCE_LINE = re.compile(r" {0,3}(`{3,}|~{3,})")
 _BROKEN_FUNCTION = re.compile(r"<function=[ \t]*[\w.-][^<>]*(?:>\s*)?</function>")
 _ARGUMENT_SYNTAX = re.compile(r"[{\[]|[\w.-]+[ \t]*[:=]|<(?!function=|tool_call>)")
 _PARTIAL_ARGUMENT = re.compile(
@@ -2652,6 +2653,8 @@ def _recover_outer_close(
 ) -> list[ToolCall] | None:
     envelopes, _ = _wrap_naked_function_calls(body, tokenizer)
     _, parsed = _parse_tool_calls_impl(envelopes[0], tokenizer, tools)
+    if parsed:
+        _remap_tool_call_names(parsed, tools)
     schemas = _tool_schemas(tools)
     for call in parsed or ():
         if call.function.name not in schemas:
@@ -2660,7 +2663,8 @@ def _recover_outer_close(
             schema = schemas[call.function.name]
             properties = schema.get("properties", {})
             for key, value in _iter_xml_parameters(body):
-                if properties.get(key, {}).get("type") in ("object", "array"):
+                spec = properties.get(key)
+                if isinstance(spec, dict) and spec.get("type") in ("object", "array"):
                     json.loads(value)
             validate(json.loads(call.function.arguments), schema)
         except (SchemaError, ValidationError, ValueError, RecursionError):
@@ -2909,8 +2913,8 @@ class ToolCallStreamFilter:
         self._xml_calls = _uses_xml_calls(tokenizer)
         self._track_lines = self._xml_calls or self._qwen_drift
         self._line_has_text = False
-        self._fence_seen = False
-        self._prose_tail = ""
+        self._fence = ""
+        self._line_head = ""
         self._xml_markers = ("<tool_call>",)
         self._implicit_pipe = self._xml_calls and marker != _PIPE_CALL_OPEN
         if self._implicit_pipe:
@@ -3136,9 +3140,12 @@ class ToolCallStreamFilter:
 
     def _track_prose(self, text: str) -> None:
         self._line_has_text = self._has_line_prefix(text)
-        seen = self._prose_tail + text
-        self._fence_seen = self._fence_seen or "```" in seen or "~~~" in seen
-        self._prose_tail = seen[-2:]
+        *lines, last = (self._line_head + text).split("\n")
+        for line in lines:
+            if fence := _FENCE_LINE.match(line):
+                char = fence[1][0]
+                self._fence = "" if self._fence == char else self._fence or char
+        self._line_head = last[:8]
 
     def _record_content(self, out: List[str], text: str) -> None:
         if not text:
@@ -3965,7 +3972,7 @@ class ToolCallStreamFilter:
                 end = pos
             elif (
                 self._qwen_drift
-                and not self._fence_seen
+                and not self._fence
                 and (header := _QWEN_DRIFT.match(candidate, start))
                 and (drift := _read_qwen_drift(candidate, header, ends))
             ):
@@ -4121,7 +4128,7 @@ class ToolCallStreamFilter:
                     )
                     withhold = (
                         self._line_has_text
-                        or self._fence_seen
+                        or self._fence
                         or not drift
                         or drift.end != len(completed)
                     )

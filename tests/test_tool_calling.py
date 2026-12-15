@@ -5510,6 +5510,17 @@ _REAL = "<function=write><parameter=content>real</parameter></function>"
             ["real"],
             (),
         ),
+        (
+            '```py\nx\n```\nNow.\n<tool_call>function_calls><invoke name="write">'
+            '<parameter name="content">real</parameter></invoke></function_calls>',
+            ["real"],
+            (),
+        ),
+        (
+            f"<tool_call>{_REAL}\n{_REAL.replace('=write>', '=mcp:write>')}",
+            ["real", "real"],
+            (),
+        ),
         ("Saving now. <tool_call>", [], ("incomplete",)),
         ("<tool_call>function=write>\n<p", [], ("incomplete",)),
         (
@@ -5529,6 +5540,22 @@ def test_qwen_final_parse_separates_real_calls_from_quoted_tags(
         json.loads(c.function.arguments)["content"] for c in calls or []
     ] == contents
     assert found == errors
+
+
+def test_qwen_outer_recovery_accepts_boolean_property_schema(final_qwen_parser):
+    tok, tools = final_qwen_parser
+    params = tools[0]["function"]["parameters"]
+    params["properties"]["path"] = True
+    params["required"] = []
+    raw = (
+        f"<tool_call>{_REAL}\n<function=write><parameter=path>p</parameter></function>"
+    )
+    _, calls, errors = parse_qwen_tool_calls(raw, tok, tools, "stop")
+    assert [json.loads(c.function.arguments) for c in calls] == [
+        {"content": "real"},
+        {"path": "p"},
+    ]
+    assert errors == ()
 
 
 @pytest.mark.parametrize("suffix", ["", "</tool_call>"])
