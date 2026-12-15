@@ -100,9 +100,6 @@ def test_skipped_decoder_tail_matches_running_it(follow):
 
 @pytest.mark.parametrize("wide", [False, True])
 def test_ced_prefill_matches_full_prefill(wide):
-    """The decoder half runs on its whole reach back from the last prompt row,
-    gathered across skipped chunks, so logits and caches match full prefill.
-    With wide top-k lists each chunk selects from more keys than the one before."""
     config = dict(index_topk=64, candidate_topk_blocks=64) if wide else {}
     model = make_model(**config).language_model
     ids = mx.array([[3 + (7 * i) % 50 for i in range(20)]])
@@ -112,20 +109,45 @@ def test_ced_prefill_matches_full_prefill(wide):
         model._config.ced_prefill = ced
         cache, start = model.make_cache(), 0
         for k, n in enumerate(sizes):
-            model._omlx_prefill(
+            out = model._omlx_prefill(
                 ids[:, start : start + n],
                 cache=cache,
                 next_prefill_tokens=(sizes + [0])[k + 1],
             )
+            assert out.shape[1] == n
             start += n
-        logits = [model(ids[:, 19:], cache=cache), model(mx.array([[30]]), cache=cache)]
-        runs.append((logits, cache))
+        windows = [item[1] for item in cache]
+        suffix = model(ids[:, 19:], cache=cache)
+        decoded = model(mx.array([[30]]), cache=cache)
+        runs.append(([*windows, suffix, decoded], cache))
     (logits, cache), (expected, baseline) = runs
     for x, y in zip(logits, expected):
         np.testing.assert_array_equal(x, y)
     for a, b in zip(cache, baseline):
         for x, y in zip(a.cache, b.cache):
             np.testing.assert_array_equal(x, y)
+
+
+@pytest.mark.parametrize("image", [False, True])
+def test_ced_pending_text_after_cached_prefix(image):
+    model = v41_lang.LanguageModel(
+        tiny_ced(window_size=6, vision_n_layers=1, image_token_id=61)
+    )
+    load_reference_weights(model)
+    prefix = mx.array([[3, 10, 17, 24]])
+    text = mx.array([[31, 38, 45, 52, 9, 16, 23]])
+    suffix = mx.array([[30, 61, 44, 51, 8, 15, 22]] if image else [[30, 37]])
+    embeds = model.embed(suffix) if image else None
+
+    def run(ced):
+        model._config.ced_prefill = ced
+        cache = model.make_cache()
+        model._omlx_prefill(prefix, cache=cache)
+        model._omlx_prefill(text, cache=cache, next_prefill_tokens=7)
+        model._omlx_prefill(suffix, cache=cache, inputs_embeds=embeds)
+        return model(mx.array([[44]]), cache=cache)
+
+    np.testing.assert_array_equal(run(True), run(False))
 
 
 @pytest.mark.parametrize("follow", [7, 2])
