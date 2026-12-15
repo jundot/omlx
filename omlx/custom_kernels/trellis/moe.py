@@ -34,6 +34,11 @@ from . import codes, gemm, gemv
 
 DECODE_ROWS = 64
 
+
+def decode_rows(nax: bool | None = None) -> int:
+    """Maximum row count routed through the decode MoE kernel."""
+    return 16 if (is_nax_available() if nax is None else nax) else DECODE_ROWS
+
 HEAD = r"""
     constexpr int TR = 8;
     constexpr int T = 256;
@@ -1023,6 +1028,7 @@ class MoEBlock:
         self.osd_dn = mx.concatenate(osd_dn)
         self.isd_dn = mx.concatenate(isd_dn)
         self.nax = is_nax_available()
+        self._decode_rows = decode_rows(self.nax)
         centres = [
             codes.threadgroup_centre(c, halves=not self.nax)
             for c in (code, self.shared_code)
@@ -1341,7 +1347,7 @@ class MoEBlock:
         if rows == 0:
             return mx.zeros(x.shape, dtype)
         x, scores = x.astype(mx.bfloat16), scores.astype(mx.bfloat16)
-        if rows <= DECODE_ROWS:
+        if rows <= self._decode_rows:
             return self.decode(x, inds, scores, residual, dtype)
         res = mx.zeros_like(x) if residual is None else residual
         return self.prefill(
@@ -1361,7 +1367,7 @@ class MoEBlock:
         flat_x = x.reshape(rows, h).astype(mx.bfloat16)
         flat_i = inds.reshape(rows, k).astype(mx.uint32)
         ones = mx.ones((rows, k), dtype=mx.bfloat16)
-        if rows <= DECODE_ROWS:
+        if rows <= self._decode_rows:
             y = self._contributions(flat_x, flat_i, ones)
             if y.dtype == mx.float32:
                 y = y.reshape(rows, k, -1, h).sum(axis=2)

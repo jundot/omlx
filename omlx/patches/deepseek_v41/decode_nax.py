@@ -614,23 +614,37 @@ _WOA_SOURCE = r"""
     mxfp8_nax_accum<K, S, NB>(x, w, sc, n0, sg, fm, fn, q4, ulong(G * K), ulong(grp * K), acc);
 
     threadgroup float red[(S > 1 ? S - 1 : 1) * 2 * 8 * 32];
-    threadgroup float yb[16][32];
     nax_reduce_tile<S>(sg, lane, acc, red);
-    if (sg == 0) {
+    if constexpr (QUANT) {
+        threadgroup float yb[16][32];
+        if (sg == 0) {
+            OMLX_NAX_UNROLL
+            for (int i = 0; i < 2; ++i) {
+                const int lr = fm + 8 * i;
+                if (lr < NB)
+                    for (int f = 0; f < 2; ++f)
+                        for (int c = 0; c < 4; ++c)
+                            yb[lr][16 * f + fn + c] = float(bfloat16_t(acc[f][4 * i + c]));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int lr = sg; lr < NB; lr += S) {
+            const float yv = yb[lr][lane];
+            const float s = act_scale(max(simd_max(abs(yv)), 1e-4f));
+            store_aq(yq[ulong(lr) * (G * R) + n0 + lane], act_quant_value(yv, s));
+        }
+    } else if (sg == 0) {
         OMLX_NAX_UNROLL
         for (int i = 0; i < 2; ++i) {
             const int lr = fm + 8 * i;
-            if (lr < NB)
+            if (lr < NB) {
+                device bfloat16_t* dst = yq + ulong(lr) * (G * R) + n0 + fn;
+                OMLX_NAX_UNROLL
                 for (int f = 0; f < 2; ++f)
                     for (int c = 0; c < 4; ++c)
-                        yb[lr][16 * f + fn + c] = float(bfloat16_t(acc[f][4 * i + c]));
+                        dst[16 * f + c] = bfloat16_t(acc[f][4 * i + c]);
+            }
         }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int lr = sg; lr < NB; lr += S) {
-        const float yv = yb[lr][lane];
-        const float s = act_scale(max(simd_max(abs(yv)), 1e-4f));
-        store_aq(yq[ulong(lr) * (G * R) + n0 + lane], act_quant_value(yv, s));
     }
 """
 
@@ -886,15 +900,22 @@ def wqb_rope_nax(att, qrq, cos, sin, c):
     )[0].reshape(nb_vecs, nq)
 
 
-def woa_nax(oq, wq, ws, c):
-    """Grouped MXFP8 wo_a + act_quant epilogue on NAX."""
+def woa_nax(oq, wq, ws, c, quantize=True):
+    """Grouped MXFP8 wo_a on NAX, with optional act_quant epilogue."""
     nb_vecs = int(oq.shape[0])
     rows = c.o_groups * c.o_lora_rank
     k = c.n_heads * c.head_dim // c.o_groups
     s = _k_split(rows, k // 32)
     return _woa_kernel()(
         inputs=[oq.astype(mx.bfloat16), wq, ws],
-        template=[("R", c.o_lora_rank), ("K", k), ("G", c.o_groups), ("NB", nb_vecs), ("S", s)],
+        template=[
+            ("R", c.o_lora_rank),
+            ("K", k),
+            ("G", c.o_groups),
+            ("NB", nb_vecs),
+            ("S", s),
+            ("QUANT", int(quantize)),
+        ],
         grid=(rows // 32 * s * 32, 1, 1),
         threadgroup=(s * 32, 1, 1),
         output_shapes=[(nb_vecs * rows,)],

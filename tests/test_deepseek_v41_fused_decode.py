@@ -1425,3 +1425,75 @@ def test_nax_compress_and_index_wk_respect_quantize_input():
         rtol=2e-2,
         atol=1e-2,
     )
+
+
+def test_trellis_nax_verify_exact_and_woa_bf16():
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+
+    model = verify_exact(build(fmt="trellis", vocab_size=4096, dspark_target_layer_ids=(2, 3, 4)))
+    c = model._config
+    att = model.layers[0].attn
+    wq, ws = decode_fused._woa_mxfp8(att)
+    rng = np.random.default_rng(7)
+    oq = mx.array(rng.normal(0, 0.5, (16, c.n_heads * c.head_dim)).astype(np.float32)).astype(mx.bfloat16)
+    y16 = decode_nax.woa_nax(oq, wq, ws, c, quantize=False)
+    y1 = decode_nax.woa_nax(oq[:1], wq, ws, c, quantize=False)
+    y6 = decode_nax.woa_nax(oq[:6], wq, ws, c, quantize=False)
+    rows = c.o_groups * c.o_lora_rank
+    k = c.n_heads * c.head_dim // c.o_groups
+    ref1 = decode_layer.kernel("woa_bf16_nb")(
+        inputs=[oq[:1], wq, ws],
+        template=[("R", c.o_lora_rank), ("K", k), ("G", c.o_groups), ("NB", 1)],
+        grid=(rows // 32 * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, rows)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    mx.eval(y16, y1, y6, ref1)
+    assert mx.array_equal(y16[:1], y1).item()
+    assert mx.array_equal(y16[:6], y6).item()
+    np.testing.assert_allclose(
+        np.asarray(y1.astype(mx.float32)),
+        np.asarray(ref1.astype(mx.float32)),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+
+    prompt = [3, 5, 7, 9, 11, 13, 15, 17]
+    block_ids = [21, 23, 25, 27, 29, 31]
+
+    def prefill():
+        cache = model.make_cache()
+        mx.eval(model(mx.array([prompt]), cache=cache))
+        return cache
+
+    c_seq = prefill()
+    solo = [model(mx.array([[t]]), cache=c_seq)[0, -1] for t in block_ids]
+    mx.eval(*solo)
+    solo_all = mx.stack(solo)
+
+    c_ver = prefill()
+    ver_lg = model(mx.array([block_ids]), cache=c_ver, n_confirmed=1)[0]
+    mx.eval(ver_lg)
+    assert mx.array_equal(ver_lg, solo_all).item()
+
+    b2_lg, _, _ = model.mtp_verify_rows(mx.array([block_ids, block_ids]), [prefill(), prefill()])
+    mx.eval(b2_lg)
+    assert mx.array_equal(b2_lg[0], solo_all).item()
+    assert mx.array_equal(b2_lg[1], solo_all).item()
+
+    tb = model.layers[0].ffn.trellis_block()
+    assert tb._decode_rows == 16
+    x17 = mx.array(rng.normal(0, 0.5, (17, c.dim)).astype(np.float32)).astype(mx.bfloat16)
+    inds = mx.array(rng.integers(0, c.n_routed_experts, (17, c.n_activated_experts)), mx.uint32)
+    scores = mx.ones((17, c.n_activated_experts), mx.bfloat16) * (1.0 / c.n_activated_experts)
+    y_pre = tb(x17, inds, scores)
+    y_dec = tb.decode(x17, inds, scores, None, mx.bfloat16)
+    mx.eval(y_pre, y_dec)
+    np.testing.assert_allclose(
+        np.asarray(y_pre.astype(mx.float32)),
+        np.asarray(y_dec.astype(mx.float32)),
+        rtol=2e-2,
+        atol=2e-2,
+    )
