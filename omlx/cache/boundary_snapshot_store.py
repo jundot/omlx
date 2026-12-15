@@ -486,12 +486,15 @@ class BoundarySnapshotSSDStore:
         token_count: int,
         *,
         timeout_s: float = 30.0,
+        keep: bool = False,
     ) -> Path | None:
         """Detach a completed staging file for durable sidecar promotion.
 
         The returned path remains owned by the caller.  It is removed from
         this store's request registry so later request cleanup cannot race an
-        atomic rename into the durable cache namespace.
+        atomic rename into the durable cache namespace.  With ``keep`` the
+        caller gets a hard link (or a copy) and the staging file stays
+        registered for later loads and promotions.
         """
         pw_key = (request_id, token_count)
         deadline = time.monotonic() + max(0.0, timeout_s)
@@ -516,12 +519,8 @@ class BoundarySnapshotSSDStore:
         ):
             return None
 
-        with self._registry_lock:
-            req_files = self._file_registry.get(request_id)
-            if req_files is not None:
-                req_files.pop(token_count, None)
-                if not req_files:
-                    self._file_registry.pop(request_id, None)
+        if not keep:
+            self._drop_registry_entry(request_id, token_count)
 
         # Move out of the request directory before returning ownership.
         # cleanup_request() removes that directory recursively, so registry
@@ -538,7 +537,13 @@ class BoundarySnapshotSSDStore:
             detached_dir.mkdir(parents=True, exist_ok=True)
             if not self._is_safe_snapshot_path(detached_path):
                 return None
-            os.replace(file_path, detached_path)
+            if keep:
+                try:
+                    os.link(file_path, detached_path)
+                except OSError:
+                    shutil.copyfile(file_path, detached_path)
+            else:
+                os.replace(file_path, detached_path)
             # Do not tidy the (possibly empty) request directory here. The
             # writer thread creates it with ``mkdir(exist_ok=True)`` and only
             # then writes the staging file for a later boundary; an ``rmdir``

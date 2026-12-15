@@ -446,7 +446,7 @@ def test_prefill_tail_reuse_matches_cold_forward(
         scheduler.shutdown()
 
 
-def _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind):
+def _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind, split=False):
     """A chunked-prefill scheduler over a tiny model and a real paged SSD cache."""
     mx.random.seed(7)
     if kind == "gdn":
@@ -469,7 +469,10 @@ def _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind):
         model=model,
         tokenizer=mock_tokenizer,
         config=SchedulerConfig(
-            paged_cache_block_size=4, prefill_step_size=4, chunked_prefill=True
+            paged_cache_block_size=4,
+            prefill_step_size=4,
+            chunked_prefill=True,
+            gdn_ssd_split_enabled=split,
         ),
     )
     paged = PagedCacheManager(
@@ -482,10 +485,14 @@ def _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind):
         expected_num_layers=len(layer_types),
         expected_block_size=4,
         expected_layer_cache_types=layer_types,
+        gdn_ssd_split_enabled=split,
     )
     boundary = BoundarySnapshotSSDStore(tmp_path / "cache")
     prefix = BlockAwarePrefixCache(
-        model=model, paged_cache_manager=paged, paged_ssd_cache_manager=ssd
+        model=model,
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+        gdn_ssd_split_enabled=split,
     )
     prefix.set_gdn_checkpoint_loader(boundary.load_file)
     scheduler.paged_cache_manager = paged
@@ -854,6 +861,46 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
         assert cached.num_output_tokens == 2
     finally:
         release.set()
+        scheduler.shutdown()
+
+
+def test_waiter_restores_prefix_published_by_live_prefill(mock_tokenizer, tmp_path):
+    model, scheduler, prefix = _chunked_scheduler_rig(
+        mock_tokenizer, tmp_path, "gdn", split=True
+    )
+    prompt = list(range(3, 13))
+    producer, waiter = (
+        Request(
+            request_id=rid,
+            prompt=list(prompt),
+            sampling_params=SamplingParams(max_tokens=2, temperature=0),
+        )
+        for rid in ("producer", "waiter")
+    )
+    try:
+        scheduler.add_request(producer)
+        scheduler.add_request(waiter)
+        producer.generation_prompt_start = 8
+        producer.system_prefix_end = 6
+        for _ in range(50):
+            scheduler.step()
+            if waiter.request_id in scheduler._prefix_cache_prepared:
+                break
+        assert waiter.cached_tokens == 8
+        assert producer.request_id in scheduler.running
+        _assert_restored_matches_cold(model, scheduler, prefix, prompt, 8)
+
+        for _ in range(50):
+            scheduler.step()
+            if not scheduler.requests:
+                break
+        for future in list(scheduler._inflight_store_futures.values()):
+            future.result(timeout=30)
+        scheduler._drain_pending_async_removes()
+        _assert_restored_matches_cold(
+            model, scheduler, prefix, prompt[:6] + [30, 31, 29], 6
+        )
+    finally:
         scheduler.shutdown()
 
 
