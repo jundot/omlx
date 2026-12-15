@@ -23,6 +23,7 @@ from omlx.utils.sampling import (
     apply_min_p,
     apply_top_k,
     apply_top_p,
+    apply_top_p_top_k,
     apply_xtc,
     categorical_sampling,
     fused_topk_logprobs,
@@ -536,6 +537,29 @@ def test_batched_bf16_verify_respects_top_p_at_the_rounding_boundary():
     q = mx.log(mx.array([0.9, 0.05, 0.05]))
     packet, _ = bg._verify_stochastic_batch(samplers, logits, drafts, [[q], [q]])
     assert packet[:, 0].tolist() == [1, 0]
+
+
+@pytest.mark.parametrize(
+    "path, top_k", [("filter", 20), ("filter", 80), ("sampler", 20), ("draft", 20)]
+)
+def test_bf16_top_p_keeps_both_tokens_at_the_rounding_boundary(path, top_k):
+    logits = mx.array([[16.0, 13.125] + [-100.0] * 254], dtype=mx.bfloat16)
+    lp = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+    if top_k <= 64 and not mx.metal.is_available():
+        pytest.skip("requires Metal")
+    if path == "filter":
+        filtered = apply_top_p_top_k(lp, 0.95, top_k)
+        assert filtered.tolist() == [[0.0, -2.875] + [-float("inf")] * 254]
+        return
+
+    sampler = make_sampler(temp=1.0, top_p=0.95, top_k=top_k)
+    if path == "draft":
+        _, ids, density = bg._sample_draft_sparse(sampler, lp, top_k)
+        assert ids[:2].tolist() == [0, 1]
+    else:
+        _, density = sampler.sample_with_logprobs(lp)
+    np.testing.assert_allclose(density[:, :2], [[-0.054882, -2.929882]], atol=1e-5)
+    assert mx.all(mx.isneginf(density[:, 2:])).item()
 
 
 def test_batched_sparse_support_matches_per_row_mixed_params():
