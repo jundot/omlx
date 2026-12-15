@@ -1028,3 +1028,112 @@ def test_oqe_calibrates_mtp_head_on_the_served_hidden(mtp_active, monkeypatch):
     assert mx.allclose(
         mx.concatenate(seen), served[:, :-1], rtol=1e-5, atol=1e-6
     ).item()
+
+
+def test_kda_fused_in_proj_matches_unfused_and_preserves_parameters(
+    mtp_active, tmp_path
+):
+    bailing_hybrid = _load_patch_module()
+    mx.random.seed(17)
+    config = _minimal_config(
+        hidden_size=64,
+        intermediate_size=128,
+        moe_intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=32,
+        kv_lora_rank=16,
+        qk_nope_head_dim=16,
+        qk_rope_head_dim=8,
+        v_head_dim=16,
+        short_conv_kernel_size=4,
+        kda_safe_gate=True,
+        kda_lower_bound=-5.0,
+        num_nextn_predict_layers=1,
+    )
+    args = bailing_hybrid.ModelArgs.from_dict(config)
+
+    def quant_pred(_p, m):
+        return isinstance(m, nn.Linear) and m.weight.shape[-1] % 64 == 0
+
+    fused_model = bailing_hybrid.Model(args)
+    nn.quantize(fused_model, group_size=64, bits=8, class_predicate=quant_pred)
+    fused_model.eval()
+    mx.eval(fused_model.parameters())
+    params_before = {
+        k: (v.shape, v.dtype, mx.array(v))
+        for k, v in tree_flatten(fused_model.parameters())
+    }
+
+    ref_model = bailing_hybrid.Model(args)
+    nn.quantize(ref_model, group_size=64, bits=8, class_predicate=quant_pred)
+    ref_model.load_weights([(k, v) for k, (_, _, v) in params_before.items()])
+    ref_model.eval()
+    mx.eval(ref_model.parameters())
+    for layer in ref_model.layers:
+        if not layer.is_global:
+            layer.attention._fused_in_proj = lambda _x: None
+
+    prompt = mx.array([[1, 2, 3, 4, 5, 6]], dtype=mx.int32)
+    verify_ids = mx.array([[7, 8, 9]], dtype=mx.int32)
+    follow_ids = (
+        mx.array([[10]], dtype=mx.int32),
+        mx.array([[11]], dtype=mx.int32),
+    )
+
+    for accepted in (0, 1):
+        c_fused = fused_model.make_cache()
+        c_ref = ref_model.make_cache()
+
+        assert mx.allclose(
+            fused_model(prompt, cache=c_fused),
+            ref_model(prompt, cache=c_ref),
+            rtol=1e-4,
+            atol=1e-4,
+        ).item()
+        assert mx.allclose(
+            fused_model(verify_ids, cache=c_fused, n_confirmed=1),
+            ref_model(verify_ids, cache=c_ref, n_confirmed=1),
+            rtol=1e-4,
+            atol=1e-4,
+        ).item()
+        assert fused_model.mtp_partial_rollback(c_fused, accepted, num_drafts=2)
+        assert ref_model.mtp_partial_rollback(c_ref, accepted, num_drafts=2)
+        for step_ids in follow_ids:
+            assert mx.allclose(
+                fused_model(step_ids, cache=c_fused),
+                ref_model(step_ids, cache=c_ref),
+                rtol=1e-4,
+                atol=1e-4,
+            ).item()
+
+    kda = fused_model.layers[0].attention
+    assert kda._fused_in_bank is not None
+    params_after = dict(tree_flatten(fused_model.parameters()))
+    assert set(params_after) == set(params_before)
+    for key, (shape, dtype, expected) in params_before.items():
+        actual = params_after[key]
+        assert (actual.shape, actual.dtype) == (shape, dtype)
+        assert mx.array_equal(actual, expected).item()
+
+    weights_path = tmp_path / "fused.safetensors"
+    fused_model.save_weights(str(weights_path))
+    saved = mx.load(str(weights_path))
+    assert set(saved) == set(params_before)
+
+    # Replacing weights invalidates the cached bank rather than serving stale rows.
+    x = mx.random.normal((1, 2, 64), key=mx.random.key(31))
+    before_q = kda._fused_in_proj(x)[0][..., :64]
+    kda.q_proj.weight = mx.zeros_like(kda.q_proj.weight)
+    kda.q_proj.biases = mx.zeros_like(kda.q_proj.biases)
+    after_q = kda._fused_in_proj(x)[0][..., :64]
+    assert not mx.allclose(before_q, after_q).item()
+    assert mx.allclose(after_q, kda.q_proj(x), rtol=1e-4, atol=1e-4).item()
+
+    # Mixed quantization or a wrapped projection falls back cleanly.
+    kda.b_proj = nn.QuantizedLinear.from_linear(
+        nn.Linear(64, 2, bias=False), group_size=64, bits=4
+    )
+    assert kda._fused_in_proj(x) is None
+    assert kda._fused_in_bank is None

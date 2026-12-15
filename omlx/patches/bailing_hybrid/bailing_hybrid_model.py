@@ -475,6 +475,66 @@ class LinearAttention(nn.Module):
         self.g_proj = nn.Linear(args.hidden_size, projection_size, bias=False)
         self.o_norm = GatedRMSNorm(self.head_dim, args.rms_norm_eps)
         self.o_proj = nn.Linear(projection_size, args.hidden_size, bias=False)
+        object.__setattr__(self, "_fused_in_bank", None)
+
+    def _fused_in_proj(self, x: mx.array):
+        if self.training:
+            return None
+        mods = (
+            self.q_proj,
+            self.k_proj,
+            self.v_proj,
+            self.f_proj,
+            self.g_proj,
+            self.b_proj,
+        )
+        bank = self._fused_in_bank
+        if bank is not None:
+            key, fw, fs, fb, pts, bits, gs = bank
+            if all(
+                m is km
+                and m["weight"] is kw
+                and m["scales"] is ks
+                and m["biases"] is kb
+                for m, (km, kw, ks, kb) in zip(mods, key)
+            ):
+                out = mx.quantized_matmul(
+                    x, fw, fs, fb, transpose=True, group_size=gs, bits=bits
+                )
+                return out, pts
+            object.__setattr__(self, "_fused_in_bank", None)
+        if not all(
+            type(m) is nn.QuantizedLinear and m.mode == "affine" and "bias" not in m
+            for m in mods
+        ):
+            return None
+        specs = {
+            (m.bits, m.group_size, m.weight.dtype, m.scales.dtype, m.biases.dtype)
+            for m in mods
+        }
+        if len(specs) != 1:
+            return None
+        pts = []
+        acc = 0
+        for m in mods[:-1]:
+            acc += m.weight.shape[0]
+            pts.append(acc)
+        fw = mx.concatenate([m.weight for m in mods], axis=0)
+        fs = mx.concatenate([m.scales for m in mods], axis=0)
+        fb = mx.concatenate([m.biases for m in mods], axis=0)
+        # Realize before rebinding views so source buffers drop per layer.
+        mx.eval(fw, fs, fb)
+        for field, arr in (("weight", fw), ("scales", fs), ("biases", fb)):
+            for m, view in zip(mods, mx.split(arr, pts, axis=0)):
+                m[field] = view
+        mx.clear_cache()
+        bits, gs = int(mods[0].bits), int(mods[0].group_size)
+        key = tuple((m, m["weight"], m["scales"], m["biases"]) for m in mods)
+        object.__setattr__(self, "_fused_in_bank", (key, fw, fs, fb, pts, bits, gs))
+        out = mx.quantized_matmul(
+            x, fw, fs, fb, transpose=True, group_size=gs, bits=bits
+        )
+        return out, pts
 
     def _process_chunk(
         self,
@@ -561,13 +621,20 @@ class LinearAttention(nn.Module):
             # resulting all-true mask would advance the recurrent state over
             # padding. The current chunk lengths are authoritative here.
             mask = mx.arange(L)[None, :] < lengths[:, None]
-        inputs = (
-            self.q_proj(x),
-            self.k_proj(x),
-            self.v_proj(x),
-            self.f_proj(x),
-            self.b_proj(x),
-        )
+        fused_in = self._fused_in_proj(x)
+        if fused_in is not None:
+            proj, pts = fused_in
+            x_q, x_k, x_v, f, g, beta = mx.split(proj, pts, axis=-1)
+            inputs = (x_q, x_k, x_v, f, beta)
+        else:
+            inputs = (
+                self.q_proj(x),
+                self.k_proj(x),
+                self.v_proj(x),
+                self.f_proj(x),
+                self.b_proj(x),
+            )
+            g = None
         output, next_state = self._process_chunk(*inputs, state, mask, lengths)
         if cache is not None:
             if 0 < n_confirmed < L:
@@ -578,7 +645,7 @@ class LinearAttention(nn.Module):
                 cache[slot] = value
             cache.advance(L)
 
-        gate = self.g_proj(x).reshape(
+        gate = (self.g_proj(x) if g is None else g).reshape(
             B, L, self.num_attention_heads, self.head_dim
         )
         output = self.o_norm(output, gate)
