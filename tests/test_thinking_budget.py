@@ -360,6 +360,9 @@ class TestParserBackedThinkingBudgetWiring:
         scheduler._resolve_think_end_token_ids = (
             Scheduler._resolve_think_end_token_ids.__get__(scheduler, Scheduler)
         )
+        scheduler._detect_think_prefix_start_ids = (
+            Scheduler._detect_think_prefix_start_ids.__get__(scheduler, Scheduler)
+        )
         scheduler._resolve_think_close_pattern = MagicMock(return_value=(None, None))
         scheduler._build_sampler_and_processors = (
             Scheduler._build_sampler_and_processors.__get__(scheduler, Scheduler)
@@ -1064,3 +1067,21 @@ class TestSchedulerAdmissionConstants:
         assert second == {7, 9}  # the shared base is untouched
         encode_calls = getattr(tokenizer.encode, "call_count", None)
         assert encode_calls in (0, None)
+
+    def test_think_prefix_start_ids_resolve_once(self):
+        scheduler = MagicMock(spec=Scheduler)
+        scheduler._detect_needs_think_prefix = (
+            Scheduler._detect_needs_think_prefix.__get__(scheduler, Scheduler)
+        )
+        scheduler._detect_think_prefix_start_ids = (
+            Scheduler._detect_think_prefix_start_ids.__get__(scheduler, Scheduler)
+        )
+        scheduler._output_parser_factory = None
+        scheduler._get_think_token_id = MagicMock(return_value=151665)
+        scheduler._resolve_think_end_token_ids = MagicMock(return_value=[198])
+        scheduler.tokenizer = MagicMock()
+        request = MagicMock()
+        request.prompt_token_ids = [151665, 10]
+        scheduler._detect_needs_think_prefix(request)
+        scheduler._detect_needs_think_prefix(request)
+        assert scheduler._get_think_token_id.call_count == 1
