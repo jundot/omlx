@@ -8252,10 +8252,8 @@ class Scheduler:
         and later prefills (FCFS) join only while their whole chunk fits in the
         head's step, so chunk boundaries never move.
         While decode waits, the rows share one contended chunk budget, shortest
-        remainder first. The head keeps one packable grid step, families opting
-        into finish-only contended packing skip companions whose whole remainder
-        does not fit in the remaining budget, and rows that finish do not wait
-        for a longer head chunk.
+        remainder first. The head keeps one packable grid step, and rows that
+        finish do not wait for a longer head chunk.
         Chunks shorter than the packable minimum run alone.
         """
         _mtp_priming.activate_request(self.model, state.request.request_id)
@@ -8284,8 +8282,6 @@ class Scheduler:
             rows = [state, *companions]
             grid = _CONTENDED_CHUNK_GRID
             head_rem = int(state.tokens_remaining.shape[1])
-            # The head keeps the shortest packable grid chunk, or its whole
-            # remainder when finish-only packing can complete it in this step.
             floor = (
                 head_rem
                 if finish_only and head_rem <= cap
@@ -8299,10 +8295,6 @@ class Scheduler:
                     floor if index == 0 else 0
                 )
                 if index and finish_only and want > max(budget, 0):
-                    # For families that opt in (e.g. CED models), skip companions
-                    # that cannot finish inside the cap: cutting a long companion
-                    # into a partial chunk saves no forwards, breaks chunk/CED
-                    # alignment, and inflates stall time past the fairness target.
                     limits[index] = 0
                     continue
                 share = min(want, max(budget, 0))

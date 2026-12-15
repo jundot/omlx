@@ -554,8 +554,6 @@ class EngramPrefetch:
                     on_done()
                 return
             host, _ = dedupe_tuple_ids(host, verify)
-            # A carry read activated by a previous chunk is already exactly the
-            # rows this layer consumes; leave it in place instead of re-reading.
             pending = embed._prefetched
             if pending is not None and np.array_equal(pending[0], host):
                 if on_done is not None:

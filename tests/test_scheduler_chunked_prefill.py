@@ -2122,7 +2122,6 @@ def test_packed_min_row_tokens_keeps_exact_moe_rows_on_the_sorted_expert_gather(
     # mlx's segmented gather needs 4 rows per expert: 4 * 288 / 8 routes.
     glm = adapter("glm5_next", n_routed_experts=288, num_experts_per_tok=8)
     assert packed_min_row_tokens(glm) == 144
-    # DeepSeek V4.1 names top-k ``n_activated_experts`` on ``_config``: 4 * 384 / 6 = 256.
     v41 = SimpleNamespace(
         model_type="deepseek_v41",
         _language_model=SimpleNamespace(
@@ -2333,8 +2332,6 @@ def test_contended_packed_prefill_skips_partial_long_companions(monkeypatch, cap
     scheduler._packed_min_row_tokens = 64
     forwards = _record_packed_forwards(monkeypatch)
     monkeypatch.setattr(Scheduler, "_contended_prefill_cap", lambda self: 256)
-    # Two long prompts under contention: neither can finish inside cap=256, so
-    # the head takes full 256-token chunks alone without splitting the cap.
     _stage_prefill(scheduler, "a", 601)
     _stage_prefill(scheduler, "b", 600)
     _advance(scheduler)
@@ -2342,14 +2339,10 @@ def test_contended_packed_prefill_skips_partial_long_companions(monkeypatch, cap
     assert forwards == []
     assert scheduler._prefill_states["a"].tokens_remaining.shape[1] == 88
     assert scheduler._prefill_states["b"].tokens_remaining.shape[1] == 599
-    # Head has an 88-token remainder, but companion b (599) cannot finish in
-    # the remaining budget; head finishes alone instead of slicing b.
     scheduled, _ = _advance(scheduler)
     assert scheduled == ["a"]
     assert forwards == []
     assert scheduler._prefill_states["b"].tokens_remaining.shape[1] == 599
-    # Two short companions whose whole remainders fit inside cap=256 do pack
-    # together and log the packed forward summary.
     _stage_prefill(scheduler, "c", 97)
     _stage_prefill(scheduler, "d", 81)
     with caplog.at_level(logging.INFO, logger="omlx.scheduler"):
@@ -2358,8 +2351,6 @@ def test_contended_packed_prefill_skips_partial_long_companions(monkeypatch, cap
     assert forwards == [[("b", 64), ("c", 96), ("d", 80)]]
     assert any("Packed prefill forward: rows=3 total=240" in r.message for r in caplog.records)
 
-    # Families that do not opt into finish-only contended packing retain the
-    # existing partial-companion packing behavior unchanged.
     other = _make_packed_scheduler(step_size=1024)
     other._packed_prefill_family = "qwen3_5_moe"
     other._packed_min_row_tokens = 64
@@ -2377,9 +2368,6 @@ def test_contended_finish_only_preserves_finishing_head(monkeypatch):
     forwards = _record_packed_forwards(monkeypatch)
     monkeypatch.setattr(Scheduler, "_contended_prefill_cap", lambda self: 2048)
 
-    # Head (1184 tokens <= cap=2048) can finish in one forward; a slightly
-    # shorter companion (1172 tokens) that cannot also finish inside cap must
-    # not split the head into two forwards.
     _stage_prefill(scheduler, "h", 1185)
     _stage_prefill(scheduler, "c1", 1173)
     scheduled, _ = _advance(scheduler)
@@ -2387,7 +2375,6 @@ def test_contended_finish_only_preserves_finishing_head(monkeypatch):
     assert forwards == []
     assert scheduler._prefill_states["c1"].tokens_remaining.shape[1] == 1172
 
-    # When a companion fits alongside a finishing head, both pack and finish.
     _stage_prefill(scheduler, "c2", 513)
     scheduled, _ = _advance(scheduler)
     assert scheduled == ["c1", "c2"]

@@ -357,8 +357,6 @@ def test_engram_next_chunk_carry_activates_across_chunks(converted, monkeypatch)
 
 
 def test_engram_carry_waits_for_active_chunk_last_table(converted, monkeypatch):
-    """Next-chunk carry defers I/O until the active chunk's last Engram table
-    finishes so carry reads cannot head-of-line block active-chunk reads."""
     disk, _ = load(converted, engram_ssd_offload=True)
     language = disk.language_model
     cache = language.make_cache()
@@ -384,13 +382,11 @@ def test_engram_carry_waits_for_active_chunk_last_table(converted, monkeypatch):
     try:
         language.prefetch_engram(chunk1, empty, cache=cache)
         language.prefetch_engram(chunk2, chunk1, cache=cache)
-        # Deferred carry is armed, but must not have submitted table0 I/O ahead of chunk1's table1.
         assert language._engram_next_prefetch.has_pending()
         assert language._engram_next_prefetch._deferred is not None
         assert language._engram_next_prefetch._pending is None
         out = disk(chunk1, cache=cache)
         mx.eval(out)
-        # Once chunk1's table1 completes, the deferred carry starts automatically.
         assert language._engram_next_prefetch._deferred is None
         assert language._engram_next_prefetch._pending is not None
         language.prefetch_engram(empty, chunk2, cache=cache)

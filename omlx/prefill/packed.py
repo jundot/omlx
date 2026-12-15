@@ -42,9 +42,6 @@ _GATHER_ROWS_PER_EXPERT = 4
 # routers and shared-expert gates pick kernels by row count at any length, so
 # holding their short rows back would cost throughput without a match.
 _EXACT_MOE_FAMILIES = {"glm5_next", "hy_v3", "deepseek_v41"}
-# Families where contended packing only joins companions whose whole remainder
-# fits inside the remaining cap (e.g. CED models where partial companion slices
-# break tail alignment and mix encoder-only + decoder steps past the stall cap).
 _CONTENDED_FINISH_ONLY_FAMILIES = {"deepseek_v41"}
 
 _active_batch: contextvars.ContextVar[PackedBatch | None] = contextvars.ContextVar(
@@ -280,7 +277,6 @@ def _hy_v3_row_ops():
 
 
 def _deepseek_v41_mixers():
-    # DeepSeek V4.1 dispatches PackedRows directly in LanguageModel._forward.
     return []
 
 
@@ -395,7 +391,10 @@ def run_packed_prefill(model: Any, rows: Sequence[PackedRow]) -> Any:
         position_ids = _position_ids(model, batch)
         if position_ids is not None:
             kwargs["position_ids"] = position_ids
-        if is_qwen4_exp_model_type(model.model_type) or model.model_type == "deepseek_v41":
+        if (
+            is_qwen4_exp_model_type(model.model_type)
+            or model.model_type == "deepseek_v41"
+        ):
             kwargs["skip_logits"] = True
         if model.model_type == "deepseek_v41" and any(
             row.next_prefill_tokens is not None for row in batch.rows

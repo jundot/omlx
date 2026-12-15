@@ -502,53 +502,50 @@ class Attention(nn.Module):
             heads_major = False
         # DeepSeek-V4.1-Flash model.py Attention.forward (1017, and the current Flash repo):
         # "quantize/dequantize o before einsum", act_quant(o, 32, ue8m0, inplace=True) over
-        # each group's values. Emit [1, o_groups, length, K] directly from RoPE so wo_a
-        # avoids a transposing copy; on NAX GPUs run batched MXFP8 quantized_matmul in place
-        # of materializing the dequantized bf16 weight every layer.
-        grouped = rope(
-            out,
-            rope_positions,
-            c,
-            bool(ratio),
-            inverse=True,
-            quantize=True,
-            heads_major=heads_major,
-            groups=c.o_groups,
-        )
+        # each group's values. At df42c109 it fed bf16 o to wo_a directly, as upstream oMLX did.
+        # The 32-groups of a head's o equal those of o.reshape(1, length, o_groups, -1).
         if (
             isinstance(self.wo_a, nn.QuantizedLinear)
             and mx.default_device() == mx.gpu
             and is_nax_available()
         ):
-            w_q = self.wo_a.weight.reshape(c.o_groups, c.o_lora_rank, -1)
-            scales = self.wo_a.scales.reshape(c.o_groups, c.o_lora_rank, -1)
+            grouped = rope(
+                out,
+                rope_positions,
+                c,
+                bool(ratio),
+                inverse=True,
+                quantize=True,
+                heads_major=heads_major,
+                groups=c.o_groups,
+            )
             projected = mx.quantized_matmul(
                 grouped,
-                w_q,
-                scales,
+                self.wo_a.weight.reshape(c.o_groups, c.o_lora_rank, -1),
+                self.wo_a.scales.reshape(c.o_groups, c.o_lora_rank, -1),
                 None,
                 transpose=True,
                 group_size=self.wo_a.group_size,
                 bits=self.wo_a.bits,
                 mode=self.wo_a.mode,
             )
-        else:
-            weight = self.wo_a.weight
-            if isinstance(self.wo_a, nn.QuantizedLinear):
-                weight = mx.dequantize(
-                    weight,
-                    self.wo_a.scales,
-                    None,
-                    group_size=self.wo_a.group_size,
-                    bits=self.wo_a.bits,
-                    mode=self.wo_a.mode,
-                    dtype=mx.bfloat16,
-                )
-            weight = weight.reshape(c.o_groups, c.o_lora_rank, -1)
-            projected = mx.matmul(grouped, weight.swapaxes(-1, -2))
-        return self.wo_b(
-            projected.transpose(0, 2, 1, 3).reshape(1, length, c.o_groups * c.o_lora_rank)
-        )
+            return self.wo_b(projected.transpose(0, 2, 1, 3).reshape(1, length, -1))
+        grouped = rope(
+            out, rope_positions, c, bool(ratio), inverse=True, quantize=True, heads_major=heads_major
+        ).reshape(1, length, c.o_groups, -1)
+        weight = self.wo_a.weight
+        if isinstance(self.wo_a, nn.QuantizedLinear):
+            weight = mx.dequantize(
+                weight,
+                self.wo_a.scales,
+                None,
+                group_size=self.wo_a.group_size,
+                bits=self.wo_a.bits,
+                mode=self.wo_a.mode,
+                dtype=mx.bfloat16,
+            )
+        weight = weight.reshape(c.o_groups, c.o_lora_rank, -1)
+        return self.wo_b(mx.einsum("bsgd,grd->bsgr", grouped, weight).flatten(-2))
 
 
 class Expert(nn.Module):
@@ -1572,7 +1569,6 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 item[slot] = mx.zeros((1, 0), mx.int64) if slot == 6 else empty
 
     def _packed_block(self, layer, j, i, h, pre, active, rc, shared_rows, ced_mid):
-        """Run one block across packed rows: attention and gate per row, MoE and HC packed."""
         c = self._config
         exact_min = max(32, -(-4 * c.n_routed_experts // c.n_activated_experts))
         ced_here = i >= ced_mid and any(tail is not None for *_, tail in active)
@@ -1729,7 +1725,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         targets = c.dspark_target_layer_ids
         prime_dec = bool(prime_decoder and targets and min(targets) > ced_mid)
         orig_starts, orig_lens = [], []
-        ced_tails, skip_decoder_rows, out_lens = [], [], []
+        skip_decoder_rows, out_lens = [], []
         replayed_rows = [None] * num_rows
         captured_rows = [{} for _ in range(num_rows)]
         active = []
@@ -1754,7 +1750,6 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 raise ValueError("DeepSeek V4.1 cache offsets diverged across layers")
             orig_starts.append(start)
             orig_lens.append(length)
-            ced_tails.append(ced_tail)
             skip_decoder_rows.append(skip_dec)
             out_lens.append(min(ced_tail, length) if ced_tail is not None else length)
             active.append((r, begin, end, start, ced_tail))
@@ -1857,9 +1852,6 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                                 h = mx.concatenate(keep_h, axis=1)
                                 pre = mx.concatenate(keep_pre, axis=1)
                             active = next_active
-                            # When surviving post-midpoint rows fall below exact_min
-                            # (e.g., CED tail = 128 < 256), decoder layers cannot pack
-                            # MoE; run each row directly through Block.__call__.
                             exact_min = max(
                                 32, -(-4 * c.n_routed_experts // c.n_activated_experts)
                             )
@@ -1897,7 +1889,6 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                                             orig_starts[r] + orig_lens[r],
                                             h_dtype,
                                         )
-                                # Finalize midpoint layer slots before leaving the loop.
                                 for r in range(num_rows):
                                     self._finalize_cache_layer(
                                         rc[r][j],
@@ -1930,8 +1921,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         for r in range(num_rows):
             for item in rc[r]:
                 item.advance(orig_lens[r])
-        width = c.dim if skip_logits else c.vocab_size
-        logits = mx.zeros((1, input_ids.shape[1], width), h_dtype)
+        logits = mx.zeros((1, input_ids.shape[1], c.dim), h_dtype)
         if capture:
             row_hiddens = []
             for r in range(num_rows):
