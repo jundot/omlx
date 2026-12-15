@@ -9268,7 +9268,21 @@ class Scheduler:
 
         Uses mlx-lm's built-in think_end_id which supports both
         </think> and </longcat_think> automatically.
+
+        Memoized on the instance: the tokenizer and parser factory are fixed
+        for a scheduler's lifetime, and this runs per admitted request (an
+        encode per request at tier 2/3 today).
         """
+        cache = getattr(self, "_think_end_ids_cache", None)
+        if cache is None:
+            cache = self._think_end_ids_cache = {}
+        if "ids" in cache:
+            return cache["ids"]
+        result = self._resolve_think_end_token_ids_uncached()
+        cache["ids"] = result
+        return result
+
+    def _resolve_think_end_token_ids_uncached(self) -> list[int] | None:
         parser_think_end = self._get_output_parser_thinking_end_text()
         if parser_think_end is not None:
             return self._encode_thinking_marker(parser_think_end)
@@ -9309,8 +9323,20 @@ class Scheduler:
         - Step-3.5-Flash: ``\\n</think>\\n``
 
         Returns (leading_token_ids, trailing_token_ids) or (None, None).
+
+        Memoized per think_end_str on the instance: the template text and
+        tokenizer are fixed for a scheduler's lifetime, and this runs on
+        every admitted request (a disk read + regex scan + two encodes each
+        time when the template only lives in chat_template.jinja).
         """
         import re
+
+        cache = getattr(self, "_think_close_pattern_cache", None)
+        if cache is None:
+            cache = self._think_close_pattern_cache = {}
+        key = think_end_str
+        if key in cache:
+            return cache[key]
 
         if think_end_str is None:
             think_end_str = getattr(self.tokenizer, "think_end", None) or "</think>"
@@ -9318,6 +9344,7 @@ class Scheduler:
         # Try to get the chat template text
         template_text = self._get_chat_template_text()
         if not template_text:
+            cache[key] = (None, None)
             return None, None
 
         # Find the close pattern in the template, e.g. \n</think>\n\n
@@ -9329,6 +9356,7 @@ class Scheduler:
         # Prefer the first wrapped occurrence, which is the rendered close.
         matches = list(pattern.finditer(template_text))
         if not matches:
+            cache[key] = (None, None)
             return None, None
         match = next((m for m in matches if m.group(0) != think_end_str), matches[0])
 
@@ -9364,6 +9392,7 @@ class Scheduler:
             except Exception:
                 pass
 
+        cache[key] = (leading_ids, trailing_ids)
         return leading_ids, trailing_ids
 
     def _get_chat_template_text(self) -> str | None:
