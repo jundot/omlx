@@ -286,9 +286,16 @@ class TestOQManagerMtpDetection:
         assert task.output_name == "QwenPawLike-oQ4"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("with_sidecar", [True, False])
+    @pytest.mark.parametrize(
+        ("with_sidecar", "head_type", "expected"),
+        [
+            (True, "rnn_hidden", "Inkling-2-Mini-oQ4-mtp"),
+            (False, "rnn_hidden", "Inkling-2-Mini-oQ4"),
+            (True, "other", "Inkling-2-Mini-oQ4"),
+        ],
+    )
     async def test_start_quantization_names_bundled_dspark_build_mtp(
-        self, tmp_path, monkeypatch, with_sidecar
+        self, tmp_path, monkeypatch, with_sidecar, head_type, expected
     ):
         root = tmp_path / "models"
         root.mkdir()
@@ -300,7 +307,7 @@ class TestOQManagerMtpDetection:
                     "text_config": {"num_hidden_layers": 24},
                     "mtp_config": {
                         "num_hidden_layers": 3,
-                        "markov_head_type": "rnn_hidden",
+                        "markov_head_type": head_type,
                     },
                 }
             )
@@ -318,8 +325,6 @@ class TestOQManagerMtpDetection:
         task = await manager.start_quantization(str(model), 4)
         await manager._active_tasks[task.task_id]
 
-        # The draft is copied whatever Preserve MTP says; the name follows it.
-        expected = "Inkling-2-Mini-oQ4-mtp" if with_sidecar else "Inkling-2-Mini-oQ4"
         assert task.output_name == expected
         assert task.preserve_mtp is False
 
@@ -364,7 +369,6 @@ class TestOQManagerMtpDetection:
         task = await manager.start_quantization(str(model), 4, text_only=text_only)
         await manager._active_tasks[task.task_id]
 
-        # oQ copies dspark/ unless the build is text-only; the name follows it.
         assert task.output_name == expected
         assert task.preserve_mtp is False
 

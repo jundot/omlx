@@ -444,7 +444,6 @@ class OQManager:
 
         # oQh builds on the oQe calibration.
         enhanced = enhanced or hadamard
-        # A bundled DSpark draft is always kept, so the name says so too.
         output_name = resolve_output_name(
             output_base_name,
             oq_level,

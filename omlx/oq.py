@@ -2078,7 +2078,7 @@ def _plan_mtp_head(
 def keeps_bundled_draft(
     source: str | Path, config: dict, text_only: bool = False
 ) -> bool:
-    """True when oQ copies a bundled DSpark draft into the output.
+    """True when the output carries a bundled DSpark draft the runtime can use.
 
     These drafts are copied whatever ``preserve_mtp`` says, so the output
     carries MTP:
@@ -2088,9 +2088,9 @@ def keeps_bundled_draft(
     - MiniMax M3.1 ships its draft in ``dspark/``, copied unless the build is
       text-only.
     """
-    if inkling2_layout.is_inkling2(config) and inkling2_layout.has_bundled_draft(
-        source
-    ):
+    from omlx.patches.inkling2.dspark import bundled_inkling2_dspark_path
+
+    if bundled_inkling2_dspark_path(source) is not None:
         return True
     return not text_only and minimax_dspark.bundled_dspark_path(source) is not None
 
