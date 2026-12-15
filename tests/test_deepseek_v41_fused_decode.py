@@ -31,7 +31,8 @@ from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.language import Block, Compressor, Indexer, LanguageModel
 from omlx.patches.deepseek_v41.moe_offload import ExpertOffloadPlan, OffloadedExpert
 from omlx.patches.deepseek_v41.quantization import QuantizedProjection, pack_activation
-from omlx.patches.mlx_lm_mtp import batch_generator, context_copy
+from omlx.patches.mlx_lm_mtp import batch_generator, context_copy, fused_batch
+from omlx.utils.sampling import make_sampler
 from tests.test_deepseek_v41 import run_two_ranks
 from tests.test_oqh import _quantize, _sign_bits, _trellis_experts, _trellis_linear
 
@@ -731,7 +732,7 @@ def test_verify_block_matches_token_by_token_decode(monkeypatch, rows, accepted,
 
 @pytest.mark.parametrize("fmt", ["mxfp", "trellis"])
 @pytest.mark.parametrize("lengths", [(3, 1), (2, 3, 1), (1, 1)])
-def test_requests_verified_together_match_their_batched_decode(fmt, lengths):
+def test_requests_verified_together_match_their_batched_decode(lengths, fmt):
     model = verify_exact(build(fmt=fmt, vocab_size=4096, dspark_target_layer_ids=(2, 3, 4)))
     rng = np.random.default_rng(37)
     # Requests with a full window and ones still filling it; different positions.
@@ -821,8 +822,6 @@ def test_mtp_generation_matches_greedy_with_fused_kernels(monkeypatch):
         return real(*args, **kwargs)
 
     monkeypatch.setattr(decode_fused, "decode_block_verify", counted)
-    # Random weights draft with low confidence; keep whole blocks so verify runs wide.
-    monkeypatch.setattr(type(model), "dspark_draft_keep", lambda self, top, **kwargs: mx.array(top.shape[0]))
     generator = BatchGenerator(model, max_tokens=12, prefill_step_size=4, sampler=lambda logits: mx.argmax(logits, -1))
     result = []
     try:
@@ -958,18 +957,16 @@ def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, 
         monkeypatch.setattr(
             type(model),
             "dspark_draft_keep",
-            lambda self, top, room=None, **kwargs: mx.array(
-                [top.shape[-1]] * top.shape[0]
-            ) if top.ndim == 2 else mx.array(top.shape[0]),
+            lambda self, top, room, **kwargs: mx.array([top.shape[-1]] * top.shape[0]),
         )
     elif uneven:
         # Every other request verifies its whole block, the rest only their confirmed token.
         monkeypatch.setattr(
             type(model),
             "dspark_draft_keep",
-            lambda self, top, room=None, **kwargs: mx.array(
+            lambda self, top, room, **kwargs: mx.array(
                 [top.shape[-1] * (r % 2 == 0) for r in range(top.shape[0])]
-            ) if top.ndim == 2 else mx.array(top.shape[0]),
+            ),
         )
     model._omlx_mtp_commit_align = align
     anchored = []
@@ -1001,10 +998,45 @@ def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, 
         assert all(len(rows) == count for rows in widths[1:]), "no request is split off"
         assert count < 5 or any(sum(rows) == 16 for rows in widths)
     else:
-        assert any(len(set(rows)) > 1 for rows in widths) == uneven
+        # The first verify takes blocks drafted apart, trimmed to fit; later ones are ranked.
+        assert any(len(set(rows)) > 1 for rows in widths[1:]) == uneven
     assert anchored and all(anchored)
     for uid, want in zip(uids, expected):
         assert result[uid][:8] == want
+
+
+@pytest.mark.parametrize("ragged", [True, False], ids=["ragged", "equal-width"])
+def test_requests_verified_together_settle_in_one_readback(ragged):
+    vocab = 64
+
+    def peaked(*tokens):
+        return mx.stack([mx.zeros((vocab,)).at[t].add(30.0) for t in tokens])
+
+    def request(sampler, drafts, *targets):
+        row = SimpleNamespace(samplers=[sampler], fallback_sampler=None, logits_processors=None)
+        state = SimpleNamespace(
+            drafts=mx.array(drafts, dtype=mx.uint32),
+            draft_accept_lps=[batch_generator._logprobs(peaked(t)[0]) for t in drafts],
+        )
+        return row, state, peaked(*targets)[None]
+
+    requests = [
+        request(make_sampler(temp=0.8, top_k=4), [5, 6], 5, 6, 7),
+        request(make_sampler(temp=0.8, top_k=4), [], 9),
+        request(make_sampler(temp=0.0), [11], 11, 12),
+        request(make_sampler(temp=0.8), [5], 5, 8),
+    ]
+    host = SimpleNamespace(mtp_shared_verify_rows=lambda: 16, mtp_verify_rows_ragged=ragged)
+    rows, states, logits = (list(part) for part in zip(*requests))
+    greedy, stochastic = fused_batch._resolve_together(SimpleNamespace(model=host), rows, states, logits)
+    if not ragged:
+        # An equal-width host keeps each request's own acceptance readback.
+        assert greedy == [None] * 4 and stochastic == [None] * 4
+        return
+    assert greedy == [None, None, [1, 11, 12, 11], None]
+    assert stochastic[0][:3] == [2, 5, 6] and stochastic[0][5] == 7
+    assert stochastic[1] == [9]
+    assert stochastic[3][:2] == [1, 5] and stochastic[3][3] == 8
 
 
 def test_requests_share_a_verify_forward_with_context_copies(monkeypatch):
