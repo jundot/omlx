@@ -91,6 +91,7 @@ from .model_settings import (
     specprefill_draft,
     validate_ane_prefill,
 )
+from .oqh.format import is_oqh_checkpoint
 from .patches.ernie5_5.loading import draft_head_bytes as ernie5_5_draft_head_bytes
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.dspark import (
@@ -2513,14 +2514,11 @@ class EnginePool:
                 f"The LoRA adapter of {entry.model_id} needs Splash 1.8.1 or "
                 f"later (installed: {target.binary.version})"
             )
-        if lora_adapter:
-            from .oqh.format import checkpoint_version as _oqh_checkpoint_version
-
-            if _oqh_checkpoint_version(entry.model_path) is not None:
-                raise ValueError(
-                    f"Splash does not support LoRA adapters on oQh weights "
-                    f"({entry.model_id})"
-                )
+        if lora_adapter and is_oqh_checkpoint(entry.model_path):
+            raise ValueError(
+                f"Splash does not support LoRA adapters on oQh weights "
+                f"({entry.model_id})"
+            )
         settings = get_global_settings()
         integrations = settings.integrations
         cfg = self._scheduler_config

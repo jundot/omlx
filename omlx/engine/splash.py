@@ -47,7 +47,7 @@ from ..api.utils import _consolidate_system_messages
 from ..exceptions import InvalidRequestError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
 from ..oqh.format import CONFIG_KEY as _OQH_CONFIG_KEY
-from ..oqh.format import is_oqh_config
+from ..oqh.format import TRELLIS_VERSION, is_oqh_config
 from ..patches.mlx_vlm_qwen4_exp_compat.residency import qwen4_exp_residency_estimate
 from ..prefill_progress import get_prefill_tracker
 from ..request import DecodeMarks, add_decode_mark, live_decode_rate
@@ -165,7 +165,6 @@ SPARSE_KV_MEMORY_VERSION = (1, 4, 0)
 STRICT_THINKING_VERSION = (1, 7, 8)
 NVFP4_KV_VERSION = (1, 8, 0)
 LORA_VERSION = (1, 8, 1)
-# Splash 1.8.2 adds oQh v2 trellis checkpoint support for Qwen4-35B-A3B.
 OQH_V2_VERSION = (1, 8, 2)
 _PRUNED_EXPERTS_MULTIPLE = 8
 _MODELOPT_ALGOS = frozenset({"NVFP4", "W4A16_NVFP4", "FP8"})
@@ -629,13 +628,11 @@ def _is_nvfp4_or_fp8(quant_config: dict) -> bool:
     return False
 
 
-def _quantization_problem(
-    config: dict, binary: SplashBinary, family: str | None = None
-) -> str:
+def _quantization_problem(config: dict, binary: SplashBinary, family: str) -> str:
     if is_oqh_config(config):
-        block = config.get(_OQH_CONFIG_KEY)
+        block = config[_OQH_CONFIG_KEY]
         version = block.get("version") if isinstance(block, dict) else None
-        if version != 2:
+        if version != TRELLIS_VERSION:
             return "Splash does not read oQh v1 weights"
         if family not in _OQH_V2_FAMILIES:
             return f"Splash does not read oQh v2 weights for {family}"

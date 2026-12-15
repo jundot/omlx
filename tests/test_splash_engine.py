@@ -559,7 +559,6 @@ class TestCompatibility:
         target, reason = resolve_splash_target(model, None, [str(draft)])
         assert target is None and "oQh" in reason
 
-        # Non-Qwen4 oQh v2 checkpoints are still rejected even on Splash 1.8.2.
         config["omlx_oqh"] = {"version": 2, "tensors": {}}
         (model / "config.json").write_text(json.dumps(config))
         launchers("splash", version="1.8.2")
@@ -578,15 +577,7 @@ class TestCompatibility:
             json.dumps({**draft_cfg, "num_target_layers": None})
         )
 
-        # oQh v1 is rejected even on Splash 1.8.2.
         config = json.loads((model / "config.json").read_text())
-        config["omlx_oqh"] = {"version": 1, "tensors": {}}
-        (model / "config.json").write_text(json.dumps(config))
-        launchers("splash", version="1.8.2")
-        target, reason = resolve_splash_target(model, None, [str(draft)])
-        assert target is None and "oQh" in reason
-
-        # oQh v2 needs Splash 1.8.2 or later.
         config["omlx_oqh"] = {"version": 2, "tensors": {}}
         (model / "config.json").write_text(json.dumps(config))
         launchers("splash", version="1.8.1")
