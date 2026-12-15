@@ -86,6 +86,7 @@ MODEL_SPECIFIC_PROFILE_FIELDS = (
     "vlm_mtp_enabled",
     "vlm_mtp_draft_model",
     "vlm_mtp_draft_block_size",
+    "prompt_lookup_enabled",
     "specprefill_enabled",
     "specprefill_draft_model",
     "specprefill_keep_pct",
