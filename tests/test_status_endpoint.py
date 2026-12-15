@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for GET /api/status endpoint."""
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -288,3 +289,217 @@ class TestStatusCustomKernels:
         for name, report in status.items():
             assert report["available"] is False, name
             assert "simulated native import explosion" in report["import_error"]
+
+
+def _loaded_engine(scheduler, settings=None):
+    return SimpleNamespace(
+        _engine=SimpleNamespace(engine=SimpleNamespace(scheduler=scheduler)),
+        _model_settings=settings,
+        active_request_count=lambda: 0,
+    )
+
+
+def _entry(engine):
+    return SimpleNamespace(is_loading=False, engine=engine)
+
+
+def _pool(entries):
+    pool = MagicMock(
+        spec=[
+            "model_count",
+            "loaded_model_count",
+            "get_loaded_model_ids",
+            "current_model_memory",
+            "_entries",
+        ]
+    )
+    pool.model_count = len(entries)
+    pool.loaded_model_count = len(entries)
+    pool.get_loaded_model_ids.return_value = list(entries)
+    pool.current_model_memory = 0
+    pool._entries = entries
+    return pool
+
+
+class TestStatusTurboQuantCacheKv:
+    @pytest.fixture(autouse=True)
+    def setup_server_state(self):
+        state = ServerState()
+        with patch("omlx.server._server_state", state):
+            self._state = state
+            yield
+
+    def test_reports_observability_blocks(self, client):
+        manager = MagicMock()
+        manager.get_stats_for_model.return_value = SimpleNamespace(
+            total_size_bytes=1_978_000_000,
+            hot_cache_size_bytes=52_428_800,
+            hot_cache_entries=12,
+            num_files=640,
+        )
+        settings = SimpleNamespace(turboquant_kv_enabled=True, turboquant_kv_bits=8)
+        scheduler = SimpleNamespace(
+            _turboquant_kv_bits=8.0,
+            _turboquant_kv_converted_layers=15,
+            _model_uses_mla=lambda: False,
+            _model_uses_attention_sinks=lambda: False,
+            model=SimpleNamespace(affine8_kv_attention=False),
+            config=SimpleNamespace(model_name="qwen-model"),
+            paged_ssd_cache_manager=manager,
+            batch_generator=SimpleNamespace(prompt_cache_nbytes=126_020_504),
+        )
+        idle_settings = SimpleNamespace(turboquant_kv_enabled=False, turboquant_kv_bits=4)
+        idle_scheduler = SimpleNamespace(
+            _turboquant_kv_bits=None,
+            _model_uses_mla=lambda: False,
+            _model_uses_attention_sinks=lambda: False,
+            paged_ssd_cache_manager=None,
+            batch_generator=None,
+        )
+        self._state.engine_pool = _pool(
+            {
+                "qwen-model": _entry(_loaded_engine(scheduler, settings)),
+                "idle-model": _entry(_loaded_engine(idle_scheduler, idle_settings)),
+            }
+        )
+
+        data = client.get("/api/status").json()
+
+        assert data["turboquant"] == {
+            "requested_models": 1,
+            "active_models": 1,
+            "models": [
+                {
+                    "model_id": "qwen-model",
+                    "requested": True,
+                    "bits": 8.0,
+                    "active": True,
+                    "converted_layers": 15,
+                }
+            ],
+        }
+        manager.get_stats_for_model.assert_called_once_with("qwen-model")
+        assert data["cache_memory"] == {
+            "models": [
+                {
+                    "model_id": "qwen-model",
+                    "ssd_cache_bytes": 1_978_000_000,
+                    "hot_cache_bytes": 52_428_800,
+                    "hot_cache_entries": 12,
+                    "num_files": 640,
+                }
+            ]
+        }
+        assert data["kv_memory"] == {
+            "models": [
+                {"model_id": "qwen-model", "resident_bytes": 126_020_504},
+                {"model_id": "idle-model", "resident_bytes": 0},
+            ]
+        }
+
+    @pytest.mark.parametrize(
+        ("armed_bits", "mla", "sinks", "affine8_model", "scheme", "reason", "active"),
+        [
+            (8.0, True, False, False, "turboquant", "Multi-head Latent Attention", False),
+            (8.0, False, True, False, "turboquant", "attention sinks", False),
+            (8.0, False, True, False, "affine4", None, True),
+            (8.0, False, False, True, "turboquant", "affine8", False),
+            (None, False, False, False, "turboquant", "did not arm TurboQuant", False),
+        ],
+    )
+    def test_model_veto_is_reported(
+        self, client, armed_bits, mla, sinks, affine8_model, scheme, reason, active
+    ):
+        settings = SimpleNamespace(turboquant_kv_enabled=True, turboquant_kv_bits=8)
+        scheduler = SimpleNamespace(
+            _turboquant_kv_bits=armed_bits,
+            _turboquant_kv_scheme=scheme,
+            model=SimpleNamespace(affine8_kv_attention=affine8_model),
+            _model_uses_mla=lambda: mla,
+            _model_uses_attention_sinks=lambda: sinks,
+            paged_ssd_cache_manager=None,
+        )
+        self._state.engine_pool = _pool(
+            {"model-a": _entry(_loaded_engine(scheduler, settings))}
+        )
+
+        report = client.get("/api/status").json()["turboquant"]
+
+        assert report["requested_models"] == 1
+        assert report["active_models"] == int(active)
+        entry = report["models"][0]
+        assert entry["active"] is active
+        assert entry["bits"] == 8.0
+        if reason is None:
+            assert "reason" not in entry
+        else:
+            assert reason in entry["reason"]
+
+    def test_kv_memory_sums_holders_and_dedups_shared_caches(self, client):
+        shared = [SimpleNamespace(nbytes=8192)]
+        scheduler = SimpleNamespace(
+            batch_generator=SimpleNamespace(prompt_cache_nbytes=4096),
+            _prefill_states={"req-1": SimpleNamespace(cache=shared)},
+            _vlm_mtp_active={7: SimpleNamespace(prompt_cache=[SimpleNamespace(nbytes=512)])},
+            prefilling=[SimpleNamespace(prompt_cache=[SimpleNamespace(nbytes=256)])],
+            waiting=[SimpleNamespace(prompt_cache=shared)],
+            running={"req-2": SimpleNamespace(prompt_cache=[SimpleNamespace(nbytes=1024)])},
+        )
+        self._state.engine_pool = _pool(
+            {"model-a": _entry(_loaded_engine(scheduler))}
+        )
+
+        data = client.get("/api/status").json()
+
+        assert data["kv_memory"] == {
+            "models": [
+                {
+                    "model_id": "model-a",
+                    "resident_bytes": 4096 + 8192 + 512 + 256 + 1024,
+                }
+            ]
+        }
+
+    def test_a_racing_kv_holder_is_dropped_not_fatal(self, client):
+        class _RacingBatchGenerator:
+            @property
+            def prompt_cache_nbytes(self):
+                raise RuntimeError("deque mutated during iteration")
+
+        scheduler = SimpleNamespace(
+            batch_generator=_RacingBatchGenerator(),
+            waiting=[SimpleNamespace(prompt_cache=[SimpleNamespace(nbytes=1024)])],
+        )
+        self._state.engine_pool = _pool(
+            {"model-a": _entry(_loaded_engine(scheduler))}
+        )
+
+        resp = client.get("/api/status")
+
+        assert resp.status_code == 200
+        assert resp.json()["kv_memory"] == {
+            "models": [{"model_id": "model-a", "resident_bytes": 1024}]
+        }
+
+    def test_engine_probe_error_keeps_status_200(self, client):
+        class _ExplodingEngine:
+            def __getattr__(self, name):
+                raise RuntimeError("engine went away mid-poll")
+
+        self._state.engine_pool = _pool(
+            {"racing-model": _entry(_ExplodingEngine())}
+        )
+
+        resp = client.get("/api/status")
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["active_requests"] == 0
+        assert data["waiting_requests"] == 0
+        assert data["turboquant"] == {
+            "requested_models": 0,
+            "active_models": 0,
+            "models": [],
+        }
+        assert data["cache_memory"] == {"models": []}
+        assert data["kv_memory"] == {"models": []}
