@@ -120,16 +120,21 @@ def _sample_indices(frame_count: int, max_frames: int) -> list[int]:
     return [round(i * (frame_count - 1) / (count - 1)) for i in range(count)]
 
 
-def _decode_video_frames(value: str, max_frames: int) -> list[Image.Image]:
+def _decode_video_frames(
+    value: str,
+    max_frames: int,
+    field: str = "messages",
+    fps: float | None = None,
+) -> list[Image.Image]:
     try:
         import cv2
     except ImportError as exc:
         raise InvalidRequestError(
             "Video input requires OpenCV (opencv-python-headless).",
-            field="messages",
+            field=field,
         ) from exc
 
-    payload, suffix = _decode_video_data_uri(value)
+    payload, suffix = _decode_video_data_uri(value, field)
     path: Path | None = None
     capture = None
     try:
@@ -139,12 +144,16 @@ def _decode_video_frames(value: str, max_frames: int) -> list[Image.Image]:
 
         capture = cv2.VideoCapture(str(path))
         if not capture.isOpened():
-            raise InvalidRequestError("Could not decode video input.", field="messages")
+            raise InvalidRequestError("Could not decode video input.", field=field)
         frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+        source_fps = capture.get(cv2.CAP_PROP_FPS)
+        if fps and source_fps > 0:
+            seconds = frame_count / source_fps
+            max_frames = min(max_frames, max(1, int(seconds * fps)))
         indices = _sample_indices(frame_count, max_frames)
         if not indices:
             raise InvalidRequestError(
-                "Video contains no decodable frames.", field="messages"
+                "Video contains no decodable frames.", field=field
             )
 
         frames: list[Image.Image] = []
@@ -155,7 +164,7 @@ def _decode_video_frames(value: str, max_frames: int) -> list[Image.Image]:
                 frames.append(Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
         if not frames:
             raise InvalidRequestError(
-                "Video contains no decodable frames.", field="messages"
+                "Video contains no decodable frames.", field=field
             )
         return frames
     finally:

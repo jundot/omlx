@@ -65,6 +65,9 @@ def _wav_data_uri(seconds: float = 0.25, sample_rate: int = 16000) -> str:
     return "data:audio/wav;base64," + base64.b64encode(buffer.getvalue()).decode()
 
 
+VIDEO_DATA_URI = "data:video/mp4;base64,AAAA"
+
+
 AUDIO_DATA_URI = _wav_data_uri()
 
 IMAGE_DATA_URI = (
@@ -148,13 +151,19 @@ class TestEmbeddingModels:
 
     def test_embedding_input_item_requires_text_or_image(self):
         """Test EmbeddingInputItem rejects empty payloads."""
-        with pytest.raises(ValueError, match="text, image, or audio"):
+        with pytest.raises(ValueError, match="text, image, audio, or video"):
             EmbeddingInputItem()
 
     def test_embedding_input_item_accepts_audio_only(self):
         """Test EmbeddingInputItem accepts an audio-only payload."""
         item = EmbeddingInputItem(audio=AUDIO_DATA_URI)
         assert item.audio == AUDIO_DATA_URI
+        assert item.text is None and item.image is None
+
+    def test_embedding_input_item_accepts_video_only(self):
+        """Test EmbeddingInputItem accepts a video-only payload."""
+        item = EmbeddingInputItem(video=VIDEO_DATA_URI)
+        assert item.video == VIDEO_DATA_URI
         assert item.text is None and item.image is None
 
     def test_embedding_input_item_allows_empty_string_text(self):
@@ -320,6 +329,22 @@ class TestEmbeddingUtils:
             {"text": "speech", "audio": "data:audio/wav;base64,AAAA"}
         ]
 
+    def test_normalize_input_video_content_part(self):
+        """video_url parts fold into the data-URI form items take."""
+        parts = [
+            {"type": "text", "text": "a clip"},
+            {"type": "video_url", "video_url": {"url": VIDEO_DATA_URI}},
+        ]
+        assert normalize_input(parts) == [{"text": "a clip", "video": VIDEO_DATA_URI}]
+
+    def test_normalize_input_rejects_two_videos(self):
+        parts = [
+            {"type": "video_url", "video_url": {"url": VIDEO_DATA_URI}},
+            {"type": "video_url", "video_url": {"url": VIDEO_DATA_URI}},
+        ]
+        with pytest.raises(InvalidRequestError, match="at most one video"):
+            normalize_input(parts)
+
     def test_normalize_input_rejects_two_images(self):
         parts = [
             {"type": "image_url", "image_url": {"url": IMAGE_DATA_URI}},
@@ -339,7 +364,9 @@ class TestEmbeddingUtils:
             normalize_input(parts)
 
     def test_normalize_input_rejects_empty_parts(self):
-        with pytest.raises(InvalidRequestError, match="no text, image, or audio"):
+        with pytest.raises(
+            InvalidRequestError, match="no text, image, audio, or video"
+        ):
             normalize_input([{"type": "text", "text": ""}])
 
     def test_normalize_input_rejects_strings_mixed_with_parts(self):
@@ -2449,6 +2476,9 @@ class TestMlxVlmEmbeddingGemma2:
             name: np.array(value) for name, value in tree_flatten(model.parameters())
         }
         save_file(weights, str(tmp_path / "model.safetensors"))
+        (tmp_path / "processor_config.json").write_text(
+            json.dumps({"video_processor": {"fps": 1, "max_frames": 32}})
+        )
         return tmp_path
 
     def _load(self, model_dir, audio_enabled=False, audio_max_seconds=None):
@@ -2536,6 +2566,46 @@ class TestMlxVlmEmbeddingGemma2:
         np.testing.assert_allclose(
             np.array(output.embeddings), np.array(expected), atol=1e-6
         )
+
+    def test_video_item_reaches_processor_as_one_video(self, model_dir):
+        model, _, processor = self._load(model_dir)
+        processor.apply_chat_template.return_value = {
+            "input_ids": mx.array([[2, 5, 6, 1]]),
+            "attention_mask": mx.array([[1, 1, 1, 1]]),
+        }
+        model._compiled_embed = MagicMock()
+        frames = [Image.new("RGB", (32, 32), color) for color in ("red", "green")]
+
+        with patch(
+            "omlx.models.embedding._decode_video_frames", return_value=frames
+        ) as decode:
+            model.embed([{"video": VIDEO_DATA_URI}])
+
+        decode.assert_called_once_with(
+            VIDEO_DATA_URI, 32, field="items[].video", fps=1
+        )
+        (conversation,) = processor.apply_chat_template.call_args.args[0]
+        assert conversation[0]["content"] == [{"type": "video", "video": frames}]
+        assert processor.apply_chat_template.call_args.kwargs["videos_kwargs"] == {
+            "do_sample_frames": False
+        }
+        model._compiled_embed.assert_not_called()
+        processed = processor.video_processor(
+            frames, do_sample_frames=False, return_tensors="np"
+        )
+        assert processed["pixel_values_videos"].shape[0] == len(frames)
+
+    def test_video_rejected_without_video_processor_config(self, model_dir):
+        (model_dir / "processor_config.json").write_text("{}")
+        model, _, _ = self._load(model_dir)
+
+        with (
+            patch("omlx.models.embedding._decode_video_frames") as decode,
+            pytest.raises(ValueError, match="does not support video inputs"),
+        ):
+            model.embed([{"video": VIDEO_DATA_URI}])
+
+        decode.assert_not_called()
 
     def test_audio_rejected_until_setting_enables_tower(self, model_dir):
         model, _, processor = self._load(model_dir)

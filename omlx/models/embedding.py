@@ -21,6 +21,9 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_map
 from mlx_vlm.embedding_loader import load_embedding_model
+from mlx_vlm.models.embedding_gemma2.video_processing_embedding_gemma2 import (
+    EmbeddingGemma2VideoProcessor,
+)
 from mlx_vlm.utils import load_audio, load_config, load_processor
 
 from ..patches.mlx_vlm_embedding_gemma2_compat import (
@@ -28,6 +31,7 @@ from ..patches.mlx_vlm_embedding_gemma2_compat import (
 )
 from ..patches.modernbert_attention import patch_modernbert_attention
 from ..utils.image import _decode_input_audio_data, load_image, validate_image_data_uri
+from ..utils.video import _decode_video_frames
 from .base_model import (
     ENCODER_BATCH_TOKEN_BUDGET,
     last_token_pool,
@@ -107,8 +111,11 @@ class _ChatTemplateEmbeddingInputs:
                 # as-is and only loads str/Path values itself.
                 waveform = load_audio(io.BytesIO(item["audio"]), sr=self._sampling_rate)
                 content.append({"type": "audio", "audio": waveform})
+            if item.get("video"):
+                content.append({"type": "video", "video": item["video"]})
             conversations.append([{"role": "user", "content": content}])
         has_audio = any(item.get("audio") for item in inputs)
+        has_video = any(item.get("video") for item in inputs)
         batch = self._processor.apply_chat_template(
             conversations,
             tokenize=True,
@@ -119,6 +126,8 @@ class _ChatTemplateEmbeddingInputs:
                 if has_audio and self._audio_kwargs
                 else {}
             ),
+            # embed() already sampled the frames at the checkpoint's rate.
+            **({"videos_kwargs": {"do_sample_frames": False}} if has_video else {}),
         )
         # Truncation can cut media placeholders, so reject long inputs instead.
         length = batch["input_ids"].shape[1]
@@ -255,6 +264,7 @@ class MLXEmbeddingModel:
         self._dense = nn.Sequential()
         self._media_processor = None
         self._supports_audio = False
+        self._video_processor: EmbeddingGemma2VideoProcessor | None = None
 
     # (hidden_size, num_hidden_layers) of Qwen3-Embedding-0.6B and -8B.
     _FP16_PROMOTE_SHAPES = {(1024, 28), (4096, 36)}
@@ -547,6 +557,14 @@ class MLXEmbeddingModel:
         self._media_processor = _ChatTemplateEmbeddingInputs(
             processor, context_length, self.audio_max_seconds
         )
+        # The transformers video processor needs torchvision, so the loaded
+        # processor has none; mlx-vlm's numpy port reads the same config.
+        with open(model_path / "processor_config.json") as fh:
+            video_options = json.load(fh).get("video_processor")
+        if video_options:
+            video_options.pop("video_processor_type", None)
+            processor.video_processor = EmbeddingGemma2VideoProcessor(**video_options)
+            self._video_processor = processor.video_processor
         self._supports_audio = getattr(model, "audio_tower", None) is not None
         self._hidden_size = model.config.text_config.embedding_dim
         self._using_native = False
@@ -1060,9 +1078,23 @@ class MLXEmbeddingModel:
                     audio_ref,
                     field="items[].audio",
                 )
+            video_ref = item.get("video")
+            if isinstance(video_ref, str):
+                if self._video_processor is None:
+                    raise ValueError(
+                        f"Embedding model '{self.model_name}' does not support "
+                        "video inputs"
+                    )
+                item["video"] = _decode_video_frames(
+                    video_ref,
+                    self._video_processor.max_frames,
+                    field="items[].video",
+                    fps=self._video_processor.fps,
+                )
         input_texts = [item["text"] for item in normalized_inputs if "text" in item]
         has_image_inputs = any("image" in item for item in normalized_inputs)
         has_audio_inputs = any("audio" in item for item in normalized_inputs)
+        has_video_inputs = any("video" in item for item in normalized_inputs)
         if has_audio_inputs and not self._supports_audio:
             hint = (
                 " (enable embedding_audio_enabled in its model settings)"
@@ -1075,7 +1107,8 @@ class MLXEmbeddingModel:
             )
 
         processor = self.processor
-        if (has_image_inputs or has_audio_inputs) and self._media_processor is not None:
+        has_media = has_image_inputs or has_audio_inputs or has_video_inputs
+        if has_media and self._media_processor is not None:
             processor = self._media_processor
         uses_custom_embedding_inputs = self._uses_custom_embedding_inputs(processor)
         # Unwrap only mlx-embeddings' TokenizerWrapper. transformers tokenizers

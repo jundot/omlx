@@ -23,14 +23,20 @@ class EmbeddingInputItem(BaseModel):
     # Audio values follow the chat input_audio rule: a base64 data URI or bare
     # base64, never a URL or filesystem path.
     audio: Optional[str] = None
+    # Video values follow the chat video_url rule: an inline base64 data URI.
+    video: str | None = None
 
     model_config = {"extra": "forbid"}
 
     @model_validator(mode="after")
     def validate_fields(self) -> "EmbeddingInputItem":
         """Require at least one supported field."""
-        if self.text is None and self.image is None and self.audio is None:
-            raise ValueError("Embedding input item must include text, image, or audio")
+        if all(
+            value is None for value in (self.text, self.image, self.audio, self.video)
+        ):
+            raise ValueError(
+                "Embedding input item must include text, image, audio, or video"
+            )
         return self
 
 
