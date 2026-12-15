@@ -5454,6 +5454,55 @@ def test_qwen_missing_outer_close_preserves_the_next_call(final_qwen_parser):
     ]
 
 
+_REAL = "<function=write><parameter=content>real</parameter></function>"
+
+
+@pytest.mark.parametrize(
+    "raw,contents,errors",
+    [
+        (f"<tool_call>{_REAL}\n{_REAL}</tool_call>", ["real", "real"], ()),
+        (f"<tool_call>{_REAL}\n{_REAL}", ["real", "real"], ()),
+        (
+            f"<tool_call>{_REAL}\n{_REAL.removesuffix('</function>')}</tool_call>",
+            ["real"],
+            ("malformed",),
+        ),
+        (
+            f'The log says [Tool call: write({{"content":"x"}})].\n<tool_call>{_REAL}</tool_call>',
+            ["real"],
+            (),
+        ),
+        (
+            f'Use "<tool_call>function_calls>" first.\n<tool_call>{_REAL}</tool_call>',
+            ["real"],
+            (),
+        ),
+        (
+            f"<tool_call>{_REAL.replace('=write>', '=write >')}</tool_call>",
+            ["real"],
+            (),
+        ),
+        ("Saving now. <tool_call>", [], ("incomplete",)),
+        ("<tool_call>function=write>\n<p", [], ("incomplete",)),
+        (
+            'Saving now. <tool_call>function_calls><invoke name="write"><parameter '
+            'name="content">real</parameter></invoke></function_calls></tool_call>',
+            [],
+            ("malformed",),
+        ),
+    ],
+)
+def test_qwen_final_parse_separates_real_calls_from_quoted_tags(
+    final_qwen_parser, raw, contents, errors
+):
+    tok, tools = final_qwen_parser
+    _, calls, found = parse_qwen_tool_calls(raw, tok, tools, "stop")
+    assert [
+        json.loads(c.function.arguments)["content"] for c in calls or []
+    ] == contents
+    assert found == errors
+
+
 @pytest.mark.parametrize("suffix", ["", "</tool_call>"])
 def test_final_qwen_naked_function_does_not_leave_orphan_close(
     final_qwen_parser, suffix

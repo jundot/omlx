@@ -5088,8 +5088,6 @@ def _recovery_error_codes(events, api):
     "raw",
     [
         _RECOVERY_PROSE,
-        "The marker is <tool_call>",
-        "<tool_call> is generic. The marker is <tool_call>",
         "The tag <tool_call> is generic. Write <tool_call> write to call it. END",
     ],
 )
@@ -5528,14 +5526,10 @@ async def test_qwen_cancel_after_early_call_closes_model_generator():
         "Use <tool_call>\n<function=example>\nRetry with <tool_call>:\n",
         "Use <tool_call>\n<function=example\nRetry with <tool_call>:\n",
         "A literal <function=write> appears here.\n",
-        "Example: `{call}`.\n",
-        "Example: ``\n{call}\n``.\n",
-        "Example:\n```xml\n{call}\n```\n",
-        "Example:\n  ~~~~xml\n~~~\n{call}\n~~~~~\n",
+        "Here is code:\n```python\nprint(1)\n",
     ],
 )
 async def test_tool_example_before_real_call(example, chunk_size):
-    example = example.format(call=_RECOVERY_CALL.replace("hello", "demo"))
     events = await _recovery_stream(example + _RECOVERY_CALL, chunk_size=chunk_size)
     calls = _recovery_calls(events, "chat")
     assert [(c["name"], json.loads(c["arguments"])) for c in calls] == [
