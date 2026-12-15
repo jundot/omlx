@@ -392,6 +392,58 @@ class TestThinkingParser:
         assert c == "open but never closed"
 
 
+class TestThinkingLeadingNewline:
+    @pytest.mark.parametrize(
+        "start_in_thinking,chunks,expected",
+        [
+            (
+                False,
+                ["<think>\n", "\nThe user is asking"],
+                [("", ""), ("The user is asking", "")],
+            ),
+            (
+                False,
+                ["<think:opensource>\n", "\nreasoning"],
+                [("", ""), ("reasoning", "")],
+            ),
+            (
+                True,
+                ["\n\n", "\nThe user is asking"],
+                [("", ""), ("The user is asking", "")],
+            ),
+            (
+                False,
+                ["<thi", "nk>\n", "\nreasoning"],
+                [("", ""), ("", ""), ("reasoning", "")],
+            ),
+            (
+                False,
+                ["answer<think>\n", "\nsecond block"],
+                [("", "answer"), ("second block", "")],
+            ),
+        ],
+        ids=[
+            "explicit-open-tag",
+            "hy3-open-tag",
+            "start-in-thinking",
+            "open-tag-split-across-chunks",
+            "new-block-after-closed-block",
+        ],
+    )
+    def test_opening_newlines_are_not_streamed(
+        self, start_in_thinking, chunks, expected
+    ):
+        parser = ThinkingParser(start_in_thinking=start_in_thinking)
+        assert [parser.feed(chunk) for chunk in chunks] == expected
+
+    def test_later_delta_leading_newline_is_streamed(self):
+        parser = ThinkingParser(start_in_thinking=True)
+        assert [parser.feed("\nthinking"), parser.feed("\n    second line")] == [
+            ("thinking", ""),
+            ("\n    second line", ""),
+        ]
+
+
 class TestCleanSpecialTokens:
     """Tests for clean_special_tokens (preserves think tags)."""
 

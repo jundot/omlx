@@ -358,6 +358,7 @@ class ThinkingParser:
         self._close_seen: bool = False
         self._thinking_accumulated: List[str] = []
         self._content_emitted: bool = False
+        self._at_thinking_block_start: bool = True
 
     def feed(self, text: str) -> Tuple[str, str]:
         """Feed a text chunk, return (thinking_delta, content_delta).
@@ -393,11 +394,13 @@ class ThinkingParser:
                 # Try to match <think>
                 if can_open and remaining.startswith(_OPEN_TAG):
                     self._in_thinking = True
+                    self._at_thinking_block_start = True
                     i += _OPEN_LEN
                     continue
 
                 if can_open and remaining.startswith(_HY3_OPEN_TAG):
                     self._in_thinking = True
+                    self._at_thinking_block_start = True
                     i += len(_HY3_OPEN_TAG)
                     continue
 
@@ -421,6 +424,7 @@ class ThinkingParser:
                 # Not a tag, emit the '<' as regular content
                 self._text_seen = True
                 if self._in_thinking:
+                    self._at_thinking_block_start = False
                     thinking_out.append('<')
                 else:
                     content_out.append('<')
@@ -431,6 +435,11 @@ class ThinkingParser:
                 if not text[i].isspace():
                     self._text_seen = True
                 if self._in_thinking:
+                    # Drop only the template's block-opening newline run.
+                    if text[i] == "\n" and self._at_thinking_block_start:
+                        i += 1
+                        continue
+                    self._at_thinking_block_start = False
                     thinking_out.append(text[i])
                 else:
                     content_out.append(text[i])
