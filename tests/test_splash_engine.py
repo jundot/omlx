@@ -534,7 +534,10 @@ class TestCompatibility:
         assert target.max_context == 262144
         assert splash_mod.splash_draft_to_download(model, None, []) is None
         config = json.loads((model / "config.json").read_text())
-        assert not splash_mod.splash_has_vision(config)
+        assert splash_mod.splash_has_vision(config) == isinstance(
+            config.get("vision_config"), dict
+        )
+        assert splash_mod.splash_has_vision({**config, "vision_config": {}})
 
     def test_inkling2_uses_its_loop_draft_on_splash_1_7_3(self, tmp_path, launchers):
         model = _write_model(tmp_path / "Inkling-2-Mini", INKLING2_TEXT)
@@ -2129,7 +2132,7 @@ class TestEnginePool:
             await asyncio.gather(loading, return_exceptions=True)
             await engine.stop()
 
-    def test_gemma4_serves_text_only_without_a_draft(
+    def test_gemma4_serves_images_without_a_draft(
         self, tmp_path, launchers, global_settings
     ):
         launcher = launchers("splash", version="(source checkout)")
@@ -2158,9 +2161,10 @@ class TestEnginePool:
             "--offline",
             "--host",
         ]
-        assert "--language-only" in command
+        # Its vision tower loads: no --language-only, images accepted.
+        assert "--language-only" not in command
         assert "--draft-model" not in command
-        assert engine.accepts_image_input is False
+        assert engine.accepts_image_input is True
         # The weights, scratch, and int8 KV of 5 full-attention layers.
         kv_per_token = 5 * 2 * 8 * 256 * 65 // 64
         assert engine._options.max_memory_bytes == 1024 + 3 * GIB + (

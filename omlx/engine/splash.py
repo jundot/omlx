@@ -303,7 +303,9 @@ _FAMILY_VERSIONS = {
 }
 # Families Splash loads from GGUFs only, not from MLX checkpoints.
 _GGUF_ONLY_FAMILIES = frozenset({"Qwen3.8-Flash-Next", "Flint"})
-_TEXT_ONLY_FAMILIES = frozenset({"Flint", _GEMMA4_FAMILY})
+# Gemma 4 has a vision tower in Splash from ec/gemma4-vision on; an older
+# checkout needs it back here, or it refuses the vision config at start.
+_TEXT_ONLY_FAMILIES = frozenset({"Flint"})
 # Families without YaRN; a longer --max-context stops their startup.
 _NATIVE_CONTEXT_FAMILIES = frozenset(
     {"Flint", _INKLING2_FAMILY, _QWEN4_FAMILY, _GEMMA4_FAMILY}
@@ -1137,6 +1139,9 @@ def _chat_part(part: Any) -> Any:
     image_url = {"url": url}
     if part.get("detail"):
         image_url["detail"] = part["detail"]
+    # Gemma 4's soft-token budget per image (70, 140, 280, 560 or 1120).
+    if part.get("max_soft_tokens") is not None:
+        image_url["max_soft_tokens"] = part["max_soft_tokens"]
     return {"type": "image_url", "image_url": image_url}
 
 
