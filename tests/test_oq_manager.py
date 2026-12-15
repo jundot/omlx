@@ -287,15 +287,16 @@ class TestOQManagerMtpDetection:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("with_sidecar", "head_type", "expected"),
+        ("with_sidecar", "head_type", "text_only", "expected"),
         [
-            (True, "rnn_hidden", "Inkling-2-Mini-oQ4-mtp"),
-            (False, "rnn_hidden", "Inkling-2-Mini-oQ4"),
-            (True, "other", "Inkling-2-Mini-oQ4"),
+            (True, "rnn_hidden", False, "Inkling-2-Mini-oQ4-mtp"),
+            (True, "rnn_hidden", True, "Inkling-2-Mini-oQ4-mtp"),
+            (False, "rnn_hidden", False, "Inkling-2-Mini-oQ4"),
+            (True, "other", False, "Inkling-2-Mini-oQ4"),
         ],
     )
     async def test_start_quantization_names_bundled_dspark_build_mtp(
-        self, tmp_path, monkeypatch, with_sidecar, head_type, expected
+        self, tmp_path, monkeypatch, with_sidecar, head_type, text_only, expected
     ):
         root = tmp_path / "models"
         root.mkdir()
@@ -322,7 +323,7 @@ class TestOQManagerMtpDetection:
 
         monkeypatch.setattr(manager, "_run_quantization", _noop_run)
 
-        task = await manager.start_quantization(str(model), 4)
+        task = await manager.start_quantization(str(model), 4, text_only=text_only)
         await manager._active_tasks[task.task_id]
 
         assert task.output_name == expected

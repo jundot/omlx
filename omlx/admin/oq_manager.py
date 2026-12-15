@@ -449,7 +449,7 @@ class OQManager:
             oq_level,
             dtype,
             preserve_mtp=preserve_mtp
-            or keeps_bundled_draft(source, config, text_only=text_only),
+            or keeps_bundled_draft(source, text_only=text_only),
             enhanced=enhanced,
             preserve_ngram_table=preserve_ngram_table,
             hadamard=hadamard,
