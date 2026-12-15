@@ -12,6 +12,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from functools import lru_cache
@@ -22,8 +23,15 @@ from pydantic import BaseModel, field_validator
 
 from ..custom_kernels.quant_matmul import fast as quant_fast
 from ..model_discovery import model_display_name
-from ..model_settings import a8_prefill_on, ced_prefill_on, oq_a8_model_supported
+from ..model_settings import (
+    QWEN4_EXP_MODEL_TYPES,
+    a8_prefill_on,
+    ced_prefill_on,
+    dflash_draft_quant_on,
+    oq_a8_model_supported,
+)
 from ..prefill_helper.manager import PrefillHelperManager
+from ..utils.model_loading import dflash_draft_for
 from ..utils.proc_memory import get_lifetime_max_phys_footprint
 from ..utils.system_sampler import SystemSampler
 from .external_api import ExternalAPIClient, ExternalEndpointConfig
@@ -187,6 +195,7 @@ class BenchmarkRun:
 
     bench_id: str
     request: BenchmarkRequest
+    queue_id: Optional[str] = None
     status: str = "running"  # running, completed, cancelled, error
     events: list[dict] = field(default_factory=list)
     cond: asyncio.Condition = field(default_factory=asyncio.Condition)
@@ -384,7 +393,6 @@ _UPLOADED_SETTING_FIELDS = (
     "deepseek_v41_ced_prefill_enabled",
     "deepseek_v41_engram_ssd_offload",
     "qwen4_ple_ssd_offload",
-    "qwen4_gdn_decode_wide_proj",
     "moe_expert_offload_enabled",
     "moe_expert_offload_resident_fraction",
     "specprefill_enabled",
@@ -405,6 +413,8 @@ _UPLOADED_SETTING_FIELDS = (
     "vlm_mtp_enabled",
     "vlm_mtp_draft_model",
     "vlm_mtp_draft_block_size",
+    "loopcd_enabled",
+    "loopcd_skip_thinking",
     "qwen35_ane_prefill_enabled",
     "qwen35_ane_prefill_sequence_length",
     "qwen35_ane_prefill_tail_padding_min_tokens",
@@ -422,6 +432,9 @@ _UPLOADED_SETTING_FIELDS = (
     "qwen35_ane_prefill_cpu_gdn_fraction",
     "qwen35_ane_prefill_cpu_threads",
     "qwen35_ane_prefill_cpu_shared_resource",
+    "qwen35_ane_prefill_causal_pipeline",
+    "qwen35_ane_prefill_attn_mlp_fraction",
+    "qwen35_ane_prefill_attn_q_gate",
 )
 
 _PATH_VALUED_SETTING_FIELDS = frozenset(
@@ -438,7 +451,10 @@ _MAX_UPLOADED_SETTINGS_BYTES = 6144
 
 
 # Settings that only one model family reads.
-_FAMILY_SETTING_PREFIXES = {"deepseek_v41_": "deepseek_v41", "qwen4_": "qwen4_exp"}
+_FAMILY_SETTING_PREFIXES = {
+    "deepseek_v41_": frozenset({"deepseek_v41"}),
+    "qwen4_": QWEN4_EXP_MODEL_TYPES,
+}
 _PREFILL_HELPER_WAIT_S = 600.0
 
 
@@ -470,7 +486,7 @@ def _filter_uploaded_settings(
     if model_type is not None:
         for key in list(filtered):
             for prefix, family in _FAMILY_SETTING_PREFIXES.items():
-                if key.startswith(prefix) and model_type != family:
+                if key.startswith(prefix) and model_type not in family:
                     del filtered[key]
         if oq_a8_model_supported(model_type):
             filtered["a8_prefill_enabled"] = a8_prefill_on(model_settings)
@@ -479,6 +495,10 @@ def _filter_uploaded_settings(
             filtered.pop("a8_prefill_min_tokens", None)
         if model_type == "deepseek_v41":
             filtered["deepseek_v41_ced_prefill_enabled"] = ced_prefill_on(
+                model_settings
+            )
+        if filtered.get("dflash_enabled"):
+            filtered["dflash_draft_quant_enabled"] = dflash_draft_quant_on(
                 model_settings
             )
 
@@ -514,12 +534,8 @@ def _setting_feature_flags(
         flags.append({"key": "a8_prefill", "label": "INT8 Activation Prefill"})
     if model_type == "deepseek_v41" and ced_prefill_on(model_settings):
         flags.append({"key": "ced_prefill", "label": "CED Prefill"})
-    if model_type == "qwen4_exp" and getattr(
-        model_settings, "qwen4_gdn_decode_wide_proj", False
-    ):
-        flags.append(
-            {"key": "qwen4_wide_decode", "label": "Qwen4 Extended Fused Decode"}
-        )
+    if getattr(model_settings, "loopcd_enabled", False):
+        flags.append({"key": "loopcd", "label": "LoopCD"})
     if getattr(model_settings, "activation_fp16_enabled", False):
         flags.append({"key": "activation_fp16", "label": "Float16 Activations"})
     return flags
@@ -614,10 +630,12 @@ def get_active_run() -> Optional[BenchmarkRun]:
     return None
 
 
-def create_run(request: BenchmarkRequest) -> BenchmarkRun:
+def create_run(
+    request: BenchmarkRequest, queue_id: Optional[str] = None
+) -> BenchmarkRun:
     """Create and register a new benchmark run."""
     bench_id = f"bench-{uuid.uuid4().hex[:12]}"
-    run = BenchmarkRun(bench_id=bench_id, request=request)
+    run = BenchmarkRun(bench_id=bench_id, request=request, queue_id=queue_id)
     _benchmark_runs[bench_id] = run
     return run
 
@@ -632,6 +650,81 @@ def cleanup_old_runs(max_runs: int = 10) -> None:
     if len(completed) > max_runs:
         for bid, _ in completed[:-max_runs]:
             del _benchmark_runs[bid]
+
+
+_queue: list[tuple[str, BenchmarkRequest]] = []
+
+
+def queue_busy() -> bool:
+    """True while a run's `run_queue` task is alive, including during uploads."""
+    return any(
+        r.task is not None and not r.task.done() for r in _benchmark_runs.values()
+    )
+
+
+def add_to_queue(request: BenchmarkRequest) -> str:
+    """Queue `request` and return the id the caller can watch for."""
+    queue_id = f"q-{uuid.uuid4().hex[:8]}"
+    _queue.append((queue_id, request))
+    return queue_id
+
+
+def remove_from_queue(queue_id: str) -> bool:
+    """Remove the entry with `queue_id`; ids stay stable while the queue moves."""
+    for idx, (queued_id, _) in enumerate(_queue):
+        if queued_id == queue_id:
+            _queue.pop(idx)
+            return True
+    return False
+
+
+def clear_queue() -> None:
+    _queue.clear()
+
+
+def get_queue() -> list[dict]:
+    return [
+        {
+            "queue_id": queue_id,
+            "model_id": r.model_id,
+            "external": r.external is not None,
+        }
+        for queue_id, r in _queue
+    ]
+
+
+async def run_queue(
+    run: BenchmarkRun,
+    engine_pool: Any,
+    on_start: Callable[[], None] | None = None,
+) -> None:
+    """Run `run`, then each queued request in turn until the queue is empty.
+
+    Cancel ends the chain by clearing the queue, so a request queued after
+    the cancel still runs. `on_start` runs before each promoted request.
+    """
+    try:
+        while True:
+            try:
+                await run_benchmark(run, engine_pool)
+            except Exception as e:  # noqa: BLE001
+                logger.error(
+                    f"Benchmark queue: run {run.bench_id} raised: {e}", exc_info=True
+                )
+                run.status = "error"
+                run.error_message = str(e)
+                if not run.terminal:
+                    await _send_event(run, {"type": "error", "message": str(e)})
+            if not _queue or getattr(engine_pool, "_shutting_down", False):
+                return
+            cleanup_old_runs()
+            queue_id, request = _queue.pop(0)
+            run = create_run(request, queue_id=queue_id)
+            run.task = asyncio.current_task()
+            if on_start is not None:
+                on_start()
+    finally:
+        _queue.clear()
 
 
 # Bundled corpora for benchmark prompts. They contain long-form code or prose,
@@ -1736,10 +1829,12 @@ def _sanitize_upload_error(resp: Any) -> str:
         or "just a moment" in body_head
         or "cf-chl" in body_head
     ):
+        ray = headers.get("cf-ray")
+        ray_note = f", Ray ID {ray}" if ray else ""
         return (
-            f"Upload blocked by Cloudflare (HTTP {status}). "
-            f"This is a server-side issue with omlx.ai — retry later or "
-            f"report it to the maintainer."
+            f"Cloudflare challenged this request to omlx.ai "
+            f"(HTTP {status}{ray_note}). The block applies to your network, "
+            f"so retrying will not help. Report it to the maintainer."
         )
 
     try:
@@ -2137,8 +2232,11 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
         lightning_mtp_active = model_settings is not None and getattr(
             model_settings, "mtp_enabled", False
         )
+        dflash_active = dflash_draft_for(
+            model_settings, getattr(entry, "model_path", None)
+        )
         force_lm = request.force_lm_engine or not (
-            external_vlm_mtp_active or lightning_mtp_active
+            external_vlm_mtp_active or lightning_mtp_active or dflash_active
         )
         # Splash fixes its context window at launch and rejects longer
         # requests, so grow a saved window that this run outgrows.
@@ -2185,6 +2283,28 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             )
 
         chat = _ChatBenchmark.for_engine(engine, request.context_profile)
+        draft_path = None
+        unattached = []
+        if chat is None:
+            draft_paths = {
+                key: drafter.source_path
+                for key, drafter in (
+                    ("dflash", getattr(engine, "dflash_drafter", None)),
+                    ("vlm_mtp", getattr(engine, "vlm_mtp_drafter", None)),
+                )
+                if drafter is not None
+            }
+            draft_path = draft_paths.get("dflash", draft_paths.get("vlm_mtp"))
+            detached = {"dflash", "vlm_mtp"} - draft_paths.keys()
+            unattached = [flag for flag in run.feature_flags if flag["key"] in detached]
+            run.feature_flags = [
+                flag for flag in run.feature_flags if flag["key"] not in detached
+            ]
+            run.experimental_features = [
+                feature
+                for feature in run.experimental_features
+                if feature not in detached
+            ]
 
         # Generate prompts for all needed lengths
         tokenizer = engine.tokenizer
@@ -2274,7 +2394,9 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             # what it actually compiled on the model, so the trace and the
             # uploaded metadata reflect the runtime state (the patch can find
             # no eligible layers or drop layers at the program budget).
-            loaded_model = getattr(engine, "_model", None)
+            loaded_model = getattr(engine, "_model", None) or getattr(
+                engine, "_vlm_model", None
+            )
             compiled_mlp = getattr(
                 loaded_model, "_omlx_ane_mlp_prefill_count", None
             )
@@ -2358,6 +2480,19 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             getattr(effective_scheduler, "max_num_batched_tokens", None),
         )
         del runtime_scheduler
+        await _send_event(
+            run,
+            {
+                "type": "features",
+                "features": run.feature_flags,
+                "drafter": (
+                    os.path.basename(draft_path.rstrip("/"))
+                    if draft_path is not None
+                    else None
+                ),
+                "unattached": [flag["label"] for flag in unattached],
+            },
+        )
 
         for pp_len in single_prompt_lengths:
             current_test += 1

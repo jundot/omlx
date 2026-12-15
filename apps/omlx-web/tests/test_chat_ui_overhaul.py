@@ -442,3 +442,20 @@ def test_model_picker_button_stays_inside_its_shrinking_menu():
     assert 'class="composer-menu min-w-0" style="max-width: 15rem;"' in picker
     assert 'style="max-width: 100%;"' in picker
     assert 'class="truncate min-w-0"' in picker
+
+
+def test_message_role_blocks_mount_only_for_their_role():
+    loop = _section(
+        _template(),
+        '<template x-for="(msg, index) in messages" :key="msg.id">',
+        "<!-- Streaming",
+    )
+
+    assert "<template x-if=\"msg.role === 'user'\">" in loop
+    assert "<template x-if=\"msg.role === 'assistant' && msg._toolRound\">" in loop
+    assert (
+        "<template x-if=\"msg.role === 'assistant' && !msg._toolRound && msg._ui !== false\">"
+        in loop
+    )
+    assert "<template x-if=\"msg.role === 'tool' && msg._web\">" in loop
+    assert "x-show=\"msg.role ===" not in loop

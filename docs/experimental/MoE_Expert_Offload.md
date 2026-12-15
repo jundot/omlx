@@ -112,7 +112,11 @@ In decode, a slow read no longer leaves the GPU idle. The routing readback class
 
 ## Supported models
 
-The experimental toggle is available for `deepseek_v41`, `deepseek_v4`, `qwen4_exp`, `qwen3_5_moe` (Qwen3.5/3.6), `gemma4` MoE, `olmoe`, `glm_moe_dsa`, and `glm5_next` checkpoints whose expert tensor layout passes validation. Dense Gemma models and other model types do not show the toggle. The settings API and model loader use the same eligibility check.
+The experimental toggle is available for `deepseek_v41`, `deepseek_v4`, `qwen4_exp`, `qwen3_5_moe` (Qwen3.5/3.6), `gemma4` MoE, `olmoe`, `glm_moe_dsa`, `glm5_next`, and `flint` checkpoints whose expert tensor layout passes validation. Dense Gemma models do not show the toggle. The settings API and model loader use the same eligibility check.
+
+For oQh v2, the same toggle works on MoE builds of Qwen3.5/3.6, Qwen4, Qwen3.8-Flash-Next, GLM-5.3, DeepSeek V4.1, Hy4, Hy4-flash, ERNIE 5.5 Flash, Inkling 2 Mini and RecursiveSI Flint. The loader checks the routed experts in each backbone layer separately. Qwen4 oQ6h can mix trellis and affine layers, and Inkling 2 Mini oQ4h can mix trellis and NVFP4 layers. Each layer needs a complete set of projections in its own format. The format of the hyper-connection projections does not affect eligibility.
+
+Each trellis slot holds the selected expert's packed codes, row scales, output signs and down projection input signs. The gate and up projections share one input sign vector across experts. This vector and any shared experts stay in memory.
 
 Qwen3.5/3.6 supports stacked expert projections under `language_model.model.layers.*.mlp.switch_mlp` and `model.layers.*.mlp.switch_mlp`. The offload adapter resolves the original checkpoint path after the loader normalizes the text-only naming layout.
 
@@ -171,6 +175,25 @@ counts its packed weight plus BF16 scales and biases toward the resident set.
 The resident fraction applies to the routed experts in each backbone layer,
 with capacity floored at the number selected by one token. Shared experts,
 attention, and other backbone weights remain resident.
+
+The same slots also support oQh v1. Row-scale oQh
+stores packed codes plus one scale per output row, so an expert's slab is the
+same contiguous range an affine one is and lands in the slot buffer byte for
+byte. The rotation signs cover the whole input axis and have no expert axis:
+the plan reads them once per projection and keeps them resident, and the
+offloaded expert reinstalls the shared input rotation of `w1`/`w3` that the
+oQh load hook would otherwise have bound. Every projection is checked against
+`omlx_oqh.tensors` for its own bit width, so a mixed 2/3/4-bit export streams
+as shipped. V4.1 oQh exports keep the row scale throughout: oQ4 keeps the
+source FP4 experts, so no V4.1 export carries group scales.
+
+Decode reads each route with the per-row kernel, so a streamed oQh expert
+returns the resident bits. A prefill splits its routes into slot-sized
+chunks, and the gather order changes with them, so two residencies round
+differently like any other layout. On a 128-token probe of a 291 GiB
+checkpoint, 12.5% and 25% residency differed by 0.62 per logit on average
+(an affine checkpoint of the same size: 0.76), while decode stayed
+identical; each setting is deterministic.
 
 Non-resident experts are read with positional `pread` calls on a small
 reader pool of their own, not through the Engram row-gather mapping: an

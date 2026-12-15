@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from .config import parse_size
+from .utils.tls import normalize_tls_path, tls_config_error
 
 if TYPE_CHECKING:
     from .scheduler import SchedulerConfig
@@ -40,6 +41,10 @@ logger = logging.getLogger(__name__)
 
 # Settings file version for future migrations
 SETTINGS_VERSION = "1.0"
+
+# Seconds in-flight requests get to finish on SIGINT/SIGTERM. The Mac app kills
+# the server after 10 s, and the engine teardown needs the rest.
+GRACEFUL_SHUTDOWN_TIMEOUT_S = 5
 
 # Default base path
 DEFAULT_BASE_PATH = Path.home() / ".omlx"
@@ -284,6 +289,7 @@ class ModelSettings:
     hide_helper_models: bool = (
         False  # Hide dFlash/Assistant/Draft helper models from /v1/models
     )
+    single_model_mode: bool = False
 
     def get_model_dirs(self, base_path: Path) -> list[Path]:
         """
@@ -320,6 +326,7 @@ class ModelSettings:
             "model_dir": self.model_dirs[0] if self.model_dirs else self.model_dir,
             "model_fallback": self.model_fallback,
             "hide_helper_models": self.hide_helper_models,
+            "single_model_mode": self.single_model_mode,
         }
 
     @classmethod
@@ -334,6 +341,7 @@ class ModelSettings:
             model_dir=data.get("model_dir"),
             model_fallback=data.get("model_fallback", False),
             hide_helper_models=data.get("hide_helper_models", False),
+            single_model_mode=data.get("single_model_mode", False),
         )
 
 
@@ -587,9 +595,11 @@ MemoryGuardTier = Literal["safe", "balanced", "aggressive", "custom"]
 VALID_MEMORY_GUARD_TIERS: set[str] = {"safe", "balanced", "aggressive", "custom"}
 
 # KV cache storage formats `splash serve --kv-format` accepts.
-SPLASH_KV_FORMATS = frozenset({"int8", "bf16"})
+SPLASH_KV_FORMATS = frozenset({"int8", "bf16", "nvfp4"})
 # Activation precisions `splash serve --activations` accepts (Splash 1.6.1+).
 SPLASH_ACTIVATIONS = frozenset({"auto", "bf16"})
+# `splash serve --max-concurrent-requests` accepts 1-8.
+SPLASH_MAX_CONCURRENT_REQUESTS = 8
 
 
 @dataclass
@@ -752,12 +762,14 @@ class HuggingFaceSettings:
 
     endpoint: str = ""  # Empty string = use HF default (https://huggingface.co)
     hf_cache_enabled: bool = True
+    token: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
         return {
             "endpoint": self.endpoint,
             "hf_cache_enabled": self.hf_cache_enabled,
+            "token": self.token,
         }
 
     @classmethod
@@ -766,6 +778,7 @@ class HuggingFaceSettings:
         return cls(
             endpoint=data.get("endpoint", ""),
             hf_cache_enabled=data.get("hf_cache_enabled", True),
+            token=data.get("token", ""),
         )
 
 
@@ -811,6 +824,35 @@ class NetworkSettings:
             https_proxy=data.get("https_proxy", ""),
             no_proxy=data.get("no_proxy", ""),
             ca_bundle=data.get("ca_bundle", ""),
+        )
+
+
+@dataclass
+class TLSSettings:
+    """HTTPS listener configuration. Paths point at PEM files."""
+
+    enabled: bool = False
+    port: int = 8443
+    cert_file: str = ""
+    key_file: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert to dictionary."""
+        return {
+            "enabled": self.enabled,
+            "port": self.port,
+            "cert_file": self.cert_file,
+            "key_file": self.key_file,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TLSSettings:
+        """Create from dictionary."""
+        return cls(
+            enabled=data.get("enabled", False),
+            port=data.get("port", 8443),
+            cert_file=data.get("cert_file") or "",
+            key_file=data.get("key_file") or "",
         )
 
 
@@ -868,6 +910,7 @@ class LoggingSettings:
 
     log_dir: str | None = None  # None means {base_path}/logs
     retention_days: int = 7  # Number of days to keep rotated log files
+    save_to_disk: bool = True
 
     def get_log_dir(self, base_path: Path) -> Path:
         """
@@ -888,6 +931,7 @@ class LoggingSettings:
         return {
             "log_dir": self.log_dir,
             "retention_days": self.retention_days,
+            "save_to_disk": self.save_to_disk,
         }
 
     @classmethod
@@ -896,6 +940,7 @@ class LoggingSettings:
         return cls(
             log_dir=data.get("log_dir"),
             retention_days=data.get("retention_days", 7),
+            save_to_disk=data.get("save_to_disk", True),
         )
 
 
@@ -1003,6 +1048,7 @@ class IntegrationSettings:
     markitdown_max_file_size_mb: int = 25
     markitdown_max_files_per_request: int = 5
     markitdown_pdf_processing_engine: str = "markitdown"
+    macos_say_enabled: bool = False
     # "ddgs" (all engines) | "ddgs_custom" | "duckduckgo" | "brave" | "searxng"
     web_search_provider: str = "ddgs"
     web_search_brave_api_key: str = ""
@@ -1015,11 +1061,16 @@ class IntegrationSettings:
     # External engines: Splash (omlx/engine/splash.py). An empty path means
     # oMLX looks for an installed launcher itself.
     splash_path: str | None = None
-    splash_kv_format: str = "int8"  # "int8" | "bf16"
+    splash_kv_format: str = "int8"  # "int8" | "bf16" | "nvfp4"
     splash_activations: str = "bf16"  # "auto" | "bf16" (Splash 1.6.1+)
     splash_max_memory_gb: float | None = None  # None = what the ceiling leaves
     splash_ssd_cache_gb: float | None = None  # None = oMLX's SSD cache size
+    splash_sparse_kv_memory_gb: float | None = None  # None = Splash's floor
     splash_ane_prefill: bool = True
+    splash_max_concurrent_requests: int | None = None  # None = Splash's default
+    splash_strict_thinking: bool = False
+    transformers_engine_enabled: bool = False
+    latest_transformers_enabled: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -1038,6 +1089,7 @@ class IntegrationSettings:
             "markitdown_max_file_size_mb": self.markitdown_max_file_size_mb,
             "markitdown_max_files_per_request": self.markitdown_max_files_per_request,
             "markitdown_pdf_processing_engine": self.markitdown_pdf_processing_engine,
+            "macos_say_enabled": self.macos_say_enabled,
             "web_search_provider": self.web_search_provider,
             "web_search_brave_api_key": self.web_search_brave_api_key,
             "web_search_searxng_url": self.web_search_searxng_url,
@@ -1051,7 +1103,12 @@ class IntegrationSettings:
             "splash_activations": self.splash_activations,
             "splash_max_memory_gb": self.splash_max_memory_gb,
             "splash_ssd_cache_gb": self.splash_ssd_cache_gb,
+            "splash_sparse_kv_memory_gb": self.splash_sparse_kv_memory_gb,
             "splash_ane_prefill": self.splash_ane_prefill,
+            "splash_max_concurrent_requests": self.splash_max_concurrent_requests,
+            "splash_strict_thinking": self.splash_strict_thinking,
+            "transformers_engine_enabled": self.transformers_engine_enabled,
+            "latest_transformers_enabled": self.latest_transformers_enabled,
         }
 
     @classmethod
@@ -1076,6 +1133,7 @@ class IntegrationSettings:
             markitdown_pdf_processing_engine=data.get(
                 "markitdown_pdf_processing_engine", "markitdown"
             ),
+            macos_say_enabled=bool(data.get("macos_say_enabled", False)),
             web_search_provider=data.get("web_search_provider", "ddgs"),
             web_search_brave_api_key=data.get("web_search_brave_api_key", ""),
             web_search_searxng_url=data.get("web_search_searxng_url", ""),
@@ -1093,8 +1151,35 @@ class IntegrationSettings:
             splash_activations=data.get("splash_activations", "bf16"),
             splash_max_memory_gb=data.get("splash_max_memory_gb"),
             splash_ssd_cache_gb=data.get("splash_ssd_cache_gb"),
+            splash_sparse_kv_memory_gb=data.get("splash_sparse_kv_memory_gb"),
             splash_ane_prefill=data.get("splash_ane_prefill", True),
+            splash_max_concurrent_requests=data.get("splash_max_concurrent_requests"),
+            splash_strict_thinking=data.get("splash_strict_thinking", False),
+            transformers_engine_enabled=data.get("transformers_engine_enabled", False),
+            latest_transformers_enabled=data.get("latest_transformers_enabled", False),
         )
+
+
+_CREDENTIAL_SECTIONS = frozenset({"auth", "network", "huggingface", "modelscope"})
+
+
+def _describe_setting_changes(
+    before: dict[str, Any], after: dict[str, Any]
+) -> list[str]:
+    changes: list[str] = []
+    for section, values in after.items():
+        if not isinstance(values, dict):
+            continue
+        previous = before[section]
+        for key, value in values.items():
+            old = previous.get(key)
+            if old == value:
+                continue
+            if section in _CREDENTIAL_SECTIONS:
+                changes.append(f"{section}.{key}: (value hidden)")
+            else:
+                changes.append(f"{section}.{key}: {old!r} -> {value!r}")
+    return changes
 
 
 @dataclass
@@ -1120,6 +1205,7 @@ class GlobalSettings:
     huggingface: HuggingFaceSettings = field(default_factory=HuggingFaceSettings)
     modelscope: ModelScopeSettings = field(default_factory=ModelScopeSettings)
     network: NetworkSettings = field(default_factory=NetworkSettings)
+    tls: TLSSettings = field(default_factory=TLSSettings)
     sampling: SamplingSettings = field(default_factory=SamplingSettings)
     logging: LoggingSettings = field(default_factory=LoggingSettings)
     claude_code: ClaudeCodeSettings = field(default_factory=ClaudeCodeSettings)
@@ -1212,6 +1298,8 @@ class GlobalSettings:
                 self.modelscope = ModelScopeSettings.from_dict(data["modelscope"])
             if "network" in data:
                 self.network = NetworkSettings.from_dict(data["network"])
+            if "tls" in data:
+                self.tls = TLSSettings.from_dict(data["tls"])
             if "sampling" in data:
                 self.sampling = SamplingSettings.from_dict(data["sampling"])
             if "logging" in data:
@@ -1542,6 +1630,16 @@ class GlobalSettings:
         if hasattr(args, "ca_bundle") and args.ca_bundle is not None:
             self.network.ca_bundle = args.ca_bundle
 
+        if hasattr(args, "tls_port") and args.tls_port is not None:
+            self.tls.port = args.tls_port
+
+        if hasattr(args, "tls_cert") and args.tls_cert is not None:
+            self.tls.cert_file = normalize_tls_path(args.tls_cert)
+            self.tls.enabled = True
+        if hasattr(args, "tls_key") and args.tls_key is not None:
+            self.tls.key_file = normalize_tls_path(args.tls_key)
+            self.tls.enabled = True
+
     def get_hf_cache_dir(self) -> Path:
         """Return the standard HuggingFace Hub cache directory."""
         if hf_hub_cache := os.getenv("HF_HUB_CACHE"):
@@ -1597,6 +1695,7 @@ class GlobalSettings:
             "huggingface": self.huggingface.to_dict(),
             "modelscope": self.modelscope.to_dict(),
             "network": self.network.to_dict(),
+            "tls": self.tls.to_dict(),
             "sampling": self.sampling.to_dict(),
             "logging": self.logging.to_dict(),
             "claude_code": self.claude_code.to_dict(),
@@ -1617,6 +1716,16 @@ class GlobalSettings:
             return
         auth["allow_unauthenticated_inference"] = False
         self.base_path.mkdir(parents=True, exist_ok=True)
+        self._save_data(data)
+
+    def save_setting(
+        self, section: str, key: str, value: bool | int | float | str | None
+    ) -> None:
+        """Set and persist one saved value without persisting runtime overrides."""
+        setattr(getattr(self, section), key, value)
+        path = self.base_path / "settings.json"
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        data.setdefault(section, {})[key] = value
         self._save_data(data)
 
     def _save_data(self, data: dict[str, Any]) -> None:
@@ -1646,14 +1755,17 @@ class GlobalSettings:
             temp_file.unlink(missing_ok=True)
             raise
 
-    def save_cli_overrides(self, args: Any) -> None:
+    def save_cli_overrides(self, args: Any) -> list[str]:
         """Persist explicit non-secret CLI configuration without freezing env state."""
         persisted = type(self)(base_path=self.base_path)
         settings_file = self.base_path / "settings.json"
         if settings_file.exists():
             persisted._load_from_file(settings_file)
+        before = persisted.to_dict()
         persisted._apply_cli_overrides(args, include_api_key=False)
+        changes = _describe_setting_changes(before, persisted.to_dict())
         persisted.save()
+        return changes
 
     def ensure_directories(self) -> None:
         """Create necessary directories if they don't exist."""
@@ -1727,6 +1839,10 @@ class GlobalSettings:
         # Server validation
         if not 1 <= self.server.port <= 65535:
             errors.append(f"Invalid port: {self.server.port} (must be 1-65535)")
+        if not 1 <= self.tls.port <= 65535:
+            errors.append(f"Invalid TLS port: {self.tls.port} (must be 1-65535)")
+        elif self.tls.enabled and self.tls.port == self.server.port:
+            errors.append("TLS port must differ from the local HTTP port")
 
         from .utils.network import is_valid_bind_host, network_auth_error
 
@@ -1795,6 +1911,12 @@ class GlobalSettings:
 
         if self.server.max_image_side_length < 0:
             errors.append("max_image_side_length must be non-negative")
+        if tls_error := tls_config_error(
+            self.tls.enabled, self.tls.cert_file, self.tls.key_file
+        ):
+            errors.append(tls_error)
+        if self.tls.enabled and self.server.distributed_inference_enabled:
+            errors.append("TLS cannot be enabled together with distributed inference")
         if not math.isfinite(self.server.gpu_keep_warm_interval):
             errors.append("gpu_keep_warm_interval must be finite")
         if not math.isfinite(self.server.gpu_keep_warm_idle_window):
@@ -1957,6 +2079,17 @@ class GlobalSettings:
         ssd = self.integrations.splash_ssd_cache_gb
         if ssd is not None and ssd < 0:
             errors.append("splash_ssd_cache_gb must be >= 0")
+        sparse_kv = self.integrations.splash_sparse_kv_memory_gb
+        if sparse_kv is not None and sparse_kv <= 0:
+            errors.append("splash_sparse_kv_memory_gb must be > 0")
+        concurrent = self.integrations.splash_max_concurrent_requests
+        if concurrent is not None and not (
+            1 <= concurrent <= SPLASH_MAX_CONCURRENT_REQUESTS
+        ):
+            errors.append(
+                "splash_max_concurrent_requests must be between 1 and "
+                f"{SPLASH_MAX_CONCURRENT_REQUESTS}"
+            )
 
         # HuggingFace validation
         if self.huggingface.endpoint:
@@ -2051,6 +2184,7 @@ class GlobalSettings:
             "huggingface": self.huggingface.to_dict(),
             "modelscope": self.modelscope.to_dict(),
             "network": self.network.to_dict(),
+            "tls": self.tls.to_dict(),
             "sampling": self.sampling.to_dict(),
             "logging": self.logging.to_dict(),
             "claude_code": self.claude_code.to_dict(),

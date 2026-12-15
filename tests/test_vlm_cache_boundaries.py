@@ -13,7 +13,15 @@ from omlx.engine.vlm import VLMBatchedEngine, _audio_feature_cache_key_ranges
 from omlx.utils.image import compute_image_hash
 
 
-def prepare_case(full, prefixes, *, grid=None, counts=(1, 1), model_type="qwen3_5"):
+def prepare_case(
+    full,
+    prefixes,
+    *,
+    grid=None,
+    spans=None,
+    counts=(1, 1),
+    model_type="qwen3_5",
+):
     engine = VLMBatchedEngine(model_name="boundary-test")
     engine._processor = MagicMock()
     engine._processor.image_processor.merge_size = 2
@@ -21,6 +29,7 @@ def prepare_case(full, prefixes, *, grid=None, counts=(1, 1), model_type="qwen3_
         len(messages)
     )
     engine._vlm_model = MagicMock()
+    engine._vlm_model.__contains__.return_value = True
     engine._vlm_model.config.model_type = model_type
     engine._vlm_model.config.image_token_id = 99
     engine._vlm_model.get_input_embeddings.return_value = SimpleNamespace(
@@ -40,6 +49,8 @@ def prepare_case(full, prefixes, *, grid=None, counts=(1, 1), model_type="qwen3_
         data = {"input_ids": mx.array([ids]), "pixel_values": mx.zeros((1, 1))}
         if grid is not None and index == len(messages):
             data["image_grid_thw"] = mx.array(grid)
+        if spans is not None and index == len(messages):
+            data["image_spans"] = spans
         return data
 
     with patch("mlx_vlm.utils.prepare_inputs", side_effect=prepare) as mocked:
@@ -116,6 +127,24 @@ def test_grid_boundaries_ignore_rerendered_reasoning(first_prefix_len):
     assert ranges[0][1] == compute_image_hash(images[:1])
 
 
+def test_deepseek_v41_spans_avoid_prefix_processor_calls():
+    full = [1] * 4 + [99] * 8 + [2] * 4 + [99] * 4 + [3] * 4
+    spans = [(4, 4), (8, 4), (16, 4)]
+    result, images, calls = prepare_case(
+        full,
+        {1: full[:4], 3: full[:16]},
+        spans=spans,
+        counts=(2, 1),
+        model_type="deepseek_v41",
+    )
+    assert calls == 1
+    assert result[4] == 4
+    assert result[5] == [
+        (4, compute_image_hash(images[:2])),
+        (16, compute_image_hash(images)),
+    ]
+
+
 def test_adjacent_images_and_multiple_images_per_turn():
     full = [1] * 4 + [99] * 12 + [2] * 4 + [99] * 4 + [3] * 4
     result, images, calls = prepare_case(
@@ -167,6 +196,19 @@ def test_grid_boundaries_at_block_edges(text_prefix, patch_grid):
     assert result[4] == text_prefix
     assert result[5][0][0] == text_prefix
     assert calls == 1
+
+
+def test_qwen4_exp_image_keys_skip_kv_without_hw_mrope():
+    """0.8.0/0.8.1 keyed Qwen4 image KV (no h/w MRoPE axes) by the plain image
+    hash: only the text before the image may be reused."""
+    full = [1] * 4 + [99] * 4 + [2] * 8
+    result, images, _ = prepare_case(
+        full, {1: [7] * 100}, counts=(1,), grid=[[1, 4, 4]], model_type="qwen4_exp"
+    )
+    tokens, _, _, whole_hash, _, ranges = result
+    old_hash = compute_image_hash(images)
+    old = [(start, old_hash) for start, _ in ranges]
+    assert reused_tokens(tokens, old, ranges, old_hash, whole_hash) == 4
 
 
 def test_generic_receding_boundary_salts_with_all_images():

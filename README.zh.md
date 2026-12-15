@@ -119,7 +119,7 @@ brew services restart omlx  # 重启
 brew services info omlx     # 查看状态
 ```
 
-服务使用默认配置运行 `omlx serve`（`~/.omlx/models`，端口 8000）。要自定义，可以设置环境变量（`OMLX_MODEL_DIR`、`OMLX_PORT` 等），或运行一次 `omlx serve --model-dir /your/path` 将设置保存到 `~/.omlx/settings.json`。
+服务使用默认配置运行 `omlx serve`（`~/.omlx/models`，端口 8000）。要自定义，可以运行一次 `omlx serve --model-dir /your/path` 将设置保存到 `~/.omlx/settings.json`。
 
 日志写入两个位置：
 - **服务日志**: `$(brew --prefix)/var/log/omlx.log`（stdout/stderr）
@@ -240,6 +240,7 @@ OpenAI 和 Anthropic API 的直接替代品。支持流式使用统计（`stream
 | `POST /v1/rerank` | 文档重排序 |
 | `POST /v1/systemone` | 决策模型或聊天模型的类型化判断 (TypeSafe System One) |
 | `GET /v1/models` | 列出可用模型 |
+| `GET /v1/models/{model_id}` | 获取单个模型 |
 | `POST /tokenize`, `POST /detokenize` | 兼容 vLLM 的分词器 API（也可通过 `/v1` 访问） |
 
 用于设置、模型、下载、量化和基准测试的管理 API 接受主 API 密钥作为 Bearer 令牌，在 headless 模式下同样可用。详见 [Admin API](docs/admin-api.md)。
@@ -416,6 +417,8 @@ apps/omlx-mac/Scripts/build.sh release --rebuild-donor
 - [MTPLX](https://github.com/youssofal/mtplx) - Lightning MTP 的验证形态 Metal 内核由 Youssof Altoukhi 的 MTPLX 提供支持，同时也启发了 depth-k 流水线设计
 - [mlx-serve](https://github.com/ddalcu/mlx-serve) - Qwen 的 GDN 与 QSA 内核（其一来自 mlx-serve 对 mlxfast-challenge 的移植）以及 Linux helper 的 expert 内核与 MLX CUDA 补丁改编自 mlx-serve 的 MIT 开源代码
 - [TensorFold](https://github.com/ashhart/TensorFold) - Linux helper 的 MiniMax M3、GLM-5.3、Qwen3.8 Flash-Next 稀疏注意力与 Gated DeltaNet CUDA 内核改编自 TensorFold 的 Apache-2.0 内核
+- [QTIP](https://arxiv.org/abs/2406.11235) - oQh 基于 Albert Tseng、Qingyao Sun、David Hou 和 Christopher De Sa 提出的面向 LLM 的 QTIP trellis 量化
+- [FITQ](https://github.com/Morrowmake/fitq) - oQh 使用 FITQ 的 trellis 编码类型（Morrowmake 的规范，CC BY 4.0），其分块搜索规则与舍入改编自 FITQ 转换器（Apache-2.0），并为 Metal 重写
 - [Splash](https://github.com/incoai/splash) - 验证形态的线性与注意力内核以及 GGUF 分词器加载改编自 Splash 的 Apache-2.0 开源代码，Splash 也可作为外部引擎运行模型
 - [SiliconScope](https://github.com/kennss/SiliconScope) - 菜单栏统计信息的设计和渲染方法参考了 Kennt Kim 的 SiliconScope，这也启发了高能效重渲染门禁机制
 - [m5gpu](https://github.com/beamivalice/m5gpu) - GPU 功率限制使用了 beamivalice 的 m5gpu 所记录的 AGX GPU 功率目标（`SetMaxGPUAbsolutePower` 与 `AbsoluteTarget`，以及用于解除的 `-1000`）

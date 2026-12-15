@@ -304,6 +304,10 @@ class CacheTypeHandler(ABC):
         state_dict["cache_type"] = self.cache_type.value
         return self.reconstruct_cache(state_dict, meta_state)
 
+    def start_position(self, meta_state: tuple | list | None) -> int:
+        """Absolute token position of the first serialized sequence row."""
+        return 0
+
     def get_state_seq_len_from_tuple(self, state_tuple: tuple[Any, ...]) -> int:
         """Return sequence length from the first sliceable element.
 
@@ -471,15 +475,8 @@ class ChunkedKVCacheHandler(KVCacheHandler):
     def cache_type(self):
         return CacheType.CHUNKED_KVCACHE
 
-    @property
-    def supports_block_slicing(self):
-        return False
-
-    def get_state_axis_info(self):
-        return (
-            CacheStateAxisInfo("keys", 2, False),
-            CacheStateAxisInfo("values", 2, False),
-        )
+    def start_position(self, meta_state):
+        return meta_state[1]
 
     def serialize_state(self, cache_obj):
         if cache_obj.keys is None:
@@ -498,20 +495,27 @@ class ChunkedKVCacheHandler(KVCacheHandler):
         state["meta_state"] = self.serialize_meta_state(cache_obj)
         return state
 
-    def slice_state(self, state, start_idx, end_idx):
-        return state
-
     def concatenate_states(self, states):
-        return states[-1] if states else {}
+        first = len(states)
+        while first and states[first - 1]["keys"].ndim == 4:
+            first -= 1
+        return super().concatenate_states(states[first:])
 
     def reconstruct_cache(self, state, meta_state=None):
         from mlx_lm.models.cache import ChunkedKVCache
 
         if not meta_state or len(meta_state) != 3:
             raise ValueError("ChunkedKVCache requires its window and absolute position")
-        chunk_size, start, offset = map(int, meta_state)
+        chunk_size, _, offset = map(int, meta_state)
+        keys = state.get("keys")
+        if keys is None:
+            return None
+        offset = state.get("offset", offset)
+        start = offset - keys.shape[2]
+        if start > (offset - 1) // chunk_size * chunk_size:
+            return None
         return ChunkedKVCache.from_state(
-            (state["keys"], state["values"], offset, chunk_size, start)
+            (keys, state["values"], offset, chunk_size, start)
         )
 
 

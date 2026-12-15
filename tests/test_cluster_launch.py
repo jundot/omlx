@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import io
+import itertools
 import json
 import platform
 import signal
@@ -560,6 +561,35 @@ def test_supervisor_stop_handles_reused_group_permission_error(
 
     assert swept == [{"process_group": None}]
     assert supervisor.process is None
+    assert supervisor.status().phase == "stopped"
+
+
+def test_supervisor_status_stays_stopping_while_teardown_runs(
+    tmp_path, monkeypatch, mock_cluster_ssh
+):
+    supervisor = launch.DistributedJobSupervisor(
+        _deployment(),
+        preflight=False,
+        stop_timeout=0.1,
+        state_dir=str(tmp_path),
+    )
+    supervisor._phase = "ready"
+    supervisor.process = _fake_launcher()
+    observed = []
+
+    def record_group_exit(_pgid, _timeout):
+        status = supervisor.status()
+        observed.append((status.phase, status.returncode))
+        return True
+
+    monkeypatch.setattr(launch, "_process_group_alive", lambda _pgid: True)
+    monkeypatch.setattr(launch, "_wait_for_process_group_exit", record_group_exit)
+    monkeypatch.setattr(launch.os, "killpg", lambda _pgid, _sig: None)
+    monkeypatch.setattr(supervisor, "_sweep_rank_leftovers", lambda **_kw: [])
+
+    supervisor.stop()
+
+    assert observed == [("stopping", 0)]
     assert supervisor.status().phase == "stopped"
 
 
@@ -1825,7 +1855,7 @@ def test_supervisor_reaps_remote_ranks_escalates_to_sigkill(monkeypatch, tmp_pat
         script = command.split("python3 -c ", 1)[1]
         import shlex as _shlex
 
-        script = _shlex.split(script)[0]
+        script = _shlex.split(script)[0].replace("monotonic()+3.0", "monotonic()+0.2")
         result = subprocess.run(
             [sys.executable, "-c", script],
             capture_output=True,
@@ -2064,6 +2094,9 @@ def test_supervisor_stop_raises_and_keeps_state_when_group_survives(
         lambda pgid, sig: signals.append((pgid, sig)),
     )
     monkeypatch.setattr(supervisor, "_sweep_rank_leftovers", lambda **_kw: [])
+    monkeypatch.setattr(
+        launch, "read_remote_marker", lambda *_a, **_k: (None, None, None, "")
+    )
 
     with pytest.raises(launch.DistributedTeardownError) as excinfo:
         supervisor.stop()
@@ -2232,6 +2265,13 @@ def test_teardown_sweep_reports_an_unkillable_rank(tmp_path, monkeypatch):
         launch,
         "read_remote_marker",
         lambda *_a, **_k: (None, None, None, ""),
+    )
+
+    clock = itertools.count()
+    monkeypatch.setattr(
+        launch,
+        "time",
+        SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _seconds: None),
     )
 
     failures = supervisor._sweep_rank_leftovers(kill_grace=0.01)

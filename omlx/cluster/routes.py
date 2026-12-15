@@ -334,6 +334,7 @@ class ClusterHostRequest(BaseModel):
     ips: list[str] = Field(min_length=1, max_length=16)
     rdma: list[str | list[str] | None] = Field(default_factory=list, max_length=64)
     python_executable: str | None = Field(default=None, max_length=4096)
+    coordinator_ip: str | None = Field(default=None, max_length=64)
 
 
 def _validate_cluster_hosts(hosts: list[ClusterHostRequest]) -> None:
@@ -347,6 +348,7 @@ def _validate_cluster_hosts(hosts: list[ClusterHostRequest]) -> None:
                 ips=tuple(host.ips),
                 rdma=tuple(host.rdma),
                 python_executable=host.python_executable,
+                coordinator_ip=host.coordinator_ip,
             )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -562,7 +564,7 @@ def _plan_with_signature(plan: dict[str, Any]) -> dict[str, Any]:
 
 
 def _gib(value: Any) -> str:
-    return f"{int(value or 0) / 1024**3:.1f} GiB"
+    return f"{int(value or 0) / 1024**3:.1f} GB"
 
 
 def _describe_placement(plan: dict[str, Any]) -> str:
@@ -922,6 +924,19 @@ def _resolve_fabric(
         reason = blocker
     backend = "ring" if blocker else proposed
 
+    announced = links[0].source.address if links[0].source else None
+    described = []
+    for index, (host, link) in enumerate(zip(hosts, links)):
+        entry = {
+            "host": host,
+            "ips": [link.source.address] if link.source else [],
+            "interface": link.source.interface if link.source else "",
+            "rdma": list(matrix.rows[index]) if backend != "ring" else [],
+        }
+        if index and link.peer and link.peer.address != announced:
+            entry["coordinator_ip"] = link.peer.address
+        described.append(entry)
+
     return {
         "ok": unresolved is None,
         "backend": backend,
@@ -931,15 +946,7 @@ def _resolve_fabric(
         "warnings": warnings,
         "link": (unresolved or links[0]).to_dict(),
         "rdma": rdma,
-        "hosts": [
-            {
-                "host": host,
-                "ips": [link.source.address] if link.source else [],
-                "interface": link.source.interface if link.source else "",
-                "rdma": list(matrix.rows[index]) if backend != "ring" else [],
-            }
-            for index, (host, link) in enumerate(zip(hosts, links))
-        ],
+        "hosts": described,
     }
 
 
@@ -1186,6 +1193,7 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
             for host, discovered in zip(activation_hosts, fabric["hosts"]):
                 host["ips"] = discovered["ips"]
                 host["rdma"] = discovered["rdma"]
+                host["coordinator_ip"] = discovered.get("coordinator_ip")
         else:
             warnings.append(fabric.get("blocker") or fabric["link"]["reason"])
 
@@ -1245,6 +1253,7 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
                         ips=tuple(host.get("ips") or ()),
                         rdma=tuple(host.get("rdma") or ()),
                         python_executable=host.get("python_executable"),
+                        coordinator_ip=host.get("coordinator_ip"),
                     )
                     for host in activation_hosts
                 ),
@@ -1581,7 +1590,7 @@ def _run_staging_job(
             )
             if result.bytes_copied:
                 logger.info(
-                    "Staged %.1f GiB to %s over %s in %.0f s (%.2f GB/s)",
+                    "Staged %.1f GB to %s over %s in %.0f s (%.2f GB/s)",
                     result.bytes_copied / 1024**3,
                     assignment.node_id,
                     destination_address or source_address or "the paired address",
@@ -1904,6 +1913,7 @@ def _create_deployment(
                 ips=tuple(host.ips),
                 rdma=tuple(host.rdma),
                 python_executable=host.python_executable,
+                coordinator_ip=host.coordinator_ip,
             )
             for host in request.hosts
         ),

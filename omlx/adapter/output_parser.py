@@ -61,6 +61,7 @@ class OutputParserFinalizeResult:
     output_text_prefix: str = ""
     tool_calls: list[dict[str, str]] = field(default_factory=list)
     finish_reason: str | None = None
+    tool_call_failed: bool = False
 
 
 class OutputParserSession(Protocol):
@@ -186,7 +187,7 @@ _MINIMAX_TOOL_CALL_START = "]<]minimax[>[<tool_call>"
 _MINIMAX_TOOL_CALL_END = "]<]minimax[>[</tool_call>"
 _DEEPSEEK_V4_TOOL_CALL_START = "<｜DSML｜tool_calls>"
 _DEEPSEEK_V4_TOOL_CALL_END = "</｜DSML｜tool_calls>"
-_BAILING_HYBRID_MODEL_TYPE = "bailing_hybrid"
+_BAILING_MODEL_TYPES = frozenset({"bailing_hybrid", "bailing_moe_v3_vl"})
 _BAILING_ROLE_MARKERS = ("<role>", "</role>")
 
 
@@ -813,17 +814,19 @@ class MiniMaxM3OutputParserSession:
                     if isinstance(call, dict) and call.get("name")
                 ]
             except Exception as e:  # noqa: BLE001
-                logger.debug("MiniMax M3 tool-call parse failed: %s", e)
+                logger.warning("MiniMax M3 tool-call parse failed: %s", e)
 
         return OutputParserFinalizeResult(
             stream_text=stream_text,
             visible_text=visible_text,
             tool_calls=tool_calls,
             finish_reason="tool_calls" if tool_calls else None,
+            tool_call_failed=not tool_calls
+            and _MINIMAX_TOOL_CALL_START in self._raw_text,
         )
 
 
-_INKLING_MODEL_TYPES = {"inkling", "inkling_mm_model", "inkling2"}
+_INKLING_MODEL_TYPES = {"inkling", "inkling_mm_model", "inkling2", "inkling2_loop"}
 _INKLING_MESSAGE_MODEL = "<|message_model|>"
 _INKLING_CONTENT_THINKING = "<|content_thinking|>"
 _INKLING_CONTENT_TEXT = "<|content_text|>"
@@ -1151,6 +1154,8 @@ class InklingOutputParserSession:
             visible_text=visible_text,
             tool_calls=tool_calls,
             finish_reason="tool_calls" if tool_calls else None,
+            tool_call_failed=not tool_calls
+            and _INKLING_CONTENT_TOOL_JSON in self._raw_text,
         )
 
 
@@ -1372,6 +1377,54 @@ def _k2_horizon_marker_ids(tokenizer: Any) -> dict[str, int]:
     return marker_ids
 
 
+_ERNIE55_THINK_START = "<ernie:think>"
+_ERNIE55_THINK_END = "</ernie:think>"
+
+
+class Ernie55OutputParserSession:
+    """Normalize ERNIE 5.5 think markers; leave tool parsing to the shared API path."""
+
+    def __init__(self, tokenizer: Any, model_path: str | None = None):
+        self._tokenizer = tokenizer
+        self._open_id = _token_id_for_text(tokenizer, _ERNIE55_THINK_START)
+        self._close_id = _token_id_for_text(tokenizer, _ERNIE55_THINK_END)
+        self._in_reasoning = False
+        self._detokenizer = create_streaming_detokenizer(tokenizer, model_path)
+        if self._detokenizer is not None:
+            self._detokenizer.reset()
+
+    def notify_prefilled_thought(self) -> None:
+        self._in_reasoning = True
+
+    def _flush(self) -> str:
+        if self._detokenizer is None:
+            return ""
+        self._detokenizer.finalize()
+        text = self._detokenizer.last_segment
+        self._detokenizer.reset()
+        return text
+
+    def _emit(self, text: str) -> OutputParserTokenResult:
+        return OutputParserTokenResult(
+            stream_text=text, visible_text=text, record_token=True
+        )
+
+    def process_token(self, token_id: int) -> OutputParserTokenResult:
+        if token_id in (self._open_id, self._close_id):
+            opens = token_id == self._open_id
+            if opens == self._in_reasoning:
+                return OutputParserTokenResult(record_token=True)
+            self._in_reasoning = opens
+            return self._emit(self._flush() + ("<think>\n" if opens else "</think>"))
+        return self._emit(
+            _decode_output_token(self._tokenizer, self._detokenizer, token_id)
+        )
+
+    def finalize(self) -> OutputParserFinalizeResult:
+        text = self._flush()
+        return OutputParserFinalizeResult(stream_text=text, visible_text=text)
+
+
 def detect_output_parser(
     model_name: str,
     tokenizer: Any,
@@ -1389,7 +1442,7 @@ def detect_output_parser(
     session_model_path = model_path or model_name
 
     model_type = model_config.get("model_type") if model_config else None
-    if model_type == _BAILING_HYBRID_MODEL_TYPE:
+    if model_type in _BAILING_MODEL_TYPES:
         marker_token_ids = {
             token_id
             for marker in _BAILING_ROLE_MARKERS
@@ -1432,6 +1485,17 @@ def detect_output_parser(
             thinking_end_text=_K2_THINK_MARKERS[0][1],
             thinking_marker_pairs=_K2_THINK_MARKERS,
             protocol_marker_texts=_K2_MARKERS,
+        )
+
+    if model_type == "ernie5_5_moe":
+        return OutputParserFactory(
+            kind="ernie5_5",
+            create_session=lambda session_tokenizer: Ernie55OutputParserSession(
+                session_tokenizer, model_path=session_model_path
+            ),
+            thinking_start_text=_ERNIE55_THINK_START,
+            thinking_start_output_text="<think>\n",
+            thinking_end_text=_ERNIE55_THINK_END,
         )
 
     if is_harmony_model(model_name, model_config):

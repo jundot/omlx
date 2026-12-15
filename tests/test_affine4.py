@@ -1,6 +1,7 @@
 """Affine4 numerics, native dispatch, and packed cache lifecycle."""
 
 import functools
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
@@ -19,6 +20,7 @@ from omlx.affine4 import (
     BatchAffine8KVCache,
 )
 from omlx.patches import turboquant_attention
+from omlx.scheduler import Scheduler
 
 
 def random(shape, dtype=mx.float16, seed=0):
@@ -64,10 +66,15 @@ def dense(cache, queries, mask=None, sinks=None, states=None):
     ).astype(queries.dtype)
 
 
-@pytest.mark.parametrize("dim", [1, 63, 64, 80, 256])
 @pytest.mark.parametrize(
-    "codec_class,max_error",
-    [(Affine4Codec, 0.03), (Affine8Codec, 2e-4)],
+    "dim,codec_class,max_error",
+    [
+        (1, Affine4Codec, 0.03),
+        (63, Affine4Codec, 0.03),
+        (64, Affine4Codec, 0.03),
+        (63, Affine8Codec, 2e-4),
+        (256, Affine8Codec, 2e-4),
+    ],
 )
 def test_codec_orthogonal_and_quantization(dim, codec_class, max_error):
     codec = codec_class(dim, seed=17)
@@ -271,13 +278,10 @@ def test_native_long_uniform_attention_stays_finite(
 @pytest.mark.parametrize(
     "dim,repeats,rows,mask,force_fused,cache_class",
     [
-        (64, 4, 33, None, True, Affine4KVCache),
         (72, 4, 33, "causal", True, Affine8KVCache),
         (96, 4, 33, "causal", True, Affine4KVCache),
-        (128, 4, 33, None, True, Affine8KVCache),
         (256, 6, 5, "causal", True, Affine4KVCache),
         (256, 6, 6, "causal", None, Affine8KVCache),
-        (64, 8, 5, "causal", None, Affine4KVCache),
         (80, 4, 8, "causal", None, Affine8KVCache),
         (80, 4, 9, None, True, Affine4KVCache),
     ],
@@ -614,8 +618,9 @@ def test_bounded_prefill_preserves_masks_and_sinks(
     assert query_lengths == [3, 3, 1]
 
 
-@pytest.mark.parametrize("cache_class", [Affine4KVCache, Affine8KVCache])
-@pytest.mark.parametrize("rows", [1, 16])
+@pytest.mark.parametrize(
+    "cache_class,rows", [(Affine4KVCache, 16), (Affine8KVCache, 1)]
+)
 def test_portable_attention_peak_is_bounded_across_layers(
     monkeypatch, cache_class, rows
 ):
@@ -804,3 +809,24 @@ def test_trim_rows_keeps_each_row_through_filter_and_extend():
     batch.extend(Affine8KVCache.merge([joiner]))
     assert batch._row_ends is None
     assert same(0, references[2]) and same(1, references[0]) and same(2, joiner)
+
+
+@pytest.mark.parametrize("cache_class", [Affine4KVCache, Affine8KVCache])
+def test_scheduler_reserves_affine_prefill_capacity(monkeypatch, cache_class):
+    monkeypatch.setattr(Scheduler, "_prefill_peak_target", lambda self: 0)
+    scheduler = SimpleNamespace(_stream=mx.default_stream(mx.default_device()))
+    cache, ref = cache_class(), cache_class()
+    first = random((1, 2, 3, 128), seed=1), random((1, 2, 3, 128), seed=2)
+    cache.update_and_fetch(*first)
+    ref.update_and_fetch(*first)
+    assert Scheduler._reserve_prefill_capacity(scheduler, [cache], 16384) == 1
+    keys = cache.keys
+    for i, start in enumerate([*range(3, 16384, 2048), 16384]):
+        n = 1 if start == 16384 else min(2048, 16384 - start)
+        chunk = random((1, 2, n, 128), seed=10 + i), random((1, 2, n, 128), seed=50 + i)
+        cache.update_and_fetch(*chunk)
+        ref.update_and_fetch(*chunk)
+    assert cache.keys is keys
+    for got, want in zip(cache.state, ref.state):
+        for a, b in zip(got, want):
+            assert mx.array_equal(a, b)

@@ -109,6 +109,7 @@ final class AppServices: NSObject {
         serverState = proc.state
         var updated = config
         updated.bindAddress = proc.bindAddress
+        updated.tlsEnabled = proc.tlsEnabled
         updated.port = proc.port
         updateConfig(updated)
     }

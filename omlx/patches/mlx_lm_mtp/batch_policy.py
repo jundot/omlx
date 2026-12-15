@@ -7,6 +7,7 @@ from statistics import median
 # Four decisions in a row with MTP below this fraction of ordinary decode
 # (expected tokens per ms) park at once instead of after 16 losing ones.
 _CLEAR_LOSS = 0.9
+_PRIOR = 0.8
 
 
 class BatchPolicy:
@@ -21,6 +22,7 @@ class BatchPolicy:
         self.uids = tuple(uids)
         self.max_depth = max(1, max_depth)
         self.cur = self.max_depth
+        self.depth_limit = self.max_depth
         # A fixed policy drafts max_depth every cycle: no ordinary-decode
         # calibration, no depth search and no parking. A fixed MTP depth and
         # a block drafter that verifies its whole block use it.
@@ -28,7 +30,8 @@ class BatchPolicy:
         self.standard = deque(maxlen=8)
         self.standard_warmup = 2
         self.costs = {}
-        self.acceptance = [0.6] * self.max_depth
+        self.acceptance = [_PRIOR] * self.max_depth
+        self.reached = [0] * self.max_depth
         self.losing = 0
         self.clear_losing = 0
         self.cooldown = 128
@@ -74,8 +77,9 @@ class BatchPolicy:
             if not self.remaining:
                 self.costs.clear()
                 self.last_seen.clear()
-                self.acceptance = [0.6] * self.max_depth
-                self.cur = self.max_depth
+                self.acceptance = [_PRIOR] * self.max_depth
+                self.reached = [0] * self.max_depth
+                self.cur = self.depth_limit
                 self.losing = 0
 
     def score(self, depth):
@@ -90,13 +94,19 @@ class BatchPolicy:
             expected += reach
         return len(self.uids) * expected / median(costs)
 
+    def limit_depth(self, limit):
+        self.depth_limit = min(self.max_depth, limit)
+        self.cur = min(self.cur, self.depth_limit)
+
     def observe_mtp(self, depth, accepted, milliseconds, *, stable):
         for position in range(depth):
             reached = sum(count >= position for count in accepted)
             if not reached:
                 break
             rate = sum(count > position for count in accepted) / reached
-            self.acceptance[position] += 0.08 * (rate - self.acceptance[position])
+            self.reached[position] += 1
+            weight = max(0.08, 1.0 / (self.reached[position] + 1))
+            self.acceptance[position] += weight * (rate - self.acceptance[position])
         if milliseconds is None or self.fixed:
             return
         self.elapsed_ms += milliseconds
@@ -106,14 +116,13 @@ class BatchPolicy:
             return
         self.costs.setdefault(depth, deque(maxlen=8)).append(max(1e-6, milliseconds))
         self.last_seen[depth] = self.elapsed_ms
-        pending = [
-            d for d in range(self.max_depth, 0, -1) if len(self.costs.get(d, ())) < 3
-        ]
-        if pending:
-            self.cur = pending[0]
-            return
+        depths = range(1, self.depth_limit + 1)
+        for d in reversed(depths):
+            if len(self.costs.get(d, ())) < 3:
+                self.cur = d
+                return
         self.decisions += 1
-        best = max(range(1, self.max_depth + 1), key=self.score)
+        best = max(depths, key=self.score)
         if self.score(best) > self.score(self.cur) * 1.03:
             self.cur = best
         self.losing = self.losing + 1 if self.score(best) <= self.score(0) * 1.03 else 0
@@ -123,7 +132,7 @@ class BatchPolicy:
         self.clear_losing = self.clear_losing + 1 if clear else 0
         # Refresh stale alternatives without probing on every decision.
         if self.elapsed_ms - self.last_probe_ms >= 1000:
-            rival = min(self.last_seen, key=self.last_seen.get)
+            rival = min(depths, key=self.last_seen.get)
             stale = self.elapsed_ms - self.last_seen[rival]
             if rival != self.cur and (
                 self.score(rival) * 1.15 >= self.score(best) or stale >= 5000

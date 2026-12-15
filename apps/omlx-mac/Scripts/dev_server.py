@@ -11,20 +11,30 @@ this script via:
     apps/omlx-mac/build/Build/Products/Debug/oMLX.app/Contents/MacOS/oMLX
 
 Then `curl http://127.0.0.1:8080/health` should return 200 with
-`{"status":"ok","stub":true}`.
+`{"status":"healthy","default_model":null,"engine_pool":null,"mcp":null,"pid":<pid>,"stub":true}`.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 
 class StubHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 — http.server convention
         if self.path == "/health":
-            payload = json.dumps({"status": "ok", "stub": True}).encode()
+            payload = json.dumps(
+                {
+                    "status": "healthy",
+                    "default_model": None,
+                    "engine_pool": None,
+                    "mcp": None,
+                    "pid": os.getpid(),
+                    "stub": True,
+                }
+            ).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))

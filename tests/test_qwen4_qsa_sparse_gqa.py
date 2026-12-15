@@ -21,9 +21,12 @@ def _native_available() -> bool:
     )
 
 
-def test_qwen4_sparse_gqa_route_forwards_compact_blocks_and_transposes(monkeypatch):
+@pytest.mark.parametrize("query_heads", [24, 16])
+def test_qwen4_sparse_gqa_route_forwards_compact_blocks_and_transposes(
+    monkeypatch, query_heads
+):
     monkeypatch.setattr(qsa_fast, "_NATIVE_MAIN_MIN_ROWS", 0)
-    queries = mx.zeros((1, 24, 3, 256), dtype=mx.bfloat16)
+    queries = mx.zeros((1, query_heads, 3, 256), dtype=mx.bfloat16)
     keys = mx.zeros((1, 2, 20, 256), dtype=mx.bfloat16)
     values = mx.zeros_like(keys)
     blocks = mx.broadcast_to(
@@ -67,7 +70,7 @@ def test_qwen4_sparse_gqa_route_forwards_compact_blocks_and_transposes(monkeypat
     )
     assert output is not None
     mx.eval(output)
-    assert output.shape == (1, 3, 24, 256)
+    assert output.shape == (1, 3, query_heads, 256)
     assert calls == [
         (
             (1, 1, 3, 512),
@@ -149,16 +152,18 @@ def test_qwen4_prefill_restores_chronological_selected_order(monkeypatch):
     ("key_tile", "dimension_tile"),
     [(64, 64), (128, 32), (256, 32)],
 )
+@pytest.mark.parametrize("query_heads", [24, 16])
 def test_qwen4_sparse_gqa_native_matches_fp32_gather_reference(
     key_tile,
     dimension_tile,
+    query_heads,
 ):
     mx.random.seed(121)
     query_tokens = 17
     key_tokens = 2111
     selected_blocks = 512
     q_offset = key_tokens - query_tokens
-    queries = mx.random.normal((1, 24, query_tokens, 256)).astype(mx.bfloat16)
+    queries = mx.random.normal((1, query_heads, query_tokens, 256)).astype(mx.bfloat16)
     keys = mx.random.normal((1, 2, key_tokens, 256)).astype(mx.bfloat16)
     values = mx.random.normal((1, 2, key_tokens, 256)).astype(mx.bfloat16)
     starts = mx.arange(query_tokens, dtype=mx.int32) + q_offset
@@ -198,7 +203,7 @@ def test_qwen4_sparse_gqa_native_matches_fp32_gather_reference(
     gathered_k = qsa_fast._gather_kv_rows(keys, safe)
     gathered_v = qsa_fast._gather_kv_rows(values, safe)
     grouped_q = queries.transpose(0, 2, 1, 3).reshape(
-        1, query_tokens, 2, 12, 256
+        1, query_tokens, 2, query_heads // 2, 256
     )
     scores = (
         grouped_q.astype(mx.float32)
@@ -210,7 +215,7 @@ def test_qwen4_sparse_gqa_native_matches_fp32_gather_reference(
         mx.finfo(scores.dtype).min,
     )
     probs = mx.softmax(scores, axis=-1).astype(queries.dtype)
-    reference = (probs @ gathered_v).reshape(1, query_tokens, 24, 256)
+    reference = (probs @ gathered_v).reshape(1, query_tokens, query_heads, 256)
     native_rows = native.transpose(0, 2, 1, 3)
     mx.eval(native_rows, reference)
     max_error = mx.max(mx.abs(native_rows.astype(mx.float32) - reference.astype(mx.float32)))
@@ -318,8 +323,9 @@ def _nax_fp64_reference(q, k, v, sel, q_offset):
     q = np.array(q.astype(mx.float32), dtype=np.float64)[0]
     k = np.array(k.astype(mx.float32), dtype=np.float64)[0]
     v = np.array(v.astype(mx.float32), dtype=np.float64)[0]
-    lq = q.shape[1]
-    out = np.zeros((lq, 24, 256))
+    heads, lq = q.shape[:2]
+    gqa = heads // k.shape[0]
+    out = np.zeros((lq, heads, 256))
     for t in range(lq):
         p = q_offset + t
         complete = (p + 1) // 4
@@ -327,10 +333,10 @@ def _nax_fp64_reference(q, k, v, sel, q_offset):
         toks = np.concatenate(
             [(valid[:, None] * 4 + np.arange(4)).reshape(-1), np.arange(complete * 4, p + 1)]
         )
-        for h in range(24):
-            s = k[h // 12, toks] @ q[h, t] / 16.0
+        for h in range(heads):
+            s = k[h // gqa, toks] @ q[h, t] / 16.0
             e = np.exp(s - s.max())
-            out[t, h] = (e / e.sum()) @ v[h // 12, toks]
+            out[t, h] = (e / e.sum()) @ v[h // gqa, toks]
     return out
 
 
@@ -343,15 +349,16 @@ def _nax_fp64_reference(q, k, v, sel, q_offset):
     # (33, 0) has selections shorter than 512 blocks; (6, 70000) is long context.
     [(37, 2100, 5), (33, 0, 0), (19, 8171, 3), (6, 70000, 1)],
 )
+@pytest.mark.parametrize("query_heads", [24, 16])
 def test_nax_attention_matches_native_and_fp64_reference(
-    monkeypatch, pv_mode, lq, q_offset, prefix
+    monkeypatch, pv_mode, lq, q_offset, prefix, query_heads
 ):
     monkeypatch.setattr(qsa_nax, "PV_MODE", pv_mode)
     rng = np.random.default_rng(7 + lq)
     mx.random.seed(lq)
     kl = q_offset + lq
     # Strided views like production: a query slice and K/V with spare capacity.
-    q_all = mx.random.normal((1, 24, prefix + lq, 256)).astype(mx.bfloat16)
+    q_all = mx.random.normal((1, query_heads, prefix + lq, 256)).astype(mx.bfloat16)
     q = q_all[:, :, prefix:]
     kbuf = mx.random.normal((1, 2, kl + 29, 256)).astype(mx.bfloat16)
     vbuf = mx.random.normal((1, 2, kl + 29, 256)).astype(mx.bfloat16)

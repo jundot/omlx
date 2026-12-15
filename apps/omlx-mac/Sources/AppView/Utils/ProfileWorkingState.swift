@@ -159,6 +159,9 @@ enum ProfileSettingsKey {
     static let qwen35AnePrefillTailPaddingMinTokens = "qwen35_ane_prefill_tail_padding_min_tokens"
     static let qwen35AnePrefillFraction = "qwen35_ane_prefill_fraction"
     static let qwen35AnePrefillFusedDown = "qwen35_ane_prefill_fused_down"
+    static let qwen35AnePrefillCausalPipeline = "qwen35_ane_prefill_causal_pipeline"
+    static let qwen35AnePrefillAttnMlpFraction = "qwen35_ane_prefill_attn_mlp_fraction"
+    static let qwen35AnePrefillAttnQGate = "qwen35_ane_prefill_attn_q_gate"
     static let qwen35AnePrefillMaxLayers = "qwen35_ane_prefill_max_layers"
     static let qwen35AnePrefillDualAne = "qwen35_ane_prefill_dual_ane"
     static let qwen35AnePrefillGdn = "qwen35_ane_prefill_gdn"
@@ -189,6 +192,8 @@ enum ProfileSettingsKey {
     static let vlmMtpDraftModel = "vlm_mtp_draft_model"
     static let vlmMtpDraftBlockSize = "vlm_mtp_draft_block_size"
     static let loraAdapter = "lora_adapter"
+    static let loopcdEnabled = "loopcd_enabled"
+    static let loopcdSkipThinking = "loopcd_skip_thinking"
 }
 
 /// Resolves the *display* scope for the model's currently active profile.

@@ -94,13 +94,21 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertEqual(settings["turboquant_kv_enabled"]?.value as? Bool, true)
     }
 
-    func testLightningMtpAdaptiveMaxDepthInWorkingProfile() {
+    func testLightningMtpAdaptiveMaxDepthInWorkingProfile() throws {
         let vm = ModelSettingsScreenVM()
         vm.mtpEnabled = true
-        XCTAssertEqual(vm.currentSettingsDict()[ProfileSettingsKey.mtpAdaptiveMaxDepth]?.value as? Int, 3)
-        XCTAssertEqual(ModelSettingsScreenVM.mtpDepthOptions.map(\.0), ["3", "4", "5", "6"])
+        XCTAssertNil(vm.currentSettingsDict()[ProfileSettingsKey.mtpAdaptiveMaxDepth])
+        XCTAssertEqual(ModelSettingsScreenVM.mtpDepthOptions.map(\.0), ["", "3", "4", "5", "6", "7", "8"])
 
-        for depth in 3...6 {
+        // The model default must send JSON null, not omit the key.
+        var patch = ModelSettingsPatch()
+        patch.mtpAdaptiveMaxDepth = .some(Int(vm.mtpAdaptiveMaxDepth))
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let object = try JSONSerialization.jsonObject(with: encoder.encode(patch)) as? [String: Any]
+        XCTAssertTrue(object?["mtp_adaptive_max_depth"] is NSNull)
+
+        for depth in 3...8 {
             vm.mtpAdaptiveMaxDepth = String(depth)
             let settings = vm.currentSettingsDict()
             XCTAssertEqual(settings[ProfileSettingsKey.mtpAdaptiveMaxDepth]?.value as? Int, depth)
@@ -175,6 +183,81 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertTrue(values.contains("gemma-assistant-draft"))
         XCTAssertTrue(values.contains("model-MTP-draft"))
         XCTAssertFalse(values.contains("model-MTPLX-runtime"))
+    }
+
+    func testDflashDraftModelOptionsListOnlyDrafters() {
+        let vm = ModelSettingsScreenVM()
+        vm.modelID = "Qwen4-35B-A3B-oQ6e-mtp"
+        vm.allModels = [
+            makeModel(id: "Qwen4-35B-A3B-oQ6e-mtp", configModelType: "qwen4_exp"),
+            makeModel(id: "RadixArk--Qwen4-35B-A3B-Dflash2", configModelType: "qwen4_exp"),
+            makeModel(id: "glimmer-assistant", configModelType: "muse_glimmer_assistant"),
+            makeModel(id: "Qwen4-35B-A3B", configModelType: "qwen4_exp"),
+            makeModel(id: "embed-dflash", configModelType: "bert", modelType: "embedding"),
+        ]
+        var renamed = makeModel(id: "my-drafter", configModelType: "qwen4_exp")
+        renamed.sourceRepoId = "z-lab/Qwen4-35B-A3B-DFlash"
+        vm.allModels.append(renamed)
+
+        XCTAssertEqual(vm.dflashDraftModelOptions().map(\.0),
+                       ["", "RadixArk--Qwen4-35B-A3B-Dflash2", "glimmer-assistant", "my-drafter"])
+
+        vm.allModels = [makeModel(id: "Qwen4-35B-A3B", configModelType: "qwen4_exp")]
+        XCTAssertEqual(vm.dflashDraftModelOptions().map(\.0), ["", "Qwen4-35B-A3B"])
+    }
+
+    func testDraftModelOptionsUseQualifiedDisplayTitles() {
+        let vm = ModelSettingsScreenVM()
+        vm.modelID = "Qwen4-35B-A3B-oQ8e-mtp"
+        vm.allModels = [
+            makeModel(
+                id: "Qwen4-35B-A3B-oQ8e-mtp",
+                displayName: "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
+                modelPath: "/models/mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
+                configModelType: "qwen4_exp"
+            ),
+            makeModel(
+                id: "Qwen4-35B-A3B-DFlash2",
+                displayName: "incoai/Qwen4-35B-A3B-DFlash2",
+                modelPath: "/models/incoai/Qwen4-35B-A3B-DFlash2",
+                configModelType: "qwen4_exp"
+            ),
+            makeModel(
+                id: "Qwen4-35B-A3B-Dflash2",
+                displayName: "RadixArk/Qwen4-35B-A3B-Dflash2",
+                modelPath: "/models/RadixArk/Qwen4-35B-A3B-Dflash2",
+                configModelType: "qwen4_exp"
+            ),
+            makeModel(
+                id: "flat-dflash",
+                modelPath: "/models/flat-dflash",
+                configModelType: "qwen4_exp"
+            ),
+            makeModel(
+                id: "gemma4-assistant",
+                displayName: "z-lab/gemma4-assistant",
+                modelPath: "/models/z-lab/gemma4-assistant",
+                configModelType: "gemma4_assistant"
+            ),
+        ]
+
+        let dflash = vm.dflashDraftModelOptions().dropFirst()
+        XCTAssertEqual(dflash.map(\.1), [
+            "incoai/Qwen4-35B-A3B-DFlash2",
+            "RadixArk/Qwen4-35B-A3B-Dflash2",
+            "flat-dflash",
+        ])
+
+        let specPrefill = vm.draftModelOptions().dropFirst()
+        XCTAssertEqual(specPrefill.map(\.1), [
+            "incoai/Qwen4-35B-A3B-DFlash2",
+            "RadixArk/Qwen4-35B-A3B-Dflash2",
+            "flat-dflash",
+            "z-lab/gemma4-assistant",
+        ])
+
+        let vlmMtp = vm.vlmMtpDraftModelOptions().dropFirst()
+        XCTAssertEqual(vlmMtp.map(\.1), ["z-lab/gemma4-assistant"])
     }
 
     func testQwenAneControlsUseMeasuredDefaults() {
@@ -390,8 +473,8 @@ final class ModelSettingsScreenVMTests: XCTestCase {
 
     func testA8PrefillModelGateCoversExactFamilies() {
         let vm = ModelSettingsScreenVM()
-        for type in ["qwen3_5", "qwen3_5_moe", "qwen3_6", "qwen3_8", "qwen4_exp", "Qwen4-Exp", "deepseek_v41",
-                     "minimax_m3", "minimax_m3_vl"] {
+        for type in ["qwen3_5", "qwen3_5_moe", "qwen3_6", "qwen3_8", "qwen4_exp", "Qwen4-Exp", "qwen4_moe",
+                     "deepseek_v41", "minimax_m3", "minimax_m3_vl"] {
             vm.model = makeModel(id: "m", configModelType: type)
             XCTAssertTrue(vm.isA8PrefillModel, type)
         }
@@ -801,13 +884,11 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         var patch = ModelSettingsPatch()
         patch.deepseekV41EngramSsdOffload = true
         patch.deepseekV41CedPrefillEnabled = true
-        patch.qwen4GdnDecodeWideProj = true
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         let object = try JSONSerialization.jsonObject(with: encoder.encode(patch)) as? [String: Any]
         XCTAssertEqual(object?["deepseek_v41_engram_ssd_offload"] as? Bool, true)
         XCTAssertEqual(object?["deepseek_v41_ced_prefill_enabled"] as? Bool, true)
-        XCTAssertEqual(object?["qwen4_gdn_decode_wide_proj"] as? Bool, true)
     }
 
     func testUndoingAnEditClearsTheUnsavedState() {
@@ -860,6 +941,15 @@ final class ModelSettingsScreenVMTests: XCTestCase {
             vm.workingSettingsBody()[ProfileSettingsKey.loraAdapter]?.value as? String,
             "/elsewhere/adapter"
         )
+    }
+
+    func testLoopCDIsSentOnlyForLoopedModels() {
+        let vm = ModelSettingsScreenVM()
+        vm.model = makeModel(id: "m", configModelType: "inkling2")
+        XCTAssertNil(vm.workingSettingsBody()[ProfileSettingsKey.loopcdEnabled])
+        vm.model = makeModel(id: "m", configModelType: "inkling2_loop")
+        vm.loopcdEnabled = true
+        XCTAssertEqual(vm.workingSettingsBody()[ProfileSettingsKey.loopcdEnabled]?.value as? Bool, true)
     }
 
     func testGPUPowerLimitSendsZeroWhenOff() throws {
@@ -931,6 +1021,8 @@ final class ModelSettingsScreenVMTests: XCTestCase {
 
     private func makeModel(
         id: String,
+        displayName: String? = nil,
+        modelPath: String? = nil,
         configModelType: String?,
         modelType: String? = nil,
         mtpCompatible: Bool? = nil,
@@ -938,8 +1030,8 @@ final class ModelSettingsScreenVMTests: XCTestCase {
     ) -> ModelDTO {
         var model = ModelDTO(
             id: id,
-            displayName: nil,
-            modelPath: nil,
+            displayName: displayName,
+            modelPath: modelPath,
             loaded: false,
             isLoading: false,
             estimatedSize: 0,

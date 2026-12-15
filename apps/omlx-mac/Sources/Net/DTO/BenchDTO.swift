@@ -72,9 +72,37 @@ struct BenchExternalEndpoint: Encodable, Sendable {
 }
 
 struct BenchStartResponse: Codable, Sendable {
-    let benchId: String
+    /// Nil when the request was queued behind the active run.
+    let benchId: String?
     let status: String
-    let totalTests: Int
+    let totalTests: Int?
+    /// Set when `status == "queued"`; the app polls `/bench/active` until
+    /// this id is the running run, then attaches to its bench id.
+    let queueId: String?
+    let queue: [BenchQueueItem]?
+}
+
+/// One waiting throughput run. The server also returns these on
+/// `/bench/active` and on every queue mutation.
+struct BenchQueueItem: Codable, Equatable, Sendable {
+    let queueId: String?
+    let modelId: String
+    let external: Bool
+}
+
+/// Body of `DELETE /bench/queue/{queue_id}`; also the queue snapshot every
+/// queue mutation returns.
+struct BenchQueueResponse: Codable, Sendable {
+    let queue: [BenchQueueItem]
+}
+
+/// `/bench/active`: the running throughput run, if any, plus the queue.
+struct BenchActiveResponse: Codable, Sendable {
+    let running: Bool
+    let benchId: String?
+    let modelId: String?
+    let queueId: String?
+    let queue: [BenchQueueItem]
 }
 
 /// Single + batch results share one envelope; `testType` is the
@@ -241,6 +269,7 @@ struct ANETuningStartRequest: Encodable, Sendable {
     let allowAneGdn: Bool
     let allowCpuGdn: Bool
     let allowCpuSharedResource: Bool
+    var allowCausalPipeline: Bool = true
 }
 
 struct ANETuningStartResponse: Codable, Sendable {
@@ -262,6 +291,9 @@ struct ANETuningCandidateDTO: Codable, Equatable, Identifiable, Sendable {
     let cpuDownFraction: Double?
     let cpuGdnFraction: Double?
     let fusedDown: Bool?
+    var causalPipeline: Bool? = nil
+    var attnMlpFraction: Double? = nil
+    var attnQGate: Bool? = nil
     let state: String?
     let processingTps: Double?
     let latencyMs: Double?
@@ -284,6 +316,9 @@ struct ANETuningRecommendationDTO: Codable, Equatable, Sendable {
     let cpuDownFraction: Double?
     let cpuGdnFraction: Double?
     let fusedDown: Bool?
+    var causalPipeline: Bool? = nil
+    var attnMlpFraction: Double? = nil
+    var attnQGate: Bool? = nil
     let cpuThreads: Int?
     let cpuSharedResource: Bool?
     // Null when the tuner returned a verdict without measuring, e.g. the

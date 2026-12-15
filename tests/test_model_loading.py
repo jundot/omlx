@@ -1,15 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for omlx.utils.model_loading.maybe_load_custom_quantization."""
 
+import hashlib
 import json
 import logging
 import sys
 import types
 from unittest.mock import MagicMock
 
+import mlx.core as mx
 import mlx_lm.utils as mlx_lm_utils
+import mlx_vlm.utils as mlx_vlm_utils
 import pytest
+from jinja2.exceptions import SecurityError
+from mlx_vlm.models.base import install_auto_processor_patch
+from mlx_vlm.models.phi3_v.processing_phi3_v import Phi3VProcessor
+from tokenizers import Tokenizer, models
+from transformers import AutoProcessor, AutoTokenizer
 
+from omlx.patches.trusted_remote_code import TRUSTED_REMOTE_CODE
 from omlx.utils import model_loading
 from omlx.utils.model_loading import (
     dflash_draft_for,
@@ -63,6 +72,41 @@ class TestRemoteCodePreflight:
                 trust_remote_code=False,
             )
 
+    @pytest.mark.parametrize(
+        "trusted, error", [(False, ValueError), (True, AttributeError)]
+    )
+    def test_vlm_load_runs_the_model_file_only_when_trusted(
+        self, tmp_path, trusted, error
+    ):
+        (tmp_path / "config.json").write_text(
+            '{"model_type": "custom_vlm", "model_file": "arch.py", "vision_config": {}}'
+        )
+        (tmp_path / "arch.py").write_text(
+            "import pathlib\npathlib.Path(__file__).with_name('ran').touch()\n"
+        )
+        mx.save_safetensors(str(tmp_path / "model.safetensors"), {"w": mx.zeros(1)})
+        with pytest.raises(error):
+            mlx_vlm_utils.load_model(tmp_path, trust_remote_code=trusted)
+        assert (tmp_path / "ran").exists() is trusted
+
+    def test_vlm_chat_template_cannot_run_code(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            Phi3VProcessor, "apply_chat_template", Phi3VProcessor.apply_chat_template
+        )
+        maybe_apply_pre_load_patches(
+            _write_config(tmp_path, '{"model_type": "phi3_v"}'), for_vlm=True
+        )
+        processor = object.__new__(Phi3VProcessor)
+        messages = [{"role": "user", "content": "hi"}]
+        escape = "{{ cycler.__init__.__globals__.os.popen('touch %s') }}"
+        with pytest.raises(SecurityError):
+            processor.apply_chat_template(
+                messages, chat_template=escape % (tmp_path / "ran")
+            )
+        assert not (tmp_path / "ran").exists()
+        content = "{{ messages[0].content }}"
+        assert processor.apply_chat_template(messages, chat_template=content) == "hi"
+
     def test_tokenizer_trust_failure_happens_before_mlx_lm_load(
         self, tmp_path, monkeypatch
     ):
@@ -98,6 +142,37 @@ class TestRemoteCodePreflight:
         model_load.assert_not_called()
         tokenizer_load.assert_called_once()
         assert tokenizer_load.call_args.args[1]["trust_remote_code"] is False
+
+    def test_pinned_tokenizer_code_loads_without_trust(self, tmp_path, monkeypatch):
+        code = (
+            b"from transformers import PreTrainedTokenizerFast\n"
+            b"class T(PreTrainedTokenizerFast): ...\n"
+        )
+        (tmp_path / "tokenization_x.py").write_bytes(code)
+        (tmp_path / "helper.py").write_bytes(b"import os\n" + code)
+        Tokenizer(models.WordLevel({"a": 0}, unk_token="a")).save(
+            str(tmp_path / "tokenizer.json")
+        )
+        config = tmp_path / "tokenizer_config.json"
+        tokenizer_config = (
+            '{"tokenizer_class": "T", "auto_map": {"AutoTokenizer": [null, "%s"]}}'
+        )
+        config.write_text(tokenizer_config % "tokenization_x.T")
+        monkeypatch.setitem(TRUSTED_REMOTE_CODE, hashlib.sha256(code).hexdigest(), "")
+        tokenizer = AutoTokenizer.from_pretrained(tmp_path, trust_remote_code=False)
+        assert type(tokenizer).__name__ == "T"
+        from_pretrained = vars(AutoProcessor)["from_pretrained"]
+        install_auto_processor_patch("unused", object)
+        try:
+            processor = AutoProcessor.from_pretrained(tmp_path, trust_remote_code=False)
+        finally:
+            AutoProcessor.from_pretrained = from_pretrained
+        assert type(processor).__name__ == "T"
+
+        for ref in ("org/repo--tokenization_x.T", "helper.T"):
+            config.write_text(tokenizer_config % ref)
+            with pytest.raises(ValueError, match="oMLX has not pinned"):
+                AutoTokenizer.from_pretrained(tmp_path, trust_remote_code=False)
 
     def test_safe_metadata_does_not_load_the_tokenizer_twice(
         self, tmp_path, monkeypatch
@@ -610,6 +685,30 @@ class TestVlmMtpPreLoadDispatch:
             tmp_path,
             '{"model_type": "qwen3_5", "vision_config": {}, '
             '"text_config": {"mtp_num_hidden_layers": 1}}',
+        )
+        _write_mtp_index(tmp_path, has_mtp=True)
+        settings = types.SimpleNamespace(mtp_enabled=True, mtp_adaptive_max_depth=depth)
+
+        maybe_apply_pre_load_patches(path, model_settings=settings, for_vlm=True)
+
+        stub = sys.modules["omlx.patches.mlx_lm_mtp"]
+        stub.set_mtp_depth.assert_called_once_with(expected)
+
+    @pytest.mark.parametrize(
+        ("model_type", "depth", "expected"),
+        [("deepseek_v41", None, 5), ("deepseek_v41", 3, 3), ("ernie5_5_moe", None, 5)],
+    )
+    def test_dspark_default_depth_is_the_dspark_block(
+        self, tmp_path, monkeypatch, model_type, depth, expected
+    ):
+        self._stub_patches(monkeypatch)
+        monkeypatch.setitem(
+            sys.modules, "omlx.patches.deepseek_v41", MagicMock(apply_patch=MagicMock())
+        )
+        text = {"num_nextn_predict_layers": 3, "dspark_block_size": 5}
+        path = _write_config(
+            tmp_path,
+            json.dumps({"model_type": model_type, "vision_config": {}, "text_config": text}),
         )
         _write_mtp_index(tmp_path, has_mtp=True)
         settings = types.SimpleNamespace(mtp_enabled=True, mtp_adaptive_max_depth=depth)

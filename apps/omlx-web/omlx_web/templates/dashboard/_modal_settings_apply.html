@@ -8,7 +8,7 @@
         <div class="flex min-h-full items-center justify-center p-4">
             <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-xl p-6" @click.stop>
                 <div class="flex items-center justify-between mb-4">
-                    <h4 id="settings-apply-modal-title" tabindex="-1" autofocus class="text-lg font-bold tracking-tight text-neutral-900" x-text="settingsApplyTitle()"></h4>
+                    <h4 id="settings-apply-modal-title" tabindex="-1" autofocus class="text-lg font-bold tracking-tight text-neutral-900 focus:outline-none" x-text="settingsApplyTitle()"></h4>
                     <button type="button" @click="closeSettingsApply()"
                             :disabled="settingsApply.phase === 'loading'"
                             class="p-2 text-neutral-400 hover:text-neutral-600 hover:bg-neutral-100 rounded-lg transition-all disabled:opacity-50">

@@ -166,7 +166,12 @@ class Integration:
         these they crash with init_fs_encoding errors.
         """
         env = os.environ.copy()
-        for key in ("PYTHONHOME", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE"):
+        for key in (
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "PYTHONDONTWRITEBYTECODE",
+            "PYTHONNOUSERSITE",
+        ):
             env.pop(key, None)
         return env
 
@@ -232,7 +237,10 @@ class Integration:
                         continue
                     return models_info[idx]["id"]
                 print(f"Please enter 1-{len(models_info)}")
-            except (ValueError, EOFError):
+            except EOFError:
+                print("\nNo input; model selection cancelled.", file=sys.stderr)
+                raise SystemExit(1) from None
+            except ValueError:
                 print(f"Please enter 1-{len(models_info)}")
 
     def _write_json_config(

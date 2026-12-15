@@ -765,6 +765,10 @@ class TestUsesNativeReasoningContent:
     def test_detects_glm5_next(self, key):
         assert uses_native_reasoning_content("any-name", **{key: "glm5_next"})
 
+    @pytest.mark.parametrize("model_type", ["mimo_v2", "mimo_v2_flash"])
+    def test_detects_mimo_v2_family(self, model_type):
+        assert uses_native_reasoning_content("any-name", config_model_type=model_type)
+
 
 class TestConvertAnthropicToInternal:
     """Tests for convert_anthropic_to_internal function."""
@@ -2542,6 +2546,24 @@ class TestPrepareSystemMessagesForTemplate:
 
         assert [m["role"] for m in result] == ["user", "system", "assistant"]
 
+    def test_preserves_system_between_assistant_and_user_turns(self):
+        messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Hi"},
+            {"role": "system", "content": "Output style changed"},
+            {"role": "user", "content": "Continue"},
+        ]
+
+        assert (
+            prepare_system_messages_for_template(messages, self.PreserveTokenizer())
+            == messages
+        )
+
+        fallback = prepare_system_messages_for_template(
+            messages, self.UserOnlyMidSystemTokenizer()
+        )
+        assert [m["role"] for m in fallback] == ["system", "user", "assistant", "user"]
+
     def test_preserves_between_system_after_tool_when_exact_probe_passes(self):
         messages = [
             {"role": "user", "content": "Use the lookup tool"},
@@ -3538,6 +3560,26 @@ class TestExtractMultimodalContent:
             "type": "image_url",
             "image_url": {"url": "data:image/png;base64,abc"},
         }
+
+    def test_converts_hf_image_part_with_data_uri(self):
+        """{"type": "image", "image": "<data URI>"} keeps the image (#5471)."""
+        message = Message(
+            role="user",
+            content=[
+                {"type": "text", "text": "What color is this image?"},
+                {"type": "image", "image": "data:image/png;base64,abc"},
+            ],
+        )
+
+        result = extract_multimodal_content([message])
+
+        assert result[0]["content"] == [
+            {"type": "text", "text": "What color is this image?"},
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:image/png;base64,abc"},
+            },
+        ]
 
     def test_image_url_missing_url_dropped(self):
         """image_url item with no extractable URL should be dropped."""

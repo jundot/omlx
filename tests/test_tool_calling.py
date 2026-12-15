@@ -876,6 +876,7 @@ class TestToolCallStreamFilter:
         )
         assert f.feed("<tool_call><function=get_weather>") == ""
         assert f.envelope_open
+        assert f.call_markup_seen
         assert f.take_completed_envelopes() == []
         assert (
             f.feed(
@@ -915,6 +916,13 @@ class TestToolCallStreamFilter:
         assert f.feed(envelope) == ""
         assert f.take_completed_envelopes() == []
         assert f.take_ordered_segments() == []
+
+    def test_call_markup_seen_ignores_quoted_marker_prose(self):
+        f = ToolCallStreamFilter(_make_tokenizer())
+        f.feed("The tag <tool_call> is how qwen calls a tool.")
+        assert not f.call_markup_seen
+        f.feed("</tool_call>")
+        assert not f.call_markup_seen
 
     def test_seventeenth_queued_envelope_latches_off_eighteenth(self):
         f = ToolCallStreamFilter(
@@ -4494,8 +4502,8 @@ class TestQwen3CoderMarkerInArguments:
 
         for shape in (wrapped_evil, naked_loose, fake_terminators):
             for run in (stream, stream_chunked, parse, _wrap_naked_function_calls):
-                small = max(count(run, shape(100)), 1)
-                large = count(run, shape(400))
+                small = max(count(run, shape(40)), 1)
+                large = count(run, shape(160))
                 # 4x the input: linear is ~4x, quadratic ~16x.
                 assert large / small < 6, (
                     f"{shape.__name__}/{run.__name__}: {small=} {large=}"
@@ -5384,6 +5392,45 @@ def test_final_qwen_recovery_requires_complete_schema_valid_arguments(
     assert result.parse_errors == ("malformed",)
 
 
+_JSON_CALL = '<tool_call>{"name": "write", "arguments": {}}</tool_call>'
+_BROKEN_JSON_CALL = _JSON_CALL.replace("}}", "}]")
+
+
+@pytest.mark.parametrize(
+    "parser,thinking,raw,calls,errors",
+    [
+        ("json_tools", "", _BROKEN_JSON_CALL, 0, ("malformed",)),
+        ("mistral", "", '[TOOL_CALLS]write[ARGS]{"a": }', 0, ("malformed",)),
+        ("json_tools", "", "`<tool_call>`\n- read: a `</tool_call>` tag", 0, ()),
+        ("json_tools", "", f"`{_BROKEN_JSON_CALL}`", 0, ()),
+        ("mistral", "", 'The [TOOL_CALLS] marker, e.g. read("a")', 0, ()),
+        ("json_tools", "", _JSON_CALL + _BROKEN_JSON_CALL, 1, ()),
+        ("json_tools", _JSON_CALL, _BROKEN_JSON_CALL, 1, ()),
+        ("pythonic", "", "<|tool_call_start|>write()<|tool_call_end|>", 1, ()),
+    ],
+    ids=[
+        "lost",
+        "lost-name-first",
+        "prose",
+        "quoted",
+        "prose-one-sided",
+        "sibling",
+        "reasoning",
+        "fallback",
+    ],
+)
+def test_final_native_rejection_reports_only_a_lost_call(
+    parser, thinking, raw, calls, errors
+):
+    tok = _qwen_parser_tokenizer(f"mlx_lm.tool_parsers.{parser}")
+    tools = [{"function": {"name": name}} for name in (5, "read", "write")]
+    result = extract_tool_calls_with_thinking(
+        thinking, raw, tok, tools, finish_reason="stop"
+    )
+    assert len(result.tool_calls or []) == calls
+    assert result.parse_errors == errors
+
+
 class TestAttributeStyleFunctionDialect:
     """Tests for the attribute-style <function name="..."> dialect (#3429).
 
@@ -6098,18 +6145,23 @@ def test_qwen_missing_outer_close_does_not_merge_next_call():
 
 
 @pytest.mark.parametrize(
-    "think_start, expected",
+    "think_start, name_or_path, expected",
     [
-        ("<think>", "Strip ```` spans."),
-        ("<mm:think>", "Strip ``<think>...</think>`` spans."),
+        ("<think>", None, "Strip ```` spans."),
+        ("<mm:think>", None, "Strip ``<think>...</think>`` spans."),
+        (
+            "<think>",
+            "mlx-community/Qwen3.8-Flash-Next-oQ4e-mtp",
+            "Strip ``<think>...</think>`` spans.",
+        ),
     ],
 )
 def test_think_tags_in_the_answer_survive_for_leading_thinking_models(
-    think_start, expected
+    think_start, name_or_path, expected
 ):
     tok = _make_tokenizer()
     tok.think_start = think_start
+    tok.name_or_path = name_or_path
     cleaned, calls = parse_tool_calls("Strip ``<think>...</think>`` spans.", tok, None)
     assert calls is None
     assert cleaned == expected
-

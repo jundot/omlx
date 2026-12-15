@@ -140,7 +140,7 @@ brew services restart omlx  # 재시작
 brew services info omlx     # 상태 확인
 ```
 
-서비스는 기본 설정으로 `omlx serve`를 실행합니다 (`~/.omlx/models`, 포트 8000). `omlx start`, `omlx stop`, `omlx restart`는 공통 lifecycle 명령이며, Homebrew 설치에서는 `brew services`로 위임됩니다. 커스터마이즈하려면 환경 변수(`OMLX_MODEL_DIR`, `OMLX_PORT` 등)를 설정하거나, `omlx serve --model-dir /your/path`를 한 번 실행하여 `~/.omlx/settings.json`에 설정을 저장하세요.
+서비스는 기본 설정으로 `omlx serve`를 실행합니다 (`~/.omlx/models`, 포트 8000). `omlx start`, `omlx stop`, `omlx restart`는 공통 lifecycle 명령이며, Homebrew 설치에서는 `brew services`로 위임됩니다. 커스터마이즈하려면 `omlx serve --model-dir /your/path`를 한 번 실행하여 `~/.omlx/settings.json`에 설정을 저장하세요.
 
 로그는 두 곳에 기록됩니다:
 - **서비스 로그**: `$(brew --prefix)/var/log/omlx.log` (stdout/stderr)
@@ -234,11 +234,17 @@ Claude Code에서 작은 컨텍스트 모델을 실행할 수 있도록 토큰 �
 
 ### 통합
 
-관리자 대시보드에서 OpenClaw, OpenCode, Codex, Hermes Agent, Copilot, Pi, DeepSeek Harness를 원클릭으로 설정합니다. 설정 파일을 수동으로 편집할 필요가 없습니다.
+관리자 대시보드에서 OpenClaw, OpenCode, Codex, Hermes Agent, Copilot, Pi, Mistral Vibe, DeepSeek Harness를 한 번의 클릭으로 설정할 수 있습니다. 설정 파일을 수동으로 편집할 필요가 없습니다.
 
 <p align="center">
   <img src="docs/images/omlx_integrations.png" alt="oMLX 통합" width="720">
 </p>
+
+`omlx launch codex`와 `omlx launch codex_app`은 서버의 채팅 모델 목록을 Codex에 전달합니다. CLI에서 `/model` 명령을 쓰거나 앱의 모델 선택 메뉴에서 모델을 바꿀 수 있습니다. 시작 모델은 `--model`, 저장된 Codex 모델, 서버 기본 모델 순으로 선택됩니다. Codex 0.148 이상이 필요하며, 서버에 모델을 추가하거나 삭제한 뒤에는 Codex를 다시 실행하세요.
+
+`omlx launch copilot`은 서버의 채팅 모델 목록을 Copilot CLI에 전달합니다. `/model`로 모델을 바꿀 수 있고, 시작 모델은 `--model`, 저장된 Copilot 모델, 서버 기본 모델 순으로 선택됩니다. 모델 목록은 Copilot의 `providers.json`에 저장됩니다. 서버 API 키가 들어가는 파일이므로 파일 권한은 `0600`으로 설정됩니다. Copilot CLI 1.0.83 이상이 필요하며, 서버에 모델을 추가하거나 삭제한 뒤에는 Copilot CLI를 다시 실행하세요.
+
+[Mistral Vibe](https://github.com/mistralai/mistral-vibe) 2.26.0 이상을 `uv tool install mistral-vibe`로 설치한 뒤 `omlx launch vibe`에서 로컬 모델을 선택하거나 `omlx launch vibe --model <model-id>`로 지정할 수 있습니다. 제공자, 모델, API 키 참조, 컨텍스트 창 설정은 해당 프로세스의 `VIBE_*` 환경 변수로 전달됩니다. 기존 `config.toml`, `VIBE_HOME`, 도구 권한 및 클라우드 설정은 유지됩니다. Vibe에 넘길 인수는 `--` 뒤에 적습니다. 예를 들어 세션을 재개할 때는 `omlx launch vibe --model <model-id> -- --resume`을 실행합니다.
 
 ### 성능 벤치마크
 
@@ -269,6 +275,7 @@ OpenAI 및 Anthropic API를 그대로 대체합니다. 스트리밍 사용량 �
 | `POST /v1/rerank` | 문서 리랭킹 |
 | `POST /v1/systemone` | Decision 모델 또는 채팅 모델의 타입별 판단 (TypeSafe System One) |
 | `GET /v1/models` | 사용 가능한 모델 목록 |
+| `GET /v1/models/{model_id}` | 모델 하나 조회 |
 | `POST /tokenize`, `POST /detokenize` | vLLM 호환 토크나이저 API (`/v1` 경로도 지원) |
 
 설정, 모델, 다운로드, 양자화, 벤치마크를 다루는 관리자 API는 메인 API 키를 Bearer 토큰으로 받으며 headless 모드에서도 동작합니다. [Admin API](docs/admin-api.md)를 참고하세요.

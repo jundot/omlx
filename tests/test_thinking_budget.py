@@ -341,6 +341,11 @@ class TestParserBackedThinkingBudgetWiring:
         scheduler._get_output_parser_thinking_end_text = (
             Scheduler._get_output_parser_thinking_end_text.__get__(scheduler, Scheduler)
         )
+        scheduler._get_output_parser_thinking_start_text = (
+            Scheduler._get_output_parser_thinking_start_text.__get__(
+                scheduler, Scheduler
+            )
+        )
         scheduler._encode_thinking_marker = Scheduler._encode_thinking_marker.__get__(
             scheduler, Scheduler
         )
@@ -470,6 +475,33 @@ class TestParserBackedThinkingBudgetWiring:
     def test_token_piece_to_bytes_handles_sentencepiece_byte_fallback(self):
         scheduler = self._make_scheduler(None, {})
         assert scheduler._token_piece_to_bytes("<0xE2><0x82><0xAC>") == "€".encode()
+
+    def test_parser_start_marker_reopens_budget_without_tokenizer_start_id(self):
+        factory = OutputParserFactory(
+            kind="inkling",
+            create_session=MagicMock(),
+            thinking_start_text="<|content_thinking|>",
+            thinking_end_text="<|end_message|>",
+        )
+        scheduler = self._make_scheduler(
+            factory, {"<|content_thinking|>": [201], "<|end_message|>": [200]}
+        )
+        scheduler.tokenizer.think_start_id = None
+        request = self._make_request()
+        request.sampling_params.thinking_budget = 0
+
+        _, processors = scheduler._build_sampler_and_processors(
+            request.sampling_params, request
+        )
+        budget = next(p for p in processors if isinstance(p, ThinkingBudgetProcessor))
+        tokens = list(request.prompt_token_ids)
+        zeros = mx.zeros((1, 256))
+
+        assert mx.argmax(budget(tokens, zeros)).item() == 200
+        tokens.append(200)
+        assert mx.argmax(budget(tokens, zeros)).item() == 0
+        tokens.append(201)
+        assert mx.argmax(budget(tokens, zeros)).item() == 200
 
     def test_harmony_uses_parser_thinking_close_and_final_header(self):
         final_header = "<|start|>assistant<|channel|>final<|message|>"

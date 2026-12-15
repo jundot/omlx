@@ -32,6 +32,46 @@ class AcceptanceDepthController:
         return False
 
 
+_DRAFT_CUT = 0.6
+
+
+class ConfidenceCut:
+    """Clips a block where its drafts stop being likely to all be accepted.
+
+    The host reads the block's confidences and keeps drafts while their
+    running product stays at or above ``threshold``. The rule reads no clock,
+    so the same confidences always give the same depth: a target whose rows
+    can round differently at different row counts keeps its greedy text under
+    any system load.
+    """
+
+    reads = True
+    sizes_next = False
+
+    def __init__(self, threshold: float, max_depth: int):
+        self.threshold = float(threshold)
+        self.max_depth = max(1, int(max_depth))
+
+    def begin(self, earlier, drafts: int | None = None) -> None:
+        """Start a cycle whose block ``choose`` clips."""
+
+    def choose(self, conf) -> int:
+        """Verify depth for the block whose confidences ``conf`` the host read."""
+        reach, depth = 1.0, 0
+        for share in conf[: self.max_depth]:
+            reach *= float(share)
+            if reach < self.threshold:
+                break
+            depth += 1
+        return max(1, depth)
+
+    def note(self, verified: int, accepted: int) -> None:
+        """The cycle verified ``verified`` drafts and accepted ``accepted``."""
+
+    def interrupt(self) -> None:
+        """A cycle ran whose block was not clipped."""
+
+
 class DSparkMixin:
     _omlx_mtp_multi_request = True
 
@@ -76,6 +116,10 @@ class DSparkMixin:
     def make_mtp_depth_controller(self, depth):
         return AcceptanceDepthController(depth)
 
+    def make_mtp_depth_sizer(self, gen_batch, depth):
+        """Clip of a lone request's full draft block by the drafts' own probabilities."""
+        return ConfidenceCut(_DRAFT_CUT, depth)
+
     def make_mtp_cache(self):
         return self.make_dspark_cache()
 
@@ -92,15 +136,25 @@ class DSparkMixin:
         self.dspark_append_context(main_hidden, cache)
         return proposal_forward(self, anchor_ids, cache, draft_length)
 
-    def dspark_hidden(self, main_hidden, anchor_ids, cache, *, draft_length=None):
-        """dspark_forward without the vocabulary head: the last stage's normed input."""
+    def dspark_hidden_rows(self, main_hiddens, anchor_ids, caches, *, draft_length=None):
+        """The hidden dspark_forward returns, for several requests in one pass over the
+        stages: [B, L, D]. Each request appends its own committed rows to its own context
+        rings, which may differ in length."""
         from .dspark import proposal_hidden
 
-        self.dspark_append_context(main_hidden, cache)
-        return proposal_hidden(self, anchor_ids, cache, draft_length)
+        first = self.mtp[0]
+        projected = first.main_norm(first.main_proj(mx.concatenate(main_hiddens, axis=1)))
+        parts, at = [], 0
+        for hidden in main_hiddens:
+            parts.append(projected[:, at : at + hidden.shape[1]])
+            at += hidden.shape[1]
+        by_stage = [[cache[s] for cache in caches] for s in range(len(self.mtp))]
+        for stage, items in zip(self.mtp, by_stage):
+            stage.attn.append_context_rows(parts, items)
+        return proposal_hidden(self, mx.concatenate(anchor_ids, axis=0), by_stage, draft_length)
 
     def dspark_logits(self, hidden):
-        """The DSpark vocabulary head of dspark_hidden outputs (any number of rows)."""
+        """The DSpark vocabulary head of dspark_hidden_rows outputs (any number of rows)."""
         return project_logits(self.mtp[-1].norm(hidden), self.head.weight)
 
     def dspark_markov(self, token_ids):
@@ -126,6 +180,13 @@ class DSparkMixin:
         if self._stage()[0][1]._tensor_group is not None:
             return 0
         return decode_fused.MAX_BATCH if self._stages_decode_fused() else 0
+
+    @property
+    def _omlx_mtp_max_verify_rows(self):
+        # Invariant: read between forwards, where pipeline ranks cannot vote on stages.
+        if self.pipeline_size > 1:
+            return None
+        return decode_fused.MAX_BATCH if self._stages_decode_fused() else None
 
     def mtp_cluster_batch_ok(self):
         """Whether cluster ranks may run batched Lightning MTP: pipeline ranks verify the
@@ -222,7 +283,7 @@ class DSparkMixin:
         # A verify-only rank may not hold the target layers the taps come from.
         capture = (return_hidden or bool(capture_dspark)) and not verify_only
         if kwargs.get("_ced_prefill", False) and self._config.ced_prefill:
-            if input_ids.shape[0] != 1:
+            if input_ids.shape[0] != 1 and self._stage()[0][1]._tensor_group is None:
                 raise ValueError("CED scheduler prefill requires one request row")
             if capture or verify:
                 raise ValueError("CED prefill cannot supply full hidden/verify states")
