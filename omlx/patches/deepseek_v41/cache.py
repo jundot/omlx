@@ -138,7 +138,7 @@ class DeepseekV41Cache(ArraysCache):
 
     def pending(self):
         """The decoder replay input: midpoint output hidden, pre weights, top-k
-        ids and candidate blocks of the last window, or None."""
+        ids and candidate blocks of the held rows, or None."""
         if not self.has_pending():
             return None
         if self._rows is not None and len(self._rows) > 1:
