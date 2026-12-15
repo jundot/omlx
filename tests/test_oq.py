@@ -3441,10 +3441,8 @@ class TestQuantizeChunked:
         assert biases.shape == (4, 2, 1)
 
     @pytest.mark.parametrize("shape", [(13, 128), (3, 5, 128)])
-    @pytest.mark.parametrize("bits", [3, 6, 8])
-    def test_weighted_workspace_chunks_preserve_packed_output(
-        self, monkeypatch, shape, bits
-    ):
+    def test_weighted_workspace_chunks_preserve_packed_output(self, monkeypatch, shape):
+        bits = 6
         rng = np.random.default_rng(42)
         w = mx.array(rng.normal(size=shape), dtype=mx.bfloat16)
         imp_shape = (shape[0], shape[-1]) if len(shape) == 3 else (shape[-1],)

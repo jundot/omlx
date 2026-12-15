@@ -264,7 +264,9 @@ class OqhWriter:
                     shared_isign=shared_isign,
                     span=(a, n_exp),
                 )
-                self._step_while(1)
+                self._step_while(
+                    1 if self._min_tiles == _MIN_TILES else self._min_tiles
+                )
 
     def _step_while(self, min_tiles: int) -> None:
         while self.engine.jobs and self.engine.pending_tiles() >= min_tiles:
