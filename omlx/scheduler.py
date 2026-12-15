@@ -449,6 +449,14 @@ def _collect_mx_arrays(value, out: list[mx.array]) -> None:
             _collect_mx_arrays(item, out)
 
 
+def _cache_eval_state(cache):
+    # Evaluating a batch should not assemble its rows for serialization.
+    eval_state = getattr(type(cache), "_batch_eval_state", None)
+    if eval_state is not None:
+        return eval_state(cache)
+    return getattr(cache, "state", None)
+
+
 def _eval_generation_batch_cache(batch_generator) -> int:
     generation_batch = getattr(batch_generator, "_generation_batch", None)
     prompt_cache = getattr(generation_batch, "prompt_cache", None)
@@ -456,7 +464,7 @@ def _eval_generation_batch_cache(batch_generator) -> int:
         return 0
     arrays: list[mx.array] = []
     for cache in prompt_cache:
-        state = getattr(cache, "state", None)
+        state = _cache_eval_state(cache)
         if state is not None:
             _collect_mx_arrays(state, arrays)
     if arrays:
@@ -1203,12 +1211,16 @@ def _patched_merge_caches(caches):
 def _eval_cache_layer(layer: Any) -> None:
     """Materialize a merged or joined layer and flush the pool of its donors."""
     try:
-        state = layer.state
+        state = _cache_eval_state(layer)
     except (AttributeError, NotImplementedError):
         state = None
     if state is not None:
         mx.eval(state)
-    BlockAwarePrefixCache._flush_restore_pool_if_over(_RESTORE_POOL_FLUSH_BYTES)
+    limit = _RESTORE_POOL_FLUSH_BYTES
+    if getattr(layer, "_omlx_row_local_kv", False) is True:
+        # Bound discarded index buffers during a row-local join to one layer.
+        limit = min(limit, layer.nbytes)
+    BlockAwarePrefixCache._flush_restore_pool_if_over(limit)
 
 
 def _patched_extend_cache(cache_a, cache_b):
@@ -1525,6 +1537,10 @@ def _detach(value, copies: list, seen: set, depth: int):
         return value
     seen.add(id(value))
     for key, item in list(attrs.items()):
+        # Row-local K/V already outlive the batch without retaining its peers.
+        if key in ("keys", "values") and attrs.get("_omlx_row_local_kv") is True:
+            copies.append(item)
+            continue
         if isinstance(item, (mx.array, list, tuple)) or hasattr(item, "__dict__"):
             attrs[key] = _detach(item, copies, seen, depth + 1)
     return value

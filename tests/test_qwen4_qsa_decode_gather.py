@@ -14,7 +14,7 @@ import pytest
 from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.speculative import cache_state
 
-from omlx import memory_monitor
+from omlx import memory_monitor, scheduler
 from omlx.patches import kv_roll
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches import qwen35_deferred_realign as deferred
@@ -1660,6 +1660,73 @@ def test_batch_gather_served_shape_matches_the_dense_path(monkeypatch):
     pair.both(_ragged_rollback([2, 4, 1], 4))
     for _ in range(2):
         pair.step(tol=5e-5)
+
+
+@pytest.mark.parametrize(
+    "join, lengths", [("merge", (64, 64)), ("merge", (65, 64)), ("extend", (65, 64))]
+)
+def test_long_qsa_rows_reuse_kv_and_match_gather_after_rollback(
+    monkeypatch, join, lengths
+):
+    config = _tiny_text_config(budget=16, ratio=4, max_positions=1024)
+    config.head_dim = 256
+    config.indexer_head_dim = 128
+    config.rope_parameters.update(partial_rotary_factor=0.25, mrope_section=[11, 11, 10])
+    attention = language.Qwen4ExpAttention(config)
+    attention.set_dtype(mx.bfloat16)
+    mx.eval(attention.parameters())
+    rows = []
+    for seed, length in enumerate(lengths, 1):
+        row = language.QSAKVCache()
+        x = mx.random.normal((1, length, config.hidden_size), key=mx.random.key(seed))
+        mx.eval(attention(x.astype(mx.bfloat16), mask="causal", cache=row))
+        rows.append(row)
+
+    reference = language.BatchQSAKVCache.merge(rows)
+    monkeypatch.setattr(language, "_select_per_thread", lambda blocks: None)
+    monkeypatch.setattr(language, "batched_rows_attention", lambda *args, **kw: None)
+    if join == "merge":
+        batch = language.BatchQSAKVCache.merge(rows)
+    else:
+        batch = rows[0].to_batch([0])
+        batch.extend(rows[1].to_batch([0]))
+
+    def memory(array):
+        return np.asarray(array.view(mx.uint16))
+
+    for i, row in enumerate(rows):
+        (extracted,) = scheduler._detach_finished_row([batch.extract(i)])
+        assert np.shares_memory(memory(extracted.keys), memory(row.keys))
+        assert np.shares_memory(memory(extracted.values), memory(row.values))
+
+    first = mx.ones((2, 1, config.hidden_size), dtype=mx.bfloat16)
+    expected = attention(first, cache=reference, target_verify=True)
+    actual = attention(first, cache=batch, target_verify=True)
+    assert mx.array_equal(actual, expected).item()
+    generator = SimpleNamespace(_generation_batch=SimpleNamespace(prompt_cache=[batch]))
+    assert scheduler._eval_generation_batch_cache(generator) == 8
+    assert batch._independent is not None
+
+    for step in range(6):
+        x = mx.random.normal((2, 3, config.hidden_size), key=mx.random.key(step))
+        x = x.astype(mx.bfloat16)
+        expected = attention(x, mask="causal", cache=reference, target_verify=True)
+        actual = attention(x, mask="causal", cache=batch, target_verify=True)
+        assert mx.array_equal(actual, expected).item()
+        for cache in (batch, reference):
+            cache.trim_right([2, 0])
+    assert batch._independent is not None
+    for i in (0, 1):
+        for a, b in zip(batch.extract(i).state, reference.extract(i).state):
+            assert mx.array_equal(a, b).item()
+    held = batch.extract(0)
+    for cache in (batch, reference):
+        cache.filter(mx.array([1]))
+    assert batch.left_padding.tolist() == reference.left_padding.tolist()
+    for a, b in zip(batch.extract(0).state, reference.extract(0).state):
+        assert mx.array_equal(a, b).item()
+    assert held.offset == lengths[0] + 7
+    assert tuple(row.offset for row in rows) == lengths
 
 
 def test_batch_gather_eligibility_fails_closed(monkeypatch):
