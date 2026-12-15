@@ -76,6 +76,7 @@ from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
 )
+from .patches.greedy_argmax_head import apply_greedy_argmax_head_patch
 from .patches.mlx_lm_mtp import prompt_priming as _mtp_priming
 from .patches.mlx_lm_mtp.batch_generator import _drafter_for as _block_drafter_for
 from .patches.mlx_lm_mtp.batch_generator import interrupt_batch_timing
@@ -1103,6 +1104,7 @@ _original_merge_caches = _mlx_lm_generate_module._merge_caches
 _original_ppb_split = PromptProcessingBatch.split
 
 apply_batch_kv_capacity_patch()
+apply_greedy_argmax_head_patch()
 
 _REGULAR_SINGLETON_CACHE_TYPES = (
     _MLXKVCache,
@@ -16584,6 +16586,14 @@ class Scheduler:
                     self.moe_offload_restore(lambda: Scheduler._clear_cache(self))
                 _t_decode_start = time.perf_counter()
                 if self.batch_generator is not None:
+                    gen_batch = getattr(
+                        self.batch_generator, "_generation_batch", None
+                    ) or getattr(self.batch_generator, "active_batch", None)
+                    if gen_batch is not None:
+                        gen_batch._omlx_skip_logprobs = not any(
+                            req.sampling_params.logprobs
+                            for req in self.running.values()
+                        )
                     responses = list(self.batch_generator.next_generated())
                 else:
                     responses = []
