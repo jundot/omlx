@@ -3960,7 +3960,8 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
     for state in states:
         state.verifies_alone = len(states) == 1
     shared_width = _shared_verify_width(gen_batch.model)
-    if _drafter_for(gen_batch.model) is not None or shared_width:
+    drafter = _drafter_for(gen_batch.model)
+    if drafter is not None or shared_width:
         # Clip before grouping so rows that share a window verify together. A shared
         # verify host also drops drafts made deeper than the policy's (capped) depth.
         for state in states:
