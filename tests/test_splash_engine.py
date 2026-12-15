@@ -559,6 +559,36 @@ class TestCompatibility:
         target, reason = resolve_splash_target(model, None, [str(draft)])
         assert target is None and "oQh" in reason
 
+        config["omlx_oqh"] = {"version": 2, "tensors": {}}
+        (model / "config.json").write_text(json.dumps(config))
+        launchers("splash", version="1.8.2")
+        target, reason = resolve_splash_target(model, None, [str(draft)])
+        assert target is None and "oQh" in reason
+
+    def test_qwen4_oqh_v2_requires_splash_1_8_2(self, tmp_path, launchers):
+        text = {
+            **splash_mod.SPLASH_FAMILIES["Qwen4-35B-A3B"],
+            "model_type": "qwen4_moe_text",
+        }
+        model = _write_model(tmp_path / "Qwen4-35B-A3B-oQ6h-mtp", text)
+        draft = _write_draft(tmp_path / "Qwen4-draft", text)
+        draft_cfg = json.loads((draft / "config.json").read_text())
+        (draft / "config.json").write_text(
+            json.dumps({**draft_cfg, "num_target_layers": None})
+        )
+
+        config = json.loads((model / "config.json").read_text())
+        config["omlx_oqh"] = {"version": 2, "tensors": {}}
+        (model / "config.json").write_text(json.dumps(config))
+        launchers("splash", version="1.8.1")
+        target, reason = resolve_splash_target(model, None, [str(draft)])
+        assert target is None and "oQh" in reason and "1.8.2" in reason
+
+        launchers("splash", version="1.8.2")
+        target, reason = resolve_splash_target(model, None, [str(draft)])
+        assert reason == ""
+        assert target is not None and target.family == "Qwen4-35B-A3B"
+
     @pytest.mark.parametrize(
         "quantization_config",
         [

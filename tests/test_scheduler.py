@@ -1492,6 +1492,44 @@ class TestSchedulerAddRequest:
         scheduler.block_aware_cache.fetch_cache.assert_not_called()
         scheduler._ensure_batch_generator.assert_not_called()
 
+    def test_schedule_waiting_defers_prompt_sharing_a_live_prefill(
+        self, mock_model, mock_tokenizer
+    ):
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler.block_aware_cache.fetch_cache.return_value = (None, [])
+        scheduler.batch_generator = MagicMock()
+        scheduler.batch_generator.insert.return_value = [42]
+        scheduler._ensure_batch_generator = MagicMock()
+        shared = list(range(4096))
+        producer, waiter, other = (
+            Request(
+                request_id=rid,
+                prompt=tokens,
+                sampling_params=SamplingParams(max_tokens=16),
+            )
+            for rid, tokens in (
+                ("producer", shared + [1]),
+                ("waiter", shared + [2]),
+                ("other", [7]),
+            )
+        )
+        for request in (producer, waiter, other):
+            scheduler.add_request(request)
+        scheduler.waiting.remove(producer)
+        scheduler._prefill_states["producer"] = MagicMock(
+            request=producer, base_size=0, tokens_processed=1024
+        )
+
+        scheduled, _ = scheduler._schedule_waiting()
+
+        assert scheduled == [other]
+        assert list(scheduler.waiting) == [waiter]
+        assert [
+            call.args[0]
+            for call in scheduler.block_aware_cache.fetch_cache.call_args_list
+        ] == ["other"]
+
     def test_admission_does_not_defer_for_mismatched_extra_keys(
         self, mock_model, mock_tokenizer
     ):
@@ -9134,7 +9172,8 @@ class TestSupportsSkipLmHead:
         assert scheduler._skip_lm_head_supported is True
 
     @pytest.mark.parametrize(
-        "model_type, expected", [("deepseek_v41", False), ("qwen4_exp", True)]
+        "model_type, expected",
+        [("deepseek_v41", True), ("qwen4_exp", True), ("qwen3_vl", False)],
     )
     def test_vlm_capability_controls_prefill_skip_and_log(
         self, model_type, expected, caplog
@@ -9725,10 +9764,12 @@ class _AdapterMarkerModel(nn.Module):
             object.__setattr__(self.projection, "_omlx_lora_signature", str(gain))
         else:
             self.projection = MultiLoRALinear(
-                nn.Identity(), {"tone": (one, gain * one)}
+                nn.Identity(), {"tone": (one, gain * one), "style": (one, 3 * one)}
             )
             object.__setattr__(
-                self.projection, "_omlx_lora_adapters", {"tone": str(gain)}
+                self.projection,
+                "_omlx_lora_adapters",
+                {"tone": str(gain), "style": "3"},
             )
 
     def make_cache(self):
@@ -9910,6 +9951,70 @@ class TestSchedulerAdapterGrouping:
 
         run(1, restart=False)
         run(gain, restart=True)
+
+    @pytest.fixture
+    def live_prefix_pair(self, mock_tokenizer, tmp_path):
+        config = SchedulerConfig(
+            model_name="marker",
+            chunked_prefill=False,
+            paged_ssd_cache_dir=str(tmp_path),
+            paged_cache_block_size=8,
+            hot_cache_only=True,
+            hot_cache_max_size=4 << 20,
+        )
+        scheduler = Scheduler(_AdapterMarkerModel(), mock_tokenizer, config)
+        try:
+            scheduler.refresh_ssd_layer_signature()
+            producer = self._enqueue(scheduler, "producer", "tone")
+            scheduler.step()
+            waiter = self._enqueue(scheduler, "waiter", "tone")
+            yield scheduler, producer, waiter
+        finally:
+            scheduler.shutdown()
+
+    def test_live_prefix_isolated_after_cancel(self, live_prefix_pair):
+        scheduler, producer, waiter = live_prefix_pair
+        scheduler._schedule_waiting()
+        assert producer.prefix_published_tokens == waiter.cached_tokens == 16
+        assert producer.request_id in scheduler.running
+
+        scheduler.abort_request("producer")
+        scheduler.abort_request("waiter")
+        self._drain(scheduler)
+        pool = scheduler.paged_cache_manager
+        assert pool.get_block_table("producer#prefix") is None
+        assert pool.get_block_table("waiter") is None
+
+        base = self._enqueue(scheduler, "base", None)
+        other = self._enqueue(scheduler, "other", "style")
+        retry = self._enqueue(scheduler, "retry", "tone")
+        self._drain(scheduler)
+        assert base.cached_tokens == other.cached_tokens == 0
+        assert retry.cached_tokens == 16
+        assert base.output_token_ids == [11, 11]
+        assert other.output_token_ids == [14, 14]
+        assert retry.output_token_ids == [12, 12]
+
+    def test_failed_live_prefix_store_releases_blocks(self, live_prefix_pair):
+        scheduler, producer, waiter = live_prefix_pair
+        cache = scheduler.block_aware_cache
+        pool = scheduler.paged_cache_manager
+        store = cache.store_cache
+        blocks = []
+
+        def fail_after_store(*args, **kwargs):
+            table = store(*args, **kwargs)
+            blocks.extend(pool.allocated_blocks[i] for i in table.block_ids)
+            raise OSError("interrupted prefix store")
+
+        with patch.object(cache, "store_cache", fail_after_store):
+            scheduler._publish_live_prefix(waiter)
+        assert producer.prefix_published_tokens == 0
+        assert [block.ref_count for block in blocks] == [0, 0]
+        assert pool.get_block_table("producer#prefix") is None
+        assert "producer#prefix" not in cache._request_tables
+        self._drain(scheduler)
+        assert waiter.output_token_ids == [12, 12]
 
     def test_store_completes_after_adapter_switch(self, mock_tokenizer, tmp_path):
         scheduler = Scheduler(

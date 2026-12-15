@@ -2938,75 +2938,17 @@
             },
 
             aneTuningRecommendationText() {
-                const recommendation = this.aneTuning.status?.recommendation;
-                if (!recommendation) return '';
-                const measured = recommendation.processing_tps !== null
-                    && recommendation.processing_tps !== undefined;
-                const speed = Number(recommendation.processing_tps || 0).toFixed(1);
-                const speedSuffix = measured
-                    ? ` · ${speed} prompt tok/s`
-                    : '';
-                if (!recommendation.enabled) {
-                    return window.t('js.ane_tune.winner_gpu_only') + speedSuffix;
+                const { applied, status } = this.aneTuning;
+                const result = status?.recommendation;
+                if (this.aneTuningForSelectedModel() && applied
+                    && result.enabled === this.modelSettings.qwen35_ane_prefill_enabled) {
+                    return result.enabled
+                        ? window.t('js.ane_tune.gain').replace('{pct}', Math.round(result.speedup_percent))
+                        : window.t('js.ane_tune.gpu');
                 }
-                if (recommendation.backend === 'k2') {
-                    return window.t('js.ane_tune.winner_ane_dense')
-                        .replace('{mlp}', Math.round(recommendation.mlp_fraction * 100))
-                        .replace('{shared}', Math.round(recommendation.shared_fraction * 100))
-                        + speedSuffix;
-                }
-                const parts = [
-                    (recommendation.causal_pipeline
-                        ? 'Causal 2-chunk · ' + window.t('js.ane_tune.mlp')
-                        : (recommendation.fused_down
-                            ? window.t('js.ane_tune.fused_mlp')
-                            : window.t('js.ane_tune.mlp')
-                        )
-                    ).replace(
-                        '{pct}',
-                        Math.round(Number(recommendation.mlp_fraction) * 100),
-                    ),
-                ];
-                if (recommendation.causal_pipeline && recommendation.attn_q_gate) {
-                    parts.push('q_gate on');
-                }
-                if (recommendation.gdn_enabled) {
-                    parts.push(
-                        window.t('js.ane_tune.gdn').replace(
-                            '{pct}',
-                            Math.round(Number(recommendation.gdn_fraction) * 100),
-                        )
-                    );
-                } else {
-                    parts.push(window.t('modal.model_settings.ane_gdn_off'));
-                }
-                if (recommendation.cpu_enabled) {
-                    parts.push(
-                        window.t('js.ane_tune.cpu_gate').replace(
-                            '{pct}',
-                            Math.round(Number(recommendation.cpu_fraction || 0) * 100),
-                        ),
-                        window.t('js.ane_tune.cpu_down').replace(
-                            '{pct}',
-                            Math.round(Number(recommendation.cpu_down_fraction || 0) * 100),
-                        ),
-                        window.t('js.ane_tune.cpu_gdn').replace(
-                            '{pct}',
-                            Math.round(Number(recommendation.cpu_gdn_fraction || 0) * 100),
-                        ),
-                    );
-                }
-                if (Number(recommendation.tail_padding_min_tokens || 0) > 0) {
-                    parts.push(
-                        window.t('js.ane_tune.pad_tails').replace(
-                            '{n}',
-                            Number(recommendation.tail_padding_min_tokens),
-                        )
-                    );
-                }
-                return window.t('js.ane_tune.winner_parts')
-                    .replace('{parts}', parts.join(' · '))
-                    + speedSuffix;
+                return window.t(this.modelSettings.qwen35_ane_prefill_enabled
+                    ? 'modal.model_settings.qwen_ane_tune_hint'
+                    : 'modal.model_settings.qwen_ane_hint');
             },
 
             _scheduleANETuningPoll() {
@@ -3021,7 +2963,7 @@
             },
 
             async startANETuning() {
-                if (!this.selectedModel || this.aneTuning.running) return;
+                if (!this.selectedModel || this.aneTuning.running || this.aneTuning.applying) return;
                 const modelId = this.selectedModel.id;
                 if (this._aneTuningPollTimer) {
                     clearTimeout(this._aneTuningPollTimer);
@@ -3095,7 +3037,7 @@
                     if (!response.ok) {
                         throw new Error(data.detail || window.t('js.error.read_ane_tuning_progress_failed'));
                     }
-                    if (this.aneTuning.tuningId !== tuningId) return;
+                    if (this.aneTuning.tuningId !== tuningId || !this.aneTuning.running) return;
                     if (!data.termination_reason && data.status === 'error') {
                         data.termination_reason = data.error || data.message || window.t('js.error.ane_tuning_failed');
                     }
@@ -3103,10 +3045,12 @@
                     this.aneTuning.total = Number(data.total || this.aneTuning.total || 0);
                     this.aneTuning.running = data.status === 'running';
                     this.aneTuning.cancelling = false;
-                    if (data.status === 'error' || data.status === 'cancelled') {
-                        // Early termination belongs beside the partial result
-                        // matrix. Keep this field for request/transport errors.
-                        this.aneTuning.error = '';
+                    if (data.status === 'completed' && data.model_id === this.aneTuning.modelId) {
+                        if (data.recommendation?.processing_tps > 0) {
+                            await this.applyANETuningRecommendation();
+                        } else if (!data.termination_reason) {
+                            this.aneTuning.error = data.message;
+                        }
                     }
                     this._scheduleANETuningPoll();
                 } catch (error) {
@@ -3141,23 +3085,18 @@
             },
 
             async applyANETuningRecommendation() {
-                if (!this.selectedModel || !this.aneTuningForSelectedModel()) return;
-                const recommendation = this.aneTuning.status?.recommendation;
-                if (!recommendation || this.aneTuning.applying) return;
-                const patch = {
-                    qwen35_ane_prefill_enabled: !!recommendation.enabled,
-                    qwen35_ane_prefill_sequence_length: Number(recommendation.sequence_length),
-                };
+                const { modelId, status } = this.aneTuning;
+                const recommendation = status.recommendation;
+                const patch = { qwen35_ane_prefill_enabled: recommendation.enabled };
                 if (recommendation.enabled) {
+                    patch.a8_prefill_enabled = false;
+                    patch.qwen35_ane_prefill_sequence_length = recommendation.sequence_length;
                     patch.qwen35_ane_prefill_fraction = Number(recommendation.mlp_fraction);
-                }
-                if (recommendation.backend === 'k2') {
-                    if (recommendation.enabled) {
-                        patch.qwen35_ane_prefill_shared_fraction = Number(recommendation.shared_fraction);
-                    }
-                } else {
-                    patch.qwen35_ane_prefill_tail_padding_min_tokens = Number(recommendation.tail_padding_min_tokens || 0);
-                    if (recommendation.enabled) {
+                    if (recommendation.backend === 'k2') {
+                        patch.qwen35_ane_prefill_shared_fraction = recommendation.shared_fraction;
+                    } else {
+                        patch.qwen35_ane_prefill_dual_ane = recommendation.dual_ane;
+                        patch.qwen35_ane_prefill_tail_padding_min_tokens = recommendation.tail_padding_min_tokens;
                         patch.qwen35_ane_prefill_fused_down = !!recommendation.fused_down;
                         patch.qwen35_ane_prefill_causal_pipeline = !!recommendation.causal_pipeline;
                         patch.qwen35_ane_prefill_attn_mlp_fraction = (
@@ -3203,7 +3142,7 @@
                 this.aneTuning.error = '';
                 try {
                     const response = await fetch(
-                        `/admin/api/models/${encodeURIComponent(this.selectedModel.id)}/settings`,
+                        `/admin/api/models/${encodeURIComponent(modelId)}/settings`,
                         {
                             method: 'PUT',
                             headers: { 'Content-Type': 'application/json' },
@@ -3218,8 +3157,10 @@
                     if (!response.ok) {
                         throw new Error(this.formatApiError(data.detail) || window.t('js.error.apply_ane_tuning_result_failed'));
                     }
-                    Object.assign(this.modelSettings, patch);
-                    const model = this.models.find(item => item.id === this.selectedModel.id);
+                    if (this.aneTuningForSelectedModel()) {
+                        Object.assign(this.modelSettings, patch);
+                    }
+                    const model = this.models.find(item => item.id === modelId);
                     if (model && data.settings) {
                         model.settings = { ...data.settings };
                     }
@@ -3987,8 +3928,9 @@
             },
 
             async saveModelSettings() {
-                if (this.savingModelSettings) return;
-                if (!this.selectedModel) return;
+                if (this.savingModelSettings || !this.selectedModel) return;
+                if (this.aneTuningForSelectedModel()
+                    && (this.aneTuning.running || this.aneTuning.applying)) return;
 
                 const a8PrefillValidationError = this.validateA8PrefillSettings();
                 if (a8PrefillValidationError) {

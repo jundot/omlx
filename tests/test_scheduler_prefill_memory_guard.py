@@ -616,6 +616,58 @@ def test_preflight_rejection_path_invokes_release_helper():
     assert req.request_id not in scheduler.requests
 
 
+def test_guard_pauses_a_request_before_restoring_its_prefix_next_to_another(tmp_path):
+    paged = PagedCacheManager(
+        block_size=4, max_blocks=100, model_name="test-model", initial_blocks=100
+    )
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path / "unused",
+        max_size_bytes=100 * 1024**2,
+        hot_cache_max_bytes=10 * 1024**2,
+        hot_cache_only=True,
+    )
+    cache = BlockAwarePrefixCache(
+        model=SimpleNamespace(layers=[object()]),
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+    )
+    scheduler = _make_scheduler()
+    scheduler.model.restore_cache = None
+    scheduler.block_aware_cache = cache
+    scheduler.paged_cache_manager = paged
+    scheduler.batch_generator = MagicMock()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_hard_limit_bytes = 1
+    keys = mx.ones((1, 1, 8, 1))
+    kv = [{"state": (keys, keys), "meta_state": (8,), "class_name": "KVCache"}]
+    req = _make_request(16)
+    scheduler.requests[req.request_id] = req
+    scheduler.waiting.append(req)
+    scheduler.running["first"] = _make_request(1)
+
+    try:
+        stored = cache.store_cache("stored", list(range(8)), kv)
+        prefix_hashes = {paged.blocks[i].block_hash for i in stored.block_ids}
+        cache.clear_request_entry("stored")
+        paged.release_for_eviction(stored.block_ids)
+        with (
+            patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+            patch("omlx.scheduler.get_phys_footprint", return_value=0),
+            patch.object(scheduler, "_ensure_batch_generator", return_value=None),
+        ):
+            scheduler._schedule_waiting()
+            assert list(scheduler.waiting) == [req]
+            assert req.cached_tokens == 0
+            assert scheduler.get_active_hot_cache_block_hashes() == prefix_hashes
+
+            scheduler._memory_hard_limit_bytes = 10**18
+            scheduler._prepare_prefix_cache_for_request(req, admitted=1)
+
+        assert req.cached_tokens == 8
+    finally:
+        ssd.close()
+
+
 def test_vlm_preflight_rejects_oversize_request():
     scheduler = _make_vlm_scheduler()
     scheduler._prefill_memory_guard = True
