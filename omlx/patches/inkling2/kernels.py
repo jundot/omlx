@@ -149,22 +149,26 @@ def _attn_res_kernel(blocks: int, queries: int):
     return kernel
 
 
-def attn_res_mix(blocks: list, partial_n: mx.array, query: mx.array, scale: float):
-    """Mix unit-RMS depth sources with learned queries.
+def _attn_res_mix_ref(
+    blocks: list, partial_n: mx.array, query: mx.array, scale: float
+):
+    src = mx.stack(
+        [*(x.astype(mx.float32) for x in blocks), partial_n.astype(mx.float32)],
+        axis=-2,
+    )
+    logits = (src @ query.astype(mx.float32).T) * scale
+    w = mx.softmax(logits, axis=-2, precise=True)
+    return w.swapaxes(-1, -2) @ src
 
-    ``blocks`` holds [B, L, H] FP32 sources, ``partial_n`` is the current
-    partial sum (also unit-RMS) and ``query`` is [Q, H]. Returns [B, L, Q, H].
-    """
-    if not _use_metal():
-        src = mx.stack([*blocks, partial_n], axis=-2)
-        logits = (src @ query.T) * scale
-        w = mx.softmax(logits, axis=-2, precise=True)
-        return w.swapaxes(-1, -2) @ src
+
+def _attn_res_mix_metal(
+    blocks: list, partial_n: mx.array, query: mx.array, scale: float
+):
     b, length, hidden = partial_n.shape
     nq = query.shape[0]
     rows = b * length
     kernel = _attn_res_kernel(len(blocks), nq)
-    out = kernel(
+    return kernel(
         inputs=[
             *[x.astype(mx.float32) for x in blocks],
             partial_n.astype(mx.float32),
@@ -177,7 +181,39 @@ def attn_res_mix(blocks: list, partial_n: mx.array, query: mx.array, scale: floa
         output_shapes=[(b, length, nq, hidden)],
         output_dtypes=[mx.float32],
     )[0]
-    return out
+
+
+def attn_res_mix(blocks: list, partial_n: mx.array, query: mx.array, scale: float):
+    """Mix unit-RMS depth sources with learned queries.
+
+    ``blocks`` holds [B, L, H] FP32 sources, ``partial_n`` is the current
+    partial sum (also unit-RMS) and ``query`` is [Q, H]. Returns [B, L, Q, H].
+    """
+    if mx.default_device() != mx.gpu:
+        return _attn_res_mix_ref(blocks, partial_n, query, scale)
+    if _DIFFERENTIABLE:
+        # Invariant: run the exact Metal forward via custom_function so 48-visit
+        # router boundaries match serving bit-for-bit, with pure-MLX VJP backward.
+        n_blocks = len(blocks)
+
+        @mx.custom_function
+        def _mix(*tensors):
+            return _attn_res_mix_metal(
+                list(tensors[:n_blocks]), tensors[n_blocks], tensors[n_blocks + 1], scale
+            )
+
+        @_mix.vjp
+        def _mix_vjp(primals, cotangent, _output):
+            def _ref(*ts):
+                return _attn_res_mix_ref(
+                    list(ts[:n_blocks]), ts[n_blocks], ts[n_blocks + 1], scale
+                )
+
+            _, grads = mx.vjp(_ref, list(primals), [cotangent])
+            return tuple(grads)
+
+        return _mix(*blocks, partial_n, query)
+    return _attn_res_mix_metal(blocks, partial_n, query, scale)
 
 
 # The fused kernels below repeat the arithmetic of the pinned MLX's rms_norm
@@ -2140,6 +2176,40 @@ def banded_sink_attention(
     keys to d < window (sliding layers use window == R). ``tails``: see
     ``gqa_flash_decode_attention``.
     """
+    if _DIFFERENTIABLE and mx.default_device() == mx.gpu:
+        # Invariant: forward uses the exact serving Metal attention kernel so
+        # downstream MoE routing matches serving bit-for-bit; VJP uses SDPA.
+        @mx.custom_function
+        def _attn(q_, k_, v_, rel_, sink_):
+            global _DIFFERENTIABLE
+            prev = _DIFFERENTIABLE
+            _DIFFERENTIABLE = False
+            try:
+                return banded_sink_attention(
+                    q_,
+                    k_,
+                    v_,
+                    rel_,
+                    sink_,
+                    scale=scale,
+                    window=window,
+                    left_padding=left_padding,
+                    tails=tails,
+                )
+            finally:
+                _DIFFERENTIABLE = prev
+
+        @_attn.vjp
+        def _attn_vjp(primals, cotangent, _output):
+            def _ref(q_, k_, v_, rel_, sink_):
+                return _masked_attention(
+                    q_, k_, v_, rel_, sink_, scale, window, left_padding
+                )
+
+            _, grads = mx.vjp(_ref, list(primals), [cotangent])
+            return tuple(grads)
+
+        return _attn(q, k, v, rel, sink)
     b, length = q.shape[0], q.shape[2]
     lone_verify = 1 < length <= _SHARED_VERIFY_MAX and not is_row_exact_armed()
     if (b > 1 or left_padding is not None or lone_verify) and flash_decode_ok(q, k):
@@ -2513,19 +2583,11 @@ _ROUTER_SOURCE = """
 _router_kernel = None
 
 
-def route_topk(logits: mx.array, bias: mx.array, top_k: int, route_scale: float):
-    """Sigmoid scores, top-k by ``score + bias``, renormalized unbiased weights.
-
-    ``logits``: [N, E] FP32. Returns ([N, K] uint32 indices, [N, K] FP32).
-    """
+def _route_topk_metal(
+    logits: mx.array, bias: mx.array, top_k: int, route_scale: float
+):
     global _router_kernel
     rows, experts = logits.shape
-    if not _use_metal() or experts % 32:
-        scores = mx.sigmoid(logits)
-        inds = mx.stop_gradient(mx.argpartition(-(scores + bias), kth=top_k - 1, axis=-1)[..., :top_k])
-        w = mx.take_along_axis(scores, inds, axis=-1)
-        w = w / (mx.sum(w, axis=-1, keepdims=True) + 1e-20) * route_scale
-        return inds, w
     if _router_kernel is None:
         _router_kernel = mx.fast.metal_kernel(
             name="omlx_inkling2_route_topk",
@@ -2533,7 +2595,7 @@ def route_topk(logits: mx.array, bias: mx.array, top_k: int, route_scale: float)
             output_names=["inds", "weights"],
             source=_ROUTER_SOURCE,
         )
-    inds, weights = _router_kernel(
+    return _router_kernel(
         inputs=[
             logits.astype(mx.float32),
             bias.astype(mx.float32),
@@ -2545,7 +2607,52 @@ def route_topk(logits: mx.array, bias: mx.array, top_k: int, route_scale: float)
         output_shapes=[(rows, top_k), (rows, top_k)],
         output_dtypes=[mx.uint32, mx.float32],
     )
-    return inds, weights
+
+
+def route_topk(logits: mx.array, bias: mx.array, top_k: int, route_scale: float):
+    """Sigmoid scores, top-k by ``score + bias``, renormalized unbiased weights.
+
+    ``logits``: [N, E] FP32. Returns ([N, K] uint32 indices, [N, K] FP32).
+    """
+    rows, experts = logits.shape
+    if mx.default_device() != mx.gpu or experts % 32:
+        scores = mx.sigmoid(logits.astype(mx.float32))
+        inds = mx.stop_gradient(
+            mx.argsort(-(scores + bias.astype(mx.float32)), axis=-1)[..., :top_k].astype(
+                mx.uint32
+            )
+        )
+        w = mx.take_along_axis(scores, inds, axis=-1)
+        w = w * (route_scale / (mx.sum(w, axis=-1, keepdims=True) + 1e-20))
+        return inds, w
+    if _DIFFERENTIABLE:
+        # Invariant: take exact Metal router indices and weights in forward so
+        # top-k expert boundaries never flip vs serving; VJP differentiates weights.
+        metal_inds, _ = _route_topk_metal(
+            mx.stop_gradient(logits), mx.stop_gradient(bias), top_k, route_scale
+        )
+        inds = mx.stop_gradient(metal_inds)
+
+        @mx.custom_function
+        def _weights(x):
+            return _route_topk_metal(
+                mx.stop_gradient(x), mx.stop_gradient(bias), top_k, route_scale
+            )[1]
+
+        @_weights.vjp
+        def _weights_vjp(primals, cotangent, _output):
+            p_list = list(primals) if isinstance(primals, (tuple, list)) else [primals]
+
+            def _ref(x):
+                scores = mx.sigmoid(x.astype(mx.float32))
+                w = mx.take_along_axis(scores, inds, axis=-1)
+                return w * (route_scale / (mx.sum(w, axis=-1, keepdims=True) + 1e-20))
+
+            _, grads = mx.vjp(_ref, p_list, [cotangent])
+            return tuple(grads) if isinstance(primals, (tuple, list)) else grads[0]
+
+        return inds, _weights(logits)
+    return _route_topk_metal(logits, bias, top_k, route_scale)
 
 
 _SHORT_CONV_HEADER = """

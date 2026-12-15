@@ -22,6 +22,8 @@ cache of every key would have them and its output is bit-identical to it.
 from __future__ import annotations
 
 import mlx.core as mx
+
+from . import kernels
 from mlx_lm.models.cache import ArraysCache as _ArraysCache
 
 KEYS, VALUES, CONV, PADDING = 0, 1, 2, 6
@@ -205,6 +207,27 @@ def append(state, keys: mx.array, values: mx.array):
     Returns the keys and values the chunk attends to, the chunk's own rows
     last, and the rows' left padding (None when no row is padded).
     """
+    if kernels.is_differentiable():
+        # Invariant: avoid Python .tolist() padding syncs inside mx.compile
+        # while keeping exact sliding-window concatenation and left_padding.
+        prev_k = state.cache[KEYS]
+        prev_v = state.cache[VALUES]
+        if prev_k is None:
+            k_all, v_all, left_padding = keys, values, None
+        else:
+            k_all = mx.concatenate([prev_k, keys], axis=2)
+            v_all = mx.concatenate([prev_v, values], axis=2)
+            left_padding = state.cache[PADDING]
+        window = state.window
+        if window <= 0:
+            raise ValueError("A sliding state needs its layer's window size")
+        keep = min(int(k_all.shape[2]), window)
+        state.cache[KEYS] = k_all[:, :, -keep:]
+        state.cache[VALUES] = v_all[:, :, -keep:]
+        if left_padding is not None:
+            drop = int(k_all.shape[2]) - keep
+            state.cache[PADDING] = mx.maximum(left_padding - drop, 0)
+        return k_all, v_all, left_padding
     buffer = _buffer(state)
     window = state.window
     if window <= 0:
