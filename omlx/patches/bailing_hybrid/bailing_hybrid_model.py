@@ -11,6 +11,10 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from omlx.model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
+from omlx.patches.bailing_hybrid.kda_decode import (
+    MAX_FUSED_TOKENS,
+    bailing_kda_decode_step,
+)
 from omlx.patches.mlx_lm_mtp import (
     get_mtp_depth,
     is_mtp_active,
@@ -536,6 +540,46 @@ class LinearAttention(nn.Module):
         )
         return out, pts
 
+    def _fused_kda_step(
+        self,
+        proj: mx.array,
+        state: Tuple[Optional[mx.array], ...],
+        *,
+        compute_y: bool,
+    ):
+        return bailing_kda_decode_step(
+            proj,
+            self.q_conv1d.weight,
+            self.k_conv1d.weight,
+            self.v_conv1d.weight,
+            self.A_log,
+            self.dt_bias,
+            self.o_norm.weight,
+            state,
+            heads=self.num_attention_heads,
+            head_dim=self.head_dim,
+            norm_eps=self.o_norm.eps,
+            lower_bound=self.lower_bound,
+            compute_y=compute_y,
+        )
+
+    def _replay_fused(
+        self,
+        proj: mx.array,
+        pts: list,
+        state: Tuple[Optional[mx.array], ...],
+    ) -> Tuple[mx.array, ...]:
+        if (
+            self.safe_gate
+            and self.lower_bound is not None
+            and proj.shape[1] <= MAX_FUSED_TOKENS
+        ):
+            fused = self._fused_kda_step(proj, state, compute_y=False)
+            if fused is not None:
+                return fused[1]
+        x_q, x_k, x_v, f, _, beta = mx.split(proj, pts, axis=-1)
+        return self._process_chunk(x_q, x_k, x_v, f, beta, state, None, None)[1]
+
     def _process_chunk(
         self,
         x_q: mx.array,
@@ -622,34 +666,52 @@ class LinearAttention(nn.Module):
             # padding. The current chunk lengths are authoritative here.
             mask = mx.arange(L)[None, :] < lengths[:, None]
         fused_in = self._fused_in_proj(x)
-        if fused_in is not None:
-            proj, pts = fused_in
-            x_q, x_k, x_v, f, g, beta = mx.split(proj, pts, axis=-1)
-            inputs = (x_q, x_k, x_v, f, beta)
+        fused_kda = None
+        if (
+            fused_in is not None
+            and mask is None
+            and lengths is None
+            and self.safe_gate
+            and self.lower_bound is not None
+            and 1 <= L <= MAX_FUSED_TOKENS
+        ):
+            fused_kda = self._fused_kda_step(fused_in[0], state, compute_y=True)
+
+        if fused_kda is not None:
+            output, next_state = fused_kda
+            stash = ("fused", fused_in[0], fused_in[1])
         else:
-            inputs = (
-                self.q_proj(x),
-                self.k_proj(x),
-                self.v_proj(x),
-                self.f_proj(x),
-                self.b_proj(x),
+            if fused_in is not None:
+                proj, pts = fused_in
+                x_q, x_k, x_v, f, g, beta = mx.split(proj, pts, axis=-1)
+                inputs = (x_q, x_k, x_v, f, beta)
+                stash = ("fused", proj, pts)
+            else:
+                inputs = (
+                    self.q_proj(x),
+                    self.k_proj(x),
+                    self.v_proj(x),
+                    self.f_proj(x),
+                    self.b_proj(x),
+                )
+                g = None
+                stash = inputs
+            output, next_state = self._process_chunk(*inputs, state, mask, lengths)
+            gate = (self.g_proj(x) if g is None else g).reshape(
+                B, L, self.num_attention_heads, self.head_dim
             )
-            g = None
-        output, next_state = self._process_chunk(*inputs, state, mask, lengths)
+            output = self.o_norm(output, gate).reshape(B, L, -1)
+
         if cache is not None:
             if 0 < n_confirmed < L:
                 # Kept for mtp_partial_rollback to replay the accepted prefix.
                 cache.rollback_state = state
-                cache._mtp_draft_stash = inputs
+                cache._mtp_draft_stash = stash
             for slot, value in enumerate(next_state):
                 cache[slot] = value
             cache.advance(L)
 
-        gate = (self.g_proj(x) if g is None else g).reshape(
-            B, L, self.num_attention_heads, self.head_dim
-        )
-        output = self.o_norm(output, gate)
-        return self.o_proj(output.reshape(B, L, -1))
+        return self.o_proj(output)
 
 
 def group_expert_select(
@@ -967,10 +1029,16 @@ class Model(nn.Module):
         replayed = {}
         for i, (layer, c) in enumerate(zip(layers, cache)):
             if not layer.is_global:
-                inputs = [x[:, :keep] for x in c._mtp_draft_stash]
-                replayed[i] = layer.attention._process_chunk(
-                    *inputs, c.rollback_state, None, None
-                )[1]
+                stash = c._mtp_draft_stash
+                if len(stash) == 3 and stash[0] == "fused":
+                    replayed[i] = layer.attention._replay_fused(
+                        stash[1][:, :keep], stash[2], c.rollback_state
+                    )
+                else:
+                    inputs = [x[:, :keep] for x in stash]
+                    replayed[i] = layer.attention._process_chunk(
+                        *inputs, c.rollback_state, None, None
+                    )[1]
         for i, c in enumerate(cache):
             if i not in replayed:
                 c.trim(n_trim)
