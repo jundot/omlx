@@ -3142,10 +3142,13 @@ class ToolCallStreamFilter:
         self._line_has_text = self._has_line_prefix(text)
         *lines, last = (self._line_head + text).split("\n")
         for line in lines:
-            if fence := _FENCE_LINE.match(line):
-                char = fence[1][0]
-                self._fence = "" if self._fence == char else self._fence or char
-        self._line_head = last[:8]
+            if not (fence := _FENCE_LINE.match(line)):
+                continue
+            if not self._fence:
+                self._fence = fence[1]
+            elif fence[1].startswith(self._fence) and not line[fence.end() :].strip():
+                self._fence = ""
+        self._line_head = last[:64]
 
     def _record_content(self, out: List[str], text: str) -> None:
         if not text:

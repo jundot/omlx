@@ -5521,6 +5521,13 @@ _REAL = "<function=write><parameter=content>real</parameter></function>"
             ["real", "real"],
             (),
         ),
+        (
+            '````md\n```xml\n<tool_call>function_calls><invoke name="write">'
+            '<parameter name="content">x</parameter></invoke></function_calls>'
+            "</tool_call>\n```\n````",
+            [],
+            ("malformed",),
+        ),
         ("Saving now. <tool_call>", [], ("incomplete",)),
         ("<tool_call>function=write>\n<p", [], ("incomplete",)),
         (
