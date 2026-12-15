@@ -133,6 +133,20 @@ def _reserve_kv(cache, tokens: int) -> None:
     assert Scheduler._reserve_prefill_capacity(ns, [cache], tokens) == 1
 
 
+def test_qsa_short_reply_fits_the_final_prompt_step():
+    cache = _kv_cache_after(_STEP)
+    cache.step = 8192
+    ns = SimpleNamespace(_stream=mx.default_stream(mx.gpu), _memory_hard_limit_bytes=0)
+    request = SimpleNamespace(
+        request_id="short", sampling_params=SimpleNamespace(max_tokens=512)
+    )
+    assert Scheduler._reserve_prefill_capacity(ns, [cache], 307264, request) == 1
+    assert cache.keys.shape[2] == cache.values.shape[2] == 311296
+    _append_kv(cache, _STEP, 307776)
+    assert cache.keys.shape[2] == 311296
+    assert mx.array_equal(cache.state[0].reshape(-1), mx.arange(307776)).item()
+
+
 def test_unreserved_kv_doubles_past_the_prompt():
     cache = _kv_cache_after(_STEP)
     _append_kv(cache, _STEP, 4 * _STEP)
@@ -213,7 +227,11 @@ def test_chunked_reservation_includes_restored_prefix(snapshots_enabled):
     )
     state = Scheduler._begin_prefill(
         ns,
-        SimpleNamespace(cached_tokens=128, request_id="reservation"),
+        SimpleNamespace(
+            cached_tokens=128,
+            request_id="reservation",
+            sampling_params=SimpleNamespace(max_tokens=128),
+        ),
         [1] * 129,
         [cache, SimpleNamespace(offset=128)],
     )

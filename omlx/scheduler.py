@@ -1218,8 +1218,8 @@ def _eval_cache_layer(layer: Any) -> None:
         mx.eval(state)
     limit = _RESTORE_POOL_FLUSH_BYTES
     if getattr(layer, "_omlx_row_local_kv", False) is True:
-        # Bound discarded index buffers during a row-local join to one layer.
-        limit = min(limit, layer.nbytes)
+        # Only index buffers are replaced. The much larger K/V rows stay live.
+        limit = min(limit, layer.index_keys.nbytes)
     BlockAwarePrefixCache._flush_restore_pool_if_over(limit)
 
 
@@ -1548,7 +1548,12 @@ def _detach(value, copies: list, seen: set, depth: int):
 
 def _detach_finished_row(caches: list[Any]) -> list[Any]:
     copies: list[mx.array] = []
-    out = [_detach(cache, copies, set(), 0) for cache in caches]
+    out = []
+    for cache in caches:
+        out.append(_detach(cache, copies, set(), 0))
+        if getattr(cache, "_omlx_row_local_kv", False) is True:
+            # The extracted index slices still pin both rows until evaluated.
+            _eval_cache_layer(cache)
     mx.eval(copies)
     return out
 
@@ -4901,9 +4906,7 @@ class Scheduler:
             _trace_chunk_start = time.perf_counter()
             _trace_processed_before = processed_tokens
             # No-op until a chunk has shaped the caches, then sizes them once.
-            Scheduler._reserve_prefill_capacity(
-                self, prompt_cache, reserve_tokens, request.request_id
-            )
+            Scheduler._reserve_prefill_capacity(self, prompt_cache, reserve_tokens, request)
             remaining = input_arr.shape[1]
             prefill_step_size = self._prefill_step_size_for_progress(
                 processed_tokens, remaining
@@ -6088,7 +6091,7 @@ class Scheduler:
         return bool(others_decoding()) if callable(others_decoding) else False
 
     def _reserve_prefill_capacity(
-        self, cache_list: Any, tokens: int, request_id: str | None = None
+        self, cache_list: Any, tokens: int, request: Request | None = None
     ) -> int:
         """Size growing caches for the whole prompt in one allocation.
 
@@ -6097,8 +6100,8 @@ class Scheduler:
         shapes are known once a chunk has run, so the first call after that
         grows each cache once and later chunks write in place. Caches with a
         ``reserve_prefill_capacity`` hook (DeepSeek V4 PoolingCache, the
-        affine4/affine8 and Qwen4-Exp QSA caches) are sized the same way, with
-        the same decode headroom.
+        affine4/affine8 and Qwen4-Exp QSA caches) can bound the decode
+        headroom by the remaining reply length.
 
         Skipped unless the grown caches fit under the prefill peak target.
         While other requests are in flight, one admission charge chunk must
@@ -6116,9 +6119,14 @@ class Scheduler:
                 capacity, added = _kv_capacity_plan(c, tokens, headroom=headroom)
                 hook = getattr(c, "prefill_capacity_bytes", None)
                 if not added and callable(hook):
-                    capacity = int(tokens) + (
+                    extra = (
                         _kv_decode_headroom(tokens, _MLXKVCache.step) if headroom else 0
                     )
+                    bound = getattr(c, "prefill_decode_headroom", None)
+                    if callable(bound):
+                        remaining = _insert_max_tokens(request) if request else None
+                        extra = bound(extra, remaining)
+                    capacity = int(tokens) + extra
                     added = int(hook(capacity))
                 if added > 0:
                     plans.append((c, capacity))
@@ -6145,6 +6153,7 @@ class Scheduler:
             chunk = self._admission_transient_bound(
                 Scheduler._admission_charge_tokens(self, int(tokens)), int(tokens)
             )
+            request_id = request.request_id if request else None
             floor = chunk if Scheduler._prefill_shares_memory(self, request_id) else 0
             if current + total + chunk > target:
                 exact_plans, exact_total = plan(False)
@@ -7661,7 +7670,7 @@ class Scheduler:
             self,
             state.cache,
             _cache_base_sizes(state.cache) + remaining + len(state.last_token),
-            state.request.request_id,
+            state.request,
         )
         if state.helper is not None:
             plan = Scheduler._plan_helper_chunk(self, state, started, guarded)
@@ -13124,7 +13133,7 @@ class Scheduler:
         return len(live)
 
     def _consume_pressure_clear(self) -> bool:
-        """Retire a pending hard-pressure clear (inference-thread side).
+        """Drain a hard-pressure request or a busy pool at the soft limit.
 
         Unlike ``_process_pending_reclaim`` this is deliberately NOT
         idle-gated: it feeds the step-boundary ``_sync_and_clear_cache``,
@@ -13132,10 +13141,19 @@ class Scheduler:
         the shipped periodic clear relies on — so draining while requests are
         running is safe. One-shot: consuming clears the flag.
         """
-        if not self._pending_pressure_clear:
+        if self._pending_pressure_clear:
+            self._pending_pressure_clear = False
+            return True
+        if not self._prefill_memory_guard or self._memory_limit_bytes <= 0:
             return False
-        self._pending_pressure_clear = False
-        return True
+        if len(self.running) < 2:
+            return False
+        # Concurrent decode can fill the pool between enforcer polls.
+        pool = mx.get_cache_memory()
+        return (
+            pool >= self._CHUNK_BACKPRESSURE_FLOOR_BYTES
+            and mx.get_active_memory() + pool >= self._memory_limit_bytes
+        )
 
     def _process_pending_reclaim(self) -> None:
         """Drain a deferred idle reclaim request (inference-thread side).

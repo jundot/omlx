@@ -641,10 +641,15 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
     def _kv_bytes_per_token(self) -> int:
         return (self.keys.nbytes + self.values.nbytes) // max(1, self.keys.shape[2])
 
+    def prefill_decode_headroom(self, extra: int, max_tokens: Optional[int]) -> int:
+        """Bound spare K/V by the reply plus its last verification window."""
+        spare = self.step + extra
+        if max_tokens is None:
+            return spare
+        return min(spare, max_tokens + _GATHERED_BATCH_MAX_QUERY)
+
     def _reserved_capacity(self, tokens: int) -> int:
-        # One spare step keeps a short reply from copying the K/V buffers
-        # right after prefill.
-        return (-(-int(tokens) // self.step) + 1) * self.step
+        return -(-int(tokens) // self.step) * self.step
 
     def prefill_capacity_bytes(self, tokens: int) -> int:
         """Bytes ``reserve_prefill_capacity(tokens)`` would add."""
@@ -1437,6 +1442,10 @@ class BatchQSAKVCache:
             base = self._independent.extract(idx)
         else:
             base = self.kv_cache.extract(idx)
+            # A previous row can still be storing when the last row finishes.
+            # Only a physical singleton has no peer bank to detach from.
+            if _separate_kv_width(self.index_offset) and self._kv._keys.shape[0] == 1:
+                cache._omlx_row_local_kv = True
         cache.keys, cache.values, cache.offset = base.keys, base.values, base.offset
         # Caller-sized copy, as in QSAKVCache.extract: its first append rounds
         # to one step instead of doubling the row.

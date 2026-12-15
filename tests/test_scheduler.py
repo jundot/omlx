@@ -2231,6 +2231,23 @@ class TestSchedulerQueryMethods:
         # One-shot: no re-fire without a new enforcer request.
         assert scheduler._consume_pressure_clear() is False
 
+    def test_busy_decode_reclaims_a_pool_crossing_soft_limit(
+        self, mock_model, mock_tokenizer, monkeypatch
+    ):
+        from omlx import scheduler as sched_mod
+
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler.running.update(a=object(), b=object())
+        scheduler._prefill_memory_guard = True
+        scheduler._memory_limit_bytes = 36 * 1024**3
+        monkeypatch.setattr(sched_mod.mx, "get_active_memory", lambda: 35 * 1024**3)
+        monkeypatch.setattr(sched_mod.mx, "get_cache_memory", lambda: 1024**3 - 1)
+        assert scheduler._consume_pressure_clear() is False
+        monkeypatch.setattr(sched_mod.mx, "get_cache_memory", lambda: 1024**3)
+        assert scheduler._consume_pressure_clear() is True
+        scheduler._prefill_memory_guard = False
+        assert scheduler._consume_pressure_clear() is False
+
     def _install_reclaim_probe(self, scheduler):
         """Stub the Metal-touching reclaim internals; return the call log."""
         calls = []

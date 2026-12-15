@@ -1725,6 +1725,12 @@ def test_long_qsa_rows_reuse_kv_and_match_gather_after_rollback(
     assert batch.left_padding.tolist() == reference.left_padding.tolist()
     for a, b in zip(batch.extract(0).state, reference.extract(0).state):
         assert mx.array_equal(a, b).item()
+    last = batch.extract(0)
+    keys, values = last.keys, last.values
+    (detached,) = scheduler._detach_finished_row([last])
+    assert detached.keys is keys and detached.values is values
+    for a, b in zip(detached.state, reference.extract(0).state):
+        assert mx.array_equal(a, b).item()
     assert held.offset == lengths[0] + 7
     assert tuple(row.offset for row in rows) == lengths
 
@@ -2282,3 +2288,33 @@ def test_decode_pads_follow_the_rows_after_a_join(leaves):
     for row, (prefix, token) in enumerate(zip(rows, step)):
         want = model(mx.array([prefix + token]), cache=model.make_cache()).logits
         assert mx.allclose(got[row, -1], want[0, -1], atol=1e-4, rtol=1e-4).item(), row
+
+
+def test_detach_releases_shared_qsa_index_banks_layer_by_layer(monkeypatch):
+    layers = []
+    for i in range(3):
+        cache = language.QSAKVCache()
+        cache._omlx_row_local_kv = True
+        cache.state = (
+            mx.zeros((1, 2, 64, 256)),
+            mx.ones((1, 2, 64, 256)),
+            mx.full((2, 64, 128), i, dtype=mx.bfloat16)[:1],
+            mx.arange(128).reshape(2, 64)[:1],
+        )
+        mx.eval(cache.state)
+        layers.append(cache)
+
+    original = [layer._index_keys for layer in layers]
+    released = []
+
+    def record(limit):
+        replaced = sum(c._index_keys is not a for c, a in zip(layers, original))
+        released.append((replaced, limit))
+
+    monkeypatch.setattr(
+        scheduler.BlockAwarePrefixCache, "_flush_restore_pool_if_over", record
+    )
+    detached = scheduler._detach_finished_row(layers)
+    assert released == [(1, 16384), (2, 16384), (3, 16384)]
+    for i, layer in enumerate(detached):
+        assert mx.all(layer.index_keys == i).item()
