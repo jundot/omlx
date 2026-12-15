@@ -46,6 +46,7 @@ from transformers import AutoTokenizer
 from ..api.utils import _consolidate_system_messages
 from ..exceptions import InvalidRequestError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
+from ..oqh.format import CONFIG_KEY as _OQH_CONFIG_KEY
 from ..oqh.format import is_oqh_config
 from ..patches.mlx_vlm_qwen4_exp_compat.residency import qwen4_exp_residency_estimate
 from ..prefill_progress import get_prefill_tracker
@@ -164,6 +165,8 @@ SPARSE_KV_MEMORY_VERSION = (1, 4, 0)
 STRICT_THINKING_VERSION = (1, 7, 8)
 NVFP4_KV_VERSION = (1, 8, 0)
 LORA_VERSION = (1, 8, 1)
+# Splash 1.8.2 adds oQh v2 trellis checkpoint support for Qwen4-35B-A3B.
+OQH_V2_VERSION = (1, 8, 2)
 _PRUNED_EXPERTS_MULTIPLE = 8
 _MODELOPT_ALGOS = frozenset({"NVFP4", "W4A16_NVFP4", "FP8"})
 _COMPRESSED_TENSORS_FORMATS = frozenset({"nvfp4-pack-quantized", "float-quantized"})
@@ -288,6 +291,7 @@ _TEXT_ONLY_FAMILIES = frozenset({"Flint"})
 # Families without YaRN; a longer --max-context stops their startup.
 _NATIVE_CONTEXT_FAMILIES = frozenset({"Flint", _INKLING2_FAMILY, _QWEN4_FAMILY})
 _PLE_STREAM_FAMILIES = frozenset({"Qwen3.8-Flash-Next", _QWEN4_FAMILY})
+_OQH_V2_FAMILIES = frozenset({_QWEN4_FAMILY})
 _TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
 _SHARD_INDEX = "model.safetensors.index.json"
 # Splash serves vision only with one of these from the target repository.
@@ -373,6 +377,10 @@ class SplashBinary:
     @property
     def accepts_lora(self) -> bool:
         return self.version_tuple >= LORA_VERSION
+
+    @property
+    def loads_oqh_v2(self) -> bool:
+        return self.version_tuple >= OQH_V2_VERSION
 
 
 def _version_tuple(version: str) -> tuple[int, int, int] | None:
@@ -621,9 +629,23 @@ def _is_nvfp4_or_fp8(quant_config: dict) -> bool:
     return False
 
 
-def _quantization_problem(config: dict, binary: SplashBinary) -> str:
+def _quantization_problem(
+    config: dict, binary: SplashBinary, family: str | None = None
+) -> str:
     if is_oqh_config(config):
-        return "Splash does not read oQh weights"
+        block = config.get(_OQH_CONFIG_KEY)
+        version = block.get("version") if isinstance(block, dict) else None
+        if version != 2:
+            return "Splash does not read oQh v1 weights"
+        if family not in _OQH_V2_FAMILIES:
+            return f"Splash does not read oQh v2 weights for {family}"
+        if not binary.loads_oqh_v2:
+            minimum = _version_text(OQH_V2_VERSION)
+            return (
+                f"{binary.label} {binary.version} does not read oQh v2 weights; "
+                f"Splash {minimum} or later is required"
+            )
+        return ""
     quant = config.get("quantization")
     if not isinstance(quant, dict):
         quant_config = config.get("quantization_config") or {}
@@ -755,7 +777,7 @@ def _check_model(
         ):
             return "Split GGUFs need Splash 1.4.0 or later"
     else:
-        problem = _quantization_problem(config, binary)
+        problem = _quantization_problem(config, binary, family)
         if problem:
             return problem
     tokenizer = _tokenizer_dir(path, family)

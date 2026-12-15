@@ -2513,6 +2513,14 @@ class EnginePool:
                 f"The LoRA adapter of {entry.model_id} needs Splash 1.8.1 or "
                 f"later (installed: {target.binary.version})"
             )
+        if lora_adapter:
+            from .oqh.format import checkpoint_version as _oqh_checkpoint_version
+
+            if _oqh_checkpoint_version(entry.model_path) is not None:
+                raise ValueError(
+                    f"Splash does not support LoRA adapters on oQh weights "
+                    f"({entry.model_id})"
+                )
         settings = get_global_settings()
         integrations = settings.integrations
         cfg = self._scheduler_config
