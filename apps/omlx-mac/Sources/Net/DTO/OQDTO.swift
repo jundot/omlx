@@ -24,7 +24,6 @@ struct OQModelInfo: Codable, Equatable, Sendable, Identifiable {
     let isQuantized: Bool
     let isVlm: Bool
     let hasMtpHeads: Bool
-    /// Inkling 2 ships a DSpark draft that oQ always keeps (no switch).
     let hasBundledDspark: Bool?
     let oqhSupported: Bool?
     /// oQh levels must stay below this one (DeepSeek V4.1: 4).

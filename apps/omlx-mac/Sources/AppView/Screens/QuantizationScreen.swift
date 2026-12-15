@@ -499,7 +499,6 @@ private struct AdvancedSection: View {
                     }
 
                     if selectedHasBundledDspark {
-                        // Same as the web dashboard: the draft is always kept.
                         Row(
                             label: String(localized: "quant.advanced.bundled_dspark.label",
                                           defaultValue: "Bundled DSpark drafter",
@@ -507,9 +506,7 @@ private struct AdvancedSection: View {
                             sublabel: String(localized: "quant.advanced.bundled_dspark.sub",
                                              defaultValue: "Automatically preserved during quantization.",
                                              comment: "Row sublabel: the bundled DSpark draft is always kept")
-                        ) {
-                            EmptyView()
-                        }
+                        )
                     } else {
                         Row(
                             label: String(localized: "quant.advanced.preserve_mtp.label",
