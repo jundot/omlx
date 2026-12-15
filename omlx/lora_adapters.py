@@ -8,9 +8,9 @@ Two on-disk formats are read:
 - Hugging Face PEFT: adapter_config.json (peft_type LORA) + adapter_model.safetensors
 - mlx-lm / mlx-vlm: adapter_config.json with lora_parameters + adapters.safetensors
 
-Only projections inside the decoder layers can be targeted, plus the untied
-LM head of Qwen4 models. Embeddings, vision towers and MoE experts are refused
-with a reason.
+Projections inside the decoder layers can be targeted, plus the untied LM head
+of Qwen4 models, plus the routed experts of a MoE layer as a packed per-expert
+delta. Embeddings, vision towers and the MoE router are refused with a reason.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_unflatten
 
+from .lora_deltas import ExpertDelta, set_expert_delta
 from .model_settings import is_qwen4_exp_model_type
 from .oqh import runtime as oqh_runtime
 from .patches.inkling2.model import Inkling2Attention
@@ -279,13 +280,13 @@ def _split_key(spec: _Spec, key: str) -> tuple[str, str] | None:
 
 
 def _a_in_rank(spec: _Spec, shape) -> tuple[int, int]:
-    # PEFT stores A as [rank, in]; mlx stores lora_a as [in, rank].
-    return (shape[1], shape[0]) if spec.format == "peft" else (shape[0], shape[1])
+    # PEFT stores A as [rank, in], or [experts, rank, in] for a packed expert.
+    return (shape[-1], shape[-2]) if spec.format == "peft" else (shape[0], shape[1])
 
 
 def _b_out_rank(spec: _Spec, shape) -> tuple[int, int]:
-    # PEFT stores B as [out, rank]; mlx stores lora_b as [rank, out].
-    return (shape[0], shape[1]) if spec.format == "peft" else (shape[1], shape[0])
+    # PEFT stores B as [out, rank], or [experts, out, rank] for a packed expert.
+    return (shape[-2], shape[-1]) if spec.format == "peft" else (shape[1], shape[0])
 
 
 def _location(module_path: str) -> tuple[int | None, str] | None:
@@ -306,7 +307,7 @@ def _pairs(spec: _Spec, shapes: dict[str, Any]) -> dict[str, dict[str, Any]]:
     foreign = []
     for key, shape in shapes.items():
         split = _split_key(spec, key)
-        if split is None or len(shape) != 2:
+        if split is None or len(shape) not in (2, 3):
             foreign.append(key)
             continue
         pairs.setdefault(split[0], {})[split[1]] = (key, shape)
@@ -358,7 +359,7 @@ def read_adapter_info(path: str | Path) -> AdapterInfo | None:
                 num_layers = max(num_layers, layer + 1)
             targets.add(name.removesuffix(".linear").rsplit(".", 1)[-1])
             dims.update((in_dims, out_dims))
-            resident += 2 * r * (in_dims + out_dims)
+            resident += 2 * (math.prod(pair["a"][1]) + math.prod(pair["b"][1]))
     except (AdapterError, OSError, ValueError) as e:
         problem = str(e)
     return AdapterInfo(
@@ -484,8 +485,102 @@ def _probe_out_dims(module: nn.Module, in_dims: int, dtype: mx.Dtype) -> int:
     return out.shape[-1]
 
 
-def _target(layer: nn.Module, name: str) -> nn.Module:
+_STACK = re.compile(r"^(?P<moe>.+)\.experts\.(?P<projection>w1|w2|w3)$")
+_SHARED_ALIAS = re.compile(r"^(?P<head>.+\.shared_experts\.)(gate_proj|up_proj|down_proj)$")
+_SHARED_NAMES = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
+
+
+def _expert_delta(
+    layer: nn.Module, moe_name: str, terms: dict[str, tuple]
+) -> tuple[nn.Module, ExpertDelta]:
+    """Normalize the packed tensors of one MoE layer to the arrays a runtime holds."""
+    moe = dict(layer.named_modules()).get(moe_name)
+    if moe is None:
+        raise AdapterError(f"the model has no projection {moe_name}")
+    gate, up, down = terms.get("w1"), terms.get("w3"), terms.get("w2")
+    if (gate is None) != (up is None):
+        raise AdapterError(f"{moe_name} needs both w1 and w3 of a layer to be adapted")
+    scales = {round(term[2], 12) for term in terms.values()}
+    if len(scales) != 1:
+        raise AdapterError(f"{moe_name}: the expert projections use different LoRA alphas")
+    router = getattr(moe.gate, "weight", None)
+    shared_dims = _linear_dims(moe.shared_experts.w1)
+    if router is None or router.ndim != 2 or shared_dims is None:
+        raise AdapterError(f"{moe_name} does not expose its expert widths")
+    hidden = router.shape[1]
+    inter = shared_dims[1]
+    experts = max(
+        array.shape[0]
+        for term in terms.values()
+        for array in (term[0], term[1])
+    )
+    if experts < 1:
+        raise AdapterError(f"{moe_name}: the expert tensors are empty")
+
+    def packed(term: tuple, in_dims: int, out_dims: int) -> tuple[mx.array, mx.array]:
+        a, b, _, source = term
+        if a.shape[-1] != in_dims or b.shape[-2] != out_dims:
+            raise AdapterError(
+                f"{source} is {a.shape[-1]} -> {b.shape[-2]}; the layer's experts "
+                f"are {in_dims} -> {out_dims}"
+            )
+        if a.shape[-2] != b.shape[-1]:
+            raise AdapterError(f"{source} has LoRA A and B of different ranks")
+        if a.shape[0] not in (1, experts) or b.shape[0] not in (1, experts):
+            raise AdapterError(
+                f"{source} has {a.shape[0]} A and {b.shape[0]} B experts; "
+                f"neither matches nor broadcasts over {experts}"
+            )
+        return a, mx.broadcast_to(b, (experts, *b.shape[1:]))
+
+    delta = ExpertDelta(scale=next(iter(terms.values()))[2])
+    if gate is not None:
+        gate_a, gate_b = packed(gate, hidden, inter)
+        up_a, up_b = packed(up, hidden, inter)
+        if gate_a.shape != up_a.shape or gate_b.shape[1:] != up_b.shape[1:]:
+            raise AdapterError(
+                f"{moe_name}: gate and up expert deltas differ in rank or width"
+            )
+        if gate_a.shape[0] == 1 and up_a.shape[0] == 1:
+            a_gu = mx.stack([gate_a[0], up_a[0]])
+        else:
+            a_gu = mx.stack(
+                [
+                    mx.broadcast_to(a, (experts, *a.shape[1:]))
+                    if a.shape[0] == 1
+                    else a
+                    for a in (gate_a, up_a)
+                ]
+            )
+        delta = ExpertDelta(
+            scale=gate[2],
+            a_gu=a_gu,
+            b_gu=mx.stack([gate_b, up_b]),
+        )
+    if down is not None:
+        down_a, down_b = packed(down, inter, hidden)
+        if down[1].shape[0] not in (1, experts):
+            raise AdapterError(
+                f"{moe_name}: the down delta needs one shared B across experts"
+            )
+        delta = ExpertDelta(
+            scale=delta.scale,
+            a_gu=delta.a_gu,
+            b_gu=delta.b_gu,
+            a_dn=down_a,
+            b_dn=down_b[0],
+        )
+    return moe, delta
+
+
+def _target(layer: nn.Module, name: str) -> tuple[str, nn.Module]:
+    """The module a name picks, and the model's own name for it."""
     module = dict(layer.named_modules()).get(name)
+    if module is None:
+        alias = _SHARED_ALIAS.match(name)
+        if alias is not None:
+            name = alias.group("head") + _SHARED_NAMES[alias.group(2)]
+            module = dict(layer.named_modules()).get(name)
     if module is None:
         raise AdapterError(f"the model has no projection {name}")
     if isinstance(module, LoRALinear):
@@ -494,7 +589,7 @@ def _target(layer: nn.Module, name: str) -> nn.Module:
         raise AdapterError(f"{name} is a MoE router or expert, which is not supported")
     if module.children() and not hasattr(module, "input_dims"):
         raise AdapterError(f"{name} is not a linear projection")
-    return module
+    return name, module
 
 
 def fingerprint(path: str | Path) -> str:
@@ -512,7 +607,7 @@ def fingerprint(path: str | Path) -> str:
     return digest.hexdigest()
 
 
-def _plan_adapter(model: nn.Module, path: Path) -> tuple[list, list]:
+def _plan_adapter(model: nn.Module, path: Path) -> tuple[list, list, list]:
     if not path.is_dir():
         raise AdapterError(f"LoRA adapter folder not found: {path}")
     spec = _read_spec(path)
@@ -526,12 +621,26 @@ def _plan_adapter(model: nn.Module, path: Path) -> tuple[list, list]:
 
     plan = []
     sidecars = []
+    experts: dict[tuple[int, str], dict[str, tuple]] = {}
     for module_path, pair in pairs.items():
         index, name = _location(module_path)
         if index is not None and index >= len(layers):
             raise AdapterError(
                 f"the adapter targets layer {index}; the model has {len(layers)}"
             )
+        stack = _STACK.match(name) if index is not None else None
+        if stack is not None and weights[pair["a"][0]].ndim == 3:
+            term = experts.setdefault((index, stack.group("moe")), {})
+            projection = stack.group("projection")
+            if projection in term:
+                raise AdapterError(f"{module_path} appears twice in the adapter")
+            term[projection] = (
+                weights[pair["a"][0]],
+                weights[pair["b"][0]],
+                _scale_for(spec, module_path, weights[pair["a"][0]].shape[-2]),
+                module_path,
+            )
+            continue
         parent = _language_model(model) if index is None else layers[index]
         if index is None and not is_qwen4_exp_model_type(
             getattr(parent, "model_type", None)
@@ -555,7 +664,7 @@ def _plan_adapter(model: nn.Module, path: Path) -> tuple[list, list]:
                 raise AdapterError(f"{name} already has an adapter")
             base = inkling.in_proj if inkling.sliding else getattr(inkling, segment)
         else:
-            base = _target(parent, target)
+            target, base = _target(parent, target)
         # A as [rank, in] and B as [rank, out], whatever the file stores.
         a, b = weights[pair["a"][0]], weights[pair["b"][0]]
         if spec.format == "peft":
@@ -596,7 +705,11 @@ def _plan_adapter(model: nn.Module, path: Path) -> tuple[list, list]:
             raise AdapterError(
                 "cannot combine an Inkling attention sidecar with a wrapped in_proj"
             )
-    return plan, sidecars
+    expert_deltas = [
+        _expert_delta(layers[index], moe_name, terms)
+        for (index, moe_name), terms in experts.items()
+    ]
+    return plan, sidecars, expert_deltas
 
 
 def apply_adapter(model: nn.Module, path: str | Path) -> int:
@@ -606,8 +719,10 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
     adapter leaves the model unchanged.
     """
     path = Path(path).expanduser()
-    plan, sidecars = _plan_adapter(model, path)
+    plan, sidecars, expert_deltas = _plan_adapter(model, path)
     signature = fingerprint(path)
+    for moe, delta in expert_deltas:
+        set_expert_delta(moe, delta, signature)
     for _, attn, segment, a, b in sidecars:
         setattr(attn, "lora_" + segment, InklingLoRASegment(a, b))
         object.__setattr__(attn, "_omlx_lora_signature", signature)
@@ -620,6 +735,16 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
     # oQh fused MLPs call matmul_rotated on their projections, which a wrapper lacks.
     oqh_runtime.release_wrapped(model)
     mx.eval([(entry[3], entry[4]) for entry in plan + sidecars])
+    mx.eval(
+        [
+            array
+            for _, delta in expert_deltas
+            for array in (delta.a_gu, delta.b_gu, delta.a_dn, delta.b_dn)
+            if array is not None
+        ]
+    )
+    return len(plan) + len(sidecars) + len(expert_deltas)
+
     return len(plan) + len(sidecars)
 
 
@@ -638,7 +763,14 @@ def apply_adapter_set(
     segments: dict[tuple[int, str], tuple[nn.Module, str, dict]] = {}
     for path in filter(None, paths):
         try:
-            plan, sidecars = _plan_adapter(model, Path(path).expanduser())
+            plan, sidecars, expert_deltas = _plan_adapter(
+                model, Path(path).expanduser()
+            )
+            if expert_deltas:
+                raise AdapterError(
+                    "an adapter on routed experts cannot be switched per request; "
+                    "set it as the model's own lora_adapter"
+                )
             signatures.append((path, fingerprint(path)))
         except AdapterError as e:
             errors[path] = str(e)

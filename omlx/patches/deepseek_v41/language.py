@@ -23,6 +23,7 @@ from omlx.custom_kernels.quant_matmul import fast as quant_fast
 from omlx.prefill.packed import packed_batch_of
 from omlx.utils.hardware import get_max_working_set_bytes
 
+from ...lora_deltas import expert_delta
 from ...oqh.trellis import TrellisExperts, TrellisLinear, fold_shared
 from ..deepseek_v4.switch_layers import _block_config, _build_mxfp4_blocks
 from . import decode_fused, growth
@@ -599,11 +600,14 @@ class Expert(nn.Module):
             raise ValueError(
                 "Prequantized input requires matching quantized projections"
             )
+        delta = expert_delta(self)
+        routed = delta is not None and indices is not None
         projections = (self.w1, self.w3, self.w2)
         if (
             indices is not None
             and weights is not None
             and not sorted_indices
+            and not routed
             and x.dtype == mx.bfloat16
             and mx.default_device() != mx.cpu
             and all(
@@ -659,7 +663,7 @@ class Expert(nn.Module):
             )
         block_plan = None
         block_kind = None
-        if sorted_indices:
+        if sorted_indices and not routed:
             kinds = [
                 (
                     p._native_block_kind(x, True)
@@ -736,7 +740,8 @@ class Expert(nn.Module):
             gate = pair[..., : self.w1.output_dims]
             up = pair[..., self.w1.output_dims :]
         elif (
-            isinstance(self.w1, QuantizedProjection)
+            not routed
+            and isinstance(self.w1, QuantizedProjection)
             and isinstance(self.w3, QuantizedProjection)
             and self.w1.quantize_input == self.w3.quantize_input
         ):
@@ -751,7 +756,8 @@ class Expert(nn.Module):
             gate = project(self.w1, x)
             up = project(self.w3, x)
         if (
-            isinstance(self.w2, QuantizedProjection)
+            not routed
+            and isinstance(self.w2, QuantizedProjection)
             and self.w2.quantize_input
             and gate.size
             and gate.shape == up.shape
@@ -767,13 +773,25 @@ class Expert(nn.Module):
             )
             return self.w2.project_quantized(y, indices, sorted_indices, block_plan)
         gate, up = gate.astype(mx.float32), up.astype(mx.float32)
+        rows = None
+        if routed and delta.a_gu is not None:
+            rows = x.size // x.shape[-1]
+            gate_bias, up_bias = delta.gate_up(x, indices)
+            gate = gate + gate_bias.reshape(gate.shape)
+            up = up + up_bias.reshape(up.shape)
         if self._limit:
             gate = mx.minimum(gate, self._limit)
             up = mx.clip(up, -self._limit, self._limit)
         y = nn.silu(gate) * up
-        if weights is not None:
-            y *= weights[..., None, None]
-        return project(self.w2, y.astype(dtype))
+        scaled = y if weights is None else y * weights[..., None, None]
+        out = project(self.w2, scaled.astype(dtype))
+        if routed and delta.a_dn is not None:
+            rows = x.size // x.shape[-1]
+            bias = delta.down(y, indices, rows)
+            if weights is not None:
+                bias = bias * weights.reshape(rows, -1)[..., None]
+            out = out + bias.reshape(out.shape).astype(out.dtype)
+        return out
 
 
 BOS_SINK_EXPERTS = {
