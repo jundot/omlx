@@ -991,3 +991,76 @@ class TestResolveThinkClosePattern:
         template = "{{ '<channel|>' }} {{ '\\n<channel|>\\n\\n' }}"
         scheduler = self._make_scheduler(template)
         assert scheduler._resolve_think_close_pattern("<channel|>") == ([198], [271])
+
+
+class TestSchedulerAdmissionConstants:
+    """The remaining admission-path resolutions are fixed for a scheduler's
+    lifetime: memoized once per instance, bit-identical on repeat calls."""
+
+    def test_think_start_ids_memoized_per_instance(self):
+        scheduler = MagicMock(spec=Scheduler)
+        scheduler._resolve_think_start_token_ids = (
+            Scheduler._resolve_think_start_token_ids.__get__(scheduler, Scheduler)
+        )
+        scheduler._resolve_think_start_token_ids_uncached = (
+            Scheduler._resolve_think_start_token_ids_uncached.__get__(
+                scheduler, Scheduler
+            )
+        )
+        scheduler._get_output_parser_thinking_start_text = MagicMock(
+            return_value=None
+        )
+        scheduler._get_think_token_id = MagicMock(
+            side_effect=lambda key: 151665 if key == "think_start_id" else None
+        )
+        a = scheduler._resolve_think_start_token_ids()
+        b = scheduler._resolve_think_start_token_ids()
+        assert a == b == [151665]
+        assert scheduler._get_output_parser_thinking_start_text.call_count == 1
+        assert scheduler._get_think_token_id.call_count == 2
+
+    def test_k2_marker_pairs_convert_once(self):
+        scheduler = MagicMock(spec=Scheduler)
+        scheduler._detect_needs_think_prefix = (
+            Scheduler._detect_needs_think_prefix.__get__(scheduler, Scheduler)
+        )
+        factory = MagicMock()
+        factory.kind = "k2_horizon"
+        factory.thinking_marker_pairs = [("<a>", "</a>"), ("<b>", "</b>")]
+        scheduler._output_parser_factory = factory
+        tokenizer = MagicMock()
+        tokenizer.convert_tokens_to_ids = MagicMock(
+            side_effect=lambda s: {"<a>": 11, "</a>": 12, "<b>": 21, "</b>": 22}[s]
+        )
+        scheduler.tokenizer = tokenizer
+        request = MagicMock()
+        request.prompt_token_ids = []
+        scheduler._detect_needs_think_prefix(request)
+        calls_after_first = tokenizer.convert_tokens_to_ids.call_count
+        scheduler._detect_needs_think_prefix(request)
+        assert tokenizer.convert_tokens_to_ids.call_count == calls_after_first
+        assert calls_after_first == 4  # two pairs, two ids each, once
+
+    def test_stop_tokens_base_memoized_and_callers_get_copies(self):
+        scheduler = MagicMock(spec=Scheduler)
+        scheduler._get_stop_tokens = Scheduler._get_stop_tokens.__get__(
+            scheduler, Scheduler
+        )
+        scheduler._get_stop_tokens_uncached = (
+            Scheduler._get_stop_tokens_uncached.__get__(scheduler, Scheduler)
+        )
+        tokenizer = MagicMock()
+        tokenizer.eos_token_id = 7
+        tokenizer.eos_token_ids = None
+        tokenizer.eot_token_id = None
+        tokenizer.eot_token = None
+        scheduler.tokenizer = tokenizer
+        scheduler._generation_config_eos = {9}
+        scheduler._output_parser_factory = None
+        first = scheduler._get_stop_tokens()
+        assert first == {7, 9}
+        first.add(99)  # a caller's own request stop ids
+        second = scheduler._get_stop_tokens()
+        assert second == {7, 9}  # the shared base is untouched
+        encode_calls = getattr(tokenizer.encode, "call_count", None)
+        assert encode_calls in (0, None)
