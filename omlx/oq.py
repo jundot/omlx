@@ -7929,6 +7929,7 @@ def quantize_oq_streaming(
 
     if static_sensitivity_map is not None:
         sensitivity_map = static_sensitivity_map
+        sensitivity_source = "override"
         logger.info(
             "oQ%s: static sensitivity override applied to layers %s",
             f"{oq_level:g}",
@@ -7936,6 +7937,7 @@ def quantize_oq_streaming(
         )
     elif sensitivity_map_path.exists():
         sensitivity_map = json.loads(sensitivity_map_path.read_text(encoding="utf-8"))
+        sensitivity_source = "source_file"
         logger.info(f"{sensitivity_map_path} found, skipping measuring.")
     else:
         # --- Sensitivity measurement (before sanitize-plan discovery) ---------
@@ -7946,6 +7948,7 @@ def quantize_oq_streaming(
         # ensures vlm_load_model sees a pristine patch chain.
         if sensitivity_model_path:
             logger.info(f"oQ{oq_level:g}: measuring sensitivity via proxy model")
+            sensitivity_source = "sensitivity_model"
             sensitivity_map = _measure_sensitivity_from_quantized_model(
                 sensitivity_model_path,
                 config,
@@ -7960,6 +7963,7 @@ def quantize_oq_streaming(
                 f"calibration sweep ({len(streamed_sensitivity_map)} layers)"
             )
             sensitivity_map = streamed_sensitivity_map
+            sensitivity_source = "streaming"
         elif stream_imatrix:
             # Streaming calibration is active but the fused sweep never ran
             # (imatrix cache hit). Measure with a standalone streamed pass:
@@ -7968,6 +7972,7 @@ def quantize_oq_streaming(
                 f"oQ{oq_level:g}: measuring sensitivity by streaming layers "
                 "from the source checkpoint (no calibration proxy)"
             )
+            sensitivity_source = "streaming"
             sensitivity_map = _measure_sensitivity_streaming(
                 model_path,
                 config,
@@ -7984,6 +7989,7 @@ def quantize_oq_streaming(
                 f"oQ{oq_level:g}: pre-quantized FP8/MXFP8 source, measuring "
                 "sensitivity on source"
             )
+            sensitivity_source = "quantized_source"
             sensitivity_map = _measure_sensitivity_from_quantized_model(
                 model_path,
                 config,
@@ -8003,6 +8009,7 @@ def quantize_oq_streaming(
             )
             try:
                 _proxy_dir = _ensure_ram_safe_proxy()
+                sensitivity_source = "auto_proxy"
                 logger.info(
                     f"oQ{oq_level:g}: proxy ready at {_proxy_dir}, "
                     "measuring sensitivity"
@@ -8036,6 +8043,7 @@ def quantize_oq_streaming(
             logger.info(
                 f"oQ{oq_level:g}: measuring layer sensitivity for streaming path"
             )
+            sensitivity_source = "resident"
             sensitivity_map = _measure_sensitivity(
                 model_path,
                 config,
@@ -8138,6 +8146,9 @@ def quantize_oq_streaming(
     config["_oq_non_quantizable"] = _build_non_quantizable_set(config)
     config["_oq_sensitivity_map"] = {str(k): v for k, v in sensitivity_map.items()}
     logger.info(f"oQ{oq_level:g}: sensitivity applied ({len(sensitivity_map)} layers)")
+    if imatrix_report is not None:
+        imatrix_report["sensitivity"] = config["_oq_sensitivity_map"]
+        imatrix_report["sensitivity_source"] = sensitivity_source
 
     named_shapes = _collect_named_weight_shapes_from_weights(all_weights)
     if text_only:
