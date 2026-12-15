@@ -1,6 +1,180 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "settings.ane.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE Acceleration"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE 가속"
+          }
+        }
+      }
+    },
+    "settings.ane.hint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use the Apple Neural Engine to process long prompts."
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "긴 입력을 처리할 때 Apple Neural Engine을 함께 사용합니다."
+          }
+        }
+      }
+    },
+    "settings.ane.advanced" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Advanced"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "고급 설정"
+          }
+        }
+      }
+    },
+    "settings.ane.tune_hint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tune compares settings on this Mac and automatically applies the fastest one."
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "튜닝을 마치면 이 Mac에서 가장 빠른 설정을 자동으로 적용합니다."
+          }
+        }
+      }
+    },
+    "settings.ane.tune" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tune"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "튜닝"
+          }
+        }
+      }
+    },
+    "settings.ane.gain" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Prompt throughput increased by %lld%% over GPU only."
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPU 단독 사용보다 입력 처리량이 %lld%% 늘었습니다."
+          }
+        }
+      }
+    },
+    "settings.ane.gpu" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPU only was the best choice. ANE acceleration is off."
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPU 단독 사용이 가장 적합해 ANE 가속을 껐습니다."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.causal_pipeline.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "두 구간 함께 처리"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.causal_pipeline.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "두 ANE와 GDN을 사용합니다. CPU 분담과 다운 투영 결합은 꺼집니다."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.attn_q_gate.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "어텐션 Q 게이트를 ANE에서 처리"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.attn_q_gate.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "어텐션 게이트 계산을 ANE에 맡깁니다."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.tuner.allow_causal_pipeline" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "두 구간 동시 처리 시험"
+          }
+        }
+      }
+    },
     "integrations.websearch.section_label" : {
       "comment" : "Web search settings",
       "extractionState" : "manual",
@@ -1875,6 +2049,7 @@
       "comment" : "Button that re-runs the ANE split tuner",
       "extractionState" : "manual",
       "localizations" : {
+        "ko" : {"stringUnit" : {"state" : "translated", "value" : "다시 튜닝"}},
         "de" : {
           "stringUnit" : {
             "state" : "translated",
