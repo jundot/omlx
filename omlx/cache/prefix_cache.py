@@ -29,6 +29,7 @@ except ImportError:
 from .deepseek_v41_delta import DELTA_CLASS as V41_DELTA_CLASS
 from .deepseek_v41_delta import compact_state as compact_v41_state
 from .deepseek_v41_delta import is_delta as is_v41_delta
+from .deepseek_v41_delta import prepare_replay as prepare_v41_replay
 from .deepseek_v41_delta import restore_chain as restore_v41_chain
 from .hybrid_cache import ModelCacheConfig
 from .interface import CacheManager
@@ -3347,6 +3348,9 @@ class BlockAwarePrefixCache(CacheManager):
         self,
         block_table: BlockTable,
         promote_to_hot_cache: bool = True,
+        *,
+        prompt_tokens: list[int] | None = None,
+        replay_guard: Callable[[int, int], None] | None = None,
     ) -> list[Any] | None:
         """
         Reconstruct cache objects from paged SSD-stored block data.
@@ -3903,6 +3907,22 @@ class BlockAwarePrefixCache(CacheManager):
                         f"block(s) with placeholder non-sliceable state, keeping "
                         f"{new_count} block(s) ({valid_token_count} tokens)"
                     )
+
+            replay = None
+            if (
+                prompt_tokens is not None
+                and layer_cache_types
+                and layer_cache_types[0] == "DeepseekV41Cache"
+            ):
+                replay = prepare_v41_replay(
+                    all_block_data,
+                    all_block_meta_states[-1],
+                    valid_token_count,
+                    self.block_size,
+                    prompt_tokens,
+                    self.model.args,
+                    replay_guard,
+                )
 
             # Reconstruct caches for each layer
             reconstructed_caches = []
@@ -4773,6 +4793,7 @@ class BlockAwarePrefixCache(CacheManager):
                         [block[layer_idx] for block in all_block_data],
                         [metas[layer_idx] for metas in all_block_meta_states],
                         valid_token_count,
+                        replay=replay if layer_idx == num_layers // 2 else None,
                     )
                     reconstructed_caches.append(restored)
                     continue

@@ -25,6 +25,7 @@ from collections.abc import Callable, Collection, Container
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
@@ -9757,10 +9758,13 @@ class Scheduler:
         a snapshot is promoted to a store source.
         """
         extracted, tokens = self._extract_cache_states(snapshot_cache)
-        for layer in extracted or []:
+        for index, layer in enumerate(extracted or []):
             if not isinstance(layer, dict):
                 continue
             class_name = str(layer.get("class_name") or "")
+            if class_name == "DeepseekV41Cache":
+                layer["replay_span"] = snapshot_cache[index].replay_span
+                continue
             if class_name in _KNOWN_SLICEABLE_CACHE_TYPES or (
                 Scheduler._is_kv_cachelist(layer)
             ):
@@ -11799,6 +11803,19 @@ class Scheduler:
         self._unreconstructible_cache_model = result
         return result
 
+    def _guard_v41_replay(self, request_id: str, step: int, offset: int) -> None:
+        if request_id in self._pending_abort_ids:
+            uid = self.request_id_to_uid.get(request_id)
+            raise _PrefillAbortedError([uid] if uid is not None else [], 0)
+        self._guard_prefill_chunk(
+            step,
+            minimum_tokens=step,
+            kv_len=offset,
+            progress=offset,
+            loop_label="v41_replay",
+            request_id=request_id,
+        )
+
     def _prepare_prefix_cache_for_request(
         self, request: Request, admitted: int = 0
     ) -> None:
@@ -11893,9 +11910,18 @@ class Scheduler:
                 original_tokens = block_table.num_tokens
                 reconstruct_started = time.perf_counter()
                 with self._phase_timer("prefix_cache_reconstruct"):
+                    restore_args = {}
+                    if getattr(self.model, "model_type", None) == "deepseek_v41":
+                        restore_args = {
+                            "prompt_tokens": request.prompt_token_ids,
+                            "replay_guard": partial(
+                                self._guard_v41_replay, request.request_id
+                            ),
+                        }
                     reconstructed = prefix_cache.reconstruct_cache(
                         block_table,
                         promote_to_hot_cache=not bypass_hot_cache,
+                        **restore_args,
                     )
                     if reconstructed is None and self._gdn_split_active():
                         retry = self._restore_shared_system_prefix(

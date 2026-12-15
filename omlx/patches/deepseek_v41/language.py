@@ -1346,6 +1346,40 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             return False
         return all(not item.empty() for item in cache) and self._stages_decode_fused()
 
+    def _restore_pending(self, rc, mid, length, ced_tail):
+        current = rc[mid]
+        replay = current.deferred
+        if replay is None:
+            return
+        if ced_tail is not None and length >= ced_tail:
+            for layer in rc[mid + 1 :]:
+                layer[1] = None
+            current.deferred = None
+            return
+        tokens, step = replay.tokens, replay.step
+        offset = current.size() - len(tokens)
+        temporary = self.make_cache()
+        if replay.previous:
+            for item, state, live in zip(temporary, replay.previous, rc, strict=True):
+                item.cache = list(state)
+                ratio = item.compress_ratio
+                rows = offset // ratio if ratio else 0
+                for slot in (2, 3):
+                    item[slot] = live[slot][:, :rows]
+        for start in range(0, len(tokens), step):
+            if replay.guard is not None:
+                replay.guard(step, offset + start)
+            self._forward(
+                mx.array([tokens[start : start + step]]),
+                cache=temporary,
+                skip_logits=True,
+                _ced_prefill=True,
+                next_prefill_tokens=step,
+            )
+            mx.eval([layer.state for layer in temporary])
+        current.set_pending(temporary[mid].pending())
+        current.deferred = None
+
     def _replay_decoder(self, rc, stage, mid, capture=False):
         """Run the decoder layers on the window a CED chunk skipped, so their
         window caches match a chunk that ran them. With ``capture``, returns the
@@ -1769,7 +1803,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 and (not capture or prime_dec)
                 and (row.next_prefill_tokens or 0) > c.window_size
             )
-            if 0 <= mid < len(rc[r]) and rc[r][mid].has_pending() and not ced_chunk:
+            self._restore_pending(rc[r], mid, length, ced_tail)
+            if rc[r][mid].has_pending() and not ced_chunk:
                 replayed_rows[r] = self._replay_decoder(rc[r], stage, mid, prime_dec)
             start = rc[r][0].size()
             if any(item.size() != start for item in rc[r]):
@@ -2045,8 +2080,11 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             targets = c.dspark_target_layer_ids
             prime_decoder = bool(kwargs.get("_dspark_prime")) and bool(targets)
             prime_decoder = prime_decoder and min(targets) > c.n_layers // 2
-            if 0 <= mid < len(rc) and rc[mid].has_pending() and not ced_chunk:
-                replayed = self._replay_decoder(rc, stage, mid, prime_decoder)
+            ced_tail = c.ced_tail() if ced_chunk else None
+            if 0 <= mid < len(rc):
+                self._restore_pending(rc, mid, end - begin, ced_tail)
+                if rc[mid].has_pending() and not ced_chunk:
+                    replayed = self._replay_decoder(rc, stage, mid, prime_decoder)
             if verify_states is not None:
                 for item, state in zip(rc, verify_states):
                     item._mtp_verify_state = state
@@ -2087,7 +2125,6 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             # Only cache-only scheduler calls may omit decoder logits. A short
             # contiguous suffix retains its existing window rather than
             # pretending that a full replay window was present in this chunk.
-            ced_tail = c.ced_tail() if ced_chunk else None
             ced_mid = c.n_layers // 2
             skip_decoder = (
                 ced_tail is not None
@@ -2227,6 +2264,11 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             # rows rather than re-concatenating every slot of every layer each step.
             item.adopt_rows(rows[i])
             item.advance(input_ids.shape[1])
+        if skip_decoder and len(results) == 1 and end - begin >= ced_tail:
+            first, last, step = cache[mid].replay_span
+            if last != start or step != end - begin:
+                first = start
+            cache[mid].replay_span = first, start + end - begin, end - begin
         width = max(row.shape[1] for row in results)
         results = [
             row
