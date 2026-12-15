@@ -19,11 +19,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
 from omlx.engine.tts import TTSEngine
+from omlx.patches.mlx_audio_ming3 import apply_ming3_patches
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1829,6 +1831,34 @@ class TestMing3Patches:
         assert len(compiled) == 1
         for actual, expected in zip(got, want):
             assert mx.array_equal(actual, expected).item()
+
+    @pytest.mark.parametrize("mode", ["affine", "mxfp4"])
+    def test_tiny_flow_with_quantized_embedder_matches_eager_flow(
+        self, monkeypatch, mode
+    ):
+        tiny_flow = pytest.importorskip("mlx_audio.tts.models.lingv3_tts.flow")
+        assert apply_ming3_patches()
+        mx.random.seed(5)
+        dit = {"hidden_size": 64, "depth": 2, "num_heads": 4, "mlp_ratio": 4}
+        flow = tiny_flow.FlowLoss(latent_dim=64, hidden_size=32, config=dit)
+        flow.set_dtype(mx.bfloat16)
+        dit_model = flow.cfm.model
+        dit_model.x_embedder = nn.QuantizedLinear.from_linear(
+            dit_model.x_embedder, mode=mode
+        )
+        hidden = mx.random.normal((1, 1, 32)).astype(mx.bfloat16)
+        history = mx.random.normal((1, 1, 64))
+
+        def run(sample):
+            mx.random.seed(0)
+            return sample(flow, hidden, history, cfg=2.0, temperature=0.5, steps=3)
+
+        full = mx.full
+        with monkeypatch.context() as m:
+            m.setattr(mx, "full", lambda shape, value, dtype=None: full(shape, value))
+            want = run(tiny_flow.FlowLoss.sample._omlx_original)
+        got = run(tiny_flow.FlowLoss.sample)
+        assert mx.array_equal(got, want).item()
 
     def test_tiny_fused_flow_tracks_eager_flow(self):
         from omlx.patches.mlx_audio_ming3 import _STATE_ATTR, apply_ming3_patches
