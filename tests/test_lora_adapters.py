@@ -382,6 +382,41 @@ def test_inkling_sidecar_applies_beside_another_adapters_in_proj(tmp_path):
     assert mx.allclose(_project(attn, x, 2 * x, 3 * x)[1], expected, atol=1e-4)
 
 
+def test_release_wrapped_replans_v41_fused_forwards():
+    """A wrapped projection drops the V4.1 fused plans cached on the model."""
+    from omlx.oqh.runtime import release_wrapped
+    from omlx.patches.deepseek_v41 import decode_fused
+    from omlx.patches.deepseek_v41.language import LanguageModel
+    from tests.test_deepseek_v41 import tiny
+
+    model = LanguageModel(tiny())
+    block = model.layers[0]
+    block._fused_decode_ok = True
+    block.ffn._trellis_block = True
+    model._fused_stages = True
+    assert decode_fused.supported(block, model._config) is True
+    assert block.ffn.trellis_block() is not None
+    assert model._stages_decode_fused() is True
+
+    release_wrapped(model)
+
+    assert decode_fused.supported(block, model._config) is False
+    assert block.ffn.trellis_block() is None
+    assert model._stages_decode_fused() is False
+
+
+def test_wrapped_wo_a_keeps_the_v41_unfused_decode():
+    from types import SimpleNamespace
+
+    from omlx.patches.deepseek_v41 import decode_fused
+
+    base = nn.Linear(32, 32, bias=False)
+    att = SimpleNamespace(
+        wo_a=LoRALinear(base, mx.zeros((RANK, 32)), mx.zeros((32, RANK)))
+    )
+    assert decode_fused._woa_mxfp8(att) is None
+
+
 def test_refused_inkling_adapter_leaves_the_model_unchanged(tmp_path):
     model = _InklingModel()
     attn = model.layers[0].attn

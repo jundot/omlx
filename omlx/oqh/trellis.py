@@ -86,6 +86,16 @@ class TrellisLinear(_Tensors):
         self.code, self.rot_in = _format(path, self)
         self._kernels = None
 
+    @property
+    def input_dims(self) -> int:
+        """Width of the activation rows it reads."""
+        return self["tq_isign"].size * 32
+
+    @property
+    def output_dims(self) -> int:
+        """Width of the rows it writes."""
+        return self["tq_words"].shape[0]
+
     def kernels(self) -> tuple[gemv.DenseDecode, gemm.DensePrefill]:
         """The decode and prefill launchers, built from the loaded tensors once."""
         if self._kernels is None:

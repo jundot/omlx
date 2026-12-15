@@ -2759,3 +2759,86 @@ def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):
     finally:
         built.close()
         reference.close()
+
+
+def test_deepseek_v41_oqh_serves_shared_expert_and_wo_a_adapters(tmp_path, monkeypatch):
+    """Wrapped shared-expert and wo_a projections leave the trellis fold.
+
+    The output matches the float twin with the same adapter.
+    """
+    source, _ = write_checkpoint(
+        tmp_path,
+        vision=False,
+        dim=256,
+        moe_inter_dim=256,
+        q_lora_rank=128,
+        head_dim=128,
+        o_lora_rank=64,
+        swiglu_limit=7.0,
+    )
+    tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10]])
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    out = tmp_path / "oq3h"
+    quantize_v41(
+        source,
+        out,
+        oq_level=3,
+        enhanced=True,
+        hadamard=True,
+        target_bpw=32,
+        hard_cap_bpw=32,
+        imatrix_num_samples=1,
+        imatrix_seq_length=8,
+        sensitivity_map_override={i: 1.0 for i in range(5)},
+    )
+    install_load_hook()
+    built, _ = load_v41(out)
+    reference, _ = load_v41(source)
+    try:
+        built.language_model(tokens[:, :1], cache=built.language_model.make_cache())
+        ffn = built.language_model.layers[0].ffn
+        assert ffn.trellis_block() is not None
+
+        mx.random.seed(7)
+        tensors = {}
+        twin = dict(reference.language_model.layers[0].named_modules())
+        for name in (
+            "attn.wq_a",
+            "attn.wo_a",
+            "ffn.shared_experts.w1",
+            "ffn.shared_experts.w2",
+        ):
+            out_dims, in_dims = twin[name].weight.shape
+            key = f"base_model.model.language_model.layers.0.{name}"
+            tensors[f"{key}.lora_A.weight"] = mx.random.normal((8, in_dims)) * 0.05
+            tensors[f"{key}.lora_B.weight"] = mx.random.normal((out_dims, 8)) * 0.05
+        adapter = tmp_path / "adapter"
+        adapter.mkdir()
+        (adapter / "adapter_config.json").write_text(
+            json.dumps({"peft_type": "LORA", "r": 8, "lora_alpha": 32})
+        )
+        mx.save_safetensors(str(adapter / "adapter_model.safetensors"), tensors)
+
+        def logits(model):
+            got = model.language_model(tokens, cache=model.language_model.make_cache())[
+                0
+            ]
+            mx.eval(got)
+            return got.astype(mx.float32)
+
+        def kl(a, b):
+            lp = a - mx.logsumexp(a, -1, keepdims=True)
+            lq = b - mx.logsumexp(b, -1, keepdims=True)
+            return mx.mean(mx.sum(mx.exp(lp) * (lp - lq), -1)).item()
+
+        before = logits(built)
+        assert apply_adapter(built, adapter) == apply_adapter(reference, adapter) == 4
+        assert ffn.trellis_block() is None
+        assert isinstance(ffn.shared_experts.w1, LoRALinear)
+        assert isinstance(built.language_model.layers[0].attn.wo_a, LoRALinear)
+        after, want = logits(built), logits(reference)
+        assert kl(before, after) > 0.01
+        assert kl(after, want) < 0.05
+    finally:
+        built.close()
+        reference.close()
