@@ -28,6 +28,7 @@ from ..patches.mlx_vlm_chat_template_sandbox import apply_chat_template_sandbox_
 from ..patches.mlx_vlm_minimax_m3_compat import adopt_expert_global_scales
 from ..patches.qwen35_yarn import apply_qwen35_yarn_patch, set_context_window
 from ..patches.raon1_mini import normalize_raon1_mini_model_file
+from ..patches.trusted_remote_code import apply_trusted_remote_code_patch
 
 try:
     import mlx_vlm.utils as mlx_vlm_utils
@@ -104,6 +105,7 @@ def _patch_mlx_vlm_model_file_trust() -> None:
 
 if mlx_vlm_utils is not None:
     _patch_mlx_vlm_model_file_trust()
+apply_trusted_remote_code_patch()
 
 
 def preflight_text_remote_code(
