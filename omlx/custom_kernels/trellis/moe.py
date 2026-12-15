@@ -23,6 +23,7 @@ import math
 import re
 from dataclasses import dataclass
 from functools import cache
+from typing import TYPE_CHECKING
 
 import mlx.core as mx
 
@@ -31,6 +32,9 @@ from ...patches.qwen35_moe_router import TOPK_HEADER
 from ..nax import is_nax_available
 from ..nax_tiles import NAX_TILE_HEADER
 from . import codes, gemm, gemv
+
+if TYPE_CHECKING:
+    from ...lora_deltas import ExpertDelta
 
 DECODE_ROWS = 64
 NAX_DECODE_ROWS = 32
@@ -340,6 +344,148 @@ DN_SUM_TAIL = DN_TAIL.replace(
     y[o + 2] = OT(a.z);
     y[o + 3] = OT(a.w);""",
 )
+
+_DN_WEIGHTED = "for (int q = 0; q < 4; ++q) z[q] = (((sbb >> q) & 1u) ? -z[q] : z[q]) * wgt;"
+
+_GU_WEIGHTED = "for (int q = 0; q < 4; ++q) z[q] = ((sbb >> q) & 1u) ? -z[q] : z[q];"
+
+DN_DELTA_ADD = r"""
+    if (HAS_DELTA && !sh) {
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            float d = 0.0f;
+            #pragma unroll
+            for (int m = 0; m < DR; ++m) d += dsum[m] * bdn[(row0 + q) * DR + m];
+            z[q] += d;
+        }
+    }
+"""
+
+GU_DELTA_ADD = r"""
+    if (HAS_DELTA && !sh && split == 0) {
+        const size_t db = (size_t(row) * TOPK + s) * (N >> 1);
+        const int dc = row0 >= (N >> 1) ? row0 - (N >> 1) : row0;
+        const bool up = row0 >= (N >> 1);
+        #pragma unroll
+        for (int q = 0; q < 4; ++q)
+            z[q] += up ? float(dup[db + dc + q]) : float(dgu[db + dc + q]);
+    }
+"""
+
+_DN_DELTA_WEIGHT = (
+    "for (int q = 0; q < 4; ++q) z[q] = ((sbb >> q) & 1u) ? -z[q] : z[q];\n"
+    + DN_DELTA_ADD
+    + "    for (int q = 0; q < 4; ++q) z[q] *= wgt;"
+)
+
+_GU_DELTA_WEIGHT = _GU_WEIGHTED + "\n" + GU_DELTA_ADD
+
+_GEMM_WEIGHTED = "for (int q = 0; q < 4; ++q) z[q] = (((sb >> q) & 1u) ? -z[q] : z[q]) * wgt;"
+
+DN_DELTA_DECL = r"""
+    const size_t dab = size_t(DSH ? 0 : size_t(ei) * DR) * K;
+    float dacc[DR];
+    #pragma unroll
+    for (int m = 0; m < DR; ++m) dacc[m] = 0.0f;
+"""
+
+DN_DELTA_ACC = r"""
+                #pragma unroll
+                for (int m = 0; m < DR; ++m)
+                    dacc[m] += a_dn[dab + m * K + j0 + r] * hv;
+"""
+
+DN_DELTA_REDUCE = r"""
+    #pragma unroll
+    for (int m = 0; m < DR; ++m) dacc[m] = simd_sum(dacc[m]);
+    if (lane == 0u) {
+        #pragma unroll
+        for (int m = 0; m < DR; ++m) dpart[m * (T / 32) + sg] = dacc[m];
+    }
+"""
+
+DN_DELTA_TOTAL = r"""
+    if (tid == 0) {
+        #pragma unroll
+        for (int m = 0; m < DR; ++m) {
+            float t = 0.0f;
+            #pragma unroll
+            for (int g = 0; g < T / 32; ++g) t += dpart[m * (T / 32) + g];
+            dsum[m] = t;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+"""
+
+_PRE_Z_BARRIER = "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+
+GEMM_DELTA_ADD = r"""
+        const int dpair = int(order[p]);
+        const int dtok = dpair / TOPK1, dslot = dpair % TOPK1;
+        if (DN == 1 && HAS_DDN) {
+            if (!(HAS_SH && dslot == TOPK1 - 1)) {
+                const size_t dp = size_t(p) * DR;
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    float d = 0.0f;
+                    #pragma unroll
+                    for (int m = 0; m < DR; ++m)
+                        d += dot[dp + m]
+                             * bdn[size_t(y_col + 4 * slid + q) * DR + m];
+                    z[q] += d;
+                }
+            }
+        }
+        if (DN == 0 && HAS_DGU) {
+            if (!(HAS_SH && dslot == TOPK1 - 1)) {
+                const size_t db = size_t(dtok * (TOPK1 - HAS_SH) + dslot) * (N >> 1);
+                const int dc = y_col + 4 * slid >= (N >> 1) ? y_col + 4 * slid - (N >> 1) : y_col + 4 * slid;
+                const bool up = y_col + 4 * slid >= (N >> 1);
+                #pragma unroll
+                for (int q = 0; q < 4; ++q)
+                    z[q] += up ? float(dup[db + dc + q]) : float(dgu[db + dc + q]);
+            }
+        }
+"""
+
+DOT = r"""
+    constexpr int T = 256;
+    threadgroup float part[DR * (T / 32)];
+    const int tid = int(thread_position_in_threadgroup.x);
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const int p = int(threadgroup_position_in_grid.x);
+    device float* o = dot + size_t(p) * DR;
+    float s[DR];
+    #pragma unroll
+    for (int m = 0; m < DR; ++m) s[m] = 0.0f;
+    const int ex = int(flat[order[p]]);
+    if (!(HAS_SH && ex == NE)) {
+        const size_t gp = size_t(p) * (2 * K);
+        const size_t ap = size_t(DSH ? 0 : size_t(ex) * DR) * K;
+        for (int j = tid; j < K; j += T) {
+            const float hv = act(float(gu[gp + j]), float(gu[gp + K + j]));
+            #pragma unroll
+            for (int m = 0; m < DR; ++m) s[m] += a_dn[ap + m * K + j] * hv;
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < DR; ++m) s[m] = simd_sum(s[m]);
+    if (lane == 0u) {
+        #pragma unroll
+        for (int m = 0; m < DR; ++m) part[m * (T / 32) + sg] = s[m];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        #pragma unroll
+        for (int m = 0; m < DR; ++m) {
+            float t = 0.0f;
+            #pragma unroll
+            for (int g = 0; g < T / 32; ++g) t += part[m * (T / 32) + g];
+            o[m] = t;
+        }
+    }
+"""
 
 PLAN = r"""
     const uint P = sizes[0], TMAX = sizes[1];
@@ -782,7 +928,7 @@ def _activation(activation: tuple) -> str:
     return "inline float act(float g, float u) { " + body + " }\n"
 
 
-def _decode_body(mode: str, mixed: bool, small: bool) -> str:
+def _decode_body(mode: str, mixed: bool, small: bool, dgu=False, ddn=False) -> str:
     gu = mode.startswith("gu")
     select = SELECT.replace("ISP_XP", GU_ISP if gu else DN_ISP)
     if mode == "gu_route":
@@ -795,6 +941,25 @@ def _decode_body(mode: str, mixed: bool, small: bool) -> str:
         rot = GU_ROT_SMALL if gu else DN_ROT_SMALL
     else:
         rot = (GU_ROT_HEAD if gu else DN_ROT_HEAD) + FWHT_TAIL
+    head, pre_z = HEAD, PRE_Z
+    if ddn and not gu:
+        head = HEAD.replace(
+            "    threadgroup float xsum_t;\n",
+            "    threadgroup float xsum_t;\n"
+            "    threadgroup float dpart[DR * (T / 32)];\n"
+            "    threadgroup float dsum[DR];\n",
+            1,
+        )
+        rot = (
+            DN_DELTA_DECL
+            + rot.replace(
+                "const float hv = act(g, uu);",
+                "const float hv = act(g, uu);\n" + DN_DELTA_ACC,
+                1,
+            )
+            + DN_DELTA_REDUCE
+        )
+        pre_z = PRE_Z.replace(_PRE_Z_BARRIER, _PRE_Z_BARRIER + DN_DELTA_TOTAL, 1)
     rows = {"gu": GU_SHGATE, "gu_route": GU_ROUTE}.get(mode, "")
     tail = {
         "gu": GU_TAIL,
@@ -803,11 +968,16 @@ def _decode_body(mode: str, mixed: bool, small: bool) -> str:
         "dn_parts": DN_PARTS_TAIL,
         "dn_sum": DN_SUM_TAIL,
     }[mode]
+    if gu:
+        if dgu:
+            tail = tail.replace(_GU_WEIGHTED, _GU_DELTA_WEIGHT, 1)
+    elif ddn:
+        tail = tail.replace(_DN_WEIGHTED, _DN_DELTA_WEIGHT, 1)
     main = gemv.PREFETCH + rot + gemv.MAIN_1
     if mixed:
         main_s = re.sub(r"(?<!\w)group_fma\(", "group_fma_s(", _shared_constants(main))
         main = "    if (sh) {\n" + main_s + "    } else {\n" + main + "    }\n"
-    return HEAD + rows + select + main + PRE_Z + tail
+    return head + rows + select + main + pre_z + tail
 
 
 def _gemm_source(source: str) -> str:
@@ -834,7 +1004,7 @@ def _renamed(source: str, name: str) -> str:
 
 
 @cache
-def _gemm_kernel(code: str, shared_code: str, nax: bool):
+def _gemm_kernel(code: str, shared_code: str, nax: bool, dgu=False, ddn=False):
     stride, halves = (72, False) if nax else (40, True)
     header = (
         (NAX_TILE_HEADER if nax else "")
@@ -842,28 +1012,40 @@ def _gemm_kernel(code: str, shared_code: str, nax: bool):
         + codes.group_to_threadgroup(code, stride, halves)
     )
     source = GEMM_NAX if nax else GEMM_SIMD
+    if dgu or ddn:
+        source = source.replace(
+            _GEMM_WEIGHTED,
+            "for (int q = 0; q < 4; ++q) z[q] = ((sb >> q) & 1u) ? -z[q] : z[q];\n"
+            + GEMM_DELTA_ADD
+            + "for (int q = 0; q < 4; ++q) z[q] *= wgt;",
+            1,
+        )
     if shared_code != code:
         header += "\n" + _renamed(
             codes.group_to_threadgroup(shared_code, stride, halves), "group_store"
         )
         source = _gemm_source(source)
+    inputs = [
+        "w",
+        "wsh",
+        "x",
+        "xsum",
+        "rs",
+        "rssh",
+        "os",
+        "ossh",
+        "cf",
+        "tiles",
+        "order",
+        "scores",
+        "sgl",
+    ]
+    if dgu or ddn:
+        inputs += ["dgu", "dup", "dot", "bdn"]
     return mx.fast.metal_kernel(
-        name=f"omlx_trellis_moe_gemm_{'nax' if nax else 'simd'}_{code}_{shared_code}",
-        input_names=[
-            "w",
-            "wsh",
-            "x",
-            "xsum",
-            "rs",
-            "rssh",
-            "os",
-            "ossh",
-            "cf",
-            "tiles",
-            "order",
-            "scores",
-            "sgl",
-        ],
+        name=f"omlx_trellis_moe_gemm_{'nax' if nax else 'simd'}_{code}_{shared_code}"
+        f"{'_gu' if dgu else ''}{'_dn' if ddn else ''}",
+        input_names=inputs,
         output_names=["y"],
         header=header,
         source=source,
@@ -893,11 +1075,13 @@ def _decode_kernel(
     shared_code: str,
     activation=("silu",),
     small=False,
-    fused_act=False,
+fused_act=False,
+    dgu=False,
+    ddn=False,
 ):
     mixed = shared_code != code
     body = (
-        _gate_up_reads(_decode_body(mode, mixed, small), activation)
+        _gate_up_reads(_decode_body(mode, mixed, small, dgu, ddn), activation)
         .replace("CENTRE_S", codes.centre_literal(shared_code))
         .replace("CENTRE", codes.centre_literal(code))
     )
@@ -937,15 +1121,37 @@ def _decode_kernel(
     else:
         inputs = ["w", "rs", "os", "isx", "wsh", "h", "idx", "scores", "mrows"]
         inputs += ["res"] if mode == "dn_sum" else []
+    if dgu and mode in ("gu", "gu_route"):
+        inputs += ["dgu", "dup"]
+    if ddn and mode not in ("gu", "gu_route"):
+        inputs += ["a_dn", "bdn"]
     tag = "_".join(str(v).replace(".", "p") for v in activation)
+    flags = f"{'_gu' if dgu else ''}{'_dn' if ddn else ''}"
     return live_rows.kernel(
         row=_LIVE_ROW.get(mode, _LIVE_ROW["dn"]),
         rows=_launch_rows,
-        name=f"omlx_trellis_moe_{mode}_{code}_{shared_code}_{tag}{'_s' if small else ''}{'_fa' if fused_act else ''}",
+name=(
+            f"omlx_trellis_moe_{mode}_{code}_{shared_code}"
+            f"_{tag}{'_s' if small else ''}{'_fa' if fused_act else ''}{flags}"
+        ),
         input_names=inputs,
         output_names=outputs,
         header=header,
         source=body,
+    )
+
+
+@cache
+def _dot_kernel(activation: tuple):
+    """Per (token, expert slot) dot of the delta's ``a_dn`` with the activated
+    gate/up output, from the pre-activation ``gu`` rows."""
+    tag = "_".join(str(v).replace(".", "p") for v in activation)
+    return mx.fast.metal_kernel(
+        name=f"omlx_trellis_moe_dot_{tag}",
+        input_names=["gu", "order", "flat", "a_dn"],
+        output_names=["dot"],
+        header=codes.HELPERS + _activation(activation),
+        source=DOT,
     )
 
 
@@ -1005,10 +1211,12 @@ class MoEBlock:
     Row scales carry the code unit. ``shared`` is a gated shared expert, or None
     for a block without one in the launches; it may use another code than the
     routed experts. ``activation`` is ``("silu",)``, ``("silu", limit)`` (gate
-    at most ``limit``, up within ``[-limit, limit]``), ``("situ", beta,
+at most ``limit``, up within ``[-limit, limit]``), ``("situ", beta,
     linear_beta)`` or the non-gated ``("relu2", scale)``,
     ``max(scale * tanh(g / scale), 0) ** 2`` of ``inter`` gate_up rows per expert.
-    ``slots`` returns each selected expert's output instead of the weighted sum."""
+    ``slots`` returns each selected expert's output instead of the weighted sum.
+    ``delta`` is the LoRA expert delta the routed experts add to their gate/up
+    and down outputs; the shared slot never takes it."""
 
     def __init__(
         self,
@@ -1021,6 +1229,7 @@ class MoEBlock:
         down: Experts,
         shared: Shared | None = None,
         activation: tuple = ("silu",),
+        delta: ExpertDelta | None = None,
     ):
         n_experts = gate_up.words.shape[0]
         if hidden % 128 or inter % 128:
@@ -1089,6 +1298,53 @@ class MoEBlock:
         self.osd_gu = mx.concatenate(osd_gu)
         self.osd_dn = mx.concatenate(osd_dn)
         self.isd_dn = mx.concatenate(isd_dn)
+        self.delta = delta
+        self.dgu = self.ddn = False
+        self.a_dn = self.b_dn = None
+        self.dan_shared = False
+        self.drank = 0
+        if delta is not None:
+            a_gu, b_gu, a_dn, b_dn = delta.a_gu, delta.b_gu, delta.a_dn, delta.b_dn
+            self.dgu = a_gu is not None and b_gu is not None
+            self.ddn = a_dn is not None and b_dn is not None
+            if not (self.dgu or self.ddn):
+                raise ValueError("an expert delta needs a gate/up or a down term")
+            if self.dgu and (
+                a_gu.ndim not in (3, 4)
+                or a_gu.shape[0] != 2
+                or a_gu.shape[-1] != hidden
+                or (a_gu.ndim == 4 and a_gu.shape[1] != n_experts)
+                or b_gu.shape != (2, n_experts, inter, a_gu.shape[-2])
+            ):
+                raise ValueError(
+                    f"trellis MoE routed gate/up delta needs a_gu [2, r, {hidden}] or "
+                    f"[2, {n_experts}, r, {hidden}] and b_gu [2, {n_experts}, "
+                    f"{inter}, r], got {tuple(a_gu.shape)} and {tuple(b_gu.shape)}"
+                )
+            if self.ddn and (
+                a_dn.shape[-1] != inter
+                or a_dn.shape[0] not in (1, n_experts)
+                or b_dn.shape != (hidden, a_dn.shape[-2])
+            ):
+                raise ValueError(
+                    f"trellis MoE routed down delta needs a_dn [1|{n_experts}, r, "
+                    f"{inter}] and b_dn [{hidden}, r], got {tuple(a_dn.shape)} and "
+                    f"{tuple(b_dn.shape)}"
+                )
+            if self.dgu and self.ddn and a_gu.shape[-2] != a_dn.shape[-2]:
+                raise ValueError(
+                    "trellis MoE routed delta gate/up and down terms differ in rank"
+                )
+            self.drank = a_gu.shape[-2] if self.dgu else a_dn.shape[-2]
+            if self.ddn:
+                # The launches dot ``a_dn`` with the activated gate/up rows and
+                # add ``dot . b_dn``, so the scale rides on a_dn.
+                self.a_dn = mx.contiguous(a_dn.astype(mx.float32) * delta.scale)
+                self.b_dn = mx.contiguous(b_dn.astype(mx.float32))
+                self.dan_shared = a_dn.shape[0] == 1
+            self._bias_stub = mx.zeros((1,), dtype=mx.bfloat16)
+            self._dot_stub = mx.zeros((1,), dtype=mx.float32)
+
         self.nax = is_nax_available()
         centres = [
             codes.threadgroup_centre(c, halves=not self.nax)
@@ -1122,6 +1378,8 @@ class MoEBlock:
             "prssh_gu",
             "prssh_dn",
         )
+        if self.ddn:
+            names += ("a_dn", "b_dn")
         for name in names:
             setattr(self, name, mx.contiguous(getattr(self, name)))
         mx.eval(
@@ -1149,6 +1407,10 @@ class MoEBlock:
             ("NE", self.n_experts),
         ]
 
+    def _gate_up_bias(self, x, indices) -> tuple[mx.array, mx.array]:
+        """The delta's gate and up bias rows [rows, k, inter] of the routed slots."""
+        return self.delta.gate_up(x, indices)
+
     def _gate_up(self, x, route, mode="gu") -> list[mx.array]:
         h, n, kr = self.hidden, self.n_gu, self.kr
         rows, nsel, sh = x.size // h, self.nsel, int(self.has_sh)
@@ -1156,13 +1418,23 @@ class MoEBlock:
         fused = self._gu_fused_act
         lead = rows * int(self.has_sh or routed)
         picks = [(rows, self.top_k)] * 2 if routed else []
+        bias = ()
+        if self.dgu:
+            if routed:
+                raise ValueError(
+                    "a routed gate/up expert delta needs the routed indices, so the "
+                    "router logits cannot select the experts inside the launch"
+                )
+            if route.size:
+                bias = self._gate_up_bias(x, route)
         return _decode_kernel(
             mode,
             self.code,
             self.shared_code,
-            self.activation if fused else ("silu",),
+self.activation if fused else ("silu",),
             small=self.rot_gu < 512,
             fused_act=fused,
+            dgu=self.dgu,
         )(
             inputs=[
                 self.v_gu,
@@ -1174,8 +1446,11 @@ class MoEBlock:
                 route,
                 self.gw,
                 gemv.int_input(rows),
+                *bias,
             ],
-            template=self._tmpl_gu + ([("LT", route.dtype)] if routed else []),
+template=self._tmpl_gu
+            + ([("LT", route.dtype)] if routed else [])
+            + self._tmpl_delta(),
             grid=((lead + rows * nsel * (n // 128) * (h // kr)) * 256, 1, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[(rows * nsel * (h // kr) * n + rows * sh,)] + picks,
@@ -1183,15 +1458,25 @@ class MoEBlock:
             + ([mx.uint32, route.dtype] if routed else []),
         )
 
+    def _tmpl_delta(self) -> list[tuple]:
+        """The delta template constants the launches read, when a delta is set."""
+        if self.delta is None:
+            return []
+        return [("HAS_DELTA", 1), ("DR", self.drank), ("DSH", int(self.dan_shared))]
+
     def _down(self, mode, parts, inds, scores, rows, extra=(), **launch):
         nsplit = self.inter // self.kr_dn
+        if self.ddn:
+            launch["template"] = launch["template"] + self._tmpl_delta()
+            extra = (*extra, self.a_dn, self.b_dn)
         return _decode_kernel(
             mode,
             self.code,
             self.shared_code,
             self.activation,
             self.rot_dn < 512,
-            fused_act=self._gu_fused_act,
+fused_act=self._gu_fused_act,
+            ddn=self.ddn,
         )(
             inputs=[
                 self.v_dn,
@@ -1262,6 +1547,11 @@ class MoEBlock:
 
         Each row takes the experts and scores ``qwen35_moe_router.softmax_topk_row``
         gives for its logits, selected inside the gate+up launch."""
+        if self.dgu:
+            raise ValueError(
+                "a routed gate/up expert delta needs the routed indices: route the "
+                "rows before calling the block"
+            )
         rows = x.size // self.hidden
         if rows == 0:
             return mx.zeros(x.shape, x.dtype)
@@ -1304,7 +1594,9 @@ class MoEBlock:
             output_shapes=[(m, h), (m * (h // min(ro, 512)),)],
             output_dtypes=[mx.float16, mx.float32],
         )
-        gemm_k = _gemm_kernel(self.code, self.shared_code, self.nax)
+        gemm_k = _gemm_kernel(
+            self.code, self.shared_code, self.nax, self.dgu, self.ddn
+        )
         common = [
             ("W", codes.SPEC[self.code]["W"]),
             ("WS", codes.SPEC[self.shared_code]["W"]),
@@ -1313,6 +1605,19 @@ class MoEBlock:
             ("TOPK1", t1),
             ("BMT", bm),
         ]
+        if self.dgu or self.ddn:
+            common += [
+                ("HAS_DGU", int(self.dgu)),
+                ("HAS_DDN", int(self.ddn)),
+                ("DR", self.drank),
+                ("DSH", int(self.dan_shared)),
+            ]
+        bias = ()
+        delta = ()
+        if self.dgu or self.ddn:
+            stub = (self._bias_stub, self._bias_stub)
+            bias = self._gate_up_bias(x, inds) if self.dgu and inds.size else stub
+            delta = [*bias, self._dot_stub, self._dot_stub]
         (gu,) = gemm_k(
             inputs=[
                 self.v_gu,
@@ -1328,6 +1633,7 @@ class MoEBlock:
                 order,
                 scores,
                 sgl,
+                *delta,
             ],
             template=[("N", self.n_gu), ("K", h), ("DN", 0)]
             + [("REM", h // 16 % 32), ("XG", min(ro, 512))]
@@ -1365,6 +1671,27 @@ class MoEBlock:
                 output_shapes=outputs,
                 output_dtypes=[mx.float16, mx.float32],
             )
+        dot, dbdn = (
+            (self._dot_stub, self._dot_stub) if self.dgu or self.ddn else (None, None)
+        )
+        if self.ddn:
+            (dot,) = _dot_kernel(self.activation)(
+                inputs=[gu.view(mx.bfloat16), order, flat, self.a_dn],
+                template=[
+                    ("K", i),
+                    ("NE", e),
+                    ("HAS_SH", int(self.has_sh)),
+                    ("DR", self.drank),
+                    ("DSH", int(self.dan_shared)),
+                ],
+                grid=(p * 256, 1, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[(p, self.drank)],
+                output_dtypes=[mx.float32],
+            )
+            dbdn = self.b_dn
+        if self.dgu or self.ddn:
+            delta = [*bias, dot, dbdn]
         (contrib,) = gemm_k(
             inputs=[
                 self.v_dn,
@@ -1380,6 +1707,7 @@ class MoEBlock:
                 order,
                 scores,
                 sgl,
+                *delta,
             ],
             template=[("N", h), ("K", i), ("DN", 1)]
             + [("REM", i // 16 % 32), ("XG", min(rd, 512))]

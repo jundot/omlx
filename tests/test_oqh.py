@@ -29,6 +29,7 @@ from omlx.custom_kernels.trellis import (  # noqa: E402
     moe as moe_kernels,
 )
 from omlx.lora_adapters import LoRALinear, apply_adapter  # noqa: E402
+from omlx.lora_deltas import ExpertDelta, set_expert_delta  # noqa: E402
 from omlx.oqh import format as fmt  # noqa: E402
 from omlx.oqh import quantize, targets, writer  # noqa: E402
 from omlx.oqh.loading import install_load_hook, require_native  # noqa: E402
@@ -2842,3 +2843,186 @@ def test_deepseek_v41_oqh_serves_shared_expert_and_wo_a_adapters(tmp_path, monke
     finally:
         built.close()
         reference.close()
+
+
+def test_deepseek_v41_oqh_applies_routed_expert_deltas(tmp_path, monkeypatch):
+    """A routed-expert LoRA delta reaches the oQh trellis experts.
+
+    With every array zero the routed experts' output is bit for bit the block's
+    output without a delta, single-row and multi-row. A rank-1 delta with a
+    shared gate/up A and per-expert gate/up B plus a per-expert down A and shared
+    down B then adds exactly the numpy model of ``ExpertDelta`` to the gate/up
+    rows and to each slot's down output. A bound delta also refuses the folded
+    shared expert, so the language model runs the routed and shared experts
+    apart.
+    """
+    source, _ = write_checkpoint(
+        tmp_path,
+        vision=False,
+        dim=256,
+        moe_inter_dim=256,
+        q_lora_rank=128,
+        head_dim=128,
+        o_lora_rank=64,
+        swiglu_limit=7.0,
+    )
+    tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10]])
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    out = tmp_path / "oq3h"
+    quantize_v41(
+        source,
+        out,
+        oq_level=3,
+        enhanced=True,
+        hadamard=True,
+        target_bpw=32,
+        hard_cap_bpw=32,
+        imatrix_num_samples=1,
+        imatrix_seq_length=8,
+        sensitivity_map_override={i: 1.0 for i in range(5)},
+    )
+    install_load_hook()
+    built, _ = load_v41(out)
+    try:
+        ffn = built.language_model.layers[0].ffn
+        experts = ffn.experts
+        assert isinstance(experts, TrellisExperts)
+        assert ffn.trellis_block() is not None
+        hidden = experts.gate_up_proj["tq_isign"].size * 32
+        signs = experts.down_proj["tq_isign"]
+        inter = signs.shape[-2] * signs.shape[-1] * 32
+        count = experts.gate_up_proj["tq_words"].shape[0]
+
+        def logits(prompt):
+            got = built.language_model(prompt, cache=built.language_model.make_cache())[
+                0
+            ]
+            mx.eval(got)
+            return got.astype(mx.float32)
+
+        def kl(a, b):
+            lp = a - mx.logsumexp(a, -1, keepdims=True)
+            lq = b - mx.logsumexp(b, -1, keepdims=True)
+            return mx.mean(mx.sum(mx.exp(lp) * (lp - lq), -1)).item()
+
+        prompt = mx.array([[3, 4, 5, 6, 7, 8, 9, 10]])
+        step = mx.array([[11]])
+
+        mx.random.seed(23)
+        zero = ExpertDelta(
+            scale=1.0,
+            a_gu=mx.zeros((2, 1, hidden)),
+            b_gu=mx.zeros((2, count, inter, 1)),
+            a_dn=mx.zeros((count, 1, inter)),
+            b_dn=mx.zeros((hidden, 1)),
+        )
+        real = ExpertDelta(
+            scale=0.7,
+            a_gu=mx.random.normal((2, 1, hidden)) / hidden**0.5,
+            b_gu=mx.random.normal((2, count, inter, 1)),
+            a_dn=mx.random.normal((count, 1, inter)) / inter**0.5,
+            b_dn=mx.random.normal((hidden, 1)),
+        )
+
+        def routed(rows):
+            x = mx.random.uniform(-1, 1, (rows, hidden)).astype(mx.bfloat16)
+            idx, weights = ffn.gate(x, None)
+            return x, idx, weights
+
+        def slots(block, x, idx):
+            y = block.slots(x, idx)
+            mx.eval(y)
+            return y
+
+        def summed(block, x, idx, weights):
+            y = block(x, idx, weights)
+            mx.eval(y)
+            return y
+
+        def routed_bias(x, idx):
+            """``ExpertDelta``'s effect in float32, off the no-delta block's kernels."""
+            # Private: the gate/up bias lands in the rows ``_gate_up`` writes, and
+            # the public calls only expose the slots' final values.
+            (parts,) = plain._gate_up(x, idx)
+            top_k, rows = idx.shape[-1], x.shape[0]
+            assert plain.inter // plain.kr_dn == 1
+            p0 = parts.reshape(rows, top_k, 1, 2 * inter)
+            gate_bias, up_bias = real.gate_up(x, idx)
+            gu = mx.concatenate(
+                [gate_bias.astype(mx.float32), up_bias.astype(mx.float32)], axis=-1
+            )
+            want_gu = p0.sum(axis=2) + gu
+            contrib = plain._down(
+                "dn",
+                (p0 + gu.reshape(rows, top_k, 1, 2 * inter)).reshape(-1),
+                idx,
+                mx.ones((rows, top_k), dtype=mx.bfloat16),
+                rows,
+                template=plain._tmpl_dn,
+                output_shapes=[(rows * top_k * hidden,)],
+                output_dtypes=[mx.bfloat16],
+            ).reshape(rows, top_k, hidden)
+            (kind, *params), g, u = plain.activation, want_gu[..., :inter], want_gu[
+                ..., inter:
+            ]
+            assert kind == "silu"
+            if params:
+                (limit,) = params
+                g, u = mx.minimum(g, limit), mx.clip(u, -limit, limit)
+            dot = (
+                (nn.silu(g) * u * mx.take(real.a_dn, idx, axis=0).reshape(g.shape))
+                .sum(axis=-1)
+                * real.scale
+            )
+            return contrib.astype(mx.float32) + dot[..., None] * real.b_dn[:, 0]
+
+        # One decode row and one multi-row prefill of the same routed rows.
+        samples = {rows: routed(rows) for rows in (1, 72)}
+        x, idx, weights = samples[1]
+        plain = experts.kernels(idx.shape[-1])
+        base = {
+            rows: (slots(plain, x, idx), summed(plain, x, idx, weights))
+            for rows, (x, idx, weights) in samples.items()
+        }
+
+        # Zero arrays change nothing in either launch shape, bit for bit.
+        set_expert_delta(ffn, zero)
+        assert ffn.trellis_block() is None
+        assert experts.kernels(idx.shape[-1]).delta is zero
+        for rows, (x, idx, weights) in samples.items():
+            got = experts(x, idx)
+            mx.eval(got)
+            assert mx.array_equal(got, base[rows][0])
+            got = experts(x, idx, scores=weights, weighted_sum=True)
+            mx.eval(got)
+            assert mx.array_equal(got, base[rows][1])
+
+        # A bound delta is a new block, and the folded shared expert is refused.
+        set_expert_delta(ffn, real)
+        assert ffn.trellis_block() is None
+        block = experts.kernels(idx.shape[-1])
+        assert block is not plain and block.delta is real
+        assert experts.kernels(idx.shape[-1]) is block
+        for rows, (x, idx, weights) in samples.items():
+            got = experts(x, idx).astype(mx.float32)
+            mx.eval(got)
+            want = routed_bias(x, idx)
+            assert _rel(want, plain.slots(x, idx).astype(mx.float32)) > 0.05
+            assert _rel(got, want) < 1e-2
+
+        # The model itself: with the arrays zero the delta only adds 0 to the
+        # launches, so its logits match the same model carrying no delta at all,
+        # bit for bit. A bound delta refuses the folded shared expert, so both
+        # sides run the split path the refusal selects.
+        monkeypatch.setattr(ffn, "trellis_block", lambda: None)
+        set_expert_delta(ffn, None)
+        assert ffn.trellis_block() is None
+        untouched, untouched_step = logits(prompt), logits(step)
+        set_expert_delta(ffn, zero)
+        assert mx.array_equal(logits(prompt), untouched)
+        assert mx.array_equal(logits(step), untouched_step)
+        set_expert_delta(ffn, real)
+        assert kl(untouched, logits(prompt)) > 1e-3
+        assert kl(untouched_step, logits(step)) > 1e-3
+    finally:
+        built.close()

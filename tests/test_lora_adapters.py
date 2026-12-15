@@ -476,6 +476,7 @@ def test_v41_packed_expert_adapter_attaches_a_delta(tmp_path):
     assert apply_adapter(model, adapter) == 3
     delta = expert_delta(moe)
     assert delta is not None
+    assert expert_delta(moe.experts) is delta
     assert delta.a_gu.shape == (2, rank, hidden)
     assert delta.b_gu.shape == (2, experts, inter, rank)
     assert delta.a_dn.shape == (experts, rank, inter)
