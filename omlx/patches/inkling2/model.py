@@ -32,6 +32,7 @@ from mlx_lm.models.cache import ArraysCache, KVCache
 
 from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.quant_matmul import fast as quant_fast
+from ...oqh.trellis import TrellisExperts
 from .. import m5_gather_qmm, row_exact_gemv
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
@@ -475,7 +476,9 @@ class Inkling2Experts(nn.Module):
         # it takes every block gather_qmm runs pair by pair: a decode row, a
         # row-exact verify block, and any block below gather_qmm's batched
         # sorted kernel (four pairs per expert). Shared experts are read once.
-        if call is None and not armed:
+        call = call or (inds.size, inds.shape[0], self.w13.weight.shape[0])
+        size, rows, experts = call
+        if not armed:
             nax_out = m5_gather_qmm.inkling2_nax_experts(
                 self.w13,
                 self.w2,
@@ -484,13 +487,12 @@ class Inkling2Experts(nn.Module):
                 gcap=self._gcap_f,
                 ucap=self._ucap_f,
                 scale_denom=_NVFP4_DENOMINATOR,
-                call=(inds.size, inds.shape[0], self.w13.weight.shape[0]),
+                call=call,
                 batched=batched,
                 sorted_rows=sorted_rows,
             )
             if nax_out is not None:
                 return nax_out
-        size, rows, experts = call or (inds.size, inds.shape[0], self.w13.weight.shape[0])
         per_pair = size < verify_experts.PAIRS_PER_EXPERT * experts
         fused = (
             (per_pair or (armed and rows <= verify_experts.MAX_ROWS))
@@ -592,13 +594,13 @@ class Inkling2MoE(nn.Module):
         if x32 is not None:
             x32 = x32.reshape(-1, shape[-1])
         inds, w = self.route(flat, x32)
-        if isinstance(self.experts, Inkling2Experts):
+        if isinstance(self.experts, TrellisExperts):
+            out = self.experts.unreduced(flat, inds, w, sorted_rows=sorted_rows)
+        else:
             batched = len(shape) >= 3 and shape[0] > 1
             out = self.experts.unreduced(
                 flat, inds, w, sorted_rows=sorted_rows, batched=batched
             )
-        else:
-            out = self.experts.unreduced(flat, inds, w, sorted_rows=sorted_rows)
         z, w = out[:2]
         w = w.reshape(*shape[:-1], -1)
         if sorted_rows and out[2] is not None:

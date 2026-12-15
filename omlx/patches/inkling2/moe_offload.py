@@ -52,6 +52,8 @@ class OffloadedInkling2Experts(nn.Module):
         inds: mx.array,
         weights: mx.array,
         sorted_rows: bool = False,
+        *,
+        batched: bool = False,
     ):
         """Expert outputs [N, K, H] and weights [N, K], as
         ``Inkling2Experts.unreduced``; the outputs are in route order."""
@@ -65,7 +67,7 @@ class OffloadedInkling2Experts(nn.Module):
             fits = len(set(ids)) <= c.capacity
         if fits:
             c.ensure(inds)
-            z = c.glu.routes(x, mx.take(c.map, inds), call)
+            z = c.glu.routes(x, mx.take(c.map, inds), call, batched=batched)
             return self._weighted(z, inds, weights, sorted_rows)
 
         order, sorted_ids, cuts = expert_groups(c, np.asarray(ids))
@@ -81,7 +83,7 @@ class OffloadedInkling2Experts(nn.Module):
                 rows = np.pad(rows, (0, pad), mode="edge")
             slots = mx.take(c.map, mx.array(chunk, dtype=mx.int32))
             xe = mx.take(x, mx.array(rows, dtype=mx.int32), axis=0)
-            o = c.glu.routes(xe, slots[:, None], call)[: end - start, 0]
+            o = c.glu.routes(xe, slots[:, None], call, batched=batched)[: end - start, 0]
             mx.eval(o)
             outs.append(o)
         inverse = mx.array(np.argsort(order, kind="stable"), dtype=mx.int32)

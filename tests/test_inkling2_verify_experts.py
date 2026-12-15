@@ -329,7 +329,8 @@ def test_inkling2_nax_experts_bitwise_exact_vs_unfused(fmt, rows, monkeypatch):
     )
     z_ref = inkling2._scatter_unsort(z_ref_sorted, inv, inds.shape).squeeze(-2)
 
-    z_got = mod.routes(x, inds, batched=(rows < 10))
+    call = (inds.size, rows, _EXPERTS) if rows < 10 else None
+    z_got = mod.routes(x, inds, call=call, batched=(rows < 10))
     z_sorted, got_inv = mod.routes(x, inds, sorted_rows=True, batched=(rows < 10))
     mx.eval(z_ref, z_ref_sorted, z_got, z_sorted, got_inv)
     assert m5_gather_qmm_nax._bits_equal(z_got, z_ref)
