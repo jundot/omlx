@@ -1147,8 +1147,6 @@ def test_qwen4_exp_final_mixer_and_head_imatrix(tmp_path, monkeypatch, streamed)
 
 
 def test_imatrix_report_records_sensitivity_map(tmp_path, monkeypatch):
-    from omlx import oq
-
     _isolate_qwen4_runtime(monkeypatch)
     source, tokens = _tiny_qwen4_exp(tmp_path)
     monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
