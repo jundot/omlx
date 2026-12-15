@@ -919,6 +919,8 @@ class _MtpState:
     earlier_conf: Any = None
     copy_untimed: bool = False
     draft_untimed: bool = False
+    pending_zero: Optional[tuple] = None
+    drain_pending_zero: bool = False
 
     # Accept-rate / throughput counters. Surfaced via logger.info on finish.
     stats: _MtpStats = field(default_factory=_MtpStats)
@@ -2322,9 +2324,23 @@ def _call_backbone_captured(
     """``_call_backbone`` plus the drafter's layer captures as a 4th entry.
 
     Without a capture request this defers to ``_call_backbone`` so the
-    plain forward keeps one entry point.
+    plain forward keeps one entry point. A zero-capture drafter (such as
+    prompt lookup) never reads hidden states, so it runs the model directly
+    without ``return_hidden=True`` or layer-capture hooks.
     """
     if not capture_layer_ids:
+        drafter = _drafter_for(model)
+        if drafter is not None and not drafter.target_layer_ids:
+            arm_undo = bool(n_confirmed and inputs.shape[1] > 1)
+            if arm_undo:
+                _rollback_mod.set_undo_armed(True)
+            try:
+                out = model(inputs, cache=cache)
+            finally:
+                if arm_undo:
+                    _rollback_mod.set_undo_armed(False)
+            logits = getattr(out, "logits", out)
+            return logits, None, None, None
         if n_confirmed:
             plain = _call_backbone(model, inputs, cache, n_confirmed=n_confirmed)
         else:
@@ -4256,6 +4272,13 @@ def _handoff_mtp_for_late_join(gen_batch: Any, state: _MtpState) -> bool:
         gen_batch._next_tokens = mx.array([int(token_id)], dtype=mx.uint32)
         gen_batch._next_logprobs = [logprobs_1d]
         _clear_rollback(gen_batch.prompt_cache)
+    elif state.pending_zero is not None:
+        step_tok, combined_lp = state.pending_zero
+        state.pending_zero = None
+        state.drain_pending_zero = False
+        gen_batch._next_tokens = step_tok.reshape(1)
+        gen_batch._next_logprobs = [combined_lp[0]]
+        _clear_rollback(gen_batch.prompt_cache)
     elif not _feed_next_main_to_standard(gen_batch, state):
         return False
     if state.reentry_probe:
@@ -4267,12 +4290,95 @@ def _handoff_mtp_for_late_join(gen_batch: Any, state: _MtpState) -> bool:
     return True
 
 
+def _can_pipeline_zero_step(gen_batch: Any, state: _MtpState) -> bool:
+    if (
+        state.pending_zero is not None
+        or state.queue
+        or state.boundary_emit_pending
+        or state.next_main is None
+        or state.drafts is None
+        or int(state.drafts.shape[0]) != 0
+        or _cluster_mtp(gen_batch.model) is not None
+        or _proc_list(gen_batch) is not None
+    ):
+        return False
+    drafter = _drafter_for(gen_batch.model)
+    return drafter is not None and not drafter.target_layer_ids
+
+
+def _submit_zero_token(gen_batch: Any, token_1d: Any) -> tuple:
+    """Submit a 1-token forward asynchronously for zero-draft pipelining."""
+    import mlx.core as mx
+
+    _set_singleton_mrope_delta(gen_batch)
+    out = gen_batch.model(token_1d[None, :], cache=gen_batch.prompt_cache)
+    logits = getattr(out, "logits", out)
+    rows = logits[0]
+    combined_lp = rows - mx.logsumexp(rows, axis=-1, keepdims=True)
+    if _is_greedy(gen_batch):
+        step_tok = _ensure_uint32(mx.argmax(rows[:1], axis=-1).reshape(1))
+    else:
+        step_tok = _ensure_uint32(
+            _resolve_sampler(gen_batch)(combined_lp[:1]).reshape(1)
+        )
+    mx.async_eval(step_tok)
+    return step_tok, combined_lp
+
+
+def _launch_pending_zero(gen_batch: Any, state: _MtpState) -> None:
+    """Overlap a zero-draft 1-token step with host streaming via async_eval."""
+    state.pending_zero = _submit_zero_token(gen_batch, state.next_main)
+    state.drain_pending_zero = False
+
+
+def _step_pending_zero(gen_batch: Any, state: _MtpState) -> Any:
+    """Consume an in-flight zero-draft token while keeping the GPU overlapped."""
+    import mlx.core as mx
+
+    cur_tok, cur_lp = state.pending_zero
+    state.pending_zero = None
+    drain = state.drain_pending_zero
+    state.drain_pending_zero = False
+    remaining = gen_batch.max_tokens[0] - gen_batch._num_tokens[0]
+    next_pending = (
+        _submit_zero_token(gen_batch, cur_tok) if (not drain and remaining > 1) else None
+    )
+    cur_id = int(cur_tok.tolist()[0])
+    state.stats.cycles += 1
+    state.stats.zero_cycles += 1
+    _bump_emit_stat(state, "bonus")
+    result = _emit_response(gen_batch, cur_id, cur_lp[0], state.stats)
+    if result[0].finish_reason is not None:
+        return result
+    drafter = _drafter_for(gen_batch.model)
+    state.next_main = mx.array([cur_id], dtype=mx.uint32)
+    state.pending_zero = next_pending
+    drafter.draft([(gen_batch, state, [], state.next_main, None)])
+    has_drafts = state.drafts is not None and int(state.drafts.shape[0]) > 0
+    if next_pending is not None:
+        if has_drafts:
+            state.drain_pending_zero = True
+            state.drafts = mx.array([], dtype=mx.uint32)
+            state.copy_drafts = False
+    elif not has_drafts and _can_pipeline_zero_step(gen_batch, state):
+        _launch_pending_zero(gen_batch, state)
+    return result
+
+
 def _mtp_next(gen_batch: Any, state: _MtpState) -> Any:
     """Emit one token; run a verify cycle if the queue is empty."""
     if state.queue:
         token_id, logprobs_1d, source = state.queue.popleft()
         _bump_emit_stat(state, source)
-        return _emit_response(gen_batch, token_id, logprobs_1d, state.stats)
+        result = _emit_response(gen_batch, token_id, logprobs_1d, state.stats)
+        if result[0].finish_reason is None and _can_pipeline_zero_step(
+            gen_batch, state
+        ):
+            _launch_pending_zero(gen_batch, state)
+        return result
+
+    if state.pending_zero is not None:
+        return _step_pending_zero(gen_batch, state)
 
     # Another request's prefill may have cleared the shared adapter state.
     _set_singleton_mrope_delta(gen_batch)
@@ -4296,6 +4402,8 @@ def _mtp_next(gen_batch: Any, state: _MtpState) -> Any:
     ):
         # Record the emitted token before a handoff can rebuild its history.
         _park_mtp_to_standard(gen_batch, state)
+    elif result[0].finish_reason is None and _can_pipeline_zero_step(gen_batch, state):
+        _launch_pending_zero(gen_batch, state)
     return result
 
 
@@ -5086,7 +5194,7 @@ def _run_verify_cycle_chain(
         # Invariant: rows past the live depth are unwritten; the drafter reads zeros.
         live = (mx.arange(k + 1) <= state.live_depth)[None, :, None]
         captured = [mx.where(live, c, mx.zeros((), dtype=c.dtype)) for c in captured]
-    if drafter is not None and captured is None:
+    if drafter is not None and drafter.target_layer_ids and captured is None:
         raise _MtpStepFallback("block drafter verify returned no layer captures")
     state.stats.backbone_ms += verify_ms
     rows = logits[0]  # (k+1, vocab)
@@ -5110,6 +5218,7 @@ def _run_verify_cycle_chain(
     # settles this cycle; plain single-row cycles only.
     can_predraft = (
         drafter is not None
+        and bool(drafter.target_layer_ids)
         and not copy_cycle
         and procs is None
         and draft_jobs is None
@@ -5137,7 +5246,10 @@ def _run_verify_cycle_chain(
         # plain 1-token step at [next_main]; sample its next token and emit
         # it as the bonus. No drafts to accept, nothing to roll back —
         # per-cycle cost is the baseline step the controller tracks as t[0].
-        step_tok = _ensure_uint32(sampler(combined_lp[:1]).reshape(1))
+        if is_greedy:
+            step_tok = _ensure_uint32(mx.argmax(rows[:1], axis=-1).reshape(1))
+        else:
+            step_tok = _ensure_uint32(sampler(combined_lp[:1]).reshape(1))
         m = 0
         draft_ids: List[int] = []
         emit_last_id = int(step_tok.tolist()[0])
@@ -5149,7 +5261,7 @@ def _run_verify_cycle_chain(
         # A follower has no draft distribution; this sync only completes its
         # forward before rank zero's result replaces the outcome.
         if greedy_result is None:
-            targets = _greedy_targets(combined_lp)  # (k+1,)
+            targets = _greedy_targets(rows)  # (k+1,)
             matches = (targets[:k] == state.drafts.astype(mx.int32)).astype(mx.int32)
             tail = []
             if state.live_depth is not None:
@@ -5380,7 +5492,7 @@ def _run_verify_cycle_chain(
         committed_ids = [int(d) for d in draft_ids[:m]] + [int(emit_last_id)]
         committed = mx.array(committed_ids, dtype=mx.uint32)
         next_main = committed[-1:]
-        hidden_rows = hidden[:, : m + 1]
+        hidden_rows = None if drafter is not None else hidden[:, : m + 1]
         prev_buf = None
         if procs is not None:
             prev_buf = gen_batch._token_context[0].tokens
@@ -5401,7 +5513,7 @@ def _run_verify_cycle_chain(
         elif drafter is not None:
             if predrafted:
                 drafter.discard_predraft()
-            rows_hidden = [c[:, : m + 1] for c in captured]
+            rows_hidden = [c[:, : m + 1] for c in captured] if captured else []
             job = (gen_batch, state, rows_hidden, committed, prev_buf)
             if copied:
                 drafter.extend_context(state, rows_hidden)

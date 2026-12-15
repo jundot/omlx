@@ -646,6 +646,9 @@ class ModelSettings:
     specprefill_keep_pct: Optional[float] = None  # Keep rate (0.1-0.5, default 0.2)
     specprefill_threshold: Optional[int] = None  # Min tokens to trigger (default 8192)
 
+    # Prompt lookup (zero-weight n-gram speculative decoding for non-MTP models)
+    prompt_lookup_enabled: bool = False
+
     # DFlash (block diffusion speculative decoding)
     dflash_enabled: bool = False
     dflash_draft_model: Optional[str] = None  # Path/repo for DFlash draft checkpoint
@@ -757,6 +760,17 @@ class ModelSettings:
                 "mtp_enabled and dflash_enabled cannot both be True; choose one "
                 "speculative-decoding path per model"
             )
+        if self.prompt_lookup_enabled:
+            for name, value in (
+                ("mtp_enabled", self.mtp_enabled),
+                ("dflash_enabled", self.dflash_enabled),
+                ("vlm_mtp_enabled", self.vlm_mtp_enabled),
+            ):
+                if value:
+                    raise ValueError(
+                        f"prompt_lookup_enabled and {name} cannot both be True; "
+                        "choose one speculative-decoding path per model"
+                    )
         # vlm_mtp wraps mlx-vlm's MTP loop and bypasses mlx-lm BatchGenerator
         # at decode time, so it cannot coexist with any other speculative path
         # or with KV compression (which mutates the same cache objects).

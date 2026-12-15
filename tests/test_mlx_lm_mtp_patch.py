@@ -5849,6 +5849,108 @@ def test_block_drafter_verifies_a_copy_past_its_block(monkeypatch):
     assert (1, 16) in _verify_widths(model)
 
 
+def test_prompt_lookup_drafter_accelerates_repeats_and_falls_back_on_misses():
+    """Standalone PromptLookupDrafter verifies repeated spans with zero draft
+    weights and runs plain 1-token steps when no suffix matches."""
+    from omlx.speculative import dflash as dd
+    from omlx.speculative.prompt_lookup import PromptLookupDrafter
+
+    standard = CapturingCountingModel()
+    standard._omlx_mtp_decode_enabled = False
+    base_prompt = [1, 2, 3, 4]
+    expected_miss, _ = generate(standard, [base_prompt], [24])
+
+    # Prompt containing the model's exact future sequence triggers lookup hits.
+    hit_prompt = list(expected_miss[0]) + [9, 10] + list(expected_miss[0][:4])
+    standard_hit = CapturingCountingModel()
+    standard_hit._omlx_mtp_decode_enabled = False
+    expected_hit, _ = generate(standard_hit, [hit_prompt], [24])
+
+    class _TracingModel(CapturingCountingModel):
+        def __init__(self):
+            super().__init__()
+            self.traced = []
+
+        def __call__(self, inputs, *args, **kwargs):
+            self.traced.append((tuple(inputs.shape), bool(kwargs.get("return_hidden"))))
+            return super().__call__(inputs, *args, **kwargs)
+
+    miss_model = _TracingModel()
+    dd.attach_drafter(miss_model, PromptLookupDrafter(max_draft=5, min_match=4))
+    miss_out, _ = generate(miss_model, [base_prompt], [24])
+    assert miss_out == expected_miss
+    assert miss_model.traced[1:] and all(
+        shape == (1, 1) and not ret_h for shape, ret_h in miss_model.traced[1:]
+    )
+
+    hit_model = _TracingModel()
+    dd.attach_drafter(hit_model, PromptLookupDrafter(max_draft=5, min_match=4))
+    hit_out, _ = generate(hit_model, [hit_prompt], [24])
+    assert hit_out == expected_hit
+    assert any(shape[1] > 1 and not ret_h for shape, ret_h in hit_model.traced[1:])
+    dd.detach_drafter(hit_model)
+    assert hit_model._omlx_drafter is None
+
+
+def test_prompt_lookup_pending_zero_late_join_handoff_preserves_tokens():
+    """A late-join handoff while a zero-draft token is in-flight transfers
+    _next_tokens cleanly without breaking output parity."""
+    from omlx.speculative import dflash as dd
+    from omlx.speculative.prompt_lookup import PromptLookupDrafter
+
+    base_prompt = [1, 2, 3, 4]
+    standard = CapturingCountingModel()
+    standard._omlx_mtp_decode_enabled = False
+    expected, _ = generate(standard, [base_prompt], [16])
+
+    model = CapturingCountingModel()
+    dd.attach_drafter(model, PromptLookupDrafter(max_draft=5, min_match=5))
+    gen = BatchGenerator(model, stop_tokens=set())
+    try:
+        gen.insert([base_prompt], max_tokens=[16])
+        emitted = []
+        handed_off = False
+        while True:
+            step = gen.next()
+            if isinstance(step, tuple):
+                prompt_resps, gen_resps = step
+                if not prompt_resps and not gen_resps:
+                    break
+            else:
+                gen_resps = step
+                if not gen_resps:
+                    break
+            if not gen_resps:
+                continue
+            emitted.append(gen_resps[0].token)
+            batch = getattr(gen, "_generation_batch", None) or getattr(
+                gen, "active_batch", None
+            )
+            state = getattr(batch, "_omlx_mtp_state", None)
+            if (
+                not handed_off
+                and state is not None
+                and state.pending_zero is not None
+            ):
+                assert bg._handoff_mtp_for_late_join(batch, state) is True
+                assert getattr(batch, "_omlx_mtp_state", None) is None
+                handed_off = True
+        assert handed_off is True
+        assert emitted == expected[0]
+    finally:
+        gen.close()
+
+
+def test_prompt_lookup_model_settings_mutex():
+    from omlx.model_settings import ModelSettings
+
+    assert ModelSettings(prompt_lookup_enabled=True).prompt_lookup_enabled is True
+    for conflict in ("mtp_enabled", "dflash_enabled", "vlm_mtp_enabled"):
+        with pytest.raises(ValueError, match="prompt_lookup_enabled"):
+            ModelSettings(prompt_lookup_enabled=True, **{conflict: True})
+
+
+
 @pytest.mark.parametrize("size,late_join", [(4, False), (2, True)])
 def test_initialization_uses_one_forward_without_cache_extraction(
     size, late_join, monkeypatch
