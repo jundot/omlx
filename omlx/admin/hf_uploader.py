@@ -20,6 +20,8 @@ from datetime import date
 from pathlib import Path
 from typing import Optional
 
+from huggingface_hub.errors import LocalTokenNotFoundError
+
 from ..model_discovery import CLEF_HEAD_WEIGHTS, D3_READOUT_WEIGHTS
 from ..oq import (
     _is_audio_tensor,
@@ -27,6 +29,7 @@ from ..oq import (
     _is_qwen4_exp_ngram_embedding_tensor,
     _is_vision_tensor,
 )
+from ..oqh import format as oqh_format
 from ..patches.minimax_m3_dspark import bundled_dspark_path
 
 logger = logging.getLogger(__name__)
@@ -87,6 +90,7 @@ _DTYPE_LABELS = {
 }
 # MX formats fix their group size, so a config may record only bits and mode.
 _MX_GROUP_SIZES = {"mxfp4": 32, "mxfp8": 32, "nvfp4": 16}
+_TRELLIS_PARTS = (".tq_words", ".tq_rscale", ".tq_isign", ".tq_osign")
 # Row-lookup tables that oMLX can serve from SSD. The card also reports the
 # average without them, because they do not count toward resident memory.
 _LOOKUP_TABLES = {
@@ -157,6 +161,17 @@ def _storage_format(
     return f"{mode.upper()}, group {group}", bits
 
 
+def _trellis_format(
+    module: str, words: dict, tensors: dict
+) -> tuple[str, float, int, int]:
+    isign = tensors[module + ".tq_isign"]["shape"]
+    inputs = isign[-2] * isign[-1] * 32
+    bits = words["shape"][-1] * 32 / inputs
+    weights = math.prod(words["shape"][:-1]) * inputs
+    stored = sum(tensors[module + part]["bytes"] for part in _TRELLIS_PARTS)
+    return f"Trellis {bits:g}-bit, row scale", bits, weights, stored
+
+
 def _card_component(key: str, shard: str, config: dict) -> str:
     if shard == CLEF_HEAD_WEIGHTS:
         return "Joint schema head"
@@ -196,9 +211,13 @@ def _storage_summary(model_path: Path, config: dict) -> tuple[dict, dict]:
         module = key.rsplit(".", 1)[0]
         if key.endswith((".scales", ".biases")) and module + ".weight" in tensors:
             continue
+        if key.endswith(_TRELLIS_PARTS[1:]) and module + ".tq_words" in tensors:
+            continue
         component = _card_component(key, info["shard"], config)
         scales = tensors.get(module + ".scales")
-        if key.endswith(".weight") and scales is not None:
+        if key.endswith(".tq_words"):
+            label, bits, weights, stored = _trellis_format(module, info, tensors)
+        elif key.endswith(".weight") and scales is not None:
             biases = tensors.get(module + ".biases")
             label, bits = _storage_format(
                 {**default, **modules.get(module, {})}, info, scales, biases is not None
@@ -247,7 +266,11 @@ def _generate_model_card(
         draft_b = sum(row[1] for row in draft_formats.values())
 
     has_mtp = "MTP head" in components or draft is not None
-    tags = ["mlx", "oq", "quantized"] + (["mtp"] if has_mtp else [])
+    oqh = config.get(oqh_format.CONFIG_KEY) or {}
+    trellis = oqh.get("version") == oqh_format.TRELLIS_VERSION
+    tags = ["mlx", "oq", "quantized"]
+    tags += [oqh_format.TRELLIS_HUB_TAG] if trellis else []
+    tags += ["mtp"] if has_mtp else []
     lines = ["---", "library_name: mlx", "tags:", *(f"- {tag}" for tag in tags)]
     lines += ["---", "", f"# {model_name}", ""]
     if redownload_notice:
@@ -410,11 +433,12 @@ class HFUploader:
         self._model_dirs = [Path(d) for d in model_dirs]
 
     @staticmethod
-    async def validate_token(token: str) -> dict:
+    async def validate_token(token: str | None) -> dict:
         """Validate a HuggingFace token and return user info.
 
         Args:
-            token: HuggingFace write-access token.
+            token: HuggingFace write-access token, or None to use the
+                stored token.
 
         Returns:
             Dict with 'username' and 'orgs' list.
@@ -427,6 +451,8 @@ class HFUploader:
         try:
             api = HfApi()
             info = await asyncio.to_thread(api.whoami, token=token)
+        except LocalTokenNotFoundError:
+            raise ValueError("No Hugging Face token is configured") from None
         except Exception as e:
             raise ValueError(f"Invalid token: {e}")
 
@@ -541,7 +567,7 @@ class HFUploader:
         self,
         model_path: str,
         repo_id: str,
-        token: str,
+        token: str | None,
         readme_source_path: str = "",
         auto_readme: bool = True,
         redownload_notice: bool = False,
@@ -552,7 +578,7 @@ class HFUploader:
         Args:
             model_path: Local path to the oQ model directory.
             repo_id: Target HuggingFace repository ID (e.g., 'user/model-oQ4').
-            token: HuggingFace write token.
+            token: HuggingFace write token, or None to use the stored token.
             readme_source_path: Optional path to model whose README.md to copy.
             auto_readme: If True and no readme_source_path, generate a basic README.
             private: If True, create a private repository.
@@ -673,7 +699,7 @@ class HFUploader:
     async def _run_upload(
         self,
         task_id: str,
-        token: str,
+        token: str | None,
         readme_source_path: str,
         auto_readme: bool,
         redownload_notice: bool,

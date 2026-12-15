@@ -417,6 +417,8 @@ apps/omlx-mac/Scripts/build.sh release --rebuild-donor
 - [MTPLX](https://github.com/youssofal/mtplx) - Lightning MTP 的验证形态 Metal 内核由 Youssof Altoukhi 的 MTPLX 提供支持，同时也启发了 depth-k 流水线设计
 - [mlx-serve](https://github.com/ddalcu/mlx-serve) - Qwen 的 GDN 与 QSA 内核（其一来自 mlx-serve 对 mlxfast-challenge 的移植）以及 Linux helper 的 expert 内核与 MLX CUDA 补丁改编自 mlx-serve 的 MIT 开源代码
 - [TensorFold](https://github.com/ashhart/TensorFold) - Linux helper 的 MiniMax M3、GLM-5.3、Qwen3.8 Flash-Next 稀疏注意力与 Gated DeltaNet CUDA 内核改编自 TensorFold 的 Apache-2.0 内核
+- [QTIP](https://arxiv.org/abs/2406.11235) - oQh 基于 Albert Tseng、Qingyao Sun、David Hou 和 Christopher De Sa 提出的面向 LLM 的 QTIP trellis 量化
+- [FITQ](https://github.com/Morrowmake/fitq) - oQh 使用 FITQ 的 trellis 编码类型（Morrowmake 的规范，CC BY 4.0），其分块搜索规则与舍入改编自 FITQ 转换器（Apache-2.0），并为 Metal 重写
 - [Splash](https://github.com/incoai/splash) - 验证形态的线性与注意力内核以及 GGUF 分词器加载改编自 Splash 的 Apache-2.0 开源代码，Splash 也可作为外部引擎运行模型
 - [SiliconScope](https://github.com/kennss/SiliconScope) - 菜单栏统计信息的设计和渲染方法参考了 Kennt Kim 的 SiliconScope，这也启发了高能效重渲染门禁机制
 - [m5gpu](https://github.com/beamivalice/m5gpu) - GPU 功率限制使用了 beamivalice 的 m5gpu 所记录的 AGX GPU 功率目标（`SetMaxGPUAbsolutePower` 与 `AbsoluteTarget`，以及用于解除的 `-1000`）

@@ -7,12 +7,13 @@ struct PythonRuntime {
 }
 
 struct AppConfig {
-    struct Saved {
+    struct ServerSettingsSlice {
         let bindAddress: String? = nil
         let port: Int? = nil
+        let tlsEnabled: Bool? = nil
     }
-    static func readSettings(basePath: String) throws -> Saved { Saved() }
-    static func connectableHost(for host: String) -> String { host }
+    static func readSettings(basePath: String) throws -> ServerSettingsSlice { ServerSettingsSlice() }
+    static func connectableHost(for host: String, tlsEnabled: Bool = false) -> String { host }
     static func appSupportURL() -> URL { URL(fileURLWithPath: CommandLine.arguments[1]) }
 }
 

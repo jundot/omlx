@@ -878,7 +878,9 @@ class STTEngine(BaseNonStreamingEngine):
                 if raw_lang is None:
                     raw_lang = language
 
-                raw_segs = getattr(result, "segments", None)
+                raw_segs = getattr(result, "segments", None) or getattr(
+                    result, "sentences", None
+                )
                 segments = [
                     _normalize_segment(s) for s in raw_segs
                 ] if raw_segs else []

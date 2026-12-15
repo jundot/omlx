@@ -3,7 +3,7 @@
 """Lossless one-dispatch Qwen4 hyperconnection input projection.
 
 The Metal arithmetic in this module follows MLX 0.32.4
-(``mlx/backend/metal/kernels/quantized.h``): both the first 320 rows and
+(``mlx/backend/metal/kernels/quantized.h``): both the low-rank rows and
 the final four rows use MLX's ``qmv_fast`` traversal. This preserves both raw
 projection outputs while avoiding the two-dispatch canonical implementation.
 
@@ -39,9 +39,7 @@ logger = logging.getLogger(__name__)
 
 
 _HC_COUNT = 4
-_HIDDEN_SIZE = 2560
-_STREAM_WIDTH = _HC_COUNT * _HIDDEN_SIZE
-_LOW_RANK = 320
+_WIDEST_QMV_BLOCK = 512
 # MLX's qmv traversal is the same for every group size; only the scale/bias
 # pointers move with it (lane / (GS / VPT), then BLOCK / GS per block).
 _GROUP_SIZES = (32, 64)
@@ -169,7 +167,7 @@ _SOURCE = r"""
     constexpr int GROUPS = K / GS;
     constexpr int ROW_BYTES = K * BP / PF;
 
-    if (tg < 40) {
+    if (tg < ROWS / 8) {
         constexpr int PPT = 2;
         constexpr int VPT = PF * PPT;
         constexpr int BLOCK = VPT * 32;
@@ -235,7 +233,7 @@ _SOURCE = r"""
     }
     for (int row = 0; row < 4; ++row) {
         result[row] = simd_sum(result[row]);
-        if (lane == 0) combined[320 + row] = T(result[row]);
+        if (lane == 0) combined[ROWS + row] = T(result[row]);
     }
 """
 
@@ -286,13 +284,15 @@ def compatible_projections(down, injection) -> bool:
     )
     if not all(isinstance(value, mx.array) for value in tensors):
         return False
-    packed_width = _STREAM_WIDTH * down.bits // 32
-    groups = _STREAM_WIDTH // down.group_size
+    rows, packed_width = down.weight.shape
+    width = packed_width * 32 // down.bits
+    groups = width // down.group_size
     return bool(
-        down.weight.shape == (_LOW_RANK, packed_width)
+        rows % 8 == 0
+        and width % _WIDEST_QMV_BLOCK == 0
         and injection.weight.shape == (_HC_COUNT, packed_width)
         and down.weight.dtype == injection.weight.dtype == mx.uint32
-        and down.scales.shape == (_LOW_RANK, groups)
+        and down.scales.shape == (rows, groups)
         and injection.scales.shape == (_HC_COUNT, groups)
         and down.biases.shape == down.scales.shape
         and injection.biases.shape == injection.scales.shape
@@ -313,13 +313,14 @@ def hybrid_projection(
     if not (
         not _RUNTIME_FAILED
         and isinstance(x, mx.array)
-        and x.shape == (1, 1, _STREAM_WIDTH)
         and compatible_projections(down, injection)
+        and x.shape == (1, 1, down.weight.shape[1] * 32 // down.bits)
         and x.dtype == down.scales.dtype
         and mx.default_device() == mx.gpu
         and mx.metal.is_available()
     ):
         return None
+    rows = down.weight.shape[0]
     try:
         return _kernel()(
             inputs=[
@@ -334,12 +335,13 @@ def hybrid_projection(
             template=[
                 ("T", x.dtype),
                 ("BITS", down.bits),
-                ("K", _STREAM_WIDTH),
+                ("K", x.shape[-1]),
                 ("GS", down.group_size),
+                ("ROWS", rows),
             ],
-            grid=(32, 82, 1),
+            grid=(32, 2 * (rows // 8 + 1), 1),
             threadgroup=(32, 2, 1),
-            output_shapes=[(1, 1, _LOW_RANK + _HC_COUNT)],
+            output_shapes=[(1, 1, rows + _HC_COUNT)],
             output_dtypes=[x.dtype],
         )[0]
     except Exception as exc:  # noqa: BLE001 - optional native path

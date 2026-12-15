@@ -1223,7 +1223,7 @@ private struct AdvancedPage: View {
         // server excludes them from profiles) and save on commit. The other
         // rows are profile fields that auto-save after a short pause.
         ListGroup {
-            if showsLLMRows, let engines = vm.model?.externalEngines, !engines.isEmpty {
+            if !vm.isDiffusionModel, let engines = vm.model?.externalEngines, !engines.isEmpty {
                 ExternalEngineRow(vm: vm, client: client, engines: engines)
             }
             // Security-sensitive row — flagged red to match the HTML
@@ -1614,6 +1614,11 @@ private struct PrefillAcceleratorGroup: View {
         guard let device = vm.prefillHelperCandidates.first(where: { $0.nodeId == vm.prefillHelperNodeID }),
               let lending = device.lending else { return nil }
         let name = device.name
+        if device.searching == true {
+            return String(localized: "settings.acceleration.prefill_helper.waits_for_search",
+                          defaultValue: "\(name) is running an oQh search for \(lending.host ?? "another Mac"). It starts helping here when that ends.",
+                          comment: "Warning when the chosen helper runs an oQh search for another Mac and helps once it ends")
+        }
         return String(localized: "settings.acceleration.prefill_helper.takes_over",
                       defaultValue: "\(name) is helping \(lending.host ?? "another Mac") with \(lending.model ?? "another model"). Using it here stops that.",
                       comment: "Warning when the chosen helper Mac already helps another model")
@@ -1908,8 +1913,19 @@ private struct ExternalEngineRow: View {
         if let selected, !selected.compatible, let reason = selected.reason, !reason.isEmpty {
             return reason
         }
-        if usableEngine == nil, let reason = engines.first?.reason, !reason.isEmpty {
-            return reason
+        if usableEngine == nil {
+            let reasons = engines.compactMap { engine in
+                engine.reason.flatMap { $0.isEmpty ? nil : engines.count > 1 ? "\(engine.label): \($0)" : $0 }
+            }
+            if !reasons.isEmpty { return reasons.joined(separator: " ") }
+        }
+        if let selected, let note = selected.note, !note.isEmpty {
+            return note
+        }
+        if (selected?.id ?? engines.first?.id) == "transformers" {
+            return String(localized: "settings.advanced.external_engine.transformers",
+                          defaultValue: "Experimental. Run this model with Hugging Face Transformers on PyTorch instead of MLX. Turn on the engine in Settings → Integrations first.",
+                          comment: "Sublabel for the engine toggle when the Transformers engine is picked or is the only engine")
         }
         if isGGUF {
             return String(localized: "settings.advanced.external_engine.gguf",
@@ -1917,7 +1933,7 @@ private struct ExternalEngineRow: View {
                           comment: "Sublabel for the external engine toggle of a GGUF model")
         }
         return String(localized: "settings.advanced.external_engine.sub",
-                      defaultValue: "Serve this model with another inference engine in its own process instead of oMLX's MLX engines.",
+                      defaultValue: "Serve this model with another inference engine instead of oMLX's MLX engines.",
                       comment: "Sublabel for the external engine toggle")
     }
 
@@ -2287,66 +2303,16 @@ private struct AccelerationSection: View {
                     Popup(
                         selection: vm.bindProfile($vm.dflashDraftModel),
                         width: .controlWide,
-                        options: vm.draftModelOptions()
+                        options: vm.dflashDraftModelOptions()
                     )
                 }
-                Row(label: String(localized: "settings.experimental.dflash.draft_quant.label",
-                                  defaultValue: "Draft Quantization",
-                                  comment: "Row label for the DFlash draft quantization toggle"),
-                    sublabel: String(localized: "settings.experimental.dflash.draft_quant.sub",
-                                     defaultValue: "Enable quantization for the draft model (weight bits & group size).",
-                                     comment: "Sublabel for the DFlash draft quantization toggle")) {
+                Row(label: String(localized: "settings.experimental.dflash.quantized_draft.label",
+                                  defaultValue: "Use a Quantized Draft Model for Faster Decoding",
+                                  comment: "Row label for the DFlash quantized draft model switch"),
+                    sublabel: String(localized: "settings.experimental.dflash.quantized_draft.sub",
+                                     defaultValue: "Loads the draft model as 4-bit. The draft also uses less memory.",
+                                     comment: "Sublabel for the DFlash quantized draft model switch")) {
                     RowSwitch(isOn: vm.bindProfile($vm.dflashDraftQuantEnabled))
-                }
-                if vm.dflashDraftQuantEnabled {
-                    Row(label: String(localized: "settings.experimental.dflash.draft_quant_weight.label",
-                                      defaultValue: "Weight Bits",
-                                      comment: "Row label for the DFlash draft quantization weight bits picker")) {
-                        Popup(
-                            selection: vm.bindProfile($vm.dflashDraftQuantWeightBits),
-                            width: .controlCompact,
-                            options: ModelSettingsScreenVM.dflashDraftQuantWeightBitsOptions
-                        )
-                    }
-                    Row(label: String(localized: "settings.experimental.dflash.draft_quant_group.label",
-                                      defaultValue: "Group Size",
-                                      comment: "Row label for the DFlash draft quantization group size picker")) {
-                        Popup(
-                            selection: vm.bindProfile($vm.dflashDraftQuantGroupSize),
-                            width: .controlCompact,
-                            options: ModelSettingsScreenVM.dflashDraftQuantGroupSizeOptions
-                        )
-                    }
-                }
-                Row(label: String(localized: "settings.experimental.dflash.verify_mode.label",
-                                  defaultValue: "Verify Mode",
-                                  comment: "Row label for the DFlash verifier algorithm picker"),
-                    sublabel: String(localized: "settings.experimental.dflash.verify_mode.sub",
-                                     defaultValue: "Verifier algorithm. \"adaptive\" picks how many drafts to verify each cycle from measured cost and acceptance; \"dflash\" and \"off\" verify the whole block.",
-                                     comment: "Sublabel for the DFlash verify mode picker")) {
-                    Popup(
-                        selection: vm.bindProfile($vm.dflashVerifyMode),
-                        width: .controlMedium,
-                        options: ModelSettingsScreenVM.dflashVerifyModeOptions
-                    )
-                }
-                Row(label: String(localized: "settings.experimental.dflash.window_size.label",
-                                  defaultValue: "Draft Window Size",
-                                  comment: "Row label for the DFlash draft sliding-attention window size field"),
-                    sublabel: String(localized: "settings.experimental.dflash.window_size.sub",
-                                     defaultValue: "Draft model sliding-attention window. Empty = dflash default (2048).",
-                                     comment: "Sublabel for the DFlash draft window size field")) {
-                    TextInput(text: vm.bindProfile($vm.dflashDraftWindowSize),
-                              placeholder: "2048", mono: true, width: .controlCompact)
-                }
-                Row(label: String(localized: "settings.experimental.dflash.block_size.label",
-                                  defaultValue: "Runtime Block Size",
-                                  comment: "Row label for the DFlash runtime block size field"),
-                    sublabel: String(localized: "settings.experimental.dflash.block_size.sub",
-                                     defaultValue: "Maximum draft and verify tokens per cycle. Empty = checkpoint default.",
-                                     comment: "Sublabel for the DFlash runtime block size field")) {
-                    TextInput(text: vm.bindProfile($vm.dflashBlockSize),
-                              placeholder: "checkpoint", mono: true, width: .controlCompact)
                 }
             }
 
@@ -2386,8 +2352,6 @@ private struct AccelerationSection: View {
                 }
             }
 
-            // Family-specific kernels. CED prefill and extended fused decode
-            // are per-model choices outside profiles, so they save on commit.
             if vm.isDeepseekV41 {
                 Row(label: String(localized: "settings.acceleration.ced_prefill.label",
                                   defaultValue: "CED Prefill Acceleration (DeepSeek V4.1)",
@@ -2395,22 +2359,9 @@ private struct AccelerationSection: View {
                     sublabel: String(localized: "settings.acceleration.ced_prefill.sub",
                                      defaultValue: "Improves prefill speed by approximately 74–79% in tested configurations. Uses the model’s Causal Encoder–Decoder architecture to reduce decoder prefill computation.",
                                      comment: "Sublabel for the DeepSeek V4.1 CED prefill toggle"),
-                    isLast: !vm.isQwen4Exp && !vm.showsA8Prefill) {
+                    isLast: !vm.showsA8Prefill) {
                     RowSwitch(isOn: vm.bind($vm.deepseekV41CedPrefillEnabled, save: {
                         Task { await vm.save(.deepseekV41CedPrefill, client: client) }
-                    }))
-                }
-            }
-            if vm.isQwen4Exp {
-                Row(label: String(localized: "settings.acceleration.qwen4_wide_decode.label",
-                                  defaultValue: "Qwen4 Extended Fused Decode",
-                                  comment: "Row label for the Qwen4 extended fused decode toggle"),
-                    sublabel: String(localized: "settings.acceleration.qwen4_wide_decode.sub",
-                                     defaultValue: "Speeds up decode on Qwen4 oQ8e and other GDN layouts, such as some older oQ downloads and community models (up to 1.5 GiB more memory). No effect on current oQ2.5e to oQ6e or fp16 builds, and little effect with Lightning MTP on.",
-                                     comment: "Sublabel for the Qwen4 extended fused decode toggle"),
-                    isLast: !vm.showsA8Prefill) {
-                    RowSwitch(isOn: vm.bind($vm.qwen4GdnDecodeWideProj, save: {
-                        Task { await vm.save(.qwen4GdnDecodeWideProj, client: client) }
                     }))
                 }
             }
@@ -2447,7 +2398,7 @@ private struct AccelerationSection: View {
     }
 
     private var hasFamilyRows: Bool {
-        vm.isDeepseekV41 || vm.isQwen4Exp || vm.showsA8Prefill
+        vm.isDeepseekV41 || vm.showsA8Prefill
     }
 
     private var a8PrefillSublabel: String {
@@ -2600,6 +2551,13 @@ private struct ExperimentalSection: View {
                                     isOn: $vm.aneTuningAllowCPUSharedResource
                                 )
                                 .disabled(!vm.aneTuningAllowCPU)
+                                Toggle(
+                                    String(localized: "settings.experimental.qwen_ane.tuner.allow_causal_pipeline",
+                                           defaultValue: "Allow causal 2-chunk pipeline",
+                                           comment: "ANE tuner override: allow causal 2-chunk ANE/GPU staggered pipelining"),
+                                    isOn: $vm.aneTuningAllowCausalPipeline
+                                )
+                                .disabled(!vm.aneTuningAllowANEGDN)
                             }
                             .menuStyle(.borderlessButton)
                             .fixedSize()
@@ -2701,7 +2659,8 @@ private struct ExperimentalSection: View {
                                          comment: "Sublabel explaining the Qwen MLP ANE workload fraction")) {
                         TextInput(text: vm.bindProfile($vm.qwen35AnePrefillFraction),
                                   placeholder: "0.53", mono: true,
-                                  isNumeric: true, range: 0.05...0.90,
+                                  isNumeric: true,
+                                  range: vm.qwen35AnePrefillCausalPipeline ? 0.05...1.0 : 0.05...0.90,
                                   step: 0.005, width: .controlCompact)
                     }
                     Row(label: String(localized: "settings.experimental.qwen_ane.mlp_layers.label",
@@ -2722,6 +2681,40 @@ private struct ExperimentalSection: View {
                                          defaultValue: "Pin one resident procedure bank to each physical ANE. Recommended on M3 Ultra.",
                                          comment: "Sublabel describing dual-ANE Qwen prefill")) {
                         RowSwitch(isOn: vm.bindProfile($vm.qwen35AnePrefillDualAne))
+                            .disabled(vm.qwen35AnePrefillCausalPipeline)
+                    }
+                    Row(label: String(localized: "settings.experimental.qwen_ane.causal_pipeline.label",
+                                      defaultValue: "Causal 2-Chunk Pipeline",
+                                      comment: "Row label for causal 2-chunk staggered ANE/GPU prefill pipelining"),
+                        sublabel: String(localized: "settings.experimental.qwen_ane.causal_pipeline.sub",
+                                         defaultValue: "Stagger two adjacent prompt blocks across both ANEs and GPU (requires dual ANE + GDN; mutually exclusive with CPU sharing). Allows MLP on ANE up to 1.0.",
+                                         comment: "Sublabel describing causal 2-chunk ANE/GPU prefill pipelining")) {
+                        RowSwitch(isOn: Binding(
+                            get: { vm.qwen35AnePrefillCausalPipeline },
+                            set: { enabled in
+                                vm.qwen35AnePrefillCausalPipeline = enabled
+                                if enabled {
+                                    vm.qwen35AnePrefillDualAne = true
+                                    vm.qwen35AnePrefillGdn = true
+                                    vm.qwen35AnePrefillCpuEnabled = false
+                                    vm.qwen35AnePrefillFusedDown = false
+                                } else {
+                                    vm.qwen35AnePrefillAttnQGate = false
+                                    vm.qwen35AnePrefillAttnMlpFraction = nil
+                                }
+                                vm.refreshProfileDirty()
+                            }
+                        ))
+                    }
+                    if vm.qwen35AnePrefillCausalPipeline {
+                        Row(label: String(localized: "settings.experimental.qwen_ane.attn_q_gate.label",
+                                          defaultValue: "Offload Attention Q-Gate to ANE",
+                                          comment: "Row label for offloading Full-Attention q_proj gate to ANE in causal pipeline mode"),
+                            sublabel: String(localized: "settings.experimental.qwen_ane.attn_q_gate.sub",
+                                             defaultValue: "Overlap Full-Attention q_proj gate projections on ANE during causal 2-chunk prefill.",
+                                             comment: "Sublabel explaining Full-Attention q_proj gate ANE offload")) {
+                            RowSwitch(isOn: vm.bindProfile($vm.qwen35AnePrefillAttnQGate))
+                        }
                     }
                     Row(label: String(localized: "settings.experimental.qwen_ane.cpu.label",
                                       defaultValue: "Share MLP Work with CPU",
@@ -2730,6 +2723,7 @@ private struct ExperimentalSection: View {
                                          defaultValue: "Requires a separate q4 checkpoint clone whose floating tensors are FP16. Retune the ANE MLP share when enabled.",
                                          comment: "Constraint and tuning guidance for Qwen CPU prefill sharing")) {
                         RowSwitch(isOn: vm.bindProfile($vm.qwen35AnePrefillCpuEnabled))
+                            .disabled(vm.qwen35AnePrefillCausalPipeline)
                     }
                     if vm.qwen35AnePrefillCpuEnabled {
                         Row(label: String(localized: "settings.experimental.qwen_ane.cpu_fraction.label",
@@ -2792,6 +2786,7 @@ private struct ExperimentalSection: View {
                                          defaultValue: "Also split eligible GDN z+qkv input projections across ANE and GPU.",
                                          comment: "Sublabel describing Qwen GDN ANE acceleration")) {
                         RowSwitch(isOn: vm.bindProfile($vm.qwen35AnePrefillGdn))
+                            .disabled(vm.qwen35AnePrefillCausalPipeline)
                     }
                     if vm.qwen35AnePrefillGdn {
                         Row(label: String(localized: "settings.experimental.qwen_ane.gdn_fraction.label",
@@ -2936,10 +2931,15 @@ private struct ExperimentalSection: View {
         }
         let mlp = Int(((recommendation.mlpFraction ?? 0) * 100).rounded())
         var parts = [
-            recommendation.fusedDown == true
-                ? "Fused MLP per ANE \(mlp)%"
-                : "MLP ANE \(mlp)%"
+            recommendation.causalPipeline == true
+                ? "Causal 2-chunk · MLP ANE \(mlp)%"
+                : (recommendation.fusedDown == true
+                    ? "Fused MLP per ANE \(mlp)%"
+                    : "MLP ANE \(mlp)%")
         ]
+        if recommendation.causalPipeline == true && recommendation.attnQGate == true {
+            parts.append("q_gate on")
+        }
         if recommendation.gdnEnabled {
             let gdn = Int(((recommendation.gdnFraction ?? 0) * 100).rounded())
             parts.append("GDN ANE \(gdn)%")

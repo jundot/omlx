@@ -717,6 +717,25 @@ class BatchedEngine(BaseEngine):
                             "qwen35_ane_prefill_cpu_shared_resource",
                             True,
                         ),
+                        causal_pipeline=bool(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_causal_pipeline",
+                                False,
+                            )
+                        ),
+                        attn_mlp_fraction=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_attn_mlp_fraction",
+                            None,
+                        ),
+                        attn_q_gate=bool(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_attn_q_gate",
+                                False,
+                            )
+                        ),
                     )
 
                 ane_count = await loop.run_in_executor(
@@ -801,6 +820,10 @@ class BatchedEngine(BaseEngine):
             configure_qwen35_ane_prefill_scheduler(
                 scheduler,
                 ane_prefill_sequence_length,
+                causal_pipeline=getattr(
+                    self._model, "_omlx_ane_causal_pipeline_config", None
+                )
+                is not None,
             )
         if self._model_settings is not None:
             tq_enabled = getattr(self._model_settings, "turboquant_kv_enabled", False)
@@ -1197,6 +1220,7 @@ class BatchedEngine(BaseEngine):
             logits_observer=kwargs.get("logits_observer"),
             logprobs=bool(kwargs.get("logprobs", False)),
             top_logprobs=kwargs.get("top_logprobs"),
+            logit_bias=kwargs.get("logit_bias"),
         )
 
         # SpecPrefill: forward per-request overrides to the engine, mirroring
@@ -1210,6 +1234,7 @@ class BatchedEngine(BaseEngine):
             request_id=kwargs.pop("_request_id", None),
             tools=tools,
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
+            bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             **specprefill_kwargs,
         )
@@ -1287,6 +1312,7 @@ class BatchedEngine(BaseEngine):
             logits_observer=kwargs.get("logits_observer"),
             logprobs=bool(kwargs.get("logprobs", False)),
             top_logprobs=kwargs.get("top_logprobs"),
+            logit_bias=kwargs.get("logit_bias"),
         )
 
         # SpecPrefill: pass per-request overrides to engine
@@ -1300,6 +1326,7 @@ class BatchedEngine(BaseEngine):
             request_id=kwargs.pop("_request_id", None),
             tools=tools,
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
+            bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             benchmark_trace=bool(kwargs.get("benchmark_trace", False)),
             benchmark_ane_sequence_length=int(

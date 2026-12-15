@@ -376,6 +376,8 @@ _NUMERICS_REVISIONS = {
     "mlx_vlm.models.muse_glimmer.vision": "glimmer-position-xy-1",
     # Hy4 Flash blocks stored after a restore before #5534 hold wrong ranges.
     "omlx.patches.hy_v4.flash": "hy4-flash-ranges-1",
+    "mlx_lm.models.llama4": "chunked-kv-blocks-1",
+    "mlx_vlm.models.llama4.language": "chunked-kv-blocks-1",
 }
 
 
@@ -4440,6 +4442,8 @@ class PagedSSDCacheManager(CacheManager):
 
             # Update access time
             self._index.touch(block_hash)
+            with contextlib.suppress(OSError):
+                os.utime(file_path, None)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
 
@@ -4648,6 +4652,8 @@ class PagedSSDCacheManager(CacheManager):
 
             # Update access time
             self._index.touch(block_hash)
+            with contextlib.suppress(OSError):
+                os.utime(file_path, None)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
 
@@ -5690,7 +5696,7 @@ class PagedSSDCacheManager(CacheManager):
         # Flush hot cache entries to SSD before shutdown.
         # Dirty blocks wait for queue space first; sustained saturation falls
         # back to an inline write on this thread.
-        if self._hot_cache_enabled:
+        if self._hot_cache_enabled and not self._hot_cache_only:
             with self._hot_cache_lock:
                 entries_to_flush = list(self._hot_cache.items())
             flushed = 0

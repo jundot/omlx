@@ -187,7 +187,7 @@ _MINIMAX_TOOL_CALL_START = "]<]minimax[>[<tool_call>"
 _MINIMAX_TOOL_CALL_END = "]<]minimax[>[</tool_call>"
 _DEEPSEEK_V4_TOOL_CALL_START = "<｜DSML｜tool_calls>"
 _DEEPSEEK_V4_TOOL_CALL_END = "</｜DSML｜tool_calls>"
-_BAILING_HYBRID_MODEL_TYPE = "bailing_hybrid"
+_BAILING_MODEL_TYPES = frozenset({"bailing_hybrid", "bailing_moe_v3_vl"})
 _BAILING_ROLE_MARKERS = ("<role>", "</role>")
 
 
@@ -821,6 +821,8 @@ class MiniMaxM3OutputParserSession:
             visible_text=visible_text,
             tool_calls=tool_calls,
             finish_reason="tool_calls" if tool_calls else None,
+            tool_call_failed=not tool_calls
+            and _MINIMAX_TOOL_CALL_START in self._raw_text,
         )
 
 
@@ -1440,7 +1442,7 @@ def detect_output_parser(
     session_model_path = model_path or model_name
 
     model_type = model_config.get("model_type") if model_config else None
-    if model_type == _BAILING_HYBRID_MODEL_TYPE:
+    if model_type in _BAILING_MODEL_TYPES:
         marker_token_ids = {
             token_id
             for marker in _BAILING_ROLE_MARKERS

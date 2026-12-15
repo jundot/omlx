@@ -47,7 +47,8 @@
     },
     "huggingface": {
         "endpoint": "https://hf-mirror.com",
-        "hf_cache_enabled": true
+        "hf_cache_enabled": true,
+        "token_set": true
     },
     "modelscope": {
         "endpoint": ""

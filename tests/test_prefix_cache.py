@@ -30,6 +30,7 @@ try:
     from mlx_lm.models.cache import (
         ArraysCache,
         CacheList,
+        ChunkedKVCache,
         KVCache,
         RotatingKVCache,
     )
@@ -1128,6 +1129,50 @@ class TestBlockAwarePrefixCacheWithSSD:
         assert restored_state[1].tolist() == values.tolist()
         assert restored_state[2].tolist() == index_keys.tolist()
         assert restored_state[3].tolist() == positions[:, 0, :].tolist()
+
+    def test_llama4_chunked_kv_blocks_round_trip(self, tmp_path):
+        cache, _, ssd = TestBlockAwarePrefixCache._make_ssd_prefix_cache(tmp_path)
+        live = ChunkedKVCache(8)
+        keys = mx.arange(1 * 2 * 28 * 4, dtype=mx.float32).reshape(1, 2, 28, 4)
+        live.update_and_fetch(keys[..., :20, :], keys[..., :20, :] + 1_000)
+        live.maybe_trim_front()
+        live.update_and_fetch(keys[..., 20:, :], keys[..., 20:, :] + 1_000)
+        handler = CacheTypeRegistry.get_handler_by_class_name("ChunkedKVCache")
+        cache_data = [
+            {
+                "state": handler.serialize_state(live),
+                "cache_type": "ChunkedKVCache",
+                "class_name": "ChunkedKVCache",
+                "meta_state": handler.serialize_meta_state(live),
+            }
+        ]
+
+        try:
+            block_table = cache.store_cache("req-chunked", list(range(28)), cache_data)
+            assert block_table.num_tokens == 28
+
+            def restore(num_blocks):
+                return cache.reconstruct_cache(
+                    BlockTable(
+                        request_id=f"req-chunked-{num_blocks}",
+                        block_ids=block_table.block_ids[:num_blocks],
+                        num_tokens=4 * num_blocks,
+                    )
+                )
+
+            for num_blocks in (7, 5):
+                restored = restore(num_blocks)[0]
+                assert (restored.offset, restored.start_position) == (
+                    4 * num_blocks,
+                    12,
+                )
+                restored_keys, restored_values = restored.keys_and_values()
+                rows = slice(12, 4 * num_blocks)
+                assert restored_keys.tolist() == keys[..., rows, :].tolist()
+                assert restored_values.tolist() == (keys + 1_000)[..., rows, :].tolist()
+            assert restore(4) is None
+        finally:
+            ssd.close()
 
 
 class TestPrefixIndexOperations:

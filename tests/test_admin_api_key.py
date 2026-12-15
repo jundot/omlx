@@ -2,6 +2,7 @@
 """Tests for admin API key management (validation, setup, login, settings update)."""
 
 import asyncio
+import importlib.metadata
 from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ class TestListModelsSettings:
             "models": [
                 {
                     "id": "test-model",
+                    "model_path": "/models/test-model",
                     "loaded": True,
                     "estimated_size": 1000,
                     "pinned": False,
@@ -223,7 +225,9 @@ class TestListModelsSettings:
         mock_global_settings = SimpleNamespace(
             base_path=tmp_path,
             model=SimpleNamespace(get_model_dirs=lambda base_path: [model_root]),
-            integrations=SimpleNamespace(splash_path=None),
+            integrations=SimpleNamespace(
+                splash_path=None, transformers_engine_enabled=False
+            ),
         )
 
         with (
@@ -632,7 +636,11 @@ def _mock_global_settings(api_key=None):
 
 def _loopback_http_request():
     """Create the request state accepted by the loopback-only setup endpoint."""
-    return SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
+    return SimpleNamespace(
+        client=SimpleNamespace(host="127.0.0.1"),
+        url=SimpleNamespace(hostname="127.0.0.1"),
+        headers={},
+    )
 
 
 def _patch_getter(mock_settings):
@@ -1021,6 +1029,20 @@ class TestStatsSecurity:
         mock_resolve.assert_not_called()
         call_args = mock_metrics.get_snapshot.call_args
         assert call_args.kwargs["model_id"] == ""
+
+    def test_engine_info_reads_package_metadata_once(self):
+        admin_routes._get_engine_info.cache_clear()
+        try:
+            with patch(
+                "importlib.metadata.distribution",
+                side_effect=importlib.metadata.PackageNotFoundError,
+            ) as distribution:
+                admin_routes._get_engine_info()
+                admin_routes._get_engine_info()
+        finally:
+            admin_routes._get_engine_info.cache_clear()
+
+        assert distribution.call_count == 5
 
 
 class TestRuntimeCacheObservability:

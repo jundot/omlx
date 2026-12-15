@@ -248,6 +248,19 @@ def this_host() -> dict | None:
     return {"node_id": identity.node_id, "name": identity.friendly_name}
 
 
+def release_helper(node_id: str) -> None:
+    """Best effort: *node_id* drops its record that this Mac uses it as its
+    helper. Only a check over SSH writes that record, so only SSH clears it."""
+    host = this_host()
+    if host is None or transport_for(node_id) is not default_launcher:
+        return
+    try:
+        target = default_launcher.resolve_target(node_id)
+        default_launcher.release_host(target, host["node_id"])
+    except (default_launcher.LaunchError, OSError, subprocess.SubprocessError) as error:
+        logger.info("Prefill helper %s keeps its host record: %s", node_id, error)
+
+
 def _reach(
     launcher: Any,
     node_id: str,
@@ -270,6 +283,9 @@ def _reach(
     problem = launcher.incompatible(info, adapter, target.name, oqh)
     if problem is not None:
         raise _PermanentError(problem)
+    if agent.searching(info):
+        host = info["lending"]["host"]
+        raise UnreachableError(f"busy with an oQh search for {host}")
     update = agent.outdated(info) if "contracts" in info else None
     if update:
         logger.warning("Prefill helper on %s is outdated. %s", target.name, update)

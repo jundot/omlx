@@ -83,7 +83,7 @@ float32 with the per-expert gate and up scales.
 
 Supported: ``transpose=True``, rhs-indices only, ``x`` of shape
 ``[M, 1, K]`` with a flat sorted ``uint32`` index of length ``M``, bf16/fp16
-activations, N a multiple of 32, affine 4/8-bit with group 32/64/128
+activations, N a multiple of 32, affine 4/5/6/8-bit with group 32/64/128
 (scales and biases in the activation dtype), MXFP4 and MXFP8 (group 32) and
 NVFP4 (group 16, no global scale); the epilogue additionally needs
 ``2 * n % 64 == 0``, the row map a uint32 ``[M]`` map and fewer than 2**32
@@ -557,7 +557,7 @@ struct TileLoader {
       const device uint32_t* ptr = src + kb * (G::kBK * kBits / 32);
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < kWords; i++) {
-        if constexpr (kBits == 3 || kBits == 5) {
+        if constexpr (kBits == 3 || kBits == 5 || kBits == 6) {
           if (col + (i * 32) / kBits < k_valid) {
             raw[i] = ptr[i];
           }
@@ -591,7 +591,7 @@ struct TileLoader {
           dst[i] = Q::dq(p[i / kGV], code & kMask);
         }
       }
-    } else if constexpr (kBits == 3 || kBits == 5) {
+    } else if constexpr (kBits == 3 || kBits == 5 || kBits == 6) {
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < kVPT; ++i) {
         if (col + i < k_valid) {
@@ -1192,7 +1192,9 @@ _FP_SOURCE = _mm_source(*_FP_MM_Q, mapped=False)
 _AFFINE_MAP_SOURCE = _mm_source(*_AFFINE_MM_Q, mapped=True)
 _FP_MAP_SOURCE = _mm_source(*_FP_MM_Q, mapped=True)
 
-_FP8_SOURCE = _mm_source("using Q = omlx_gqmm::Fp8Q<GS>;", "Q q{scales};", False)
+_FP8_MM_Q = ("using Q = omlx_gqmm::Fp8Q<GS>;", "Q q{scales};")
+_FP8_SOURCE = _mm_source(*_FP8_MM_Q, mapped=False)
+_FP8_MAP_SOURCE = _mm_source(*_FP8_MM_Q, mapped=True)
 
 _ROW_SOURCE = _mm_source(
     "using Q = omlx_gqmm::RowQ<T, GS, BITS>;", "Q q{scales, params[1] / GS};", False
@@ -1354,8 +1356,10 @@ _AFFINE_Q = (
 _FP_Q = ("using Q = omlx_gqmm::Fp4Q<GS>;", "Q q{scales};")
 _AFFINE_ACT_SOURCE = _act_source(*_AFFINE_Q, mapped=False)
 _FP_ACT_SOURCE = _act_source(*_FP_Q, mapped=False)
+_FP8_ACT_SOURCE = _act_source(*_FP8_MM_Q, mapped=False)
 _AFFINE_ACT_MAP_SOURCE = _act_source(*_AFFINE_Q, mapped=True)
 _FP_ACT_MAP_SOURCE = _act_source(*_FP_Q, mapped=True)
+_FP8_ACT_MAP_SOURCE = _act_source(*_FP8_MM_Q, mapped=True)
 _FP_OAI_SOURCE = _act_source(*_FP_Q, mapped=False, oai=True)
 _FP_OAI_MAP_SOURCE = _act_source(*_FP_Q, mapped=True, oai=True)
 _AFFINE_INK_SOURCE = _act_source(*_AFFINE_Q, mapped=False, ink=True)
@@ -1464,12 +1468,14 @@ def _get_act_kernel(kind: str):
         source = {
             "affine_act": _AFFINE_ACT_SOURCE,
             "fp_act": _FP_ACT_SOURCE,
+            "fp8_act": _FP8_ACT_SOURCE,
             "fp_oai": _FP_OAI_SOURCE,
             "affine_ink": _AFFINE_INK_SOURCE,
             "fp_ink": _FP_INK_SOURCE,
             "affine_act_map": _AFFINE_ACT_MAP_SOURCE,
             "affine_split_act_map": _AFFINE_SPLIT_ACT,
             "fp_act_map": _FP_ACT_MAP_SOURCE,
+            "fp8_act_map": _FP8_ACT_MAP_SOURCE,
             "fp_oai_map": _FP_OAI_MAP_SOURCE,
             "affine_ink_map": _AFFINE_INK_MAP_SOURCE,
             "fp_ink_map": _FP_INK_MAP_SOURCE,
@@ -1478,6 +1484,7 @@ def _get_act_kernel(kind: str):
             "affine_act": "omlx_gqmm_affine_swiglu",
             "affine_split_act": "omlx_gqmm_affine_split_swiglu",
             "fp_act": "omlx_gqmm_mxfp4_swiglu",
+            "fp8_act": "omlx_gqmm_mxfp8_swiglu",
             "fp_oai": "omlx_gqmm_fp4_swiglu_oai",
             "affine_ink": "omlx_gqmm_affine_inkling_swiglu",
             "fp_ink": "omlx_gqmm_fp4_inkling_swiglu",
@@ -1534,6 +1541,7 @@ def _get_kernel(kind: str):
                 "fp": ("omlx_gqmm_mxfp4_v2", _FP_SOURCE),
                 "fp_map": ("omlx_gqmm_mxfp4_v2_map", _FP_MAP_SOURCE),
                 "fp8": ("omlx_gqmm_mxfp8", _FP8_SOURCE),
+                "fp8_map": ("omlx_gqmm_mxfp8_map", _FP8_MAP_SOURCE),
                 "row": ("omlx_gqmm_oqh_row", _ROW_SOURCE),
             }[kind]
             kernel = mx.fast.metal_kernel(
@@ -1622,7 +1630,7 @@ def supports(
     if E == 0 or E > _MAX_EXPERTS or N == 0 or N % 32 or K % 32:
         return False
     if mode == "affine":
-        if bits not in (4, 5, 8) and not (allow_low_bit_affine and bits in (2, 3)):
+        if bits not in (4, 5, 6, 8) and not (allow_low_bit_affine and bits in (2, 3)):
             return False
         if group_size not in (32, 64, 128):
             return False
@@ -1677,7 +1685,7 @@ def _launch(
 ):
     scan = _get_kernel("scan")
     kind = {"affine": "affine", "mxfp8": "fp8", "oqh": "row"}.get(mode, "fp")
-    if row_map is not None and not epi and kind not in ("affine", "fp"):
+    if row_map is not None and not epi and kind not in ("affine", "fp", "fp8"):
         return None
     if epi:
         if mode == "affine" and up is not None:
@@ -2215,7 +2223,7 @@ def sorted_gather_qmm_swiglu(
     not verified; the caller then
     keeps the unfused path (materialising ``x[row_map]``).
     """
-    if mode == "mxfp8" or not supports(
+    if not supports(
         x, w, scales, biases, indices, group_size, bits, mode, row_map
     ):
         return None

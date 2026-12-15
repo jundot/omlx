@@ -38,7 +38,7 @@ from omlx.exceptions import (
     RequestAbortedError,
 )
 from omlx.output_collector import RequestOutputCollector
-from omlx.request import Request, RequestOutput, SamplingParams
+from omlx.request import Request, RequestOutput, RequestStatus, SamplingParams
 from omlx.scheduler import SchedulerConfig, SchedulerOutput
 
 
@@ -1317,6 +1317,32 @@ class TestEngineCoreAbortAllRequests:
                 assert output is not None
                 assert output.new_text.count("[Error:") == 1
                 assert collector.get_nowait() is None
+            finally:
+                await engine.stop()
+                engine.close()
+
+    @pytest.mark.asyncio
+    async def test_abort_all_requests_keeps_request_that_finished_generating(
+        self, mock_model, mock_tokenizer
+    ):
+        with patch("omlx.engine_core.get_registry") as mock_registry:
+            mock_registry.return_value.acquire.return_value = True
+
+            engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+
+            try:
+                await engine.start()
+                engine.scheduler.has_requests = lambda: False
+                done_id = await engine.add_request(prompt="Hello")
+                live_id = await engine.add_request(prompt="World")
+                engine.scheduler.requests[done_id].set_finished(
+                    RequestStatus.FINISHED_LENGTH_CAPPED
+                )
+
+                assert await engine.abort_all_requests() == 1
+                assert engine._output_collectors[done_id].get_nowait() is None
+                output = engine._output_collectors[live_id].get_nowait()
+                assert output.finish_reason == "error"
             finally:
                 await engine.stop()
                 engine.close()

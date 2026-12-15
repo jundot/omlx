@@ -12,8 +12,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import mlx.core as mx
 import pytest
+from huggingface_hub.errors import LocalTokenNotFoundError
 
 from omlx._version import __version__
+from omlx.admin import routes as admin_routes
 from omlx.admin.hf_uploader import (
     HFUploader,
     UploadStatus,
@@ -23,6 +25,7 @@ from omlx.admin.hf_uploader import (
     _has_meaningful_readme,
     _is_oq_model,
 )
+from omlx.admin.routes import HFValidateTokenRequest
 
 
 def _write_safetensors_stub(path: Path, size: int) -> None:
@@ -232,6 +235,39 @@ class TestGenerateModelCard:
         assert (
             "The effective average is 16.000 bits/weight excluding the N-gram "
             "embedding table, or"
+        ) in card
+
+    def test_trellis_linears_report_logical_weights_and_tag(self, tmp_path):
+        path = "language_model.model.layers.0.mlp.switch_mlp.down_proj"
+        tensors = {
+            f"{path}.tq_words": ("U32", [2, 256, 10], 20480),
+            f"{path}.tq_rscale": ("F32", [2, 256], 2048),
+            f"{path}.tq_isign": ("U32", [2, 1, 4], 32),
+            f"{path}.tq_osign": ("U32", [2, 2, 4], 64),
+        }
+        header, offset = {}, 0
+        for key, (dtype, shape, size) in tensors.items():
+            header[key] = {
+                "dtype": dtype,
+                "shape": shape,
+                "data_offsets": [offset, offset + size],
+            }
+            offset += size
+        encoded = json.dumps(header).encode()
+        encoded += b" " * (-len(encoded) % 8)
+        (tmp_path / "model.safetensors").write_bytes(
+            struct.pack("<Q", len(encoded)) + encoded + bytes(offset)
+        )
+        config = {"omlx_oqh": {"version": 2, "tensors": {path: {"code": "t2p5"}}}}
+
+        card = _generate_model_card("Qwen-oQ2h", tmp_path, config)
+
+        assert "- oqh-trellis" in card.split("---")[1].splitlines()
+        assert (
+            "| Trellis 2.5-bit, row scale | 0.000B | 100.000% | 0.000 GiB | 2.76 |"
+        ) in card
+        assert (
+            "| **Total** | **0.000B** | **100%** | **0.000 GiB** | **2.762** |"
         ) in card
 
     def test_v41_fp8_engram_tables_keep_source_storage(self, tmp_path):
@@ -485,6 +521,27 @@ class TestHFUploaderValidateToken:
             MockApi.return_value.whoami.side_effect = Exception("Unauthorized")
             with pytest.raises(ValueError, match="Invalid token"):
                 await HFUploader.validate_token("bad_token")
+
+
+class TestHFUploaderStoredToken:
+    @pytest.mark.asyncio
+    async def test_blank_request_token_reaches_hub_as_none(self, monkeypatch):
+        monkeypatch.setattr(admin_routes, "_hf_uploader", HFUploader(model_dirs=[]))
+        mock_info = {"name": "u", "orgs": [], "auth": {"accessToken": {"role": "write"}}}
+        with patch("huggingface_hub.HfApi") as mock_api:
+            mock_api.return_value.whoami.return_value = mock_info
+            result = await admin_routes.validate_upload_token(
+                HFValidateTokenRequest(), is_admin=True
+            )
+        mock_api.return_value.whoami.assert_called_once_with(token=None)
+        assert result["username"] == "u"
+
+    @pytest.mark.asyncio
+    async def test_validate_without_any_credential(self):
+        with patch("huggingface_hub.HfApi") as mock_api:
+            mock_api.return_value.whoami.side_effect = LocalTokenNotFoundError("none")
+            with pytest.raises(ValueError, match="No Hugging Face token is configured"):
+                await HFUploader.validate_token(None)
 
 
 class TestHFUploaderTaskLifecycle:

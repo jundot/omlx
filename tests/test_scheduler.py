@@ -35,6 +35,7 @@ import omlx.scheduler as scheduler_module
 from omlx.adapter import output_parser as output_parser_module
 from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
+from omlx.cache.paged_cache import PagedCacheManager
 from omlx.cache.stats import PrefixCacheStats
 from omlx.exceptions import InvalidRequestError
 from omlx.models.vlm import VLMModelAdapter
@@ -49,6 +50,7 @@ from omlx.scheduler import (
     SchedulerOutput,
     SchedulingPolicy,
     _BoundarySnapshotProvider,
+    _CacheKeys,
     _PrefillState,
     _PreflightRejection,
     _StoreCacheGate,
@@ -959,6 +961,12 @@ class TestSchedulerAddRequest:
             scheduler_module._InflightStoreInfo(tokens=list(range(9000)))
         )
 
+        bypass = Request("bypass", prompt, SamplingParams(), bypass_prefix_cache=True)
+        scheduler.add_request(bypass)
+        assert not scheduler._should_defer_for_cache_freshness(bypass)
+        scheduler._prepare_prefix_cache_for_request(bypass)
+        assert not scheduler._abort_keeps_cache(bypass)
+
         request = Request(
             request_id="req-next",
             prompt=prompt,
@@ -1501,7 +1509,7 @@ class TestSchedulerAddRequest:
         scheduler.block_aware_cache = MagicMock()
         scheduler.block_aware_cache.store_cache.return_value = None
         scheduler.paged_cache_manager = MagicMock()
-        scheduler.paged_cache_manager.get_block_table.return_value = None
+        scheduler.paged_cache_manager.detach_block_table.return_value = None
 
         with patch("omlx.scheduler._safe_sync_stream"):
             scheduler._async_store_cache_worker(
@@ -1537,7 +1545,7 @@ class TestSchedulerAddRequest:
         scheduler.block_aware_cache.store_cache.side_effect = OSError("disk full")
         scheduler.paged_cache_manager = MagicMock()
         table = SimpleNamespace(block_ids=[3, 4])
-        scheduler.paged_cache_manager.get_block_table.return_value = table
+        scheduler.paged_cache_manager.detach_block_table.return_value = table
 
         with patch("omlx.scheduler._safe_sync_stream"), pytest.raises(
             OSError, match="disk full"
@@ -1553,6 +1561,26 @@ class TestSchedulerAddRequest:
             "req-store"
         )
 
+    def test_async_store_cache_worker_drops_paged_block_table(
+        self, mock_model, mock_tokenizer
+    ):
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        paged = PagedCacheManager(
+            block_size=4, max_blocks=10, model_name="test-model", initial_blocks=10
+        )
+        scheduler.paged_cache_manager = paged
+        scheduler.block_aware_cache = MagicMock()
+        scheduler.block_aware_cache.store_cache.side_effect = (
+            lambda request_id, *args, **kwargs: paged.create_block_table(request_id)
+        )
+
+        with patch("omlx.scheduler._safe_sync_stream"):
+            scheduler._async_store_cache_worker(
+                "req-store", [1, 2], [], None, None, None, None, None
+            )
+
+        assert paged.request_tables == {}
+
     def test_async_store_cache_worker_forwards_tail_terminal_flag(
         self, mock_model, mock_tokenizer
     ):
@@ -1561,7 +1589,7 @@ class TestSchedulerAddRequest:
         scheduler.block_aware_cache = MagicMock()
         scheduler.block_aware_cache.store_cache.return_value = None
         scheduler.paged_cache_manager = MagicMock()
-        scheduler.paged_cache_manager.get_block_table.return_value = None
+        scheduler.paged_cache_manager.detach_block_table.return_value = None
         provider = scheduler_module._BoundarySnapshotProvider(
             None, "req-store", [], {}, tail_terminal_token_count=4
         )
@@ -3499,7 +3527,7 @@ class TestSchedulerBoundarySnapshots:
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
         scheduler.block_aware_cache = MagicMock()
         scheduler.paged_cache_manager = MagicMock()
-        block_table = scheduler.paged_cache_manager.get_block_table.return_value
+        block_table = scheduler.paged_cache_manager.detach_block_table.return_value
         block_table.block_ids = [7, 8]
         scheduler._boundary_snapshot_required = True
 
@@ -3593,7 +3621,7 @@ class TestSchedulerBoundarySnapshots:
         config = SchedulerConfig(paged_cache_block_size=4)
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
         scheduler._cache_probe_seqs.append(
-            ("stored-a", [1, 2, 3, 4, 5, 6, 7, 8])
+            ("stored-a", [1, 2, 3, 4, 5, 6, 7, 8], _CacheKeys(None, None, None))
         )
         request = Request(
             request_id="lookup-a",
@@ -4338,7 +4366,7 @@ class TestSchedulerRotatingBlockAlignment:
             config=SchedulerConfig(paged_cache_block_size=256),
         )
         scheduler.config.paged_ssd_cache_dir = "/tmp/cache"
-        scheduler._align_block_size_with_rotating_window()
+        scheduler._align_paged_cache_block_size()
 
         # window_size=128 is below _ROTATING_BLOCK_SIZE_MIN (512),
         # so it gets rounded up to 512 (smallest multiple of 128 >= 512).
@@ -4369,7 +4397,7 @@ class TestSchedulerRotatingBlockAlignment:
             config=SchedulerConfig(paged_cache_block_size=256),
         )
         scheduler.config.paged_ssd_cache_dir = "/tmp/cache"
-        scheduler._align_block_size_with_rotating_window()
+        scheduler._align_paged_cache_block_size()
 
         # PoolingCache models (DeepSeek V4 family) target 2048 so prefill
         # chunks reach the regime where the native prefill kernels pay off.
@@ -4406,7 +4434,7 @@ class TestSchedulerRotatingBlockAlignment:
         scheduler = self._mimo_scheduler(mock_tokenizer)
         scheduler._qwen35_prefill_floor = floor
         scheduler.config.paged_ssd_cache_dir = "/tmp/cache"
-        scheduler._align_block_size_with_rotating_window()
+        scheduler._align_paged_cache_block_size()
         assert scheduler.config.paged_cache_block_size == expected
 
     @pytest.mark.parametrize(
@@ -4452,7 +4480,7 @@ class TestSchedulerRotatingBlockAlignment:
         scheduler.config.paged_ssd_cache_dir = "/tmp/cache"
 
         with pytest.raises(ValueError):
-            scheduler._align_block_size_with_rotating_window()
+            scheduler._align_paged_cache_block_size()
 
     def test_cleanup_finished_always_calls_remove_for_mapped_uid(
         self, mock_model, mock_tokenizer
@@ -4736,7 +4764,9 @@ class TestSchedulerArraysCacheBlockAlignment:
         finally:
             scheduler.shutdown()
 
-    @pytest.mark.parametrize("model_type", ["qwen4_exp_text", "glm5_next"])
+    @pytest.mark.parametrize(
+        "model_type", ["qwen4_exp_text", "qwen4_moe_text", "glm5_next"]
+    )
     def test_sparse_hybrid_wide_prefill_aligns_block_size_to_4096(
         self, mock_tokenizer, tmp_path, model_type
     ):
@@ -7273,6 +7303,20 @@ class TestDetectNeedsThinkPrefix:
         request = self._make_request([1, 2, 3, 4, 5])
         assert scheduler._detect_needs_think_prefix(request) is False
 
+    def test_partial_reasoning_trace_in_the_final_turn_opens_thinking(
+        self, mock_model
+    ):
+        scheduler = self._make_scheduler(
+            mock_model, think_start_id=100, think_end_id=101
+        )
+        scheduler.tokenizer.convert_tokens_to_ids = lambda token: (
+            7 if token == "<|im_start|>" else None
+        )
+        trace = self._make_request([7, 5, 6, 100, 8, 9, 10])
+        assert scheduler._detect_needs_think_prefix(trace) is True
+        earlier_turn = self._make_request([7, 100, 6, 7, 8])
+        assert scheduler._detect_needs_think_prefix(earlier_turn) is False
+
     def test_no_think_start_id_on_tokenizer(self, mock_model):
         """Tokenizer without think_start_id -> False."""
         from conftest import MockTokenizer
@@ -8206,6 +8250,25 @@ class _ThinkingStopSequenceTokenizer(_StopSequenceTokenizer):
 
 class TestStopStringOutputBuffer:
     """Regression coverage for partially emitted multi-token stops (#2386)."""
+
+    def test_out_of_range_detokenizer_token_does_not_crash_batch(self, mock_model):
+        scheduler = self._setup(mock_model)
+
+        class _BoundedDetokenizer(_StopSequenceDetokenizer):
+            def add_token(self, token):
+                if token >= 100000:
+                    raise IndexError("list index out of range")
+                super().add_token(token)
+
+        scheduler._request_detokenizers["stop-output"] = _BoundedDetokenizer(
+            scheduler.tokenizer
+        )
+
+        out1, _ = scheduler._process_batch_responses([self._response(103400)])
+        assert len(out1) == 1
+        assert out1[0].new_text == ""
+        out2, _ = scheduler._process_batch_responses([self._response(88)])
+        assert out2[0].new_text == "x"
 
     @staticmethod
     def _response(token, finish_reason=None, match_sequence=None):

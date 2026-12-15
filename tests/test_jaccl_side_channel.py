@@ -3,12 +3,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import socket
+import sys
 import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 
-from omlx.cluster import jaccl_side_channel
+from omlx.cluster import inference_worker, jaccl_side_channel
+from omlx.cluster.control_plane import RankControlPlane
 from omlx.cluster.jaccl_side_channel import (
     _coordinator_endpoint,
     init_cluster_group,
@@ -90,6 +96,115 @@ def test_sidecar_orders_ranks_without_using_parent_network(monkeypatch, tmp_path
     assert not thread.is_alive()
     assert not errors
     assert results == {"server": b"aabb", "client": b"aabb"}
+
+
+@pytest.fixture
+def second_local_ipv4() -> str:
+    candidates = ["127.0.0.2"]
+    with (
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe,
+        contextlib.suppress(OSError),
+    ):
+        probe.connect(("192.0.2.1", 9))
+        candidates.append(probe.getsockname()[0])
+    for candidate in candidates:
+        with (
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener,
+            contextlib.suppress(OSError),
+        ):
+            listener.bind((candidate, 0))
+            return candidate
+    pytest.skip("this host has no local IPv4 address besides 127.0.0.1")
+
+
+def _mesh(monkeypatch, rank_two_address: str, *, timeout: float) -> SimpleNamespace:
+    monkeypatch.setenv("MLX_JACCL_COORDINATOR", f"192.0.2.1:{_free_loopback_port()}")
+    monkeypatch.setenv(
+        "OMLX_COORDINATOR_ADDRESSES", f"192.0.2.1,127.0.0.1,{rank_two_address}"
+    )
+    monkeypatch.setattr(
+        jaccl_side_channel, "_DEFAULT_BOOTSTRAP_TIMEOUT_SECONDS", timeout
+    )
+    monkeypatch.setattr(
+        inference_worker,
+        "RankControlPlane",
+        functools.partial(
+            RankControlPlane, connect_timeout=timeout, io_timeout=timeout
+        ),
+    )
+    return SimpleNamespace(
+        control_host="192.0.2.1",
+        control_port=_free_loopback_port(),
+        control_token="a" * 64,
+    )
+
+
+@pytest.mark.parametrize("transport", ["direct", "sidecar"])
+def test_every_rank_bootstraps_on_its_own_route_to_rank_zero(
+    monkeypatch, second_local_ipv4, transport
+):
+    if transport == "direct" and sys.platform == "darwin":
+        pytest.skip("macOS bootstraps through the sidecar")
+    args = _mesh(monkeypatch, second_local_ipv4, timeout=5.0)
+    monkeypatch.setattr(
+        jaccl_side_channel, "_side_channel_transport", lambda: transport
+    )
+    results: dict[int, tuple[bytes, object]] = {}
+    errors: list[BaseException] = []
+
+    def rank(index: int) -> None:
+        try:
+            gather = jaccl_all_gather_factory(index, 3)
+            gathered = gather(str(index).encode(), 1)
+            with inference_worker._rank_control_plane(
+                args, rank=index, world_size=3
+            ) as control:
+                sent = "go" if index == 0 else None
+                results[index] = (gathered, control.broadcast_object(sent))
+            if transport == "sidecar":
+                gather.close()
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=rank, args=(index,), daemon=True) for index in range(3)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(15)
+
+    assert errors == []
+    assert results == {index: (b"012", "go") for index in range(3)}
+
+
+@pytest.mark.parametrize("channel", ["direct", "sidecar", "rank-control"])
+def test_rank_zero_on_two_addresses_still_gives_up_at_its_deadline(
+    monkeypatch, second_local_ipv4, channel
+):
+    args = _mesh(monkeypatch, second_local_ipv4, timeout=0.5)
+    if channel != "rank-control":
+        monkeypatch.setattr(
+            jaccl_side_channel, "_side_channel_transport", lambda: channel
+        )
+    waited: list[float] = []
+
+    def rank_zero() -> None:
+        started = time.monotonic()
+        with contextlib.suppress(RuntimeError, TimeoutError):
+            if channel == "rank-control":
+                with inference_worker._rank_control_plane(args, rank=0, world_size=3):
+                    pass
+            else:
+                jaccl_all_gather_factory(0, 3)(b"0", 1)
+        waited.append(time.monotonic() - started)
+
+    thread = threading.Thread(target=rank_zero, daemon=True)
+    thread.start()
+    thread.join(10)
+
+    assert not thread.is_alive(), "rank zero kept waiting past its deadline"
+    assert 0.5 <= waited[0] < 5
 
 
 @pytest.mark.parametrize("value", ["", "host", "127.0.0.1:0", "[::1]:8000"])

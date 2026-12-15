@@ -15,6 +15,8 @@ from fastapi.testclient import TestClient
 import omlx.api.body_limit as body_limit
 import omlx.server as srv
 from omlx.api.body_limit import RequestBodySizeLimitMiddleware
+from omlx.api.thinking import extract_thinking
+from omlx.api.tool_calling import extract_tool_calls_with_thinking
 from omlx.engine.base import GenerationOutput
 from omlx.engine.batched import BatchedEngine
 from omlx.engine.decision import DecisionEngine
@@ -461,6 +463,37 @@ class TestGetSamplingParams:
         assert isinstance(result, tuple)
         assert len(result) == 10
 
+    def test_models_status_reports_ocr_default_and_profile_override(self, tmp_path):
+        pool = srv.EnginePool()
+        pool._entries["glm-ocr"] = EngineEntry(
+            model_id="glm-ocr",
+            model_path=str(tmp_path / "glm-ocr"),
+            model_type="vlm",
+            engine_type="vlm",
+            estimated_size=0,
+            config_model_type="glm_ocr",
+        )
+        manager = ModelSettingsManager(tmp_path)
+        pool.apply_settings_overrides(manager)
+        manager.save_profile(
+            model_id="glm-ocr",
+            name="short",
+            display_name="Short",
+            description=None,
+            settings={"max_tokens": 1024},
+            expose_as_model=True,
+        )
+        self._state.engine_pool = pool
+        self._state.settings_manager = manager
+
+        response = TestClient(app).get("/v1/models/status")
+
+        assert response.status_code == 200
+        limits = {
+            model["id"]: model["max_tokens"] for model in response.json()["models"]
+        }
+        assert limits == {"glm-ocr": 4096, "glm-ocr:short": 1024}
+
     def test_defaults(self):
         """Test default values with no request or model params."""
         (
@@ -750,6 +783,20 @@ class TestExceptionHandlers:
         response = client.get("/v1/nonexistent-endpoint")
         assert response.status_code == 404
         assert response.json()["error"]["type"] == "not_found_error"
+
+    def test_metal_compiler_daemon_failure_returns_503(self):
+        test_app = FastAPI()
+        test_app.add_exception_handler(Exception, srv.unhandled_exception_handler)
+
+        @test_app.get("/v1/chat/completions")
+        def raise_dead_compiler():
+            raise RuntimeError("Unable to reach MTLCompilerService: Broken pipe")
+
+        response = TestClient(test_app, raise_server_exceptions=False).get(
+            "/v1/chat/completions"
+        )
+        assert response.status_code == 503
+        assert "restart" in response.json()["error"]["message"]
 
     def test_api_validation_error_openai_format(self, client):
         """Test that /v1/* validation errors use OpenAI-compatible format."""
@@ -1285,6 +1332,7 @@ class TestExposedProfileModels:
                         {"id": "dsv41", "config_model_type": "deepseek_v41"},
                         {"id": "oss", "config_model_type": "gpt_oss"},
                         {"id": "k2", "config_model_type": "k2_horizon"},
+                        {"id": "qwen4", "config_model_type": "qwen4_moe"},
                     ]
                 }
 
@@ -1296,6 +1344,7 @@ class TestExposedProfileModels:
             "dsv41": ["off", "low", "high", "max"],
             "oss": ["low", "medium", "high"],
             "k2": ["low", "medium", "high"],
+            "qwen4": ["off", "low", "high", "xhigh"],
         }
 
     @pytest.mark.asyncio
@@ -1839,6 +1888,54 @@ def test_chat_completion_returns_token_logprobs(
 
 
 @pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hi"}]}),
+        ("/v1/completions", {"prompt": "Hi"}),
+    ],
+)
+def test_logit_bias_forwarded_and_validated(
+    monkeypatch, prepared_chat_engine, path, payload
+):
+    engine = prepared_chat_engine
+    engine._model = SimpleNamespace(config=SimpleNamespace(vocab_size=100))
+    engine.preflight_chat = engine.preflight_completion = AsyncMock()
+    engine.chat = engine.generate = AsyncMock(return_value=GenerationOutput(text="Hi"))
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        ok = client.post(
+            path,
+            json={"model": "test-model", **payload, "logit_bias": {"5": 2.5, "9": -100}},
+        )
+        assert ok.status_code == 200, ok.text
+        call = engine.chat if "chat" in path else engine.generate
+        assert call.call_args.kwargs["logit_bias"] == {5: 2.5, 9: -100.0}
+
+        for bad_bias in [{"-1": 1.0}, {"5": 100.5}, {"100": 1.0}]:
+            bad = client.post(
+                path,
+                json={"model": "test-model", **payload, "logit_bias": bad_bias},
+            )
+            assert bad.status_code == 400, (bad_bias, bad.status_code, bad.text)
+            assert bad.json()["error"]["param"] == "logit_bias"
+
+
+@pytest.mark.parametrize(
     "path", ["/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/completions"]
 )
 def test_specprefill_values_follow_the_requested_model(
@@ -2183,3 +2280,89 @@ def test_ignore_eos_reaches_the_engine(
     else:
         generated = (engine.chat if chat else engine.generate).call_args.kwargs
     assert generated.get("ignore_eos", False) is bool(ignore_eos)
+
+
+def test_nonstream_recovery_reads_reasoning_the_prompt_opened():
+    tok = MagicMock(spec=[])
+    tok.tool_call_start = "<tool_call>"
+    tok.tool_call_end = "</tool_call>"
+    tok.think_start = "<think>"
+    tok.name_or_path = "Qwen/Qwen3.6-35B-A3B"
+    tools = [{"type": "function", "function": {"name": "get_weather"}}]
+    text = (
+        'I could call <tool_call>\n{"name": "get_weather", "arguments": '
+        '{"city": "Par</think>\n\nIt is sunny in Paris.'
+    )
+    thinking, content = extract_thinking(
+        text, start_in_thinking=True, leading_only=True
+    )
+    extraction = extract_tool_calls_with_thinking(
+        thinking, content, tokenizer=tok, tools=tools, finish_reason="stop"
+    )
+    output = GenerationOutput(text=text, finish_reason="stop")
+
+    assert content == "It is sunny in Paris."
+    assert srv._nonstream_recovery_text(
+        extraction, content, output, tok, tools, start_in_thinking=True
+    ) == (None, False)
+
+
+@pytest.mark.parametrize(
+    ("stream", "field_name", "compile_error"),
+    [
+        (False, "grammar", None),
+        (True, "guided_grammar", None),
+        (True, "grammar", RuntimeError("invalid rule")),
+    ],
+)
+def test_completions_grammar_reaches_the_engine(
+    monkeypatch, prepared_chat_engine, stream, field_name, compile_error
+):
+    gbnf = 'root ::= "yes" | "no"'
+    compiled = object()
+    compiler = MagicMock()
+    compiler.compile_grammar.return_value = compiled
+    compiler.compile_grammar.side_effect = compile_error
+    engine = prepared_chat_engine
+    monkeypatch.setattr(
+        type(engine), "grammar_compiler", property(lambda _self: compiler)
+    )
+    output = GenerationOutput(text="yes", finished=True, finish_reason="stop")
+    engine.generate = AsyncMock(return_value=output)
+    streamed_kwargs = []
+
+    async def streamed(**kwargs):
+        streamed_kwargs.append(kwargs)
+        yield output
+
+    engine.stream_generate = streamed
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    body = {"model": "test-model", "prompt": "Yes or no:", "stream": stream}
+    body[field_name] = gbnf
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post("/v1/completions", json=body)
+
+    compiler.compile_grammar.assert_called_once_with(gbnf)
+    if compile_error is not None:
+        assert response.status_code == 400
+        assert "Grammar compilation error" in response.text
+        assert streamed_kwargs == []
+        return
+    assert response.status_code == 200, response.text
+    generated = streamed_kwargs[0] if stream else engine.generate.call_args.kwargs
+    assert generated["compiled_grammar"] is compiled

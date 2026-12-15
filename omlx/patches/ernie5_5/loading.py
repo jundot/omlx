@@ -24,6 +24,7 @@ _OQ_DRAFT_PREFIX = "language_model." + _DRAFT_PREFIX
 _BF16_MODULES = ("kv_b_proj",)
 _FP8_BLOCK = 128
 _MX_GROUP = 32
+_E8M0_MIN_F32_BITS = 0x400000
 
 
 def repack(weight, scale):
@@ -36,14 +37,12 @@ def repack(weight, scale):
     """
     if weight.dtype == mx.int8:
         return weight.view(mx.uint32), scale, mx.array(True)
-    exponent = mx.log2(scale)
-    ok = mx.all(
-        mx.isfinite(exponent)
-        & (exponent == mx.round(exponent))
-        & (mx.abs(exponent) <= 127)
-    )
+    bits = scale.view(mx.uint32)
+    biased = bits >> 23
+    normal = ((bits & 0x7FFFFF) == 0) & (biased >= 1) & (biased <= 254)
+    ok = mx.all(normal | (bits == _E8M0_MIN_F32_BITS))
     rows, cols = weight.shape
-    scales = (exponent + 127).astype(mx.uint8)
+    scales = biased.astype(mx.uint8)
     scales = mx.repeat(scales, _FP8_BLOCK, axis=0)[:rows]
     scales = mx.repeat(scales, _FP8_BLOCK // _MX_GROUP, axis=1)
     return weight.view(mx.uint32), scales[:, : cols // _MX_GROUP], ok
@@ -103,10 +102,11 @@ def _quantization(weights):
     return specs
 
 
-def _load_oq_build(model, path, quantization, draft):
+def _load_oq_build(model, path, quantization, draft, lazy):
     weights, draft_weights = {}, {}
     for shard in sorted(path.glob("*.safetensors")):
-        for key, value in _load_shard(shard).items():
+        values = mx.load(str(shard)) if lazy else _load_shard(shard)
+        for key, value in values.items():
             if not key.startswith(_OQ_DRAFT_PREFIX):
                 weights[key] = value
             elif draft:
@@ -126,7 +126,7 @@ def _load_oq_build(model, path, quantization, draft):
     model.load_weights(list(weights.items()), strict=True)
 
 
-def load(path, *, trust_remote_code=False, processor=True):
+def load(path, *, trust_remote_code=False, processor=True, lazy=False):
     """Load the FP4 or FP8 release repacked to mxfp4 and mxfp8, or an oQ build."""
     path = Path(path)
     raw_config = json.loads((path / "config.json").read_text())
@@ -144,8 +144,8 @@ def load(path, *, trust_remote_code=False, processor=True):
     if draft:
         model.language_model.dspark = DSpark(config)
     if oq_build is not None:
-        _load_oq_build(model, path, oq_build, draft)
-        return _finish(model, path, processor)
+        _load_oq_build(model, path, oq_build, draft, lazy)
+        return _finish(model, path, processor, lazy=lazy)
     weight_map = json.loads((path / "model.safetensors.index.json").read_text())[
         "weight_map"
     ]
@@ -183,13 +183,14 @@ def draft_head_bytes(path):
     return values // 2 + values // _MX_GROUP
 
 
-def _finish(model, path, processor):
+def _finish(model, path, processor, *, lazy=False):
     language_model = model.language_model
     if "dspark" in language_model:
         language_model.dspark.head = nn.QuantizedLinear.from_linear(
             language_model.lm_head, group_size=_MX_GROUP, bits=4, mode="mxfp4"
         )
-    mx.eval(model.parameters())
+    if not lazy:
+        mx.eval(model.parameters())
     model.eval()
     language_model.configure_mtp(True, get_mtp_depth())
     language_model._omlx_mtp_depth_fixed = is_mtp_depth_fixed()

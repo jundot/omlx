@@ -606,6 +606,7 @@ private struct SearchDropdown: View {
         if let p = m.paramsFormatted, !p.isEmpty { parts.append(p) }
         if let s = m.sizeFormatted, !s.isEmpty { parts.append(s) }
         if let arch = m.architecture { parts.append("GGUF · \(arch)") }
+        if m.oqhTrellis == true { parts.append(oqhTrellisTag) }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
@@ -927,10 +928,16 @@ private struct SuggestedSection: View {
         if let p = m.paramsFormatted { bits.append(p) }
         if let s = m.sizeFormatted, !s.isEmpty { bits.append(s) }
         if let arch = m.architecture { bits.append("GGUF · \(arch)") }
+        if m.oqhTrellis == true { bits.append(oqhTrellisTag) }
         if let dl = m.downloads { bits.append("\(CountFormat.count(dl)) ↓") }
         return bits.isEmpty ? "—" : bits.joined(separator: " · ")
     }
 }
+
+private let oqhTrellisTag = String(
+    localized: "downloads.row.oqh_trellis",
+    defaultValue: "oQh trellis · high-quality",
+    comment: "Tag on a Hugging Face search row for a model in the oQh trellis format")
 
 // MARK: - Format
 
@@ -943,6 +950,9 @@ extension HFModelFormat {
         case .gguf: return String(localized: "downloads.format.gguf",
                                   defaultValue: "GGUF only",
                                   comment: "Downloader filter option: show GGUF repos only")
+        case .oqh:  return String(localized: "downloads.format.oqh",
+                                  defaultValue: "oQh high-quality only",
+                                  comment: "Downloader filter option: show oQh trellis repos only")
         case .all:  return String(localized: "downloads.format.all",
                                   defaultValue: "All formats",
                                   comment: "Downloader filter option: show repos of every format")
