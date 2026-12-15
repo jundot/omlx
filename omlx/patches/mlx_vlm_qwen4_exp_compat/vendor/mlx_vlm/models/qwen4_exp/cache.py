@@ -4,6 +4,9 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_map, tree_reduce, tree_unflatten
 
+from omlx.patches import vlm_batch_kv_capacity
+from omlx.patches.kv_roll import _ladder_capacity
+
 
 def should_quantize_kv_layer(layer_idx: int, num_layers: int) -> bool:
     """Whether layer ``layer_idx`` should use a quantized KV cache.
@@ -230,6 +233,46 @@ def _dequantize_uniform(keys_tuple, values_tuple, length, group_size, bits):
     return keys, values
 
 
+def _grow_kv_early(cache: Any, count: int) -> None:
+    """Widen a large singleton bank once per scheduler allowance.
+
+    The batch bank in vlm_batch_kv_capacity paces the same way: while an
+    early growth is allowed and the spare columns fall under half a grain,
+    grow once and mark it so the next layer waits for the deferred clear.
+    """
+    keys, values = cache.keys, cache.values
+    if keys is None:
+        return
+    total = tree_reduce(lambda a, x: a + x.nbytes, (keys, values), 0)
+    if total < vlm_batch_kv_capacity._EARLY_GROWTH_MIN_BYTES:
+        return
+    first = keys[0] if isinstance(keys, (list, tuple)) else keys
+    current = int(first.shape[-2])
+    needed = cache.offset + count
+    grain = max(
+        cache.step,
+        (1 << (current.bit_length() - 1)) // vlm_batch_kv_capacity._BANK_FRACTION,
+    )
+    if current - needed >= grain // 2:
+        return
+    capacity = _ladder_capacity(
+        needed, cache.step, vlm_batch_kv_capacity._BANK_FRACTION
+    )
+    if capacity <= current:
+        return
+    offset = cache.offset
+
+    def grow(x: mx.array) -> mx.array:
+        new_x = mx.zeros((*x.shape[:-2], capacity, x.shape[-1]), x.dtype)
+        new_x[..., :offset, :] = x[..., :offset, :]
+        return new_x
+
+    cache.keys = tree_map(grow, keys)
+    cache.values = tree_map(grow, values)
+    vlm_batch_kv_capacity._early_growth["allowed"] = False
+    vlm_batch_kv_capacity._early_growth["grown"] = True
+
+
 class QuantizedKVCache(_BaseCache):
     step = 256
     geometric_growth = False
@@ -243,6 +286,11 @@ class QuantizedKVCache(_BaseCache):
         self._geometric_capacity_managed = True
 
     def update_and_fetch(self, keys, values):
+        if (
+            vlm_batch_kv_capacity._early_growth["allowed"]
+            and keys.shape[2] < self.step
+        ):
+            _grow_kv_early(self, keys.shape[2])
         B, n_kv_heads, num_steps, k_head_dim = keys.shape
         v_head_dim = values.shape[-1]
         prev = self.offset
@@ -362,6 +410,11 @@ class KVCache(_BaseCache):
         self._geometric_capacity_managed = True
 
     def update_and_fetch(self, keys, values):
+        if (
+            vlm_batch_kv_capacity._early_growth["allowed"]
+            and keys.shape[2] < self.step
+        ):
+            _grow_kv_early(self, keys.shape[2])
         prev = self.offset
         if self.keys is None or (prev + keys.shape[2]) > self.keys.shape[2]:
             B, n_kv_heads, _, k_head_dim = keys.shape

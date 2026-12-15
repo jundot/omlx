@@ -272,6 +272,53 @@ def test_early_growth_moves_one_bank_per_allowance(backend, monkeypatch, kept, r
     equal(a, other)
 
 
+def _singleton_capacity(c):
+    keys = c.keys[0] if isinstance(c.keys, (list, tuple)) else c.keys
+    return int(keys.shape[-2])
+
+
+def _singleton_equal(a, b):
+    assert a.offset == b.offset
+    for x, y in zip(a.state, b.state):
+        if isinstance(x, (list, tuple)):
+            for u, v in zip(x, y):
+                assert mx.array_equal(u, v).item()
+        else:
+            assert mx.array_equal(x, y).item()
+
+
+@pytest.mark.parametrize("cls", ["KVCache", "QuantizedKVCache"])
+def test_singleton_early_growth_uses_the_shared_allowance(monkeypatch, cls):
+    monkeypatch.setattr(capacity, "_EARLY_GROWTH_MIN_BYTES", 0)
+    monkeypatch.setattr(capacity, "_early_growth", {"allowed": False, "grown": False})
+    cls = getattr(qwen4_cache, cls)
+    x = mx.ones((1, 2, 64, 64), mx.bfloat16)
+    a, b, other = cls(), cls(), cls()
+    # Offset 448 under a 512-column bank: spare 64 is under half the grain.
+    for c in (a, b, other):
+        for _ in range(7):
+            c.update_and_fetch(x, x)
+    cap_b, cap_o = _singleton_capacity(b), _singleton_capacity(other)
+
+    capacity._early_growth["allowed"] = True
+    b.update_and_fetch(x, x)
+    # The allowance is taken: other writes its decode token in place.
+    assert capacity._early_growth["allowed"] is False
+    other.update_and_fetch(x, x)
+    a.update_and_fetch(x, x)
+    assert _singleton_capacity(b) > cap_b
+    assert _singleton_capacity(other) == cap_o
+    assert capacity.take_early_kv_growth()
+
+    capacity._early_growth["allowed"] = True
+    other.update_and_fetch(x, x)
+    assert _singleton_capacity(other) > cap_o
+    b.update_and_fetch(x, x)
+    a.update_and_fetch(x, x)
+    _singleton_equal(a, b)
+    _singleton_equal(a, other)
+
+
 def test_finish_of_the_longest_row_drops_the_padding_in_place(backend):
     stock, patched = backend
     lengths = [300, 290, 299, 200]
