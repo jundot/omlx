@@ -10,7 +10,6 @@ that load into the sections of the Recommended tab.
 from __future__ import annotations
 
 import asyncio
-import functools
 import logging
 import math
 import re
@@ -573,12 +572,6 @@ def _serialize(fit: Fit, base: Fit) -> dict:
 # =============================================================================
 
 
-@functools.lru_cache(maxsize=1)
-def _gpu_cores() -> int | None:
-    # system_profiler takes about a second; the answer never changes.
-    return get_gpu_core_count()
-
-
 def device_info() -> dict:
     chip = get_chip_name()
     generation, variant = parse_chip_info(chip)
@@ -590,7 +583,7 @@ def device_info() -> dict:
         "chip": chip,
         "generation": generation,
         "variant": variant,
-        "gpu_cores": _gpu_cores(),
+        "gpu_cores": get_gpu_core_count(),
         "memory_bytes": int(_settings.get_system_memory()),
         "bandwidth_gbps": bandwidth,
         "prefers_fp16": generation in _FP16_CHIPS,

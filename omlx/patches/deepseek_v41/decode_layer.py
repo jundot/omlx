@@ -524,6 +524,14 @@ _WOA_NB = r"""
         store_aq(yq[v * (G * R) + threadgroup_position_in_grid.x * 32 + lane], act_quant_value(y, s));
     }
 """
+_WOA_BF16_NB = r"""
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    const uint row0 = threadgroup_position_in_grid.x * 32 + sg * 4;
+    const uint g = row0 / R;
+    float acc[4 * NB];
+    fp8_rows_nb<K, 4, NB>(w, sc, row0, x + g * K, uint(G * K), lane, acc);
+    if (lane < 4) for (int b = 0; b < NB; ++b) y[b * (G * R) + row0 + lane] = bfloat16_t(acc[lane * NB + b]);
+"""
 
 # Batched projections on simdgroup matrices (fp8_mma8; used from decode_moe.MMA_MIN_BATCH
 # vectors). Epilogues are the fp8_rows_nb kernels' own.
@@ -666,6 +674,7 @@ def kernel(name, formats=()):
         "gemv_fp8_nb": (["x", "wa", "sa", "ba", "wb", "sb", "bb"], ["ya", "yb"], _GEMV_FP8_NB),
         "wqb_rope_nb": (["x", "w", "sc", "bi", "cosv", "sinv"], ["y"], _WQB_ROPE_NB),
         "woa_nb": (["x", "w", "sc"], ["yq"], _WOA_NB),
+        "woa_bf16_nb": (["x", "w", "sc"], ["y"], _WOA_BF16_NB),
         "gemv_fp8_mma": (["x", "wa", "sa", "ba", "wb", "sb", "bb"], ["ya", "yb"], _GEMV_FP8_MMA),
         "wqb_rope_mma": (["x", "w", "sc", "bi", "cosv", "sinv"], ["y"], _WQB_ROPE_MMA),
         "woa_mma": (["x", "w", "sc"], ["yq"], _WOA_MMA),

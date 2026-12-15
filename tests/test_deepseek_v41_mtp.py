@@ -9,6 +9,7 @@ from mlx_lm.generate import BatchGenerator
 from test_deepseek_v41 import load_reference_weights, tiny
 
 from omlx.patches.deepseek_v41.language import LanguageModel
+from omlx.patches.deepseek_v41.mtp import ConfidenceCut
 from omlx.patches.mlx_lm_mtp import batch_generator
 
 
@@ -472,3 +473,14 @@ def test_single_request_verifies_only_the_kept_drafts(kept, monkeypatch):
     assert verified and all(width == limit for limit, width in verified)
     if kept is not None:
         assert {limit for limit, _ in verified} == {kept}
+
+
+def test_confidence_cut_keeps_drafts_likely_to_all_be_accepted():
+    cut = ConfidenceCut(0.8, 5)
+    assert cut.reads
+    assert cut.choose([0.99, 0.98, 0.97, 0.96, 0.95]) == 5
+    assert cut.choose([0.95, 0.9, 0.9, 0.99, 0.99]) == 2
+    assert cut.choose([0.5, 0.99, 0.99]) == 1
+    assert cut.choose([1.0] * 9) == 5
+    conf = [0.93, 0.91, 0.88, 0.97]
+    assert len({ConfidenceCut(0.8, 5).choose(conf) for _ in range(8)}) == 1

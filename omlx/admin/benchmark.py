@@ -27,6 +27,7 @@ from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
     a8_prefill_on,
     ced_prefill_on,
+    dflash_draft_quant_on,
     oq_a8_model_supported,
 )
 from ..prefill_helper.manager import PrefillHelperManager
@@ -431,6 +432,9 @@ _UPLOADED_SETTING_FIELDS = (
     "qwen35_ane_prefill_cpu_gdn_fraction",
     "qwen35_ane_prefill_cpu_threads",
     "qwen35_ane_prefill_cpu_shared_resource",
+    "qwen35_ane_prefill_causal_pipeline",
+    "qwen35_ane_prefill_attn_mlp_fraction",
+    "qwen35_ane_prefill_attn_q_gate",
 )
 
 _PATH_VALUED_SETTING_FIELDS = frozenset(
@@ -491,6 +495,10 @@ def _filter_uploaded_settings(
             filtered.pop("a8_prefill_min_tokens", None)
         if model_type == "deepseek_v41":
             filtered["deepseek_v41_ced_prefill_enabled"] = ced_prefill_on(
+                model_settings
+            )
+        if filtered.get("dflash_enabled"):
+            filtered["dflash_draft_quant_enabled"] = dflash_draft_quant_on(
                 model_settings
             )
 
@@ -2386,7 +2394,9 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             # what it actually compiled on the model, so the trace and the
             # uploaded metadata reflect the runtime state (the patch can find
             # no eligible layers or drop layers at the program budget).
-            loaded_model = getattr(engine, "_model", None)
+            loaded_model = getattr(engine, "_model", None) or getattr(
+                engine, "_vlm_model", None
+            )
             compiled_mlp = getattr(
                 loaded_model, "_omlx_ane_mlp_prefill_count", None
             )

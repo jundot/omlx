@@ -72,6 +72,7 @@ VLM_MODEL_TYPES = {
     "unlimited_ocr",
     "dots_ocr",
     "glm_ocr",
+    "paddleocr_vl",
     "minimax_m3_vl",
     "minicpmv",
     "minicpmv4_7",
@@ -83,6 +84,7 @@ VLM_MODEL_TYPES = {
     # mlx-lm's Inkling 2 module served through the VLM engine adapter.
     "inkling2",
     "inkling2_loop",
+    "bailing_moe_v3_vl",
     "muse_glimmer",
     "muse_spark",
     "glm5_next",

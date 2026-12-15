@@ -54,7 +54,10 @@ from mlx_lm.models.switch_layers import (
 from ..custom_kernels.moe_staging import EXPERTS, MAX_BYTES, Staging
 from ..custom_kernels.moe_staging import NATIVE_AVAILABLE as STAGING_AVAILABLE
 from ..model_settings import is_qwen4_exp_model_type
+from ..oqh import offload as trellis_offload
 from ..scheduler import _sync_and_clear_cache
+from .moe_offload_compat import oqh_switch_layout
+from .moe_slot_cache import SlotCache
 
 logger = logging.getLogger(__name__)
 
@@ -120,19 +123,34 @@ class CheckpointExpertStore:
         self._specs: dict[str, tuple[Path, str, tuple[int, ...], int]] = {}
         self._fds: dict[Path, int] = {}
         model_path = Path(model_path)
-        for shard in sorted(model_path.glob("*.safetensors")):
+        shards = sorted(model_path.glob("*.safetensors"))
+        index = model_path / "model.safetensors.index.json"
+        if index.exists():
+            names = set(json.loads(index.read_text())["weight_map"].values())
+            paths = {model_path / name for name in names}
+            shards = [shard for shard in shards if shard in paths]
+        for shard in shards:
             with open(shard, "rb") as f:
                 header_len = struct.unpack("<Q", f.read(8))[0]
                 header = json.loads(f.read(header_len))
             data_base = 8 + header_len
+            data_size = shard.stat().st_size - data_base
             for name, spec in header.items():
                 if name == "__metadata__":
                     continue
+                start, end = spec["data_offsets"]
+                dtype = spec["dtype"]
+                if not 0 <= start <= end <= data_size:
+                    raise ValueError(f"Invalid tensor byte range: {name}")
+                if dtype in _DTYPES:
+                    itemsize = np.dtype(_DTYPES[dtype][0]).itemsize
+                    if end - start != itemsize * math.prod(spec["shape"]):
+                        raise ValueError(f"Invalid tensor byte length: {name}")
                 self._specs[name] = (
                     shard,
-                    spec["dtype"],
+                    dtype,
                     tuple(spec["shape"]),
-                    data_base + spec["data_offsets"][0],
+                    data_base + start,
                 )
             # Opened once here, read-only and never mutated afterwards: the
             # store is fully populated before any fetch, which is what makes
@@ -228,6 +246,9 @@ class _GLUStoreView:
         self._store = store
         self._prefix = prefix  # stacked: the GLU path; per-expert: its parent
         self._per_expert = per_expert
+
+    def reader(self):
+        return self._store, _io_pool(), _io_batch()
 
     def _name(self, proj: str, field: str, expert: int) -> str:
         if self._per_expert:
@@ -684,6 +705,10 @@ def _pad_floor(capacity: int) -> int:
     return max(16, 4 * capacity)
 
 
+def _sorted_qmm(routes: int, experts: int) -> bool:
+    return routes >= max(_SORT_MIN_ROUTES, _pad_floor(experts))
+
+
 def _expert_route_chunks(
     run_starts: np.ndarray, n_routes: int, capacity: int
 ) -> list[tuple[int, int]]:
@@ -808,10 +833,7 @@ class OffloadSwitchGLU(nn.Module):
         c.ensure(indices)
         slots = mx.take(c.map, indices)
         x = mx.expand_dims(x, (-2, -3))
-        # Mirror the stock SwitchGLU's sort rule exactly (threshold and all):
-        # decode calls are far below it, and forcing the sort there measured
-        # slower than it saved.
-        do_sort = indices.size >= _SORT_MIN_ROUTES
+        do_sort = _sorted_qmm(indices.size, c.n_experts)
         inv = None
         if do_sort:
             x, slots, inv = _gather_sort(x, slots)
@@ -864,10 +886,10 @@ class OffloadSwitchGLU(nn.Module):
                 ahead = {}
                 n_routes = end - start
                 padded_routes = n_routes
-                if n_routes >= _pad_floor(c.capacity):
-                    # Power-of-two sizes repeat across layers, so the Metal pool
-                    # reuses those buffers instead of keeping one per size.
-                    padded_routes = 1 << (n_routes - 1).bit_length()
+                if do_sort:
+                    padded_routes = max(
+                        _pad_floor(c.capacity), 1 << (n_routes - 1).bit_length()
+                    )
                 token_ids = order[start:end] // k
                 if padded_routes != n_routes:
                     chunk_ids = np.pad(
@@ -921,9 +943,8 @@ class OffloadSwitchGLU(nn.Module):
         if len(set(ids)) <= c.capacity:
             return self._forward(x, indices)
         flat_x = x.reshape(-1, x.shape[-1])
-        # Mirror the stock SwitchGLU's sort rule for the call as a whole, so
-        # every chunk runs the kernel the resident model would have used.
-        out = self._forward_expert_major(flat_x, ids, k, indices.size >= 64)
+        do_sort = _sorted_qmm(indices.size, c.n_experts)
+        out = self._forward_expert_major(flat_x, ids, k, do_sort)
         return out.reshape(indices.shape + (x.shape[-1],))
 
 
@@ -1119,15 +1140,42 @@ def apply_moe_expert_offload(
         return 0
     minimum = _minimum_experts(model_dir)
     config_path = Path(model_dir) / "config.json"
-    kind = (
-        json.loads(config_path.read_text()).get("model_type")
-        if config_path.exists()
-        else None
-    )
+    config = json.loads(config_path.read_text()) if config_path.exists() else {}
+    kind = config.get("model_type")
+    if kind == "deepseek_v41":
+        return 0
     store = CheckpointExpertStore(model_dir)
     if not store:
         logger.warning("moe expert offload: no safetensors under %s", model_dir)
         return 0
+
+    layout = {}
+    wrapped = 0
+    if trellis_offload.is_trellis(config):
+        count, layout = oqh_switch_layout(config, store)
+        capacity = min(count, max(minimum, round(count * resident_fraction)))
+        modules = dict(model.named_modules())
+        for path in layout:
+            if not store.has(f"{path}.gate_up_proj.tq_words"):
+                continue
+            target = path if path in modules else f"language_model.{path}"
+            glu = modules[target]
+            fields = trellis_offload.PAGED_FIELDS
+            cache = SlotCache(
+                {p: glu[p] for p in fields},
+                capacity,
+                _GLUStoreView(store, path),
+                fields,
+            )
+            object.__setattr__(glu, "cache", cache)
+            if kind == "inkling2_loop":
+                layer = modules[target.rsplit(".", 2)[0]]
+                layer.compile_around_experts()
+            wrapped += 1
+            _sync_and_clear_cache()
+        if wrapped == len(layout):
+            return wrapped
+        del modules
 
     # GLM DSA blocks have their own adapter (fused gate/up, native weighted
     # sum); it shares this store format and the same wrap-before-materialize
@@ -1136,11 +1184,11 @@ def apply_moe_expert_offload(
     # omlx.patches.deepseek_v4.moe_offload.
     from .glm_moe_dsa.moe_offload import apply_glm_moe_expert_offload
 
-    wrapped = apply_glm_moe_expert_offload(model, model_dir, resident_fraction)
+    wrapped += apply_glm_moe_expert_offload(model, model_dir, resident_fraction)
     from .deepseek_v4.moe_offload import apply_deepseek_v4_moe_expert_offload
 
     wrapped += apply_deepseek_v4_moe_expert_offload(
-        model, model_dir, resident_fraction, mtp_resident=mtp_resident
+        model, model_dir, resident_fraction, mtp_resident=mtp_resident or bool(layout)
     )
     if kind == "inkling2_loop":
         from .inkling2.moe_offload import apply_inkling2_moe_expert_offload
@@ -1164,8 +1212,12 @@ def apply_moe_expert_offload(
             logger.info("moe expert offload: keeping MTP head resident: %s", path)
             continue
         checkpoint_path = (
-            _qwen35_checkpoint_prefix(store, path) if kind == "qwen3_5_moe" else path
+            _qwen35_checkpoint_prefix(store, path)
+            if layout or kind in ("qwen3_5_moe", "qwen4_moe")
+            else path
         )
+        if layout and checkpoint_path not in layout:
+            continue
         view, reason = _resolve_store_view(glu, store, checkpoint_path)
         if view is None:
             logger.info("moe expert offload: skipping %s (%s)", path, reason)
@@ -1204,6 +1256,8 @@ def apply_moe_expert_offload(
         # (same reasoning as the gate/up fusion patch, #2304).
         _sync_and_clear_cache()
 
+    if layout and wrapped != len(layout):
+        raise ValueError("Not all oQh expert layers were bound to offload slots")
     if staging_sizes:
         sizes = [
             size
@@ -1257,13 +1311,20 @@ def estimate_offload_admission_bytes(
         config_path = Path(model_dir) / "config.json"
         projs, nvfp4_ok = _PROJS, False
         if config_path.exists():
-            kind = json.loads(config_path.read_text()).get("model_type", "")
+            config = json.loads(config_path.read_text())
+            kind = config.get("model_type", "")
             if kind == "deepseek_v41":
                 # V4.1 admission is owned by its own adapter's estimator.
                 return full_size
+            if trellis_offload.is_trellis(config):
+                count, layout = oqh_switch_layout(
+                    config, CheckpointExpertStore(model_dir)
+                )
+                capacity = min(count, max(minimum, round(count * resident_fraction)))
+                return full_size - (count - capacity) * sum(layout.values())
             if kind == "inkling2_loop":
                 projs, nvfp4_ok = ("w13", "w2"), True
-            if kind in ("qwen3_5_moe", "inkling2_loop"):
+            if kind in ("qwen3_5_moe", "qwen4_moe", "inkling2_loop", "flint"):
                 from .moe_offload_compat import moe_offload_compatibility
 
                 if not moe_offload_compatibility(model_dir)[0]:

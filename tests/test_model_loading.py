@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for omlx.utils.model_loading.maybe_load_custom_quantization."""
 
+import hashlib
 import json
 import logging
 import sys
@@ -11,7 +12,13 @@ import mlx.core as mx
 import mlx_lm.utils as mlx_lm_utils
 import mlx_vlm.utils as mlx_vlm_utils
 import pytest
+from jinja2.exceptions import SecurityError
+from mlx_vlm.models.base import install_auto_processor_patch
+from mlx_vlm.models.phi3_v.processing_phi3_v import Phi3VProcessor
+from tokenizers import Tokenizer, models
+from transformers import AutoProcessor, AutoTokenizer
 
+from omlx.patches.trusted_remote_code import TRUSTED_REMOTE_CODE
 from omlx.utils import model_loading
 from omlx.utils.model_loading import (
     dflash_draft_for,
@@ -82,6 +89,24 @@ class TestRemoteCodePreflight:
             mlx_vlm_utils.load_model(tmp_path, trust_remote_code=trusted)
         assert (tmp_path / "ran").exists() is trusted
 
+    def test_vlm_chat_template_cannot_run_code(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            Phi3VProcessor, "apply_chat_template", Phi3VProcessor.apply_chat_template
+        )
+        maybe_apply_pre_load_patches(
+            _write_config(tmp_path, '{"model_type": "phi3_v"}'), for_vlm=True
+        )
+        processor = object.__new__(Phi3VProcessor)
+        messages = [{"role": "user", "content": "hi"}]
+        escape = "{{ cycler.__init__.__globals__.os.popen('touch %s') }}"
+        with pytest.raises(SecurityError):
+            processor.apply_chat_template(
+                messages, chat_template=escape % (tmp_path / "ran")
+            )
+        assert not (tmp_path / "ran").exists()
+        content = "{{ messages[0].content }}"
+        assert processor.apply_chat_template(messages, chat_template=content) == "hi"
+
     def test_tokenizer_trust_failure_happens_before_mlx_lm_load(
         self, tmp_path, monkeypatch
     ):
@@ -117,6 +142,37 @@ class TestRemoteCodePreflight:
         model_load.assert_not_called()
         tokenizer_load.assert_called_once()
         assert tokenizer_load.call_args.args[1]["trust_remote_code"] is False
+
+    def test_pinned_tokenizer_code_loads_without_trust(self, tmp_path, monkeypatch):
+        code = (
+            b"from transformers import PreTrainedTokenizerFast\n"
+            b"class T(PreTrainedTokenizerFast): ...\n"
+        )
+        (tmp_path / "tokenization_x.py").write_bytes(code)
+        (tmp_path / "helper.py").write_bytes(b"import os\n" + code)
+        Tokenizer(models.WordLevel({"a": 0}, unk_token="a")).save(
+            str(tmp_path / "tokenizer.json")
+        )
+        config = tmp_path / "tokenizer_config.json"
+        tokenizer_config = (
+            '{"tokenizer_class": "T", "auto_map": {"AutoTokenizer": [null, "%s"]}}'
+        )
+        config.write_text(tokenizer_config % "tokenization_x.T")
+        monkeypatch.setitem(TRUSTED_REMOTE_CODE, hashlib.sha256(code).hexdigest(), "")
+        tokenizer = AutoTokenizer.from_pretrained(tmp_path, trust_remote_code=False)
+        assert type(tokenizer).__name__ == "T"
+        from_pretrained = vars(AutoProcessor)["from_pretrained"]
+        install_auto_processor_patch("unused", object)
+        try:
+            processor = AutoProcessor.from_pretrained(tmp_path, trust_remote_code=False)
+        finally:
+            AutoProcessor.from_pretrained = from_pretrained
+        assert type(processor).__name__ == "T"
+
+        for ref in ("org/repo--tokenization_x.T", "helper.T"):
+            config.write_text(tokenizer_config % ref)
+            with pytest.raises(ValueError, match="oMLX has not pinned"):
+                AutoTokenizer.from_pretrained(tmp_path, trust_remote_code=False)
 
     def test_safe_metadata_does_not_load_the_tokenizer_twice(
         self, tmp_path, monkeypatch
