@@ -1,5 +1,6 @@
 import gc
 import hashlib
+import importlib
 import json
 import shutil
 from dataclasses import replace
@@ -41,6 +42,7 @@ from omlx.patches.flint_decode import apply_flint_decode_patch  # noqa: E402
 from omlx.patches.hy_v4 import verify_dispatch  # noqa: E402
 from omlx.patches.mlx_lm_mtp import cache_rollback  # noqa: E402
 from omlx.patches.mlx_vlm_qwen4_exp_compat import (  # noqa: E402
+    apply_mlx_vlm_qwen4_exp_compat_patch,
     configure_qwen4_exp_runtime,
 )
 from omlx.patches.mlx_vlm_glm5_next_compat import (  # noqa: E402
@@ -1068,6 +1070,14 @@ def test_dense_rows_gives_every_row_the_one_row_result():
             assert mx.array_equal(dense(x)[:, :live], rows[:, :live])
 
 
+def _isolate_qwen4_runtime(monkeypatch):
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    monkeypatch.setattr(language, "_PLE_RUNTIME_MODEL_PATH", None)
+    monkeypatch.setattr(language, "_PLE_RUNTIME_MODE", "resident")
+    monkeypatch.setattr(language, "_MTP_RUNTIME", language.Qwen4ExpMTPRuntime())
+
+
 def _tiny_qwen4_exp(tmp_path, **text):
     """A tiny Qwen4-Exp source whose experts the oQh kernels can serve."""
     from dataclasses import asdict
@@ -1115,6 +1125,7 @@ def _tiny_qwen4_exp(tmp_path, **text):
 def test_qwen4_exp_final_mixer_and_head_imatrix(tmp_path, monkeypatch, streamed):
     from omlx import oq
 
+    _isolate_qwen4_runtime(monkeypatch)
     source, tokens = _tiny_qwen4_exp(tmp_path)
     monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
     monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
@@ -1216,7 +1227,7 @@ def test_qwen4_exp_refine_without_head_spec_still_processes_mixer():
 
 
 @pytest.mark.parametrize("group_size", [None, 128], ids=["row", "group"])
-def test_qwen4_exp_experts_load(tmp_path, group_size):
+def test_qwen4_exp_experts_load(tmp_path, monkeypatch, group_size):
     from mlx.utils import tree_flatten
     from mlx_vlm.models.qwen3_5.speculative_verifier import (
         Qwen3_5BatchInvariantForward,
@@ -1225,6 +1236,7 @@ def test_qwen4_exp_experts_load(tmp_path, group_size):
 
     from omlx.patches.mlx_vlm_qwen4_exp_compat import configure_qwen4_exp_runtime
 
+    _isolate_qwen4_runtime(monkeypatch)
     source, tokens = _tiny_qwen4_exp(tmp_path)
     out, twin = _oqh_checkpoint(tmp_path, source, _ROUTED_ROLES, group_size)
     install_load_hook()
@@ -2121,6 +2133,8 @@ def test_oqh_build_serves_each_family(
 ):
     spec = _FAMILIES[family]
     monkeypatch.setattr(mlx_lm_mtp, "_MTP_ACTIVE", mlx_lm_mtp.is_mtp_active())
+    if family == "qwen4_exp":
+        _isolate_qwen4_runtime(monkeypatch)
     source, tokens = spec["build"](tmp_path)
     monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
     monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
@@ -2215,6 +2229,7 @@ def _shard_tensors(out):
 
 def test_oqh_build_resumes_from_its_finished_shards(tmp_path, monkeypatch):
     monkeypatch.setattr(mlx_lm_mtp, "_MTP_ACTIVE", mlx_lm_mtp.is_mtp_active())
+    _isolate_qwen4_runtime(monkeypatch)
     source, tokens = _FAMILIES["qwen4_exp"]["build"](tmp_path)
     monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
     monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
