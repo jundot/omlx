@@ -32,7 +32,6 @@ from mlx_lm.models.cache import ArraysCache, KVCache
 
 from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.quant_matmul import fast as quant_fast
-from ...oqh.trellis import TrellisExperts
 from .. import m5_gather_qmm, row_exact_gemv
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
@@ -594,13 +593,10 @@ class Inkling2MoE(nn.Module):
         if x32 is not None:
             x32 = x32.reshape(-1, shape[-1])
         inds, w = self.route(flat, x32)
-        if isinstance(self.experts, TrellisExperts):
-            out = self.experts.unreduced(flat, inds, w, sorted_rows=sorted_rows)
-        else:
-            batched = len(shape) >= 3 and shape[0] > 1
-            out = self.experts.unreduced(
-                flat, inds, w, sorted_rows=sorted_rows, batched=batched
-            )
+        batched = len(shape) >= 3 and shape[0] > 1
+        out = self.experts.unreduced(
+            flat, inds, w, sorted_rows=sorted_rows, batched=batched
+        )
         z, w = out[:2]
         w = w.reshape(*shape[:-1], -1)
         if sorted_rows and out[2] is not None:
