@@ -23,7 +23,7 @@ from omlx.custom_kernels.quant_matmul import fast as quant_fast
 from omlx.prefill.packed import packed_batch_of
 from omlx.utils.hardware import get_max_working_set_bytes
 
-from ...oqh.trellis import TrellisExperts, fold_shared
+from ...oqh.trellis import TrellisExperts, TrellisLinear, fold_shared
 from ..deepseek_v4.switch_layers import _block_config, _build_mxfp4_blocks
 from . import decode_fused, growth
 from .a8 import dense_a8_pair, routed_experts_a8, shared_expert_a8
@@ -533,7 +533,20 @@ class Attention(nn.Module):
         grouped = rope(
             out, rope_positions, c, bool(ratio), inverse=True, quantize=True, heads_major=heads_major
         ).reshape(1, length, c.o_groups, -1)
-        weight = self.wo_a.weight
+        weight = getattr(self.wo_a, "weight", None)
+        if weight is None:
+            # A wrapper around wo_a has no weight to read: one module call per group.
+            return self.wo_b(
+                mx.concatenate(
+                    [
+                        self.wo_a(grouped[:, :, g])[
+                            ..., g * c.o_lora_rank : (g + 1) * c.o_lora_rank
+                        ]
+                        for g in range(c.o_groups)
+                    ],
+                    axis=-1,
+                )
+            )
         if isinstance(self.wo_a, nn.QuantizedLinear):
             weight = mx.dequantize(
                 weight,
@@ -805,12 +818,20 @@ class MoE(nn.Module):
         self._a8_min_tokens = c.a8_prefill_min_tokens if c.a8_prefill else None
 
     def trellis_block(self):
-        """The trellis experts with the shared expert folded into their launches, or None."""
+        """The trellis experts with the shared expert folded into their launches, or None.
+
+        None when the shared expert is not trellis coded, as when a LoRA adapter
+        wrapped one of its projections: the class forward calls it on its own.
+        """
         block = getattr(self, "_trellis_block", None)
         if block is None:
             shared = self.shared_experts
             block = (
                 isinstance(self.experts, TrellisExperts)
+                and all(
+                    isinstance(projection, TrellisLinear)
+                    for projection in (shared.w1, shared.w3, shared.w2)
+                )
                 and fold_shared(
                     self.experts,
                     (shared.w1, shared.w3, shared.w2),
@@ -819,6 +840,10 @@ class MoE(nn.Module):
             ) or False
             object.__setattr__(self, "_trellis_block", block)
         return block or None
+
+    def release_fused(self):
+        """Drop the cached folded block list a previous plan built."""
+        object.__setattr__(self, "_trellis_block", None)
 
     def __call__(self, x, image_mask, *, routing=None):
         idx, weights = self.gate(x, image_mask) if routing is None else routing
@@ -1041,6 +1066,10 @@ class Block(nn.Module):
     # Set on tensor-parallel ranks, whose sublayers return partial sums.
     _tensor_group = None
 
+    def release_fused(self):
+        """Drop the cached fused-decode decision before it is taken again."""
+        object.__setattr__(self, "_fused_decode_ok", None)
+
     def __init__(self, c, layer):
         super().__init__()
         self._config = c
@@ -1180,6 +1209,10 @@ def _ced_decoder_input(h, pre, cache, mid, shared, length, tail, skip):
 
 
 class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
+    def release_fused(self):
+        """Drop the cached fused-stage decision before it is taken again."""
+        object.__setattr__(self, "_fused_stages", None)
+
     def __init__(self, config):
         super().__init__()
         self._config = config
