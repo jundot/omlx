@@ -32,6 +32,8 @@ class ImageURL(BaseModel):
 
     url: str  # "data:image/jpeg;base64,..."
     detail: Optional[str] = "auto"  # "low", "high", "auto"
+    # Gemma 4 on Splash: soft tokens for this image (70, 140, 280, 560, 1120).
+    max_soft_tokens: Optional[int] = None
 
 
 class InputAudio(BaseModel):
