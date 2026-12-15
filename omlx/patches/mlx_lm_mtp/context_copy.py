@@ -62,11 +62,16 @@ class ContextCopy:
     """
 
     def __init__(
-        self, wide_window: bool = False, *, wide_after_one_window: bool = False
+        self,
+        wide_window: bool = False,
+        *,
+        wide_after_one_window: bool = False,
+        enter_match: int = _ENTER_MATCH,
     ) -> None:
         """``wide_window``: the target verifies 16-row windows (MAX_COPY + 1)."""
         self._wide_window = wide_window
         self._wide_match = MAX_COPY + 1 if wide_after_one_window else _MAX_MATCH
+        self._enter_match = max(3, int(enter_match))
         self._ids: List[int] = []
         self._sorted_keys = np.zeros(0, dtype=np.int64)
         self._sorted_ends = np.zeros(0, dtype=np.int64)
@@ -130,7 +135,7 @@ class ContextCopy:
             return []
         ids = self._ids
         n = len(ids)
-        if limit < _MIN_COPY or n <= _ENTER_MATCH:
+        if limit < _MIN_COPY or n <= self._enter_match:
             return []
         key = _key(ids[-3], ids[-2], ids[-1])
         # Newest first; the tail's own entry is skipped below.
@@ -153,7 +158,7 @@ class ContextCopy:
                 best_end, best_len = end, length
                 if length == _MAX_MATCH:
                     break
-        if best_len < _ENTER_MATCH:
+        if best_len < self._enter_match:
             return []
         verbatim = self._wide_window and self._wide and best_len >= self._wide_match
         if verbatim:

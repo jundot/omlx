@@ -541,6 +541,8 @@ class ModelSettingsRequest(BaseModel):
     specprefill_threshold: int | None = None
     # External engine (omlx/engine/splash.py); null runs the model in-process
     external_engine: str | None = None
+    # Prompt lookup (zero-weight n-gram speculative decoding)
+    prompt_lookup_enabled: bool | None = None
     # DFlash (block diffusion speculative decoding)
     dflash_enabled: bool | None = None
     dflash_draft_model: str | None = None
@@ -1340,6 +1342,7 @@ def _sanitize_diffusion_model_settings(settings) -> None:
     settings.specprefill_draft_model = None
     settings.specprefill_keep_pct = None
     settings.specprefill_threshold = None
+    settings.prompt_lookup_enabled = False
     settings.dflash_enabled = False
     settings.dflash_draft_model = None
     settings.dflash_draft_quant_enabled = None
@@ -3643,6 +3646,31 @@ async def update_model_settings(
                 if target is None:
                     raise HTTPException(status_code=400, detail=reason)
         current_settings.external_engine = engine_id
+    if "prompt_lookup_enabled" in sent:
+        new_prompt_lookup = (
+            False if is_diffusion_model else bool(request.prompt_lookup_enabled)
+        )
+        if new_prompt_lookup:
+            for other_field, other_label in (
+                ("mtp_enabled", "MTP"),
+                ("dflash_enabled", "DFlash"),
+                ("vlm_mtp_enabled", "VLM MTP"),
+            ):
+                other_after = (
+                    bool(getattr(request, other_field))
+                    if other_field in sent
+                    else getattr(current_settings, other_field)
+                )
+                if other_after:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"prompt_lookup_enabled and {other_label} cannot both "
+                            "be enabled; choose one speculative-decoding path."
+                        ),
+                    )
+        current_settings.prompt_lookup_enabled = new_prompt_lookup
+
     # DFlash settings
     if "dflash_enabled" in sent:
         new_dflash_enabled = (
@@ -3927,6 +3955,7 @@ async def update_model_settings(
             == getattr(entry.engine, "specprefill_draft_path", None)
         )
         or "index_cache_freq" in sent
+        or "prompt_lookup_enabled" in sent
         or "dflash_enabled" in sent
         or "dflash_draft_model" in sent
         or "dflash_draft_quant_enabled" in sent
