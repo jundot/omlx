@@ -246,6 +246,13 @@ class Qwen4ExpAdapter(StageAdapter):
     model_types = ("qwen4_exp", "qwen4_moe")
     contract = 1
 
+    def serves(self, engine_type: str | None, model_path: str | Path | None) -> bool:
+        # A loop sidecar unrolls the trunk's layer list; the staged split
+        # cannot follow it, so the server prefills without a helper.
+        if model_path is None:
+            return True
+        return not (Path(model_path) / "loop_adapter_mlx.json").exists()
+
     def layer_count(self, lm: Any) -> int:
         return len(_layers(lm))
 
@@ -259,6 +266,8 @@ class Qwen4ExpAdapter(StageAdapter):
 
     def keep_first(self, lm: Any, k: int) -> None:
         lm.model.layers = _layers(lm)[:k]
+        # A partial trunk cannot run the loop span.
+        lm.model.loop = None
         for layer in lm.model.layers:
             if "ple" in layer:
                 embedding = layer.ple.ple_embedding
@@ -270,11 +279,14 @@ class Qwen4ExpAdapter(StageAdapter):
     @contextmanager
     def use_first(self, lm: Any, k: int):
         layers = _layers(lm)
+        loop = getattr(lm.model, "loop", None)
         lm.model.layers = layers[:k]
+        lm.model.loop = None
         try:
             yield
         finally:
             lm.model.layers = layers
+            lm.model.loop = loop
 
     def load_first(self, path: str, k: int, a8_min_tokens: int | None = None) -> Any:
         maybe_apply_pre_load_patches(path, None, for_vlm=True)
