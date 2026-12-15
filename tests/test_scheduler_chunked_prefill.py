@@ -8,6 +8,7 @@ make_prompt_cache and mx.eval; the scheduler-level flow is tested by
 patching _step_prefill_chunk directly.
 """
 
+import logging
 from collections import deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -1945,6 +1946,18 @@ def _tiny_hy_v3():
     return model
 
 
+def _tiny_deepseek_v41():
+    from test_deepseek_v41 import _ENGRAM, load_reference_weights, tiny
+
+    from omlx.patches.deepseek_v41.model import Model
+
+    config = tiny(vocab_size=64, **_ENGRAM)
+    model = Model(config)
+    load_reference_weights(model.language_model)
+    model.language_model.set_token_map(list(range(64)))
+    return model.language_model, config
+
+
 def _tiny_vlm_adapter(builder):
 
     mx.random.seed(7)
@@ -2014,6 +2027,7 @@ def test_packed_wrapper_follows_a_later_patch_of_an_inherited_call():
         lambda: _tiny_vlm_adapter(_tiny_qwen3_5),
         lambda: _tiny_vlm_adapter(_tiny_qwen4_exp),
         lambda: _tiny_vlm_adapter(_tiny_glm5_next),
+        lambda: _tiny_vlm_adapter(_tiny_deepseek_v41),
         _tiny_mlx_lm_qwen3_5_moe,
         _tiny_hy_v3,
     ],
@@ -2021,6 +2035,7 @@ def test_packed_wrapper_follows_a_later_patch_of_an_inherited_call():
         "qwen3_5",
         "qwen4_exp",
         "glm5_next",
+        "deepseek_v41",
         "mlx_lm_qwen3_5_moe",
         "hy_v3",
     ],
@@ -2107,6 +2122,14 @@ def test_packed_min_row_tokens_keeps_exact_moe_rows_on_the_sorted_expert_gather(
     # mlx's segmented gather needs 4 rows per expert: 4 * 288 / 8 routes.
     glm = adapter("glm5_next", n_routed_experts=288, num_experts_per_tok=8)
     assert packed_min_row_tokens(glm) == 144
+    v41 = SimpleNamespace(
+        model_type="deepseek_v41",
+        _language_model=SimpleNamespace(
+            _config=SimpleNamespace(n_routed_experts=384, n_activated_experts=6)
+        ),
+        _vlm_model=None,
+    )
+    assert packed_min_row_tokens(v41) == 256
     # Qwen MoE rows differ from single chunks at any length; they keep the gain.
     qwen = adapter("qwen4_exp", num_experts=512, num_experts_per_tok=10)
     assert packed_min_row_tokens(qwen) == 64
@@ -2301,6 +2324,61 @@ def test_contended_packed_rows_get_at_least_the_packable_minimum(monkeypatch):
     _advance(scheduler)
     # The head keeps two grid steps (>= 70), and only c fits the 128 left.
     assert forwards == [[("a", 128), ("c", 80)]]
+
+
+def test_contended_packed_prefill_skips_partial_long_companions(monkeypatch, caplog):
+    scheduler = _make_packed_scheduler(step_size=1024)
+    scheduler._packed_prefill_family = "deepseek_v41"
+    scheduler._packed_min_row_tokens = 64
+    forwards = _record_packed_forwards(monkeypatch)
+    monkeypatch.setattr(Scheduler, "_contended_prefill_cap", lambda self: 256)
+    _stage_prefill(scheduler, "a", 601)
+    _stage_prefill(scheduler, "b", 600)
+    _advance(scheduler)
+    _advance(scheduler)
+    assert forwards == []
+    assert scheduler._prefill_states["a"].tokens_remaining.shape[1] == 88
+    assert scheduler._prefill_states["b"].tokens_remaining.shape[1] == 599
+    scheduled, _ = _advance(scheduler)
+    assert scheduled == ["a"]
+    assert forwards == []
+    assert scheduler._prefill_states["b"].tokens_remaining.shape[1] == 599
+    _stage_prefill(scheduler, "c", 97)
+    _stage_prefill(scheduler, "d", 81)
+    with caplog.at_level(logging.INFO, logger="omlx.scheduler"):
+        scheduled, _ = _advance(scheduler)
+    assert scheduled == ["c", "d"]
+    assert forwards == [[("b", 64), ("c", 96), ("d", 80)]]
+    assert any("Packed prefill forward: rows=3 total=240" in r.message for r in caplog.records)
+
+    other = _make_packed_scheduler(step_size=1024)
+    other._packed_prefill_family = "qwen3_5_moe"
+    other._packed_min_row_tokens = 64
+    other_forwards = _record_packed_forwards(monkeypatch)
+    _stage_prefill(other, "x", 601)
+    _stage_prefill(other, "y", 600)
+    _advance(other)
+    assert other_forwards == [[("x", 64), ("y", 192)]]
+
+
+def test_contended_finish_only_preserves_finishing_head(monkeypatch):
+    scheduler = _make_packed_scheduler(step_size=2048)
+    scheduler._packed_prefill_family = "deepseek_v41"
+    scheduler._packed_min_row_tokens = 64
+    forwards = _record_packed_forwards(monkeypatch)
+    monkeypatch.setattr(Scheduler, "_contended_prefill_cap", lambda self: 2048)
+
+    _stage_prefill(scheduler, "h", 1185)
+    _stage_prefill(scheduler, "c1", 1173)
+    scheduled, _ = _advance(scheduler)
+    assert scheduled == ["h"]
+    assert forwards == []
+    assert scheduler._prefill_states["c1"].tokens_remaining.shape[1] == 1172
+
+    _stage_prefill(scheduler, "c2", 513)
+    scheduled, _ = _advance(scheduler)
+    assert scheduled == ["c1", "c2"]
+    assert forwards == [[("c1", 1172), ("c2", 512)]]
 
 
 def test_late_request_joins_the_next_packed_forward(monkeypatch):
