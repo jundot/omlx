@@ -525,7 +525,7 @@ _XML_FUNCTION_OPEN = "<function="
 _XML_FUNCTION_CLOSE = "</function>"
 _XML_FUNCTION_NAME_RE = re.compile(r"[.-]*\w[\w.:/-]*")
 _XML_FUNCTION_TAG_RE = re.compile(
-    rf"<function=[ \t]*({_XML_FUNCTION_NAME_RE.pattern})[ \t]*>"
+    rf"<function=[ \t]*({_XML_FUNCTION_NAME_RE.pattern})\s*>"
 )
 _XML_PARAMETER_OPEN = "<parameter="
 _XML_PARAMETER_CLOSE = "</parameter>"
@@ -600,7 +600,7 @@ class _XmlFunctionBoundary:
                 if ch == ">" and self._header in ("name", "after"):
                     self._header = ""
                     self._empty = True
-                elif ch in " \t" and self._header in ("name", "after"):
+                elif ch.isspace() and self._header in ("name", "after"):
                     self._header = "after"
                 elif self._header == "after":
                     break
@@ -2647,8 +2647,11 @@ def _validated_drift_calls(
     return result
 
 
-def _recover_outer_close(body: str, tools: list) -> list[ToolCall] | None:
-    _, parsed = _parse_xml_tool_calls("<tool_call>" + body + "</tool_call>", tools)
+def _recover_outer_close(
+    body: str, tools: list, tokenizer: object
+) -> list[ToolCall] | None:
+    envelopes, _ = _wrap_naked_function_calls(body, tokenizer)
+    _, parsed = _parse_tool_calls_impl(envelopes[0], tokenizer, tools)
     schemas = _tool_schemas(tools)
     for call in parsed or ():
         if call.function.name not in schemas:
@@ -2902,11 +2905,14 @@ class ToolCallStreamFilter:
             ("<tool_call>", "</tool_call>"),
             (_XML_FUNCTION_OPEN, _XML_FUNCTION_CLOSE),
         ]
-        self._track_lines = _uses_xml_calls(tokenizer)
         self._qwen_drift = _has_tool_call_pair(tokenizer)
+        self._xml_calls = _uses_xml_calls(tokenizer)
+        self._track_lines = self._xml_calls or self._qwen_drift
         self._line_has_text = False
+        self._fence_seen = False
+        self._prose_tail = ""
         self._xml_markers = ("<tool_call>",)
-        self._implicit_pipe = self._track_lines and marker != _PIPE_CALL_OPEN
+        self._implicit_pipe = self._xml_calls and marker != _PIPE_CALL_OPEN
         if self._implicit_pipe:
             self._marker_pairs.append((_PIPE_CALL_OPEN, _PIPE_CALL_CLOSE))
             self._xml_markers += (_PIPE_CALL_OPEN,)
@@ -3128,11 +3134,17 @@ class ToolCallStreamFilter:
         _, newline, tail = text.rpartition("\n")
         return bool(tail.strip()) or (not newline and self._line_has_text)
 
+    def _track_prose(self, text: str) -> None:
+        self._line_has_text = self._has_line_prefix(text)
+        seen = self._prose_tail + text
+        self._fence_seen = self._fence_seen or "```" in seen or "~~~" in seen
+        self._prose_tail = seen[-2:]
+
     def _record_content(self, out: List[str], text: str) -> None:
         if not text:
             return
         if self._track_lines:
-            self._line_has_text = self._has_line_prefix(text)
+            self._track_prose(text)
         out.append(text)
         if self._capture_ordered_segments:
             self._ordered_segments.append(ToolCallStreamSegment("content", text))
@@ -3864,7 +3876,9 @@ class ToolCallStreamFilter:
                     found = _find_marker_span_end(text, pos, marker)
                     if found:
                         return "call", found[1]
-                if after == len(text) or text.startswith(self._xml_markers, after):
+                if self._xml_calls and (
+                    after == len(text) or text.startswith(self._xml_markers, after)
+                ):
                     return "recover", end
             broken = _BROKEN_FUNCTION.match(text, body)
             if broken:
@@ -3874,6 +3888,15 @@ class ToolCallStreamFilter:
                 if naked and after == len(text):
                     return "incomplete", after
                 return "broken", after
+            header = _XML_FUNCTION_TAG_RE.match(text, body)
+            restart = header and _skip_ws(text, header.end())
+            if (
+                restart
+                and not naked
+                and not self._line_has_text
+                and text.startswith(self._xml_markers, restart)
+            ):
+                return "skip", restart
             if self._function_is_literal(text, body):
                 prefix = body + len(_XML_FUNCTION_OPEN)
                 mark = _QUOTED_PREFIX.match(text, prefix)
@@ -3882,7 +3905,7 @@ class ToolCallStreamFilter:
                 return "literal", prefix
             close = -1 if naked else text.find(marker, body)
             if close != -1:
-                return "malformed", close + len(marker)
+                return "malformed" if self._xml_calls else "call", close + len(marker)
             return "incomplete", len(text)
         if self._implicit_pipe and text.startswith(_PIPE_CALL_OPEN, start):
             return "code", pos
@@ -3931,7 +3954,7 @@ class ToolCallStreamFilter:
             start, size, close = entry
             pos = start + size
             if self._track_lines:
-                self._line_has_text = self._has_line_prefix(candidate[cursor:start])
+                self._track_prose(candidate[cursor:start])
             drift = None
             if close == "__suppress_permanently__":
                 self._suppressing = True
@@ -3940,16 +3963,15 @@ class ToolCallStreamFilter:
             elif close is None:
                 kind = "call" if candidate[start] == "[" else "skip"
                 end = pos
-            elif self._qwen_drift and (header := _QWEN_DRIFT.match(candidate, start)):
-                drift = _read_qwen_drift(candidate, header, ends)
-                if drift:
-                    kind, end = "call", drift.end
-                    if self._line_has_text:
-                        kind, drift = "malformed", None
-                else:
-                    stop = candidate.find(close, pos)
-                    kind = "incomplete" if stop < 0 else "malformed"
-                    end = len(candidate) if stop < 0 else stop + len(close)
+            elif (
+                self._qwen_drift
+                and not self._fence_seen
+                and (header := _QWEN_DRIFT.match(candidate, start))
+                and (drift := _read_qwen_drift(candidate, header, ends))
+            ):
+                kind, end = "call", drift.end
+                if self._line_has_text:
+                    kind, drift = "malformed", None
             else:
                 kind, end = self._resolve_envelope(candidate, start, pos, close, ends)
             if kind == "literal" or (
@@ -4098,7 +4120,10 @@ class ToolCallStreamFilter:
                         completed, header, _parameter_ends(completed)
                     )
                     withhold = (
-                        self._line_has_text or not drift or drift.end != len(completed)
+                        self._line_has_text
+                        or self._fence_seen
+                        or not drift
+                        or drift.end != len(completed)
                     )
                 else:
                     withhold = (
@@ -4225,8 +4250,12 @@ class ToolCallStreamFilter:
 
 
 class _FinalToolCalls(ToolCallStreamFilter):
-    def __init__(self, tokenizer: object, tools: Optional[List]):
+    def __init__(
+        self, tokenizer: object, tools: Optional[List], *, brackets: bool = True
+    ):
         super().__init__(tokenizer, tools=tools)
+        if not brackets:
+            self._bracket_prefixes = []
         self.spans: list[tuple[str, str, _QwenDrift | None]] = []
 
     def _record_span(
@@ -4254,13 +4283,14 @@ def _parse_xml_calls(
     from_thinking: bool = False,
 ) -> tuple[str, list[ToolCall] | None, tuple[str, ...]]:
     parser = _FinalToolCalls(tokenizer, tools)
-    if parser._qwen_drift and _QWEN_DRIFT.search(text):
-        parser._track_lines = True
     visible = parser.feed(text) + parser.finish()
     payload = parser.recovery_candidate_is_payload()
     tail = parser.take_recovery_candidate()
     calls, errors = [], []
     xml = any(not raw.startswith("[") for _, raw, _ in parser.spans)
+    if xml and any(raw.startswith("[") for _, raw, _ in parser.spans):
+        prose = _FinalToolCalls(tokenizer, tools, brackets=False)
+        visible = prose.feed(text) + prose.finish()
     spans = []
     for kind, raw, drift in parser.spans:
         if xml and raw.startswith("["):
@@ -4288,7 +4318,7 @@ def _parse_xml_calls(
                 continue
             body = raw[raw.index(_XML_FUNCTION_OPEN) :].removesuffix(_PIPE_XML_CLOSE)
             functions, rest = _split_functions(body)
-            recovered = [_recover_outer_close(f, tools) for f in functions]
+            recovered = [_recover_outer_close(f, tools, tokenizer) for f in functions]
             if rest or not all(recovered):
                 parsed = None
             else:

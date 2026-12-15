@@ -5482,6 +5482,34 @@ _REAL = "<function=write><parameter=content>real</parameter></function>"
             ["real"],
             (),
         ),
+        (
+            f"<tool_call>{_REAL}\n<function=write><parameter=content>\n    real\n"
+            "</parameter></function>",
+            ["real", "    real"],
+            (),
+        ),
+        (
+            "<tool_call>" + _REAL.replace("=write>", "=write\n>") + "</tool_call>",
+            ["real"],
+            (),
+        ),
+        (
+            '```xml\n<tool_call>function_calls><invoke name="write"><parameter '
+            'name="content">x</parameter></invoke></function_calls></tool_call>\n```',
+            [],
+            ("malformed",),
+        ),
+        (
+            '```xml\n<tool_call>function_calls>\n<invoke name="write">\n```\n'
+            f"<tool_call>{_REAL}</tool_call>",
+            ["real"],
+            (),
+        ),
+        (
+            f"<tool_call>\n<function=write>\n<tool_call>{_REAL}</tool_call>",
+            ["real"],
+            (),
+        ),
         ("Saving now. <tool_call>", [], ("incomplete",)),
         ("<tool_call>function=write>\n<p", [], ("incomplete",)),
         (
