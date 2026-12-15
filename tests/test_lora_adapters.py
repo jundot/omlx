@@ -383,3 +383,49 @@ def test_refused_inkling_adapter_leaves_the_model_unchanged(tmp_path):
     assert numerics_revision_for_model(model) is None
     for got, want in zip(_project(attn, x), before, strict=True):
         assert mx.array_equal(got, want)
+
+
+def test_v41_packed_expert_adapter_attaches_a_delta(tmp_path):
+    """adapter_config with packed expert tensors parses, and no projection is wrapped."""
+    from omlx.lora_deltas import expert_delta
+    from omlx.patches.deepseek_v41.loading import load as load_v41
+    from tests.test_deepseek_v41 import write_checkpoint
+
+    source, _ = write_checkpoint(tmp_path, vision=False)
+    model, _ = load_v41(source)
+    experts, hidden, inter, rank, layer = 4, 32, 32, 1, 0
+    tensors = {}
+
+    def put(name, a, b):
+        key = f"base_model.model.language_model.layers.{layer}.{name}"
+        tensors[f"{key}.lora_A.weight"] = a
+        tensors[f"{key}.lora_B.weight"] = b
+
+    mx.random.seed(2)
+    put("ffn.experts.w1", mx.random.normal((1, rank, hidden)), mx.random.normal((experts, inter, rank)))
+    put("ffn.experts.w3", mx.random.normal((1, rank, hidden)), mx.random.normal((experts, inter, rank)))
+    put("ffn.experts.w2", mx.random.normal((experts, rank, inter)), mx.random.normal((1, hidden, rank)))
+    put("ffn.shared_experts.down_proj", mx.random.normal((rank, inter)), mx.random.normal((hidden, rank)))
+    put("attn.wo_b", mx.random.normal((rank, 32)), mx.random.normal((32, rank)))
+    adapter = tmp_path / "adapter"
+    adapter.mkdir()
+    (adapter / "adapter_config.json").write_text(
+        json.dumps({"peft_type": "LORA", "r": rank, "lora_alpha": 1})
+    )
+    mx.save_safetensors(str(adapter / "adapter_model.safetensors"), tensors)
+
+    moe = model.language_model.layers[layer].ffn
+    before = model.language_model(mx.array([[3, 4, 5, 6]]), cache=model.language_model.make_cache())[0]
+    assert apply_adapter(model, adapter) == 3
+    delta = expert_delta(moe)
+    assert delta is not None
+    assert delta.a_gu.shape == (2, rank, hidden)
+    assert delta.b_gu.shape == (2, experts, inter, rank)
+    assert delta.a_dn.shape == (experts, rank, inter)
+    assert delta.b_dn.shape == (hidden, rank)
+    after = model.language_model(mx.array([[3, 4, 5, 6]]), cache=model.language_model.make_cache())[0]
+    mx.eval(before, after)
+    assert mx.abs(after - before).max() > 0
+    info = adapter_info(adapter)
+    assert info is not None and info.problem is None
+    assert 32 in info.dims
