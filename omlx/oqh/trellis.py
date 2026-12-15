@@ -25,6 +25,7 @@ from mlx.utils import tree_unflatten
 from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 
 from ..custom_kernels.trellis import codes, gemm, gemv, moe
+from ..lora_deltas import expert_delta
 from ..patches.moe_slot_cache import expert_groups
 from ..patches.qwen35_moe_router import (
     router_gemv,
@@ -297,7 +298,9 @@ class _PagedBlock:
         return mx.concatenate(outputs).reshape(shape)
 
 
-def _expert_block(experts, code, shared_code, top_k, shared=None, activation=("silu",)):
+def _expert_block(
+    experts, code, shared_code, top_k, shared=None, activation=("silu",), delta=None
+):
     gate_up, down = experts.gate_up_proj, experts.down_proj
     hidden = gate_up["tq_isign"].size * 32
     inter = down["tq_isign"].shape[-2] * down["tq_isign"].shape[-1] * 32
@@ -313,6 +316,7 @@ def _expert_block(experts, code, shared_code, top_k, shared=None, activation=("s
             _experts(down),
             shared,
             activation,
+            delta,
         )
 
     cache = getattr(experts, "cache", None)
@@ -391,17 +395,21 @@ class TrellisMoE(nn.Module):
         return self._shared
 
     def kernels(self) -> moe.MoEBlock:
-        """The expert launcher, built from the loaded tensors once."""
-        if self._block is None:
+        """The expert launcher, built from the loaded tensors once per delta."""
+        delta = expert_delta(self)
+        block = self._block
+        if block is None or getattr(self, "_block_delta", None) is not delta:
             block = _expert_block(
                 self.switch_mlp,
                 self.code,
                 self.shared_code,
                 self.top_k,
                 self._shared_expert(),
+                delta=delta,
             )
             object.__setattr__(self, "_block", block)
-        return self._block
+            object.__setattr__(self, "_block_delta", delta)
+        return block
 
     def _logits(self, x: mx.array) -> mx.array:
         gate = self["gate"]
@@ -434,6 +442,7 @@ class TrellisMoE(nn.Module):
             self.norm_topk_prob
             and logits.dtype == mx.bfloat16
             and softmax_topk_eligible(logits, QMV_MAX_ROWS)
+            and not getattr(block, "dgu", False)
         ):
             return block.routed(x, logits, residual)
         inds, scores = self._route(logits)
@@ -483,14 +492,26 @@ class TrellisExperts(nn.Module):
         object.__setattr__(self, "_blocks", {})
 
     def kernels(self, top_k: int) -> moe.MoEBlock:
-        """The expert launcher for ``top_k`` routes per row, built once."""
-        block = self._blocks.get(top_k)
-        if block is None:
-            block = _expert_block(
-                self, self.code, self.code, top_k, activation=self._activation
+        """The expert launcher for ``top_k`` routes per row and this delta.
+
+        Keyed on the delta object itself, so a rebound adapter can never read the
+        arrays a block was built without."""
+        delta = expert_delta(self)
+        entry = self._blocks.get((top_k, id(delta)))
+        if entry is None or entry[0] is not delta:
+            entry = (
+                delta,
+                _expert_block(
+                    self,
+                    self.code,
+                    self.code,
+                    top_k,
+                    activation=self._activation,
+                    delta=delta,
+                ),
             )
-            self._blocks[top_k] = block
-        return block
+            self._blocks[(top_k, id(delta))] = entry
+        return entry[1]
 
     def __call__(self, x, indices, scores=None, weighted_sum=False):
         block = self.kernels(indices.shape[-1])
@@ -512,12 +533,16 @@ def fold_shared(
 
     ``shared`` holds the shared expert's gate, up and down TrellisLinear
     projections; the expert uses the routed activation. None when the shared
-    expert is wider than one routed expert. The block serves
+    expert is wider than one routed expert, and None when the routed experts
+    carry a LoRA expert delta: a folded shared expert is one more slot of the
+    routed launches, which the delta would have to keep apart. The block serves
     ``(x, indices, scores)`` like ``experts`` with ``weighted_sum``, with the
     shared expert's output added. Raises ValueError for a shared expert that
     is not trellis coded on one code with the routed gate_up input signs, which
     the oQh writer never produces.
     """
+    if expert_delta(experts) is not None:
+        return None
     gate, up, down = shared
     routed_gu, routed_dn = experts["gate_up_proj"], experts["down_proj"]
     hidden = routed_gu["tq_isign"].size * 32
