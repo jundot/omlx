@@ -185,6 +185,32 @@ def test_block_prefix_cache_mtp_sidecar_uses_live_chain_hash_and_evicts(boundary
     assert cache.restore_mtp_prefix_snapshot(tokens, boundary) is None
 
 
+def test_mtp_head_reserve_sizes_the_priming_cache_to_the_prompt():
+    """The head cache inherits the trunk classes' geometric growth, so a
+    long primed prompt doubles its buffer past the need; the fold reserves
+    it to the prompt length once keys exist."""
+    calls = []
+
+    class _ReservableCache:
+        def reserve_prefill_capacity(self, tokens):
+            calls.append(tokens)
+
+    class _PlainCache:
+        pass
+
+    reservable, plain = _ReservableCache(), _PlainCache()
+    ctx = prompt_priming._PrimeCtx(
+        mtp_cache=[reservable, plain], prompt_tokens=tuple(range(40))
+    )
+    prompt_priming._reserve_mtp_head(ctx)
+    prompt_priming._reserve_mtp_head(ctx)  # idempotent per-chunk call
+    assert calls == [40, 40]
+
+    ctx.prompt_tokens = None
+    prompt_priming._reserve_mtp_head(ctx)
+    assert calls == [40, 40]
+
+
 def test_block_prefix_cache_mtp_sidecar_lru_four_and_clear_lifecycle():
     """MTP sidecars remain bounded, a shared tail's sidecar does not take an
     ordinary slot, and sidecars follow wholesale cache clears."""

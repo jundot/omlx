@@ -1114,6 +1114,7 @@ def _flush_deferred_history(model, ctx, chunk_size=512):
         raise RuntimeError("Deferred hidden/token history has different lengths")
     for start in range(0, count, chunk_size):
         end = min(start + chunk_size, count)
+        _reserve_mtp_head(ctx)
         model.mtp_forward(
             hidden[:, start:end],
             tokens[:, start:end],
@@ -1126,6 +1127,24 @@ def _flush_deferred_history(model, ctx, chunk_size=512):
         mx.async_eval(_head_cache_arrays(ctx.mtp_cache))
     ctx.folded += count
     ctx.deferred_pairs = []
+
+
+def _reserve_mtp_head(ctx) -> None:
+    """Size the priming head cache to the prompt once it exists.
+
+    The head cache shares the trunk classes' geometric growth, which is
+    meant for ad-hoc prompts: at ~600K folded tokens the buffer doubles to
+    1,048,576 entries. Reserving to the known prompt length grows it once
+    and switches the instance to plain steps, like the trunk's reserve.
+    ``reserve_prefill_capacity`` is idempotent, so this is safe per chunk.
+    """
+    tokens = len(ctx.prompt_tokens or ())
+    if not tokens:
+        return
+    for c in ctx.mtp_cache:
+        reserve = getattr(c, "reserve_prefill_capacity", None)
+        if callable(reserve):
+            reserve(tokens)
 
 
 def _capture_single(
@@ -1232,6 +1251,7 @@ def _capture_single(
     # model patch. The returned logits are never evaluated — nothing pulls
     # on them, so the lm_head tail costs nothing.
     head_kwargs = {} if pairs_deltas is None else {"rope_deltas": pairs_deltas}
+    _reserve_mtp_head(ctx)
     host.mtp_forward(
         pairs_hidden, pairs_tokens, ctx.mtp_cache, logits_keep=1, **head_kwargs
     )
