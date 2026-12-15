@@ -185,7 +185,7 @@ def test_block_prefix_cache_mtp_sidecar_uses_live_chain_hash_and_evicts(boundary
     assert cache.restore_mtp_prefix_snapshot(tokens, boundary) is None
 
 
-def test_block_prefix_cache_mtp_sidecar_lru_four_and_clear_lifecycle():
+def test_block_prefix_cache_mtp_sidecar_lru_four_and_clear_lifecycle(monkeypatch):
     """MTP sidecars remain bounded, a shared tail's sidecar does not take an
     ordinary slot, and sidecars follow wholesale cache clears."""
     from omlx.cache.prefix_cache import BlockAwarePrefixCache
@@ -210,11 +210,17 @@ def test_block_prefix_cache_mtp_sidecar_lru_four_and_clear_lifecycle():
     cache._mtp_prefix_snapshots = OrderedDict()
     cache._mtp_prefix_snapshot_lock = threading.RLock()
 
+    import omlx.cache.prefix_cache as pc_mod
+
+    budget, size = 400, 100
+    monkeypatch.setattr(pc_mod, "_MTP_PREFIX_SNAPSHOT_BUDGET_BYTES", budget)
     entries = []
     for branch in range(6):
         tokens = [branch * 100 + i for i in range(8)]
         snapshot = object()
-        assert cache.store_mtp_prefix_snapshot(tokens, 8, snapshot)
+        assert cache.store_mtp_prefix_snapshot(
+            tokens, 8, snapshot, snapshot_nbytes=size
+        )
         tip = cache._mtp_prefix_chain_tip(tokens, 8)
         assert tip is not None
         hash_map.blocks[tip] = object()
@@ -236,6 +242,56 @@ def test_block_prefix_cache_mtp_sidecar_lru_four_and_clear_lifecycle():
     cache._on_hash_map_cleared()
     assert not cache._mtp_prefix_snapshots
     assert not cache._prefix_index
+
+
+def test_block_prefix_cache_mtp_sidecar_byte_budget(monkeypatch):
+    """Retention is bytes, not count: a few large snapshots evict the oldest
+    down to the newest, while small snapshots accumulate past the old count
+    cap of four."""
+    import omlx.cache.prefix_cache as pc_mod
+    from omlx.cache.prefix_cache import BlockAwarePrefixCache
+
+    class _HashMap:
+        def __init__(self):
+            self.blocks = {}
+
+        def get_block(self, key):
+            return self.blocks.get(key)
+
+    hash_map = _HashMap()
+    cache = BlockAwarePrefixCache.__new__(BlockAwarePrefixCache)
+    cache.block_size = 4
+    cache.paged_cache = SimpleNamespace(
+        model_name="tiny-mtp-bytes-test",
+        cached_block_hash_to_block=hash_map,
+        is_shared_tail=lambda tip: False,
+    )
+    cache._prefix_index = {}
+    cache._mtp_prefix_snapshots = OrderedDict()
+    cache._mtp_prefix_snapshot_lock = threading.RLock()
+
+    monkeypatch.setattr(pc_mod, "_MTP_PREFIX_SNAPSHOT_BUDGET_BYTES", 500)
+
+    def store(branch, nbytes):
+        tokens = [branch * 100 + i for i in range(8)]
+        snapshot = object()
+        assert cache.store_mtp_prefix_snapshot(
+            tokens, 8, snapshot, snapshot_nbytes=nbytes
+        )
+        tip = cache._mtp_prefix_chain_tip(tokens, 8)
+        hash_map.blocks[tip] = object()
+        return tokens, snapshot
+
+    # Two 400-byte snapshots cannot share a 500-byte budget: the newest stays.
+    big = [store(branch, 400) for branch in range(3)]
+    assert len(cache._mtp_prefix_snapshots) == 1
+    assert cache.restore_mtp_prefix_snapshot(big[-1][0], 8) is big[-1][1]
+
+    # Six 1-byte snapshots stay under the budget and are all kept.
+    small = [store(10 + branch, 1) for branch in range(6)]
+    assert len(cache._mtp_prefix_snapshots) == 7
+    for tokens, snapshot in small:
+        assert cache.restore_mtp_prefix_snapshot(tokens, 8) is snapshot
 
 
 POOL_TOKENS = list(range(100, 140))

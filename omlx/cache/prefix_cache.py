@@ -122,7 +122,39 @@ _BACKFILL_CHECKED_MAX_ENTRIES = 4096
 # same order as one ordinary request cache while covering the recent branches
 # of an interactive conversation.  The entries are keyed by the *same* chain
 # hash as the backbone block and are dropped with that block/hash lifecycle.
-_MTP_PREFIX_SNAPSHOT_MAX_ENTRIES = 4
+# A boundary snapshot is a full MTP-layer clone (hundreds of MiB at long
+# context), so retention is a byte budget, not a count: the newest snapshot is
+# always kept and the oldest are evicted until the rest fit. Shared-tail
+# sidecars keep their own half-budget, as they did under the count cap.
+_MTP_PREFIX_SNAPSHOT_BUDGET_BYTES = 1 << 30
+
+
+def _mtp_snapshot_bytes(snapshot: Any) -> int:
+    """Best-effort byte size of an opaque MTP snapshot for the retention
+    budget: every reachable array's ``nbytes``, following containers and
+    plain-object attributes. Callers that already enumerate the snapshot's
+    arrays should pass their own measured ``snapshot_nbytes`` instead."""
+    try:
+        import mlx.core as mx
+    except ImportError:
+        return 0
+    seen: set[int] = set()
+    total = 0
+    stack = [snapshot]
+    while stack:
+        obj = stack.pop()
+        if id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        if isinstance(obj, mx.array):
+            total += obj.nbytes
+        elif isinstance(obj, dict):
+            stack.extend(obj.values())
+        elif isinstance(obj, (list, tuple, set, frozenset)):
+            stack.extend(obj)
+        elif hasattr(obj, "__dict__"):
+            stack.extend(vars(obj).values())
+    return total
 
 
 # Bounded paged-SSD restore (see _drop_superseded_arrays_snapshots and
@@ -352,7 +384,7 @@ class BlockAwarePrefixCache(CacheManager):
         # Access can race with the asynchronous backbone store worker's hash
         # callbacks, so use a private lock rather than relying on the GIL for
         # the multi-step LRU operations.
-        self._mtp_prefix_snapshots: OrderedDict[bytes, tuple[int, Any]] = OrderedDict()
+        self._mtp_prefix_snapshots: OrderedDict[bytes, tuple[int, Any, int]] = OrderedDict()
         self._mtp_prefix_snapshot_lock = threading.RLock()
 
         # Callback for restoring cold blocks (deprecated in paged SSD-only mode)
@@ -5587,6 +5619,7 @@ class BlockAwarePrefixCache(CacheManager):
         extra_keys: tuple[Any, ...] | None = None,
         extra_key_token_start: int | None = None,
         extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
+        snapshot_nbytes: int | None = None,
     ) -> bool:
         """Keep an exact Lightning-MTP history at one backbone cache boundary.
 
@@ -5606,16 +5639,28 @@ class BlockAwarePrefixCache(CacheManager):
             return False
         with self._mtp_prefix_snapshot_lock:
             snapshots = self._mtp_prefix_snapshots
-            snapshots[tip] = (int(boundary_tokens), snapshot)
+            if snapshot_nbytes is None:
+                snapshot_nbytes = _mtp_snapshot_bytes(snapshot)
+            snapshots[tip] = (int(boundary_tokens), snapshot, snapshot_nbytes)
             snapshots.move_to_end(tip)
-            # As in the tail index, sidecars of shared tails have their own cap.
-            while len(snapshots) > _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES:
+            # As in the tail index, sidecars of shared tails have their own
+            # sub-budget; the newest entry is never evicted.
+            budget = _MTP_PREFIX_SNAPSHOT_BUDGET_BYTES
+            while len(snapshots) > 1:
+                total = sum(e[2] for e in snapshots.values())
+                if total <= budget:
+                    break
                 shared = [t for t in snapshots if self.paged_cache.is_shared_tail(t)]
-                if len(snapshots) - len(shared) > _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES:
-                    victim = next(t for t in snapshots if t not in shared)
-                elif len(shared) > _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES // 2:
-                    victim = shared[0]
+                shared_bytes = sum(snapshots[t][2] for t in shared)
+                newest = next(reversed(snapshots))
+                if total - shared_bytes > budget:
+                    victims = (t for t in snapshots if t not in shared)
+                elif shared_bytes > budget // 2:
+                    victims = iter(shared)
                 else:
+                    break
+                victim = next((t for t in victims if t != newest), None)
+                if victim is None:
                     break
                 del snapshots[victim]
         return True

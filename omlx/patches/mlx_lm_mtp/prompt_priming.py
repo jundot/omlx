@@ -860,6 +860,7 @@ def _publish_boundary_candidate(
             extra_keys=ctx.extra_keys,
             extra_key_token_start=ctx.extra_key_token_start,
             extra_key_ranges=ctx.extra_key_ranges,
+            snapshot_nbytes=sum(a.nbytes for a in arrays),
         )
     except Exception as exc:
         logger.debug("MTP prefix sidecar publish failed closed: %s", exc)
