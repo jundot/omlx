@@ -305,6 +305,7 @@ struct ANETuningCandidateDTO: Codable, Equatable, Identifiable, Sendable {
 }
 
 struct ANETuningRecommendationDTO: Codable, Equatable, Sendable {
+    var dualAne: Bool? = nil
     var backend: String? = nil
     var sharedFraction: Double? = nil
     let enabled: Bool

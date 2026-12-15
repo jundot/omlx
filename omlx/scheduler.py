@@ -87,6 +87,7 @@ from .patches.vlm_batch_kv_capacity import (
 from .prefill.packed import (
     PackedRow,
     install_packed_prefill,
+    packed_contended_finish_only,
     packed_min_row_tokens,
     packed_prefill_family,
     run_packed_prefill,
@@ -7851,6 +7852,13 @@ class Scheduler:
             stats["rows"] += len(plans)
             stats["tokens"] += total_tokens
             stats["max_rows"] = max(stats["max_rows"], len(plans))
+            logger.info(
+                "Packed prefill forward: rows=%d total=%d chunks=%s ms=%.1f",
+                len(plans),
+                total_tokens,
+                [plan.tokens for plan in plans],
+                _trace_model_ms,
+            )
         # Full-size single-row chunks only: boundary/tail slivers
         # under-measure, and packed forwards run faster per token than the
         # single chunks the contended cap must bound.
@@ -7960,6 +7968,12 @@ class Scheduler:
             state = plan.state
             chunk = state.tokens_remaining[:, : plan.tokens]
             state.tokens_remaining = state.tokens_remaining[:, plan.tokens :]
+            remaining = state.tokens_remaining.shape[1]
+            next_n = (
+                Scheduler._next_prefill_chunk_len(self, state, plan.tokens)
+                if remaining > 0
+                else 0
+            )
             state.request.text_positions_proven = True
             rows.append(
                 PackedRow(
@@ -7967,6 +7981,7 @@ class Scheduler:
                     tokens=chunk,
                     cache=state.cache,
                     rope_delta=getattr(state.request, "rope_deltas", 0.0) or 0.0,
+                    next_prefill_tokens=next_n,
                 )
             )
         run_packed_prefill(self.model, rows)
@@ -8289,13 +8304,16 @@ class Scheduler:
                 companions.append(companion)
         cap = Scheduler._contended_prefill_cap(self) if companions else 0
         row_min = self._packed_min_row_tokens or 1
+        finish_only = packed_contended_finish_only(self._packed_prefill_family)
         limits: dict[int, int] = {}
         if cap:
             rows = [state, *companions]
             grid = _CONTENDED_CHUNK_GRID
-            # The head keeps the shortest packable grid chunk.
-            floor = min(
-                int(state.tokens_remaining.shape[1]), _ceil_to_contended_grid(row_min)
+            head_rem = int(state.tokens_remaining.shape[1])
+            floor = (
+                head_rem
+                if finish_only and head_rem <= cap
+                else min(head_rem, _ceil_to_contended_grid(row_min))
             )
             budget = cap - floor
             for index in sorted(
@@ -8304,6 +8322,9 @@ class Scheduler:
                 want = int(rows[index].tokens_remaining.shape[1]) - (
                     floor if index == 0 else 0
                 )
+                if index and finish_only and want > max(budget, 0):
+                    limits[index] = 0
+                    continue
                 share = min(want, max(budget, 0))
                 if share < want:
                     # A partial chunk ends on the grid; whole remainders finish.
@@ -11778,7 +11799,9 @@ class Scheduler:
         self._unreconstructible_cache_model = result
         return result
 
-    def _prepare_prefix_cache_for_request(self, request: Request) -> None:
+    def _prepare_prefix_cache_for_request(
+        self, request: Request, admitted: int = 0
+    ) -> None:
         if request.request_id in self._prefix_cache_prepared:
             return
 
@@ -11791,6 +11814,9 @@ class Scheduler:
 
         prefix_cache = self._prefix_cache_for(request)
         if prefix_cache is not None and not self._model_has_unreconstructible_cache():
+            if request.block_table is not None:
+                prefix_cache.release_cache(request.request_id)
+                request.block_table = None
             fetch_started = time.perf_counter()
             with self._phase_timer("prefix_cache_lookup"):
                 block_table, remaining = prefix_cache.fetch_cache(
@@ -11836,6 +11862,19 @@ class Scheduler:
                     self.paged_cache_manager.delete_block_table(request.request_id)
                 block_table = None
             if block_table and block_table.num_tokens > 0:
+                if admitted:
+                    try:
+                        rejection = self._preflight_memory_check(request)
+                    except _PrefillEvictionNeeded:
+                        request.block_table = block_table
+                        raise
+                    if rejection is not None:
+                        raise PrefillMemoryExceededError(
+                            message=rejection.message,
+                            request_id=request.request_id,
+                            estimated_bytes=rejection.estimated_bytes,
+                            limit_bytes=rejection.limit_bytes,
+                        )
                 bypass_hot_cache = self._bypass_hot_cache_under_pressure()
                 if bypass_hot_cache:
                     logger.info(
@@ -14189,9 +14228,27 @@ class Scheduler:
             # MLX_METAL_FAST_SYNCH=1 while the async store-cache worker keeps
             # gpu,0 busy — the #2330 twin-prefill hang. Same class as the
             # #2183/#2197 chunk-view and #2235 batch-KV-mutation fixes.
-            with mx.stream(self._stream):
-                self._publish_live_prefix(request)
-                self._prepare_prefix_cache_for_request(request)
+            try:
+                with mx.stream(self._stream):
+                    self._publish_live_prefix(request)
+                    self._prepare_prefix_cache_for_request(request, admitted)
+            except _PrefillEvictionNeeded as e:
+                self._pause_for_prefill_eviction(request, e.request)
+                break
+            except PrefillMemoryExceededError as e:
+                logger.warning(
+                    "Request %s rejected by prefill memory guard before its "
+                    "cached prefix was restored: %s",
+                    request.request_id,
+                    e,
+                )
+                self._release_paged_cache_for_request(request.request_id)
+                self.requests.pop(request.request_id, None)
+                self._clear_request_admission_bookkeeping(request.request_id)
+                rejected_outputs.append(
+                    _prefill_memory_exception_output(request.request_id, e)
+                )
+                continue
 
             # Determine tokens to process and cache to use
             # Note: Don't use `remaining_tokens or prompt_token_ids` because empty list

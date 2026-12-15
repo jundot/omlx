@@ -20,7 +20,7 @@ struct ModelSettingsScreen: View {
     let modelID: String
 
     @Environment(AppServices.self) private var services
-    @State private var vm = ModelSettingsScreenVM()
+    let vm: ModelSettingsScreenVM
 
     var body: some View {
         ScrollView {
@@ -2475,18 +2475,22 @@ private struct ExperimentalSection: View {
 
     @Environment(\.omlxTheme) private var theme
 
+    @State private var aneAdvanced = false
+
     var body: some View {
-        // Experimental fields, including Qwen ANE controls, are profile
-        // fields. They auto-save and the engine picks them up when it
-        // reloads.
         ListGroup {
             if vm.model?.anePrefillBackend != nil {
-                if (vm.model?.anePrefillBackend == "k2") {
-                    Row(label: String(localized: "settings.experimental.k2_ane.label", defaultValue: "K2 ANE Prompt Processing"),
-                        sublabel: String(localized: "settings.experimental.k2_ane.sub", defaultValue: "Use ANE for dense and shared-expert MLP prefill. Attention and decode stay on GPU. Changes take effect after reload.")) {
-                        RowSwitch(isOn: vm.bindProfile($vm.qwen35AnePrefillEnabled))
-                    }
-                    if vm.qwen35AnePrefillEnabled {
+                Row(label: String(localized: "settings.ane.title", defaultValue: "ANE Acceleration"),
+                    sublabel: aneSublabel) {
+                    RowSwitch(isOn: vm.bindProfile($vm.qwen35AnePrefillEnabled))
+                        .disabled(vm.aneTuningIsRunning || vm.qwen35AnePrefillConflictReason != nil)
+                        .help(vm.qwen35AnePrefillConflictReason ?? "")
+                }
+                .onChange(of: vm.modelID) { aneAdvanced = false }
+                .onChange(of: vm.qwen35AnePrefillEnabled) { aneAdvanced = false }
+                if vm.qwen35AnePrefillEnabled {
+                    aneTuningRow
+                    if vm.model?.anePrefillBackend == "k2" && aneAdvanced {
                         Row(label: String(localized: "settings.experimental.qwen_ane.sequence.label", defaultValue: "ANE Prompt Block")) {
                             TextInput(text: vm.bindProfile($vm.qwen35AnePrefillSequenceLength), placeholder: "2048", mono: true,
                                       isNumeric: true, range: 1024...262_144, step: 64, width: .controlCompact)
@@ -2501,134 +2505,52 @@ private struct ExperimentalSection: View {
                         }
                     }
                 }
-            }
-            if vm.model?.anePrefillBackend != nil {
-                if vm.isA8PrefillModel {
-                    Row(label: String(localized: "settings.experimental.qwen_ane.label",
-                                      defaultValue: "Qwen ANE Prefill",
-                                      comment: "Row label for private Qwen ANE/GPU prefill acceleration"),
-                        sublabel: qwenAnePrefillSublabel) {
-                        RowSwitch(isOn: vm.bindProfile($vm.qwen35AnePrefillEnabled))
-                            .disabled(vm.qwen35AnePrefillConflictReason != nil)
-                            .help(vm.qwen35AnePrefillConflictReason ?? "")
-                    }
-                }
-                Row(label: String(localized: "settings.experimental.qwen_ane.tuner.label",
-                                  defaultValue: "Tune ANE Split",
-                                  comment: "Row label for the Qwen ANE/GPU split tuner")) {
-                    VStack(alignment: .trailing, spacing: 6) {
-                        if !vm.aneTuningIsRunning && vm.model?.anePrefillBackend != "k2" {
-                            Menu(String(localized: "settings.experimental.qwen_ane.tuner.menu",
-                                        defaultValue: "Tuner overrides",
-                                        comment: "Menu label for hardware overrides in the ANE split tuner")) {
-                                Toggle(String(localized: "settings.experimental.qwen_ane.tuner.allow_cpu_offload",
-                                              defaultValue: "Allow CPU offload",
-                                              comment: "ANE tuner override: allow offloading work to the CPU"),
-                                       isOn: $vm.aneTuningAllowCPU)
-                                Toggle(String(localized: "settings.experimental.qwen_ane.tuner.allow_cpu_gate",
-                                              defaultValue: "Allow CPU gate/up",
-                                              comment: "ANE tuner override: allow the gate and up projections on the CPU"),
-                                       isOn: $vm.aneTuningAllowCPUGate)
-                                    .disabled(!vm.aneTuningAllowCPU)
-                                Toggle(String(localized: "settings.experimental.qwen_ane.tuner.allow_cpu_down",
-                                              defaultValue: "Allow CPU down projection",
-                                              comment: "ANE tuner override: allow the down projection on the CPU"),
-                                       isOn: $vm.aneTuningAllowCPUDown)
-                                    .disabled(!vm.aneTuningAllowCPU)
-                                Toggle(String(localized: "settings.experimental.qwen_ane.tuner.allow_ane_gdn",
-                                              defaultValue: "Allow GDN on ANE",
-                                              comment: "ANE tuner override: allow GDN layers on the ANE"),
-                                       isOn: $vm.aneTuningAllowANEGDN)
-                                Toggle(String(localized: "settings.experimental.qwen_ane.tuner.allow_cpu_gdn",
-                                              defaultValue: "Allow GDN on CPU",
-                                              comment: "ANE tuner override: allow GDN layers on the CPU"),
-                                       isOn: $vm.aneTuningAllowCPUGDN)
-                                    .disabled(!vm.aneTuningAllowCPU || !vm.aneTuningAllowANEGDN)
-                                Toggle(
-                                    String(localized: "settings.experimental.qwen_ane.tuner.allow_cpu_shared",
-                                           defaultValue: "Allow performance-aware CPU scheduling",
-                                           comment: "ANE tuner override: allow performance-aware CPU scheduling"),
-                                    isOn: $vm.aneTuningAllowCPUSharedResource
-                                )
+                if vm.isQwen35AnePrefillModel && vm.qwen35AnePrefillEnabled && aneAdvanced {
+                    Row {
+                        Menu(String(localized: "settings.experimental.qwen_ane.tuner.menu",
+                                    defaultValue: "Tuner overrides",
+                                    comment: "Menu label for hardware overrides in the ANE split tuner")) {
+                            Toggle(String(localized: "settings.experimental.qwen_ane.tuner.allow_cpu_offload",
+                                          defaultValue: "Allow CPU offload",
+                                          comment: "ANE tuner override: allow offloading work to the CPU"),
+                                   isOn: $vm.aneTuningAllowCPU)
+                            Toggle(String(localized: "settings.experimental.qwen_ane.tuner.allow_cpu_gate",
+                                          defaultValue: "Allow CPU gate/up",
+                                          comment: "ANE tuner override: allow the gate and up projections on the CPU"),
+                                   isOn: $vm.aneTuningAllowCPUGate)
                                 .disabled(!vm.aneTuningAllowCPU)
-                                Toggle(
-                                    String(localized: "settings.experimental.qwen_ane.tuner.allow_causal_pipeline",
-                                           defaultValue: "Allow causal 2-chunk pipeline",
-                                           comment: "ANE tuner override: allow causal 2-chunk ANE/GPU staggered pipelining"),
-                                    isOn: $vm.aneTuningAllowCausalPipeline
-                                )
-                                .disabled(!vm.aneTuningAllowANEGDN)
-                            }
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
+                            Toggle(String(localized: "settings.experimental.qwen_ane.tuner.allow_cpu_down",
+                                          defaultValue: "Allow CPU down projection",
+                                          comment: "ANE tuner override: allow the down projection on the CPU"),
+                                   isOn: $vm.aneTuningAllowCPUDown)
+                                .disabled(!vm.aneTuningAllowCPU)
+                            Toggle(String(localized: "settings.experimental.qwen_ane.tuner.allow_ane_gdn",
+                                          defaultValue: "Allow GDN on ANE",
+                                          comment: "ANE tuner override: allow GDN layers on the ANE"),
+                                   isOn: $vm.aneTuningAllowANEGDN)
+                            Toggle(String(localized: "settings.experimental.qwen_ane.tuner.allow_cpu_gdn",
+                                          defaultValue: "Allow GDN on CPU",
+                                          comment: "ANE tuner override: allow GDN layers on the CPU"),
+                                   isOn: $vm.aneTuningAllowCPUGDN)
+                                .disabled(!vm.aneTuningAllowCPU || !vm.aneTuningAllowANEGDN)
+                            Toggle(
+                                String(localized: "settings.experimental.qwen_ane.tuner.allow_cpu_shared",
+                                       defaultValue: "Allow performance-aware CPU scheduling",
+                                       comment: "ANE tuner override: allow performance-aware CPU scheduling"),
+                                isOn: $vm.aneTuningAllowCPUSharedResource
+                            )
+                            .disabled(!vm.aneTuningAllowCPU)
+                            Toggle(
+                                String(localized: "settings.experimental.qwen_ane.tuner.allow_causal_pipeline",
+                                       defaultValue: "Allow causal 2-chunk pipeline",
+                                       comment: "ANE tuner override: allow causal 2-chunk ANE/GPU staggered pipelining"),
+                                isOn: $vm.aneTuningAllowCausalPipeline
+                            )
+                            .disabled(!vm.aneTuningAllowANEGDN)
                         }
-                        if vm.aneTuningIsRunning {
-                            if let status = vm.aneTuningStatus {
-                                Text(status.message)
-                                    .font(.omlxText(DesignTokens.FontSize.subheadline))
-                                    .foregroundStyle(theme.textSecondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .multilineTextAlignment(.trailing)
-                                ProgressView(
-                                    value: Double(status.current),
-                                    total: Double(max(status.total, 1))
-                                )
-                                .frame(width: 190)
-                            } else {
-                                ProgressView()
-                                    .controlSize(.small)
-                            }
-                            Button(String(localized: "common.cancel",
-                                          defaultValue: "Cancel",
-                                          comment: "Generic Cancel button label")) {
-                                Task { await vm.cancelANETuning(client: client) }
-                            }
-                            .buttonStyle(.omlx(.destructive, size: .small))
-                        } else if let recommendation = vm.aneTuningStatus?.recommendation {
-                            Text(aneRecommendationText(recommendation))
-                                .font(.omlxText(DesignTokens.FontSize.subheadline))
-                                .foregroundStyle(theme.textSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .multilineTextAlignment(.trailing)
-                            Button(String(localized: "settings.experimental.qwen_ane.tuner.use_result",
-                                          defaultValue: "Use result",
-                                          comment: "Button that applies the ANE tuner recommendation")) {
-                                vm.applyANETuningRecommendation()
-                            }
-                            .buttonStyle(.omlx(.primary, size: .small))
-                            Button(String(localized: "settings.experimental.qwen_ane.tuner.tune_again",
-                                          defaultValue: "Tune again",
-                                          comment: "Button that re-runs the ANE split tuner")) {
-                                Task { await vm.startANETuning(client: client) }
-                            }
-                            .buttonStyle(.omlx(.normal, size: .small))
-                        } else {
-                            Button(String(localized: "settings.experimental.qwen_ane.tuner.tune_for_mac",
-                                          defaultValue: "Tune for this Mac",
-                                          comment: "Button that starts ANE split tuning for the current Mac")) {
-                                Task { await vm.startANETuning(client: client) }
-                            }
-                            .buttonStyle(.omlx(.normal, size: .small))
-                        }
-
-                        if !vm.aneTuningIsRunning, let status = vm.aneTuningStatus {
-                            if let reason = status.terminationReason,
-                               !reason.isEmpty {
-                                Text(reason)
-                                    .font(.omlxText(DesignTokens.FontSize.caption))
-                                    .foregroundStyle(
-                                        status.status == "error"
-                                            ? Color.red
-                                            : theme.textSecondary
-                                    )
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .multilineTextAlignment(.trailing)
-                            }
-                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
                     }
-                    .frame(minWidth: 285, alignment: .trailing)
-                }
-                if vm.qwen35AnePrefillEnabled && vm.isQwen35AnePrefillModel {
                     Row(label: String(localized: "settings.experimental.qwen_ane.sequence.label",
                                       defaultValue: "ANE Prompt Block",
                                       comment: "Row label for the fixed Qwen ANE prompt block size"),
@@ -2684,10 +2606,10 @@ private struct ExperimentalSection: View {
                             .disabled(vm.qwen35AnePrefillCausalPipeline)
                     }
                     Row(label: String(localized: "settings.experimental.qwen_ane.causal_pipeline.label",
-                                      defaultValue: "Causal 2-Chunk Pipeline",
+                                      defaultValue: "Process two blocks together",
                                       comment: "Row label for causal 2-chunk staggered ANE/GPU prefill pipelining"),
                         sublabel: String(localized: "settings.experimental.qwen_ane.causal_pipeline.sub",
-                                         defaultValue: "Stagger two adjacent prompt blocks across both ANEs and GPU (requires dual ANE + GDN; mutually exclusive with CPU sharing). Allows MLP on ANE up to 1.0.",
+                                         defaultValue: "Uses both ANEs and GDN. CPU sharing and fused down projection are disabled.",
                                          comment: "Sublabel describing causal 2-chunk ANE/GPU prefill pipelining")) {
                         RowSwitch(isOn: Binding(
                             get: { vm.qwen35AnePrefillCausalPipeline },
@@ -2708,10 +2630,10 @@ private struct ExperimentalSection: View {
                     }
                     if vm.qwen35AnePrefillCausalPipeline {
                         Row(label: String(localized: "settings.experimental.qwen_ane.attn_q_gate.label",
-                                          defaultValue: "Offload Attention Q-Gate to ANE",
+                                          defaultValue: "Run attention Q-gate on ANE",
                                           comment: "Row label for offloading Full-Attention q_proj gate to ANE in causal pipeline mode"),
                             sublabel: String(localized: "settings.experimental.qwen_ane.attn_q_gate.sub",
-                                             defaultValue: "Overlap Full-Attention q_proj gate projections on ANE during causal 2-chunk prefill.",
+                                             defaultValue: "Move the attention gate calculation to the ANE.",
                                              comment: "Sublabel explaining Full-Attention q_proj gate ANE offload")) {
                             RowSwitch(isOn: vm.bindProfile($vm.qwen35AnePrefillAttnQGate))
                         }
@@ -2908,58 +2830,69 @@ private struct ExperimentalSection: View {
                       comment: "Sublabel describing SpecPrefill")
     }
 
-    private var qwenAnePrefillSublabel: String {
+    private var aneSublabel: String {
         if let reason = vm.qwen35AnePrefillConflictReason { return reason }
-        return String(localized: "settings.experimental.qwen_ane.sub",
-                      defaultValue: "Split fixed-shape Qwen 3.5/3.6/3.8 prompt processing across both ANEs and the GPU. Experimental private API; takes effect after the model reloads.",
-                      comment: "Sublabel describing Qwen ANE/GPU prefill acceleration")
+        if let status = vm.aneTuningStatus, !vm.aneTuningIsRunning {
+            if let reason = status.terminationReason, !reason.isEmpty { return reason }
+            if status.status == "completed" {
+                guard let result = status.recommendation, result.processingTps != nil else {
+                    return status.message
+                }
+                if result.enabled == vm.qwen35AnePrefillEnabled {
+                    if !result.enabled {
+                        return String(localized: "settings.ane.gpu", defaultValue: "GPU only was the best choice. ANE acceleration is off.")
+                    }
+                    let format = String(localized: "settings.ane.gain", defaultValue: "Prompt throughput increased by %lld%% over GPU only.")
+                    return String(format: format, Int((result.speedupPercent ?? 0).rounded()))
+                }
+            }
+        }
+        if vm.qwen35AnePrefillEnabled {
+            return String(localized: "settings.ane.tune_hint", defaultValue: "Tune compares settings on this Mac and automatically applies the fastest one.")
+        }
+        return String(localized: "settings.ane.hint", defaultValue: "Use the Apple Neural Engine to process long prompts.")
     }
 
-    private func aneRecommendationText(
-        _ recommendation: ANETuningRecommendationDTO
-    ) -> String {
-        if !recommendation.enabled {
-            guard let tps = recommendation.processingTps else {
-                return "Winner: GPU only"
+    private var aneTuningRow: some View {
+        Row {
+            if vm.aneTuningIsRunning {
+                if let status = vm.aneTuningStatus {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(status.message)
+                            .font(.omlxText(DesignTokens.FontSize.subheadline))
+                            .foregroundStyle(theme.textSecondary)
+                        ProgressView(value: Double(status.current), total: Double(max(status.total, 1)))
+                    }
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+                Spacer()
+                Button(String(localized: "common.cancel", defaultValue: "Cancel")) {
+                    Task { await vm.cancelANETuning(client: client) }
+                }
+                .buttonStyle(.omlx(.destructive, size: .small))
+                .disabled(vm.aneTuningID == nil)
+            } else {
+                Button {
+                    aneAdvanced.toggle()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: aneAdvanced ? "chevron.down" : "chevron.right")
+                        Text(String(localized: "settings.ane.advanced", defaultValue: "Advanced"))
+                    }
+                    .foregroundStyle(theme.textSecondary)
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                Button(vm.aneTuningStatus?.recommendation?.enabled == true
+                       ? String(localized: "settings.experimental.qwen_ane.tuner.tune_again", defaultValue: "Tune again")
+                       : String(localized: "settings.ane.tune", defaultValue: "Tune")) {
+                    aneAdvanced = false
+                    Task { await vm.startANETuning(client: client) }
+                }
+                .buttonStyle(.omlx(.primary, size: .small))
             }
-            return String(format: "Winner: GPU only · %.1f prompt tok/s", tps)
         }
-        if recommendation.backend == "k2" {
-            return String(format: "Winner: ANE dense %.0f%% · shared expert %.0f%% · %.1f prompt tok/s",
-                          (recommendation.mlpFraction ?? 0) * 100,
-                          (recommendation.sharedFraction ?? 0) * 100, recommendation.processingTps ?? 0)
-        }
-        let mlp = Int(((recommendation.mlpFraction ?? 0) * 100).rounded())
-        var parts = [
-            recommendation.causalPipeline == true
-                ? "Causal 2-chunk · MLP ANE \(mlp)%"
-                : (recommendation.fusedDown == true
-                    ? "Fused MLP per ANE \(mlp)%"
-                    : "MLP ANE \(mlp)%")
-        ]
-        if recommendation.causalPipeline == true && recommendation.attnQGate == true {
-            parts.append("q_gate on")
-        }
-        if recommendation.gdnEnabled {
-            let gdn = Int(((recommendation.gdnFraction ?? 0) * 100).rounded())
-            parts.append("GDN ANE \(gdn)%")
-        } else {
-            parts.append("GDN off")
-        }
-        if recommendation.cpuEnabled == true {
-            let gate = Int(((recommendation.cpuFraction ?? 0) * 100).rounded())
-            let down = Int(((recommendation.cpuDownFraction ?? 0) * 100).rounded())
-            let gdn = Int(((recommendation.cpuGdnFraction ?? 0) * 100).rounded())
-            parts.append("CPU \(gate)%/\(down)%/\(gdn)%")
-        }
-        if let threshold = recommendation.tailPaddingMinTokens, threshold > 0 {
-            parts.append("Pad tails ≥\(threshold)")
-        }
-        let summary = "Winner: " + parts.joined(separator: " · ")
-        guard let tps = recommendation.processingTps else {
-            return summary
-        }
-        return String(format: "%@ · %.1f prompt tok/s", summary, tps)
     }
 }
 
