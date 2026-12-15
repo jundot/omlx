@@ -115,6 +115,7 @@ EXCLUDED_FROM_PROFILES = frozenset(
         "hy4_engram_ssd_offload",
         # Architecture-level prefill strategy; explicit per model.
         "deepseek_v41_ced_prefill_enabled",
+        "deepseek_v41_grouped_decode",
         # Which other Mac helps depends on this setup, not on the model.
         "prefill_helper_node_id",
         "prefill_helper_layers",

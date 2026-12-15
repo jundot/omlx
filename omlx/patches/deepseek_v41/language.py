@@ -60,6 +60,11 @@ def norm(x, weight, eps):
     )
 
 
+def _decode_submit_due(layer_index, layer_count, interval):
+    done = layer_index + 1
+    return done % interval == 0 or done == layer_count
+
+
 class RMSNorm(nn.Module):
     def __init__(self, dim, eps):
         super().__init__()
@@ -1357,6 +1362,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         shareds = [{} for _ in range(b_n)]
         engram_ids = list(c.engram_layer_ids)
         stage = self._stage()
+        submit_interval = 4 if c.grouped_decode else 1
         shared_rows = getattr(self, "mtp_shared_verify_rows", None)
         together = callable(shared_rows) and shared_rows() > 0
         prefetch = getattr(self, "_engram_prefetch", None)
@@ -1381,8 +1387,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 h, pre = decode_fused.decode_block_nb(
                     layer, h, pre, [rcs[r][j] for r in range(b_n)], shareds, starts, c, together
                 )
-                # Submit each layer: the GPU runs it while the next one is built.
-                mx.async_eval(h, pre)
+                # Submit every few layers: the GPU runs them while the next are built.
+                if _decode_submit_due(j, len(stage), submit_interval):
+                    mx.async_eval(h, pre)
                 for r in range(b_n):
                     rc = rcs[r]
                     rc[j][0] = mx.array([starts[r] + 1], mx.int32)

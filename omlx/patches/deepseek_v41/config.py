@@ -155,6 +155,7 @@ class ModelConfig:
     # CED prefill skip: the decoder half forwards only the trailing
     # window-size tokens; its global KV is produced by the midpoint CSA2
     # layer projecting the encoder-final hidden states.
+    grouped_decode: bool = False
     ced_prefill: bool = False
     # Prefill chunks of at least a8_prefill_min_tokens tokens with INT8
     # activations on GPUs with INT8 tensor units.
