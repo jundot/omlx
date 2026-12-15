@@ -405,13 +405,10 @@ def fused_topk_logprobs(
         )
         return out_ids.reshape(*lead, k), out_vals.reshape(*lead, k)
 
-    source = (
-        values.astype(mx.float32) - mx.logsumexp(values.astype(mx.float32), axis=-1, keepdims=True)
-        if normalize
-        else values
-    )
-    idx = top_k_indices(source, k).astype(mx.int32)
-    vals = mx.take_along_axis(source, idx, axis=-1).astype(mx.float32)
+    idx = top_k_indices(values, k).astype(mx.int32)
+    vals = mx.take_along_axis(values, idx, axis=-1).astype(mx.float32)
+    if normalize:
+        vals = vals - mx.logsumexp(values.astype(mx.float32), axis=-1, keepdims=True)
     order = mx.argsort(-vals, axis=-1)
     return (
         mx.take_along_axis(idx, order, axis=-1),
