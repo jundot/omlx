@@ -1450,6 +1450,18 @@ class EnginePool:
             )
             add("qwen35_ane_prefill_max_layers", data.get("qwen35_ane_prefill_max_layers", 64))
             add("qwen35_ane_prefill_dual_ane", data.get("qwen35_ane_prefill_dual_ane", True))
+            causal_active = bool(data.get("qwen35_ane_prefill_causal_pipeline", False))
+            if causal_active:
+                add("qwen35_ane_prefill_causal_pipeline", True)
+                if data.get("qwen35_ane_prefill_attn_mlp_fraction") is not None:
+                    add(
+                        "qwen35_ane_prefill_attn_mlp_fraction",
+                        data.get("qwen35_ane_prefill_attn_mlp_fraction"),
+                    )
+                add(
+                    "qwen35_ane_prefill_attn_q_gate",
+                    bool(data.get("qwen35_ane_prefill_attn_q_gate", False)),
+                )
             add("qwen35_ane_prefill_gdn", data.get("qwen35_ane_prefill_gdn", True))
             if data.get("qwen35_ane_prefill_gdn", True):
                 add(
@@ -4009,6 +4021,10 @@ class EnginePool:
             if entry.runtime_settle_size is not None
             else resident_size
         )
+        if entry.config_model_type == "deepseek_v41" and isinstance(
+            entry.engine, VLMBatchedEngine
+        ):
+            settle_size -= entry.engine._vlm_model.language_model.repacked_bytes
         pre_unload_active = 0 if external else mx.get_active_memory()
         pre_unload_footprint = 0 if external else get_phys_footprint()
 

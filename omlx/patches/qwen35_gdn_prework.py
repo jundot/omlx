@@ -1837,9 +1837,9 @@ def _qwen4_verify_out_geometry(rows):
 # tile's register envelope at every bit width the kernel serves (at most 16
 # values per lane). Other block sizes keep the pairs above.
 _QWEN4_VERIFY_IN_TILES = {2: (1, 2), 3: (2, 3), 4: (4, 2), 5: (2, 5), 6: (4, 3), 7: (8, 1), 8: (4, 2)}
-_QWEN4_VERIFY_IN_TILES_8BIT = {**_QWEN4_VERIFY_IN_TILES, 4: (4, 4), 8: (4, 4)}
+_QWEN4_VERIFY_IN_TILES_8BIT = {**_QWEN4_VERIFY_IN_TILES, 4: (4, 4), 8: (4, 4), 12: (4, 4)}
 _QWEN4_VERIFY_OUT_TILES = {2: (4, 1), 3: (4, 3), 4: (2, 4), 5: (2, 5), 6: (4, 3), 7: (4, 1), 8: (2, 4)}
-_QWEN4_VERIFY_OUT_TILES_8BIT = {**_QWEN4_VERIFY_OUT_TILES, 2: (2, 2)}
+_QWEN4_VERIFY_OUT_TILES_8BIT = {**_QWEN4_VERIFY_OUT_TILES, 2: (2, 2), 12: (2, 4)}
 
 
 def _qwen4_verify_in_tile(rows):

@@ -961,6 +961,12 @@ class TestSchedulerAddRequest:
             scheduler_module._InflightStoreInfo(tokens=list(range(9000)))
         )
 
+        bypass = Request("bypass", prompt, SamplingParams(), bypass_prefix_cache=True)
+        scheduler.add_request(bypass)
+        assert not scheduler._should_defer_for_cache_freshness(bypass)
+        scheduler._prepare_prefix_cache_for_request(bypass)
+        assert not scheduler._abort_keeps_cache(bypass)
+
         request = Request(
             request_id="req-next",
             prompt=prompt,
@@ -9102,7 +9108,8 @@ class TestSupportsSkipLmHead:
         assert scheduler._skip_lm_head_supported is True
 
     @pytest.mark.parametrize(
-        "model_type, expected", [("deepseek_v41", False), ("qwen4_exp", True)]
+        "model_type, expected",
+        [("deepseek_v41", True), ("qwen4_exp", True), ("qwen3_vl", False)],
     )
     def test_vlm_capability_controls_prefill_skip_and_log(
         self, model_type, expected, caplog

@@ -573,7 +573,8 @@ def test_prefix_hit_restores_context_kept_from_finished_request():
     assert drafter.prepare_request("y", tokens, 12) == 0
 
     scheduler = SimpleNamespace(model=SimpleNamespace(_omlx_drafter=drafter))
-    request = SimpleNamespace(prompt_token_ids=tokens[:9] + [1, 2, 3], request_id="b")
+    request = Request("b", tokens[:9] + [1, 2, 3], SamplingParams())
+    request.prompt_token_ids = request.prompt
     # The first chunk starts at the 9 cached tokens, inside the window.
     Scheduler._dflash_prefill_capture(
         scheduler, request, scheduler.model, 9, 2, {}, first_chunk=True
@@ -588,6 +589,24 @@ def test_prefix_hit_restores_context_kept_from_finished_request():
     reference = _tiny_drafter()
     reference.seed(9, rows(0, 11))
     assert restored_drafts == _draft_one(reference, 9, rows(11, 12), 7)
+
+
+def test_cache_bypass_discards_drafter_context(mock_model, mock_tokenizer):
+    drafter = _tiny_drafter()
+    mock_model._omlx_drafter = drafter
+    scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+    tokens = list(range(6))
+    try:
+        request = Request("a", tokens, SamplingParams(), bypass_prefix_cache=True)
+        request.prompt_token_ids = tokens
+        scheduler.running["a"] = request
+        drafter.bind_uid("a", 0)
+        row = drafter._row(0)
+        row.history, row.history_end = [mx.zeros((1, 6, HIDDEN))], 6
+        scheduler._cleanup_finished({"a"})
+        assert drafter.prepare_request("next", tokens, 3) == 0
+    finally:
+        scheduler.shutdown()
 
 
 def test_prefix_hit_restores_context_kept_quantized():
