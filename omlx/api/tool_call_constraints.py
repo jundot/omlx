@@ -7,18 +7,9 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass
-from importlib.util import find_spec
 from urllib.parse import quote
 
-from .._torch_stub import install as _install_torch_stub
 from .grammar import mark_grammar_thinking_phase
-
-if find_spec("xgrammar") is not None:
-    _install_torch_stub()
-try:
-    import xgrammar as xgr
-except ImportError:
-    xgr = None
 
 logger = logging.getLogger(__name__)
 
@@ -70,12 +61,17 @@ def anthropic_tool_choice(tool_choice) -> str | dict:
 
 
 def _structural_tag(fmt: str, tools: list, tool_choice):
+    from .._torch_stub import install as _install_torch_stub
+
+    _install_torch_stub()
+    import xgrammar as xgr
+
     return xgr.get_model_structural_tag(
         fmt,
         tools=tools,
         tool_choice=tool_choice,
         reasoning="auto",
-        any_order=True,
+        any_order=False,
         token_markers=True,
         max_whitespace_cnt=_MAX_WHITESPACE_CNT,
     )
@@ -151,7 +147,7 @@ async def build_tool_call_constraint(
     if fmt is None:
         return unavailable("no known tool-call format for this model")
     compiler = engine.grammar_compiler
-    if compiler is None or xgr is None:
+    if compiler is None:
         return unavailable("the engine has no grammar compiler")
     try:
         compiled, relaxed = await asyncio.to_thread(

@@ -422,9 +422,9 @@ class ModelSettings:
         guided_grammar_enabled: Whether a default guided grammar is active.
         guided_grammar: Default EBNF grammar for constrained decoding.
         constrained_tool_calls: Constrain native tool calls to the request's
-            declared tools (names, argument keys, required keys, value types)
-            with a grammar, on models whose tool-call format oMLX knows. Only
-            requests that declare tools are affected.
+            declared tools (names, argument keys in declared order, required
+            keys, value types) with a grammar, on models whose tool-call format
+            oMLX knows. Only requests that declare tools are affected.
         turboquant_kv_enabled: Enable KV cache compression.
         turboquant_kv_scheme: Cache format: "turboquant", "affine4", or "affine8".
         turboquant_kv_bits: Cache bit depth (2/2.5/3/3.5/4/6/8); affine formats require their named depth.

@@ -109,7 +109,7 @@ def grammar_for(compiler, tools=TOOLS, choice="auto"):
     "text",
     [
         "<think>Read it first.</think>" + call("Read", file_path="notes.txt"),
-        "Let me look." + call("Read", offset=10, file_path="notes.txt"),
+        "Let me look." + call("Read", file_path="notes.txt", offset=10),
         call("Bash", command="grep -n '<arg' a.py && echo </x>"),
         call("Edit", file_path="/a", old_string="x\n  y", new_string="z"),
         call("Read", file_path="/a") + call("Bash", command="ls"),
@@ -129,13 +129,33 @@ def test_declared_calls_and_text_are_accepted(compiler, text):
         call("read", file_path="notes.txt"),
         call("glob", pattern="*.py"),
         call("Edit", file_path="/a", old_string="x"),
-        call("Read", offset="ten", file_path="/a"),
+        call("Read", offset=10),
+        call("Read", offset=10, file_path="notes.txt"),
+        call("Read", file_path="/a", offset="ten"),
         "<tool_call>Read",
         "text <arg_key>x",
         "<think>maybe <tool_call>",
     ],
 )
-def test_undeclared_names_and_keys_are_impossible(compiler, text):
+def test_undeclared_or_mistyped_calls_are_rejected(compiler, text):
+    assert not accepts(grammar_for(compiler), text)
+
+
+def _pairs(name, *pairs):
+    body = "".join(
+        f"<arg_key>{k}</arg_key><arg_value>{v}</arg_value>" for k, v in pairs
+    )
+    return f"<tool_call>{name}{body}</tool_call>"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _pairs("Read", ("file_path", "/a"), ("file_path", "/b")),
+        _pairs("Edit", ("file_path", "/a"), ("old_string", "x"), ("old_string", "y")),
+    ],
+)
+def test_repeated_keys_are_rejected(compiler, text):
     assert not accepts(grammar_for(compiler), text)
 
 
