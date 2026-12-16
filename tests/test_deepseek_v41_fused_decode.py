@@ -1704,7 +1704,7 @@ def test_trellis_nax_verify_exact_and_woa_bf16():
     mx.eval(ver_lg)
     assert mx.array_equal(ver_lg, solo_all).item()
 
-    b2_lg, _, _ = model.mtp_verify_rows(mx.array([block_ids, block_ids]), [prefill(), prefill()])
+    b2_lg, _, _ = model.mtp_verify_rows([mx.array(block_ids)] * 2, [prefill(), prefill()])
     mx.eval(b2_lg)
-    assert mx.array_equal(b2_lg[0], solo_all).item()
-    assert mx.array_equal(b2_lg[1], solo_all).item()
+    assert mx.array_equal(b2_lg[0][0], solo_all).item()
+    assert mx.array_equal(b2_lg[1][0], solo_all).item()
