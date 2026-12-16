@@ -16426,9 +16426,8 @@ class Scheduler:
         ssd = self.paged_ssd_cache_manager
         with ssd.bounded_pending_writes(self._MEMORY_REQUEUE_PENDING_WRITES):
             for request in live:
-                # An emergency abort ends these requests anyway.
-                if self._pending_abort_ids:
-                    break
+                if request.request_id in self._pending_abort_ids:
+                    continue
                 state = self._prefill_states.get(request.request_id)
                 live_tokens = (
                     _cache_base_sizes(state.cache)
@@ -16538,6 +16537,7 @@ class Scheduler:
             f"{request_id}#requeue{request.memory_requeues}",
             prepared,
             hot_cache_write_back=False,
+            should_stop=lambda: request_id in self._pending_abort_ids,
         )
 
     def _store_live_cache(
@@ -16548,6 +16548,7 @@ class Scheduler:
         *,
         hot_cache_write_back: bool,
         keep_staged_files: bool = False,
+        should_stop: Callable[[], bool] | None = None,
     ) -> int:
         tokens, cache_to_store, model_cache_config, snapshots = prepared
         if snapshots is not None:
@@ -16567,6 +16568,7 @@ class Scheduler:
                     extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
                     hot_cache_write_back=hot_cache_write_back,
                     _store_tail_terminal=tail_terminal == len(tokens),
+                    should_stop=should_stop,
                 )
             return table.num_tokens if table else 0
         finally:
