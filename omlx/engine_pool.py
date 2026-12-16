@@ -91,6 +91,7 @@ from .model_settings import (
     specprefill_draft,
     validate_ane_prefill,
 )
+from .oqh.format import is_oqh_checkpoint
 from .patches.ernie5_5.loading import draft_head_bytes as ernie5_5_draft_head_bytes
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.dspark import (
@@ -1450,6 +1451,18 @@ class EnginePool:
             )
             add("qwen35_ane_prefill_max_layers", data.get("qwen35_ane_prefill_max_layers", 64))
             add("qwen35_ane_prefill_dual_ane", data.get("qwen35_ane_prefill_dual_ane", True))
+            causal_active = bool(data.get("qwen35_ane_prefill_causal_pipeline", False))
+            if causal_active:
+                add("qwen35_ane_prefill_causal_pipeline", True)
+                if data.get("qwen35_ane_prefill_attn_mlp_fraction") is not None:
+                    add(
+                        "qwen35_ane_prefill_attn_mlp_fraction",
+                        data.get("qwen35_ane_prefill_attn_mlp_fraction"),
+                    )
+                add(
+                    "qwen35_ane_prefill_attn_q_gate",
+                    bool(data.get("qwen35_ane_prefill_attn_q_gate", False)),
+                )
             add("qwen35_ane_prefill_gdn", data.get("qwen35_ane_prefill_gdn", True))
             if data.get("qwen35_ane_prefill_gdn", True):
                 add(
@@ -2500,6 +2513,11 @@ class EnginePool:
             raise ValueError(
                 f"The LoRA adapter of {entry.model_id} needs Splash 1.8.1 or "
                 f"later (installed: {target.binary.version})"
+            )
+        if lora_adapter and is_oqh_checkpoint(entry.model_path):
+            raise ValueError(
+                f"Splash does not support LoRA adapters on oQh weights "
+                f"({entry.model_id})"
             )
         settings = get_global_settings()
         integrations = settings.integrations
@@ -4009,6 +4027,10 @@ class EnginePool:
             if entry.runtime_settle_size is not None
             else resident_size
         )
+        if entry.config_model_type == "deepseek_v41" and isinstance(
+            entry.engine, VLMBatchedEngine
+        ):
+            settle_size -= entry.engine._vlm_model.language_model.repacked_bytes
         pre_unload_active = 0 if external else mx.get_active_memory()
         pre_unload_footprint = 0 if external else get_phys_footprint()
 

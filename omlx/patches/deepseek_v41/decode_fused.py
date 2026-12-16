@@ -99,6 +99,7 @@ def _woa_mxfp8(att):
             nn.Module.__init__(mxfp8)
             mxfp8.weight, mxfp8.scales = q, s
             mxfp8.group_size, mxfp8.bits, mxfp8.mode = 32, 8, "mxfp8"
+            att._woa_saved_bytes = w.nbytes - q.nbytes - s.nbytes
             att.wo_a = mxfp8
             return q, s
     return None

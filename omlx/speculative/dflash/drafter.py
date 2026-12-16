@@ -209,6 +209,11 @@ class DFlashDrafter:
         sizer = getattr(state, "depth_sizer", None)
         return sizer is not None and sizer.sizes_next
 
+    def batch_depth_limit(self, states) -> int:
+        if any(self._sizes_next(state) for state in states):
+            return self.depth
+        return self.fixed_block - 1
+
     def _next_block(self, states) -> int:
         block = self.block_size
         if self.reads_block:
@@ -221,9 +226,7 @@ class DFlashDrafter:
         if self.kind == "dflash2" and getattr(self.model.config, "is_causal", False):
             # Invariant: a causal block's leading proposals do not depend on its later rows.
             verify_next = max(self._proposal_count(state) for state in states)
-            block = min(block, max(1, verify_next) + 2)
-            if not any(self._sizes_next(state) for state in states):
-                block = min(block, self.fixed_block)
+            block = min(self.batch_depth_limit(states) + 1, max(1, verify_next) + 2)
         return block
 
     def depth_controller_factory(self, gen_batch):

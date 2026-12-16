@@ -324,6 +324,9 @@ final class ModelSettingsScreenVM {
     var qwen35AnePrefillCpuThreads: String = "8"
     var qwen35AnePrefillCpuSharedResource: Bool = true
     var qwen35AnePrefillFusedDown: Bool = false
+    var qwen35AnePrefillCausalPipeline: Bool = false
+    var qwen35AnePrefillAttnMlpFraction: Double? = nil
+    var qwen35AnePrefillAttnQGate: Bool = false
     var aneTuningID: String?
     var aneTuningIsRunning: Bool = false
     var aneTuningStatus: ANETuningStatusResponse?
@@ -333,6 +336,7 @@ final class ModelSettingsScreenVM {
     var aneTuningAllowANEGDN: Bool = true
     var aneTuningAllowCPUGDN: Bool = true
     var aneTuningAllowCPUSharedResource: Bool = true
+    var aneTuningAllowCausalPipeline: Bool = true
 
     // Header snapshot actions: reset / optimal (omlx.ai) / custom recipe.
     var isApplyingSettings: Bool = false
@@ -789,6 +793,9 @@ final class ModelSettingsScreenVM {
                 self.qwen35AnePrefillCpuThreads = s?.qwen35AnePrefillCpuThreads.map(String.init) ?? "8"
                 self.qwen35AnePrefillCpuSharedResource = s?.qwen35AnePrefillCpuSharedResource ?? true
                 self.qwen35AnePrefillFusedDown = s?.qwen35AnePrefillFusedDown ?? false
+                self.qwen35AnePrefillCausalPipeline = s?.qwen35AnePrefillCausalPipeline ?? false
+                self.qwen35AnePrefillAttnMlpFraction = s?.qwen35AnePrefillAttnMlpFraction
+                self.qwen35AnePrefillAttnQGate = s?.qwen35AnePrefillAttnQGate ?? false
                 self.indexCacheEnabled = s?.indexCacheFreq != nil
                 self.indexCacheFreq = s?.indexCacheFreq.map(String.init) ?? "4"
                 self.specprefillEnabled = s?.specprefillEnabled ?? false
@@ -1133,10 +1140,19 @@ final class ModelSettingsScreenVM {
             lastError = "ANE prompt block must be a number."
             return
         }
+        let target = modelID
+        aneTuningID = nil
         aneTuningIsRunning = true
         aneTuningStatus = nil
         lastError = nil
         do {
+            await waitForAutoSave()
+            if profileDirty { await saveWorkingToModel(client: client) }
+            guard modelID == target else { return }
+            guard qwen35AnePrefillEnabled, !profileDirty, lastError == nil else {
+                aneTuningIsRunning = false
+                return
+            }
             let started = try await client.startANETuning(
                 ANETuningStartRequest(
                     modelId: modelID,
@@ -1150,30 +1166,30 @@ final class ModelSettingsScreenVM {
                         && aneTuningAllowANEGDN
                         && aneTuningAllowCPUGDN,
                     allowCpuSharedResource: aneTuningAllowCPU
-                        && aneTuningAllowCPUSharedResource
+                        && aneTuningAllowCPUSharedResource,
+                    allowCausalPipeline: aneTuningAllowCausalPipeline
+                        && aneTuningAllowANEGDN
                 )
             )
+            guard modelID == target else { return }
             aneTuningID = started.tuningId
-            while aneTuningIsRunning {
+            while aneTuningIsRunning && aneTuningID == started.tuningId {
                 let snapshot = try await client.getANETuningResults(
                     tuningId: started.tuningId
                 )
+                guard aneTuningID == started.tuningId else { return }
                 aneTuningStatus = snapshot
                 if snapshot.status != "running" {
                     aneTuningIsRunning = false
-                    // Benchmark termination is rendered with its partial
-                    // matrix in the tuner row. Reserve lastError for transport
-                    // and settings failures so the reason is not duplicated.
-                    lastError = nil
+                    applyANETuningRecommendation()
                     break
                 }
                 try await Task.sleep(for: .seconds(1))
             }
-        } catch is CancellationError {
-            aneTuningIsRunning = false
         } catch {
+            guard modelID == target else { return }
             aneTuningIsRunning = false
-            lastError = error.omlxDescription
+            if !(error is CancellationError) { lastError = error.omlxDescription }
         }
     }
 
@@ -1186,16 +1202,17 @@ final class ModelSettingsScreenVM {
         }
     }
 
-    /// Stage the best tuner result like any other edit, so it auto-saves.
     func applyANETuningRecommendation() {
-        guard let recommendation = aneTuningStatus?.recommendation else { return }
+        guard let status = aneTuningStatus, status.status == "completed",
+              status.modelId == modelID, let recommendation = status.recommendation,
+              let rate = recommendation.processingTps, rate > 0 else { return }
         qwen35AnePrefillEnabled = recommendation.enabled
-        if recommendation.enabled {
-            // The two prefill accelerators are mutually exclusive, and the
-            // tuner's recommendation is the more specific answer here: it was
-            // measured on this model's own layers.
-            a8PrefillEnabled = false
+        guard recommendation.enabled else {
+            refreshProfileDirty()
+            return
         }
+        a8PrefillEnabled = false
+        if let dual = recommendation.dualAne { qwen35AnePrefillDualAne = dual }
         qwen35AnePrefillSequenceLength = String(recommendation.sequenceLength)
         if let fraction = recommendation.mlpFraction { qwen35AnePrefillFraction = String(fraction) }
         if recommendation.backend == "k2" {
@@ -1211,6 +1228,12 @@ final class ModelSettingsScreenVM {
             qwen35AnePrefillFraction = Self.formatPct(fraction)
         }
         qwen35AnePrefillFusedDown = recommendation.fusedDown ?? false
+        qwen35AnePrefillCausalPipeline = recommendation.causalPipeline ?? false
+        qwen35AnePrefillAttnMlpFraction = recommendation.causalPipeline == true
+            ? recommendation.attnMlpFraction
+            : nil
+        qwen35AnePrefillAttnQGate = recommendation.causalPipeline == true
+            && recommendation.attnQGate == true
         qwen35AnePrefillGdn = recommendation.gdnEnabled
         if let fraction = recommendation.gdnFraction {
             qwen35AnePrefillGdnFraction = Self.formatPct(fraction)
@@ -1905,6 +1928,13 @@ final class ModelSettingsScreenVM {
                 }
                 putBool(ProfileSettingsKey.qwen35AnePrefillCpuEnabled, qwen35AnePrefillCpuEnabled)
                 putBool(ProfileSettingsKey.qwen35AnePrefillFusedDown, qwen35AnePrefillFusedDown)
+                putBool(ProfileSettingsKey.qwen35AnePrefillCausalPipeline, qwen35AnePrefillCausalPipeline)
+                if qwen35AnePrefillCausalPipeline {
+                    if let attnMlp = qwen35AnePrefillAttnMlpFraction {
+                        out[ProfileSettingsKey.qwen35AnePrefillAttnMlpFraction] = AnyCodable(attnMlp)
+                    }
+                    putBool(ProfileSettingsKey.qwen35AnePrefillAttnQGate, qwen35AnePrefillAttnQGate)
+                }
                 if qwen35AnePrefillCpuEnabled {
                     putDouble(ProfileSettingsKey.qwen35AnePrefillCpuFraction, qwen35AnePrefillCpuFraction)
                     putDouble(ProfileSettingsKey.qwen35AnePrefillCpuDownFraction, qwen35AnePrefillCpuDownFraction)
@@ -2356,7 +2386,8 @@ final class ModelSettingsScreenVM {
         }
         switch QwenAneSettingsValidator.mlpFraction(
             qwen35AnePrefillFraction,
-            cpuFraction: qwen35AnePrefillCpuEnabled ? qwen35AnePrefillCpuFraction : "0"
+            cpuFraction: qwen35AnePrefillCpuEnabled ? qwen35AnePrefillCpuFraction : "0",
+            causalPipeline: qwen35AnePrefillCausalPipeline
         ) {
         case .success: break
         case .failure(let error): lastError = error.message; return false
@@ -2488,9 +2519,10 @@ enum QwenAneSettingsValidator {
     }
 
     static func mlpFraction(
-        _ raw: String, cpuFraction: String
+        _ raw: String, cpuFraction: String, causalPipeline: Bool = false
     ) -> Result<Double, SamplingValidationError> {
-        switch fraction(raw, label: "MLP ANE fraction", range: 0.05...0.90) {
+        let upper = causalPipeline ? 1.0 : 0.90
+        switch fraction(raw, label: "MLP ANE fraction", range: 0.05...upper) {
         case .failure(let error): return .failure(error)
         case .success(let value):
             let cpu: Double
@@ -2498,8 +2530,10 @@ enum QwenAneSettingsValidator {
             case .failure(let error): return .failure(error)
             case .success(let parsed): cpu = parsed
             }
-            guard value + cpu < 1 else {
-                return .failure(.init(message: "MLP ANE and CPU fractions must total less than 1.0."))
+            if !causalPipeline || cpu > 0 {
+                guard value + cpu < 1 else {
+                    return .failure(.init(message: "MLP ANE and CPU fractions must total less than 1.0."))
+                }
             }
             return .success(value)
         }
