@@ -12381,17 +12381,8 @@ class Scheduler:
         if drafter is None or request.sampling_params.logprobs:
             return None
 
-        # Per-request logits processors that implement the snapshot/restore
-        # protocol (today: ThinkingBudgetProcessor) ARE applied on this
-        # path: MTPProcessingSampler threads them into mlx-vlm's verify
-        # walk through the positioned ``sample_target`` hook, with
-        # position-keyed state checkpoints so draft rejections rewind them
-        # correctly (see omlx/speculative/processing_sampler.py). Model
-        # level suppress tokens are reproduced via _make_suppressing_sampler.
-        # Everything else (grammar constraints, repetition/presence/
-        # frequency penalties) still has no application point here — same
-        # convention as Lightning MTP: fall back to BatchGenerator so every
-        # processor stays enforced (#2399).
+        # Positioned sampling rewinds grammar and thinking state on rejection.
+        # Processors without rollback support require BatchGenerator (#2399).
         mtp_processors: list[Any] = []
         unsupported_processors: list[Any] = []
         for proc in logits_processors or []:

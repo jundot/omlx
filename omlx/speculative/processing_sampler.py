@@ -43,11 +43,6 @@ positioned sampler present, mlx-vlm switches eligible drafters to greedy
 argmax and never calls the sampler for drafts; any plain ``sampler(...)``
 call falls through to the base sampler.
 
-Scope: processors must expose ``snapshot_state()`` / ``restore_state()``
-(today: ``ThinkingBudgetProcessor``). Grammar constraints stay on the
-BatchGenerator fallback — beyond statefulness, a grammar mask makes the
-unconstrained drafter's proposals systematically rejectable, so the
-speculative path would buy nothing there anyway.
 """
 
 from __future__ import annotations
@@ -58,6 +53,8 @@ from typing import Any
 
 import mlx.core as mx
 
+from ..api.grammar import GrammarConstraintProcessor
+
 logger = logging.getLogger(__name__)
 
 
@@ -65,8 +62,38 @@ class MTPProcessorContractError(RuntimeError):
     """Positioned MTP sampling cannot safely enforce request processors."""
 
 
+class _PositionedGrammar:
+    def __init__(self, processor: GrammarConstraintProcessor, prompt_len: int):
+        self.processor = processor
+        self.prompt_len = prompt_len
+        self.accepted = 0
+
+    def snapshot_state(self) -> dict[str, int]:
+        return {"accepted": self.accepted}
+
+    def restore_state(self, state: dict[str, int]) -> None:
+        rewind = self.accepted - state["accepted"]
+        if rewind:
+            self.processor.matcher.rollback(rewind)
+            self.accepted = state["accepted"]
+
+    def __call__(self, tokens: list[int], logits: mx.array) -> mx.array:
+        matcher = self.processor.matcher
+        for token in tokens[self.prompt_len + self.accepted :]:
+            if matcher.is_terminated():
+                return logits
+            if not matcher.accept_token(token):
+                raise MTPProcessorContractError("grammar rejected a sampled token")
+            self.accepted += 1
+        if matcher.is_terminated():
+            return logits
+        return self.processor.mask_logits(logits)
+
+
 def supports_vlm_mtp_processing(processor: Any) -> bool:
     """True when a logits processor can be applied on the vlm_mtp path."""
+    if isinstance(processor, GrammarConstraintProcessor):
+        return True
     return callable(getattr(processor, "snapshot_state", None)) and callable(
         getattr(processor, "restore_state", None)
     )
@@ -96,10 +123,15 @@ class MTPProcessingSampler:
         prompt_token_ids: Sequence[int],
     ) -> None:
         self._base = base_sampler
-        self._processors: list[Any] = list(logits_processors)
         self._history: list[int] = [int(t) for t in prompt_token_ids]
         self._prompt_len = len(self._history)
         self._snapshots: dict[int, list[dict]] = {}
+        self._processors = [
+            _PositionedGrammar(proc, self._prompt_len)
+            if isinstance(proc, GrammarConstraintProcessor)
+            else proc
+            for proc in logits_processors
+        ]
         self._initial_snapshot = self._snap()
         self._degraded = False
 
