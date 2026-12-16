@@ -17,6 +17,7 @@ from jinja2.exceptions import SecurityError
 from mlx.utils import tree_flatten
 from mlx_vlm.models.base import install_auto_processor_patch
 from mlx_vlm.models.phi3_v.processing_phi3_v import Phi3VProcessor
+from mlx_vlm.models.qwen3_5 import qwen3_5
 from mlx_vlm.prompt_utils import get_message_json
 from tokenizers import Tokenizer, models
 from transformers import AutoProcessor, AutoTokenizer
@@ -1611,3 +1612,17 @@ def test_dflash_draft_for_expands_a_home_relative_path(tmp_path, monkeypatch):
     assert dflash_draft_for(settings, None) == str(tmp_path / "d")
     settings.dflash_draft_model = "z-lab/d"
     assert dflash_draft_for(settings, None) == "z-lab/d"
+
+
+def test_vlm_load_scatters_image_rows_past_int32_elements(tmp_path):
+    config = '{"model_type": "qwen3_vl", "vision_config": {}}'
+    maybe_apply_pre_load_patches(_write_config(tmp_path, config), for_vlm=True)
+    length, hidden = 838_861, 2_560
+    embeds = mx.zeros((1, length, hidden), dtype=mx.bfloat16)
+    last_token = (mx.arange(length) == length - 1)[None, :, None]
+    merged = qwen3_5.masked_scatter(
+        embeds,
+        mx.broadcast_to(last_token, embeds.shape),
+        mx.ones((1, hidden), dtype=mx.bfloat16),
+    )
+    assert merged.shape == embeds.shape
