@@ -23,7 +23,7 @@ from omlx.custom_kernels.quant_matmul import fast as quant_fast
 from omlx.prefill.packed import packed_batch_of
 from omlx.utils.hardware import get_max_working_set_bytes
 
-from ...lora_deltas import expert_delta
+from ...lora_deltas import expert_delta, proj_delta
 from ...oqh.trellis import TrellisExperts, TrellisLinear, fold_shared
 from ..deepseek_v4.switch_layers import _block_config, _build_mxfp4_blocks
 from . import decode_fused, growth
@@ -530,14 +530,14 @@ class Attention(nn.Module):
                 bits=self.wo_a.bits,
                 mode=self.wo_a.mode,
             )
-            return self.wo_b(projected.transpose(0, 2, 1, 3).reshape(1, length, -1))
+            return self._wo_b(projected.transpose(0, 2, 1, 3).reshape(1, length, -1))
         grouped = rope(
             out, rope_positions, c, bool(ratio), inverse=True, quantize=True, heads_major=heads_major
         ).reshape(1, length, c.o_groups, -1)
         weight = getattr(self.wo_a, "weight", None)
         if weight is None:
             # A wrapper around wo_a has no weight to read: one module call per group.
-            return self.wo_b(
+            return self._wo_b(
                 mx.concatenate(
                     [
                         self.wo_a(grouped[:, :, g])[
@@ -559,7 +559,13 @@ class Attention(nn.Module):
                 dtype=mx.bfloat16,
             )
         weight = weight.reshape(c.o_groups, c.o_lora_rank, -1)
-        return self.wo_b(mx.einsum("bsgd,grd->bsgr", grouped, weight).flatten(-2))
+        return self._wo_b(mx.einsum("bsgd,grd->bsgr", grouped, weight).flatten(-2))
+
+    def _wo_b(self, y: mx.array) -> mx.array:
+        """The output projection, plus the delta a bound adapter adds to it."""
+        out = self.wo_b(y)
+        delta = proj_delta(self.wo_b)
+        return out if delta is None else out + delta(y)
 
 
 class Expert(nn.Module):
@@ -785,6 +791,10 @@ class Expert(nn.Module):
         y = nn.silu(gate) * up
         scaled = y if weights is None else y * weights[..., None, None]
         out = project(self.w2, scaled.astype(dtype))
+        if indices is None:
+            shared = proj_delta(self.w2)
+            if shared is not None:
+                out = out + shared(y).astype(out.dtype)
         if routed and delta.a_dn is not None:
             rows = x.size // x.shape[-1]
             bias = delta.down(y, indices, rows)
@@ -854,6 +864,8 @@ class MoE(nn.Module):
                     self.experts,
                     (shared.w1, shared.w3, shared.w2),
                     self.gate._config.n_activated_experts,
+                    delta=expert_delta(self),
+                    shared_delta=proj_delta(shared.w2),
                 )
             ) or False
             object.__setattr__(self, "_trellis_block", block)
@@ -1227,6 +1239,14 @@ def _ced_decoder_input(h, pre, cache, mid, shared, length, tail, skip):
 
 
 class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
+    def mark_delta_readers(self):
+        """Mark the projections whose callers add a bound adapter delta."""
+        for layer in self.layers:
+            object.__setattr__(layer.attn.wo_b, "_omlx_proj_delta_reader", True)
+            object.__setattr__(
+                layer.ffn.shared_experts.w2, "_omlx_proj_delta_reader", True
+            )
+
     def release_fused(self):
         """Drop the cached fused-stage decision before it is taken again."""
         object.__setattr__(self, "_fused_stages", None)

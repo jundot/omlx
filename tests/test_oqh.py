@@ -22,7 +22,13 @@ from omlx import oq  # noqa: E402
 from omlx.custom_kernels.oqh import fast  # noqa: E402
 from omlx.custom_kernels.trellis import codes, encode, gemm, gemv  # noqa: E402
 from omlx.lora_adapters import LoRALinear, apply_adapter  # noqa: E402
-from omlx.lora_deltas import ExpertDelta, set_expert_delta  # noqa: E402
+from omlx.lora_deltas import (  # noqa: E402
+    ExpertDelta,
+    ProjDelta,
+    proj_delta,
+    set_expert_delta,
+    set_proj_delta,
+)
 from omlx.oqh import format as fmt  # noqa: E402
 from omlx.oqh import quantize, targets, writer  # noqa: E402
 from omlx.oqh.loading import install_load_hook, require_native  # noqa: E402
@@ -2432,9 +2438,11 @@ def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):
 
 
 def test_deepseek_v41_oqh_serves_shared_expert_and_wo_a_adapters(tmp_path, monkeypatch):
-    """Wrapped shared-expert and wo_a projections leave the trellis fold.
+    """Adapters on the shared expert and wo_a stay on the trellis projections.
 
-    The output matches the float twin with the same adapter.
+    The adapters bind projection deltas instead of wrapping those projections,
+    so the shared expert stays folded and the output still matches the float
+    twin with the same adapter.
     """
     source, _ = write_checkpoint(
         tmp_path,
@@ -2475,7 +2483,7 @@ def test_deepseek_v41_oqh_serves_shared_expert_and_wo_a_adapters(tmp_path, monke
         for name in (
             "attn.wq_a",
             "attn.wo_a",
-            "ffn.shared_experts.w1",
+            "attn.wo_b",
             "ffn.shared_experts.w2",
         ):
             out_dims, in_dims = twin[name].weight.shape
@@ -2503,9 +2511,12 @@ def test_deepseek_v41_oqh_serves_shared_expert_and_wo_a_adapters(tmp_path, monke
 
         before = logits(built)
         assert apply_adapter(built, adapter) == apply_adapter(reference, adapter) == 4
-        assert ffn.trellis_block() is None
-        assert isinstance(ffn.shared_experts.w1, LoRALinear)
+        assert ffn.trellis_block() is not None
+        assert isinstance(ffn.shared_experts.w1, TrellisLinear)
         assert isinstance(built.language_model.layers[0].attn.wo_a, LoRALinear)
+        assert isinstance(built.language_model.layers[0].attn.wo_b, TrellisLinear)
+        assert proj_delta(built.language_model.layers[0].attn.wo_b) is not None
+        assert proj_delta(ffn.shared_experts.w2) is not None
         after, want = logits(built), logits(reference)
         assert kl(before, after) > 0.01
         assert kl(after, want) < 0.05
@@ -2521,9 +2532,8 @@ def test_deepseek_v41_oqh_applies_routed_expert_deltas(tmp_path, monkeypatch):
     output without a delta, single-row and multi-row. A rank-1 delta with a
     shared gate/up A and per-expert gate/up B plus a per-expert down A and shared
     down B then adds exactly the numpy model of ``ExpertDelta`` to the gate/up
-    rows and to each slot's down output. A bound delta also refuses the folded
-    shared expert, so the language model runs the routed and shared experts
-    apart.
+    rows and to each slot's down output. A bound delta keeps the shared expert
+    folded in the same launches.
     """
     source, _ = write_checkpoint(
         tmp_path,
@@ -2656,7 +2666,7 @@ def test_deepseek_v41_oqh_applies_routed_expert_deltas(tmp_path, monkeypatch):
 
         # Zero arrays change nothing in either launch shape, bit for bit.
         set_expert_delta(ffn, zero)
-        assert ffn.trellis_block() is None
+        assert ffn.trellis_block() is not None
         assert experts.kernels(idx.shape[-1]).delta is zero
         for rows, (x, idx, weights) in samples.items():
             got = experts(x, idx)
@@ -2666,9 +2676,9 @@ def test_deepseek_v41_oqh_applies_routed_expert_deltas(tmp_path, monkeypatch):
             mx.eval(got)
             assert mx.array_equal(got, base[rows][1])
 
-        # A bound delta is a new block, and the folded shared expert is refused.
+        # A bound delta is a new block, and the shared expert stays folded.
         set_expert_delta(ffn, real)
-        assert ffn.trellis_block() is None
+        assert ffn.trellis_block() is not None
         block = experts.kernels(idx.shape[-1])
         assert block is not plain and block.delta is real
         assert experts.kernels(idx.shape[-1]) is block
@@ -2681,8 +2691,7 @@ def test_deepseek_v41_oqh_applies_routed_expert_deltas(tmp_path, monkeypatch):
 
         # The model itself: with the arrays zero the delta only adds 0 to the
         # launches, so its logits match the same model carrying no delta at all,
-        # bit for bit. A bound delta refuses the folded shared expert, so both
-        # sides run the split path the refusal selects.
+        # bit for bit. Both sides run the split path explicitly.
         monkeypatch.setattr(ffn, "trellis_block", lambda: None)
         set_expert_delta(ffn, None)
         assert ffn.trellis_block() is None
@@ -2693,5 +2702,85 @@ def test_deepseek_v41_oqh_applies_routed_expert_deltas(tmp_path, monkeypatch):
         set_expert_delta(ffn, real)
         assert kl(untouched, logits(prompt)) > 1e-3
         assert kl(untouched_step, logits(step)) > 1e-3
+    finally:
+        built.close()
+
+
+def test_deepseek_v41_oqh_folds_routed_and_shared_deltas(tmp_path, monkeypatch):
+    """One folded set of launches carries both an expert and a shared delta.
+
+    The routed slots add ``ExpertDelta`` to their gate/up and down outputs; the
+    extra shared slot adds ``ProjDelta`` to its down output from the activated
+    gate/up. The folded result matches the split routed and shared experts with
+    the same adapter bound, so an adapter no longer turns the fusion off.
+    """
+    source, _ = write_checkpoint(
+        tmp_path,
+        vision=False,
+        dim=256,
+        moe_inter_dim=256,
+        q_lora_rank=128,
+        head_dim=128,
+        o_lora_rank=64,
+        swiglu_limit=7.0,
+    )
+    tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10]])
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    out = tmp_path / "oq3h"
+    quantize_v41(
+        source,
+        out,
+        oq_level=3,
+        enhanced=True,
+        hadamard=True,
+        target_bpw=32,
+        hard_cap_bpw=32,
+        imatrix_num_samples=1,
+        imatrix_seq_length=8,
+        sensitivity_map_override={i: 1.0 for i in range(5)},
+    )
+    install_load_hook()
+    built, _ = load_v41(out)
+    try:
+        ffn = built.language_model.layers[0].ffn
+        experts = ffn.experts
+        assert isinstance(experts, TrellisExperts)
+        hidden = experts.gate_up_proj["tq_isign"].size * 32
+        signs = experts.down_proj["tq_isign"]
+        inter = signs.shape[-2] * signs.shape[-1] * 32
+        count = experts.gate_up_proj["tq_words"].shape[0]
+
+        mx.random.seed(41)
+        routed = ExpertDelta(
+            scale=0.7,
+            a_gu=mx.random.normal((2, 1, hidden)) / hidden**0.5,
+            b_gu=mx.random.normal((2, count, inter, 1)),
+            a_dn=mx.random.normal((count, 1, inter)) / inter**0.5,
+            b_dn=mx.random.normal((hidden, 1)),
+        )
+        shared = ProjDelta(
+            scale=0.9,
+            a=mx.random.normal((2, inter)) / inter**0.5,
+            b=mx.random.normal((hidden, 2)),
+        )
+        set_expert_delta(ffn, routed)
+        set_proj_delta(ffn.shared_experts.w2, shared)
+        ffn.release_fused()
+
+        block = ffn.trellis_block()
+        assert block is not None
+        assert block.has_sh and block.delta is routed and block.shared_delta is shared
+        assert block.dgu and block.ddn and block.dsh
+
+        for rows in (1, 72):
+            x = mx.random.uniform(-1, 1, (rows, hidden)).astype(mx.bfloat16)
+            idx, weights = ffn.gate(x, None)
+            got = block(x, idx, weights).astype(mx.float32)
+            want = (
+                (ffn.experts(x, idx).astype(mx.float32) * weights[..., None]).sum(-2)
+                + ffn.shared_experts(x).astype(mx.float32)
+            )
+            mx.eval(got, want)
+            assert _rel(got, want) < 1e-2
     finally:
         built.close()

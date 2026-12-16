@@ -28,6 +28,7 @@ from .kernels import (
     packed_index_scores_rows,
     packed_index_topk,
 )
+from ...lora_deltas import proj_delta
 from ...oqh.modules import exact_rows
 from ...oqh.trellis import TrellisExperts, TrellisLinear
 from .activation import rope_activation
@@ -224,7 +225,10 @@ def _trellis_out(att, oq, c):
             output_shapes=[(part.shape[0], rows)], output_dtypes=[mx.bfloat16])[0]
         for part in (oq[i : i + step] for i in range(0, oq.shape[0], step))
     ]
-    return att.wo_b(ys[0] if len(ys) == 1 else mx.concatenate(ys))
+    y = ys[0] if len(ys) == 1 else mx.concatenate(ys)
+    out = att.wo_b(y)
+    delta = proj_delta(att.wo_b)
+    return out if delta is None else out + delta(y)
 
 
 def _rows_exact(exact):

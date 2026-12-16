@@ -29,9 +29,15 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_unflatten
 
-from .lora_deltas import ExpertDelta, set_expert_delta
+from .lora_deltas import (
+    ExpertDelta,
+    ProjDelta,
+    set_expert_delta,
+    set_proj_delta,
+)
 from .model_settings import is_qwen4_exp_model_type
 from .oqh import runtime as oqh_runtime
+from .oqh.trellis import TrellisLinear
 from .patches.inkling2.model import Inkling2Attention
 
 CONFIG_FILE = "adapter_config.json"
@@ -433,6 +439,15 @@ _SHARED_ALIAS = re.compile(r"^(?P<head>.+\.shared_experts\.)(gate_proj|up_proj|d
 _SHARED_NAMES = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
 
 
+def _release_fold(layer: nn.Module, name: str) -> None:
+    """Drop a folded MoE block built before a shared projection was rebound."""
+    if not name.endswith("shared_experts.w2"):
+        return
+    moe = dict(layer.named_modules()).get(name.rsplit(".", 1)[0].rsplit(".", 1)[0])
+    if getattr(moe, "_trellis_block", None) is not None:
+        object.__setattr__(moe, "_trellis_block", None)
+
+
 def _expert_delta(
     layer: nn.Module, moe_name: str, terms: dict[str, tuple]
 ) -> tuple[nn.Module, ExpertDelta]:
@@ -516,7 +531,7 @@ def _expert_delta(
     return moe, delta
 
 
-def _target(layer: nn.Module, name: str) -> tuple[str, nn.Module]:
+def _resolve(layer: nn.Module, name: str) -> tuple[str, nn.Module | None]:
     """The module a name picks, and the model's own name for it."""
     module = dict(layer.named_modules()).get(name)
     if module is None:
@@ -524,6 +539,12 @@ def _target(layer: nn.Module, name: str) -> tuple[str, nn.Module]:
         if alias is not None:
             name = alias.group("head") + _SHARED_NAMES[alias.group(2)]
             module = dict(layer.named_modules()).get(name)
+    return name, module
+
+
+def _target(layer: nn.Module, name: str) -> tuple[str, nn.Module]:
+    """The module a name picks, checked for a fresh wrapper."""
+    name, module = _resolve(layer, name)
     if module is None:
         raise AdapterError(f"the model has no projection {name}")
     if isinstance(module, LoRALinear):
@@ -553,8 +574,9 @@ def fingerprint(path: str | Path) -> str:
 def apply_adapter(model: nn.Module, path: str | Path) -> int:
     """Wrap the projections the adapter targets; return how many were wrapped.
 
-    Every target is checked before any module is replaced, so a refused
-    adapter leaves the model unchanged.
+    A projection the model marks as a delta reader keeps its quantized form
+    and carries a bound delta instead. Every target is checked before any
+    module is replaced, so a refused adapter leaves the model unchanged.
     """
     path = Path(path).expanduser()
     if not path.is_dir():
@@ -563,9 +585,13 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
     weights = mx.load(str(spec.weights))
     pairs = _pairs(spec, {key: list(value.shape) for key, value in weights.items()})
     layers = _decoder_layers(model)
+    mark = getattr(_language_model(model), "mark_delta_readers", None)
+    if mark is not None:
+        mark()
 
     plan = []
     sidecars = []
+    binds: list[tuple[nn.Module, ProjDelta]] = []
     experts: dict[tuple[int, str], dict[str, tuple]] = {}
     for module_path, pair in pairs.items():
         index, name = _location(module_path)
@@ -632,8 +658,28 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
                 f"expects {a.shape[1]} -> {b.shape[1]}"
             )
         scale = _scale_for(spec, module_path, a.shape[0])
+        raw_b = b
         a = mx.contiguous(a.astype(dtype))
         b = mx.contiguous((b * scale).astype(dtype))
+        if (
+            not sidecar
+            and isinstance(base, TrellisLinear)
+            and getattr(base, "_omlx_proj_delta_reader", False)
+        ):
+            # A bound delta keeps the projection trellis coded, which the fused
+            # decode path and the MTP verify rows it gates depend on.
+            _release_fold(parent, target)
+            binds.append(
+                (
+                    base,
+                    ProjDelta(
+                        scale=scale,
+                        a=a,
+                        b=mx.contiguous(raw_b.T.astype(dtype)),
+                    ),
+                )
+            )
+            continue
         if sidecar:
             sidecars.append((parent, inkling, segment, a, b))
         else:
@@ -656,6 +702,8 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
         for (index, moe_name), terms in experts.items()
     ]
     signature = fingerprint(path)
+    for module, delta in binds:
+        set_proj_delta(module, delta, signature)
     for moe, delta in expert_deltas:
         set_expert_delta(moe, delta, signature)
     for _, attn, segment, a, b in sidecars:
@@ -678,4 +726,4 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
             if array is not None
         ]
     )
-    return len(plan) + len(sidecars) + len(expert_deltas)
+    return len(plan) + len(sidecars) + len(expert_deltas) + len(binds)
