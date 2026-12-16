@@ -513,6 +513,53 @@ class TestBatchedEngineApplyChatTemplate:
         call_kwargs = mock_tokenizer.apply_chat_template.call_args[1]
         assert call_kwargs.get("enable_thinking") is True
 
+    @pytest.mark.parametrize("model_type", ["inkling2", "inkling2_loop"])
+    def test_apply_chat_template_maps_inkling2_thinking_off(self, model_type):
+        """enable_thinking=False becomes reasoning_effort='none' on the LM path.
+
+        Inkling 2's template reads only reasoning_effort, so the LM engine
+        must translate the oMLX thinking switch like the VLM path does —
+        the accuracy benchmark forces the LM engine (force_lm=True).
+        """
+        from omlx.engine.batched import BatchedEngine
+
+        engine = BatchedEngine(model_name="test-model")
+        engine._model = MagicMock()
+        engine._model.config.model_type = model_type
+
+        mock_tokenizer = MagicMock()
+        mock_tokenizer.apply_chat_template.return_value = "<formatted>"
+        engine._tokenizer = mock_tokenizer
+
+        engine._apply_chat_template(
+            [{"role": "user", "content": "Hello"}],
+            chat_template_kwargs={"enable_thinking": False},
+        )
+
+        call_kwargs = mock_tokenizer.apply_chat_template.call_args[1]
+        assert call_kwargs.get("reasoning_effort") == "none"
+
+    def test_apply_chat_template_leaves_other_models_untouched(self):
+        """Non-mapped model types pass enable_thinking through unchanged."""
+        from omlx.engine.batched import BatchedEngine
+
+        engine = BatchedEngine(model_name="test-model")
+        engine._model = MagicMock()
+        engine._model.config.model_type = "llama"
+
+        mock_tokenizer = MagicMock()
+        mock_tokenizer.apply_chat_template.return_value = "<formatted>"
+        engine._tokenizer = mock_tokenizer
+
+        engine._apply_chat_template(
+            [{"role": "user", "content": "Hello"}],
+            chat_template_kwargs={"enable_thinking": False},
+        )
+
+        call_kwargs = mock_tokenizer.apply_chat_template.call_args[1]
+        assert call_kwargs.get("enable_thinking") is False
+        assert "reasoning_effort" not in call_kwargs
+
     def test_apply_chat_template_fallback(self):
         """Test _apply_chat_template fallback when tokenizer lacks method."""
         from omlx.engine.batched import BatchedEngine
