@@ -2139,6 +2139,7 @@ def served_vlm_engine(monkeypatch):
         think_start="<think>",
         think_start_id=7,
     )
+    engine._processor = SimpleNamespace(tokenizer=engine._tokenizer)
     engine._engine = SimpleNamespace(engine=SimpleNamespace(scheduler=scheduler))
     engine.start = AsyncMock()
     output = GenerationOutput(
