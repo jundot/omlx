@@ -150,10 +150,12 @@ class TestRemoteCodePreflight:
     def test_pinned_tokenizer_code_loads_without_trust(self, tmp_path, monkeypatch):
         code = (
             b"from transformers import PreTrainedTokenizerFast\n"
-            b"class T(PreTrainedTokenizerFast): ...\n"
+            b"class T(PreTrainedTokenizerFast):\n"
+            b"    def grammar(self):\n"
+            b"        import omlx_absent_module\n"
         )
         (tmp_path / "tokenization_x.py").write_bytes(code)
-        (tmp_path / "helper.py").write_bytes(b"import os\n" + code)
+        (tmp_path / "helper.py").write_bytes(code.replace(b"omlx_absent_module", b"os"))
         Tokenizer(models.WordLevel({"a": 0}, unk_token="a")).save(
             str(tmp_path / "tokenizer.json")
         )
