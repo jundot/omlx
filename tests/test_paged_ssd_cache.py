@@ -19,9 +19,13 @@ import weakref
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 
 from omlx.cache.paged_ssd_cache import (
+    _CACHE_FORMAT_VERSION,
+    _DEDUP_CACHE_FORMAT_VERSION,
+    _TENSOR_ALIASES_METADATA_KEY,
     GDNCheckpointMetadata,
     PagedSSDBlockMetadata,
     PagedSSDCacheIndex,
@@ -29,6 +33,8 @@ from omlx.cache.paged_ssd_cache import (
     SharedHotCacheBudget,
     _block_turboquant_bits,
     _cache_compat_signature,
+    _expand_tensor_aliases,
+    _extract_deduplicated_tensors_raw,
     _extract_tensor_bytes,
     _restore_tensor_from_bytes,
     _signature_turboquant_bits,
@@ -2995,10 +3001,10 @@ class TestPreloadMatchedBlocks:
             block_hash = f"preload_test_block_{i:04d}".encode()
             cache_data = [
                 (
-                    mx.zeros((1, 4, 64, 64)),
-                    mx.zeros((1, 4, 64, 64)),
+                    mx.full((1, 4, 64, 64), float(layer_idx + 1)),
+                    mx.full((1, 4, 64, 64), float(-(layer_idx + 1))),
                 )
-                for _ in range(layers)
+                for layer_idx in range(layers)
             ]
             manager.save_block(
                 block_hash=block_hash,
@@ -5201,3 +5207,154 @@ class TestManagersShareOneDirectory:
         c = self._open(tmp_path, "a", 1 << 30)
         assert c._tracked_ssd_size() == 0
         c.close()
+
+
+class TestCrossLayerTensorDedup:
+    def test_paged_block_deduplicates_identical_cross_layer_tensors(
+        self, tmp_path: Path
+    ):
+        mx = pytest.importorskip("mlx.core")
+
+        mx.random.seed(7)
+        k0 = mx.random.normal((1, 2, 64, 64)).astype(mx.float16)
+        v0 = mx.random.normal((1, 2, 64, 64)).astype(mx.float16)
+        k1 = mx.random.normal((1, 2, 64, 64)).astype(mx.float16)
+        v1 = mx.random.normal((1, 2, 64, 64)).astype(mx.float16)
+        k0_copy = mx.array(np.array(k0))
+        v0_copy = mx.array(np.array(v0))
+        k2 = mx.random.normal((1, 2, 64, 64)).astype(mx.float16)
+        v2 = mx.random.normal((1, 2, 64, 64)).astype(mx.float16)
+        k3 = mx.random.normal((1, 2, 64, 64)).astype(mx.float16)
+        v3 = mx.random.normal((1, 2, 64, 64)).astype(mx.float16)
+        mx.eval(k0, v0, k1, v1, k0_copy, v0_copy, k2, v2, k3, v3)
+
+        manager = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd",
+            max_size_bytes=100 * 1024**2,
+            hot_cache_max_bytes=10 * 1024**2,
+        )
+        shared_hash = b"\xaa" * 32
+        distinct_hash = b"\xbb" * 32
+        assert manager.save_block(
+            shared_hash,
+            [(k0, v0), (k1, v1), (k0, v0), (k0_copy, v0_copy)],
+            token_count=64,
+        )
+        assert manager.save_block(
+            distinct_hash,
+            [(k0, v0), (k1, v1), (k2, v2), (k3, v3)],
+            token_count=64,
+        )
+        # Hot-cache / pending-write readback keeps exact values and shared arrays.
+        hot_loaded = manager.load_block(shared_hash)
+        assert hot_loaded is not None
+        assert hot_loaded[2][0] is hot_loaded[0][0]
+        assert hot_loaded[3][1] is hot_loaded[0][1]
+        assert mx.array_equal(hot_loaded[3][0], k0).item()
+        manager.close()
+
+        shared_path = manager._get_file_path(shared_hash)
+        distinct_path = manager._get_file_path(distinct_hash)
+        arrays, meta = mx.load(str(shared_path), return_metadata=True)
+        assert meta["omlx_cache_format_version"] == _DEDUP_CACHE_FORMAT_VERSION
+        aliases = json.loads(meta[_TENSOR_ALIASES_METADATA_KEY])
+        assert aliases == {
+            "layer_2_state_0": "layer_0_state_0",
+            "layer_2_state_1": "layer_0_state_1",
+            "layer_3_state_0": "layer_0_state_0",
+            "layer_3_state_1": "layer_0_state_1",
+        }
+        assert len(arrays) == 4
+        assert shared_path.stat().st_size < distinct_path.stat().st_size * 0.6
+
+        _, distinct_meta = mx.load(str(distinct_path), return_metadata=True)
+        assert distinct_meta["omlx_cache_format_version"] == _CACHE_FORMAT_VERSION
+        assert _TENSOR_ALIASES_METADATA_KEY not in distinct_meta
+
+        reader = PagedSSDCacheManager(
+            cache_dir=tmp_path / "ssd",
+            max_size_bytes=100 * 1024**2,
+            hot_cache_max_bytes=10 * 1024**2,
+        )
+        try:
+            cold_loaded = reader.load_block(shared_hash)
+            assert cold_loaded is not None
+            assert len(cold_loaded) == 4
+            assert cold_loaded[2][0] is cold_loaded[0][0]
+            assert cold_loaded[3][0] is cold_loaded[0][0]
+            assert mx.array_equal(cold_loaded[0][0], k0).item()
+            assert mx.array_equal(cold_loaded[1][1], v1).item()
+            assert mx.array_equal(cold_loaded[3][1], v0).item()
+            # Promoted hot-cache entry must stay deduplicated.
+            promoted = reader._hot_cache_get(shared_hash)
+            assert promoted is not None
+            assert len(promoted["tensors_raw"]) == 4
+        finally:
+            reader.close()
+
+    def test_sample_collision_and_corrupt_aliases(self):
+        mx = pytest.importorskip("mlx.core")
+
+        # Identical first/middle/last 64 bytes, single byte difference at offset 100.
+        buf_a = bytearray(512)
+        buf_b = bytearray(512)
+        buf_b[100] = 7
+        a = mx.array(np.frombuffer(buf_a, dtype=np.uint8))
+        b = mx.array(np.frombuffer(buf_b, dtype=np.uint8))
+        b_dup = mx.array(np.frombuffer(bytes(buf_b), dtype=np.uint8))
+        mx.eval(a, b, b_dup)
+
+        tensors_raw, aliases = _extract_deduplicated_tensors_raw(
+            {
+                "layer_0_state_0": a,
+                "layer_1_state_0": b,
+                "layer_2_state_0": b_dup,
+            }
+        )
+        assert "layer_0_state_0" in tensors_raw
+        assert "layer_1_state_0" in tensors_raw
+        assert aliases == {"layer_2_state_0": "layer_1_state_0"}
+        assert tensors_raw["layer_1_state_0"][0][100] == 7
+
+        assert (
+            _expand_tensor_aliases(
+                {"layer_0_state_0": a},
+                {_TENSOR_ALIASES_METADATA_KEY: json.dumps({"layer_1_state_0": "missing"})},
+            )
+            is None
+        )
+        assert (
+            _expand_tensor_aliases(
+                {"layer_0_state_0": a, "layer_1_state_0": b},
+                {
+                    _TENSOR_ALIASES_METADATA_KEY: json.dumps(
+                        {"layer_0_state_0": "layer_1_state_0"}
+                    )
+                },
+            )
+            is None
+        )
+
+        # Tiny 1-element placeholders must not emit aliases or bump format version.
+        stub = mx.zeros((1,), dtype=mx.float32)
+        mx.eval(stub)
+        stub_raw, stub_aliases = _extract_deduplicated_tensors_raw(
+            {"layer_0_state_0": stub, "layer_1_state_0": stub}
+        )
+        assert stub_aliases == {}
+        assert stub_raw["layer_0_state_0"] is stub_raw["layer_1_state_0"]
+
+        assert (
+            _expand_tensor_aliases(
+                {"layer_0_state_0": a},
+                {
+                    _TENSOR_ALIASES_METADATA_KEY: json.dumps(
+                        {
+                            "layer_1_state_0": "layer_0_state_0",
+                            "layer_2_state_0": "layer_1_state_0",
+                        }
+                    )
+                },
+            )
+            is None
+        )
