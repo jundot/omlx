@@ -1327,9 +1327,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
     def _batched_decode_ok(self, shape, cache, masks, inputs_embeds, capture, kwargs):
         """One token per request at a valid position, through supported fused layers.
 
-        Batches wider than the fused kernels are split into MAX_BATCH-row chunks. A DSpark
-        target capture also needs every target layer on this rank, so the hidden is complete
-        before any cache advances.
+        Batches wider than the fused kernels are split into MAX_BATCH-row chunks.
         """
         b_n, width = shape
         if not (
@@ -1439,8 +1437,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         cache bookkeeping). decode_fused.decode_block_nb, Engram (each request's row projected
         on its own) and project_logits give each request its single-request result: bit for
         bit below decode_moe.MMA_MIN_BATCH requests, and within the fp32 summation rounding of
-        the simdgroup-matrix GEMVs from there on. With ``capture`` it also returns each request's
-        DSpark target hidden, as the per-row path does.
+        the simdgroup-matrix GEMVs from there on.
         """
         c = self._config
         b_n = input_ids.shape[0]

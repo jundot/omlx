@@ -209,11 +209,7 @@ def take_primed(
     _main_token: Any,
     target_offset: Optional[int] = None,
 ) -> Optional[tuple[list[DSparkContextCache], int]]:
-    """Finish the prompt-to-decode seam for the native MTP batch loop.
-
-    ``target_offset`` is the row's target cache offset when ``target_cache``
-    holds a whole batch.
-    """
+    """Finish the prompt-to-decode seam for the native MTP batch loop."""
     ctx = getattr(host, _PRIME_CTX_ATTR, None)
     drop_primed(host)
     if not isinstance(ctx, _DSparkPrimeContext):

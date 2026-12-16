@@ -1292,7 +1292,6 @@ def _take_primed(
     for host in _host_candidates(model):
         hook = getattr(host, "mtp_take_primed", None)
         if callable(hook):
-            # A batch activation shares one target cache; it names the row's offset.
             primed = (
                 hook(cache, main_tok)
                 if cache_offset is None

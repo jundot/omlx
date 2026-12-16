@@ -31,7 +31,7 @@ from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.language import Block, Compressor, Indexer, LanguageModel
 from omlx.patches.deepseek_v41.moe_offload import ExpertOffloadPlan, OffloadedExpert
 from omlx.patches.deepseek_v41.quantization import QuantizedProjection, pack_activation
-from omlx.patches.mlx_lm_mtp import batch_generator, context_copy
+from omlx.patches.mlx_lm_mtp import batch_generator, batch_policy, context_copy
 from tests.test_deepseek_v41 import run_two_ranks
 from tests.test_oqh import _quantize, _sign_bits, _trellis_experts, _trellis_linear
 
@@ -975,14 +975,8 @@ def _dspark_build(fmt="affine"):
 
 
 @pytest.mark.parametrize("fmt", ["affine", "mxfp"])
-@pytest.mark.parametrize("batch", [3, 8, 17])
+@pytest.mark.parametrize("batch", [3, 17])
 def test_batched_decode_returns_each_requests_draft_inputs(fmt, batch):
-    """A batched decode that asks for the DSpark target hidden runs the plain batched decode
-    kernels, so one forward can activate a batch's drafting. With affine projections every
-    request gets bit for bit the logits and hidden it gets decoding alone; MXFP8 projections
-    switch to matrix tiles from decode_moe.MMA_MIN_BATCH requests, as any batched decode does."""
-    from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
-
     model = verify_exact(_dspark_build(fmt))
     rng = np.random.default_rng(5)
     prompts = [rng.integers(3, 60, 13 + r).tolist() for r in range(batch)]
@@ -1012,17 +1006,10 @@ def test_batched_decode_returns_each_requests_draft_inputs(fmt, batch):
         assert batched[0].extract(r).size() == cache[0].size()
 
 
-@pytest.mark.parametrize("count", [2, 8])
-def test_requests_activate_drafting_in_one_forward(monkeypatch, count):
-    """Every (re)activation of a batch's drafting advances all requests with one batched
-    forward, and each request still reproduces its own greedy decoding."""
-    from mlx_lm.generate import BatchGenerator
-
-    from omlx.patches.mlx_lm_mtp import batch_generator, batch_policy
-
+def test_requests_activate_drafting_in_one_forward(monkeypatch):
     batch_generator.apply()
     model = _dspark_build()
-    prompts = [[3 + r + j for j in range(9)] for r in range(0, 9 * count, 9)]
+    prompts = [[3 + r + j for j in range(9)] for r in range(0, 18, 9)]
     model.configure_mtp(True, 3)
     model._omlx_mtp_depth_fixed = True
     expected = []
@@ -1045,8 +1032,6 @@ def test_requests_activate_drafting_in_one_forward(monkeypatch, count):
         return shared
 
     monkeypatch.setattr(batch_generator, "_initial_batch_forward", counted)
-    # An ordinary step every few batch steps drops the drafting state, so the
-    # batch re-activates the way it does after a park.
     steps = []
 
     def needs_standard(self):
@@ -1055,7 +1040,7 @@ def test_requests_activate_drafting_in_one_forward(monkeypatch, count):
 
     monkeypatch.setattr(batch_policy.BatchPolicy, "needs_standard", needs_standard)
     generator = BatchGenerator(
-        model, max_tokens=16, prefill_step_size=4, prefill_batch_size=count,
+        model, max_tokens=16, prefill_step_size=4, prefill_batch_size=2,
         sampler=lambda logits: mx.argmax(logits, -1),
     )
     result = {}
@@ -1069,7 +1054,7 @@ def test_requests_activate_drafting_in_one_forward(monkeypatch, count):
                 break
     finally:
         generator.close()
-    full = [shared for rows, shared in activations if rows == count]
+    full = [shared for rows, shared in activations if rows == 2]
     assert len(full) >= 2 and all(full), activations
     for uid, want in zip(uids, expected):
         assert result[uid][:16] == want

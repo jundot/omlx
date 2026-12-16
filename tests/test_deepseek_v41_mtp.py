@@ -346,8 +346,6 @@ def test_interleaved_prefills_keep_their_dspark_contexts():
 
 
 def test_batch_activation_primes_each_row_from_its_offset():
-    """A batch activation hands take_primed the whole batch cache and each row's own
-    offset: every request still adopts the draft context of its prompt."""
     from types import SimpleNamespace
 
     from omlx.models.vlm import VLMModelAdapter
@@ -378,7 +376,6 @@ def test_batch_activation_primes_each_row_from_its_offset():
         prompt_priming.bind_uid(adapter, name, uid)
         with prompt_priming.decode_scope(adapter, [uid]):
             model(mx.array([[token]]), cache=caches[name])
-    # The activation forward advanced each row by its next token.
     for name, token in (("a", 13), ("b", 14)):
         model(mx.array([[token]]), cache=caches[name], return_hidden=True)
     offsets = [caches[name][0].size() for name in "ab"]
@@ -392,8 +389,6 @@ def test_batch_activation_primes_each_row_from_its_offset():
         )
         for uid, (token, offset) in enumerate(zip((13, 14), offsets))
     ]
-    # Each history ends one token before its activation forward: prompt tokens 3..6 for
-    # "a" (offset 4) and 7..12 for "b" (offset 6).
     assert [p is not None and p[1] for p in primed] == [4, 6]
 
 

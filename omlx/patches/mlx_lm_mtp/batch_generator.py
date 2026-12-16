@@ -1298,15 +1298,6 @@ def _replace_cache_rows(
 
 
 def _initial_batch_forward(gen_batch):
-    """Advance fresh rows together instead of extracting each row's target cache.
-
-    The per-row fallback extracts every row and merges the batch again, which
-    copies the whole KV bank at each activation, join, finish and unpark, and
-    reads the weights once per row. Rows still sample in order from their own
-    logits, as on that fallback. Hosts whose caches roll a batch back in place
-    qualify, and so do DSpark hosts whose batched decode returns the draft
-    inputs of every row (``mtp_batch_activation_ok``).
-    """
     from .fused_batch import _supports_batch_rollback
 
     host = getattr(gen_batch.model, "_language_model", None)
