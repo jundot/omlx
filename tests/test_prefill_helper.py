@@ -654,11 +654,6 @@ def test_job_uses_fewer_layers_than_the_helper_holds():
     _assert_same_cache(reference, cache)
 
 
-# ---------------------------------------------------------------------------
-# Launcher: the file probe runs on the helper with its oMLX Python.
-# ---------------------------------------------------------------------------
-
-
 _REMOTE = HelperTarget("node", "M5max", "me@10.0.0.2", "10.0.0.2", "thunderbolt")
 
 
@@ -673,7 +668,11 @@ def _remote(home):
         command = argv[-1]
         return subprocess.run(
             ["/bin/sh", "-c", command],
-            env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+            env={
+                "HOME": str(home),
+                "PATH": "/usr/bin:/bin",
+                "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+            },
             **kwargs,
         )
 
@@ -706,24 +705,24 @@ def test_probe_finds_an_existing_copy_or_lists_missing_files(tmp_path):
     assert result["free"] > 0
 
 
-def test_probe_finds_a_complete_copy_whatever_the_folder_is_named(tmp_path):
-    snapshot = (
-        tmp_path / ".cache" / "huggingface" / "hub"
-        / "models--Jundot--Model-oQ3e" / "snapshots" / "a673593"
-    )
-    snapshot.mkdir(parents=True)
-    (snapshot / "config.json").write_text(json.dumps({"model_type": "llama"}))
-    mx.save_safetensors(
-        str(snapshot / "model-00001.safetensors"),
-        {"w": mx.ones((2, 2))},
-        metadata={"format": "mlx"},
-    )
+def test_probe_finds_the_hf_cache_copy_not_another_model_of_the_same_size(tmp_path):
+    hub = tmp_path / ".cache" / "huggingface" / "hub"
+    snapshot = hub / "models--Jundot--Model-oQ3e" / "snapshots" / "a673593"
+    other = tmp_path / "Models" / "Another-4bit"
+    for folder in (snapshot, other):
+        folder.mkdir(parents=True)
+        (folder / "config.json").write_text(json.dumps({"model_type": "llama"}))
+        mx.save_safetensors(
+            str(folder / "model-00001.safetensors"),
+            {"w": mx.ones((2, 2))},
+            metadata={"format": "mlx"},
+        )
     files = {path.name: path.stat().st_size for path in snapshot.iterdir()}
     (tmp_path / ".omlx").mkdir()
-    (tmp_path / ".omlx" / "settings.json").write_text(json.dumps({"model": {}}))
-    # The host may hold the same files in a folder with another name.
-    found = launcher.locate_files(_REMOTE, "Model-oQ3e", files, runner=_remote(tmp_path))
-    assert found["found"] == str(snapshot)
+    (tmp_path / ".omlx" / "settings.json").write_text(
+        json.dumps({"model": {"model_dirs": [str(tmp_path / "Models")]}})
+    )
+    assert _probe(tmp_path, files)["found"] == str(snapshot)
 
 
 def test_other_copies_are_listed_and_deleted_but_never_the_running_one(tmp_path):

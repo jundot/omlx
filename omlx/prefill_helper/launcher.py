@@ -274,9 +274,9 @@ def required_files(
     return {name: (root / name).stat().st_size for name in dict.fromkeys(names)}
 
 
-# Runs on the helper with its oMLX Python and -P (no cwd on sys.path): finds a complete copy among
-# the models its oMLX discovers, the HF Hub cache among them, else reports what the copy folder
-# still lacks and the other copies there (the running helper's is never offered).
+# Runs on the helper with its oMLX Python and -P (no cwd on sys.path): finds a complete copy of the
+# model in its model folders, else reports what the copy folder still lacks
+# and the other copies there (the running helper's is never offered).
 _PROBE = r"""
 import json, os, shutil, sys
 from omlx.model_discovery import discover_models_from_dirs
@@ -294,7 +294,8 @@ if req["files"]:
     for entry in discover_models_from_dirs(
         GlobalSettings.load().get_effective_model_dirs()
     ).values():
-        if complete(entry.model_path):
+        names = (os.path.basename(entry.model_path), (entry.source_repo_id or "").split("/")[-1])
+        if req["name"] in names and complete(entry.model_path):
             found = entry.model_path
             break
 root = os.path.expanduser(req["copy_dir"])
