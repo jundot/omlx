@@ -3032,21 +3032,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         )
 
         tails = cache.ragged_tails() or [0] * batch
-        output = None
-        if cache._independent is None:
-            output = batched_rows_attention(
-                index_queries,
-                pooled,
-                queries,
-                keys,
-                values,
-                paddings,
-                cache.index_offset,
-                compress_ratio=ratio,
-                block_topk=indexer.block_topk,
-                scale=self.scale,
-                tails=tails,
-            )
+        output = batched_rows_attention(
+            index_queries,
+            pooled,
+            queries,
+            keys,
+            values,
+            paddings,
+            cache.index_offset,
+            compress_ratio=ratio,
+            block_topk=indexer.block_topk,
+            scale=self.scale,
+            tails=tails,
+        )
         if output is not None:
             output = output.reshape(batch, length, -1) * mx.sigmoid(gate)
             return (

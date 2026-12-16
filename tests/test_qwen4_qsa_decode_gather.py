@@ -1690,6 +1690,30 @@ def _long_qsa_pair(monkeypatch, join, lengths):
     return config, attention, rows, reference, batch
 
 
+def test_long_qsa_dispatch_keeps_unpadded_rows(monkeypatch):
+    config, attention, _, dense, batch = _long_qsa_pair(
+        monkeypatch, "extend", (79, 71, 11)
+    )
+    x = mx.random.normal((3, 2, config.hidden_size), key=mx.random.key(89))
+    x = x.astype(mx.bfloat16)
+    expected = attention(x, cache=dense, target_verify=True)
+    seen = []
+
+    def dispatch(iq, pooled, q, keys, values, pads, width, **kwargs):
+        assert isinstance(keys, tuple) and isinstance(values, tuple)
+        seen.append((pads, width, [row.offset for row in batch._independent.rows]))
+        for row, k, v in zip(batch._independent.rows, keys, values, strict=True):
+            assert k is row.keys and v is row.values
+        return qsa_batch_rows.batched_rows_attention(
+            iq, pooled, q, keys, values, pads, width, **kwargs
+        )
+
+    monkeypatch.setattr(language, "batched_rows_attention", dispatch)
+    actual = attention(x, cache=batch, target_verify=True)
+    assert seen == [([0, 8, 68], 81, [81, 73, 13])]
+    assert mx.array_equal(actual, expected).item()
+
+
 @pytest.mark.parametrize("join", ["merge", "extend"])
 def test_long_qsa_survivors_reorder_and_rejoin(monkeypatch, join):
     config, attention, rows, reference, batch = _long_qsa_pair(
