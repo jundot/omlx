@@ -1696,6 +1696,69 @@ def test_trellis_moe_down_launch_can_reread_one_gate_up_output():
     assert mx.array_equal(first, second).item()
 
 
+def test_trellis_gate_up_delta_sums_every_input_split():
+    """A gate/up delta projects the input row over the whole K of a slot.
+
+    ``hidden`` 2048 with ``kr`` 1024 puts two partial-sum threadgroups behind
+    each (row, expert slot), so each has to carry its own slice of the input
+    dot: the slots then match ``ExpertDelta``'s float model over the plain
+    launches.
+    """
+    rng = np.random.default_rng(31)
+    hidden, inter = 2048, 256
+    weights = {}
+    isign = _sign_bits(rng, hidden)
+    for proj, n, k in (("gate_up_proj", 2 * inter, hidden), ("down_proj", hidden, inter)):
+        tensors = _trellis_experts(rng, "t4", n, k, isign if proj == "gate_up_proj" else None)[0]
+        weights.update({f"e.{proj}.{name}": mx.array(v) for name, v in tensors.items()})
+    experts = TrellisExperts(nn.Module(), "e", weights)
+    plain = experts.kernels(2)
+    assert (plain.hidden, plain.kr, plain.kr * 2) == (hidden, 1024, hidden)
+
+    routed = ExpertDelta(
+        scale=0.4,
+        a_gu=mx.array(rng.normal(0, 0.05, (2, 2, hidden)), mx.float32),
+        b_gu=mx.array(rng.normal(0, 0.5, (2, 8, inter, 2)), mx.float32),
+    )
+    set_expert_delta(experts, routed)
+    block = experts.kernels(2)
+    assert block.dgu and not block.ddn
+
+    rows, k = 3, 2
+    x = mx.array(rng.normal(0, 0.1, (rows, hidden)), mx.bfloat16)
+    inds = mx.array(rng.integers(0, 8, (rows, 8)), mx.uint32)[:, :k]
+    got = block.slots(x, inds)
+    assert plain.inter // plain.kr_dn == 1
+    (parts,) = plain._gate_up(x, inds)
+    gate_bias, up_bias = routed.gate_up(x, inds)
+    gu = mx.concatenate(
+        [gate_bias.astype(mx.float32), up_bias.astype(mx.float32)], axis=-1
+    )
+    # The bias lands once per (row, slot), beside the first split's partial sums.
+    splits = parts.reshape(rows, k, hidden // plain.kr, 2 * inter)
+    biased = mx.concatenate(
+        [splits[:, :, :1, :] + gu.reshape(rows, k, 1, 2 * inter), splits[:, :, 1:, :]],
+        axis=2,
+    )
+    want = (
+        plain._down(
+            "dn",
+            biased.reshape(-1),
+            inds,
+            mx.ones((rows, k), dtype=mx.bfloat16),
+            rows,
+            template=plain._tmpl_dn,
+            output_shapes=[(rows * k * hidden,)],
+            output_dtypes=[mx.bfloat16],
+        )
+        .reshape(rows, k, hidden)
+        .astype(mx.float32)
+    )
+    mx.eval(got, want)
+    assert _rel(want, plain.slots(x, inds).astype(mx.float32)) > 0.02
+    assert _rel(got.astype(mx.float32), want) < 1e-2
+
+
 def test_trellis_modules_take_empty_inputs():
     rng = np.random.default_rng(13)
     weights = {}
@@ -2796,5 +2859,119 @@ def test_deepseek_v41_oqh_folds_routed_and_shared_deltas(tmp_path, monkeypatch):
         worker.start()
         worker.join()
         assert not errors, errors.get("error")
+    finally:
+        built.close()
+
+
+def test_deepseek_v41_oqh_gate_up_delta_runs_in_the_launches(tmp_path, monkeypatch):
+    """The routed gate/up delta is computed by the launches, not in Python.
+
+    With ``ExpertDelta.gate_up`` forbidden, a bound gate/up delta still gives
+    the folded block the split experts' float composition on one decode row and
+    on a prefill of 72, for a shared and a per-expert ``a_gu``. Any Python-side
+    gate/up bias coming back raises here instead.
+    """
+    source, _ = write_checkpoint(
+        tmp_path,
+        vision=False,
+        dim=256,
+        moe_inter_dim=256,
+        q_lora_rank=128,
+        head_dim=128,
+        o_lora_rank=64,
+        swiglu_limit=7.0,
+    )
+    tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10]])
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    out = tmp_path / "oq3h"
+    quantize_v41(
+        source,
+        out,
+        oq_level=3,
+        enhanced=True,
+        hadamard=True,
+        target_bpw=32,
+        hard_cap_bpw=32,
+        imatrix_num_samples=1,
+        imatrix_seq_length=8,
+        sensitivity_map_override={i: 1.0 for i in range(5)},
+    )
+    install_load_hook()
+    built, _ = load_v41(out)
+    try:
+        ffn = built.language_model.layers[0].ffn
+        experts = ffn.experts
+        assert isinstance(experts, TrellisExperts)
+        hidden = experts.gate_up_proj["tq_isign"].size * 32
+        signs = experts.down_proj["tq_isign"]
+        inter = signs.shape[-2] * signs.shape[-1] * 32
+        count = experts.gate_up_proj["tq_words"].shape[0]
+
+        def in_python(*args, **kwargs):
+            raise AssertionError("the routed gate/up delta ran in Python")
+
+        monkeypatch.setattr(ExpertDelta, "gate_up", in_python)
+        from omlx.custom_kernels.trellis import moe as trellis_moe
+
+        if hasattr(trellis_moe.MoEBlock, "_gate_up_bias"):
+            monkeypatch.setattr(trellis_moe.MoEBlock, "_gate_up_bias", in_python)
+
+        def routed_delta(per_expert):
+            mx.random.seed(41)
+            rank = 2
+            return ExpertDelta(
+                scale=0.7,
+                a_gu=mx.random.normal(
+                    (2, count, rank, hidden) if per_expert else (2, rank, hidden)
+                )
+                / hidden**0.5,
+                b_gu=mx.random.normal((2, count, inter, rank)),
+                a_dn=mx.random.normal((count, rank, inter)) / inter**0.5,
+                b_dn=mx.random.normal((hidden, rank)),
+            )
+
+        errors = {}
+
+        def run_on_a_worker(per_expert):
+            try:
+                block = ffn.trellis_block()
+                assert block is not None
+                assert block.dgu and block.ddn
+                assert block.a_gu.ndim == (4 if per_expert else 3)
+                for rows in (1, 72):
+                    x = mx.random.uniform(-1, 1, (rows, hidden)).astype(mx.bfloat16)
+                    idx, weights = ffn.gate(x, None)
+                    got = block(x, idx, weights).astype(mx.float32)
+                    want = (
+                        (ffn.experts(x, idx).astype(mx.float32) * weights[..., None]).sum(
+                            -2
+                        )
+                        + ffn.shared_experts(x).astype(mx.float32)
+                    )
+                    mx.eval(got, want)
+                    assert _rel(got, want) < 1e-2
+                # The same row through both launch shapes carries the same
+                # delta, so a gate/up term only one of them indexes right shows
+                # up here.
+                x = mx.random.uniform(-1, 1, (1, hidden)).astype(mx.bfloat16)
+                idx, weights = ffn.gate(x, None)
+                decode = block(x, idx, weights)
+                prefill = block(
+                    mx.repeat(x, 72, axis=0),
+                    mx.repeat(idx, 72, axis=0),
+                    mx.repeat(weights, 72, axis=0),
+                )[:1]
+                mx.eval(decode, prefill)
+                assert _rel(prefill, decode) < 1e-2
+            except Exception as error:  # threading drops a worker's exception
+                errors["error"] = error
+
+        for per_expert in (False, True):
+            set_expert_delta(ffn, routed_delta(per_expert))
+            ffn.release_fused()
+            worker = threading.Thread(target=run_on_a_worker, args=(per_expert,))
+            worker.start()
+            worker.join()
+            assert not errors, errors.get("error")
     finally:
         built.close()
