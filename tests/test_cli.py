@@ -24,9 +24,12 @@ import uvicorn
 
 from omlx._version import __version__
 from omlx.cli import (
+    _bind_conflict_message,
     _bind_socket,
     _is_local_address,
+    _listener_pids,
     _migrate_saved_network_auth,
+    _probe_http_health,
     serve_command,
 )
 from omlx.settings import GlobalSettings
@@ -1343,6 +1346,90 @@ class TestServeCommandFunctions:
         assert result.returncode != 0
         assert "finite number" in result.stderr
         assert not (tmp_path / "settings.json").exists()
+
+    def test_probe_http_health_parses_live_health_payload(self):
+        class FakeResponse:
+            def read(self, _size=-1):
+                return json.dumps({"status": "healthy", "pid": 4242}).encode()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+        with patch("omlx.cli.urllib.request.urlopen", return_value=FakeResponse()):
+            assert _probe_http_health("127.0.0.1", 8095) == {
+                "status": "healthy",
+                "pid": 4242,
+            }
+
+    def test_probe_http_health_reads_503_loading_body(self):
+        import urllib.error
+
+        error = urllib.error.HTTPError(
+            url="http://127.0.0.1:8095/health",
+            code=503,
+            msg="Service Unavailable",
+            hdrs=None,
+            fp=None,
+        )
+        error.read = lambda _size=-1: json.dumps(
+            {"status": "loading", "pid": 4242}
+        ).encode()
+        with patch("omlx.cli.urllib.request.urlopen", side_effect=error):
+            assert _probe_http_health("127.0.0.1", 8095)["status"] == "loading"
+
+    def test_probe_http_health_returns_none_on_timeout(self):
+        with patch(
+            "omlx.cli.urllib.request.urlopen",
+            side_effect=TimeoutError("timed out"),
+        ):
+            assert _probe_http_health("127.0.0.1", 8095) is None
+
+    def test_listener_pids_parses_lsof_output(self, monkeypatch):
+        monkeypatch.setattr("shutil.which", lambda name: "/usr/sbin/lsof")
+        completed = SimpleNamespace(stdout="40424\n40424\n\n", returncode=0)
+        with patch("subprocess.run", return_value=completed):
+            assert _listener_pids(8095) == [40424]
+
+    def test_bind_conflict_message_healthy_holder(self, monkeypatch):
+        monkeypatch.setattr(
+            "omlx.cli._probe_http_health",
+            lambda host, port, timeout=2.0: {"status": "healthy", "pid": 40424},
+        )
+        monkeypatch.setattr("omlx.cli._listener_pid", lambda port: None)
+        message = _bind_conflict_message("127.0.0.1", 8095)
+        assert "running oMLX server (PID 40424)" in message
+        assert "health check responded (healthy)" in message
+        assert "omlx stop" in message
+
+    def test_bind_conflict_message_wedged_omlx_holder(self, monkeypatch):
+        monkeypatch.setattr(
+            "omlx.cli._probe_http_health", lambda host, port, timeout=2.0: None
+        )
+        monkeypatch.setattr("omlx.cli._listener_pid", lambda port: 40424)
+        monkeypatch.setattr(
+            "omlx.cli._process_command",
+            lambda pid: "omlx-server --port 8095",
+        )
+        message = _bind_conflict_message("127.0.0.1", 8095)
+        assert "does not answer HTTP" in message
+        assert "may be wedged (#6452)" in message
+        assert "ps -p 40424" in message
+        assert "terminate PID 40424" in message
+
+    def test_bind_conflict_message_unknown_holder(self, monkeypatch):
+        monkeypatch.setattr(
+            "omlx.cli._probe_http_health", lambda host, port, timeout=2.0: None
+        )
+        monkeypatch.setattr("omlx.cli._listener_pid", lambda port: 999)
+        monkeypatch.setattr(
+            "omlx.cli._process_command", lambda pid: "some-other-server"
+        )
+        message = _bind_conflict_message("127.0.0.1", 8095)
+        assert "already in use (PID 999)" in message
+        assert "did not answer an oMLX `/health` probe" in message
 
     def test_serve_exits_on_port_conflict_before_importing_server(
         self, tmp_path, monkeypatch

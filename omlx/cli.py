@@ -19,10 +19,13 @@ import asyncio
 import contextlib
 import errno
 import faulthandler
+import json
 import math
 import os
 import socket
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from ._version import __version__
@@ -205,6 +208,136 @@ def _bind_socket(config) -> socket.socket:
     sock.bind(socket.getaddrinfo(config.host, config.port, socket.AF_INET6)[0][4])
     sock.set_inheritable(True)
     return sock
+
+
+def _probe_http_health(host: str, port: int, timeout: float = 2.0) -> dict | None:
+    """Best-effort GET /health probe of whatever holds host:port.
+
+    Returns the parsed JSON body (including 503 "loading" bodies), or None
+    when the holder accepts no HTTP, times out, or answers non-JSON.
+    """
+    probe_host = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(
+        host, host.split("%", 1)[0]
+    )
+    authority = f"[{probe_host}]" if ":" in probe_host else probe_host
+    request = urllib.request.Request(
+        f"http://{authority}:{port}/health",
+        headers={"Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read(65536)
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read(65536)
+        except OSError:
+            return None
+    except (OSError, ValueError):
+        return None
+    try:
+        data = json.loads(body.decode("utf-8", errors="replace"))
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _listener_pids(port: int) -> list[int]:
+    """PIDs listening on TCP port, via lsof when available."""
+    import shutil
+    import subprocess
+
+    lsof = shutil.which("lsof")
+    if not lsof:
+        return []
+    try:
+        result = subprocess.run(
+            [lsof, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except OSError:
+        return []
+    pids = []
+    for line in result.stdout.splitlines():
+        try:
+            pid = int(line.strip())
+        except ValueError:
+            continue
+        if pid > 0 and pid not in pids:
+            pids.append(pid)
+    return pids
+
+
+def _listener_pid(port: int) -> int | None:
+    pids = _listener_pids(port)
+    return pids[0] if pids else None
+
+
+def _process_command(pid: int) -> str:
+    """Command line for pid via ps, or "" when unavailable."""
+    import shutil
+    import subprocess
+
+    ps = shutil.which("ps")
+    if not ps or pid <= 0:
+        return ""
+    try:
+        result = subprocess.run(
+            [ps, "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except OSError:
+        return ""
+    return result.stdout.strip()
+
+
+def _bind_conflict_message(host: str, port: int) -> str:
+    health = _probe_http_health(host, port)
+    pid = health.get("pid") if health else None
+    if not isinstance(pid, int) or pid <= 0:
+        pid = _listener_pid(port)
+    pid_text = f" (PID {pid})" if pid else ""
+    status = health.get("status") if health else None
+    if health and (
+        isinstance(health.get("pid"), int)
+        or status in ("healthy", "loading")
+        or "engine_pool" in health
+    ):
+        detail = (
+            f"health check responded ({status})" if status else "health check responded"
+        )
+        return (
+            f"Error: {host}:{port} is already in use by a running oMLX server{pid_text}; "
+            f"{detail}. Stop that server first (`omlx stop`) or start this one "
+            "on another `--port`."
+        )
+    command = _process_command(pid) if pid else ""
+    if pid and "omlx" in command.lower():
+        return (
+            f"Error: {host}:{port} is already in use by an oMLX process{pid_text} "
+            "that accepts TCP connections but does not answer HTTP "
+            "(`GET /health` timed out) - it may be wedged (#6452). "
+            f"Inspect it with `ps -p {pid} -o pid,ppid,stat,etime,command` and "
+            f"terminate PID {pid} if it is stale or orphaned, then retry."
+        )
+    return (
+        f"Error: {host}:{port} is already in use{pid_text}; the holder did not "
+        "answer an oMLX `/health` probe. Stop the process using that port or "
+        "start oMLX on another `--port`."
+    )
+
+
+def _exit_on_bind_conflict(host: str, port: int, sockets) -> None:
+    print(_bind_conflict_message(host, port), file=sys.stderr, flush=True)
+    for sock in sockets:
+        with contextlib.suppress(OSError):
+            sock.close()
+    raise SystemExit(1)
 
 
 def _with_https_listener(http_config, https_config, https_sockets):
@@ -424,7 +557,7 @@ def serve_command(args):
     # Only show access logs at trace level
     show_access_log = settings.server.log_level == "trace"
 
-    def bind_listener(hosts, port, **options):
+    def bind_listener(hosts, port, bound_sockets, **options):
         config = uvicorn.Config(
             "omlx.server:app",
             host=hosts[0],
@@ -434,7 +567,13 @@ def serve_command(args):
             timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_TIMEOUT_S,
             **options,
         )
-        sockets = [_bind_socket(config)]
+        try:
+            sockets = [_bind_socket(config)]
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                _exit_on_bind_conflict(hosts[0], port, bound_sockets)
+            raise
+        bound_sockets.extend(sockets)
         for h in hosts[1:]:
             extra_cfg = uvicorn.Config(
                 "omlx.server:app",
@@ -443,10 +582,20 @@ def serve_command(args):
                 log_level=uvicorn_level,
                 access_log=show_access_log,
             )
-            sockets.append(_bind_socket(extra_cfg))
+            try:
+                extra_socket = _bind_socket(extra_cfg)
+            except OSError as exc:
+                if exc.errno == errno.EADDRINUSE:
+                    _exit_on_bind_conflict(h, port, bound_sockets)
+                raise
+            sockets.append(extra_socket)
+            bound_sockets.append(extra_socket)
         return config, sockets
 
-    uvicorn_config, serve_sockets = bind_listener(http_hosts, settings.server.port)
+    bound_sockets: list[socket.socket] = []
+    uvicorn_config, serve_sockets = bind_listener(
+        http_hosts, settings.server.port, bound_sockets
+    )
     https_config, https_sockets = None, []
     if tls_enabled:
         for h in bind_hosts:
@@ -454,6 +603,7 @@ def serve_command(args):
         https_config, https_sockets = bind_listener(
             bind_hosts,
             settings.tls.port,
+            bound_sockets,
             ssl_certfile=str(Path(settings.tls.cert_file).expanduser()),
             ssl_keyfile=str(Path(settings.tls.key_file).expanduser()),
             lifespan="off",
