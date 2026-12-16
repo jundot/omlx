@@ -23,6 +23,7 @@ from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.encoding import IMAGE_PLACEHOLDER, encode_messages
 from omlx.patches.deepseek_v41.language import LanguageModel
 from omlx.patches.deepseek_v41.processing import Processor
+from omlx.scheduler import _eval_generation_batch_cache
 
 
 def tiny(**kwargs):
@@ -255,6 +256,32 @@ def test_extract_trims_batch_padding_to_row_offset():
             model(mx.array([[18]]), cache=solo),
             atol=1e-5,
         )
+
+
+def test_periodic_cache_eval_does_not_concatenate_batch_rows():
+    model = LanguageModel(tiny(window_size=8))
+    ca, cb = model.make_cache(), model.make_cache()
+    model(mx.array([[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]]), cache=ca)
+    model(mx.array([[12, 13, 14, 15]]), cache=cb)
+    merged = [DeepseekV41Cache.merge([x, y]) for x, y in zip(ca, cb)]
+    model(mx.array([[16], [17]]), cache=merged)
+    row_arrays = sum(
+        value is not None
+        for layer in merged
+        for row in layer._rows
+        for value in row.cache
+    )
+    padding_arrays = sum(
+        value is not None
+        for layer in merged
+        for value in (layer.left_padding, layer.lengths)
+    )
+    generator = SimpleNamespace(
+        _generation_batch=SimpleNamespace(prompt_cache=merged)
+    )
+
+    assert _eval_generation_batch_cache(generator) == row_arrays + padding_arrays
+    assert [layer._dense for layer in merged] == [None] * len(merged)
 
 
 def test_echoed_reasoning_renders_one_think_block():
