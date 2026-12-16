@@ -9890,7 +9890,17 @@ def _prepare_layer_inputs(model, layers, calib_data, inputs, *, noncausal=False)
         ]
         return hidden, masks, {"kind": _GLM5_NEXT_LAYER_STATE_KIND}
     if model_type.startswith("deepseek_v4"):
-        args = model.args
+        # Vision-bearing checkpoints load through the mlx-vlm wrapper,
+        # which keeps .args (and the cache factory) on its language
+        # model, not at the top level (#6369).
+        text_model = _find_layer_model(model, layers) or model
+        args = getattr(text_model, "args", None) or getattr(model, "args", None)
+        if args is None:
+            raise RuntimeError(
+                "DeepSeek V4 calibration requires model args (hc_mult, "
+                "sliding_window); none found on the model or its "
+                "language model"
+            )
         h = mx.broadcast_to(
             inputs[:, :, None, :],
             (inputs.shape[0], inputs.shape[1], args.hc_mult, inputs.shape[2]),
@@ -9905,7 +9915,8 @@ def _prepare_layer_inputs(model, layers, calib_data, inputs, *, noncausal=False)
         state = {
             "kind": _DEEPSEEK_V4_LAYER_STATE_KIND,
             "input_ids": calib_data,
-            "make_cache": model.make_cache,
+            "make_cache": getattr(text_model, "make_cache", None)
+            or model.make_cache,
         }
         return h, [mask] * len(layers), state
     if model_type == "glm_moe_dsa":

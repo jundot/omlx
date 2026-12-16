@@ -2477,6 +2477,62 @@ class TestGemma4StatefulLayerForward:
         assert state["kind"] == "gemma4_shared_kv"
         assert state["previous_kvs"] == [0, 0]
 
+    def test_deepseek_v4_layer_inputs_resolve_args_through_vlm_wrapper(self):
+        """Vision DeepSeek V4 loads via mlx-vlm, whose wrapper has no
+        top-level ``.args`` (#6369); the branch must resolve args and
+        ``make_cache`` through the language model owning the layers."""
+
+        class Args:
+            model_type = "deepseek_v4"
+            hc_mult = 4
+            sliding_window = 128
+
+        class LanguageModel:
+            args = Args()
+            model_type = "deepseek_v4"
+
+            def __init__(self):
+                self.layers = [object(), object()]
+
+            def make_cache(self):
+                return ["cache"]
+
+        class VlmWrapper:
+            model_type = "deepseek_v4"
+
+            def __init__(self):
+                self.language_model = LanguageModel()
+
+            @property
+            def layers(self):
+                return self.language_model.layers
+
+        model = VlmWrapper()
+        tokens = mx.array([[1, 2, 3, 4]])
+        inputs = mx.zeros((1, 4, 8))
+        hidden, masks, state = _prepare_layer_inputs(
+            model, model.layers, tokens, inputs
+        )
+
+        assert hidden.shape == (1, 4, 4, 8)
+        assert masks == [masks[0]] * 2
+        assert state["input_ids"] is tokens
+        assert state["make_cache"]() == ["cache"]
+
+    def test_deepseek_v4_layer_inputs_without_args_raise_clearly(self):
+        class BareModel:
+            model_type = "deepseek_v4"
+            layers = [object()]
+
+            def make_cache(self):
+                return []
+
+        model = BareModel()
+        with pytest.raises(RuntimeError, match="requires model args"):
+            _prepare_layer_inputs(
+                model, model.layers, mx.array([[1]]), mx.zeros((1, 1, 8))
+            )
+
     def test_noncausal_layer_inputs_drop_every_mask(self):
         """Decision 3.0 calibrates with the non-causal attention it serves with."""
         tokens = mx.array([[1, 2, 3, 4]])
