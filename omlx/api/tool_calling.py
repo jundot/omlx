@@ -685,7 +685,11 @@ def _quoted_tool_call_stretch(text: str, pos: int) -> tuple[int | None, int]:
             if any(t.startswith(rest) for t in _QUOTED_STRETCH_TAGS):
                 return None, pos
         if tag == "<tool_call>":
-            return pos, pos
+            head = text[pos + len(tag) : pos + len(tag) + 64].lstrip()
+            if not head and len(text) < pos + len(tag) + 64:
+                return None, pos
+            if head[:1] in ("<", "{", "["):
+                return pos, pos
         if tag == "</tool_call>":
             after = _skip_ws(text, pos + len(tag))
             if after == len(text):
@@ -2498,36 +2502,57 @@ _DRIFT_PARAMETER_RE = re.compile(
 )
 
 
-def _invokes_as_functions(body: str, names: set[str]) -> str | None:
+def _invokes_as_functions(body: str, names: set[str]) -> list[str] | None:
     functions = []
     pos = _skip_ws(body, len("function_calls>"))
     while element := _DRIFT_ELEMENT_RE.match(body, pos):
         name = element[1] or element[2]
         if element[2] and name not in names:
             return None
-        functions.append(f"<function={name}>")
+        parts = [f"<function={name}>"]
         pos = _skip_ws(body, element.end())
         while parameter := _DRIFT_PARAMETER_RE.match(body, pos):
             end = body.find(_XML_PARAMETER_CLOSE, parameter.end())
-            if end < 0:
+            value = body[parameter.end() : end]
+            if end < 0 or "<parameter" in value or "<invoke" in value:
                 return None
             key = parameter[1] or parameter[2]
-            functions.append(
-                f"<parameter={key}>{body[parameter.end() : end]}</parameter>"
-            )
+            parts.append(f"<parameter={key}>{value}</parameter>")
             pos = _skip_ws(body, end + len(_XML_PARAMETER_CLOSE))
         close = "</invoke>" if element[1] else f"</{name}>"
         if body.startswith(close, pos):
             pos = _skip_ws(body, pos + len(close))
         elif element[1]:
             return None
-        functions.append(_XML_FUNCTION_CLOSE)
-    if not functions or body[pos:].rstrip() not in ("", "</function_calls>"):
+        functions.append("".join(parts) + _XML_FUNCTION_CLOSE)
+    if body[pos:].rstrip() not in ("", "</function_calls>"):
         return None
-    return "".join(functions)
+    return functions
 
 
-def _repair_trailing_qwen_call(text: str, names: set[str]) -> str:
+_FENCE_LINE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$", re.MULTILINE)
+
+
+def _in_code_example(text: str, index: int) -> bool:
+    before = text[:index]
+    line = before[before.rfind("\n") + 1 :]
+    fence = ""
+    for marks, info in _FENCE_LINE_RE.findall(before):
+        if not fence:
+            fence = marks
+        elif marks.startswith(fence) and not info.strip():
+            fence = ""
+    return bool(fence) or (not line.strip() and len(line.expandtabs(4)) >= 4)
+
+
+def _valid_recovered_call(function: str, tokenizer: object, tools: list) -> bool:
+    _, calls, errors = parse_qwen_tool_calls(
+        "<tool_call>" + function, tokenizer, tools, "stop"
+    )
+    return len(calls or []) == 1 and not errors
+
+
+def _repair_trailing_qwen_call(text: str, tokenizer: object, tools: list) -> str:
     start, pos = -1, 0
     while match := _next_call_opener(text, pos):
         if match.group() == "<tool_call>":
@@ -2540,19 +2565,20 @@ def _repair_trailing_qwen_call(text: str, names: set[str]) -> str:
         if end is None:
             break
         pos = end
-    if start < 0:
+    if start < 0 or _in_code_example(text, start):
         return text
     body = _skip_ws(text, start + len("<tool_call>"))
     end = text.find("</tool_call>", body)
     end = len(text) if end < 0 else end
     if text[end:].removeprefix("</tool_call>").strip():
         return text
+    functions = None
     if _LOST_OPEN_BRACKET_RE.match(text, body):
-        return text[:body] + "<" + text[body:]
-    if text.startswith("function_calls>", body):
-        functions = _invokes_as_functions(text[body:end], names)
-        if functions is not None:
-            return text[:body] + functions + text[end:]
+        functions = ["<" + text[body:end]]
+    elif text.startswith("function_calls>", body):
+        functions = _invokes_as_functions(text[body:end], _extract_tool_names(tools))
+    if functions and all(_valid_recovered_call(f, tokenizer, tools) for f in functions):
+        return text[:body] + "".join(functions) + text[end:]
     return text
 
 
@@ -2719,7 +2745,7 @@ def extract_tool_calls_with_thinking(
         )
     ):
         cleaned_text, tool_calls, parse_errors = parse_qwen_tool_calls(
-            _repair_trailing_qwen_call(regular_content, _extract_tool_names(tools)),
+            _repair_trailing_qwen_call(regular_content, tokenizer, tools),
             tokenizer,
             tools,
             finish_reason,
@@ -3440,13 +3466,16 @@ class ToolCallStreamFilter:
                 marker: str = marker, close: str = close
             ) -> Optional[Tuple[int, int, Optional[str]]]:
                 idx = text.find(marker, start)
-                while idx >= 0 and (
-                    marker == _XML_FUNCTION_OPEN
-                    and _naked_function_opens_call(text, idx) is False
-                    or marker == "<tool_call>"
-                    and _quoted_tool_call_end(text, idx) is not None
-                ):
-                    idx = text.find(marker, idx + len(marker))
+                while idx >= 0:
+                    skip = None
+                    if marker == _XML_FUNCTION_OPEN:
+                        if _naked_function_opens_call(text, idx) is False:
+                            skip = idx + len(marker)
+                    elif marker == "<tool_call>":
+                        skip = _quoted_tool_call_end(text, idx)
+                    if skip is None:
+                        break
+                    idx = text.find(marker, skip)
                 return None if idx < 0 else (idx, len(marker), close)
 
             hit = lookup(("pair", marker), compute_pair)

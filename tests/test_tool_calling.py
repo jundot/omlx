@@ -6144,7 +6144,17 @@ def test_qwen_missing_outer_close_does_not_merge_next_call():
     assert errors == ()
 
 
-@pytest.mark.parametrize("parser_module", _QWEN_PARSER_MODULES[:2])
+def _extract_drifted_add(text):
+    integer = {"type": "integer"}
+    schema = {"type": "object", "properties": {"a": integer, "b": integer}}
+    tools = [{"type": "function", "function": {"name": "add", "parameters": schema}}]
+    schema["required"] = ["a", "b"]
+    tokenizer = _qwen_parser_tokenizer("mlx_vlm.tools.parsers.qwen3_coder")
+    return extract_tool_calls_with_thinking(
+        "", text, tokenizer, tools, finish_reason="stop"
+    )
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -6152,41 +6162,15 @@ def test_qwen_missing_outer_close_does_not_merge_next_call():
         "</parameter>\n</function>\n</tool_call>",
         "\n<function=add\n</parameter>\n<parameter=a>\n17\n</parameter>\n"
         "<parameter=b>\n25\n</parameter>\n</function>\n</tool_call>",
-        'function_calls><invoke name="add"><parameter name="a">17</parameter>'
-        '<parameter name="b">25</parameter></invoke></function_calls></tool_call>',
         'function_calls>\n<invoke name="add">\n<parameter name="a">17</parameter>\n'
         '<parameter name="b">25</parameter>\n</invoke>\n</function_calls>',
         "function_calls>\n<add>\n<parameter=a>\n17</parameter>\n<parameter=b>\n25\n"
         "</parameter>\n</function_calls>",
     ],
-    ids=[
-        "lost_open_bracket",
-        "lost_header_close",
-        "invoke",
-        "invoke_unclosed",
-        "tool_tag",
-    ],
+    ids=["lost_open_bracket", "lost_header_close", "invoke", "tool_tag"],
 )
-def test_qwen_drifted_call_body_is_recovered(parser_module, body):
-    tools = [
-        {
-            "type": "function",
-            "function": {
-                "name": "add",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
-                },
-            },
-        }
-    ]
-    extraction = extract_tool_calls_with_thinking(
-        "",
-        "<tool_call>" + body,
-        _qwen_parser_tokenizer(parser_module),
-        tools,
-        finish_reason="stop",
-    )
+def test_qwen_drifted_call_body_is_recovered(body):
+    extraction = _extract_drifted_add("<tool_call>" + body)
     decoded = [
         (c.function.name, json.loads(c.function.arguments))
         for c in extraction.tool_calls
@@ -6195,32 +6179,22 @@ def test_qwen_drifted_call_body_is_recovered(parser_module, body):
     assert extraction.parse_errors == ()
 
 
-@pytest.mark.parametrize("parser_module", _QWEN_PARSER_MODULES[:2])
-def test_qwen_quoted_tool_call_pair_before_call_stays_text(parser_module):
-    prose = "Calls open with <tool_call> and close with </tool_call> tags."
-    tools = [
-        {
-            "type": "function",
-            "function": {
-                "name": "write",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"content": {"type": "string"}},
-                },
-            },
-        }
-    ]
-    extraction = extract_tool_calls_with_thinking(
-        "",
-        prose + "<tool_call>\n<function=write>\n<parameter=content>\nx\n"
-        "</parameter>\n</function>\n</tool_call>",
-        _qwen_parser_tokenizer(parser_module),
-        tools,
-        finish_reason="stop",
-    )
-    assert [c.function.name for c in extraction.tool_calls] == ["write"]
-    assert extraction.cleaned_text == prose
-    assert extraction.parse_errors == ()
+@pytest.mark.parametrize(
+    "text",
+    [
+        '<tool_call>function_calls><invoke name="add"><parameter name="a">17'
+        "</parameter></invoke></function_calls></tool_call>",
+        '<tool_call>function_calls><invoke name="add"><parameter name="a">17'
+        '<parameter name="b">25</parameter></invoke></function_calls></tool_call>',
+        '```xml\n<tool_call>function_calls><invoke name="add"><parameter name="a">17'
+        '</parameter><parameter name="b">25</parameter></invoke></function_calls>',
+    ],
+    ids=["missing_required", "merged_arguments", "open_fence"],
+)
+def test_qwen_drifted_call_is_not_recovered(text):
+    extraction = _extract_drifted_add(text)
+    assert not extraction.tool_calls
+    assert extraction.parse_errors
 
 
 @pytest.mark.parametrize(

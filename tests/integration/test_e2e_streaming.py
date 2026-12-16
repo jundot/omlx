@@ -5100,8 +5100,10 @@ async def test_withheld_prose_after_literal_marker_is_delivered(api, chunk_size)
     [
         "It starts with `<function=...` and `<function=NAME>` names the tool. ",
         "Wrap it in `<tool_call>` with `<function=NAME>` inside. ",
+        "Use <tool_call> to start. After <tool_call> write the function name. ",
+        "Calls open with <tool_call> and close with </tool_call> tags. ",
     ],
-    ids=["function_tag", "tool_call_tag"],
+    ids=["function_tag", "tool_call_tag", "tool_call_tag_twice", "tag_pair"],
 )
 async def test_quoted_tag_stays_prose(api, chunk_size, call, prose):
     events = await _recovery_stream(prose + call, api, chunk_size=chunk_size)
