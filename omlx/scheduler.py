@@ -9141,6 +9141,14 @@ class Scheduler:
                 )
                 if parser_trailing_ids is not None:
                     trailing_ids = parser_trailing_ids
+                # Opt-in soft close (#6316): encode the wrap-up cue with
+                # the tokenizer's plain-text path; if encoding fails the
+                # processor simply keeps the hard cut.
+                soft_cue_ids = None
+                if sampling_params.thinking_soft_close:
+                    soft_cue_ids = self._encode_thinking_marker(
+                        "\nTime to wrap up. Let me summarize my final answer concisely.\n"
+                    )
                 processor = ThinkingBudgetProcessor(
                     think_end_token_ids=think_end_ids,
                     budget=sampling_params.thinking_budget,
@@ -9149,6 +9157,9 @@ class Scheduler:
                     trailing_token_ids=trailing_ids,
                     token_to_piece=self._thinking_budget_token_to_piece,
                     start_in_thinking=not optional_thinking,
+                    soft_close=bool(soft_cue_ids),
+                    soft_grace_tokens=sampling_params.thinking_soft_grace_tokens,
+                    soft_close_token_ids=soft_cue_ids,
                 )
                 logits_processors.append(processor)
 

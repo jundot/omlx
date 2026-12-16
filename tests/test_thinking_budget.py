@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for ThinkingBudgetProcessor logits processor."""
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -282,6 +283,99 @@ class TestThinkingBudgetProcessor:
             proc(_make_tokens(*history), _make_logits())
         assert forced_once
 
+    def test_soft_close_forces_cue_then_lets_model_close_naturally(self):
+        """At budget-grace the cue is forced; a natural close inside the
+        grace window ends thinking without the hard force (#6316)."""
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=6,
+            think_start_token_id=self.THINK_START_ID,
+            soft_close=True,
+            soft_grace_tokens=2,
+            soft_close_token_ids=[90, 91],
+        )
+        history = [10]
+        proc(_make_tokens(*history), _make_logits())
+        for token in (20, 30):
+            history.append(token)
+            proc(_make_tokens(*history), _make_logits())
+        assert not proc._soft_forcing and not proc._forcing
+
+        # 4th thinking token reaches budget-grace (6-2): cue starts.
+        history.append(50)
+        logits = proc(_make_tokens(*history), _make_logits())
+        assert proc._soft_forcing
+        assert logits[0, 90].item() == 0.0
+        assert logits[0, 0].item() == float("-inf")
+
+        history.append(90)
+        logits = proc(_make_tokens(*history), _make_logits())
+        assert logits[0, 91].item() == 0.0
+
+        history.append(91)
+        logits = proc(_make_tokens(*history), _make_logits())
+        assert not proc._soft_forcing and not proc._forcing
+        assert mx.array_equal(logits, _make_logits())
+
+        # Model closes naturally within grace: no hard force afterwards.
+        history.append(self.THINK_END_ID)
+        proc(_make_tokens(*history), _make_logits())
+        assert proc._done
+        assert not proc._forcing
+
+    def test_soft_close_hard_closes_at_budget_if_model_never_closes(self):
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=6,
+            think_start_token_id=self.THINK_START_ID,
+            soft_close=True,
+            soft_grace_tokens=2,
+            soft_close_token_ids=[90],
+        )
+        history = [10]
+        proc(_make_tokens(*history), _make_logits())
+        for token in (20, 30, 50):
+            history.append(token)
+            proc(_make_tokens(*history), _make_logits())
+        assert proc._soft_forcing
+        history.append(90)
+        proc(_make_tokens(*history), _make_logits())
+        assert not proc._soft_forcing
+
+        # Grace tokens elapse without a close: hard force at budget.
+        history.append(70)
+        proc(_make_tokens(*history), _make_logits())
+        history.append(71)
+        logits = proc(_make_tokens(*history), _make_logits())
+        assert proc._forcing
+        assert logits[0, self.THINK_END_ID].item() == 0.0
+
+    def test_soft_close_disabled_keeps_hard_cut(self):
+        proc = self._make_processor(budget=3)
+        history = [10]
+        proc(_make_tokens(*history), _make_logits())
+        for token in (20, 30):
+            history.append(token)
+            logits = proc(_make_tokens(*history), _make_logits())
+        assert proc._forcing
+        assert logits[0, self.THINK_END_ID].item() == 0.0
+
+    def test_soft_close_default_grace_scales_with_budget(self):
+        proc = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=24000,
+            soft_close=True,
+            soft_close_token_ids=[90],
+        )
+        assert proc._soft_grace_tokens == 512
+        small = ThinkingBudgetProcessor(
+            think_end_token_ids=[self.THINK_END_ID],
+            budget=100,
+            soft_close=True,
+            soft_close_token_ids=[90],
+        )
+        assert small._soft_grace_tokens == 64
+
     def test_inert_after_close_until_a_reentry_could_reach_the_budget(self):
         proc = self._make_processor(budget=3)
         proc(_make_tokens(10), _make_logits())
@@ -536,6 +630,82 @@ class TestParserBackedThinkingBudgetWiring:
 # ---------------------------------------------------------------------------
 # _resolve_thinking_budget (server.py helper)
 # ---------------------------------------------------------------------------
+
+
+class TestResolveThinkingSoftClose:
+    """Request/model resolution for the opt-in soft close (#6316)."""
+
+    def _resolve(self, request, model_id=None):
+        from omlx.server import _resolve_thinking_soft_close
+
+        return _resolve_thinking_soft_close(request, model_id)
+
+    def test_request_opt_in_with_grace(self):
+        req = SimpleNamespace(thinking_soft_close=True, thinking_soft_grace_tokens=384)
+        assert self._resolve(req) == {
+            "thinking_soft_close": True,
+            "thinking_soft_grace_tokens": 384,
+        }
+
+    def test_request_opt_in_without_grace(self):
+        req = SimpleNamespace(thinking_soft_close=True, thinking_soft_grace_tokens=None)
+        assert self._resolve(req) == {"thinking_soft_close": True}
+
+    def test_defaults_off(self):
+        req = SimpleNamespace(thinking_soft_close=False, thinking_soft_grace_tokens=None)
+        assert self._resolve(req) == {}
+
+    def test_request_without_fields_stays_off(self):
+        assert self._resolve(SimpleNamespace()) == {}
+
+    def test_model_settings_require_enabled_budget(self, monkeypatch):
+        import omlx.server as server_module
+
+        enabled = ModelSettings(
+            thinking_budget_enabled=True,
+            thinking_budget_tokens=24000,
+            thinking_soft_close_enabled=True,
+            thinking_soft_grace_tokens=256,
+        )
+        monkeypatch.setattr(
+            server_module,
+            "get_model_settings_for_request",
+            lambda model_id: enabled,
+        )
+        req = SimpleNamespace(thinking_soft_close=False)
+        assert self._resolve(req, "m") == {
+            "thinking_soft_close": True,
+            "thinking_soft_grace_tokens": 256,
+        }
+
+        disabled = ModelSettings(
+            thinking_budget_enabled=False,
+            thinking_soft_close_enabled=True,
+        )
+        monkeypatch.setattr(
+            server_module,
+            "get_model_settings_for_request",
+            lambda model_id: disabled,
+        )
+        assert self._resolve(req, "m") == {}
+
+
+class TestModelSettingsSoftClose:
+    def test_roundtrip(self):
+        settings = ModelSettings(
+            thinking_soft_close_enabled=True, thinking_soft_grace_tokens=384
+        )
+        data = settings.to_dict()
+        assert data["thinking_soft_close_enabled"] is True
+        assert data["thinking_soft_grace_tokens"] == 384
+        restored = ModelSettings.from_dict(data)
+        assert restored.thinking_soft_close_enabled is True
+        assert restored.thinking_soft_grace_tokens == 384
+
+    def test_defaults_off(self):
+        settings = ModelSettings()
+        assert settings.thinking_soft_close_enabled is False
+        assert settings.thinking_soft_grace_tokens is None
 
 
 class TestResolveThinkingBudget:

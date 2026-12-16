@@ -464,6 +464,26 @@ def _install_thinking_budget_support(mlx_server: Any, tokenizer: Any):
     def token_to_piece(token_id: int) -> str | bytes | None:
         return _thinking_budget_token_to_piece(tokenizer, token_id)
 
+    def _encode_soft_cue() -> list[int] | None:
+        # Opt-in soft close (#6316): same cue text as the scheduler path.
+        try:
+            ids = tokenizer.encode(
+                "\nTime to wrap up. Let me summarize my final answer concisely.\n",
+                add_special_tokens=False,
+            )
+        except TypeError:
+            try:
+                ids = tokenizer.encode(
+                    "\nTime to wrap up. Let me summarize my final answer concisely.\n"
+                )
+            except Exception:
+                return None
+        except Exception:
+            return None
+        return list(ids) if ids else None
+
+    soft_cue_ids = _encode_soft_cue()
+
     @wraps(original_tokenize)
     def tokenize_with_thinking_state(
         instance: Any, request_tokenizer: Any, request: Any, args: Any
@@ -499,6 +519,9 @@ def _install_thinking_budget_support(mlx_server: Any, tokenizer: Any):
                     leading_token_ids=leading_ids,
                     trailing_token_ids=trailing_ids,
                     token_to_piece=token_to_piece,
+                    soft_close=bool(kwargs.get("thinking_soft_close")),
+                    soft_grace_tokens=kwargs.get("thinking_soft_grace_tokens"),
+                    soft_close_token_ids=soft_cue_ids,
                 )
             )
         return processors

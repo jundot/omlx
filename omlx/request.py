@@ -146,6 +146,9 @@ class SamplingParams:
 
     # Thinking budget (None = unlimited thinking)
     thinking_budget: Optional[int] = None
+    # Opt-in soft close for the thinking budget (#6316)
+    thinking_soft_close: bool = False
+    thinking_soft_grace_tokens: Optional[int] = None
 
     # Compiled grammar for constrained decoding (xgrammar CompiledGrammar).
     # Typed as Any to avoid a hard dependency on xgrammar at import time.

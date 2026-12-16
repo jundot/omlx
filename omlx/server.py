@@ -2139,6 +2139,33 @@ def _resolve_thinking_budget(request, model_id: str | None) -> int | None:
     return None
 
 
+def _resolve_thinking_soft_close(request, model_id: str | None) -> dict:
+    """Resolve thinking soft-close settings: request > model settings.
+
+    Returns kwargs for the engine: empty unless soft close is on, in
+    which case ``thinking_soft_close`` plus the optional grace override
+    (#6316). Model settings only apply alongside an enabled thinking
+    budget, matching ``_resolve_thinking_budget``.
+    """
+    if getattr(request, "thinking_soft_close", None):
+        kwargs: dict = {"thinking_soft_close": True}
+        grace = getattr(request, "thinking_soft_grace_tokens", None)
+        if grace:
+            kwargs["thinking_soft_grace_tokens"] = grace
+        return kwargs
+    ms = get_model_settings_for_request(model_id)
+    if (
+        ms
+        and ms.thinking_budget_enabled
+        and getattr(ms, "thinking_soft_close_enabled", False)
+    ):
+        kwargs = {"thinking_soft_close": True}
+        if getattr(ms, "thinking_soft_grace_tokens", None):
+            kwargs["thinking_soft_grace_tokens"] = ms.thinking_soft_grace_tokens
+        return kwargs
+    return {}
+
+
 def _resolve_gpu_power_limit(request, model_id: str | None) -> int | None:
     """Return the lower of the request and model-settings GPU power caps."""
     limits = [getattr(request, "gpu_power_limit_w", None)]
@@ -4904,6 +4931,9 @@ async def create_completion(
             thinking_budget = _resolve_thinking_budget(request, request.model)
             if thinking_budget is not None:
                 gen_kwargs["thinking_budget"] = thinking_budget
+            gen_kwargs.update(
+                _resolve_thinking_soft_close(request, request.model)
+            )
             # A list prompt runs one engine request per prompt, so no single id.
             if len(prompts) == 1:
                 gen_kwargs["_request_id"] = inference_request_id
@@ -5448,6 +5478,9 @@ async def create_chat_completion(
         # Add thinking budget if applicable
         if thinking_budget is not None:
             chat_kwargs["thinking_budget"] = thinking_budget
+            chat_kwargs.update(
+                _resolve_thinking_soft_close(request, request.model)
+            )
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt
@@ -6412,6 +6445,7 @@ async def stream_completion(
     thinking_budget = _resolve_thinking_budget(request, request.model)
     if thinking_budget is not None:
         gen_kwargs["thinking_budget"] = thinking_budget
+    gen_kwargs.update(_resolve_thinking_soft_close(request, request.model))
     if inference_request_id is not None:
         gen_kwargs["_request_id"] = inference_request_id
     progress_request_id = None
@@ -8111,6 +8145,7 @@ class _AnthropicPrompt:
     native_reasoning: bool
     thinking_budget: int | None
     model_settings: object | None
+    thinking_soft_close_kwargs: dict | None = None
 
 
 async def _prepare_anthropic_prompt(
@@ -8275,6 +8310,10 @@ async def _prepare_anthropic_prompt(
         native_reasoning=native_reasoning,
         thinking_budget=thinking_budget,
         model_settings=ms,
+        thinking_soft_close_kwargs=_resolve_thinking_soft_close(
+            request, resolved_model
+        )
+        or None,
     )
 
 
@@ -8398,6 +8437,8 @@ async def create_anthropic_message(
         # Add thinking budget if applicable
         if prompt.thinking_budget is not None:
             chat_kwargs["thinking_budget"] = prompt.thinking_budget
+            if prompt.thinking_soft_close_kwargs:
+                chat_kwargs.update(prompt.thinking_soft_close_kwargs)
 
         if is_auto_mode_classifier_request(request):
             # Claude Code sends no thinking field here for non-Claude model
@@ -9213,6 +9254,9 @@ async def create_response(
         # Add thinking budget if applicable
         if thinking_budget is not None:
             chat_kwargs["thinking_budget"] = thinking_budget
+            chat_kwargs.update(
+                _resolve_thinking_soft_close(request, request.model)
+            )
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt

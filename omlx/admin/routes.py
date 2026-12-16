@@ -493,6 +493,8 @@ class ModelSettingsRequest(BaseModel):
     prefill_helper_layers: int | None = None
     thinking_budget_enabled: bool | None = None
     thinking_budget_tokens: int | None = None
+    thinking_soft_close_enabled: bool | None = None
+    thinking_soft_grace_tokens: int | None = None
     gpu_power_limit_w: int | None = None
     mtp_adaptive_max_depth: int | None = None
     # Fixed Lightning MTP draft depth (None = adaptive).
@@ -3365,6 +3367,17 @@ async def update_model_settings(
         current_settings.thinking_budget_tokens = (
             request.thinking_budget_tokens
             if request.thinking_budget_tokens and request.thinking_budget_tokens > 0
+            else None
+        )
+    if "thinking_soft_close_enabled" in sent:
+        current_settings.thinking_soft_close_enabled = (
+            request.thinking_soft_close_enabled or False
+        )
+    if "thinking_soft_grace_tokens" in sent:
+        current_settings.thinking_soft_grace_tokens = (
+            request.thinking_soft_grace_tokens
+            if request.thinking_soft_grace_tokens
+            and request.thinking_soft_grace_tokens > 0
             else None
         )
     if "gpu_power_limit_w" in sent:

@@ -578,6 +578,10 @@ class ModelSettings:
     )
     thinking_budget_enabled: bool = False
     thinking_budget_tokens: Optional[int] = None
+    # Opt-in soft close (#6316): force a wrap-up cue at
+    # budget-grace instead of hard-cutting at the budget.
+    thinking_soft_close_enabled: bool = False
+    thinking_soft_grace_tokens: Optional[int] = None
     gpu_power_limit_w: Optional[int] = None
     reasoning_parser: Optional[str] = (
         None  # xgrammar builtin name: "qwen", "harmony", "llama", etc.

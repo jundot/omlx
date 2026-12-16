@@ -546,6 +546,9 @@ class ThinkingBudgetProcessor:
         trailing_token_ids: Optional[List[int]] = None,
         token_to_piece: Optional[Callable[[int], str | bytes | None]] = None,
         start_in_thinking: bool = True,
+        soft_close: bool = False,
+        soft_grace_tokens: Optional[int] = None,
+        soft_close_token_ids: Optional[List[int]] = None,
     ):
         self._think_end_ids = think_end_token_ids
         # Full force sequence: \n + </think> + \n\n (matches training pattern)
@@ -557,6 +560,17 @@ class ThinkingBudgetProcessor:
         self._budget = budget
         self._think_start_id = think_start_token_id
         self._token_to_piece = token_to_piece
+        # Opt-in soft close (#6316): at budget-grace, force a short
+        # wrap-up cue inside the think block and give the model up to
+        # grace tokens to close naturally; the hard force above still
+        # fires at the budget. No cue tokens -> hard cut as before.
+        self._soft_close = bool(soft_close and soft_close_token_ids)
+        self._soft_close_token_ids = list(soft_close_token_ids or [])
+        if soft_grace_tokens is not None:
+            self._soft_grace_tokens = max(0, int(soft_grace_tokens))
+        else:
+            self._soft_grace_tokens = min(512, max(64, int(budget * 0.12)))
+        self._soft_trigger = max(0, budget - self._soft_grace_tokens)
 
         # State
         self._thinking_tokens: int = 0
@@ -566,6 +580,11 @@ class ThinkingBudgetProcessor:
         self._force_idx: int = 0
         self._done: bool = False
         self._first_call: bool = True
+        self._soft_forcing: bool = False
+        self._soft_idx: int = 0
+        self._soft_waiting_utf8: bool = False
+        self._soft_fired: bool = False
+        self._soft_just_completed: bool = False
         # Sliding window for multi-token end detection
         self._recent_tokens: List[int] = []
         self._last_token_utf8_complete: bool = True
@@ -593,13 +612,32 @@ class ThinkingBudgetProcessor:
         if self._forcing:
             return self._force_next_token(logits, mx)
 
-        if self._waiting_utf8:
+        if self._soft_forcing:
+            return self._force_soft_next_token(logits, mx)
+
+        if self._waiting_utf8 or self._soft_waiting_utf8:
             return logits
 
         # Resuming a dropped decode step repeats the same sampling position.
-        if self._in_thinking and is_new_position:
+        if self._in_thinking and is_new_position and self._soft_just_completed:
+            self._soft_just_completed = False
+        elif self._in_thinking and is_new_position:
             self._thinking_tokens += 1
-            if self._thinking_tokens >= self._budget:
+            if (
+                self._soft_close
+                and not self._soft_fired
+                and self._thinking_tokens >= self._soft_trigger
+                and self._thinking_tokens < self._budget
+            ):
+                self._soft_fired = True
+                if self._last_token_utf8_complete:
+                    self._soft_forcing = True
+                    self._soft_idx = 0
+                    self._recent_tokens = []
+                    return self._force_soft_next_token(logits, mx)
+                self._soft_waiting_utf8 = True
+                self._recent_tokens = []
+            elif self._thinking_tokens >= self._budget:
                 if self._last_token_utf8_complete:
                     self._forcing = True
                     self._force_idx = 0
@@ -619,6 +657,8 @@ class ThinkingBudgetProcessor:
                 self._in_thinking = True
                 self._done = False
                 self._thinking_tokens = 0
+                self._soft_fired = False
+                self._soft_just_completed = False
                 self._recent_tokens = []
             return
 
@@ -628,6 +668,17 @@ class ThinkingBudgetProcessor:
                 self._in_thinking = False
                 self._forcing = False
                 self._done = True
+            return
+
+        if self._soft_forcing:
+            self._soft_idx += 1
+            if self._soft_idx >= len(self._soft_close_token_ids):
+                self._soft_forcing = False
+                self._soft_idx = 0
+                # The cue is forced, not model-generated thinking: the
+                # __call__ that accepts its last token must not count it
+                # against the grace window.
+                self._soft_just_completed = True
             return
 
         # Detect natural close-think via sliding window
@@ -650,6 +701,15 @@ class ThinkingBudgetProcessor:
                 self._waiting_utf8 = False
                 self._forcing = True
                 self._force_idx = 0
+                self._recent_tokens = []
+            return
+
+        if self._soft_waiting_utf8:
+            if self._last_token_utf8_complete:
+                self._soft_waiting_utf8 = False
+                self._soft_forcing = True
+                self._soft_idx = 0
+                self._soft_fired = True
                 self._recent_tokens = []
             return
 
@@ -693,6 +753,13 @@ class ThinkingBudgetProcessor:
         forced[..., target_id] = 0.0
         return forced
 
+    def _force_soft_next_token(self, logits, mx):
+        """Force the next wrap-up cue token (soft close, #6316)."""
+        target_id = self._soft_close_token_ids[self._soft_idx]
+        forced = mx.full(logits.shape, float("-inf"))
+        forced[..., target_id] = 0.0
+        return forced
+
     # -- Speculative-decoding (vlm_mtp) support -----------------------------
     #
     # The vlm_mtp decode path applies this processor inside mlx-vlm's
@@ -715,6 +782,11 @@ class ThinkingBudgetProcessor:
         "_last_token_utf8_complete",
         "_pending_utf8",
         "_accepted_up_to",
+        "_soft_forcing",
+        "_soft_idx",
+        "_soft_waiting_utf8",
+        "_soft_fired",
+        "_soft_just_completed",
     )
 
     def snapshot_state(self) -> dict:
@@ -744,9 +816,16 @@ class ThinkingBudgetProcessor:
 
     def inert_for(self, positions: int) -> bool:
         """Whether the next ``positions`` calls leave every logit unchanged."""
-        if self._forcing or self._waiting_utf8:
+        if (
+            self._forcing
+            or self._waiting_utf8
+            or self._soft_forcing
+            or self._soft_waiting_utf8
+        ):
             return False
         if self._done:
             # A re-entry into thinking restarts the count at zero.
             return positions < self._budget
-        return self._thinking_tokens + positions < self._budget
+        # With soft close, forcing can start at the soft trigger.
+        threshold = self._soft_trigger if self._soft_close else self._budget
+        return self._thinking_tokens + positions < threshold
