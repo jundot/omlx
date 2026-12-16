@@ -1662,12 +1662,7 @@ def test_batch_gather_served_shape_matches_the_dense_path(monkeypatch):
         pair.step(tol=5e-5)
 
 
-@pytest.mark.parametrize(
-    "join, lengths", [("merge", (64, 64)), ("merge", (65, 64)), ("extend", (65, 64))]
-)
-def test_long_qsa_rows_reuse_kv_and_match_gather_after_rollback(
-    monkeypatch, join, lengths
-):
+def _long_qsa_pair(monkeypatch, join, lengths):
     config = _tiny_text_config(budget=16, ratio=4, max_positions=1024)
     config.head_dim = 256
     config.indexer_head_dim = 128
@@ -1690,6 +1685,43 @@ def test_long_qsa_rows_reuse_kv_and_match_gather_after_rollback(
     else:
         batch = rows[0].to_batch([0])
         batch.extend(rows[1].to_batch([0]))
+
+    return config, attention, rows, reference, batch
+
+
+def test_single_token_verify_after_unequal_rollback(monkeypatch):
+    config, attention, _, reference, batch = _long_qsa_pair(
+        monkeypatch, "extend", (65, 55)
+    )
+    for cache in (batch, reference):
+        cache.trim_right([3, 0])
+
+    # Neither row spans the physical width after the longer row rolls back.
+    x = mx.random.normal((2, 1, config.hidden_size), key=mx.random.key(3))
+    x = x.astype(mx.bfloat16)
+    expected = attention(x, cache=reference, target_verify=True)
+    actual = attention(x, cache=batch, target_verify=True)
+    assert mx.array_equal(actual, expected).item()
+    assert batch._independent is not None
+    assert batch.left_padding.tolist() == [3, 10]
+    assert batch._idx == 66
+    assert batch.offset.tolist() == [63, 56]
+    for i in (0, 1):
+        for a, b in zip(
+            batch.extract(i).state, reference.extract(i).state, strict=True
+        ):
+            assert mx.array_equal(a, b).item()
+
+
+@pytest.mark.parametrize(
+    "join, lengths", [("merge", (64, 64)), ("merge", (65, 64)), ("extend", (65, 64))]
+)
+def test_long_qsa_rows_reuse_kv_and_match_gather_after_rollback(
+    monkeypatch, join, lengths
+):
+    config, attention, rows, reference, batch = _long_qsa_pair(
+        monkeypatch, join, lengths
+    )
 
     def memory(array):
         return np.asarray(array.view(mx.uint16))

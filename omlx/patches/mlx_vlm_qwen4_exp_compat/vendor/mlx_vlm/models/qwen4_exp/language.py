@@ -792,6 +792,16 @@ class _IndependentKV:
     def offset(self):
         return self.bank.offset
 
+    # The parent attention uses both fields to size the mask by physical
+    # width, even when rollback has left padding on every row.
+    @property
+    def _idx(self):
+        return self.bank._idx
+
+    @property
+    def left_padding(self):
+        return self.bank.left_padding
+
     def update_and_fetch(self, keys, values):
         tails = _deferred.tails(self.bank) or [0] * len(self.rows)
         for i, row in enumerate(self.rows):
