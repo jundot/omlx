@@ -896,6 +896,7 @@ class _FakeLauncher:
         host_name,
         warm_tokens,
         a8_min_tokens=None,
+        activation_fp16=False,
     ):
         self.launched.append(layers)
         if self.fits is not None and layers > self.fits:
@@ -906,7 +907,11 @@ class _FakeLauncher:
             )
         listener, thread = _serve(_helper_model(tiny(), layers), layers)
         server = SimpleNamespace(
-            listener=listener, thread=thread, layers=layers, a8=a8_min_tokens
+            listener=listener,
+            thread=thread,
+            layers=layers,
+            a8=a8_min_tokens,
+            fp16=activation_fp16,
         )
         self.servers.append(server)
         return SimpleNamespace(
@@ -1026,7 +1031,12 @@ def test_a_helper_started_during_the_load_is_taken_over_not_started_twice(
     tmp_path,
 ):
     fake = _FakeLauncher(None)
-    launch = {"model_type": "deepseek_v41", "warm_tokens": 8, "a8_min_tokens": None}
+    launch = {
+        "model_type": "deepseek_v41",
+        "warm_tokens": 8,
+        "a8_min_tokens": None,
+        "activation_fp16": False,
+    }
     adapter = _PlanAdapter()
     manager_module.prepare(
         "/models/z", adapter, "node-1", None, launch=launch, launcher=fake
@@ -1295,6 +1305,21 @@ def test_manager_starts_a_new_helper_from_the_saved_speeds(tmp_path):
     assert fake.servers[-1].a8 == 256
     assert (attached[-1].unit_helper, attached[-1].unit_host) != measured
     a8.close()
+
+
+def test_helper_follows_the_hosts_float16_activations_choice(tmp_path):
+    attached = []
+    fake = _FakeLauncher(None)
+    manager = _manager(fake, attached, tmp_path / "speeds.json")
+    manager.configure("node-1", None, None, True)
+    _wait_state(manager, "ready")
+    assert fake.servers[-1].fp16 is True
+    # Toggling the setting restarts the helper, which recasts its layers.
+    manager.configure("node-1", None, None, False)
+    _wait_until(lambda: len(fake.servers) == 2, "the helper did not restart")
+    assert fake.servers[-1].fp16 is False
+    _wait_state(manager, "ready")
+    manager.close()
 
 
 # ---------------------------------------------------------------------------

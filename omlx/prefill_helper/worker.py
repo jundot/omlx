@@ -30,6 +30,7 @@ import numpy as np
 
 from .. import __version__
 from ..exceptions import is_metal_out_of_memory
+from ..utils.model_loading import cast_bf16_params_to_fp16
 from . import wire
 from .adapter import Capture
 from .adapters import adapter_for
@@ -336,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--warm-tokens", type=int, default=8192)
     parser.add_argument("--host-name", default="")
     parser.add_argument("--a8-min-tokens", type=int)
+    parser.add_argument("--activation-fp16", action="store_true")
     args = parser.parse_args(argv)
     # The session token arrives on stdin so it never shows up in ps.
     token = sys.stdin.readline().strip().encode()
@@ -354,6 +356,18 @@ def main(argv: list[str] | None = None) -> int:
     mx.set_cache_limit(int(info["memory_size"]))
     mx.set_wired_limit(int(info["max_recommended_working_set_size"]))
     lm = adapter.load_first(args.model, args.layers, args.a8_min_tokens)
+    if args.activation_fp16:
+        # The host model's Float16 Activations recast, so the tensors that
+        # cross the cut match its caches. As on the host, a failed recast
+        # leaves this helper on bfloat16.
+        try:
+            cast_bf16_params_to_fp16(lm)
+        except Exception:
+            print(
+                "prefill helper: fp16 activation recast failed;"
+                " staying on bfloat16",
+                file=sys.stderr,
+            )
 
     began = time.perf_counter()
     warm = np.arange(args.warm_tokens, dtype=np.int32) % 1000 + 3
