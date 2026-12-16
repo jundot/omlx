@@ -30,6 +30,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from ..utils.gpu_power import _pid_alive
 from .deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .paged_ssd_cache import (
     HAS_MLX,
@@ -99,8 +100,20 @@ def _gdn_rht_sign_values(dim: int, seed: int) -> tuple[float, ...]:
     )
 
 
+def _owned_by_live_peer(name: str) -> bool:
+    pid, separator, _ = name.partition("-")
+    if not separator or not pid.isdigit():
+        return False
+    owner = int(pid)
+    return owner != os.getpid() and _pid_alive(owner)
+
+
 def reset_boundary_snapshot_root(base_dir: Path) -> None:
-    """Remove all boundary snapshot sessions for a server lifecycle boundary."""
+    """Remove boundary snapshots of this process and of exited processes.
+
+    Other servers can share ``base_dir`` while they prefill, so sessions and
+    promotion files that a live process owns are kept.
+    """
     snapshot_root = base_dir / "_boundary_snapshots"
     if snapshot_root.is_symlink():
         logger.warning(
@@ -108,12 +121,21 @@ def reset_boundary_snapshot_root(base_dir: Path) -> None:
             snapshot_root,
         )
         return
-    if snapshot_root.exists():
-        try:
-            shutil.rmtree(snapshot_root)
-        except Exception as e:
-            logger.warning("Failed to reset boundary snapshots: %s", e)
     snapshot_root.mkdir(parents=True, exist_ok=True)
+    promote_dir = snapshot_root / "_promote"
+    entries = [entry for entry in snapshot_root.iterdir() if entry != promote_dir]
+    if promote_dir.is_dir() and not promote_dir.is_symlink():
+        entries.extend(promote_dir.iterdir())
+    for entry in entries:
+        if _owned_by_live_peer(entry.name):
+            continue
+        try:
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+        except OSError as e:
+            logger.warning("Failed to reset boundary snapshot %s: %s", entry, e)
 
 
 class BoundarySnapshotSSDStore:
@@ -530,7 +552,9 @@ class BoundarySnapshotSSDStore:
         # reset_boundary_snapshot_root() still reclaims abandoned promotions
         # at the next server lifecycle boundary.
         detached_dir = self._snapshot_root / "_promote"
-        detached_path = detached_dir / f"{uuid.uuid4().hex}.safetensors"
+        detached_path = (
+            detached_dir / f"{self._session_id}-{uuid.uuid4().hex}.safetensors"
+        )
         try:
             if not self._is_safe_snapshot_path(detached_dir):
                 return None
