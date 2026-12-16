@@ -2077,16 +2077,7 @@ def _plan_mtp_head(
 
 
 def keeps_bundled_draft(source: str | Path, text_only: bool = False) -> bool:
-    """True when the output carries a bundled DSpark draft the runtime can use.
-
-    These drafts are copied whatever ``preserve_mtp`` says, so the output
-    carries MTP:
-
-    - Inkling 2 ships its draft as a root-level ``mtp.safetensors`` described
-      by ``mtp_config``, and keeps it in text-only builds too.
-    - MiniMax M3.1 ships its draft in ``dspark/``, copied unless the build is
-      text-only.
-    """
+    """True when the output carries a bundled DSpark draft the runtime can use."""
     if bundled_inkling2_dspark_path(source) is not None:
         return True
     return not text_only and minimax_dspark.bundled_dspark_path(source) is not None

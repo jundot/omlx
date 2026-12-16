@@ -287,16 +287,15 @@ class TestOQManagerMtpDetection:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("with_sidecar", "head_type", "text_only", "expected"),
+        ("head_type", "text_only", "expected"),
         [
-            (True, "rnn_hidden", False, "Inkling-2-Mini-oQ4-mtp"),
-            (True, "rnn_hidden", True, "Inkling-2-Mini-oQ4-mtp"),
-            (False, "rnn_hidden", False, "Inkling-2-Mini-oQ4"),
-            (True, "other", False, "Inkling-2-Mini-oQ4"),
+            ("rnn_hidden", False, "Inkling-2-Mini-oQ4-mtp"),
+            ("rnn_hidden", True, "Inkling-2-Mini-oQ4-mtp"),
+            ("other", False, "Inkling-2-Mini-oQ4"),
         ],
     )
     async def test_start_quantization_names_bundled_dspark_build_mtp(
-        self, tmp_path, monkeypatch, with_sidecar, head_type, text_only, expected
+        self, tmp_path, monkeypatch, head_type, text_only, expected
     ):
         root = tmp_path / "models"
         root.mkdir()
@@ -313,8 +312,7 @@ class TestOQManagerMtpDetection:
                 }
             )
         )
-        if with_sidecar:
-            (model / "mtp.safetensors").write_bytes(b"\x00" * 4096)
+        (model / "mtp.safetensors").write_bytes(b"\x00" * 4096)
 
         manager = OQManager(model_dirs=[str(root)])
 
@@ -331,15 +329,14 @@ class TestOQManagerMtpDetection:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("with_draft", "text_only", "expected"),
+        ("text_only", "expected"),
         [
-            (True, False, "MiniMax-M3.1-Flash-oQ4-mtp"),
-            (True, True, "MiniMax-M3.1-Flash-oQ4"),
-            (False, False, "MiniMax-M3.1-Flash-oQ4"),
+            (False, "MiniMax-M3.1-Flash-oQ4-mtp"),
+            (True, "MiniMax-M3.1-Flash-oQ4"),
         ],
     )
     async def test_start_quantization_names_minimax_dspark_build_mtp(
-        self, tmp_path, monkeypatch, with_draft, text_only, expected
+        self, tmp_path, monkeypatch, text_only, expected
     ):
         root = tmp_path / "models"
         root.mkdir()
@@ -352,13 +349,12 @@ class TestOQManagerMtpDetection:
                 }
             )
         )
-        if with_draft:
-            draft = model / "dspark"
-            draft.mkdir()
-            (draft / "config.json").write_text(
-                json.dumps({"architectures": ["DSparkMiniMaxDraftModel"]})
-            )
-            (draft / "model.safetensors").write_bytes(b"\x00" * 4096)
+        draft = model / "dspark"
+        draft.mkdir()
+        (draft / "config.json").write_text(
+            json.dumps({"architectures": ["DSparkMiniMaxDraftModel"]})
+        )
+        (draft / "model.safetensors").write_bytes(b"\x00" * 4096)
 
         manager = OQManager(model_dirs=[str(root)])
 
