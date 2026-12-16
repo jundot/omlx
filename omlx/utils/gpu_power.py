@@ -34,7 +34,10 @@ MARKER_NAME = "gpu_power_cap.active"
 
 # Removes our cap. The system then publishes its own limit again.
 _UNCAPPED_MW = -1000
-_MAX_REWRITE_STEPS = 3
+# Consecutive overwrites before warning that the cap is not holding
+# on this Mac (#6437); the rewrite delay keeps backing off past this.
+OVERWRITE_WARN_AFTER = 5
+_MAX_REWRITE_STEPS = 30
 _K_CF_NUMBER_SINT64 = 4
 _K_CF_STRING_UTF8 = 0x08000100
 
@@ -178,6 +181,7 @@ class GpuPowerLimiter:
         self._release_handle: asyncio.TimerHandle | None = None
         self._hold_task: asyncio.Task | None = None
         self._warned = False
+        self._overwrite_warned = False
 
     @property
     def target_watts(self) -> int | None:
@@ -303,14 +307,30 @@ class GpuPowerLimiter:
         """Rewrite the cap if something raised or removed it.
 
         Returns the number of consecutive rewrites. A lower value is a
-        thermal limit and stays in place.
+        thermal limit and stays in place. On Macs where something else
+        rewrites the property many times per second (#6437), fighting
+        it at 1 Hz cannot hold the cap; the caller backs off
+        exponentially (see ``rewrite_delay_steps``) and we warn once
+        that the limit is not holding here.
         """
         current = self._cap.read_mw()
         if current is not None and 0 <= current <= self._target_mw:
             return 0
         self._cap.write_mw(self._target_mw)
-        logger.debug(f"GPU power cap replaced by {current}; rewrote {self._target_mw}")
-        return misses + 1
+        misses += 1
+        if misses < OVERWRITE_WARN_AFTER:
+            logger.debug(
+                f"GPU power cap replaced by {current}; rewrote {self._target_mw}"
+            )
+        elif not self._overwrite_warned:
+            self._overwrite_warned = True
+            logger.warning(
+                "GPU power cap is not holding on this Mac: something "
+                f"else replaced it {misses} checks in a row (last value "
+                f"{current} mW); rewrites are backing off. Generation "
+                "may exceed the requested limit here"
+            )
+        return misses
 
 
 def _pid_alive(pid: int) -> bool:

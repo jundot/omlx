@@ -98,11 +98,39 @@ async def test_raised_or_removed_cap_is_rewritten_but_lower_limit_stays(tmp_path
     cap.value = 8000  # a stricter thermal limit
     assert limiter._check(0) == 0
     assert cap.writes == [10000, 10000, 10000]
-    assert [gpu_power.rewrite_delay_steps(m) for m in range(5)] == [1, 1, 2, 3, 3]
+    # Backoff keeps growing past the old 3-step ceiling (#6437).
+    assert [gpu_power.rewrite_delay_steps(m) for m in range(5)] == [1, 1, 2, 3, 4]
     await limiter.close()
 
 
 @pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_persistent_overwrites_back_off_and_warn_once(tmp_path, caplog):
+    """A Mac that rewrites the cap every check (#6437) must not be fought
+    at 1 Hz forever: rewrites back off exponentially and warn once that
+    the cap is not holding."""
+    import logging
+
+    cap = FakeCap()
+    limiter = _limiter(tmp_path, cap)
+    limiter.acquire(10)
+
+    with caplog.at_level(logging.WARNING, logger="omlx.utils.gpu_power"):
+        misses = 0
+        for _ in range(gpu_power.OVERWRITE_WARN_AFTER + 2):
+            cap.value = 83702  # something else keeps raising the limit
+            misses = limiter._check(misses)
+
+    assert misses >= gpu_power.OVERWRITE_WARN_AFTER
+    warnings = [
+        r for r in caplog.records if "not holding" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+    # Backoff grows past the old 3-step ceiling.
+    assert gpu_power.rewrite_delay_steps(gpu_power.OVERWRITE_WARN_AFTER + 3) > 3
+    await limiter.close()
+
+
 async def test_cap_set_again_in_the_release_tick_keeps_a_hold_task(tmp_path):
     limiter = _limiter(tmp_path, FakeCap())
     limiter.acquire(10)
