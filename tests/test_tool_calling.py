@@ -6159,15 +6159,15 @@ def _extract_drifted_add(text):
     "body",
     [
         "function=add>\n<parameter=a>\n17\n</parameter>\n<parameter=b>\n25\n"
-        "</parameter>\n<parameter=note>\n    x\n</parameter>\n</function>",
+        "</parameter>\n<parameter=note>\n    x\n\n</parameter>\n</function>",
         "\n<function=add\n</parameter>\n<parameter=a>\n17\n</parameter>\n<parameter=b>"
-        "\n25\n</parameter>\n<parameter=note>\n    x\n</parameter>\n</function>"
+        "\n25\n</parameter>\n<parameter=note>\n    x\n\n</parameter>\n</function>"
         "\n</tool_call>",
         'function_calls>\n<invoke name="add">\n<parameter name="a">17</parameter>\n'
-        '<parameter name="b">25</parameter>\n<parameter name="note">    x</parameter>'
-        "\n</invoke>\n</function_calls>",
+        '<parameter name="b">\n25\n</parameter>\n<parameter name="note">    x\n'
+        "</parameter>\n</invoke>\n</function_calls>",
         "function_calls>\n<add>\n<parameter=a>\n17</parameter>\n<parameter=b>\n25\n"
-        "</parameter>\n<parameter=note>\n    x\n</parameter>\n</function_calls>",
+        "</parameter>\n<parameter=note>\n    x\n\n</parameter>\n</function_calls>",
     ],
     ids=["lost_open_bracket", "lost_header_close", "invoke", "tool_tag"],
 )
@@ -6177,7 +6177,7 @@ def test_qwen_drifted_call_body_is_recovered(body):
         (c.function.name, json.loads(c.function.arguments))
         for c in extraction.tool_calls
     ]
-    assert decoded == [("add", {"a": 17, "b": 25, "note": "    x"})]
+    assert decoded == [("add", {"a": 17, "b": 25, "note": "    x\n"})]
     assert extraction.parse_errors == ()
 
 

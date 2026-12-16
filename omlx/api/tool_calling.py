@@ -20,6 +20,7 @@ import ast
 import bisect
 import json
 import logging
+import math
 import re
 import uuid
 from dataclasses import dataclass
@@ -2521,7 +2522,8 @@ def _read_drifted_calls(
             value = body[parameter.end() : end]
             if end < 0 or "<parameter" in value or "<invoke" in value:
                 return None
-            value = value.removeprefix("\n").removesuffix("\n")
+            if parameter[2]:
+                value = value.removeprefix("\n").removesuffix("\n")
             parameters.append((parameter[1] or parameter[2], value))
             pos = _skip_ws(body, end + len(_XML_PARAMETER_CLOSE))
         close = f"</{name}>" if head[2] else "</invoke>" if head[1] else "</function>"
@@ -2541,12 +2543,21 @@ def _reject_constant(name: str) -> None:
     raise ValueError(name)
 
 
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(text)
+    return value
+
+
 def _strict_argument(raw: str, spec: object) -> object:
     kind = spec.get("type") if isinstance(spec, dict) else None
     kinds = kind if isinstance(kind, list) else [kind]
     if None in kinds or "string" in kinds:
         return raw
-    value = json.loads(raw.strip(), parse_constant=_reject_constant)
+    value = json.loads(
+        raw.strip(), parse_float=_finite_float, parse_constant=_reject_constant
+    )
     if kind == "integer" and not isinstance(value, int):
         raise ValueError(raw)
     return value
