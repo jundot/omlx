@@ -44,6 +44,7 @@ from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
 from ..oqh.trellis import TrellisLinear
+from ..utils.hardware import get_apple_gpu_generation
 from . import live_rows, qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
 from .module_cache import cached_per_module, stacked_weights
 from .qwen35_verify_qmm import is_row_exact_armed
@@ -261,9 +262,9 @@ _QWEN4_DECODE_HEADER = """
         return x * (metal::log(xp1) / (xp1 - 1.0f));
     }
 
-    // nn.softplus(x) = logaddexp(x, 0) as MLX's LogAddExp runs it in T:
-    // BF16 rounds exp and log1p to T, while FP16 takes the native half exp
-    // and adds MLX's float log1p unrounded.
+    // nn.softplus(x) = logaddexp(x, 0) as MLX's compiled chain runs it:
+    // FP32 exp and log1p with one rounding to T, while FP16 takes the
+    // native half exp and adds MLX's float log1p unrounded.
     template <typename T>
     inline T omlx_softplus(T x) {
         const T neg_abs = -metal::abs(x);
@@ -271,12 +272,37 @@ _QWEN4_DECODE_HEADER = """
         if constexpr (metal::is_same_v<T, half>) {
             return T(float(positive) + omlx_log1p(float(metal::exp(neg_abs))));
         } else {
-            const T exp_term = T(metal::precise::exp(float(neg_abs)));
-            const T log_term = T(omlx_log1p(float(exp_term)));
-            return T(float(positive) + float(log_term));
+            // BF16 mirrors the compiled nn.softplus chain (FP32 exp and
+            // log1p, one rounding to T): the stepwise BF16 rounding of
+            // the eager chain diverges by 1 ulp at one bf16 input (#6413).
+            const float exp_term = metal::precise::exp(float(neg_abs));
+            const float log_term = omlx_log1p(exp_term);
+            return T(float(positive) + log_term);
         }
     }
 """ + _L2_SUM_HEADER
+
+
+def _qwen4_decode_header() -> str:
+    """Softplus header scoped to the generations that diverge (#6413).
+
+    The BF16 FP32 chain matches the compiled nn.softplus on gen 14,
+    where the stepwise chain diverges at one bf16 input. Other
+    generations keep the stepwise arithmetic they were validated
+    against; unknown devices (0) keep it too.
+    """
+    if get_apple_gpu_generation() == 14:
+        return _QWEN4_DECODE_HEADER
+    return _QWEN4_DECODE_HEADER.replace(
+        "const float exp_term = metal::precise::exp(float(neg_abs));",
+        "const T exp_term = T(metal::precise::exp(float(neg_abs)));",
+    ).replace(
+        "const float log_term = omlx_log1p(exp_term);",
+        "const T log_term = T(omlx_log1p(float(exp_term)));",
+    ).replace(
+        "return T(float(positive) + log_term);",
+        "return T(float(positive) + float(log_term));",
+    )
 
 
 _QWEN4_DECODE_SOURCE = """
@@ -900,7 +926,7 @@ def _qwen4_decode_kernel():
                 "g_out",
                 "beta_out",
             ],
-            header=_QWEN4_DECODE_HEADER,
+            header=_qwen4_decode_header(),
             source=_QWEN4_DECODE_SOURCE,
         )
     return _QWEN4_DECODE_KERNEL
@@ -1186,7 +1212,7 @@ def _qwen4_decode_step_kernel():
                 "eps",
             ],
             output_names=["conv_out", "state_out", "out"],
-            header=_QWEN4_DECODE_HEADER,
+            header=_qwen4_decode_header(),
             source=_QWEN4_DECODE_STEP_SOURCE,
         )
     return _QWEN4_DECODE_STEP_KERNEL
@@ -1271,7 +1297,7 @@ def qwen4_batch_decode_step_fused(
                 "A_log", "dt_bias", "state_in", "norm_w", "eps",
             ],
             output_names=["conv_out", "state_out", "out"],
-            header=_QWEN4_DECODE_HEADER,
+            header=_qwen4_decode_header(),
             source=_QWEN4_BATCH_DECODE_STEP_SOURCE,
         )
     batch = qkv.shape[0]
@@ -1322,7 +1348,7 @@ def _qwen4_proj_kernel(
         name=name + ("_parts" if parts else ""),
         input_names=(["qkv", "zin", "ba"] if parts else ["proj"]) + input_names,
         output_names=output_names,
-        header=_QWEN4_DECODE_HEADER,
+        header=_qwen4_decode_header(),
         source=reads(source),
     )
     if live_source is None:

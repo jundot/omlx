@@ -1980,3 +1980,48 @@ def test_qwen4_verify_step_in_a_live_window_stops_after_the_live_rows(live):
     assert _same(final, want_final)
     if live > 1:
         assert _same(history[:, : live - 1], want_history)
+
+
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_qwen4_decode_softplus_gate_matches_compiled_nn_softplus():
+    """The decode kernel's decay gate must track compiled nn.softplus.
+
+    With A_log = 0 and dt_bias = 0 the kernel emits
+    g = exp(-softplus(a)) in fp32, so -log(g) recovers its softplus
+    value. Sweeping the reported bf16 divergence point and its
+    neighbours in both dtypes must reproduce nn.softplus(apd) rounded
+    to the dtype (#6413). Chunked so each launch stays within the
+    kernel's per-head grid.
+    """
+    points = np.array(
+        [-0.224609375, -0.22265625, -0.2265625, 0.0, 1.0, -2.0, 3.0],
+        dtype=np.float32,
+    )
+    for dtype in (mx.bfloat16, mx.float16):
+        apd_all = mx.array(points, dtype=mx.float32).astype(dtype)
+        got = []
+        for start in range(0, apd_all.size, HV):
+            chunk = apd_all[start : start + HV]
+            hv = chunk.size
+            qkv = mx.zeros((1, 1, C), dtype=dtype)
+            conv_state = mx.zeros((1, 3, C), dtype=dtype)
+            conv_w = mx.zeros((C, 4, 1), dtype=dtype)
+            q_scale = mx.array(1.0, dtype=dtype)
+            b = mx.zeros((1, 1, hv), dtype=dtype)
+            a = chunk.reshape(1, 1, hv)
+            a_log = mx.zeros((hv,), dtype=dtype)
+            dt_bias = mx.zeros((hv,), dtype=dtype)
+            *_, g, _beta = qwen4_decode_prework_fused(
+                qkv, conv_state, conv_w, q_scale, b, a, a_log, dt_bias, HK, hv, DK, DV
+            )
+            mx.eval(g)
+            got.append(-mx.log(g.reshape(hv).astype(mx.float32)))
+        got_sp = mx.concatenate(got) if len(got) > 1 else got[0]
+        want_sp = nn.softplus(apd_all).astype(mx.float32)
+        assert mx.array_equal(got_sp.astype(dtype), want_sp.astype(dtype)).item(), (
+            dtype,
+            got_sp.astype(dtype).tolist(),
+            want_sp.astype(dtype).tolist(),
+        )
