@@ -3,6 +3,8 @@
 
 import mlx.core as mx
 
+from omlx.prefill.packed import packed_batch_of
+
 from . import decode_fused, growth
 from .head import project_logits
 
@@ -30,6 +32,46 @@ class AcceptanceDepthController:
     def should_exit(self):
         # Timing-based handoff would also change the subsequent numeric path.
         return False
+
+
+_DRAFT_CUT = 0.6
+
+
+class ConfidenceCut:
+    """Clips a block where its drafts stop being likely to all be accepted.
+
+    The host reads the block's confidences and keeps drafts while their
+    running product stays at or above ``threshold``. The rule reads no clock,
+    so the same confidences always give the same depth: a target whose rows
+    can round differently at different row counts keeps its greedy text under
+    any system load.
+    """
+
+    reads = True
+    sizes_next = False
+
+    def __init__(self, threshold: float, max_depth: int):
+        self.threshold = float(threshold)
+        self.max_depth = max(1, int(max_depth))
+
+    def begin(self, earlier, drafts: int | None = None) -> None:
+        """Start a cycle whose block ``choose`` clips."""
+
+    def choose(self, conf) -> int:
+        """Verify depth for the block whose confidences ``conf`` the host read."""
+        reach, depth = 1.0, 0
+        for share in conf[: self.max_depth]:
+            reach *= float(share)
+            if reach < self.threshold:
+                break
+            depth += 1
+        return max(1, depth)
+
+    def note(self, verified: int, accepted: int) -> None:
+        """The cycle verified ``verified`` drafts and accepted ``accepted``."""
+
+    def interrupt(self) -> None:
+        """A cycle ran whose block was not clipped."""
 
 
 class DSparkMixin:
@@ -75,6 +117,10 @@ class DSparkMixin:
 
     def make_mtp_depth_controller(self, depth):
         return AcceptanceDepthController(depth)
+
+    def make_mtp_depth_sizer(self, gen_batch, depth):
+        """Clip of a lone request's full draft block by the drafts' own probabilities."""
+        return ConfidenceCut(_DRAFT_CUT, depth)
 
     def make_mtp_cache(self):
         return self.make_dspark_cache()
@@ -226,9 +272,11 @@ class DSparkMixin:
     def __call__(
         self, input_ids, cache=None, inputs_embeds=None, token_types=None, **kwargs
     ):
+        from ..mlx_lm_mtp import prompt_priming
         from ..mlx_lm_mtp.deepseek_v4_dspark import capture_prompt
 
         cache = self.make_cache() if cache is None else cache
+        packed_batch = packed_batch_of(cache)
         return_hidden = bool(kwargs.pop("return_hidden", False))
         target_verify = kwargs.pop("target_verify", False)
         n_confirmed = kwargs.pop("n_confirmed", 0)
@@ -282,6 +330,17 @@ class DSparkMixin:
             ]
         if prime:
             logits, hidden = result
+            if packed_batch is not None:
+                for row, row_hidden in zip(packed_batch.rows, hidden):
+                    if row_hidden is not None:
+                        prompt_priming.owned_capture_for_request(
+                            self,
+                            row.request_id,
+                            lambda h=row_hidden, rc=row.cache: capture_prompt(
+                                self, h[..., 0], h, rc
+                            ),
+                        )
+                return logits
             # The draft ring retains one window; reset across omitted spans
             # using the existing absolute-position prompt-capture contract.
             # A chunk that skipped its decoder layers returns no hidden. The
