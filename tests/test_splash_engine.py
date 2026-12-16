@@ -636,6 +636,32 @@ class TestCompatibility:
         _, reason = resolve_splash_target(model, None, [str(draft)])
         assert "MLX, NVFP4 or FP8" in reason
 
+    def test_missing_tokenizer_json_allowed_on_splash_1_8_1(self, tmp_path, launchers):
+        # Splash 1.8.1+ falls back to its default tokenizer when the
+        # checkpoint ships no tokenizer.json (#6412); older launchers
+        # still require the file.
+        model = _write_model(tmp_path / "m")
+        (model / "tokenizer.json").unlink()
+
+        launchers("splash", version="1.8.0")
+        _, reason = resolve_splash_target(model, None, [])
+        assert "tokenizer.json" in reason
+
+        launchers("splash", version="1.8.1")
+        _, reason = resolve_splash_target(model, None, [])
+        assert "DFlash2 draft" in reason
+
+    def test_missing_tokenizer_config_still_rejected_on_splash_1_8_1(
+        self, tmp_path, launchers
+    ):
+        launchers("splash", version="1.8.1")
+        model = _write_model(tmp_path / "m")
+        (model / "tokenizer.json").unlink()
+        (model / "tokenizer_config.json").unlink()
+
+        _, reason = resolve_splash_target(model, None, [])
+        assert "tokenizer_config.json" in reason
+
     def test_missing_files_and_draft_explain_why(self, tmp_path, launchers):
         launchers("splash")
         model = _write_model(tmp_path / "m")
@@ -3255,6 +3281,30 @@ class TestLaterSystem:
         await engine._refresh_status()
 
         assert engine._tokenizer._omlx_supports_mid_system_messages is expected
+
+    def test_token_count_without_local_tokenizer_is_zero(self, tmp_path):
+        # Splash 1.8.1+ default-tokenizer fallback (#6412): oMLX has no
+        # local tokenizer, so counting reports 0 instead of raising.
+        engine = _engine(tmp_path, version="1.8.1")
+        engine._tokenizer = None
+
+        assert engine.count_chat_tokens([{"role": "user", "content": "hi"}]) == 0
+
+    def test_load_tokenizer_tolerates_missing_tokenizer_json(self, tmp_path):
+        engine = _engine(tmp_path, version="1.8.1")
+        engine._path = tmp_path / "no-tokenizer-model"
+        engine._path.mkdir()
+        (engine._path / "config.json").write_text("{}")
+        (engine._path / "tokenizer_config.json").write_text("{}")
+
+        with patch.object(
+            splash_mod.AutoTokenizer,
+            "from_pretrained",
+            side_effect=ValueError("no tokenizer.json"),
+        ):
+            engine._load_tokenizer()
+
+        assert engine._tokenizer is None
 
     def test_token_count_folds_later_system_messages(self, tmp_path):
         class StrictTemplate:

@@ -165,6 +165,9 @@ SPARSE_KV_MEMORY_VERSION = (1, 4, 0)
 STRICT_THINKING_VERSION = (1, 7, 8)
 NVFP4_KV_VERSION = (1, 8, 0)
 LORA_VERSION = (1, 8, 1)
+# Splash 1.8.1 falls back to its default tokenizer when the checkpoint
+# ships no tokenizer.json (#6412).
+DEFAULT_TOKENIZER_VERSION = (1, 8, 1)
 OQH_V2_VERSION = (1, 8, 2)
 _PRUNED_EXPERTS_MULTIPLE = 8
 _MODELOPT_ALGOS = frozenset({"NVFP4", "W4A16_NVFP4", "FP8"})
@@ -380,6 +383,10 @@ class SplashBinary:
     @property
     def loads_oqh_v2(self) -> bool:
         return self.version_tuple >= OQH_V2_VERSION
+
+    @property
+    def has_default_tokenizer(self) -> bool:
+        return self.version_tuple >= DEFAULT_TOKENIZER_VERSION
 
 
 def _version_tuple(version: str) -> tuple[int, int, int] | None:
@@ -779,7 +786,7 @@ def _check_model(
             return problem
     tokenizer = _tokenizer_dir(path, family)
     missing = [name for name in _TOKENIZER_FILES if not (tokenizer / name).is_file()]
-    if missing:
+    if missing and not (binary.has_default_tokenizer and missing == ["tokenizer.json"]):
         return f"Splash needs {', '.join(missing)} in the model folder"
     return binary, family, text
 
@@ -1513,7 +1520,21 @@ class SplashEngine(BaseEngine):
     def _load_tokenizer(self) -> None:
         config = _read_config(self._path) or {}
         tokenizer = _tokenizer_dir(self._path, splash_family(config))
-        self._tokenizer = AutoTokenizer.from_pretrained(str(tokenizer))
+        try:
+            self._tokenizer = AutoTokenizer.from_pretrained(str(tokenizer))
+        except Exception:
+            # Splash 1.8.1+ serves these checkpoints with its default
+            # tokenizer (#6412); oMLX then has no local tokenizer for
+            # chat-template rendering or token counting.
+            if not self._target.binary.has_default_tokenizer:
+                raise
+            logger.warning(
+                "Splash: no local tokenizer in %s; Splash will use its "
+                "default tokenizer, so oMLX cannot render chat templates "
+                "or count tokens for this model",
+                tokenizer,
+            )
+            self._tokenizer = None
         self._model_type = config.get("model_type")
 
     def _serve_command(self, port: int) -> list[str]:
@@ -1919,6 +1940,11 @@ class SplashEngine(BaseEngine):
     def count_chat_tokens(
         self, messages, tools=None, chat_template_kwargs=None, is_partial=None
     ) -> int:
+        if self._tokenizer is None:
+            # Splash 1.8.1+ default-tokenizer fallback (#6412): no local
+            # tokenizer to count with. Report 0 so callers fall back to
+            # their text-length estimates instead of failing.
+            return 0
         # The local template can reject a later system message that Splash
         # renders in place; the folded form has the same text.
         messages = _consolidate_system_messages(messages)
