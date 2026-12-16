@@ -1938,6 +1938,84 @@ async def get_decision_engine(model: str, lease: _LLMEngineLease) -> DecisionEng
     return engine
 
 
+def _effective_model_settings(model_id, source_model_id, ms) -> dict:
+    """Effective per-model settings for /v1/models/status (#5846).
+
+    Mirrors the resolution in ``get_sampling_params`` for a request
+    that sets nothing: model settings (already profile-merged by the
+    caller) win, then OCR defaults, then the global sampling
+    defaults, then built-in defaults. Each field carries its source
+    (``model`` / ``global`` / ``default``); unset optionals stay null.
+    """
+    ocr_defaults = _get_ocr_defaults(source_model_id)
+    global_sampling = _server_state.sampling
+
+    def pick(field, global_value, default_value):
+        value = getattr(ms, field, None) if ms is not None else None
+        if value is not None:
+            return value, "model"
+        if ocr_defaults and field in ocr_defaults:
+            return ocr_defaults[field], "model"
+        if global_value is not None:
+            return global_value, "global"
+        return default_value, "default"
+
+    values: dict = {}
+    sources: dict = {}
+
+    def record(field, global_value, default_value):
+        values[field], sources[field] = pick(field, global_value, default_value)
+
+    record("temperature", global_sampling.temperature, None)
+    record("top_p", global_sampling.top_p, None)
+    record("top_k", global_sampling.top_k, None)
+    record(
+        "repetition_penalty",
+        getattr(global_sampling, "repetition_penalty", None),
+        1.0,
+    )
+    # No global counterparts: model value or the built-in default the
+    # request path falls back to (0.0 penalties, None elsewhere).
+    record("min_p", None, 0.0)
+    record("presence_penalty", None, 0.0)
+    record("frequency_penalty", None, 0.0)
+    values["max_tokens"] = _resolve_max_tokens(None, ms, ocr_defaults)
+    sources["max_tokens"] = (
+        "model"
+        if ms is not None and ms.max_tokens is not None
+        or (ocr_defaults and "max_tokens" in ocr_defaults)
+        else "global"
+    )
+    values["force_sampling"] = bool(
+        global_sampling.force_sampling
+        or (ms is not None and getattr(ms, "force_sampling", False))
+    )
+    sources["force_sampling"] = (
+        "model"
+        if ms is not None and getattr(ms, "force_sampling", False)
+        else "global"
+    )
+    for name in (
+        "max_tool_result_tokens",
+        "chat_template_kwargs",
+        "forced_ct_kwargs",
+        "enable_thinking",
+    ):
+        values[name] = getattr(ms, name, None) if ms is not None else None
+        sources[name] = "model" if values[name] is not None else "default"
+    for name in (
+        "specprefill_enabled",
+        "specprefill_keep_pct",
+        "turboquant_kv_enabled",
+        "turboquant_kv_bits",
+        "mtp_enabled",
+        "dflash_enabled",
+    ):
+        values[name] = getattr(ms, name, None) if ms is not None else None
+        sources[name] = "model" if ms is not None else "default"
+    return {**values, "sources": sources}
+
+
 def _resolve_max_tokens(
     req_max_tokens: int | None,
     model_settings: ModelSettings | None,
@@ -4149,6 +4227,7 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
         m["max_tokens"] = _resolve_max_tokens(
             None, ms, _get_ocr_defaults(source_model_id)
         )
+        m["settings"] = _effective_model_settings(model_id, source_model_id, ms)
     return status
 
 

@@ -1348,6 +1348,45 @@ class TestExposedProfileModels:
         }
 
     @pytest.mark.asyncio
+    async def test_v1_models_status_reports_effective_settings(self, manager):
+        """#5846: each model carries its effective settings + sources."""
+        import omlx.server as server_module
+
+        manager.set_settings(
+            "qwen-base",
+            ModelSettings(
+                temperature=0.7,
+                mtp_enabled=True,
+                chat_template_kwargs={"reasoning_effort": "high"},
+            ),
+        )
+        server_module._server_state.engine_pool = self._FakePool()
+        original_sampling = server_module._server_state.sampling
+        server_module._server_state.sampling = SamplingDefaults(
+            temperature=1.1, top_p=0.9, top_k=40, repetition_penalty=1.05
+        )
+        try:
+            status = await server_module.list_models_status(True)
+        finally:
+            server_module._server_state.sampling = original_sampling
+
+        settings = status["models"][0]["settings"]
+        assert settings["temperature"] == 0.7
+        assert settings["sources"]["temperature"] == "model"
+        assert settings["top_p"] == 0.9
+        assert settings["sources"]["top_p"] == "global"
+        assert settings["repetition_penalty"] == 1.05
+        assert settings["presence_penalty"] == 0.0
+        assert settings["sources"]["presence_penalty"] == "default"
+        assert settings["mtp_enabled"] is True
+        assert settings["sources"]["mtp_enabled"] == "model"
+        assert settings["dflash_enabled"] is False
+        assert settings["chat_template_kwargs"] == {"reasoning_effort": "high"}
+        assert settings["max_tool_result_tokens"] is None
+        assert settings["sources"]["max_tool_result_tokens"] == "default"
+        assert settings["force_sampling"] is False
+
+    @pytest.mark.asyncio
     async def test_v1_models_advertises_alias_form_for_exposed_profiles(self, manager):
         """With a base-model alias set, the catalog lists <alias>:<profile> —
         consistent with the base model being listed under its alias."""
