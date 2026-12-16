@@ -888,12 +888,16 @@ class BatchQSAKVCache:
         """Materialize aligned storage for callers requiring a dense bank."""
         if self._independent is not None:
             self.realign_tails()
-            self._independent.materialize()
-            self._independent = None
+            self._materialize_kv()
         return self._kv
 
+    def _materialize_kv(self):
+        self._independent.materialize()
+        self._independent = None
+
     def _keep_independent(self, sources, lengths, width):
-        if len(sources) < 2 or not _separate_kv_width(min(lengths)):
+        # The longest row determines whether the fused selector can run.
+        if len(sources) < 2 or min(lengths) <= 0 or not _separate_kv_width(max(lengths)):
             return False
         if not all(
             c.keys.shape[:2] == (1, 2)
@@ -908,22 +912,26 @@ class BatchQSAKVCache:
         return True
 
     def _extend_independent(self, other, width):
+        if not _separate_kv_width(width):
+            return False
         sources, lengths = [], []
         for cache in (self, other):
             rows = cache._independent
             if rows is not None:
                 sources.extend(rows.rows)
                 lengths.extend(cache._idx - pad for pad in rows.padding)
-            elif (
-                cache.offset.shape == (1,)
-                and _separate_kv_width(cache._idx)
-                and cache._kv._keys.shape[0] == 1
-                and cache.left_padding.tolist() == [0]
-            ):
+            elif cache.empty():
+                return False
+            elif cache._kv._keys.shape[0] == 1 and cache.left_padding.tolist() == [0]:
                 sources.append(cache._kv)
                 lengths.append(cache._idx)
             else:
-                return False
+                # Copy only the live tokens of a dense donor. A view of one
+                # row would pin all its peers after that row leaves.
+                for i in range(len(cache.offset)):
+                    row = cache._kv.extract(i)
+                    sources.append(row)
+                    lengths.append(row.offset)
         # After rollback even the longest row can have left padding.
         return self._keep_independent(sources, lengths, width)
 
@@ -1318,6 +1326,8 @@ class BatchQSAKVCache:
             lengths = [width_before - rows.padding[i] for i in kept]
             self._independent = _IndependentKV(sources, lengths, max(lengths))
             self._kv = self._independent.bank
+            if not _separate_kv_width(self._idx):
+                self._materialize_kv()
         else:
             self._kv.filter(batch_indices)
             if kept:

@@ -1755,21 +1755,59 @@ def test_long_qsa_join_existing_batches_without_packing(monkeypatch):
             )
 
 
-def test_long_qsa_short_join_falls_back_and_empty_filter_drops_rows(monkeypatch):
-    _, _, rows, _, batch = _long_qsa_pair(monkeypatch, "merge", (79, 72, 65))
-    empty = language.BatchQSAKVCache.merge(rows)
+def test_long_qsa_empty_filter_drops_rows(monkeypatch):
+    _, _, _, _, empty = _long_qsa_pair(monkeypatch, "merge", (79, 72, 65))
     empty.filter(mx.array([], dtype=mx.int32))
     assert empty.offset.size == empty.index_keys.shape[0] == 0
     assert empty.state[0][0].shape[0] == 0
 
+
+@pytest.mark.parametrize("join", ["merge", "extend", "short_first"])
+def test_mixed_qsa_keeps_long_rows_until_last_long_exit(monkeypatch, join):
+    config, attention, rows, reference, _ = _long_qsa_pair(
+        monkeypatch, "merge", (79, 73, 11, 16)
+    )
     monkeypatch.setattr(
         language, "_select_per_thread", lambda blocks: 1 if blocks < 18 else None
     )
-    batch.extend(rows[2].to_batch([0]))
+    merge = language.BatchQSAKVCache.merge
+    if join == "merge":
+        batch = merge(rows)
+    elif join == "extend":
+        batch = merge(rows[:2])
+        for row in rows[2:]:
+            batch.extend(row.to_batch([0]))
+    else:
+        batch = merge(rows[2:])
+        assert batch._independent is None
+        batch.extend(merge(rows[:2]))
+        batch.filter(mx.array([2, 3, 0, 1]))
+
+    assert batch._independent is not None
+    assert np.shares_memory(
+        np.asarray(batch.extract(0).keys.view(mx.uint16)),
+        np.asarray(rows[0].keys.view(mx.uint16)),
+    )
+    for width in (3, 1):
+        x = mx.random.normal((4, width, config.hidden_size), key=mx.random.key(width))
+        x = x.astype(mx.bfloat16)
+        expected = attention(x, cache=reference, target_verify=True)
+        actual = attention(x, cache=batch, target_verify=True)
+        assert mx.array_equal(actual, expected).item()
+        if width == 3:
+            for cache in (batch, reference):
+                cache.trim_right([2, 1, 0, 2])
+    for cache in (batch, reference):
+        cache.filter(mx.array([3, 0, 2]))
+    assert batch._independent is not None
+    for cache in (batch, reference):
+        cache.filter(mx.array([0, 2]))
     assert batch._independent is None
-    assert batch.offset.tolist() == [79, 72, 65, 65]
-    for i, row in enumerate(rows + [rows[2]]):
-        for a, b in zip(batch.extract(i).state, row.state, strict=True):
+    assert batch.offset.tolist() == reference.offset.tolist()
+    for i in range(2):
+        for a, b in zip(
+            batch.extract(i).state, reference.extract(i).state, strict=True
+        ):
             assert mx.array_equal(a, b).item()
 
 
