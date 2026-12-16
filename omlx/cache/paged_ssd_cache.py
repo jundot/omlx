@@ -3108,24 +3108,36 @@ class PagedSSDCacheManager(CacheManager):
                 f"payload layout: expected {self._payload_layout}, "
                 f"got {actual_layout}"
             )
-        if not self._signature_bits_match(cache_signature):
-            actual_bits = _signature_turboquant_bits(cache_signature)
+        raw_bits = signature_payload.get("turboquant_kv_bits")
+        actual_bits = None
+        if raw_bits is not None:
+            try:
+                actual_bits = float(raw_bits)
+            except (TypeError, ValueError):
+                actual_bits = None
+        if (
+            self._expected_turboquant_kv_bits is not None
+            and actual_bits != self._expected_turboquant_kv_bits
+        ):
             actual = "missing" if actual_bits is None else str(actual_bits)
             return (
                 "TurboQuant depth: expected "
                 f"{self._expected_turboquant_kv_bits}, got {actual}"
             )
-        if not self._signature_numerics_match(cache_signature):
+        if self._expected_numerics_known and (
+            signature_payload.get("numerics") != self._expected_numerics
+        ):
             return (
                 f"numerics: expected {self._expected_numerics}, "
-                f"got {_signature_numerics(cache_signature)}"
+                f"got {signature_payload.get('numerics')}"
             )
 
         expected_subtypes = self._expected_cachelist_subtypes
         if expected_subtypes is None:
             return None
 
-        actual_subtypes = _signature_cachelist_subtypes(cache_signature)
+        raw_subtypes = signature_payload.get("cachelist_subtypes")
+        actual_subtypes = raw_subtypes if isinstance(raw_subtypes, dict) else None
         if actual_subtypes == expected_subtypes:
             return None
 
