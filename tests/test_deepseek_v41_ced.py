@@ -98,6 +98,58 @@ def test_skipped_decoder_tail_matches_running_it(follow):
             np.testing.assert_array_equal(x, y)
 
 
+@pytest.mark.parametrize("wide", [False, True])
+def test_ced_prefill_matches_full_prefill(wide):
+    config = dict(index_topk=64, candidate_topk_blocks=64) if wide else {}
+    model = make_model(**config).language_model
+    ids = mx.array([[3 + (7 * i) % 50 for i in range(20)]])
+    sizes = [7, 7, 5]
+    runs = []
+    for ced in (True, False):
+        model._config.ced_prefill = ced
+        cache, start = model.make_cache(), 0
+        for k, n in enumerate(sizes):
+            out = model._omlx_prefill(
+                ids[:, start : start + n],
+                cache=cache,
+                next_prefill_tokens=(sizes + [0])[k + 1],
+            )
+            assert out.shape[1] == n
+            start += n
+        windows = [item[1] for item in cache]
+        suffix = model(ids[:, 19:], cache=cache)
+        decoded = model(mx.array([[30]]), cache=cache)
+        runs.append(([*windows, suffix, decoded], cache))
+    (logits, cache), (expected, baseline) = runs
+    for x, y in zip(logits, expected):
+        np.testing.assert_array_equal(x, y)
+    for a, b in zip(cache, baseline):
+        for x, y in zip(a.cache, b.cache):
+            np.testing.assert_array_equal(x, y)
+
+
+@pytest.mark.parametrize("image", [False, True])
+def test_ced_pending_text_after_cached_prefix(image):
+    model = v41_lang.LanguageModel(
+        tiny_ced(window_size=6, vision_n_layers=1, image_token_id=61)
+    )
+    load_reference_weights(model)
+    prefix = mx.array([[3, 10, 17, 24]])
+    text = mx.array([[31, 38, 45, 52, 9, 16, 23]])
+    suffix = mx.array([[30, 61, 44, 51, 8, 15, 22]] if image else [[30, 37]])
+    embeds = model.embed(suffix) if image else None
+
+    def run(ced):
+        model._config.ced_prefill = ced
+        cache = model.make_cache()
+        model._omlx_prefill(prefix, cache=cache)
+        model._omlx_prefill(text, cache=cache, next_prefill_tokens=7)
+        model._omlx_prefill(suffix, cache=cache, inputs_embeds=embeds)
+        return model(mx.array([[44]]), cache=cache)
+
+    np.testing.assert_array_equal(run(True), run(False))
+
+
 @pytest.mark.parametrize("follow", [7, 2])
 def test_skipped_decoder_tail_keeps_dspark_priming(follow):
     """With every DSpark target after the midpoint, a skipped chunk captures
@@ -162,7 +214,7 @@ def test_scoring_and_explicit_capture_are_full_depth():
     np.testing.assert_array_equal(baseline, expected)
     model.config.ced_prefill = True
     tail = adapter._omlx_prefill(ids, cache=adapter.make_cache())
-    assert tail.shape == (1, 4, 64)
+    assert tail.shape == (1, 10, 64)
     logits, hidden = model.language_model(
         ids, cache=adapter.make_cache(), return_hidden=True
     )
@@ -205,7 +257,7 @@ def test_ced_and_full_prefill_blocks_share_one_ssd_budget(tmp_path):
     )
     ced = numerics_revision_for_model(VLMModelAdapter(Model(tiny_ced())))
     assert full is None
-    assert ced == "ced-prefill-1"
+    assert ced == "ced-prefill-2"
 
     data = [(mx.zeros((1, 2, 32, 8)), mx.zeros((1, 2, 32, 8)))]
 
@@ -250,7 +302,7 @@ def test_a8_prefill_blocks_get_their_own_numerics_revision():
         return numerics_revision_for_model(VLMModelAdapter(Model(tiny_ced(**config))))
 
     assert revision(ced_prefill=False, a8_prefill=True) == "a8-prefill-1"
-    assert revision(a8_prefill=True) == "a8-prefill-1,ced-prefill-1"
+    assert revision(a8_prefill=True) == "a8-prefill-1,ced-prefill-2"
 
 
 def test_vlm_adapter_skip_lm_head_skips_project_logits(monkeypatch):

@@ -11,8 +11,7 @@ from .head import project_logits
 # Logistic fits of P(accept | prior accepted) from draft log-prob (greedy / sampled).
 _DRAFT_KEEP_FIT = (0.5819, 1.1944, -0.6339)
 _DRAFT_KEEP_FIT_SAMPLED = (0.4166, 0.2465, -0.5113)
-_DRAFT_KEEP_MIN = 0.25
-_DRAFT_KEEP_MIN_SHARED = 0.45
+_DRAFT_KEEP_MIN = 0.45
 
 
 class AcceptanceDepthController:
@@ -161,8 +160,8 @@ class DSparkMixin:
             stage.attn.append_context_rows(parts, items)
         return proposal_hidden(self, mx.concatenate(anchor_ids, axis=0), by_stage, draft_length)
 
-    def dspark_draft_keep(self, logprobs, room=None, sampled=False):
-        """Leading draft count per block worth a verify row, given draft log-probs (and optional shared ``room``)."""
+    def dspark_draft_keep(self, logprobs, room, sampled=False):
+        """Leading draft count per block worth a verify row, given draft log-probs and the ``room`` the blocks share."""
         lp = mx.minimum(logprobs, -1e-6)
         tail = mx.log1p(-mx.exp(lp))
 
@@ -174,9 +173,7 @@ class DSparkMixin:
             flag = flag[..., None]
         accept = mx.where(flag, accepted(_DRAFT_KEEP_FIT_SAMPLED), accepted(_DRAFT_KEEP_FIT))
         survive = mx.cumprod(accept, axis=-1)
-        if room is None:
-            return (survive >= _DRAFT_KEEP_MIN).sum(axis=-1)
-        worth = survive >= _DRAFT_KEEP_MIN_SHARED
+        worth = survive >= _DRAFT_KEEP_MIN
         order = mx.argsort(-mx.where(worth, survive, 0.0).reshape(-1))
         rank = mx.zeros(order.shape, mx.int32)
         rank[order] = mx.arange(order.size, dtype=mx.int32)

@@ -1110,9 +1110,8 @@ class Block(nn.Module):
                 x = hc_pre_norm(
                     h, pre, self.attn_norm.weight, self.attn_norm.eps
                 )
-            # Bounded replay skipped every position before the tail, so the
-            # stored window is non-contiguous with these queries: drop it.
-            cache[1] = None
+            if tail < full_len:
+                cache[1] = None
             h, pre, x = h[:, -tail:], pre[:, -tail:], x[:, -tail:]
             if image_mask is not None:
                 image_mask = image_mask[:, -tail:]
@@ -1147,6 +1146,37 @@ class Block(nn.Module):
             fc,
         )
         return h, fp
+
+
+def _join_ids(held, rows):
+    width = rows.shape[-1] - held.shape[-1]
+    if width:
+        held = mx.pad(held, [(0, 0), (0, 0), (0, width)], constant_values=-1)
+    return mx.concatenate([held, rows], 1)
+
+
+def _ced_decoder_input(h, pre, cache, mid, shared, length, tail, skip):
+    held = cache[mid].pending()
+    if held is not None:
+        length += held[0].shape[1]
+        keep = tail - h.shape[1]
+        if keep:
+            h = mx.concatenate([held[0][:, -keep:], h], 1)
+            pre = mx.concatenate([held[1][:, -keep:], pre], 1)
+            shared["idx"] = _join_ids(held[2][:, -keep:], shared["idx"])
+            if "candidates" in shared:
+                shared["candidates"] = _join_ids(
+                    held[3][:, -keep:], shared["candidates"]
+                )
+    if length > tail:
+        for layer in cache[mid + 1 :]:
+            layer[1] = None
+    if skip:
+        candidates = shared.get("candidates", mx.zeros((1, 0, 0), mx.int32))
+        cache[mid].set_pending((h, pre, shared["idx"], candidates))
+    elif held is not None:
+        cache[mid].set_pending(None)
+    return h, pre
 
 
 class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
@@ -1315,6 +1345,40 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         if any(item.has_pending() for item in cache):
             return False
         return all(not item.empty() for item in cache) and self._stages_decode_fused()
+
+    def _restore_pending(self, rc, mid, length, ced_tail):
+        current = rc[mid]
+        replay = current.deferred
+        if replay is None:
+            return
+        if ced_tail is not None and length >= ced_tail:
+            for layer in rc[mid + 1 :]:
+                layer[1] = None
+            current.deferred = None
+            return
+        tokens, step = replay.tokens, replay.step
+        offset = current.size() - len(tokens)
+        temporary = self.make_cache()
+        if replay.previous:
+            for item, state, live in zip(temporary, replay.previous, rc, strict=True):
+                item.cache = list(state)
+                ratio = item.compress_ratio
+                rows = offset // ratio if ratio else 0
+                for slot in (2, 3):
+                    item[slot] = live[slot][:, :rows]
+        for start in range(0, len(tokens), step):
+            if replay.guard is not None:
+                replay.guard(step, offset + start)
+            self._forward(
+                mx.array([tokens[start : start + step]]),
+                cache=temporary,
+                skip_logits=True,
+                _ced_prefill=True,
+                next_prefill_tokens=step,
+            )
+            mx.eval([layer.state for layer in temporary])
+        current.set_pending(temporary[mid].pending())
+        current.deferred = None
 
     def _replay_decoder(self, rc, stage, mid, capture=False):
         """Run the decoder layers on the window a CED chunk skipped, so their
@@ -1595,9 +1659,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
     def _packed_block(self, layer, j, i, h, pre, active, rc, shared_rows, ced_mid):
         c = self._config
         exact_min = max(32, -(-4 * c.n_routed_experts // c.n_activated_experts))
-        ced_here = i >= ced_mid and any(tail is not None for *_, tail in active)
 
-        if i == ced_mid and ced_here:
+        if i == ced_mid and any(tail is not None for *_, tail in active):
             if hasattr(layer.attn, "compressor"):
                 ap, ao, ac = hc_mixes(
                     h, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, c
@@ -1611,7 +1674,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                         keep = min(int(tail), e - b)
                         sl = e - keep
                         new_st = st + (e - b) - keep
-                        rc[r][j][1] = None
+                        if keep < e - b:
+                            rc[r][j][1] = None
                         attn_parts.append(
                             layer.attn(
                                 x[:, sl:e],
@@ -1652,7 +1716,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                         keep = min(int(tail), e - b)
                         sl = e - keep
                         new_st = st + (e - b) - keep
-                        rc[r][j][1] = None
+                        if keep < e - b:
+                            rc[r][j][1] = None
                         h_parts.append(h[:, sl:e])
                         pre_parts.append(pre[:, sl:e])
                         new_active.append((r, cursor, cursor + keep, new_st, tail))
@@ -1677,10 +1742,6 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                     axis=1,
                 )
         else:
-            if i > ced_mid and ced_here:
-                for r, _, _, _, tail in active:
-                    if tail is not None:
-                        rc[r][j][1] = None
             ap, ao, ac = hc_mixes(
                 h, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, c
             )
@@ -1756,19 +1817,15 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         for r, (row, (begin, end)) in enumerate(zip(batch.rows, batch.spans)):
             length = end - begin
             ced_chunk = bool(c.ced_prefill and ced_prefill and length > c.window_size)
-            ced_tail = c.window_size if ced_chunk else None
+            ced_tail = c.ced_tail() if ced_chunk else None
             skip_dec = bool(
                 ced_tail is not None
                 and (not capture or prime_dec)
                 and (row.next_prefill_tokens or 0) > c.window_size
             )
-            if 0 <= mid < len(rc[r]) and rc[r][mid].has_pending():
-                if ced_chunk:
-                    rc[r][mid].set_pending(None)
-                else:
-                    replayed_rows[r] = self._replay_decoder(
-                        rc[r], stage, mid, prime_dec
-                    )
+            self._restore_pending(rc[r], mid, length, ced_tail)
+            if rc[r][mid].has_pending() and not ced_chunk:
+                replayed_rows[r] = self._replay_decoder(rc[r], stage, mid, prime_dec)
             start = rc[r][0].size()
             if any(item.size() != start for item in rc[r]):
                 raise ValueError("DeepSeek V4.1 cache offsets diverged across layers")
@@ -1855,24 +1912,28 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                         keep_h, keep_pre, next_active = [], [], []
                         cursor = 0
                         for r, b, e, st, tail in active:
-                            if skip_decoder_rows[r]:
-                                rc[r][j].set_pending(
-                                    (
-                                        h[:, b:e],
-                                        pre[:, b:e],
-                                        shared_rows[r]["idx"],
-                                        shared_rows[r].get(
-                                            "candidates", mx.zeros((1, 0, 0), mx.int32)
-                                        ),
-                                    )
+                            hr, pr = h[:, b:e], pre[:, b:e]
+                            if tail is not None:
+                                hr, pr = _ced_decoder_input(
+                                    hr,
+                                    pr,
+                                    rc[r],
+                                    j,
+                                    shared_rows[r],
+                                    orig_lens[r],
+                                    tail,
+                                    skip_decoder_rows[r],
                                 )
-                            else:
-                                keep_h.append(h[:, b:e])
-                                keep_pre.append(pre[:, b:e])
-                                next_active.append((r, cursor, cursor + (e - b), st, tail))
-                                cursor += e - b
+                            if skip_decoder_rows[r]:
+                                continue
+                            keep_h.append(hr)
+                            keep_pre.append(pr)
+                            size = hr.shape[1]
+                            st -= size - (e - b)
+                            next_active.append((r, cursor, cursor + size, st, tail))
+                            cursor += size
                         if next_active:
-                            if len(next_active) < len(active):
+                            if next_active != active:
                                 h = mx.concatenate(keep_h, axis=1)
                                 pre = mx.concatenate(keep_pre, axis=1)
                             active = next_active
@@ -1906,8 +1967,6 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                                         mx.async_eval(hr, pr)
                                 for dj in range(j + 1, len(stage)):
                                     for r in range(num_rows):
-                                        if skip_decoder_rows[r]:
-                                            rc[r][dj][1] = None
                                         self._finalize_cache_layer(
                                             rc[r][dj],
                                             orig_starts[r] + orig_lens[r],
@@ -1931,10 +1990,6 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             lagged = (h, pre)
                         else:
                             mx.async_eval(h, pre)
-                if i > ced_mid:
-                    for r in range(num_rows):
-                        if skip_decoder_rows[r]:
-                            rc[r][j][1] = None
                 for r in range(num_rows):
                     self._finalize_cache_layer(
                         rc[r][j],
@@ -2047,11 +2102,10 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             targets = c.dspark_target_layer_ids
             prime_decoder = bool(kwargs.get("_dspark_prime")) and bool(targets)
             prime_decoder = prime_decoder and min(targets) > c.n_layers // 2
-            if 0 <= mid < len(rc) and rc[mid].has_pending():
-                if ced_chunk:
-                    # This chunk replaces every decoder window.
-                    rc[mid].set_pending(None)
-                else:
+            ced_tail = c.ced_tail() if ced_chunk else None
+            if 0 <= mid < len(rc):
+                self._restore_pending(rc, mid, end - begin, ced_tail)
+                if rc[mid].has_pending() and not ced_chunk:
                     replayed = self._replay_decoder(rc, stage, mid, prime_decoder)
             if verify_states is not None:
                 for item, state in zip(rc, verify_states):
@@ -2093,11 +2147,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             # Only cache-only scheduler calls may omit decoder logits. A short
             # contiguous suffix retains its existing window rather than
             # pretending that a full replay window was present in this chunk.
-            ced_tail = c.window_size if ced_chunk else None
             ced_mid = c.n_layers // 2
-            # The next CED chunk replays the decoder layers from its own tail, so a
-            # cache-only chunk followed by one stops at the midpoint. It keeps the
-            # midpoint output of its window for a forward that needs the windows.
             skip_decoder = (
                 ced_tail is not None
                 and (not capture or prime_decoder)
@@ -2165,11 +2215,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                         captured[i] = mx.mean(h, axis=2)
                     query_start = start
                     if ced_tail is not None and i > ced_mid:
-                        # The midpoint layer already advanced h to the tail.
-                        query_start = start + end - begin - ced_tail
-                    if skip_decoder and i > ced_mid:
-                        rc[j][1] = None
-                    else:
+                        query_start = start + end - begin - h.shape[1]
+                    if i <= ced_mid or not skip_decoder:
                         h, pre = layer(
                             h,
                             pre,
@@ -2179,15 +2226,14 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             image_mask,
                             ced_tail=ced_tail if i >= ced_mid else None,
                         )
-                    if skip_decoder and i == ced_mid:
-                        rc[j].set_pending(
-                            (
-                                h,
-                                pre,
-                                shared["idx"],
-                                shared.get("candidates", mx.zeros((1, 0, 0), mx.int32)),
-                            )
+                    if i == ced_mid and ced_tail is not None:
+                        h, pre = _ced_decoder_input(
+                            h, pre, rc, j, shared, end - begin, ced_tail, skip_decoder
                         )
+                        if image_mask is not None and h.shape[1] > end - begin:
+                            image_mask = mx.pad(
+                                image_mask, [(0, 0), (h.shape[1] - (end - begin), 0)]
+                            )
                     if prefill_backpressure:
                         mx.async_eval(h, pre)
                         if lagged is not None:
@@ -2216,8 +2262,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             stage_capture = kwargs.get("_stage_capture")
             if stage_capture is not None:
                 stage_capture.update(h=h, pre=pre, shared=shared)
+            if h.shape[1] > end - begin:
+                h, pre = h[:, begin - end :], pre[:, begin - end :]
             if skip_decoder:
-                # Cache-only: a skipped chunk has no decoder output to project.
                 width = c.dim if skip_logits else c.vocab_size
                 logits = mx.zeros((1, h.shape[1], width), h.dtype)
             else:
@@ -2239,6 +2286,11 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             # rows rather than re-concatenating every slot of every layer each step.
             item.adopt_rows(rows[i])
             item.advance(input_ids.shape[1])
+        if skip_decoder and len(results) == 1 and end - begin >= ced_tail:
+            first, last, step = cache[mid].replay_span
+            if last != start or step != end - begin:
+                first = start
+            cache[mid].replay_span = first, start + end - begin, end - begin
         width = max(row.shape[1] for row in results)
         results = [
             row

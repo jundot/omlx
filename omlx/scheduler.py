@@ -25,6 +25,7 @@ from collections.abc import Callable, Collection, Container
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
@@ -2425,6 +2426,7 @@ class _BoundarySnapshotProvider:
         self._paged_ssd_manager = paged_ssd_manager
         # Set when the stored sequence ends on a tail snapshot, not a boundary.
         self.tail_terminal_token_count = tail_terminal_token_count
+        self.keep_staged_files = False
 
     def __contains__(self, tc: int) -> bool:
         return tc in self._valid_tcs
@@ -2466,7 +2468,9 @@ class _BoundarySnapshotProvider:
         """Promote one request-local boundary snapshot to durable sidecar storage."""
         if self._store is None or self._paged_ssd_manager is None:
             return False
-        staged_path = self._store.take_staged_file(self._request_id, token_count)
+        staged_path = self._store.take_staged_file(
+            self._request_id, token_count, keep=self.keep_staged_files
+        )
         if staged_path is None:
             return False
         try:
@@ -9754,10 +9758,13 @@ class Scheduler:
         a snapshot is promoted to a store source.
         """
         extracted, tokens = self._extract_cache_states(snapshot_cache)
-        for layer in extracted or []:
+        for index, layer in enumerate(extracted or []):
             if not isinstance(layer, dict):
                 continue
             class_name = str(layer.get("class_name") or "")
+            if class_name == "DeepseekV41Cache":
+                layer["replay_span"] = snapshot_cache[index].replay_span
+                continue
             if class_name in _KNOWN_SLICEABLE_CACHE_TYPES or (
                 Scheduler._is_kv_cachelist(layer)
             ):
@@ -11399,6 +11406,29 @@ class Scheduler:
             and info.extra_key_ranges == request.vlm_extra_key_ranges_for_cache
         )
 
+    def _restorable_prefix_len(
+        self, prompt_len: int, common: int, stored_len: int, shared_prefix_len: int
+    ) -> int:
+        block = max(1, self.config.paged_cache_block_size)
+        restorable = (common // block) * block
+        exact_hit = restorable == prompt_len
+        if exact_hit:
+            if self._gdn_split_active():
+                restorable = max(0, restorable - block)
+            elif self._detect_boundary_snapshot_need():
+                restorable = 0
+        ends_on_stored_tail = (
+            not exact_hit
+            and restorable < common
+            and common == stored_len
+            and self._detect_boundary_snapshot_need()
+        )
+        if ends_on_stored_tail:
+            return common
+        if restorable < shared_prefix_len <= common:
+            return shared_prefix_len
+        return restorable
+
     def _find_relevant_inflight_store(
         self,
         request: Request,
@@ -11408,7 +11438,6 @@ class Scheduler:
             return None
 
         prompt = request.prompt_token_ids or []
-        block = max(1, self.config.paged_cache_block_size)
 
         best_rid: str | None = None
         best_future: concurrent.futures.Future | None = None
@@ -11423,31 +11452,10 @@ class Scheduler:
             common = self._common_prefix_len(prompt, info.tokens)
             # Filter before ranking so an ineligible larger store cannot
             # hide a smaller one whose prefix can actually be reused.
-            restorable = (common // block) * block
-            exact_hit = restorable == len(prompt)
-            if exact_hit:
-                # Match exact-hit generation kickoff in prefix preparation:
-                # GDN sidecars drop the final block; other stateful caches
-                # cannot trim to N-1 and require a full prefill.
-                if self._gdn_split_active():
-                    restorable = max(0, restorable - block)
-                elif self._detect_boundary_snapshot_need():
-                    restorable = 0
-            # A stateful store's tail-terminal block matches below one block, so
-            # a prompt the store fully covers is restorable from it.
-            tail_reusable = (
-                not exact_hit
-                and common > 0
-                and restorable < common
-                and common == len(info.tokens)
-                and self._detect_boundary_snapshot_need()
+            restorable = self._restorable_prefix_len(
+                len(prompt), common, len(info.tokens), info.shared_prefix_len
             )
-            if tail_reusable:
-                restorable = common
-            elif restorable < info.shared_prefix_len <= common:
-                restorable = info.shared_prefix_len
-                tail_reusable = True
-            if restorable < block and not tail_reusable:
+            if not restorable:
                 continue
             if (
                 len(info.tokens)
@@ -11531,10 +11539,12 @@ class Scheduler:
         )
         return True
 
-    def _promote_past_ssd_prefetch(self) -> bool:
+    def _promote_past_deferred_head(self) -> bool:
         for index in range(1, len(self.waiting)):
             request = self.waiting[index]
             if self._should_defer_for_cache_freshness(request):
+                continue
+            if self._should_defer_for_live_prefix(request):
                 continue
             if self._should_defer_for_ssd_prefetch(request):
                 continue
@@ -11542,6 +11552,112 @@ class Scheduler:
             self.waiting.appendleft(request)
             return True
         return False
+
+    def _live_prefix_len(self, waiter: Request, producer: Request) -> int:
+        if (
+            self._prefix_cache_for(waiter) is None
+            or waiter.request_id in self._prefix_cache_prepared
+            or not self._abort_keeps_cache(producer)
+            or _cache_keys(producer) != _cache_keys(waiter)
+        ):
+            return 0
+        block = max(1, self.config.paged_cache_block_size)
+        prompt = waiter.prompt_token_ids
+        source = producer.prompt_token_ids
+        reusable = max(producer.prefix_published_tokens, producer.cached_tokens)
+        checked = reusable + block
+        if (
+            min(len(prompt), len(source) - 1) < checked
+            or prompt[:checked] != source[:checked]
+        ):
+            return 0
+        target = min(self._common_prefix_len(prompt, source), len(source) - 1)
+        restorable = self._restorable_prefix_len(len(prompt), target, len(source), 0)
+        return restorable if restorable - reusable >= block else 0
+
+    def _prefill_tokens_before_publish(self, state: _PrefillState, length: int) -> int:
+        progress = state.base_size + state.tokens_processed
+        if self._turboquant_kv_bits is not None and self._turboquant_eligible(
+            state.cache
+        ):
+            return len(state.request.prompt_token_ids) - progress
+        return length - progress
+
+    def _should_defer_for_live_prefix(self, request: Request) -> bool:
+        if self._pending_prefill_eviction_request is not None:
+            return False
+        for state in self._prefill_states.values():
+            length = self._live_prefix_len(request, state.request)
+            if length and (
+                0
+                < self._prefill_tokens_before_publish(state, length)
+                < length + len(request.prompt_token_ids)
+            ):
+                return True
+        return False
+
+    def _live_prefix_cache(self, producer: Request, length: int) -> list[Any] | None:
+        state = self._prefill_states.get(producer.request_id)
+        if state is not None:
+            ready = self._prefill_tokens_before_publish(state, length) <= 0
+            return state.cache if ready else None
+        uid = self.request_id_to_uid[producer.request_id]
+        cache, tokens = self.batch_generator.extract_cache([uid]).get(uid, (None, None))
+        if cache is None or _cache_base_sizes(cache) < length:
+            return None
+        live = list(tokens or ())
+        if live and live[:length] != producer.prompt_token_ids[:length]:
+            return None
+        return cache
+
+    def _publish_live_prefix(self, waiter: Request) -> None:
+        producers = [
+            *self.running.values(),
+            *(state.request for state in self._prefill_states.values()),
+        ]
+        candidates = [
+            (length, p)
+            for p in producers
+            if (length := self._live_prefix_len(waiter, p))
+        ]
+        if not candidates:
+            return
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+        started = time.perf_counter()
+        try:
+            for length, producer in candidates:
+                cache = self._live_prefix_cache(producer, length)
+                if cache is None:
+                    continue
+                prepared = self._prepare_live_cache_store(
+                    producer.request_id, cache, producer.prompt_token_ids[:length]
+                )
+                if prepared is not None:
+                    break
+            else:
+                return
+            stored = self._store_live_cache(
+                producer,
+                f"{producer.request_id}#prefix",
+                prepared,
+                hot_cache_write_back=not self._bypass_hot_cache_under_pressure(),
+                keep_staged_files=True,
+            )
+        except Exception as e:
+            if is_command_buffer_error(e):
+                raise
+            logger.warning("Live prefix store of %s failed: %s", producer.request_id, e)
+            return
+        if not stored:
+            return
+        producer.prefix_published_tokens = max(producer.prefix_published_tokens, stored)
+        logger.info(
+            "Published %d prompt tokens of live request %s for %s in %.3fs",
+            stored,
+            producer.request_id,
+            waiter.request_id,
+            time.perf_counter() - started,
+        )
 
     def _should_defer_for_cache_freshness(self, request: Request) -> bool:
         """Defer only this waiting request until a relevant store is visible.
@@ -11687,7 +11803,22 @@ class Scheduler:
         self._unreconstructible_cache_model = result
         return result
 
-    def _prepare_prefix_cache_for_request(self, request: Request) -> None:
+    def _guard_v41_replay(self, request_id: str, step: int, offset: int) -> None:
+        if request_id in self._pending_abort_ids:
+            uid = self.request_id_to_uid.get(request_id)
+            raise _PrefillAbortedError([uid] if uid is not None else [], 0)
+        self._guard_prefill_chunk(
+            step,
+            minimum_tokens=step,
+            kv_len=offset,
+            progress=offset,
+            loop_label="v41_replay",
+            request_id=request_id,
+        )
+
+    def _prepare_prefix_cache_for_request(
+        self, request: Request, admitted: int = 0
+    ) -> None:
         if request.request_id in self._prefix_cache_prepared:
             return
 
@@ -11700,6 +11831,9 @@ class Scheduler:
 
         prefix_cache = self._prefix_cache_for(request)
         if prefix_cache is not None and not self._model_has_unreconstructible_cache():
+            if request.block_table is not None:
+                prefix_cache.release_cache(request.request_id)
+                request.block_table = None
             fetch_started = time.perf_counter()
             with self._phase_timer("prefix_cache_lookup"):
                 block_table, remaining = prefix_cache.fetch_cache(
@@ -11745,6 +11879,19 @@ class Scheduler:
                     self.paged_cache_manager.delete_block_table(request.request_id)
                 block_table = None
             if block_table and block_table.num_tokens > 0:
+                if admitted:
+                    try:
+                        rejection = self._preflight_memory_check(request)
+                    except _PrefillEvictionNeeded:
+                        request.block_table = block_table
+                        raise
+                    if rejection is not None:
+                        raise PrefillMemoryExceededError(
+                            message=rejection.message,
+                            request_id=request.request_id,
+                            estimated_bytes=rejection.estimated_bytes,
+                            limit_bytes=rejection.limit_bytes,
+                        )
                 bypass_hot_cache = self._bypass_hot_cache_under_pressure()
                 if bypass_hot_cache:
                     logger.info(
@@ -11763,9 +11910,18 @@ class Scheduler:
                 original_tokens = block_table.num_tokens
                 reconstruct_started = time.perf_counter()
                 with self._phase_timer("prefix_cache_reconstruct"):
+                    restore_args = {}
+                    if getattr(self.model, "model_type", None) == "deepseek_v41":
+                        restore_args = {
+                            "prompt_tokens": request.prompt_token_ids,
+                            "replay_guard": partial(
+                                self._guard_v41_replay, request.request_id
+                            ),
+                        }
                     reconstructed = prefix_cache.reconstruct_cache(
                         block_table,
                         promote_to_hot_cache=not bypass_hot_cache,
+                        **restore_args,
                     )
                     if reconstructed is None and self._gdn_split_active():
                         retry = self._restore_shared_system_prefix(
@@ -14071,9 +14227,9 @@ class Scheduler:
             if self._should_defer_for_cache_freshness(request):
                 break
             if (
-                self._should_defer_for_ssd_prefetch(request)
-                and not self._promote_past_ssd_prefetch()
-            ):
+                self._should_defer_for_live_prefix(request)
+                or self._should_defer_for_ssd_prefetch(request)
+            ) and not self._promote_past_deferred_head():
                 break
 
             request = self.waiting.popleft()
@@ -14098,8 +14254,27 @@ class Scheduler:
             # MLX_METAL_FAST_SYNCH=1 while the async store-cache worker keeps
             # gpu,0 busy — the #2330 twin-prefill hang. Same class as the
             # #2183/#2197 chunk-view and #2235 batch-KV-mutation fixes.
-            with mx.stream(self._stream):
-                self._prepare_prefix_cache_for_request(request)
+            try:
+                with mx.stream(self._stream):
+                    self._publish_live_prefix(request)
+                    self._prepare_prefix_cache_for_request(request, admitted)
+            except _PrefillEvictionNeeded as e:
+                self._pause_for_prefill_eviction(request, e.request)
+                break
+            except PrefillMemoryExceededError as e:
+                logger.warning(
+                    "Request %s rejected by prefill memory guard before its "
+                    "cached prefix was restored: %s",
+                    request.request_id,
+                    e,
+                )
+                self._release_paged_cache_for_request(request.request_id)
+                self.requests.pop(request.request_id, None)
+                self._clear_request_admission_bookkeeping(request.request_id)
+                rejected_outputs.append(
+                    _prefill_memory_exception_output(request.request_id, e)
+                )
+                continue
 
             # Determine tokens to process and cache to use
             # Note: Don't use `remaining_tokens or prompt_token_ids` because empty list
@@ -16353,29 +16528,48 @@ class Scheduler:
         prepared = self._prepare_live_cache_store(request_id, raw_cache, tokens)
         if prepared is None:
             return 0
-        tokens, cache_to_store, model_cache_config, snapshots = prepared
+        return self._store_live_cache(
+            request,
+            f"{request_id}#requeue{request.memory_requeues}",
+            prepared,
+            hot_cache_write_back=False,
+        )
 
-        store_id = f"{request_id}#requeue{request.memory_requeues}"
+    def _store_live_cache(
+        self,
+        request: "Request",
+        store_id: str,
+        prepared: tuple[list[int], list[Any], Any, Any],
+        *,
+        hot_cache_write_back: bool,
+        keep_staged_files: bool = False,
+    ) -> int:
+        tokens, cache_to_store, model_cache_config, snapshots = prepared
+        if snapshots is not None:
+            snapshots.keep_staged_files = keep_staged_files
         tail_terminal = getattr(snapshots, "tail_terminal_token_count", None)
-        with _mx_buffer_access_lock:
-            table = self.block_aware_cache.store_cache(
-                store_id,
-                tokens,
-                cache_to_store,
-                model_cache_config=model_cache_config,
-                boundary_snapshots=snapshots,
-                extra_keys=request.vlm_extra_keys_for_cache,
-                extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
-                extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
-                hot_cache_write_back=False,
-                _store_tail_terminal=tail_terminal == len(tokens),
-            )
-        if self.paged_cache_manager is not None:
-            table = self.paged_cache_manager.detach_block_table(store_id) or table
-        if table and self.paged_cache_manager is not None:
-            self.paged_cache_manager.release_for_eviction(table.block_ids)
-        self.block_aware_cache.clear_request_entry(store_id)
-        return len(tokens)
+        table = None
+        try:
+            with _mx_buffer_access_lock:
+                table = self.block_aware_cache.store_cache(
+                    store_id,
+                    tokens,
+                    cache_to_store,
+                    model_cache_config=model_cache_config,
+                    boundary_snapshots=snapshots,
+                    extra_keys=request.vlm_extra_keys_for_cache,
+                    extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
+                    extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+                    hot_cache_write_back=hot_cache_write_back,
+                    _store_tail_terminal=tail_terminal == len(tokens),
+                )
+            return table.num_tokens if table else 0
+        finally:
+            if self.paged_cache_manager is not None:
+                table = self.paged_cache_manager.detach_block_table(store_id) or table
+                if table:
+                    self.paged_cache_manager.release_for_eviction(table.block_ids)
+            self.block_aware_cache.clear_request_entry(store_id)
 
     @staticmethod
     def _save_requeue_row_state(request: "Request", generation: Any, idx: int) -> None:

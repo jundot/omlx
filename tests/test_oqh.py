@@ -1146,6 +1146,43 @@ def test_qwen4_exp_final_mixer_and_head_imatrix(tmp_path, monkeypatch, streamed)
     assert report["refine"]["tensors"] >= 31
 
 
+def test_imatrix_report_records_sensitivity_map(tmp_path, monkeypatch):
+    _isolate_qwen4_runtime(monkeypatch)
+    source, tokens = _tiny_qwen4_exp(tmp_path)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+
+    def build(name, **kwargs):
+        out = tmp_path / name
+        oq.quantize_oq_streaming(
+            str(source),
+            str(out),
+            4,
+            enhanced=True,
+            stream_calibration=True,
+            imatrix_num_samples=2,
+            imatrix_seq_length=6,
+            **kwargs,
+        )
+        report = json.loads((out / "oq_imatrix_report.json").read_text())
+        plan = json.loads((out / "config.json").read_text())["quantization"]
+        return report, plan
+
+    measured, measured_plan = build("measured")
+    assert measured["sensitivity_source"] == "streaming"
+    assert measured["sensitivity"] == measured["collection"]["sensitivity_map"]
+
+    override, _ = build("override", sensitivity_map_override={0: 2.0, 1: 0.5})
+    assert override["sensitivity_source"] == "override"
+    assert override["sensitivity"] == {"0": 2.0, "1": 0.5}
+
+    (source / "oq_sensitivity_map.json").write_text(json.dumps(measured["sensitivity"]))
+    replayed, replayed_plan = build("replayed")
+    assert replayed["sensitivity_source"] == "source_file"
+    assert replayed["sensitivity"] == measured["sensitivity"]
+    assert replayed_plan == measured_plan
+
+
 def _tiny_qwen4_final_mixer():
     from tests.test_mlx_vlm_qwen4_exp_compat import _tiny_config
 

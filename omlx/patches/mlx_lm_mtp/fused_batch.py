@@ -379,9 +379,9 @@ def _verify_rows_together(batch, batch_state, host, indices, replacements):
 def _resolve_together(batch, rows, states, logits):
     count = len(rows)
     greedy, stochastic = [None] * count, [None] * count
-    if bg._cluster_mtp(batch.model) is not None:
+    if bg._cluster_mtp(batch.model) is not None or not bg._ragged_verify(batch.model):
         return greedy, stochastic
-    packets, pending = [], []
+    packets, pending, drawn = [], [], set()
     for i, (row, state, logit) in enumerate(zip(rows, states, logits)):
         if bg._proc_list(row) is not None:
             continue
@@ -396,12 +396,22 @@ def _resolve_together(batch, rows, states, logits):
                 else mx.zeros((1,), mx.int32)
             )
             packet = mx.concatenate([accepted, targets, drafts])
-        elif k:
-            sampler = bg._resolve_sampler(row)
-            packet = bg._verify_stochastic(sampler, lp, state.drafts, state.draft_accept_lps)
-            pending.append((i, sampler, lp))
+        elif not k:
+            packet = bg._resolve_sampler(row)(lp[:1]).reshape(1)
+            drawn.add(i)
         else:
-            continue
+            sampler = bg._resolve_sampler(row)
+            top_k = bg._sparse_top_k(sampler)
+            if top_k:
+                packet = mx.concatenate([
+                    bg._stochastic_verify_tokens_sparse(
+                        sampler, logit[0], state.drafts, state.draft_accept_lps, top_k, normalize=True
+                    ),
+                    mx.ones((1,), dtype=mx.int32),
+                ])
+            else:
+                packet = bg._verify_stochastic(sampler, lp, state.drafts, state.draft_accept_lps)
+            pending.append((i, sampler, lp))
         packets.append((i, packet.astype(mx.int32)))
     if not packets:
         return greedy, stochastic
@@ -410,7 +420,9 @@ def _resolve_together(batch, rows, states, logits):
     for i, packet in packets:
         values = host[at : at + int(packet.shape[0])]
         at += int(packet.shape[0])
-        if i in settled:
+        if i in drawn:
+            stochastic[i] = values
+        elif i in settled:
             sampler, lp = settled[i]
             stochastic[i] = bg._settled_verify(
                 values, sampler, lp, states[i].drafts, states[i].draft_accept_lps
