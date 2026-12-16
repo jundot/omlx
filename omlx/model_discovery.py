@@ -258,6 +258,8 @@ EMBEDDING_ARCHITECTURES = {
     "SiglipVisionModel",
     "SiglipTextModel",
     "EmbeddingGemma2Model",  # via mlx-vlm; has vision_config, checked before VLM
+    "Ministral3Model",
+    "Ministral3BidirectionalModel",
 }
 
 # Supported reranker architectures

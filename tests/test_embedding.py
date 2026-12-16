@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
 from mlx.utils import tree_flatten
 from mlx_embeddings.models.gemma3_text import Model as Gemma3Embedding
@@ -50,6 +51,8 @@ from omlx.engine.embedding import EmbeddingEngine
 from omlx.exceptions import InvalidRequestError
 from omlx.model_discovery import detect_model_type
 from omlx.models.embedding import EmbeddingOutput, MLXEmbeddingModel
+from omlx.models.ministral3_embedding import Model as Ministral3Embedding
+from omlx.models.ministral3_embedding import ModelArgs as Ministral3EmbeddingArgs
 
 
 def _wav_data_uri(seconds: float = 0.25, sample_rate: int = 16000) -> str:
@@ -2059,6 +2062,80 @@ class TestNativeQwen2Embedding:
 
         assert first_token_drift(is_causal=True) < 1e-6, "causal leaked future token"
         assert first_token_drift(is_causal=False) > 1e-3, "bidirectional did not attend forward"
+
+
+class TestNativeMinistral3Embedding:
+    _CONFIG = {
+        "architectures": ["Ministral3Model"],
+        "model_type": "ministral3",
+        "hidden_size": 64,
+        "num_hidden_layers": 2,
+        "intermediate_size": 128,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "vocab_size": 128,
+        "max_position_embeddings": 1024,
+        "rope_parameters": {
+            "beta_fast": 32.0,
+            "beta_slow": 1.0,
+            "factor": 16.0,
+            "llama_4_scaling_beta": 0.1,
+            "mscale": 1.0,
+            "mscale_all_dim": 1.0,
+            "original_max_position_embeddings": 64,
+            "rope_theta": 1000000.0,
+            "rope_type": "yarn",
+        },
+    }
+
+    def test_is_causal_and_padded_batch(self):
+        mx.random.seed(7)
+        bidir = Ministral3Embedding(Ministral3EmbeddingArgs(**self._CONFIG))
+        causal = Ministral3Embedding(
+            Ministral3EmbeddingArgs(**{**self._CONFIG, "is_causal": True})
+        )
+        causal.load_weights(tree_flatten(bidir.parameters()))
+
+        def first_token_drift(model):
+            a = model(mx.array([[5, 10, 15, 20]])).last_hidden_state[0, 0]
+            b = model(mx.array([[5, 10, 15, 99]])).last_hidden_state[0, 0]
+            return mx.max(mx.abs(a - b)).item()
+
+        assert first_token_drift(bidir) > 1e-4
+        assert first_token_drift(causal) < 1e-5
+
+        single = bidir(mx.array([[5, 10]])).text_embeds
+        batched = bidir(
+            mx.array([[5, 10, 0, 0], [5, 10, 15, 20]]),
+            attention_mask=mx.array([[1, 1, 0, 0], [1, 1, 1, 1]]),
+        ).text_embeds
+        assert np.allclose(np.array(single[0]), np.array(batched[0]), atol=1e-4)
+
+    def test_quantized_checkpoint_loads_natively(self, tmp_path):
+        model_dir = tmp_path / "Nemotron-3-Embed-1B-8bit"
+        model_dir.mkdir()
+        config = {
+            **self._CONFIG,
+            "quantization": {"group_size": 32, "bits": 8, "mode": "affine"},
+        }
+        (model_dir / "config.json").write_text(json.dumps(config))
+        assert detect_model_type(model_dir) == "embedding"
+
+        model = Ministral3Embedding(Ministral3EmbeddingArgs(**self._CONFIG))
+        nn.quantize(model, group_size=32, bits=8)
+        weights = {
+            k.removeprefix("model."): v for k, v in tree_flatten(model.parameters())
+        }
+        mx.save_safetensors(str(model_dir / "model.safetensors"), weights)
+
+        wrapper = MLXEmbeddingModel(str(model_dir))
+        with patch("transformers.AutoTokenizer.from_pretrained", return_value=None):
+            assert wrapper._load_native() is True
+        ids = mx.array([[1, 2, 3]])
+        assert mx.allclose(
+            wrapper.model(ids).text_embeds, model(ids).text_embeds, atol=1e-5
+        )
 
 
 class TestDeclaredPoolingMode:
