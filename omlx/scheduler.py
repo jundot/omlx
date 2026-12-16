@@ -6123,7 +6123,7 @@ class Scheduler:
                         _kv_decode_headroom(tokens, _MLXKVCache.step) if headroom else 0
                     )
                     bound = getattr(c, "prefill_decode_headroom", None)
-                    if callable(bound):
+                    if headroom and callable(bound):
                         remaining = _insert_max_tokens(request) if request else None
                         extra = bound(extra, remaining)
                     capacity = int(tokens) + extra

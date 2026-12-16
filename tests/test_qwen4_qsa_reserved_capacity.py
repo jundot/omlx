@@ -151,6 +151,27 @@ def test_reserve_restored_index_with_kv():
     assert mx.array_equal(cache.index_keys.reshape(-1), mx.arange((_STEP + 1) * 8)).item()
 
 
+def test_aligned_qsa_prompt_drops_decode_headroom_under_pressure():
+    cache = _kv_cache_after(_STEP)
+    cache.step = 8192
+    tokens = 311296
+    ns = SimpleNamespace(
+        _stream=mx.default_stream(mx.gpu),
+        _memory_hard_limit_bytes=cache.prefill_capacity_bytes(tokens),
+        _prefill_headroom_safety=1.0,
+        _prefill_abort_cap=lambda: 0,
+        _current_usage_bytes=lambda: 0,
+        _last_mlx_cache_memory_bytes=0,
+        _prefill_min_chunk_tokens=32,
+        _admission_transient_bound=lambda n, length: 0,
+    )
+    request = SimpleNamespace(
+        request_id="aligned", sampling_params=SimpleNamespace(max_tokens=512)
+    )
+    assert Scheduler._reserve_prefill_capacity(ns, [cache], tokens, request) == 1
+    assert cache.keys.shape[2] == cache.values.shape[2] == tokens
+
+
 def test_qsa_short_reply_fits_the_final_prompt_step():
     cache = _kv_cache_after(_STEP)
     cache.step = 8192
