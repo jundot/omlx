@@ -48,6 +48,7 @@ try:
     from omlx.patches.ernie5_5.loading import repack as ernie5_5_repack
     from omlx.patches.inkling2 import apply_inkling2_patch
     from omlx.patches.inkling2 import oq_layout as inkling2_layout
+    from omlx.patches.inkling2.dspark import bundled_inkling2_dspark_path
     from omlx.patches.mlx_vlm_minimax_m3_compat import virtual_nvfp4 as minimax_nvfp4
     from omlx.utils.model_loading import _nextn_weight_prefixes_from_config
 
@@ -2075,6 +2076,13 @@ def _plan_mtp_head(
         target_bpw=plan.target_bpw,
         hard_cap_bpw=plan.hard_cap_bpw,
     )
+
+
+def keeps_bundled_draft(source: str | Path, text_only: bool = False) -> bool:
+    """True when the output carries a bundled DSpark draft the runtime can use."""
+    if bundled_inkling2_dspark_path(source) is not None:
+        return True
+    return not text_only and minimax_dspark.bundled_dspark_path(source) is not None
 
 
 def resolve_output_name(
