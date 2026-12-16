@@ -1696,14 +1696,9 @@ def test_trellis_moe_down_launch_can_reread_one_gate_up_output():
     assert mx.array_equal(first, second).item()
 
 
-def test_trellis_gate_up_delta_sums_every_input_split():
-    """A gate/up delta projects the input row over the whole K of a slot.
-
-    ``hidden`` 2048 with ``kr`` 1024 puts two partial-sum threadgroups behind
-    each (row, expert slot), so each has to carry its own slice of the input
-    dot: the slots then match ``ExpertDelta``'s float model over the plain
-    launches.
-    """
+@pytest.mark.parametrize("rank", [2, 512])
+def test_trellis_gate_up_delta_sums_every_input_split(rank):
+    """The gate/up delta includes all 2048 inputs across two decode splits."""
     rng = np.random.default_rng(31)
     hidden, inter = 2048, 256
     weights = {}
@@ -1717,8 +1712,11 @@ def test_trellis_gate_up_delta_sums_every_input_split():
 
     routed = ExpertDelta(
         scale=0.4,
-        a_gu=mx.array(rng.normal(0, 0.05, (2, 2, hidden)), mx.float32),
-        b_gu=mx.array(rng.normal(0, 0.5, (2, 8, inter, 2)), mx.float32),
+        a_gu=mx.array(rng.normal(0, 0.05, (2, rank, hidden)), mx.float32),
+        b_gu=mx.array(
+            rng.normal(0, 0.5 * (2 / rank) ** 0.5, (2, 8, inter, rank)),
+            mx.float32,
+        ),
     )
     set_expert_delta(experts, routed)
     block = experts.kernels(2)
@@ -2815,21 +2813,23 @@ def test_deepseek_v41_oqh_folds_routed_and_shared_deltas(tmp_path, monkeypatch):
         count = experts.gate_up_proj["tq_words"].shape[0]
 
         mx.random.seed(41)
+        rank = 512
         routed = ExpertDelta(
             scale=0.7,
-            a_gu=mx.random.normal((2, 1, hidden)) / hidden**0.5,
-            b_gu=mx.random.normal((2, count, inter, 1)),
-            a_dn=mx.random.normal((count, 1, inter)) / inter**0.5,
-            b_dn=mx.random.normal((hidden, 1)),
+            a_gu=mx.random.normal((2, rank, hidden)) / hidden**0.5,
+            b_gu=mx.random.normal((2, count, inter, rank)) / rank**0.5,
+            a_dn=mx.random.normal((count, rank, inter)) / inter**0.5,
+            b_dn=mx.random.normal((hidden, rank)) / rank**0.5,
         )
         shared = ProjDelta(
             scale=0.9,
-            a=mx.random.normal((2, inter)) / inter**0.5,
-            b=mx.random.normal((hidden, 2)),
+            a=mx.random.normal((rank, inter)) / inter**0.5,
+            b=mx.random.normal((hidden, rank)) / rank**0.5,
         )
         set_expert_delta(ffn, routed)
+        warm = ffn.trellis_block()
+        assert warm is not None
         set_proj_delta(ffn.shared_experts.w2, shared)
-        ffn.release_fused()
 
         errors = {}
 
@@ -2859,6 +2859,13 @@ def test_deepseek_v41_oqh_folds_routed_and_shared_deltas(tmp_path, monkeypatch):
         worker.start()
         worker.join()
         assert not errors, errors.get("error")
+
+        set_proj_delta(ffn.shared_experts.w2, None)
+        x = mx.random.uniform(-1, 1, (1, hidden)).astype(mx.bfloat16)
+        idx, weights = ffn.gate(x, None)
+        assert mx.array_equal(
+            ffn(x, None, routing=(idx, weights)), warm(x, idx, weights)
+        ).item()
     finally:
         built.close()
 
