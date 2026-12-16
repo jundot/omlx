@@ -27484,6 +27484,42 @@
         }
       }
     },
+    "quant.advanced.bundled_dspark.label" : {
+      "comment" : "Row label: the source ships a DSpark draft model that quantization keeps",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bundled DSpark drafter"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内置 DSpark 草稿模型"
+          }
+        }
+      }
+    },
+    "quant.advanced.bundled_dspark.sub" : {
+      "comment" : "Row sublabel: the bundled DSpark draft is always kept",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatically preserved during quantization."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "量化过程中会自动保留。"
+          }
+        }
+      }
+    },
     "quant.advanced.dtype.label" : {
       "comment" : "Segmented row label: precision for tensors not getting quantized",
       "extractionState" : "manual",
