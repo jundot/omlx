@@ -200,7 +200,6 @@ def _storage_summary(
 ) -> tuple[dict, dict]:
     """Sum logical weights and stored bytes by storage format and component.
 
-    Reads every shard in *model_path*, or only *shards* when given.
     Only safetensors headers are read, so this stays cheap for any model size.
     """
     tensors = {}
@@ -257,8 +256,6 @@ def _generate_model_card(
     """Generate a HuggingFace model card with the oQ bit distribution."""
     from omlx._version import __version__
 
-    # MiniMax M3.1 keeps its DSpark draft in a subfolder; Inkling 2 keeps it
-    # beside the model as mtp.safetensors.
     draft = bundled_dspark_path(model_path)
     root_draft = bundled_inkling2_dspark_path(model_path)
     shards = None

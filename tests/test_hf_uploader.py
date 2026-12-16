@@ -208,7 +208,6 @@ class TestGenerateModelCard:
             str(tmp_path / "model.safetensors"),
             {"model.llm.embed.weight": mx.ones((1000, 1000), mx.bfloat16)},
         )
-        # Inkling 2 keeps its draft beside the model, without an mtp. prefix.
         mx.save_safetensors(
             str(tmp_path / "mtp.safetensors"),
             {"fuse_weight": mx.ones((1000, 1000), dtype=mx.float32)},
