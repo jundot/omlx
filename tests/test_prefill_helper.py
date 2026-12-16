@@ -655,7 +655,7 @@ def test_job_uses_fewer_layers_than_the_helper_holds():
 
 
 # ---------------------------------------------------------------------------
-# Launcher: the file probe runs on the helper with stdlib Python only.
+# Launcher: the file probe runs on the helper with its oMLX Python.
 # ---------------------------------------------------------------------------
 
 
@@ -704,6 +704,26 @@ def test_probe_finds_an_existing_copy_or_lists_missing_files(tmp_path):
     assert result["copy"] == str(tmp_path / ".omlx/prefill-helper/models/Model-oQ3e")
     assert sorted(result["missing"]) == sorted(files)
     assert result["free"] > 0
+
+
+def test_probe_finds_a_complete_copy_whatever_the_folder_is_named(tmp_path):
+    snapshot = (
+        tmp_path / ".cache" / "huggingface" / "hub"
+        / "models--Jundot--Model-oQ3e" / "snapshots" / "a673593"
+    )
+    snapshot.mkdir(parents=True)
+    (snapshot / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    mx.save_safetensors(
+        str(snapshot / "model-00001.safetensors"),
+        {"w": mx.ones((2, 2))},
+        metadata={"format": "mlx"},
+    )
+    files = {path.name: path.stat().st_size for path in snapshot.iterdir()}
+    (tmp_path / ".omlx").mkdir()
+    (tmp_path / ".omlx" / "settings.json").write_text(json.dumps({"model": {}}))
+    # The host may hold the same files in a folder with another name.
+    found = launcher.locate_files(_REMOTE, "Model-oQ3e", files, runner=_remote(tmp_path))
+    assert found["found"] == str(snapshot)
 
 
 def test_other_copies_are_listed_and_deleted_but_never_the_running_one(tmp_path):

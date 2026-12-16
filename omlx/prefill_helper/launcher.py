@@ -274,21 +274,15 @@ def required_files(
     return {name: (root / name).stat().st_size for name in dict.fromkeys(names)}
 
 
-# Runs on the helper with its oMLX Python and -P (no cwd on sys.path): finds a complete copy of the
-# model in its model folders, else reports what the copy folder still lacks
-# and the other copies there (the running helper's is never offered).
+# Runs on the helper with its oMLX Python and -P (no cwd on sys.path): finds a complete copy among
+# the models its oMLX discovers, the HF Hub cache among them, else reports what the copy folder
+# still lacks and the other copies there (the running helper's is never offered).
 _PROBE = r"""
 import json, os, shutil, sys
+from omlx.model_discovery import discover_models_from_dirs
+from omlx.settings import GlobalSettings
 req = json.loads(sys.argv[1])
 home = os.path.expanduser("~")
-dirs = []
-try:
-    with open(os.path.join(home, ".omlx", "settings.json")) as f:
-        model = json.load(f).get("model") or {}
-    dirs = list(model.get("model_dirs") or []) or [model.get("model_dir")]
-except Exception:
-    pass
-dirs = [os.path.expanduser(d) for d in dirs if d] or [os.path.join(home, ".omlx", "models")]
 def complete(root):
     for name, size in req["files"].items():
         path = os.path.join(root, name)
@@ -296,15 +290,13 @@ def complete(root):
             return False
     return True
 found = None
-for top in dirs:
-    for root, subdirs, _ in os.walk(top):
-        if root[len(top):].count(os.sep) >= 3:
-            subdirs[:] = []
-        if os.path.basename(root) == req["name"] and complete(root):
-            found = root
+if req["files"]:
+    for entry in discover_models_from_dirs(
+        GlobalSettings.load().get_effective_model_dirs()
+    ).values():
+        if complete(entry.model_path):
+            found = entry.model_path
             break
-    if found:
-        break
 root = os.path.expanduser(req["copy_dir"])
 copy = os.path.join(root, req["name"])
 missing = [n for n, s in req["files"].items()
