@@ -686,10 +686,11 @@ def _quoted_tool_call_stretch(text: str, pos: int) -> tuple[int | None, int]:
                 return None, pos
         if tag == "<tool_call>":
             head = text[pos + len(tag) : pos + len(tag) + 64].lstrip()
-            if not head and len(text) < pos + len(tag) + 64:
-                return None, pos
             if head.startswith(("<", "{", "[", "function_calls>", "function=")):
                 return pos, pos
+            partial = "function_calls>".startswith(head) or "function=".startswith(head)
+            if partial and len(text) < pos + len(tag) + 64:
+                return None, pos
         if tag == "</tool_call>":
             after = _skip_ws(text, pos + len(tag))
             if after == len(text):
@@ -2516,6 +2517,8 @@ def _invokes_as_functions(body: str, names: set[str]) -> list[str] | None:
             value = body[parameter.end() : end]
             if end < 0 or "<parameter" in value or "<invoke" in value:
                 return None
+            if parameter[1]:
+                value = f"\n{value}\n"
             key = parameter[1] or parameter[2]
             parts.append(f"<parameter={key}>{value}</parameter>")
             pos = _skip_ws(body, end + len(_XML_PARAMETER_CLOSE))
@@ -2530,31 +2533,31 @@ def _invokes_as_functions(body: str, names: set[str]) -> list[str] | None:
     return functions
 
 
-_FENCE_LINE_RE = re.compile(
-    r"^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?(`{3,}|~{3,})(.*)$", re.MULTILINE
-)
-
-
 def _in_code_example(text: str, index: int) -> bool:
     before = text[:index]
     line = before[before.rfind("\n") + 1 :]
-    fence = ""
-    for marks, info in _FENCE_LINE_RE.findall(before):
-        if not fence:
-            fence = marks
-        elif marks.startswith(fence) and not info.strip():
-            fence = ""
-    return bool(fence) or (not line.strip() and len(line.expandtabs(4)) >= 4)
+    indented = not line.strip() and len(line.expandtabs(4)) >= 4
+    return indented or "```" in before or "~~~" in before
 
 
 def _valid_recovered_call(function: str, tokenizer: object, tools: list) -> bool:
     opens = function.count(_XML_PARAMETER_OPEN)
     if "tool_call>" in function or opens != function.count(_XML_PARAMETER_CLOSE):
         return False
-    _, calls, errors = parse_qwen_tool_calls(
-        "<tool_call>" + function, tokenizer, tools, "stop"
-    )
-    return len(calls or []) == 1 and not errors
+    _, calls = parse_tool_calls(f"<tool_call>{function}</tool_call>", tokenizer, tools)
+    schemas = {
+        t["function"]["name"]: t["function"].get("parameters", {})
+        for t in tools
+        if isinstance(t, dict) and "function" in t
+    }
+    call = calls[0].function if len(calls or []) == 1 else None
+    if call is None or call.name not in schemas:
+        return False
+    try:
+        validate(json.loads(call.arguments), schemas[call.name])
+    except (SchemaError, ValidationError, ValueError, RecursionError):
+        return False
+    return True
 
 
 def _repair_trailing_qwen_call(
@@ -2587,7 +2590,7 @@ def _repair_trailing_qwen_call(
     elif text.startswith("function_calls>", body):
         functions = _invokes_as_functions(text[body:end], _extract_tool_names(tools))
     if functions and all(_valid_recovered_call(f, tokenizer, tools) for f in functions):
-        return text[:start] + "".join("<tool_call>" + f for f in functions)
+        return text[:start] + "".join(f"<tool_call>{f}</tool_call>" for f in functions)
     return text
 
 
@@ -2695,11 +2698,7 @@ def parse_qwen_tool_calls(
                     break
                 try:
                     schema = schemas[call.function.name]
-                    properties = {
-                        name: spec
-                        for name, spec in schema.get("properties", {}).items()
-                        if isinstance(spec, dict)
-                    }
+                    properties = schema.get("properties", {})
                     for key, value in _iter_xml_parameters(text[function_start:end]):
                         if properties.get(key, {}).get("type") in ("object", "array"):
                             json.loads(value)

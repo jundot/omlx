@@ -5094,7 +5094,16 @@ async def test_withheld_prose_after_literal_marker_is_delivered(api, chunk_size)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
 @pytest.mark.parametrize("chunk_size", [1, 4096])
-@pytest.mark.parametrize("call", ["", _RECOVERY_CALL], ids=["prose_only", "then_call"])
+@pytest.mark.parametrize(
+    "call",
+    [
+        "",
+        _RECOVERY_CALL,
+        '<tool_call>function_calls><invoke name="write"><parameter name="content">'
+        "hello</parameter></invoke></function_calls></tool_call>",
+    ],
+    ids=["prose_only", "then_call", "then_drifted_call"],
+)
 @pytest.mark.parametrize(
     "prose",
     [

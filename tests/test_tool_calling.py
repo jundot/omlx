@@ -6146,9 +6146,9 @@ def test_qwen_missing_outer_close_does_not_merge_next_call():
 
 def _extract_drifted_add(text):
     integer = {"type": "integer"}
-    schema = {"type": "object", "properties": {"a": integer, "b": integer}}
+    properties = {"a": integer, "b": integer, "note": {"type": "string"}}
+    schema = {"type": "object", "properties": properties, "required": ["a", "b"]}
     tools = [{"type": "function", "function": {"name": "add", "parameters": schema}}]
-    schema["required"] = ["a", "b"]
     tokenizer = _qwen_parser_tokenizer("mlx_vlm.tools.parsers.qwen3_coder")
     return extract_tool_calls_with_thinking(
         "", text, tokenizer, tools, finish_reason="stop"
@@ -6159,13 +6159,15 @@ def _extract_drifted_add(text):
     "body",
     [
         "function=add>\n<parameter=a>\n17\n</parameter>\n<parameter=b>\n25\n"
-        "</parameter>\n</function>\n</tool_call>",
-        "\n<function=add\n</parameter>\n<parameter=a>\n17\n</parameter>\n"
-        "<parameter=b>\n25\n</parameter>\n</function>\n</tool_call>",
+        "</parameter>\n<parameter=note>\n    x\n</parameter>\n</function>",
+        "\n<function=add\n</parameter>\n<parameter=a>\n17\n</parameter>\n<parameter=b>"
+        "\n25\n</parameter>\n<parameter=note>\n    x\n</parameter>\n</function>"
+        "\n</tool_call>",
         'function_calls>\n<invoke name="add">\n<parameter name="a">17</parameter>\n'
-        '<parameter name="b">25</parameter>\n</invoke>\n</function_calls>',
+        '<parameter name="b">25</parameter>\n<parameter name="note">    x</parameter>'
+        "\n</invoke>\n</function_calls>",
         "function_calls>\n<add>\n<parameter=a>\n17</parameter>\n<parameter=b>\n25\n"
-        "</parameter>\n</function_calls>",
+        "</parameter>\n<parameter=note>\n    x\n</parameter>\n</function_calls>",
     ],
     ids=["lost_open_bracket", "lost_header_close", "invoke", "tool_tag"],
 )
@@ -6175,7 +6177,7 @@ def test_qwen_drifted_call_body_is_recovered(body):
         (c.function.name, json.loads(c.function.arguments))
         for c in extraction.tool_calls
     ]
-    assert decoded == [("add", {"a": 17, "b": 25})]
+    assert decoded == [("add", {"a": 17, "b": 25, "note": "    x"})]
     assert extraction.parse_errors == ()
 
 
@@ -6186,10 +6188,10 @@ def test_qwen_drifted_call_body_is_recovered(body):
         "</parameter></invoke></function_calls></tool_call>",
         '<tool_call>function_calls><invoke name="add"><parameter name="a">17'
         '<parameter name="b">25</parameter></invoke></function_calls></tool_call>',
-        '- ```xml\n  <tool_call>function_calls><invoke name="add"><parameter name="a">'
-        '17</parameter><parameter name="b">25</parameter></invoke></function_calls>',
+        '```markdown\n- ```\n  <tool_call>function_calls><invoke name="add"><parameter '
+        'name="a">17</parameter><parameter name="b">25</parameter></invoke>',
     ],
-    ids=["missing_required", "merged_arguments", "open_list_fence"],
+    ids=["missing_required", "merged_arguments", "nested_fence"],
 )
 def test_qwen_drifted_call_is_not_recovered(text):
     extraction = _extract_drifted_add(text)
