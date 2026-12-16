@@ -651,12 +651,29 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
     def _reserved_capacity(self, tokens: int) -> int:
         return -(-int(tokens) // self.step) * self.step
 
+    def _restored_index_growth(self) -> int:
+        """Extra columns needed by the first append after prefix restore."""
+        if self._index_capacity_managed or self._index_keys is None:
+            return 0
+        current = int(self._index_keys.shape[1])
+        target = self._index_reserved_tokens
+        if not current or target <= current:
+            return 0
+        return self._next_capacity(current, target, self.index_step) - current
+
     def prefill_capacity_bytes(self, tokens: int) -> int:
         """Bytes ``reserve_prefill_capacity(tokens)`` would add."""
         if self.keys is None:
             return 0
         added = self._reserved_capacity(tokens) - self.keys.shape[2]
-        return added * self._kv_bytes_per_token() if added > 0 else 0
+        if added <= 0:
+            return 0
+        size = added * self._kv_bytes_per_token()
+        growth = self._restored_index_growth()
+        if growth:
+            raw = self._index_keys.nbytes + self._index_position_ids.nbytes
+            size += growth * (raw // self._index_keys.shape[1])
+        return size
 
     def prefill_spare_bytes(self) -> int:
         """Bytes of K/V capacity beyond the tokens written so far."""
@@ -680,7 +697,15 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
             new[..., : self.offset, :] = old[..., : self.offset, :]
             setattr(self, name, new)
         self.geometric_growth = False
-        return [self.keys, self.values]
+        arrays = [self.keys, self.values]
+        if self._restored_index_growth():
+            # Settle restored indexes alongside each layer's K/V. Otherwise
+            # the first prefill holds every old index until the forward ends.
+            self._ensure_indexer_capacity(
+                self._index_keys, self._index_position_ids, self._index_reserved_tokens
+            )
+            arrays.extend([self._index_keys, self._index_position_ids])
+        return arrays
 
     def to_quantized(self, group_size: int = 64, bits: int = 4):
         base = super().to_quantized(group_size=group_size, bits=bits)

@@ -133,6 +133,24 @@ def _reserve_kv(cache, tokens: int) -> None:
     assert Scheduler._reserve_prefill_capacity(ns, [cache], tokens) == 1
 
 
+def test_reserve_restored_index_with_kv():
+    cache = _kv_cache_after(_STEP)
+    cache.index_step = _STEP
+    _append(cache, 0, _STEP)
+    cache.state = cache.state
+    cache.reserve_index_capacity(_STEP + 1)
+    before = cache.nbytes
+    added = cache.prefill_capacity_bytes(_STEP + 1)
+    mx.eval(cache.reserve_prefill_capacity(_STEP + 1))
+
+    assert _capacity(cache) == 2 * _STEP
+    assert cache.nbytes - before == added
+    assert cache.prefill_capacity_bytes(_STEP + 1) == 0
+    _append(cache, _STEP, _STEP + 1)
+    assert mx.array_equal(cache.index_position_ids[0], mx.arange(_STEP + 1)).item()
+    assert mx.array_equal(cache.index_keys.reshape(-1), mx.arange((_STEP + 1) * 8)).item()
+
+
 def test_qsa_short_reply_fits_the_final_prompt_step():
     cache = _kv_cache_after(_STEP)
     cache.step = 8192
