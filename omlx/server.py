@@ -218,6 +218,7 @@ from .api.utils import (
     find_lone_surrogate,
     has_nonleading_system_message,
     merge_reasoning_effort_chat_template_kwargs,
+    resolve_reasoning_effort,
     prepare_system_messages_for_template,
     cache_reasoning_output,
     uses_native_reasoning_content,
@@ -5033,15 +5034,39 @@ async def create_completion(
         raise
 
 
+def _reasoning_supported_levels(resolved_model: str | None) -> list[str] | None:
+    """Return the model's supported chat reasoning effort levels, or None.
+
+    Used to gate ``resolve_reasoning_effort``: a caller effort that the model
+    does not support falls back to the model setting, then to ``None``.
+    """
+    if not resolved_model:
+        return None
+    entry = get_engine_pool().get_entry(resolved_model)
+    if entry is None:
+        return None
+    model_info = {
+        "config_model_type": getattr(entry, "config_model_type", None),
+        "thinking_default": getattr(entry, "thinking_default", None),
+        "reasoning_efforts": getattr(entry, "reasoning_efforts", None),
+    }
+    return reasoning_levels(model_info)
+
+
 def _merge_chat_template_kwargs(
-    request: ChatCompletionRequest, ms
+    request: ChatCompletionRequest, ms, supported_levels: list[str] | None = None
 ) -> tuple[dict, int | None]:
     """Return the merged chat template kwargs and the thinking budget."""
+    resolved_effort = resolve_reasoning_effort(
+        request.reasoning_effort,
+        ms.reasoning_effort if ms else None,
+        supported_levels,
+    )
     merged_ct_kwargs = merge_chat_template_request_kwargs(
         ms,
         merge_reasoning_effort_chat_template_kwargs(
             request.chat_template_kwargs,
-            request.reasoning_effort,
+            resolved_effort,
         ),
     )
 
@@ -5057,6 +5082,43 @@ def _merge_chat_template_kwargs(
         and "enable_thinking" not in merged_ct_kwargs
     ):
         merged_ct_kwargs["enable_thinking"] = True
+
+    def _low_or_none(v):
+        return v.strip().lower() if isinstance(v, str) else None
+
+    _req_low = _low_or_none(request.reasoning_effort)
+    _mset_low = _low_or_none(ms.reasoning_effort if ms else None)
+    _res_low = _low_or_none(resolved_effort)
+    if _req_low is not None and _res_low == _req_low:
+        _src = "call"
+    elif _mset_low is not None and _res_low == _mset_low:
+        _src = "setting"
+    elif resolved_effort is None:
+        _src = "default"
+    else:
+        _src = "degraded->on"
+    _effective_thinking = merged_ct_kwargs.get("enable_thinking")
+    _thinking = (
+        "on"
+        if _effective_thinking is True
+        else ("off" if _effective_thinking is False else "default")
+    )
+    # Per-request [reasoning] log at INFO (landed in server.log).
+    # setting = model_settings.json, call = the client request; reports the
+    # resolved value, its source, and the final thinking switch.
+    _req_ct = getattr(request, "chat_template_kwargs", None) or {}
+    logger.info(
+        "[reasoning] model=%s | setting[effort=%r,think=%r] call[effort=%r,think=%r] supported=%r => resolved=%r src=%s thinking=%s",
+        getattr(request, "model", None),
+        ms.reasoning_effort if ms else None,
+        getattr(ms, "enable_thinking", None) if ms else None,
+        request.reasoning_effort,
+        _req_ct.get("enable_thinking"),
+        supported_levels,
+        resolved_effort,
+        _src,
+        _thinking,
+    )
     return merged_ct_kwargs, thinking_budget
 
 
@@ -5281,7 +5343,9 @@ async def create_chat_completion(
             max_tool_result_tokens = ms.max_tool_result_tokens
             reasoning_parser = ms.reasoning_parser
             settings_guided_grammar = _settings_guided_grammar(ms)
-        merged_ct_kwargs, thinking_budget = _merge_chat_template_kwargs(request, ms)
+        merged_ct_kwargs, thinking_budget = _merge_chat_template_kwargs(
+            request, ms, _reasoning_supported_levels(resolved_model)
+        )
 
         chat_messages = _extract_chat_messages(
             request, engine, resolved_model, max_tool_result_tokens
@@ -8745,7 +8809,9 @@ async def _tokenize_chat_messages(
     )
     ms = get_model_settings_for_request(chat_request.model)
     max_tool_result_tokens = ms.max_tool_result_tokens if ms else None
-    merged_ct_kwargs, _ = _merge_chat_template_kwargs(chat_request, ms)
+    merged_ct_kwargs, _ = _merge_chat_template_kwargs(
+        chat_request, ms, _reasoning_supported_levels(resolved_model)
+    )
     chat_messages = _extract_chat_messages(
         chat_request, engine, resolved_model, max_tool_result_tokens
     )
