@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-// Run with: node --test apps/omlx-web/tests/markdown_math.test.cjs
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
@@ -7,7 +6,6 @@ const path = require('node:path');
 const {Marked} = require(path.join(__dirname, '..', 'omlx_web', 'static/js/marked.umd.js'));
 const math = require(path.join(__dirname, '..', 'omlx_web', 'static/js/markdown_math.js'));
 
-// Same options as the chat page.
 const render = src => new Marked({breaks: true, gfm: true}, math).parse(src);
 
 test('a multi-line display block keeps its backslashes and gets no <br>', () => {
@@ -30,5 +28,10 @@ test('markdown outside math is unchanged', () => {
     assert.equal(
         render('Price \\$5, code `$x\\,y$`, *em* and $a_1$'),
         '<p>Price $5, code <code>$x\\,y$</code>, <em>em</em> and $a_1$</p>\n',
+    );
+    assert.equal(render('From $10 to **$20** a month'), '<p>From $10 to <strong>$20</strong> a month</p>\n');
+    assert.equal(
+        render('$$a$$ is short.\n\n## Next\n\n$$\nb\n$$'),
+        '<p>$$a$$ is short.</p>\n<h2>Next</h2>\n<p>$$\nb\n$$</p>\n',
     );
 });
