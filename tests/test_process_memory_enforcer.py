@@ -18,6 +18,7 @@ from omlx.cache.paged_ssd_cache import SharedHotCacheBudget
 from omlx.decode_activity import get_decode_activity
 from omlx.engine.embedding import EmbeddingEngine
 from omlx.engine.tts import TTSEngine
+from omlx.engine_core import EngineCore
 from omlx.process_memory_enforcer import ProcessMemoryEnforcer, tier_reserve_bytes
 from omlx.scheduler import SchedulerConfig
 
@@ -1729,6 +1730,38 @@ class TestSingleModelMemoryPressure:
         assert len(calls) == requeue_calls
         assert engine.abort_all_requests.await_count == aborts
         enforcer._engine_pool._unload_engine.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "admitting,error_code", [(False, None), (True, "prefill_memory_aborted")]
+    )
+    async def test_hard_pressure_keeps_requests_that_are_all_still_queued(
+        self, enforcer, mock_model, mock_tokenizer, admitting, error_code
+    ):
+        with patch("omlx.engine_core.get_registry") as registry:
+            registry.return_value.acquire.return_value = True
+            core = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+            try:
+                ids = [await core.add_request(prompt=p) for p in ("a", "b", "c")]
+                if admitting:
+                    core.scheduler.waiting.popleft()
+                engine = MagicMock()
+                engine.scheduler = core.scheduler
+                engine.abort_all_requests = core.abort_all_requests
+                engine.has_active_requests.return_value = False
+                entry = _make_entry("big-model", engine=engine)
+                entry.in_use = 1
+                enforcer._engine_pool._entries = {"big-model": entry}
+                enforcer._engine_pool._find_lru_victim.return_value = None
+
+                with patch("omlx.process_memory_enforcer.mx") as mock_mx:
+                    mock_mx.get_active_memory.side_effect = _cycling([11 * 1024**3])
+                    await enforcer._check_and_enforce()
+
+                outputs = [core._output_collectors[rid].get_nowait() for rid in ids]
+                assert [out and out.error_code for out in outputs] == [error_code] * 3
+            finally:
+                core.close()
 
     @pytest.mark.asyncio
     async def test_single_busy_model_pending_unload_at_emergency_pressure(

@@ -133,10 +133,11 @@ def load(path, *, trust_remote_code=False, processor=True, lazy=False):
     oq_build = raw_config.get("quantization")
     if oq_build is None and not is_ernie5_5_release_config(raw_config):
         raise ValueError(f"oMLX serves ERNIE 5.5 Flash Preview from {_RELEASES}")
-    if processor and not trust_remote_code:
-        raise ValueError(
-            "ERNIE 5.5 renders chats with tokenizer code shipped in the model "
-            "repository. Enable Trust Remote Code for this model to load it."
+    tokenizer = None
+    if processor:
+        # transformers: AutoTokenizer reads config.json and has no ernie5_5_moe config.
+        tokenizer = AutoTokenizer.from_pretrained(
+            path, trust_remote_code=trust_remote_code, config=PreTrainedConfig()
         )
     config = ModelConfig.from_dict(raw_config)
     model = Model(config)
@@ -145,7 +146,7 @@ def load(path, *, trust_remote_code=False, processor=True, lazy=False):
         model.language_model.dspark = DSpark(config)
     if oq_build is not None:
         _load_oq_build(model, path, oq_build, draft, lazy)
-        return _finish(model, path, processor, lazy=lazy)
+        return _finish(model, tokenizer, lazy=lazy)
     weight_map = json.loads((path / "model.safetensors.index.json").read_text())[
         "weight_map"
     ]
@@ -172,7 +173,7 @@ def load(path, *, trust_remote_code=False, processor=True, lazy=False):
     specs = _quantization(weights)
     nn.quantize(language_model, class_predicate=lambda name, _: specs.get(name, False))
     language_model.load_weights(list(weights.items()), strict=True)
-    return _finish(model, path, processor)
+    return _finish(model, tokenizer)
 
 
 def draft_head_bytes(path):
@@ -183,7 +184,7 @@ def draft_head_bytes(path):
     return values // 2 + values // _MX_GROUP
 
 
-def _finish(model, path, processor, *, lazy=False):
+def _finish(model, tokenizer, *, lazy=False):
     language_model = model.language_model
     if "dspark" in language_model:
         language_model.dspark.head = nn.QuantizedLinear.from_linear(
@@ -194,10 +195,6 @@ def _finish(model, path, processor, *, lazy=False):
     model.eval()
     language_model.configure_mtp(True, get_mtp_depth())
     language_model._omlx_mtp_depth_fixed = is_mtp_depth_fixed()
-    if not processor:
+    if tokenizer is None:
         return model, None
-    # transformers: AutoTokenizer reads config.json and has no ernie5_5_moe config.
-    tokenizer = AutoTokenizer.from_pretrained(
-        path, trust_remote_code=True, config=PreTrainedConfig()
-    )
     return model, Processor(tokenizer)

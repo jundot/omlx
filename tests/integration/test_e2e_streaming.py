@@ -5093,6 +5093,37 @@ async def test_withheld_prose_after_literal_marker_is_delivered(api, chunk_size)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
+@pytest.mark.parametrize("chunk_size", [1, 4096])
+@pytest.mark.parametrize(
+    "call",
+    [
+        "",
+        _RECOVERY_CALL,
+        '<tool_call>function_calls><invoke name="write"><parameter name="content">'
+        "hello</parameter></invoke></function_calls></tool_call>",
+    ],
+    ids=["prose_only", "then_call", "then_drifted_call"],
+)
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "It starts with `<function=...` and `<function=NAME>` names the tool. ",
+        "Wrap it in `<tool_call>` with `<function=NAME>` inside. ",
+        "Use <tool_call> to start. After <tool_call> write the function name. ",
+        "Calls open with <tool_call> and close with </tool_call> tags. ",
+    ],
+    ids=["function_tag", "tool_call_tag", "tool_call_tag_twice", "tag_pair"],
+)
+async def test_quoted_tag_stays_prose(api, chunk_size, call, prose):
+    events = await _recovery_stream(prose + call, api, chunk_size=chunk_size)
+
+    assert _recovery_error_codes(events, api) == []
+    assert _recovery_text(events, api) == prose
+    assert [c["name"] for c in _recovery_calls(events, api)] == ["write"] * bool(call)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
 @pytest.mark.parametrize(
     "qwen_parser", [True, False], ids=["qwen3_coder", "no_qwen_parser"]
 )
@@ -5163,7 +5194,7 @@ async def test_recoverable_quoted_marker_without_qwen_parser():
         ("<tool_call>", ""),
         (
             "The tag <tool_call> is it. Now calling: " + _RECOVERY_TRUNCATED_JSON,
-            "The tag ",
+            "The tag <tool_call> is it. Now calling: ",
         ),
         (_RECOVERY_MALFORMED_CLOSED + " The tag <tool_call> is it. END", " The tag "),
         ('Saving now. <tool_call>write(content="hel', "Saving now. "),

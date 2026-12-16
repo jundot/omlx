@@ -30,8 +30,9 @@ from omlx.engine.vlm import (
     _strip_vision_config_if_orphaned,
 )
 from omlx.exceptions import InvalidRequestError
+from omlx.lora_adapters import LoRALinear
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
-from omlx.patches import qwen35_yarn
+from omlx.patches import qwen35_yarn, row_exact_qmv
 from omlx.patches.ernie5_5.processing import TokenizedPrompt
 from omlx.patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
@@ -3125,3 +3126,32 @@ def test_ple_depthwise_conv_validation_mismatch_disables_kernel(_depthwise_conv_
     assert mx.array_equal(out, conv(x)).item()
     assert language._DEPTHWISE_CONV_STATE["enabled"] is False
     assert language._DEPTHWISE_CONV_STATE["validated"] is False
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("rows", [1, 2, 3])
+def test_fused_output_keeps_the_tiled_launch_with_a_lora_o_proj(monkeypatch, rows):
+    mx.random.seed(rows)
+    base = nn.QuantizedLinear(2560, 512, bias=False, group_size=64, bits=4)
+    weight = (mx.random.normal((512, 2560)) * 0.05).astype(mx.bfloat16)
+    base.weight, base.scales, base.biases = mx.quantize(weight, group_size=64, bits=4)
+    a = (mx.random.normal((8, 2560)) * 0.05).astype(mx.bfloat16)
+    b = (mx.random.normal((8, 512)) * 0.05).astype(mx.bfloat16)
+    o_proj = LoRALinear(base, a, b)
+    launches = []
+    tiled = row_exact_qmv.quantized_linears_tiled
+
+    def counted_tiled(linears, *args):
+        out = tiled(linears, *args)
+        launches.append((linears, out is not None))
+        return out
+
+    monkeypatch.setattr(row_exact_qmv, "quantized_linears_tiled", counted_tiled)
+    x = (mx.random.normal((1, rows, 2560)) * 0.5).astype(mx.bfloat16)
+    got = qwen4_language.Qwen4ExpAttention._fused_output(
+        SimpleNamespace(o_proj=o_proj), x, rows
+    )
+    assert launches == [((base,), True)]
+    for t in range(rows):
+        want = o_proj(x[:, t : t + 1])[:, 0]
+        assert mx.array_equal(got[:, t].view(mx.uint16), want.view(mx.uint16)).item()

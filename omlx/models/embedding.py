@@ -444,6 +444,8 @@ class MLXEmbeddingModel:
             "BertModel": "xlm_roberta",
             "BertForMaskedLM": "xlm_roberta",
             "Qwen2ForCausalLM": "qwen2_embedding",
+            "Ministral3Model": "ministral3_embedding",
+            "Ministral3BidirectionalModel": "ministral3_embedding",
         }
         module_name = native_arch_modules.get(arch)
         if module_name is None:
@@ -479,6 +481,16 @@ class MLXEmbeddingModel:
                 weights.update(mx.load(str(wf)))
 
             weights = model_instance.sanitize(weights)
+            quantization = config_dict.get("quantization")
+            if isinstance(quantization, dict):
+                nn.quantize(
+                    model_instance,
+                    group_size=int(quantization.get("group_size", 64)),
+                    bits=int(quantization.get("bits", 4)),
+                    mode=str(quantization.get("mode", "affine")),
+                    class_predicate=lambda p, m: hasattr(m, "to_quantized")
+                    and f"{p}.scales" in weights,
+                )
             self._validate_native_weights(model_instance, weights)
             model_instance.load_weights(list(weights.items()), strict=False)
             mx.eval(model_instance.parameters())

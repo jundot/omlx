@@ -1,6 +1,180 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "settings.ane.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE Acceleration"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE 가속"
+          }
+        }
+      }
+    },
+    "settings.ane.hint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use the Apple Neural Engine to process long prompts."
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "긴 입력을 처리할 때 Apple Neural Engine을 함께 사용합니다."
+          }
+        }
+      }
+    },
+    "settings.ane.advanced" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Advanced"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "고급 설정"
+          }
+        }
+      }
+    },
+    "settings.ane.tune_hint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tune compares settings on this Mac and automatically applies the fastest one."
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "튜닝을 마치면 이 Mac에서 가장 빠른 설정을 자동으로 적용합니다."
+          }
+        }
+      }
+    },
+    "settings.ane.tune" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tune"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "튜닝"
+          }
+        }
+      }
+    },
+    "settings.ane.gain" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Prompt throughput increased by %lld%% over GPU only."
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPU 단독 사용보다 입력 처리량이 %lld%% 늘었습니다."
+          }
+        }
+      }
+    },
+    "settings.ane.gpu" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPU only was the best choice. ANE acceleration is off."
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GPU 단독 사용이 가장 적합해 ANE 가속을 껐습니다."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.causal_pipeline.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "두 구간 함께 처리"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.causal_pipeline.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "두 ANE와 GDN을 사용합니다. CPU 분담과 다운 투영 결합은 꺼집니다."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.attn_q_gate.label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "어텐션 Q 게이트를 ANE에서 처리"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.attn_q_gate.sub" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "어텐션 게이트 계산을 ANE에 맡깁니다."
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.tuner.allow_causal_pipeline" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "두 구간 동시 처리 시험"
+          }
+        }
+      }
+    },
     "integrations.websearch.section_label" : {
       "comment" : "Web search settings",
       "extractionState" : "manual",
@@ -1875,6 +2049,7 @@
       "comment" : "Button that re-runs the ANE split tuner",
       "extractionState" : "manual",
       "localizations" : {
+        "ko" : {"stringUnit" : {"state" : "translated", "value" : "다시 튜닝"}},
         "de" : {
           "stringUnit" : {
             "state" : "translated",
@@ -15075,6 +15250,12 @@
             "value" : "Applications"
           }
         },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Applicazioni"
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -15105,6 +15286,12 @@
             "value" : "Model and launcher command for each tool that talks to oMLX."
           }
         },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modello e comando di avvio per ogni strumento che comunica con oMLX."
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -15130,6 +15317,12 @@
           }
         },
         "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Claude Code"
+          }
+        },
+        "it" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "Claude Code"
@@ -15165,6 +15358,12 @@
             "value" : "Pick a tool to see its launcher command."
           }
         },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scegli uno strumento per vederne il comando di avvio."
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -15193,6 +15392,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Default model"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modello predefinito"
           }
         },
         "zh-Hans" : {
@@ -15792,7 +15997,7 @@
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "A parità di memoria, int8 contiene circa il doppio del contesto di bf16."
+            "value" : "A parità di memoria, int8 contiene circa il doppio del contesto di bf16. nvfp4 ne contiene circa 1,7 volte rispetto a int8, ma solo su Qwen4-35B-A3B, addestrato con quel formato KV; gli altri modelli Splash restano su int8. Richiede Splash 1.8.0 o successivo."
           }
         },
         "zh-Hans" : {
@@ -16586,6 +16791,12 @@
             "state" : "translated",
             "value" : "Download"
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scarica"
+          }
         }
       }
     },
@@ -16603,6 +16814,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Enable Transformers Engine"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Attiva il motore Transformers"
           }
         }
       }
@@ -16622,6 +16839,12 @@
             "state" : "translated",
             "value" : "Download the PyTorch runtime first."
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scarica prima il runtime PyTorch."
+          }
         }
       }
     },
@@ -16639,6 +16862,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "PyTorch loads when the server starts."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch viene caricato all'avvio del server."
           }
         }
       }
@@ -16658,6 +16887,12 @@
             "state" : "translated",
             "value" : "Latest Transformers"
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ultima versione di Transformers"
+          }
         }
       }
     },
@@ -16675,6 +16910,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Bundled %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Inclusa %@"
           }
         }
       }
@@ -16694,6 +16935,12 @@
             "state" : "translated",
             "value" : "Checking that oMLX starts with it…"
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verifica che oMLX si avvii con questa versione…"
+          }
         }
       }
     },
@@ -16711,6 +16958,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Download Latest"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scarica l'ultima versione"
           }
         }
       }
@@ -16730,6 +16983,12 @@
             "state" : "translated",
             "value" : "downloaded %@"
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "scaricata %@"
+          }
         }
       }
     },
@@ -16747,6 +17006,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Use Latest Transformers"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usa l'ultima versione di Transformers"
           }
         }
       }
@@ -16766,6 +17031,12 @@
             "state" : "translated",
             "value" : "The server is using it. Turn it off and restart the server to remove it."
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il server la sta usando. Disattivala e riavvia il server per rimuoverla."
+          }
         }
       }
     },
@@ -16783,6 +17054,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Download a newer transformers first."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scarica prima una versione più recente di transformers."
           }
         }
       }
@@ -16802,6 +17079,12 @@
             "state" : "translated",
             "value" : "with %@"
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "con %@"
+          }
         }
       }
     },
@@ -16819,6 +17102,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "latest on PyPI %@"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ultima su PyPI %@"
           }
         }
       }
@@ -16838,6 +17127,12 @@
             "state" : "translated",
             "value" : "Experimental. Also used by MLX models. Restart required."
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sperimentale. Usata anche dai modelli MLX. Riavvio necessario."
+          }
         }
       }
     },
@@ -16855,6 +17150,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Remove"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rimuovi"
           }
         }
       }
@@ -16874,6 +17175,12 @@
             "state" : "translated",
             "value" : "The server is using it. Turn off the engine and restart the server to remove it."
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il server lo sta usando. Disattiva il motore e riavvia il server per rimuoverlo."
+          }
         }
       }
     },
@@ -16891,6 +17198,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Restart Server"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Riavvia server"
           }
         }
       }
@@ -16910,6 +17223,12 @@
             "state" : "translated",
             "value" : "Restart the server to apply this change."
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Riavvia il server per applicare questa modifica."
+          }
         }
       }
     },
@@ -16927,6 +17246,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "PyTorch Runtime"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Runtime PyTorch"
           }
         }
       }
@@ -16946,6 +17271,12 @@
             "state" : "translated",
             "value" : "Downloading %1$@ of %2$@…"
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Download di %1$@ su %2$@…"
+          }
         }
       }
     },
@@ -16963,6 +17294,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "PyTorch %1$@ installed, %2$@ on disk."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch %1$@ installato, %2$@ su disco."
           }
         }
       }
@@ -16982,6 +17319,12 @@
             "state" : "translated",
             "value" : "PyTorch %1$@ is not included in the app. The download is %2$@."
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch %1$@ non è incluso nell'app. Il download è di %2$@."
+          }
         }
       }
     },
@@ -17000,6 +17343,12 @@
             "state" : "translated",
             "value" : "Uses PyTorch %@ from this Python environment."
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usa PyTorch %@ di questo ambiente Python."
+          }
         }
       }
     },
@@ -17017,6 +17366,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Experimental. Runs chat models (with image input on supported vision models), embedding models and rerankers with Hugging Face Transformers on PyTorch instead of MLX, inside the oMLX server. Choose it per model in Model Settings → Advanced."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sperimentale. Esegue modelli di chat (con immagini in ingresso sui modelli con visione supportati), modelli di embedding e reranker con Hugging Face Transformers su PyTorch invece che su MLX, all'interno del server oMLX. Sceglilo per ogni modello in Impostazioni modello → Avanzate."
           }
         }
       }
@@ -22854,6 +23209,12 @@
             "state" : "translated",
             "value" : "Keep One Model Loaded"
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mantieni caricato un solo modello"
+          }
         }
       }
     },
@@ -22865,6 +23226,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "When a model loads, unload the other models first. A model that is still answering finishes, then unloads. Pinned models stay loaded."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quando un modello viene caricato, rilascia prima gli altri. Un modello che sta ancora rispondendo termina, poi viene rilasciato. I modelli fissati restano caricati."
           }
         }
       }
@@ -27185,6 +27552,42 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "阅读完整指南"
+          }
+        }
+      }
+    },
+    "quant.advanced.bundled_dspark.label" : {
+      "comment" : "Row label: the source ships a DSpark draft model that quantization keeps",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bundled DSpark drafter"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内置 DSpark 草稿模型"
+          }
+        }
+      }
+    },
+    "quant.advanced.bundled_dspark.sub" : {
+      "comment" : "Row sublabel: the bundled DSpark draft is always kept",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatically preserved during quantization."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "量化过程中会自动保留。"
           }
         }
       }
@@ -36349,6 +36752,12 @@
             "state" : "translated",
             "value" : "Save logs to disk"
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Salva i log su disco"
+          }
         }
       }
     },
@@ -36360,6 +36769,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Off: no log files are written, and server output is discarded. Existing logs are kept. Takes effect after a server restart."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Se disattivato, non viene scritto alcun file di log e l'output del server viene scartato. I log esistenti vengono conservati. Ha effetto dopo il riavvio del server."
           }
         }
       }
@@ -39097,6 +39512,12 @@
             "state" : "translated",
             "value" : "Experimental. Run this model with Hugging Face Transformers on PyTorch instead of MLX. Turn on the engine in Settings → Integrations first."
           }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sperimentale. Esegue questo modello con Hugging Face Transformers su PyTorch invece che su MLX. Attiva prima il motore in Impostazioni → Integrazioni."
+          }
         }
       }
     },
@@ -39359,7 +39780,7 @@
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Esegue questo modello con un altro motore di inferenza in un processo dedicato, anziché con i motori MLX di oMLX."
+            "value" : "Esegue questo modello con un altro motore di inferenza, anziché con i motori MLX di oMLX."
           }
         },
         "zh-Hans" : {
@@ -41264,6 +41685,12 @@
             "value" : "Use a Quantized Draft Model for Faster Decoding"
           }
         },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Usa un modello draft quantizzato per una decodifica più veloce"
+          }
+        },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
@@ -41280,6 +41707,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Loads the draft model as 4-bit. The draft also uses less memory."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Carica il modello draft a 4 bit. Il draft usa anche meno memoria."
           }
         },
         "ko" : {
@@ -62455,6 +62888,12 @@
             "value" : "Expose claude-opus / claude-sonnet / claude-haiku as aliases of the tier models"
           }
         },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Espone claude-opus / claude-sonnet / claude-haiku come alias dei modelli dei livelli"
+          }
+        },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
@@ -62473,6 +62912,12 @@
           }
         },
         "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OK"
+          }
+        },
+        "it" : {
           "stringUnit" : {
             "state" : "translated",
             "value" : "OK"
@@ -62500,6 +62945,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Copy command"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copia comando"
           }
         },
         "zh-Hans" : {
