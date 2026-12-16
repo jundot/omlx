@@ -148,7 +148,7 @@ def test_vlm_patch_routes_and_passes_through(monkeypatch):
             (1, 4, 32, 256),
             scale,
             True,
-            32,
+            patch._Q_BLOCK,
             8,
             patch._DEFAULT_DISPATCH_BUDGET,
         )
