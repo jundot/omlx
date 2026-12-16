@@ -274,7 +274,7 @@ class _PagedBlock:
         ids = indices.reshape(-1, k)
         weights = scores.reshape(-1, k) if scores is not None else None
         skip = residual.reshape(-1, hidden) if residual is not None else None
-        if len(rows) > moe.DECODE_ROWS:
+        if len(rows) > moe.decode_rows():
             return self._prefill(rows, ids, weights, skip).reshape(shape)
         step = self.cache.capacity // k
         outputs = []
