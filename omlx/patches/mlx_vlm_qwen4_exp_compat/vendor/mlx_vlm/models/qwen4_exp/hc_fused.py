@@ -667,7 +667,7 @@ def write_enabled() -> bool:
     return not (_DISABLED or _WRITE_DISABLED)
 
 
-def _quantized_ok(projection, dtype) -> bool:
+def _quantized_shape_ok(projection) -> bool:
     return (
         type(projection) is nn.QuantizedLinear
         and getattr(projection, "group_size", None) in _GROUP_SIZES
@@ -678,9 +678,35 @@ def _quantized_ok(projection, dtype) -> bool:
         and projection.weight.dtype == mx.uint32
         and isinstance(getattr(projection, "scales", None), mx.array)
         and isinstance(getattr(projection, "biases", None), mx.array)
+        and projection.scales.dtype in _DTYPES
+        and projection.biases.dtype in _DTYPES
+    )
+
+
+def _quantized_ok(projection, dtype) -> bool:
+    return (
+        _quantized_shape_ok(projection)
         and projection.scales.dtype == dtype
         and projection.biases.dtype == dtype
     )
+
+
+def _cast_scales_to_dtype(projections, dtype) -> None:
+    """Cast F16 scales/biases to the hc_norm dtype in place (#6428).
+
+    Swift-Qwen4 packs store scales/biases as float16 while norms and
+    activations are bf16. The cast is done once, inside the layout
+    check, so the identity cache in ``_static_layout_dtype`` sees the
+    new arrays and the fused kernels engage instead of silently
+    falling back to the canonical path.
+    """
+    for projection in projections:
+        if projection is None:
+            continue
+        if projection.scales.dtype != dtype:
+            projection.scales = projection.scales.astype(dtype)
+        if projection.biases.dtype != dtype:
+            projection.biases = projection.biases.astype(dtype)
 
 
 def _ineligible(reason: str) -> bool:
@@ -792,18 +818,17 @@ def _check_static_layout(module):
     ):
         return _ineligible("hc_norm layout")
     dtype = norm.weight.dtype
-    if not (
-        _quantized_ok(getattr(module, "input_mix_weight_down", None), dtype)
-        and _quantized_ok(getattr(module, "input_mix_weight_up", None), dtype)
-    ):
+    down = getattr(module, "input_mix_weight_down", None)
+    up = getattr(module, "input_mix_weight_up", None)
+    inject = getattr(module, "block_inject_weight", None)
+    if not (_quantized_shape_ok(down) and _quantized_shape_ok(up)):
         return _ineligible(
             "projection quantisation (need affine group-size-32/64 4/5/6/8-bit "
             "with scales in the hc_norm dtype)"
         )
-    if "block_inject_weight" in module and not _quantized_ok(
-        module.block_inject_weight, dtype
-    ):
+    if "block_inject_weight" in module and not _quantized_shape_ok(inject):
         return _ineligible("block_inject_weight quantisation")
+    _cast_scales_to_dtype((down, up, inject), dtype)
     return dtype
 
 

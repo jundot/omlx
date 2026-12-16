@@ -2592,7 +2592,15 @@ def apply_qwen35_gdn_prework_patch() -> bool:
                     )
                     if not ok
                 ]
-                logger.info(
+                # A dtype/layout reject silently costs the fused verify
+                # path (~4x decode on affected packs, #6428); anything
+                # else is an expected shape/cache mismatch.
+                log = (
+                    logger.warning
+                    if any(name in failed for name in ("conv_w", "inputs_dtype"))
+                    else logger.info
+                )
+                log(
                     "[gdn-prework] verify gate reject: %s (verifier=%s S=%d l2=%s)",
                     failed,
                     type(verifier).__name__,

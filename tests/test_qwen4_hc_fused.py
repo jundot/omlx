@@ -189,6 +189,34 @@ def _assert_fused_matches_canonical(module, rows, use_combine):
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_f16_scales_are_cast_to_hc_norm_dtype_and_fused():
+    """Swift-Qwen4 packs store scales/biases as float16 while norms and
+    activations are bf16 (#6428). The layout check casts them to the
+    hc_norm dtype once, so the fused kernels engage instead of silently
+    falling back to the canonical path at ~4x slower decode."""
+    mx.random.seed(20261214)
+    module = _module(4, True, dtype=mx.bfloat16)
+    for name in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"):
+        projection = module[name]
+        projection.scales = projection.scales.astype(mx.float16)
+        projection.biases = projection.biases.astype(mx.float16)
+    x = mx.random.normal((1, 2, WIDTH)).astype(mx.bfloat16)
+    mx.eval(x, module.parameters())
+
+    assert hc_fused.compatible(module, x)
+    for name in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"):
+        assert module[name].scales.dtype == mx.bfloat16
+        assert module[name].biases.dtype == mx.bfloat16
+    fused = hc_fused.fused_forward(module, x)
+    assert fused is not None
+    canonical = module._forward(x)
+    mx.eval(fused, canonical)
+    fused_mixed = fused[0] if isinstance(fused, tuple) else fused
+    canon_mixed = canonical[0] if isinstance(canonical, tuple) else canonical
+    assert _ulps(fused_mixed, canon_mixed)[0] <= 16
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize("hidden", [HIDDEN, 768, 1152, 1344])
 def test_fused_norm_is_bit_identical_to_rms_norm(hidden):
     from mlx_vlm.models.qwen4_exp import hc_fused
@@ -511,10 +539,14 @@ def test_compatible_fails_closed():
     module = _module(4)
     if mx.metal.is_available():
         assert hc_fused.compatible(module, ok)
+    # F16 scales on a BF16 layout are cast to the hc_norm dtype once
+    # and the fused path engages (#6428), instead of failing closed.
     module.input_mix_weight_up.scales = module.input_mix_weight_up.scales.astype(
         mx.float16
     )
-    assert not hc_fused.compatible(module, ok)
+    if mx.metal.is_available():
+        assert hc_fused.compatible(module, ok)
+        assert module.input_mix_weight_up.scales.dtype == mx.bfloat16
     # An FP16 layout takes FP16 rows only.
     fp16 = _module(4, dtype=mx.float16)
     if mx.metal.is_available():
