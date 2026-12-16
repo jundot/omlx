@@ -1684,9 +1684,93 @@ def _long_qsa_pair(monkeypatch, join, lengths):
         batch = language.BatchQSAKVCache.merge(rows)
     else:
         batch = rows[0].to_batch([0])
-        batch.extend(rows[1].to_batch([0]))
+        for row in rows[1:]:
+            batch.extend(row.to_batch([0]))
 
     return config, attention, rows, reference, batch
+
+
+@pytest.mark.parametrize("join", ["merge", "extend"])
+def test_long_qsa_survivors_reorder_and_rejoin(monkeypatch, join):
+    config, attention, rows, reference, batch = _long_qsa_pair(
+        monkeypatch, join, (79, 71, 68, 73)
+    )
+    assert batch._independent is not None
+    for i, row in enumerate(rows):
+        assert np.shares_memory(
+            np.asarray(batch.extract(i).keys.view(mx.uint16)),
+            np.asarray(row.keys.view(mx.uint16)),
+        )
+
+    def verify(width):
+        count = len(batch.offset)
+        x = mx.random.normal(
+            (count, width, config.hidden_size), key=mx.random.key(width)
+        )
+        x = x.astype(mx.bfloat16)
+        expected = attention(x, cache=reference, target_verify=True)
+        actual = attention(x, cache=batch, target_verify=True)
+        assert mx.array_equal(actual, expected).item()
+        assert batch._independent is not None
+        assert batch._idx == reference._idx
+        assert batch.left_padding.tolist() == reference.left_padding.tolist()
+        assert batch.offset.tolist() == reference.offset.tolist()
+        for i in range(count):
+            for a, b in zip(
+                batch.extract(i).state, reference.extract(i).state, strict=True
+            ):
+                assert mx.array_equal(a, b).item()
+
+    verify(3)
+    for cache in (batch, reference):
+        cache.trim_right([3, 0, 1, 2])
+        cache.filter(mx.array([3, 1, 2]))
+    verify(1)
+    for cache in (batch, reference):
+        cache.trim_right([1, 2, 0])
+        cache.extend(rows[2].to_batch([0]))
+    verify(1)
+    for cache in (batch, reference):
+        cache.filter(mx.array([2, 0]))
+    verify(3)
+
+
+def test_long_qsa_join_existing_batches_without_packing(monkeypatch):
+    _, _, rows, _, left = _long_qsa_pair(monkeypatch, "merge", (76, 68))
+    right = language.BatchQSAKVCache.merge(rows[::-1])
+    left.trim_right([3, 0])
+    right.trim_right([1, 2])
+    combined = language.BatchQSAKVCache.merge([left, right])
+    assert left._independent is not None and right._independent is not None
+    left.extend(right)
+    assert right._independent is not None
+    for cache in (combined, left):
+        assert cache._independent is not None
+        assert cache.offset.tolist() == [73, 68, 67, 74]
+        for i, row in enumerate(rows + rows[::-1]):
+            extracted = cache.extract(i)
+            assert np.shares_memory(
+                np.asarray(extracted.values.view(mx.uint16)),
+                np.asarray(row.values.view(mx.uint16)),
+            )
+
+
+def test_long_qsa_short_join_falls_back_and_empty_filter_drops_rows(monkeypatch):
+    _, _, rows, _, batch = _long_qsa_pair(monkeypatch, "merge", (79, 72, 65))
+    empty = language.BatchQSAKVCache.merge(rows)
+    empty.filter(mx.array([], dtype=mx.int32))
+    assert empty.offset.size == empty.index_keys.shape[0] == 0
+    assert empty.state[0][0].shape[0] == 0
+
+    monkeypatch.setattr(
+        language, "_select_per_thread", lambda blocks: 1 if blocks < 18 else None
+    )
+    batch.extend(rows[2].to_batch([0]))
+    assert batch._independent is None
+    assert batch.offset.tolist() == [79, 72, 65, 65]
+    for i, row in enumerate(rows + [rows[2]]):
+        for a, b in zip(batch.extract(i).state, row.state, strict=True):
+            assert mx.array_equal(a, b).item()
 
 
 def test_single_token_verify_after_unequal_rollback(monkeypatch):

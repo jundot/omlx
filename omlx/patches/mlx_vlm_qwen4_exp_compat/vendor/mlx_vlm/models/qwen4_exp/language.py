@@ -797,7 +797,7 @@ def _separate_kv_width(width: int) -> bool:
 
 
 class _IndependentKV:
-    def __init__(self, sources, lengths):
+    def __init__(self, sources, lengths, width):
         # Slice to give each owner a distinct MLX array while sharing storage.
         self.rows = []
         for source, length in zip(sources, lengths):
@@ -807,7 +807,6 @@ class _IndependentKV:
             row.step = QSAKVCache.step
             self.rows.append(row)
         # Only the indexer is physically padded. Each K/V row starts at zero.
-        width = max(lengths)
         self.padding = [width - length for length in lengths]
         self.bank = BatchKVCache(self.padding)
         self.bank._idx = width
@@ -893,8 +892,8 @@ class BatchQSAKVCache:
             self._independent = None
         return self._kv
 
-    def _keep_independent(self, sources, lengths):
-        if len(sources) != 2 or not _separate_kv_width(min(lengths)):
+    def _keep_independent(self, sources, lengths, width):
+        if len(sources) < 2 or not _separate_kv_width(min(lengths)):
             return False
         if not all(
             c.keys.shape[:2] == (1, 2)
@@ -904,9 +903,29 @@ class BatchQSAKVCache:
             for c in sources
         ):
             return False
-        self._independent = _IndependentKV(sources, lengths)
+        self._independent = _IndependentKV(sources, lengths, width)
         self._kv = self._independent.bank
         return True
+
+    def _extend_independent(self, other, width):
+        sources, lengths = [], []
+        for cache in (self, other):
+            rows = cache._independent
+            if rows is not None:
+                sources.extend(rows.rows)
+                lengths.extend(cache._idx - pad for pad in rows.padding)
+            elif (
+                cache.offset.shape == (1,)
+                and _separate_kv_width(cache._idx)
+                and cache._kv._keys.shape[0] == 1
+                and cache.left_padding.tolist() == [0]
+            ):
+                sources.append(cache._kv)
+                lengths.append(cache._idx)
+            else:
+                return False
+        # After rollback even the longest row can have left padding.
+        return self._keep_independent(sources, lengths, width)
 
     @property
     def _omlx_row_local_kv(self):
@@ -1286,26 +1305,34 @@ class BatchQSAKVCache:
     def filter(self, batch_indices):
         self.realign_tails()
         width_before = self._idx
-        if self._independent is not None and len(batch_indices) == 1:
-            i = int(batch_indices[0])
-            row = self._independent.rows[i]
-            length = self._idx - self._independent.padding[i]
-            self._kv = BatchKVCache([0])
-            self._kv.keys, self._kv.values = row.keys, row.values
-            self._kv.offset = self._kv.offset + length
-            self._kv._width = self._kv._idx = length
-            self._independent = None
-        else:
-            self.kv_cache.filter(batch_indices)
-        # The KV bank drops the common left padding in place or by compacting.
-        min_left = width_before - self.kv_cache._idx
-        if self.index_keys is None:
-            return
         kept = (
             batch_indices.tolist()
             if isinstance(batch_indices, mx.array)
             else list(batch_indices)
         )
+        rows = self._independent
+        if rows is None:
+            self._kv.filter(batch_indices)
+        elif len(kept) > 1:
+            sources = [rows.rows[i] for i in kept]
+            lengths = [width_before - rows.padding[i] for i in kept]
+            self._independent = _IndependentKV(sources, lengths, max(lengths))
+            self._kv = self._independent.bank
+        else:
+            self._kv.filter(batch_indices)
+            if kept:
+                row = rows.rows[kept[0]]
+                self._kv.keys, self._kv.values = row.keys, row.values
+                self._kv._width = self._idx
+            else:
+                sample = rows.rows[0].keys
+                shape = (0, sample.shape[1], width_before, sample.shape[3])
+                self._kv.keys = mx.zeros(shape, sample.dtype)
+                self._kv.values = mx.zeros(shape, sample.dtype)
+            self._independent = None
+        min_left = width_before - self._idx
+        if self.index_keys is None:
+            return
         keys, positions = self.index_keys, self.index_position_ids
         width = self.index_offset
         length = width - min_left
@@ -1394,12 +1421,12 @@ class BatchQSAKVCache:
             if (cache.index_keys is None) != (cache.index_position_ids is None):
                 raise ValueError("QSA raw keys and positions must be extended together")
             if cache.index_keys is None:
-                if cache.kv_cache.size():
+                if cache.size():
                     raise ValueError("Cannot extend QSA KV state without indexer state")
-            elif cache.index_offset != cache.kv_cache.size():
+            elif cache.index_offset != cache.size():
                 raise ValueError(
                     "QSA extend requires aligned KV and indexer widths, got "
-                    f"kv={cache.kv_cache.size()} and indexer={cache.index_offset}"
+                    f"kv={cache.size()} and indexer={cache.index_offset}"
                 )
 
         sample_keys = (
@@ -1430,13 +1457,7 @@ class BatchQSAKVCache:
         left = self._pad_index(self, target, sample_keys, sample_positions)
         right = self._pad_index(other, target, sample_keys, sample_positions)
         position_axis = 1 if sample_positions.ndim == 3 else 0
-        lengths = [self.index_offset, other.index_offset]
-        if not (
-            self.offset.shape == other.offset.shape == (1,)
-            and _separate_kv_width(min(lengths))
-            and self.left_padding.tolist() == other.left_padding.tolist() == [0]
-            and self._keep_independent([self.kv_cache, other.kv_cache], lengths)
-        ):
+        if not self._extend_independent(other, target):
             self.kv_cache.extend(other.kv_cache)
         if left[0].dtype == right[0].dtype and left[1].dtype == right[1].dtype:
             # Join straight onto the capacity ladder the next append would
@@ -1510,7 +1531,7 @@ class BatchQSAKVCache:
         for cache in caches:
             if isinstance(cache, cls):
                 batch_size = int(cache.offset.shape[0])
-                if cache.kv_cache.keys is None:
+                if cache.empty():
                     if cache.index_keys is not None:
                         raise ValueError(
                             "Cannot merge a QSA batch with indexer state but no KV state"
@@ -1551,7 +1572,7 @@ class BatchQSAKVCache:
                 )
             lengths.append(index_length)
 
-        if not out._keep_independent(rows, lengths):
+        if not out._keep_independent(rows, lengths, max(lengths)):
             out._kv = BatchKVCache.merge(rows)
         sample = next((row for row in rows if row.index_keys is not None), None)
         if sample is None:
