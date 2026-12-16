@@ -2209,15 +2209,6 @@ def test_vlm_chat_routes_tokenize_prompt_once_off_the_event_loop(
         "canonical prompt",
         [11, 12, 13],
     )
-    # Generation gets the very request the prompt was prepared from, which is
-    # what lets the executor skip rendering it again.
-    generated = served.generated[0]
-    assert generated["_prepared_prompt"].matches(
-        generated["messages"],
-        generated.get("tools"),
-        generated.get("chat_template_kwargs"),
-        generated.get("is_partial"),
-    )
 
 
 def test_vlm_count_tokens_route_encodes_off_the_event_loop(served_vlm_engine):

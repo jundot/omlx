@@ -37,7 +37,7 @@ import re
 import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import mlx.core as mx
 import numpy as np
@@ -86,7 +86,6 @@ from ..reasoning_effort import (
 )
 from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import attach_drafter, detach_drafter
-from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
 from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
 from ..utils.image import (
     compute_per_image_hashes,
@@ -244,38 +243,9 @@ def _read_config_model_type(model_path: str | Path) -> str | None:
     return model_type if isinstance(model_type, str) else None
 
 
-class _VLMPreparedPrompt(tuple):
-    """``(prompt, token_ids)`` rendered by the generation path for one request.
-
-    ``source`` keeps the request inputs the pair was built from, so that
-    ``_process_chat_messages`` reuses the ids only for the same request. The
-    messages and tools must be the same objects; the template kwargs are kept
-    as a copy and compared by value, since equal kwargs render the same prompt.
-    """
-
-    source: tuple[Any, ...]
-
-    def __new__(
-        cls, prompt: str, token_ids: list[int], source: tuple[Any, ...]
-    ) -> "_VLMPreparedPrompt":
-        instance = super().__new__(cls, (prompt, token_ids))
-        instance.source = source
-        return instance
-
-    def matches(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict] | None,
-        chat_template_kwargs: dict[str, Any] | None,
-        is_partial: bool | None,
-    ) -> bool:
-        p_messages, p_tools, p_kwargs, p_partial = self.source
-        return (
-            p_messages is messages
-            and p_tools is tools
-            and p_kwargs == dict(chat_template_kwargs or {})
-            and p_partial == is_partial
-        )
+class _VLMPreparedPrompt(NamedTuple):
+    prompt: str
+    token_ids: list[int]
 
 
 def _is_missing_chat_template_error(exc: ValueError) -> bool:
@@ -3340,11 +3310,6 @@ class VLMBatchedEngine(BaseEngine):
         tools: list[dict] | None,
         is_partial: bool | None,
     ) -> tuple[Any, list[tuple[int, int]], list[Any], Any]:
-        """Format ``messages`` for the VLM and render the chat template.
-
-        Returns ``(prompt, image_message_ranges, formatted_messages,
-        template_target)``.
-        """
         from mlx_vlm.prompt_utils import apply_chat_template, get_chat_template
 
         # Apply VLM-specific chat template with image placeholders.
@@ -4664,29 +4629,13 @@ class VLMBatchedEngine(BaseEngine):
             # one image per prompt. A single prompt string keeps every page.
             if model_type == "unlimited-ocr" and isinstance(prompt, str):
                 prompts = prompt
-            prefix_tokens = getattr(self, "_prefix_tokens", None)
-            if (
-                prefix_tokens is not None
-                and not images
-                and not audio
-                and not videos
-                and isinstance(prompt, str)
-                and len(prompt) >= PREFIX_TOKENS_MIN_CHARS
-            ):
-                # mlx-vlm: text-only prepare_inputs adds no special tokens
-                ids = prefix_tokens.encode(prompt)
-                inputs = {
-                    "input_ids": mx.array([ids], dtype=mx.int32),
-                    "attention_mask": mx.ones((1, len(ids)), dtype=mx.int32),
-                }
-            else:
-                inputs = prepare_inputs(
-                    self._processor,
-                    images=images if images else None,
-                    audio=audio if audio else None,
-                    videos=videos if videos else None,
-                    prompts=prompts,
-                )
+            inputs = prepare_inputs(
+                self._processor,
+                images=images if images else None,
+                audio=audio if audio else None,
+                videos=videos if videos else None,
+                prompts=prompts,
+            )
 
         input_ids = inputs["input_ids"]
         pixel_values = inputs.get("pixel_values")
@@ -6033,22 +5982,16 @@ class VLMBatchedEngine(BaseEngine):
         Returns:
             Tuple of (prompt_or_token_ids, vlm_embeds, vlm_kwargs, image_hash)
         """
+        ct_kwargs = kwargs.pop("chat_template_kwargs", None)
+        partial = kwargs.pop("is_partial", None)
+        prepared = kwargs.pop("_prepared_prompt", None)
+        if isinstance(prepared, _VLMPreparedPrompt):
+            return prepared.token_ids, None, None, None, 0, []
+
         media_messages, text_messages, images, audio, videos = (
             self._extract_request_media(messages)
         )
         model_type = self.model_type or _read_config_model_type(self._model_name)
-
-        ct_kwargs = kwargs.pop("chat_template_kwargs", None)
-        partial = kwargs.pop("is_partial", None)
-        prepared = kwargs.pop("_prepared_prompt", None)
-        # A text-only request was already rendered and encoded for generation
-        # in the worker thread; skip doing it again on this executor.
-        if (
-            isinstance(prepared, _VLMPreparedPrompt)
-            and not (images or audio or videos)
-            and prepared.matches(messages, tools, ct_kwargs, partial)
-        ):
-            return list(prepared[1]), None, None, None, 0, []
 
         # Keep VLM-capable models on one prompt-rendering path, even before the
         # first image arrives. Otherwise the conversation switches prompt families
@@ -6555,10 +6498,10 @@ class VLMBatchedEngine(BaseEngine):
         """Render and tokenize the prompt for reuse within one request.
 
         A text-only request is rendered and encoded the way
-        ``_prepare_vision_inputs`` does, so ``_process_chat_messages`` can hand
-        the ids to generation instead of rendering again on the MLX executor.
-        A request with media gets the text-only approximation, which only serves
-        the context check, the preflight and thinking detection.
+        ``_prepare_vision_inputs`` does, and ``_process_chat_messages`` hands
+        the ids to generation. A request with media gets the text-only
+        approximation, which only serves the context check, the preflight and
+        thinking detection.
         """
         # Extract text-only version for token counting through the same media
         # split as the real request, so video parts are not rejected here
@@ -6573,8 +6516,8 @@ class VLMBatchedEngine(BaseEngine):
         if guard is not None:
             text_messages = guard.protect(text_messages)
             template_tools = guard.protect(template_tools)
-        # Diffusion checkpoints are rendered by their own path at generation.
-        if not (images or audio or videos or self.is_diffusion_model):
+        for_generation = not (images or audio or videos or self.is_diffusion_model)
+        if for_generation:
             prompt = self._render_vlm_prompt(
                 text_messages,
                 model_type=self.model_type
@@ -6587,37 +6530,24 @@ class VLMBatchedEngine(BaseEngine):
                 tools=template_tools,
                 is_partial=is_partial,
             )[0]
-            if isinstance(prompt, str):
-                prefix_tokens = getattr(self, "_prefix_tokens", None)
-                if (
-                    prefix_tokens is not None
-                    and len(prompt) >= PREFIX_TOKENS_MIN_CHARS
-                ):
-                    token_ids = prefix_tokens.encode(prompt)
-                else:
-                    token_ids = list(
-                        self._tokenizer.encode(prompt, add_special_tokens=False)
-                    )
-                if guard is not None:
-                    token_ids = guard.restore_ids(token_ids)
-                    prompt = guard.restore_prompt(prompt)
-                return _VLMPreparedPrompt(
-                    prompt,
-                    token_ids,
-                    (messages, tools, dict(chat_template_kwargs or {}), is_partial),
-                )
-        prompt = self._apply_chat_template(
-            text_messages,
-            template_tools,
-            chat_template_kwargs=chat_template_kwargs,
-            is_partial=is_partial,
-        )
+        else:
+            prompt = self._apply_chat_template(
+                text_messages,
+                template_tools,
+                chat_template_kwargs=chat_template_kwargs,
+                is_partial=is_partial,
+            )
         token_ids = encode_prompt(
-            self._tokenizer, getattr(self, "_prefix_tokens", None), prompt
+            self._tokenizer,
+            getattr(self, "_prefix_tokens", None),
+            prompt,
+            add_special_tokens=not for_generation,
         )
         if guard is not None:
             token_ids = guard.restore_ids(token_ids)
             prompt = guard.restore_prompt(prompt)
+        if for_generation:
+            return _VLMPreparedPrompt(prompt, token_ids)
         return prompt, token_ids
 
     async def tokenize_chat(

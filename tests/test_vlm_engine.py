@@ -22,6 +22,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import numpy as np
 import pytest
 from PIL import Image
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from tokenizers.processors import TemplateProcessing
+from transformers import PreTrainedTokenizerFast
 from transformers.processing_utils import ProcessorMixin
 
 from omlx.exceptions import InvalidRequestError
@@ -74,6 +79,25 @@ class MockVLMTokenizer:
 
     def decode(self, ids, **kwargs):
         return "decoded text"
+
+
+def _bos_tokenizer():
+    markers = ["<|user|>", "<|assistant|>", "<|end|>", "<|tools|>"]
+    words = ["get_weather", "Hello", "Count", "1"]
+    vocab = {token: i for i, token in enumerate(["<unk>", "<bos>", *markers, *words])}
+    backend = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = Whitespace()
+    backend.post_processor = TemplateProcessing(
+        single="<bos> $A", special_tokens=[("<bos>", vocab["<bos>"])]
+    )
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="<unk>")
+    tokenizer.add_special_tokens({"additional_special_tokens": markers})
+    tokenizer.chat_template = (
+        "{%- for t in tools or [] %}<|tools|>{{ t.function.name }}{%- endfor %}"
+        "{%- for m in messages %}<|{{ m.role }}|>{{ m.content }}<|end|>{%- endfor %}"
+        "{%- if add_generation_prompt %}<|assistant|>{%- endif %}"
+    )
+    return tokenizer
 
 
 def _make_engine(**overrides):
@@ -1429,6 +1453,29 @@ class TestProcessChatMessages:
 
         assert token_ids == engine._tokenizer.encode(prompt, add_special_tokens=False)
         assert engine.count_chat_tokens(messages) == len(token_ids)
+
+    def test_text_only_generation_reuses_prepared_ids(self):
+        engine = _make_loaded_engine(
+            model_type="qwen2_5_vl", tokenizer=_bos_tokenizer()
+        )
+        messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Count 1"},
+        ]
+        tools = [{"type": "function", "function": {"name": "get_weather"}}]
+        expected, *_ = engine._process_chat_messages(
+            messages, tools, {"is_partial": True}
+        )
+        prepared = engine.prepare_chat_prompt(messages, tools, is_partial=True)
+        engine._prepare_vision_inputs = MagicMock(
+            side_effect=AssertionError("executor re-rendered")
+        )
+
+        token_ids, *_ = engine._process_chat_messages(
+            messages, tools, {"is_partial": True, "_prepared_prompt": prepared}
+        )
+
+        assert token_ids == expected
 
     def test_inkling_prepare_chat_prompt_encodes_literal_image_token_as_text(self):
         image_token = "<|unused_200054|>"
