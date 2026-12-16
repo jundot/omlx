@@ -13,8 +13,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
+from mlx_lm.models import qwen3_5 as lm_q35
+from mlx_vlm.models import qwen3_5 as vlm_q35
+from mlx_vlm.models.qwen3_5_moe import qwen3_5_moe as vlm_q35_moe
 
+from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
+from omlx.patches.mlx_vlm_mtp import apply_mlx_vlm_mtp_runtime_patch
 from omlx.speculative import vlm_mtp
 
 
@@ -984,16 +990,6 @@ def test_qwen35_moe_mtp_head_uses_mtp_expert_counts():
 
 
 def test_mtp_load_weights_wrappers_dispatch_to_later_module_hooks(monkeypatch):
-    """MTP load_weights wrappers must resolve nn.Module.load_weights dynamically
-    so hooks installed later (e.g. oQh) are not bypassed (#6332)."""
-    import mlx.nn as nn
-    from mlx_lm.models import qwen3_5 as lm_q35
-    from mlx_vlm.models import qwen3_5 as vlm_q35
-    from mlx_vlm.models.qwen3_5_moe import qwen3_5_moe as vlm_q35_moe
-
-    from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
-    from omlx.patches.mlx_vlm_mtp import apply_mlx_vlm_mtp_runtime_patch
-
     apply_mlx_lm_mtp_patch()
     apply_mlx_vlm_mtp_runtime_patch("qwen3_5_moe")
 

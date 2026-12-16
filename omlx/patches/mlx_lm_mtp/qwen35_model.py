@@ -869,9 +869,6 @@ def _patch_outer_model(q35: Any) -> None:
                 logger.warning("MTP head-norm repair failed", exc_info=True)
             if own_load_weights is not None:
                 return own_load_weights(self, weights, strict=strict)
-            # Resolve inherited load_weights dynamically so process-wide
-            # nn.Module.load_weights hooks installed later (e.g. oQh,
-            # bonsai_t5) are not bypassed (#6332).
             return super(cls, self).load_weights(weights, strict=strict)
 
         cls.load_weights = load_weights
