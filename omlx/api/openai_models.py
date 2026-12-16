@@ -11,6 +11,7 @@ These models define the request and response schemas for:
 """
 
 import json
+import re
 from typing import Annotated, Any, Dict, List, Optional, Union
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
@@ -332,6 +333,15 @@ def _check_ngram_window(size: int | None, window: int | None) -> None:
         raise ValueError("ngram_window must be 0 or at least no_repeat_ngram_size")
 
 
+# Boolean-like string, case-insensitive; leading/trailing whitespace/quotes tolerated.
+# Word set = Pydantic's default str->bool set, so no previously-valid input is rejected.
+_ENABLE_THINKING_BOOL_RE = re.compile(
+    r'^\s*["\']?\s*(0|1|t|f|y|n|true|false|yes|no|on|off)\s*["\']?\s*$',
+    re.IGNORECASE,
+)
+_ENABLE_THINKING_FALSE = {"0", "f", "n", "false", "no", "off"}
+
+
 class ChatCompletionRequest(BaseModel):
     """Request for chat completion."""
 
@@ -417,6 +427,23 @@ class ChatCompletionRequest(BaseModel):
         if self.top_logprobs and not self.logprobs:
             raise ValueError("top_logprobs requires logprobs to be true")
         return self
+
+    @field_validator("enable_thinking", mode="before")
+    @classmethod
+    def normalize_enable_thinking(cls, v):
+        """Coerce the caller's enable_thinking to a bool; raise if not boolean-like."""
+        if v is None or isinstance(v, bool):
+            return v
+        if isinstance(v, (int, float)):
+            return bool(v)
+        if isinstance(v, str):
+            m = _ENABLE_THINKING_BOOL_RE.match(v)
+            if m:
+                return m.group(1).lower() not in _ENABLE_THINKING_FALSE
+        raise ValueError(
+            f"enable_thinking={v!r} is not a boolean; "
+            "use true/false or on/off/yes/no (case-insensitive, spaces/quotes OK)"
+        )
 
     @model_validator(mode="after")
     def normalize_top_level_enable_thinking(self) -> "ChatCompletionRequest":
