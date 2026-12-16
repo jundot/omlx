@@ -7,6 +7,8 @@ guard surfaces in production, so a refactor that changes either the
 error body shape or the HTTP code will be caught here.
 """
 
+from types import SimpleNamespace
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -200,6 +202,9 @@ class TestJsonResponseOrKeepaliveFastPath:
     """
 
     class _Request:
+        url = SimpleNamespace(path="/v1/chat/completions")
+        method = "POST"
+
         async def is_disconnected(self):
             return False
 
@@ -295,6 +300,44 @@ class TestJsonResponseOrKeepaliveFastPath:
             await response_task
 
         assert child_cancelled.is_set()
+        assert released == [True]
+
+    @pytest.mark.asyncio
+    async def test_fast_http_exception_keeps_its_status_and_body(self):
+        """#5813: a fast HTTPException (e.g. MarkItDown's 400) must surface
+        with its own status/body, not be re-raised into the generic
+        handler chain where it degrades to an empty 502."""
+        import json
+
+        import omlx.server as srv
+        from fastapi import HTTPException
+
+        async def _raise_fast():
+            raise HTTPException(status_code=400, detail="conversion failed")
+
+        resp = await srv._json_response_or_keepalive(self._Request(), _raise_fast())
+        assert resp.status_code == 400
+        body = json.loads(resp.body)
+        assert body["error"]["message"] == "conversion failed"
+
+    @pytest.mark.asyncio
+    async def test_fast_http_exception_releases_lease(self):
+        import omlx.server as srv
+        from fastapi import HTTPException
+
+        released = []
+
+        class _FakeLease:
+            async def release(self):
+                released.append(True)
+
+        async def _raise_fast():
+            raise HTTPException(status_code=400, detail="conversion failed")
+
+        resp = await srv._json_response_or_keepalive(
+            self._Request(), _raise_fast(), lease=_FakeLease()
+        )
+        assert resp.status_code == 400
         assert released == [True]
 
     @pytest.mark.asyncio

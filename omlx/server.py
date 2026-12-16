@@ -3486,6 +3486,13 @@ async def _json_response_or_keepalive(
                 content=_prefill_memory_openai_error_body(e),
                 headers=headers,
             )
+        except HTTPException as e:
+            # Fast HTTP failures (e.g. MarkItDown's 400, #5813) must keep
+            # their status/body: re-raising here loses the lease guard
+            # above and degrades into the generic handler chain. Route
+            # through the registered handler so logging/body shape match
+            # the slow path exactly.
+            return await http_exception_handler(http_request, e)
         return Response(content=result, media_type=media_type, headers=headers)
 
     generator = _with_json_keepalive(http_request, task)
