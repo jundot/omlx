@@ -1,10 +1,9 @@
-"""LoRA deltas that live beside the weights, so a switch is a rebind.
+"""Low-rank adapter terms kept beside the quantized weights.
 
-An expert LoRA cannot wrap a projection: the routed experts run as one packed
-stack, and the adapter is a per-expert low-rank update. The arrays are held
-here, off the module tree, and the runtimes read them where the experts run.
-Swapping one adapter for another rewrites the holder and bumps the KV cache
-signature; nothing about the model is rebuilt.
+A routed expert LoRA cannot wrap a projection, because the experts run as one
+packed stack; its update is held per expert and read where the experts run.
+Switching adapters rewrites the holder and moves the KV cache signature, so
+nothing in the model is rebuilt.
 """
 
 from __future__ import annotations
@@ -17,15 +16,15 @@ import mlx.nn as nn
 
 @dataclass(frozen=True)
 class ExpertDelta:
-    """Per-expert low-rank deltas of one MoE block, rank ``r``.
+    """Low-rank update of one MoE block's routed experts, of rank r.
 
-    gate/up: ``gate(x) += scale * (A_gu[k] x) . B_gu[k, e]``
-    down:    ``down(y) += scale * (A_dn[e] y) . B_dn``
+    gate/up: gate(x) += scale * (A_gu x) . B_gu
+    down:    down(y) += scale * (A_dn y) . B_dn
 
-    ``a_gu`` is [2, r, hidden] (shared) or [2, experts, r, hidden]; ``b_gu`` is
-    [2, experts, inter, r]; ``a_dn`` is [experts, r, inter] or [1, r, inter];
-    ``b_dn`` is [hidden, r]. The planner materializes the broadcast side of the
-    weights it keeps per expert.
+    a_gu is [2, rank, hidden], or [2, experts, rank, hidden] when per expert;
+    b_gu is [2, experts, inter, rank]; a_dn is [experts, rank, inter] or
+    [1, rank, inter]; b_dn is [hidden, rank]. The planner writes out the side
+    that is broadcast over experts.
     """
 
     scale: float
@@ -43,21 +42,21 @@ class ExpertDelta:
 
     @property
     def experts(self) -> int:
-        """The expert count the arrays are indexed by."""
+        """Number of experts the arrays index."""
         for array, axis in ((self.b_gu, 1), (self.a_dn, 0)):
             if array is not None:
                 return array.shape[axis]
         raise ValueError("an expert delta needs a gate/up or a down term")
 
     def gate_up(self, x: mx.array, indices: mx.array) -> tuple[mx.array, mx.array]:
-        """Per-slot gate and up biases, shaped [rows, k, inter]."""
+        """Gate and up bias for each routed slot, [rows, k, inter]."""
         if self.a_gu is None or self.b_gu is None:
             raise ValueError("this delta has no gate/up term")
         rows = x.size // x.shape[-1]
         k = indices.size // rows
         idx = indices.reshape(rows, k).astype(mx.uint32)
         flat = x.reshape(rows, x.shape[-1]).astype(mx.float32)
-        # a_gu is [2, rank, hidden] or [2, experts, rank, hidden].
+        # [2, rank, hidden], or [2, experts, rank, hidden] when packed.
         if self.a_gu.ndim == 3:
             s = mx.einsum("nh,trh->ntr", flat, self.a_gu.astype(mx.float32))
             s = mx.broadcast_to(s[:, None], (rows, k, 2, s.shape[-1]))
@@ -72,7 +71,7 @@ class ExpertDelta:
         return gate, up
 
     def down(self, y: mx.array, indices: mx.array, rows: int) -> mx.array:
-        """Per-slot down biases, shaped [rows, k, hidden]."""
+        """Down bias for each routed slot, [rows, k, hidden]."""
         if self.a_dn is None or self.b_dn is None:
             raise ValueError("this delta has no down term")
         k = indices.size // rows
@@ -87,7 +86,7 @@ class ExpertDelta:
 
 
 class DeltaHolder:
-    """The expert delta of one MoE block, rebound when the adapter switches."""
+    """The expert delta bound to a MoE block, or None."""
 
     __slots__ = ("delta", "signature")
 
@@ -97,7 +96,7 @@ class DeltaHolder:
 
 
 def holder(moe: nn.Module) -> DeltaHolder:
-    """The holder of one MoE block, created on first use."""
+    """The per-block holder, made on first use."""
     found = getattr(moe, "_omlx_delta_holder", None)
     if found is None:
         found = DeltaHolder()
@@ -113,12 +112,12 @@ def expert_delta(moe: nn.Module) -> ExpertDelta | None:
 def set_expert_delta(
     moe: nn.Module, delta: ExpertDelta | None, signature: str = ""
 ) -> None:
-    """Bind the delta one MoE block applies, and drop plans built without it."""
+    """Bind the delta a MoE block applies, dropping plans built without it."""
     inner = getattr(moe, "experts", None)
     targets = [moe] if not isinstance(inner, nn.Module) else [moe, inner]
     if delta is not None:
-        # The block is built on the prefill thread, and MLX binds a lazy array
-        # to the stream of the thread that made it, so evaluate here.
+        # MLX ties a lazy array to the thread that made it, and the block is
+        # built on the prefill thread, so evaluate the delta here.
         mx.eval(*(a for a in (delta.a_gu, delta.b_gu, delta.a_dn, delta.b_dn)
                   if a is not None))
     for target in targets:
@@ -134,7 +133,7 @@ def set_expert_delta(
 
 @dataclass(frozen=True)
 class ProjDelta:
-    """A low-rank delta bound to one oQh projection that must stay trellis coded."""
+    """A low-rank term on one projection that has to stay quantized."""
 
     scale: float
     a: mx.array  # [rank, in]
@@ -149,7 +148,7 @@ class ProjDelta:
 
 
 class ProjHolder:
-    """The projection delta of one oQh projection, rebound when the adapter switches."""
+    """The delta bound to a projection, or None."""
 
     __slots__ = ("delta", "signature")
 
@@ -166,7 +165,7 @@ def proj_delta(module: nn.Module) -> ProjDelta | None:
 def set_proj_delta(
     module: nn.Module, delta: ProjDelta | None, signature: str = ""
 ) -> None:
-    """Bind a projection delta where the projection's callers can read it."""
+    """Bind a delta where the projection's callers read it."""
     found = getattr(module, "_omlx_proj_holder", None)
     if found is None:
         found = ProjHolder()

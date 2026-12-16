@@ -1520,13 +1520,11 @@ at most ``limit``, up within ``[-limit, limit]``), ``("situ", beta,
                 )
             self.drank = a_gu.shape[-2] if self.dgu else a_dn.shape[-2]
             if self.dgu:
-                # The launch projects the input row on ``a_gu`` and dots the
-                # result with ``b_gu``, so the scale rides on a_gu.
+                # The launch projects a_gu and dots it with b_gu, so the scale lives on a_gu.
                 self.a_gu = mx.contiguous(a_gu.astype(mx.float32) * delta.scale)
                 self.b_gu = mx.contiguous(b_gu)
             if self.ddn:
-                # The launches dot ``a_dn`` with the activated gate/up rows and
-                # add ``dot . b_dn``, so the scale rides on a_dn.
+                # The launches dot a_dn with the activated rows, so the scale lives on a_dn.
                 self.a_dn = mx.contiguous(a_dn.astype(mx.float32) * delta.scale)
                 self.b_dn = mx.contiguous(b_dn.astype(mx.float32))
                 self.dan_shared = a_dn.shape[0] == 1
@@ -1539,8 +1537,8 @@ at most ``limit``, up within ``[-limit, limit]``), ``("situ", beta,
                 )
             self.dsh = True
             self.sdr = a.shape[0]
-            # The shared slot consumes the activated gate/up in the same
-            # unrotated space as the routed down deltas, so the scale rides on a.
+            # The shared slot sees the same unrotated rows as the routed down
+            # delta, so the scale lives on a.
             self.a_sh = mx.contiguous(a.astype(mx.float32) * shared_delta.scale)
             self.b_sh = mx.contiguous(b.astype(mx.float32))
         self.dgu_per_expert = self.dgu and self.a_gu.ndim == 4
@@ -1687,13 +1685,13 @@ self.activation if fused else ("silu",),
         )
 
     def _tmpl_delta(self) -> list[tuple]:
-        """The delta template constants the launches read, when a delta is set."""
+        """Kernel constants for an expert delta, when one is bound."""
         if self.delta is None:
             return []
         return [("HAS_DELTA", 1), ("DR", self.drank), ("DSH", int(self.dan_shared))]
 
     def _tmpl_shared_delta(self) -> list[tuple]:
-        """The shared projection delta's template constants, when it is set."""
+        """Kernel constants for a shared delta, when one is bound."""
         if not self.dsh:
             return []
         return [("HAS_SHDELTA", 1), ("SDR", self.sdr)]

@@ -1839,7 +1839,7 @@ def test_trellis_moe_down_launch_can_reread_one_gate_up_output():
 
 @pytest.mark.parametrize("rank", [2, 512])
 def test_trellis_gate_up_delta_sums_every_input_split(rank):
-    """The gate/up delta includes all 2048 inputs across two decode splits."""
+    """The gate/up delta covers all 2048 inputs across two decode splits."""
     rng = np.random.default_rng(31)
     hidden, inter = 2048, 256
     weights = {}
@@ -1873,7 +1873,7 @@ def test_trellis_gate_up_delta_sums_every_input_split(rank):
     gu = mx.concatenate(
         [gate_bias.astype(mx.float32), up_bias.astype(mx.float32)], axis=-1
     )
-    # The bias lands once per (row, slot), beside the first split's partial sums.
+    # One bias per (row, slot), added to the first split's partial sums.
     splits = parts.reshape(rows, k, hidden // plain.kr, 2 * inter)
     biased = mx.concatenate(
         [splits[:, :, :1, :] + gu.reshape(rows, k, 1, 2 * inter), splits[:, :, 1:, :]],
@@ -2866,7 +2866,7 @@ def v41_oqh_adapter_checkpoint(tmp_path_factory):
 def test_deepseek_v41_oqh_serves_shared_expert_and_wo_a_adapters(
     tmp_path, v41_oqh_adapter_checkpoint
 ):
-    """The shared down delta stays folded and agrees with the float checkpoint."""
+    """The shared down delta stays folded and matches the float checkpoint."""
     source, out, tokens = v41_oqh_adapter_checkpoint
     built, _ = load_v41(out)
     reference, _ = load_v41(source)
@@ -2926,14 +2926,11 @@ def test_deepseek_v41_oqh_serves_shared_expert_and_wo_a_adapters(
 def test_deepseek_v41_oqh_applies_routed_expert_deltas(
     v41_oqh_adapter_checkpoint, monkeypatch
 ):
-    """A routed-expert LoRA delta reaches the oQh trellis experts.
+    """A routed-expert delta reaches the oQh trellis experts.
 
-    With every array zero the routed experts' output is bit for bit the block's
-    output without a delta, single-row and multi-row. A rank-1 delta with a
-    shared gate/up A and per-expert gate/up B plus a per-expert down A and shared
-    down B then adds exactly the numpy model of ``ExpertDelta`` to the gate/up
-    rows and to each slot's down output. A bound delta keeps the shared expert
-    folded in the same launches.
+    Zero arrays leave the output bit for bit unchanged, single-row and
+    multi-row. A rank-1 delta then adds exactly the float model of the split
+    experts, and the shared expert stays folded in the same launches.
     """
     _, out, _ = v41_oqh_adapter_checkpoint
     built, _ = load_v41(out)
@@ -2994,9 +2991,9 @@ def test_deepseek_v41_oqh_applies_routed_expert_deltas(
             return y
 
         def routed_bias(x, idx):
-            """``ExpertDelta``'s effect in float32, off the no-delta block's kernels."""
-            # Private: the gate/up bias lands in the rows ``_gate_up`` writes, and
-            # the public calls only expose the slots' final values.
+            """ExpertDelta's effect in float32, without the block's own kernels."""
+            # Private hook: the bias lands in the rows _gate_up writes; the public
+            # calls expose only the slots' final values.
             (parts,) = plain._gate_up(x, idx)
             top_k, rows = idx.shape[-1], x.shape[0]
             assert plain.inter // plain.kr_dn == 1
@@ -3030,7 +3027,7 @@ def test_deepseek_v41_oqh_applies_routed_expert_deltas(
             )
             return contrib.astype(mx.float32) + dot[..., None] * real.b_dn[:, 0]
 
-        # One decode row and one multi-row prefill of the same routed rows.
+        # The same routed rows as one decode row and as a multi-row prefill.
         samples = {rows: routed(rows) for rows in (1, 72)}
         x, idx, weights = samples[1]
         plain = experts.kernels(idx.shape[-1])
@@ -3039,7 +3036,7 @@ def test_deepseek_v41_oqh_applies_routed_expert_deltas(
             for rows, (x, idx, weights) in samples.items()
         }
 
-        # Zero arrays change nothing in either launch shape, bit for bit.
+        # Zero arrays leave both launch shapes unchanged, bit for bit.
         set_expert_delta(ffn, zero)
         assert ffn.trellis_block() is not None
         assert experts.kernels(idx.shape[-1]).delta is zero
@@ -3051,7 +3048,7 @@ def test_deepseek_v41_oqh_applies_routed_expert_deltas(
             mx.eval(got)
             assert mx.array_equal(got, base[rows][1])
 
-        # A bound delta is a new block, and the shared expert stays folded.
+        # A bound delta builds a new block; the shared expert stays folded.
         set_expert_delta(ffn, real)
         assert ffn.trellis_block() is not None
         block = experts.kernels(idx.shape[-1])
@@ -3064,9 +3061,8 @@ def test_deepseek_v41_oqh_applies_routed_expert_deltas(
             assert _rel(want, plain.slots(x, idx).astype(mx.float32)) > 0.05
             assert _rel(got, want) < 1e-2
 
-        # The model itself: with the arrays zero the delta only adds 0 to the
-        # launches, so its logits match the same model carrying no delta at all,
-        # bit for bit. Both sides run the split path explicitly.
+        # With zero arrays the delta adds nothing, so the logits match the same
+        # model without a delta, bit for bit. Both sides run the split path.
         monkeypatch.setattr(ffn, "trellis_block", lambda: None)
         set_expert_delta(ffn, None)
         assert ffn.trellis_block() is None
@@ -3082,12 +3078,12 @@ def test_deepseek_v41_oqh_applies_routed_expert_deltas(
 
 
 def test_deepseek_v41_oqh_folds_routed_and_shared_deltas(v41_oqh_adapter_checkpoint):
-    """One folded set of launches carries both an expert and a shared delta.
+    """One folded set of launches carries an expert delta and a shared one.
 
-    The routed slots add ``ExpertDelta`` to their gate/up and down outputs; the
-    extra shared slot adds ``ProjDelta`` to its down output from the activated
-    gate/up. The folded result matches the split routed and shared experts with
-    the same adapter bound, so an adapter no longer turns the fusion off.
+    The routed slots add ExpertDelta to their gate/up and down outputs; the
+    extra shared slot adds ProjDelta to its down output. The result matches the
+    split experts with the same adapter bound, so an adapter no longer turns
+    the fusion off.
     """
     _, out, _ = v41_oqh_adapter_checkpoint
     built, _ = load_v41(out)
@@ -3163,10 +3159,9 @@ def test_deepseek_v41_oqh_gate_up_delta_runs_in_the_launches(
 ):
     """The routed gate/up delta is computed by the launches, not in Python.
 
-    With ``ExpertDelta.gate_up`` forbidden, a bound gate/up delta still gives
-    the folded block the split experts' float composition on one decode row and
-    on a prefill of 72, for a shared and a per-expert ``a_gu``. Any Python-side
-    gate/up bias coming back raises here instead.
+    With ExpertDelta.gate_up forbidden, a bound gate/up delta still matches the
+    split experts on one decode row and on a prefill of 72, for a shared and a
+    per-expert a_gu. Bringing any Python-side bias back raises here.
     """
     _, out, _ = v41_oqh_adapter_checkpoint
     built, _ = load_v41(out)
@@ -3222,9 +3217,8 @@ def test_deepseek_v41_oqh_gate_up_delta_runs_in_the_launches(
                     )
                     mx.eval(got, want)
                     assert _rel(got, want) < 1e-2
-                # The same row through both launch shapes carries the same
-                # delta, so a gate/up term only one of them indexes right shows
-                # up here.
+                # The same row through both launch shapes, so a gate/up term
+                # indexed wrong in one of them shows up here.
                 x = mx.random.uniform(-1, 1, (1, hidden)).astype(mx.bfloat16)
                 idx, weights = ffn.gate(x, None)
                 decode = block(x, idx, weights)

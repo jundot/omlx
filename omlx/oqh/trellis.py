@@ -89,12 +89,12 @@ class TrellisLinear(_Tensors):
 
     @property
     def input_dims(self) -> int:
-        """Width of the activation rows it reads."""
+        """Width of the rows it is called with."""
         return self["tq_isign"].size * 32
 
     @property
     def output_dims(self) -> int:
-        """Width of the rows it writes."""
+        """Width of the rows it returns."""
         return self["tq_words"].shape[0]
 
     def kernels(self) -> tuple[gemv.DenseDecode, gemm.DensePrefill]:
@@ -435,7 +435,7 @@ class TrellisMoE(nn.Module):
         return self._shared
 
     def kernels(self) -> moe.MoEBlock:
-        """The expert launcher, built once per routed and shared delta pair."""
+        """The expert launcher, cached per delta pair."""
         delta = expert_delta(self)
         shared_delta = proj_delta(self.shared_expert.down_proj)
         block = self._block
@@ -542,7 +542,7 @@ class TrellisExperts(nn.Module):
         return getattr(self, "cache", None) is not None
 
     def kernels(self, top_k: int) -> moe.MoEBlock:
-        """The expert launcher for ``top_k`` routes per row and the bound delta."""
+        """The expert launcher for top_k routes and the bound delta."""
         delta = expert_delta(self)
         entry = self._blocks.get(top_k)
         if entry is None or entry[0] is not delta:
