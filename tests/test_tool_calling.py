@@ -6190,8 +6190,10 @@ def test_qwen_drifted_call_body_is_recovered(body):
         '<parameter name="b">25</parameter></invoke></function_calls></tool_call>',
         '```markdown\n- ```\n  <tool_call>function_calls><invoke name="add"><parameter '
         'name="a">17</parameter><parameter name="b">25</parameter></invoke>',
+        '<tool_call>function_calls><invoke name="add"><parameter name="a">\ntrue\n'
+        '</parameter><parameter name="b">[25</parameter></invoke></function_calls>',
     ],
-    ids=["missing_required", "merged_arguments", "nested_fence"],
+    ids=["missing_required", "merged_arguments", "nested_fence", "wrong_types"],
 )
 def test_qwen_drifted_call_is_not_recovered(text):
     extraction = _extract_drifted_add(text)

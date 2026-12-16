@@ -2495,42 +2495,78 @@ def _opens_call(payload: str, tools: Optional[List]) -> bool:
     )
 
 
-_LOST_OPEN_BRACKET_RE = re.compile(r"function=[^\s<>]+>")
 _LOST_HEADER_CLOSE_RE = re.compile(r"<function=([^\s<>]+)\r?\n\s*</parameter>")
-_DRIFT_ELEMENT_RE = re.compile(r'<invoke name="([^"\s<>]+)">|<([^\s<>/="]+)>')
+_DRIFT_HEAD_RE = re.compile(
+    r'<invoke name="([^"\s<>]+)">|<([^\s<>/="]+)>|function=([^\s<>]+)>'
+)
 _DRIFT_PARAMETER_RE = re.compile(
     r'<parameter name="([^"\s<>]+)">|<parameter=([^\s<>]+)>'
 )
 
 
-def _invokes_as_functions(body: str, names: set[str]) -> list[str] | None:
-    functions = []
-    pos = _skip_ws(body, len("function_calls>"))
-    while element := _DRIFT_ELEMENT_RE.match(body, pos):
-        name = element[1] or element[2]
-        if element[2] and name not in names:
+def _read_drifted_calls(
+    body: str, names: set[str]
+) -> list[tuple[str, list[tuple[str, str]]]] | None:
+    calls = []
+    wrapped = body.startswith("function_calls>")
+    pos = _skip_ws(body, len("function_calls>")) if wrapped else 0
+    while head := _DRIFT_HEAD_RE.match(body, pos):
+        name = head[1] or head[2] or head[3]
+        if wrapped == bool(head[3]) or (head[2] and name not in names):
             return None
-        parts = [f"<function={name}>"]
-        pos = _skip_ws(body, element.end())
+        parameters = []
+        pos = _skip_ws(body, head.end())
         while parameter := _DRIFT_PARAMETER_RE.match(body, pos):
             end = body.find(_XML_PARAMETER_CLOSE, parameter.end())
             value = body[parameter.end() : end]
             if end < 0 or "<parameter" in value or "<invoke" in value:
                 return None
-            if parameter[1]:
-                value = f"\n{value}\n"
-            key = parameter[1] or parameter[2]
-            parts.append(f"<parameter={key}>{value}</parameter>")
+            value = value.removeprefix("\n").removesuffix("\n")
+            parameters.append((parameter[1] or parameter[2], value))
             pos = _skip_ws(body, end + len(_XML_PARAMETER_CLOSE))
-        close = "</invoke>" if element[1] else f"</{name}>"
+        close = f"</{name}>" if head[2] else "</invoke>" if head[1] else "</function>"
         if body.startswith(close, pos):
             pos = _skip_ws(body, pos + len(close))
-        elif element[1]:
+        elif not head[2]:
             return None
-        functions.append("".join(parts) + _XML_FUNCTION_CLOSE)
-    if body[pos:].rstrip() not in ("", "</function_calls>"):
+        calls.append((name, parameters))
+        if not wrapped:
+            break
+    if body[pos:].rstrip() not in (("", "</function_calls>") if wrapped else ("",)):
         return None
-    return functions
+    return calls
+
+
+def _reject_constant(name: str) -> None:
+    raise ValueError(name)
+
+
+def _strict_argument(raw: str, spec: object) -> object:
+    kind = spec.get("type") if isinstance(spec, dict) else None
+    kinds = kind if isinstance(kind, list) else [kind]
+    if None in kinds or "string" in kinds:
+        return raw
+    value = json.loads(raw.strip(), parse_constant=_reject_constant)
+    if kind == "integer" and not isinstance(value, int):
+        raise ValueError(raw)
+    return value
+
+
+def _strict_call(
+    name: str, parameters: list[tuple[str, str]], schema: object
+) -> ToolCall | None:
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    arguments = {}
+    try:
+        for key, raw in parameters:
+            if key in arguments:
+                return None
+            spec = properties.get(key) if isinstance(properties, dict) else None
+            arguments[key] = _strict_argument(raw, spec)
+        validate(arguments, schema)
+    except (SchemaError, ValidationError, ValueError, RecursionError):
+        return None
+    return _build_tool_call(name, arguments)
 
 
 def _in_code_example(text: str, index: int) -> bool:
@@ -2540,31 +2576,11 @@ def _in_code_example(text: str, index: int) -> bool:
     return indented or "```" in before or "~~~" in before
 
 
-def _valid_recovered_call(function: str, tokenizer: object, tools: list) -> bool:
-    opens = function.count(_XML_PARAMETER_OPEN)
-    if "tool_call>" in function or opens != function.count(_XML_PARAMETER_CLOSE):
-        return False
-    _, calls = parse_tool_calls(f"<tool_call>{function}</tool_call>", tokenizer, tools)
-    schemas = {
-        t["function"]["name"]: t["function"].get("parameters", {})
-        for t in tools
-        if isinstance(t, dict) and "function" in t
-    }
-    call = calls[0].function if len(calls or []) == 1 else None
-    if call is None or call.name not in schemas:
-        return False
-    try:
-        validate(json.loads(call.arguments), schemas[call.name])
-    except (SchemaError, ValidationError, ValueError, RecursionError):
-        return False
-    return True
-
-
-def _repair_trailing_qwen_call(
-    text: str, tokenizer: object, tools: list, finish_reason: str
-) -> str:
+def _recover_trailing_qwen_calls(
+    text: str, tools: list, finish_reason: str
+) -> tuple[int, list[ToolCall]] | None:
     if finish_reason != "stop":
-        return text
+        return None
     start, pos = -1, 0
     while match := _next_call_opener(text, pos):
         if match.group() == "<tool_call>":
@@ -2578,24 +2594,31 @@ def _repair_trailing_qwen_call(
             break
         pos = end
     if start < 0 or _in_code_example(text, start):
-        return text
+        return None
     body = _skip_ws(text, start + len("<tool_call>"))
     end = text.find("</tool_call>", body)
     end = len(text) if end < 0 else end
     if text[end:].removeprefix("</tool_call>").strip():
-        return text
-    functions = None
-    if _LOST_OPEN_BRACKET_RE.match(text, body):
-        functions = ["<" + text[body:end].rstrip()]
-    elif text.startswith("function_calls>", body):
-        functions = _invokes_as_functions(text[body:end], _extract_tool_names(tools))
-    if functions and all(_valid_recovered_call(f, tokenizer, tools) for f in functions):
-        return text[:start] + "".join(f"<tool_call>{f}</tool_call>" for f in functions)
-    return text
+        return None
+    schemas = {
+        t["function"]["name"]: t["function"].get("parameters") or {}
+        for t in tools
+        if isinstance(t, dict) and "function" in t
+    }
+    drifted = _read_drifted_calls(text[body:end].rstrip(), set(schemas)) or []
+    calls = [
+        _strict_call(name, parameters, schemas[name]) if name in schemas else None
+        for name, parameters in drifted
+    ]
+    return (start, calls) if calls and None not in calls else None
 
 
 def parse_qwen_tool_calls(
-    text: str, tokenizer: Any, tools: list, finish_reason: str
+    text: str,
+    tokenizer: object,
+    tools: list,
+    finish_reason: str,
+    trailing: tuple[int, list[ToolCall]] | None = None,
 ) -> tuple[str, list[ToolCall] | None, tuple[str, ...]]:
     """Recover only complete functions missing their outer close at normal EOF.
 
@@ -2607,6 +2630,10 @@ def parse_qwen_tool_calls(
     while match := _next_call_opener(text, pos):
         start = match.start()
         prose.append(text[pos:start])
+        if trailing and start == trailing[0]:
+            calls.extend(trailing[1])
+            pos = len(text)
+            break
         paired = match.group() == "<tool_call>"
         function_start = _skip_ws(text, match.end()) if paired else start
         found = (
@@ -2756,11 +2783,9 @@ def extract_tool_calls_with_thinking(
             "mlx_vlm.tools.parsers.qwen3_coder",
         )
     ):
-        repaired = _repair_trailing_qwen_call(
-            regular_content, tokenizer, tools, finish_reason
-        )
+        trailing = _recover_trailing_qwen_calls(regular_content, tools, finish_reason)
         cleaned_text, tool_calls, parse_errors = parse_qwen_tool_calls(
-            repaired, tokenizer, tools, finish_reason
+            regular_content, tokenizer, tools, finish_reason, trailing
         )
     else:
         cleaned_text, tool_calls = parse_tool_calls(
