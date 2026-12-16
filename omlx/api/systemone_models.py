@@ -56,3 +56,13 @@ class SystemOneRequest(BaseModel):
         if value is None:
             raise ValueError("state must not be null")
         return value
+
+
+class SegmentCreateRequest(BaseModel):
+    """Request for ``POST /v1/segments``."""
+
+    model: str
+    content: str = Field(..., min_length=1)
+    path: str = ""
+    frame: str = "inkling-file-v1"
+    keep_tail: bool = False

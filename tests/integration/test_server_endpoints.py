@@ -2169,7 +2169,7 @@ class TestSystemOneEndpoint:
                 "urgent": {"type": "noul", "noul": 0.75},
                 "team": {"type": "noul", "noul": 0.75},
             },
-            "usage": {"input_tokens": 42, "output_tokens": 0},
+            "usage": {"input_tokens": 42, "output_tokens": 0, "cached_tokens": 0},
         }
         (call,) = mock_decision_engine.encoded
         assert call["truncate"] is False

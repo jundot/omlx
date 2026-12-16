@@ -131,7 +131,7 @@ def test_choice_answer_probabilities_and_confidence():
     }
     assert engine.calls[0]["is_partial"] is True
     assert engine.calls[0]["max_tokens"] == 1
-    assert engine.calls[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert engine.calls[0]["chat_template_kwargs"] == {"enable_thinking": False, "reasoning_effort": "none"}
 
 
 def test_predicate_and_score_answers():

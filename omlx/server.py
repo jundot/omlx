@@ -190,7 +190,14 @@ from .api.decisions import (
     to_systemone,
 )
 from .api.decisions_models import DecisionRequest
-from .api.systemone_models import SystemOneRequest
+from .api.systemone_models import SegmentCreateRequest, SystemOneRequest
+from .cache.inkling_segments import (
+    DEFAULT_SEGMENT_FRAME,
+    InklingSegmentStore,
+    SegmentMissingError,
+    is_inkling_model,
+)
+from .engine_core import get_mlx_executor
 from .api.thinking import (
     ThinkingParser,
     extract_thinking,
@@ -337,6 +344,7 @@ class ServerState:
     process_memory_enforcer: Optional[object] = None  # ProcessMemoryEnforcer
     gpu_power_limiter: Optional[gpu_power.GpuPowerLimiter] = None
     responses_store: ResponseStore = field(default_factory=ResponseStore)
+    inkling_segment_store: Optional[InklingSegmentStore] = None
     oq_manager: Optional[object] = None  # OQManager
     hf_uploader: Optional[object] = None  # HFUploader
     # False while the startup pinned-model preload is still running.
@@ -355,6 +363,46 @@ _server_state: ServerState = ServerState()
 def get_server_state() -> ServerState:
     """Get the global server state."""
     return _server_state
+
+
+def get_inkling_segment_store() -> InklingSegmentStore:
+    if _server_state.inkling_segment_store is None:
+        pool = _server_state.engine_pool
+        cfg = None if pool is None else getattr(pool, "_scheduler_config", None)
+        disk_dir = None
+        max_bytes = None
+        max_disk_bytes = None
+        if cfg is not None:
+            ssd_dir = getattr(cfg, "paged_ssd_cache_dir", None)
+            if ssd_dir and not getattr(cfg, "hot_cache_only", False):
+                disk_dir = Path(ssd_dir) / "inkling_segments"
+            # Allocate a 25% share of the configured hot/SSD budgets rather than
+            # a second full allotment on top of the main prefix caches.
+            hot = int(getattr(cfg, "hot_cache_max_size", 0) or 0)
+            if hot > 0:
+                max_bytes = max(1, hot // 4)
+            disk_max = int(getattr(cfg, "paged_ssd_cache_max_size", 0) or 0)
+            if disk_max > 0:
+                max_disk_bytes = max(1, disk_max // 4)
+        _server_state.inkling_segment_store = InklingSegmentStore(
+            max_bytes=max_bytes, disk_dir=disk_dir, max_disk_bytes=max_disk_bytes
+        )
+    return _server_state.inkling_segment_store
+
+
+def _is_segment_state(state: object) -> bool:
+    return isinstance(state, dict) and isinstance(state.get("segments"), list)
+
+
+def _require_inkling_model(engine: object, detail: str):
+    model = (
+        getattr(engine, "model", None)
+        or getattr(engine, "_model", None)
+        or getattr(engine, "_vlm_model", None)
+    )
+    if model is None or not is_inkling_model(model):
+        raise HTTPException(status_code=400, detail=detail)
+    return model
 
 
 def get_engine_pool() -> EnginePool:
@@ -4562,21 +4610,29 @@ async def create_systemone(
                 decision_request = decisions_request(request)
             except DecisionsRequestError as e:
                 raise HTTPException(status_code=400, detail=str(e)) from e
-            # System One has no refusal answer.
-            readouts = await _chat_model_decisions(
-                decision_request, lease, require_answer=False
-            )
+            if _is_segment_state(request.state):
+                _decide = await _inkling_segment_decisions(
+                    request, decision_request, lease
+                )
+            else:
+                # System One has no refusal answer.
+                readouts = await _chat_model_decisions(
+                    decision_request, lease, require_answer=False
+                )
 
-            async def _decide():
-                answers, *usage = await readouts()
-                try:
-                    return systemone_answers(request, answers), *usage
-                except DecisionsRequestError as e:
-                    raise HTTPException(status_code=400, detail=str(e)) from e
+                async def _decide():
+                    answers, *usage = await readouts()
+                    try:
+                        return systemone_answers(request, answers), *usage
+                    except DecisionsRequestError as e:
+                        raise HTTPException(status_code=400, detail=str(e)) from e
 
         return await _json_response_or_keepalive(
             http_request, _systemone_body(request, _decide(), lease), lease=lease
         )
+    except SegmentMissingError as e:
+        await lease.release()
+        return JSONResponse(status_code=409, content={"missing": e.missing})
     except BaseException:
         await lease.release()
         raise
@@ -4603,10 +4659,102 @@ async def _systemone_body(
         {
             "model": request.model,
             "answers": answers,
-            "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+            "usage": {
+                "input_tokens": input_tokens,
+                "output_tokens": 0,
+                "cached_tokens": cached_tokens,
+            },
         },
         ensure_ascii=False,
     )
+
+
+@app.post("/v1/segments")
+async def create_segment(
+    request: SegmentCreateRequest,
+    _: bool = Depends(verify_inference_api_key),
+):
+    """Build or reuse a content-addressed NoPE KV segment for an Inkling 2 model."""
+    lease = _LLMEngineLease()
+    try:
+        engine = await get_engine_for_model(request.model, lease=lease)
+        model = _require_inkling_model(
+            engine, "KV segments require an Inkling 2 model."
+        )
+        model_key = _serving_model_id(lease, request.model)
+        store = get_inkling_segment_store()
+        loop = asyncio.get_running_loop()
+        try:
+            seg, built = await loop.run_in_executor(
+                get_mlx_executor(),
+                lambda: store.build_segment(
+                    model,
+                    engine.tokenizer,
+                    model_key,
+                    request.path,
+                    request.content,
+                    frame=request.frame,
+                    keep_tail=request.keep_tail,
+                ),
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return {
+            "segment": seg.segment_id,
+            "tokens": seg.tokens,
+            "bytes": seg.kv_bytes,
+            "built": built,
+        }
+    finally:
+        await lease.release()
+
+
+async def _inkling_segment_decisions(
+    request: SystemOneRequest,
+    decision_request: DecisionRequest,
+    lease: _LLMEngineLease,
+):
+    engine = await get_engine_for_model(request.model, lease=lease)
+    model = _require_inkling_model(
+        engine, "Mounted segments require an Inkling 2 model."
+    )
+    model_key = _serving_model_id(lease, request.model)
+    segment_ids = [str(s) for s in request.state["segments"]]
+    if not segment_ids:
+        raise HTTPException(status_code=400, detail="segments must not be empty")
+    trailing_text = str(request.state.get("text") or "")
+    frame = str(request.state.get("frame") or DEFAULT_SEGMENT_FRAME)
+    store = get_inkling_segment_store()
+    missing = store.missing_segments(model_key, segment_ids, frame)
+    if missing:
+        raise SegmentMissingError(missing)
+
+    async def _decide():
+        start_time = time.perf_counter()
+        loop = asyncio.get_running_loop()
+        try:
+            result = await loop.run_in_executor(
+                get_mlx_executor(),
+                lambda: store.decide_segments(
+                    model,
+                    engine.tokenizer,
+                    model_key,
+                    segment_ids,
+                    decision_request.questions,
+                    trailing_text=trailing_text,
+                    frame=frame,
+                ),
+            )
+        except (DecisionsRequestError, ValueError) as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return (
+            systemone_answers(request, result["answers"]),
+            result["input_tokens"],
+            result["cached_tokens"],
+            time.perf_counter() - start_time,
+        )
+
+    return _decide
 
 
 def _is_decision_model(model: str) -> bool:
