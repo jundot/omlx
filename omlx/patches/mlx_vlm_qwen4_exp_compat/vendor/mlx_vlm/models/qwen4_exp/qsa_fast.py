@@ -2196,6 +2196,14 @@ def contiguous_causal_gathered_qsa(
     return mx.concatenate(outputs, axis=1)
 
 
+def batched_block_scores(index_queries, pooled_index_keys, indexer_head_dim):
+    """Score completed blocks using MLX's FP32 reduction for this query shape."""
+    scores = index_queries.astype(mx.float32) @ pooled_index_keys[:, None].astype(
+        mx.float32
+    ).swapaxes(-1, -2)
+    return mx.sum(mx.maximum(scores, 0), axis=1) / math.sqrt(indexer_head_dim)
+
+
 def batched_causal_block_selection(
     index_queries: mx.array,
     pooled_index_keys: mx.array,
@@ -2222,10 +2230,7 @@ def batched_causal_block_selection(
     batch, _, length, _ = index_queries.shape
     blocks = pooled_index_keys.shape[1]
     complete = visible // ratio
-    scores = index_queries.astype(mx.float32) @ pooled_index_keys[:, None].astype(
-        mx.float32
-    ).swapaxes(-1, -2)
-    scores = mx.sum(mx.maximum(scores, 0), axis=1) / math.sqrt(indexer_head_dim)
+    scores = batched_block_scores(index_queries, pooled_index_keys, indexer_head_dim)
     scores = mx.where(
         mx.arange(blocks)[None, None] < complete[..., None], scores, -mx.inf
     )
@@ -2252,6 +2257,7 @@ def batched_causal_block_selection(
 
 
 __all__ = [
+    "batched_block_scores",
     "batched_causal_block_selection",
     "contiguous_causal_gathered_qsa",
     "contiguous_causal_gathered_qsa_decode",

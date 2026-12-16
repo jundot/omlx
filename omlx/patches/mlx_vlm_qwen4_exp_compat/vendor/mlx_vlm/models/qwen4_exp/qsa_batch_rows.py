@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Batched QSA decode core in three launches for every row of the batch.
+"""Batched QSA decode and verification for left-padded sequences.
 
 A batched decode step (or verify window) holds B left-padded sequences of L
 query rows. Row ``(b, l)`` sees ``key_len`` tokens of its own sequence,
@@ -18,8 +18,8 @@ scores their ``key_len // ratio`` completed pooled blocks, keeps the top
   runs an online softmax over its part of the list; a second launch combines
   the parts in order.
 
-This replaces the MLX block scoring, the two ``take_along_axis`` copies of
-every row's selected K/V and the masked SDPA of ``_gathered_batch``.
+Beyond the selector capacity, supported NAX devices use packed scoring
+for multi-token windows and gather the selected K/V for masked SDPA.
 """
 
 from __future__ import annotations
@@ -28,13 +28,13 @@ import math
 
 import mlx.core as mx
 
-from . import qsa_fast
+from . import qsa_fast, qsa_verify
 
 _KERNELS: dict[str, object] = {}
 _SELECT_VALIDATED: set[tuple[int, int, int]] = set()
 _SELECT_FAILED: set[tuple[int, int, int]] = set()
 _SCORE_SIMDS = 8  # pooled blocks (simdgroups) per threadgroup
-_SELECT_THREADS = 1024
+_SELECT_THREADS = qsa_fast._DECODE_SELECT_THREADS
 _PARTS = 16  # parts of each row's token list, combined in order
 _TILE = 8  # tokens per staged K/V tile
 
@@ -227,8 +227,9 @@ def batched_rows_attention(
     ``queries`` ``[B, H, L, D]``, ``keys``/``values`` ``[B, KVH, width, D]``
     with sequence ``b`` starting at column ``paddings[b]`` and ending
     ``tails[b]`` columns before ``width`` (0 when omitted). None when a row
-    has at most ``block_topk`` completed blocks (it attends every token) or
-    the shapes are outside the kernels' range.
+    is within budget on the standard path or the shape is unsupported.
+    Above the Metal selector limit, packed verification also handles rows
+    that attend every visible token.
     """
     batch, heads, length, dim = queries.shape
     kv_heads = keys.shape[1]
@@ -243,13 +244,22 @@ def batched_rows_attention(
     ]
     blocks = [k // compress_ratio for k in key_lens]
     nmax = max(blocks)
-    if min(blocks) <= block_topk:
-        return None
-    per = 1
-    while per * _SELECT_THREADS < nmax:
-        per *= 2
+    per = qsa_fast._select_per_thread(nmax)
+    if per is None:
+        return qsa_verify.long_batch_attention(
+            index_queries,
+            pooled,
+            queries,
+            keys,
+            values,
+            paddings,
+            key_lens,
+            compress_ratio,
+            block_topk,
+            scale,
+        )
     signature = (block_topk, compress_ratio, per)
-    if per > qsa_fast._DECODE_SELECT_MAX_PER_THREAD or signature in _SELECT_FAILED:
+    if min(blocks) <= block_topk or signature in _SELECT_FAILED:
         return None
     rows = batch * length
     index_heads, index_dim = index_queries.shape[1], index_queries.shape[-1]
