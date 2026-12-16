@@ -16,7 +16,7 @@ from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
 from omlx.cache.prefix_cache import BlockAwarePrefixCache
 from omlx.patches.deepseek_v41 import apply_patch
 from omlx.patches.deepseek_v41.language import LanguageModel
-from omlx.scheduler import Scheduler
+from omlx.scheduler import Scheduler, _BoundarySnapshotProvider
 
 META = ("deepseek_v41", "3", "2")
 
@@ -342,3 +342,69 @@ def test_cache_size_single_row_and_unaligned_batch():
     assert cache.extract(1).size() == 17
     restored = DeepseekV41Cache.from_state(cache.cache, cache.meta_state)
     assert restored.size() == 8192
+
+
+def test_covered_store_repairs_blocks_stored_without_boundary_state(tmp_path):
+    apply_patch()
+    mx.random.seed(18)
+    model = LanguageModel(tiny())
+    name = "deepseek-v41-test"
+    tokens = list(range(3, 15))
+    paged = PagedCacheManager(
+        block_size=3, max_blocks=100, initial_blocks=100, model_name=name
+    )
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path,
+        max_size_bytes=100 * 1024**2,
+        hot_cache_max_bytes=0,
+        hot_cache_only=False,
+        expected_model_name=name,
+    )
+    prefix = BlockAwarePrefixCache(model, paged, paged_ssd_cache_manager=ssd)
+    store = BoundarySnapshotSSDStore(tmp_path)
+
+    def extract(cache):
+        return Scheduler._extract_cache_states(SimpleNamespace(model_name=name), cache)
+
+    def prefill_and_store(request_id, lose_snapshots=False):
+        state = model.make_cache()
+        for end in range(3, 13, 3):
+            mx.eval(model._omlx_prefill(mx.array([tokens[end - 3 : end]]), cache=state))
+            assert store.save(request_id, end, state, extract, block_size=3)
+        _wait_empty(lambda: store._pending_writes)
+        if lose_snapshots:
+            store.cleanup_all()
+        full, cfg = extract(state)
+        prefix.store_cache(
+            request_id,
+            tokens,
+            full,
+            model_cache_config=cfg,
+            boundary_snapshots=_BoundarySnapshotProvider(
+                store, request_id, [3, 6, 9], {}
+            ),
+            hot_cache_write_back=False,
+        )
+        _wait_empty(lambda: ssd._pending_write_hashes)
+
+    def restore(request_id):
+        table, _ = prefix.fetch_cache(request_id, [*tokens, 20])
+        return prefix.reconstruct_cache(table)
+
+    try:
+        prefill_and_store("lost", lose_snapshots=True)
+        assert restore("broken") is None
+        prefill_and_store("covered")
+        restored = restore("repaired")
+        assert restored[0].size() == 12
+        fresh = model.make_cache()
+        for end in range(3, 13, 3):
+            model._omlx_prefill(mx.array([tokens[end - 3 : end]]), cache=fresh)
+        np.testing.assert_allclose(
+            model(mx.array([[20, 21]]), cache=restored),
+            model(mx.array([[20, 21]]), cache=fresh),
+            atol=1e-5,
+        )
+    finally:
+        store.shutdown()
+        ssd.close()
