@@ -1417,10 +1417,6 @@ class BlockAwarePrefixCache(CacheManager):
                         tail_in_table = True
                     continue
 
-            # A caller that runs this store on a deadline (the memory-pressure
-            # requeue) can stop it between blocks. Nothing is allocated for
-            # this block yet, so this ends the store exactly like a failed
-            # allocation below: the blocks stored so far stay a valid prefix.
             if should_stop is not None and should_stop():
                 logger.info(
                     "Stopping prefix store for %s at %d tokens: the caller asked "

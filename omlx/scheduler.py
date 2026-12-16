@@ -16309,25 +16309,6 @@ class Scheduler:
     # Serialized blocks a requeue store may queue ahead of the SSD writer, so
     # it never buffers a whole request in host RAM while memory is short.
     _MEMORY_REQUEUE_PENDING_WRITES = 2
-    # The requeue store runs on the inference thread at the speed of the SSD
-    # cache drive: every running request stops decoding and no abort is
-    # processed until it ends. On a slow drive a long context took minutes
-    # (measured: one 216 MB block per ~10 s on an SD card, ~6 min for two
-    # 150k-token requests). Past this budget the store stops between blocks;
-    # what is stored stays a valid prefix and the rest is recomputed after
-    # the requeue. OMLX_MEMORY_REQUEUE_STORE_BUDGET_S overrides, 0 = no limit.
-    _MEMORY_REQUEUE_STORE_BUDGET_S = 30.0
-
-    def _memory_requeue_store_budget_s(self) -> float:
-        import os
-
-        raw = os.environ.get("OMLX_MEMORY_REQUEUE_STORE_BUDGET_S")
-        if raw is not None and raw.strip():
-            try:
-                return max(0.0, float(raw))
-            except ValueError:
-                pass
-        return float(self._MEMORY_REQUEUE_STORE_BUDGET_S)
 
     def _memory_requeue_storage_ready(self) -> bool:
         return (
@@ -16412,29 +16393,10 @@ class Scheduler:
         _safe_sync_stream(self._stream)
         kept: list[str] = []
         ssd = self.paged_ssd_cache_manager
-        budget = Scheduler._memory_requeue_store_budget_s(self)
-        deadline = started + budget if budget > 0 else None
-
-        def should_stop() -> bool:
-            # An abort (user or emergency) ends a request anyway; the deadline
-            # bounds how long every other request stays frozen.
-            return bool(self._pending_abort_ids) or (
-                deadline is not None and time.perf_counter() >= deadline
-            )
-
         with ssd.bounded_pending_writes(self._MEMORY_REQUEUE_PENDING_WRITES):
             for request in live:
-                if should_stop():
-                    if not self._pending_abort_ids:
-                        logger.warning(
-                            "Memory requeue store budget of %.0fs spent; %s is "
-                            "requeued without a stored prefix",
-                            budget,
-                            request.request_id,
-                        )
-                        kept.append(f"{request.request_id[:8]} 0 (budget)")
-                        continue
-                    break
+                if request.request_id in self._pending_abort_ids:
+                    continue
                 state = self._prefill_states.get(request.request_id)
                 live_tokens = (
                     _cache_base_sizes(state.cache)
@@ -16444,9 +16406,7 @@ class Scheduler:
                     - request.requeued_output_tokens
                 )
                 try:
-                    stored = self._store_for_memory_requeue(
-                        request, should_stop=should_stop
-                    )
+                    stored = self._store_for_memory_requeue(request)
                     kept.append(f"{request.request_id[:8]} {stored}/{live_tokens}")
                 except Exception as e:
                     logger.warning(
@@ -16511,11 +16471,7 @@ class Scheduler:
             mx.eval(*arrays)
         return tokens, cache_to_store, model_cache_config, snapshots
 
-    def _store_for_memory_requeue(
-        self,
-        request: "Request",
-        should_stop: Callable[[], bool] | None = None,
-    ) -> int:
+    def _store_for_memory_requeue(self, request: "Request") -> int:
         """Write a live request's KV to the paged SSD cache; returns tokens kept."""
         if request.bypass_prefix_cache:
             return 0
@@ -16550,7 +16506,7 @@ class Scheduler:
             f"{request_id}#requeue{request.memory_requeues}",
             prepared,
             hot_cache_write_back=False,
-            should_stop=should_stop,
+            should_stop=lambda: request_id in self._pending_abort_ids,
         )
 
     def _store_live_cache(
