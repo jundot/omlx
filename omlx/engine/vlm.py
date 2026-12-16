@@ -252,6 +252,12 @@ class _VLMPreparedPrompt(NamedTuple):
     token_ids: list[int]
 
 
+class _VLMMediaPrompt(NamedTuple):
+    prompt: str
+    token_ids: list[int]
+    image_tokens: int
+
+
 def _is_missing_chat_template_error(exc: ValueError) -> bool:
     """True when apply_chat_template failed because no chat template is set.
 
@@ -6487,10 +6493,10 @@ class VLMBatchedEngine(BaseEngine):
         For VLM messages with images, this counts only the text tokens.
         Image tokens are added during vision encoding and vary by model.
         """
-        _, token_ids = self.prepare_chat_prompt(
+        prepared = self.prepare_chat_prompt(
             messages, tools, chat_template_kwargs, is_partial
         )
-        return len(token_ids)
+        return len(prepared.token_ids)
 
     def prepare_chat_prompt(
         self,
@@ -6498,14 +6504,14 @@ class VLMBatchedEngine(BaseEngine):
         tools: list[dict] | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
         is_partial: bool | None = None,
-    ) -> tuple[str, list[int]]:
+    ) -> _VLMPreparedPrompt | _VLMMediaPrompt:
         """Render and tokenize the prompt for reuse within one request.
 
         A text-only request is rendered and encoded the way
         ``_prepare_vision_inputs`` does, and ``_process_chat_messages`` hands
         the ids to generation. A request with media gets the text-only
-        approximation, which only serves the context check, the preflight and
-        thinking detection.
+        approximation for the preflight and thinking detection, plus the image
+        tokens the context check adds when the processor fixes their count.
         """
         # Extract text-only version for token counting through the same media
         # split as the real request, so video parts are not rejected here
@@ -6552,7 +6558,10 @@ class VLMBatchedEngine(BaseEngine):
             prompt = guard.restore_prompt(prompt)
         if for_generation:
             return _VLMPreparedPrompt(prompt, token_ids)
-        return prompt, token_ids
+        image_tokens = _count_image_tokens_real(
+            messages, self._processor, images=images, upper_bound=0
+        )
+        return _VLMMediaPrompt(prompt, token_ids, image_tokens)
 
     async def tokenize_chat(
         self,
