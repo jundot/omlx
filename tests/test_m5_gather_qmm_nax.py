@@ -618,13 +618,11 @@ def epilogue_calls(monkeypatch):
 
 @pytest.fixture
 def launches(monkeypatch):
-    """Record whether each model epilogue launch reads rows through a map."""
     calls = []
     real_launch = nax._launch
     real_checked = nax._checked
 
     def check_without_recording(key, test):
-        # First-use self-tests also launch kernels. Count only the model calls.
         with monkeypatch.context() as patch:
             patch.setattr(nax, "_launch", real_launch)
             return real_checked(key, test)
