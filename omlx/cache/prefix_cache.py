@@ -49,6 +49,7 @@ from .paged_ssd_cache import (
     _PM_BOUNDARY_SUB_CLASSES,
     _PM_SLICEABLE_SUB_CLASSES,
     PagedSSDCacheManager,
+    _canonicalize_layer_cache_types,
     _validate_affine_meta,
 )
 from .pooling_delta import POOLING_CACHE_DELTA_CLASS
@@ -730,8 +731,6 @@ class BlockAwarePrefixCache(CacheManager):
         :mod:`omlx.cache.paged_ssd_cache` so the two sites that compare
         signatures stay in lock-step.
         """
-        from .paged_ssd_cache import _canonicalize_layer_cache_types
-
         return _canonicalize_layer_cache_types(layer_cache_types)
 
     def _block_layer_types_match(
