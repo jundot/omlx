@@ -25,6 +25,16 @@ _LOOPBACK_CLIENT = SimpleNamespace(
 )
 
 
+def _cross_site_client():
+    """A browser page on another site calling this server's own address."""
+    return SimpleNamespace(
+        client=SimpleNamespace(host="127.0.0.1"),
+        scope={"server": ("127.0.0.1", 8000)},
+        url=URL("http://127.0.0.1:8000/v1/audio/transcriptions/realtime"),
+        headers={"origin": "https://evil.example"},
+    )
+
+
 def _mock_request(headers=None):
     """Create a mock FastAPI request with given headers."""
     req = MagicMock()
@@ -772,6 +782,63 @@ class TestUnauthenticatedInference:
         assert client.post("/v1/web/search", json={"query": "example"}).json()["ok"]
         search.assert_awaited_once()
 
+    def test_tool_routes_reject_keyless_cross_site_requests(
+        self, configured_server, monkeypatch
+    ):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from omlx.api import mcp_routes, websearch_routes
+
+        server, _ = configured_server
+        result = SimpleNamespace(
+            tool_name="example", content=[], is_error=False, error_message=None
+        )
+        manager = SimpleNamespace(execute_tool=AsyncMock(return_value=result))
+        monkeypatch.setattr(mcp_routes, "_get_mcp_manager", lambda: manager)
+        search = AsyncMock(return_value={"ok": True, "results": []})
+        monkeypatch.setattr(websearch_routes, "run_web_search", search)
+        monkeypatch.setattr(
+            websearch_routes,
+            "_get_global_settings",
+            lambda: server._server_state.global_settings,
+        )
+        client = TestClient(server.app)
+        evil = {"Origin": "https://evil.example"}
+        response = client.post(
+            "/v1/mcp/execute",
+            json={"tool_name": "example", "arguments": {}},
+            headers=evil,
+        )
+        assert response.status_code == 401
+        manager.execute_tool.assert_not_awaited()
+        response = client.post("/v1/web/search", json={"query": "example"}, headers=evil)
+        assert response.status_code == 401
+        search.assert_not_awaited()
+        # A valid key keeps working from a cross-site origin.
+        keyed = {**evil, "Authorization": "Bearer management-key"}
+        assert (
+            client.post(
+                "/v1/mcp/execute",
+                json={"tool_name": "example", "arguments": {}},
+                headers=keyed,
+            ).status_code
+            == 200
+        )
+        assert client.post(
+            "/v1/web/search", json={"query": "example"}, headers=keyed
+        ).json()["ok"]
+
+    def test_inference_routes_stay_keyless_cross_site(self, configured_server):
+        server, _ = configured_server
+        client = TestClient(server.app)
+        response = client.post(
+            "/v1/chat/completions",
+            json={},
+            headers={"Origin": "https://evil.example"},
+        )
+        # Auth passed under the opt-in; request validation rejects the body.
+        assert response.status_code == 422
+
     def test_stored_responses_can_be_read_and_deleted(
         self, configured_server, monkeypatch
     ):
@@ -785,6 +852,17 @@ class TestUnauthenticatedInference:
         assert client.get("/v1/responses/resp_test").json()["id"] == "resp_test"
         assert client.delete("/v1/responses/resp_test").json()["deleted"] is True
         assert client.get("/v1/responses/resp_test").status_code == 404
+
+    def test_realtime_audio_cross_site_needs_key(self, configured_server):
+        from omlx.api.audio_routes import _verify_ws_api_key
+
+        _, _settings = configured_server
+        cross_site = _cross_site_client()
+        # Keyless cross-site sockets are refused under the opt-in...
+        assert _verify_ws_api_key(cross_site, None) is False
+        # ...but a valid in-band key still works from anywhere.
+        assert _verify_ws_api_key(cross_site, "management-key") is True
+        assert _verify_ws_api_key(cross_site, "wrong-key") is False
 
     def test_realtime_audio_uses_manual_opt_in(self, configured_server):
         from omlx.api.audio_routes import _verify_ws_api_key

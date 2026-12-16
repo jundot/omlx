@@ -732,14 +732,29 @@ def _verify_ws_api_key(websocket: WebSocket, api_key: Optional[str]) -> bool:
     WebSocket connections from browsers cannot carry an Authorization
     header, so the key arrives inside the {"type": "start"} message.
     """
-    from omlx.server import _server_state, allows_unauthenticated_inference
+    from omlx.admin.auth import is_local_origin
+    from omlx.server import (
+        _accepts_requests_without_key,
+        _server_state,
+        allows_unauthenticated_inference,
+    )
 
-    if allows_unauthenticated_inference():
+    # Keyless admission stops at cross-site origins (#6359), matching
+    # verify_tool_api_key: a cross-site socket needs a valid in-band key
+    # unless the server accepts requests without one, in which case it
+    # is refused outright.
+    try:
+        local = is_local_origin(websocket)
+    except AttributeError:
+        local = True
+    if not local and _accepts_requests_without_key():
+        return False
+    gs = _server_state.global_settings
+    if local and allows_unauthenticated_inference():
         return True
     if _server_state.api_key is None:
         return True
-    gs = _server_state.global_settings
-    if gs is not None and gs.auth.skip_api_key_verification:
+    if local and gs is not None and gs.auth.skip_api_key_verification:
         return True
     if not api_key or not isinstance(api_key, str):
         return False
