@@ -13133,7 +13133,7 @@ class Scheduler:
         return len(live)
 
     def _consume_pressure_clear(self) -> bool:
-        """Drain a hard-pressure request or a busy pool at the soft limit.
+        """Retire a pending hard-pressure clear (inference-thread side).
 
         Unlike ``_process_pending_reclaim`` this is deliberately NOT
         idle-gated: it feeds the step-boundary ``_sync_and_clear_cache``,
@@ -13141,19 +13141,10 @@ class Scheduler:
         the shipped periodic clear relies on — so draining while requests are
         running is safe. One-shot: consuming clears the flag.
         """
-        if self._pending_pressure_clear:
-            self._pending_pressure_clear = False
-            return True
-        if not self._prefill_memory_guard or self._memory_limit_bytes <= 0:
+        if not self._pending_pressure_clear:
             return False
-        if len(self.running) < 2:
-            return False
-        # Concurrent decode can fill the pool between enforcer polls.
-        pool = mx.get_cache_memory()
-        return (
-            pool >= self._CHUNK_BACKPRESSURE_FLOOR_BYTES
-            and mx.get_active_memory() + pool >= self._memory_limit_bytes
-        )
+        self._pending_pressure_clear = False
+        return True
 
     def _process_pending_reclaim(self) -> None:
         """Drain a deferred idle reclaim request (inference-thread side).
