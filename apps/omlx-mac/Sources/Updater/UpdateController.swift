@@ -152,8 +152,6 @@ final class UpdateController {
     @ObservationIgnored
     private var backgroundTimer: Timer?
     @ObservationIgnored
-    private var terminateForUpdate: (@MainActor () -> Void)?
-    @ObservationIgnored
     private var presentUpdateConfirmation: (@MainActor () -> Void)?
     @ObservationIgnored
     private var deferredPromptVersion: String?
@@ -185,10 +183,6 @@ final class UpdateController {
             backgroundCheck()
             scheduleBackgroundChecker()
         }
-    }
-
-    func setTerminateForUpdate(_ handler: @escaping @MainActor () -> Void) {
-        self.terminateForUpdate = handler
     }
 
     func setPresentUpdateConfirmation(_ handler: @escaping @MainActor () -> Void) {
@@ -276,11 +270,7 @@ final class UpdateController {
             for sheet in NSApp.windows where sheet.sheetParent != nil {
                 sheet.sheetParent?.endSheet(sheet)
             }
-            if let terminateForUpdate {
-                terminateForUpdate()
-            } else {
-                NSApp.terminate(nil)
-            }
+            NSApp.terminate(nil)
         } else {
             lastError = String(localized: "update.error.swap_failed",
                                defaultValue: "Could not find the staged update. Try downloading again.",

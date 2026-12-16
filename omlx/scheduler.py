@@ -13089,17 +13089,22 @@ class Scheduler:
         """Ask the inference thread to store and requeue every live request.
 
         Called by ProcessMemoryEnforcer on the asyncio thread in place of an
-        abort-all at hard pressure. Returns how many requests will be
-        requeued, or 0 when they cannot all be kept, in which case the caller
-        aborts as before. Only flags and GIL-atomic reads happen here.
+        abort-all at hard pressure. Returns how many requests are kept: the
+        live ones it will requeue, or the waiting ones when none has left the
+        queue. 0 means they cannot all be kept and the caller aborts as
+        before. Only flags and GIL-atomic reads happen here.
         """
         if self._pending_memory_requeue:
             return len(self.running) + len(self.prefilling)
-        if not self._memory_requeue_storage_ready():
-            return 0
         try:
             live = [*self.running.values(), *self.prefilling]
+            unfinished = [r for r in self.requests.values() if not r.is_finished()]
+            queued = {r.request_id for r in self.waiting}
         except RuntimeError:  # The inference thread changed a queue mid-read.
+            return 0
+        if queued and all(r.request_id in queued for r in unfinished):
+            return len(queued)
+        if not self._memory_requeue_storage_ready():
             return 0
         # A lone request is re-admitted at once and needs the same memory.
         if len(live) < 2 or any(self._memory_requeue_blocker(r) for r in live):
@@ -16421,9 +16426,8 @@ class Scheduler:
         ssd = self.paged_ssd_cache_manager
         with ssd.bounded_pending_writes(self._MEMORY_REQUEUE_PENDING_WRITES):
             for request in live:
-                # An emergency abort ends these requests anyway.
-                if self._pending_abort_ids:
-                    break
+                if request.request_id in self._pending_abort_ids:
+                    continue
                 state = self._prefill_states.get(request.request_id)
                 live_tokens = (
                     _cache_base_sizes(state.cache)
@@ -16533,6 +16537,7 @@ class Scheduler:
             f"{request_id}#requeue{request.memory_requeues}",
             prepared,
             hot_cache_write_back=False,
+            should_stop=lambda: request_id in self._pending_abort_ids,
         )
 
     def _store_live_cache(
@@ -16543,6 +16548,7 @@ class Scheduler:
         *,
         hot_cache_write_back: bool,
         keep_staged_files: bool = False,
+        should_stop: Callable[[], bool] | None = None,
     ) -> int:
         tokens, cache_to_store, model_cache_config, snapshots = prepared
         if snapshots is not None:
@@ -16562,6 +16568,7 @@ class Scheduler:
                     extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
                     hot_cache_write_back=hot_cache_write_back,
                     _store_tail_terminal=tail_terminal == len(tokens),
+                    should_stop=should_stop,
                 )
             return table.num_tokens if table else 0
         finally:
