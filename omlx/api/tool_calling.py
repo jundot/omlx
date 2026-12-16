@@ -688,7 +688,7 @@ def _quoted_tool_call_stretch(text: str, pos: int) -> tuple[int | None, int]:
             head = text[pos + len(tag) : pos + len(tag) + 64].lstrip()
             if not head and len(text) < pos + len(tag) + 64:
                 return None, pos
-            if head[:1] in ("<", "{", "["):
+            if head.startswith(("<", "{", "[", "function_calls>", "function=")):
                 return pos, pos
         if tag == "</tool_call>":
             after = _skip_ws(text, pos + len(tag))
@@ -2530,7 +2530,9 @@ def _invokes_as_functions(body: str, names: set[str]) -> list[str] | None:
     return functions
 
 
-_FENCE_LINE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$", re.MULTILINE)
+_FENCE_LINE_RE = re.compile(
+    r"^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?(`{3,}|~{3,})(.*)$", re.MULTILINE
+)
 
 
 def _in_code_example(text: str, index: int) -> bool:
@@ -2546,13 +2548,20 @@ def _in_code_example(text: str, index: int) -> bool:
 
 
 def _valid_recovered_call(function: str, tokenizer: object, tools: list) -> bool:
+    opens = function.count(_XML_PARAMETER_OPEN)
+    if "tool_call>" in function or opens != function.count(_XML_PARAMETER_CLOSE):
+        return False
     _, calls, errors = parse_qwen_tool_calls(
         "<tool_call>" + function, tokenizer, tools, "stop"
     )
     return len(calls or []) == 1 and not errors
 
 
-def _repair_trailing_qwen_call(text: str, tokenizer: object, tools: list) -> str:
+def _repair_trailing_qwen_call(
+    text: str, tokenizer: object, tools: list, finish_reason: str
+) -> str:
+    if finish_reason != "stop":
+        return text
     start, pos = -1, 0
     while match := _next_call_opener(text, pos):
         if match.group() == "<tool_call>":
@@ -2574,11 +2583,11 @@ def _repair_trailing_qwen_call(text: str, tokenizer: object, tools: list) -> str
         return text
     functions = None
     if _LOST_OPEN_BRACKET_RE.match(text, body):
-        functions = ["<" + text[body:end]]
+        functions = ["<" + text[body:end].rstrip()]
     elif text.startswith("function_calls>", body):
         functions = _invokes_as_functions(text[body:end], _extract_tool_names(tools))
     if functions and all(_valid_recovered_call(f, tokenizer, tools) for f in functions):
-        return text[:body] + "".join(functions) + text[end:]
+        return text[:start] + "".join("<tool_call>" + f for f in functions)
     return text
 
 
@@ -2686,7 +2695,11 @@ def parse_qwen_tool_calls(
                     break
                 try:
                     schema = schemas[call.function.name]
-                    properties = schema.get("properties", {})
+                    properties = {
+                        name: spec
+                        for name, spec in schema.get("properties", {}).items()
+                        if isinstance(spec, dict)
+                    }
                     for key, value in _iter_xml_parameters(text[function_start:end]):
                         if properties.get(key, {}).get("type") in ("object", "array"):
                             json.loads(value)
@@ -2744,11 +2757,11 @@ def extract_tool_calls_with_thinking(
             "mlx_vlm.tools.parsers.qwen3_coder",
         )
     ):
+        repaired = _repair_trailing_qwen_call(
+            regular_content, tokenizer, tools, finish_reason
+        )
         cleaned_text, tool_calls, parse_errors = parse_qwen_tool_calls(
-            _repair_trailing_qwen_call(regular_content, tokenizer, tools),
-            tokenizer,
-            tools,
-            finish_reason,
+            repaired, tokenizer, tools, finish_reason
         )
     else:
         cleaned_text, tool_calls = parse_tool_calls(

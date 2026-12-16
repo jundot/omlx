@@ -6186,10 +6186,10 @@ def test_qwen_drifted_call_body_is_recovered(body):
         "</parameter></invoke></function_calls></tool_call>",
         '<tool_call>function_calls><invoke name="add"><parameter name="a">17'
         '<parameter name="b">25</parameter></invoke></function_calls></tool_call>',
-        '```xml\n<tool_call>function_calls><invoke name="add"><parameter name="a">17'
-        '</parameter><parameter name="b">25</parameter></invoke></function_calls>',
+        '- ```xml\n  <tool_call>function_calls><invoke name="add"><parameter name="a">'
+        '17</parameter><parameter name="b">25</parameter></invoke></function_calls>',
     ],
-    ids=["missing_required", "merged_arguments", "open_fence"],
+    ids=["missing_required", "merged_arguments", "open_list_fence"],
 )
 def test_qwen_drifted_call_is_not_recovered(text):
     extraction = _extract_drifted_add(text)
