@@ -285,34 +285,69 @@ def test_qwen_ane_numeric_controls_accept_arbitrary_valid_values():
     assert 'min="0" max="64" step="1"' in section
 
 
-def test_qwen_ane_web_tuner_is_wired_to_transient_benchmark_and_apply():
+def test_ane_tuner_applies_only_completed_measurements_to_the_original_model():
     html = _model_settings_template()
     script = _dashboard_script()
 
     assert "startANETuning()" in html
     assert "cancelANETuning()" in html
-    assert "applyANETuningRecommendation()" in html
+    assert "applyANETuningRecommendation()" not in html
+    assert "qwen35_ane_prefill_enabled && advanced" in html
     assert "aneTuningRecommendationText()" in html
     assert "aneTuning.status?.message" in html
     assert "aneTuningProgressPercent()" in html
     assert "aneTuning.status?.termination_reason" in html
-    assert "!aneTuning.running && aneTuning.status?.recommendation" in html
     assert 'x-model="aneTuningOverrides.allowCpu"' in html
     assert 'x-model="aneTuningOverrides.allowAneGdn"' in html
     assert 'x-model="aneTuningOverrides.allowCpuGdn"' in html
     assert "'/admin/api/bench/ane-tune/start'" in script
     assert "/admin/api/bench/ane-tune/${encodeURIComponent(tuningId)}/results" in script
     assert "/admin/api/bench/ane-tune/${encodeURIComponent(tuningId)}/cancel" in script
-    assert "qwen35_ane_prefill_fraction = Number(recommendation.mlp_fraction)" in script
-    assert "qwen35_ane_prefill_gdn_fraction = Number(" in script
-    assert "qwen35_ane_prefill_cpu_enabled = !!recommendation.cpu_enabled" in script
-    assert "qwen35_ane_prefill_cpu_fraction = Number(" in script
-    assert "allow_cpu: this.aneTuningOverrides.allowCpu" in script
-    assert "allow_ane_gdn: this.aneTuningOverrides.allowAneGdn" in script
-    assert "allow_cpu_gdn: this.aneTuningOverrides.allowCpu" in script
-    assert "qwen35_ane_prefill_cpu_down_fraction = Number(" in script
-    assert "qwen35_ane_prefill_cpu_gdn_fraction = Number(" in script
-    assert "recommendation.cpu_shared_resource" in script
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise dashboard state")
+    check = """
+const assert = require('node:assert/strict');
+globalThis.localStorage = {getItem: () => null};
+globalThis.window = {t: key => key};
+const app = dashboard();
+const saved = [];
+const result = {model_id: 'qwen', recommendation: {enabled: false, processing_tps: 400}};
+globalThis.fetch = async (url, options) => {
+    if (options?.method === 'PUT') saved.push([url, JSON.parse(options.body)]);
+    return {ok: true, json: async () => result};
+};
+async function finish(status) {
+    app.aneTuning = {running: true, tuningId: 'run', modelId: 'qwen'};
+    result.status = status;
+    await app.pollANETuning();
+}
+(async () => {
+    app.selectedModel = {id: 'qwen'};
+    app.modelSettings.qwen35_ane_prefill_enabled = true;
+    await finish('cancelled');
+    await finish('error');
+    result.recommendation.processing_tps = null;
+    await finish('completed');
+    assert.deepEqual(saved, []);
+    assert.equal(app.modelSettings.qwen35_ane_prefill_enabled, true);
+    result.recommendation.processing_tps = 400;
+    await finish('completed');
+    assert.deepEqual(saved, [['/admin/api/models/qwen/settings', {qwen35_ane_prefill_enabled: false}]]);
+    assert.equal(app.modelSettings.qwen35_ane_prefill_enabled, false);
+    app.selectedModel = {id: 'other'};
+    Object.assign(result.recommendation, {enabled: true, causal_pipeline: true,
+        dual_ane: true, mlp_fraction: 0.88, gdn_enabled: true, gdn_fraction: 0.375,
+        attn_mlp_fraction: 0.88, attn_q_gate: true, sequence_length: 2048});
+    await finish('completed');
+    assert.equal(saved[1][0], '/admin/api/models/qwen/settings');
+    assert.equal(saved[1][1].qwen35_ane_prefill_causal_pipeline, true);
+    assert.equal(saved[1][1].qwen35_ane_prefill_attn_q_gate, true);
+    assert.equal(saved[1][1].qwen35_ane_prefill_gdn_fraction, 0.375);
+    assert.equal(app.modelSettings.qwen35_ane_prefill_enabled, false);
+})();
+"""
+    subprocess.run([node], input=script + check, text=True, check=True)
 
 
 def test_qwen_ane_arbitrary_inputs_are_validated_before_save():

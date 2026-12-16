@@ -110,6 +110,9 @@ class OffloadedSwitchGLU(nn.Module):
         # tensors stays out of the tree so parameter walks see the wrapper.
         self.cache = SlotCache(glu, capacity, view, projs=_PROJS)
 
+    def projections(self):
+        return self.cache.glu.projections()
+
     def _forward_expert_major(self, flat_x: mx.array, ids: list[int], k: int):
         """Routes sorted by expert, cut into chunks of ``capacity`` experts."""
         c = self.cache

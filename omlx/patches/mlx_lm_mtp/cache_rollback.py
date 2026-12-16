@@ -90,7 +90,7 @@ def stage_functional_rotating_update(
     self._mtp_undo = (snap, keys, values, decode_consistent)
 
 
-def _wrap_rotating(cls, fields) -> None:
+def _wrap_rotating(cls, fields, grow_in_place=False) -> None:
     """Wrap update_and_fetch / is_trimmable / trim with the MTP undo log."""
     if getattr(cls, "_omlx_mtp_undo_attached", False):
         return
@@ -100,6 +100,26 @@ def _wrap_rotating(cls, fields) -> None:
     orig_update = cls.update_and_fetch
     orig_is_trimmable = cls.is_trimmable
     orig_trim = cls.trim
+
+    def write_block_in_place(self, keys, values):
+        self._mtp_undo = None
+        need = self.offset + keys.shape[2]
+        have = self.keys.shape[2]
+        if need > have:
+            rows = min(self.max_size, -(-need // self.step) * self.step) - have
+            batch, heads = keys.shape[:2]
+            self.keys = mx.concatenate(
+                [self.keys, mx.zeros((batch, heads, rows, keys.shape[3]), keys.dtype)],
+                axis=2,
+            )
+            self.values = mx.concatenate(
+                [
+                    self.values,
+                    mx.zeros((batch, heads, rows, values.shape[3]), values.dtype),
+                ],
+                axis=2,
+            )
+        return self._update_in_place(keys, values)
 
     def update_and_fetch(self, keys, values):
         # DSpark's decode-consistent verify advances the cache with several
@@ -113,6 +133,14 @@ def _wrap_rotating(cls, fields) -> None:
         armed = _is_undo_armed()
         existing = getattr(self, "_mtp_undo", None)
         decode_consistent = steps == 1 or _is_decode_consistent_armed()
+        if (
+            grow_in_place
+            and armed
+            and not decode_consistent
+            and self.keys is not None
+            and self.offset + steps < self.max_size
+        ):
+            return write_block_in_place(self, keys, values)
         chained = decode_consistent and armed and existing is not None and existing[3]
         if chained:
             snap, old_keys, old_values, _ = existing
@@ -184,7 +212,9 @@ def _attach_rotating_undo() -> bool:
         logger.debug("mlx_lm.models.cache not importable; skipping rotating undo")
         return False
 
-    _wrap_rotating(RotatingKVCache, ("keys", "values", "offset", "_idx"))
+    _wrap_rotating(
+        RotatingKVCache, ("keys", "values", "offset", "_idx"), grow_in_place=True
+    )
     _wrap_rotating(
         BatchRotatingKVCache,
         ("keys", "values", "offset", "_offset", "_idx", "rotated", "left_padding"),
@@ -193,7 +223,11 @@ def _attach_rotating_undo() -> bool:
         return True
     # mlx-vlm's own rotating caches (Gemma 4 sliding layers) share the
     # layout; their stock trim leaves rejected rows in a full window.
-    _wrap_rotating(vlm_cache.RotatingKVCache, ("keys", "values", "offset", "_idx"))
+    _wrap_rotating(
+        vlm_cache.RotatingKVCache,
+        ("keys", "values", "offset", "_idx"),
+        grow_in_place=True,
+    )
     _wrap_rotating(
         vlm_cache.BatchRotatingKVCache,
         ("keys", "values", "offset", "_offset", "_idx", "rotated", "left_padding"),

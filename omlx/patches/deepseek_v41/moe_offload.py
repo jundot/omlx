@@ -15,6 +15,7 @@ import contextlib
 import json
 import math
 import os
+import weakref
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
@@ -26,6 +27,8 @@ import mlx.nn as nn
 import numpy as np
 
 from ...oqh import format as oqh_format
+from ...oqh import offload as trellis_offload
+from ...oqh.trellis import TrellisExperts
 from ...oqh.modules import OqhSwitchLinear
 from ...oqh.runtime import install_expert_rotation
 from .convert import repack_weight, source_quantization_spec
@@ -65,6 +68,8 @@ def _fields(spec):
     """Tensor fields of a projection: packed weights plus quantization metadata."""
     if not spec:
         return ["weight"]
+    if spec["mode"] == "trellis":
+        return spec["fields"]
     if spec["mode"] == "oqh_row":
         return ["weight", "rscale"]
     return ["weight", "scales"] + (["biases"] if spec["mode"] == "affine" else [])
@@ -95,7 +100,8 @@ class ExpertOffloadPlan:
         self.mapping = mapping
         self.converted = raw.get("omlx_deepseek_v41")
         self.oqh = oqh_format.oqh_paths(raw)
-        if oqh_format.is_oqh_config(raw) and not self.oqh:
+        self.trellis = self.converted is not None and trellis_offload.is_trellis(raw)
+        if oqh_format.is_oqh_config(raw) and not self.oqh and not self.trellis:
             version = (raw.get(oqh_format.CONFIG_KEY) or {}).get("version")
             if int(version or 0) != oqh_format.FORMAT_VERSION:
                 raise ValueError(f"Unsupported oQh format version: {version}")
@@ -128,6 +134,22 @@ class ExpertOffloadPlan:
                     )
         for layer in range(config.n_layers):
             prefix = f"language_model.layers.{layer}.ffn.experts"
+            if self.trellis:
+                size = trellis_offload.expert_bytes(
+                    raw,
+                    prefix,
+                    self.count,
+                    config.dim,
+                    config.moe_inter_dim,
+                    self._trellis_spec,
+                )
+                self.layers[prefix] = {
+                    p: {"mode": "trellis", "fields": fields}
+                    for p, fields in trellis_offload.PAGED_FIELDS.items()
+                }
+                self.layer_bytes[prefix] = size * self.count
+                self.full_bytes += size * self.count
+                continue
             specs = {}
             self.layer_bytes[prefix] = 0
             for proj in _PROJECTIONS:
@@ -141,6 +163,30 @@ class ExpertOffloadPlan:
         self.expert_bytes = (
             self.full_bytes // (self.count * len(self.layers)) if self.layers else 0
         )
+
+    def _trellis_spec(self, key):
+        entry = self._entry(key)
+        shape = tuple(entry["shape"])
+        start, end = entry["data_offsets"]
+        if start < 0 or end - start != 4 * math.prod(shape):
+            raise ValueError(f"Invalid trellis expert byte length: {key}")
+        return shape, entry["dtype"]
+
+    def bind(self, expert, prefix):
+        if not self.trellis:
+            wrapped = OffloadedExpert(expert, self, prefix)
+            return wrapped, wrapped.slots
+        weights = {}
+        for proj in self.layers[prefix]:
+            for slab in self.slabs(prefix, proj, 0):
+                dtype = mx.float32 if slab.dtype == "F32" else mx.uint32
+                weights[slab.key] = mx.zeros((self.capacity, *slab.shape), dtype)
+        signs = self.slab(f"{prefix}.gate_up_proj.tq_isign")
+        weights[signs.key] = _to_array(signs, self.read(signs))
+        routed = TrellisExperts(expert, prefix, weights)
+        slots = _ExpertSlots(weakref.proxy(routed), self, prefix)
+        object.__setattr__(routed, "cache", slots)
+        return routed, slots
 
     def _header(self, filename):
         if filename not in self._headers:
@@ -451,6 +497,17 @@ class _ExpertSlots:
         # Experts whose reads a prefill started early: expert -> the same
         # ``(proj, slabs, futures)`` shape ``ensure_ids`` builds.
         self._ahead = {}
+        self.projections = plan.layers[prefix]
+        if not plan.trellis:
+            self._allocate(expert, plan, prefix)
+        mx.eval(expert.parameters())
+        expert.eval()
+        install_expert_rotation(expert)
+        self._clock = 0
+        self._uses = {}
+        self._views = self._slot_views()
+
+    def _allocate(self, expert, plan, prefix):
         for proj in _PROJECTIONS:
             sample = plan.fetch(prefix, proj, 0)
             values = {
@@ -473,13 +530,6 @@ class _ExpertSlots:
                 setattr(expert, proj, QuantizedProjection(**values, **spec))
             else:
                 getattr(expert, proj).weight = values["weight"]
-        mx.eval(expert.parameters())
-        expert.eval()
-        install_expert_rotation(expert)
-        # Decayed use counts per expert id: (count, update it was last scored).
-        self._clock = 0
-        self._uses = {}
-        self._views = self._slot_views()
 
     def _slot_views(self):
         """Writable host views of each slot array, when slabs land there byte for byte.
@@ -493,7 +543,7 @@ class _ExpertSlots:
                       "F16": mx.float16, "F32": mx.float32}
         views = {}
         try:
-            for proj in _PROJECTIONS:
+            for proj in self.projections:
                 lin = getattr(self.expert, proj)
                 fields = {}
                 for slab in self.plan.slabs(self.prefix, proj, 0):
@@ -577,7 +627,7 @@ class _ExpertSlots:
     @property
     def expert_bytes(self):
         """Resident bytes one slot costs, as the plan's per-expert average."""
-        return self.plan.expert_bytes
+        return self.plan.layer_bytes[self.prefix] // self.plan.count
 
     def release_slots(self, target):
         """Shrink this bank to ``target`` slots, keeping the hottest experts.
@@ -631,7 +681,7 @@ class _ExpertSlots:
             else mx.array([self.slot_of[expert] for expert in keep], dtype=mx.int32)
         )
         replacements = []
-        for proj in _PROJECTIONS:
+        for proj in self.projections:
             lin = getattr(self.expert, proj)
             for field in _fields(self.plan.layers[self.prefix][proj]):
                 previous = getattr(lin, field, None)
@@ -659,7 +709,9 @@ class _ExpertSlots:
         # The host views alias the old buffers; rebuild them for the new bank.
         self._views = self._slot_views()
 
-    def ensure(self, indices):
+    def route(self, indices):
+        if self.plan._closed:
+            raise RuntimeError("MoE expert store is closed")
         slots = self.ensure_ids(indices.reshape(-1).tolist())
         return mx.array(slots, dtype=mx.int32).reshape(indices.shape)
 
@@ -686,7 +738,7 @@ class _ExpertSlots:
             if expert in self.slot_of or expert in self._ahead:
                 continue
             projections = []
-            for proj in _PROJECTIONS:
+            for proj in self.projections:
                 slabs = self.plan.slabs(self.prefix, proj, expert)
                 futures = [
                     _EXPERT_IO_POOL.submit(self.plan.read, slab) for slab in slabs
@@ -749,7 +801,7 @@ class _ExpertSlots:
                     pending[expert] = carried
                     continue
                 pending[expert] = []
-                for proj in _PROJECTIONS:
+                for proj in self.projections:
                     slabs = self.plan.slabs(self.prefix, proj, expert)
                     futures = []
                     pending[expert].append((proj, slabs, futures))
@@ -827,7 +879,7 @@ class _ExpertSlots:
             for expert, slot in placed:
                 carried = dict((p, (s, f)) for p, s, f in self._ahead.pop(expert, ()))
                 reads[expert] = []
-                for proj in _PROJECTIONS:
+                for proj in self.projections:
                     fields = self._views[proj]
                     slabs, futures = carried.get(proj, (None, None))
                     if slabs is not None:
@@ -935,7 +987,7 @@ class OffloadedExpert(nn.Module):
         outputs = []
         for start in range(0, flat_i.shape[0], step):
             idx = flat_i[start : start + step]
-            slots = self.slots.ensure(idx)
+            slots = self.slots.route(idx)
             out = self.slots.expert(
                 flat_x[start : start + step],
                 slots,

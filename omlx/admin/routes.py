@@ -10,6 +10,7 @@ This module provides HTTP routes for the admin panel including:
 
 import asyncio
 import copy
+import functools
 import inspect
 import json
 import logging
@@ -103,6 +104,7 @@ from ..model_settings import (
     oq_a8_model_supported,
     validate_kv_compression_settings,
 )
+from ..oqh import remote_search
 from ..oqh.format import is_oqh_checkpoint
 from ..patches.deepseek_v4.chat_template_v4 import REASONING_EFFORT_PROMPTS
 from ..patches.deepseek_v41.encoding import REASONING_EFFORT_MAPPINGS
@@ -136,7 +138,7 @@ from ..utils.hardware import (
     parse_chip_info,
 )
 from ..utils.model_loading import checkpoint_has_bf16_leaves, dflash_compatibility
-from ..utils.network import is_loopback_bind
+from ..utils.network import is_loopback_bind, is_loopback_bind_host
 from ..utils.release_check import (
     effective_update_channel,
     normalize_update_channel,
@@ -157,6 +159,7 @@ from .auth import (
     check_api_key,
     compare_keys,
     create_session_token,
+    is_local_origin,
     require_admin,
     validate_api_key,
     verify_any_api_key,
@@ -307,8 +310,20 @@ def _ane_prefill_budget_error(settings: dict, model_type: str | None) -> str | N
         settings.get("qwen35_ane_prefill_fraction"), model_type
     )
     fused_down = bool(settings.get("qwen35_ane_prefill_fused_down"))
+    causal_pipeline = bool(settings.get("qwen35_ane_prefill_causal_pipeline"))
+    dual_ane = settings.get("qwen35_ane_prefill_dual_ane", True)
     cpu_enabled = bool(settings.get("qwen35_ane_prefill_cpu_enabled"))
     cpu_fraction = settings.get("qwen35_ane_prefill_cpu_fraction", 0.135) or 0.0
+    gdn = settings.get("qwen35_ane_prefill_gdn", True)
+    if causal_pipeline:
+        if fused_down:
+            return "Causal 2-chunk ANE pipeline cannot be combined with fused MLP/down offload."
+        if cpu_enabled:
+            return "Causal 2-chunk ANE pipeline cannot be combined with CPU prefill sharing."
+        if not dual_ane:
+            return "Causal 2-chunk ANE pipeline requires dual ANE."
+        if not gdn:
+            return "Causal 2-chunk ANE pipeline requires ANE GDN offload."
     if fused_down and fraction > 0.50:
         # The fused loader reuses the MLP fraction for the down projection and
         # rejects anything above 0.50.
@@ -319,7 +334,6 @@ def _ane_prefill_budget_error(settings: dict, model_type: str | None) -> str | N
             if fused_down
             else "MLP ANE and CPU fractions must total less than 1.0."
         )
-    gdn = settings.get("qwen35_ane_prefill_gdn", True)
     gdn_fraction = settings.get("qwen35_ane_prefill_gdn_fraction", 0.5) or 0.0
     cpu_gdn_fraction = settings.get("qwen35_ane_prefill_cpu_gdn_fraction", 0.0) or 0.0
     if cpu_enabled and gdn and gdn_fraction + cpu_gdn_fraction >= 1.0:
@@ -508,6 +522,9 @@ class ModelSettingsRequest(BaseModel):
     qwen35_ane_prefill_cpu_gdn_fraction: float | None = None
     qwen35_ane_prefill_cpu_threads: int | None = None
     qwen35_ane_prefill_cpu_shared_resource: bool | None = None
+    qwen35_ane_prefill_causal_pipeline: bool | None = None
+    qwen35_ane_prefill_attn_mlp_fraction: float | None = None
+    qwen35_ane_prefill_attn_q_gate: bool | None = None
     # A8 prefill (Qwen3.5/3.6/3.8, Qwen3.8 Flash-Next, DeepSeek V4.1, MiniMax M3)
     a8_prefill_enabled: bool | None = None
     a8_prefill_min_tokens: int | None = None
@@ -830,6 +847,7 @@ class GlobalSettingsRequest(BaseModel):
     model_dir: str | None = None  # Deprecated: kept for backward compatibility
     model_fallback: bool | None = None
     hide_helper_models: bool | None = None
+    single_model_mode: bool | None = None
 
     # Memory enforcement
     memory_prefill_memory_guard: bool | None = None
@@ -869,6 +887,8 @@ class GlobalSettingsRequest(BaseModel):
 
     # Usage history settings
     usage_history: bool | None = None
+
+    save_logs_to_disk: bool | None = None
 
     # HuggingFace settings
     hf_endpoint: str | None = None
@@ -936,8 +956,10 @@ class GlobalSettingsRequest(BaseModel):
     splash_activations: str | None = None
     splash_max_memory_gb: float | None = None
     splash_ssd_cache_gb: float | None = None
+    splash_sparse_kv_memory_gb: float | None = None
     splash_ane_prefill: bool | None = None
     splash_max_concurrent_requests: int | None = None
+    splash_strict_thinking: bool | None = None
     transformers_engine_enabled: bool | None = None
     latest_transformers_enabled: bool | None = None
 
@@ -1020,6 +1042,7 @@ class OQStartRequest(BaseModel):
     mtp_assistant_model_path: str = ""
     preserve_ngram_table: bool = False
     hadamard: bool = False
+    search_helpers: list[str] = []
 
 
 class HFUploadRequest(BaseModel):
@@ -1905,11 +1928,11 @@ def is_admin_request(request: Request) -> bool:
     if verify_session(request):
         return True
     global_settings = _get_global_settings()
-    # Skip login only when no-auth mode is confined to loopback.
     return bool(
         global_settings is not None
         and global_settings.auth.skip_api_key_verification
         and is_loopback_bind(_active_bind_host(global_settings))
+        and is_local_origin(request)
     )
 
 
@@ -2171,39 +2194,33 @@ async def setup_api_key(
     if global_settings is None:
         raise HTTPException(status_code=503, detail="Server not initialized")
 
-    from ..utils.network import is_loopback_bind, is_loopback_bind_host
-
     peer_host = getattr(getattr(http_request, "client", None), "host", None)
     if (
         not is_loopback_bind(_active_bind_host(global_settings))
         or not is_loopback_bind_host(peer_host)
+        or not is_local_origin(http_request)
     ):
         raise HTTPException(
             status_code=403,
             detail="Initial API key setup is only available over loopback.",
         )
 
-    # Only allow setup if no API key is currently configured
     if global_settings and global_settings.auth.api_key:
         raise HTTPException(
             status_code=400,
             detail="API key is already configured. Use settings to change it.",
         )
 
-    # Validate confirmation match
     if request.api_key != request.api_key_confirm:
         raise HTTPException(status_code=400, detail="API keys do not match")
 
-    # Validate key format
     is_valid, error_msg = validate_api_key(request.api_key)
     if not is_valid:
         raise HTTPException(status_code=400, detail=error_msg)
 
-    # Apply to settings and runtime
     global_settings.auth.api_key = request.api_key
     _server_state.api_key = request.api_key
 
-    # Persist to file
     try:
         await _save_global_settings_async(global_settings)
     except Exception as e:
@@ -2211,14 +2228,13 @@ async def setup_api_key(
 
     logger.info("API key configured via initial setup")
 
-    # Create session token and set cookie (auto-login after setup)
     token = create_session_token()
     response.set_cookie(
         key="omlx_admin_session",
         value=token,
         httponly=True,
         samesite="lax",
-        max_age=86400,  # 24 hours
+        max_age=86400,
     )
 
     return {"success": True, "message": "API key configured successfully"}
@@ -2979,18 +2995,13 @@ async def _require_admin_or_bearer(request: Request) -> bool:
     """Allow admin session OR a valid Bearer API key (for CLI use)."""
     gs = _get_global_settings() if _get_global_settings else None
 
-    # No-auth mode is restricted to loopback-only binds.
     if gs is not None and gs.auth.skip_api_key_verification:
-        from ..utils.network import is_loopback_bind
-
-        if is_loopback_bind(_active_bind_host(gs)):
+        if is_loopback_bind(_active_bind_host(gs)) and is_local_origin(request):
             return True
 
-    # Valid admin session cookie
     if verify_session(request):
         return True
 
-    # Bearer token matching the configured API key
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer ") and gs is not None:
         token = auth_header[7:]
@@ -3200,6 +3211,7 @@ async def update_model_settings(
             status_code=400,
             detail="vlm_mtp_enabled and KV cache compression cannot both be enabled.",
         )
+    staged = copy.copy(entry)
     prev_engine_type = entry.engine_type  # Track for requires_reload check
     prev_load_signature = engine_pool._engine_runtime_signature(
         model_id, current_settings
@@ -3255,7 +3267,6 @@ async def update_model_settings(
                 detail=f"Invalid model_type_override: {request.model_type_override}",
             )
         current_settings.model_type_override = override_value
-        # Update engine pool entry type immediately
         type_to_engine = {
             "llm": "batched",
             "vlm": "vlm",
@@ -3267,8 +3278,8 @@ async def update_model_settings(
             "decision": "decision",
         }
         if override_value:
-            entry.model_type = override_value
-            entry.engine_type = type_to_engine.get(override_value, "batched")
+            staged.model_type = override_value
+            staged.engine_type = type_to_engine.get(override_value, "batched")
         else:
             # Reset to auto-detected type
             from pathlib import Path
@@ -3276,8 +3287,10 @@ async def update_model_settings(
             from ..model_discovery import detect_model_type
 
             detected_type = detect_model_type(Path(entry.model_path))
-            entry.model_type = detected_type
-            entry.engine_type = type_to_engine.get(detected_type, "batched")
+            staged.model_type = detected_type
+            staged.engine_type = type_to_engine.get(detected_type, "batched")
+            if detected_type == "llm" and not engine_pool._has_mlx_lm_path(entry):
+                staged.engine_type = "vlm"
     if "max_context_window" in sent:
         current_settings.max_context_window = request.max_context_window
     if "max_tokens" in sent:
@@ -3314,7 +3327,7 @@ async def update_model_settings(
     dropped_helper = None
     if "prefill_helper_node_id" in sent:
         supported = stage_adapter_for(
-            entry.config_model_type, entry.engine_type, entry.model_path
+            entry.config_model_type, staged.engine_type, entry.model_path
         )
         dropped_helper = current_settings.prefill_helper_node_id
         current_settings.prefill_helper_node_id = (
@@ -3516,6 +3529,24 @@ async def update_model_settings(
         current_settings.qwen35_ane_prefill_cpu_shared_resource = bool(
             request.qwen35_ane_prefill_cpu_shared_resource
         )
+    if "qwen35_ane_prefill_causal_pipeline" in sent:
+        current_settings.qwen35_ane_prefill_causal_pipeline = bool(
+            request.qwen35_ane_prefill_causal_pipeline
+        )
+    if "qwen35_ane_prefill_attn_mlp_fraction" in sent:
+        value = request.qwen35_ane_prefill_attn_mlp_fraction
+        if value is not None and not 0.05 <= float(value) <= 1.0:
+            raise HTTPException(
+                status_code=400,
+                detail="Full-Attention MLP ANE fraction must be between 0.05 and 1.0.",
+            )
+        current_settings.qwen35_ane_prefill_attn_mlp_fraction = (
+            None if value is None else float(value)
+        )
+    if "qwen35_ane_prefill_attn_q_gate" in sent:
+        current_settings.qwen35_ane_prefill_attn_q_gate = bool(
+            request.qwen35_ane_prefill_attn_q_gate
+        )
     # INT8-activation (A8) prefill. Load-time like the ANE controls above: the
     # runtime signature re-creates a loaded model when this changes.
     if "a8_prefill_enabled" in sent:
@@ -3562,7 +3593,7 @@ async def update_model_settings(
         if engine_id is not None and engine_id != current_settings.external_engine:
             if engine_id == TRANSFORMERS_ENGINE:
                 reason = transformers_engine_problem(
-                    entry.engine_type,
+                    staged.engine_type,
                     _get_global_settings().integrations.transformers_engine_enabled,
                     entry.model_path,
                 )
@@ -3574,7 +3605,10 @@ async def update_model_settings(
                 )
             else:
                 target, reason = await asyncio.to_thread(
-                    engine_pool.splash_target, model_id, current_settings
+                    engine_pool.splash_target,
+                    model_id,
+                    current_settings,
+                    staged.engine_type,
                 )
                 if target is None:
                     raise HTTPException(status_code=400, detail=reason)
@@ -3589,7 +3623,7 @@ async def update_model_settings(
                 {
                     "model_path": entry.model_path,
                     "config_model_type": entry.config_model_type,
-                    "engine_type": entry.engine_type,
+                    "engine_type": staged.engine_type,
                 }
             )
             if not compat_ok:
@@ -3639,7 +3673,7 @@ async def update_model_settings(
                 {
                     "model_path": entry.model_path,
                     "config_model_type": entry.config_model_type,
-                    "engine_type": entry.engine_type,
+                    "engine_type": staged.engine_type,
                 }
             )
             if not compat_ok:
@@ -3737,7 +3771,7 @@ async def update_model_settings(
     if "guided_grammar" in sent:
         grammar = request.guided_grammar.strip() if request.guided_grammar else None
         current_settings.guided_grammar = grammar or None
-    _validate_model_settings(entry, current_settings.to_dict())
+    _validate_model_settings(staged, current_settings.to_dict())
     if request.is_pinned is not None:
         current_settings.is_pinned = request.is_pinned
         # Also update the engine pool entry
@@ -3817,6 +3851,9 @@ async def update_model_settings(
 
     # Persist settings
     settings_manager.set_settings(model_id, current_settings)
+    if "model_type_override" in sent:
+        entry.model_type = staged.model_type
+        entry.engine_type = staged.engine_type
     _release_unused_helper(settings_manager, dropped_helper)
     helper_fields = {"prefill_helper_node_id", "prefill_helper_layers"}
     if not _oq_a8_kernels_available():
@@ -4614,7 +4651,7 @@ async def list_optimal_candidates(
     picks one to apply.
     """
     _require_model(model_id)
-    device = _local_device_info()
+    device = await asyncio.to_thread(_local_device_info)
     chip_name = device["chip_name"]
     chip_variant = device["chip_variant"] or ""
     model_name = _upload_model_name(model_id)
@@ -5230,6 +5267,7 @@ def _global_settings_response(global_settings):
             ],
             "model_fallback": global_settings.model.model_fallback,
             "hide_helper_models": global_settings.model.hide_helper_models,
+            "single_model_mode": global_settings.model.single_model_mode,
         },
         "memory": {
             "prefill_memory_guard": global_settings.memory.prefill_memory_guard,
@@ -5268,6 +5306,9 @@ def _global_settings_response(global_settings):
         },
         "usage": {
             "usage_history": global_settings.usage.usage_history,
+        },
+        "logging": {
+            "save_to_disk": global_settings.logging.save_to_disk,
         },
         "huggingface": {
             "endpoint": global_settings.huggingface.endpoint,
@@ -5345,8 +5386,10 @@ def _global_settings_response(global_settings):
             "splash_activations": global_settings.integrations.splash_activations,
             "splash_max_memory_gb": global_settings.integrations.splash_max_memory_gb,
             "splash_ssd_cache_gb": global_settings.integrations.splash_ssd_cache_gb,
+            "splash_sparse_kv_memory_gb": global_settings.integrations.splash_sparse_kv_memory_gb,
             "splash_ane_prefill": global_settings.integrations.splash_ane_prefill,
             "splash_max_concurrent_requests": global_settings.integrations.splash_max_concurrent_requests,
+            "splash_strict_thinking": global_settings.integrations.splash_strict_thinking,
             "transformers_engine_enabled": global_settings.integrations.transformers_engine_enabled,
             "latest_transformers_enabled": global_settings.integrations.latest_transformers_enabled,
         },
@@ -5638,6 +5681,10 @@ async def update_global_settings(
     if request.hide_helper_models is not None:
         global_settings.model.hide_helper_models = request.hide_helper_models
         runtime_applied.append("hide_helper_models")
+    if request.single_model_mode is not None:
+        global_settings.model.single_model_mode = request.single_model_mode
+        _get_engine_pool().single_model_mode = request.single_model_mode
+        runtime_applied.append("single_model_mode")
 
     # Apply memory guard tier + custom ceiling change (Live)
     if (
@@ -6055,6 +6102,9 @@ async def update_global_settings(
             await asyncio.to_thread(history.set_enabled, request.usage_history)
         runtime_applied.append("usage_history")
 
+    if request.save_logs_to_disk is not None:
+        global_settings.logging.save_to_disk = request.save_logs_to_disk
+
     # Apply HuggingFace settings (Live - immediately applied via env var)
     if request.hf_endpoint is not None:
         global_settings.huggingface.endpoint = request.hf_endpoint
@@ -6317,6 +6367,14 @@ async def update_global_settings(
             )
         global_settings.integrations.splash_ssd_cache_gb = ssd
         integrations_changed = True
+    if "splash_sparse_kv_memory_gb" in request.model_fields_set:
+        sparse_kv = request.splash_sparse_kv_memory_gb
+        if sparse_kv is not None and sparse_kv <= 0:
+            raise HTTPException(
+                status_code=400, detail="splash_sparse_kv_memory_gb must be > 0"
+            )
+        global_settings.integrations.splash_sparse_kv_memory_gb = sparse_kv
+        integrations_changed = True
     if "splash_ane_prefill" in request.model_fields_set:
         global_settings.integrations.splash_ane_prefill = bool(
             request.splash_ane_prefill
@@ -6333,6 +6391,11 @@ async def update_global_settings(
                 f"{SPLASH_MAX_CONCURRENT_REQUESTS}",
             )
         global_settings.integrations.splash_max_concurrent_requests = concurrent
+        integrations_changed = True
+    if "splash_strict_thinking" in request.model_fields_set:
+        global_settings.integrations.splash_strict_thinking = bool(
+            request.splash_strict_thinking
+        )
         integrations_changed = True
     if "transformers_engine_enabled" in request.model_fields_set:
         enabled = bool(request.transformers_engine_enabled)
@@ -6961,6 +7024,7 @@ async def get_logs(
 # =============================================================================
 
 
+@functools.cache
 def _get_engine_info() -> dict:
     """Get commit SHA and GitHub URL for engine packages.
 
@@ -7783,7 +7847,7 @@ def _build_active_models_data() -> dict:
         if callable(get_live_requests):
             try:
                 live = get_live_requests()
-                prefilling.extend(live["prefilling"])
+                prefilling = live["prefilling"]
                 generating.extend(live["generating"])
                 active_requests += len(live["prefilling"]) + len(live["generating"])
             except Exception:  # noqa: BLE001
@@ -10318,7 +10382,7 @@ async def get_device_info(
     is_admin: bool = Depends(require_admin),
 ):
     """Get device hardware info and owner_hash for omlx.ai integration."""
-    device = _local_device_info()
+    device = await asyncio.to_thread(_local_device_info)
     owner_hash = None
     io_uuid = get_io_platform_uuid()
     if io_uuid:
@@ -10541,11 +10605,18 @@ async def start_oq_quantization(
             mtp_assistant_model_path=request.mtp_assistant_model_path,
             preserve_ngram_table=request.preserve_ngram_table,
             hadamard=request.hadamard,
+            search_helpers=tuple(request.search_helpers),
             trust_remote_code=trust_remote_code,
         )
         return {"success": True, "task": task.to_dict()}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/api/oq/search-helpers")
+async def list_oq_search_helpers(is_admin: bool = Depends(require_admin)):
+    """Paired CUDA helpers and whether each can share the oQh trellis search now."""
+    return {"helpers": await asyncio.to_thread(remote_search.helpers)}
 
 
 @router.get("/api/oq/tasks")

@@ -441,18 +441,19 @@ def test_cache_handler_restores_type_and_continuation():
 
     apply_patch()
     model = LanguageModel(tiny())
-    cache = model.make_cache()
-    model(mx.array([[3, 4, 5, 6, 7]]), cache=cache)
+    prompt = mx.array([[3, 4, 5, 6, 7]])
+    live, cache = model.make_cache(), model.make_cache()
+    model(prompt, cache=live)
+    model(prompt, cache=cache)
     restored = []
     for item in cache:
         handler = CacheTypeRegistry.get_handler_by_class_name(type(item).__name__)
         state = handler.serialize_state(item)
         restored.append(handler.deserialize_state(state, item.meta_state))
     assert all(isinstance(c, DeepseekV41Cache) for c in restored)
-    np.testing.assert_allclose(
+    np.testing.assert_array_equal(
         model(mx.array([[9]]), cache=restored),
-        model(mx.array([[3, 4, 5, 6, 7, 9]]))[:, -1:],
-        atol=1e-5,
+        model(mx.array([[9]]), cache=live),
     )
 
 
@@ -1277,10 +1278,9 @@ def test_ced_inactive_within_window_is_bitwise_full_compute():
     ids = mx.array([[5, 9, 3, 12, 20, 7]])
     ln = np.asarray(on._omlx_prefill(ids, cache=on.make_cache()))
     # Cache-only prefill returns computed tail logits, not fabricated zeros.
-    assert ln.shape == (1, 4, 64)
+    assert ln.shape == (1, 6, 64)
     assert np.isfinite(ln).all()
-    lo = np.asarray(off(ids, cache=off.make_cache()))
-    assert not np.allclose(lo[:, -1], ln[:, -1])
+    np.testing.assert_array_equal(np.asarray(off(ids, cache=off.make_cache())), ln)
     # A sequence within the window stays on the full-compute path bitwise.
     short = mx.array([[5, 9, 3, 12]])
     np.testing.assert_array_equal(
@@ -1295,7 +1295,7 @@ def test_ced_chunked_continuity_and_decode_seam():
     ca = on.make_cache()
     first = np.asarray(on._omlx_prefill(full[:, :6], cache=ca))
     second = np.asarray(on._omlx_prefill(full[:, 6:], cache=ca))
-    assert first.shape[1] == second.shape[1] == 4
+    assert (first.shape[1], second.shape[1]) == (6, 4)
     decoded = np.asarray(on(mx.array([[11]]), cache=ca))[:, -1]
     assert np.isfinite(decoded).all()
     for i in (3, 4, 5):

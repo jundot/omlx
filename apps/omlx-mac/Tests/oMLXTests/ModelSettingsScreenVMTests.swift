@@ -185,6 +185,81 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertFalse(values.contains("model-MTPLX-runtime"))
     }
 
+    func testDflashDraftModelOptionsListOnlyDrafters() {
+        let vm = ModelSettingsScreenVM()
+        vm.modelID = "Qwen4-35B-A3B-oQ6e-mtp"
+        vm.allModels = [
+            makeModel(id: "Qwen4-35B-A3B-oQ6e-mtp", configModelType: "qwen4_exp"),
+            makeModel(id: "RadixArk--Qwen4-35B-A3B-Dflash2", configModelType: "qwen4_exp"),
+            makeModel(id: "glimmer-assistant", configModelType: "muse_glimmer_assistant"),
+            makeModel(id: "Qwen4-35B-A3B", configModelType: "qwen4_exp"),
+            makeModel(id: "embed-dflash", configModelType: "bert", modelType: "embedding"),
+        ]
+        var renamed = makeModel(id: "my-drafter", configModelType: "qwen4_exp")
+        renamed.sourceRepoId = "z-lab/Qwen4-35B-A3B-DFlash"
+        vm.allModels.append(renamed)
+
+        XCTAssertEqual(vm.dflashDraftModelOptions().map(\.0),
+                       ["", "RadixArk--Qwen4-35B-A3B-Dflash2", "glimmer-assistant", "my-drafter"])
+
+        vm.allModels = [makeModel(id: "Qwen4-35B-A3B", configModelType: "qwen4_exp")]
+        XCTAssertEqual(vm.dflashDraftModelOptions().map(\.0), ["", "Qwen4-35B-A3B"])
+    }
+
+    func testDraftModelOptionsUseQualifiedDisplayTitles() {
+        let vm = ModelSettingsScreenVM()
+        vm.modelID = "Qwen4-35B-A3B-oQ8e-mtp"
+        vm.allModels = [
+            makeModel(
+                id: "Qwen4-35B-A3B-oQ8e-mtp",
+                displayName: "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
+                modelPath: "/models/mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
+                configModelType: "qwen4_exp"
+            ),
+            makeModel(
+                id: "Qwen4-35B-A3B-DFlash2",
+                displayName: "incoai/Qwen4-35B-A3B-DFlash2",
+                modelPath: "/models/incoai/Qwen4-35B-A3B-DFlash2",
+                configModelType: "qwen4_exp"
+            ),
+            makeModel(
+                id: "Qwen4-35B-A3B-Dflash2",
+                displayName: "RadixArk/Qwen4-35B-A3B-Dflash2",
+                modelPath: "/models/RadixArk/Qwen4-35B-A3B-Dflash2",
+                configModelType: "qwen4_exp"
+            ),
+            makeModel(
+                id: "flat-dflash",
+                modelPath: "/models/flat-dflash",
+                configModelType: "qwen4_exp"
+            ),
+            makeModel(
+                id: "gemma4-assistant",
+                displayName: "z-lab/gemma4-assistant",
+                modelPath: "/models/z-lab/gemma4-assistant",
+                configModelType: "gemma4_assistant"
+            ),
+        ]
+
+        let dflash = vm.dflashDraftModelOptions().dropFirst()
+        XCTAssertEqual(dflash.map(\.1), [
+            "incoai/Qwen4-35B-A3B-DFlash2",
+            "RadixArk/Qwen4-35B-A3B-Dflash2",
+            "flat-dflash",
+        ])
+
+        let specPrefill = vm.draftModelOptions().dropFirst()
+        XCTAssertEqual(specPrefill.map(\.1), [
+            "incoai/Qwen4-35B-A3B-DFlash2",
+            "RadixArk/Qwen4-35B-A3B-Dflash2",
+            "flat-dflash",
+            "z-lab/gemma4-assistant",
+        ])
+
+        let vlmMtp = vm.vlmMtpDraftModelOptions().dropFirst()
+        XCTAssertEqual(vlmMtp.map(\.1), ["z-lab/gemma4-assistant"])
+    }
+
     func testQwenAneControlsUseMeasuredDefaults() {
         let vm = ModelSettingsScreenVM()
 
@@ -288,11 +363,12 @@ final class ModelSettingsScreenVMTests: XCTestCase {
 
     func testApplyingQwenAneTunerResultStagesWorkingProfile() {
         let vm = ModelSettingsScreenVM()
+        vm.modelID = "qwen"
         vm.aneTuningStatus = ANETuningStatusResponse(
             tuningId: "tune-1",
             modelId: "qwen",
-            status: "complete",
-            phase: "complete",
+            status: "completed",
+            phase: "completed",
             message: "Done",
             current: 1,
             total: 1,
@@ -335,6 +411,58 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertEqual(vm.qwen35AnePrefillGdnFraction, "0.527")
     }
 
+    func testTuningAutomaticallyStagesTheMeasuredSplit() async {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RejectingSettingsURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = OMLXClient(host: "127.0.0.1", port: 18160, session: session)
+        let vm = ModelSettingsScreenVM()
+        vm.modelID = "qwen"
+        vm.qwen35AnePrefillEnabled = true
+
+        await vm.startANETuning(client: client)
+
+        XCTAssertEqual(vm.qwen35AnePrefillFraction, "0.88")
+        XCTAssertTrue(vm.qwen35AnePrefillCausalPipeline)
+        XCTAssertTrue(vm.profileDirty)
+    }
+
+    func testInterruptedOrStaleTuningCannotDisableANE() throws {
+        let vm = ModelSettingsScreenVM()
+        vm.modelID = "qwen"
+        vm.qwen35AnePrefillEnabled = true
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        for (status, model, enabled) in [("error", "qwen", true), ("completed", "other", true), ("completed", "qwen", false)] {
+            let data = Data("""
+            {"tuning_id":"run","model_id":"\(model)","status":"\(status)","phase":"done",
+             "message":"Done","current":1,"total":1,"results":[],
+             "recommendation":{"enabled":false,"gdn_enabled":false,"processing_tps":400,"sequence_length":2048}}
+            """.utf8)
+            vm.aneTuningStatus = try decoder.decode(ANETuningStatusResponse.self, from: data)
+            vm.applyANETuningRecommendation()
+            XCTAssertEqual(vm.qwen35AnePrefillEnabled, enabled)
+        }
+    }
+
+    func testTuneKeepsTheReasonUnsavedEditsBlockIt() async {
+        let vm = ModelSettingsScreenVM()
+        vm.autoSaveDelay = .zero
+        let client = OMLXClient(host: "127.0.0.1", port: 9)
+        await vm.load(modelID: "qwen", client: client)
+        vm.resetWorkingBaseline()
+        vm.temperature = "-1"
+        vm.refreshProfileDirty()
+        await vm.waitForAutoSave()
+        let invalid = vm.lastError
+        XCTAssertNotNil(invalid)
+
+        await vm.startANETuning(client: client)
+
+        XCTAssertEqual(vm.lastError, invalid)
+    }
+
     func testK2AnePresetsKeepOneThirdAndExistingValues() {
         let vm = ModelSettingsScreenVM()
         vm.model = makeModel(id: "mova", configModelType: "k2_horizon")
@@ -363,6 +491,7 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         let data = Data(#"{"tuning_id":"k2","model_id":"mova","status":"completed","phase":"completed","message":"Done","current":1,"total":1,"results":[],"recommendation":{"backend":"k2","enabled":true,"mlp_fraction":0.3333333333333333,"shared_fraction":1,"gdn_enabled":false,"processing_tps":100,"speedup_percent":4,"sequence_length":2048}}"#.utf8)
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
+        vm.modelID = "mova"
         vm.aneTuningStatus = try decoder.decode(ANETuningStatusResponse.self, from: data)
         XCTAssertEqual(vm.aneTuningStatus?.recommendation?.processingTps, 100)
         XCTAssertEqual(vm.aneTuningStatus?.recommendation?.speedupPercent, 4)
@@ -946,6 +1075,8 @@ final class ModelSettingsScreenVMTests: XCTestCase {
 
     private func makeModel(
         id: String,
+        displayName: String? = nil,
+        modelPath: String? = nil,
         configModelType: String?,
         modelType: String? = nil,
         mtpCompatible: Bool? = nil,
@@ -953,8 +1084,8 @@ final class ModelSettingsScreenVMTests: XCTestCase {
     ) -> ModelDTO {
         var model = ModelDTO(
             id: id,
-            displayName: nil,
-            modelPath: nil,
+            displayName: displayName,
+            modelPath: modelPath,
             loaded: false,
             isLoading: false,
             estimatedSize: 0,
@@ -1016,6 +1147,15 @@ private final class RejectingSettingsURLProtocol: URLProtocol, @unchecked Sendab
                 body = try Data(contentsOf: URL(fileURLWithPath: #filePath)
                     .deletingLastPathComponent()
                     .appendingPathComponent("Fixtures/global-settings.json"))
+            case "/admin/api/bench/ane-tune/start":
+                body = Data(#"{"tuning_id":"run","status":"started","total":1}"#.utf8)
+            case "/admin/api/bench/ane-tune/run/results":
+                body = Data("""
+                {"tuning_id":"run","model_id":"qwen","status":"completed","phase":"completed",
+                 "message":"Done","current":1,"total":1,"results":[],
+                 "recommendation":{"enabled":true,"gdn_enabled":true,"causal_pipeline":true,
+                 "mlp_fraction":0.88,"processing_tps":760,"sequence_length":2048}}
+                """.utf8)
             case "/admin/api/models/clear/settings":
                 let stream = try XCTUnwrap(request.httpBodyStream)
                 stream.open()

@@ -14,7 +14,10 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 
 import pytest
 
+from omlx.api.responses_models import ResponsesRequest
 from omlx.engine.base import BaseEngine
+from omlx.server import stream_responses_api
+from omlx.server_metrics import ServerMetrics
 
 
 @dataclass
@@ -3991,6 +3994,41 @@ class TestStreamingHelperFunctions:
         assert caplog.text.count("Unclosed tool-call envelope at end of stream") == 1
 
     @pytest.mark.asyncio
+    async def test_responses_tool_only_stream_records_timing(self, monkeypatch):
+        metrics = ServerMetrics()
+        monkeypatch.setattr("omlx.server.get_server_metrics", lambda: metrics)
+        ticks = iter([100.0, 102.0])
+        monkeypatch.setattr("omlx.server.time.perf_counter", lambda: next(ticks))
+        engine = MockBaseEngine()
+        engine.set_stream_outputs(
+            [
+                MockGenerationOutput(
+                    new_text="",
+                    first_token_at=100.5,
+                    completion_tokens=1,
+                    finished=True,
+                    finish_reason="tool_calls",
+                    tool_calls=[
+                        {"id": "call_1", "name": "read_file", "arguments": "{}"}
+                    ],
+                )
+            ]
+        )
+        request = ResponsesRequest(model="test-model", input="Hi", stream=True)
+
+        async for _ in stream_responses_api(
+            engine,
+            [{"role": "user", "content": "Hi"}],
+            request,
+            store_response=False,
+        ):
+            pass
+
+        assert metrics.total_requests == 1
+        assert metrics.total_prefill_duration == 0.5
+        assert metrics.total_generation_duration == 1.5
+
+    @pytest.mark.asyncio
     async def test_stream_responses_api_recovers_unclosed_paired_envelope(self, caplog):
         """Responses deltas and terminal text should agree after recovery."""
         from omlx.api.responses_models import ResponsesRequest
@@ -5055,6 +5093,37 @@ async def test_withheld_prose_after_literal_marker_is_delivered(api, chunk_size)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
+@pytest.mark.parametrize("chunk_size", [1, 4096])
+@pytest.mark.parametrize(
+    "call",
+    [
+        "",
+        _RECOVERY_CALL,
+        '<tool_call>function_calls><invoke name="write"><parameter name="content">'
+        "hello</parameter></invoke></function_calls></tool_call>",
+    ],
+    ids=["prose_only", "then_call", "then_drifted_call"],
+)
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "It starts with `<function=...` and `<function=NAME>` names the tool. ",
+        "Wrap it in `<tool_call>` with `<function=NAME>` inside. ",
+        "Use <tool_call> to start. After <tool_call> write the function name. ",
+        "Calls open with <tool_call> and close with </tool_call> tags. ",
+    ],
+    ids=["function_tag", "tool_call_tag", "tool_call_tag_twice", "tag_pair"],
+)
+async def test_quoted_tag_stays_prose(api, chunk_size, call, prose):
+    events = await _recovery_stream(prose + call, api, chunk_size=chunk_size)
+
+    assert _recovery_error_codes(events, api) == []
+    assert _recovery_text(events, api) == prose
+    assert [c["name"] for c in _recovery_calls(events, api)] == ["write"] * bool(call)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
 @pytest.mark.parametrize(
     "qwen_parser", [True, False], ids=["qwen3_coder", "no_qwen_parser"]
 )
@@ -5125,7 +5194,7 @@ async def test_recoverable_quoted_marker_without_qwen_parser():
         ("<tool_call>", ""),
         (
             "The tag <tool_call> is it. Now calling: " + _RECOVERY_TRUNCATED_JSON,
-            "The tag ",
+            "The tag <tool_call> is it. Now calling: ",
         ),
         (_RECOVERY_MALFORMED_CLOSED + " The tag <tool_call> is it. END", " The tag "),
         ('Saving now. <tool_call>write(content="hel', "Saving now. "),

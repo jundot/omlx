@@ -166,6 +166,22 @@ async def test_lora_adapter_is_checked_when_it_changes(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_rejected_type_override_leaves_the_pool_entry_type():
+    pool, entry = _failed_pool()
+    settings = ModelSettings(lora_adapter="/tmp/ling-adapter")
+
+    with pytest.raises(HTTPException, match="LoRA adapter") as rejected:
+        await _update_settings(
+            pool,
+            settings,
+            admin_routes.ModelSettingsRequest(model_type_override="embedding"),
+        )
+
+    assert rejected.value.status_code == 400
+    assert (entry.model_type, entry.engine_type) == ("llm", "batched")
+
+
+@pytest.mark.asyncio
 async def test_loopcd_needs_a_looped_checkpoint_and_reloads_it():
     pool, entry = _failed_pool()
     settings = ModelSettings()
@@ -780,6 +796,23 @@ async def test_deepseek_v41_engram_ssd_offload_is_ignored_for_other_models():
 
 
 @pytest.mark.asyncio
+async def test_auto_type_keeps_text_only_qwen4_on_the_vlm_engine(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    pool, entry = _failed_pool()
+    entry.model_path = str(tmp_path)
+    entry.config_model_type = "qwen4_moe"
+    entry.engine_type = "vlm"
+
+    await _update_settings(
+        pool,
+        ModelSettings(),
+        admin_routes.ModelSettingsRequest(model_type_override=None),
+    )
+
+    assert (entry.model_type, entry.engine_type) == ("llm", "vlm")
+
+
+@pytest.mark.asyncio
 async def test_qwen4_mtp_setting_accepts_embedded_head(tmp_path):
     _write_qwen4_mtp_checkpoint(tmp_path, embedded_mtp=True)
     pool, entry = _failed_pool()
@@ -1069,6 +1102,26 @@ def test_runtime_signature_gates_mtp_depth_on_lightning_mtp():
     ) == pool._engine_runtime_signature("m", depth_8_off)
 
 
+def test_runtime_signature_treats_an_unset_draft_quant_as_4_bit():
+    pool = EnginePool()
+
+    def signature(**fields):
+        settings = ModelSettings(
+            dflash_enabled=True, dflash_draft_model="/draft", **fields
+        )
+        return dict(pool._engine_runtime_signature("m", settings))
+
+    unset = signature()
+    assert unset == signature(
+        dflash_draft_quant_enabled=True,
+        dflash_draft_quant_weight_bits=4,
+        dflash_draft_quant_group_size=64,
+    )
+    off = signature(dflash_draft_quant_enabled=False)
+    assert unset != off
+    assert "dflash_draft_quant_weight_bits" not in off
+
+
 def test_runtime_signature_reloads_qwen35_family_for_a_yarn_window():
     pool = EnginePool()
     pool._entries["q"] = EngineEntry(
@@ -1212,3 +1265,38 @@ async def test_deleting_a_model_releases_its_helper():
         await asyncio.get_running_loop().shutdown_default_executor()
     manager.delete_settings.assert_called_once_with("ling")
     assert released == ["m5"]
+
+
+def test_ane_prefill_budget_error_rejects_invalid_causal_combinations():
+    base = {
+        "qwen35_ane_prefill_enabled": True,
+        "qwen35_ane_prefill_fraction": 0.96,
+        "qwen35_ane_prefill_dual_ane": True,
+        "qwen35_ane_prefill_gdn": True,
+        "qwen35_ane_prefill_causal_pipeline": True,
+    }
+    assert admin_routes._ane_prefill_budget_error(base, "qwen3_5") is None
+    assert (
+        admin_routes._ane_prefill_budget_error(
+            {**base, "qwen35_ane_prefill_fused_down": True}, "qwen3_5"
+        )
+        is not None
+    )
+    assert (
+        admin_routes._ane_prefill_budget_error(
+            {**base, "qwen35_ane_prefill_cpu_enabled": True}, "qwen3_5"
+        )
+        is not None
+    )
+    assert (
+        admin_routes._ane_prefill_budget_error(
+            {**base, "qwen35_ane_prefill_dual_ane": False}, "qwen3_5"
+        )
+        is not None
+    )
+    assert (
+        admin_routes._ane_prefill_budget_error(
+            {**base, "qwen35_ane_prefill_gdn": False}, "qwen3_5"
+        )
+        is not None
+    )

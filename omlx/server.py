@@ -45,6 +45,7 @@ import importlib.util
 import inspect
 import json
 import logging
+import math
 import os
 import shutil
 import time
@@ -110,7 +111,7 @@ from .api.embedding_utils import (
     normalize_input,
     truncate_embedding,
 )
-from .api.grammar import compile_qwen4_grammar
+from .api.grammar import compile_qwen4_grammar, with_tool_call_alternative
 from .api.markitdown import (
     MARKITDOWN_MODEL_ID,
     MarkItDownRequestError,
@@ -262,6 +263,7 @@ from .prefill_progress import get_prefill_tracker
 from .server_metrics import get_server_metrics, reset_server_metrics
 from .utils import gpu_power, macos_say
 from .utils.network import is_loopback_bind
+from .utils.tokenizer import resolve_vocab_size
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -381,6 +383,22 @@ def mcp_tools_exposed() -> bool:
     return bool(getattr(gs.mcp, "expose_tools", True))
 
 
+def _accepts_requests_without_key() -> bool:
+    global_settings = _server_state.global_settings
+    configured_host = getattr(
+        getattr(global_settings, "server", None), "host", None
+    )
+    if not isinstance(configured_host, str):
+        configured_host = None
+    bind_host = getattr(_server_state, "bind_host", None)
+    active_host = bind_host if isinstance(bind_host, str) else configured_host
+    if not (active_host is None or is_loopback_bind(active_host)):
+        return False
+    return _server_state.api_key is None or (
+        global_settings is not None and global_settings.auth.skip_api_key_verification
+    )
+
+
 async def verify_api_key(
     request: FastAPIRequest,
     credentials: HTTPAuthorizationCredentials = Depends(security),
@@ -390,43 +408,19 @@ async def verify_api_key(
     Checks the provided Bearer token against the main API key and all sub keys.
     Also accepts the x-api-key header as a fallback (Anthropic SDK compatibility).
     """
-    from .admin.auth import check_api_key, fingerprint_key, verify_any_api_key
-    from .utils.network import is_loopback_bind
-
-    global_settings = _server_state.global_settings
-    configured_host = getattr(
-        getattr(global_settings, "server", None), "host", None
-    )
-    if not isinstance(configured_host, str):
-        configured_host = None
-    bind_host = getattr(_server_state, "bind_host", None)
-    active_host = bind_host if isinstance(bind_host, str) else configured_host
-    loopback_only = active_host is None or is_loopback_bind(active_host)
-
-    # A missing key is accepted only when the configured bind is loopback-only.
+    if _accepts_requests_without_key():
+        return True
     if _server_state.api_key is None:
-        if loopback_only:
-            return True
         raise HTTPException(status_code=401, detail="API key required")
 
-    # Skip verification if enabled
-    if (
-        global_settings is not None
-        and global_settings.auth.skip_api_key_verification
-        and loopback_only
-    ):
-        return True
-
-    # Extract API key from Bearer token or x-api-key header
+    global_settings = _server_state.global_settings
     if credentials is not None:
         api_key_value = credentials.credentials
     else:
-        # Fallback: check x-api-key header (Anthropic SDK compatibility)
         api_key_value = request.headers.get("x-api-key")
         if api_key_value is None:
             raise HTTPException(status_code=401, detail="API key required")
 
-    # Check main key and sub keys
     sub_keys = (
         global_settings.auth.sub_keys
         if global_settings is not None
@@ -458,6 +452,15 @@ async def verify_inference_api_key(
     if allows_unauthenticated_inference():
         return True
     return await verify_api_key(request, credentials)
+
+
+async def verify_mcp_api_key(
+    request: FastAPIRequest,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+) -> bool:
+    if _accepts_requests_without_key() and not is_local_origin(request):
+        raise HTTPException(status_code=401, detail="API key required")
+    return await verify_inference_api_key(request, credentials)
 
 
 def distributed_inference_enabled() -> bool:
@@ -825,7 +828,7 @@ from .api.mcp_routes import router as mcp_router
 from .api.mcp_routes import set_mcp_manager_getter
 
 set_mcp_manager_getter(get_mcp_manager)
-app.include_router(mcp_router, dependencies=[Depends(verify_inference_api_key)])
+app.include_router(mcp_router, dependencies=[Depends(verify_mcp_api_key)])
 
 # Include web search routes (chat UI built-in web_search / fetch_url tools)
 from .api.websearch_routes import router as websearch_router
@@ -853,7 +856,15 @@ except ImportError:
     pass
 
 # Include admin routes
-from .admin.auth import _RedirectToLogin, require_admin, set_web_ui_enabled
+from .admin.auth import (
+    _RedirectToLogin,
+    check_api_key,
+    fingerprint_key,
+    is_local_origin,
+    require_admin,
+    set_web_ui_enabled,
+    verify_any_api_key,
+)
 from .admin.routes import (
     configured_api_key,
     configured_custom_theme,
@@ -1327,6 +1338,9 @@ class DebugRequestLoggingMiddleware:
             scope["type"] != "http"
             or not logger.isEnabledFor(5)
             or scope.get("method") != "POST"
+            or scope["path"].startswith(
+                ("/admin/", scope.get("root_path", "") + "/admin/")
+            )
         ):
             await self.app(scope, receive, send)
             return
@@ -1337,10 +1351,6 @@ class DebugRequestLoggingMiddleware:
         }
         content_type = headers.get("content-type", "")
         if not _is_textual_body(content_type):
-            # Multipart / binary uploads (audio files can be 100 MB):
-            # dumping the raw bytes garbles the terminal and buffering
-            # the whole body just for logging wastes memory — log a
-            # summary and stream the body through untouched.
             logger.log(
                 5,
                 "Incoming %s %s — body: <%s, %s bytes omitted>",
@@ -1352,7 +1362,6 @@ class DebugRequestLoggingMiddleware:
             await self.app(scope, receive, send)
             return
 
-        # Read and cache the request body for logging
         body_parts = []
         while True:
             message = await receive()
@@ -1369,7 +1378,6 @@ class DebugRequestLoggingMiddleware:
             body.decode("utf-8", errors="replace"),
         )
 
-        # Replay cached body for inner app, then forward real receive
         body_sent = False
 
         async def cached_receive():
@@ -2155,6 +2163,48 @@ def _no_repeat_ngram_kwargs(request) -> dict[str, int]:
     return {"no_repeat_ngram_size": size, "ngram_window": window}
 
 
+_MAX_LOGIT_BIAS_ENTRIES = 300
+
+
+def _parse_logit_bias(request, engine: BaseEngine) -> dict[str, dict[int, float]]:
+    raw = getattr(request, "logit_bias", None)
+    if not raw:
+        return {}
+    if len(raw) > _MAX_LOGIT_BIAS_ENTRIES:
+        raise InvalidRequestError(
+            f"logit_bias names {len(raw)} tokens; at most {_MAX_LOGIT_BIAS_ENTRIES} are allowed.",
+            field="logit_bias",
+        )
+    vocab_size = resolve_vocab_size(
+        getattr(engine, "_vlm_model", None) or getattr(engine, "_model", None)
+    )
+    bias: dict[int, float] = {}
+    for key, value in raw.items():
+        if not (key.isascii() and key.isdigit()):
+            raise InvalidRequestError(
+                f"logit_bias key {key!r} is not a non-negative integer token id.",
+                field="logit_bias",
+            )
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or not -100.0 <= float(value) <= 100.0
+        ):
+            raise InvalidRequestError(
+                f"logit_bias value for token {key!r} must be between -100 and 100.",
+                field="logit_bias",
+            )
+        token_id = int(key)
+        if vocab_size is not None and token_id >= vocab_size:
+            raise InvalidRequestError(
+                f"logit_bias token id {token_id} is out of range for vocabulary size {vocab_size}.",
+                field="logit_bias",
+            )
+        bias[token_id] = float(value)
+    return {"logit_bias": bias}
+
+
 def _ignore_eos_kwargs(request) -> dict[str, bool]:
     return {"ignore_eos": True} if getattr(request, "ignore_eos", False) else {}
 
@@ -2178,15 +2228,15 @@ def _specprefill_kwargs(
     }
 
 
-# `off` keeps a one-shot request out of the prefix cache; lookups still run.
-_CACHE_STORE_HEADER = "X-oMLX-Cache-Store"
-
-
-def _cache_store_kwargs(http_request: FastAPIRequest | None) -> dict[str, bool]:
+def _cache_kwargs(http_request: FastAPIRequest | None) -> dict[str, bool]:
     if http_request is None:
         return {}
-    value = http_request.headers.get(_CACHE_STORE_HEADER, "").strip().lower()
-    return {"skip_cache_store": True} if value == "off" else {}
+    headers = http_request.headers
+    if headers.get("X-oMLX-Cache", "").strip().lower() == "off":
+        return {"bypass_prefix_cache": True}
+    if headers.get("X-oMLX-Cache-Store", "").strip().lower() == "off":
+        return {"skip_cache_store": True}
+    return {}
 
 
 def get_model_settings_for_request(model_id: str | None):
@@ -2494,7 +2544,7 @@ def _prepare_chat_prompt_for_request(
         prepared = engine.prepare_chat_prompt(
             messages, tools, chat_template_kwargs, is_partial
         )
-        return len(prepared[1]), prepared
+        return len(prepared[1]) + getattr(prepared, "image_tokens", 0), prepared
     return (
         engine.count_chat_tokens(
             messages,
@@ -2741,6 +2791,10 @@ def init_server(
 
     # Discover models (use pinned models from settings file)
     _server_state.engine_pool._settings_manager = _server_state.settings_manager
+    if global_settings:
+        _server_state.engine_pool.single_model_mode = (
+            global_settings.model.single_model_mode
+        )
     _server_state.engine_pool.discover_models(dir_list, pinned_models)
     _server_state.engine_pool.apply_settings_overrides(_server_state.settings_manager)
 
@@ -2802,10 +2856,9 @@ def init_server(
     )
 
     async def _refresh_models_after_download():
-        """Re-discover models when a HuggingFace download completes."""
         if _server_state.engine_pool and _server_state.settings_manager:
             pinned = _server_state.settings_manager.get_pinned_model_ids()
-            _server_state.engine_pool.discover_models(dir_list, pinned)
+            _server_state.engine_pool.discover_models(pinned_models=pinned)
             _server_state.engine_pool.apply_settings_overrides(
                 _server_state.settings_manager
             )
@@ -4448,7 +4501,8 @@ async def create_systemone(
 
     TypeSafe System One compatible endpoint. Every answer carries a
     probability for each option of a ``noul`` (yes/no), ``choice`` or
-    ``score`` question.
+    ``score`` question. With d1, a ``text`` question returns an extracted
+    span and a probability that the value was found.
 
     Example request:
     ```json
@@ -4473,9 +4527,12 @@ async def create_systemone(
     # request errors keep their real status codes.
     # The lease keeps the model loaded from encode() to the response.
     lease = _LLMEngineLease()
+    reads_text = any(question.type == "text" for question in request.questions.values())
     try:
         if _is_decision_model(request.model):
             engine = await get_decision_engine(request.model, lease)
+            if reads_text and engine.kind != "d1":
+                raise HTTPException(400, detail="Text questions require a d1 model.")
             try:
                 plan = await engine.encode(
                     request.model_dump(), truncate=request.truncate
@@ -4496,6 +4553,8 @@ async def create_systemone(
                 )
 
         else:
+            if reads_text:
+                raise HTTPException(400, detail="Text questions require a d1 model.")
             try:
                 decision_request = decisions_request(request)
             except DecisionsRequestError as e:
@@ -4735,6 +4794,7 @@ async def create_completion(
         load_start = time.perf_counter()
         engine = await get_engine_for_model(request.model, lease=lease)
         model_load_duration = time.perf_counter() - load_start
+        logit_bias_kwargs = _parse_logit_bias(request, engine)
         lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
         resolved_model = _serving_model_id(lease, request.model)
 
@@ -4761,6 +4821,11 @@ async def create_completion(
             await engine.preflight_completion(prompt, request_id=upstream_request_id)
         await _raise_if_llm_lease_abort_requested(lease)
         inference_request_id = str(uuid.uuid4())
+        _reject_diffusion_structured_outputs(engine, guided_grammar=request.grammar)
+        compiled_grammar = _compile_grammar_for_request(
+            engine,
+            structured_outputs=_normalize_structured_outputs(None, request.grammar),
+        )
 
         if request.stream:
             response_id = f"cmpl-{uuid.uuid4().hex[:8]}"
@@ -4780,7 +4845,9 @@ async def create_completion(
                                 resolved_model=resolved_model,
                                 response_id=response_id,
                                 inference_request_id=inference_request_id,
-                                skip_cache_store=bool(_cache_store_kwargs(http_request)),
+                                cache_kwargs=_cache_kwargs(http_request),
+                                compiled_grammar=compiled_grammar,
+                                logit_bias=logit_bias_kwargs.get("logit_bias"),
                             ),
                             http_request=http_request,
                             keepalive_chunk=keepalive,
@@ -4849,7 +4916,10 @@ async def create_completion(
                 gen_kwargs["repetition_context_size"] = repetition_context_size
             gen_kwargs.update(_no_repeat_ngram_kwargs(request))
             gen_kwargs.update(_ignore_eos_kwargs(request))
-            gen_kwargs.update(_cache_store_kwargs(http_request))
+            if compiled_grammar is not None:
+                gen_kwargs["compiled_grammar"] = compiled_grammar
+            gen_kwargs.update(logit_bias_kwargs)
+            gen_kwargs.update(_cache_kwargs(http_request))
             gen_kwargs.update(
                 _specprefill_kwargs(engine, request.model, resolved_model)
             )
@@ -4890,13 +4960,6 @@ async def create_completion(
                 total_cached_tokens += output.cached_tokens
 
             elapsed = time.perf_counter() - start_time
-            tokens_per_sec = total_completion_tokens / elapsed if elapsed > 0 else 0
-            logger.info(
-                f"Completion: model={resolved_model}, "
-                f"{total_completion_tokens} tokens in {elapsed:.2f}s "
-                f"({tokens_per_sec:.1f} tok/s), prompt: {total_prompt_tokens}"
-            )
-
             ttft = (
                 (first_token_at - start_time)
                 if first_token_at is not None
@@ -4904,6 +4967,14 @@ async def create_completion(
             )
             prefill_duration = ttft if ttft is not None else 0.0
             gen_duration = elapsed - prefill_duration if prefill_duration > 0 else elapsed
+            tokens_per_sec = (
+                total_completion_tokens / gen_duration if gen_duration > 0 else 0
+            )
+            logger.info(
+                f"Completion: model={resolved_model}, "
+                f"{total_completion_tokens} tokens in {elapsed:.2f}s "
+                f"({tokens_per_sec:.1f} tok/s), prompt: {total_prompt_tokens}"
+            )
             get_server_metrics().record_request_complete(
                 prompt_tokens=total_prompt_tokens,
                 completion_tokens=total_completion_tokens,
@@ -5242,9 +5313,11 @@ async def create_chat_completion(
             raise InvalidRequestError(
                 "logprobs is not supported for this model.", field="logprobs"
             )
+        logit_bias_kwargs = _parse_logit_bias(request, engine)
         native_response_format = _native_response_format(
             engine, response_format, structured_outputs
         )
+        tools_for_template = _resolve_template_tools(request, engine, resolved_model)
         if native_response_format is None and (
             structured_outputs is not None or response_format
         ):
@@ -5259,6 +5332,7 @@ async def create_chat_completion(
                 response_format=response_format,
                 chat_template_kwargs=merged_ct_kwargs or None,
                 reasoning_parser=reasoning_parser,
+                tools=tools_for_template,
             )
         )
         # Fall back to prompt injection when grammar is not compiled. The degrade
@@ -5273,11 +5347,18 @@ async def create_chat_completion(
             and _response_format_requests_grammar(response_format)
         ):
             response_format_warning = _response_format_warning_header(response_format)
-            json_instruction = build_json_system_prompt(response_format)
+        if native_response_format is None:
+            json_instruction = _json_instruction_for_request(
+                engine,
+                compiled_grammar,
+                structured_outputs=structured_outputs,
+                response_format=response_format,
+                tools=tools_for_template,
+                reasoning_parser=reasoning_parser,
+            )
             if json_instruction:
                 messages = _inject_json_instruction(messages, json_instruction)
 
-        tools_for_template = _resolve_template_tools(request, engine, resolved_model)
         # Resolve template defaults before preparing the prompt for reuse.
         _apply_preserve_thinking_default(resolved_model, merged_ct_kwargs)
         await _ensure_tokenizer_for_system_probe(engine, messages)
@@ -5352,7 +5433,8 @@ async def create_chat_completion(
             chat_kwargs["repetition_context_size"] = repetition_context_size
         chat_kwargs.update(_no_repeat_ngram_kwargs(request))
         chat_kwargs.update(_ignore_eos_kwargs(request))
-        chat_kwargs.update(_cache_store_kwargs(http_request))
+        chat_kwargs.update(logit_bias_kwargs)
+        chat_kwargs.update(_cache_kwargs(http_request))
         chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
 
         # Add seed for reproducible generation (best-effort)
@@ -5481,8 +5563,21 @@ async def create_chat_completion(
             output = await engine.chat(messages=messages, **chat_kwargs)
 
             elapsed = time.perf_counter() - start_time
-            tokens_per_sec = output.completion_tokens / elapsed if elapsed > 0 else 0
             is_diffusion = getattr(engine, "is_diffusion_model", False)
+            first_token_at = getattr(output, "first_token_at", None)
+            ttft = (
+                (first_token_at - start_time)
+                if first_token_at is not None
+                else None
+            )
+            metric_prefill = ttft if ttft is not None else 0.0
+            gen_duration = (
+                elapsed - metric_prefill if metric_prefill > 0 else elapsed
+            )
+            speed_duration = elapsed if is_diffusion else gen_duration
+            tokens_per_sec = (
+                output.completion_tokens / speed_duration if speed_duration > 0 else 0
+            )
             speed_text = _format_generation_speed_for_log(
                 output,
                 tokens_per_sec,
@@ -5494,16 +5589,6 @@ async def create_chat_completion(
                 f"({speed_text}), prompt: {output.prompt_tokens}, "
                 f"finish_reason={output.finish_reason}, max_tokens={max_tokens}, "
                 f"request_max_tokens={request.max_tokens}"
-            )
-            first_token_at = getattr(output, "first_token_at", None)
-            ttft = (
-                (first_token_at - start_time)
-                if first_token_at is not None
-                else None
-            )
-            metric_prefill = ttft if ttft is not None else 0.0
-            gen_duration = (
-                elapsed - metric_prefill if metric_prefill > 0 else elapsed
             )
             metric_prefill_duration, metric_gen_duration = _resolve_metric_durations(
                 output,
@@ -5842,6 +5927,32 @@ def _build_format_element(structured_outputs=None, response_format=None):
     return None
 
 
+def _json_instruction_for_request(
+    engine,
+    compiled_grammar,
+    structured_outputs=None,
+    response_format=None,
+    *,
+    tools=None,
+    reasoning_parser=None,
+) -> str | None:
+    if compiled_grammar is None:
+        if not _response_format_requests_grammar(response_format):
+            return None
+    elif not _grammar_tool_markers(engine, tools, reasoning_parser):
+        return None
+    if structured_outputs is not None:
+        fmt = _build_format_element(structured_outputs=structured_outputs)
+        if fmt is not None:
+            if fmt["type"] != "json_schema":
+                return None
+            response_format = {
+                "type": "json_schema",
+                "json_schema": {"schema": fmt["json_schema"]},
+            }
+    return build_json_system_prompt(response_format, tools_available=bool(tools))
+
+
 def _patch_output_format(tag_dict: dict, user_grammar: dict) -> bool:
     """Replace the output ``any_text`` slot in a builtin structural tag.
 
@@ -5945,6 +6056,19 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
     return reasoning_parser
 
 
+_SEPARATE_TOOL_MESSAGE_PARSERS = frozenset({"harmony", "inkling2"})
+
+
+def _grammar_tool_markers(engine, tools, reasoning_parser) -> tuple[str, str] | None:
+    if not tools or reasoning_parser in _SEPARATE_TOOL_MESSAGE_PARSERS:
+        return None
+    begin = getattr(engine.tokenizer, "tool_call_start", None)
+    end = getattr(engine.tokenizer, "tool_call_end", None)
+    if not isinstance(begin, str) or not begin or not isinstance(end, str):
+        return None
+    return begin, end
+
+
 def _compile_with_structural_tag(
     compiler, fmt: dict, reasoning_parser: str, chat_template_kwargs: dict | None
 ):
@@ -6005,7 +6129,10 @@ _JSON_SCHEMA_MAX_WHITESPACE_CNT = 32
 
 
 def _compile_bare_grammar(compiler, fmt: dict):
-    """Compile a grammar without any structural tag wrapping."""
+    if fmt["type"] == "or":
+        return compiler.compile_structural_tag(
+            {"type": "structural_tag", "format": fmt}
+        )
     if fmt["type"] == "json_schema":
         import json as _json
 
@@ -6101,6 +6228,7 @@ def _compile_grammar_for_request(
     response_format=None,
     chat_template_kwargs=None,
     reasoning_parser=None,
+    tools=None,
 ):
     """Compile a grammar from structured_outputs or response_format.
 
@@ -6154,6 +6282,9 @@ def _compile_grammar_for_request(
         return None
 
     try:
+        markers = _grammar_tool_markers(engine, tools, reasoning_parser)
+        if markers:
+            fmt = with_tool_call_alternative(fmt, *markers)
         if reasoning_parser:
             return _compile_with_structural_tag(
                 compiler,
@@ -6237,7 +6368,9 @@ async def stream_completion(
     resolved_model: str | None = None,
     response_id: str | None = None,
     inference_request_id: str | None = None,
-    skip_cache_store: bool = False,
+    cache_kwargs: dict[str, bool] | None = None,
+    compiled_grammar=None,
+    logit_bias: dict[int, float] | None = None,
 ) -> AsyncIterator[str]:
     """Stream completion response."""
     response_id = response_id or f"cmpl-{uuid.uuid4().hex[:8]}"
@@ -6294,8 +6427,11 @@ async def stream_completion(
         gen_kwargs["repetition_context_size"] = repetition_context_size
     gen_kwargs.update(_no_repeat_ngram_kwargs(request))
     gen_kwargs.update(_ignore_eos_kwargs(request))
-    if skip_cache_store:
-        gen_kwargs["skip_cache_store"] = True
+    if compiled_grammar is not None:
+        gen_kwargs["compiled_grammar"] = compiled_grammar
+    if logit_bias:
+        gen_kwargs["logit_bias"] = logit_bias
+    gen_kwargs.update(cache_kwargs or {})
     gen_kwargs.update(
         _specprefill_kwargs(engine, request.model, resolved_model or request.model)
     )
@@ -6457,7 +6593,7 @@ def _render_chat_prompt_for_thinking_detection(
 ) -> tuple[str, list[int] | None]:
     prepared = kwargs.get("_prepared_prompt")
     if prepared is not None:
-        return prepared
+        return prepared[0], prepared[1]
     tokenizer = getattr(engine, "tokenizer", None)
     if tokenizer is None:
         return "", None
@@ -7949,7 +8085,7 @@ async def stream_anthropic_messages(
             request_duration=total_duration,
         )
         tokens_per_sec = (
-            last_output.completion_tokens / total_duration if total_duration > 0 else 0
+            last_output.completion_tokens / gen_duration if gen_duration > 0 else 0
         )
         logger.info(
             f"Anthropic message: model={serving_model}, "
@@ -8282,7 +8418,7 @@ async def create_anthropic_message(
             native_reasoning=prompt.native_reasoning,
             chat_template_kwargs=merged_ct_kwargs,
         )
-        chat_kwargs.update(_cache_store_kwargs(http_request))
+        chat_kwargs.update(_cache_kwargs(http_request))
         chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
 
         # Validate context window before sending to model
@@ -8349,13 +8485,6 @@ async def create_anthropic_message(
             output = await engine.chat(messages=messages, **chat_kwargs)
 
             elapsed = time.perf_counter() - start_time
-            tokens_per_sec = output.completion_tokens / elapsed if elapsed > 0 else 0
-            logger.info(
-                f"Anthropic message: model={resolved_model}, "
-                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
-                f"({tokens_per_sec:.1f} tok/s)"
-            )
-
             first_token_at = getattr(output, "first_token_at", None)
             prefill_duration = (
                 (first_token_at - start_time)
@@ -8363,6 +8492,14 @@ async def create_anthropic_message(
                 else 0.0
             )
             gen_duration = elapsed - prefill_duration if prefill_duration > 0 else elapsed
+            tokens_per_sec = (
+                output.completion_tokens / gen_duration if gen_duration > 0 else 0
+            )
+            logger.info(
+                f"Anthropic message: model={resolved_model}, "
+                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
+                f"({tokens_per_sec:.1f} tok/s)"
+            )
             get_server_metrics().record_request_complete(
                 prompt_tokens=output.prompt_tokens,
                 completion_tokens=output.completion_tokens,
@@ -8917,6 +9054,17 @@ async def create_response(
         # returns plain dicts in {"role": str, "content": str} format.
         # Those extract functions expect Pydantic Message objects from OpenAI/Anthropic requests.
 
+        tools_disabled = request.tool_choice == "none" or (
+            getattr(engine, "is_diffusion_model", False)
+            and not getattr(engine, "supports_tool_calling", False)
+        )
+        effective_tools = None if tools_disabled else openai_tools
+        if _server_state.mcp_manager and not tools_disabled and mcp_tools_exposed():
+            effective_tools = _server_state.mcp_manager.get_merged_tools(openai_tools)
+        tools_for_template = (
+            convert_tools_for_template(effective_tools) if effective_tools else None
+        )
+
         # Handle text.format (structured output)
         response_format = None
         compiled_grammar = None
@@ -8935,6 +9083,8 @@ async def create_response(
                         "strict": fmt.strict or False,
                     },
                 }
+                if tools_for_template and fmt.description is not None:
+                    response_format["json_schema"]["description"] = fmt.description
             if response_format:
                 from .api.openai_models import ResponseFormat
 
@@ -8956,40 +9106,22 @@ async def create_response(
                         response_format=rf,
                         chat_template_kwargs=merged_ct_kwargs or None,
                         reasoning_parser=reasoning_parser,
+                        tools=tools_for_template,
                     )
-                if native_response_format is None and compiled_grammar is None:
-                    # Non-strict formats still degrade to prompt injection, so
-                    # surface it to the caller with the same Warning response
-                    # header /v1/chat/completions uses; the log line alone only
-                    # ever reaches the operator (#1241).
-                    response_format_warning = _response_format_warning_header(rf)
-                    json_instruction = build_json_system_prompt(rf)
+                    if compiled_grammar is None:
+                        response_format_warning = _response_format_warning_header(rf)
+                    json_instruction = _json_instruction_for_request(
+                        engine,
+                        compiled_grammar,
+                        response_format=rf,
+                        tools=tools_for_template,
+                        reasoning_parser=reasoning_parser,
+                    )
                     if json_instruction:
                         messages = _inject_json_instruction(messages, json_instruction)
             else:
                 compiled_grammar = None
 
-        # Merge MCP tools, matching create_chat_completion's tools_disabled
-        # semantics: tool_choice="none" suppresses tool exposure to the chat
-        # template, and the MCP merge itself must run even when the client
-        # sent no tools of its own, since MCP servers can offer tools the
-        # client never listed.
-        tools_disabled = request.tool_choice == "none" or (
-            getattr(engine, "is_diffusion_model", False)
-            and not getattr(engine, "supports_tool_calling", False)
-        )
-        effective_tools = None if tools_disabled else openai_tools
-        if (
-            _server_state.mcp_manager
-            and not tools_disabled
-            and mcp_tools_exposed()
-        ):
-            effective_tools = _server_state.mcp_manager.get_merged_tools(openai_tools)
-
-        # Convert tools for chat template
-        tools_for_template = (
-            convert_tools_for_template(effective_tools) if effective_tools else None
-        )
         # Resolve template defaults before preparing the prompt for reuse.
         native_reasoning = bool(_entry and _entry.preserve_thinking_default is True)
         if (
@@ -9113,7 +9245,7 @@ async def create_response(
             ),
             chat_template_kwargs=merged_ct_kwargs,
         )
-        chat_kwargs.update(_cache_store_kwargs(http_request))
+        chat_kwargs.update(_cache_kwargs(http_request))
         chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
 
         # Pre-flight prefill memory guard — must precede any StreamingResponse
@@ -9181,13 +9313,6 @@ async def create_response(
             output = await engine.chat(messages=messages, **chat_kwargs)
 
             elapsed = time.perf_counter() - start_time
-            tokens_per_sec = output.completion_tokens / elapsed if elapsed > 0 else 0
-            logger.info(
-                f"Responses API: model={resolved_model}, "
-                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
-                f"({tokens_per_sec:.1f} tok/s)"
-            )
-
             first_token_at = getattr(output, "first_token_at", None)
             prefill_duration = (
                 (first_token_at - start_time)
@@ -9195,6 +9320,14 @@ async def create_response(
                 else 0.0
             )
             gen_duration = elapsed - prefill_duration if prefill_duration > 0 else elapsed
+            tokens_per_sec = (
+                output.completion_tokens / gen_duration if gen_duration > 0 else 0
+            )
+            logger.info(
+                f"Responses API: model={resolved_model}, "
+                f"{output.completion_tokens} tokens in {elapsed:.2f}s "
+                f"({tokens_per_sec:.1f} tok/s)"
+            )
             get_server_metrics().record_request_complete(
                 prompt_tokens=output.prompt_tokens,
                 completion_tokens=output.completion_tokens,
@@ -9646,8 +9779,16 @@ async def stream_responses_api(
     try:
         async for output in engine_stream:
             stream_state.prefilling = False
-            if first_token_time is None and output.new_text:
-                first_token_time = time.perf_counter()
+            if first_token_time is None:
+                produced_at = getattr(output, "first_token_at", None)
+                if produced_at is None:
+                    produced_at = getattr(output, "generated_at", None)
+                if produced_at is not None:
+                    first_token_time = float(produced_at)
+                elif (
+                    output.new_text or output.tool_calls or output.completion_tokens > 0
+                ):
+                    first_token_time = time.perf_counter()
             last_output = output
             if output.new_text:
                 accumulated_text += output.new_text
@@ -10107,7 +10248,7 @@ async def stream_responses_api(
             request_duration=total_duration,
         )
         tokens_per_sec = (
-            last_output.completion_tokens / total_duration if total_duration > 0 else 0
+            last_output.completion_tokens / gen_duration if gen_duration > 0 else 0
         )
         logger.info(
             f"Responses API: model={serving_model}, "

@@ -397,6 +397,7 @@ class ChatCompletionRequest(BaseModel):
     # Per-token log probabilities of the generated tokens
     logprobs: Optional[bool] = None
     top_logprobs: Optional[int] = Field(default=None, ge=0, le=20)
+    logit_bias: dict[str, Any] | None = None
 
     @field_validator("stop", mode="before")
     @classmethod
@@ -542,6 +543,10 @@ class CompletionRequest(BaseModel):
     # The model's own stop tokens don't end generation: only max_tokens and the
     # request's stop strings do.
     ignore_eos: bool = False
+    grammar: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("grammar", "guided_grammar"),
+    )
     max_tokens: Optional[int] = Field(default=None, gt=0)
     stream: bool = False
     stream_options: Optional[StreamOptions] = None
@@ -560,6 +565,7 @@ class CompletionRequest(BaseModel):
     gpu_power_limit_w: Optional[int] = Field(default=None, ge=2, le=1000)
     logprobs: Optional[int] = None
     echo: Optional[bool] = None
+    logit_bias: dict[str, Any] | None = None
 
     @field_validator("stop", mode="before")
     @classmethod
