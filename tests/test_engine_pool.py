@@ -3996,6 +3996,67 @@ class TestEnginePoolTTL:
         assert pool._entries["model-a"].engine is not None
 
     @pytest.mark.asyncio
+    async def test_ttl_expires_synthetic_cluster_entry(self, pool_with_loaded_model):
+        """Synthetic cluster entries have no engine, so the sweeper used
+        to skip them forever (#6061): an expired deployment entry must
+        have its rank processes stopped and be reported expired."""
+        pool = pool_with_loaded_model
+        entry = pool._entries["model-a"]
+        entry.engine = None
+        entry.source_type = "cluster"
+        # The fixture discovers model-b too; keep it out of this expiry.
+        pool._entries["model-b"].last_access = 200.0
+        deployment = MagicMock()
+        pool._cluster_registry = MagicMock()
+        pool._cluster_registry.get_for_model.return_value = deployment
+
+        settings_manager = MagicMock()
+        settings = MagicMock()
+        settings.ttl_seconds = 60
+        settings_manager.get_settings.return_value = settings
+
+        with (
+            patch("time.time", return_value=200.0),
+            patch(
+                "omlx.cluster.launch.stop_deployment_processes",
+                return_value={},
+            ) as stop_processes,
+        ):
+            expired = await pool.check_ttl_expirations(settings_manager)
+
+        assert "model-a" in expired
+        stop_processes.assert_called_once_with(deployment)
+
+    @pytest.mark.asyncio
+    async def test_ttl_skips_synthetic_cluster_entry_in_use(
+        self, pool_with_loaded_model
+    ):
+        """A synthetic cluster entry with requests in flight is not expired."""
+        pool = pool_with_loaded_model
+        entry = pool._entries["model-a"]
+        entry.engine = None
+        entry.source_type = "cluster"
+        entry.in_use = 1
+        pool._entries["model-b"].last_access = 200.0
+        pool._cluster_registry = MagicMock()
+        pool._cluster_registry.get_for_model.return_value = MagicMock()
+
+        settings_manager = MagicMock()
+        settings = MagicMock()
+        settings.ttl_seconds = 60
+        settings_manager.get_settings.return_value = settings
+
+        with (
+            patch("time.time", return_value=200.0),
+            patch("omlx.cluster.launch.stop_deployment_processes") as stop_processes,
+        ):
+            expired = await pool.check_ttl_expirations(settings_manager)
+
+        assert expired == []
+        stop_processes.assert_not_called()
+        assert entry.last_access == 200.0
+
+    @pytest.mark.asyncio
     async def test_ttl_skips_no_ttl_model(self, pool_with_loaded_model):
         """Test that models without TTL are not unloaded."""
         pool = pool_with_loaded_model

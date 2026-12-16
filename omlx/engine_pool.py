@@ -5194,7 +5194,7 @@ class EnginePool:
             # _unload_engine awaits, and cluster registration mutates _entries
             # without this lock.
             for model_id, entry in list(self._entries.items()):
-                if entry.engine is None or entry.is_loading or entry.is_pinned:
+                if entry.is_loading or entry.is_pinned:
                     continue
 
                 settings = settings_manager.get_settings(model_id)
@@ -5206,6 +5206,29 @@ class EnginePool:
 
                 idle_time = now - entry.last_access
                 if idle_time < effective_ttl:
+                    continue
+
+                if entry.engine is None:
+                    # Synthetic cluster entries carry no engine (#6061):
+                    # expiry stops their rank processes (the same
+                    # teardown the cluster unload route runs) instead of
+                    # skipping them forever.
+                    deployment = self._distributed_deployment_for_entry(entry)
+                    if deployment is None:
+                        continue
+                    if entry.in_use > 0:
+                        entry.last_access = now
+                        continue
+                    logger.info(
+                        f"TTL expired for cluster model '{model_id}' "
+                        f"(idle {idle_time:.0f}s > ttl {effective_ttl}s)"
+                    )
+                    from .cluster.launch import stop_deployment_processes
+
+                    await asyncio.to_thread(
+                        stop_deployment_processes, deployment
+                    )
+                    expired.append(model_id)
                     continue
 
                 # Check if model has active requests
