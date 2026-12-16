@@ -1113,11 +1113,7 @@ class BatchQSAKVCache:
         # An append keeps every row's content in place: the bank stays.
         start = int(cached_keys.shape[1])
         end = start + int(keys.shape[1])
-        if (
-            not self._index_capacity_managed
-            or cached_positions.shape[:-1] != self._index_position_ids.shape[:-1]
-            or end > int(self._index_keys.shape[1])
-        ):
+        if not self._index_capacity_managed or end > int(self._index_keys.shape[1]):
             capacity = _ladder_capacity(end, self.index_step)
             new_keys = mx.zeros(
                 (cached_keys.shape[0], capacity, cached_keys.shape[-1]),
@@ -1131,6 +1127,12 @@ class BatchQSAKVCache:
                 new_keys[:, :start] = cached_keys
                 new_positions[..., :start] = cached_positions
             self._adopt_index_capacity(new_keys, new_positions, start)
+        elif cached_positions.ndim != self._index_position_ids.ndim:
+            # The first MRoPE append after a text join only changes positions.
+            # Promote the full buffer and keep the reserved key storage.
+            self._index_position_ids, _ = _promote_indexer_positions(
+                self._index_position_ids, position_ids
+            )
         self._index_keys[:, start:end] = keys
         self._index_position_ids[..., start:end] = position_ids
         self.index_offset = end
