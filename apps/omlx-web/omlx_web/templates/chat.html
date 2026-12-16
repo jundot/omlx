@@ -7,6 +7,7 @@
 <script src="/admin/static/js/purify.min.js"></script>
 <script src="/admin/static/js/marked.umd.js"></script>
 <script src="/admin/static/js/marked-highlight.umd.js"></script>
+<script src="/admin/static/js/markdown_math.js"></script>
 
 <!-- Code highlighting -->
 <link rel="stylesheet" id="hljs-light-theme" href="/admin/static/css/hljs-github.min.css">
@@ -2811,6 +2812,7 @@
         breaks: true,
         gfm: true
     });
+    marked.use(OmlxMarkdownMath);
 
     if (typeof markedHighlight !== 'undefined') {
         marked.use(markedHighlight.markedHighlight({
