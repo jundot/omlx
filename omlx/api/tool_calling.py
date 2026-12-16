@@ -29,6 +29,10 @@ import regex
 from jsonschema import Draft202012Validator, SchemaError, ValidationError, validate
 from jsonschema.exceptions import UndefinedTypeCheck
 
+from ..patches.qwen3_coder_parameter_close import (
+    PARAMETER_PATTERNS,
+    ensure_qwen3_coder_parameter_close,
+)
 from ..utils.tokenizer import is_mimo_tool_template
 from .openai_models import FunctionCall, ResponseFormat, ToolCall
 from .thinking import extract_thinking, leading_thinking_only
@@ -2130,6 +2134,8 @@ def _parse_tool_calls_impl(
         tool_parser = tokenizer.tool_parser
 
         if tool_call_start is not None and tool_parser is not None:
+            if tool_parser.__module__ in PARAMETER_PATTERNS:
+                ensure_qwen3_coder_parameter_close(tool_parser.__module__)
             tool_calls = []
             start_escaped = re.escape(tool_call_start)
 

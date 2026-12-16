@@ -6084,6 +6084,38 @@ def test_native_union_parameter_keeps_correct_python_literal_values(
     assert json.loads(calls[0].function.arguments)["v"] == expected
 
 
+@pytest.mark.parametrize(
+    "parser_module",
+    ["mlx_lm.tool_parsers.qwen3_coder", "mlx_vlm.tools.parsers.qwen3_coder"],
+)
+def test_native_qwen_value_keeps_literal_parameter_close(parser_module):
+    value = 'A</parameter>B\n<cfg>\n  <parameter name="a">1\n  </parameter>\n</cfg>'
+    tools = [
+        {
+            "function": {
+                "name": "write",
+                "parameters": {
+                    "properties": {
+                        "content": {"type": "string"},
+                        "path": {"type": "string"},
+                    }
+                },
+            }
+        }
+    ]
+    raw = (
+        f"<tool_call>\n<function=write>\n<parameter=content>\n{value}\n</parameter>\n"
+        "<parameter=path>\nTOOLS.md\n</parameter>\n</function>\n</tool_call>"
+    )
+    result = extract_tool_calls_with_thinking(
+        "", raw, _qwen_parser_tokenizer(parser_module), tools, finish_reason="stop"
+    )
+    assert json.loads(result.tool_calls[0].function.arguments) == {
+        "content": value,
+        "path": "TOOLS.md",
+    }
+
+
 
 @pytest.mark.parametrize(
     "raw",
