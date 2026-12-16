@@ -2068,6 +2068,40 @@ def test_supervisor_stop_retries_sigkill_once_then_succeeds(
     assert supervisor.status().phase == "stopped"
 
 
+def test_supervisor_status_treats_own_sigterm_as_expected_stop(tmp_path):
+    """A launcher dead by -15 during "stopping" is the requested teardown.
+
+    Between killpg(SIGTERM) and the end of ``_terminate`` the launcher is
+    already dead while ``_phase`` is still mid-stop. status() must not
+    flag that window as a failure; every other exit path still counts.
+    (#6064)
+    """
+    supervisor = launch.DistributedJobSupervisor(
+        _deployment(),
+        preflight=False,
+        state_dir=str(tmp_path),
+    )
+    launcher = _fake_launcher()
+    launcher.returncode = -signal.SIGTERM
+    supervisor.process = launcher
+    supervisor._phase = "stopping"
+
+    status = supervisor.status()
+    assert status.phase == "stopping"
+    assert status.failure_reason is None
+
+    # A crash racing the shutdown still reports as a failure.
+    launcher.returncode = -signal.SIGKILL
+    assert supervisor.status().phase == "failed"
+    launcher.returncode = 1
+    assert supervisor.status().phase == "failed"
+
+    # A recorded rank failure surfaces even inside the -15 window.
+    launcher.returncode = -signal.SIGTERM
+    supervisor.failure_event = {"type": "rank_exit", "reason": "out of memory"}
+    assert supervisor.status().phase == "failed"
+
+
 def test_supervisor_stop_raises_and_keeps_state_when_group_survives(
     tmp_path, monkeypatch, mock_cluster_ssh
 ):

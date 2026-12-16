@@ -1297,6 +1297,21 @@ def test_runtime_failure_ignores_sigterm_during_intentional_stop(monkeypatch):
     assert engine.runtime_failed_reason is None
 
 
+def test_runtime_failure_reports_crash_racing_intentional_stop(monkeypatch):
+    """Only our own -SIGTERM is expected during "stopping" (#6064); a
+    different exit code in the same window is still a failure."""
+    engine = _ready_engine(lambda request: httpx.Response(200))
+    monkeypatch.setattr(
+        engine._supervisor,
+        "status",
+        lambda: SimpleNamespace(
+            returncode=1, failure_reason=None, phase="stopping"
+        ),
+    )
+
+    assert engine.runtime_failed_reason == "distributed job exited with code 1"
+
+
 def test_runtime_failure_reports_unexpected_exit_while_ready(monkeypatch):
     engine = _ready_engine(lambda request: httpx.Response(200))
     monkeypatch.setattr(

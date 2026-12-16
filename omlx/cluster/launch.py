@@ -3148,8 +3148,17 @@ class DistributedJobSupervisor:
         returncode = process.poll() if process is not None else None
         phase = self._phase
         failure_reason = self._failure_reason()
-        if phase != "stopped" and (
-            failure_reason or (returncode is not None and phase != "stopping")
+        # ``_terminate`` sets phase "stopping" before sending SIGTERM; the
+        # launcher's resulting -15 exit is the requested shutdown, not a
+        # crash (#6064). Any other exit (or a real failure marker) still
+        # counts as failed, even inside the stopping window.
+        expected_stop = (
+            phase == "stopping"
+            and failure_reason is None
+            and returncode in (0, -signal.SIGTERM)
+        )
+        if phase != "stopped" and not expected_stop and (
+            failure_reason or returncode is not None
         ):
             phase = "failed"
             if failure_reason is None:

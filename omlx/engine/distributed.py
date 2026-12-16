@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import shlex
+import signal
 import subprocess
 import time
 from collections.abc import AsyncIterator
@@ -328,7 +329,10 @@ class DistributedBatchedEngine(BatchedEngine):
             if (
                 reason is None
                 and status.returncode is not None
-                and status.phase != "stopping"
+                and not (
+                    status.phase == "stopping"
+                    and status.returncode in (0, -signal.SIGTERM)
+                )
             ):
                 reason = f"distributed job exited with code {status.returncode}"
             if reason:
