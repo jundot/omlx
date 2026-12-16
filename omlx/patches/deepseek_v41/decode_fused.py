@@ -28,6 +28,7 @@ from .kernels import (
     packed_index_scores_rows,
     packed_index_topk,
 )
+from ...lora_deltas import proj_delta
 from ...oqh.modules import exact_rows
 from ...oqh.trellis import TrellisExperts, TrellisLinear
 from .activation import rope_activation
@@ -208,9 +209,12 @@ def _trellis_ok(blk, c):
 
 def _trellis_proj(proj, x, exact):
     if exact and DN.nax_enabled():
-        return proj.nax_rows(x)
-    with _rows_exact(exact):
-        return proj(x)
+        out = proj.nax_rows(x)
+    else:
+        with _rows_exact(exact):
+            out = proj(x)
+    delta = proj_delta(proj)
+    return out if delta is None else out + delta(x)
 
 
 def _trellis_q(att, qr, cos, sin, c, exact=False):

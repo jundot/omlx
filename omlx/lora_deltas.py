@@ -125,3 +125,46 @@ def set_expert_delta(
             blocks.clear()
         if getattr(target, "_trellis_block", None) is not None:
             object.__setattr__(target, "_trellis_block", None)
+
+
+@dataclass(frozen=True)
+class ProjDelta:
+    """A low-rank delta bound to one oQh projection that must stay trellis coded."""
+
+    scale: float
+    a: mx.array  # [rank, in]
+    b: mx.array  # [out, rank]
+
+    def __call__(self, x: mx.array) -> mx.array:
+        lead = x.shape[:-1]
+        flat = x.reshape(-1, x.shape[-1]).astype(mx.float32)
+        s = mx.einsum("ni,ri->nr", flat, self.a.astype(mx.float32))
+        out = mx.einsum("nr,or->no", s * self.scale, self.b.astype(mx.float32))
+        return out.astype(x.dtype).reshape(*lead, out.shape[-1])
+
+
+class ProjHolder:
+    """The projection delta of one oQh projection, rebound when the adapter switches."""
+
+    __slots__ = ("delta", "signature")
+
+    def __init__(self):
+        self.delta: ProjDelta | None = None
+        self.signature = ""
+
+
+def proj_delta(module: nn.Module) -> ProjDelta | None:
+    found = getattr(module, "_omlx_proj_holder", None)
+    return None if found is None else found.delta
+
+
+def set_proj_delta(
+    module: nn.Module, delta: ProjDelta | None, signature: str = ""
+) -> None:
+    """Bind a projection delta where the projection's callers can read it."""
+    found = getattr(module, "_omlx_proj_holder", None)
+    if found is None:
+        found = ProjHolder()
+        object.__setattr__(module, "_omlx_proj_holder", found)
+    found.delta, found.signature = delta, signature
+    object.__setattr__(module, "_omlx_lora_signature", signature or None)
