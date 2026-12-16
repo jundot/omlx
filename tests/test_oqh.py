@@ -2830,15 +2830,11 @@ def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):
         reference.close()
 
 
-def test_deepseek_v41_oqh_serves_shared_expert_and_wo_a_adapters(tmp_path, monkeypatch):
-    """Adapters on the shared expert and wo_a stay on the trellis projections.
-
-    The adapters bind projection deltas instead of wrapping those projections,
-    so the shared expert stays folded and the output still matches the float
-    twin with the same adapter.
-    """
+@pytest.fixture(scope="module")
+def v41_oqh_adapter_checkpoint(tmp_path_factory):
+    root = tmp_path_factory.mktemp("v41_oqh_adapters")
     source, _ = write_checkpoint(
-        tmp_path,
+        root,
         vision=False,
         dim=256,
         moe_inter_dim=256,
@@ -2848,21 +2844,30 @@ def test_deepseek_v41_oqh_serves_shared_expert_and_wo_a_adapters(tmp_path, monke
         swiglu_limit=7.0,
     )
     tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10]])
-    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
-    out = tmp_path / "oq3h"
-    quantize_v41(
-        source,
-        out,
-        oq_level=3,
-        enhanced=True,
-        hadamard=True,
-        target_bpw=32,
-        hard_cap_bpw=32,
-        imatrix_num_samples=1,
-        imatrix_seq_length=8,
-        sensitivity_map_override={i: 1.0 for i in range(5)},
-    )
+    out = root / "oq3h"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        quantize_v41(
+            source,
+            out,
+            oq_level=3,
+            enhanced=True,
+            hadamard=True,
+            target_bpw=32,
+            hard_cap_bpw=32,
+            imatrix_num_samples=1,
+            imatrix_seq_length=8,
+            sensitivity_map_override={i: 1.0 for i in range(5)},
+        )
     install_load_hook()
+    return source, out, tokens
+
+
+def test_deepseek_v41_oqh_serves_shared_expert_and_wo_a_adapters(
+    tmp_path, v41_oqh_adapter_checkpoint
+):
+    """The shared down delta stays folded and agrees with the float checkpoint."""
+    source, out, tokens = v41_oqh_adapter_checkpoint
     built, _ = load_v41(out)
     reference, _ = load_v41(source)
     try:
@@ -2918,7 +2923,9 @@ def test_deepseek_v41_oqh_serves_shared_expert_and_wo_a_adapters(tmp_path, monke
         reference.close()
 
 
-def test_deepseek_v41_oqh_applies_routed_expert_deltas(tmp_path, monkeypatch):
+def test_deepseek_v41_oqh_applies_routed_expert_deltas(
+    v41_oqh_adapter_checkpoint, monkeypatch
+):
     """A routed-expert LoRA delta reaches the oQh trellis experts.
 
     With every array zero the routed experts' output is bit for bit the block's
@@ -2928,32 +2935,7 @@ def test_deepseek_v41_oqh_applies_routed_expert_deltas(tmp_path, monkeypatch):
     rows and to each slot's down output. A bound delta keeps the shared expert
     folded in the same launches.
     """
-    source, _ = write_checkpoint(
-        tmp_path,
-        vision=False,
-        dim=256,
-        moe_inter_dim=256,
-        q_lora_rank=128,
-        head_dim=128,
-        o_lora_rank=64,
-        swiglu_limit=7.0,
-    )
-    tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10]])
-    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
-    out = tmp_path / "oq3h"
-    quantize_v41(
-        source,
-        out,
-        oq_level=3,
-        enhanced=True,
-        hadamard=True,
-        target_bpw=32,
-        hard_cap_bpw=32,
-        imatrix_num_samples=1,
-        imatrix_seq_length=8,
-        sensitivity_map_override={i: 1.0 for i in range(5)},
-    )
-    install_load_hook()
+    _, out, _ = v41_oqh_adapter_checkpoint
     built, _ = load_v41(out)
     try:
         ffn = built.language_model.layers[0].ffn
@@ -3099,7 +3081,7 @@ def test_deepseek_v41_oqh_applies_routed_expert_deltas(tmp_path, monkeypatch):
         built.close()
 
 
-def test_deepseek_v41_oqh_folds_routed_and_shared_deltas(tmp_path, monkeypatch):
+def test_deepseek_v41_oqh_folds_routed_and_shared_deltas(v41_oqh_adapter_checkpoint):
     """One folded set of launches carries both an expert and a shared delta.
 
     The routed slots add ``ExpertDelta`` to their gate/up and down outputs; the
@@ -3107,32 +3089,7 @@ def test_deepseek_v41_oqh_folds_routed_and_shared_deltas(tmp_path, monkeypatch):
     gate/up. The folded result matches the split routed and shared experts with
     the same adapter bound, so an adapter no longer turns the fusion off.
     """
-    source, _ = write_checkpoint(
-        tmp_path,
-        vision=False,
-        dim=256,
-        moe_inter_dim=256,
-        q_lora_rank=128,
-        head_dim=128,
-        o_lora_rank=64,
-        swiglu_limit=7.0,
-    )
-    tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10]])
-    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
-    out = tmp_path / "oq3h"
-    quantize_v41(
-        source,
-        out,
-        oq_level=3,
-        enhanced=True,
-        hadamard=True,
-        target_bpw=32,
-        hard_cap_bpw=32,
-        imatrix_num_samples=1,
-        imatrix_seq_length=8,
-        sensitivity_map_override={i: 1.0 for i in range(5)},
-    )
-    install_load_hook()
+    _, out, _ = v41_oqh_adapter_checkpoint
     built, _ = load_v41(out)
     try:
         ffn = built.language_model.layers[0].ffn
@@ -3201,7 +3158,9 @@ def test_deepseek_v41_oqh_folds_routed_and_shared_deltas(tmp_path, monkeypatch):
         built.close()
 
 
-def test_deepseek_v41_oqh_gate_up_delta_runs_in_the_launches(tmp_path, monkeypatch):
+def test_deepseek_v41_oqh_gate_up_delta_runs_in_the_launches(
+    v41_oqh_adapter_checkpoint, monkeypatch
+):
     """The routed gate/up delta is computed by the launches, not in Python.
 
     With ``ExpertDelta.gate_up`` forbidden, a bound gate/up delta still gives
@@ -3209,32 +3168,7 @@ def test_deepseek_v41_oqh_gate_up_delta_runs_in_the_launches(tmp_path, monkeypat
     on a prefill of 72, for a shared and a per-expert ``a_gu``. Any Python-side
     gate/up bias coming back raises here instead.
     """
-    source, _ = write_checkpoint(
-        tmp_path,
-        vision=False,
-        dim=256,
-        moe_inter_dim=256,
-        q_lora_rank=128,
-        head_dim=128,
-        o_lora_rank=64,
-        swiglu_limit=7.0,
-    )
-    tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10]])
-    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
-    out = tmp_path / "oq3h"
-    quantize_v41(
-        source,
-        out,
-        oq_level=3,
-        enhanced=True,
-        hadamard=True,
-        target_bpw=32,
-        hard_cap_bpw=32,
-        imatrix_num_samples=1,
-        imatrix_seq_length=8,
-        sensitivity_map_override={i: 1.0 for i in range(5)},
-    )
-    install_load_hook()
+    _, out, _ = v41_oqh_adapter_checkpoint
     built, _ = load_v41(out)
     try:
         ffn = built.language_model.layers[0].ffn
