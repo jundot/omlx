@@ -63,7 +63,9 @@ class ModelArgs(BaseModelArgs):
         params.setdefault("llama_4_scaling_beta", float(l4.get("beta", 0.0)))
         params.setdefault(
             "original_max_position_embeddings",
-            int(l4.get("original_max_position_embeddings", self.max_position_embeddings)),
+            int(
+                l4.get("original_max_position_embeddings", self.max_position_embeddings)
+            ),
         )
         self.rope_parameters = params
 
@@ -129,24 +131,21 @@ class Ministral3Backbone(nn.Module):
     ) -> mx.array:
         _, seq_len = input_ids.shape
         h = self.embed_tokens(input_ids)
-        if attention_mask is not None and attention_mask.ndim != 2:
-            fa_mask = swa_mask = attention_mask
-        else:
-            fa_mask = _build_attention_mask(
-                attention_mask, seq_len, h.dtype, is_causal=self.config.is_causal
+        fa_mask = _build_attention_mask(
+            attention_mask, seq_len, h.dtype, is_causal=self.config.is_causal
+        )
+        swa_mask = (
+            _build_attention_mask(
+                attention_mask,
+                seq_len,
+                h.dtype,
+                is_causal=self.config.is_causal,
+                sliding_window=self.config.sliding_window,
             )
-            swa_mask = (
-                _build_attention_mask(
-                    attention_mask,
-                    seq_len,
-                    h.dtype,
-                    is_causal=self.config.is_causal,
-                    sliding_window=self.config.sliding_window,
-                )
-                if self.config.sliding_window is not None
-                and any(layer.use_sliding for layer in self.layers)
-                else fa_mask
-            )
+            if self.config.sliding_window is not None
+            and any(layer.use_sliding for layer in self.layers)
+            else fa_mask
+        )
         attn_scale = _get_llama_4_attn_scale(
             seq_len, 0, self._beta, self._orig_max
         ).astype(h.dtype)

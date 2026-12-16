@@ -257,7 +257,7 @@ EMBEDDING_ARCHITECTURES = {
     "SiglipVisionModel",
     "SiglipTextModel",
     "EmbeddingGemma2Model",  # via mlx-vlm; has vision_config, checked before VLM
-    "Ministral3Model",  # e.g. nvidia/Nemotron-3-Embed-1B (native oMLX adapter)
+    "Ministral3Model",
     "Ministral3BidirectionalModel",
 }
 
@@ -283,7 +283,6 @@ CAUSAL_LM_EMBEDDING_ARCHITECTURES = {
     "Qwen2ForCausalLM",  # jina-code-embeddings & similar; only treated as an
     # embedding when the dir-name heuristic (_is_causal_lm_embedding) also
     # matches, so Qwen2/Qwen2.5 chat models are unaffected.
-    "Ministral3ForCausalLM",
 }
 
 # Multimodal (VLM-based) reranker architectures.

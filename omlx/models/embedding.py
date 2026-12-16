@@ -445,7 +445,6 @@ class MLXEmbeddingModel:
             "BertForMaskedLM": "xlm_roberta",
             "Qwen2ForCausalLM": "qwen2_embedding",
             "Ministral3Model": "ministral3_embedding",
-            "Ministral3ForCausalLM": "ministral3_embedding",
             "Ministral3BidirectionalModel": "ministral3_embedding",
         }
         module_name = native_arch_modules.get(arch)
