@@ -42,7 +42,6 @@ final class MenubarController: NSObject {
     private let openModelSettings: (String) -> Void
     private let openAppView: () -> Void
     private let openAppearanceSettings: () -> Void
-    private let requestQuit: () -> Void
 
     private var statusItem: NSStatusItem
     private let menu = NSMenu()
@@ -110,8 +109,7 @@ final class MenubarController: NSObject {
         client: OMLXClient? = nil,
         openModelSettings: @escaping (String) -> Void = { _ in },
         openAppView: @escaping () -> Void = {},
-        openAppearanceSettings: @escaping () -> Void = {},
-        requestQuit: @escaping () -> Void = { NSApp.terminate(nil) }
+        openAppearanceSettings: @escaping () -> Void = {}
     ) {
         self.server = server
         self.config = config
@@ -121,7 +119,6 @@ final class MenubarController: NSObject {
         self.openModelSettings = openModelSettings
         self.openAppView = openAppView
         self.openAppearanceSettings = openAppearanceSettings
-        self.requestQuit = requestQuit
 
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
@@ -1066,11 +1063,7 @@ final class MenubarController: NSObject {
     }
 
     @objc private func quitApp() {
-        // Real quit (menubar item) — calls AppDelegate.requestQuit which
-        // sets the explicit-quit flag and then terminates. Cmd-Q / Dock →
-        // Quit go through `applicationShouldTerminate` and are intercepted
-        // to close the window only.
-        requestQuit()
+        NSApp.terminate(nil)
     }
 
     // MARK: - Models submenu
