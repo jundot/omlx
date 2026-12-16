@@ -33,6 +33,7 @@ from omlx.engine_core import (
     _raise_request_output_error,
 )
 from omlx.exceptions import (
+    DecodeMemoryExceededError,
     PrefillMemoryAbortedError,
     PrefillMemoryExceededError,
     RequestAbortedError,
@@ -2490,6 +2491,19 @@ class TestMemoryAbortErrorSurface:
         catch, so the relationship is part of the contract, not an accident."""
         with pytest.raises(PrefillMemoryExceededError):
             _raise_request_output_error(self._abort_output())
+
+    def test_decode_memory_code_raises_typed_error(self):
+        output = RequestOutput(
+            request_id="req-decode-oom",
+            finished=True,
+            finish_reason="error",
+            error="[metal::malloc] Resource limit (499000) exceeded.",
+            error_code="decode_memory_exceeded",
+        )
+        with pytest.raises(DecodeMemoryExceededError) as exc:
+            _raise_request_output_error(output)
+        assert exc.value.request_id == "req-decode-oom"
+        assert "Resource limit (499000)" in str(exc.value)
 
     def test_uncoded_error_still_raises_runtime_error(self):
         with pytest.raises(RuntimeError) as exc:

@@ -6076,6 +6076,18 @@ class TestIsMetalOutOfMemory:
         assert is_metal_out_of_memory(exc) is False
         assert is_metal_out_of_memory(a) is False
 
+    def test_metal_malloc_resource_limit_matches(self):
+        # [metal::malloc] Resource limit (499000) exceeded. is the decode
+        # refusal reported in #6355; it matched neither legacy pattern.
+        exc = RuntimeError("[metal::malloc] Resource limit (499000) exceeded.")
+        assert is_metal_out_of_memory(exc) is True
+
+        outer = RuntimeError("decode step failed")
+        outer.__cause__ = exc
+        assert is_metal_out_of_memory(outer) is True
+
+        assert is_metal_out_of_memory(RuntimeError("Resource limit exceeded")) is False
+
     def test_out_of_memory_found_down_the_chain(self):
         oom = RuntimeError("[METAL] Command buffer execution failed: Insufficient Memory")
         outer = RuntimeError("load failed")

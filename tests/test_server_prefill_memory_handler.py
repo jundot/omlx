@@ -11,7 +11,11 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from omlx.exceptions import PrefillMemoryAbortedError, PrefillMemoryExceededError
+from omlx.exceptions import (
+    DecodeMemoryExceededError,
+    PrefillMemoryAbortedError,
+    PrefillMemoryExceededError,
+)
 
 
 def _build_test_app():
@@ -21,6 +25,9 @@ def _build_test_app():
     app = FastAPI()
     app.add_exception_handler(
         PrefillMemoryExceededError, srv.prefill_memory_exceeded_handler
+    )
+    app.add_exception_handler(
+        DecodeMemoryExceededError, srv.decode_memory_exceeded_handler
     )
 
     @app.get("/v1/raise")
@@ -48,6 +55,13 @@ def _build_test_app():
             ),
             request_id="req-abort",
             limit_bytes=4_100_000_000,
+        )
+
+    @app.get("/v1/raise-decode-oom")
+    def raise_decode_oom():
+        raise DecodeMemoryExceededError(
+            message="[metal::malloc] Resource limit (499000) exceeded.",
+            request_id="req-decode-oom",
         )
 
     @app.get("/health/raise")
@@ -477,3 +491,29 @@ class TestStreamingErrorPayload:
 
         body = srv._streaming_error_payload(ValueError("boom"), "chat streaming")
         assert body == {"error": {"message": "boom", "type": "server_error"}}
+
+
+class TestDecodeMemoryHandler:
+    """#6355: a Metal allocation refusal during decode maps to HTTP 503."""
+
+    def test_returns_503_with_decode_memory_code(self):
+        with TestClient(_build_test_app()) as client:
+            resp = client.get("/v1/raise-decode-oom")
+        assert resp.status_code == 503
+        body = resp.json()
+        assert body["error"]["code"] == "decode_memory_exceeded"
+        assert body["error"]["omlx_code"] == "decode_memory_exceeded"
+        assert "Resource limit (499000)" in body["error"]["message"]
+
+    def test_streaming_payload_keeps_decode_memory_code(self):
+        import omlx.server as srv
+
+        e = DecodeMemoryExceededError(
+            message="[metal::malloc] Resource limit (499000) exceeded.",
+            request_id="req-decode-oom-stream",
+        )
+        body = srv._streaming_error_payload(e, "chat streaming")
+        assert body["type"] == "error"
+        assert body["error"]["code"] == "decode_memory_exceeded"
+        assert body["error"]["omlx_code"] == "decode_memory_exceeded"
+        assert "Resource limit (499000)" in body["error"]["message"]

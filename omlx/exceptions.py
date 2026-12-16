@@ -487,6 +487,29 @@ class PrefillMemoryAbortedError(PrefillMemoryExceededError):
     """
 
 
+class DecodeMemoryExceededError(OMLXMemoryError):
+    """
+    Metal refused an allocation while requests were decoding.
+
+    Unlike the prefill guard, this failure happens after admission, inside
+    the engine step, so every in-flight request on that engine fails with
+    it. The server maps it to HTTP 503 (retryable once memory frees) with
+    code ``decode_memory_exceeded`` instead of a generic 500 (#6355).
+
+    Attributes:
+        request_id: The request that was failed.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        request_id: Optional[str] = None,
+        details: Optional[dict] = None,
+    ):
+        super().__init__(message, details)
+        self.request_id = request_id
+
+
 # =============================================================================
 # Engine Pool Exceptions
 # =============================================================================
@@ -653,6 +676,9 @@ def is_metal_out_of_memory(exc: BaseException | None) -> bool:
         if (
             "kIOGPUCommandBufferCallbackErrorOutOfMemory" in text
             or "Insufficient Memory" in text
+            or "[metal::malloc] Resource limit" in text
+            or "Resource limit (" in text
+            and "exceeded" in text
         ):
             return True
         exc = exc.__cause__
