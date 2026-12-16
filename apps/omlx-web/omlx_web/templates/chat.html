@@ -3825,7 +3825,10 @@
                 if (mode === 'on_limit') {
                     gen.thinking_budget = this.normalizeThinkingBudgetTokens(s.thinking_budget_tokens);
                 }
-                if (s.reasoning_effort && levels.includes(s.reasoning_effort)) {
+                // Thinking off -> explicitly send 'off' (never reuse a setting-side level).
+                if (mode === 'off') {
+                    gen.reasoning_effort = 'off';
+                } else if (s.reasoning_effort && levels.includes(s.reasoning_effort)) {
                     gen.reasoning_effort = s.reasoning_effort;
                 }
                 return Object.keys(gen).length ? gen : null;
