@@ -1738,8 +1738,6 @@ class TestSingleModelMemoryPressure:
     async def test_hard_pressure_keeps_requests_that_are_all_still_queued(
         self, enforcer, mock_model, mock_tokenizer, admitting, error_code
     ):
-        """Hard pressure keeps a busy model's requests while every one is still
-        queued; a request that has left the queue aborts them as before."""
         with patch("omlx.engine_core.get_registry") as registry:
             registry.return_value.acquire.return_value = True
             core = EngineCore(model=mock_model, tokenizer=mock_tokenizer)

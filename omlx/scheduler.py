@@ -12901,7 +12901,6 @@ class Scheduler:
             queued = {r.request_id for r in self.waiting}
         except RuntimeError:  # The inference thread changed a queue mid-read.
             return 0
-        # A request being admitted is in no queue, so it is found by exclusion.
         if queued and all(r.request_id in queued for r in unfinished):
             return len(queued)
         if not self._memory_requeue_storage_ready():
