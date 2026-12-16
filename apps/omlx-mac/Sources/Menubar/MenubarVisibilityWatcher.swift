@@ -69,17 +69,22 @@ final class MenubarVisibilityWatcher {
         showHiddenAlert()
     }
 
-    /// True when ANY of the three strong "is the icon really shown" signals
-    /// say no (api visible, NSWindow visible, occlusion bit set).
-    /// See app.py:355-410 for the rationale on each signal.
     private func isHidden() -> Bool {
-        guard let item = statusItem,
-              let button = item.button,
-              let window = button.window else { return true }
-        let api = item.isVisible
-        let visible = window.isVisible
-        let occlusion = window.occlusionState.contains(.visible)
-        return !(api && visible && occlusion)
+        guard let item = statusItem, item.isVisible,
+              let window = item.button?.window, window.isVisible else { return true }
+        if window.occlusionState.contains(.visible) { return false }
+        return Self.occlusionIndicatesHiddenItem(
+            menuBarVisible: NSMenu.menuBarVisible(),
+            onScreen: window.screen?.frame.contains(window.frame) == true,
+            underNotch: isUnderNotch()
+        )
+    }
+
+    nonisolated static func occlusionIndicatesHiddenItem(
+        menuBarVisible: Bool, onScreen: Bool, underNotch: Bool
+    ) -> Bool {
+        // AppKit also marks an on-screen item as occluded when the entire menu bar hides.
+        menuBarVisible || !onScreen || underNotch
     }
 
     /// A full menu bar parks new items behind the notch, where StatusKit
