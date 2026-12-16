@@ -550,6 +550,9 @@ class ModelSettings:
     enable_thinking: Optional[bool] = (
         None  # Explicit toggle for thinking/reasoning mode (None = auto)
     )
+    # Specific reasoning level (e.g. "low"). Distinct from enable_thinking,
+    # which only toggles thinking on/off. None = no specific level.
+    reasoning_effort: Optional[str] = None
     # Qwen4-Exp only: keep the large PLE N-gram table on SSD and gather rows
     # through mmap. The runtime may force this on when resident loading cannot
     # fit under the configured model-memory ceiling but mmap loading can.
