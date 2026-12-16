@@ -1415,6 +1415,36 @@ class TestAbortLimitCalculation:
             # aggressive reserve = 1.5 GB floor → static = 46.5 GB
             assert enforcer._get_abort_limit_bytes() == int(46.5 * 1024**3)
 
+    def test_custom_abort_limit_respects_custom_ceiling(self, mock_engine_pool):
+        enforcer = ProcessMemoryEnforcer(
+            engine_pool=mock_engine_pool,
+            memory_guard_tier="custom",
+            memory_guard_custom_ceiling_gb=40.0,
+        )
+        with (
+            patch("omlx.settings.get_system_memory", return_value=48 * 1024**3),
+            patch(
+                "omlx.process_memory_enforcer.get_effective_metal_cap_bytes",
+                return_value=64 * 1024**3,
+            ),
+        ):
+            assert enforcer._get_abort_limit_bytes() == 40 * 1024**3
+
+    def test_unset_custom_abort_limit_keeps_static_ceiling(self, mock_engine_pool):
+        enforcer = ProcessMemoryEnforcer(
+            engine_pool=mock_engine_pool,
+            memory_guard_tier="custom",
+            memory_guard_custom_ceiling_gb=0.0,
+        )
+        with (
+            patch("omlx.settings.get_system_memory", return_value=48 * 1024**3),
+            patch(
+                "omlx.process_memory_enforcer.get_effective_metal_cap_bytes",
+                return_value=64 * 1024**3,
+            ),
+        ):
+            assert enforcer._get_abort_limit_bytes() == 46 * 1024**3
+
     def test_abort_limit_zero_when_guard_disabled(self, mock_engine_pool):
         enforcer = ProcessMemoryEnforcer(
             engine_pool=mock_engine_pool, prefill_memory_guard=False
@@ -1612,6 +1642,82 @@ class TestMetalWiredLimit:
         # so the admin UI can still surface a warning.
         static = 48 * 1024**3 - tier_reserve_bytes("balanced", 48 * 1024**3)
         assert enforcer._metal_wired_limit_request == static // 1024**2 * 1024**2
+
+    def test_start_custom_tier_arms_wired_limit_at_custom_ceiling(
+        self, mock_engine_pool, caplog
+    ):
+        enforcer = ProcessMemoryEnforcer(
+            engine_pool=mock_engine_pool,
+            memory_guard_tier="custom",
+            memory_guard_custom_ceiling_gb=40.0,
+        )
+        with (
+            caplog.at_level("WARNING", logger="omlx.process_memory_enforcer"),
+            patch("omlx.settings.get_system_memory", return_value=48 * 1024**3),
+            patch(
+                "omlx.process_memory_enforcer.get_effective_metal_cap_bytes",
+                return_value=40 * 1024**3,
+            ),
+            patch(
+                "omlx.process_memory_enforcer.get_iogpu_wired_limit_bytes",
+                return_value=40 * 1024**3,
+            ),
+            patch("omlx.process_memory_enforcer.mx") as mock_mx,
+            patch.object(asyncio, "create_task", side_effect=_close_coro),
+        ):
+            mock_mx.set_wired_limit.return_value = 0
+            enforcer.start()
+        mock_mx.set_wired_limit.assert_called_once_with(40 * 1024**3)
+        assert enforcer._metal_wired_limit_request == 40 * 1024**3
+        assert "Raise it with" not in caplog.text
+
+    def test_start_custom_tier_below_cap_suggests_custom_ceiling(
+        self, mock_engine_pool, caplog
+    ):
+        enforcer = ProcessMemoryEnforcer(
+            engine_pool=mock_engine_pool,
+            memory_guard_tier="custom",
+            memory_guard_custom_ceiling_gb=40.0,
+        )
+        with (
+            caplog.at_level("WARNING", logger="omlx.process_memory_enforcer"),
+            patch("omlx.settings.get_system_memory", return_value=48 * 1024**3),
+            patch(
+                "omlx.process_memory_enforcer.get_effective_metal_cap_bytes",
+                return_value=32 * 1024**3,
+            ),
+            patch(
+                "omlx.process_memory_enforcer.get_iogpu_wired_limit_bytes",
+                return_value=32 * 1024**3,
+            ),
+            patch("omlx.process_memory_enforcer.mx") as mock_mx,
+            patch.object(asyncio, "create_task", side_effect=_close_coro),
+        ):
+            mock_mx.set_wired_limit.return_value = 0
+            enforcer.start()
+        mock_mx.set_wired_limit.assert_called_once_with(32 * 1024**3)
+        assert enforcer._metal_wired_limit_request == 40 * 1024**3
+        assert "iogpu.wired_limit_mb=40960" in caplog.text
+
+    def test_tier_change_to_custom_refreshes_wired_limit_recommendation(
+        self, mock_engine_pool
+    ):
+        enforcer = ProcessMemoryEnforcer(
+            engine_pool=mock_engine_pool,
+            memory_guard_tier="balanced",
+            memory_guard_custom_ceiling_gb=40.0,
+        )
+        enforcer._running = True
+        with (
+            patch("omlx.settings.get_system_memory", return_value=48 * 1024**3),
+            patch(
+                "omlx.process_memory_enforcer.get_effective_metal_cap_bytes",
+                return_value=40 * 1024**3,
+            ),
+            patch.object(enforcer, "_propagate_memory_limit"),
+        ):
+            enforcer.memory_guard_tier = "custom"
+        assert enforcer._metal_wired_limit_request == 40 * 1024**3
 
     def test_start_skips_when_guard_disabled(self, mock_engine_pool):
         """Guard off means we should not touch Metal limits either."""

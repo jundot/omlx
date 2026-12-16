@@ -269,7 +269,9 @@ def _apply_metal_wired_limit(desired_bytes: int) -> tuple[int, int | None]:
     wired limit so the user sees the hint in logs in addition to the admin
     UI red banner. The recommended value is clamped below physical RAM
     (_wired_limit_suggestion_bytes) so following it cannot push the OS
-    into jetsam during a large-model load (#2184).
+    into jetsam during a large-model load (#2184). Callers pass the
+    effective hard limit, so the custom tier compares the cap against
+    the user's ceiling instead of the static ceiling (#6484).
 
     When iogpu.wired_limit_mb is unset (0), leave Apple's default Metal
     cap active instead of calling mx.set_wired_limit with the same default
@@ -287,7 +289,7 @@ def _apply_metal_wired_limit(desired_bytes: int) -> tuple[int, int | None]:
         if effective_cap > 0 and effective_cap < suggestion:
             logger.warning(
                 "Metal cap (%s, Apple max_recommended_working_set_size) is "
-                "below the oMLX static ceiling (%s); leaving Apple's default "
+                "below the oMLX hard limit (%s); leaving Apple's default "
                 "Metal cap active because iogpu.wired_limit_mb is unset. "
                 "Raise it with: sudo sysctl iogpu.wired_limit_mb=%d",
                 _format_gb(effective_cap),
@@ -332,7 +334,7 @@ def _apply_metal_wired_limit(desired_bytes: int) -> tuple[int, int | None]:
         previous = mx.set_wired_limit(applied)
         if capped and effective_cap < suggestion:
             logger.warning(
-                "Metal cap (%s, %s) is below the oMLX static ceiling (%s); "
+                "Metal cap (%s, %s) is below the oMLX hard limit (%s); "
                 "Metal will clamp allocations to the cap and panic if a "
                 "request exceeds it. Raise it with: sudo sysctl "
                 "iogpu.wired_limit_mb=%d",
@@ -565,7 +567,7 @@ class ProcessMemoryEnforcer:
                 # The kernel-cap banner compares against this; the MLX wired
                 # limit itself is re-armed on the next start.
                 self._metal_wired_limit_request = _wired_limit_suggestion_bytes(
-                    self._get_static_ceiling()
+                    self._get_wired_limit_target_bytes()
                 )
             self._propagate_memory_limit()
         logger.info(f"Memory guard tier changed: {old} -> {new_tier}")
@@ -599,7 +601,7 @@ class ProcessMemoryEnforcer:
     def start(self) -> None:
         """Start the background enforcement loop.
 
-        Also mirrors the static ceiling into MLX's wired-memory limit when
+        Also mirrors the hard limit into MLX's wired-memory limit when
         the user explicitly raised iogpu.wired_limit_mb. When the kernel
         sysctl is unset, the scheduler still clamps against Apple's default
         Metal cap, but oMLX leaves MLX allocator state untouched.
@@ -614,9 +616,9 @@ class ProcessMemoryEnforcer:
         ceiling = self._get_hard_limit_bytes()
 
         if self._prefill_memory_guard:
-            static_ceiling = self._get_static_ceiling()
-            applied, previous = _apply_metal_wired_limit(static_ceiling)
-            # Store the *recommended* limit (static ceiling clamped below
+            wired_target = self._get_wired_limit_target_bytes()
+            applied, previous = _apply_metal_wired_limit(wired_target)
+            # Store the *recommended* limit (wired target clamped below
             # physical RAM, see _wired_limit_suggestion_bytes) rather than
             # the post-clamp applied value. The admin UI compares this
             # against the live iogpu.wired_limit_mb so a kernel cap below
@@ -624,7 +626,7 @@ class ProcessMemoryEnforcer:
             # clamping keeps the banner from telling users to wire nearly
             # all of physical RAM (#2184).
             self._metal_wired_limit_request = _wired_limit_suggestion_bytes(
-                static_ceiling
+                wired_target
             )
             if applied > 0:
                 logger.info(
@@ -632,7 +634,7 @@ class ProcessMemoryEnforcer:
                     "(target=%s, iogpu sysctl cap=%s)",
                     _format_gb(previous or 0),
                     _format_gb(applied),
-                    _format_gb(static_ceiling),
+                    _format_gb(wired_target),
                     _format_gb(get_iogpu_wired_limit_bytes()),
                 )
 
@@ -671,6 +673,22 @@ class ProcessMemoryEnforcer:
             event.set()
         else:
             loop.call_soon_threadsafe(event.set)
+
+    def _get_wired_limit_target_bytes(self) -> int:
+        """Ceiling the Metal wired limit is armed and advertised against.
+
+        The reserve tiers use the static ceiling. The custom tier uses
+        its effective hard limit, so a cap at the custom ceiling is not
+        warned against the larger static ceiling (#6484). An unset
+        custom ceiling (0) keeps the static ceiling.
+        """
+        static_ceiling = self._get_static_ceiling()
+        if self._memory_guard_tier != "custom":
+            return static_ceiling
+        custom_ceiling = max(0, self._memory_guard_custom_ceiling_bytes)
+        if custom_ceiling <= 0:
+            return static_ceiling
+        return min(static_ceiling, custom_ceiling)
 
     def _get_static_ceiling(self) -> int:
         """Total RAM minus the tier reserve."""
@@ -931,7 +949,7 @@ class ProcessMemoryEnforcer:
         candidates = [
             value
             for value in (
-                self._get_static_ceiling(),
+                self._get_wired_limit_target_bytes(),
                 self._get_effective_metal_cap_bytes(),
             )
             if value > 0
@@ -966,7 +984,7 @@ class ProcessMemoryEnforcer:
         Deliberately excludes the dynamic ceiling: that value jitters every
         poll with other-app pressure, and a transient dip must not kill a
         near-complete prefill whose usage actually fits the physical envelope.
-        We use ``min(static_ceiling, metal_cap)`` — exactly the limit
+        We use ``min(wired_limit_target, metal_cap)`` — exactly the limit
         ``start()`` arms via ``mx.set_wired_limit`` — so allocating up to it
         cannot trigger a Metal clamp/panic. The dynamic ceiling still governs
         chunk-size throttling and admission elsewhere; this is only the
@@ -977,11 +995,11 @@ class ProcessMemoryEnforcer:
         """
         if not self._prefill_memory_guard:
             return 0
-        static_ceiling = self._get_static_ceiling()
+        wired_target = self._get_wired_limit_target_bytes()
         metal_cap = self._get_effective_metal_cap_bytes()
         if metal_cap > 0:
-            return min(static_ceiling, metal_cap + self._cpu_footprint_bytes())
-        return static_ceiling
+            return min(wired_target, metal_cap + self._cpu_footprint_bytes())
+        return wired_target
 
     def _get_prefill_abort_margin(self) -> float:
         """Tier-specific prediction margin for pre-chunk safety checks."""
