@@ -9,6 +9,8 @@ import mlx.core as mx
 
 from . import qsa_fast, qsa_nax
 
+# Each independent row binds a K and V buffer plus both stride arrays.
+_MAX_SEPARATE_ROWS = 4
 _MAX_SCORE_BYTES = 128 * 1024**2
 _MAX_BLOCKS = 1 << 18  # Qwen4's 1M-token context, compressed four to one.
 
@@ -260,25 +262,45 @@ if (full) {
 }
 if (head == 0 && d == 0) mask[row * LENGTH + token] = full || partial;
 const uint dst = ((row * 2 + head) * LENGTH + token) * 256 + d;
-const uint col = pads[batch] + pos;
-const size_t key_base = batch * k_strides[0] + head * k_strides[1] + col * k_strides[2];
-const size_t value_base = batch * v_strides[0] + head * v_strides[1] + col * v_strides[2];
-for (uint j = 0; j < 8; ++j) {
-    keys[dst + j] = k[key_base + (d + j) * k_strides[3]];
-    values[dst + j] = v[value_base + (d + j) * v_strides[3]];
-}
 """
 
 
 @cache
-def _kernels():
-    gather = mx.fast.metal_kernel(
-        name="omlx_qwen4_verify_gather",
-        input_names=["k", "v", "sel", "ends", "pads"],
+def _gather_kernel(separate_rows):
+    source = _GATHER
+    names = []
+    for i in range(separate_rows or 1):
+        k, v = f"k{i}", f"v{i}"
+        names.extend((k, v))
+        if separate_rows:
+            source += f"if (batch == {i}) "
+        row = "0" if separate_rows else "batch"
+        col = "pos" if separate_rows else "pads[batch] + pos"
+        source += f"""
+{{
+    const uint col = {col};
+    const size_t key_base = {row} * {k}_strides[0] + head * {k}_strides[1] + col * {k}_strides[2];
+    const size_t value_base = {row} * {v}_strides[0] + head * {v}_strides[1] + col * {v}_strides[2];
+    for (uint j = 0; j < 8; ++j) {{
+        keys[dst + j] = {k}[key_base + (d + j) * {k}_strides[3]];
+        values[dst + j] = {v}[value_base + (d + j) * {v}_strides[3]];
+    }}
+}}
+"""
+    names.extend(["sel", "ends"])
+    if not separate_rows:
+        names.append("pads")
+    return mx.fast.metal_kernel(
+        name=f"omlx_qwen4_verify_gather_{separate_rows}",
+        input_names=names,
         output_names=["keys", "values", "mask"],
-        source=_GATHER,
+        source=source,
         ensure_row_contiguous=False,
     )
+
+
+@cache
+def _kernels():
     index = mx.fast.metal_kernel(
         name="omlx_qwen4_verify_index",
         input_names=["query", "keys", "lengths", "divisor"],
@@ -294,14 +316,14 @@ def _kernels():
         header=qsa_fast._DECODE_SELECT_HEADER,
         source=_SELECT,
     )
-    return index, select, gather
+    return index, select
 
 
 def _select_blocks(query, pooled, ends):
     blocks = [n // qsa_nax.COMPRESS for n in ends]
     batch, _, window, dim = query.shape
     width = max(blocks)
-    index, select, _ = _kernels()
+    index, select = _kernels()
     if window == 1:
         # MLX uses a different dot-product reduction for single-token GEMV.
         scores = qsa_fast.batched_block_scores(query, pooled, dim).reshape(batch, -1)
@@ -331,15 +353,16 @@ def _attend(queries, keys, values, selected, ends, paddings, scale):
     topk = qsa_nax.TOPK
     length = (topk + 1) * qsa_nax.COMPRESS - 1
     shape = (rows, 2, length, dim)
-    _, _, gather = _kernels()
+    separate = isinstance(keys, tuple)
+    gather = _gather_kernel(batch if separate else 0)
+    banks = (
+        [x for pair in zip(keys, values) for x in pair] if separate else [keys, values]
+    )
+    inputs = [*banks, selected, mx.array(ends, dtype=mx.int32)]
+    if not separate:
+        inputs.append(mx.array(paddings, dtype=mx.int32))
     k, v, valid = gather(
-        inputs=[
-            keys,
-            values,
-            selected,
-            mx.array(ends, dtype=mx.int32),
-            mx.array(paddings, dtype=mx.int32),
-        ],
+        inputs=inputs,
         template=[("TOPK", topk), ("WINDOW", window), ("LENGTH", length)],
         grid=(32 * length, 2, rows),
         threadgroup=(128, 1, 1),
@@ -357,8 +380,8 @@ def long_batch_attention(
     index_queries: mx.array,
     pooled: mx.array,
     queries: mx.array,
-    keys: mx.array,
-    values: mx.array,
+    keys: mx.array | tuple[mx.array, ...],
+    values: mx.array | tuple[mx.array, ...],
     paddings: list[int],
     ends: list[int],
     compress_ratio: int,
@@ -373,20 +396,31 @@ def long_batch_attention(
         or (compress_ratio, block_topk) != (qsa_nax.COMPRESS, qsa_nax.TOPK)
         or index_queries.shape != (batch, 4, window, 128)
         or pooled.shape[::2] != (batch, 128)
-        or keys.shape[:2] != (batch, 2)
-        or keys.shape[-1] != dim
-        or values.shape != keys.shape
         or len(ends) != batch * window
         or len(paddings) != batch
+        or min(paddings) < 0
         or min(ends) < 1
-        or any(
-            pad < 0 or pad + end > keys.shape[2]
-            for pad, end in zip(paddings, ends[window - 1 :: window])
-        )
-        or any(
-            x.dtype != mx.bfloat16
-            for x in (queries, keys, values, index_queries, pooled)
-        )
+        or any(x.dtype != mx.bfloat16 for x in (queries, index_queries, pooled))
+    ):
+        return None
+    last = ends[window - 1 :: window]
+    if isinstance(keys, tuple):
+        if batch > _MAX_SEPARATE_ROWS or len(keys) != batch or len(values) != batch:
+            return None
+        banks = zip(keys, values, last)
+        rows = 1
+    else:
+        width = max(pad + end for pad, end in zip(paddings, last))
+        banks = [(keys, values, width)]
+        rows = batch
+    if any(
+        k.shape[:2] != (rows, 2)
+        or k.shape[-1] != dim
+        or k.shape[2] < end
+        or k.shape != v.shape
+        or k.dtype != mx.bfloat16
+        or v.dtype != mx.bfloat16
+        for k, v, end in banks
     ):
         return None
     blocks = max(ends) // compress_ratio

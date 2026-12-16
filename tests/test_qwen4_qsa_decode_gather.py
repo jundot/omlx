@@ -1891,6 +1891,7 @@ def nax_verify():
 
 
 @pytest.mark.usefixtures("nax_verify")
+@pytest.mark.parametrize("separate", [False, True])
 @pytest.mark.parametrize(
     "window,pads,tails",
     [
@@ -1900,7 +1901,7 @@ def nax_verify():
     ],
 )
 def test_long_qsa_rows_match_mlx_after_uneven_rollback(
-    monkeypatch, window, pads, tails
+    monkeypatch, window, pads, tails, separate
 ):
     batch, width = len(pads), 2317
     iq, pool, q, k, v = _rows_inputs(batch, window, width, seed=window)
@@ -1938,6 +1939,10 @@ def test_long_qsa_rows_match_mlx_after_uneven_rollback(
         scale=scale,
         mask=mask.reshape(batch * window, 1, 1, -1),
     ).reshape(batch, window, ROWS_HEADS, ROWS_DIM)
+
+    if separate:
+        k = tuple(k[i : i + 1, :, pad:] for i, pad in enumerate(pads))
+        v = tuple(v[i : i + 1, :, pad:] for i, pad in enumerate(pads))
 
     # Lower the selector ceiling to exercise the long path on a small fixture.
     monkeypatch.setattr(qsa_fast, "_DECODE_SELECT_MAX_PER_THREAD", 0)
