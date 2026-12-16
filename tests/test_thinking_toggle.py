@@ -270,3 +270,46 @@ def test_detect_reasoning_effort_reads_the_accepted_levels(tmp_path, template, l
     tc = {"chat_template": template}
     (tmp_path / "tokenizer_config.json").write_text(json.dumps(tc))
     assert detect_reasoning_effort(tmp_path) == levels
+
+
+def test_detect_reasoning_effort_scans_python_renderers(tmp_path):
+    """Qwen4-35B-style checkpoint: no Jinja template, effort declared in the
+    custom tokenizer's Python instead (issue #6060)."""
+    (tmp_path / "tokenization_qwen4.py").write_text(
+        "from typing import Literal\n\n"
+        "def apply_chat_template(self, conversation, "
+        "reasoning_effort: Literal['xhigh', 'high', 'low', 'off'] = None):\n"
+        "    ...\n"
+    )
+    (tmp_path / "encoding_qwen4.py").write_text(
+        'SUPPORTED_REASONING_EFFORTS = ("xhigh", "high", "low", "off")\n'
+    )
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "auto_map": {
+                    "AutoTokenizer": [
+                        "tokenization_qwen4.Qwen4Tokenizer",
+                        None,
+                    ]
+                }
+            }
+        )
+    )
+    # `off` is not a selectable level; ordering follows REASONING_EFFORT_LEVELS.
+    assert detect_reasoning_effort(tmp_path) == ["low", "high", "xhigh"]
+
+
+def test_detect_reasoning_effort_python_unrelated_returns_none(tmp_path):
+    (tmp_path / "helpers.py").write_text("def helper():\n    return 1\n")
+    assert detect_reasoning_effort(tmp_path) is None
+
+
+def test_detect_reasoning_effort_template_wins_over_python(tmp_path):
+    """A Jinja template that declares effort is authoritative when both
+    renderers are present."""
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps({"chat_template": "reasoning_effort in ['low', 'high']"})
+    )
+    (tmp_path / "encoding.py").write_text('SUPPORTED_REASONING_EFFORTS = ("xhigh",)\n')
+    assert detect_reasoning_effort(tmp_path) == ["low", "high"]
