@@ -24,6 +24,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from omlx.lora_adapters import lora_add, lora_base
 from omlx.memory_monitor import qwen4_gathered_prefill_route
 from omlx.memory_monitor import (
     qwen4_text_mrope_broadcast as _broadcast_text_mrope_position_ids,
@@ -3256,16 +3257,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
 
     def _fused_output(self, output: mx.array, rows: int) -> mx.array:
         """``o_proj`` of the gated rows in one launch (each row's one-row bits)."""
-        from omlx.lora_adapters import lora_base
-
-        # quantized_linears_tiled also takes a LoRA-wrapped projection: it runs
-        # the wrapped base and adds the adapter term.
-        if isinstance(lora_base(self.o_proj), nn.QuantizedLinear):
+        base = lora_base(self.o_proj)
+        if isinstance(base, nn.QuantizedLinear):
             projected = row_exact_qmv.quantized_linears_tiled(
-                (self.o_proj,), output, *_fused_tile(rows)
+                (base,), output, *_fused_tile(rows)
             )
             if projected is not None:
-                return projected[0]
+                return lora_add(self.o_proj, output, projected[0])
         return self.o_proj(output) if rows == 1 else _VERIFIER._linear(self.o_proj, output)
 
     def _fused_forward(

@@ -32,28 +32,6 @@ import mlx.nn as nn
 from . import live_rows
 from .moe_verify_gather import _GROUP_SIZES, _HEADER, qmv_fast_layout
 
-
-def _is_lora(linear) -> bool:
-    # A LoRA adapter wraps its projection in LoRALinear, which holds no
-    # quantized weights: the kernels below run on the wrapped base and add the
-    # adapter term after. Imported here, not at module load: lora_adapters
-    # pulls in the oQh runtime.
-    from ..lora_adapters import LoRALinear
-
-    return isinstance(linear, LoRALinear)
-
-
-def _lora_base(linear):
-    from ..lora_adapters import lora_base
-
-    return lora_base(linear)
-
-
-def _lora_add(linear, x: mx.array, y: mx.array) -> mx.array:
-    from ..lora_adapters import lora_add
-
-    return lora_add(linear, x, y)
-
 logger = logging.getLogger(__name__)
 
 MAX_ROWS = 16
@@ -617,8 +595,6 @@ def quantized_linear(linear: nn.QuantizedLinear, x: mx.array) -> mx.array:
     group sizes, more than MAX_ROWS rows) run one stock one-row call per row,
     which is the serial decode call itself.
     """
-    if _is_lora(linear):
-        return linear.add_delta(x, quantized_linear(linear.base, x))
     lead = x.shape[:-1]
     rows = 1
     for size in lead:
@@ -754,12 +730,6 @@ def _group_plan(linears, x: mx.array, rows: int, geometry=None) -> _GroupPlan | 
 def quantized_linears(linears, x: mx.array) -> tuple:
     """``tuple(linear(x) for linear in linears)`` with one-row arithmetic per
     row, in a single launch when the projections share their quantization."""
-    if any(_is_lora(linear) for linear in linears):
-        bases = tuple(_lora_base(linear) for linear in linears)
-        return tuple(
-            _lora_add(linear, x, y)
-            for linear, y in zip(linears, quantized_linears(bases, x))
-        )
     lead = x.shape[:-1]
     rows = 1
     for size in lead:
@@ -780,12 +750,6 @@ def quantized_linears_tiled(
     ``unrolled_tile_ok``). Every tile gives each row its one-row ``qmv`` bits
     (at one row, stock ``quantized_matmul``'s); None where the group kernel
     does not take these projections."""
-    if any(_is_lora(linear) for linear in linears):
-        bases = tuple(_lora_base(linear) for linear in linears)
-        outputs = quantized_linears_tiled(bases, x, rows_per_group, rps, unrolled)
-        if outputs is None:
-            return None
-        return tuple(_lora_add(linear, x, y) for linear, y in zip(linears, outputs))
     lead = x.shape[:-1]
     rows = 1
     for size in lead:

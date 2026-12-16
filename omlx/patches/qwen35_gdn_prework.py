@@ -43,28 +43,11 @@ import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
+from ..lora_adapters import LoRALinear, lora_base
 from ..oqh.trellis import TrellisLinear
 from . import live_rows, qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
 from .module_cache import cached_per_module, stacked_weights
 from .qwen35_verify_qmm import is_row_exact_armed
-
-
-def _lora_base(module):
-    # A LoRA adapter wraps out_proj in LoRALinear: the kernels read the wrapped
-    # base, and _with_adapter adds the adapter term to their output. Imported
-    # here, not at module load: lora_adapters pulls in the oQh runtime.
-    from ..lora_adapters import lora_base
-
-    return lora_base(module)
-
-
-def _with_adapter(kernel, module):
-    """``kernel``, a base-weight launch for ``module``, plus its adapter term."""
-    from ..lora_adapters import LoRALinear
-
-    if kernel is None or not isinstance(module, LoRALinear):
-        return kernel
-    return lambda x: module.add_delta(x, kernel(x))
 from .row_exact_qmv import one_row_qmv, rows_qmv
 
 logger = logging.getLogger(__name__)
@@ -1598,7 +1581,7 @@ def _qwen4_decode_static_check(module) -> bool:
         if not _canonical_projection(linear, rows, dtype, hidden):
             return False
     return _canonical_projection(
-        _lora_base(module.out_proj), hidden, dtype, module.value_dim
+        lora_base(module.out_proj), hidden, dtype, module.value_dim
     )
 
 
@@ -1731,6 +1714,12 @@ def _quantized_launch(linear):
     return launch
 
 
+def _with_adapter(kernel, module):
+    if kernel is None or not isinstance(module, LoRALinear):
+        return kernel
+    return lambda x: module.add_delta(x, kernel(x))
+
+
 def _build_qwen4_decode_plan(module):
     """Resolved operands of the fused B1/T1 decode, or None when ineligible."""
     if not _qwen4_decode_static_check(module):
@@ -1757,7 +1746,7 @@ def _build_qwen4_decode_plan(module):
     ):
         gates = tuple(_quantized_launch(linear) for linear in projections[2:])
     out = module.out_proj
-    base_out = _lora_base(out)
+    base_out = lora_base(out)
     out_qmv = _with_adapter(
         one_row_qmv(
             base_out.weight,
@@ -1926,7 +1915,7 @@ def _build_qwen4_verify_plan(module):
     ):
         return None
     out = module.out_proj
-    base_out = _lora_base(out)
+    base_out = lora_base(out)
     fused = _one_row_fused_projections(projections, dtype)
     if isinstance(module.in_proj_qkv, TrellisLinear):
         in_rows = in_batch = functools.partial(

@@ -139,11 +139,6 @@ class LoRALinear(nn.Module):
         return self.add_delta(x, self.base(x))
 
     def add_delta(self, x: mx.array, y: mx.array) -> mx.array:
-        """``y + x @ lora_a.T @ lora_b``, where ``y`` already holds ``base(x)``.
-
-        Fused kernels that compute the base projection themselves add the
-        adapter term through this, so they keep running with an adapter.
-        """
         # One kernel for the up-projection and the add: decode is launch-bound.
         out = mx.addmm(y, x @ self.lora_a.T, self.lora_b)
         return out if out.dtype == y.dtype else out.astype(y.dtype)
