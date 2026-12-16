@@ -26,11 +26,13 @@ import queue
 import shutil
 import stat
 import struct
+import sys
 import threading
 import time
 import uuid
 import weakref
 from collections import Counter, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -4865,16 +4867,24 @@ class PagedSSDCacheManager(CacheManager):
                 logger.warning(f"Preload failed for block {block_hash.hex()[:16]}: {e}")
                 return False
 
-        # Serialized, matching load_block's discipline (see the comment at
-        # the top of this file's single-block load path, ~3773-3778): a
-        # ThreadPoolExecutor running mx.load() in worker threads previously
-        # caused deadlocks when it contested Metal GPU resources with the
-        # calling thread's own inference work (MLX #978 #1040 #1106 #1437
-        # #1558). preload_matched_blocks runs inline on that same calling
-        # thread, so it is exposed to exactly that contention.
-        for block_hash, metadata in to_load:
-            if _load_one(block_hash, metadata):
-                loaded_count += 1
+        # Serialized on macOS, matching load_block's discipline (see the
+        # comment at the top of this file's single-block load path,
+        # ~3773-3778): a ThreadPoolExecutor running mx.load() in worker
+        # threads previously caused deadlocks when it contested Metal GPU
+        # resources with the calling thread's own inference work (MLX #978
+        # #1040 #1106 #1437 #1558). preload_matched_blocks runs inline on
+        # that same calling thread there, so it is exposed to exactly that
+        # contention.
+        # Linux has no Metal: block loads (file read + mx.load) run in a
+        # small thread pool, which overlaps cold-cache I/O and parse across
+        # blocks. _promote_to_hot_cache is lock-guarded via _hot_cache_put.
+        if sys.platform == "linux":
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                loaded_count = sum(pool.map(lambda t: _load_one(*t), to_load))
+        else:
+            for block_hash, metadata in to_load:
+                if _load_one(block_hash, metadata):
+                    loaded_count += 1
 
         elapsed_ms = (time.perf_counter() - start) * 1000
         self._stats["preload_calls"] += 1
