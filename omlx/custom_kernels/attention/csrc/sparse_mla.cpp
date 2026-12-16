@@ -137,6 +137,18 @@ class SparseMlaAttentionPrimitive : public Primitive {
     return false;
   }
 
+  static bool rows_vec_aligned(const array& a) {
+    if (a.offset() % 16) {
+      return false;
+    }
+    for (int i = 0; i < a.ndim() - 1; ++i) {
+      if (a.shape(i) > 1 && a.strides(i) % 8) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   void eval_cpu(
       const std::vector<array>& /* inputs */,
       std::vector<array>& /* outputs */) override {
@@ -160,27 +172,13 @@ class SparseMlaAttentionPrimitive : public Primitive {
     const bool has_sinks = has_sinks_;
     auto& o = outputs[0];
 
-    // BK sets the key-tile size AND the threadgroup-memory footprint (KV slab
-    // ~= BK*(DC+pad)*2B). At BK=256 the 32-head variant uses ~24KB -> only ONE
-    // threadgroup resident per core on Apple GPUs, so its ~500 barrier-separated
-    // staging phases serialize with nothing to hide behind. BK=128 halves the
-    // slab -> 2 resident threadgroups -> measured 100.3 -> 83.2 ms per layer-call
-    // at S=131k (real top-k index patterns, M3 Ultra), 85.4 ms at S=303k; output
-    // differs from BK=256 only in bf16 summation-order rounding (identical error
-    // vs fp32 ground-truth attention). BK=64 over-fragments (102 ms). The 64-head
-    // variant keeps BK=256, and not because its slab is smaller: at ~26KB it is
-    // in the same one-threadgroup-per-core situation. It just runs wm=8, so a
-    // single threadgroup already holds 256 threads and fills the core, and
-    // halving BK only fragments the K tile into more barrier-separated phases
-    // (measured 2-9% slower at BK=128 and 10-29% slower at BK=64, across
-    // qL=512..8192 and four top-k index layouts on an M3 Ultra).
-    const int bk = (q_latent.shape(1) == 32) ? 128 : 256;
+    const int bk = 128;
     // DC only chunks the staging of the QK and V tiles: every score and
     // output keeps its MMA chain over D (resp. the K tile) in order, so the
     // output is bitwise the same for any DC. The 64-head variant stages
     // 16-wide chunks: about 16KB of threadgroup memory instead of ~26KB,
     // 5-6% faster per call (qL=2048 at kL=4096..16384, M3 Ultra).
-    const int dc = (q_latent.shape(1) == 64) ? 16 : 32;
+    const int dc = 16;
     constexpr int d_latent = 512;
     // 0: NoPE, scores over the latent part only. Zero rope parts would add
     // exactly +0 to every score (which starts at +0, so is never -0): the
@@ -220,9 +218,13 @@ class SparseMlaAttentionPrimitive : public Primitive {
         flags);
 
     const bool do_causal = do_causal_;
+    const bool rows_aligned = rows_vec_aligned(q_latent) &&
+        rows_vec_aligned(kv_latent) &&
+        (!d_pe || (rows_vec_aligned(q_pe) && rows_vec_aligned(k_pe)));
     metal::MTLFCList func_consts = {
         {&do_causal, MTL::DataType::DataTypeBool, 301},
         {&has_sinks, MTL::DataType::DataTypeBool, 302},
+        {&rows_aligned, MTL::DataType::DataTypeBool, 310},
     };
 
     std::string base_name;
@@ -250,7 +252,9 @@ class SparseMlaAttentionPrimitive : public Primitive {
         "_do_causal_",
         (do_causal ? 't' : 'n'),
         "_sinks_",
-        (has_sinks ? 't' : 'n'));
+        (has_sinks ? 't' : 'n'),
+        "_aligned_",
+        (rows_aligned ? 't' : 'n'));
 
     auto lib = d.get_library("omlx_attention_kernels", binary_dir());
     auto& compute_encoder = metal::get_command_encoder(s);

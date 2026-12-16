@@ -84,6 +84,7 @@ final class DTOFixtureTests: XCTestCase {
             textOnly: false,
             dtype: "bfloat16",
             preserveMtp: false,
+            preserveNgramTable: true,
             enhanced: true,
             hadamard: false,
             imatrixCachePath: "/Users/test/cache/imatrix.npz",
@@ -94,10 +95,27 @@ final class DTOFixtureTests: XCTestCase {
         encoder.keyEncodingStrategy = .convertToSnakeCase
         let body = try JSONSerialization.jsonObject(with: encoder.encode(request)) as? [String: Any]
 
+        XCTAssertEqual(body?["preserve_ngram_table"] as? Bool, true)
         XCTAssertEqual(body?["enhanced"] as? Bool, true)
         XCTAssertEqual(body?["imatrix_cache_path"] as? String, "/Users/test/cache/imatrix.npz")
         XCTAssertEqual(body?["imatrix_reuse_cache"] as? Bool, true)
         XCTAssertEqual(body?["imatrix_strict"] as? Bool, true)
+    }
+
+    func testOQModelInfoDecodesBundledDspark() throws {
+        let json = """
+        {"path": "/Users/test/models/Inkling-2-Mini", "name": "Inkling-2-Mini",
+         "size": 20161820584, "size_formatted": "18.8 GB",
+         "model_type": "inkling2_loop", "is_quantized": false, "is_vlm": true,
+         "has_mtp_heads": false, "has_bundled_dspark": true, "oqh_supported": true}
+        """
+        let info = try Self.makeDecoder().decode(OQModelInfo.self, from: Data(json.utf8))
+        XCTAssertEqual(info.hasBundledDspark, true)
+        XCTAssertFalse(info.hasMtpHeads)
+
+        let legacy = json.replacingOccurrences(of: ", \"has_bundled_dspark\": true", with: "")
+        let old = try Self.makeDecoder().decode(OQModelInfo.self, from: Data(legacy.utf8))
+        XCTAssertNil(old.hasBundledDspark)
     }
 
     // MARK: - Stats
@@ -111,8 +129,8 @@ final class DTOFixtureTests: XCTestCase {
         XCTAssertNotNil(stats.port)
         XCTAssertNotNil(stats.cliPrefix,
                         "Stats must carry cli_prefix so Integrations can render `omlx launch …` commands.")
-        XCTAssertNotNil(stats.apiKey,
-                        "Stats must surface api_key (empty string allowed) so the Welcome-skip path can recover it.")
+        XCTAssertNotNil(stats.apiKeySet,
+                        "Stats must surface api_key_set so Integrations can mask the Claude env recipe.")
 
         // active_models is the structure Status renders; nested fields can
         // be nil but the wrapper must always decode.
@@ -144,6 +162,7 @@ final class DTOFixtureTests: XCTestCase {
         XCTAssertNotNil(settings.integrations,  "integrations block missing")
         XCTAssertEqual(settings.scheduler?.embeddingBatchSize, 32)
         XCTAssertEqual(settings.huggingface?.hfCacheEnabled, true)
+        XCTAssertEqual(settings.huggingface?.tokenSet, true)
         XCTAssertEqual(settings.integrations?.markitdownEnabled, true)
         XCTAssertEqual(settings.integrations?.markitdownExposeModel, false)
         XCTAssertEqual(settings.integrations?.markitdownMaxFileSizeMb, 25)

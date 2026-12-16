@@ -5,8 +5,8 @@ When batch rows accept different draft counts, the stock rollback rolls every
 lagging row over the whole logical width so all rows end at ``_idx`` again.
 Here a rollback on a marked cache records a per-row *tail* instead: row ``r``
 keeps its keys in ``[left_padding[r], _idx - tail[r])`` and writes its next
-block at ``_idx - tail[r]``. Only the padded-row attention reads tails, so it
-marks the full-attention caches it serves.
+block at ``_idx - tail[r]``. The padded-row attention (which marks the caches
+it serves) and Inkling 2's flash decode read tails.
 
 The bank is realigned (the stock roll, all tails at once) when a tail exceeds
 ``_MAX_TAIL`` or before anything else touches the cache: ``filter``,
@@ -25,17 +25,15 @@ from mlx_vlm.models.cache import BatchKVCache
 from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 from mlx_vlm.speculative import cache_state
 
-from .vlm_batch_kv_capacity import (
-    _early_growth,
-    _roll_logical_prefix,
-    apply_batch_kv_capacity_patch,
-)
+from .kv_roll import _roll_logical_prefix
+from .vlm_batch_kv_capacity import _early_growth, apply_batch_kv_capacity_patch
 
 logger = logging.getLogger(__name__)
 
 TAIL = "_omlx_tail"  # list[int] per live row
 MARK = "_omlx_tail_ok"
 REALIGN_ALL = "_omlx_realign_all"
+UNBOUNDED_TAIL = "_omlx_unbounded_tail"
 _PENDING = "_omlx_pending_tail"
 # Realign once a tail exceeds this, so the realignment shift stays within the
 # native in-place roll (16 columns) after one more verify block.
@@ -67,6 +65,46 @@ def realign(cache) -> None:
         cache._values, shifts, width, axis=2, max_shift=max(t)
     )
     cache.left_padding = cache.left_padding + mx.array(t, dtype=dtype)
+
+
+def append_with_tails(cache, keys, values, t) -> tuple:
+    """The capacity update with row ``r`` written at ``_idx - t[r]``."""
+    prev_internal = _internal()
+    _state.internal = True
+    try:
+        if cache.__dict__.get("_extracts"):
+            cache._settle_extracts()
+        length = int(keys.shape[2])
+        if _early_growth["allowed"] and length < cache.step:
+            cache._grow_early(length)
+        prev = cache._idx
+        width = cache._logical_width()
+        if cache._keys is None or (prev + length) > width:
+            n_steps = (cache.step + length - 1) // cache.step
+            if cache._keys is None:
+                base = 0
+            elif prev % cache.step != 0:
+                base = prev
+            else:
+                base = width
+            cache._grow(keys, values, base, base + n_steps * cache.step)
+        cache.offset += length
+        cache._idx += length
+        for row, tail in enumerate(t):
+            start = prev - tail
+            cache._keys[row : row + 1, :, start : start + length, :] = keys[
+                row : row + 1
+            ]
+            cache._values[row : row + 1, :, start : start + length, :] = values[
+                row : row + 1
+            ]
+        rows = slice(cache._rows)
+        return (
+            cache._keys[rows, :, : cache._idx, :],
+            cache._values[rows, :, : cache._idx, :],
+        )
+    finally:
+        _state.internal = prev_internal
 
 
 def realign_all(cache) -> None:
@@ -154,7 +192,10 @@ def _wrap_class(cls) -> None:
         self._right_padding = None
         prior = self.__dict__.get(TAIL) or [0] * len(pending)
         self.__dict__[TAIL] = [a + b for a, b in zip(prior, pending)]
-        if max(self.__dict__[TAIL]) > _MAX_TAIL:
+        if (
+            max(self.__dict__[TAIL]) > _MAX_TAIL
+            and not self.__dict__.get(UNBOUNDED_TAIL)
+        ):
             realign(self)
 
     def update_and_fetch(self, keys, values):
@@ -164,43 +205,7 @@ def _wrap_class(cls) -> None:
         if len(t) != int(keys.shape[0]):
             realign(self)
             return orig_update(self, keys, values)
-        # The capacity update with each row written at its own end. Growth
-        # keeps columns [0, base) in place, so tails survive it.
-        _state.internal = True
-        try:
-            if self.__dict__.get("_extracts"):
-                self._settle_extracts()
-            length = int(keys.shape[2])
-            if _early_growth["allowed"] and length < self.step:
-                self._grow_early(length)
-            prev = self._idx
-            width = self._logical_width()
-            if self._keys is None or (prev + length) > width:
-                n_steps = (self.step + length - 1) // self.step
-                if self._keys is None:
-                    base = 0
-                elif prev % self.step != 0:
-                    base = prev
-                else:
-                    base = width
-                self._grow(keys, values, base, base + n_steps * self.step)
-            self.offset += length
-            self._idx += length
-            for row, tail in enumerate(t):
-                start = prev - tail
-                self._keys[row : row + 1, :, start : start + length, :] = keys[
-                    row : row + 1
-                ]
-                self._values[row : row + 1, :, start : start + length, :] = values[
-                    row : row + 1
-                ]
-            rows = slice(self._rows)
-            return (
-                self._keys[rows, :, : self._idx, :],
-                self._values[rows, :, : self._idx, :],
-            )
-        finally:
-            _state.internal = False
+        return append_with_tails(self, keys, values, t)
 
     cls.prepare = prepare
     cls.finalize = finalize

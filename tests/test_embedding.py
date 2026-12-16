@@ -16,8 +16,11 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
 from mlx.utils import tree_flatten
+from mlx_embeddings.models.gemma3_text import Model as Gemma3Embedding
+from mlx_embeddings.models.gemma3_text import ModelArgs as Gemma3EmbeddingArgs
 from mlx_embeddings.models.siglip import Model as Siglip
 from mlx_embeddings.models.siglip import ModelArgs as SiglipArgs
 from mlx_embeddings.models.siglip import TextConfig as SiglipTextConfig
@@ -26,6 +29,9 @@ from mlx_vlm.models.embedding_gemma2 import Model as EmbeddingGemma2
 from mlx_vlm.models.embedding_gemma2 import ModelConfig as EmbeddingGemma2Config
 from PIL import Image
 from safetensors.numpy import save_file
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
 
 from omlx.api.embedding_models import (
     EmbeddingData,
@@ -45,6 +51,8 @@ from omlx.engine.embedding import EmbeddingEngine
 from omlx.exceptions import InvalidRequestError
 from omlx.model_discovery import detect_model_type
 from omlx.models.embedding import EmbeddingOutput, MLXEmbeddingModel
+from omlx.models.ministral3_embedding import Model as Ministral3Embedding
+from omlx.models.ministral3_embedding import ModelArgs as Ministral3EmbeddingArgs
 
 
 def _wav_data_uri(seconds: float = 0.25, sample_rate: int = 16000) -> str:
@@ -1512,19 +1520,19 @@ class TestNativeEmbeddingLoading:
         config = {
             "model_type": "xlm-roberta",
             "architectures": ["XLMRobertaModel"],
-            "hidden_size": 768,
-            "num_hidden_layers": 12,
-            "vocab_size": 250002,
-            "num_attention_heads": 12,
-            "intermediate_size": 3072,
-            "max_position_embeddings": 514,
+            "hidden_size": 32,
+            "num_hidden_layers": 1,
+            "vocab_size": 64,
+            "num_attention_heads": 4,
+            "intermediate_size": 64,
+            "max_position_embeddings": 66,
             "attention_probs_dropout_prob": 0.1,
             "hidden_dropout_prob": 0.1,
             "pad_token_id": 1,
         }
         (tmp_path / "config.json").write_text(json.dumps(config))
 
-        vocab_size = 250002
+        vocab_size = 64
         save_file(
             {"embeddings.word_embeddings.weight": np.zeros((1, 1), dtype=np.float32)},
             str(tmp_path / "model.safetensors"),
@@ -1608,12 +1616,12 @@ class TestNativeEmbeddingLoading:
         config = {
             "model_type": "bert",
             "architectures": ["BertModel"],
-            "hidden_size": 384,
-            "num_hidden_layers": 2,
-            "vocab_size": 30522,
-            "num_attention_heads": 12,
-            "intermediate_size": 1536,
-            "max_position_embeddings": 512,
+            "hidden_size": 32,
+            "num_hidden_layers": 1,
+            "vocab_size": 64,
+            "num_attention_heads": 4,
+            "intermediate_size": 64,
+            "max_position_embeddings": 64,
             "hidden_dropout_prob": 0.1,
             "attention_probs_dropout_prob": 0.1,
             "pad_token_id": 0,
@@ -1621,14 +1629,14 @@ class TestNativeEmbeddingLoading:
         (tmp_path / "config.json").write_text(json.dumps(config))
 
         save_file(
-            {"embeddings.word_embeddings.weight": np.random.randn(30522, 384).astype(np.float32)},
+            {"embeddings.word_embeddings.weight": np.random.randn(64, 32).astype(np.float32)},
             str(tmp_path / "model.safetensors"),
         )
 
         from omlx.models.embedding import MLXEmbeddingModel
 
         model = MLXEmbeddingModel(str(tmp_path))
-        tokenizer = self.MockNativeTokenizer(vocab_size=30522)
+        tokenizer = self.MockNativeTokenizer(vocab_size=64)
         with patch(
             "transformers.AutoTokenizer.from_pretrained",
             return_value=tokenizer,
@@ -1645,12 +1653,12 @@ class TestNativeEmbeddingLoading:
         config = {
             "model_type": "bert",
             "architectures": ["BertModel"],
-            "hidden_size": 384,
-            "num_hidden_layers": 2,
-            "vocab_size": 30522,
-            "num_attention_heads": 12,
-            "intermediate_size": 1536,
-            "max_position_embeddings": 512,
+            "hidden_size": 32,
+            "num_hidden_layers": 1,
+            "vocab_size": 64,
+            "num_attention_heads": 4,
+            "intermediate_size": 64,
+            "max_position_embeddings": 64,
             "hidden_dropout_prob": 0.1,
             "attention_probs_dropout_prob": 0.1,
             "pad_token_id": 0,
@@ -1666,7 +1674,7 @@ class TestNativeEmbeddingLoading:
             for key in f.keys():
                 weights[key] = np.array(f.get_tensor(key))
 
-        weights["embeddings.word_embeddings.weight"] = np.random.randn(30523, 384).astype(
+        weights["embeddings.word_embeddings.weight"] = np.random.randn(65, 32).astype(
             np.float32
         )
         save_file(weights, str(tmp_path / "model.safetensors"))
@@ -1674,7 +1682,7 @@ class TestNativeEmbeddingLoading:
         from omlx.models.embedding import MLXEmbeddingModel
 
         model = MLXEmbeddingModel(str(tmp_path))
-        tokenizer = self.MockNativeTokenizer(vocab_size=30522)
+        tokenizer = self.MockNativeTokenizer(vocab_size=64)
         with patch(
             "transformers.AutoTokenizer.from_pretrained",
             return_value=tokenizer,
@@ -2056,6 +2064,80 @@ class TestNativeQwen2Embedding:
         assert first_token_drift(is_causal=False) > 1e-3, "bidirectional did not attend forward"
 
 
+class TestNativeMinistral3Embedding:
+    _CONFIG = {
+        "architectures": ["Ministral3Model"],
+        "model_type": "ministral3",
+        "hidden_size": 64,
+        "num_hidden_layers": 2,
+        "intermediate_size": 128,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "vocab_size": 128,
+        "max_position_embeddings": 1024,
+        "rope_parameters": {
+            "beta_fast": 32.0,
+            "beta_slow": 1.0,
+            "factor": 16.0,
+            "llama_4_scaling_beta": 0.1,
+            "mscale": 1.0,
+            "mscale_all_dim": 1.0,
+            "original_max_position_embeddings": 64,
+            "rope_theta": 1000000.0,
+            "rope_type": "yarn",
+        },
+    }
+
+    def test_is_causal_and_padded_batch(self):
+        mx.random.seed(7)
+        bidir = Ministral3Embedding(Ministral3EmbeddingArgs(**self._CONFIG))
+        causal = Ministral3Embedding(
+            Ministral3EmbeddingArgs(**{**self._CONFIG, "is_causal": True})
+        )
+        causal.load_weights(tree_flatten(bidir.parameters()))
+
+        def first_token_drift(model):
+            a = model(mx.array([[5, 10, 15, 20]])).last_hidden_state[0, 0]
+            b = model(mx.array([[5, 10, 15, 99]])).last_hidden_state[0, 0]
+            return mx.max(mx.abs(a - b)).item()
+
+        assert first_token_drift(bidir) > 1e-4
+        assert first_token_drift(causal) < 1e-5
+
+        single = bidir(mx.array([[5, 10]])).text_embeds
+        batched = bidir(
+            mx.array([[5, 10, 0, 0], [5, 10, 15, 20]]),
+            attention_mask=mx.array([[1, 1, 0, 0], [1, 1, 1, 1]]),
+        ).text_embeds
+        assert np.allclose(np.array(single[0]), np.array(batched[0]), atol=1e-4)
+
+    def test_quantized_checkpoint_loads_natively(self, tmp_path):
+        model_dir = tmp_path / "Nemotron-3-Embed-1B-8bit"
+        model_dir.mkdir()
+        config = {
+            **self._CONFIG,
+            "quantization": {"group_size": 32, "bits": 8, "mode": "affine"},
+        }
+        (model_dir / "config.json").write_text(json.dumps(config))
+        assert detect_model_type(model_dir) == "embedding"
+
+        model = Ministral3Embedding(Ministral3EmbeddingArgs(**self._CONFIG))
+        nn.quantize(model, group_size=32, bits=8)
+        weights = {
+            k.removeprefix("model."): v for k, v in tree_flatten(model.parameters())
+        }
+        mx.save_safetensors(str(model_dir / "model.safetensors"), weights)
+
+        wrapper = MLXEmbeddingModel(str(model_dir))
+        with patch("transformers.AutoTokenizer.from_pretrained", return_value=None):
+            assert wrapper._load_native() is True
+        ids = mx.array([[1, 2, 3]])
+        assert mx.allclose(
+            wrapper.model(ids).text_embeds, model(ids).text_embeds, atol=1e-5
+        )
+
+
 class TestDeclaredPoolingMode:
     """Pooling mode declared by sentence-transformers checkpoints (#1817, #2350).
 
@@ -2189,6 +2271,52 @@ class TestDeclaredPoolingMode:
                     self._outputs(single),
                     mx.ones((1, keep), dtype=mx.int32)))[0])
             assert np.allclose(batched, np.stack(alone), atol=1e-5), mode
+
+    def test_dense_modules_run_between_pooling_and_normalize(self, tmp_path):
+        gemma = Gemma3Embedding(
+            Gemma3EmbeddingArgs(
+                model_type="gemma3_text",
+                hidden_size=32,
+                num_hidden_layers=2,
+                intermediate_size=64,
+                head_dim=16,
+                vocab_size=64,
+            )
+        )
+        mx.eval(gemma.parameters())
+        kinds = ["Transformer", "Pooling", "Dense", "Dense", "Normalize"]
+        modules = [
+            {"type": f"sentence_transformers.models.{kind}", "path": f"{i}_{kind}"}
+            for i, kind in enumerate(kinds)
+        ]
+        m = self._model(tmp_path, {"pooling_mode_mean_tokens": True}, modules=modules)
+        for i, dense in enumerate(gemma.dense, start=2):
+            path = tmp_path / f"{i}_Dense"
+            path.mkdir()
+            out_features, in_features = dense.weight.shape
+            config = {
+                "in_features": in_features,
+                "out_features": out_features,
+                "bias": False,
+                "activation_function": "torch.nn.modules.linear.Identity",
+            }
+            (path / "config.json").write_text(json.dumps(config))
+            save_file(
+                {"linear.weight": np.array(dense.weight)},
+                str(path / "model.safetensors"),
+            )
+        tokenizer = TestMlxVlmEmbeddingGemma2.MockTokenizer()
+        with patch("mlx_embeddings.load", return_value=(gemma, tokenizer)):
+            m.load()
+        texts = ["one two three", "four"]
+
+        output = m.embed(texts)
+
+        inputs = tokenizer(texts, max_length=8)
+        expected = gemma(inputs["input_ids"], inputs["attention_mask"]).text_embeds
+        np.testing.assert_allclose(
+            np.array(output.embeddings), np.array(expected), atol=1e-5
+        )
 
     # ── end-to-end, compile off ───────────────────────────────────────────
     @staticmethod
@@ -2548,6 +2676,51 @@ class TestMlxVlmEmbeddingGemma2:
         model.embed([{"text": "a cat", "image": IMAGE_DATA_URI}])
 
         assert "audio_kwargs" not in processor.apply_chat_template.call_args.kwargs
+
+    def test_checkpoint_processor_embeds_audio(self, model_dir):
+        special = {
+            "image_token": "<|image|>",
+            "boi_token": "<|image>",
+            "eoi_token": "<image|>",
+            "audio_token": "<|audio|>",
+            "boa_token": "<|audio>",
+            "eoa_token": "<audio|>",
+        }
+        backend = Tokenizer(WordLevel({"<pad>": 0, "<unk>": 1, "beep": 2}, "<unk>"))
+        backend.pre_tokenizer = Whitespace()
+        backend.add_special_tokens([*special.values(), "<|video|>"])
+        backend.save(str(model_dir / "tokenizer.json"))
+        files = {
+            "config.json": {**self._CONFIG, "audio_token_id": 6},
+            "tokenizer_config.json": {
+                "tokenizer_class": "PreTrainedTokenizerFast",
+                "pad_token": "<pad>",
+                "model_specific_special_tokens": special,
+            },
+            "processor_config.json": {
+                "processor_class": "EmbeddingGemma2Processor",
+                "feature_extractor": {
+                    "feature_extractor_type": "Gemma4AudioFeatureExtractor"
+                },
+                "image_processor": {"image_processor_type": "Gemma4ImageProcessor"},
+                "video_processor": {
+                    "video_processor_type": "EmbeddingGemma2VideoProcessor"
+                },
+            },
+        }
+        for name, content in files.items():
+            (model_dir / name).write_text(json.dumps(content))
+        (model_dir / "chat_template.jinja").write_text(
+            "{% for c in messages[0]['content'] %}"
+            "{{ c['text'] if c['type'] == 'text' else '<|audio|>' }}{% endfor %}"
+        )
+        model = MLXEmbeddingModel(str(model_dir), audio_enabled=True)
+        model.load()
+
+        output = model.embed([{"text": "beep", "audio": AUDIO_DATA_URI}])
+
+        assert output.total_tokens == 9
+        assert len(output.embeddings[0]) == 24
 
 
 

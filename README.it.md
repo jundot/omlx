@@ -141,7 +141,7 @@ brew services restart omlx  # Riavvia
 brew services info omlx     # Controlla lo stato
 ```
 
-Il servizio esegue `omlx serve` con valori predefiniti che non richiedono alcuna configurazione (`~/.omlx/models`, porta 8000). `omlx start`, `omlx stop` e `omlx restart` sono i comandi portabili per il ciclo di vita del server; nelle installazioni Homebrew vengono delegati a `brew services`. Per personalizzare la configurazione, imposta le variabili d'ambiente (`OMLX_MODEL_DIR`, `OMLX_PORT` ecc.) oppure esegui una volta `omlx serve --model-dir /your/path` per salvare le impostazioni in `~/.omlx/settings.json`.
+Il servizio esegue `omlx serve` con valori predefiniti che non richiedono alcuna configurazione (`~/.omlx/models`, porta 8000). `omlx start`, `omlx stop` e `omlx restart` sono i comandi portabili per il ciclo di vita del server; nelle installazioni Homebrew vengono delegati a `brew services`. Per personalizzare la configurazione, esegui una volta `omlx serve --model-dir /your/path` per salvare le impostazioni in `~/.omlx/settings.json`.
 
 I log vengono scritti in due posizioni:
 - **Log del servizio**: `$(brew --prefix)/var/log/omlx.log` (stdout/stderr)
@@ -179,7 +179,7 @@ Un Mac abbinato può anche accelerare il prefill senza suddividere il modello: i
 [Prefill Accelerator](docs/experimental/prefill-accelerator.md) esegue i primi
 livelli dei prompt lunghi sull'altro Mac, mentre il modello, la sua cache e la
 decodifica restano su questo (DeepSeek V4.1, GLM-5.3, Qwen3.8 Flash-Next,
-Qwen3.8 27B e MiniMax M3). L'helper può essere anche una macchina Linux con
+Qwen3.8 27B, MiniMax M3 e Inkling 2). L'helper può essere anche una macchina Linux con
 GPU NVIDIA che esegue [omlx-cuda-helper](apps/omlx-cuda-helper/README.md).
 
 ### Modelli visione-linguaggio
@@ -292,9 +292,28 @@ Sostituisce le API di OpenAI e Anthropic senza modifiche lato client. Supporta l
 | `POST /v1/rerank` | Reranking di documenti |
 | `POST /v1/systemone` | Decisioni tipizzate con modelli decisionali o modelli di chat (TypeSafe System One) |
 | `GET /v1/models` | Elenco dei modelli disponibili |
-| `POST /tokenize`, `POST /detokenize` | API del tokenizer compatibile con vLLM (anche sotto `/v1`) |
+| `GET /v1/models/{model_id}` | Recupera un modello |
+| `POST /v1/audio/transcriptions` | Trascrizione del parlato, con le etichette dei parlanti quando il modello le supporta |
+| `POST /tokenize`, `POST /detokenize` | API del tokenizer compatibile con vLLM (anche sotto `/v1`); i modelli di embedding accettano solo `prompt` |
 
 L'API di amministrazione per impostazioni, modelli, download, quantizzazione e benchmark accetta la chiave API principale come token Bearer e funziona anche in modalità headless. Vedi [Admin API](docs/admin-api.md).
+
+#### Trascrizione con etichette dei parlanti
+
+Seleziona un modello vocale installato che supporti l'attribuzione dei parlanti con i tempi, come VibeVoice-ASR o Nemotron 3.5 Transcribe. Invia una richiesta multipart con l'ID del modello restituito da `GET /v1/models`:
+
+```sh
+curl http://127.0.0.1:8000/v1/audio/transcriptions \
+  -H "Authorization: Bearer $OMLX_API_KEY" \
+  -F "file=@meeting.wav" \
+  -F "model=$MODEL_ID" \
+  -F "response_format=diarized_json" \
+  -F "chunking_strategy=auto"
+```
+
+La risposta contiene il testo, la durata dell'audio e un segmento per ogni turno di parola con `speaker`, `start`, `end` e `text`. Le etichette dei parlanti valgono solo all'interno della registrazione.
+
+Lo streaming non è supportato e `chunking_strategy` deve essere `auto` oppure omesso: l'intero file viene inviato al modello. I modelli senza etichette dei parlanti con i tempi, compresi i checkpoint Nemotron privi dei file di allineamento CTC, restituiscono HTTP 400.
 
 ### Tool calling e output strutturato
 
@@ -314,7 +333,9 @@ Supporta tutti i formati di function calling disponibili in mlx-lm, la validazio
 
 I modelli non elencati qui sopra possono funzionare comunque, se il loro chat template accetta `tools` e il loro output usa un formato XML `<tool_call>` riconosciuto. Nello streaming con i tool attivi, il testo dell'assistente viene emesso in modo incrementale, mentre il markup di controllo noto delle chiamate ai tool viene escluso dal contenuto visibile; le chiamate ai tool strutturate vengono emesse dopo il parsing del turno completo.
 
-Una grammatica JSON, EBNF o regex usata da sola vincola la risposta fin dal primo token generato, quindi `thinking_budget` viene ignorato. Per combinare l'output vincolato con una fase di ragionamento separata e soggetta a budget, configura un `reasoning_parser` compatibile.
+Quando i tool sono combinati con `response_format` o `structured_outputs`, i modelli con marcatori dichiarati per le chiamate ai tool possono chiamare i tool prima di restituire la risposta testuale finale nel formato richiesto; `tool_choice="none"` li disattiva. Gli argomenti dei tool mantengono la validazione esistente del parser. Le istruzioni sul formato JSON restano nel messaggio di sistema iniziale per tutti i turni con i tool, quindi i client non devono ripetere lo schema nel prompt. Le richieste senza tool, i modelli senza marcatori dichiarati e i modelli Inkling 2 e Harmony, che scrivono le chiamate ai tool come messaggi separati, mantengono il prompt e la grammatica attuali.
+
+Una grammatica JSON, EBNF o regex usata da sola vincola la risposta fin dal primo token generato, quindi `thinking_budget` viene ignorato. Per combinare l'output vincolato con una fase di ragionamento separata e soggetta a budget, configura un `reasoning_parser` compatibile. Se non è configurato alcun parser, Qwen4 (`qwen4_moe`) usa automaticamente il suo structural tag nativo `qwen4`. Questo chiude il blocco di ragionamento già aperto dall'encoder della chat, anche quando il ragionamento è vuoto, e vincola la risposta subito dopo `</think>` senza richiedere ritorni a capo di riempimento. Con `enable_thinking=false` o `reasoning_effort="off"` la risposta viene vincolata direttamente, perché l'encoder precompila il blocco chiuso. I parser selezionati esplicitamente hanno la precedenza.
 
 ## Modelli
 
@@ -377,11 +398,20 @@ omlx serve --model-dir ~/models --api-key your-secret-key
 # Solo localhost: la verifica si può saltare dalle impostazioni globali del pannello di amministrazione
 
 # L'accesso dalla rete richiede l'autenticazione
-OMLX_API_KEY=your-secret-key omlx serve --model-dir ~/models --host 0.0.0.0
+omlx serve --model-dir ~/models --host 0.0.0.0 --api-key your-secret-key
+
+# Servi l'API e la dashboard via HTTPS sull'host configurato
+omlx serve --model-dir ~/models \
+  --host 0.0.0.0 --api-key your-secret-key \
+  --tls-port 8443 \
+  --tls-cert ~/certs/chain.pem \
+  --tls-key ~/certs/key.pem
 
 # Solo API di inferenza e di amministrazione, senza l'interfaccia web (non viene salvato nelle impostazioni)
 omlx serve --model-dir ~/models --headless
 ```
+
+Con TLS attivo, `--host` e `--tls-port` (predefinita `8443`) servono HTTPS, mentre l'HTTP in chiaro su `--port` passa a `127.0.0.1` per l'app macOS e gli altri strumenti locali. `chain.pem` inizia con il certificato del server, seguito dagli eventuali certificati intermedi. Il certificato deve elencare ogni nome DNS o IP usato dai client remoti, e quei client devono avere la sua CA nel proprio archivio dei certificati attendibili. TLS non può ancora essere combinato con l'inferenza distribuita.
 
 Il limite predefinito della cache SSD, `auto`, usa il 50% della somma tra lo spazio libero su disco e i file della cache SSD già esistenti, sidecar GDN compresi. Il budget viene ricalcolato durante l'uso e non si riduce per il solo fatto che la cache cresce o che il server viene riavviato. Può invece cambiare se varia lo spazio occupato da altri dati sul disco. Per un limite fisso, imposta `--paged-ssd-cache-max-size 20GB`.
 
@@ -486,7 +516,10 @@ I contributi sono benvenuti! Per i dettagli, vedi la [guida per i contributori](
 - [MTPLX](https://github.com/youssofal/mtplx) - I kernel Metal verify-shape di Lightning MTP si basano su MTPLX di Youssof Altoukhi, che ha ispirato anche la pipeline depth-k
 - [mlx-serve](https://github.com/ddalcu/mlx-serve) - I kernel GDN e QSA di Qwen (uno tramite il suo port di mlxfast-challenge), i kernel degli expert dell'helper Linux e le patch CUDA di MLX sono adattati dal suo codice con licenza MIT
 - [TensorFold](https://github.com/ashhart/TensorFold) - I kernel CUDA di sparse attention e Gated DeltaNet dell'helper Linux per MiniMax M3, GLM-5.3 e Qwen3.8 Flash-Next sono adattati dai suoi kernel con licenza Apache-2.0
+- [QTIP](https://arxiv.org/abs/2406.11235) - oQh si basa sulla quantizzazione trellis di QTIP per gli LLM, di Albert Tseng, Qingyao Sun, David Hou e Christopher De Sa
+- [FITQ](https://github.com/Morrowmake/fitq) - oQh usa i tipi di codice trellis di FITQ (specifica di Morrowmake, CC BY 4.0); le sue regole di ricerca dei tile e l'arrotondamento sono adattati dal convertitore FITQ (Apache-2.0) e riscritti per Metal
 - [Splash](https://github.com/incoai/splash) - I kernel lineari e di attention verify-shape e il caricamento del tokenizer GGUF sono adattati dal suo codice con licenza Apache-2.0, e Splash può servire i modelli come motore esterno
 - [SiliconScope](https://github.com/kennss/SiliconScope) - Le statistiche nella barra dei menu riprendono il design e l'approccio al rendering di SiliconScope di Kennt Kim, che ha ispirato anche il meccanismo che limita i re-render per ridurre il consumo energetico
 - [m5gpu](https://github.com/beamivalice/m5gpu) - Il limite di potenza della GPU scrive il target di potenza della GPU AGX documentato da m5gpu di beamivalice (`SetMaxGPUAbsolutePower` con `AbsoluteTarget`, e `-1000` per rimuoverlo)
 - [ming-tts-serve](https://github.com/sbusso/ming-tts-serve) - Il ciclo di decodifica in pipeline di Ming-3.0-tts segue ming-tts-serve di Stéphane Busso, e i suoi kernel DiT fusi sono adattati da `ming_fused.zig` di ming-tts-serve, con licenza MIT
+- [Wikipedia](https://www.wikipedia.org) - Parti del testo di calibrazione integrato per oQ e oQe sono estratti troncati di articoli di Wikipedia, con licenza [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)

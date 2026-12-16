@@ -54,6 +54,9 @@ _RETRY_DELAYS_S = (15.0, 30.0, 60.0, 120.0, 300.0)
 # A prompt that could use a helper in backoff retries it at most this often.
 _RETRY_ON_USE_S = 15.0
 _WATCH_S = 2.0
+# Long prompts that run here while the helper is not ready log each of its
+# states at most this often.
+_NOTE_LOCAL_S = 60.0
 # A helper with open jobs that sends nothing for this long is gone.
 _STALL_S = 60.0
 _SPEEDS_LOCK = threading.Lock()
@@ -245,6 +248,19 @@ def this_host() -> dict | None:
     return {"node_id": identity.node_id, "name": identity.friendly_name}
 
 
+def release_helper(node_id: str) -> None:
+    """Best effort: *node_id* drops its record that this Mac uses it as its
+    helper. Only a check over SSH writes that record, so only SSH clears it."""
+    host = this_host()
+    if host is None or transport_for(node_id) is not default_launcher:
+        return
+    try:
+        target = default_launcher.resolve_target(node_id)
+        default_launcher.release_host(target, host["node_id"])
+    except (default_launcher.LaunchError, OSError, subprocess.SubprocessError) as error:
+        logger.info("Prefill helper %s keeps its host record: %s", node_id, error)
+
+
 def _reach(
     launcher: Any,
     node_id: str,
@@ -267,6 +283,9 @@ def _reach(
     problem = launcher.incompatible(info, adapter, target.name, oqh)
     if problem is not None:
         raise _PermanentError(problem)
+    if agent.searching(info):
+        host = info["lending"]["host"]
+        raise UnreachableError(f"busy with an oQh search for {host}")
     update = agent.outdated(info) if "contracts" in info else None
     if update:
         logger.warning("Prefill helper on %s is outdated. %s", target.name, update)
@@ -581,6 +600,7 @@ class PrefillHelperManager:
         self._process = None
         self._session: PrefillHelperSession | None = None
         self._copy_ok = threading.Event()
+        self._noted: dict[str, float] = {}
         self._lock = threading.Lock()
         self._thread = threading.Thread(
             target=self._run, name="omlx-prefill-helper", daemon=True
@@ -604,11 +624,27 @@ class PrefillHelperManager:
         self._commands.put(("retry",))
 
     def retry_if_offline(self) -> None:
-        """Only when offline: any queued command cancels a copy waiting for the user."""
+        """Log that a long prompt runs here, and retry a helper that is offline.
+
+        Only when offline: any queued command cancels a copy waiting for the user.
+        """
         with self._lock:
             status = self._status
+            state, now = status["state"], time.monotonic()
+            # A helper that is being detached still says ready.
             if (
-                status["state"] == "offline"
+                state not in ("off", "stopped", "ready")
+                and now - self._noted.get(state, float("-inf")) >= _NOTE_LOCAL_S
+            ):
+                self._noted[state] = now
+                logger.warning(
+                    "Prefill helper for %s is not ready (%s); a long prompt runs "
+                    "on this Mac alone",
+                    Path(self.model_path).name,
+                    status.get("reason") or state,
+                )
+            if (
+                state == "offline"
                 and time.time() - status["since"] >= _RETRY_ON_USE_S
                 and self._commands.empty()
             ):

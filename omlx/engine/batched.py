@@ -30,6 +30,7 @@ from ..patches.mlx_lm_mtp import drafter_target
 from ..reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
 from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import attach_drafter, detach_drafter
+from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
 from ..utils.tokenizer import get_tokenizer_config, is_mimo_tool_template
 from .base import (
     BaseEngine,
@@ -105,6 +106,7 @@ class BatchedEngine(BaseEngine):
 
         self._model = None
         self._tokenizer = None
+        self._prefix_tokens = None
         self._engine = None
         self._loaded = False
         self._dflash_drafter: Any | None = None
@@ -234,6 +236,7 @@ class BatchedEngine(BaseEngine):
                 self._grammar_compiler = create_grammar_compiler(
                     self._tokenizer,
                     self._model,
+                    stop_token_ids=self._engine.engine.scheduler._get_stop_tokens(),
                     cache_limit_bytes=(
                         64 * 1024**2
                         if self.model_type == "k2_horizon"
@@ -367,6 +370,7 @@ class BatchedEngine(BaseEngine):
         # this tokenizer. Repair it here only for MiMo-format templates (#4933).
         if is_mimo_tool_template(getattr(self._tokenizer, "chat_template", None)):
             repair_tool_parser(self._tokenizer)
+        self._prefix_tokens = prefix_token_cache_for(self._tokenizer)
 
         # Apply post-load transforms (e.g., IndexCache for DSA models)
         from ..utils.model_loading import (
@@ -713,6 +717,25 @@ class BatchedEngine(BaseEngine):
                             "qwen35_ane_prefill_cpu_shared_resource",
                             True,
                         ),
+                        causal_pipeline=bool(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_causal_pipeline",
+                                False,
+                            )
+                        ),
+                        attn_mlp_fraction=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_attn_mlp_fraction",
+                            None,
+                        ),
+                        attn_q_gate=bool(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_attn_q_gate",
+                                False,
+                            )
+                        ),
                     )
 
                 ane_count = await loop.run_in_executor(
@@ -797,6 +820,10 @@ class BatchedEngine(BaseEngine):
             configure_qwen35_ane_prefill_scheduler(
                 scheduler,
                 ane_prefill_sequence_length,
+                causal_pipeline=getattr(
+                    self._model, "_omlx_ane_causal_pipeline_config", None
+                )
+                is not None,
             )
         if self._model_settings is not None:
             tq_enabled = getattr(self._model_settings, "turboquant_kv_enabled", False)
@@ -891,6 +918,7 @@ class BatchedEngine(BaseEngine):
                 "_engine",
                 "_model",
                 "_tokenizer",
+                "_prefix_tokens",
                 "_grammar_compiler",
                 "_dflash_drafter",
                 "specprefill_draft_path",
@@ -1049,7 +1077,9 @@ class BatchedEngine(BaseEngine):
             add_generation_prompt=add_generation_prompt,
         )
         if add_special_tokens is None:
-            return prompt, list(self._tokenizer.encode(prompt))
+            return prompt, encode_prompt(
+                self._tokenizer, getattr(self, "_prefix_tokens", None), prompt
+            )
         return prompt, list(
             self._tokenizer.encode(prompt, add_special_tokens=add_special_tokens)
         )
@@ -1190,6 +1220,7 @@ class BatchedEngine(BaseEngine):
             logits_observer=kwargs.get("logits_observer"),
             logprobs=bool(kwargs.get("logprobs", False)),
             top_logprobs=kwargs.get("top_logprobs"),
+            logit_bias=kwargs.get("logit_bias"),
         )
 
         # SpecPrefill: forward per-request overrides to the engine, mirroring
@@ -1203,6 +1234,7 @@ class BatchedEngine(BaseEngine):
             request_id=kwargs.pop("_request_id", None),
             tools=tools,
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
+            bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             **specprefill_kwargs,
         )
@@ -1280,6 +1312,7 @@ class BatchedEngine(BaseEngine):
             logits_observer=kwargs.get("logits_observer"),
             logprobs=bool(kwargs.get("logprobs", False)),
             top_logprobs=kwargs.get("top_logprobs"),
+            logit_bias=kwargs.get("logit_bias"),
         )
 
         # SpecPrefill: pass per-request overrides to engine
@@ -1293,6 +1326,7 @@ class BatchedEngine(BaseEngine):
             request_id=kwargs.pop("_request_id", None),
             tools=tools,
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
+            bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             benchmark_trace=bool(kwargs.get("benchmark_trace", False)),
             benchmark_ane_sequence_length=int(

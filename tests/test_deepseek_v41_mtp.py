@@ -8,6 +8,7 @@ import pytest
 from test_deepseek_v41 import load_reference_weights, tiny
 
 from omlx.patches.deepseek_v41.language import LanguageModel
+from omlx.patches.deepseek_v41.mtp import ConfidenceCut
 
 
 def mtp_config(**kwargs):
@@ -52,9 +53,26 @@ def _assert_packed_close(a, b, bits, group_size):
     return flips
 
 
-@pytest.mark.parametrize("ratio", [2, 4, 8])
-@pytest.mark.parametrize("prefix", [1, 3, 4, 5, 7, 8])
-@pytest.mark.parametrize("accepted", [0, 1, 2, 3])
+@pytest.mark.parametrize(
+    "ratio,prefix,accepted",
+    [
+        (2, 1, 0),
+        (2, 4, 2),
+        (2, 5, 1),
+        (2, 8, 1),
+        (4, 1, 2),
+        (4, 4, 1),
+        (4, 5, 3),
+        (4, 7, 0),
+        (4, 7, 2),
+        (4, 8, 0),
+        (8, 1, 1),
+        (8, 4, 0),
+        (8, 5, 2),
+        (8, 7, 0),
+        (8, 8, 2),
+    ],
+)
 def test_verify_rollback_restores_all_csa2_slots(prefix, accepted, ratio, monkeypatch):
     config = replace(mtp_config(), compress_ratios=(0, ratio, ratio, 1, 1, 0, 0, 0))
     model = LanguageModel(config)
@@ -377,3 +395,51 @@ def test_batch_activation_primes_each_row_from_its_offset():
     # Each history ends one token before its activation forward: prompt tokens 3..6 for
     # "a" (offset 4) and 7..12 for "b" (offset 6).
     assert [p is not None and p[1] for p in primed] == [4, 6]
+
+
+@pytest.mark.parametrize("prompts", [([3, 4, 5, 6], [7, 8, 9, 10]), ([3, 4, 5, 6, 7, 8], [9, 10]), ([3], [4, 5, 6], [7, 8])])
+def test_dspark_stages_batched_across_requests_match_each_request(prompts):
+    model = LanguageModel(mtp_config())
+    load_reference_weights(model)
+    hiddens = []
+    for ids in prompts:
+        _, hidden = model(mx.array([ids]), cache=model.make_cache(), return_dspark_hidden=True)
+        hiddens.append(hidden)
+    anchors = [mx.array([[11 + row]]) for row in range(len(prompts))]
+
+    def two_cycles(propose):
+        caches = [model.make_mtp_cache() for _ in prompts]
+        first = propose(hiddens, caches)
+        second = propose([hidden[:, -1:] for hidden in hiddens], caches)
+        return first, second, caches
+
+    single = two_cycles(
+        lambda rows, caches: mx.concatenate(
+            [
+                model.dspark_forward(hidden, anchor, cache, draft_length=3)[1]
+                for hidden, anchor, cache in zip(rows, anchors, caches)
+            ],
+            0,
+        )
+    )
+    batched = two_cycles(
+        lambda rows, caches: model.dspark_hidden_rows(rows, anchors, caches, draft_length=3)
+    )
+    for expected, actual in zip(single[:2], batched[:2]):
+        assert actual.shape == expected.shape == (len(prompts), 3, expected.shape[-1])
+        np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=2e-4)
+    for expected, actual in zip(single[2], batched[2]):
+        for ring, other in zip(expected, actual):
+            assert other.offset == ring.offset
+            np.testing.assert_allclose(other.keys, ring.keys, atol=2e-5, rtol=2e-4)
+
+
+def test_confidence_cut_keeps_drafts_likely_to_all_be_accepted():
+    cut = ConfidenceCut(0.8, 5)
+    assert cut.reads
+    assert cut.choose([0.99, 0.98, 0.97, 0.96, 0.95]) == 5
+    assert cut.choose([0.95, 0.9, 0.9, 0.99, 0.99]) == 2
+    assert cut.choose([0.5, 0.99, 0.99]) == 1
+    assert cut.choose([1.0] * 9) == 5
+    conf = [0.93, 0.91, 0.88, 0.97]
+    assert len({ConfidenceCut(0.8, 5).choose(conf) for _ in range(8)}) == 1

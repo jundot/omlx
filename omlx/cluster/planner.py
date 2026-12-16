@@ -30,7 +30,7 @@ from .tensor_strategies import (
 )
 
 _MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024
-_MAX_SAFETENSORS_INDEX_BYTES = 16 * 1024 * 1024
+_MAX_SAFETENSORS_INDEX_BYTES = 64 * 1024 * 1024
 _MAX_METADATA_FILE_BYTES = 256 * 1024 * 1024
 _MAX_PIPELINE_LAYERS = 2048
 _LAYER_PATTERNS = (re.compile(r"(?:^|\.)(?:layers|h|blocks|block)\.(\d+)(?:\.|$)"),)
@@ -118,6 +118,7 @@ class ModelLayout:
     # Whether mlx-lm can split this architecture into pipeline stages. False
     # means the model runs on one node or not at all, however well it fits.
     supports_pipeline: bool = False
+    unsupported_reason: str = ""
     # Layers a later stage may start at, for architectures whose layers read
     # state that an earlier layer keeps in its own cache. Empty means any.
     pipeline_stage_starts: tuple[int, ...] = ()
@@ -728,7 +729,11 @@ def _supports_tensor_parallel(config: dict[str, Any]) -> bool:
     if not isinstance(model_type, str):
         return False
     if oqh_format.is_oqh_config(config):
-        return model_type in oqh_format.TENSOR_PARALLEL_TYPES
+        version = (config.get(oqh_format.CONFIG_KEY) or {}).get("version")
+        return (
+            model_type in oqh_format.TENSOR_PARALLEL_TYPES
+            and version == oqh_format.FORMAT_VERSION
+        )
     if supports_model_type(model_type):
         return True
     if not model_type.replace("_", "").isalnum():
@@ -765,7 +770,7 @@ def _mlx_lm_accepts_config(config: dict[str, Any]) -> bool:
         return True
     try:
         from_dict(config)
-    except (AssertionError, KeyError, TypeError, ValueError):
+    except (AssertionError, KeyError, TypeError):
         return False
     return True
 
@@ -805,7 +810,7 @@ def _tensor_parallel_divisors(config: dict[str, Any]) -> tuple[int, ...]:
         )
         if not tied:
             values.append(_config_int(config, "vocab_size", 1, maximum=10_000_000))
-    if model_type == "glm5_next":
+    if model_type in {"glm5_next", "kimi_k31"}:
         # KDA heads, read the way the model's TextConfig reads them.
         linear_heads = _config_int(config, "linear_num_heads", 64)
         text = config.get("text_config")
@@ -1291,7 +1296,11 @@ def _kv_bytes_per_token_per_layer(config: dict[str, Any]) -> int:
                 )
                 denominator = num_layers * index_pool
                 return (numerator + denominator - 1) // denominator
-        return _hybrid_kv_average((kv_lora_rank + rope_dim) * dtype_size, config)
+        attention_bytes = (kv_lora_rank + rope_dim) * dtype_size
+        dsa = layer_config.get("dsa_config")
+        if config.get("model_type") == "kimi_k31" and isinstance(dsa, dict):
+            attention_bytes += _config_int(dsa, "index_head_dim", 0) * dtype_size
+        return _hybrid_kv_average(attention_bytes, config)
 
     heads = _config_int(config, "num_attention_heads", 0)
     kv_heads = _config_int(config, "num_key_value_heads", heads)
@@ -1591,7 +1600,10 @@ def inspect_safetensors_layout(model_path: str | Path) -> ModelLayout:
         raise PlanningError(
             "safetensors layer indices must be contiguous and start at zero"
         )
-    loadable = _mlx_lm_accepts_config(config)
+    try:
+        loadable, unsupported_reason = _mlx_lm_accepts_config(config), ""
+    except ValueError as exc:
+        loadable, unsupported_reason = False, str(exc)
     return ModelLayout(
         source=str(root.resolve()),
         fixed_weight_bytes=fixed_bytes,
@@ -1603,6 +1615,7 @@ def inspect_safetensors_layout(model_path: str | Path) -> ModelLayout:
         tensor_parallel_divisors=_tensor_parallel_divisors(config),
         supports_tensor_parallel=(loadable and _supports_tensor_parallel(config)),
         supports_pipeline=loadable and _supports_pipeline(config),
+        unsupported_reason=unsupported_reason,
         pipeline_stage_starts=_pipeline_stage_starts(config) if loadable else (),
         kv_bytes_per_token_per_layer=_kv_bytes_per_token_per_layer(config),
         kv_replicated_across_tp=_kv_cache_replicated_across_tp(config),
@@ -2360,12 +2373,12 @@ def format_shard_plan(plan: ShardPlan) -> str:
         "oMLX unequal pipeline plan",
         f"Plan:        {plan.plan_hash[:16]}",
         (
-            f"Model:       {plan.model.total_weight_bytes / gib:.2f} GiB weights / "
+            f"Model:       {plan.model.total_weight_bytes / gib:.2f} GB weights / "
             f"{plan.model.layer_count} layers"
         ),
         (
-            f"Cluster:     {plan.cluster_capacity_bytes / gib:.2f} GiB capacity / "
-            f"{plan.cluster_resident_weight_bytes / gib:.2f} GiB resident weights"
+            f"Cluster:     {plan.cluster_capacity_bytes / gib:.2f} GB capacity / "
+            f"{plan.cluster_resident_weight_bytes / gib:.2f} GB resident weights"
         ),
     ]
     for item in plan.assignments:
@@ -2373,8 +2386,8 @@ def format_shard_plan(plan: ShardPlan) -> str:
             f"Rank {item.rank}:       {item.node_id} layers "
             f"[{item.start_layer}, {item.end_layer}) "
             f"({item.layer_count} layers, "
-            f"{item.planned_weight_bytes / gib:.2f} GiB weights, "
-            f"{item.headroom_bytes / gib:.2f} GiB headroom)"
+            f"{item.planned_weight_bytes / gib:.2f} GB weights, "
+            f"{item.headroom_bytes / gib:.2f} GB headroom)"
         )
     return "\n".join(lines)
 

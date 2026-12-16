@@ -40,6 +40,7 @@ from functools import lru_cache
 from typing import Optional
 
 import mlx.core as mx
+import numpy as np
 
 from omlx.custom_kernels.nax import is_nax_available
 
@@ -903,6 +904,54 @@ def _oqh_mode(layer, rotated) -> Optional[str]:
     return "rows" if "rscale" in layer else "groups"
 
 
+def _expert_view(a: mx.array) -> mx.array:
+    if a.ndim < 3 or a.shape[0] <= 1:
+        return a
+    try:
+        view = a[:1]
+        mx.eval(view)
+        whole, first = memoryview(a), memoryview(view)
+        if (
+            whole.c_contiguous
+            and first.c_contiguous
+            and np.frombuffer(first, dtype=np.uint8).ctypes.data
+            == np.frombuffer(whole, dtype=np.uint8).ctypes.data
+        ):
+            return view
+    except (RuntimeError, ValueError, TypeError):
+        return a
+    return a
+
+
+def _cached_expert_views(layer, arrays: tuple[mx.array, ...]) -> list[mx.array]:
+    cached = getattr(layer, "_omlx_expert_views", None)
+    if cached is not None and cached[0] == tuple(id(a) for a in arrays):
+        return cached[1]
+    views = [_expert_view(a) for a in arrays]
+    object.__setattr__(layer, "_omlx_expert_views", (tuple(id(a) for a in arrays), views))
+    return views
+
+
+def prepare_moe_views(mlp) -> None:
+    """Pre-build 1-expert views outside ``mx.compile`` traces."""
+    sw = getattr(mlp, "switch_mlp", None)
+    if sw is None:
+        return
+    for name in ("gate_up_proj", "gate_proj", "up_proj", "down_proj"):
+        proj = getattr(sw, name, None)
+        if proj is None or getattr(proj, "_omlx_expert_views", None) is not None:
+            continue
+        w = proj.get("weight") if hasattr(proj, "get") else getattr(proj, "weight", None)
+        if not isinstance(w, mx.array) or w.ndim != 3 or w.shape[0] <= 1:
+            continue
+        arrays = [w]
+        for field in ("scales", "biases", "rscale"):
+            arr = proj.get(field) if hasattr(proj, "get") else getattr(proj, field, None)
+            if isinstance(arr, mx.array) and arr.ndim >= 2:
+                arrays.append(arr)
+        _cached_expert_views(proj, tuple(arrays))
+
+
 def moe_gate_up_swiglu(
     x: mx.array,
     indices: mx.array,
@@ -988,7 +1037,14 @@ def moe_gate_up_swiglu(
     else:
         routes = [indices]
     limits = [mx.array([limit], dtype=mx.float32)]
-    rows = [gw, gs, uw, us] if oqh == "rows" else [gw, gs, gb, uw, us, ub]
+    if oqh == "rows":
+        g_views = _cached_expert_views(routed_gate, (gw, gs))
+        u_views = g_views if fused_gu else _cached_expert_views(routed_up, (uw, us))
+        rows = g_views + u_views
+    else:
+        g_views = _cached_expert_views(routed_gate, (gw, gs, gb))
+        u_views = g_views if fused_gu else _cached_expert_views(routed_up, (uw, us, ub))
+        rows = g_views + u_views
     inputs = [x] + ([x_rot] if oqh else []) + routes + limits + rows
     template = [
         ("T", x.dtype), ("K", K), ("N", N), ("TOPK", topk), ("RBITS", rbits),
@@ -1069,7 +1125,7 @@ def moe_down_combine(
     shared_y: Optional[mx.array] = None,
     *,
     shared_act: Optional[mx.array] = None,
-    rps: int = 4,
+    rps: Optional[int] = None,
     nsg: int = 2,
     act_rot: Optional[mx.array] = None,
 ) -> Optional[mx.array]:
@@ -1097,6 +1153,8 @@ def moe_down_combine(
     topk = indices.shape[1]
     has_shared = shared_down is not None
     shared_wide = shared_act is not None
+    if rps is None:
+        rps = 2 if (T == 1 and not shared_wide and is_nax_available()) else 4
     if shared_wide and (not has_shared or shared_y is not None or rps != 4):
         return None
     if shared_wide and not 2 <= T <= 8:
@@ -1107,7 +1165,10 @@ def moe_down_combine(
         return None
     if oqh and (act_rot.shape != (T, topk, K) or act_rot.dtype != act.dtype):
         return None
-    rows = [dw, ds] if oqh == "rows" else [dw, ds, db]
+    if oqh == "rows":
+        rows = _cached_expert_views(routed_down, (dw, ds))
+    else:
+        rows = _cached_expert_views(routed_down, (dw, ds, db))
     inputs = [act] + ([act_rot] if oqh else []) + [indices, scores] + rows
     template = [
         ("T", act.dtype), ("K", K), ("N", N), ("TOPK", topk), ("RBITS", rbits),

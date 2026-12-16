@@ -26,22 +26,17 @@ import numpy as np
 from ...oq import (
     _OQE_REFINE_SAMPLES,
     _OQE_REFINE_SEQ_LENGTH,
-    _OQRefineWriter,
-    _refine_affine_codes,
-    _shrunk_gram,
+    _refine_expert_grams,
 )
 from ...oqh import format as oqh_format
-from ...oqh import targets as oqh_targets
+from ...oqh import remote_search
 from .convert import iter_source_weights, source_engram_tables, strip_draft_config
 from .oq_inventory import projection_inventory
 from .oqh import (
-    expert_layer,
-    expert_owner,
-    float_experts,
-    iter_expert_grams,
+    iter_layer_grams,
     plan_widths,
     planned_bytes,
-    write_experts,
+    write_oqh,
 )
 from .sharding import ShardWriter
 from .storage import TensorFile, decode_array
@@ -399,73 +394,17 @@ def refine_experts(source, destination, weight_map, quantized, progress=None):
         and ".ffn.experts." in name
         and spec.get("mode") == "affine"
     }
-    stats = {"tensors": 0, "kept": 0, "before": 0.0, "after": 0.0}
     if not names:
         return {"status": "skipped", "reason": "no affine routed experts"}
-    layers = {expert_layer(name) for name in names}
-    # The writer only sees these tensors: V4.1 specs have no global default for
-    # the rest, and flushing a shard keeps every tensor it does not rewrite.
-    expert_map = {k: v for k, v in weight_map.items() if k.rsplit(".", 1)[0] in names}
-    writer = _OQRefineWriter(Path(destination), expert_map, quantized)
-    grams = iter_expert_grams(
+    grams = iter_layer_grams(
         source,
-        layers,
+        names,
         num_samples=_OQE_REFINE_SAMPLES,
         seq_length=_OQE_REFINE_SEQ_LENGTH,
     )
-    for done, (i, experts, collector) in enumerate(grams, start=1):
-        for part in ("w1", "w3", "w2"):
-            name = f"language_model.layers.{i}.ffn.experts.{part}"
-            if name not in names:
-                continue
-            owner = expert_owner(collector, name)
-            module = getattr(experts, part)
-            packed, scales, biases = writer.read(name)
-            bits, group_size = writer.spec(name)
-            n_exp, out_dim, in_dim = (
-                int(packed.shape[0]),
-                int(packed.shape[1]),
-                int(packed.shape[2]) * 32 // bits,
-            )
-            parts, before, after, changed = [], 0.0, 0.0, False
-            for first, stop in collector.expert_ranges(owner, n_exp, in_dim, out_dim):
-                hessian = _shrunk_gram(collector.switch_gram(owner, first, stop))
-                result = _refine_affine_codes(
-                    float_experts(module, first, stop),
-                    packed[first:stop],
-                    scales[first:stop],
-                    biases[first:stop],
-                    hessian,
-                    bits,
-                    group_size,
-                )
-                del hessian
-                if result is None:
-                    parts.append(packed[first:stop])
-                else:
-                    parts.append(result[0])
-                    before, after, changed = before + result[1], after + result[2], True
-                mx.clear_cache()
-            if changed:
-                writer.write(name, mx.concatenate(parts))
-                stats["tensors"] += 1
-                stats["before"] += before
-                stats["after"] += after
-            else:
-                stats["kept"] += 1
-        writer.layer_done(i)
-        if progress is not None:
-            progress(done, len(layers))
-        logger.info("V4.1 oQe refine: layer %d done (%d/%d)", i, done, len(layers))
-    writer.finish()
-    gain = 1.0 - stats["after"] / stats["before"] if stats["before"] > 0 else 0.0
-    logger.info(
-        "V4.1 oQe refine: %d expert tensors refined (%d kept), Hessian error -%.1f%%",
-        stats["tensors"],
-        stats["kept"],
-        100.0 * gain,
+    return _refine_expert_grams(
+        destination, weight_map, quantized, names, grams, progress
     )
-    return {"status": "done", **stats, "hessian_error_reduction": round(gain, 4)}
 
 
 def quantize(
@@ -490,6 +429,7 @@ def quantize(
     imatrix_seq_length=512,
     preserve_ngram_table=False,
     hadamard=False,
+    search_helpers=(),
 ):
     from ...oq import (
         _OQ_BPW_TARGETS,
@@ -501,11 +441,6 @@ def quantize(
     )
 
     _validate_v41_oq_settings(oq_level, dtype, group_size)
-    if hadamard and oq_level >= oqh_targets.DEEPSEEK_V41.max_level:
-        raise ValueError(
-            "V4.1 oQh re-rounds the routed experts below oQ4; oQ4 keeps the "
-            "source FP4 experts"
-        )
     # Engram sits outside the bit budget and calibration reads the source
     # checkpoint, so keeping it at source precision changes no other tensor.
     engram_bits = None if preserve_ngram_table else _offload_table_bits(oq_level)
@@ -573,7 +508,7 @@ def quantize(
             + budget["engram"]["tensor_bytes"]
         )
     # oQh experts: the bytes their affine plan holds buy the widths.
-    widths, oqh_planned = {}, 0
+    widths, oqh_planned, shapes, scores = {}, 0, {}, {}
     if hadamard:
         inventory = projection_inventory(
             source, config, mapping, preserve_mtp=preserve_mtp
@@ -581,6 +516,7 @@ def quantize(
         scores = {str(k): v for k, v in (preparation.get("sensitivity") or {}).items()}
         widths = plan_widths(inventory, allocation, scores)
         oqh_planned = planned_bytes(inventory, allocation, widths)
+        shapes = {name: tuple(inventory[name]["shape"]) for name in widths}
     destination.parent.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(destination.parent).free < budget["tensor_bytes"] + 1024**3:
         raise OSError("Insufficient space for V4.1 export plus 1 GiB headroom")
@@ -741,19 +677,26 @@ def quantize(
                 )
     oqh_report = None
     if widths:
-        oqh_report = write_experts(
-            source,
-            writer,
-            widths,
-            num_samples=imatrix_num_samples,
-            seq_length=imatrix_seq_length,
-            progress=lambda done, total: _emit_progress(
-                progress_callback,
-                "oqh",
-                99,
-                f"V4.1 oQh experts: layer {done}/{total}",
-            ),
-        )
+        with remote_search.helper_search(search_helpers) as search:
+            oqh_report = write_oqh(
+                source,
+                writer,
+                widths,
+                shapes,
+                scores,
+                num_samples=imatrix_num_samples,
+                seq_length=imatrix_seq_length,
+                progress=lambda done, total: _emit_progress(
+                    progress_callback,
+                    "oqh",
+                    99,
+                    remote_search.progress_detail(
+                        f"V4.1 oQh trellis encode {100 * done / max(total, 1):.0f}%",
+                        search,
+                    ),
+                ),
+                search=search,
+            )
         if oqh_report["bytes"] > oqh_planned:
             raise ValueError("V4.1 oQh experts exceed their affine budget")
         report["oqh"] = {k: v for k, v in oqh_report.items() if k != "entries"}
@@ -796,7 +739,7 @@ def quantize(
     }
     if oqh_report is not None:
         config[oqh_format.CONFIG_KEY] = {
-            "version": oqh_format.FORMAT_VERSION,
+            "version": oqh_format.TRELLIS_VERSION,
             "tensors": oqh_report["entries"],
         }
     for name in (

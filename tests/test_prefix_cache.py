@@ -30,6 +30,7 @@ try:
     from mlx_lm.models.cache import (
         ArraysCache,
         CacheList,
+        ChunkedKVCache,
         KVCache,
         RotatingKVCache,
     )
@@ -1128,6 +1129,50 @@ class TestBlockAwarePrefixCacheWithSSD:
         assert restored_state[1].tolist() == values.tolist()
         assert restored_state[2].tolist() == index_keys.tolist()
         assert restored_state[3].tolist() == positions[:, 0, :].tolist()
+
+    def test_llama4_chunked_kv_blocks_round_trip(self, tmp_path):
+        cache, _, ssd = TestBlockAwarePrefixCache._make_ssd_prefix_cache(tmp_path)
+        live = ChunkedKVCache(8)
+        keys = mx.arange(1 * 2 * 28 * 4, dtype=mx.float32).reshape(1, 2, 28, 4)
+        live.update_and_fetch(keys[..., :20, :], keys[..., :20, :] + 1_000)
+        live.maybe_trim_front()
+        live.update_and_fetch(keys[..., 20:, :], keys[..., 20:, :] + 1_000)
+        handler = CacheTypeRegistry.get_handler_by_class_name("ChunkedKVCache")
+        cache_data = [
+            {
+                "state": handler.serialize_state(live),
+                "cache_type": "ChunkedKVCache",
+                "class_name": "ChunkedKVCache",
+                "meta_state": handler.serialize_meta_state(live),
+            }
+        ]
+
+        try:
+            block_table = cache.store_cache("req-chunked", list(range(28)), cache_data)
+            assert block_table.num_tokens == 28
+
+            def restore(num_blocks):
+                return cache.reconstruct_cache(
+                    BlockTable(
+                        request_id=f"req-chunked-{num_blocks}",
+                        block_ids=block_table.block_ids[:num_blocks],
+                        num_tokens=4 * num_blocks,
+                    )
+                )
+
+            for num_blocks in (7, 5):
+                restored = restore(num_blocks)[0]
+                assert (restored.offset, restored.start_position) == (
+                    4 * num_blocks,
+                    12,
+                )
+                restored_keys, restored_values = restored.keys_and_values()
+                rows = slice(12, 4 * num_blocks)
+                assert restored_keys.tolist() == keys[..., rows, :].tolist()
+                assert restored_values.tolist() == (keys + 1_000)[..., rows, :].tolist()
+            assert restore(4) is None
+        finally:
+            ssd.close()
 
 
 class TestPrefixIndexOperations:
@@ -2467,6 +2512,62 @@ class TestArraysCacheLastBlockOnly:
         expected_values = values[:, :, 4:8, :]
         assert saved_keys.tolist() == expected_keys.tolist()
         assert saved_values.tolist() == expected_values.tolist()
+
+    def test_store_cache_slices_full_members_after_window_cache_list(self, mx):
+        block_size = 4
+        paged_cache = PagedCacheManager(
+            block_size=block_size,
+            max_blocks=100,
+            model_name="test-model",
+            initial_blocks=100,
+        )
+        mock_ssd = MagicMock()
+        mock_ssd.save_block.return_value = True
+        cache = BlockAwarePrefixCache(
+            model=MockModel(num_layers=2),
+            paged_cache_manager=paged_cache,
+            paged_ssd_cache_manager=mock_ssd,
+        )
+
+        existing_tokens = [10, 11, 12, 13]
+        block_table = paged_cache.create_block_table("req-001")
+        existing_block = paged_cache.allocate_block()
+        existing_block.block_hash = compute_block_hash(
+            None, existing_tokens, model_name="test-model"
+        )
+        existing_block.token_count = block_size
+        block_table.block_ids.append(existing_block.block_id)
+        block_table.num_tokens = block_size
+        paged_cache.register_block_hash(existing_block, existing_tokens, None)
+
+        full = mx.arange(8, dtype=mx.float32).reshape(1, 1, 8, 1)
+        window = full[:, :, 6:, :]
+        cache_data = [
+            {
+                "state": [(window, window), (None, None, mx.zeros((1, 2, 1)))],
+                "meta_state": (
+                    ["RotatingKVCache", "PoolingCache"],
+                    [("0", "2", "8", "2"), 4],
+                ),
+                "cache_type": "CacheList",
+                "class_name": "CacheList",
+            },
+            {
+                "state": [(full, full), (full, full)],
+                "meta_state": (["KVCache", "KVCache"], [(), ()]),
+                "sub_class_names": ["KVCache", "KVCache"],
+                "cache_type": "CacheList",
+                "class_name": "CacheList",
+            },
+        ]
+
+        result = cache.store_cache(
+            "req-001", existing_tokens + [20, 21, 22, 23], cache_data
+        )
+
+        assert result is not None
+        _, members = mock_ssd.save_block.call_args.kwargs["cache_data"][1]
+        assert members[0][0][0, 0, :, 0].tolist() == [4.0, 5.0, 6.0, 7.0]
 
     def test_store_cache_rolls_back_when_ssd_save_fails(self, mx):
         """Failed SSD save should not retain block metadata in paged cache."""

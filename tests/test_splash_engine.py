@@ -18,9 +18,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+import numpy as np
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from safetensors.numpy import save_file
 from tokenizers import pre_tokenizers
 from transformers import AutoTokenizer
 
@@ -59,6 +61,7 @@ from omlx.engine_pool import EngineEntry, EnginePool
 from omlx.exceptions import InvalidRequestError, ModelLoadingError
 from omlx.model_discovery import discover_models
 from omlx.model_settings import ModelSettings
+from omlx.prefill_progress import get_prefill_tracker
 from omlx.settings import GlobalSettings
 from omlx.utils.proc_memory import list_process_group_pids
 
@@ -74,6 +77,17 @@ FLASH_NEXT_TEXT = {
     "head_dim": 256,
     "num_experts": 512,
     "num_experts_per_tok": 10,
+}
+INKLING2_TEXT = {
+    "model_type": "inkling2_loop_text",
+    "hidden_size": 2304,
+    "num_hidden_layers": 24,
+    "vocab_size": 201024,
+    "n_routed_experts": 128,
+    "num_experts_per_tok": 8,
+    "num_attention_heads": 24,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
 }
 REPO_ID = splash_repo_id("Qwen3.8-27B-4bit")
 MLX_4BIT = {"mode": "affine", "bits": 4, "group_size": 64}
@@ -94,7 +108,7 @@ def _write_model(path: Path, text_config=None, quantization=None) -> Path:
     return path
 
 
-def _write_draft(path: Path, text=None) -> Path:
+def _write_draft(path: Path, text=None, *, target_layers=None) -> Path:
     text = QWEN38_TEXT if text is None else text
     path.mkdir(parents=True)
     config = {
@@ -102,7 +116,7 @@ def _write_draft(path: Path, text=None) -> Path:
         "model_type": "qwen3",
         "hidden_size": text["hidden_size"],
         "vocab_size": text["vocab_size"],
-        "num_target_layers": text["num_hidden_layers"],
+        "num_target_layers": target_layers or text["num_hidden_layers"],
         "dflash_config": {"block_size": 8},
     }
     (path / "config.json").write_text(json.dumps(config))
@@ -155,7 +169,7 @@ def _binary(version="1.3.1", path="/opt/homebrew/bin/splash") -> SplashBinary:
     return SplashBinary(Path(path), version, auto_detected=True)
 
 
-def _engine(tmp_path, version="1.3.1", **options) -> SplashEngine:
+def _engine(tmp_path, version="1.3.1", *, logs=True, **options) -> SplashEngine:
     model = tmp_path / "models" / "Qwen3.8-27B-4bit"
     target = SplashTarget(_binary(version), "Qwen3.8-27B", tmp_path / "draft")
     return SplashEngine(
@@ -163,7 +177,7 @@ def _engine(tmp_path, version="1.3.1", **options) -> SplashEngine:
         model_id="Qwen3.8-27B-4bit",
         target=target,
         hub_dir=tmp_path / "hub",
-        log_dir=tmp_path / "logs",
+        log_dir=tmp_path / "logs" if logs else None,
         options=SplashOptions(**options),
     )
 
@@ -421,6 +435,65 @@ class TestBinary:
 
 class TestCompatibility:
 
+    def test_qwen4_uses_its_dflash2_draft_and_native_1m_context_on_splash_1_7_6(
+        self, tmp_path, launchers
+    ):
+        text = {
+            **splash_mod.SPLASH_FAMILIES["Qwen4-35B-A3B"],
+            "model_type": "qwen4_moe_text",
+        }
+        model = _write_model(tmp_path / "Qwen4-35B-A3B", text)
+        qwen36 = _write_draft(tmp_path / "Qwen3.6-draft", text)
+        draft = _write_draft(tmp_path / "Qwen4-draft", text)
+        config = json.loads((draft / "config.json").read_text())
+        (draft / "config.json").write_text(
+            json.dumps({**config, "num_target_layers": None})
+        )
+
+        launchers("splash", version="1.7.5")
+        assert resolve_splash_target(model, None, [str(draft)]) == (
+            None,
+            "Qwen4-35B-A3B needs Splash 1.7.6 or later",
+        )
+
+        launchers("splash", version="1.7.6")
+        assert splash_mod.splash_draft_to_download(model, None, [str(qwen36)]) == (
+            "incoai/Qwen4-35B-A3B-DFlash2"
+        )
+        target, reason = resolve_splash_target(model, None, [str(qwen36), str(draft)])
+        assert reason == ""
+        assert target.family == "Qwen4-35B-A3B"
+        assert target.draft_path == draft
+        assert target.max_context == target.native_context == 1048576
+
+    def test_inkling2_uses_its_loop_draft_on_splash_1_7_3(self, tmp_path, launchers):
+        model = _write_model(tmp_path / "Inkling-2-Mini", INKLING2_TEXT)
+        wrong = _write_draft(tmp_path / "24-layers", INKLING2_TEXT)
+        draft = _write_draft(tmp_path / "48-visits", INKLING2_TEXT, target_layers=48)
+
+        launchers("splash", version="1.7.2")
+        assert resolve_splash_target(model, None, [str(draft)]) == (
+            None,
+            "Inkling-2-Mini needs Splash 1.7.3 or later",
+        )
+
+        launchers("splash", version="1.7.3")
+        assert splash_mod.splash_draft_to_download(model, None, [str(wrong)]) == (
+            "incoai/Inkling-2-Mini-DFlash2"
+        )
+        target, reason = resolve_splash_target(model, None, [str(wrong), str(draft)])
+        assert reason == ""
+        assert target.draft_path == draft
+        assert target.max_context == target.native_context == 1010000
+        assert splash_mod.splash_has_vision(
+            {"text_config": INKLING2_TEXT, "vision_config": {}}
+        )
+
+        def estimate(context):
+            return splash_memory_estimate(model, draft, context, "bf16")
+
+        assert estimate(2) - estimate(1) == 8 * 2 * 8 * 128 * 2
+
     def test_flash_next_mlx_checkpoint_explains_gguf_requirement(
         self, tmp_path, launchers
     ):
@@ -485,6 +558,36 @@ class TestCompatibility:
         (model / "config.json").write_text(json.dumps(config))
         target, reason = resolve_splash_target(model, None, [str(draft)])
         assert target is None and "oQh" in reason
+
+        config["omlx_oqh"] = {"version": 2, "tensors": {}}
+        (model / "config.json").write_text(json.dumps(config))
+        launchers("splash", version="1.8.2")
+        target, reason = resolve_splash_target(model, None, [str(draft)])
+        assert target is None and "oQh" in reason
+
+    def test_qwen4_oqh_v2_requires_splash_1_8_2(self, tmp_path, launchers):
+        text = {
+            **splash_mod.SPLASH_FAMILIES["Qwen4-35B-A3B"],
+            "model_type": "qwen4_moe_text",
+        }
+        model = _write_model(tmp_path / "Qwen4-35B-A3B-oQ6h-mtp", text)
+        draft = _write_draft(tmp_path / "Qwen4-draft", text)
+        draft_cfg = json.loads((draft / "config.json").read_text())
+        (draft / "config.json").write_text(
+            json.dumps({**draft_cfg, "num_target_layers": None})
+        )
+
+        config = json.loads((model / "config.json").read_text())
+        config["omlx_oqh"] = {"version": 2, "tensors": {}}
+        (model / "config.json").write_text(json.dumps(config))
+        launchers("splash", version="1.8.1")
+        target, reason = resolve_splash_target(model, None, [str(draft)])
+        assert target is None and "oQh" in reason and "1.8.2" in reason
+
+        launchers("splash", version="1.8.2")
+        target, reason = resolve_splash_target(model, None, [str(draft)])
+        assert reason == ""
+        assert target is not None and target.family == "Qwen4-35B-A3B"
 
     @pytest.mark.parametrize(
         "quantization_config",
@@ -621,6 +724,94 @@ def _qwen38_gguf(vocab: list[str]) -> dict:
 
 
 class TestGguf:
+
+    @pytest.mark.parametrize("projector", [False, True])
+    @pytest.mark.parametrize("arch, layers", [("inkling2", 48), ("inkling2_loop", 24)])
+    def test_inkling2_gguf_discovers_and_resolves(
+        self, tmp_path, launchers, write_gguf, arch, layers, projector
+    ):
+        vocab = sorted(pre_tokenizers.ByteLevel.alphabet()) + ["<|im_end|>", "123"]
+        metadata = {
+            key: value
+            for key, value in _qwen38_gguf(vocab).items()
+            if key.startswith("tokenizer.")
+        }
+        metadata["tokenizer.ggml.pre"] = "inkling2"
+        fields = {
+            "block_count": layers,
+            "embedding_length": 2304,
+            "attention.head_count": [24] * layers,
+            "attention.head_count_kv": [8] * layers,
+            "attention.key_length": 128,
+            "expert_count": 128,
+            "expert_used_count": 8,
+            "vocab_size": 201024,
+        }
+        if arch == "inkling2":
+            fields.update({"loop.core_start": 6, "loop.core_end": 18, "num_loops": 3})
+        metadata.update({f"{arch}.{key}": value for key, value in fields.items()})
+        metadata["general.architecture"] = arch
+        source = write_gguf(tmp_path / "models" / "Inkling-2-Mini-Q4.gguf", metadata)
+        if projector:
+            write_gguf(
+                source.parent / "mmproj-BF16.gguf", {"general.architecture": "clip"}
+            )
+        draft = _write_draft(tmp_path / "draft", INKLING2_TEXT, target_layers=48)
+
+        models = discover_models(tmp_path / "models", tmp_path / "gguf")
+        folder = Path(models[source.stem].model_path)
+        launchers("splash", version="1.7.3")
+        target, reason = resolve_splash_target(folder, None, [str(draft)])
+        assert reason == ""
+        assert target.family == "Inkling-2-Mini"
+
+        tokenizer = AutoTokenizer.from_pretrained(folder)
+        assert tokenizer.encode("123") == [vocab.index("123")]
+
+    def test_qwen4_gguf_resolves_with_a_derived_tokenizer(
+        self, tmp_path, monkeypatch, launchers, write_gguf
+    ):
+        vocab = sorted(pre_tokenizers.ByteLevel.alphabet()) + ["<|im_end|>", "123"]
+        family = splash_mod.SPLASH_FAMILIES["Qwen4-35B-A3B"]
+        monkeypatch.setitem(family, "vocab_size", len(vocab))
+        metadata = {
+            key: value
+            for key, value in _qwen38_gguf(vocab).items()
+            if key.startswith("tokenizer.")
+        }
+        metadata["tokenizer.ggml.pre"] = "qwen4"
+        fields = {
+            "block_count": 41,
+            "nextn_predict_layers": 1,
+            "context_length": 1048576,
+            "embedding_length": 2048,
+            "attention.head_count": 16,
+            "attention.head_count_kv": 2,
+            "attention.key_length": 256,
+            "full_attention_interval": 4,
+            "expert_count": 256,
+            "expert_used_count": 8,
+        }
+        metadata.update({f"qwen4exp.{key}": value for key, value in fields.items()})
+        metadata["general.architecture"] = "qwen4exp"
+        source = write_gguf(tmp_path / "models" / "Qwen4-35B-A3B-Q4.gguf", metadata)
+        text = {**family, "model_type": "qwen4_moe_text"}
+        draft = _write_draft(tmp_path / "draft", text)
+        config = json.loads((draft / "config.json").read_text())
+        (draft / "config.json").write_text(
+            json.dumps({**config, "num_target_layers": None})
+        )
+
+        models = discover_models(tmp_path / "models", tmp_path / "gguf")
+        folder = Path(models[source.stem].model_path)
+        launchers("splash", version="1.7.6")
+        target, reason = resolve_splash_target(folder, None, [str(draft)])
+        assert reason == ""
+        assert target.family == "Qwen4-35B-A3B"
+
+        tokenizer = json.loads((folder / "tokenizer.json").read_text())
+        assert tokenizer["normalizer"] is None
+        assert tokenizer["model"]["ignore_merges"] is True
 
     @pytest.mark.parametrize("layout", ["single", "split", "variant"])
     def test_flash_next_gguf_discovery_draft_and_engine(
@@ -926,6 +1117,27 @@ class TestStaging:
         assert linked == sorted(p.name for p in model.iterdir() if p.is_file())
         assert (snapshot / "config.json").resolve() == (model / "config.json").resolve()
 
+    def test_qwen4_uses_release_tokenizer_for_admission_and_staging(
+        self, tmp_path, launchers
+    ):
+        text = {
+            **splash_mod.SPLASH_FAMILIES["Qwen4-35B-A3B"],
+            "model_type": "qwen4_moe_text",
+        }
+        model = _write_model(tmp_path / "qwen4", text)
+        compat = model / "tokenizer-compat"
+        compat.mkdir()
+        (model / "tokenizer.json").rename(compat / "tokenizer.json")
+        (compat / "tokenizer_config.json").write_text("{}")
+        (compat / "chat_template.jinja").write_text("{{ messages }}")
+        launchers("splash", version="1.7.6")
+
+        checked = splash_mod._check_model(model, None)
+        assert isinstance(checked, tuple) and checked[1] == "Qwen4-35B-A3B"
+        staged = stage_model(model, "omlx/qwen4", tmp_path / "hub")
+        for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+            assert (staged / name).resolve() == compat / name
+
     def test_changed_files_get_a_new_snapshot(self, tmp_path):
         model = _write_model(tmp_path / "m")
         first = stage_model(model, "omlx/m", tmp_path / "hub")
@@ -952,6 +1164,15 @@ class TestStaging:
         staged = stage_model(snapshot, "omlx/m", tmp_path / "hub")
 
         assert (staged / "config.json").resolve().parent == blobs.resolve()
+
+    def test_inkling2_vision_checkpoint_stages_without_a_processor_file(self, tmp_path):
+        model = _write_model(tmp_path / "m", INKLING2_TEXT)
+        config = json.loads((model / "config.json").read_text())
+        (model / "config.json").write_text(json.dumps({**config, "vision_config": {}}))
+
+        snapshot = stage_model(model, "omlx/m", tmp_path / "hub")
+
+        assert not (snapshot / "preprocessor_config.json").exists()
 
     def test_optiq_layout_stages_as_splash_reads_it(self, tmp_path):
         # Splash refuses index shards outside the snapshot root and a vision
@@ -1021,6 +1242,7 @@ class TestRequestTranslation:
     def test_env_resolves_offline_from_the_private_cache(self, monkeypatch):
         monkeypatch.setenv("PYTHONHOME", "/bundle")
         monkeypatch.setenv("PYTHONPATH", "/bundle/lib")
+        monkeypatch.setenv("PYTHONNOUSERSITE", "1")
         monkeypatch.setenv("PATH", "/usr/bin:/bin")
 
         env = splash_mod._splash_env("secret", Path("/omlx/splash/hub"))
@@ -1029,6 +1251,7 @@ class TestRequestTranslation:
         assert env["HF_HUB_CACHE"] == "/omlx/splash/hub"
         assert env["HF_HUB_OFFLINE"] == "1"
         assert "PYTHONHOME" not in env and "PYTHONPATH" not in env
+        assert "PYTHONNOUSERSITE" not in env
         assert env["PATH"].split(":") == [
             *splash_mod._BREW_BIN_DIRS,
             "/usr/bin",
@@ -1067,7 +1290,7 @@ class TestRequestTranslation:
         assert value("--draft-model") == str((tmp_path / "draft").resolve())
         assert value("--idle-release") == "off"
         assert value("--kv-format") == "bf16"
-        assert value("--max-context") == str(splash_mod.SPLASH_MAX_CONTEXT)
+        assert value("--max-context") == "1000000"
         assert value("--max-memory") == str(24 * GIB)
         assert value("--max-cache-disk") == str(5 * GIB)
         assert value("--cache-dir") == str(tmp_path / "ssd")
@@ -1085,13 +1308,68 @@ class TestRequestTranslation:
 
         assert "--activations" not in engine._serve_command(9000)
 
-    def test_serve_command_leaves_auto_activations_to_splash(self, tmp_path):
-        engine = _engine(tmp_path, version="1.6.1", activations="auto")
+    def test_serve_command_sends_auto_activations(self, tmp_path):
+        engine = _engine(tmp_path, version="1.8.0", activations="auto")
 
-        assert "--activations" not in engine._serve_command(9000)
+        command = engine._serve_command(9000)
+        assert command[command.index("--activations") + 1] == "auto"
 
     def test_default_activation_precision_keeps_bf16(self):
         assert SplashOptions().activations == "bf16"
+
+    @pytest.mark.parametrize(
+        ("version", "limit", "sent"),
+        [("1.7.1", 6, "6"), ("1.7.0", 6, None), ("1.7.1", None, None)],
+    )
+    def test_serve_command_max_concurrent_requests(
+        self, tmp_path, version, limit, sent
+    ):
+        engine = _engine(tmp_path, version=version, max_concurrent_requests=limit)
+
+        command = engine._serve_command(9000)
+
+        flag = "--max-concurrent-requests"
+        assert (command[command.index(flag) + 1] if flag in command else None) == sent
+
+    @pytest.mark.parametrize(
+        ("version", "size", "sent"),
+        [
+            ("1.4.0", 4 * GIB, str(4 * GIB)),
+            ("1.3.2", 4 * GIB, None),
+            ("1.4.0", 0, None),
+        ],
+    )
+    def test_serve_command_sparse_kv_memory(self, tmp_path, version, size, sent):
+        engine = _engine(tmp_path, version=version, sparse_kv_memory_bytes=size)
+
+        command = engine._serve_command(9000)
+
+        flag = "--sparse-kv-memory"
+        assert (command[command.index(flag) + 1] if flag in command else None) == sent
+
+    @pytest.mark.parametrize(
+        ("family", "version", "requested", "sent"),
+        [
+            ("Qwen4-35B-A3B", "1.8.0", "nvfp4", "nvfp4"),
+            ("Qwen4-35B-A3B", "1.7.8", "nvfp4", "int8"),
+            ("Qwen3.8-27B", "1.8.0", "nvfp4", "int8"),
+        ],
+    )
+    def test_nvfp4_kv_needs_qwen4_and_splash_1_8(
+        self, tmp_path, family, version, requested, sent
+    ):
+        target = SplashTarget(_binary(version), family, tmp_path / "draft")
+
+        assert target.kv_format_for(requested) == sent
+
+    @pytest.mark.parametrize(
+        ("version", "strict", "sent"),
+        [("1.7.8", True, True), ("1.7.7", True, False), ("1.7.8", False, False)],
+    )
+    def test_serve_command_strict_thinking(self, tmp_path, version, strict, sent):
+        engine = _engine(tmp_path, version=version, strict_thinking=strict)
+
+        assert ("--strict-thinking" in engine._serve_command(9000)) == sent
 
     def test_serve_command_leaves_unset_limits_to_splash(self, tmp_path):
         command = _engine(tmp_path)._serve_command(9000)
@@ -1352,23 +1630,121 @@ class TestStreaming:
                 row = live["generating"][0]
                 assert row["generated_tokens"] > 0
                 assert (row["prompt_tokens"], row["max_tokens"]) == (100, 128)
+                assert get_prefill_tracker().get("req-1") is None
                 checked["generating"] = True
 
         assert checked == {"prefill": True, "generating": True}
         assert engine.get_live_requests() == {"prefilling": [], "generating": []}
 
+        progress = {"total": 100, "cache": 0, "processed": 50, "time_ms": 1.0}
+        body = _sse({"choices": [], "prompt_progress": progress}, {"error": "boom"})
         engine._client = httpx.AsyncClient(
             base_url="http://splash",
-            transport=httpx.MockTransport(lambda r: httpx.Response(500, text="boom")),
+            transport=httpx.MockTransport(lambda r: httpx.Response(200, content=body)),
         )
         with pytest.raises(RuntimeError):
-            async for _ in engine.stream_chat([{"role": "user", "content": "hi"}]):
+            async for _ in engine.stream_chat(
+                [{"role": "user", "content": "hi"}], _request_id="req-2"
+            ):
                 pass
         assert engine.get_live_requests() == {"prefilling": [], "generating": []}
+        assert get_prefill_tracker().get("req-2") is None
 
-    async def test_plain_completions_are_rejected(self, tmp_path):
-        with pytest.raises(InvalidRequestError, match="chat requests only"):
-            await _engine(tmp_path).generate("Once upon a time")
+    @pytest.mark.parametrize(
+        "prefill_s, expected, min_last_ms",
+        [(0.0, [20, 100], 0), (0.05, [20, 60, 100], 3000)],
+    )
+    async def test_return_progress_streams_prompt_progress(
+        self, tmp_path, monkeypatch, prefill_s, expected, min_last_ms
+    ):
+        monkeypatch.setattr(srv, "_PROMPT_PROGRESS_POLL_S", 0.005)
+
+        class StreamingBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for processed, time_ms in ((60, 3000.0), (100, 3050.0)):
+                    progress = {
+                        "total": 100,
+                        "cache": 20,
+                        "processed": processed,
+                        "time_ms": time_ms,
+                    }
+                    yield f"data: {json.dumps({'choices': [], 'prompt_progress': progress})}\n\n".encode()
+                    await asyncio.sleep(prefill_s)
+                chunk = {"choices": [{"delta": {"content": "Hello"}}]}
+                yield f"data: {json.dumps(chunk)}\n\n".encode()
+                yield b"data: [DONE]\n\n"
+
+        engine = _engine_with_transport(
+            tmp_path, lambda request: httpx.Response(200, stream=StreamingBody())
+        )
+        messages = [{"role": "user", "content": "hi"}]
+        request = ChatCompletionRequest(
+            model="model", messages=messages, stream=True, return_progress=True
+        )
+        frames = []
+        async for chunk in srv.stream_chat_completion(
+            engine, messages, request, response_id="cc-1"
+        ):
+            body = chunk.removeprefix("data: ").strip()
+            if body != "[DONE]" and "prompt_progress" in body:
+                frames.append(json.loads(body)["prompt_progress"])
+
+        assert [f["processed"] for f in frames] == expected
+        assert {(f["total"], f["cache"]) for f in frames} == {(100, 20)}
+        assert frames[-1]["time_ms"] >= min_last_ms
+
+    async def test_text_completions_go_to_splash_completions(self, tmp_path):
+        seen = {}
+
+        def handler(request):
+            seen["path"] = request.url.path
+            seen["body"] = json.loads(request.content)
+            progress = {"total": 5, "cache": 4, "processed": 5, "time_ms": 1.0}
+            usage = {
+                "prompt_tokens": 5,
+                "completion_tokens": 2,
+                "prompt_tokens_details": {"cached_tokens": 4},
+            }
+            return httpx.Response(
+                200,
+                content=_sse(
+                    {"choices": [{"text": ""}], "prompt_progress": progress},
+                    {"choices": [{"text": " 4"}]},
+                    {"choices": [{"text": "2"}]},
+                    {"choices": [{"text": "", "finish_reason": "length"}]},
+                    {"choices": [], "usage": usage},
+                ),
+            )
+
+        engine = _engine(tmp_path, version="1.3.2")
+        engine._client = httpx.AsyncClient(
+            base_url="http://splash", transport=httpx.MockTransport(handler)
+        )
+        outputs = [
+            o
+            async for o in engine.stream_generate(
+                "12 + 30 =",
+                max_tokens=2,
+                stop=["\n"],
+                ignore_eos=True,
+                thinking_budget=512,
+            )
+        ]
+
+        assert [o.new_text for o in outputs] == [" 4", "2", ""]
+        final = outputs[-1]
+        assert (final.text, final.finish_reason) == (" 42", "length")
+        assert (final.prompt_tokens, final.completion_tokens, final.cached_tokens) == (
+            5,
+            2,
+            4,
+        )
+        assert seen["path"] == "/v1/completions"
+        body = seen["body"]
+        assert body["prompt"] == "12 + 30 =" and "messages" not in body
+        assert body["max_tokens"] == 2 and body["stop"] == ["\n"]
+        assert body["ignore_eos"] is True
+        assert "thinking_token_budget" not in body
 
 
 # -- process lifecycle -------------------------------------------------------------
@@ -1408,6 +1784,7 @@ FAKE_SERVER = textwrap.dedent("""\
 @pytest.fixture
 def lifecycle(tmp_path, monkeypatch, launchers):
     monkeypatch.setattr(splash_mod, "STARTUP_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(splash_mod, "WATCHDOG_POLL_SECONDS", 0.05)
     monkeypatch.setattr(
         SplashEngine,
         "_load_tokenizer",
@@ -1415,9 +1792,9 @@ def lifecycle(tmp_path, monkeypatch, launchers):
     )
     _write_model(tmp_path / "models" / "Qwen3.8-27B-4bit")
 
-    def install(body: str) -> SplashEngine:
+    def install(body: str, logs: bool = True) -> SplashEngine:
         launcher = launchers("splash", body=body)
-        engine = _engine(tmp_path)
+        engine = _engine(tmp_path, logs=logs)
         engine._target = SplashTarget(
             SplashBinary(launcher, "1.3.1", True), "Qwen3.8-27B", tmp_path / "draft"
         )
@@ -1459,6 +1836,18 @@ class TestLifecycle:
         assert not _group_alive(group)
         assert engine.get_stats()["running"] is False
 
+    async def test_start_reaches_splash_past_a_proxy(
+        self, tmp_path, lifecycle, monkeypatch
+    ):
+        monkeypatch.setattr(splash_mod, "STARTUP_TIMEOUT_SECONDS", 5)
+        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{splash_mod._free_port()}")
+        script = tmp_path / "server.py"
+        script.write_text(FAKE_SERVER)
+        engine = lifecycle(f'exec "{sys.executable}" "{script}" "$@"\n')
+
+        await engine.start()
+        await engine.stop()
+
     async def test_exit_during_start_reports_the_log(self, tmp_path, lifecycle):
         engine = lifecycle(
             'echo "Installing collected packages: numpy"\n'
@@ -1470,24 +1859,43 @@ class TestLifecycle:
         assert "Installing" not in str(error.value)
         assert engine._process is None
 
+    async def test_exit_during_start_without_a_log_dir_writes_no_log(
+        self, tmp_path, lifecycle
+    ):
+        engine = lifecycle("echo \"error: device check failed\" >&2\nexit 1\n", logs=False)
+
+        with pytest.raises(
+            RuntimeError, match=r"exited with code 1 .*\(logs are not saved to disk\)"
+        ):
+            await engine.start()
+        assert not (tmp_path / "logs").exists()
+        assert engine.get_stats()["log_path"] is None
+
     async def test_stop_waits_for_splash_and_kills_a_stuck_one(
         self, tmp_path, monkeypatch
     ):
-        monkeypatch.setattr(splash_mod, "STOP_TIMEOUT_SECONDS", 1)
+        monkeypatch.setattr(splash_mod, "STOP_TIMEOUT_SECONDS", 0.5)
+        ready = tmp_path / "ready"
         # A Splash stand-in that outlives SIGTERM; the watchdog shell does not.
         stuck = [
             sys.executable,
             "-c",
-            "import signal, time\n"
+            "import pathlib, signal, sys, time\n"
             "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "pathlib.Path(sys.argv[1]).touch()\n"
             "while True: time.sleep(0.1)",
+            str(ready),
         ]
         engine = _engine(tmp_path)
         engine._process = subprocess.Popen(
             splash_mod._watchdog_command(stuck), start_new_session=True
         )
         group = engine._process.pid
-        await asyncio.sleep(0.5)
+        for _ in range(500):
+            if ready.exists():
+                break
+            await asyncio.sleep(0.02)
+        assert ready.exists()
 
         await engine.stop()
 
@@ -1562,6 +1970,7 @@ class TestLifecycle:
 def global_settings(tmp_path, monkeypatch):
     settings = GlobalSettings(base_path=tmp_path / "omlx")
     monkeypatch.setattr("omlx.engine_pool.get_global_settings", lambda: settings)
+    monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: settings)
     return settings
 
 
@@ -1670,6 +2079,40 @@ class TestEnginePool:
         with pytest.raises(ModelLoadingError, match="DFlash2 draft"):
             await pool.get_engine(entry.model_id)
 
+    def test_nvfp4_kv_stays_int8_for_a_model_splash_did_not_train_with(
+        self, tmp_path, launchers, global_settings
+    ):
+        launchers("splash", version="1.8.0")
+        pool, entry = _pool(tmp_path)
+        global_settings.integrations.splash_kv_format = "nvfp4"
+
+        engine = pool._external_engine_for(
+            entry, ModelSettings(external_engine="splash"), "vlm"
+        )
+
+        command = engine._serve_command(9000)
+        assert command[command.index("--kv-format") + 1] == "int8"
+
+    def test_lora_adapter_reaches_splash(self, tmp_path, launchers, global_settings):
+        launchers("splash", version="1.8.1")
+        pool, entry = _pool(tmp_path)
+        settings = ModelSettings(external_engine="splash", lora_adapter="/a")
+
+        engine = pool._external_engine_for(entry, settings, "vlm")
+
+        command = engine._serve_command(9000)
+        assert command[command.index("--lora") + 1] == "/a"
+
+    def test_lora_adapter_needs_a_splash_that_applies_it(
+        self, tmp_path, launchers, global_settings
+    ):
+        launchers("splash", version="1.8.0")
+        pool, entry = _pool(tmp_path)
+        settings = ModelSettings(external_engine="splash", lora_adapter="/a")
+
+        with pytest.raises(ValueError, match="Splash 1.8.1 or later"):
+            pool._external_engine_for(entry, settings, "vlm")
+
     def test_options_follow_omlx_settings(self, tmp_path, launchers, global_settings):
         launchers("splash")
         pool, entry = _pool(tmp_path)
@@ -1698,11 +2141,13 @@ class TestEnginePool:
 
         global_settings.integrations.splash_max_memory_gb = 24
         global_settings.integrations.splash_ssd_cache_gb = 0
+        global_settings.integrations.splash_sparse_kv_memory_gb = 1.5
         global_settings.sampling.max_context_window_policy = 131072
         engine = pool._external_engine_for(
             entry, ModelSettings(external_engine="splash"), "vlm"
         )
         assert engine._options.max_memory_bytes == 24 * GIB
+        assert engine._options.sparse_kv_memory_bytes == int(1.5 * GIB)
         assert engine._options.cache_disk_bytes == 0
         # No explicit limit: Splash fits the context to its budget.
         assert engine._options.max_context is None
@@ -1777,6 +2222,36 @@ class TestEnginePool:
         assert engine._options.max_memory_bytes == 4 * GIB
         assert engine._options.max_context is None
 
+    def test_context_past_the_native_window_needs_room_and_yarn(
+        self, tmp_path, launchers, global_settings, caplog
+    ):
+        launchers("splash", version="1.4.0")
+        pool, entry = _pool(tmp_path)
+        pool._get_final_ceiling = lambda: 0
+        settings = ModelSettings(external_engine="splash", max_context_window=2 * 10**6)
+        engine = pool._external_engine_for(entry, settings, "vlm")
+        draft = engine._target.draft_path
+
+        def estimate(context):
+            return splash_memory_estimate(entry.model_path, draft, context, "int8")
+
+        assert engine._options.max_context == 1010000
+        assert engine._options.max_memory_bytes == estimate(1010000)
+        assert "YaRN is on" in caplog.text
+
+        # No room for the longer window: the budget of the native one.
+        caplog.clear()
+        pool._get_final_ceiling = lambda: estimate(1010000) - 1
+        engine = pool._external_engine_for(entry, settings, "vlm")
+        assert engine._options.max_context is None
+        assert engine._options.max_memory_bytes == estimate(262144)
+        assert "YaRN is on" not in caplog.text
+
+        launchers("splash", version="1.3.2")
+        engine = pool._external_engine_for(entry, settings, "vlm")
+        assert engine._options.max_context == 262144
+        assert SplashTarget(_binary("1.7.1"), "Flint", draft).max_context == 262144
+
     async def test_load_counts_the_planned_budget_and_unload_skips_mlx_barrier(
         self, tmp_path, launchers, global_settings
     ):
@@ -1807,6 +2282,43 @@ class TestEnginePool:
         mx.get_active_memory.assert_not_called()
         assert entry.engine is None
         assert pool._current_model_memory == 0
+
+    async def test_load_restarts_splash_when_its_plan_spills_the_context(
+        self, tmp_path, launchers, global_settings
+    ):
+        launchers("splash")
+        pool, entry = _pool(tmp_path)
+        manager = MagicMock()
+        manager.get_settings.return_value = ModelSettings(external_engine="splash")
+        pool._settings_manager = manager
+        budgets = []
+
+        async def fake_start(self):
+            self._tokenizer = MagicMock()
+            budgets.append(self._options.max_memory_bytes)
+            resident = 212977 if len(budgets) == 1 else 262144
+            self._status = {
+                "memory_plan": {
+                    "budget": {
+                        "hard_budget_bytes": self._options.max_memory_bytes,
+                        "kv_page_tokens": 32,
+                        "kv_extent_pages": 256,
+                        "kv_extent_bytes": 108527616,
+                        "kv_capacity_pages": (resident + 15) // 32,
+                        "context_bounds": {"window": 262144, "resident": resident},
+                    }
+                }
+            }
+
+        with (
+            patch.object(SplashEngine, "start", fake_start),
+            patch.object(SplashEngine, "stop", AsyncMock()) as stop,
+        ):
+            await pool._load_engine(entry.model_id)
+
+        stop.assert_awaited_once()
+        assert budgets[1:] == [budgets[0] + 7 * (108527616 + 8192 * 89)]
+        assert pool._current_model_memory == budgets[1]
 
     def test_runtime_signature_reloads_on_engine_change_only(self, tmp_path):
         pool, entry = _pool(tmp_path)
@@ -1911,6 +2423,9 @@ class TestAdminAPI:
             splash_ssd_cache_gb=0,
             splash_ane_prefill=False,
             splash_activations="auto",
+            splash_max_concurrent_requests=6,
+            splash_sparse_kv_memory_gb=4,
+            splash_strict_thinking=True,
         )
 
         assert "integrations" in result["runtime_applied"]
@@ -1921,11 +2436,16 @@ class TestAdminAPI:
         )
         assert (restored.splash_ssd_cache_gb, restored.splash_ane_prefill) == (0, False)
         assert restored.splash_activations == "auto"
+        assert restored.splash_max_concurrent_requests == 6
+        assert restored.splash_sparse_kv_memory_gb == 4
+        assert restored.splash_strict_thinking is True
         for fields in (
             {"splash_kv_format": "fp8"},
             {"splash_activations": "fp8"},
             {"splash_max_memory_gb": 0},
             {"splash_ssd_cache_gb": -1},
+            {"splash_max_concurrent_requests": 9},
+            {"splash_sparse_kv_memory_gb": 0},
         ):
             with pytest.raises(HTTPException):
                 await _post_global(settings, **fields)
@@ -1988,14 +2508,23 @@ class TestAdminAPI:
                 "compatible": True,
                 "reason": "",
                 "draft_repo": None,
-            }
+            },
+            {
+                "id": "transformers",
+                "label": "Transformers",
+                "compatible": False,
+                "reason": "The Transformers engine loads Hugging Face weights, and "
+                "this checkpoint is quantized for MLX",
+                "note": "",
+                "draft_repo": None,
+            },
         ]
         assert rows["Qwen3.8-27B-DFlash2"] == []
 
         # Without its draft the model names the repo that provides it.
         del pool._entries["Qwen3.8-27B-DFlash2"]
         info = pool.get_status()["models"][0]
-        (row,) = admin_routes._external_engines_for_model(pool, info, None)
+        row, _ = admin_routes._external_engines_for_model(pool, info, None)
         assert not row["compatible"]
         assert row["draft_repo"] == "incoai/Qwen3.8-27B-DFlash2"
 
@@ -2005,7 +2534,7 @@ class TestAdminAPI:
         del config["quantization"]
         (bf16 / "config.json").write_text(json.dumps(config))
         entry.model_path = str(bf16)
-        (row,) = admin_routes._external_engines_for_model(pool, info, None)
+        row, _ = admin_routes._external_engines_for_model(pool, info, None)
         assert row["draft_repo"] is None
 
     @pytest.mark.parametrize("engine, expected", [("splash", False), (None, True)])
@@ -2211,9 +2740,10 @@ class TestMemoryEstimate:
         assert int8 - fixed == 33_280 * 262144
         bf16 = splash_memory_estimate(model, draft, 65536, "bf16")
         assert bf16 - fixed == 65_536 * 65536
-        # Splash caps context at 256K, and no limit means the whole window.
+        nvfp4 = splash_memory_estimate(model, draft, 65536, "nvfp4")
+        assert nvfp4 - fixed == 65_536 * 18_432
+        # No limit means the whole native window.
         assert splash_memory_estimate(model, draft, None, "int8") == int8
-        assert splash_memory_estimate(model, draft, 10**6, "int8") == int8
 
     def test_counts_a_vision_tower_in_a_subdirectory(self, tmp_path):
         model = _write_model(tmp_path / "m")
@@ -2223,6 +2753,93 @@ class TestMemoryEstimate:
         _add_optiq_vision(model)
 
         assert splash_memory_estimate(model, draft, 1024, "int8") == before + 512
+
+    def test_flash_next_gguf_counts_ple_table_as_row_cache(
+        self, tmp_path, monkeypatch, write_gguf
+    ):
+        vocab = ["a", "b", "c"]
+        metadata = {
+            "general.architecture": "qwen4exp",
+            "qwen4exp.block_count": 48,
+            "qwen4exp.context_length": 262144,
+            "qwen4exp.embedding_length": 2560,
+            "qwen4exp.attention.head_count": 24,
+            "qwen4exp.attention.head_count_kv": 2,
+            "qwen4exp.attention.key_length": 256,
+            "qwen4exp.expert_used_count": 10,
+            "tokenizer.ggml.tokens": vocab,
+        }
+        source = tmp_path / "models" / "Flash-Next"
+        write_gguf(source / "Flash-Next-00001-of-00002.gguf", metadata)
+        write_gguf(
+            source / "Flash-Next-00002-of-00002.gguf",
+            {},
+            tensors=[
+                ("output_norm.weight", (8,)),
+                ("per_layer_token_embd.weight", (1024, 64)),
+            ],
+        )
+        models = discover_models(tmp_path / "models", tmp_path / "gguf")
+        folder = Path(models["Flash-Next"].model_path)
+        monkeypatch.setitem(
+            splash_mod.SPLASH_FAMILIES["Qwen3.8-Flash-Next"], "vocab_size", len(vocab)
+        )
+        monkeypatch.setattr(splash_mod, "PLE_ROW_CACHE_BYTES", 64 * 1024)
+        draft = _write_draft(tmp_path / "draft", FLASH_NEXT_TEXT)
+
+        full = splash_memory_estimate(folder, draft, 1024, "int8", "1.6.0")
+        streamed = 64 * 1024 - 1024 * 64 * 4
+        assert (
+            splash_memory_estimate(folder, draft, 1024, "int8", "1.6.1")
+            == full + streamed
+        )
+
+        engine = SplashEngine(
+            model_name=str(folder),
+            model_id="Flash-Next",
+            target=SplashTarget(_binary("1.6.1"), "Qwen3.8-Flash-Next", draft),
+            hub_dir=tmp_path / "hub",
+            log_dir=tmp_path / "logs",
+            options=SplashOptions(),
+        )
+        engine._process = MagicMock(pid=4200, **{"poll.return_value": None})
+        monkeypatch.setattr(splash_mod, "list_process_group_pids", lambda pgid: [4200])
+        monkeypatch.setattr(splash_mod, "get_phys_footprint", lambda pid: 0)
+        parts = sum(path.stat().st_size for path in source.iterdir())
+        assert engine.process_memory_bytes() == parts + streamed
+
+    def test_qwen4_mlx_counts_ple_table_as_row_cache(self, tmp_path, monkeypatch):
+        family = splash_mod.SPLASH_FAMILIES["Qwen4-35B-A3B"]
+        text = {**family, "model_type": "qwen4_moe_text"}
+        model = _write_model(tmp_path / "Qwen4", text)
+        table = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
+        save_file(
+            {f"{table}.shards.0.weight": np.zeros((256, 64), dtype=np.uint32)},
+            str(model / "model.safetensors"),
+        )
+        monkeypatch.setattr(splash_mod, "PLE_ROW_CACHE_BYTES", 1024)
+        draft = _write_draft(tmp_path / "draft", text)
+
+        full = splash_memory_estimate(model, draft, 1024, "int8", "1.6.0")
+        streamed = 1024 - 256 * 64 * 4
+        assert (
+            splash_memory_estimate(model, draft, 1024, "int8", "1.7.6")
+            == full + streamed
+        )
+
+        engine = SplashEngine(
+            model_name=str(model),
+            model_id="Qwen4",
+            target=SplashTarget(_binary("1.7.6"), "Qwen4-35B-A3B", draft),
+            hub_dir=tmp_path / "hub",
+            log_dir=tmp_path / "logs",
+            options=SplashOptions(),
+        )
+        engine._process = MagicMock(pid=4200, **{"poll.return_value": None})
+        monkeypatch.setattr(splash_mod, "list_process_group_pids", lambda pgid: [4200])
+        monkeypatch.setattr(splash_mod, "get_phys_footprint", lambda pid: 0)
+        weights = (model / "model.safetensors").stat().st_size
+        assert engine.process_memory_bytes() == weights + streamed
 
 
 class TestProcessMemory:
@@ -2244,8 +2861,10 @@ class TestProcessMemory:
         monkeypatch.setattr(splash_mod, "get_phys_footprint", lambda pid: 100)
 
         # Before the first status snapshot, the weights on disk stand in.
-        weights = sum(f.stat().st_size for f in model.iterdir())
-        assert engine.process_memory_bytes() == weights
+        assert (
+            engine.process_memory_bytes()
+            == (model / "model.safetensors").stat().st_size
+        )
 
         engine._status = {
             "memory_actual": {"current_bytes": 5 * GIB, "peak_bytes": 6 * GIB},

@@ -616,6 +616,58 @@ def test_preflight_rejection_path_invokes_release_helper():
     assert req.request_id not in scheduler.requests
 
 
+def test_guard_pauses_a_request_before_restoring_its_prefix_next_to_another(tmp_path):
+    paged = PagedCacheManager(
+        block_size=4, max_blocks=100, model_name="test-model", initial_blocks=100
+    )
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path / "unused",
+        max_size_bytes=100 * 1024**2,
+        hot_cache_max_bytes=10 * 1024**2,
+        hot_cache_only=True,
+    )
+    cache = BlockAwarePrefixCache(
+        model=SimpleNamespace(layers=[object()]),
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+    )
+    scheduler = _make_scheduler()
+    scheduler.model.restore_cache = None
+    scheduler.block_aware_cache = cache
+    scheduler.paged_cache_manager = paged
+    scheduler.batch_generator = MagicMock()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_hard_limit_bytes = 1
+    keys = mx.ones((1, 1, 8, 1))
+    kv = [{"state": (keys, keys), "meta_state": (8,), "class_name": "KVCache"}]
+    req = _make_request(16)
+    scheduler.requests[req.request_id] = req
+    scheduler.waiting.append(req)
+    scheduler.running["first"] = _make_request(1)
+
+    try:
+        stored = cache.store_cache("stored", list(range(8)), kv)
+        prefix_hashes = {paged.blocks[i].block_hash for i in stored.block_ids}
+        cache.clear_request_entry("stored")
+        paged.release_for_eviction(stored.block_ids)
+        with (
+            patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+            patch("omlx.scheduler.get_phys_footprint", return_value=0),
+            patch.object(scheduler, "_ensure_batch_generator", return_value=None),
+        ):
+            scheduler._schedule_waiting()
+            assert list(scheduler.waiting) == [req]
+            assert req.cached_tokens == 0
+            assert scheduler.get_active_hot_cache_block_hashes() == prefix_hashes
+
+            scheduler._memory_hard_limit_bytes = 10**18
+            scheduler._prepare_prefix_cache_for_request(req, admitted=1)
+
+        assert req.cached_tokens == 8
+    finally:
+        ssd.close()
+
+
 def test_vlm_preflight_rejects_oversize_request():
     scheduler = _make_vlm_scheduler()
     scheduler._prefill_memory_guard = True
@@ -1076,6 +1128,32 @@ def test_deepseek_v4_200k_native_admission_avoids_81_gib_dense_charge(
     assert current + old_peak > limit
 
 
+def test_prefill_scratch_prices_first_chunk_and_limits_adaptive_size():
+    cached = 32768
+    scheduler = _make_scheduler()
+    scheduler._prefill_min_chunk_tokens = 32
+    scheduler.model = SimpleNamespace(config=_ModelConfig(), layers=[])
+    scheduler._set_model_info_for_monitor()
+    scheduler._prefill_transient_tracker = None
+    baseline = scheduler._predicted_chunk_transient(512, cached)
+    reserve = 225 * 1024**2
+    scheduler.model._language_model = SimpleNamespace(
+        _omlx_prefill_scratch_bytes=reserve, _omlx_prefill_scratch_min_tokens=512
+    )
+    scheduler._set_model_info_for_monitor()
+
+    assert scheduler._predicted_chunk_transient(512, cached) == pytest.approx(
+        baseline + reserve * Scheduler._PREFILL_TRANSIENT_SAFETY
+    )
+    headroom = baseline + reserve / 2
+    fitting = scheduler._largest_fitting_prefill_chunk(
+        4096, 32, headroom, cached, gathered_core=False
+    )
+    assert fitting == 480
+    assert scheduler._predicted_chunk_transient(fitting, cached) <= headroom
+    assert scheduler._predicted_chunk_transient(fitting + 32, cached) > headroom
+
+
 def test_preflight_charges_observed_max_transient():
     """A session's observed max chunk transient converts a would-be
     mid-prefill abort into an upfront 400."""
@@ -1383,3 +1461,26 @@ def test_post_prefill_guard_uses_stable_physical_cap(
     else:
         check()
     assert scheduler._reclaim_prefill_headroom.call_count == reclaims
+
+
+def test_hot_cache_credit_is_not_reduced_by_the_new_prefill_kv():
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_abort_limit_bytes = 10**18
+    scheduler._prefill_abort_margin = 1.0
+    scheduler._prefill_headroom_safety = 1.0
+    with (
+        patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+        patch("omlx.scheduler.get_phys_footprint", return_value=0),
+    ):
+        est = scheduler._admission_estimate(
+            num_prompt_tokens=32768, cached_tokens=0, current=0
+        )
+        held = est.kv_exact
+        scheduler._memory_hot_cache_reserved_bytes = held
+        scheduler.config.hot_cache_budget = SimpleNamespace(
+            total_bytes=held, releasable_bytes=lambda protected: held
+        )
+        scheduler._memory_hard_limit_bytes = est.estimated - held
+        scheduler._memory_hard_watermark_bytes = est.estimated - held
+        scheduler.preflight_or_raise(num_prompt_tokens=32768)

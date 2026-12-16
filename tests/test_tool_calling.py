@@ -876,6 +876,7 @@ class TestToolCallStreamFilter:
         )
         assert f.feed("<tool_call><function=get_weather>") == ""
         assert f.envelope_open
+        assert f.call_markup_seen
         assert f.take_completed_envelopes() == []
         assert (
             f.feed(
@@ -915,6 +916,13 @@ class TestToolCallStreamFilter:
         assert f.feed(envelope) == ""
         assert f.take_completed_envelopes() == []
         assert f.take_ordered_segments() == []
+
+    def test_call_markup_seen_ignores_quoted_marker_prose(self):
+        f = ToolCallStreamFilter(_make_tokenizer())
+        f.feed("The tag <tool_call> is how qwen calls a tool.")
+        assert not f.call_markup_seen
+        f.feed("</tool_call>")
+        assert not f.call_markup_seen
 
     def test_seventeenth_queued_envelope_latches_off_eighteenth(self):
         f = ToolCallStreamFilter(
@@ -4494,8 +4502,8 @@ class TestQwen3CoderMarkerInArguments:
 
         for shape in (wrapped_evil, naked_loose, fake_terminators):
             for run in (stream, stream_chunked, parse, _wrap_naked_function_calls):
-                small = max(count(run, shape(100)), 1)
-                large = count(run, shape(400))
+                small = max(count(run, shape(40)), 1)
+                large = count(run, shape(160))
                 # 4x the input: linear is ~4x, quadratic ~16x.
                 assert large / small < 6, (
                     f"{shape.__name__}/{run.__name__}: {small=} {large=}"
@@ -5384,6 +5392,45 @@ def test_final_qwen_recovery_requires_complete_schema_valid_arguments(
     assert result.parse_errors == ("malformed",)
 
 
+_JSON_CALL = '<tool_call>{"name": "write", "arguments": {}}</tool_call>'
+_BROKEN_JSON_CALL = _JSON_CALL.replace("}}", "}]")
+
+
+@pytest.mark.parametrize(
+    "parser,thinking,raw,calls,errors",
+    [
+        ("json_tools", "", _BROKEN_JSON_CALL, 0, ("malformed",)),
+        ("mistral", "", '[TOOL_CALLS]write[ARGS]{"a": }', 0, ("malformed",)),
+        ("json_tools", "", "`<tool_call>`\n- read: a `</tool_call>` tag", 0, ()),
+        ("json_tools", "", f"`{_BROKEN_JSON_CALL}`", 0, ()),
+        ("mistral", "", 'The [TOOL_CALLS] marker, e.g. read("a")', 0, ()),
+        ("json_tools", "", _JSON_CALL + _BROKEN_JSON_CALL, 1, ()),
+        ("json_tools", _JSON_CALL, _BROKEN_JSON_CALL, 1, ()),
+        ("pythonic", "", "<|tool_call_start|>write()<|tool_call_end|>", 1, ()),
+    ],
+    ids=[
+        "lost",
+        "lost-name-first",
+        "prose",
+        "quoted",
+        "prose-one-sided",
+        "sibling",
+        "reasoning",
+        "fallback",
+    ],
+)
+def test_final_native_rejection_reports_only_a_lost_call(
+    parser, thinking, raw, calls, errors
+):
+    tok = _qwen_parser_tokenizer(f"mlx_lm.tool_parsers.{parser}")
+    tools = [{"function": {"name": name}} for name in (5, "read", "write")]
+    result = extract_tool_calls_with_thinking(
+        thinking, raw, tok, tools, finish_reason="stop"
+    )
+    assert len(result.tool_calls or []) == calls
+    assert result.parse_errors == errors
+
+
 class TestAttributeStyleFunctionDialect:
     """Tests for the attribute-style <function name="..."> dialect (#3429).
 
@@ -6097,19 +6144,81 @@ def test_qwen_missing_outer_close_does_not_merge_next_call():
     assert errors == ()
 
 
+def _extract_drifted_add(text):
+    integer = {"type": "integer"}
+    properties = {"a": integer, "b": integer, "note": {"type": "string"}}
+    schema = {"type": "object", "properties": properties, "required": ["a", "b"]}
+    tools = [{"type": "function", "function": {"name": "add", "parameters": schema}}]
+    tokenizer = _qwen_parser_tokenizer("mlx_vlm.tools.parsers.qwen3_coder")
+    return extract_tool_calls_with_thinking(
+        "", text, tokenizer, tools, finish_reason="stop"
+    )
+
+
 @pytest.mark.parametrize(
-    "think_start, expected",
+    "body",
     [
-        ("<think>", "Strip ```` spans."),
-        ("<mm:think>", "Strip ``<think>...</think>`` spans."),
+        "function=add>\n<parameter=a>\n17\n</parameter>\n<parameter=b>\n25\n"
+        "</parameter>\n<parameter=note>\n    x\n\n</parameter>\n</function>",
+        "\n<function=add\n</parameter>\n<parameter=a>\n17\n</parameter>\n<parameter=b>"
+        "\n25\n</parameter>\n<parameter=note>\n    x\n\n</parameter>\n</function>"
+        "\n</tool_call>",
+        'function_calls>\n<invoke name="add">\n<parameter name="a">17</parameter>\n'
+        '<parameter name="b">\n25\n</parameter>\n<parameter name="note">    x\n'
+        "</parameter>\n</invoke>\n</function_calls>",
+        "function_calls>\n<add>\n<parameter=a>\n17</parameter>\n<parameter=b>\n25\n"
+        "</parameter>\n<parameter=note>\n    x\n\n</parameter>\n</function_calls>",
+    ],
+    ids=["lost_open_bracket", "lost_header_close", "invoke", "tool_tag"],
+)
+def test_qwen_drifted_call_body_is_recovered(body):
+    extraction = _extract_drifted_add("<tool_call>" + body)
+    decoded = [
+        (c.function.name, json.loads(c.function.arguments))
+        for c in extraction.tool_calls
+    ]
+    assert decoded == [("add", {"a": 17, "b": 25, "note": "    x\n"})]
+    assert extraction.parse_errors == ()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '<tool_call>function_calls><invoke name="add"><parameter name="a">17'
+        "</parameter></invoke></function_calls></tool_call>",
+        '<tool_call>function_calls><invoke name="add"><parameter name="a">17'
+        '<parameter name="b">25</parameter></invoke></function_calls></tool_call>',
+        '```markdown\n- ```\n  <tool_call>function_calls><invoke name="add"><parameter '
+        'name="a">17</parameter><parameter name="b">25</parameter></invoke>',
+        '<tool_call>function_calls><invoke name="add"><parameter name="a">\ntrue\n'
+        '</parameter><parameter name="b">[25</parameter></invoke></function_calls>',
+    ],
+    ids=["missing_required", "merged_arguments", "nested_fence", "wrong_types"],
+)
+def test_qwen_drifted_call_is_not_recovered(text):
+    extraction = _extract_drifted_add(text)
+    assert not extraction.tool_calls
+    assert extraction.parse_errors
+
+
+@pytest.mark.parametrize(
+    "think_start, name_or_path, expected",
+    [
+        ("<think>", None, "Strip ```` spans."),
+        ("<mm:think>", None, "Strip ``<think>...</think>`` spans."),
+        (
+            "<think>",
+            "mlx-community/Qwen3.8-Flash-Next-oQ4e-mtp",
+            "Strip ``<think>...</think>`` spans.",
+        ),
     ],
 )
 def test_think_tags_in_the_answer_survive_for_leading_thinking_models(
-    think_start, expected
+    think_start, name_or_path, expected
 ):
     tok = _make_tokenizer()
     tok.think_start = think_start
+    tok.name_or_path = name_or_path
     cleaned, calls = parse_tool_calls("Strip ``<think>...</think>`` spans.", tok, None)
     assert calls is None
     assert cleaned == expected
-

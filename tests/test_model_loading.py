@@ -1,15 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for omlx.utils.model_loading.maybe_load_custom_quantization."""
 
+import hashlib
 import json
 import logging
 import sys
 import types
 from unittest.mock import MagicMock
 
+import mlx.core as mx
+import mlx.nn as nn
 import mlx_lm.utils as mlx_lm_utils
+import mlx_vlm.utils as mlx_vlm_utils
 import pytest
+from jinja2.exceptions import SecurityError
+from mlx.utils import tree_flatten
+from mlx_vlm.models.base import install_auto_processor_patch
+from mlx_vlm.models.phi3_v.processing_phi3_v import Phi3VProcessor
+from mlx_vlm.prompt_utils import get_message_json
+from tokenizers import Tokenizer, models
+from transformers import AutoProcessor, AutoTokenizer
 
+from omlx.models.vlm import VLMModelAdapter
+from omlx.patches.trusted_remote_code import TRUSTED_REMOTE_CODE
 from omlx.utils import model_loading
 from omlx.utils.model_loading import (
     dflash_draft_for,
@@ -63,6 +76,41 @@ class TestRemoteCodePreflight:
                 trust_remote_code=False,
             )
 
+    @pytest.mark.parametrize(
+        "trusted, error", [(False, ValueError), (True, AttributeError)]
+    )
+    def test_vlm_load_runs_the_model_file_only_when_trusted(
+        self, tmp_path, trusted, error
+    ):
+        (tmp_path / "config.json").write_text(
+            '{"model_type": "custom_vlm", "model_file": "arch.py", "vision_config": {}}'
+        )
+        (tmp_path / "arch.py").write_text(
+            "import pathlib\npathlib.Path(__file__).with_name('ran').touch()\n"
+        )
+        mx.save_safetensors(str(tmp_path / "model.safetensors"), {"w": mx.zeros(1)})
+        with pytest.raises(error):
+            mlx_vlm_utils.load_model(tmp_path, trust_remote_code=trusted)
+        assert (tmp_path / "ran").exists() is trusted
+
+    def test_vlm_chat_template_cannot_run_code(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            Phi3VProcessor, "apply_chat_template", Phi3VProcessor.apply_chat_template
+        )
+        maybe_apply_pre_load_patches(
+            _write_config(tmp_path, '{"model_type": "phi3_v"}'), for_vlm=True
+        )
+        processor = object.__new__(Phi3VProcessor)
+        messages = [{"role": "user", "content": "hi"}]
+        escape = "{{ cycler.__init__.__globals__.os.popen('touch %s') }}"
+        with pytest.raises(SecurityError):
+            processor.apply_chat_template(
+                messages, chat_template=escape % (tmp_path / "ran")
+            )
+        assert not (tmp_path / "ran").exists()
+        content = "{{ messages[0].content }}"
+        assert processor.apply_chat_template(messages, chat_template=content) == "hi"
+
     def test_tokenizer_trust_failure_happens_before_mlx_lm_load(
         self, tmp_path, monkeypatch
     ):
@@ -98,6 +146,37 @@ class TestRemoteCodePreflight:
         model_load.assert_not_called()
         tokenizer_load.assert_called_once()
         assert tokenizer_load.call_args.args[1]["trust_remote_code"] is False
+
+    def test_pinned_tokenizer_code_loads_without_trust(self, tmp_path, monkeypatch):
+        code = (
+            b"from transformers import PreTrainedTokenizerFast\n"
+            b"class T(PreTrainedTokenizerFast): ...\n"
+        )
+        (tmp_path / "tokenization_x.py").write_bytes(code)
+        (tmp_path / "helper.py").write_bytes(b"import os\n" + code)
+        Tokenizer(models.WordLevel({"a": 0}, unk_token="a")).save(
+            str(tmp_path / "tokenizer.json")
+        )
+        config = tmp_path / "tokenizer_config.json"
+        tokenizer_config = (
+            '{"tokenizer_class": "T", "auto_map": {"AutoTokenizer": [null, "%s"]}}'
+        )
+        config.write_text(tokenizer_config % "tokenization_x.T")
+        monkeypatch.setitem(TRUSTED_REMOTE_CODE, hashlib.sha256(code).hexdigest(), "")
+        tokenizer = AutoTokenizer.from_pretrained(tmp_path, trust_remote_code=False)
+        assert type(tokenizer).__name__ == "T"
+        from_pretrained = vars(AutoProcessor)["from_pretrained"]
+        install_auto_processor_patch("unused", object)
+        try:
+            processor = AutoProcessor.from_pretrained(tmp_path, trust_remote_code=False)
+        finally:
+            AutoProcessor.from_pretrained = from_pretrained
+        assert type(processor).__name__ == "T"
+
+        for ref in ("org/repo--tokenization_x.T", "helper.T"):
+            config.write_text(tokenizer_config % ref)
+            with pytest.raises(ValueError, match="oMLX has not pinned"):
+                AutoTokenizer.from_pretrained(tmp_path, trust_remote_code=False)
 
     def test_safe_metadata_does_not_load_the_tokenizer_twice(
         self, tmp_path, monkeypatch
@@ -619,9 +698,12 @@ class TestVlmMtpPreLoadDispatch:
         stub = sys.modules["omlx.patches.mlx_lm_mtp"]
         stub.set_mtp_depth.assert_called_once_with(expected)
 
-    @pytest.mark.parametrize(("depth", "expected"), [(None, 5), (3, 3)])
-    def test_deepseek_v41_default_depth_is_the_dspark_block(
-        self, tmp_path, monkeypatch, depth, expected
+    @pytest.mark.parametrize(
+        ("model_type", "depth", "expected"),
+        [("deepseek_v41", None, 5), ("deepseek_v41", 3, 3), ("ernie5_5_moe", None, 5)],
+    )
+    def test_dspark_default_depth_is_the_dspark_block(
+        self, tmp_path, monkeypatch, model_type, depth, expected
     ):
         self._stub_patches(monkeypatch)
         monkeypatch.setitem(
@@ -630,7 +712,7 @@ class TestVlmMtpPreLoadDispatch:
         text = {"num_nextn_predict_layers": 3, "dspark_block_size": 5}
         path = _write_config(
             tmp_path,
-            json.dumps({"model_type": "deepseek_v41", "vision_config": {}, "text_config": text}),
+            json.dumps({"model_type": model_type, "vision_config": {}, "text_config": text}),
         )
         _write_mtp_index(tmp_path, has_mtp=True)
         settings = types.SimpleNamespace(mtp_enabled=True, mtp_adaptive_max_depth=depth)
@@ -1283,6 +1365,57 @@ class TestMaterializeLazyState:
         t1.join()
 
         assert not errors, f"cross-thread eval failed: {errors}"
+
+
+def test_minicpm5_moe_quantized_checkpoint_and_cached_decode(tmp_path):
+    config = {
+        "model_type": "minicpm5_moe",
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "moe_intermediate_size": 128,
+        "vocab_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "n_routed_experts": 4,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 2,
+        "first_k_dense_replace": 1,
+        "routed_scaling_factor": 3.66,
+        "use_gated_attention": True,
+        "quantization": {"bits": 4, "group_size": 128, "mode": "affine"},
+    }
+    _write_config(tmp_path, json.dumps(config))
+    maybe_apply_pre_load_patches(str(tmp_path), for_vlm=True)
+    module, model_type = mlx_vlm_utils.get_model_and_args(config)
+    assert model_type == "minicpm5_moe"
+    model = module.Model(module.ModelConfig.from_dict(config))
+    nn.quantize(model, **config["quantization"])
+    weights = {}
+    for name, value in tree_flatten(model.parameters()):
+        name = name.removeprefix("language_model.")
+        if ".switch_mlp." in name:
+            prefix, projection = name.split(".switch_mlp.")
+            for expert, tensor in enumerate(value):
+                weights[f"{prefix}.experts.{expert}.{projection}"] = tensor
+        else:
+            weights[name] = value
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    loaded = mlx_vlm_utils.load_model(tmp_path, lazy=False, strict=True)
+    tokens = mx.array([[1, 2, 3, 4]])
+    expected = model(tokens).logits
+    adapter = VLMModelAdapter(loaded)
+    assert mx.array_equal(adapter(tokens), expected).item()
+    cache = adapter.make_cache()
+    adapter(tokens[:, :3], cache=cache)
+    actual = adapter(tokens[:, 3:], cache=cache)
+    assert mx.allclose(actual, expected[:, 3:], atol=1e-5).item()
+    assert [entry.offset for entry in cache] == [4, 4]
+    assert get_message_json("minicpm5_moe", "Say hello.") == {
+        "role": "user",
+        "content": "Say hello.",
+    }
 
 
 class TestMoondreamCompatibility:

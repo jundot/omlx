@@ -65,6 +65,9 @@ MODEL_SPECIFIC_PROFILE_FIELDS = (
     "qwen35_ane_prefill_cpu_gdn_fraction",
     "qwen35_ane_prefill_cpu_threads",
     "qwen35_ane_prefill_cpu_shared_resource",
+    "qwen35_ane_prefill_causal_pipeline",
+    "qwen35_ane_prefill_attn_mlp_fraction",
+    "qwen35_ane_prefill_attn_q_gate",
     "a8_prefill_enabled",
     "a8_prefill_min_tokens",
     "moe_expert_offload_enabled",
@@ -89,6 +92,8 @@ MODEL_SPECIFIC_PROFILE_FIELDS = (
     "specprefill_threshold",
     "index_cache_freq",
     "lora_adapter",
+    "loopcd_enabled",
+    "loopcd_skip_thinking",
 )
 
 # Excluded — never stored in a profile or template.
@@ -116,8 +121,6 @@ EXCLUDED_FROM_PROFILES = frozenset(
         # Only meaningful for checkpoints that carry bfloat16 leaves; the
         # dashboard gates it per model, so a profile must not carry it over.
         "activation_fp16_enabled",
-        # Gain and memory cost depend on the checkpoint's GDN recipe.
-        "qwen4_gdn_decode_wide_proj",
         # Which engine serves the model depends on what this Mac has installed.
         "external_engine",
         # Security flag must be explicit per model — never propagated via profiles.

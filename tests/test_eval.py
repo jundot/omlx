@@ -70,6 +70,23 @@ class TestMMLU:
         assert self.bench.extract_answer("ANSWER IS D. A is incorrect.", {}) == "D"
         assert self.bench.extract_answer("the answer is a, not b", {}) == "A"
 
+    @pytest.mark.parametrize(
+        ("response", "expected"),
+        [
+            ("**Answer:** B. Option A is a distractor.", "B"),
+            ("Answer: (D). Note that A is incorrect.", "D"),
+            (r"Thus we obtain $\boxed{C}$, not A.", "C"),
+            (r"Final: \boxed{\text{D}} (A is wrong)", "D"),
+            (r"So x = \boxed{a}. The answer is B.", "B"),
+            ("B\n\nBecause a triangle has a sum of 180 degrees.", "B"),
+            ("**C**\n\nNote that a is wrong and d is also wrong.", "C"),
+            ("B. A function that maps a set to itself.", "B"),
+            ("Since a cell divides by mitosis, option B is a standard process.", "B"),
+        ],
+    )
+    def test_extract_answer_markdown_boxed_leading_and_case(self, response, expected):
+        assert self.bench.extract_answer(response, {}) == expected
+
     def test_check_answer_correct(self):
         assert self.bench.check_answer("A", {"answer": "A"}) is True
 
@@ -447,6 +464,16 @@ class TestStripThinkTags:
         from omlx.eval.base import BaseBenchmark
         # Incomplete think tag (no closing) — should be left as-is
         assert BaseBenchmark._strip_think_tags("<think>still thinking") == "<think>still thinking"
+
+    def test_strip_hy4_close_tag_with_open_tag_in_prompt(self):
+        text = (
+            "We need code.\nFinal code.</think:opensource>"
+            "import sys\n\ndef main():\n    pass"
+        )
+        assert (
+            BaseBenchmark._strip_think_tags(text)
+            == "import sys\n\ndef main():\n    pass"
+        )
 
 
 # --- Thinking Mode Tests ---

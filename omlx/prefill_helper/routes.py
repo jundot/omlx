@@ -137,6 +137,7 @@ def _candidate(device: dict[str, Any], model_path: str, adapter: Any) -> dict:
         "budget": info.get("budget"),
         "on_battery": bool(info.get("on_battery")),
         "lending": lending,
+        "searching": agent.searching(info),
     }
 
 
@@ -344,3 +345,9 @@ async def stop_lending() -> dict:
     # The worker tells its host it was stopped here, so the host stays off.
     os.kill(int(marker["pid"]), signal.SIGTERM)
     return {"active": False, "stopped": True}
+
+
+@router.post("/lending/forget")
+async def forget_lending_host(node_id: str) -> dict:
+    forget_host(node_id)
+    return await lending()

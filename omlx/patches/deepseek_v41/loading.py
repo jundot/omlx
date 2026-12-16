@@ -17,12 +17,15 @@ from omlx.custom_kernels.quant_matmul import fast as quant_fast
 
 from ...oqh import format as oqh_format
 from ...oqh.modules import from_tensors as oqh_module
+from ...oqh.trellis import WORDS, TrellisExperts, TrellisLinear
+from ...oqh.trellis import install as install_trellis
 from ..mlx_lm_mtp import get_mtp_depth
 from .a8 import MIN_TOKENS_FLOOR, tag_dense_a8
 from .config import ModelConfig
 from .convert import iter_source_weights, source_engram_tables
 from .dspark import make_stages
 from .model import Model
+from .moe_offload import ExpertOffloadPlan
 from .processing import Processor
 from .quantization import QuantizedProjection
 from .storage import DiskEngramEmbedding, EngramPrefetch, TensorFile, decode_array
@@ -88,6 +91,22 @@ def tensor_slice(key, value, rank, size, split=None):
     view = [slice(None)] * value.ndim
     view[axis] = slice(start, end)
     return mx.contiguous(value[tuple(view)])
+
+
+def _swap_trellis(model, values) -> set[str]:
+    paths = {key[: -len(WORDS)] for key in values if key.endswith(WORDS)}
+    experts = {
+        p.removesuffix(".gate_up_proj") for p in paths if p.endswith(".gate_up_proj")
+    }
+    for name in experts:
+        module = model
+        for part in name.split("."):
+            module = module[int(part)] if isinstance(module, list) else getattr(module, part)
+        set_module(model, name, TrellisExperts(module, name, values))
+    owned = {f"{e}.{p}" for e in experts for p in ("gate_up_proj", "down_proj")}
+    for name in paths - owned:
+        set_module(model, name, TrellisLinear(name, values))
+    return paths
 
 
 def set_module(model, path, module):
@@ -177,7 +196,9 @@ def load(
     if ced_prefill:
         if config.ced_layout_supported():
             config.ced_prefill = True
-            logger.info("DeepSeek V4.1 CED prefill enabled: decoder tail %d", config.window_size)
+            logger.info(
+                "DeepSeek V4.1 CED prefill enabled: decoder tail %d", config.ced_tail()
+            )
         else:
             config.ced_prefill = False
             logger.warning(
@@ -219,6 +240,13 @@ def load(
             held is None
             or key in held
             or (name in siblings and f"{module}.weight" in held)
+            or (
+                name.startswith("tq_")
+                and (
+                    f"{module}.weight" in held
+                    or f"{module.rpartition('.')[0]}.w1.weight" in held
+                )
+            )
         )
 
     if config.engram_layer_ids:
@@ -276,8 +304,6 @@ def load(
         }
 
         if moe_expert_offload_resident_fraction is not None:
-            from .moe_offload import ExpertOffloadPlan, OffloadedExpert
-
             offload = ExpertOffloadPlan(
                 path,
                 raw,
@@ -291,8 +317,8 @@ def load(
             model._moe_offload_slots = []
             for layer_id, layer in enumerate(model.language_model.layers):
                 prefix = f"language_model.layers.{layer_id}.ffn.experts"
-                layer.ffn.experts = OffloadedExpert(layer.ffn.experts, offload, prefix)
-                model._moe_offload_slots.append(layer.ffn.experts.slots)
+                layer.ffn.experts, slots = offload.bind(layer.ffn.experts, prefix)
+                model._moe_offload_slots.append(slots)
             logger.info(
                 "DeepSeek V4.1 MoE offload: %d/%d experts resident per layer "
                 "(%.2f GiB -> %.2f GiB expert weights)%s",
@@ -368,6 +394,7 @@ def load(
 
         oqh = oqh_format.oqh_paths(raw)
         seen, replaced, all_quantized = set(), set(), {}
+        has_trellis = False
         loaded_bytes = 0
         with closing(batches()) as stream:
             for number, (values, quantized) in enumerate(stream):
@@ -414,16 +441,23 @@ def load(
                 for name in oqh:
                     if name + ".oqh_signs" in values:
                         set_module(model, name, oqh_module(name, values))
+                trellis = _swap_trellis(model, values)
+                has_trellis = has_trellis or bool(trellis)
                 for key, value in values.items():
                     module_name = key.rsplit(".", 1)[0]
-                    if module_name in oqh:
+                    if module_name in oqh or module_name in trellis:
                         continue
                     if module_name not in quantized and (
                         key not in expected_shapes
                         or value.shape != expected_shapes[key]
                     ):
                         raise ValueError(f"Unexpected target tensor shape: {key}")
-                model.load_weights(list(values.items()), strict=False)
+                plain = [
+                    (k, v)
+                    for k, v in values.items()
+                    if k.rsplit(".", 1)[0] not in trellis
+                ]
+                model.load_weights(plain, strict=False)
                 mx.eval(values)
                 if tensor is not None:
                     # Release the whole tensors this rank sliced its part from.
@@ -438,7 +472,9 @@ def load(
                         mx.get_active_memory() / 1024**3,
                         mx.get_cache_memory() / 1024**3,
                     )
-        expected = {name for name, _ in tree_flatten(model.parameters())}
+        if has_trellis:
+            install_trellis(model)
+        expected = {name for name, _ in tree_flatten(model.parameters())} - offload_keys
         scope_keys = {key for key in mapping if in_scope(key)}
         if (
             seen != expected

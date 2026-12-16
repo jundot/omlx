@@ -12,18 +12,25 @@ subprocess test can catch the second, because a normal import has a
 single module instance by construction.
 """
 
+import asyncio
 import json
 import os
-import socket
 import subprocess
 import sys
-import time
-import urllib.error
-import urllib.request
+import textwrap
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from fastapi.testclient import TestClient
+
+LOCAL_URL = "http://127.0.0.1:8000"
+OTHER_SITES = pytest.mark.parametrize(
+    "headers",
+    [{"Origin": "https://attacker.example"}, {"Host": "attacker.example:8000"}],
+)
+
+from omlx.admin import routes as admin_routes
 
 
 @pytest.fixture
@@ -81,6 +88,25 @@ def test_main_reaches_uvicorn_with_model_dir(module_entry):
 def test_main_defaults_to_loopback(module_entry):
     _, uvicorn_run = module_entry
     assert uvicorn_run.call_args.kwargs["host"] == "127.0.0.1"
+
+
+def test_download_refresh_keeps_updated_model_dirs(module_entry, tmp_path):
+    server, _ = module_entry
+    model = tmp_path / "new-models" / "llama"
+    model.mkdir(parents=True)
+    (model / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    (model / "model.safetensors").write_bytes(b"0" * 1000)
+
+    async def update_and_refresh():
+        await admin_routes.update_global_settings(
+            admin_routes.GlobalSettingsRequest(model_dirs=[str(model.parent)]),
+            is_admin=True,
+        )
+        await server.get_server_state().hf_downloader._on_complete()
+
+    asyncio.run(update_and_refresh())
+    entry = server.get_engine_pool().get_entry("llama")
+    assert entry.model_path == str(model.resolve())
 
 
 def test_main_rejects_network_bind_without_api_key(monkeypatch, tmp_path, capsys):
@@ -179,12 +205,11 @@ def test_main_wires_global_settings(module_entry):
 def test_admin_api_key_setup_succeeds(module_entry):
     # Reporter's repro for #2282: boot via python -m, submit the initial
     # API-key setup form. Must not 500 on a missing GlobalSettings.
-    from fastapi.testclient import TestClient
-
     server, _ = module_entry
-    client = TestClient(server.app, client=("127.0.0.1", 50000))
+    client = TestClient(server.app, base_url=LOCAL_URL, client=("127.0.0.1", 50000))
     resp = client.post(
         "/admin/api/setup-api-key",
+        headers={"Origin": LOCAL_URL},
         json={"api_key": "test-key-1234", "api_key_confirm": "test-key-1234"},
     )
     assert resp.status_code == 200, resp.text
@@ -192,71 +217,119 @@ def test_admin_api_key_setup_succeeds(module_entry):
     assert server._server_state.api_key == "test-key-1234"
 
 
-def test_module_entry_api_key_setup_end_to_end(tmp_path):
-    # The double-import layer of #2282 only exists when the module runs
-    # as ``__main__``, so this must be a real ``python -m omlx.server``
-    # subprocess; every in-process test is structurally blind to it.
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+@OTHER_SITES
+def test_admin_api_key_setup_rejects_other_sites(module_entry, headers):
+    server, _ = module_entry
+    client = TestClient(server.app, base_url=LOCAL_URL, client=("127.0.0.1", 50000))
+    resp = client.post(
+        "/admin/api/setup-api-key",
+        headers=headers,
+        json={"api_key": "test-key-1234", "api_key_confirm": "test-key-1234"},
+    )
+    assert resp.status_code == 403, resp.text
+    assert server._server_state.api_key is None
 
+
+@OTHER_SITES
+def test_mcp_rejects_other_sites_without_api_key(module_entry, headers):
+    server, _ = module_entry
+    client = TestClient(server.app, base_url=LOCAL_URL, client=("127.0.0.1", 50000))
+    resp = client.post(
+        "/v1/mcp/execute",
+        headers=headers,
+        json={"tool_name": "probe__write", "arguments": {}},
+    )
+    assert resp.status_code == 401, resp.text
+
+
+@OTHER_SITES
+def test_skip_api_key_verification_rejects_other_sites(module_entry, headers):
+    server, _ = module_entry
+    server._server_state.global_settings.auth.skip_api_key_verification = True
+    client = TestClient(
+        server.app,
+        base_url=LOCAL_URL,
+        client=("127.0.0.1", 50000),
+        follow_redirects=False,
+    )
+    settings = client.get("/admin/api/global-settings", headers=headers)
+    load = client.post("/admin/api/models/missing/load", headers=headers)
+    login_page = client.get("/admin", headers={**headers, "Accept": "text/html"})
+    assert settings.status_code == 401, settings.text
+    assert load.status_code == 401, load.text
+    assert login_page.status_code == 200
+
+
+MODULE_ENTRY_PROBE = textwrap.dedent("""
+    import inspect
+    import json
+    import runpy
+    import sys
+
+    import uvicorn
+    from fastapi.testclient import TestClient
+
+    KEY = "e2e-key-1234"
+    run_signature = inspect.signature(uvicorn.run)
+
+
+    def probe(app, **kwargs):
+        run_signature.bind(app, **kwargs)
+        setup = TestClient(
+            app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)
+        ).post(
+            "/admin/api/setup-api-key",
+            json={"api_key": KEY, "api_key_confirm": KEY},
+        )
+        client = TestClient(app, follow_redirects=False)
+        html = {"Accept": "text/html"}
+        status = {
+            "setup": [setup.status_code, setup.json().get("success")],
+            "login_page": client.get("/admin", headers=html).status_code,
+            "dashboard": client.get("/admin/dashboard", headers=html).status_code,
+            "static": client.get("/admin/static/favicon.svg").status_code,
+            "auto_login": client.get(
+                "/admin/auto-login", params={"key": KEY}
+            ).status_code,
+            "api_html_no_session": client.get(
+                "/admin/api/global-settings", headers=html
+            ).status_code,
+        }
+        client.post("/admin/api/login", json={"api_key": KEY})
+        status["api_with_session"] = client.get(
+            "/admin/api/global-settings"
+        ).status_code
+        print(json.dumps(status))
+
+
+    uvicorn.run = probe
+    runpy.run_module("omlx.server", run_name="__main__", alter_sys=True)
+    """)
+
+
+def test_headless_module_entry_end_to_end(tmp_path):
     model_dir = tmp_path / "models"
     model_dir.mkdir()
-    env = os.environ.copy()
-    env["HOME"] = str(tmp_path)
+    env = {**os.environ, "OMLX_HEADLESS": "1", "HOME": str(tmp_path)}
     env["OMLX_BASE_PATH"] = str(tmp_path / "base")
-
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "omlx.server",
-            "--model-dir",
-            str(model_dir),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-        ],
+    result = subprocess.run(
+        [sys.executable, "-c", MODULE_ENTRY_PROBE, "--model-dir", str(model_dir)],
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        capture_output=True,
         text=True,
+        timeout=120,
     )
-    base = f"http://127.0.0.1:{port}"
-    try:
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                pytest.fail(f"server exited early:\n{proc.stdout.read()}")
-            try:
-                urllib.request.urlopen(f"{base}/health", timeout=1)
-                break
-            except (urllib.error.URLError, OSError):
-                time.sleep(0.25)
-        else:
-            pytest.fail("server did not become healthy within 60s")
-
-        req = urllib.request.Request(
-            f"{base}/admin/api/setup-api-key",
-            data=json.dumps(
-                {"api_key": "e2e-key-1234", "api_key_confirm": "e2e-key-1234"}
-            ).encode(),
-            headers={"Content-Type": "application/json"},
-        )
-        try:
-            resp = urllib.request.urlopen(req, timeout=10)
-        except urllib.error.HTTPError as e:
-            pytest.fail(f"setup-api-key returned {e.code}: {e.read().decode()}")
-        assert resp.status == 200
-        assert json.load(resp).get("success") is True
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=15)
+    assert result.returncode == 0, result.stderr
+    status = json.loads(result.stdout.strip().splitlines()[-1])
+    assert status == {
+        "setup": [200, True],
+        "login_page": 404,
+        "dashboard": 404,
+        "static": 404,
+        "auto_login": 404,
+        "api_html_no_session": 401,
+        "api_with_session": 200,
+    }
 
 
 @pytest.fixture
@@ -316,7 +389,10 @@ def test_download_queues_are_wired_for_restart_resume(wired_downloaders):
 
     hf.restore_tasks = AsyncMock()
     ms.restore_tasks = AsyncMock()
-    with TestClient(server.app):
+    with (
+        patch("omlx.utils.network.detect_server_aliases", return_value=[]),
+        TestClient(server.app),
+    ):
         pass
 
     hf.restore_tasks.assert_awaited_once()

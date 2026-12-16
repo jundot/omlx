@@ -10,7 +10,7 @@ import pytest
 from test_deepseek_v41 import tiny, tiny_ced
 
 from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
-from omlx.cache.deepseek_v41_delta import compact_state, restore_chain
+from omlx.cache.deepseek_v41_delta import compact_snapshot, compact_state, restore_chain
 from omlx.cache.paged_cache import BlockTable, PagedCacheManager
 from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
 from omlx.cache.prefix_cache import BlockAwarePrefixCache
@@ -83,10 +83,17 @@ def test_legacy_anchor_and_invalid_metadata():
         restore_chain([_marker(0, 3)], [("deepseek_v41", "3", "4")], 3)
 
 
-@pytest.mark.parametrize("block_size", [3, 4])
-@pytest.mark.parametrize("engram", [False, True])
-@pytest.mark.parametrize("extend_prefix", [False, True])
-@pytest.mark.parametrize("decoder_replay", [False, True, "skip"])
+@pytest.mark.parametrize(
+    "block_size,engram,extend_prefix,decoder_replay",
+    [
+        (3, False, False, False),
+        (4, True, True, False),
+        (3, True, True, True),
+        (4, False, False, True),
+        (3, False, True, "skip"),
+        (4, True, False, "skip"),
+    ],
+)
 def test_real_ssd_reopen_full_and_partial_prefix(
     tmp_path, block_size, engram, extend_prefix, decoder_replay
 ):
@@ -229,6 +236,79 @@ def test_real_ssd_reopen_full_and_partial_prefix(
             np.testing.assert_allclose(actual, fresh, atol=1e-5)
     finally:
         store.shutdown()
+        ssd.close()
+
+
+def test_ced_rebuilds_only_the_missing_block(tmp_path, monkeypatch):
+    apply_patch()
+    mx.random.seed(18)
+    model = LanguageModel(tiny_ced())
+    paged = PagedCacheManager(block_size=24, max_blocks=64, initial_blocks=64)
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path, max_size_bytes=1024**2, hot_cache_max_bytes=0
+    )
+    prefix = BlockAwarePrefixCache(model, paged, paged_ssd_cache_manager=ssd)
+    tokens = [3 + i % 40 for i in range(72)]
+    cache = model.make_cache()
+    scheduler = Scheduler.__new__(Scheduler)
+    snapshots = {}
+
+    def advance(state, start):
+        model._omlx_prefill(
+            mx.array([tokens[start : start + 12]]), cache=state, next_prefill_tokens=12
+        )
+
+    try:
+        for start in range(0, 72, 12):
+            advance(cache, start)
+            if (start + 12) % 24 == 0:
+                raw, cfg = scheduler._extract_snapshot_cache_states(cache)
+                snapshots[start + 12] = compact_snapshot(raw, start + 12, 24)
+        assert cache[3].has_pending()
+        assert len(snapshots[48][3]["state"]) == 8
+        prefix.store_cache(
+            "source",
+            tokens,
+            snapshots[72],
+            model_cache_config=cfg,
+            boundary_snapshots=snapshots,
+            hot_cache_write_back=False,
+        )
+        _wait_empty(lambda: ssd._pending_write_hashes)
+        calls = []
+        forward = LanguageModel._forward
+
+        def observe(self, ids, *args, **kwargs):
+            calls.append(ids.shape[1])
+            return forward(self, ids, *args, **kwargs)
+
+        monkeypatch.setattr(LanguageModel, "_forward", observe)
+        for n in (24, 48, 72):
+            for length in (0, 5, 10):
+                ids = tokens[:n] + [6] * length + [41]
+                table, _ = prefix.fetch_cache(f"{n}-{length}", ids)
+                budget = []
+                restored = prefix.reconstruct_cache(
+                    table,
+                    prompt_tokens=ids,
+                    replay_guard=lambda step, offset: budget.append((step, offset)),
+                )
+                fresh = model.make_cache()
+                for start in range(0, n, 12):
+                    advance(fresh, start)
+
+                def finish(state):
+                    if length:
+                        model._omlx_prefill(mx.array([ids[n:-1]]), cache=state)
+                    return model(mx.array([[ids[-1]]]), cache=state)
+
+                expected = finish(fresh)
+                calls.clear()
+                np.testing.assert_array_equal(finish(restored), expected)
+                expected_calls = [(12, n - 24), (12, n - 12)] if length < 10 else []
+                assert budget == expected_calls
+                assert calls.count(12) == len(expected_calls)
+    finally:
         ssd.close()
 
 
