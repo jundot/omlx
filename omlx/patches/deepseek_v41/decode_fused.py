@@ -204,7 +204,7 @@ def _trellis_ok(blk, c):
 
 
 def _trellis_proj(proj, x, exact, nax_tile):
-    if nax_tile and DN.nax_enabled() and x.shape[0] <= DN.MAX_ROWS:
+    if nax_tile and DN.nax_enabled():
         return proj.prefill_nax(x)
     with _rows_exact(exact):
         return proj(x)
@@ -219,11 +219,7 @@ def _trellis_q(att, qr, cos, sin, c, exact=False, nax_tile=False):
 def _trellis_out(att, oq, c, tiles=False, exact=False):
     wq, ws = _woa_mxfp8(att)
     if tiles and DN.nax_enabled():
-        step = DN.MAX_ROWS
-        ys = [
-            DN.woa_nax(oq[i : i + step], wq, ws, c, quantize=False)
-            for i in range(0, oq.shape[0], step)
-        ]
+        ys = [DN.woa_nax(oq, wq, ws, c, quantize=False)]
     else:
         rows = c.o_groups * c.o_lora_rank
         step = DM.MMA_MIN_BATCH - 1

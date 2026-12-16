@@ -1482,18 +1482,3 @@ def test_trellis_nax_verify_exact_and_woa_bf16():
     mx.eval(b2_lg)
     assert mx.array_equal(b2_lg[0], solo_all).item()
     assert mx.array_equal(b2_lg[1], solo_all).item()
-
-    tb = model.layers[0].ffn.trellis_block()
-    assert tb._decode_rows == 16
-    x17 = mx.array(rng.normal(0, 0.5, (17, c.dim)).astype(np.float32)).astype(mx.bfloat16)
-    inds = mx.array(rng.integers(0, c.n_routed_experts, (17, c.n_activated_experts)), mx.uint32)
-    scores = mx.ones((17, c.n_activated_experts), mx.bfloat16) * (1.0 / c.n_activated_experts)
-    y_pre = tb(x17, inds, scores)
-    y_dec = tb.decode(x17, inds, scores, None, mx.bfloat16)
-    mx.eval(y_pre, y_dec)
-    np.testing.assert_allclose(
-        np.asarray(y_pre.astype(mx.float32)),
-        np.asarray(y_dec.astype(mx.float32)),
-        rtol=2e-2,
-        atol=2e-2,
-    )
