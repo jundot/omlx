@@ -230,12 +230,12 @@ def _split_key(spec: _Spec, key: str) -> tuple[str, str] | None:
 
 
 def _a_in_rank(spec: _Spec, shape) -> tuple[int, int]:
-    # PEFT stores A as [rank, in], or [experts, rank, in] for a packed expert.
+    # PEFT: [rank, in], with an expert axis in front when packed.
     return (shape[-1], shape[-2]) if spec.format == "peft" else (shape[0], shape[1])
 
 
 def _b_out_rank(spec: _Spec, shape) -> tuple[int, int]:
-    # PEFT stores B as [out, rank], or [experts, out, rank] for a packed expert.
+    # PEFT: [out, rank], same expert axis when packed.
     return (shape[-2], shape[-1]) if spec.format == "peft" else (shape[1], shape[0])
 
 
@@ -459,7 +459,7 @@ _SHARED_NAMES = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
 def _expert_delta(
     layer: nn.Module, moe_name: str, terms: dict[str, tuple]
 ) -> tuple[nn.Module, ExpertDelta]:
-    """Normalize the packed tensors of one MoE layer to the arrays a runtime holds."""
+    """Read one MoE layer's packed tensors into the arrays a runtime holds."""
     moe = dict(layer.named_modules()).get(moe_name)
     if moe is None:
         raise AdapterError(f"the model has no projection {moe_name}")
@@ -558,7 +558,7 @@ def _expert_delta(
 
 
 def _resolve(layer: nn.Module, name: str) -> tuple[str, nn.Module | None]:
-    """The module a name picks, and the model's own name for it."""
+    """The module a name picks, with the name the model gave it."""
     module = dict(layer.named_modules()).get(name)
     if module is None:
         alias = _SHARED_ALIAS.match(name)
@@ -569,7 +569,7 @@ def _resolve(layer: nn.Module, name: str) -> tuple[str, nn.Module | None]:
 
 
 def _target(layer: nn.Module, name: str) -> tuple[str, nn.Module]:
-    """The module a name picks, checked for a fresh wrapper."""
+    """The module a name picks, without an existing wrapper."""
     name, module = _resolve(layer, name)
     if module is None:
         raise AdapterError(f"the model has no projection {name}")

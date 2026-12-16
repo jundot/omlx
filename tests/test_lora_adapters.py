@@ -326,7 +326,7 @@ def test_inkling_adapter_on_quantized_fused_projection(tmp_path):
 
 
 def test_release_wrapped_replans_v41_fused_forwards():
-    """A wrapped projection drops the V4.1 fused plans cached on the model."""
+    """A wrapped projection drops the fused plans cached on the V4.1 model."""
     from omlx.oqh.runtime import release_wrapped
     from omlx.patches.deepseek_v41 import decode_fused
     from omlx.patches.deepseek_v41.language import LanguageModel
@@ -510,7 +510,7 @@ def test_v41_trellis_packed_adapter_validates_and_broadcasts(tmp_path):
 
 
 def test_v41_packed_expert_adapter_attaches_a_delta(tmp_path):
-    """adapter_config with packed expert tensors parses, and no projection is wrapped."""
+    """Packed expert tensors parse, and nothing is wrapped."""
     from omlx.lora_deltas import expert_delta
     from omlx.patches.deepseek_v41.loading import load as load_v41
     from tests.test_deepseek_v41 import write_checkpoint

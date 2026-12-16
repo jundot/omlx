@@ -563,7 +563,7 @@ class Attention(nn.Module):
         return self._wo_b(projected.swapaxes(1, 2).reshape(1, length, -1))
 
     def _wo_b(self, y: mx.array) -> mx.array:
-        """The output projection, plus the delta a bound adapter adds to it."""
+        """The output projection, plus any bound delta."""
         out = self.wo_b(y)
         delta = proj_delta(self.wo_b)
         return out if delta is None else out + delta(y)
@@ -874,7 +874,7 @@ class MoE(nn.Module):
         return block or None
 
     def release_fused(self):
-        """Drop the cached folded block list a previous plan built."""
+        """Forget the folded blocks a previous plan built."""
         object.__setattr__(self, "_trellis_block", None)
         object.__setattr__(self, "_trellis_shared_delta", None)
 
@@ -890,7 +890,7 @@ class MoE(nn.Module):
                 x.dtype
             )
         delta = expert_delta(self)
-        # Gate/up LoRA reads the original rows, not the FP8 activations.
+        # The gate/up term needs the original rows, not the FP8 copy.
         routed_quantized = self.experts.quantizes_input and (
             delta is None or delta.a_gu is None
         )
@@ -1104,7 +1104,7 @@ class Block(nn.Module):
     _tensor_group = None
 
     def release_fused(self):
-        """Drop the cached fused-decode decision before it is taken again."""
+        """Forget the cached fused-decode decision."""
         object.__setattr__(self, "_fused_decode_ok", None)
 
     def __init__(self, c, layer):
@@ -1247,7 +1247,7 @@ def _ced_decoder_input(h, pre, cache, mid, shared, length, tail, skip):
 
 class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
     def mark_delta_readers(self):
-        """Mark the projections whose callers add a bound adapter delta."""
+        """Mark the projections whose callers add a bound delta."""
         for layer in self.layers:
             object.__setattr__(layer.attn.wo_b, "_omlx_proj_delta_reader", True)
             object.__setattr__(
@@ -1255,7 +1255,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             )
 
     def release_fused(self):
-        """Drop the cached fused-stage decision before it is taken again."""
+        """Forget the cached fused-stage decision."""
         object.__setattr__(self, "_fused_stages", None)
 
     def __init__(self, config):

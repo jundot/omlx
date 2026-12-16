@@ -93,7 +93,7 @@ def _woa_mxfp8(att):
         return att.wo_a.weight, att.wo_a.scales
     w = getattr(att.wo_a, "weight", None)
     if not isinstance(w, mx.array):
-        # A wrapper around wo_a reads its own weights; keep the unfused path.
+        # A wrapped wo_a reads its own weights; leave it to the unfused path.
         return None
     if not isinstance(att.wo_a, QuantizedProjection) and w.dtype == mx.bfloat16 and w.shape[-1] % 32 == 0:
         q, s = mx.quantize(w, group_size=32, bits=8, mode="mxfp8")[:2]
