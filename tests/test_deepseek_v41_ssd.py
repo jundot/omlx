@@ -332,7 +332,6 @@ def test_in_memory_boundary_compacts_and_rejects_corrupt_record():
 
 def test_cache_size_single_row_and_unaligned_batch():
     from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
-
     cache = DeepseekV41Cache()
     assert cache.size() == 0
     cache.cache[0] = mx.array([4096], mx.int32)
@@ -342,3 +341,84 @@ def test_cache_size_single_row_and_unaligned_batch():
     assert cache.extract(1).size() == 17
     restored = DeepseekV41Cache.from_state(cache.cache, cache.meta_state)
     assert restored.size() == 8192
+
+
+def test_restore_pending_drops_replay_on_stage_rank(tmp_path, monkeypatch):
+    """A prefill-helper rank holds layers [start_idx, end_idx) only, while
+    ``ReplayBlock.previous`` is built from a whole-model block and the replay
+    needs kv/index state of the layers before the stage. Restoring a replay on
+    that rank must drop it (the engine replays on the whole-model cache)
+    instead of zipping a full-layer list against the stage cache. Regression:
+    ``ValueError: zip() argument 2 is longer than argument 1`` raised from
+    ``_restore_pending`` on every helper chunk that restored a replay."""
+    apply_patch()
+    mx.random.seed(18)
+    whole = LanguageModel(tiny_ced(window_size=2))
+    tokens = [3 + i % 40 for i in range(72)]
+    paged = PagedCacheManager(block_size=24, max_blocks=64, initial_blocks=64)
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path, max_size_bytes=1024**2, hot_cache_max_bytes=0
+    )
+    prefix = BlockAwarePrefixCache(whole, paged, paged_ssd_cache_manager=ssd)
+    cache = whole.make_cache()
+    scheduler = Scheduler.__new__(Scheduler)
+    snapshots = {}
+
+    def advance(state, start):
+        whole._omlx_prefill(
+            mx.array([tokens[start : start + 12]]), cache=state, next_prefill_tokens=12
+        )
+
+    mid = whole._config.n_layers // 2
+    try:
+        for start in range(0, 72, 12):
+            advance(cache, start)
+            if (start + 12) % 24 == 0:
+                raw, cfg = scheduler._extract_snapshot_cache_states(cache)
+                snapshots[start + 12] = compact_snapshot(raw, start + 12, 24)
+        assert cache[mid].has_pending()
+        prefix.store_cache(
+            "source", tokens, snapshots[72], model_cache_config=cfg,
+            boundary_snapshots=snapshots, hot_cache_write_back=False,
+        )
+        _wait_empty(lambda: ssd._pending_write_hashes)
+
+        # A partial-prefix restore hands the midpoint a replay built from the
+        # whole-model block before it.
+        table, _ = prefix.fetch_cache("p", tokens[:48])
+        restored = prefix.reconstruct_cache(table, prompt_tokens=tokens[:48])
+        assert restored[mid].deferred is not None
+        assert len(restored[mid].deferred.previous) == len(whole.layers)
+
+        calls = []
+        forward = LanguageModel._forward
+
+        def observe(self, ids, *args, **kwargs):
+            calls.append(ids.shape[1])
+            return forward(self, ids, *args, **kwargs)
+
+        monkeypatch.setattr(LanguageModel, "_forward", observe)
+        # A chunk shorter than ced_tail restores the replay (longer chunks
+        # drop it above); this is the helper chunk that used to raise.
+        length = whole._config.ced_tail() - 2
+
+        # Positive control: the whole model still runs the replay.
+        whole._restore_pending(
+            [item.extract(0) for item in restored], mid, length, whole._config.ced_tail()
+        )
+        assert calls, "whole-model replay must still run"
+
+        # The helper runs the tail of the model: keep_first(lm, 2) on the engine
+        # leaves the helper rank with layers [2, 6) and a 4-entry make_cache().
+        rank_model = LanguageModel(tiny_ced(window_size=2))
+        rank_model.start_idx, rank_model.end_idx = 2, len(rank_model.layers)
+        assert len(rank_model.make_cache()) == len(whole.layers) - 2
+        rank = [item.extract(0) for item in restored]
+        rank[mid].deferred = restored[mid].deferred
+        rank_mid = mid - rank_model.start_idx
+        calls.clear()
+        rank_model._restore_pending(rank[2:], rank_mid, length, whole._config.ced_tail())
+        assert rank[rank_mid].deferred is None
+        assert not calls, "a stage rank must not run the replay"
+    finally:
+        ssd.close()

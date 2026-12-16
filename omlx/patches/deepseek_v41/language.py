@@ -1358,6 +1358,15 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         replay = current.deferred
         if replay is None:
             return
+        # A stage rank (prefill helper, start_idx > 0) holds layers
+        # [start_idx, end_idx) only. ``ReplayBlock.previous`` is built from a
+        # whole-model block and the replay needs the kv/index state of the
+        # layers before the stage, so the rank cannot run it; the engine
+        # restores the replay on the whole-model cache. Drop it here rather
+        # than zip a full-layer list against the stage slice.
+        if self.start_idx > 0:
+            current.deferred = None
+            return
         if ced_tail is not None and length >= ced_tail:
             for layer in rc[mid + 1 :]:
                 layer[1] = None
