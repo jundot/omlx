@@ -43,6 +43,7 @@ import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
+from ..lora_adapters import lora_base
 from ..oqh.trellis import TrellisLinear
 from . import live_rows, qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
 from .module_cache import cached_per_module, stacked_weights
@@ -1579,7 +1580,9 @@ def _qwen4_decode_static_check(module) -> bool:
     ):
         if not _canonical_projection(linear, rows, dtype, hidden):
             return False
-    return _canonical_projection(module.out_proj, hidden, dtype, module.value_dim)
+    return _canonical_projection(
+        lora_base(module.out_proj), hidden, dtype, module.value_dim
+    )
 
 
 def _linear_ids(linears):
@@ -1711,6 +1714,12 @@ def _quantized_launch(linear):
     return launch
 
 
+def _with_adapter(kernel, module):
+    if kernel is None or lora_base(module) is module:
+        return kernel
+    return lambda x: module.add_delta(x, kernel(x))
+
+
 def _build_qwen4_decode_plan(module):
     """Resolved operands of the fused B1/T1 decode, or None when ineligible."""
     if not _qwen4_decode_static_check(module):
@@ -1737,19 +1746,21 @@ def _build_qwen4_decode_plan(module):
     ):
         gates = tuple(_quantized_launch(linear) for linear in projections[2:])
     out = module.out_proj
-    out_qmv = (
+    base_out = lora_base(out)
+    out_qmv = _with_adapter(
         one_row_qmv(
-            out.weight,
-            out.scales,
-            out.biases,
-            out.bits,
-            out.group_size,
-            out.mode,
+            base_out.weight,
+            base_out.scales,
+            base_out.biases,
+            base_out.bits,
+            base_out.group_size,
+            base_out.mode,
             dtype,
             _QWEN4_OUT_QMV_RPS,
         )
-        if isinstance(out, nn.QuantizedLinear)
-        else None
+        if isinstance(base_out, nn.QuantizedLinear)
+        else None,
+        out,
     )
     return (
         projections,
@@ -1904,6 +1915,7 @@ def _build_qwen4_verify_plan(module):
     ):
         return None
     out = module.out_proj
+    base_out = lora_base(out)
     fused = _one_row_fused_projections(projections, dtype)
     if isinstance(module.in_proj_qkv, TrellisLinear):
         in_rows = in_batch = functools.partial(
@@ -1912,22 +1924,24 @@ def _build_qwen4_verify_plan(module):
         out_rows = out_batch = out
     elif fused is None:
         dense_fused = _one_row_fused_dense_projections(projections, dtype)
-        if dense_fused is None or type(out) is not nn.Linear:
+        if dense_fused is None or type(base_out) is not nn.Linear:
             return None
         dense_w_t = dense_fused[0].swapaxes(-1, -2)
         in_rows = _dense_verify_proj(dense_fused[0])
-        out_rows = _dense_verify_proj(out.weight)
+        out_rows = _with_adapter(_dense_verify_proj(base_out.weight), out)
 
         def in_batch(x, w_t=dense_w_t):
             return mx.matmul(x, w_t)
 
         out_batch = out
     else:
-        if not isinstance(out, nn.QuantizedLinear):
+        if not isinstance(base_out, nn.QuantizedLinear):
             return None
         weights, scales, biases, _, group_size, bits, mode = fused
         in_tile = _qwen4_verify_in_tile_8bit if bits == 8 else _qwen4_verify_in_tile
-        out_tile = _qwen4_verify_out_tile_8bit if out.bits == 8 else _qwen4_verify_out_tile
+        out_tile = (
+            _qwen4_verify_out_tile_8bit if base_out.bits == 8 else _qwen4_verify_out_tile
+        )
         in_rows = rows_qmv(
             weights,
             scales,
@@ -1940,18 +1954,19 @@ def _build_qwen4_verify_plan(module):
             unrolled=True,
         )
         out_rows = rows_qmv(
-            out.weight,
-            out.scales,
-            out.biases,
-            out.bits,
-            out.group_size,
-            out.mode,
+            base_out.weight,
+            base_out.scales,
+            base_out.biases,
+            base_out.bits,
+            base_out.group_size,
+            base_out.mode,
             dtype,
             out_tile,
             unrolled=True,
         )
         if in_rows is None or out_rows is None:
             return None
+        out_rows = _with_adapter(out_rows, out)
 
         stacked = types.SimpleNamespace(
             weight=weights,

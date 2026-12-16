@@ -372,6 +372,7 @@ class OQManager:
             OQ_LEVELS,
             _validate_oq_dtype_for_model,
             _validate_v41_oq_settings,
+            keeps_bundled_draft,
             resolve_output_name,
             validate_gemma4_assistant_pair,
             validate_mtp_donor_pair,
@@ -447,7 +448,8 @@ class OQManager:
             output_base_name,
             oq_level,
             dtype,
-            preserve_mtp=preserve_mtp,
+            preserve_mtp=preserve_mtp
+            or keeps_bundled_draft(source, text_only=text_only),
             enhanced=enhanced,
             preserve_ngram_table=preserve_ngram_table,
             hadamard=hadamard,

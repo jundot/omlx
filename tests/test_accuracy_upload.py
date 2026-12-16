@@ -373,6 +373,19 @@ class TestUploadIntelligenceResult:
         assert outcome == {"skipped": "lora_adapter"}
         mock_to_thread.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    async def test_engine_errors_block_upload(self):
+        mock_to_thread = AsyncMock()
+        questions = [_question(0), _question(1, raw="", finish_reason="error")]
+
+        with patch("asyncio.to_thread", mock_to_thread):
+            outcome = await upload_intelligence_result(
+                MagicMock(), _ctx(), _result_data(question_results=questions)
+            )
+
+        assert outcome == {"error": "1 of 120 questions failed with an engine error"}
+        mock_to_thread.assert_not_awaited()
+
     def test_category_counts_derivation(self):
         from omlx.admin.accuracy_upload import _category_counts
 

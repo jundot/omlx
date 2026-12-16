@@ -153,7 +153,9 @@ class LoRALinear(nn.Module):
         self.freeze()
 
     def __call__(self, x: mx.array) -> mx.array:
-        y = self.base(x)
+        return self.add_delta(x, self.base(x))
+
+    def add_delta(self, x: mx.array, y: mx.array) -> mx.array:
         # One kernel for the up-projection and the add: decode is launch-bound.
         out = mx.addmm(y, x @ self.lora_a.T, self.lora_b)
         return out if out.dtype == y.dtype else out.astype(y.dtype)
@@ -177,12 +179,27 @@ class MultiLoRALinear(nn.Module):
         self.freeze()
 
     def __call__(self, x: mx.array) -> mx.array:
+        return self.add_delta(x, self.base(x))
+
+    def add_delta(self, x: mx.array, y: mx.array) -> mx.array:
         pair = self.adapters.get(self.active) if self.active is not None else None
         if pair is None:
-            return self.base(x)
-        y = self.base(x)
+            return y
         out = mx.addmm(y, x @ pair[0].T, pair[1])
         return out if out.dtype == y.dtype else out.astype(y.dtype)
+
+
+_LINEAR_WRAPPERS = (LoRALinear, MultiLoRALinear)
+
+
+def lora_base(module: nn.Module) -> nn.Module:
+    """Return the underlying projection for static and named LoRA wrappers."""
+    return module.base if isinstance(module, _LINEAR_WRAPPERS) else module
+
+
+def lora_add(module: nn.Module, x: mx.array, y: mx.array) -> mx.array:
+    """Add the active adapter's delta to a precomputed base projection."""
+    return module.add_delta(x, y) if isinstance(module, _LINEAR_WRAPPERS) else y
 
 
 def is_adapter_dir(path: Path) -> bool:
@@ -500,7 +517,7 @@ def _target(layer: nn.Module, name: str) -> nn.Module:
     module = dict(layer.named_modules()).get(name)
     if module is None:
         raise AdapterError(f"the model has no projection {name}")
-    if isinstance(module, (LoRALinear, MultiLoRALinear)):
+    if isinstance(module, _LINEAR_WRAPPERS):
         raise AdapterError(f"{name} already has an adapter")
     if "Switch" in type(module).__name__ or name.rsplit(".", 1)[-1] in _MOE_PROJECTIONS:
         raise AdapterError(f"{name} is a MoE router or expert, which is not supported")

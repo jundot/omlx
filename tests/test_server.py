@@ -2,6 +2,8 @@
 """Tests for omlx.server module - sampling parameter resolution and exception handlers."""
 
 import asyncio
+import base64
+import io
 import json
 import threading
 import time
@@ -11,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from PIL import Image
 
 import omlx.api.body_limit as body_limit
 import omlx.server as srv
@@ -20,7 +23,7 @@ from omlx.api.tool_calling import extract_tool_calls_with_thinking
 from omlx.engine.base import GenerationOutput
 from omlx.engine.batched import BatchedEngine
 from omlx.engine.decision import DecisionEngine
-from omlx.engine.vlm import VLMBatchedEngine
+from omlx.engine.vlm import VLMBatchedEngine, _VLMMediaPrompt
 from omlx.engine_pool import EngineEntry, EnginePool
 from omlx.exceptions import (
     InvalidRequestError,
@@ -2286,6 +2289,7 @@ def served_vlm_engine(monkeypatch):
         think_start="<think>",
         think_start_id=7,
     )
+    engine._processor = SimpleNamespace(tokenizer=engine._tokenizer)
     engine._engine = SimpleNamespace(engine=SimpleNamespace(scheduler=scheduler))
     engine.start = AsyncMock()
     output = GenerationOutput(
@@ -2321,6 +2325,7 @@ def served_vlm_engine(monkeypatch):
         srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
     )
     return SimpleNamespace(
+        engine=engine,
         encode_threads=encode_threads,
         loop_threads=loop_threads,
         generated=generated,
@@ -2373,6 +2378,39 @@ def test_vlm_count_tokens_route_encodes_off_the_event_loop(served_vlm_engine):
     assert response.json()["input_tokens"] == 3
     assert len(served.encode_threads) == 1
     assert served.encode_threads[0] not in served.loop_threads
+
+
+def test_vlm_count_tokens_route_adds_image_tokens(served_vlm_engine):
+    served_vlm_engine.engine._processor.image_processor = SimpleNamespace(
+        patch_size=16, merge_size=2, min_pixels=65_536, max_pixels=16_777_216
+    )
+    png = io.BytesIO()
+    Image.new("RGB", (1920, 1080)).save(png, format="PNG")
+    image = {
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": "image/png",
+            "data": base64.b64encode(png.getvalue()).decode(),
+        },
+    }
+    messages = [{"role": "user", "content": [image, {"type": "text", "text": "Hi"}]}]
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/v1/messages/count_tokens",
+            json={"model": "test-model", "messages": messages},
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["input_tokens"] == 3 + 2040
+
+
+def test_thinking_detection_reads_a_vlm_media_prompt():
+    kwargs = {"_prepared_prompt": _VLMMediaPrompt("prompt", [7, 8], 2040)}
+    prompt = srv._render_chat_prompt_for_thinking_detection(MagicMock(), [], kwargs)
+
+    assert prompt == ("prompt", [7, 8])
 
 
 @pytest.mark.parametrize("ignore_eos", [None, True])
