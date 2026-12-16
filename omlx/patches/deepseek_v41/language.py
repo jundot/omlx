@@ -23,6 +23,7 @@ from omlx.custom_kernels.quant_matmul import fast as quant_fast
 from omlx.prefill.packed import packed_batch_of
 from omlx.utils.hardware import get_max_working_set_bytes
 
+from ...lora_adapters import LoRALinear
 from ...lora_deltas import expert_delta, proj_delta
 from ...oqh.trellis import TrellisExperts, TrellisLinear, fold_shared
 from ..deepseek_v4.switch_layers import _block_config, _build_mxfp4_blocks
@@ -505,61 +506,61 @@ class Attention(nn.Module):
         # "quantize/dequantize o before einsum", act_quant(o, 32, ue8m0, inplace=True) over
         # each group's values. At df42c109 it fed bf16 o to wo_a directly, as upstream oMLX did.
         # The 32-groups of a head's o equal those of o.reshape(1, length, o_groups, -1).
-        if (
-            isinstance(self.wo_a, nn.QuantizedLinear)
-            and mx.default_device() == mx.gpu
-            and is_nax_available()
-        ):
-            grouped = rope(
-                out,
-                rope_positions,
-                c,
-                bool(ratio),
-                inverse=True,
-                quantize=True,
-                heads_major=heads_major,
-                groups=c.o_groups,
-            )
+        base = self.wo_a
+        adapter = base if isinstance(base, LoRALinear) else None
+        if adapter is not None:
+            base = adapter.base
+        quantized = isinstance(base, (nn.QuantizedLinear, QuantizedProjection))
+        packed = quantized and (
+            adapter is not None
+            or isinstance(base, QuantizedProjection)
+            or (mx.default_device() == mx.gpu and is_nax_available())
+        )
+        grouped = rope(
+            out,
+            rope_positions,
+            c,
+            bool(ratio),
+            inverse=True,
+            quantize=True,
+            heads_major=heads_major,
+            groups=c.o_groups if packed or adapter is not None else 0,
+        )
+        shape = (c.o_groups, c.o_lora_rank, -1)
+        weight = base.weight
+        if packed:
+            biases = base.get("biases")
             projected = mx.quantized_matmul(
                 grouped,
-                self.wo_a.weight.reshape(c.o_groups, c.o_lora_rank, -1),
-                self.wo_a.scales.reshape(c.o_groups, c.o_lora_rank, -1),
-                None,
-                transpose=True,
-                group_size=self.wo_a.group_size,
-                bits=self.wo_a.bits,
-                mode=self.wo_a.mode,
+                weight.reshape(shape),
+                base.scales.reshape(shape),
+                None if biases is None else biases.reshape(shape),
+                group_size=base.group_size,
+                bits=base.bits,
+                mode=base.mode,
             )
-            return self._wo_b(projected.transpose(0, 2, 1, 3).reshape(1, length, -1))
-        grouped = rope(
-            out, rope_positions, c, bool(ratio), inverse=True, quantize=True, heads_major=heads_major
-        ).reshape(1, length, c.o_groups, -1)
-        weight = getattr(self.wo_a, "weight", None)
-        if weight is None:
-            # A wrapper around wo_a has no weight to read: one module call per group.
-            return self._wo_b(
-                mx.concatenate(
-                    [
-                        self.wo_a(grouped[:, :, g])[
-                            ..., g * c.o_lora_rank : (g + 1) * c.o_lora_rank
-                        ]
-                        for g in range(c.o_groups)
-                    ],
-                    axis=-1,
+        else:
+            if quantized:
+                weight = mx.dequantize(
+                    weight,
+                    base.scales,
+                    base.get("biases"),
+                    group_size=base.group_size,
+                    bits=base.bits,
+                    mode=base.mode,
+                    dtype=mx.bfloat16,
                 )
+            weight = weight.reshape(shape)
+            if adapter is None:
+                grouped = grouped.reshape(1, length, c.o_groups, -1)
+                return self._wo_b(mx.einsum("bsgd,grd->bsgr", grouped, weight).flatten(-2))
+            projected = grouped @ weight.swapaxes(-1, -2)
+        if adapter is not None:
+            b = adapter.lora_b.reshape(-1, c.o_groups, c.o_lora_rank).swapaxes(0, 1)
+            projected = mx.addmm(projected, grouped @ adapter.lora_a.T, b).astype(
+                projected.dtype
             )
-        if isinstance(self.wo_a, nn.QuantizedLinear):
-            weight = mx.dequantize(
-                weight,
-                self.wo_a.scales,
-                None,
-                group_size=self.wo_a.group_size,
-                bits=self.wo_a.bits,
-                mode=self.wo_a.mode,
-                dtype=mx.bfloat16,
-            )
-        weight = weight.reshape(c.o_groups, c.o_lora_rank, -1)
-        return self._wo_b(mx.einsum("bsgd,grd->bsgr", grouped, weight).flatten(-2))
+        return self._wo_b(projected.swapaxes(1, 2).reshape(1, length, -1))
 
     def _wo_b(self, y: mx.array) -> mx.array:
         """The output projection, plus the delta a bound adapter adds to it."""
@@ -606,14 +607,14 @@ class Expert(nn.Module):
             raise ValueError(
                 "Prequantized input requires matching quantized projections"
             )
-        delta = expert_delta(self)
-        routed = delta is not None and indices is not None
+        delta = expert_delta(self) if indices is not None else None
+        gate_up_delta = delta is not None and delta.a_gu is not None
         projections = (self.w1, self.w3, self.w2)
         if (
             indices is not None
             and weights is not None
             and not sorted_indices
-            and not routed
+            and delta is None
             and x.dtype == mx.bfloat16
             and mx.default_device() != mx.cpu
             and all(
@@ -669,7 +670,7 @@ class Expert(nn.Module):
             )
         block_plan = None
         block_kind = None
-        if sorted_indices and not routed:
+        if sorted_indices and not gate_up_delta:
             kinds = [
                 (
                     p._native_block_kind(x, True)
@@ -746,8 +747,7 @@ class Expert(nn.Module):
             gate = pair[..., : self.w1.output_dims]
             up = pair[..., self.w1.output_dims :]
         elif (
-            not routed
-            and isinstance(self.w1, QuantizedProjection)
+            isinstance(self.w1, QuantizedProjection)
             and isinstance(self.w3, QuantizedProjection)
             and self.w1.quantize_input == self.w3.quantize_input
         ):
@@ -762,7 +762,7 @@ class Expert(nn.Module):
             gate = project(self.w1, x)
             up = project(self.w3, x)
         if (
-            not routed
+            delta is None
             and isinstance(self.w2, QuantizedProjection)
             and self.w2.quantize_input
             and gate.size
@@ -779,9 +779,7 @@ class Expert(nn.Module):
             )
             return self.w2.project_quantized(y, indices, sorted_indices, block_plan)
         gate, up = gate.astype(mx.float32), up.astype(mx.float32)
-        rows = None
-        if routed and delta.a_gu is not None:
-            rows = x.size // x.shape[-1]
+        if delta is not None and delta.a_gu is not None:
             gate_bias, up_bias = delta.gate_up(x, indices)
             gate = gate + gate_bias.reshape(gate.shape)
             up = up + up_bias.reshape(up.shape)
@@ -795,7 +793,7 @@ class Expert(nn.Module):
             shared = proj_delta(self.w2)
             if shared is not None:
                 out = out + shared(y).astype(out.dtype)
-        if routed and delta.a_dn is not None:
+        if delta is not None and delta.a_dn is not None:
             rows = x.size // x.shape[-1]
             bias = delta.down(y, indices, rows)
             if weights is not None:
@@ -893,9 +891,12 @@ class MoE(nn.Module):
         None when the shared expert is not trellis coded, as when a LoRA adapter
         wrapped one of its projections: the class forward calls it on its own.
         """
+        shared = self.shared_experts
+        shared_delta = proj_delta(shared.w2)
         block = getattr(self, "_trellis_block", None)
-        if block is None:
-            shared = self.shared_experts
+        if block is None or shared_delta is not getattr(
+            self, "_trellis_shared_delta", None
+        ):
             block = (
                 isinstance(self.experts, TrellisExperts)
                 and all(
@@ -907,15 +908,17 @@ class MoE(nn.Module):
                     (shared.w1, shared.w3, shared.w2),
                     self.gate._config.n_activated_experts,
                     delta=expert_delta(self),
-                    shared_delta=proj_delta(shared.w2),
+                    shared_delta=shared_delta,
                 )
             ) or False
             object.__setattr__(self, "_trellis_block", block)
+            object.__setattr__(self, "_trellis_shared_delta", shared_delta)
         return block or None
 
     def release_fused(self):
         """Drop the cached folded block list a previous plan built."""
         object.__setattr__(self, "_trellis_block", None)
+        object.__setattr__(self, "_trellis_shared_delta", None)
 
     def __call__(self, x, image_mask, sequence_start=False, *, routing=None):
         idx, weights = (
@@ -930,7 +933,11 @@ class MoE(nn.Module):
             return (routed.astype(mx.float32) + shared.astype(mx.float32)).astype(
                 x.dtype
             )
-        routed_quantized = self.experts.quantizes_input
+        delta = expert_delta(self)
+        # Gate/up LoRA reads the original rows, not the FP8 activations.
+        routed_quantized = self.experts.quantizes_input and (
+            delta is None or delta.a_gu is None
+        )
         shared_quantized = self.shared_experts.quantizes_input
         # Quantization is row-local; reuse it before routing duplicates token rows.
         quantized = (
@@ -947,7 +954,7 @@ class MoE(nn.Module):
                 routed_experts_a8(
                     self.experts, x, flat, order, weights, self._a8_min_tokens
                 )
-                if a8
+                if a8 and delta is None
                 else None
             )
             if routed is None:

@@ -38,12 +38,13 @@ if TYPE_CHECKING:
 
 DECODE_ROWS = 64
 NAX_DECODE_ROWS = 32
+_INLINE_DOWN_RANK = 64
+_DOT_RANK_TILE = 8
 
 
 def decode_rows() -> int:
     """Maximum token rows dispatched to the decode kernel."""
     return NAX_DECODE_ROWS if is_nax_available() else DECODE_ROWS
-
 
 HEAD = r"""
     constexpr int TR = 8;
@@ -374,60 +375,10 @@ DN_SHDELTA_ADD = r"""
     }
 """
 
-DGU_DECL = r"""
-    const size_t dga = size_t(DGU_E ? e : 0u) * (size_t(DR) * K);
-    const size_t dgp = size_t(DGU_E ? NE : 1u) * (size_t(DR) * K);
-    float dg[DR], du[DR];
-    #pragma unroll
-    for (int m = 0; m < DR; ++m) {
-        dg[m] = 0.0f;
-        du[m] = 0.0f;
-    }
-    {
-        const device float* ap = a_gu + dga;
-        for (int h = k0 + int(tid); h < k0 + KR; h += T) {
-            const float xv = float(xp0[h]);
-            #pragma unroll
-            for (int m = 0; m < DR; ++m) {
-                dg[m] += xv * ap[m * K + h];
-                du[m] += xv * ap[dgp + m * K + h];
-            }
-        }
-    }
-    #pragma unroll
-    for (int m = 0; m < DR; ++m) {
-        dg[m] = simd_sum(dg[m]);
-        du[m] = simd_sum(du[m]);
-    }
-    if (lane == 0u) {
-        #pragma unroll
-        for (int m = 0; m < DR; ++m) {
-            dgpart[m * (T / 32) + sg] = dg[m];
-            dupart[m * (T / 32) + sg] = du[m];
-        }
-    }
-"""
-
-DGU_TOTAL = r"""
-    if (tid == 0) {
-        #pragma unroll
-        for (int m = 0; m < DR; ++m) {
-            float tg_ = 0.0f, tu_ = 0.0f;
-            #pragma unroll
-            for (int g = 0; g < T / 32; ++g) {
-                tg_ += dgpart[m * (T / 32) + g];
-                tu_ += dupart[m * (T / 32) + g];
-            }
-            dgsum[m] = tg_;
-            dusum[m] = tu_;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-"""
-
 GU_DELTA_ADD = r"""
-    if (HAS_DELTA && !sh) {
+    if (split == 0 && !sh) {
         constexpr int DH = N >> 1;
+        const size_t dots = size_t(DGU_E ? row * TOPK + s : row) * (2 * DR);
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const int dc0 = row0 + q;
@@ -435,20 +386,15 @@ GU_DELTA_ADD = r"""
             const size_t db =
                 ((size_t(up ? 1 : 0) * NE + e) * size_t(DH)
                  + size_t(up ? dc0 - DH : dc0)) * DR;
+            const size_t ds = dots + (up ? DR : 0);
             float d = 0.0f;
-            #pragma unroll
+            #pragma unroll 4
             for (int m = 0; m < DR; ++m)
-                d += (up ? dusum[m] : dgsum[m]) * float(b_gu[db + m]);
+                d += dgs[ds + m] * float(b_gu[db + m]);
             z[q] += d;
         }
     }
 """
-
-_DN_DELTA_WEIGHT = (
-    "for (int q = 0; q < 4; ++q) z[q] = ((sbb >> q) & 1u) ? -z[q] : z[q];\n"
-    + DN_DELTA_ADD
-    + "    for (int q = 0; q < 4; ++q) z[q] *= wgt;"
-)
 
 _GU_DELTA_WEIGHT = _GU_WEIGHTED + "\n" + GU_DELTA_ADD
 
@@ -539,7 +485,7 @@ GEMM_DELTA_ADD = r"""
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     float d = 0.0f;
-                    #pragma unroll
+                    #pragma unroll 4
                     for (int m = 0; m < DR; ++m)
                         d += dot[dp + m]
                              * bdn[size_t(y_col + 4 * slid + q) * DR + m];
@@ -547,21 +493,21 @@ GEMM_DELTA_ADD = r"""
                 }
             }
         }
-        if (DN == 0 && HAS_DGU) {
-            if (!(HAS_SH && dslot == TOPK1 - 1)) {
-                constexpr int DH = N >> 1;
-                const size_t ds = size_t(p) * (2 * DR);
+         if (DN == 0 && HAS_DGU) {
+             if (!(HAS_SH && dslot == TOPK1 - 1)) {
+                 constexpr int DH = N >> 1;
+                const size_t ds = size_t(DGU_E ? dtok * (TOPK1 - HAS_SH) + dslot : dtok) * (2 * DR);
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     const int dc0 = y_col + 4 * slid + q;
                     const bool up = dc0 >= DH;
                     const size_t db =
-                        ((size_t(up ? 1 : 0) * NE + ex) * size_t(DH)
-                         + size_t(up ? dc0 - DH : dc0)) * DR;
-                    float d = 0.0f;
-                    #pragma unroll
-                    for (int m = 0; m < DR; ++m)
-                        d += dgs[ds + (up ? DR : 0) + m] * float(b_gu[db + m]);
+                         ((size_t(up ? 1 : 0) * NE + ex) * size_t(DH)
+                          + size_t(up ? dc0 - DH : dc0)) * DR;
+                     float d = 0.0f;
+                    #pragma unroll 4
+                     for (int m = 0; m < DR; ++m)
+                         d += dgs[ds + (up ? DR : 0) + m] * float(b_gu[db + m]);
                     z[q] += d;
                 }
             }
@@ -577,7 +523,7 @@ GEMM_SHDELTA_ADD = r"""
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     float d = 0.0f;
-                    #pragma unroll
+                    #pragma unroll 4
                     for (int m = 0; m < SDR; ++m)
                         d += dot_s[sd + m]
                              * bsh[size_t(y_col + 4 * slid + q) * SDR + m];
@@ -589,98 +535,85 @@ GEMM_SHDELTA_ADD = r"""
 
 DOT = r"""
     constexpr int T = 256;
-    threadgroup float part[DR * (T / 32)];
+    threadgroup float part[RT * (T / 32)];
     const int tid = int(thread_position_in_threadgroup.x);
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
-    const int p = int(threadgroup_position_in_grid.x);
-    device float* o = dot + size_t(p) * DR;
-    float s[DR];
-    #pragma unroll
-    for (int m = 0; m < DR; ++m) s[m] = 0.0f;
-    const int ex = int(flat[order[p]]);
-    const bool live = IS_SHARED ? (HAS_SH && ex == NE) : !(HAS_SH && ex == NE);
-    if (live) {
-        const size_t gp = size_t(p) * (2 * K);
-        const size_t ap = (IS_SHARED || DSH) ? 0 : size_t(ex) * DR * K;
-        for (int j = tid; j < K; j += T) {
-            const float hv = act(float(gu[gp + j]), float(gu[gp + K + j]));
-            #pragma unroll
-            for (int m = 0; m < DR; ++m) s[m] += a_dn[ap + m * K + j] * hv;
+    const int r0 = int(threadgroup_position_in_grid.y) * RT;
+    DOT_SLOT
+    const size_t ap = (size_t(IS_SHARED || DSH ? 0 : ex) * DR + r0) * K;
+    const int nr = DR % RT == 0 ? RT : min(RT, DR - r0);
+    float s[RT] = {};
+    for (int j = tid; j < K; j += T) {
+        DOT_ACT
+        #pragma unroll
+        for (int m = 0; m < RT; ++m) {
+            if (m < nr) s[m] += a_dn[ap + m * K + j] * hv;
         }
     }
     #pragma unroll
-    for (int m = 0; m < DR; ++m) s[m] = simd_sum(s[m]);
-    if (lane == 0u) {
-        #pragma unroll
-        for (int m = 0; m < DR; ++m) part[m * (T / 32) + sg] = s[m];
+    for (int m = 0; m < RT; ++m) {
+        const float sum = simd_sum(s[m]);
+        if (lane == 0u) part[m * (T / 32) + sg] = sum;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
+    if (tid < nr) {
+        float t = 0.0f;
         #pragma unroll
-        for (int m = 0; m < DR; ++m) {
-            float t = 0.0f;
-            #pragma unroll
-            for (int g = 0; g < T / 32; ++g) t += part[m * (T / 32) + g];
-            o[m] = t;
-        }
+        for (int g = 0; g < T / 32; ++g) t += part[tid * (T / 32) + g];
+        dot[size_t(p) * DR + r0 + tid] = t;
     }
 """
 
-GU_DOT = r"""
-    constexpr int T = 256;
-    threadgroup float part[2 * DR * (T / 32)];
-    const int tid = int(thread_position_in_threadgroup.x);
-    const uint lane = thread_index_in_simdgroup;
-    const uint sg = simdgroup_index_in_threadgroup;
+DOT_PREFILL_SLOT = r"""
     const int p = int(threadgroup_position_in_grid.x);
-    device float* o = dgs + size_t(p) * (2 * DR);
-    float g[DR], u[DR];
-    #pragma unroll
-    for (int m = 0; m < DR; ++m) {
-        g[m] = 0.0f;
-        u[m] = 0.0f;
-    }
-    const int dpo = int(order[p]);
-    const int ex = int(flat[dpo]);
-    if (!(HAS_SH && ex == NE)) {
-        const device bfloat* xr = x + size_t(dpo / TOPK1) * K;
-        const size_t ap = size_t(DGU_E ? ex : 0) * (size_t(DR) * K);
-        const size_t dp = size_t(DGU_E ? NE : 1) * (size_t(DR) * K);
-        for (int h = tid; h < K; h += T) {
-            const float xv = float(xr[h]);
-            #pragma unroll
-            for (int m = 0; m < DR; ++m) {
-                g[m] += xv * a_gu[ap + m * K + h];
-                u[m] += xv * a_gu[ap + dp + m * K + h];
-            }
+    const int ex = int(flat[order[p]]);
+    if (IS_SHARED != (HAS_SH && ex == NE)) return;
+    const size_t gp = size_t(p) * (2 * K);
+"""
+
+DOT_DECODE_SLOT = r"""
+    const int row = int(threadgroup_position_in_grid.x);
+    const int slot = int(threadgroup_position_in_grid.z);
+    const int p = IS_SHARED ? row : row * TOPK + slot;
+    const int ex = IS_SHARED || DSH ? 0 : int(idx[p]);
+    const size_t gp = (size_t(row) * NSEL + (IS_SHARED ? NSEL - 1 : slot))
+                      * NSPG * (2 * K);
+"""
+
+DOT_DECODE_ACT = r"""
+        float g = 0.0f, u = 0.0f;
+        for (int sp = 0; sp < NSPG; ++sp) {
+            g += gu[gp + sp * (2 * K) + j];
+            u += gu[gp + sp * (2 * K) + K + j];
         }
+        const float hv = act(g, u);
+"""
+
+GU_DOT = r"""
+    const int row = int(threadgroup_position_in_grid.x);
+    const int s = int(threadgroup_position_in_grid.y);
+    const int r = int(threadgroup_position_in_grid.z * (threads_per_threadgroup.x / 32)
+                      + simdgroup_index_in_threadgroup);
+    if (r >= DR) return;
+    const uint lane = thread_index_in_simdgroup;
+    const size_t pair = DGU_E ? size_t(row) * TOPK + s : size_t(row);
+    const int ex = DGU_E ? int(idx[pair]) : 0;
+    const device bfloat* xr = x + size_t(row) * K;
+    const device float* ga = a_gu + (size_t(ex) * DR + r) * K;
+    const device float* ua = ga + size_t(DGU_E ? NE : 1) * DR * K;
+    float g = 0.0f, u = 0.0f;
+    for (int j = int(lane); j < K; j += 32) {
+        const float xv = float(xr[j]);
+        g += xv * ga[j];
+        u += xv * ua[j];
     }
-    #pragma unroll
-    for (int m = 0; m < DR; ++m) {
-        g[m] = simd_sum(g[m]);
-        u[m] = simd_sum(u[m]);
-    }
+    g = simd_sum(g);
+    u = simd_sum(u);
     if (lane == 0u) {
-        #pragma unroll
-        for (int m = 0; m < DR; ++m) {
-            part[m * (T / 32) + sg] = g[m];
-            part[(DR + m) * (T / 32) + sg] = u[m];
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        #pragma unroll
-        for (int m = 0; m < DR; ++m) {
-            float tg_ = 0.0f, tu_ = 0.0f;
-            #pragma unroll
-            for (int g2 = 0; g2 < T / 32; ++g2) {
-                tg_ += part[m * (T / 32) + g2];
-                tu_ += part[(DR + m) * (T / 32) + g2];
-            }
-            o[m] = tg_;
-            o[DR + m] = tu_;
-        }
+        device float* o = dgs + pair * (2 * DR) + r;
+        o[0] = g;
+        o[DR] = u;
     }
 """
 
@@ -1126,7 +1059,7 @@ def _activation(activation: tuple) -> str:
 
 
 def _decode_body(
-    mode: str, mixed: bool, small: bool, dgu=False, ddn=False, dsh=False
+    mode: str, mixed: bool, small: bool, dgu=False, ddn=False, dsh=False, dn_dot=False
 ) -> str:
     gu = mode.startswith("gu")
     select = SELECT.replace("ISP_XP", GU_ISP if gu else DN_ISP)
@@ -1141,18 +1074,7 @@ def _decode_body(
     else:
         rot = (GU_ROT_HEAD if gu else DN_ROT_HEAD) + FWHT_TAIL
     head, pre_z = HEAD, PRE_Z
-    if gu and dgu:
-        head = HEAD.replace(
-            "    threadgroup float xsum_t;\n",
-            "    threadgroup float xsum_t;\n"
-            "    threadgroup float dgpart[DR * (T / 32)];\n"
-            "    threadgroup float dgsum[DR];\n"
-            "    threadgroup float dupart[DR * (T / 32)];\n"
-            "    threadgroup float dusum[DR];\n",
-            1,
-        )
-        pre_z = PRE_Z.replace(_PRE_Z_BARRIER, _PRE_Z_BARRIER + DGU_TOTAL, 1)
-    if (ddn or dsh) and not gu:
+    if (ddn or dsh) and not dn_dot:
         declarations = ""
         if ddn:
             declarations += (
@@ -1199,17 +1121,29 @@ def _decode_body(
     elif ddn or dsh:
         weighted = [_DN_WEIGHTED.replace(" * wgt;", ";")]
         if ddn:
-            weighted.append(DN_DELTA_ADD)
+            add = DN_DELTA_ADD
+            if dn_dot:
+                add = add.replace(
+                    "if (HAS_DELTA && !sh) {",
+                    "if (split == 0 && !sh) {\n"
+                    "        const device float* dsum = dot + (size_t(row) * TOPK + s) * DR;",
+                ).replace("            #pragma unroll\n", "            #pragma unroll 4\n")
+            weighted.append(add)
         weighted.append("    for (int q = 0; q < 4; ++q) z[q] *= wgt;")
         if dsh:
-            weighted.append(DN_SHDELTA_ADD)
+            add = DN_SHDELTA_ADD
+            if dn_dot:
+                add = add.replace(
+                    "if (HAS_SHDELTA && sh) {",
+                    "if (split == 0 && sh) {\n"
+                    "        const device float* dsum_s = dot_s + size_t(row) * SDR;",
+                ).replace("            #pragma unroll\n", "            #pragma unroll 4\n")
+            weighted.append(add)
         tail = tail.replace(_DN_WEIGHTED, "\n".join(weighted), 1)
     main = gemv.PREFETCH + rot + gemv.MAIN_1
     if mixed:
         main_s = re.sub(r"(?<!\w)group_fma\(", "group_fma_s(", _shared_constants(main))
         main = "    if (sh) {\n" + main_s + "    } else {\n" + main + "    }\n"
-    if gu and dgu:
-        main = main + DGU_DECL
     return head + rows + select + main + pre_z + tail
 
 
@@ -1303,6 +1237,10 @@ def _launch_rows(launch) -> int:
     return launch["grid"][0] // 256 // per_row
 
 
+def _dot_rows(launch) -> int:
+    return launch["grid"][0] // launch["threadgroup"][0]
+
+
 @cache
 def _decode_kernel(
     mode: str,
@@ -1314,10 +1252,11 @@ fused_act=False,
     dgu=False,
     ddn=False,
     dsh=False,
+    dn_dot=False,
 ):
     mixed = shared_code != code
     body = (
-        _gate_up_reads(_decode_body(mode, mixed, small, dgu, ddn, dsh), activation)
+        _gate_up_reads(_decode_body(mode, mixed, small, dgu, ddn, dsh, dn_dot), activation)
         .replace("CENTRE_S", codes.centre_literal(shared_code))
         .replace("CENTRE", codes.centre_literal(code))
     )
@@ -1357,14 +1296,16 @@ fused_act=False,
     else:
         inputs = ["w", "rs", "os", "isx", "wsh", "h", "idx", "scores", "mrows"]
         inputs += ["res"] if mode == "dn_sum" else []
-    if dgu and mode in ("gu", "gu_route"):
-        inputs += ["a_gu", "b_gu"]
-    if ddn and mode not in ("gu", "gu_route"):
-        inputs += ["a_dn", "bdn"]
-    if dsh and mode not in ("gu", "gu_route"):
-        inputs += ["a_sh", "bsh"]
+    if dgu:
+        inputs += ["dgs", "b_gu"]
+    if ddn:
+        inputs += ["dot" if dn_dot else "a_dn", "bdn"]
+    if dsh:
+        inputs += ["dot_s" if dn_dot else "a_sh", "bsh"]
     tag = "_".join(str(v).replace(".", "p") for v in activation)
     flags = f"{'_gu' if dgu else ''}{'_dn' if ddn else ''}{'_sh' if dsh else ''}"
+    if dn_dot:
+        flags += "_dot"
     return live_rows.kernel(
         row=_LIVE_ROW.get(mode, _LIVE_ROW["dn"]),
         rows=_launch_rows,
@@ -1380,31 +1321,38 @@ name=(
 
 
 @cache
-def _dot_kernel(activation: tuple, shared: bool = False):
-    """Per (token, expert slot) dot of a down delta's ``a`` with the activated
-    gate/up output, from the pre-activation ``gu`` rows. ``shared`` picks the
-    shared expert's slot instead of the routed slots."""
+def _dot_kernel(activation: tuple, decode: bool):
     tag = "_".join(str(v).replace(".", "p") for v in activation)
-    return mx.fast.metal_kernel(
-        name=f"omlx_trellis_moe_dot_{'sh' if shared else 'rt'}_{tag}",
-        input_names=["gu", "order", "flat", "a_dn"],
+    slot = DOT_DECODE_SLOT if decode else DOT_PREFILL_SLOT
+    act = (
+        DOT_DECODE_ACT
+        if decode
+        else "const float hv = act(float(gu[gp + j]), float(gu[gp + K + j]));"
+    )
+    source = DOT.replace("DOT_SLOT", slot).replace("DOT_ACT", act)
+    options = dict(
+        name=f"omlx_trellis_moe_dot_{'decode' if decode else 'prefill'}_{tag}",
+        input_names=["gu", "idx", "a_dn"] if decode else ["gu", "order", "flat", "a_dn"],
         output_names=["dot"],
         header=codes.HELPERS + _activation(activation),
-        source=DOT,
+        source=source,
     )
+    if decode:
+        return live_rows.kernel(row=_TG, rows=_dot_rows, **options)
+    return mx.fast.metal_kernel(**options)
 
 
 @cache
-def _gu_dot_kernel(per_expert: bool):
-    """Per (token, expert slot) gate and up dots of a gate/up delta's ``a`` with
-    the unrotated input rows, ``[pairs, 2 * DR]`` with the gate first. The shared
-    slot takes none."""
-    return mx.fast.metal_kernel(
-        name=f"omlx_trellis_moe_gudot_{'e' if per_expert else 's'}",
-        input_names=["x", "order", "flat", "a_gu"],
+def _gu_dot_kernel(decode: bool):
+    options = dict(
+        name=f"omlx_trellis_moe_gudot_{'decode' if decode else 'prefill'}",
+        input_names=["x", "idx", "a_gu"],
         output_names=["dgs"],
         source=GU_DOT,
     )
+    if decode:
+        return live_rows.kernel(row=_TG, rows=_dot_rows, **options)
+    return mx.fast.metal_kernel(**options)
 
 
 @cache
@@ -1618,6 +1566,9 @@ at most ``limit``, up within ``[-limit, limit]``), ``("situ", beta,
             # unrotated space as the routed down deltas, so the scale rides on a.
             self.a_sh = mx.contiguous(a.astype(mx.float32) * shared_delta.scale)
             self.b_sh = mx.contiguous(b.astype(mx.float32))
+        self.dgu_per_expert = self.dgu and self.a_gu.ndim == 4
+        dn_rank = self.drank if self.ddn else 0
+        self.dn_dot = max(dn_rank, self.sdr) > _INLINE_DOWN_RANK
         if self.dgu or self.ddn or self.dsh:
             self._dot_stub = mx.zeros((1,), dtype=mx.float32)
 
@@ -1687,6 +1638,27 @@ at most ``limit``, up within ``[-limit, limit]``), ``("situ", beta,
             ("NE", self.n_experts),
         ]
 
+    def _gate_up_dots(self, x, inds, rows, *, decode):
+        rank = self.drank
+        tile = min(rank, _DOT_RANK_TILE)
+        threads = tile * 32
+        slots = self.top_k if self.dgu_per_expert else 1
+        (dots,) = _gu_dot_kernel(decode)(
+            inputs=[x, inds, self.a_gu],
+            template=[
+                ("K", self.hidden),
+                ("DR", rank),
+                ("NE", self.n_experts),
+                ("TOPK", self.top_k),
+                ("DGU_E", int(self.dgu_per_expert)),
+            ],
+            grid=(rows * threads, slots, (rank + tile - 1) // tile),
+            threadgroup=(threads, 1, 1),
+            output_shapes=[(rows * slots, 2 * rank)],
+            output_dtypes=[mx.float32],
+        )
+        return dots
+
     def _gate_up(self, x, route, mode="gu") -> list[mx.array]:
         h, n, kr = self.hidden, self.n_gu, self.kr
         rows, nsel, sh = x.size // h, self.nsel, int(self.has_sh)
@@ -1701,7 +1673,7 @@ at most ``limit``, up within ``[-limit, limit]``), ``("situ", beta,
                     "a routed gate/up expert delta needs the routed indices, so the "
                     "router logits cannot select the experts inside the launch"
                 )
-            delta = (self.a_gu, self.b_gu)
+            delta = (self._gate_up_dots(x, route, rows, decode=True), self.b_gu)
         return _decode_kernel(
             mode,
             self.code,
@@ -1725,8 +1697,11 @@ self.activation if fused else ("silu",),
             ],
             template=self._tmpl_gu
             + ([("LT", route.dtype)] if routed else [])
-            + self._tmpl_delta()
-            + ([("DGU_E", int(self.a_gu.ndim == 4))] if self.dgu else []),
+            + (
+                [("DR", self.drank), ("DGU_E", int(self.dgu_per_expert))]
+                if self.dgu
+                else []
+            ),
             grid=((lead + rows * nsel * (n // 128) * (h // kr)) * 256, 1, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[(rows * nsel * (h // kr) * n + rows * sh,)] + picks,
@@ -1746,6 +1721,38 @@ self.activation if fused else ("silu",),
             return []
         return [("HAS_SHDELTA", 1), ("SDR", self.sdr)]
 
+    def _down_dots(self, gu, route, count, *, shared, flat=None):
+        decode = flat is None
+        rank, a = (self.sdr, self.a_sh) if shared else (self.drank, self.a_dn)
+        tile = min(rank, _DOT_RANK_TILE)
+        slots = self.top_k if decode and not shared else 1
+        if decode:
+            inputs = [gu, route, a]
+            layout = [
+                ("TOPK", self.top_k),
+                ("NSEL", self.nsel),
+                ("NSPG", self.hidden // self.kr),
+            ]
+        else:
+            inputs = [gu, route, flat, a]
+            layout = [("NE", self.n_experts), ("HAS_SH", int(self.has_sh))]
+        (dots,) = _dot_kernel(self.activation, decode)(
+            inputs=inputs,
+            template=[
+                ("K", self.inter),
+                ("DR", rank),
+                ("RT", tile),
+                ("DSH", int(self.dan_shared)),
+                ("IS_SHARED", int(shared)),
+            ]
+            + layout,
+            grid=(count * 256, (rank + tile - 1) // tile, slots),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(count * slots, rank)],
+            output_dtypes=[mx.float32],
+        )
+        return dots
+
     def _down(self, mode, parts, inds, scores, rows, extra=(), **launch):
         nsplit = self.inter // self.kr_dn
         if self.ddn or self.dsh:
@@ -1755,9 +1762,19 @@ self.activation if fused else ("silu",),
                 + self._tmpl_shared_delta()
             )
         if self.ddn:
-            extra = (*extra, self.a_dn, self.b_dn)
+            a = (
+                self._down_dots(parts, inds, rows, shared=False)
+                if self.dn_dot
+                else self.a_dn
+            )
+            extra = (*extra, a, self.b_dn)
         if self.dsh:
-            extra = (*extra, self.a_sh, self.b_sh)
+            a = (
+                self._down_dots(parts, inds, rows, shared=True)
+                if self.dn_dot
+                else self.a_sh
+            )
+            extra = (*extra, a, self.b_sh)
         return _decode_kernel(
             mode,
             self.code,
@@ -1767,6 +1784,7 @@ self.activation if fused else ("silu",),
 fused_act=self._gu_fused_act,
             ddn=self.ddn,
             dsh=self.dsh,
+            dn_dot=self.dn_dot,
         )(
             inputs=[
                 self.v_dn,
@@ -1899,6 +1917,7 @@ fused_act=self._gu_fused_act,
         if any_delta:
             common += [
                 ("HAS_DGU", int(self.dgu)),
+                ("DGU_E", int(self.dgu_per_expert)),
                 ("HAS_DDN", int(self.ddn)),
                 ("HAS_SHDELTA", int(self.dsh)),
                 ("DR", max(self.drank, 1)),
@@ -1909,24 +1928,7 @@ fused_act=self._gu_fused_act,
         if any_delta:
             stub = dgs = bgu = self._dot_stub
             if self.dgu:
-                # The gate/up launch adds the dot of ``a_gu``'s projection on
-                # the input rows, which the launch cannot read: prefill's ``x``
-                # is already rotated.
-                (dgs,) = _gu_dot_kernel(self.a_gu.ndim == 4)(
-                    inputs=[x, order, flat, self.a_gu],
-                    template=[
-                        ("K", h),
-                        ("NE", e),
-                        ("DR", self.drank),
-                        ("TOPK1", t1),
-                        ("HAS_SH", int(self.has_sh)),
-                        ("DGU_E", int(self.a_gu.ndim == 4)),
-                    ],
-                    grid=(p * 256, 1, 1),
-                    threadgroup=(256, 1, 1),
-                    output_shapes=[(p, 2 * self.drank)],
-                    output_dtypes=[mx.float32],
-                )
+                dgs = self._gate_up_dots(x, inds, m, decode=False)
                 bgu = self.b_gu
             delta = [dgs, bgu, stub, stub, stub, stub]
         (gu,) = gemm_k(
@@ -1986,38 +1988,10 @@ fused_act=self._gu_fused_act,
         if any_delta:
             dot = dbdn = dots = dbsh = self._dot_stub
         if self.ddn:
-            (dot,) = _dot_kernel(self.activation, False)(
-                inputs=[gu.view(mx.bfloat16), order, flat, self.a_dn],
-                template=[
-                    ("K", i),
-                    ("NE", e),
-                    ("HAS_SH", int(self.has_sh)),
-                    ("DR", self.drank),
-                    ("DSH", int(self.dan_shared)),
-                    ("IS_SHARED", 0),
-                ],
-                grid=(p * 256, 1, 1),
-                threadgroup=(256, 1, 1),
-                output_shapes=[(p, self.drank)],
-                output_dtypes=[mx.float32],
-            )
+            dot = self._down_dots(gu.view(mx.bfloat16), order, p, shared=False, flat=flat)
             dbdn = self.b_dn
         if self.dsh:
-            (dots,) = _dot_kernel(self.activation, True)(
-                inputs=[gu.view(mx.bfloat16), order, flat, self.a_sh],
-                template=[
-                    ("K", i),
-                    ("NE", e),
-                    ("HAS_SH", 1),
-                    ("DR", self.sdr),
-                    ("DSH", 0),
-                    ("IS_SHARED", 1),
-                ],
-                grid=(p * 256, 1, 1),
-                threadgroup=(256, 1, 1),
-                output_shapes=[(p, self.sdr)],
-                output_dtypes=[mx.float32],
-            )
+            dots = self._down_dots(gu.view(mx.bfloat16), order, p, shared=True, flat=flat)
             dbsh = self.b_sh
         if any_delta:
             delta = [dgs, bgu, dot, dbdn, dots, dbsh]
