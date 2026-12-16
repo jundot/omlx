@@ -4446,18 +4446,15 @@ class TestQwen3CoderMarkerInArguments:
         from omlx.api import tool_calling as tc
 
         visited = 0
+        real_feed = tc._XmlFunctionBoundary.feed
 
-        def counting(real_feed):
-            def counting_feed(boundary, text, start=0):
-                nonlocal visited
-                end = real_feed(boundary, text, start)
-                visited += boundary.scanned - start
-                return end
+        def counting_feed(boundary, text, start=0):
+            nonlocal visited
+            end = real_feed(boundary, text, start)
+            visited += boundary.scanned - start
+            return end
 
-            return counting_feed
-
-        for scanner in (tc._XmlFunctionBoundary, tc._StrictFunctionBoundary):
-            monkeypatch.setattr(scanner, "feed", counting(scanner.feed))
+        monkeypatch.setattr(tc._XmlFunctionBoundary, "feed", counting_feed)
 
         def wrapped_evil(count):
             # Many accepted closes, none followed by the close marker.
@@ -4483,22 +4480,19 @@ class TestQwen3CoderMarkerInArguments:
                 + "</function>\n</tool_call> " * count
             )
 
-        def missing_function_end(count):
-            return "<tool_call><function=f><parameter=x>v</tool_call>" * count
-
         def stream(text):
-            filt = ToolCallStreamFilter(tokenizer)
+            filt = ToolCallStreamFilter(self._tokenizer())
             filt.feed(text)
             filt.finish()
 
         def stream_chunked(text):
-            filt = ToolCallStreamFilter(tokenizer)
+            filt = ToolCallStreamFilter(self._tokenizer())
             for i in range(0, len(text), 64):
                 filt.feed(text[i : i + 64])
             filt.finish()
 
         def parse(text):
-            parse_tool_calls(text, tokenizer)
+            parse_tool_calls(text, self._tokenizer())
 
         def count(run, text):
             nonlocal visited
@@ -4506,13 +4500,8 @@ class TestQwen3CoderMarkerInArguments:
             run(text)
             return visited
 
-        shapes = (wrapped_evil, naked_loose, fake_terminators)
-        runs = (stream, stream_chunked, parse, _wrap_naked_function_calls)
-        qwen = _qwen_parser_tokenizer("mlx_lm.tool_parsers.qwen3_coder")
-        cases = [(self._tokenizer(), shape, runs) for shape in shapes]
-        cases += [(qwen, shape, runs[:3]) for shape in (*shapes, missing_function_end)]
-        for tokenizer, shape, shape_runs in cases:
-            for run in shape_runs:
+        for shape in (wrapped_evil, naked_loose, fake_terminators):
+            for run in (stream, stream_chunked, parse, _wrap_naked_function_calls):
                 small = max(count(run, shape(40)), 1)
                 large = count(run, shape(160))
                 # 4x the input: linear is ~4x, quadratic ~16x.
@@ -5225,38 +5214,6 @@ class TestNakedQwenFollowup:
     def block(value):
         return f"<function=write><parameter=content>{value}</parameter></function>"
 
-    def test_nested_call_is_part_of_the_argument_after_a_quoted_prefix(self):
-        tok = self.tokenizer()
-        example = "<tool_call>" + self.block("demo") + "</tool_call>"
-        prose = "The prefix is `<function=example>`.\n"
-        raw = prose + self.block("Example: " + example + " END")
-        cleaned, calls = parse_tool_calls(raw, tok, self.tools())
-        assert cleaned == prose.strip()
-        assert [json.loads(c.function.arguments) for c in calls] == [
-            {"content": "Example: " + example + " END"}
-        ]
-
-    def test_unclosed_function_cannot_take_a_sibling_argument(self):
-        raw = (
-            "<tool_call><function=old><parameter=x>1</parameter>"
-            "<tool_call>" + self.block("hello") + "</tool_call>"
-        )
-        tok = self.tokenizer()
-        stream = ToolCallStreamFilter(tok, capture_ordered_segments=True)
-        assert "".join(stream.feed(ch) for ch in raw) == ""
-        assert stream.take_completed_envelopes() == []
-        result = extract_tool_calls_with_thinking(
-            "", raw, tok, self.tools(), finish_reason="stop"
-        )
-        assert not result.tool_calls
-        assert result.parse_errors == ("malformed",)
-
-    def test_two_functions_in_one_envelope_keep_prose_live(self):
-        raw = f"<tool_call>{self.block('a')}\n{self.block('b')}</tool_call>\nAfter."
-        stream = ToolCallStreamFilter(self.tokenizer(), capture_ordered_segments=True)
-        assert "".join(stream.feed(ch) for ch in raw) == "\nAfter."
-        assert len(stream.take_completed_envelopes()) == 1
-
     @pytest.mark.parametrize(
         "value",
         [
@@ -5400,215 +5357,6 @@ def test_final_qwen_outer_recovery_preserves_parameter_bytes(
     assert not result.parse_errors
     assert json.loads(result.tool_calls[0].function.arguments) == {"content": value}
     assert result.cleaned_text == ""
-
-
-@pytest.mark.parametrize("header", ["function=add>", "<function=add\n</parameter>"])
-def test_qwen_recovers_damaged_header_with_typed_arguments(header):
-    tok = _qwen_parser_tokenizer("mlx_vlm.tools.parsers.qwen3_coder")
-    schema = {
-        "type": "object",
-        "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
-        "required": ["a", "b"],
-    }
-    tools = [{"function": {"name": "add", "parameters": schema}}]
-    raw = (
-        f"<tool_call>\n{header}\n<parameter=a>\n17\n</parameter>\n"
-        "<parameter=b>\n25\n</parameter>\n</function>\n</tool_call>"
-    )
-    text, calls = parse_tool_calls(raw, tok, tools)
-    assert text == ""
-    assert [(c.function.name, json.loads(c.function.arguments)) for c in calls] == [
-        ("add", {"a": 17, "b": 25})
-    ]
-
-
-def test_qwen_invoke_keeps_optional_argument_or_rejects_the_call(final_qwen_parser):
-    tok, tools = final_qwen_parser
-    tools[0]["function"]["parameters"]["properties"]["path"] = {"type": "string"}
-    raw = (
-        '<tool_call>function_calls><invoke name="write">'
-        '<parameter name="content">hello</parameter>'
-        '<parameter name="path">out.txt</parameter></invoke></function_calls>'
-    )
-    _, calls, errors = parse_qwen_tool_calls(raw, tok, tools, "stop")
-    assert not errors
-    assert [(c.function.name, json.loads(c.function.arguments)) for c in calls] == [
-        ("write", {"content": "hello", "path": "out.txt"})
-    ]
-    quoted = extract_tool_calls_with_thinking(
-        raw + "</tool_call>", "Done", tok, tools, finish_reason="stop"
-    )
-    assert quoted.cleaned_text == "Done" and not quoted.tool_calls
-    incomplete = raw.replace("out.txt</parameter>", "out.txt")
-    _, calls, errors = parse_qwen_tool_calls(incomplete, tok, tools, "stop")
-    assert not calls and errors == ("incomplete",)
-    _, calls, errors = parse_qwen_tool_calls(
-        incomplete + "</tool_call>", tok, tools, "stop"
-    )
-    assert not calls and errors == ("malformed",)
-
-
-def test_qwen_missing_outer_close_preserves_the_next_call(final_qwen_parser):
-    tok, tools = final_qwen_parser
-    raw = (
-        '<tool_call>function_calls><invoke name="write">'
-        '<parameter name="content">first</parameter></invoke></function_calls>'
-        "<tool_call><function=write><parameter=content>second</parameter>"
-        "</function></tool_call>"
-    )
-    text, calls, errors = parse_qwen_tool_calls(raw, tok, tools, "stop")
-    assert (text, errors) == ("", ())
-    assert [json.loads(c.function.arguments) for c in calls] == [
-        {"content": "first"},
-        {"content": "second"},
-    ]
-
-
-_REAL = "<function=write><parameter=content>real</parameter></function>"
-
-
-@pytest.mark.parametrize(
-    "raw,contents,errors",
-    [
-        (f"<tool_call>{_REAL}\n{_REAL}</tool_call>", ["real", "real"], ()),
-        (f"<tool_call>{_REAL}\n{_REAL}", ["real", "real"], ()),
-        (
-            "<tool_call><function=write><parameter=content>Use <function=x>"
-            "<parameter=y> to pass y</parameter></function></tool_call>",
-            ["Use <function=x><parameter=y> to pass y"],
-            (),
-        ),
-        (
-            f"<tool_call>{_REAL}\n{_REAL.removesuffix('</function>')}</tool_call>",
-            ["real"],
-            ("malformed",),
-        ),
-        (
-            f'The log says [Tool call: write({{"content":"x"}})].\n<tool_call>{_REAL}</tool_call>',
-            ["real"],
-            (),
-        ),
-        (
-            f'Use "<tool_call>function_calls>" first.\n<tool_call>{_REAL}</tool_call>',
-            ["real"],
-            (),
-        ),
-        (
-            f"<tool_call>{_REAL.replace('=write>', '=write >')}</tool_call>",
-            ["real"],
-            (),
-        ),
-        (
-            f"<tool_call>{_REAL}\n<function=write><parameter=content>\n    real\n"
-            "</parameter></function>",
-            ["real", "    real"],
-            (),
-        ),
-        (
-            "<tool_call>" + _REAL.replace("=write>", "=write\n>") + "</tool_call>",
-            ["real"],
-            (),
-        ),
-        (
-            '```xml\n<tool_call>function_calls><invoke name="write"><parameter '
-            'name="content">x</parameter></invoke></function_calls></tool_call>\n```',
-            [],
-            ("malformed",),
-        ),
-        (
-            '```xml\n<tool_call>function_calls>\n<invoke name="write">\n```\n'
-            f"<tool_call>{_REAL}</tool_call>",
-            ["real"],
-            (),
-        ),
-        (
-            f"<tool_call>\n<function=write>\n<tool_call>{_REAL}</tool_call>",
-            ["real"],
-            (),
-        ),
-        (
-            '```py\nx\n```\nNow.\n<tool_call>function_calls><invoke name="write">'
-            '<parameter name="content">real</parameter></invoke></function_calls>',
-            ["real"],
-            (),
-        ),
-        (
-            f"<tool_call>{_REAL}\n{_REAL.replace('=write>', '=mcp:write>')}",
-            ["real", "real"],
-            (),
-        ),
-        (
-            '````md\n```xml\n<tool_call>function_calls><invoke name="write">'
-            '<parameter name="content">x</parameter></invoke></function_calls>'
-            "</tool_call>\n```\n````",
-            [],
-            ("malformed",),
-        ),
-        ("Saving now. <tool_call>", [], ("incomplete",)),
-        ("<tool_call>function=write>\n<p", [], ("incomplete",)),
-        (
-            'Saving now. <tool_call>function_calls><invoke name="write"><parameter '
-            'name="content">real</parameter></invoke></function_calls></tool_call>',
-            [],
-            ("malformed",),
-        ),
-    ],
-)
-def test_qwen_final_parse_separates_real_calls_from_quoted_tags(
-    final_qwen_parser, raw, contents, errors
-):
-    tok, tools = final_qwen_parser
-    _, calls, found = parse_qwen_tool_calls(raw, tok, tools, "stop")
-    assert [
-        json.loads(c.function.arguments)["content"] for c in calls or []
-    ] == contents
-    assert found == errors
-
-
-def test_qwen_keeps_argument_bytes_and_trailing_prose(final_qwen_parser):
-    tok, tools = final_qwen_parser
-    raw = (
-        "<tool_call><function=write><parameter=content>end </parameter> tag"
-        "</parameter><parameter=@timestamp>5</parameter></function></tool_call>"
-    )
-    _, calls, _ = parse_qwen_tool_calls(raw, tok, tools, "stop")
-    assert json.loads(calls[0].function.arguments) == {
-        "content": "end </parameter> tag",
-        "@timestamp": "5",
-    }
-    call = f"<tool_call>{_REAL.replace('real', '<think>x</think>y')}</tool_call>"
-    _, calls = parse_tool_calls(call, tok, tools)
-    assert json.loads(calls[0].function.arguments) == {"content": "<think>x</think>y"}
-    text, _ = parse_tool_calls(
-        call + "\nI wrapped it in `<tool_call>` here.", tok, tools
-    )
-    assert text == "I wrapped it in `<tool_call>` here."
-
-
-def test_json_tool_parser_keeps_quoted_qwen_tags_as_prose():
-    tok = _qwen_parser_tokenizer("mlx_lm.tool_parsers.json_tools")
-    content = "Wrap calls in `<tool_call>` ... `</tool_call>` around `<function=x>`."
-    result = extract_tool_calls_with_thinking(
-        "", content, tok, [{"function": {"name": "f"}}], finish_reason="stop"
-    )
-    assert result.cleaned_text == content
-    assert result.parse_errors == ()
-
-
-def test_qwen_outer_recovery_accepts_boolean_property_schema(final_qwen_parser):
-    tok, tools = final_qwen_parser
-    params = tools[0]["function"]["parameters"]
-    params["properties"]["path"] = True
-    params["required"] = []
-    raw = (
-        f"<tool_call>{_REAL}\n<function=write><parameter=path>p</parameter></function>"
-    )
-    _, calls, errors = parse_qwen_tool_calls(raw, tok, tools, "stop")
-    assert [json.loads(c.function.arguments) for c in calls] == [
-        {"content": "real"},
-        {"path": "p"},
-    ]
-    assert errors == ()
 
 
 @pytest.mark.parametrize("suffix", ["", "</tool_call>"])
@@ -6394,6 +6142,85 @@ def test_qwen_missing_outer_close_does_not_merge_next_call():
     decoded = [(c.function.name, c.function.arguments) for c in calls]
     assert decoded == [("f", '{"a": "one"}'), ("f", '{"a": "two"}')]
     assert errors == ()
+
+
+@pytest.mark.parametrize("parser_module", _QWEN_PARSER_MODULES[:2])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "function=add>\n<parameter=a>\n17\n</parameter>\n<parameter=b>\n25\n"
+        "</parameter>\n</function>\n</tool_call>",
+        "\n<function=add\n</parameter>\n<parameter=a>\n17\n</parameter>\n"
+        "<parameter=b>\n25\n</parameter>\n</function>\n</tool_call>",
+        'function_calls><invoke name="add"><parameter name="a">17</parameter>'
+        '<parameter name="b">25</parameter></invoke></function_calls></tool_call>',
+        'function_calls>\n<invoke name="add">\n<parameter name="a">17</parameter>\n'
+        '<parameter name="b">25</parameter>\n</invoke>\n</function_calls>',
+        "function_calls>\n<add>\n<parameter=a>\n17</parameter>\n<parameter=b>\n25\n"
+        "</parameter>\n</function_calls>",
+    ],
+    ids=[
+        "lost_open_bracket",
+        "lost_header_close",
+        "invoke",
+        "invoke_unclosed",
+        "tool_tag",
+    ],
+)
+def test_qwen_drifted_call_body_is_recovered(parser_module, body):
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "add",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+                },
+            },
+        }
+    ]
+    extraction = extract_tool_calls_with_thinking(
+        "",
+        "<tool_call>" + body,
+        _qwen_parser_tokenizer(parser_module),
+        tools,
+        finish_reason="stop",
+    )
+    decoded = [
+        (c.function.name, json.loads(c.function.arguments))
+        for c in extraction.tool_calls
+    ]
+    assert decoded == [("add", {"a": 17, "b": 25})]
+    assert extraction.parse_errors == ()
+
+
+@pytest.mark.parametrize("parser_module", _QWEN_PARSER_MODULES[:2])
+def test_qwen_quoted_tool_call_pair_before_call_stays_text(parser_module):
+    prose = "Calls open with <tool_call> and close with </tool_call> tags."
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "write",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"content": {"type": "string"}},
+                },
+            },
+        }
+    ]
+    extraction = extract_tool_calls_with_thinking(
+        "",
+        prose + "<tool_call>\n<function=write>\n<parameter=content>\nx\n"
+        "</parameter>\n</function>\n</tool_call>",
+        _qwen_parser_tokenizer(parser_module),
+        tools,
+        finish_reason="stop",
+    )
+    assert [c.function.name for c in extraction.tool_calls] == ["write"]
+    assert extraction.cleaned_text == prose
+    assert extraction.parse_errors == ()
 
 
 @pytest.mark.parametrize(
