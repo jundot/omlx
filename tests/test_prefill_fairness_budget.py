@@ -566,3 +566,82 @@ def test_uncontended_short_packable_request_prefills_before_inflight_chunk(clock
     assert "chat" in scheduler.running
     assert all(tokens < 4096 for _, tokens in forwards[1])
     assert "inflight" in scheduler._prefill_states
+
+
+def test_vlm_external_prefill_accrues_decode_debt(mock_model, mock_tokenizer):
+    """Image-path prefills accrue the same per-chunk decode debt as text.
+
+    #3487 charged non-embedding external prefills for their chunk time but
+    left the VLM path out, so an image prefill could monopolize the GPU while
+    a decode starved (#6307).
+    """
+    scheduler = Scheduler(
+        model=mock_model,
+        tokenizer=mock_tokenizer,
+        config=SchedulerConfig(prefill_step_size=4),
+    )
+    request = make_request("vlm-prefill", token_count=13)
+    with patch.object(
+        scheduler, "_accrue_decode_debt", wraps=scheduler._accrue_decode_debt
+    ) as accrue:
+        scheduler._do_external_prefill(
+            request,
+            tokens=request.prompt_token_ids,
+            existing_cache=[],
+            vlm_embeds=(mx.zeros((1, 13, 8)), {}, 0),
+        )
+    assert accrue.call_count >= 1
+    assert scheduler._decode_time_owed_s == 0  # no running decodes: nothing accrues
+
+
+def test_vlm_external_prefill_yields_for_decode(mock_model, mock_tokenizer):
+    """A monolithic VLM prefill pauses so owed decode time can repay.
+
+    The external prefill runs its whole chunk loop inside one step(), so
+    debt accrued mid-call can never reach _prefill_gate_open. The yield
+    requeues the request with its progress (prompt_cache + cached_tokens +
+    remaining_tokens), and the retry resumes mid-prompt (#6307).
+    """
+    from omlx.scheduler import _PrefillYieldNeeded
+
+    scheduler = Scheduler(
+        model=mock_model,
+        tokenizer=mock_tokenizer,
+        config=SchedulerConfig(prefill_step_size=4),
+    )
+    scheduler.running["decoder"] = make_request("decoder")
+    request = make_request("vlm-prefill", token_count=13)
+    embeds = mx.zeros((1, 13, 8))
+    with pytest.raises(_PrefillYieldNeeded):
+        scheduler._do_external_prefill(
+            request,
+            tokens=request.prompt_token_ids,
+            existing_cache=None,
+            vlm_embeds=(embeds, {}, 0),
+        )
+    # Progress saved: the retry resumes mid-prompt instead of recomputing.
+    assert request.cached_tokens > 0
+    assert request.remaining_tokens == request.prompt_token_ids[
+        request.cached_tokens :
+    ]
+    assert request.prompt_cache is not None
+    assert request._prefill_resumed is True
+
+    # Drive the pause/resume cycle the way _schedule_waiting does: repay the
+    # debt (a decode step ran), then re-enter with remaining_tokens and the
+    # embed offset advanced to cached_tokens. Each round covers one chunk.
+    last_token = None
+    for _ in range(10):
+        scheduler._decode_time_owed_s = 0.0
+        try:
+            _, last_token = scheduler._do_external_prefill(
+                request,
+                tokens=request.remaining_tokens,
+                existing_cache=request.prompt_cache,
+                vlm_embeds=(embeds, {}, request.cached_tokens),
+            )
+            break
+        except _PrefillYieldNeeded:
+            continue
+    assert last_token == request.prompt_token_ids[-1:]
+    assert request.cached_tokens >= 4
