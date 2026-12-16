@@ -28,6 +28,11 @@ _ALLOWED_DOWNLOAD_KWARGS = {
 # Hub writes an HTTP stream once per full chunk; the stall watchdog sees only writes.
 _DOWNLOAD_CHUNK_SIZE = 1024 * 1024
 
+# Hub refuses plain-HTTP downloads above this size. The worker exists to
+# rescue xet failures, and the files that need rescuing most are the
+# largest ones, so lift the cap inside this isolated process (#6447).
+_MAX_HTTP_DOWNLOAD_SIZE = 1024 * 1024 * 1024 * 1024
+
 
 def _download_without_xet(
     kwargs: dict[str, Any],
@@ -39,6 +44,9 @@ def _download_without_xet(
         from huggingface_hub import constants, snapshot_download
 
         constants.DOWNLOAD_CHUNK_SIZE = _DOWNLOAD_CHUNK_SIZE
+        constants.MAX_HTTP_DOWNLOAD_SIZE = max(
+            constants.MAX_HTTP_DOWNLOAD_SIZE, _MAX_HTTP_DOWNLOAD_SIZE
+        )
         download_fn = snapshot_download
     download_fn(**kwargs)
 

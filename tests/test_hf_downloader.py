@@ -4052,6 +4052,35 @@ class TestXetHTTPFallback:
         assert os.environ["HF_HUB_DISABLE_XET"] == "1"
         download.assert_called_once_with(repo_id="owner/model")
 
+    def test_worker_lifts_http_size_cap_for_large_files(self, monkeypatch):
+        """Files above hub's 50 GB HTTP cap must still fall back (#6447).
+
+        The isolated worker raises MAX_HTTP_DOWNLOAD_SIZE in its own
+        process before downloading, so a >50 GB shard that failed on
+        xet can complete over HTTP instead of dying on the constant.
+        """
+        monkeypatch.setenv("HF_HUB_DISABLE_XET", "0")
+        # Snapshot both constants the worker rewrites: monkeypatch.setattr
+        # with the current value would "restore" to the worker's value.
+        monkeypatch.setattr(
+            hub_constants,
+            "MAX_HTTP_DOWNLOAD_SIZE",
+            hub_constants.MAX_HTTP_DOWNLOAD_SIZE,
+        )
+        monkeypatch.setattr(
+            hub_constants, "DOWNLOAD_CHUNK_SIZE", hub_constants.DOWNLOAD_CHUNK_SIZE
+        )
+        seen = {}
+
+        def fake_snapshot_download(**kwargs):
+            seen["cap"] = hub_constants.MAX_HTTP_DOWNLOAD_SIZE
+
+        monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snapshot_download)
+
+        _download_without_xet({"repo_id": "owner/model"})
+
+        assert seen["cap"] > 50 * 1000 * 1000 * 1000
+
     def test_worker_writes_http_streams_before_a_full_hub_chunk(self, monkeypatch):
         """The stall watchdog sees an HTTP stream only when hub writes to disk."""
         monkeypatch.setenv("HF_HUB_DISABLE_XET", "0")
