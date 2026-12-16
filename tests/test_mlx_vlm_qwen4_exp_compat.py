@@ -30,8 +30,9 @@ from omlx.engine.vlm import (
     _strip_vision_config_if_orphaned,
 )
 from omlx.exceptions import InvalidRequestError
+from omlx.lora_adapters import LoRALinear
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
-from omlx.patches import qwen35_yarn
+from omlx.patches import qwen35_yarn, row_exact_qmv
 from omlx.patches.ernie5_5.processing import TokenizedPrompt
 from omlx.patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
@@ -743,6 +744,50 @@ def test_qwen4_exp_sanitize_recenters_ones_centered_base_and_mtp(tmp_path, caplo
             assert mx.array_equal(second[key], result[key]).item()
     finally:
         configure_mtp_runtime(tmp_path, enabled=False)
+
+
+@pytest.mark.parametrize("mtp_enabled", [True, False])
+def test_qwen4_exp_sanitize_binds_hf_nested_mtp_prefix(tmp_path, mtp_enabled):
+    key = "language_model.model.mtp.fc_hidden.weight"
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "model.safetensors"}}),
+        encoding="utf-8",
+    )
+    runtime = qwen4_language.configure_mtp_runtime(tmp_path, enabled=mtp_enabled)
+    assert runtime.enabled == mtp_enabled
+    try:
+        model, _, weights, _ = _qwen4_rmsnorm_sanitize_fixture()
+        weights[key] = mx.ones((4, 8), dtype=mx.bfloat16)
+        result = qwen4_model.Model.sanitize(model, dict(weights))
+    finally:
+        qwen4_language.configure_mtp_runtime(tmp_path, enabled=False)
+
+    assert not any(".mtp." in key for key in result)
+    assert ("mtp.fc_hidden.weight" in result) == mtp_enabled
+
+
+def test_qwen4_exp_mlx_lm_layout_recenters_mtp_norms(tmp_path):
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"model.mtp.fc_hidden.weight": "model.safetensors"}}),
+        encoding="utf-8",
+    )
+    qwen4_language.configure_mtp_runtime(tmp_path, enabled=True)
+    try:
+        model, _, _, _ = _qwen4_rmsnorm_sanitize_fixture(include_mtp=True)
+        model._renamed_module_paths = set()
+        gamma = mx.array([0.75, 1.0, 1.25, 1.5], dtype=mx.bfloat16)
+        weights = {
+            "model.layers.0.linear_attn.norm.weight": mx.ones((4,), mx.bfloat16),
+            "model.mtp.pre_fc_norm_embedding.weight": gamma,
+        }
+        result = qwen4_model.Model.sanitize(model, weights)
+    finally:
+        qwen4_language.configure_mtp_runtime(tmp_path, enabled=False)
+
+    assert not any(".mtp." in key for key in result)
+    assert mx.array_equal(
+        result["mtp.pre_fc_norm_embedding.weight"], gamma - 1.0
+    ).item()
 
 
 def test_qwen4_exp_sanitize_leaves_ambiguous_rmsnorms_unchanged(caplog):
@@ -3081,3 +3126,32 @@ def test_ple_depthwise_conv_validation_mismatch_disables_kernel(_depthwise_conv_
     assert mx.array_equal(out, conv(x)).item()
     assert language._DEPTHWISE_CONV_STATE["enabled"] is False
     assert language._DEPTHWISE_CONV_STATE["validated"] is False
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("rows", [1, 2, 3])
+def test_fused_output_keeps_the_tiled_launch_with_a_lora_o_proj(monkeypatch, rows):
+    mx.random.seed(rows)
+    base = nn.QuantizedLinear(2560, 512, bias=False, group_size=64, bits=4)
+    weight = (mx.random.normal((512, 2560)) * 0.05).astype(mx.bfloat16)
+    base.weight, base.scales, base.biases = mx.quantize(weight, group_size=64, bits=4)
+    a = (mx.random.normal((8, 2560)) * 0.05).astype(mx.bfloat16)
+    b = (mx.random.normal((8, 512)) * 0.05).astype(mx.bfloat16)
+    o_proj = LoRALinear(base, a, b)
+    launches = []
+    tiled = row_exact_qmv.quantized_linears_tiled
+
+    def counted_tiled(linears, *args):
+        out = tiled(linears, *args)
+        launches.append((linears, out is not None))
+        return out
+
+    monkeypatch.setattr(row_exact_qmv, "quantized_linears_tiled", counted_tiled)
+    x = (mx.random.normal((1, rows, 2560)) * 0.5).astype(mx.bfloat16)
+    got = qwen4_language.Qwen4ExpAttention._fused_output(
+        SimpleNamespace(o_proj=o_proj), x, rows
+    )
+    assert launches == [((base,), True)]
+    for t in range(rows):
+        want = o_proj(x[:, t : t + 1])[:, 0]
+        assert mx.array_equal(got[:, t].view(mx.uint16), want.view(mx.uint16)).item()

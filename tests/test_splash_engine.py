@@ -559,6 +559,36 @@ class TestCompatibility:
         target, reason = resolve_splash_target(model, None, [str(draft)])
         assert target is None and "oQh" in reason
 
+        config["omlx_oqh"] = {"version": 2, "tensors": {}}
+        (model / "config.json").write_text(json.dumps(config))
+        launchers("splash", version="1.8.2")
+        target, reason = resolve_splash_target(model, None, [str(draft)])
+        assert target is None and "oQh" in reason
+
+    def test_qwen4_oqh_v2_requires_splash_1_8_2(self, tmp_path, launchers):
+        text = {
+            **splash_mod.SPLASH_FAMILIES["Qwen4-35B-A3B"],
+            "model_type": "qwen4_moe_text",
+        }
+        model = _write_model(tmp_path / "Qwen4-35B-A3B-oQ6h-mtp", text)
+        draft = _write_draft(tmp_path / "Qwen4-draft", text)
+        draft_cfg = json.loads((draft / "config.json").read_text())
+        (draft / "config.json").write_text(
+            json.dumps({**draft_cfg, "num_target_layers": None})
+        )
+
+        config = json.loads((model / "config.json").read_text())
+        config["omlx_oqh"] = {"version": 2, "tensors": {}}
+        (model / "config.json").write_text(json.dumps(config))
+        launchers("splash", version="1.8.1")
+        target, reason = resolve_splash_target(model, None, [str(draft)])
+        assert target is None and "oQh" in reason and "1.8.2" in reason
+
+        launchers("splash", version="1.8.2")
+        target, reason = resolve_splash_target(model, None, [str(draft)])
+        assert reason == ""
+        assert target is not None and target.family == "Qwen4-35B-A3B"
+
     @pytest.mark.parametrize(
         "quantization_config",
         [
@@ -2062,6 +2092,26 @@ class TestEnginePool:
 
         command = engine._serve_command(9000)
         assert command[command.index("--kv-format") + 1] == "int8"
+
+    def test_lora_adapter_reaches_splash(self, tmp_path, launchers, global_settings):
+        launchers("splash", version="1.8.1")
+        pool, entry = _pool(tmp_path)
+        settings = ModelSettings(external_engine="splash", lora_adapter="/a")
+
+        engine = pool._external_engine_for(entry, settings, "vlm")
+
+        command = engine._serve_command(9000)
+        assert command[command.index("--lora") + 1] == "/a"
+
+    def test_lora_adapter_needs_a_splash_that_applies_it(
+        self, tmp_path, launchers, global_settings
+    ):
+        launchers("splash", version="1.8.0")
+        pool, entry = _pool(tmp_path)
+        settings = ModelSettings(external_engine="splash", lora_adapter="/a")
+
+        with pytest.raises(ValueError, match="Splash 1.8.1 or later"):
+            pool._external_engine_for(entry, settings, "vlm")
 
     def test_options_follow_omlx_settings(self, tmp_path, launchers, global_settings):
         launchers("splash")

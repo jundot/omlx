@@ -20,10 +20,12 @@ import functools
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 from mlx.utils import tree_unflatten
 from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 
 from ..custom_kernels.trellis import codes, gemm, gemv, moe
+from ..patches.moe_slot_cache import expert_groups
 from ..patches.qwen35_moe_router import (
     router_gemv,
     softmax_topk_eligible,
@@ -106,22 +108,27 @@ class TrellisLinear(_Tensors):
         rows = x.size // x.shape[-1]
         if rows == 0:
             return mx.zeros((*x.shape[:-1], decode.n), x.dtype)
-        if rows <= gemv.MAX_ROWS:
+        if rows <= gemv.MAX_ROWS or (
+            rows <= QMV_MAX_ROWS
+            and (
+                _EXACT.depth
+                or is_row_exact_armed()
+                or (not prefill.nax and rows <= _SIMD_CHUNKED_ROWS)
+            )
+        ):
             return self._decoded(x, decode).astype(x.dtype)
         flat = x.reshape(rows, -1).astype(mx.bfloat16)
-        if rows <= QMV_MAX_ROWS and (
-            _EXACT.depth
-            or is_row_exact_armed()
-            or (not prefill.nax and rows <= _SIMD_CHUNKED_ROWS)
-        ):
-            step = gemv.MAX_ROWS
-            y = mx.concatenate(
-                [decode(flat[r : r + step]) for r in range(0, rows, step)]
-            )
-        elif prefill.expands(rows):
+        if prefill.expands(rows):
             y = flat @ prefill.weight().T
         else:
             y = prefill(flat, self._rotated(x, flat, prefill))
+        return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
+
+    def prefill_nax(self, x: mx.array) -> mx.array:
+        """``x @ W.T`` through the NAX GEMM directly (bit-exact across 1..16 rows)."""
+        _, prefill = self.kernels()
+        flat = x.reshape(-1, x.shape[-1]).astype(mx.bfloat16)
+        y = prefill(flat, self._rotated(x, flat, prefill))
         return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
 
     def _decoded(self, x, decode) -> mx.array:
@@ -206,6 +213,109 @@ def _experts(tensors: nn.Module) -> moe.Experts:
     )
 
 
+class _PagedBlock:
+    def __init__(self, cache, build, top_k, shared):
+        self.shared = shared
+        self.top_k = top_k
+        self.cache = cache
+        self.build = build
+
+    def routed(self, x, logits, residual):
+        indices, scores = softmax_topk_rows(logits, self.top_k, QMV_MAX_ROWS)
+        return self(x, indices, scores, residual)
+
+    def slots(self, x, indices):
+        return self(x, indices, None)
+
+    def _prefill(self, x, indices, scores, residual):
+        ids = np.asarray(indices).reshape(-1)
+        k = self.top_k
+        order, sorted_ids, cuts = expert_groups(self.cache, ids)
+        rows = x.astype(mx.bfloat16)
+        weights = (
+            mx.ones((ids.size,), mx.bfloat16)
+            if scores is None
+            else scores.reshape(-1).astype(mx.bfloat16)
+        )
+        parts = []
+        for a, b in zip(cuts, cuts[1:]):
+            pos = mx.array(order[a:b], mx.int32)
+            slots = self.cache.route(mx.array(sorted_ids[a:b, None]))
+            block = self.build(1, None)
+            part, inv = block._prefill_contributions(
+                rows[pos // k], slots, weights[pos]
+            )
+            parts.append(part[inv])
+            mx.eval(parts[-1])
+        inverse = mx.array(np.argsort(order), mx.uint32)
+        if scores is None:
+            return mx.concatenate(parts)[inverse].astype(x.dtype)
+        if self.shared is not None:
+            block = self.build(0)
+            shared, inv = block._prefill_contributions(rows, indices[:, :0], weights)
+            parts.append(shared)
+            inverse = mx.concatenate(
+                [inverse.reshape(-1, k), (ids.size + inv)[:, None]], axis=1
+            )
+        return moe.MoEBlock.combine(
+            mx.zeros_like(x) if residual is None else residual,
+            mx.concatenate(parts),
+            inverse,
+            k + (self.shared is not None),
+            x.dtype,
+        )
+
+    def __call__(self, x, indices, scores, residual=None):
+        hidden, k = x.shape[-1], indices.shape[-1]
+        shape = x.shape if scores is not None else (*indices.shape, hidden)
+        if not indices.size:
+            return mx.zeros(shape, x.dtype)
+        rows = x.reshape(-1, hidden)
+        ids = indices.reshape(-1, k)
+        weights = scores.reshape(-1, k) if scores is not None else None
+        skip = residual.reshape(-1, hidden) if residual is not None else None
+        if len(rows) > moe.DECODE_ROWS:
+            return self._prefill(rows, ids, weights, skip).reshape(shape)
+        step = self.cache.capacity // k
+        outputs = []
+        for start in range(0, len(rows), step):
+            part = slice(start, start + step)
+            slots = self.cache.route(ids[part])
+            block = self.build()
+            if weights is None:
+                y = block.slots(rows[part], slots)
+            else:
+                r = skip[part] if skip is not None else None
+                y = block(rows[part], slots, weights[part], r)
+            mx.async_eval(y)
+            if len(rows) <= step:
+                return y.reshape(shape)
+            outputs.append(y)
+        return mx.concatenate(outputs).reshape(shape)
+
+
+def _expert_block(experts, code, shared_code, top_k, shared=None, activation=("silu",)):
+    gate_up, down = experts.gate_up_proj, experts.down_proj
+    hidden = gate_up["tq_isign"].size * 32
+    inter = down["tq_isign"].shape[-2] * down["tq_isign"].shape[-1] * 32
+
+    def build(top_k=top_k, shared=shared):
+        return moe.MoEBlock(
+            code,
+            shared_code,
+            hidden,
+            inter,
+            top_k,
+            _experts(gate_up),
+            _experts(down),
+            shared,
+            activation,
+        )
+
+    cache = getattr(experts, "cache", None)
+    return build() if cache is None else _PagedBlock(cache, build, top_k, shared)
+
+
 class TrellisMoE(nn.Module):
     """Qwen3.5 / 3.6 sparse MoE block whose routed and shared experts are trellis coded.
 
@@ -244,10 +354,10 @@ class TrellisMoE(nn.Module):
         self.code = formats["switch_mlp"]
         self.shared_code = formats["shared_expert"]
         self._block = None
+        self._shared = None
 
-    def kernels(self) -> moe.MoEBlock:
-        """The expert launcher, built from the loaded tensors once."""
-        if self._block is None:
+    def _shared_expert(self):
+        if self._shared is None:
             gate_up, down = self.switch_mlp.gate_up_proj, self.switch_mlp.down_proj
             shared_gate_up = self.shared_expert.gate_up_proj
             shared_down = self.shared_expert.down_proj
@@ -274,15 +384,18 @@ class TrellisMoE(nn.Module):
                 shared_down["tq_isign"].reshape(-1),
                 gate,
             )
-            block = moe.MoEBlock(
+            object.__setattr__(self, "_shared", shared)
+        return self._shared
+
+    def kernels(self) -> moe.MoEBlock:
+        """The expert launcher, built from the loaded tensors once."""
+        if self._block is None:
+            block = _expert_block(
+                self.switch_mlp,
                 self.code,
                 self.shared_code,
-                hidden,
-                inter,
                 self.top_k,
-                _experts(gate_up),
-                _experts(down),
-                shared,
+                self._shared_expert(),
             )
             object.__setattr__(self, "_block", block)
         return self._block
@@ -370,16 +483,8 @@ class TrellisExperts(nn.Module):
         """The expert launcher for ``top_k`` routes per row, built once."""
         block = self._blocks.get(top_k)
         if block is None:
-            gate_up, down = self["gate_up_proj"], self["down_proj"]
-            block = moe.MoEBlock(
-                self.code,
-                self.code,
-                gate_up["tq_isign"].size * 32,
-                down["tq_isign"].shape[-2] * down["tq_isign"].shape[-1] * 32,
-                top_k,
-                _experts(gate_up),
-                _experts(down),
-                activation=self._activation,
+            block = _expert_block(
+                self, self.code, self.code, top_k, activation=self._activation
             )
             self._blocks[top_k] = block
         return block
@@ -445,16 +550,8 @@ def fold_shared(
         down["tq_isign"].reshape(-1),
         mx.zeros((1, hidden), dtype=mx.bfloat16),
     )
-    return moe.MoEBlock(
-        experts.code,
-        down.code,
-        hidden,
-        inter,
-        top_k,
-        _experts(routed_gu),
-        _experts(routed_dn),
-        folded,
-        experts._activation,
+    return _expert_block(
+        experts, experts.code, down.code, top_k, folded, experts._activation
     )
 
 
@@ -610,8 +707,10 @@ def install(model: nn.Module) -> int:
         if isinstance(module.get("in_proj_qkv"), TrellisLinear):
             _pair_rows(module)
     for _, module in model.named_modules():
-        if isinstance(module, (TrellisLinear, TrellisMoE)):
+        if isinstance(module, TrellisLinear):
             module.kernels()
+        elif isinstance(module, TrellisMoE):
+            module._shared_expert()
         elif (
             "input_layernorm" in module
             and hasattr(module, "is_linear")

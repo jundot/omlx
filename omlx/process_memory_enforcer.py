@@ -1935,8 +1935,8 @@ class ProcessMemoryEnforcer:
                             requeued = self._request_memory_requeue(entry)
                             if requeued > 0:
                                 logger.warning(
-                                    "Hard memory pressure: storing and requeueing "
-                                    "%d request(s) on '%s' instead of aborting",
+                                    "Hard memory pressure: keeping %d request(s) "
+                                    "on '%s' queued instead of aborting",
                                     requeued,
                                     busy_victim,
                                 )

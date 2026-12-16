@@ -186,6 +186,7 @@ INKLING2 = Scheme(_INKLING2_ROLES, tensor_parallel=False, interleaved_gate_up=Tr
 _SCHEMES = {
     "deepseek_v41": DEEPSEEK_V41,
     "ernie5_5_moe": ERNIE5_5,
+    "flint": Scheme(_ROUTED_ROLES, tensor_parallel=False, group_scales=True),
     "hy_v4_vl": HY_V4,
     "hy_v4_flash": HY_V4,
     "inkling2_loop": INKLING2,

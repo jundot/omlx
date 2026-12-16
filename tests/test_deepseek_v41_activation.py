@@ -219,3 +219,17 @@ def test_rope_kernel_matches_reference_rotation(shape, inverse):
     if len(shape) == 4:
         heads = mx.contiguous(x.transpose(0, 2, 1, 3))
         assert mx.array_equal(rope_activation(heads, cos, sin, inverse, True, heads_major=True), fused).item()
+        for groups in (1, 2, 4):
+            if shape[2] % groups != 0:
+                continue
+            expected_grouped = fused.reshape(shape[0], shape[1], groups, -1).transpose(
+                0, 2, 1, 3
+            )
+            assert mx.array_equal(
+                rope_activation(x, cos, sin, inverse, True, heads_major=False, groups=groups),
+                expected_grouped,
+            ).item()
+            assert mx.array_equal(
+                rope_activation(heads, cos, sin, inverse, True, heads_major=True, groups=groups),
+                expected_grouped,
+            ).item()

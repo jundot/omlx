@@ -285,6 +285,90 @@ class TestOQManagerMtpDetection:
         assert task.preserve_mtp is False
         assert task.output_name == "QwenPawLike-oQ4"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("head_type", "text_only", "expected"),
+        [
+            ("rnn_hidden", False, "Inkling-2-Mini-oQ4-mtp"),
+            ("rnn_hidden", True, "Inkling-2-Mini-oQ4-mtp"),
+            ("other", False, "Inkling-2-Mini-oQ4"),
+        ],
+    )
+    async def test_start_quantization_names_bundled_dspark_build_mtp(
+        self, tmp_path, monkeypatch, head_type, text_only, expected
+    ):
+        root = tmp_path / "models"
+        root.mkdir()
+        model = self._write_model(root, "Inkling-2-Mini")
+        (model / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "inkling2_loop",
+                    "text_config": {"num_hidden_layers": 24},
+                    "mtp_config": {
+                        "num_hidden_layers": 3,
+                        "markov_head_type": head_type,
+                    },
+                }
+            )
+        )
+        (model / "mtp.safetensors").write_bytes(b"\x00" * 4096)
+
+        manager = OQManager(model_dirs=[str(root)])
+
+        async def _noop_run(task_id):
+            return None
+
+        monkeypatch.setattr(manager, "_run_quantization", _noop_run)
+
+        task = await manager.start_quantization(str(model), 4, text_only=text_only)
+        await manager._active_tasks[task.task_id]
+
+        assert task.output_name == expected
+        assert task.preserve_mtp is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("text_only", "expected"),
+        [
+            (False, "MiniMax-M3.1-Flash-oQ4-mtp"),
+            (True, "MiniMax-M3.1-Flash-oQ4"),
+        ],
+    )
+    async def test_start_quantization_names_minimax_dspark_build_mtp(
+        self, tmp_path, monkeypatch, text_only, expected
+    ):
+        root = tmp_path / "models"
+        root.mkdir()
+        model = self._write_model(root, "MiniMax-M3.1-Flash")
+        (model / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "minimax_m3_vl",
+                    "text_config": {"num_hidden_layers": 4},
+                }
+            )
+        )
+        draft = model / "dspark"
+        draft.mkdir()
+        (draft / "config.json").write_text(
+            json.dumps({"architectures": ["DSparkMiniMaxDraftModel"]})
+        )
+        (draft / "model.safetensors").write_bytes(b"\x00" * 4096)
+
+        manager = OQManager(model_dirs=[str(root)])
+
+        async def _noop_run(task_id):
+            return None
+
+        monkeypatch.setattr(manager, "_run_quantization", _noop_run)
+
+        task = await manager.start_quantization(str(model), 4, text_only=text_only)
+        await manager._active_tasks[task.task_id]
+
+        assert task.output_name == expected
+        assert task.preserve_mtp is False
+
 
 class TestOQManagerAssistantCombine:
     """Gemma 4 assistant MTP combine wiring through start/run."""

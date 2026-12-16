@@ -84,6 +84,7 @@ VLM_MODEL_TYPES = {
     # mlx-lm's Inkling 2 module served through the VLM engine adapter.
     "inkling2",
     "inkling2_loop",
+    "bailing_moe_v3_vl",
     "muse_glimmer",
     "muse_spark",
     "glm5_next",
@@ -96,6 +97,7 @@ VLM_MODEL_TYPES = {
 # models and adapts their language model to oMLX's scheduler.
 VLM_NATIVE_TEXT_MODEL_TYPES = {
     "cohere2_moe",
+    "minicpm5_moe",
     "flint",
     # Same mlx-vlm text tower as LFM3-VL, LFM3-Audio and LFM3-Omni.
     "lfm3",
@@ -257,6 +259,8 @@ EMBEDDING_ARCHITECTURES = {
     "SiglipVisionModel",
     "SiglipTextModel",
     "EmbeddingGemma2Model",  # via mlx-vlm; has vision_config, checked before VLM
+    "Ministral3Model",
+    "Ministral3BidirectionalModel",
 }
 
 # Supported reranker architectures

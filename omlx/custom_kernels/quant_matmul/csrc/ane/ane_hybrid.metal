@@ -429,9 +429,90 @@ template <typename T>
   }
 }
 
+template <typename T>
+[[kernel]] void qwen35_ane_pack_input_tiled(
+    const device T *x [[buffer(0)]], device float16_t *planar [[buffer(1)]],
+    constant int &M [[buffer(2)]], constant int &K [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]]) {
+  threadgroup float16_t tile[32][33];
+  const uint tile_k = tgid.x * 32u;
+  const uint tile_m = tgid.y * 32u;
+  const uint tx = tid.x;
+  const uint ty = tid.y;
+  for (uint r = 0u; r < 32u; r += 8u) {
+    const uint m = tile_m + ty + r;
+    const uint k = tile_k + tx;
+    if (m < static_cast<uint>(M) && k < static_cast<uint>(K)) {
+      tile[ty + r][tx] = static_cast<float16_t>(x[m * static_cast<uint>(K) + k]);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint r = 0u; r < 32u; r += 8u) {
+    const uint k_out = tile_k + ty + r;
+    const uint m_out = tile_m + tx;
+    if (k_out < static_cast<uint>(K) && m_out < static_cast<uint>(M)) {
+      planar[k_out * static_cast<uint>(M) + m_out] = tile[tx][ty + r];
+    }
+  }
+}
+
+template <typename T>
+[[kernel]] void qwen35_ane_merge_dual_only(
+    const device float16_t *ane0_planar [[buffer(0)]],
+    const device float16_t *ane1_planar [[buffer(1)]],
+    device T *output [[buffer(2)]], constant int &M [[buffer(3)]],
+    constant int &ane0_n [[buffer(4)]], constant int &ane1_n [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  const uint n = gid.x;
+  const uint m = gid.y;
+  const uint total_n = static_cast<uint>(ane0_n + ane1_n);
+  if (m >= static_cast<uint>(M) || n >= total_n) {
+    return;
+  }
+  if (n < static_cast<uint>(ane0_n)) {
+    output[m * total_n + n] = static_cast<T>(ane0_planar[n * M + m]);
+  } else {
+    const uint local = n - static_cast<uint>(ane0_n);
+    output[m * total_n + n] = static_cast<T>(ane1_planar[local * M + m]);
+  }
+}
+
+template <typename T>
+[[kernel]] void qwen35_ane_merge_dual_swiglu_only(
+    const device float16_t *ane0_planar [[buffer(0)]],
+    const device float16_t *ane1_planar [[buffer(1)]],
+    device T *activation [[buffer(2)]], constant int &M [[buffer(3)]],
+    constant int &ane0_hidden [[buffer(4)]],
+    constant int &ane1_hidden [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]) {
+  const uint n = gid.x;
+  const uint m = gid.y;
+  const uint total_hidden = static_cast<uint>(ane0_hidden + ane1_hidden);
+  if (m >= static_cast<uint>(M) || n >= total_hidden) {
+    return;
+  }
+  float gate;
+  float up;
+  if (n < static_cast<uint>(ane0_hidden)) {
+    gate = static_cast<float>(ane0_planar[n * M + m]);
+    up = static_cast<float>(
+        ane0_planar[(static_cast<uint>(ane0_hidden) + n) * M + m]);
+  } else {
+    const uint local = n - static_cast<uint>(ane0_hidden);
+    gate = static_cast<float>(ane1_planar[local * M + m]);
+    up = static_cast<float>(
+        ane1_planar[(static_cast<uint>(ane1_hidden) + local) * M + m]);
+  }
+  activation[m * total_hidden + n] =
+      static_cast<T>(gate * up / (1.0f + exp(-gate)));
+}
+
 #define instantiate_ane_io(type)                                               \
   instantiate_kernel("qwen35_ane_pack_input_" #type, qwen35_ane_pack_input,    \
                      type);                                                    \
+  instantiate_kernel("qwen35_ane_pack_input_tiled_" #type,                     \
+                     qwen35_ane_pack_input_tiled, type);                       \
   instantiate_kernel("qwen35_ane_pack_input_dual_" #type,                     \
                      qwen35_ane_pack_input_dual, type);                        \
   instantiate_kernel("qwen35_cpu_pack_input_" #type, qwen35_cpu_pack_input,   \
@@ -450,6 +531,10 @@ template <typename T>
                      qwen35_ane_merge_dual_output, type);                      \
   instantiate_kernel("qwen35_ane_merge_dual_swiglu_output_" #type,            \
                      qwen35_ane_merge_dual_swiglu_output, type);               \
+  instantiate_kernel("qwen35_ane_merge_dual_only_" #type,                     \
+                     qwen35_ane_merge_dual_only, type);                        \
+  instantiate_kernel("qwen35_ane_merge_dual_swiglu_only_" #type,              \
+                     qwen35_ane_merge_dual_swiglu_only, type);                 \
   instantiate_kernel("qwen35_ane_merge_dual_cpu_swiglu_output_" #type,        \
                      qwen35_ane_merge_dual_cpu_swiglu_output, type);           \
   instantiate_kernel("qwen35_ane_merge_dual_cpu_output_" #type,               \

@@ -169,6 +169,8 @@ FP8 activation boundary and layout checks: `python -m pytest tests/test_deepseek
 
 Fused decode kernels: `python -m pytest tests/test_deepseek_v41_fused_decode.py -q`. A five-layer random model with MXFP or oQ2-oQ3 affine layouts (2-8 bits) runs each decode layer against the unfused block, batched and MTP verify blocks are checked bitwise against single-token decode (including the matrix-tile kernels an MTP-enabled model uses), and DSpark generation must reproduce greedy decoding.
 
+Batched DSpark activation: `python -m pytest tests/test_deepseek_v41_fused_decode.py tests/test_deepseek_v41_mtp.py -q -k 'draft_inputs or activate_drafting or primes_each_row'`. A batched decode that captures the DSpark target hidden must give each request its single-request logits and hidden, every (re)activation of a batch must advance all requests with one forward while each keeps its greedy tokens, and each row must adopt its own primed draft context.
+
 MoE activation reuse and per-expert reference checks: `python -m pytest tests/test_deepseek_v41_moe.py -q`. These cover sorted prefill, decode, independent routed/shared activation policies, and repeated outputs with small quantized weights.
 
 DeepSeek V4.1 Metal arithmetic and sparse-addressing checks: `python -m pytest tests/test_deepseek_v41_kernels.py -q` (no checkpoint required).
@@ -229,6 +231,14 @@ Run `python -m pytest -q tests/test_mlx_lm_mtp_patch.py -k "spec_command_buffers
 ### Ling Lightning MTP
 
 Run `python -m pytest -q tests/test_bailing_hybrid_patch.py -k mtp` for the Ling (`bailing_hybrid`) MTP head. Tiny random-weight models check that a partial rollback equals decoding only the accepted tokens, that the nextn layer loads as `mtp.0.*` (and loads with MTP off when an export drops it), that greedy BatchGenerator output matches plain decode, and that oQ with Preserve MTP keeps the head. Draft acceptance and speed need a real Ling checkpoint.
+
+### Ling 3.2 Flash vision
+
+Run `python -m pytest -q tests/test_bailing_moe_v3_vl.py` for Ling 3.2 Flash (`bailing_moe_v3_vl`). A tiny random-weight model checks that a text prompt gives the Ling 3.x text model's logits with and without M-RoPE position ids, that image features replace the image tokens at the reference T/H/W positions and rope delta, and that the processor ends each image block with a newline. A released-layout checkpoint with an FP8 projection and no `num_nextn_predict_layers` must load strictly with its vision tower and nextn layer, and oQ with Preserve MTP must keep `linear_proj` in full precision and keep the MTP head. Parity with the reference PyTorch model and image quality need the real checkpoint.
+
+### Ling streamed oQe calibration
+
+Run `python -m pytest -q tests/test_oq.py -k TestLingStreamedCalibration` for streamed oQe calibration of Ling 3.2 Flash. On a tiny random-weight model with KDA and MLA layers and a nextn layer, the streamed imatrix (with the nextn layer and the `lm_head` it feeds, and no vision tower entries) and sensitivity map must match the resident ones, and each streamed block, called without a cache, must give the hidden states of the served prefill from a fresh cache. A released-layout FP8 checkpoint with 128x128 block scales several blocks wide must give calibration exactly the BF16 weights the served model dequantizes before its 8-bit conversion, and an oQ2e build of it must load with its vision tower and MTP head. The cases run on the CPU in float32, because MLX's CPU expert matmul takes no other dtype. Memory and runtime on the real checkpoint need a real build.
 
 ### Batched DFlash drafter
 

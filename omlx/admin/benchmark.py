@@ -432,6 +432,9 @@ _UPLOADED_SETTING_FIELDS = (
     "qwen35_ane_prefill_cpu_gdn_fraction",
     "qwen35_ane_prefill_cpu_threads",
     "qwen35_ane_prefill_cpu_shared_resource",
+    "qwen35_ane_prefill_causal_pipeline",
+    "qwen35_ane_prefill_attn_mlp_fraction",
+    "qwen35_ane_prefill_attn_q_gate",
 )
 
 _PATH_VALUED_SETTING_FIELDS = frozenset(
@@ -2391,7 +2394,9 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             # what it actually compiled on the model, so the trace and the
             # uploaded metadata reflect the runtime state (the patch can find
             # no eligible layers or drop layers at the program budget).
-            loaded_model = getattr(engine, "_model", None)
+            loaded_model = getattr(engine, "_model", None) or getattr(
+                engine, "_vlm_model", None
+            )
             compiled_mlp = getattr(
                 loaded_model, "_omlx_ane_mlp_prefill_count", None
             )

@@ -17,6 +17,7 @@ from omlx.model_settings import (
     a8_prefill_on,
     ced_prefill_on,
     dflash_draft_quant_on,
+    lora_adapter_conflict,
     merge_chat_template_request_kwargs,
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
@@ -995,6 +996,17 @@ def test_lora_adapter_conflicts_raise_and_profile_merges_drop_them(tmp_path):
     )
     loaded = ModelSettingsManager(tmp_path).get_settings("m")
     assert (loaded.lora_adapter, loaded.dflash_enabled) == ("/a", False)
+
+
+def test_lora_adapter_runs_on_splash_but_not_on_other_external_engines():
+    splash = {"lora_adapter": "/a", "external_engine": "splash"}
+    assert lora_adapter_conflict(splash) is None
+    assert resolve_lora_conflicts(splash) == (splash, [])
+
+    other = {"lora_adapter": "/a", "external_engine": "transformers"}
+    assert lora_adapter_conflict(other) == "an external engine"
+    resolved, names = resolve_lora_conflicts(other)
+    assert (resolved["external_engine"], names) == (None, ["external_engine"])
 
 
 def test_a_saved_profile_with_both_accelerators_still_loads(tmp_path):

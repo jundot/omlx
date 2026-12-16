@@ -451,6 +451,7 @@
                                                    focus:ring-2 focus:ring-neutral-900 focus:border-transparent bg-white cursor-pointer">
                                         <option value="mlx">{{ t('models.browse.format.mlx') }}</option>
                                         <option value="gguf">{{ t('models.browse.format.gguf') }}</option>
+                                        <option value="oqh">{{ t('models.browse.format.oqh') }}</option>
                                         <option value="all">{{ t('models.browse.format.all') }}</option>
                                     </select>
                                 </div>
@@ -580,6 +581,7 @@
                                                             <!-- Desktop: only params shown below name -->
                                                             <span x-show="model.params" x-cloak class="max-md:hidden text-xs text-neutral-400" x-text="model.params_formatted + ' ' + window.t('models.browse.params_suffix')"></span>
                                                             <span x-show="model.architecture" x-cloak class="max-md:hidden ml-1 badge bg-neutral-100 text-neutral-500 border-neutral-200" x-text="'GGUF · ' + model.architecture"></span>
+                                                            <span x-show="model.oqh_trellis" x-cloak class="max-md:hidden ml-1 badge bg-neutral-100 text-neutral-500 border-neutral-200" x-text="window.t('models.browse.oqh_trellis_badge')"></span>
                                                             <!-- Mobile: inline params + size + downloads + likes -->
                                                             <div class="md:hidden flex items-center gap-2 flex-wrap mt-0.5 text-xs text-neutral-400">
                                                                 <span x-show="model.params" x-cloak x-text="model.params_formatted + ' ' + window.t('models.browse.params_suffix')"></span>
@@ -730,6 +732,7 @@
                                                                 <!-- Desktop: only params shown below name -->
                                                                 <span x-show="model.params" x-cloak class="max-md:hidden text-xs text-neutral-400" x-text="model.params_formatted + ' ' + window.t('models.browse.params_suffix')"></span>
                                                                 <span x-show="model.architecture" x-cloak class="max-md:hidden ml-1 badge bg-neutral-100 text-neutral-500 border-neutral-200" x-text="'GGUF · ' + model.architecture"></span>
+                                                                <span x-show="model.oqh_trellis" x-cloak class="max-md:hidden ml-1 badge bg-neutral-100 text-neutral-500 border-neutral-200" x-text="window.t('models.browse.oqh_trellis_badge')"></span>
                                                                 <!-- Mobile: inline params + size + downloads + likes -->
                                                                 <div class="md:hidden flex items-center gap-2 flex-wrap mt-0.5 text-xs text-neutral-400">
                                                                     <span x-show="model.params" x-cloak x-text="model.params_formatted + ' ' + window.t('models.browse.params_suffix')"></span>
