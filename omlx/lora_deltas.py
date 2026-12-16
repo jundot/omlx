@@ -116,6 +116,11 @@ def set_expert_delta(
     """Bind the delta one MoE block applies, and drop plans built without it."""
     inner = getattr(moe, "experts", None)
     targets = [moe] if not isinstance(inner, nn.Module) else [moe, inner]
+    if delta is not None:
+        # The block is built on the prefill thread, and MLX binds a lazy array
+        # to the stream of the thread that made it, so evaluate here.
+        mx.eval(*(a for a in (delta.a_gu, delta.b_gu, delta.a_dn, delta.b_dn)
+                  if a is not None))
     for target in targets:
         found = holder(target)
         found.delta, found.signature = delta, signature
@@ -166,5 +171,7 @@ def set_proj_delta(
     if found is None:
         found = ProjHolder()
         object.__setattr__(module, "_omlx_proj_holder", found)
+    if delta is not None:
+        mx.eval(delta.a, delta.b)
     found.delta, found.signature = delta, signature
     object.__setattr__(module, "_omlx_lora_signature", signature or None)

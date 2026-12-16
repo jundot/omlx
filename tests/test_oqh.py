@@ -3,6 +3,7 @@ import hashlib
 import importlib
 import json
 import shutil
+import threading
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -3098,20 +3099,33 @@ def test_deepseek_v41_oqh_folds_routed_and_shared_deltas(tmp_path, monkeypatch):
         set_proj_delta(ffn.shared_experts.w2, shared)
         ffn.release_fused()
 
-        block = ffn.trellis_block()
-        assert block is not None
-        assert block.has_sh and block.delta is routed and block.shared_delta is shared
-        assert block.dgu and block.ddn and block.dsh
+        errors = {}
 
-        for rows in (1, 72):
-            x = mx.random.uniform(-1, 1, (rows, hidden)).astype(mx.bfloat16)
-            idx, weights = ffn.gate(x, None)
-            got = block(x, idx, weights).astype(mx.float32)
-            want = (
-                (ffn.experts(x, idx).astype(mx.float32) * weights[..., None]).sum(-2)
-                + ffn.shared_experts(x).astype(mx.float32)
-            )
-            mx.eval(got, want)
-            assert _rel(got, want) < 1e-2
+        def run_on_a_worker():
+            try:
+                block = ffn.trellis_block()
+                assert block is not None
+                assert block.has_sh and block.delta is routed
+                assert block.shared_delta is shared
+                assert block.dgu and block.ddn and block.dsh
+                for rows in (1, 72):
+                    x = mx.random.uniform(-1, 1, (rows, hidden)).astype(mx.bfloat16)
+                    idx, weights = ffn.gate(x, None)
+                    got = block(x, idx, weights).astype(mx.float32)
+                    want = (
+                        (ffn.experts(x, idx).astype(mx.float32) * weights[..., None]).sum(
+                            -2
+                        )
+                        + ffn.shared_experts(x).astype(mx.float32)
+                    )
+                    mx.eval(got, want)
+                    assert _rel(got, want) < 1e-2
+            except Exception as error:  # threading drops a worker's exception
+                errors["error"] = error
+
+        worker = threading.Thread(target=run_on_a_worker)
+        worker.start()
+        worker.join()
+        assert not errors, errors.get("error")
     finally:
         built.close()
