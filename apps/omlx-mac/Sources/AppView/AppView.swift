@@ -72,10 +72,13 @@ struct AppView: View {
             highlightedSettingID = nil
         }
         .navigationSplitViewStyle(.balanced)
-        // Fixed width, like System Settings: the sidebar plus the 720 pt
-        // content column. A wider window would only add empty margins.
-        .frame(width: 920)
-        .frame(minHeight: 600, idealHeight: 600)
+        // A normal, freely resizable window. The size never depends on the
+        // section: a width limit that changed per screen let the window
+        // stay wider than the content, and the AppKit split view then laid
+        // the sidebar out partly off the left edge. Screens keep their
+        // 720 pt column centered (ContentScaffold); Chat fills the width.
+        .frame(minWidth: 920, idealWidth: 1100, maxWidth: .infinity,
+               minHeight: 600, idealHeight: 720, maxHeight: .infinity)
         // The theme resolves this through the dynamic macOS window color so
         // the shell tracks System Settings instead of a fixed canvas color.
         .background(theme.windowBg)
@@ -182,6 +185,7 @@ struct AppView: View {
         case .network:      NetworkScreen()
         case .performance:  PerformanceScreen()
         case .askAI:        AskAIScreen()
+        case .chat:         ChatScreen()
         case .status:       StatusScreen()
         case .logs:         LogsScreen()
         case .models:
@@ -559,6 +563,7 @@ private struct SettingsSidebar: View {
                 SidebarRow(section: .downloads)
                 SidebarRow(section: .integrations)
                 SidebarRow(section: .quantization)
+                SidebarRow(section: .chat)
             } header: {
                 Text(String(localized: "sidebar.group.models",
                             defaultValue: "Models",
@@ -659,7 +664,11 @@ private struct ContentScaffold<Content: View>: View {
 
     var body: some View {
         Group {
-            if section.fillsContentArea {
+            if section.isEdgeToEdge {
+                content()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .background(theme.windowBg)
+            } else if section.fillsContentArea {
                 content()
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .frame(maxWidth: 720, alignment: .topLeading)

@@ -9,7 +9,8 @@
 //   • Serving Stats     (Session + All-Time submenu)
 //   • Open Web Dashboard (enabled when running — opens the web admin
 //                        dashboard in the browser via /admin/auto-login)
-//   • Chat with oMLX    (enabled when running — opens /admin/chat in browser)
+//   • Chat with oMLX    (enabled when running — opens the native Chat
+//                        screen of the app window)
 //   • Settings…         (Cmd-, — opens the SwiftUI AppView window via the
 //                        openAppView callback; available even when stopped)
 //   • About oMLX
@@ -42,6 +43,7 @@ final class MenubarController: NSObject {
     private let openModelSettings: (String) -> Void
     private let openAppView: () -> Void
     private let openAppearanceSettings: () -> Void
+    private let openChatView: (() -> Void)?
     private let requestQuit: () -> Void
 
     private var statusItem: NSStatusItem
@@ -111,6 +113,7 @@ final class MenubarController: NSObject {
         openModelSettings: @escaping (String) -> Void = { _ in },
         openAppView: @escaping () -> Void = {},
         openAppearanceSettings: @escaping () -> Void = {},
+        openChatView: (() -> Void)? = nil,
         requestQuit: @escaping () -> Void = { NSApp.terminate(nil) }
     ) {
         self.server = server
@@ -121,6 +124,7 @@ final class MenubarController: NSObject {
         self.openModelSettings = openModelSettings
         self.openAppView = openAppView
         self.openAppearanceSettings = openAppearanceSettings
+        self.openChatView = openChatView
         self.requestQuit = requestQuit
 
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -321,7 +325,7 @@ final class MenubarController: NSObject {
 
         chatItem = item(String(localized: "menubar.item.chat",
                                defaultValue: "Chat with oMLX",
-                               comment: "Menubar item that opens the browser-based chat dashboard"),
+                               comment: "Menubar item that opens the chat (in the app window)"),
                         action: #selector(openChat),
                         symbol: "message")
         menu.addItem(chatItem)
@@ -1050,6 +1054,10 @@ final class MenubarController: NSObject {
 
     @objc private func openChat() {
         guard serverIsRunning else { return }
+        if let openChatView {
+            openChatView()
+            return
+        }
         let host = MenubarController.displayHost(server: server, fallback: config.host)
         let port = MenubarController.displayPort(server: server, fallback: config.port)
         guard let url = AppConfig.httpURL(host: host, port: port, path: "/admin/chat") else { return }

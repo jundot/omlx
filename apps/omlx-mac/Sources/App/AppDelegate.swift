@@ -326,6 +326,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.services.requestedSection = .appearance
                 self.presentAppView()
             },
+            openChatView: { [weak self] in
+                guard let self else { return }
+                self.services.requestedSection = .chat
+                self.presentAppView()
+            },
             requestQuit:  { [weak self] in self?.requestQuit() }
         )
     }

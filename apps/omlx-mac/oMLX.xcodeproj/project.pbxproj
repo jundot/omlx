@@ -51,6 +51,8 @@
 		6BB000000000000000000005 /* StatusScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CC000000000000000000005 /* StatusScreen.swift */; };
 		6BB000000000000000000011 /* AppearanceScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CC000000000000000000011 /* AppearanceScreen.swift */; };
 		6BB000000000000000000006 /* LogsScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CC000000000000000000006 /* LogsScreen.swift */; };
+		6BB0000000000000000000C1 /* ChatScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CC0000000000000000000C1 /* ChatScreen.swift */; };
+		6BB0000000000000000000C8 /* ChatSettingsViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CC0000000000000000000C8 /* ChatSettingsViews.swift */; };
 		6BB000000000000000000007 /* ModelsScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CC000000000000000000007 /* ModelsScreen.swift */; };
 		6BB000000000000000000008 /* DownloadsScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CC000000000000000000008 /* DownloadsScreen.swift */; };
 		6BB000000000000000000009 /* IntegrationsScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CC000000000000000000009 /* IntegrationsScreen.swift */; };
@@ -76,6 +78,10 @@
 		8BB000000000000000000005 /* ChatTemplateKwargs.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CC000000000000000000005 /* ChatTemplateKwargs.swift */; };
 		8BB000000000000000000007 /* SystemMetricsPoller.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CC000000000000000000007 /* SystemMetricsPoller.swift */; };
 		8BB0000000000000000000F7 /* LogRecords.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CC0000000000000000000F7 /* LogRecords.swift */; };
+		6BB0000000000000000000C2 /* ChatStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CC0000000000000000000C2 /* ChatStore.swift */; };
+		6BB0000000000000000000C7 /* ChatVoice.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CC0000000000000000000C7 /* ChatVoice.swift */; };
+		6BB0000000000000000000C6 /* ChatExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CC0000000000000000000C6 /* ChatExport.swift */; };
+		6BB0000000000000000000C5 /* ChatTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CC0000000000000000000C5 /* ChatTools.swift */; };
 		8BB000000000000000000008 /* ProfileViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CC000000000000000000008 /* ProfileViews.swift */; };
 		8BB000000000000000000009 /* ProfileWorkingState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CC000000000000000000009 /* ProfileWorkingState.swift */; };
 		8BB00000000000000000000A /* MSTaskDTO.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CC00000000000000000000A /* MSTaskDTO.swift */; };
@@ -89,6 +95,7 @@
 		AAD9D5172FE283D100FAEA05 /* ServerScreenVM.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAD9D5162FE283D100FAEA05 /* ServerScreenVM.swift */; };
 		AAD9D5192FE2840100FAEA05 /* StatusScreenVM.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAD9D5182FE2840100FAEA05 /* StatusScreenVM.swift */; };
 		AAD9D51B2FE2841500FAEA05 /* LogsScreenVM.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAD9D51A2FE2841500FAEA05 /* LogsScreenVM.swift */; };
+		6BB0000000000000000000C3 /* ChatScreenVM.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CC0000000000000000000C3 /* ChatScreenVM.swift */; };
 		AAD9D51D2FE2842C00FAEA05 /* ModelsScreenVM.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAD9D51C2FE2842C00FAEA05 /* ModelsScreenVM.swift */; };
 		AAD9D51F2FE2843F00FAEA05 /* DownloadsScreenVM.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAD9D51E2FE2843F00FAEA05 /* DownloadsScreenVM.swift */; };
 		AAD9D5212FE2845300FAEA05 /* ModelSettingsScreenVM.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAD9D5202FE2845300FAEA05 /* ModelSettingsScreenVM.swift */; };
@@ -153,6 +160,7 @@
 		FAB00000000000000000000A /* AskAIController.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAC00000000000000000000A /* AskAIController.swift */; };
 		FAB00000000000000000000B /* AskAIScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAC00000000000000000000B /* AskAIScreen.swift */; };
 		FAB00000000000000000000C /* AskAITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAC00000000000000000000C /* AskAITests.swift */; };
+		6BB0000000000000000000C4 /* ChatStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CC0000000000000000000C4 /* ChatStoreTests.swift */; };
 		FAB00000000000000000000D /* AskAIImage.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAC00000000000000000000D /* AskAIImage.swift */; };
 		FAB00000000000000000000E /* TalkAIController.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAC00000000000000000000E /* TalkAIController.swift */; };
 		FAB00000000000000000000F /* TalkAIPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAC00000000000000000000F /* TalkAIPanel.swift */; };
@@ -222,6 +230,8 @@
 		6CC000000000000000000005 /* StatusScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusScreen.swift; sourceTree = "<group>"; };
 		6CC000000000000000000011 /* AppearanceScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceScreen.swift; sourceTree = "<group>"; };
 		6CC000000000000000000006 /* LogsScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogsScreen.swift; sourceTree = "<group>"; };
+		6CC0000000000000000000C1 /* ChatScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatScreen.swift; sourceTree = "<group>"; };
+		6CC0000000000000000000C8 /* ChatSettingsViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatSettingsViews.swift; sourceTree = "<group>"; };
 		6CC000000000000000000007 /* ModelsScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelsScreen.swift; sourceTree = "<group>"; };
 		6CC000000000000000000008 /* DownloadsScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadsScreen.swift; sourceTree = "<group>"; };
 		6CC000000000000000000009 /* IntegrationsScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IntegrationsScreen.swift; sourceTree = "<group>"; };
@@ -247,6 +257,10 @@
 		8CC000000000000000000005 /* ChatTemplateKwargs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatTemplateKwargs.swift; sourceTree = "<group>"; };
 		8CC000000000000000000007 /* SystemMetricsPoller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemMetricsPoller.swift; sourceTree = "<group>"; };
 		8CC0000000000000000000F7 /* LogRecords.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogRecords.swift; sourceTree = "<group>"; };
+		6CC0000000000000000000C2 /* ChatStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatStore.swift; sourceTree = "<group>"; };
+		6CC0000000000000000000C7 /* ChatVoice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatVoice.swift; sourceTree = "<group>"; };
+		6CC0000000000000000000C6 /* ChatExport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatExport.swift; sourceTree = "<group>"; };
+		6CC0000000000000000000C5 /* ChatTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatTools.swift; sourceTree = "<group>"; };
 		8CC000000000000000000008 /* ProfileViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileViews.swift; sourceTree = "<group>"; };
 		8CC000000000000000000009 /* ProfileWorkingState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileWorkingState.swift; sourceTree = "<group>"; };
 		8CC00000000000000000000A /* MSTaskDTO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MSTaskDTO.swift; sourceTree = "<group>"; };
@@ -260,6 +274,7 @@
 		AAD9D5162FE283D100FAEA05 /* ServerScreenVM.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerScreenVM.swift; sourceTree = "<group>"; };
 		AAD9D5182FE2840100FAEA05 /* StatusScreenVM.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusScreenVM.swift; sourceTree = "<group>"; };
 		AAD9D51A2FE2841500FAEA05 /* LogsScreenVM.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogsScreenVM.swift; sourceTree = "<group>"; };
+		6CC0000000000000000000C3 /* ChatScreenVM.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatScreenVM.swift; sourceTree = "<group>"; };
 		AAD9D51C2FE2842C00FAEA05 /* ModelsScreenVM.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelsScreenVM.swift; sourceTree = "<group>"; };
 		AAD9D51E2FE2843F00FAEA05 /* DownloadsScreenVM.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadsScreenVM.swift; sourceTree = "<group>"; };
 		AAD9D5202FE2845300FAEA05 /* ModelSettingsScreenVM.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelSettingsScreenVM.swift; sourceTree = "<group>"; };
@@ -324,6 +339,7 @@
 		FAC00000000000000000000A /* AskAIController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AskAIController.swift; sourceTree = "<group>"; };
 		FAC00000000000000000000B /* AskAIScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AskAIScreen.swift; sourceTree = "<group>"; };
 		FAC00000000000000000000C /* AskAITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AskAITests.swift; sourceTree = "<group>"; };
+		6CC0000000000000000000C4 /* ChatStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatStoreTests.swift; sourceTree = "<group>"; };
 		FAC00000000000000000000D /* AskAIImage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AskAIImage.swift; sourceTree = "<group>"; };
 		FAC00000000000000000000E /* TalkAIController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TalkAIController.swift; sourceTree = "<group>"; };
 		FAC00000000000000000000F /* TalkAIPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TalkAIPanel.swift; sourceTree = "<group>"; };
@@ -408,6 +424,7 @@
 				DCC000000000000000000116 /* CountFormatTests.swift */,
 				DCC000000000000000000117 /* IntegrationsScreenVMTests.swift */,
 				FAC00000000000000000000C /* AskAITests.swift */,
+				6CC0000000000000000000C4 /* ChatStoreTests.swift */,
 			);
 			path = oMLXTests;
 			sourceTree = "<group>";
@@ -550,6 +567,8 @@
                 ABCDEF012345678901234502 /* UsageHistoryView.swift */,
 				6CC000000000000000000011 /* AppearanceScreen.swift */,
 				6CC000000000000000000006 /* LogsScreen.swift */,
+				6CC0000000000000000000C1 /* ChatScreen.swift */,
+				6CC0000000000000000000C8 /* ChatSettingsViews.swift */,
 				6CC000000000000000000007 /* ModelsScreen.swift */,
 				6CC000000000000000000008 /* DownloadsScreen.swift */,
 				8CC000000000000000000004 /* ModelSettingsScreen.swift */,
@@ -619,6 +638,10 @@
 				9CC000000000000000000006 /* PresetBundleStore.swift */,
 				8CC000000000000000000007 /* SystemMetricsPoller.swift */,
 				8CC0000000000000000000F7 /* LogRecords.swift */,
+				6CC0000000000000000000C2 /* ChatStore.swift */,
+				6CC0000000000000000000C7 /* ChatVoice.swift */,
+				6CC0000000000000000000C6 /* ChatExport.swift */,
+				6CC0000000000000000000C5 /* ChatTools.swift */,
 			);
 			path = Utils;
 			sourceTree = "<group>";
@@ -629,6 +652,7 @@
 				AAD9D5162FE283D100FAEA05 /* ServerScreenVM.swift */,
 				AAD9D5182FE2840100FAEA05 /* StatusScreenVM.swift */,
 				AAD9D51A2FE2841500FAEA05 /* LogsScreenVM.swift */,
+				6CC0000000000000000000C3 /* ChatScreenVM.swift */,
 				AAD9D51C2FE2842C00FAEA05 /* ModelsScreenVM.swift */,
 				AAD9D51E2FE2843F00FAEA05 /* DownloadsScreenVM.swift */,
 				AAD9D5202FE2845300FAEA05 /* ModelSettingsScreenVM.swift */,
@@ -844,6 +868,8 @@
 				6BB000000000000000000011 /* AppearanceScreen.swift in Sources */,
 				AAD9D51F2FE2843F00FAEA05 /* DownloadsScreenVM.swift in Sources */,
 				6BB000000000000000000006 /* LogsScreen.swift in Sources */,
+				6BB0000000000000000000C1 /* ChatScreen.swift in Sources */,
+				6BB0000000000000000000C8 /* ChatSettingsViews.swift in Sources */,
 				6BB000000000000000000007 /* ModelsScreen.swift in Sources */,
 				6BB000000000000000000008 /* DownloadsScreen.swift in Sources */,
 				AAD9D52D2FE284D100FAEA05 /* NetworkScreenVM.swift in Sources */,
@@ -878,6 +904,7 @@
 				9BB000000000000000000005 /* PresetBundleDTO.swift in Sources */,
 				DBB000000000000000000101 /* ModelCardDTO.swift in Sources */,
 				AAD9D51B2FE2841500FAEA05 /* LogsScreenVM.swift in Sources */,
+				6BB0000000000000000000C3 /* ChatScreenVM.swift in Sources */,
 				DBB000000000000000000102 /* ModelCardSheet.swift in Sources */,
 				9BB000000000000000000006 /* PresetBundleStore.swift in Sources */,
 				AACFCBE42FE115A200B224C0 /* ProgressBar.swift in Sources */,
@@ -885,6 +912,10 @@
 				8BB000000000000000000005 /* ChatTemplateKwargs.swift in Sources */,
 				8BB000000000000000000007 /* SystemMetricsPoller.swift in Sources */,
 				8BB0000000000000000000F7 /* LogRecords.swift in Sources */,
+				6BB0000000000000000000C2 /* ChatStore.swift in Sources */,
+				6BB0000000000000000000C7 /* ChatVoice.swift in Sources */,
+				6BB0000000000000000000C6 /* ChatExport.swift in Sources */,
+				6BB0000000000000000000C5 /* ChatTools.swift in Sources */,
 				8BB000000000000000000008 /* ProfileViews.swift in Sources */,
 				8BB000000000000000000009 /* ProfileWorkingState.swift in Sources */,
 				9BB000000000000000000001 /* SubKeyDTO.swift in Sources */,
@@ -935,6 +966,7 @@
 				DBB000000000000000000116 /* CountFormatTests.swift in Sources */,
 				DBB000000000000000000117 /* IntegrationsScreenVMTests.swift in Sources */,
 				FAB00000000000000000000C /* AskAITests.swift in Sources */,
+				6BB0000000000000000000C4 /* ChatStoreTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -10,7 +10,7 @@ import SwiftUI
 
 enum AppSection: String, Hashable, CaseIterable, Identifiable, Sendable {
     case server, status, appearance, network, performance, askAI, logs
-    case models, downloads, integrations, quantization
+    case models, downloads, integrations, quantization, chat
     case throughputBench, accuracyBench, contextBench
     case security, about
 
@@ -30,6 +30,10 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable, Sendable {
             return String(localized: "sidebar.performance",
                           defaultValue: "Performance",
                           comment: "Sidebar row label / navigation title for the Performance section")
+        case .chat:
+            return String(localized: "sidebar.chat",
+                          defaultValue: "Chat",
+                          comment: "Sidebar row label / navigation title for the in-app Chat section")
         case .askAI:
             return String(localized: "sidebar.askAI",
                           defaultValue: "Ask AI",
@@ -90,6 +94,7 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable, Sendable {
         case .server:          return "server.rack"
         case .network:         return "network"
         case .performance:     return "bolt.fill"
+        case .chat:            return "bubble.left.and.bubble.right"
         case .askAI:           return "text.bubble"
         case .status:          return "gauge.with.dots.needle.50percent"
         case .appearance:      return "paintbrush"
@@ -111,8 +116,15 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable, Sendable {
     /// this so its monospace text block grows with the window.
     var fillsContentArea: Bool {
         switch self {
-        case .logs: return true
-        default:    return false
+        case .logs, .chat: return true
+        default:           return false
         }
+    }
+
+    /// True when the screen uses the whole detail column with no max width
+    /// or padding (the chat brings its own two-column layout), and the
+    /// window may be widened while it is shown.
+    var isEdgeToEdge: Bool {
+        self == .chat
     }
 }

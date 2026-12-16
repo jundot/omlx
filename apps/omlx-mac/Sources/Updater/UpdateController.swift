@@ -179,12 +179,17 @@ final class UpdateController {
     /// staged bundle from a prior session and (when enabled) kick off a
     /// background check.
     func bootstrap() {
+        #if DEBUG
+        // Debug builds report version 0.0.1, so every release looks newer and
+        // an accepted update would replace the dev build with a release.
+        #else
         // Only a check surfaces a staged bundle, so keep one only when checks run.
         AppUpdater.cleanupStaged(currentVersion: currentVersion, keepPending: autoCheck)
         if autoCheck {
             backgroundCheck()
             scheduleBackgroundChecker()
         }
+        #endif
     }
 
     func setTerminateForUpdate(_ handler: @escaping @MainActor () -> Void) {

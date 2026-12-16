@@ -274,7 +274,7 @@ struct AskAIPanelView: View {
 
 // MARK: - Attachments
 
-private struct AttachmentStrip: View {
+struct AttachmentStrip: View {
     let images: [AskAIImage]
     let onRemove: (UUID) -> Void
 
@@ -477,7 +477,7 @@ private struct ToolActivityRow: View {
 
 }
 
-private struct ThinkingView: View {
+struct ThinkingView: View {
     let text: String
     let isThinking: Bool
 
