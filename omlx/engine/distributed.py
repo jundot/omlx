@@ -756,6 +756,9 @@ raise SystemExit(2)
             # window never overlap their own penalty context, so the
             # penalty is inert no matter its value.
             payload["repetition_context_size"] = repetition_context_size
+        for _ctx_key in ("presence_context_size", "frequency_context_size"):
+            if kwargs.get(_ctx_key) is not None:
+                payload[_ctx_key] = kwargs[_ctx_key]
         if stop:
             payload["stop"] = stop
         if kwargs.get("seed") is not None:
@@ -826,6 +829,9 @@ raise SystemExit(2)
         if repetition_context_size is not None:
             # See _completion_payload: widens the penalty look-back window.
             payload["repetition_context_size"] = repetition_context_size
+        for _ctx_key in ("presence_context_size", "frequency_context_size"):
+            if kwargs.get(_ctx_key) is not None:
+                payload[_ctx_key] = kwargs[_ctx_key]
         if tools:
             payload["tools"] = tools
         if stop:

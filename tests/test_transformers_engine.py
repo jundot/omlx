@@ -691,6 +691,31 @@ async def test_vlm_keys_cache_blocks_by_image_and_matches_transformers(tmp_path)
 
 
 @needs_torch
+def test_penalty_context_sizes_widen_presence_and_frequency_windows():
+    torch = transformers_engine.torch
+    # Target token 0 occurs twice early and is absent from the final 20.
+    history = [0, 0] + list(range(10, 68))
+    logits = torch.zeros(128)
+    logits[0] = 2.5
+    generator = torch.Generator().manual_seed(0)
+
+    default = SamplingParams(
+        temperature=0.0, presence_penalty=1.0, frequency_penalty=1.0
+    )
+    assert _sample(logits.clone(), default, history, generator) == 0
+
+    wide = SamplingParams(
+        temperature=0.0,
+        presence_penalty=1.0,
+        frequency_penalty=1.0,
+        presence_context_size=60,
+        frequency_context_size=60,
+    )
+    # 2.5 - 1.0 (presence) - 2.0 (frequency, two hits) < 0, so greedy moves on.
+    assert _sample(logits.clone(), wide, history, generator) != 0
+
+
+@needs_torch
 @pytest.mark.parametrize(
     "params, history, drawn",
     [

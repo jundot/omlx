@@ -150,10 +150,16 @@ def _sample(
         )
     if params.presence_penalty != 0.0:
         logits[
-            torch.tensor(recent[-20:], device=logits.device)
+            torch.tensor(
+                recent[-(params.presence_context_size or 20) :],
+                device=logits.device,
+            )
         ] -= params.presence_penalty
     if params.frequency_penalty != 0.0:
-        ids = torch.tensor(recent[-20:], device=logits.device)
+        ids = torch.tensor(
+            recent[-(params.frequency_context_size or 20) :],
+            device=logits.device,
+        )
         logits.index_add_(
             0, ids, torch.full(ids.shape, -params.frequency_penalty, device=ids.device)
         )
@@ -870,7 +876,12 @@ class _TorchRunner:
             and seq.position % self.prefix_cache.block_size == 0
         ):
             self._snapshot(seq)
-        window = max(request.sampling_params.repetition_context_size or 0, 20)
+        window = max(
+            request.sampling_params.repetition_context_size or 0,
+            request.sampling_params.presence_context_size or 0,
+            request.sampling_params.frequency_context_size or 0,
+            20,
+        )
         token = _sample(
             logits,
             request.sampling_params,

@@ -2163,6 +2163,16 @@ def _no_repeat_ngram_kwargs(request) -> dict[str, int]:
     return {"no_repeat_ngram_size": size, "ngram_window": window}
 
 
+def _penalty_context_kwargs(request) -> dict[str, int]:
+    """Optional presence/frequency penalty look-back windows (#6173)."""
+    kwargs: dict[str, int] = {}
+    for key in ("presence_context_size", "frequency_context_size"):
+        value = getattr(request, key, None)
+        if value is not None:
+            kwargs[key] = value
+    return kwargs
+
+
 _MAX_LOGIT_BIAS_ENTRIES = 300
 
 
@@ -4914,6 +4924,7 @@ async def create_completion(
             )
             if repetition_context_size is not None:
                 gen_kwargs["repetition_context_size"] = repetition_context_size
+            gen_kwargs.update(_penalty_context_kwargs(request))
             gen_kwargs.update(_no_repeat_ngram_kwargs(request))
             gen_kwargs.update(_ignore_eos_kwargs(request))
             if compiled_grammar is not None:
@@ -5431,6 +5442,7 @@ async def create_chat_completion(
         )
         if repetition_context_size is not None:
             chat_kwargs["repetition_context_size"] = repetition_context_size
+        chat_kwargs.update(_penalty_context_kwargs(request))
         chat_kwargs.update(_no_repeat_ngram_kwargs(request))
         chat_kwargs.update(_ignore_eos_kwargs(request))
         chat_kwargs.update(logit_bias_kwargs)
@@ -6425,6 +6437,7 @@ async def stream_completion(
     )
     if repetition_context_size is not None:
         gen_kwargs["repetition_context_size"] = repetition_context_size
+    gen_kwargs.update(_penalty_context_kwargs(request))
     gen_kwargs.update(_no_repeat_ngram_kwargs(request))
     gen_kwargs.update(_ignore_eos_kwargs(request))
     if compiled_grammar is not None:
@@ -8394,6 +8407,7 @@ async def create_anthropic_message(
         )
         if repetition_context_size is not None:
             chat_kwargs["repetition_context_size"] = repetition_context_size
+        chat_kwargs.update(_penalty_context_kwargs(request))
 
         # Add thinking budget if applicable
         if prompt.thinking_budget is not None:
@@ -9205,6 +9219,7 @@ async def create_response(
         )
         if repetition_context_size is not None:
             chat_kwargs["repetition_context_size"] = repetition_context_size
+        chat_kwargs.update(_penalty_context_kwargs(request))
 
         # Add seed for reproducible generation (best-effort)
         if request.seed is not None:

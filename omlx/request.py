@@ -131,6 +131,10 @@ class SamplingParams:
     ngram_window: int = 0
     presence_penalty: float = 0.0
     frequency_penalty: float = 0.0
+    # Look-back windows (tokens) for the presence/frequency penalties.
+    # None = engine default (mlx-lm uses 20, prompt tokens included).
+    presence_context_size: Optional[int] = None
+    frequency_context_size: Optional[int] = None
     stop: Optional[List[str]] = None
     stop_token_ids: Optional[List[int]] = None
     # Forced-length generation (benchmark use): when True the model's own

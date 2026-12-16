@@ -363,6 +363,8 @@ class ChatCompletionRequest(BaseModel):
     xtc_threshold: float | None = None
     presence_penalty: float | None = None
     frequency_penalty: float | None = None
+    presence_context_size: Optional[int] = Field(default=None, gt=0)
+    frequency_context_size: Optional[int] = Field(default=None, gt=0)
     # Tool calling
     tools: Optional[List[ToolDefinition]] = None
     tool_choice: Optional[Union[str, dict]] = None  # "auto", "none", or specific tool
@@ -558,6 +560,8 @@ class CompletionRequest(BaseModel):
     xtc_threshold: float | None = None
     presence_penalty: float | None = None
     frequency_penalty: float | None = None
+    presence_context_size: Optional[int] = Field(default=None, gt=0)
+    frequency_context_size: Optional[int] = Field(default=None, gt=0)
     # Seed for reproducible generation (best-effort)
     seed: Optional[int] = None
     # Cap reasoning/thinking tokens (parity with /v1/chat/completions)

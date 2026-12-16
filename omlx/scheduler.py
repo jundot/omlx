@@ -4096,6 +4096,16 @@ class Scheduler:
                 if sampling_params.repetition_context_size is not None
                 else {}
             ),
+            **(
+                {"presence_context_size": sampling_params.presence_context_size}
+                if sampling_params.presence_context_size is not None
+                else {}
+            ),
+            **(
+                {"frequency_context_size": sampling_params.frequency_context_size}
+                if sampling_params.frequency_context_size is not None
+                else {}
+            ),
         )
 
         suppress_processor = _make_suppress_logits_processor(
@@ -9067,6 +9077,16 @@ class Scheduler:
             **(
                 {"repetition_context_size": sampling_params.repetition_context_size}
                 if sampling_params.repetition_context_size is not None
+                else {}
+            ),
+            **(
+                {"presence_context_size": sampling_params.presence_context_size}
+                if sampling_params.presence_context_size is not None
+                else {}
+            ),
+            **(
+                {"frequency_context_size": sampling_params.frequency_context_size}
+                if sampling_params.frequency_context_size is not None
                 else {}
             ),
         )

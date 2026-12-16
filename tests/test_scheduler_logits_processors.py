@@ -955,3 +955,83 @@ class TestRegistryCleanupPaths:
             "wholesale but leaves the registry rows behind; release by model "
             "so nothing survives a reset, recovery, or shutdown. See #1823."
         )
+
+
+class TestPenaltyContextSizes:
+    """Presence/frequency penalties must honour their look-back windows (#6173).
+
+    mlx-lm defaults both windows to the last 20 tokens (prompt tokens
+    included), so a token repeated only early in a long history escaped
+    the penalty entirely. The scheduler now forwards optional
+    ``presence_context_size`` / ``frequency_context_size`` overrides.
+    """
+
+    @staticmethod
+    def _processors(sampling_params):
+        from omlx.scheduler import Scheduler
+
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler._xtc_special_tokens = []
+        scheduler._model_suppress_tokens = set()
+        _, processors = Scheduler._build_sampler_and_processors(
+            scheduler, sampling_params
+        )
+        return processors
+
+    @staticmethod
+    def _apply(processors, tokens, target=7, vocab=64):
+        logits = mx.zeros((1, vocab))
+        history = mx.array(tokens, dtype=mx.int32)
+        for processor in processors:
+            logits = processor(history, logits)
+        mx.eval(logits)
+        return float(logits[0, target].item())
+
+    def test_wide_windows_penalize_token_outside_default_20(self):
+        from omlx.request import SamplingParams
+
+        # Target token occurs twice early and is absent from the final 20.
+        history = [7, 7] + list(range(100, 158))
+        assert len(history) == 60
+
+        default = self._processors(
+            SamplingParams(presence_penalty=1.0, frequency_penalty=1.0)
+        )
+        assert self._apply(default, history) == 0.0
+
+        wide = self._processors(
+            SamplingParams(
+                presence_penalty=1.0,
+                frequency_penalty=1.0,
+                presence_context_size=60,
+                frequency_context_size=60,
+            )
+        )
+        # Presence: -1.0 for appearing at all; frequency: -2.0 for two hits.
+        assert self._apply(wide, history) == -3.0
+
+    def test_each_window_applies_independently(self):
+        from omlx.request import SamplingParams
+
+        history = [7, 7] + list(range(100, 158))
+
+        presence_only = self._processors(
+            SamplingParams(presence_penalty=1.0, presence_context_size=60)
+        )
+        assert self._apply(presence_only, history) == -1.0
+
+        frequency_only = self._processors(
+            SamplingParams(frequency_penalty=1.0, frequency_context_size=60)
+        )
+        assert self._apply(frequency_only, history) == -2.0
+
+    def test_unset_windows_keep_default_behaviour(self):
+        from omlx.request import SamplingParams
+
+        params = SamplingParams(presence_penalty=1.0, frequency_penalty=1.0)
+        assert params.presence_context_size is None
+        assert params.frequency_context_size is None
+        processors = self._processors(params)
+        # Target inside the final 20: presence -1, frequency -1 (one hit).
+        history = list(range(100, 159)) + [7]
+        assert self._apply(processors, history) == -2.0

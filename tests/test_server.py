@@ -2366,3 +2366,23 @@ def test_completions_grammar_reaches_the_engine(
     assert response.status_code == 200, response.text
     generated = streamed_kwargs[0] if stream else engine.generate.call_args.kwargs
     assert generated["compiled_grammar"] is compiled
+
+
+class TestPenaltyContextKwargs:
+    """Request penalty windows must reach the engine kwargs (#6173)."""
+
+    def test_forwards_set_windows(self):
+        request = SimpleNamespace(presence_context_size=128, frequency_context_size=256)
+        assert srv._penalty_context_kwargs(request) == {
+            "presence_context_size": 128,
+            "frequency_context_size": 256,
+        }
+
+    def test_omits_unset_windows(self):
+        request = SimpleNamespace(
+            presence_context_size=None, frequency_context_size=None
+        )
+        assert srv._penalty_context_kwargs(request) == {}
+
+    def test_tolerates_requests_without_the_fields(self):
+        assert srv._penalty_context_kwargs(SimpleNamespace()) == {}
