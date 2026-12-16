@@ -23,6 +23,7 @@ import math
 import re
 from dataclasses import dataclass
 from functools import cache
+from string import Template
 from typing import TYPE_CHECKING
 
 import mlx.core as mx
@@ -350,30 +351,17 @@ _DN_WEIGHTED = "for (int q = 0; q < 4; ++q) z[q] = (((sbb >> q) & 1u) ? -z[q] : 
 
 _GU_WEIGHTED = "for (int q = 0; q < 4; ++q) z[q] = ((sbb >> q) & 1u) ? -z[q] : z[q];"
 
-DN_DELTA_ADD = r"""
-    if (HAS_DELTA && !sh) {
-        #pragma unroll
+DN_DELTA_ADD = Template(r"""
+    if ($guard) {
+${dot_decl}        #pragma unroll
         for (int q = 0; q < 4; ++q) {
             float d = 0.0f;
-            #pragma unroll
-            for (int m = 0; m < DR; ++m) d += dsum[m] * bdn[(row0 + q) * DR + m];
+            #pragma unroll$unroll
+            for (int m = 0; m < $rank; ++m)${spacing}d += dsum$suffix[m] * $b[(row0 + q) * $rank + m];
             z[q] += d;
         }
     }
-"""
-
-DN_SHDELTA_ADD = r"""
-    if (HAS_SHDELTA && sh) {
-        #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            float d = 0.0f;
-            #pragma unroll
-            for (int m = 0; m < SDR; ++m)
-                d += dsum_s[m] * bsh[(row0 + q) * SDR + m];
-            z[q] += d;
-        }
-    }
-"""
+""")
 
 GU_DELTA_ADD = r"""
     if (split == 0 && !sh) {
@@ -400,79 +388,46 @@ _GU_DELTA_WEIGHT = _GU_WEIGHTED + "\n" + GU_DELTA_ADD
 
 _GEMM_WEIGHTED = "for (int q = 0; q < 4; ++q) z[q] = (((sb >> q) & 1u) ? -z[q] : z[q]) * wgt;"
 
-DN_DELTA_DECL = r"""
-    const size_t dab = size_t(DSH ? 0 : size_t(ei) * DR) * K;
-    float dacc[DR];
-    #pragma unroll
-    for (int m = 0; m < DR; ++m) dacc[m] = 0.0f;
-"""
+DN_DELTA_SCRATCH = Template("""\
+    threadgroup float dpart$suffix[$rank * (T / 32)];
+    threadgroup float dsum$suffix[$rank];
+""")
 
-DN_DELTA_ACC = r"""
-                if (!sh) {
+DN_DELTA_DECL = Template(r"""
+${offset_decl}    float dacc$suffix[$rank];
+    #pragma unroll
+    for (int m = 0; m < $rank; ++m) dacc$suffix[m] = 0.0f;
+""")
+
+DN_DELTA_ACC = Template(r"""
+                if ($slot) {
                     #pragma unroll
-                    for (int m = 0; m < DR; ++m)
-                        dacc[m] += a_dn[dab + m * K + j0 + r] * hv;
+                    for (int m = 0; m < $rank; ++m)
+                        dacc$suffix[m] += $a[${offset}m * K + j0 + r] * hv;
                 }
-"""
+""")
 
-DN_DELTA_REDUCE = r"""
+DN_DELTA_REDUCE = Template(r"""
     #pragma unroll
-    for (int m = 0; m < DR; ++m) dacc[m] = simd_sum(dacc[m]);
+    for (int m = 0; m < $rank; ++m) dacc$suffix[m] = simd_sum(dacc$suffix[m]);
     if (lane == 0u) {
         #pragma unroll
-        for (int m = 0; m < DR; ++m) dpart[m * (T / 32) + sg] = dacc[m];
+        for (int m = 0; m < $rank; ++m)${spacing}dpart$suffix[m * (T / 32) + sg] = dacc$suffix[m];
     }
-"""
+""")
 
-DN_DELTA_TOTAL = r"""
+DN_DELTA_TOTAL = Template(r"""
     if (tid == 0) {
         #pragma unroll
-        for (int m = 0; m < DR; ++m) {
+        for (int m = 0; m < $rank; ++m) {
             float t = 0.0f;
             #pragma unroll
-            for (int g = 0; g < T / 32; ++g) t += dpart[m * (T / 32) + g];
-            dsum[m] = t;
+            for (int g = 0; g < T / 32; ++g) t += dpart$suffix[m * (T / 32) + g];
+            dsum$suffix[m] = t;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-"""
-
-DN_SHDELTA_DECL = r"""
-    float dacc_s[SDR];
-    #pragma unroll
-    for (int m = 0; m < SDR; ++m) dacc_s[m] = 0.0f;
-"""
-
-DN_SHDELTA_ACC = r"""
-                if (sh) {
-                    #pragma unroll
-                    for (int m = 0; m < SDR; ++m)
-                        dacc_s[m] += a_sh[m * K + j0 + r] * hv;
-                }
-"""
-
-DN_SHDELTA_REDUCE = r"""
-    #pragma unroll
-    for (int m = 0; m < SDR; ++m) dacc_s[m] = simd_sum(dacc_s[m]);
-    if (lane == 0u) {
-        #pragma unroll
-        for (int m = 0; m < SDR; ++m)
-            dpart_s[m * (T / 32) + sg] = dacc_s[m];
-    }
-"""
-
-DN_SHDELTA_TOTAL = r"""
-    if (tid == 0) {
-        #pragma unroll
-        for (int m = 0; m < SDR; ++m) {
-            float t = 0.0f;
-            #pragma unroll
-            for (int g = 0; g < T / 32; ++g) t += dpart_s[m * (T / 32) + g];
-            dsum_s[m] = t;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-"""
+""")
 
 _PRE_Z_BARRIER = "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 
@@ -1028,6 +983,26 @@ def _activation(activation: tuple) -> str:
     return "inline float act(float g, float u) { " + body + " }\n"
 
 
+def _down_delta_add(shared: bool, dn_dot: bool) -> str:
+    rank, suffix, b = ("SDR", "_s", "bsh") if shared else ("DR", "", "bdn")
+    slot = "sh" if shared else "!sh"
+    guard = f"{'HAS_SHDELTA' if shared else 'HAS_DELTA'} && {slot}"
+    dot_decl = ""
+    if dn_dot:
+        guard = f"split == 0 && {slot}"
+        offset = "dot_s + size_t(row)" if shared else "dot + (size_t(row) * TOPK + s)"
+        dot_decl = f"        const device float* dsum{suffix} = {offset} * {rank};\n"
+    return DN_DELTA_ADD.substitute(
+        guard=guard,
+        dot_decl=dot_decl,
+        rank=rank,
+        suffix=suffix,
+        b=b,
+        unroll=" 4" if dn_dot else "",
+        spacing="\n                " if shared else " ",
+    )
+
+
 def _decode_body(
     mode: str, mixed: bool, small: bool, dgu=False, ddn=False, dsh=False, dn_dot=False
 ) -> str:
@@ -1045,38 +1020,54 @@ def _decode_body(
         rot = (GU_ROT_HEAD if gu else DN_ROT_HEAD) + FWHT_TAIL
     head, pre_z = HEAD, PRE_Z
     if (ddn or dsh) and not dn_dot:
-        declarations = ""
+        slots = []
         if ddn:
-            declarations += (
-                "    threadgroup float dpart[DR * (T / 32)];\n"
-                "    threadgroup float dsum[DR];\n"
+            slots.append(
+                dict(
+                    rank="DR",
+                    suffix="",
+                    slot="!sh",
+                    a="a_dn",
+                    offset="dab + ",
+                    offset_decl="    const size_t dab = size_t(DSH ? 0 : size_t(ei) * DR) * K;\n",
+                    spacing=" ",
+                )
             )
         if dsh:
-            declarations += (
-                "    threadgroup float dpart_s[SDR * (T / 32)];\n"
-                "    threadgroup float dsum_s[SDR];\n"
+            slots.append(
+                dict(
+                    rank="SDR",
+                    suffix="_s",
+                    slot="sh",
+                    a="a_sh",
+                    offset="",
+                    offset_decl="",
+                    spacing="\n            ",
+                )
             )
+        scratch, decl, acc, reduce, total = (
+            "".join(fragment.substitute(slot) for slot in slots)
+            for fragment in (
+                DN_DELTA_SCRATCH,
+                DN_DELTA_DECL,
+                DN_DELTA_ACC,
+                DN_DELTA_REDUCE,
+                DN_DELTA_TOTAL,
+            )
+        )
         head = HEAD.replace(
             "    threadgroup float xsum_t;\n",
-            "    threadgroup float xsum_t;\n" + declarations,
+            "    threadgroup float xsum_t;\n" + scratch,
             1,
         )
-        acc = (DN_DELTA_ACC if ddn else "") + (DN_SHDELTA_ACC if dsh else "")
         rot = (
-            (DN_DELTA_DECL if ddn else "")
-            + (DN_SHDELTA_DECL if dsh else "")
+            decl
             + rot.replace(
-                "const float hv = act(g, uu);",
-                "const float hv = act(g, uu);\n" + acc,
-                1,
+                "const float hv = act(g, uu);", "const float hv = act(g, uu);\n" + acc, 1
             )
-            + (DN_DELTA_REDUCE if ddn else "")
-            + (DN_SHDELTA_REDUCE if dsh else "")
+            + reduce
         )
-        totals = (DN_DELTA_TOTAL if ddn else "") + (
-            DN_SHDELTA_TOTAL if dsh else ""
-        )
-        pre_z = PRE_Z.replace(_PRE_Z_BARRIER, _PRE_Z_BARRIER + totals, 1)
+        pre_z = PRE_Z.replace(_PRE_Z_BARRIER, _PRE_Z_BARRIER + total, 1)
     rows = {"gu": GU_SHGATE, "gu_route": GU_ROUTE}.get(mode, "")
     tail = {
         "gu": GU_TAIL,
@@ -1091,24 +1082,10 @@ def _decode_body(
     elif ddn or dsh:
         weighted = [_DN_WEIGHTED.replace(" * wgt;", ";")]
         if ddn:
-            add = DN_DELTA_ADD
-            if dn_dot:
-                add = add.replace(
-                    "if (HAS_DELTA && !sh) {",
-                    "if (split == 0 && !sh) {\n"
-                    "        const device float* dsum = dot + (size_t(row) * TOPK + s) * DR;",
-                ).replace("            #pragma unroll\n", "            #pragma unroll 4\n")
-            weighted.append(add)
+            weighted.append(_down_delta_add(shared=False, dn_dot=dn_dot))
         weighted.append("    for (int q = 0; q < 4; ++q) z[q] *= wgt;")
         if dsh:
-            add = DN_SHDELTA_ADD
-            if dn_dot:
-                add = add.replace(
-                    "if (HAS_SHDELTA && sh) {",
-                    "if (split == 0 && sh) {\n"
-                    "        const device float* dsum_s = dot_s + size_t(row) * SDR;",
-                ).replace("            #pragma unroll\n", "            #pragma unroll 4\n")
-            weighted.append(add)
+            weighted.append(_down_delta_add(shared=True, dn_dot=dn_dot))
         tail = tail.replace(_DN_WEIGHTED, "\n".join(weighted), 1)
     main = gemv.PREFETCH + rot + gemv.MAIN_1
     if mixed:

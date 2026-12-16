@@ -503,12 +503,9 @@ class TrellisExperts(nn.Module):
         object.__setattr__(self, "_blocks", {})
 
     def kernels(self, top_k: int) -> moe.MoEBlock:
-        """The expert launcher for ``top_k`` routes per row and this delta.
-
-        Keyed on the delta object itself, so a rebound adapter can never read the
-        arrays a block was built without."""
+        """The expert launcher for ``top_k`` routes per row and the bound delta."""
         delta = expert_delta(self)
-        entry = self._blocks.get((top_k, id(delta)))
+        entry = self._blocks.get(top_k)
         if entry is None or entry[0] is not delta:
             entry = (
                 delta,
@@ -521,7 +518,7 @@ class TrellisExperts(nn.Module):
                     delta=delta,
                 ),
             )
-            self._blocks[(top_k, id(delta))] = entry
+            self._blocks[top_k] = entry
         return entry[1]
 
     def __call__(self, x, indices, scores=None, weighted_sum=False):
