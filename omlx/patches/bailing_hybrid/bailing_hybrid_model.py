@@ -11,10 +11,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from omlx.model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
-from omlx.patches.bailing_hybrid.kda_decode import (
-    MAX_FUSED_TOKENS,
-    bailing_kda_decode_step,
-)
+from omlx.patches.bailing_hybrid.kda_decode import bailing_kda_decode_step
 from omlx.patches.mlx_lm_mtp import (
     get_mtp_depth,
     is_mtp_active,
@@ -527,7 +524,6 @@ class LinearAttention(nn.Module):
         fw = mx.concatenate([m.weight for m in mods], axis=0)
         fs = mx.concatenate([m.scales for m in mods], axis=0)
         fb = mx.concatenate([m.biases for m in mods], axis=0)
-        # Realize before rebinding views so source buffers drop per layer.
         mx.eval(fw, fs, fb)
         for field, arr in (("weight", fw), ("scales", fs), ("biases", fb)):
             for m, view in zip(mods, mx.split(arr, pts, axis=0)):
@@ -548,6 +544,8 @@ class LinearAttention(nn.Module):
         *,
         compute_y: bool,
     ):
+        if not self.safe_gate or self.lower_bound is None:
+            return None
         return bailing_kda_decode_step(
             proj,
             self.q_conv1d.weight,
@@ -570,14 +568,9 @@ class LinearAttention(nn.Module):
         pts: list,
         state: Tuple[Optional[mx.array], ...],
     ) -> Tuple[mx.array, ...]:
-        if (
-            self.safe_gate
-            and self.lower_bound is not None
-            and proj.shape[1] <= MAX_FUSED_TOKENS
-        ):
-            fused = self._fused_kda_step(proj, state, compute_y=False)
-            if fused is not None:
-                return fused[1]
+        fused = self._fused_kda_step(proj, state, compute_y=False)
+        if fused is not None:
+            return fused[1]
         x_q, x_k, x_v, f, _, beta = mx.split(proj, pts, axis=-1)
         return self._process_chunk(x_q, x_k, x_v, f, beta, state, None, None)[1]
 
@@ -666,16 +659,9 @@ class LinearAttention(nn.Module):
             # resulting all-true mask would advance the recurrent state over
             # padding. The current chunk lengths are authoritative here.
             mask = mx.arange(L)[None, :] < lengths[:, None]
-        fused_in = self._fused_in_proj(x)
+        fused_in = self._fused_in_proj(x) if L <= _ABSORBED_MAX_L else None
         fused_kda = None
-        if (
-            fused_in is not None
-            and mask is None
-            and lengths is None
-            and self.safe_gate
-            and self.lower_bound is not None
-            and 1 <= L <= MAX_FUSED_TOKENS
-        ):
+        if fused_in is not None and mask is None and lengths is None:
             fused_kda = self._fused_kda_step(fused_in[0], state, compute_y=True)
 
         if fused_kda is not None:

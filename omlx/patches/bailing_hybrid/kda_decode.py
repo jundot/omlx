@@ -7,7 +7,6 @@ from functools import cache
 
 import mlx.core as mx
 
-# Stage 3 maps one thread per (token, head_dim) element in a 1024-thread group.
 MAX_FUSED_TOKENS = 8
 
 _HEADER = r"""
@@ -298,20 +297,14 @@ def bailing_kda_decode_step(
     batch, tokens, width = proj.shape
     qkv = heads * head_dim
     if (
-        batch < 1
-        or not 1 <= tokens <= MAX_FUSED_TOKENS
+        not 1 <= tokens <= MAX_FUSED_TOKENS
         or head_dim != 128
-        or heads < 1
         or width != 5 * qkv + heads
     ):
         return None
 
     h_in, conv_q, conv_k, conv_v = state
-    has_conv = conv_q is not None and conv_k is not None and conv_v is not None
-    if not has_conv and (
-        conv_q is not None or conv_k is not None or conv_v is not None
-    ):
-        return None
+    has_conv = conv_q is not None
     if has_conv:
         expected_conv = (batch, qkv, 4)
         for c in (conv_q, conv_k, conv_v):

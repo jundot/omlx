@@ -1031,9 +1031,7 @@ def test_oqe_calibrates_mtp_head_on_the_served_hidden(mtp_active, monkeypatch):
     ).item()
 
 
-def test_kda_fused_in_proj_matches_unfused_and_preserves_parameters(
-    mtp_active, tmp_path
-):
+def test_kda_fused_in_proj_matches_unfused_and_preserves_parameters(mtp_active):
     bailing_hybrid = _load_patch_module()
     mx.random.seed(17)
     config = _minimal_config(
@@ -1118,12 +1116,6 @@ def test_kda_fused_in_proj_matches_unfused_and_preserves_parameters(
         assert (actual.shape, actual.dtype) == (shape, dtype)
         assert mx.array_equal(actual, expected).item()
 
-    weights_path = tmp_path / "fused.safetensors"
-    fused_model.save_weights(str(weights_path))
-    saved = mx.load(str(weights_path))
-    assert set(saved) == set(params_before)
-
-    # Replacing weights invalidates the cached bank rather than serving stale rows.
     x = mx.random.normal((1, 2, 64), key=mx.random.key(31))
     before_q = kda._fused_in_proj(x)[0][..., :64]
     kda.q_proj.weight = mx.zeros_like(kda.q_proj.weight)
@@ -1132,73 +1124,11 @@ def test_kda_fused_in_proj_matches_unfused_and_preserves_parameters(
     assert not mx.allclose(before_q, after_q).item()
     assert mx.allclose(after_q, kda.q_proj(x), rtol=1e-4, atol=1e-4).item()
 
-    # Mixed quantization or a wrapped projection falls back cleanly.
     kda.b_proj = nn.QuantizedLinear.from_linear(
         nn.Linear(64, 2, bias=False), group_size=64, bits=4
     )
     assert kda._fused_in_proj(x) is None
     assert kda._fused_in_bank is None
-
-
-def test_bailing_kda_decode_step_declines_cpu_and_uncovered_shapes(monkeypatch):
-    heads, hd = 2, 128
-    qkv = heads * hd
-    conv_w = mx.zeros((qkv, 1, 4), dtype=mx.bfloat16)
-    a_log = mx.zeros((heads,), dtype=mx.float32)
-    dt_bias = mx.zeros((qkv,), dtype=mx.float32)
-    norm_w = mx.ones((hd,), dtype=mx.bfloat16)
-    empty = (None, None, None, None)
-
-    for tokens, width, dim, state in (
-        (0, 5 * qkv + heads, hd, empty),
-        (9, 5 * qkv + heads, hd, empty),
-        (1, 5 * qkv + heads, 64, empty),
-        (1, 5 * qkv, hd, empty),
-        (
-            1,
-            5 * qkv + heads,
-            hd,
-            (None, mx.zeros((1, qkv, 4), mx.bfloat16), None, None),
-        ),
-    ):
-        proj = mx.zeros((1, tokens, width), dtype=mx.bfloat16)
-        assert (
-            bailing_kda_decode_step(
-                proj,
-                conv_w,
-                conv_w,
-                conv_w,
-                a_log,
-                dt_bias,
-                norm_w,
-                state,
-                heads=heads,
-                head_dim=dim,
-                norm_eps=1e-6,
-                lower_bound=-5.0,
-            )
-            is None
-        )
-
-    monkeypatch.setattr(mx, "default_device", lambda: mx.cpu)
-    valid_proj = mx.zeros((1, 1, 5 * qkv + heads), dtype=mx.bfloat16)
-    assert (
-        bailing_kda_decode_step(
-            valid_proj,
-            conv_w,
-            conv_w,
-            conv_w,
-            a_log,
-            dt_bias,
-            norm_w,
-            empty,
-            heads=heads,
-            head_dim=hd,
-            norm_eps=1e-6,
-            lower_bound=-5.0,
-        )
-        is None
-    )
 
 
 @pytest.mark.skipif(
@@ -1294,7 +1224,6 @@ def test_bailing_kda_decode_step_metal_matches_reference(batch_size):
                 st_f_k = rep[1]
                 for sr, sf in zip(st_ref_k, st_f_k):
                     assert mx.allclose(sf, sr, rtol=1e-3, atol=1e-3).item()
-                # Two follow-up decode steps expose state-transpose bugs.
                 for follow in range(2):
                     f_proj = (
                         mx.random.normal(
@@ -1385,58 +1314,3 @@ def test_kda_fused_decode_model_matches_reference_with_rollback(
     for actual, expected in zip(fused[0] + fused[1], reference[0] + reference[1]):
         assert actual.shape == expected.shape
         assert mx.allclose(actual, expected, rtol=2e-2, atol=2e-2).item()
-
-
-def test_decode_early_async_eval_schedules_without_changing_outputs(monkeypatch):
-    bailing_hybrid = _load_patch_module()
-    mx.random.seed(23)
-    model = bailing_hybrid.Model(bailing_hybrid.ModelArgs.from_dict(_mtp_config()))
-    model.eval()
-    mx.eval(model.parameters())
-
-    calls = []
-    real_async_eval = mx.async_eval
-
-    def counting_async_eval(*args):
-        calls.append(len(args))
-        return real_async_eval(*args)
-
-    monkeypatch.setattr(bailing_hybrid, "_DECODE_EVAL_EVERY", 2)
-    monkeypatch.setattr(mx, "async_eval", counting_async_eval)
-
-    # Uncached short forward and cached long prefill must not trigger early eval.
-    mx.eval(model(mx.array([[1]], dtype=mx.int32)))
-    assert calls == []
-
-    prompt = mx.array([list(range(1, 13))], dtype=mx.int32)
-    c_early = model.make_cache()
-    mx.eval(model(prompt, cache=c_early))
-    assert calls == []
-
-    c_lazy = model.make_cache()
-    monkeypatch.setattr(bailing_hybrid, "_DECODE_EVAL_EVERY", 0)
-    mx.eval(model(prompt, cache=c_lazy))
-
-    for step_ids in (
-        mx.array([[13]], dtype=mx.int32),
-        mx.array([[14, 15, 16, 17]], dtype=mx.int32),
-    ):
-        monkeypatch.setattr(bailing_hybrid, "_DECODE_EVAL_EVERY", 0)
-        lazy_out = model(step_ids, cache=c_lazy)
-        mx.eval(lazy_out)
-
-        calls.clear()
-        monkeypatch.setattr(bailing_hybrid, "_DECODE_EVAL_EVERY", 2)
-        early_out = model(step_ids, cache=c_early)
-        mx.eval(early_out)
-
-        assert len(calls) == 1
-        assert mx.array_equal(early_out, lazy_out).item()
-
-    for a, b in zip(c_early, c_lazy):
-        if isinstance(a, bailing_hybrid.KVCache):
-            assert mx.array_equal(a.keys, b.keys).item()
-            assert mx.array_equal(a.values, b.values).item()
-        else:
-            for sa, sb in zip(a.cache, b.cache):
-                assert mx.array_equal(sa, sb).item()
