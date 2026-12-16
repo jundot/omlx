@@ -211,9 +211,8 @@ def test_qwen4_moe_thinking_mode_resolves_aliases_and_conflicts():
         ({"enable_thinking": False}, "off"),
         ({"enable_thinking": True}, "high"),
         ({"reasoning_effort": "none"}, "off"),
-        ({"reasoning_effort": "off", "enable_thinking": True}, "off"),
-        ({"reasoning_effort": "high", "enable_thinking": False}, "high"),
-        ({"reasoning_effort": "low", "enable_thinking": False}, "low"),
+        ({"reasoning_effort": "high", "enable_thinking": False}, "off"),
+        ({"reasoning_effort": "low", "enable_thinking": False}, "off"),
         ({"reasoning_effort": "minimal"}, "low"),
         ({"reasoning_effort": "medium"}, "high"),
         ({"reasoning_effort": "max"}, "xhigh"),
@@ -230,6 +229,12 @@ def test_qwen4_moe_thinking_mode_resolves_aliases_and_conflicts():
             target, messages, kwargs
         )
         assert actual == expected, (raw_kwargs, kwargs, actual)
+
+    # enable_thinking=True against an 'off' effort is a caller conflict and
+    # raises instead of silently picking a side (#6038).
+    kwargs = {"reasoning_effort": "off", "enable_thinking": True}
+    with pytest.raises(InvalidRequestError, match="enable_thinking"):
+        _apply_template_thinking_mode("qwen4_moe", kwargs)
 
 
 def test_media_markers_expand_in_token_space():
