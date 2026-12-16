@@ -2298,6 +2298,21 @@
                 return entries;
             },
 
+            _thinkingLevelOptions(model) {
+                const rl = (model?.reasoning_levels || []).filter(l => l !== 'auto');
+                return rl.length ? rl : ['off', 'on'];
+            },
+
+            thinkingOptions() {
+                return this._thinkingLevelOptions(this.selectedModel);
+            },
+
+            onThinkingChoiceChange() {
+                const c = this.modelSettings.reasoning_effort_choice;
+                this.modelSettings.enable_thinking = c !== 'off';
+                this.modelSettings.reasoning_effort = (c === 'on' || c === 'off') ? null : c;
+            },
+
             buildModelSettingsState(model, settings) {
                 const s = settings || {};
                 const isDiffusion = this.isDiffusionModel(model);
@@ -2321,6 +2336,19 @@
                     force_sampling: s.force_sampling || false,
                     enable_thinking: s.enable_thinking ?? null,
                     thinking_default: model?.thinking_default ?? null,
+                    reasoning_effort: (() => {
+                        const saved = s.reasoning_effort;
+                        if (saved) return saved;
+                        const levels = (model?.reasoning_levels || []).filter(l => !['off','on','auto'].includes(l));
+                        return levels[0] || null;
+                    })(),
+                    reasoning_effort_choice: (() => {
+                        const options = this._thinkingLevelOptions(model);
+                        const enable = s.enable_thinking != null ? s.enable_thinking : (model?.thinking_default || false);
+                        if (!enable) return 'off';
+                        if (s.reasoning_effort && options.includes(s.reasoning_effort)) return s.reasoning_effort;
+                        return options.includes('on') ? 'on' : (options.find(l => l !== 'off') || 'off');
+                    })(),
                     qwen4_ple_ssd_offload: model?.qwen4_ple_ssd_offload_forced === true
                         || s.qwen4_ple_ssd_offload === true,
                     qwen4_ple_ssd_offload_requested:
@@ -3648,6 +3676,7 @@
                         ? (ms.index_cache_freq || 4)
                         : 0,
                     enable_thinking: this.selectedModel?.thinking_forced ? null : ms.enable_thinking,
+                    reasoning_effort: ms.reasoning_effort_choice || null,
                     qwen4_ple_ssd_offload:
                         ms.qwen4_ple_ssd_offload_forced
                             ? !!ms.qwen4_ple_ssd_offload_requested
