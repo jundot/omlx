@@ -6,7 +6,7 @@ Utility functions for text processing.
 
 import json
 import re
-from typing import Any, List
+from typing import Any, Iterable, List
 
 from .openai_models import Message
 from .thinking import extract_thinking
@@ -105,27 +105,74 @@ def cache_reasoning_output(
 _THINKING_OFF_EFFORTS = frozenset({"none", "off"})
 
 
+def resolve_reasoning_effort(
+    caller_effort: Any | None,
+    model_setting_effort: Any | None,
+    supported_levels: Iterable[str] | None = None,
+) -> Any | None:
+    """Resolve the effective reasoning effort for a request.
+
+    ``off``/``none`` -> thinking explicitly OFF; ``on`` -> ON at the model's
+    default effort; a level the model can't express degrades to ``"on"``.
+    ``auto`` or a missing value means "no request": defer to the model setting,
+    then to ``None``. Caller-first, gated by the supported levels; ``auto`` is
+    never itself a level.
+    """
+    off = _THINKING_OFF_EFFORTS
+    supported = (set(supported_levels) | off) if supported_levels is not None else None
+
+    def _low(v):
+        return v.strip().lower() if isinstance(v, str) else None
+
+    def _resolve(value, original):
+        # One value -> the resolved effort, or None when it means "no request".
+        lv = _low(value)
+        if lv in off:
+            return original          # explicit thinking-off
+        if lv is None or lv == "auto":
+            return None             # 'auto' == no request; defer to the setting
+        if lv == "on":
+            return "on"
+        if supported is not None and lv not in supported:
+            return "on"            # model can't express this level -> on at default
+        return original            # a supported level (or no gate at all)
+
+    resolved = _resolve(caller_effort, caller_effort)
+    if resolved is not None:
+        return resolved
+    return _resolve(model_setting_effort, model_setting_effort)
+
+
 def merge_reasoning_effort_chat_template_kwargs(
     chat_template_kwargs: dict[str, Any] | None,
     reasoning_effort: Any | None,
 ) -> dict[str, Any] | None:
-    """Forward an API reasoning effort without overriding explicit template kwargs.
+    """Forward an API reasoning effort and set the template's thinking switch.
 
-    ``none`` and ``off`` mean no reasoning in the OpenAI API, so they also set
-    the template's off switch (``enable_thinking=False``). The effort is still
-    forwarded for templates that read it directly and ignore ``enable_thinking``.
-    An explicit ``enable_thinking`` or ``reasoning_effort`` in the template
-    kwargs still wins.
+    ``off``/``none`` turn thinking off (``enable_thinking=False``); ``on`` and
+    any positive effort level turn it on (``enable_thinking=True``).  A
+    specific level (not ``on``/``auto``) is also forwarded as
+    ``reasoning_effort``.  An explicit ``enable_thinking`` /
+    ``reasoning_effort`` already present in the caller's template kwargs still
+    wins (setdefault semantics).
     """
     merged = dict(chat_template_kwargs or {})
     if reasoning_effort is not None:
-        if (
-            isinstance(reasoning_effort, str)
-            and reasoning_effort.strip().lower() in _THINKING_OFF_EFFORTS
-            and "reasoning_effort" not in merged
-        ):
-            merged.setdefault("enable_thinking", False)
-        merged.setdefault("reasoning_effort", reasoning_effort)
+        low = (
+            reasoning_effort.strip().lower()
+            if isinstance(reasoning_effort, str)
+            else None
+        )
+        if low in _THINKING_OFF_EFFORTS:
+            if "enable_thinking" not in merged:
+                merged["enable_thinking"] = False
+            merged.setdefault("reasoning_effort", reasoning_effort)
+        else:
+            if "enable_thinking" not in merged:
+                merged["enable_thinking"] = True
+            # Forward only a concrete effort level, not the bare "on"/"auto".
+            if low not in ("on", "auto", None):
+                merged.setdefault("reasoning_effort", reasoning_effort)
     return merged or None
 
 
