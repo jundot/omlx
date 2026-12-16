@@ -68,7 +68,7 @@ _MIN_AUTO_BUDGET = 20_000_000
 _MAX_AUTO_BUDGET = 2_000_000_000
 
 # Steel kernel tile sizes (queries x keys per block).
-_Q_BLOCK = 32
+_Q_BLOCK = 16
 _K_BLOCK = 8
 
 # M1-class GPUs (applegpu_g13): MLX's own SDPA outruns the steel kernel here
