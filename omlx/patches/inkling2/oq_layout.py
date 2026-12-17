@@ -288,12 +288,6 @@ def walk_step(layer, state: dict, step: int, h):
     return out, {**state, "blocks": blocks, "prelude": prelude, "bank": bank}
 
 
-def walk_layer_index(state: dict, step: int) -> int:
-    """The decoder layer that walk step ``step`` runs."""
-    schedule = state.get("schedule")
-    return step if schedule is None else schedule[step][0]
-
-
 def head_input(model, hidden, blocks: list):
     """The ``lm_head`` input for the last layer's output and all its blocks."""
     core = model.model

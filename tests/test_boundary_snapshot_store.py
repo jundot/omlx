@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for BoundarySnapshotSSDStore and _BoundarySnapshotProvider."""
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, List
 from unittest.mock import MagicMock
@@ -507,6 +510,29 @@ class TestBoundarySnapshotSSDStore:
         reset_boundary_snapshot_root(self.base_dir)
         assert not orphan_dir.exists()
         assert (self.base_dir / "_boundary_snapshots").exists()
+
+    def test_reset_keeps_snapshots_of_live_peer_processes(self):
+        exited = subprocess.Popen([sys.executable, "-c", ""])
+        exited.wait()
+        live = os.getppid()
+        root = self.base_dir / "_boundary_snapshots"
+        promote_dir = root / "_promote"
+        promote_dir.mkdir()
+        for owner in (live, exited.pid):
+            session = root / f"{owner}-session"
+            session.mkdir()
+            (session / "1024.safetensors").write_text("state")
+            (promote_dir / f"{owner}-session-a.safetensors").write_text("state")
+
+        reset_boundary_snapshot_root(self.base_dir)
+
+        assert sorted(p.name for p in root.iterdir()) == sorted(
+            ["_promote", f"{live}-session"]
+        )
+        assert (root / f"{live}-session" / "1024.safetensors").exists()
+        assert [p.name for p in promote_dir.iterdir()] == [
+            f"{live}-session-a.safetensors"
+        ]
 
     def test_store_creation_does_not_delete_existing_session(self):
         self.store.save("req-a", 1024, [MagicMock()], _mock_extract_cache_states)

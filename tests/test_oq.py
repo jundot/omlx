@@ -23,7 +23,14 @@ try:
     import mlx_lm.utils as mlx_lm_utils
     import mlx_vlm.utils as mlx_vlm_utils
     from mlx.utils import tree_flatten
+    from mlx_lm import kernels as mlx_lm_kernels
+    from mlx_lm.models.kimi_k3 import ResidualBlocks
+    from mlx_vlm.models.embedding_gemma2 import Model as EmbeddingGemma2
+    from mlx_vlm.models.embedding_gemma2 import ModelConfig as EmbeddingGemma2Config
 
+    from omlx import oq_sensitivity
+    from omlx.patches import m5_gather_qmm
+    from omlx.patches.deepseek_v4 import apply_deepseek_v4_patch
     from omlx.oqh import loading as oqh_loading
     from omlx.oqh.trellis import TrellisExperts
     from omlx.patches import mlx_vlm_qwen4_exp_compat
@@ -40,6 +47,11 @@ try:
     from tests.test_bailing_moe_v3_vl import (
         _write_fp8_checkpoint as _ling32_write_fp8_checkpoint,
     )
+    from omlx.patches.mlx_vlm_minimax_m3_compat import (
+        apply_mlx_vlm_minimax_m3_compat_patch,
+    )
+    from tests.test_mlx_vlm_minimax_m3_compat import _tiny_text_config
+    from tests.test_mlx_vlm_muse_glimmer_compat import _spark_oq_source
 
     HAS_MLX = True
 except ImportError:
@@ -95,7 +107,6 @@ from omlx.oq import (
     _normalize_quant_path,
     _normalize_sensitivity_map_override,
     _oqe_calibration_batch_plan,
-    _perturb_bits_for,
     _prepare_layer_inputs,
     _progress_total_bytes,
     _quantize_chunked,
@@ -2860,6 +2871,65 @@ class TestCalibrationWalkMatchesNativeForward:
             assert error <= 1e-3 * np.abs(expected).max(), name
             assert np.array_equal(walk[name].counts, native.entries[name].counts)
 
+    @pytest.mark.parametrize(
+        "family", ["deepseek_v3", "kimi_k3", "gpt_oss", "gemma3_text", "qwen3_5"]
+    )
+    def test_sensitivity_scores_every_layer(self, family, tmp_path, monkeypatch):
+        model, config, _, length = getattr(self, f"_{family}")(tmp_path)
+        tokens = (mx.arange(2 * length).reshape(2, length) * 7 % 32).astype(mx.int32)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+        moe = oq._config_expects_moe_expert_counts(config)
+        layers = range(len(_find_model_layers(model)[1]))
+
+        scores = _measure_sensitivity_from_model(
+            model, object(), config, 6, hadamard=moe
+        )
+
+        assert sorted(scores) == list(layers)
+        assert all(np.isfinite(v) and v > 0 for v in scores.values())
+        routed = config.get("_oq_routed_sensitivity_map")
+        assert (routed is not None) == moe
+        if moe:
+            assert any(v > 0 for v in routed.values())
+
+    def test_deepseek_v4_bf16_sensitivity_at_release_head_widths(self, monkeypatch):
+        apply_deepseek_v4_patch()
+        dsv4 = sys.modules["mlx_lm.models.deepseek_v4"]
+        args = dsv4.ModelArgs(
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=64,
+            moe_intermediate_size=16,
+            num_hidden_layers=2,
+            num_attention_heads=64,
+            num_key_value_heads=1,
+            n_shared_experts=1,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            num_hash_layers=0,
+            q_lora_rank=32,
+            qk_rope_head_dim=64,
+            head_dim=512,
+            o_groups=8,
+            o_lora_rank=32,
+            index_n_heads=4,
+            index_head_dim=64,
+            index_topk=4,
+            sliding_window=8,
+            compress_ratios=[4, 4],
+        )
+        mx.random.seed(0)
+        model = dsv4.Model(args)
+        model.set_dtype(mx.bfloat16)
+        tokens = (mx.arange(64).reshape(2, 32) % 60 + 1).astype(mx.int32)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+        config = {"model_type": "deepseek_v4", "n_routed_experts": 4}
+
+        scores = _measure_sensitivity_from_model(model, object(), config, 3)
+
+        assert sorted(scores) == [0, 1]
+        assert all(np.isfinite(v) and v > 0 for v in scores.values())
+
 
 # =============================================================================
 # Test _LazyTensorIndex
@@ -2941,6 +3011,26 @@ class TestEmbeddingGemma2Calibration:
         "sliding_window": 2,
         "layer_types": ["sliding_attention", "full_attention"],
     }
+
+    def test_sensitivity_scores_the_encoder_layers(self, monkeypatch):
+        mx.random.seed(0)
+        config = {
+            "model_type": "embedding_gemma2",
+            "architectures": ["EmbeddingGemma2Model"],
+            "text_config": self._TEXT,
+            "vision_config": None,
+            "audio_config": None,
+        }
+        model = EmbeddingGemma2(EmbeddingGemma2Config.from_dict(config))
+        tokens = mx.array([[3, 7, 1, 9, 4, 2, 8, 5], [5, 8, 2, 4, 9, 1, 7, 3]])
+        monkeypatch.setattr(
+            "omlx.oq._load_calibration_data", lambda *a, **k: tokens
+        )
+
+        scores = _measure_sensitivity_from_model(model, None, config, 4)
+
+        assert sorted(scores) == [0, 1]
+        assert all(v > 0 for v in scores.values())
 
     def test_layer_walk_matches_the_encoder_forward(self):
         """Calibration replays the bidirectional encoder with its PLE inputs."""
@@ -3610,6 +3700,17 @@ class TestCalibrationSampleDeterminism:
     class _ByteTokenizer:
         def encode(self, text):
             return list(text.encode("utf-8")[:64])
+
+    def test_sensitivity_calibration_is_a_quarter_mixed_language_code(self):
+        rows = _load_builtin_calibration(
+            self._ByteTokenizer(), "code_multilingual", num_samples=8, seq_length=64
+        )
+        data = json.loads(
+            (Path(oq.__file__).parent / "oqe_calibration_data.json").read_text()
+        )
+        code = {tuple(text.encode("utf-8")[:64]) for text in data["code"]}
+
+        assert [tuple(row) in code for row in rows.tolist()] == [True] * 2 + [False] * 6
 
     def test_builtin_calibration_subset_is_deterministic(self):
         tokenizer = self._ByteTokenizer()
@@ -5524,15 +5625,6 @@ class TestPreQuantizedSource:
         plan = _discover_sanitize_plan(lambda w: dict(w), idx)
         dp = _DiscoveredPlan(plan, idx)
         assert dp.source_quant_info("layer.weight") is None
-
-
-class TestPerturbBitsFor:
-    def test_snap_below(self):
-        assert _perturb_bits_for(8) == 6
-        assert _perturb_bits_for(6) == 5
-        assert _perturb_bits_for(4) == 3
-        assert _perturb_bits_for(3) == 2
-        assert _perturb_bits_for(2) is None
 
 
 class TestAffinePerturbGroupSize:
@@ -7557,6 +7649,12 @@ def _toy_quantized_model(hidden, group_size, bits, mode, seed=11):
             super().__init__()
             self.model = _Inner(layers)
 
+        def __call__(self, inputs):
+            h = self.model.embed_tokens(inputs)
+            for layer in self.model.layers:
+                h = layer(h)
+            return self.model.embed_tokens.as_linear(h)
+
     # Explicit key rather than mx.random.seed: no global RNG state to leak
     # into whichever test runs next.
     weight = mx.random.normal((hidden, hidden), key=mx.random.key(seed)).astype(
@@ -7611,10 +7709,6 @@ class TestMeasureSensitivityQuantizedGroupSize:
 
         result = self._measure(monkeypatch, model)
 
-        # A score at all means mx.quantize accepted the perturbation *and*
-        # the perturbed forward ran: _forward_layer_result swallows ValueError,
-        # so a module left claiming group_size=16 with affine weights would
-        # drop the layer from the map instead of raising.
         assert set(result) == {0}
         assert result[0] > 0
         # Every quantization attribute is back on the source module, or the
@@ -7643,6 +7737,14 @@ class TestMeasureSensitivityQuantizedGroupSize:
         assert mx.array_equal(proj.weight, weight_before)
         assert mx.array_equal(proj.scales, scales_before)
         assert mx.array_equal(proj.biases, biases_before)
+
+    def test_planned_widths_stay_at_or_below_the_module_width(self):
+        model, proj = _toy_quantized_model(128, 64, 4, "affine")
+        targets = oq._sensitivity_targets(model, {}, 4, routed=False)
+        assert [w[1:3] for w in targets[0][1]["other"]] == [(3, 4)]
+        model, proj = _toy_quantized_model(128, 64, 8, "affine")
+        targets = oq._sensitivity_targets(model, {}, 4, routed=False)
+        assert [w[1:3] for w in targets[0][1]["other"]] == [(4, 8)]
 
     def test_row_no_affine_group_size_divides_is_skipped(self, monkeypatch):
         # 48 is a legal nvfp4 row (48 % 16 == 0) but no affine group size
@@ -9230,10 +9332,6 @@ class TestFlintCalibration:
             num_samples=2,
             seq_length=length,
         )
-        sensitivity = oq._measure_sensitivity_from_model(
-            model, object(), config, 4, num_samples=2, seq_length=length
-        )
-
         streamed = oq._load_or_collect_imatrix(
             str(source),
             config,
@@ -9244,10 +9342,6 @@ class TestFlintCalibration:
             strict=True,
             trust_remote_code=False,
             stream_calibration=True,
-            measure_sensitivity=True,
-            sensitivity_oq_level=4,
-            sensitivity_num_samples=2,
-            sensitivity_seq_length=length,
             require_mtp_entries=False,
         )
 
@@ -9258,8 +9352,6 @@ class TestFlintCalibration:
             np.testing.assert_allclose(
                 streamed.entries[name].in_sum2, entry.in_sum2, rtol=1e-5
             )
-        measured = streamed.metadata["collection"]["sensitivity_map"]
-        assert measured == pytest.approx(sensitivity, abs=1e-6)
 
     @pytest.mark.parametrize("stream_calibration", [False, True])
     def test_oqe_output_strictly_reloads(
@@ -9607,6 +9699,29 @@ _QWEN3_5_STREAM_CASES = [
 ]
 
 
+def _assert_streamed_sensitivity_matches(
+    monkeypatch, source, config, tokens, load, rtol=1e-4
+):
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: object())
+    resident, streamed = json.loads(json.dumps(config)), json.loads(json.dumps(config))
+    maps = [
+        (
+            oq._measure_sensitivity_from_model(load(), object(), resident, 2.5),
+            oq._measure_sensitivity_streaming(source, streamed, 2.5),
+        ),
+        (
+            resident["_oq_routed_sensitivity_map"],
+            streamed["_oq_routed_sensitivity_map"],
+        ),
+    ]
+    for want, got in maps:
+        assert sorted(got) == sorted(want)
+        np.testing.assert_allclose(
+            [got[k] for k in want], list(want.values()), rtol=rtol
+        )
+
+
 @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
 class TestStreamedCalibration:
     @pytest.fixture
@@ -9701,10 +9816,6 @@ class TestStreamedCalibration:
             trust_remote_code=False,
             stream_calibration=True,
             require_mtp_entries=keep_mtp,
-            measure_sensitivity=True,
-            sensitivity_oq_level=4,
-            sensitivity_num_samples=2,
-            sensitivity_seq_length=6,
         )
         first = oq._load_or_collect_imatrix(str(source), config, **kwargs)
         assert first.metadata["collection"]["processed_samples"] == 4
@@ -9719,14 +9830,6 @@ class TestStreamedCalibration:
             np.testing.assert_array_equal(
                 first.entries[key].in_sum2, entry.in_sum2, err_msg=key
             )
-        reference = oq._measure_sensitivity_from_model(
-            model, object(), config, 4, num_samples=2, seq_length=6
-        )
-        fused = first.metadata["collection"]["sensitivity_map"]
-        assert fused.keys() == reference.keys()
-        assert any(value > 0 for value in reference.values())
-        for key, value in reference.items():
-            assert fused[key] == pytest.approx(value, abs=1e-6)
         second = oq._load_or_collect_imatrix(str(source), config, **kwargs)
         assert not first.reused and second.reused
 
@@ -9745,7 +9848,9 @@ class TestStreamedCalibration:
         def unexpected_measurement(*args, **kwargs):
             raise AssertionError("explicit sensitivity override must skip measurement")
 
-        monkeypatch.setattr(oq, "_streamed_sensitivity_state", unexpected_measurement)
+        monkeypatch.setattr(
+            oq, "_measure_sensitivity_from_model", unexpected_measurement
+        )
         output = tmp_path / "output"
         oq.quantize_oq_streaming(
             str(source),
@@ -9831,13 +9936,6 @@ class TestStreamedCalibration:
 
     @pytest.mark.parametrize("nvfp4", [False, True])
     def test_muse_spark_collection_matches_resident(self, tmp_path, monkeypatch, nvfp4):
-        """Streamed layers of the HF checkpoint match mlx-lm's loaded model.
-
-        Both name the statistics after oQ's tensors. The NVFP4 experts stream
-        dequantized with their tensor scale folded into BF16 weights, so the
-        statistics after them agree to BF16 precision. At oQ4 both leave the
-        NVFP4 experts out of the sensitivity qdq.
-        """
         from tests.test_mlx_vlm_muse_glimmer_compat import _spark_oq_source
         import omlx.oq as oq
 
@@ -9856,17 +9954,13 @@ class TestStreamedCalibration:
             num_samples=2,
             seq_length=6,
         )
-        streamed, metadata = oq._collect_imatrix_streaming(
+        streamed, _ = oq._collect_imatrix_streaming(
             source,
             tokenizer,
             config,
             num_samples=2,
             seq_length=6,
             calib_data=tokens,
-            measure_sensitivity=True,
-            sensitivity_oq_level=4,
-            sensitivity_num_samples=2,
-            sensitivity_seq_length=6,
         )
         attn = "language_model.model.layers.1.self_attn."
         assert {attn + p for p in ("q_proj", "k_proj", "v_proj", "gate_proj")} <= set(
@@ -9879,13 +9973,6 @@ class TestStreamedCalibration:
             np.testing.assert_array_equal(streamed[key].counts, entry.counts)
             error = np.linalg.norm(streamed[key].in_sum2 - entry.in_sum2)
             assert error <= tolerance * np.linalg.norm(entry.in_sum2), key
-        reference = oq._measure_sensitivity_from_model(
-            model, tokenizer, config, 4, num_samples=2, seq_length=6
-        )
-        assert metadata["sensitivity_map"].keys() == reference.keys()
-        rel = 0.01 if nvfp4 else 1e-3
-        for key, value in reference.items():
-            assert metadata["sensitivity_map"][key] == pytest.approx(value, rel=rel)
 
     def test_streaming_embeds_one_round_at_a_time(self, tmp_path, monkeypatch):
         from tests.test_mlx_vlm_muse_glimmer_compat import _spark_oq_source
@@ -9907,23 +9994,92 @@ class TestStreamedCalibration:
         )
         assert rows and max(rows) <= 2, rows
 
-    def test_muse_spark_sensitivity_qdq_skips_passthrough_experts(self, tmp_path):
-        import omlx.oq as oq
-        from omlx.patches.muse_spark import oq_layout
-        from tests.test_mlx_vlm_muse_glimmer_compat import _spark_oq_source
+    def test_qwen3_5_sensitivity_matches_resident(self, tmp_path, monkeypatch):
+        monkeypatch.setitem(_QWEN3_5_STREAM_TEXT, "num_hidden_layers", 2)
+        source = tmp_path / "source"
+        config = _qwen3_5_stream_source(source, "qwen3_5_moe", vlm=True, mtp=True)
+        tokens = (mx.arange(16).reshape(4, 4) * 7 % 120 + 1).astype(mx.int32)
+        _assert_streamed_sensitivity_matches(
+            monkeypatch,
+            source,
+            config,
+            tokens,
+            lambda: oq._load_calibration_model(str(source), dict(config))[0],
+        )
 
-        _spark_oq_source(tmp_path, nvfp4=True)
-        config = json.loads((tmp_path / "config.json").read_text())
-        args = oq_layout.calibration_args(config)
-        # Layer 0 keeps BF16 experts, layer 1 has NVFP4 ones. oQ4 passes those
-        # through unchanged, oQ3 requantizes them.
-        for layer_idx, level, expected in ((0, 4, True), (1, 4, False), (1, 3, True)):
-            block = oq_layout.calibration_block(args, layer_idx)
-            saved = oq._temporary_quantize_block(
-                block, config, level, 64, layer_idx=layer_idx
+    def test_plain_oq_streams_sensitivity_instead_of_building_a_proxy(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setitem(_QWEN3_5_STREAM_TEXT, "num_hidden_layers", 2)
+        source = tmp_path / "source"
+        _qwen3_5_stream_source(source, "qwen3_5", vlm=False, mtp=False)
+        tokens = (mx.arange(16).reshape(4, 4) * 7 % 120 + 1).astype(mx.int32)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        budget = oq._calibration_memory_budget
+        monkeypatch.setattr(
+            oq,
+            "_calibration_memory_budget",
+            lambda *a, **kw: {**budget(*a, **kw), "requires_proxy": True},
+        )
+        monkeypatch.setattr(
+            oq,
+            "_build_proxy_for_sensitivity",
+            MagicMock(side_effect=AssertionError("proxy built")),
+        )
+
+        oq.quantize_oq_streaming(str(source), str(tmp_path / "out"), 4)
+
+        assert json.loads((tmp_path / "out" / "config.json").read_text())[
+            "quantization"
+        ]
+
+    def test_minimax_sensitivity_matches_resident(self, tmp_path, monkeypatch):
+        apply_mlx_vlm_minimax_m3_compat_patch()
+        language = importlib.import_module("mlx_vlm.models.minimax_m3_vl.language")
+        args = _tiny_text_config(pack_shared_expert=False)
+        args.vocab_size = 64
+        args.num_hidden_layers = 2
+        args.moe_layer_freq = [0, 1]
+        args.layer_types = ["full_attention", "full_attention"]
+        model = nn.Module()
+        model.language_model = language.LanguageModel(args)
+        model.eval()
+        config = {
+            "model_type": "minimax_m3_vl",
+            "text_config": vars(args),
+            "architectures": ["MiniMaxM3ForConditionalGeneration"],
+        }
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        mx.save_safetensors(
+            str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
+        )
+        tokens = (mx.arange(16).reshape(2, 8) % 63 + 1).astype(mx.int32)
+        _assert_streamed_sensitivity_matches(
+            monkeypatch, tmp_path, config, tokens, lambda: model
+        )
+
+    @pytest.mark.parametrize("nvfp4", [False, True])
+    def test_muse_spark_sensitivity_matches_resident(
+        self, tmp_path, monkeypatch, nvfp4
+    ):
+        _spark_oq_source(tmp_path, nvfp4=nvfp4)
+        for path in [] if nvfp4 else tmp_path.glob("*.safetensors"):
+            weights = mx.load(str(path))
+            mx.save_safetensors(
+                str(path),
+                {
+                    k: v.astype(mx.float32) if v.dtype == mx.bfloat16 else v
+                    for k, v in weights.items()
+                },
             )
-            assert "self_attn.qkvg_proj" in saved
-            assert any(".experts." in path for path in saved) == expected
+        _assert_streamed_sensitivity_matches(
+            monkeypatch,
+            tmp_path,
+            json.loads((tmp_path / "config.json").read_text()),
+            mx.array([[1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12]]),
+            lambda: oq._load_muse_spark_calibration_model(tmp_path)[0],
+            rtol=0.05,
+        )
 
     def test_minimax_collection_matches_resident(self, tmp_path, monkeypatch):
         from dataclasses import asdict
@@ -9982,7 +10138,6 @@ class TestStreamedCalibration:
     def test_qwen3_5_collection_matches_resident(
         self, tmp_path, monkeypatch, model_type, vlm, mtp
     ):
-        """Streamed Qwen3.5 statistics and sensitivity match resident collection."""
         import omlx.oq as oq
 
         monkeypatch.setitem(_QWEN3_5_STREAM_TEXT, "num_hidden_layers", 2)
@@ -9992,17 +10147,13 @@ class TestStreamedCalibration:
         # a padding mask.
         tokens = (mx.arange(16).reshape(4, 4) * 7 % 120 + 1).astype(mx.int32)
         monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
-        streamed, metadata = oq._collect_imatrix_streaming(
+        streamed, _ = oq._collect_imatrix_streaming(
             source,
             object(),
             json.loads(json.dumps(config)),
             num_samples=4,
             seq_length=4,
             calib_data=tokens,
-            measure_sensitivity=True,
-            sensitivity_oq_level=4,
-            sensitivity_num_samples=4,
-            sensitivity_seq_length=4,
         )
         resident, _ = oq._collect_imatrix(
             str(source), json.loads(json.dumps(config)), num_samples=4, seq_length=4
@@ -10013,16 +10164,6 @@ class TestStreamedCalibration:
         for key, entry in resident.items():
             np.testing.assert_array_equal(streamed[key].counts, entry.counts, key)
             np.testing.assert_array_equal(streamed[key].in_sum2, entry.in_sum2, key)
-        reference = oq._measure_sensitivity(
-            str(source),
-            json.loads(json.dumps(config)),
-            4,
-            num_samples=4,
-            seq_length=4,
-        )
-        assert reference and metadata["sensitivity_map"].keys() == reference.keys()
-        for key, value in reference.items():
-            assert metadata["sensitivity_map"][key] == pytest.approx(value, rel=1e-3)
 
     @pytest.mark.parametrize("model_type", ["qwen3_5_moe", "qwen3_5"])
     def test_qwen3_5_refined_output_matches_resident(
@@ -10219,10 +10360,6 @@ class TestLingStreamedCalibration:
             num_samples=2,
             seq_length=12,
         )
-        sensitivity = oq._measure_sensitivity_from_model(
-            resident_model, object(), config, 4, num_samples=2, seq_length=12
-        )
-
         streamed = oq._load_or_collect_imatrix(
             str(source),
             config,
@@ -10233,10 +10370,6 @@ class TestLingStreamedCalibration:
             strict=True,
             trust_remote_code=False,
             stream_calibration=True,
-            measure_sensitivity=True,
-            sensitivity_oq_level=4,
-            sensitivity_num_samples=2,
-            sensitivity_seq_length=12,
         )
 
         assert streamed.metadata["collection"]["load_kind"] == "streaming"
@@ -10266,9 +10399,6 @@ class TestLingStreamedCalibration:
             np.testing.assert_allclose(
                 streamed.entries[name].in_sum2, entry.in_sum2, rtol=1e-5
             )
-        assert sorted(sensitivity) == [0, 1, 2, 3]
-        measured = streamed.metadata["collection"]["sensitivity_map"]
-        assert measured == pytest.approx(sensitivity, abs=1e-6)
 
     def test_streamed_blocks_match_served_prefill(self, tmp_path):
         config, model = _ling_source()
@@ -10424,6 +10554,7 @@ class TestLingStreamedCalibration:
                 preserve_mtp=True,
                 imatrix_num_samples=2,
                 imatrix_seq_length=16,
+                sensitivity_map_override={0: 1.0, 1: 1.0},
             )
             maybe_apply_pre_load_patches(str(output))
             set_mtp_active(True)
@@ -10855,9 +10986,11 @@ class TestInkling2OQ:
         monkeypatch.setattr("omlx.oq._load_calibration_data", lambda *a, **kw: tokens)
         model = _inkling2_model(inkling2_loop_source)
         config = json.loads((inkling2_loop_source / "config.json").read_text())
+        globals_before = (mx.take, mx.gather_qmm, mx.array.__getitem__)
         sensitivity = _measure_sensitivity_from_model(model, None, config, 4)
-        # Ten layer visits score six layers; a looped layer keeps its worst pass.
         assert sorted(sensitivity) == list(range(_INK2_LAYERS))
+        assert (mx.take, mx.gather_qmm, mx.array.__getitem__) == globals_before
+        assert not model.training
 
     def test_looped_oqe_output_keeps_the_loop(
         self, inkling2_loop_source, tmp_path, monkeypatch
@@ -11500,3 +11633,112 @@ class TestLfm3OmniSanitize:
         actual = model.embedding_norm(hidden)
         expected = model(tokens)
         assert mx.allclose(actual, expected, atol=1e-5, rtol=1e-5).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="compares Metal kernels")
+class TestLayerFisherReferences:
+    def test_muse_spark_references_match_the_fused_kernels(self):
+        sens, kernels = oq_sensitivity, mlx_lm_kernels
+        mx.random.seed(0)
+        branch = 3 * mx.random.normal((2, 3, 1000))
+        stream = 2 * mx.random.normal((2, 3, 1000))
+        alpha = mx.random.uniform(0.5, 1.5, (1000,))
+        beta = mx.random.uniform(shape=(1000,))
+        norm = nn.RMSNorm(1000, eps=1e-5)
+        args = dict(alpha=alpha, beta=beta, post_weight=alpha, post_eps=1e-6)
+        for got, want in zip(
+            sens._norm_add_norm(branch, stream, **args, next_norm=norm),
+            kernels.norm_add_norm(branch, stream, **args, next_norm=norm),
+        ):
+            assert mx.allclose(got, want, atol=1e-4, rtol=1e-4)
+        qk = dict(n_heads=4, n_kv_heads=2, head_dim=80, eps=1e-5, query_scale=4.9)
+        qkvg = 2 * mx.random.normal((2, 5, 2 * 6 * 80))
+        for got, want in zip(
+            sens._qk_norm_rope(qkvg, **qk, rope_base=1e4, offset=7),
+            kernels.qk_norm_rope(qkvg, **qk, rope_base=1e4, offset=7),
+        ):
+            assert mx.allclose(got, want, atol=1e-4, rtol=1e-4)
+        logits = 2 * mx.random.normal((2, 3, 40))
+        bias = 0.1 * mx.random.normal((40,))
+        route = dict(top_k=4, multiplier=0.7, score_eps=1e-2, route_scale=2.5)
+        got_inds, got_weights = sens._expert_routing(logits, bias, **route)
+        want_inds, want_weights = kernels.expert_routing(logits, bias, **route)
+        assert mx.array_equal(got_inds, want_inds)
+        assert mx.allclose(got_weights, want_weights, atol=1e-5)
+        experts = 3 * mx.random.normal((2, 3, 4, 1000))
+        weights = mx.random.uniform(0.1, 1.0, (2, 3, 4))
+        combine = dict(norm_weight=alpha, eps=1e-6)
+        assert mx.allclose(
+            sens._post_expert_norm_combine(experts, weights, **combine),
+            kernels.post_expert_norm_combine(experts, weights, **combine),
+            atol=1e-4,
+        )
+        x = mx.random.normal((2, 5, 3, 80)).transpose(0, 2, 1, 3)
+        gate = mx.random.normal((2, 5, 3 * 80))
+        assert mx.allclose(
+            sens._rms_norm_sigmoid_gate(x, gate, eps=1e-5),
+            kernels.rms_norm_sigmoid_gate(x, gate, eps=1e-5),
+            atol=1e-5,
+        )
+
+    def test_sink_attention_matches_the_fused_forward_and_has_a_gradient(self):
+        mx.random.seed(1)
+        q = mx.random.normal((1, 4, 8, 64))
+        k, v = mx.random.normal((1, 2, 8, 64)), mx.random.normal((1, 2, 8, 64))
+        sinks = mx.random.normal((4,))
+        fused = mx.fast.scaled_dot_product_attention
+        ops = oq_sensitivity._sdpa_with_sink_grad(fused)
+        for mask in ("causal", None):
+            assert mx.allclose(
+                ops(q, k, v, scale=0.125, mask=mask, sinks=sinks),
+                fused(q, k, v, scale=0.125, mask=mask, sinks=sinks),
+                atol=1e-5,
+            )
+        grad = mx.grad(lambda q: ops(q, k, v, scale=0.125, sinks=sinks).sum())(q)
+        assert mx.abs(grad).max().item() > 0
+
+    def test_reference_paths_stay_on_the_measuring_thread(self):
+        mx.random.seed(2)
+        q = mx.random.normal((1, 4, 8, 64))
+        k, v = mx.random.normal((1, 2, 8, 64)), mx.random.normal((1, 2, 8, 64))
+        sinks = mx.random.normal((4,))
+
+        def grad():
+            def loss(q):
+                attention = mx.fast.scaled_dot_product_attention
+                return attention(q, k, v, scale=0.125, sinks=sinks).sum()
+
+            return mx.grad(loss)(q)
+
+        errors = []
+
+        def other_thread():
+            try:
+                mx.eval(grad())
+            except RuntimeError as e:
+                errors.append(e)
+
+        with oq_sensitivity._differentiable(nn.Linear(4, 4)):
+            assert mx.abs(grad()).max().item() > 0
+            worker = threading.Thread(target=other_thread)
+            worker.start()
+            worker.join()
+        assert len(errors) == 1
+
+    def test_patches_installed_during_measurement_outlive_it(self):
+        m5_gather_qmm.apply_m5_gather_qmm_workaround()
+        installed = mx.gather_qmm
+        with oq_sensitivity._differentiable(nn.Linear(4, 4)):
+            assert not m5_gather_qmm.apply_m5_gather_qmm_workaround()
+        assert mx.gather_qmm is installed
+        w, scales, biases = mx.quantize(mx.random.normal((2, 64, 64)), bits=4)
+        out = mx.gather_qmm(
+            mx.ones((1, 64)), w, scales, biases, rhs_indices=mx.array([1])
+        )
+        assert out.shape == (1, 1, 64)
+
+    def test_recorded_layer_inputs_do_not_see_later_appends(self):
+        blocks = ResidualBlocks(1e-6)
+        args, _ = oq_sensitivity._copied((blocks,), {})
+        blocks.append(mx.ones((1, 2, 4)))
+        assert args[0].raw is None

@@ -20,7 +20,9 @@ from .loading import load
 logger = logging.getLogger(__name__)
 
 
-def plan_widths(inventory, allocation, layer_scores) -> dict[str, int]:
+def plan_widths(
+    inventory, allocation, layer_scores, routed_scores=None
+) -> dict[str, int]:
     """{module: bits} of the oQh targets within their affine plan's bytes."""
     shapes, planned = {}, {}
     for name, spec in allocation.items():
@@ -33,7 +35,7 @@ def plan_widths(inventory, allocation, layer_scores) -> dict[str, int]:
         planned[name] = spec
     whole = targets.whole_units(planned)
     planned = {name: spec for name, spec in planned.items() if name in whole}
-    return targets.reinvest(shapes, planned, layer_scores)
+    return targets.reinvest(shapes, planned, layer_scores, routed_scores=routed_scores)
 
 
 def planned_bytes(inventory, allocation, names) -> int:
@@ -163,6 +165,7 @@ def write_oqh(
     shapes: dict[str, tuple],
     layer_scores: dict,
     *,
+    routed_scores: dict | None = None,
     num_samples: int,
     seq_length: int,
     layers_per_pass: int = 2,
@@ -173,7 +176,9 @@ def write_oqh(
 
     Returns {"entries": {module: config entry}, "bytes": written bytes}.
     """
-    plan = targets.trellis_plan(widths, shapes, layer_scores)
+    plan = targets.trellis_plan(
+        widths, shapes, layer_scores, routed_scores=routed_scores
+    )
     export = _ExportWriter(writer, plan, shapes, progress, search)
     grams = iter_layer_grams(
         source,

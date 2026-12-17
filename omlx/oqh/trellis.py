@@ -124,6 +124,13 @@ class TrellisLinear(_Tensors):
             y = prefill(flat, self._rotated(x, flat, prefill))
         return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
 
+    def prefill_nax(self, x: mx.array) -> mx.array:
+        """``x @ W.T`` through the NAX GEMM directly (bit-exact across 1..16 rows)."""
+        _, prefill = self.kernels()
+        flat = x.reshape(-1, x.shape[-1]).astype(mx.bfloat16)
+        y = prefill(flat, self._rotated(x, flat, prefill))
+        return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
+
     def _decoded(self, x, decode) -> mx.array:
         xb = x.astype(mx.bfloat16)
         if self._group is None:
@@ -267,7 +274,7 @@ class _PagedBlock:
         ids = indices.reshape(-1, k)
         weights = scores.reshape(-1, k) if scores is not None else None
         skip = residual.reshape(-1, hidden) if residual is not None else None
-        if len(rows) > moe.DECODE_ROWS:
+        if len(rows) > moe.decode_rows():
             return self._prefill(rows, ids, weights, skip).reshape(shape)
         step = self.cache.capacity // k
         outputs = []
