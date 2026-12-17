@@ -1,14 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for Mistral Large 5 (NemoChonk) architecture and oMLX integration."""
 
+import tempfile
+
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
+from jinja2 import Template
 from mlx.utils import tree_flatten
 from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
 
 from omlx.adapter.output_parser import detect_output_parser
+from omlx.api.utils import (
+    cache_reasoning_output,
+    chat_template_preserves_mid_system,
+    uses_native_reasoning_content,
+)
 from omlx.model_discovery import VLM_MODEL_TYPES, VLM_NATIVE_TEXT_MODEL_TYPES
+from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.mistral_large5 import sparse_mqa as mistral5_sparse_mqa
 from omlx.patches.mistral_large5.config import (
     ModelConfig,
@@ -17,6 +26,7 @@ from omlx.patches.mistral_large5.config import (
     blocks_of_sublayers,
     parse_hybrid_layer_pattern,
 )
+from omlx.patches.mistral_large5.convert import _CHAT_TEMPLATE
 from omlx.patches.mistral_large5.gdp import (
     RMSNormGated,
     gdp_recurrence,
@@ -40,6 +50,8 @@ from omlx.patches.mistral_large5.moe import (
 )
 from omlx.patches.mistral_large5.processing import parse_mistral5_tool_calls
 from omlx.patches.mistral_large5.vision import MistralLarge5PatchMerger
+from omlx.request import Request, SamplingParams
+from omlx.scheduler import Scheduler, SchedulerConfig
 from omlx.utils.model_loading import _has_mtp_heads, _is_mtp_compatible
 
 NEMOCHONK_PATTERN = (
@@ -552,3 +564,131 @@ def test_gdp_8lane_kernel_parity_production_dims() -> None:
         y_ref, s_ref = gdp_recurrence_ref(q, k, v, g, beta, state=s0, mask=mask)
         assert mx.max(mx.abs(y_got.astype(mx.float32) - y_ref.astype(mx.float32))).item() < 2e-2
         assert mx.max(mx.abs(s_got - s_ref)).item() < 1e-4
+
+
+def test_native_reasoning_and_mid_system_prefix_stability() -> None:
+    assert (
+        uses_native_reasoning_content(
+            "NemoChonk-Nano-95BA7B",
+            config_model_type="mistral_large5",
+            engine_model_type="mistral_large5",
+        )
+        is True
+    )
+    assert (
+        cache_reasoning_output(
+            None, native_reasoning=True, chat_template_kwargs=None
+        )
+        is True
+    )
+
+    tpl = Template(_CHAT_TEMPLATE)
+
+    class _TemplateTok:
+        chat_template = _CHAT_TEMPLATE
+        bos_token = "<s>"
+        eos_token = "</s>"
+
+        def apply_chat_template(
+            self,
+            messages,
+            *,
+            tools=None,
+            tokenize=False,
+            add_generation_prompt=False,
+            continue_final_message=False,
+            **kwargs,
+        ):
+            del tokenize, add_generation_prompt
+            return tpl.render(
+                messages=messages,
+                tools=tools,
+                bos_token=self.bos_token,
+                eos_token=self.eos_token,
+                continue_final_message=continue_final_message,
+                **kwargs,
+            )
+
+    tok = _TemplateTok()
+    assert chat_template_preserves_mid_system(tok, preceding_role="user", placement="tail")
+    assert chat_template_preserves_mid_system(tok, preceding_role="tool", placement="tail")
+
+    # Multi-turn prefix stability with reasoning_content + tool call + mid-system
+    t1 = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "hello"},
+    ]
+    t2 = t1 + [
+        {
+            "role": "assistant",
+            "reasoning_content": "plan",
+            "content": "",
+            "tool_calls": [{"function": {"name": "Read", "arguments": {"path": "a.py"}}}],
+        },
+        {"role": "tool", "content": "ok"},
+        {"role": "system", "content": "reminder"},
+        {"role": "user", "content": "next"},
+    ]
+    p1 = tok.apply_chat_template(t1)
+    p2 = tok.apply_chat_template(t2)
+    assert p2.startswith(p1)
+    assert "[THINK]plan[/THINK]" in p2
+    assert "[SYSTEM_PROMPT]reminder[/SYSTEM_PROMPT]" in p2
+
+    # enable_thinking=False suppresses MODEL_SETTINGS reasoning_effort block
+    p_no_think = tok.apply_chat_template(t1, enable_thinking=False)
+    assert "[MODEL_SETTINGS]" not in p_no_think
+
+
+def test_scheduler_hot_cache_only_prefix_hit_mistral_large5() -> None:
+    cfg = _tiny_config(with_vision=False, index_topk=8)
+    model = Model(cfg)
+    adapter = VLMModelAdapter(model)
+
+    class _FakeTok:
+        eos_token_id = 2
+        eos_token_ids = {2}
+
+        def encode(self, text: str, **kw):
+            del kw
+            return [int(x) for x in text.split()]
+
+        def decode(self, ids, **kw):
+            del kw
+            return " ".join(str(i) for i in ids)
+
+    with tempfile.TemporaryDirectory() as td:
+        sc = SchedulerConfig(
+            paged_cache_block_size=256,
+            max_num_seqs=2,
+            paged_ssd_cache_dir=td,
+            hot_cache_only=True,
+            hot_cache_max_size=256 * 1024 * 1024,
+            completion_batch_size=2,
+            prefill_step_size=512,
+        )
+        sched = Scheduler(adapter, _FakeTok(), sc)
+
+        p1 = [10 + (i % 100) for i in range(2100)]
+        r1 = Request(
+            request_id="ml5-t1",
+            prompt=" ".join(str(x) for x in p1),
+            prompt_token_ids=p1,
+            sampling_params=SamplingParams(max_tokens=2, temperature=0.0),
+        )
+        sched.add_request(r1)
+        while not r1.is_finished():
+            sched.step()
+        assert r1.cached_tokens == 0
+
+        p2 = p1 + [50, 51, 52, 53]
+        r2 = Request(
+            request_id="ml5-t2",
+            prompt=" ".join(str(x) for x in p2),
+            prompt_token_ids=p2,
+            sampling_params=SamplingParams(max_tokens=2, temperature=0.0),
+        )
+        sched.add_request(r2)
+        while not r2.is_finished():
+            sched.step()
+        assert r2.cached_tokens == 2099

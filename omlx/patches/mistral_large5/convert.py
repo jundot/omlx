@@ -55,24 +55,27 @@ _VISION_LAYER_MAP = {
 
 _CHAT_TEMPLATE = """\
 {{- bos_token -}}
-{%- set effort = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 'high' -%}
-{%- set has_system = messages and messages[0]['role'] == 'system' -%}
-{%- if has_system -%}
-    {{- '[SYSTEM_PROMPT]' -}}
-    {%- if messages[0]['content'] is string -%}
-        {{- messages[0]['content'] -}}
-    {%- elif messages[0]['content'] is iterable -%}
-        {%- for chunk in messages[0]['content'] -%}
-            {%- if chunk['type'] == 'text' -%}
-                {{- chunk['text'] -}}
-            {%- endif -%}
-        {%- endfor -%}
-    {%- endif -%}
-    {{- '[/SYSTEM_PROMPT]' -}}
+{%- if reasoning_effort is defined and reasoning_effort is not none -%}
+    {%- set effort = reasoning_effort -%}
+{%- elif enable_thinking is defined and not enable_thinking -%}
+    {%- set effort = 'none' -%}
+{%- else -%}
+    {%- set effort = 'high' -%}
 {%- endif -%}
 {%- set ns = namespace(first_user=true) -%}
 {%- for message in messages -%}
     {%- if message['role'] == 'system' -%}
+        {{- '[SYSTEM_PROMPT]' -}}
+        {%- if message['content'] is string -%}
+            {{- message['content'] -}}
+        {%- elif message['content'] is iterable -%}
+            {%- for chunk in message['content'] -%}
+                {%- if chunk['type'] == 'text' -%}
+                    {{- chunk['text'] -}}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- '[/SYSTEM_PROMPT]' -}}
     {%- elif message['role'] == 'user' -%}
         {%- if ns.first_user -%}
             {%- if tools is defined and tools -%}
@@ -118,7 +121,9 @@ _CHAT_TEMPLATE = """\
                 {{- '[TOOL_CALLS]' + fn['name'] + '[ARGS]' + args -}}
             {%- endfor -%}
         {%- endif -%}
-        {{- eos_token -}}
+        {%- if not (loop.last and continue_final_message is defined and continue_final_message) -%}
+            {{- eos_token -}}
+        {%- endif -%}
     {%- elif message['role'] == 'tool' -%}
         {{- '[TOOL_RESULTS]' -}}
         {%- if message['content'] is string -%}
