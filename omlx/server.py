@@ -1175,10 +1175,6 @@ async def distributed_unavailable_handler(
 
 def _prefill_memory_error_detail(exc: PrefillMemoryExceededError) -> str:
     if isinstance(exc, PrefillMemoryAbortedError):
-        # This request was admitted and then killed, so "rejected this prompt"
-        # would be wrong. The message already names the phase, usage, the
-        # watermark and the binding ceiling with its own advice, so the
-        # generic ladder below is not appended.
         return f"oMLX memory guard: {str(exc)}"
     return (
         "oMLX prefill memory guard rejected this prompt: "

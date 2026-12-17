@@ -1046,10 +1046,10 @@ class EngineCore:
             advice = f"{advice}."
         ceiling_label = f"{binding} ceiling" if binding != "effective" else "ceiling"
         for rid in request_ids:
+            request = requests.get(rid)
             self.scheduler.abort_request(rid)
             collector = self._output_collectors.get(rid)
             if collector is not None:
-                request = requests.get(rid)
                 phase = (
                     "during generation"
                     if request is not None and request.num_output_tokens

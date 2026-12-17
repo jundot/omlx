@@ -1464,6 +1464,13 @@ class TestEngineCoreAbortAllRequests:
                 prefill_id = await engine.add_request(prompt="Hello")
                 decode_id = await engine.add_request(prompt="World")
                 engine.scheduler.requests[decode_id].append_output_token(1)
+                enqueue_abort = engine.scheduler.abort_request
+
+                def abort_and_drain(rid):
+                    enqueue_abort(rid)
+                    engine.scheduler._process_pending_aborts()
+
+                engine.scheduler.abort_request = abort_and_drain
 
                 assert await engine.abort_all_requests() == 2
 
