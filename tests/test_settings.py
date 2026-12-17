@@ -3218,7 +3218,9 @@ class TestThemePackRoute:
         result = self._post(gs, monkeypatch, {"ui_theme_pack": "midnight"})
         assert "ui_theme_pack" in result["runtime_applied"]
         assert GlobalSettings.load(base_path=tmp_path).ui.theme_pack == "midnight"
-        assert admin_routes.configured_theme_pack_dir() == tmp_path / "themes" / "midnight"
+        assert (
+            admin_routes.configured_theme_pack_dir() == tmp_path / "themes" / "midnight"
+        )
 
         self._post(gs, monkeypatch, {"ui_theme_pack": None})
         assert gs.ui.theme_pack is None

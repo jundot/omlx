@@ -6127,7 +6127,9 @@ async def update_global_settings(
                     detail="Theme pack name may only use letters, digits, '-' and '_'",
                 )
             if not (global_settings.base_path / "themes" / pack).is_dir():
-                raise HTTPException(status_code=400, detail=f"Theme pack not found: {pack}")
+                raise HTTPException(
+                    status_code=400, detail=f"Theme pack not found: {pack}"
+                )
         global_settings.ui.theme_pack = pack
         runtime_applied.append("ui_theme_pack")
 

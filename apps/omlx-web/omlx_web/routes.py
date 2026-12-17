@@ -109,7 +109,9 @@ def set_host(host: WebUIHost) -> None:
     templates.env.globals["version"] = host.version
     templates.env.globals["custom_theme"] = lambda: _host.custom_theme()
     templates.env.globals["theme_pack"] = lambda: _host.theme_pack_dir()
-    templates.env.globals["theme_pack_version"] = lambda: _theme_pack_version(_host.theme_pack_dir())
+    templates.env.globals["theme_pack_version"] = lambda: _theme_pack_version(
+        _host.theme_pack_dir()
+    )
 
 
 def _theme_pack_version(folder: Path | None) -> str:

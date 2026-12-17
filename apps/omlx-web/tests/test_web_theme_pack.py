@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-
 from omlx_web import routes as web
 
 
@@ -73,7 +72,9 @@ def test_404_without_pack(monkeypatch):
     assert response.status_code == 404
 
 
-@pytest.mark.parametrize("path", ["../theme.css", "../../settings.json", "assets/../../x"])
+@pytest.mark.parametrize(
+    "path", ["../theme.css", "../../settings.json", "assets/../../x"]
+)
 def test_rejects_traversal(client, path):
     response = client.get(f"/admin/theme/{path}")
     assert response.status_code == 404
