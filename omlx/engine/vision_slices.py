@@ -364,7 +364,7 @@ class VisionSliceLane:
     """Runs requests' image encodes one slice at a time on an engine's MLX thread.
 
     Each slice waits for the scheduler's decode-fairness gate and is charged
-    to decode debt, like a prefill chunk. Concurrent requests take turns.
+    to decode debt, like a prefill chunk. Requests encode in arrival order.
     """
 
     def __init__(
@@ -399,11 +399,11 @@ class VisionSliceLane:
             return
         waits = self._claim(plan, loop)
         try:
-            while not plan.done:
-                async with self._lock:
+            async with self._lock:
+                while not plan.done:
                     ran = await loop.run_in_executor(self._executor, self._slice, plan)
-                if not ran:
-                    await asyncio.sleep(_GATE_POLL_S)
+                    if not ran:
+                        await asyncio.sleep(_GATE_POLL_S)
         finally:
             self._release(plan)
         if waits:

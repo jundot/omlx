@@ -371,6 +371,19 @@ async def test_concurrent_requests_for_the_same_image_encode_it_once(clock, exec
     assert lane._claims == {}
 
 
+async def test_requests_encode_in_arrival_order(clock, executor):
+    vit = _FakeViT(clock)
+    lane = _lane(vit, executor, _Scheduler(), _DictCache())
+
+    await asyncio.gather(
+        lane.encode([_image(4000, 0.1), _image(4001, 0.1)], ["a", "b"], "w1"),
+        lane.encode([_image(1000, 0.1)], ["c"], "w2"),
+    )
+
+    order = [u[1] for u in vit.units]
+    assert order == [4000] * 5 + [4001] * 5 + [1000] * 5
+
+
 async def test_a_tower_error_fails_the_request_and_frees_its_images(clock, executor):
     vit = _FakeViT(clock)
     vit.error = RuntimeError("tower")
