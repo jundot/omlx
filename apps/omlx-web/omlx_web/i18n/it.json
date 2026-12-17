@@ -461,6 +461,7 @@
   "models.oq.precision_oq_help": "Modello MLX standard.",
   "models.oq.precision_oqe_help": "Modello MLX standard con arrotondamento migliore. Consigliato.",
   "models.oq.precision_oqh_help": "Il più preciso con pochi bit. Funziona solo in oMLX.",
+  "models.oq.precision_oqh_time_warning": "oQh can take hours to days, about 20 hours for Qwen3.8-Flash-Next on an M3 Ultra 512GB. CUDA helpers make it faster.",
   "models.oq.search_helpers": "Ricerca sugli helper CUDA",
   "models.oq.search_helpers_help": "Divide la ricerca trellis di oQh con gli helper NVIDIA abbinati. Il risultato è lo stesso; finisce solo prima.",
   "models.oq.search_helpers_gpus": "GPU: {count}",

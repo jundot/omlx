@@ -29340,6 +29340,18 @@
         }
       }
     },
+    "quant.precision.oqh.time_warning" : {
+      "comment" : "Precision row warning when oQh is picked",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh can take hours to days, about 20 hours for Qwen3.8-Flash-Next on an M3 Ultra 512GB. CUDA helpers make it faster."
+          }
+        }
+      }
+    },
     "quant.source.row.search_helpers.label" : {
       "comment" : "Row label for the checkboxes that pick paired CUDA helpers for the oQh trellis search",
       "extractionState" : "manual",
