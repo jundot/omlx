@@ -83,7 +83,7 @@ final class MenubarVisibilityWatcher {
     nonisolated static func occlusionIndicatesHiddenItem(
         menuBarVisible: Bool, onScreen: Bool, underNotch: Bool
     ) -> Bool {
-        // AppKit also marks an on-screen item as occluded when the entire menu bar hides.
+        // AppKit: an on-screen status item reads as occluded while the whole menu bar is hidden.
         menuBarVisible || !onScreen || underNotch
     }
 
