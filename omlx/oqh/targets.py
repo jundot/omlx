@@ -259,6 +259,7 @@ def reinvest(
     planned: dict,
     layer_scores: dict,
     group_size: int | None = None,
+    routed_scores: dict | None = None,
 ) -> dict[str, int]:
     """{path: bits} of the oQh targets within the bytes of their affine plan.
 
@@ -281,7 +282,7 @@ def reinvest(
 
     def key(path: str) -> tuple:
         layer = int(_split(path).group("idx"))
-        score = float(layer_scores.get(str(layer), 0.0))
+        score = _layer_score(path, layer, layer_scores, routed_scores)
         return (bits[path], _reinvest_rank(path), -score, layer, path)
 
     heap = [key(p) for p in bits]
@@ -345,6 +346,12 @@ def trellis_fits(shape) -> bool:
     """Whether the dense trellis kernels take a ``[..., N, K]`` matrix."""
     k = shape[-1]
     return shape[-2] % 128 == 0 and k % 128 == 0 and (k % 512 == 0 or k < 2560)
+
+
+def _layer_score(path: str, layer: int, scores: dict, routed_scores) -> float:
+    if routed_scores and expert_projection(path) is not None:
+        scores = routed_scores
+    return float(scores.get(str(layer), 0.0))
 
 
 def expert_projection(path: str) -> tuple[str, str] | None:
@@ -447,6 +454,7 @@ def trellis_plan(
     shapes: dict,
     sensitivity: dict,
     group_size: int | None = None,
+    routed_scores: dict | None = None,
 ) -> dict:
     """oQh trellis codes for the planned widths, at the bytes those widths price to.
 
@@ -482,7 +490,7 @@ def trellis_plan(
         m = _LAYER.search(key)
         layer = int(m.group("idx")) if m else -1
         rank = min(_reinvest_rank(p) for p in units[key])
-        score = float(sensitivity.get(str(layer), 0.0))
+        score = _layer_score(next(iter(units[key])), layer, sensitivity, routed_scores)
         return (_TRELLIS_RATE[code], rank, -score, layer, key)
 
     code_of = {}
@@ -551,7 +559,11 @@ def trellis_plan(
 
 
 def affine_blocks(
-    plan: dict, shapes: dict, sensitivity: dict, affine: dict
+    plan: dict,
+    shapes: dict,
+    sensitivity: dict,
+    affine: dict,
+    routed_scores: dict | None = None,
 ) -> list[str]:
     """Targets that leave a trellis plan for their ``affine`` spec, a block at a time.
 
@@ -572,7 +584,8 @@ def affine_blocks(
 
     def order(key: tuple) -> tuple:
         mlp, layer, kind = key
-        return (mlp, -float(sensitivity.get(str(layer), 0.0)), layer, kind)
+        score = _layer_score(blocks[key][0], layer, sensitivity, routed_scores)
+        return (mlp, -score, layer, kind)
 
     moved = []
     for key in sorted(blocks, key=order):

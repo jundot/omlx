@@ -16,12 +16,14 @@ import numpy as np
 import pytest
 from mlx_lm.server import ToolCallFormatter
 
+from omlx import oq
 from omlx.api.utils import extract_text_content, uses_native_reasoning_content
 from omlx.cache.deepseek_v41_delta import compact_state
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.encoding import IMAGE_PLACEHOLDER, encode_messages
 from omlx.patches.deepseek_v41.language import LanguageModel
+from omlx.patches.deepseek_v41.model import Model
 from omlx.patches.deepseek_v41.processing import Processor
 from omlx.scheduler import _eval_generation_batch_cache
 
@@ -482,6 +484,27 @@ def test_cache_handler_restores_type_and_continuation():
         model(mx.array([[9]]), cache=restored),
         model(mx.array([[9]]), cache=live),
     )
+
+
+def test_sensitivity_backward_runs_through_the_v41_kernels(monkeypatch):
+    model = Model(
+        tiny(n_heads=64, head_dim=512, n_routed_experts=8, n_activated_experts=6)
+    )
+    load_reference_weights(model)
+    model.set_dtype(mx.bfloat16)
+    tokens = (mx.arange(64).reshape(2, 32) * 7 % 60 + 1).astype(mx.int32)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+    before = model.language_model(tokens[:1])
+    config = {"model_type": "deepseek_v41", "n_routed_experts": 8}
+
+    scores = oq._measure_sensitivity_from_model(
+        model, object(), config, 2.5, hadamard=True
+    )
+
+    assert sorted(scores) == list(range(5))
+    assert all(np.isfinite(v) and v > 0 for v in scores.values())
+    assert any(v > 0 for v in config["_oq_routed_sensitivity_map"].values())
+    assert mx.array_equal(model.language_model(tokens[:1]), before).item()
 
 
 def write_checkpoint(tmp_path, vision=True, **config_overrides):
