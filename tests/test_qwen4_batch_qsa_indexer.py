@@ -2,6 +2,7 @@
 """Qwen4-Exp ``BatchQSAKVCache`` indexer capacity buffer matches the
 concatenate bookkeeping (``_ExactIndexer``) bit-for-bit."""
 
+import gc
 import random
 
 import mlx.core as mx
@@ -18,6 +19,7 @@ from mlx_vlm.models.qwen4_exp.cache import dynamic_roll  # noqa: E402
 from mlx_vlm.models.qwen4_exp.language import (  # noqa: E402
     BatchQSAKVCache,
     QSAKVCache,
+    QSAQuantizedKVCache,
     _append_indexer_positions,
 )
 
@@ -224,3 +226,103 @@ def test_qsa_filter_lands_indexer_on_ladder(mrope):
     for step in range(6):
         append(2, 600 + 4 * step)
         assert int(batch._index_keys.shape[1]) == width
+
+
+def _row_bytes(row):
+    k, v = row.keys, row.values
+    return int(np.prod(k.shape)) * k.dtype.size + int(
+        np.prod(v.shape)
+    ) * v.dtype.size
+
+
+def _active_bytes():
+    gc.collect()
+    mx.eval(mx.zeros(8))
+    return mx.get_active_memory()
+
+
+def test_single_row_extract_returns_views_not_copies():
+    batch = BatchQSAKVCache.merge([_row(8192, 1)])
+    batch.realign_tails()
+    mx.eval(
+        batch.kv_cache.keys,
+        batch.kv_cache.values,
+        batch.index_keys,
+        batch.index_position_ids,
+    )
+    a0 = _active_bytes()
+    row = batch.extract(0)
+    mx.eval(row.keys, row.values, row.index_keys, row.index_position_ids)
+    # A view aliases the bank; a copy would add the row's full KV bytes.
+    assert _active_bytes() - a0 < _row_bytes(row) // 4
+
+
+def test_multi_row_extract_still_copies():
+    batch = BatchQSAKVCache.merge([_row(8192, 1), _row(8190, 11)])
+    batch.realign_tails()
+    mx.eval(batch.kv_cache.keys, batch.kv_cache.values)
+    a0 = _active_bytes()
+    row = batch.extract(0)
+    mx.eval(row.keys, row.values, row.index_keys, row.index_position_ids)
+    # The extracted row must own its memory so the bank can be freed.
+    assert _active_bytes() - a0 >= _row_bytes(row) // 2
+    del batch
+    gc.collect()
+    mx.eval(row.keys, row.values)
+    ref = _row(8192, 1)
+    _assert_same(row.keys[..., : row.offset, :], ref.keys[..., : row.offset, :])
+    _assert_same(
+        row.values[..., : row.offset, :], ref.values[..., : row.offset, :]
+    )
+
+
+def test_single_row_qsa_extract_returns_views_not_copies():
+    src = _row(8192, 1)
+    mx.eval(src.keys, src.values, src.index_keys, src.index_position_ids)
+    a0 = _active_bytes()
+    row = src.extract(0)
+    mx.eval(row.keys, row.values, row.index_keys, row.index_position_ids)
+    assert _active_bytes() - a0 < _row_bytes(row) // 4
+
+
+def test_extract_single_row_outlives_bank_and_matches():
+    ref = _row(700, 1)
+    batch = BatchQSAKVCache.merge([_row(700, 1)])
+    row = batch.extract(0)
+    del batch
+    gc.collect()
+    mx.eval(row.keys, row.values, row.index_keys, row.index_position_ids)
+    assert row.offset == ref.offset
+    _assert_same(row.keys, ref.keys[..., : row.offset, :])
+    _assert_same(row.values, ref.values[..., : row.offset, :])
+    _assert_same(row.index_keys, ref.index_keys)
+    _assert_same(row.index_position_ids, ref.index_position_ids)
+
+
+def test_extracted_single_row_keeps_decoding():
+    batch = BatchQSAKVCache.merge([_row(700, 1)])
+    row = batch.extract(0)
+    del batch
+    gc.collect()
+    k, v = row.update_and_fetch(_rnd((1, H, 1, D), 21), _rnd((1, H, 1, D), 22))
+    mx.eval(k, v)
+    assert int(k.shape[2]) == 701
+
+
+def test_qsa_quantized_single_row_extract_returns_views():
+    src = QSAQuantizedKVCache(group_size=64, bits=8)
+    src.update_and_fetch(
+        _rnd((1, H, 8192, 64), 1), _rnd((1, H, 8192, 64), 2)
+    )
+    src.update_indexer(
+        _rnd((1, 8192, 64), 3), mx.arange(8192, dtype=mx.int32)[None]
+    )
+    mx.eval(*src.keys, *src.values, src.index_keys)
+    row_bytes = sum(
+        int(np.prod(x.shape)) * x.dtype.size for x in (*src.keys, *src.values)
+    )
+    a0 = _active_bytes()
+    row = src.extract(0)
+    mx.eval(*row.keys, *row.values, row.index_keys, row.index_position_ids)
+    # A copy of the quantized row plus the index bank would add ~6 MB.
+    assert _active_bytes() - a0 < row_bytes // 4

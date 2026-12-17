@@ -555,25 +555,27 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
 
     def extract(self, idx):
         cache = QSAKVCache()
+        # A multi-row bank keeps the copy so the row does not pin its siblings'
+        # memory; a single-row bank has nothing to free, so views are enough.
+        multi_row = self.keys is not None and int(self.keys.shape[0]) > 1
         if self.keys is not None:
-            cache.keys = mx.contiguous(
-                self.keys[idx : idx + 1, :, : self.offset, :]
-            )
-            cache.values = mx.contiguous(
-                self.values[idx : idx + 1, :, : self.offset, :]
-            )
+            cache.keys = self.keys[idx : idx + 1, :, : self.offset, :]
+            cache.values = self.values[idx : idx + 1, :, : self.offset, :]
+            if multi_row:
+                cache.keys = mx.contiguous(cache.keys)
+                cache.values = mx.contiguous(cache.values)
             cache.offset = self.offset
             cache._geometric_capacity_managed = False
         if self.index_keys is not None:
-            index_keys = mx.contiguous(self.index_keys[idx : idx + 1])
+            multi_row = multi_row or int(self.index_keys.shape[0]) > 1
+            index_keys = self.index_keys[idx : idx + 1]
             if self.index_position_ids.ndim == 3:
-                index_position_ids = mx.contiguous(
-                    self.index_position_ids[:, idx : idx + 1]
-                )
+                index_position_ids = self.index_position_ids[:, idx : idx + 1]
             else:
-                index_position_ids = mx.contiguous(
-                    self.index_position_ids[idx : idx + 1]
-                )
+                index_position_ids = self.index_position_ids[idx : idx + 1]
+            if multi_row:
+                index_keys = mx.contiguous(index_keys)
+                index_position_ids = mx.contiguous(index_position_ids)
             cache._restore_indexer_state(index_keys, index_position_ids)
         return cache
 
@@ -1322,19 +1324,22 @@ class BatchQSAKVCache:
         cache._geometric_capacity_managed = False
         if self.index_keys is not None:
             padding = int(self.left_padding[idx].item())
-            cache.index_keys = mx.contiguous(
-                self.index_keys[idx : idx + 1, padding : self.index_offset]
-            )
+            cache.index_keys = self.index_keys[
+                idx : idx + 1, padding : self.index_offset
+            ]
             if self.index_position_ids.ndim == 3:
-                cache.index_position_ids = mx.contiguous(
-                    self.index_position_ids[
-                        :, idx : idx + 1, padding : self.index_offset
-                    ]
-                )
+                cache.index_position_ids = self.index_position_ids[
+                    :, idx : idx + 1, padding : self.index_offset
+                ]
             else:
-                cache.index_position_ids = mx.contiguous(
-                    self.index_position_ids[idx : idx + 1, padding : self.index_offset]
-                )
+                cache.index_position_ids = self.index_position_ids[
+                    idx : idx + 1, padding : self.index_offset
+                ]
+            if int(self.index_keys.shape[0]) > 1:
+                # A multi-row bank keeps the copy so the row does not pin its
+                # siblings' memory; a single-row bank has nothing to free.
+                cache.index_keys = mx.contiguous(cache.index_keys)
+                cache.index_position_ids = mx.contiguous(cache.index_position_ids)
         return cache
 
     @classmethod
@@ -1514,27 +1519,31 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
 
     def extract(self, idx):
         cache = QSAQuantizedKVCache(self.group_size, self.bits)
+        # A multi-row bank keeps the copy so the row does not pin its siblings'
+        # memory; a single-row bank has nothing to free, so views are enough.
+        multi_row = self.keys is not None and int(self.keys[0].shape[0]) > 1
         if self.keys is not None:
             cache.keys = tuple(
-                mx.contiguous(x[idx : idx + 1, :, : self.offset, :])
-                for x in self.keys
+                x[idx : idx + 1, :, : self.offset, :] for x in self.keys
             )
             cache.values = tuple(
-                mx.contiguous(x[idx : idx + 1, :, : self.offset, :])
-                for x in self.values
+                x[idx : idx + 1, :, : self.offset, :] for x in self.values
             )
+            if multi_row:
+                cache.keys = tuple(mx.contiguous(x) for x in cache.keys)
+                cache.values = tuple(mx.contiguous(x) for x in cache.values)
             cache.offset = self.offset
             cache._geometric_capacity_managed = False
         if self.index_keys is not None:
-            index_keys = mx.contiguous(self.index_keys[idx : idx + 1])
+            multi_row = multi_row or int(self.index_keys.shape[0]) > 1
+            index_keys = self.index_keys[idx : idx + 1]
             if self.index_position_ids.ndim == 3:
-                index_position_ids = mx.contiguous(
-                    self.index_position_ids[:, idx : idx + 1]
-                )
+                index_position_ids = self.index_position_ids[:, idx : idx + 1]
             else:
-                index_position_ids = mx.contiguous(
-                    self.index_position_ids[idx : idx + 1]
-                )
+                index_position_ids = self.index_position_ids[idx : idx + 1]
+            if multi_row:
+                index_keys = mx.contiguous(index_keys)
+                index_position_ids = mx.contiguous(index_position_ids)
             cache._restore_indexer_state(index_keys, index_position_ids)
         return cache
 
