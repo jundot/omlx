@@ -147,3 +147,26 @@ def test_nemochonk_mtp_hooks_and_partial_rollback():
     mx.eval(m_logits, m_hidden)
     assert m_logits.shape == (1, 1, 256)
     assert m_hidden.shape == (1, 1, 128)
+
+
+def test_mistral_think_tags_streaming():
+    from omlx.api.thinking import ThinkingParser, extract_thinking
+
+    # Non-streaming extraction
+    t, c = extract_thinking("[THINK]step 1[/THINK]answer [1, 2]")
+    assert t == "step 1"
+    assert c == "answer [1, 2]"
+
+    # Streaming across split tag boundaries and normal brackets
+    parser = ThinkingParser()
+    chunks = ["[TH", "INK]plan [a]", " done[/TH", "INK]result [1, 2] [link](x)"]
+    t_parts, c_parts = [], []
+    for ch in chunks:
+        td, cd = parser.feed(ch)
+        t_parts.append(td)
+        c_parts.append(cd)
+    td, cd = parser.finish()
+    t_parts.append(td)
+    c_parts.append(cd)
+    assert "".join(t_parts) == "plan [a] done"
+    assert "".join(c_parts) == "result [1, 2] [link](x)"

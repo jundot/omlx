@@ -24,6 +24,8 @@ _MINIMAX_OPEN_TAG = "<mm:think>"
 _MINIMAX_CLOSE_TAG = "</mm:think>"
 _HY3_OPEN_TAG = "<think:opensource>"
 _HY3_CLOSE_TAG = "</think:opensource>"
+_MISTRAL_OPEN_TAG = "[THINK]"
+_MISTRAL_CLOSE_TAG = "[/THINK]"
 
 
 def normalize_think_tags(text: str) -> str:
@@ -32,6 +34,8 @@ def normalize_think_tags(text: str) -> str:
         .replace(_MINIMAX_CLOSE_TAG, _CLOSE_TAG)
         .replace(_HY3_OPEN_TAG, _OPEN_TAG)
         .replace(_HY3_CLOSE_TAG, _CLOSE_TAG)
+        .replace(_MISTRAL_OPEN_TAG, _OPEN_TAG)
+        .replace(_MISTRAL_CLOSE_TAG, _CLOSE_TAG)
     )
 
 
@@ -383,14 +387,14 @@ class ThinkingParser:
             if self._tags_done:
                 content_out.append(text[i:])
                 break
-            if text[i] == '<':
+            if text[i] in ('<', '['):
                 # Check if this could be a tag start
                 remaining = text[i:]
 
                 # Leading-only output opens its block only before any text,
                 # which also takes the scheduler's prefix of a prompt-opened block.
                 can_open = not self._leading_only or not self._text_seen
-                # Try to match <think>
+                # Try to match <think> / [THINK]
                 if can_open and remaining.startswith(_OPEN_TAG):
                     self._in_thinking = True
                     i += _OPEN_LEN
@@ -401,7 +405,12 @@ class ThinkingParser:
                     i += len(_HY3_OPEN_TAG)
                     continue
 
-                # Try to match </think>
+                if can_open and remaining.startswith(_MISTRAL_OPEN_TAG):
+                    self._in_thinking = True
+                    i += len(_MISTRAL_OPEN_TAG)
+                    continue
+
+                # Try to match </think> / [/THINK]
                 if remaining.startswith(_CLOSE_TAG):
                     self._close_thinking()
                     i += _CLOSE_LEN
@@ -412,18 +421,23 @@ class ThinkingParser:
                     i += len(_HY3_CLOSE_TAG)
                     continue
 
+                if remaining.startswith(_MISTRAL_CLOSE_TAG):
+                    self._close_thinking()
+                    i += len(_MISTRAL_CLOSE_TAG)
+                    continue
+
                 # Check if it could be a partial tag (not enough chars yet)
                 if self._could_be_tag(remaining):
                     # Buffer the rest and wait for more data
                     self._buffer = remaining
                     break
 
-                # Not a tag, emit the '<' as regular content
+                # Not a tag, emit the trigger char as regular content
                 self._text_seen = True
                 if self._in_thinking:
-                    thinking_out.append('<')
+                    thinking_out.append(text[i])
                 else:
-                    content_out.append('<')
+                    content_out.append(text[i])
                     if self._leading_only:
                         self._tags_done = True
                 i += 1
@@ -512,7 +526,7 @@ class ThinkingParser:
             return False
 
         # Check against all recognised tags
-        for tag in (_OPEN_TAG, _CLOSE_TAG, _HY3_OPEN_TAG, _HY3_CLOSE_TAG):
+        for tag in (_OPEN_TAG, _CLOSE_TAG, _HY3_OPEN_TAG, _HY3_CLOSE_TAG, _MISTRAL_OPEN_TAG, _MISTRAL_CLOSE_TAG):
             if length < len(tag) and tag[:length] == text:
                 return True
 
