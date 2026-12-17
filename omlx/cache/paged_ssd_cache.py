@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import hashlib
 import json
 import logging
@@ -260,6 +261,32 @@ def _validate_affine_meta(meta: Any, scheme: str | None = None) -> tuple[str, ..
     return tuple(meta)
 
 
+# Batch and single-request TurboQuant caches persist the same packed
+# per-request state (the save path records whichever class name it
+# extracted; the restore path rebuilds a TurboQuantKVCache from
+# either). Collapsing them keeps the predicted layout from
+# refresh_ssd_layer_signature — which always says
+# "TurboQuantKVCache" — from sweeping valid batch-form blocks.
+_WRAPPER_TO_CANONICAL: dict[str, str] = {
+    "SizedArraysCache": "ArraysCache",
+    "PrefillReadyRotatingKVCache": "RotatingKVCache",
+    POOLING_CACHE_DELTA_CLASS: "PoolingCache",
+    "BatchTurboQuantKVCache": "TurboQuantKVCache",
+    "BatchAffine4KVCache": "Affine4KVCache",
+    "BatchAffine8KVCache": "Affine8KVCache",
+}
+
+
+@functools.lru_cache(maxsize=64)
+def _canonicalized_layer_cache_types(
+    layer_cache_types: tuple[str, ...],
+) -> tuple[str, ...]:
+    return tuple(
+        _WRAPPER_TO_CANONICAL.get(cache_type, cache_type)
+        for cache_type in layer_cache_types
+    )
+
+
 def _canonicalize_layer_cache_types(
     layer_cache_types: list[str] | tuple[str, ...] | None,
 ) -> list[str] | None:
@@ -272,24 +299,8 @@ def _canonicalize_layer_cache_types(
     """
     if layer_cache_types is None:
         return None
-    wrapper_to_canonical = {
-        "SizedArraysCache": "ArraysCache",
-        "PrefillReadyRotatingKVCache": "RotatingKVCache",
-        POOLING_CACHE_DELTA_CLASS: "PoolingCache",
-        # Batch and single-request TurboQuant caches persist the same packed
-        # per-request state (the save path records whichever class name it
-        # extracted; the restore path rebuilds a TurboQuantKVCache from
-        # either). Collapsing them keeps the predicted layout from
-        # refresh_ssd_layer_signature — which always says
-        # "TurboQuantKVCache" — from sweeping valid batch-form blocks.
-        "BatchTurboQuantKVCache": "TurboQuantKVCache",
-        "BatchAffine4KVCache": "Affine4KVCache",
-        "BatchAffine8KVCache": "Affine8KVCache",
-    }
-    return [
-        wrapper_to_canonical.get(cache_type, cache_type)
-        for cache_type in layer_cache_types
-    ]
+    # Fresh list per call: callers must never share a mutable result.
+    return list(_canonicalized_layer_cache_types(tuple(layer_cache_types)))
 
 
 def _cache_compat_signature(
