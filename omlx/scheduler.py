@@ -8653,11 +8653,15 @@ class Scheduler:
                     self._complete_chunked_prefill(
                         companion, plan.state, scheduled, None
                     )
-            if packed or contended:
-                # One forward per step after a pack or a contended chunk, so
-                # finished rows decode first. An uncontended lone head lets
-                # later prefills advance, as unpacked ones do.
+            if packed:
+                # One forward per step after a pack so finished rows decode first.
                 still_prefilling.extend(pending_prefills[index + 1 :])
+                break
+            if contended:
+                # Invariant: a lone contended chunk that did not pack keeps
+                # unpacked prefills' round-robin order instead of pinning the
+                # head and finishing prompts one-by-one behind active decodes.
+                still_prefilling.extendleft(reversed(pending_prefills[index + 1 :]))
                 break
 
         self.prefilling = deque(

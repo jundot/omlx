@@ -2337,18 +2337,14 @@ def test_contended_packed_prefill_skips_partial_long_companions(monkeypatch, cap
     _advance(scheduler)
     _advance(scheduler)
     assert forwards == []
-    assert scheduler._prefill_states["a"].tokens_remaining.shape[1] == 88
-    assert scheduler._prefill_states["b"].tokens_remaining.shape[1] == 599
-    scheduled, _ = _advance(scheduler)
-    assert scheduled == ["a"]
-    assert forwards == []
-    assert scheduler._prefill_states["b"].tokens_remaining.shape[1] == 599
+    assert scheduler._prefill_states["a"].tokens_remaining.shape[1] == 344
+    assert scheduler._prefill_states["b"].tokens_remaining.shape[1] == 343
     _stage_prefill(scheduler, "c", 97)
     _stage_prefill(scheduler, "d", 81)
     with caplog.at_level(logging.INFO, logger="omlx.scheduler"):
         scheduled, _ = _advance(scheduler)
     assert scheduled == ["c", "d"]
-    assert forwards == [[("b", 64), ("c", 96), ("d", 80)]]
+    assert forwards == [[("a", 64), ("c", 96), ("d", 80)]]
     assert any("Packed prefill forward: rows=3 total=240" in r.message for r in caplog.records)
 
     other = _make_packed_scheduler(step_size=1024)
