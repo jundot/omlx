@@ -223,6 +223,51 @@ async def test_load_time_setting_change_clears_cached_failure():
 
 
 @pytest.mark.asyncio
+async def test_pinned_reload_holds_the_pool_lock_against_requests(tmp_path):
+    (tmp_path / "ling").mkdir()
+    (tmp_path / "ling" / "config.json").write_text('{"model_type": "llama"}')
+    (tmp_path / "ling" / "model.safetensors").write_bytes(b"0" * 1024)
+    pool = EnginePool()
+    pool._get_final_ceiling = lambda: 0
+    pool.discover_models(str(tmp_path))
+    entry = pool._entries["ling"]
+    entry.engine = MagicMock()
+    entry.is_pinned = True
+
+    async def unload(model_id, **kwargs):
+        entry.engine = None
+        return True
+
+    pool.request_unload = unload
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def start():
+        started.set()
+        await release.wait()
+
+    engine = MagicMock()
+    engine.start = start
+    with (
+        patch("omlx.engine_pool.mx") as mock_mx,
+        patch("omlx.engine_pool.get_phys_footprint", return_value=0),
+        patch("omlx.engine_pool.BatchedEngine", return_value=engine),
+    ):
+        mock_mx.get_active_memory.return_value = 0
+        save = asyncio.create_task(
+            _update_settings(
+                pool,
+                ModelSettings(trust_remote_code=False),
+                admin_routes.ModelSettingsRequest(trust_remote_code=True),
+            )
+        )
+        await started.wait()
+        request = asyncio.create_task(pool.get_engine("ling"))
+        release.set()
+        assert await request is engine
+        assert (await save)["auto_reloaded"] is True
+
+
+@pytest.mark.asyncio
 async def test_embedding_audio_setting_is_load_time():
     pool, entry = _failed_pool()
     settings = ModelSettings()

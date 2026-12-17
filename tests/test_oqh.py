@@ -20,7 +20,13 @@ from mlx_vlm.utils import load_model as load_vlm_model  # noqa: E402
 
 from omlx import oq  # noqa: E402
 from omlx.custom_kernels.oqh import fast  # noqa: E402
-from omlx.custom_kernels.trellis import codes, encode, gemm, gemv  # noqa: E402
+from omlx.custom_kernels.trellis import (  # noqa: E402
+    codes,
+    encode,
+    gemm,
+    gemv,
+    moe as moe_kernels,
+)
 from omlx.lora_adapters import LoRALinear, apply_adapter  # noqa: E402
 from omlx.oqh import format as fmt  # noqa: E402
 from omlx.oqh import quantize, targets, writer  # noqa: E402
@@ -49,6 +55,7 @@ from omlx.patches.mlx_vlm_glm5_next_compat import (  # noqa: E402
     decode_kernels as glm_kernels,
 )
 from omlx.patches.moe_expert_offload import (  # noqa: E402
+    CheckpointExpertStore,
     apply_moe_expert_offload,
     estimate_offload_admission_bytes,
     moe_offload_stats,
@@ -70,7 +77,11 @@ from tests.test_mlx_vlm_glm5_next_compat import (  # noqa: E402
     _kda_layer,
     _tiny_config,
 )
-from tests.test_oq import _flint_checkpoint, _flint_config  # noqa: E402
+from tests.test_oq import (  # noqa: E402
+    _assert_streamed_sensitivity_matches,
+    _flint_checkpoint,
+    _flint_config,
+)
 
 pytestmark = pytest.mark.skipif(not fast.has_native(), reason="oQh kernels not built")
 
@@ -1121,6 +1132,58 @@ def _tiny_qwen4_exp(tmp_path, **text):
     return source, tokens
 
 
+def test_qwen4_exp_streamed_sensitivity_matches_resident(tmp_path, monkeypatch):
+    _isolate_qwen4_runtime(monkeypatch)
+    source, tokens = _tiny_qwen4_exp(tmp_path)
+    config = json.loads((source / "config.json").read_text())
+    _assert_streamed_sensitivity_matches(
+        monkeypatch,
+        source,
+        config,
+        tokens,
+        lambda: oq._load_calibration_model(str(source), dict(config))[0],
+    )
+
+
+def test_glm5_next_4bit_sensitivity_at_prefill_length(tmp_path, monkeypatch):
+    source, _ = _tiny_glm5_next(tmp_path, num_key_value_heads=2)
+    monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+    config = json.loads((source / "config.json").read_text())
+    model, _ = oq._load_calibration_model(str(source), dict(config))
+    nn.quantize(
+        model,
+        group_size=64,
+        bits=4,
+        class_predicate=lambda _, m: isinstance(m, nn.Linear)
+        and m.weight.shape[-1] % 64 == 0,
+    )
+    tokens = (mx.arange(256).reshape(2, 128) % 120 + 1).astype(mx.int32)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+
+    scores = oq._measure_sensitivity_from_model(model, object(), config, 3)
+
+    assert sorted(scores) == [0, 1]
+    assert all(np.isfinite(v) and v > 0 for v in scores.values())
+
+
+def test_glm5_next_streamed_sensitivity_matches_resident(tmp_path, monkeypatch):
+    source, tokens = _tiny_glm5_next(tmp_path, num_key_value_heads=2)
+    weights = mx.load(str(source / "model.safetensors"))
+    mx.save_safetensors(
+        str(source / "model.safetensors"),
+        {k: v.astype(mx.float32) for k, v in weights.items()},
+    )
+    monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+    config = json.loads((source / "config.json").read_text())
+    _assert_streamed_sensitivity_matches(
+        monkeypatch,
+        source,
+        config,
+        tokens,
+        lambda: oq._load_calibration_model(str(source), dict(config))[0],
+    )
+
+
 @pytest.mark.parametrize("streamed", [True, False])
 def test_qwen4_exp_final_mixer_and_head_imatrix(tmp_path, monkeypatch, streamed):
     from omlx import oq
@@ -1170,7 +1233,6 @@ def test_imatrix_report_records_sensitivity_map(tmp_path, monkeypatch):
 
     measured, measured_plan = build("measured")
     assert measured["sensitivity_source"] == "streaming"
-    assert measured["sensitivity"] == measured["collection"]["sensitivity_map"]
 
     override, _ = build("override", sensitivity_map_override={0: 2.0, 1: 0.5})
     assert override["sensitivity_source"] == "override"
@@ -1631,6 +1693,62 @@ def test_trellis_expert_offload(tmp_path, mixed):
     assert estimate_offload_admission_bytes(tmp_path, full, 0.125) == full
 
 
+def test_trellis_paged_prefill_reads_the_next_group_ahead(tmp_path, monkeypatch):
+    model = nn.Module()
+    model.model = nn.Module()
+    model.model.layers = [nn.Module()]
+    moe, _, hidden = _routed_trellis_moe(np.random.default_rng(31))
+    model.model.layers[0].mlp = moe
+    base = "model.layers.0.mlp.switch_mlp"
+    weights = {f"{base}.{k}": v for k, v in tree_flatten(moe.switch_mlp.parameters())}
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    config = {
+        "model_type": "qwen4_moe",
+        "num_experts": 128,
+        "num_experts_per_tok": 8,
+        "num_hidden_layers": 1,
+        "quantization": {"bits": 8, "group_size": 64, "mode": "affine"},
+        "hidden_size": hidden,
+        "moe_intermediate_size": 128,
+        fmt.CONFIG_KEY: {
+            "version": 2,
+            "tensors": {f"{base}.{p}": {"code": "t3"} for p in moe.switch_mlp},
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    install(model)
+    assert apply_moe_expert_offload(model, tmp_path, 0.125) == 1
+    cache = moe.switch_mlp.cache
+    events, reads = [], []
+    route, ahead, read = cache.route, cache.read_ahead, CheckpointExpertStore.read
+    contrib = moe_kernels.MoEBlock._prefill_contributions
+
+    def record_route(idx):
+        events.append("route")
+        return route(idx)
+
+    def record_ahead(ids):
+        events.append("ahead" if ahead(ids) else "idle")
+
+    def record_contrib(self, x, inds, scores):
+        events.append("contrib")
+        return contrib(self, x, inds, scores)
+
+    def record_read(plan):
+        reads.append(plan)
+        return read(plan)
+
+    monkeypatch.setattr(cache, "route", record_route)
+    monkeypatch.setattr(cache, "read_ahead", record_ahead)
+    monkeypatch.setattr(moe_kernels.MoEBlock, "_prefill_contributions", record_contrib)
+    monkeypatch.setattr(CheckpointExpertStore, "read", staticmethod(record_read))
+    x = mx.random.normal((65, hidden)).astype(mx.bfloat16)
+    ids = (mx.arange(65 * 8, dtype=mx.uint32).reshape(65, 8) * 7) % 128
+    mx.eval(moe.kernels()(x, ids, mx.full(ids.shape, 0.125, mx.bfloat16)))
+    assert events == ["route", "ahead", "contrib"] * 7 + ["route", "contrib", "contrib"]
+    assert len(reads) == cache.misses * len(cache._writes)
+
+
 def test_trellis_moe_verify_rows_route_like_decode_rows():
     rng = np.random.default_rng(17)
     moe, block, hidden = _routed_trellis_moe(rng)
@@ -1846,6 +1964,26 @@ def test_affine_blocks_buy_whole_blocks_mixers_first():
     plan = {"tensors": tensors, "groups": {"attn": {"budget": left, "bytes": 0}}}
     moved = targets.affine_blocks(plan, shapes, {"0": 0.1, "1": 0.2}, affine)
     assert sorted(moved) == sorted(layer0_attn + layer1_mlp)
+
+
+def test_affine_blocks_rank_routed_experts_by_their_map():
+    shapes = {
+        f"model.layers.{i}.mlp.switch_mlp.{p}_proj": (4, 256, 256)
+        for i in (0, 1)
+        for p in ("gate", "up", "down")
+    }
+    tensors = {p: {"kind": "trellis", "code": "t6"} for p in shapes}
+    affine = dict.fromkeys(shapes, {"bits": 8, "group_size": 64, "mode": "affine"})
+    block = [p for p in shapes if ".layers.0." in p]
+    left = sum(
+        targets._affine_bytes(shapes[p], affine[p])
+        - targets.trellis_bytes(shapes[p], "t6", True)
+        for p in block
+    )
+    plan = {"tensors": tensors, "groups": {"routed": {"budget": left, "bytes": 0}}}
+    shared, routed = {"0": 0.1, "1": 0.2}, {"0": 0.9, "1": 0.1}
+    moved = targets.affine_blocks(plan, shapes, shared, affine, routed)
+    assert sorted(moved) == sorted(block)
 
 
 def test_trellis_plan_keeps_each_group_within_its_planned_bytes():

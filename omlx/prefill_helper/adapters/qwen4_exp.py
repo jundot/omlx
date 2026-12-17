@@ -232,10 +232,22 @@ def _cache_state(i: int, item: Any, since: int | None) -> Arrays:
     if not _is_qsa(item):
         return {f"{i}.{s}": v for s, v in enumerate(item.cache) if v is not None}
     start = since or 0
+    keys, values = (
+        (
+            mx.dequantize(
+                *(p[..., start : item.offset, :] for p in kv),
+                group_size=item.group_size,
+                bits=item.bits,
+            )
+            if isinstance(kv, tuple)
+            else kv[..., start : item.offset, :]
+        )
+        for kv in (item.keys, item.values)
+    )
     positions = item.index_position_ids[..., start:]
     return {
-        f"{i}.k": item.keys[..., start : item.offset, :],
-        f"{i}.v": item.values[..., start : item.offset, :],
+        f"{i}.k": keys,
+        f"{i}.v": values,
         f"{i}.ik": item.index_keys[:, start:],
         # Decoding promotes the ids to MRoPE [3, 1, n]; text planes are equal.
         f"{i}.ip": positions[0] if positions.ndim == 3 else positions,

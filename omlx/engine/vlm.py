@@ -2804,12 +2804,22 @@ class VLMBatchedEngine(BaseEngine):
                 scheduler._turboquant_skip_last = getattr(
                     self._model_settings, "turboquant_skip_last", True
                 )
+                inferred = scheduler._infer_live_layer_cache_types()
+                if inferred is not None and inferred[1] is None:
+                    logger.warning(
+                        "KV cache compression (%s, %s bits) is not supported "
+                        "for this VLM's cache layout; using the native cache layout",
+                        scheduler._turboquant_kv_scheme,
+                        tq_bits,
+                    )
+                    scheduler._turboquant_kv_bits = None
+                else:
+                    logger.info(
+                        "KV cache compression enabled for VLM: %s, %s bits",
+                        scheduler._turboquant_kv_scheme,
+                        tq_bits,
+                    )
                 scheduler._set_model_info_for_monitor()
-                logger.info(
-                    "KV cache compression enabled for VLM: %s, %s bits",
-                    scheduler._turboquant_kv_scheme,
-                    tq_bits,
-                )
 
         # head_dim=256 long-context prefill -> O(L) tiled SDPA kernel. See
         # batched.py for rationale. Passthrough-safe; strictly gated route.
@@ -3139,6 +3149,7 @@ class VLMBatchedEngine(BaseEngine):
                     if a8_prefill_on(settings)
                     else None
                 ),
+                getattr(self._vlm_model, "_omlx_fp16_recast", False),
             )
 
     @property
@@ -4568,7 +4579,11 @@ class VLMBatchedEngine(BaseEngine):
             if fast is not None:
                 fast_cached_features = fast.pop("cached_image_features", None)
                 inputs = fast
-        if inputs is None and isinstance(prompt, TokenizedPrompt):
+        if (
+            inputs is None
+            and isinstance(prompt, TokenizedPrompt)
+            and not ((num_images or num_audios) and model_type == "deepseek_v41")
+        ):
             inputs = {"input_ids": mx.array([prompt.token_ids])}
             if num_images or num_videos:
                 config = self._vlm_model.config
@@ -6547,12 +6562,15 @@ class VLMBatchedEngine(BaseEngine):
                 chat_template_kwargs=chat_template_kwargs,
                 is_partial=is_partial,
             )
-        token_ids = encode_prompt(
-            self._tokenizer,
-            getattr(self, "_prefix_tokens", None),
-            prompt,
-            add_special_tokens=not for_generation,
-        )
+        if isinstance(prompt, TokenizedPrompt):
+            token_ids = list(prompt.token_ids)
+        else:
+            token_ids = encode_prompt(
+                self._tokenizer,
+                getattr(self, "_prefix_tokens", None),
+                prompt,
+                add_special_tokens=not for_generation,
+            )
         if guard is not None:
             token_ids = guard.restore_ids(token_ids)
             prompt = guard.restore_prompt(prompt)

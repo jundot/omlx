@@ -1479,6 +1479,45 @@ class TestEngineCoreAbortAllRequests:
                 engine.close()
 
     @pytest.mark.asyncio
+    async def test_abort_all_requests_names_the_phase(
+        self, mock_model, mock_tokenizer
+    ):
+        with patch("omlx.engine_core.get_registry") as mock_registry:
+            mock_registry.return_value.acquire.return_value = True
+
+            engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+
+            try:
+                await engine.start()
+                engine.scheduler.has_requests = lambda: False
+                prefill_id = await engine.add_request(prompt="Hello")
+                decode_id = await engine.add_request(prompt="World")
+                engine.scheduler.requests[decode_id].append_output_token(1)
+                enqueue_abort = engine.scheduler.abort_request
+
+                def abort_and_drain(rid):
+                    enqueue_abort(rid)
+                    engine.scheduler._process_pending_aborts()
+
+                engine.scheduler.abort_request = abort_and_drain
+
+                assert await engine.abort_all_requests() == 2
+
+                prefill = engine._output_collectors[prefill_id].get_nowait()
+                decode = engine._output_collectors[decode_id].get_nowait()
+                assert prefill.error.startswith(
+                    "Request aborted mid-prefill: process memory limit exceeded"
+                )
+                assert decode.error.startswith(
+                    "Request aborted during generation: process memory limit "
+                    "exceeded"
+                )
+                assert decode.error_code == "prefill_memory_aborted"
+            finally:
+                await engine.stop()
+                engine.close()
+
+    @pytest.mark.asyncio
     async def test_abort_all_requests_empty(self, mock_model, mock_tokenizer):
         """Test abort_all_requests() with no active requests returns 0."""
         with patch("omlx.engine_core.get_registry") as mock_registry:

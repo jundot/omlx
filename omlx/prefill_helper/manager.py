@@ -353,9 +353,9 @@ def _prepare_files(
 class FilePrep:
     """Copies a model's helper files before the model is loaded.
 
-    With ``launch`` ({model_type, warm_tokens, a8_min_tokens}) it then starts
-    the helper, for the model being loaded to take over. ``check_only`` only
-    reports whether the files are there.
+    With ``launch`` ({model_type, warm_tokens, a8_min_tokens,
+    activation_fp16}) it then starts the helper, for the model being loaded
+    to take over. ``check_only`` only reports whether the files are there.
     """
 
     def __init__(
@@ -406,7 +406,13 @@ class FilePrep:
             self._launch = launch
             return True
 
-    def adopt(self, node_id: str, layers: int | None, a8: int | None) -> tuple | None:
+    def adopt(
+        self,
+        node_id: str,
+        layers: int | None,
+        a8: int | None,
+        activation_fp16: bool,
+    ) -> tuple | None:
         """The started helper if it matches the loaded model's choice."""
         with self._lock:
             launched, self.launched = self.launched, None
@@ -414,8 +420,14 @@ class FilePrep:
                 self.node_id,
                 self.layers,
                 (self._launch or {}).get("a8_min_tokens"),
+                (self._launch or {}).get("activation_fp16", False),
             )
-        if launched is not None and wanted != (node_id, layers, a8):
+        if launched is not None and wanted != (
+            node_id,
+            layers,
+            a8,
+            activation_fp16,
+        ):
             launched[3].stop()
             return None
         return launched
@@ -494,6 +506,7 @@ class FilePrep:
                 host_name=computer_name(),
                 warm_tokens=launch["warm_tokens"],
                 a8_min_tokens=launch["a8_min_tokens"],
+                activation_fp16=launch["activation_fp16"],
             )
             with self._lock:
                 if not self._cancel.is_set():
@@ -588,6 +601,7 @@ class PrefillHelperManager:
         self.model_path = str(Path(model_path).expanduser())
         # The model's A8 prefill setting, which the helper's layers follow.
         self.a8_min_tokens: int | None = None
+        self.activation_fp16: bool = False
         self.speeds_path = speeds_path or default_speeds_path()
         self._saved: tuple | None = None
         self.model_type, self.adapter, self.lm = model_type, adapter, language_model
@@ -614,8 +628,11 @@ class PrefillHelperManager:
         node_id: str | None,
         layers: int | None,
         a8_min_tokens: int | None = None,
+        activation_fp16: bool = False,
     ) -> None:
-        self._commands.put(("configure", node_id, layers, a8_min_tokens))
+        self._commands.put(
+            ("configure", node_id, layers, a8_min_tokens, activation_fp16)
+        )
 
     def copy_files(self) -> None:
         self._copy_ok.set()
@@ -696,11 +713,12 @@ class PrefillHelperManager:
                 self._teardown()
                 return
             if kind == "configure":
-                _, node_id, layers, a8 = command
-                if (node_id, layers, a8) == (
+                _, node_id, layers, a8, fp16 = command
+                if (node_id, layers, a8, fp16) == (
                     self.node_id,
                     self.fixed_layers,
                     self.a8_min_tokens,
+                    self.activation_fp16,
                 ):
                     # Saving other settings must not restart a stopped helper.
                     continue
@@ -711,6 +729,7 @@ class PrefillHelperManager:
                     layers,
                     a8,
                 )
+                self.activation_fp16 = fp16
                 wanted, attempt = node_id is not None, 0
                 if not wanted:
                     self._set("off")
@@ -774,7 +793,12 @@ class PrefillHelperManager:
         adopted = None
         if prep is not None:
             self._follow(prep)
-            adopted = prep.adopt(self.node_id, self.fixed_layers, self.a8_min_tokens)
+            adopted = prep.adopt(
+                self.node_id,
+                self.fixed_layers,
+                self.a8_min_tokens,
+                self.activation_fp16,
+            )
         if adopted is not None:
             target, info, held, process = adopted
         else:
@@ -809,6 +833,7 @@ class PrefillHelperManager:
                 host_name=computer_name(),
                 warm_tokens=self.chunk_tokens,
                 a8_min_tokens=self.a8_min_tokens,
+                activation_fp16=self.activation_fp16,
             )
         try:
             client = self.connect(target.address, process.port, process.token)

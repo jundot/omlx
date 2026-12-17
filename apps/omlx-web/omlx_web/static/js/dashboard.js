@@ -7794,17 +7794,6 @@
 
             // ---- Manager (Browse Models > Local) filter + sort ----
 
-            // Cross-reference the richer /api/models entry (has model_type,
-            // settings) for a manager row keyed by its model name.
-            // Loaded state of a manager row. Requests can load and unload models
-            // on their own, so the list refreshes while the Models tab is open.
-            managerModelStatus(name) {
-                const info = this.managerModelInfo(name);
-                if (!info) return '';
-                if (info.is_loading) return 'loading';
-                return info.loaded ? 'loaded' : 'unloaded';
-            },
-
             startManagerStatusRefresh() {
                 this.stopManagerStatusRefresh();
                 this._managerStatusTimer = setInterval(() => {
@@ -7862,6 +7851,10 @@
                         case 'size':
                             aVal = a.size || 0;
                             bVal = b.size || 0;
+                            break;
+                        case 'loaded':
+                            aVal = this.managerModelInfo(a.name)?.loaded ? 1 : 0;
+                            bVal = this.managerModelInfo(b.name)?.loaded ? 1 : 0;
                             break;
                         default:
                             return 0;

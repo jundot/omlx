@@ -1048,16 +1048,22 @@ class EngineCore:
             advice = f"{advice}."
         ceiling_label = f"{binding} ceiling" if binding != "effective" else "ceiling"
         for rid in request_ids:
+            request = requests.get(rid)
             self.scheduler.abort_request(rid)
             collector = self._output_collectors.get(rid)
             if collector is not None:
+                phase = (
+                    "during generation"
+                    if request is not None and request.num_output_tokens
+                    else "mid-prefill"
+                )
                 # Name the watermark that actually tripped; printing only the
                 # ceiling reads as "usage below limit yet aborted" (#2321).
                 if reason is not None:
                     error_msg = reason
                 elif watermark > 0 and ceiling > 0:
                     error_msg = (
-                        f"Request aborted: process memory limit exceeded "
+                        f"Request aborted {phase}: process memory limit exceeded "
                         f"(usage {usage_gb:.1f} GB, abort threshold "
                         f"(hard watermark) {watermark_gb:.1f} GB, "
                         f"{ceiling_label} {ceiling_gb:.1f} GB). "
@@ -1065,14 +1071,14 @@ class EngineCore:
                     )
                 elif ceiling > 0:
                     error_msg = (
-                        f"Request aborted: process memory limit exceeded "
+                        f"Request aborted {phase}: process memory limit exceeded "
                         f"(usage {usage_gb:.1f} GB, "
                         f"{ceiling_label} {ceiling_gb:.1f} GB). "
                         f"{advice}"
                     )
                 else:
                     error_msg = (
-                        f"Request aborted: process memory limit exceeded "
+                        f"Request aborted {phase}: process memory limit exceeded "
                         f"(usage {usage_gb:.1f} GB). "
                         f"{advice}"
                     )
