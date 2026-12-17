@@ -23,7 +23,6 @@ class EmbeddingInputItem(BaseModel):
     # Audio values follow the chat input_audio rule: a base64 data URI or bare
     # base64, never a URL or filesystem path.
     audio: Optional[str] = None
-    # Video values follow the chat video_url rule: an inline base64 data URI.
     video: str | None = None
 
     model_config = {"extra": "forbid"}

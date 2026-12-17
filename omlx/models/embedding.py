@@ -21,9 +21,6 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_map
 from mlx_vlm.embedding_loader import load_embedding_model
-from mlx_vlm.models.embedding_gemma2.video_processing_embedding_gemma2 import (
-    EmbeddingGemma2VideoProcessor,
-)
 from mlx_vlm.utils import load_audio, load_config, load_processor
 
 from ..patches.mlx_vlm_embedding_gemma2_compat import (
@@ -126,7 +123,6 @@ class _ChatTemplateEmbeddingInputs:
                 if has_audio and self._audio_kwargs
                 else {}
             ),
-            # embed() already sampled the frames at the checkpoint's rate.
             **({"videos_kwargs": {"do_sample_frames": False}} if has_video else {}),
         )
         # Truncation can cut media placeholders, so reject long inputs instead.
@@ -264,7 +260,7 @@ class MLXEmbeddingModel:
         self._dense = nn.Sequential()
         self._media_processor = None
         self._supports_audio = False
-        self._video_processor: EmbeddingGemma2VideoProcessor | None = None
+        self._video_processor = None
 
     # (hidden_size, num_hidden_layers) of Qwen3-Embedding-0.6B and -8B.
     _FP16_PROMOTE_SHAPES = {(1024, 28), (4096, 36)}
@@ -557,14 +553,7 @@ class MLXEmbeddingModel:
         self._media_processor = _ChatTemplateEmbeddingInputs(
             processor, context_length, self.audio_max_seconds
         )
-        # The transformers video processor needs torchvision, so the loaded
-        # processor has none; mlx-vlm's numpy port reads the same config.
-        with open(model_path / "processor_config.json") as fh:
-            video_options = json.load(fh).get("video_processor")
-        if video_options:
-            video_options.pop("video_processor_type", None)
-            processor.video_processor = EmbeddingGemma2VideoProcessor(**video_options)
-            self._video_processor = processor.video_processor
+        self._video_processor = processor.video_processor
         self._supports_audio = getattr(model, "audio_tower", None) is not None
         self._hidden_size = model.config.text_config.embedding_dim
         self._using_native = False

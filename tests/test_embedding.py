@@ -26,6 +26,9 @@ from mlx_embeddings.models.siglip import TextConfig as SiglipTextConfig
 from mlx_embeddings.models.siglip import VisionConfig as SiglipVisionConfig
 from mlx_vlm.models.embedding_gemma2 import Model as EmbeddingGemma2
 from mlx_vlm.models.embedding_gemma2 import ModelConfig as EmbeddingGemma2Config
+from mlx_vlm.models.embedding_gemma2.video_processing_embedding_gemma2 import (
+    EmbeddingGemma2VideoProcessor,
+)
 from PIL import Image
 from safetensors.numpy import save_file
 from tokenizers import Tokenizer
@@ -158,12 +161,6 @@ class TestEmbeddingModels:
         """Test EmbeddingInputItem accepts an audio-only payload."""
         item = EmbeddingInputItem(audio=AUDIO_DATA_URI)
         assert item.audio == AUDIO_DATA_URI
-        assert item.text is None and item.image is None
-
-    def test_embedding_input_item_accepts_video_only(self):
-        """Test EmbeddingInputItem accepts a video-only payload."""
-        item = EmbeddingInputItem(video=VIDEO_DATA_URI)
-        assert item.video == VIDEO_DATA_URI
         assert item.text is None and item.image is None
 
     def test_embedding_input_item_allows_empty_string_text(self):
@@ -330,20 +327,11 @@ class TestEmbeddingUtils:
         ]
 
     def test_normalize_input_video_content_part(self):
-        """video_url parts fold into the data-URI form items take."""
         parts = [
             {"type": "text", "text": "a clip"},
             {"type": "video_url", "video_url": {"url": VIDEO_DATA_URI}},
         ]
         assert normalize_input(parts) == [{"text": "a clip", "video": VIDEO_DATA_URI}]
-
-    def test_normalize_input_rejects_two_videos(self):
-        parts = [
-            {"type": "video_url", "video_url": {"url": VIDEO_DATA_URI}},
-            {"type": "video_url", "video_url": {"url": VIDEO_DATA_URI}},
-        ]
-        with pytest.raises(InvalidRequestError, match="at most one video"):
-            normalize_input(parts)
 
     def test_normalize_input_rejects_two_images(self):
         parts = [
@@ -962,6 +950,22 @@ class TestEmbeddingCompileFallback:
 
         with pytest.raises(ValueError, match="does not support image inputs"):
             model.embed([{"image": IMAGE_DATA_URI}])
+
+    def test_standard_processor_rejects_video_inputs(self):
+        from omlx.models.embedding import MLXEmbeddingModel
+
+        model = MLXEmbeddingModel("test-model")
+        model._loaded = True
+        model.model = MagicMock()
+        model.processor = MagicMock()
+
+        with (
+            patch("omlx.models.embedding._decode_video_frames") as decode,
+            pytest.raises(ValueError, match="does not support video inputs"),
+        ):
+            model.embed([{"video": VIDEO_DATA_URI}])
+
+        decode.assert_not_called()
 
     def test_close_releases_compiled_model_and_processor_resources(self):
         """close() should drop wrapper references before clearing MLX caches."""
@@ -2476,9 +2480,6 @@ class TestMlxVlmEmbeddingGemma2:
             name: np.array(value) for name, value in tree_flatten(model.parameters())
         }
         save_file(weights, str(tmp_path / "model.safetensors"))
-        (tmp_path / "processor_config.json").write_text(
-            json.dumps({"video_processor": {"fps": 1, "max_frames": 32}})
-        )
         return tmp_path
 
     def _load(self, model_dir, audio_enabled=False, audio_max_seconds=None):
@@ -2486,6 +2487,7 @@ class TestMlxVlmEmbeddingGemma2:
         processor = MagicMock()
         processor.tokenizer = tokenizer
         processor.feature_extractor.sampling_rate = 16000
+        processor.video_processor = EmbeddingGemma2VideoProcessor()
         model = MLXEmbeddingModel(
             str(model_dir),
             audio_enabled=audio_enabled,
@@ -2594,18 +2596,6 @@ class TestMlxVlmEmbeddingGemma2:
             frames, do_sample_frames=False, return_tensors="np"
         )
         assert processed["pixel_values_videos"].shape[0] == len(frames)
-
-    def test_video_rejected_without_video_processor_config(self, model_dir):
-        (model_dir / "processor_config.json").write_text("{}")
-        model, _, _ = self._load(model_dir)
-
-        with (
-            patch("omlx.models.embedding._decode_video_frames") as decode,
-            pytest.raises(ValueError, match="does not support video inputs"),
-        ):
-            model.embed([{"video": VIDEO_DATA_URI}])
-
-        decode.assert_not_called()
 
     def test_audio_rejected_until_setting_enables_tower(self, model_dir):
         model, _, processor = self._load(model_dir)

@@ -234,8 +234,7 @@ def _item_from_content_parts(parts: List[Any]) -> Dict[str, str]:
                 raise InvalidRequestError(
                     "Embedding input supports at most one video per item"
                 )
-            field = "video_url" if part_type == "video_url" else part_type
-            video = _content_part_url(part, field)
+            video = _content_part_url(part, part_type)
         else:
             raise InvalidRequestError(
                 f"Unsupported embedding content part type: {part_type!r}"

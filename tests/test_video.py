@@ -37,7 +37,6 @@ def test_decode_video_frames_samples_at_the_given_rate_within_the_cap(tmp_path):
     uri = "data:video/mp4;base64," + base64.b64encode(path.read_bytes()).decode()
 
     assert len(_decode_video_frames(uri, 4)) == 4
-    # 40 frames at 10 fps is 4 s: one frame per second, under the cap.
     assert len(_decode_video_frames(uri, 32, fps=1)) == 4
     assert len(_decode_video_frames(uri, 2, fps=1)) == 2
 
