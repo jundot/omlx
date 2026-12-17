@@ -3476,6 +3476,40 @@ class TestExtractMultimodalContent:
         assert "success" in result[0]["content"]
         assert isinstance(result[0]["content"], str)
 
+    def test_tool_result_images_follow_the_tool_run_as_user_message(self):
+        class NativeToolTokenizer:
+            has_tool_calling = True
+
+        ids = ("a", "b")
+        calls = [
+            {"id": tid, "function": {"name": "shot", "arguments": "{}"}} for tid in ids
+        ]
+        images = [
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{tid}"}}
+            for tid in ids
+        ]
+        messages = [
+            Message(role="assistant", content="", tool_calls=calls),
+            *(
+                Message(
+                    role="tool",
+                    tool_call_id=tid,
+                    content=[{"type": "text", "text": tid}, image],
+                )
+                for tid, image in zip(ids, images)
+            ),
+            Message(role="user", content="What changed?"),
+        ]
+
+        result = extract_multimodal_content(messages, tokenizer=NativeToolTokenizer())
+
+        assert [msg["role"] for msg in result] == ["assistant", "tool", "tool", "user"]
+        assert [msg["content"] for msg in result[1:3]] == ["a", "b"]
+        assert result[3]["content"] == [
+            *images,
+            {"type": "text", "text": "What changed?"},
+        ]
+
     def test_converts_input_text_and_input_image(self):
         """Responses-style input_text/input_image should normalize for VLM."""
         messages = [
