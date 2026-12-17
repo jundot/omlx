@@ -75,12 +75,19 @@ class _Prompt(str):
     def __add__(self, other: str) -> "_Prompt":
         if not isinstance(other, str):
             return NotImplemented
-        return _join_prompts([self, other])
+        text = str.__add__(self, other)
+        if not isinstance(other, _Prompt) or not other.special_spans:
+            return _Prompt(text, self.special_spans)
+        shift = len(self)
+        return _Prompt(text, self.special_spans + tuple(
+            (start + shift, end + shift) for start, end in other.special_spans))
 
     def __radd__(self, other: str) -> "_Prompt":
         if not isinstance(other, str):
             return NotImplemented
-        return _join_prompts([other, self])
+        shift = len(other)
+        return _Prompt(other + str(self), tuple(
+            (start + shift, end + shift) for start, end in self.special_spans))
 
 
 def _join_prompts(parts: Iterable[str], separator: str = "") -> _Prompt:
@@ -90,8 +97,11 @@ def _join_prompts(parts: Iterable[str], separator: str = "") -> _Prompt:
     for part in parts:
         if texts:
             offset += len(separator)
-        if isinstance(part, _Prompt):
-            spans.extend((start + offset, end + offset) for start, end in part.special_spans)
+        if isinstance(part, _Prompt) and part.special_spans:
+            if offset:
+                spans += [(start + offset, end + offset) for start, end in part.special_spans]
+            else:
+                spans += part.special_spans
         texts.append(part)
         offset += len(part)
     return _Prompt(separator.join(texts), tuple(spans))
@@ -101,9 +111,14 @@ def _special(text: str) -> _Prompt:
     return _Prompt(text, ((0, len(text)),) if text else ())
 
 
+@lru_cache(maxsize=64)
+def _parse_template(template: str) -> Tuple[Tuple[str, Optional[str], Optional[str], Optional[str]], ...]:
+    return tuple(Formatter().parse(template))
+
+
 def _format_prompt(template: str, **values: object) -> _Prompt:
     parts: List[str] = []
-    for literal, field, format_spec, conversion in Formatter().parse(template):
+    for literal, field, format_spec, conversion in _parse_template(template):
         parts.append(literal)
         if field is not None:
             assert not format_spec and conversion is None
@@ -487,14 +502,10 @@ def _process_image_blocks(
 
 def _sanitize_image_sp_tokens(msg: Dict[str, Any]) -> Dict[str, Any]:
     """Sanitize user-supplied image placeholder tokens in textual fields."""
-    content = msg.get("content")
-    if isinstance(content, str) and IMAGE_PLACEHOLDER in content:
-        msg["content"] = content.replace(
-            IMAGE_PLACEHOLDER, IMAGE_SANITIZE_REPLACEMENT)
-    reasoning_content = msg.get("reasoning_content")
-    if isinstance(reasoning_content, str) and IMAGE_PLACEHOLDER in reasoning_content:
-        msg["reasoning_content"] = reasoning_content.replace(
-            IMAGE_PLACEHOLDER, IMAGE_SANITIZE_REPLACEMENT)
+    for key in ("content", "reasoning_content"):
+        value = msg.get(key)
+        if isinstance(value, str) and IMAGE_PLACEHOLDER in value:
+            msg = {**msg, key: value.replace(IMAGE_PLACEHOLDER, IMAGE_SANITIZE_REPLACEMENT)}
     return msg
 
 
@@ -506,7 +517,7 @@ def process_image_messages(
     images: List[Dict[str, Any]] = []
     for msg in messages:
         msg = _strip_input_spans(copy.deepcopy(msg))
-        _sanitize_image_sp_tokens(msg)
+        msg = _sanitize_image_sp_tokens(msg)
 
         if isinstance(msg.get("content"), list) and "content_blocks" not in msg:
             msg["content_blocks"] = msg.pop("content")
@@ -954,8 +965,8 @@ def encode_messages(
     Text-only calls return the prompt string. When return_multi_modal_data is
     true, the result is ``(prompt, media_data)``.
     """
-    context = [_sanitize_image_sp_tokens(copy.deepcopy(msg)) for msg in context or []]
-    messages = [_sanitize_image_sp_tokens(copy.deepcopy(msg)) for msg in messages]
+    context = [_sanitize_image_sp_tokens(msg) for msg in context or []]
+    messages = [_sanitize_image_sp_tokens(msg) for msg in messages]
 
     context = merge_tool_messages(context or [])
     messages = merge_tool_messages(messages)

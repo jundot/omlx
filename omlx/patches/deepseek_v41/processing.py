@@ -12,7 +12,7 @@ import mlx.core as mx
 import numpy as np
 from PIL import Image, ImageOps
 
-from ...utils.prefix_tokens import PrefixTokenCache
+from ...utils.prefix_tokens import MIN_CHARS, PrefixTokenCache
 from ..ernie5_5.processing import TokenizedPrompt
 from .config import ModelConfig
 from .encoding import _literal_tokenizer, encode_messages
@@ -58,9 +58,10 @@ class _SpanTokenCache:
             cursor = end
         if cursor < len(prompt):
             ids += self._encode(prompt[cursor:])
-        with self._lock:
-            self._items.insert(0, (prompt, spans, ids, ends))
-            del self._items[_RECENT_PROMPTS:]
+        if len(prompt) >= MIN_CHARS:
+            with self._lock:
+                self._items.insert(0, (prompt, spans, ids, ends))
+                del self._items[_RECENT_PROMPTS:]
         return list(ids)
 
 
@@ -221,12 +222,15 @@ class Processor:
         continue_final_message=False,
         **kwargs,
     ):
-        messages = deepcopy(messages)
+        messages = [dict(message) for message in messages]
         if tools:
             if not messages or messages[0]["role"] != "system":
                 messages.insert(0, {"role": "system", "content": ""})
             messages[0]["tools"] = tools
-        if continue_final_message and messages and messages[-1]["role"] == "assistant":
+        continues = bool(
+            continue_final_message and messages and messages[-1]["role"] == "assistant"
+        )
+        if continues:
             messages[-1]["wo_eos"] = True
         mode = thinking_mode or ("thinking" if enable_thinking else "chat")
         prompt = encode_messages(
@@ -235,7 +239,11 @@ class Processor:
         token_ids = _span_cache(self.tokenizer).encode(prompt)
         header = ["<｜Assistant｜>", "<think>" if mode == "thinking" else "</think>"]
         header_ids = self.tokenizer.convert_tokens_to_ids(header)
-        if not add_generation_prompt and token_ids[-len(header) :] == header_ids:
+        if (
+            not add_generation_prompt
+            and not continues
+            and token_ids[-len(header) :] == header_ids
+        ):
             prompt = prompt[: -len("".join(header))]
             token_ids = token_ids[: -len(header)]
         return token_ids if tokenize else TokenizedPrompt(prompt, token_ids)

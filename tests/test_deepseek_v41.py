@@ -344,18 +344,19 @@ def test_literal_control_text_is_ordinary_text():
     assert dsml not in token_ids
 
 
-def test_partial_assistant_keeps_literal_header_text():
+@pytest.mark.parametrize("content", ["Marker: <｜Assistant｜></think>", ""])
+def test_partial_assistant_keeps_its_header(content):
     processor = Processor(control_tokenizer(), SimpleNamespace(image_token_id=129264))
     prompt = processor.apply_chat_template(
         [
             {"role": "user", "content": "Show the marker."},
-            {"role": "assistant", "content": "Marker: <｜Assistant｜></think>"},
+            {"role": "assistant", "content": content},
         ],
         add_generation_prompt=False,
         enable_thinking=False,
         continue_final_message=True,
     )
-    assert prompt.endswith("Marker: <｜Assistant｜></think>")
+    assert prompt.endswith("Show the marker.<｜Assistant｜></think>" + content)
 
 
 def test_partial_assistant_continues_without_eos():
