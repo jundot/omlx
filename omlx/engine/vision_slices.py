@@ -16,10 +16,15 @@ from dataclasses import dataclass
 from typing import Any
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 from mlx_vlm.models.gemma4.vision import VisionModel as Gemma4VisionModel
 from mlx_vlm.models.qwen3_vl.vision import VisionModel as QwenVisionModel
 from mlx_vlm.utils import prepare_inputs
+
+from ..patches.inkling2 import INKLING2_MODEL_TYPES
+from ..patches.inkling2.vision import VisionTower as Inkling2VisionTower
+from ..patches.inkling2.vision import _axial_rope
 
 # Longest decode stall one slice causes.
 VISION_SLICE_TARGET_S = 0.25
@@ -274,6 +279,64 @@ class Gemma4ViTSlices:
             cache.put(whole_hash, model_name, combined)
 
 
+class Inkling2ViTSlices:
+    """Inkling 2 ViT, one image at a time.
+
+    Mirrors ``inkling2.vision.VisionTower.__call__``. Its features are flat
+    rows, so per-image entries also serve multi-image requests.
+    """
+
+    def __init__(self, model: Any, processor: Any):
+        self.tower = model.vision_tower
+        self.processor = processor
+        self.merge = self.tower.args.spatial_merge_size
+        self.num_layers = len(self.tower.backbone.layers)
+
+    def plan(
+        self, cache: Any, model_name: str, works: list[ImageWork], whole_hash: str
+    ) -> list[ImageWork]:
+        if cache.get(whole_hash, model_name) is not None:
+            return []
+        missing = []
+        for work in works:
+            if cache.get(work.image_hash, model_name) is None:
+                work.claim = True
+                missing.append(work)
+        return missing
+
+    def begin(self, image: Any) -> tuple:
+        inputs = prepare_inputs(
+            self.processor, images=[image], prompts=[self.processor.image_token]
+        )
+        _, rows, cols = (int(v) for v in inputs["image_grid_thw"][0].tolist())
+        backbone = self.tower.backbone
+        hidden = backbone.ln_pre(
+            backbone.embeddings(inputs["pixel_values"], rows, cols)
+        )
+        cos, sin = _axial_rope(rows, cols, self.tower.args)
+        mx.eval(hidden, cos, sin)
+        return hidden, (cos, sin, rows * cols), hidden.shape[0], None
+
+    def layer(self, index: int, hidden: mx.array, context: tuple) -> mx.array:
+        cos, sin, _ = context
+        return self.tower.backbone.layers[index](hidden, cos, sin)
+
+    def finish(self, hidden: mx.array, context: tuple) -> mx.array:
+        count = context[2]
+        patches = hidden[1:].reshape(count, self.merge**2 * hidden.shape[-1])
+        return self.tower.proj_out(nn.gelu(self.tower.proj_in(patches)))
+
+    def store(
+        self,
+        cache: Any,
+        model_name: str,
+        work: ImageWork,
+        works: list[ImageWork],
+        whole_hash: str,
+    ) -> None:
+        cache.put(work.image_hash, model_name, work.features)
+
+
 def vision_slicer_for(model: Any, model_type: str, processor: Any) -> Any | None:
     """The slicer for this model's vision tower, or None to encode in one job."""
     # Text-only conversions of vision models load without a tower.
@@ -285,6 +348,8 @@ def vision_slicer_for(model: Any, model_type: str, processor: Any) -> Any | None
         return QwenViTSlices(model, processor)
     if model_type == "gemma4" and isinstance(tower, Gemma4VisionModel):
         return Gemma4ViTSlices(model, processor)
+    if model_type in INKLING2_MODEL_TYPES and isinstance(tower, Inkling2VisionTower):
+        return Inkling2ViTSlices(model, processor)
     return None
 
 

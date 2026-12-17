@@ -15,6 +15,8 @@ from mlx_vlm.models.qwen3_5.vision import VisionModel as QwenVisionModel
 
 from omlx.engine import vision_slices as vs
 from omlx.engine.vlm import VLMBatchedEngine
+from omlx.patches.inkling2.vision import VisionArgs as Inkling2VisionArgs
+from omlx.patches.inkling2.vision import VisionTower as Inkling2VisionTower
 
 
 class _Clock:
@@ -305,6 +307,55 @@ def test_gemma4_multi_image_stores_the_whole_request_entry(monkeypatch):
     assert [w.image_hash for w in missing] == ["hb"]
     assert set(cache.features) == {"ha", "whole"}
     assert mx.array_equal(cache.features["whole"], expected).item()
+
+
+def test_inkling2_per_image_entries_match_the_towers_own_forward(monkeypatch):
+    mx.random.seed(2)
+    args = Inkling2VisionArgs(
+        hidden_size=32,
+        num_hidden_layers=3,
+        num_attention_heads=2,
+        patch_size=4,
+        posemb_grid_size=8,
+        projection_hidden_dim=16,
+    )
+    tower = Inkling2VisionTower(args, text_hidden_size=20)
+    embeddings = tower.backbone.embeddings
+    embeddings.position_embedding = mx.random.normal((64, 32))
+    embeddings.class_embedding = mx.random.normal((32,))
+    blocks = {"a": mx.random.normal((6, 8, 8, 3)), "b": mx.random.normal((4, 8, 8, 3))}
+    grids = {"a": [1, 2, 3], "b": [1, 4, 1]}
+    monkeypatch.setattr(
+        vs,
+        "prepare_inputs",
+        lambda processor, images, prompts: {
+            "pixel_values": blocks[images[0].name],
+            "image_grid_thw": mx.array([grids[images[0].name]]),
+        },
+    )
+    model = SimpleNamespace(vision_tower=tower)
+    vit = vs.vision_slicer_for(
+        model, "inkling2_loop", SimpleNamespace(image_token="<i>")
+    )
+    cache = _DictCache()
+    works = [vs.ImageWork(image=_named(k), image_hash=f"h{k}") for k in "ab"]
+    missing = vit.plan(cache, "m", works, "whole")
+    plan = vs.SlicedVisionEncode(
+        vit,
+        works,
+        missing,
+        lambda w: vit.store(cache, "m", w, works, "whole"),
+        vs.SliceCosts(),
+    )
+    while not plan.done:
+        plan.run_slice(0.0)
+
+    whole = tower(
+        mx.concatenate([blocks["a"], blocks["b"]]), mx.array([grids["a"], grids["b"]])
+    )
+    sliced = mx.concatenate([cache.features["ha"], cache.features["hb"]])
+    assert set(cache.features) == {"ha", "hb"}
+    assert mx.array_equal(sliced, whole).item()
 
 
 class _Scheduler:
