@@ -601,7 +601,6 @@ class PrefillHelperManager:
         self.model_path = str(Path(model_path).expanduser())
         # The model's A8 prefill setting, which the helper's layers follow.
         self.a8_min_tokens: int | None = None
-        # The model's Float16 Activations recast, which the helper follows.
         self.activation_fp16: bool = False
         self.speeds_path = speeds_path or default_speeds_path()
         self._saved: tuple | None = None

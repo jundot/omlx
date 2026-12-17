@@ -36,6 +36,7 @@ from test_scheduler_chunked_prefill import (
 )
 
 from omlx.cluster.transport import HostInterfaces, InterfaceAddress
+from omlx.engine.vlm import VLMBatchedEngine
 from omlx.oqh import remote_search
 from omlx.patches.deepseek_v41.language import LanguageModel
 from omlx.patches.deepseek_v41.storage import DiskEngramEmbedding
@@ -1314,12 +1315,27 @@ def test_helper_follows_the_hosts_float16_activations_choice(tmp_path):
     manager.configure("node-1", None, None, True)
     _wait_state(manager, "ready")
     assert fake.servers[-1].fp16 is True
-    # Toggling the setting restarts the helper, which recasts its layers.
     manager.configure("node-1", None, None, False)
     _wait_until(lambda: len(fake.servers) == 2, "the helper did not restart")
     assert fake.servers[-1].fp16 is False
     _wait_state(manager, "ready")
     manager.close()
+
+
+def test_helper_follows_the_hosts_recast_not_its_setting():
+    configured = []
+    engine = VLMBatchedEngine.__new__(VLMBatchedEngine)
+    engine._prefill_helper = SimpleNamespace(configure=lambda *a: configured.append(a))
+    engine._vlm_model = SimpleNamespace()
+    settings = SimpleNamespace(
+        prefill_helper_node_id="node-1",
+        prefill_helper_layers=None,
+        activation_fp16_enabled=True,
+    )
+    engine.configure_prefill_helper(settings)
+    engine._vlm_model._omlx_fp16_recast = True
+    engine.configure_prefill_helper(settings)
+    assert [call[3] for call in configured] == [False, True]
 
 
 # ---------------------------------------------------------------------------

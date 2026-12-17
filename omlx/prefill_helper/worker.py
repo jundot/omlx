@@ -357,17 +357,7 @@ def main(argv: list[str] | None = None) -> int:
     mx.set_wired_limit(int(info["max_recommended_working_set_size"]))
     lm = adapter.load_first(args.model, args.layers, args.a8_min_tokens)
     if args.activation_fp16:
-        # The host model's Float16 Activations recast, so the tensors that
-        # cross the cut match its caches. As on the host, a failed recast
-        # leaves this helper on bfloat16.
-        try:
-            cast_bf16_params_to_fp16(lm)
-        except Exception:
-            print(
-                "prefill helper: fp16 activation recast failed;"
-                " staying on bfloat16",
-                file=sys.stderr,
-            )
+        cast_bf16_params_to_fp16(lm)
 
     began = time.perf_counter()
     warm = np.arange(args.warm_tokens, dtype=np.int32) % 1000 + 3

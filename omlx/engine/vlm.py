@@ -3139,7 +3139,7 @@ class VLMBatchedEngine(BaseEngine):
                     if a8_prefill_on(settings)
                     else None
                 ),
-                bool(getattr(settings, "activation_fp16_enabled", False)),
+                getattr(self._vlm_model, "_omlx_fp16_recast", False),
             )
 
     @property
