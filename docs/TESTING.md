@@ -246,7 +246,17 @@ Run `python -m pytest tests/test_dflash_batched.py tests/test_mlx_lm_mtp_patch.p
 
 ### LoRA adapters
 
-Run `python -m pytest -q tests/test_lora_adapters.py tests/test_oqh.py -k "lora or adapter"` after `make kernels`, plus `tests/test_admin_model_settings.py tests/test_model_settings.py tests/test_model_discovery.py tests/test_accuracy_upload.py -k "lora or adapter"`. Tiny models check that PEFT and mlx-format adapters add the scaled update (per-module `alpha_pattern` included) on dense and quantized projections, that a refused adapter leaves the model unchanged, which PEFT options and targets are refused, and that the SSD cache numerics change with the adapter. The oQh case wraps the MLP projections of a tiny oQh Qwen3.5 checkpoint and requires the fused MLP to be released and the output to match the float twin with the same adapter. The settings cases cover the conflicting accelerators, profile merges that drop them, and a save path that checks the adapter only when it changes. Real adapters need a local checkpoint: compare each wrapped projection with the PEFT tensors read by key, then compare base and adapter logprobs through the API.
+After `make kernels`, run:
+
+```sh
+python -m pytest -q tests/test_lora_adapters.py tests/test_oqh.py \
+  tests/test_deepseek_v41.py tests/test_deepseek_v41_fused_decode.py \
+  -k "lora or adapter or gate_up_delta or routed_expert_deltas or folds_routed_and_shared_deltas"
+python -m pytest -q tests/test_admin_model_settings.py tests/test_model_settings.py \
+  tests/test_model_discovery.py tests/test_accuracy_upload.py -k "lora or adapter"
+```
+
+Tiny models check scaled PEFT and MLX updates on dense and quantized projections, per-module alpha, adapter rejection without changing the model, and SSD cache isolation. The oQh cases cover wrapped layers and packed routed experts, including rank-512 gate/up deltas, independent expert broadcasting, and rebinding the shared down delta without losing the fold. On DeepSeek V4.1, a `wo_b`-only adapter must preserve fused decode and match serial decode during MTP verification. The settings cases cover conflicting accelerators, profile merges, and when saves check adapter compatibility. For a real adapter, compare wrapped projections against the PEFT tensors and compare base and adapter logprobs through the API.
 
 # VLM cache boundary tests
 

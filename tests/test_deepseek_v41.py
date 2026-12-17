@@ -147,6 +147,44 @@ def test_official_prefill_decode(expected, length):
         )
 
 
+@pytest.mark.parametrize("mode", [None, "mxfp8", "affine"])
+def test_grouped_wo_a_lora_matches_merged_weights(mode):
+    from omlx.lora_adapters import LoRALinear
+    from omlx.patches.deepseek_v41.language import Attention
+
+    c = tiny(n_heads=4, o_lora_rank=32)
+    attn = Attention(c, 0)
+    load_reference_weights(attn)
+    dense = base = attn.wo_a
+    weight = base.weight
+    if mode is not None:
+        bits = 8 if mode == "mxfp8" else 4
+        base = dense.to_quantized(group_size=32, bits=bits, mode=mode)
+        weight = mx.dequantize(
+            base.weight,
+            base.scales,
+            base.get("biases"),
+            group_size=32,
+            bits=bits,
+            mode=mode,
+            dtype=mx.float32,
+        )
+
+    rng = np.random.default_rng(2017)
+    out_dims, in_dims = weight.shape
+    a = mx.array(rng.normal(0, 0.2, (3, in_dims)).astype(np.float32))
+    b = mx.array(rng.normal(0, 0.2, (3, out_dims)).astype(np.float32))
+    x = mx.array(rng.normal(0, 1, (1, 3, c.dim)).astype(np.float32))
+
+    attn.wo_a = LoRALinear(base, a, b)
+    actual = attn(x, DeepseekV41Cache(), {}, 0)
+
+    dense.weight = weight + (a.T @ b).T
+    attn.wo_a = dense
+    expected = attn(x, DeepseekV41Cache(), {}, 0)
+    np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=1e-5)
+
+
 def test_in_place_cache_growth_matches_concatenation(monkeypatch):
     from omlx.patches.deepseek_v41 import growth
 
@@ -1181,6 +1219,40 @@ def test_sorted_prefill_preserves_weighted_expert_output(quantized):
         np.testing.assert_array_equal(
             actual.astype(mx.float32), repeated.astype(mx.float32)
         )
+
+
+@pytest.mark.parametrize("length", [1, 32])
+def test_quantized_moe_gate_up_delta_uses_original_input(length):
+    from omlx.lora_deltas import ExpertDelta, set_expert_delta
+    from omlx.patches.deepseek_v41.language import MoE
+    from omlx.patches.deepseek_v41.quantization import QuantizedProjection
+
+    c = tiny()
+    layer = MoE(c)
+    shape = (c.n_routed_experts, c.moe_inter_dim, c.dim)
+    weight, scales = mx.quantize(
+        mx.zeros(shape, mx.bfloat16), group_size=32, bits=4, mode="mxfp4"
+    )
+    for name in ("w1", "w3"):
+        setattr(layer.experts, name, QuantizedProjection(weight, scales, 4, "mxfp4"))
+    layer.experts.w2.weight = mx.ones_like(layer.experts.w2.weight).astype(mx.bfloat16)
+    layer.shared_experts.w2.weight = mx.zeros_like(layer.shared_experts.w2.weight)
+
+    row = mx.eye(c.dim, dtype=mx.bfloat16)[:1]
+    set_expert_delta(
+        layer,
+        ExpertDelta(
+            scale=1.0,
+            a_gu=mx.stack([row, row]),
+            b_gu=mx.ones((2, c.n_routed_experts, c.moe_inter_dim, 1), mx.bfloat16),
+        ),
+    )
+    x = mx.broadcast_to((row * 1.0625)[None], (1, length, c.dim))
+    indices, weights = layer.gate(x, None)
+    expected = layer.experts(x[..., None, None, :], indices, weights).squeeze(-2)
+    expected = expected.astype(mx.float32).sum(-2).astype(x.dtype)
+    actual = layer(x, None, routing=(indices, weights))
+    np.testing.assert_array_equal(actual.astype(mx.float32), expected.astype(mx.float32))
 
 
 def test_load_preserves_bf16_head_without_changing_prefill_logits(tmp_path):

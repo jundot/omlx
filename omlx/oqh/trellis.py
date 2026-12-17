@@ -25,6 +25,7 @@ from mlx.utils import tree_unflatten
 from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 
 from ..custom_kernels.trellis import codes, gemm, gemv, moe
+from ..lora_deltas import expert_delta, proj_delta
 from ..patches.moe_slot_cache import expert_groups
 from ..patches.qwen35_moe_router import (
     router_gemv,
@@ -82,6 +83,16 @@ class TrellisLinear(_Tensors):
         super().__init__(path, weights)
         self.code, self.rot_in = _format(path, self)
         self._kernels = None
+
+    @property
+    def input_dims(self) -> int:
+        """Width of the rows it is called with."""
+        return self["tq_isign"].size * 32
+
+    @property
+    def output_dims(self) -> int:
+        """Width of the rows it returns."""
+        return self["tq_words"].shape[0]
 
     def kernels(self) -> tuple[gemv.DenseDecode, gemm.DensePrefill]:
         """The decode and prefill launchers, built from the loaded tensors once."""
@@ -294,7 +305,16 @@ class _PagedBlock:
         return mx.concatenate(outputs).reshape(shape)
 
 
-def _expert_block(experts, code, shared_code, top_k, shared=None, activation=("silu",)):
+def _expert_block(
+    experts,
+    code,
+    shared_code,
+    top_k,
+    shared=None,
+    activation=("silu",),
+    delta=None,
+    shared_delta=None,
+):
     gate_up, down = experts.gate_up_proj, experts.down_proj
     hidden = gate_up["tq_isign"].size * 32
     inter = down["tq_isign"].shape[-2] * down["tq_isign"].shape[-1] * 32
@@ -310,6 +330,8 @@ def _expert_block(experts, code, shared_code, top_k, shared=None, activation=("s
             _experts(down),
             shared,
             activation,
+            delta=delta,
+            shared_delta=shared_delta,
         )
 
     cache = getattr(experts, "cache", None)
@@ -388,17 +410,24 @@ class TrellisMoE(nn.Module):
         return self._shared
 
     def kernels(self) -> moe.MoEBlock:
-        """The expert launcher, built from the loaded tensors once."""
-        if self._block is None:
+        """The expert launcher, cached per delta pair."""
+        delta = expert_delta(self)
+        shared_delta = proj_delta(self.shared_expert.down_proj)
+        block = self._block
+        deltas = getattr(self, "_block_deltas", (None, None))
+        if block is None or deltas[0] is not delta or deltas[1] is not shared_delta:
             block = _expert_block(
                 self.switch_mlp,
                 self.code,
                 self.shared_code,
                 self.top_k,
                 self._shared_expert(),
+                delta=delta,
+                shared_delta=shared_delta,
             )
             object.__setattr__(self, "_block", block)
-        return self._block
+            object.__setattr__(self, "_block_deltas", (delta, shared_delta))
+        return block
 
     def _logits(self, x: mx.array) -> mx.array:
         gate = self["gate"]
@@ -431,6 +460,7 @@ class TrellisMoE(nn.Module):
             self.norm_topk_prob
             and logits.dtype == mx.bfloat16
             and softmax_topk_eligible(logits, QMV_MAX_ROWS)
+            and not getattr(block, "dgu", False)
         ):
             return block.routed(x, logits, residual)
         inds, scores = self._route(logits)
@@ -480,14 +510,23 @@ class TrellisExperts(nn.Module):
         object.__setattr__(self, "_blocks", {})
 
     def kernels(self, top_k: int) -> moe.MoEBlock:
-        """The expert launcher for ``top_k`` routes per row, built once."""
-        block = self._blocks.get(top_k)
-        if block is None:
-            block = _expert_block(
-                self, self.code, self.code, top_k, activation=self._activation
+        """The expert launcher for top_k routes and the bound delta."""
+        delta = expert_delta(self)
+        entry = self._blocks.get(top_k)
+        if entry is None or entry[0] is not delta:
+            entry = (
+                delta,
+                _expert_block(
+                    self,
+                    self.code,
+                    self.code,
+                    top_k,
+                    activation=self._activation,
+                    delta=delta,
+                ),
             )
-            self._blocks[top_k] = block
-        return block
+            self._blocks[top_k] = entry
+        return entry[1]
 
     def __call__(self, x, indices, scores=None, weighted_sum=False):
         block = self.kernels(indices.shape[-1])
@@ -503,19 +542,30 @@ class TrellisExperts(nn.Module):
 
 
 def fold_shared(
-    experts: TrellisExperts, shared: tuple, top_k: int
+    experts: TrellisExperts,
+    shared: tuple,
+    top_k: int,
+    *,
+    delta=None,
+    shared_delta=None,
 ) -> moe.MoEBlock | None:
     """``experts`` plus an ungated shared expert in the same launches.
 
     ``shared`` holds the shared expert's gate, up and down TrellisLinear
     projections; the expert uses the routed activation. None when the shared
-    expert is wider than one routed expert. The block serves
-    ``(x, indices, scores)`` like ``experts`` with ``weighted_sum``, with the
-    shared expert's output added. Raises ValueError for a shared expert that
-    is not trellis coded on one code with the routed gate_up input signs, which
-    the oQh writer never produces.
+    expert is wider than one routed expert. A routed ``ExpertDelta`` and the
+    shared expert's ``ProjDelta`` stay on their own slots: the routed slots take
+    the expert delta and the extra shared slot takes the projection delta. The
+    block serves ``(x, indices, scores)`` like ``experts`` with
+    ``weighted_sum``, with the shared expert's output added. Raises ValueError
+    for a shared expert that is not trellis coded on one code with the routed
+    gate_up input signs, which the oQh writer never produces.
     """
     gate, up, down = shared
+    if delta is None:
+        delta = expert_delta(experts)
+    if shared_delta is None:
+        shared_delta = proj_delta(down)
     routed_gu, routed_dn = experts["gate_up_proj"], experts["down_proj"]
     hidden = routed_gu["tq_isign"].size * 32
     inter = routed_dn["tq_isign"].shape[-2] * routed_dn["tq_isign"].shape[-1] * 32
@@ -551,7 +601,14 @@ def fold_shared(
         mx.zeros((1, hidden), dtype=mx.bfloat16),
     )
     return _expert_block(
-        experts, experts.code, down.code, top_k, folded, experts._activation
+        experts,
+        experts.code,
+        down.code,
+        top_k,
+        folded,
+        experts._activation,
+        delta=delta,
+        shared_delta=shared_delta,
     )
 
 

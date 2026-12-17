@@ -28,6 +28,7 @@ from .kernels import (
     packed_index_scores_rows,
     packed_index_topk,
 )
+from ...lora_deltas import proj_delta
 from ...oqh.modules import exact_rows
 from ...oqh.trellis import TrellisExperts, TrellisLinear
 from .activation import rope_activation
@@ -90,7 +91,10 @@ def _woa_mxfp8(att):
     layer; a wo_a that does not round-trip exactly keeps the unfused path."""
     if isinstance(att.wo_a, nn.QuantizedLinear):
         return att.wo_a.weight, att.wo_a.scales
-    w = att.wo_a.weight
+    w = getattr(att.wo_a, "weight", None)
+    if not isinstance(w, mx.array):
+        # A wrapped wo_a reads its own weights; leave it to the unfused path.
+        return None
     if not isinstance(att.wo_a, QuantizedProjection) and w.dtype == mx.bfloat16 and w.shape[-1] % 32 == 0:
         q, s = mx.quantize(w, group_size=32, bits=8, mode="mxfp8")[:2]
         back = mx.dequantize(q, s, None, group_size=32, bits=8, mode="mxfp8", dtype=w.dtype)
@@ -205,9 +209,12 @@ def _trellis_ok(blk, c):
 
 def _trellis_proj(proj, x, exact, nax_tile):
     if nax_tile and DN.nax_enabled():
-        return proj.prefill_nax(x)
-    with _rows_exact(exact):
-        return proj(x)
+        out = proj.prefill_nax(x)
+    else:
+        with _rows_exact(exact):
+            out = proj(x)
+    delta = proj_delta(proj)
+    return out if delta is None else out + delta(x)
 
 
 def _trellis_q(att, qr, cos, sin, c, exact=False, nax_tile=False):

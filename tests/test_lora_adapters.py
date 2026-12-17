@@ -325,6 +325,41 @@ def test_inkling_adapter_on_quantized_fused_projection(tmp_path):
     assert numerics_revision_for_model(model).startswith("lora-")
 
 
+def test_release_wrapped_replans_v41_fused_forwards():
+    """A wrapped projection drops the fused plans cached on the V4.1 model."""
+    from omlx.oqh.runtime import release_wrapped
+    from omlx.patches.deepseek_v41 import decode_fused
+    from omlx.patches.deepseek_v41.language import LanguageModel
+    from tests.test_deepseek_v41 import tiny
+
+    model = LanguageModel(tiny())
+    block = model.layers[0]
+    block._fused_decode_ok = True
+    block.ffn._trellis_block = True
+    model._fused_stages = True
+    assert decode_fused.supported(block, model._config) is True
+    assert block.ffn.trellis_block() is not None
+    assert model._stages_decode_fused() is True
+
+    release_wrapped(model)
+
+    assert decode_fused.supported(block, model._config) is False
+    assert block.ffn.trellis_block() is None
+    assert model._stages_decode_fused() is False
+
+
+def test_wrapped_wo_a_keeps_the_v41_unfused_decode():
+    from types import SimpleNamespace
+
+    from omlx.patches.deepseek_v41 import decode_fused
+
+    base = nn.Linear(32, 32, bias=False)
+    att = SimpleNamespace(
+        wo_a=LoRALinear(base, mx.zeros((RANK, 32)), mx.zeros((32, RANK)))
+    )
+    assert decode_fused._woa_mxfp8(att) is None
+
+
 def test_refused_inkling_adapter_leaves_the_model_unchanged(tmp_path):
     model = _InklingModel()
     attn = model.layers[0].attn
@@ -348,3 +383,174 @@ def test_refused_inkling_adapter_leaves_the_model_unchanged(tmp_path):
     assert numerics_revision_for_model(model) is None
     for got, want in zip(_project(attn, x), before, strict=True):
         assert mx.array_equal(got, want)
+
+
+@pytest.mark.parametrize(
+    ("fmt", "name", "a_shape", "b_shape", "problem"),
+    [
+        ("mlx", "attn.wo_b", (1, 1, 32), (32, 1), "two 2-dimensional"),
+        ("peft", "attn.wo_b", (1, 32), (1, 32, 1), "two 2-dimensional"),
+        ("peft", "ffn.experts.w2", (4, 1, 32), (32, 1), "two 3-dimensional"),
+        ("mlx", "ffn.experts.w2", (4, 1, 32), (1, 32, 1), "needs PEFT"),
+        ("peft", "ffn.experts.w2", (4, 1, 32), (4, 32, 1), "one shared B"),
+        ("peft", "ffn.experts.w2", (3, 1, 32), (1, 32, 1), "expected 1 or 4"),
+    ],
+)
+def test_v41_rejects_malformed_expert_and_projection_factors(
+    tmp_path, fmt, name, a_shape, b_shape, problem
+):
+    from omlx.lora_deltas import expert_delta
+    from tests.test_deepseek_v41 import LanguageModel, tiny
+
+    model = LanguageModel(tiny())
+    layer = model.layers[0]
+    wo_b = layer.attn.wo_b
+    factors = {"layers.0.attn.wo_b": (mx.ones((1, 32)), mx.ones((32, 1)))}
+    factors[f"layers.0.{name}"] = (mx.ones(a_shape), mx.ones(b_shape))
+    path = _write(tmp_path / "adapter", fmt, factors)
+
+    with pytest.raises(AdapterError, match=problem):
+        apply_adapter(model, path)
+    assert layer.attn.wo_b is wo_b
+    assert not getattr(wo_b, "_omlx_proj_delta_reader", False)
+    assert expert_delta(layer.ffn) is None
+    assert numerics_revision_for_model(model) is None
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+def test_v41_packed_gate_up_broadcasts_against_routed_geometry(tmp_path, quantized):
+    from omlx.lora_deltas import expert_delta
+    from omlx.patches.deepseek_v41.quantization import QuantizedProjection
+    from tests.test_deepseek_v41 import LanguageModel, tiny
+
+    model = LanguageModel(tiny(moe_inter_dim=64))
+    moe = model.layers[0].ffn
+    moe.shared_experts.w1 = nn.Linear(32, 32, bias=False)
+    if quantized:
+        for name in ("w1", "w3"):
+            weight, scales = mx.quantize(
+                moe.experts[name].weight.astype(mx.bfloat16),
+                group_size=32,
+                bits=4,
+                mode="mxfp4",
+            )
+            setattr(moe.experts, name, QuantizedProjection(weight, scales, 4, "mxfp4"))
+
+    path = _write(
+        tmp_path / "adapter",
+        "peft",
+        {
+            "layers.0.ffn.experts.w1": (
+                mx.ones((1, 1, 32)),
+                mx.ones((1, 64, 1)),
+            ),
+            "layers.0.ffn.experts.w3": (
+                mx.arange(1, 5).reshape(4, 1, 1) * mx.ones((1, 1, 32)),
+                2 * mx.ones((1, 64, 1)),
+            ),
+        },
+        r=1,
+        lora_alpha=1,
+    )
+
+    assert apply_adapter(model, path) == 1
+    delta = expert_delta(moe.experts)
+    x = mx.ones((1, 32))
+    gate, up = delta.gate_up(x, mx.array([[3, 1]]))
+    assert mx.array_equal(gate, mx.full((1, 2, 64), 32))
+    assert mx.array_equal(
+        up, mx.broadcast_to(mx.array([[[256], [128]]]), (1, 2, 64))
+    )
+
+
+def test_v41_trellis_packed_adapter_validates_and_broadcasts(tmp_path):
+    import numpy as np
+
+    from omlx.lora_deltas import expert_delta
+    from omlx.oqh.trellis import TrellisExperts
+    from tests.test_deepseek_v41 import LanguageModel, tiny
+    from tests.test_oqh import _sign_bits, _trellis_experts
+
+    model = LanguageModel(tiny(n_routed_experts=8))
+    moe = model.layers[0].ffn
+    rng = np.random.default_rng(5)
+    weights = {}
+    for name, n, signs in (
+        ("gate_up_proj", 256, _sign_bits(rng, 128)),
+        ("down_proj", 128, None),
+    ):
+        tensors, _ = _trellis_experts(rng, "t4", n, 128, signs)
+        weights.update(
+            {f"e.{name}.{key}": mx.array(value) for key, value in tensors.items()}
+        )
+    moe.experts = TrellisExperts(moe.experts, "e", weights)
+    factors = {
+        f"layers.0.ffn.experts.{name}": (mx.ones((1, 1, 128)), mx.ones((1, 128, 1)))
+        for name in ("w1", "w3", "w2")
+    }
+    unequal = _write(
+        tmp_path / "unequal",
+        "peft",
+        {
+            **factors,
+            "layers.0.ffn.experts.w2": (mx.ones((1, 2, 128)), mx.ones((1, 128, 2))),
+        },
+        alpha_pattern={"w2": 16},
+    )
+    with pytest.raises(AdapterError, match="gate/up and down expert deltas differ in rank"):
+        apply_adapter(model, unequal)
+    assert expert_delta(moe.experts) is None
+
+    path = _write(tmp_path / "compatible", "peft", factors, r=1, lora_alpha=1)
+    assert apply_adapter(model, path) == 1
+    gate, up = expert_delta(moe.experts).gate_up(mx.ones((1, 128)), mx.array([[7]]))
+    expected = mx.full((1, 1, 128), 128)
+    assert mx.array_equal(gate, expected)
+    assert mx.array_equal(up, expected)
+
+
+def test_v41_packed_expert_adapter_attaches_a_delta(tmp_path):
+    """Packed expert tensors parse, and nothing is wrapped."""
+    from omlx.lora_deltas import expert_delta
+    from omlx.patches.deepseek_v41.loading import load as load_v41
+    from tests.test_deepseek_v41 import write_checkpoint
+
+    source, _ = write_checkpoint(tmp_path, vision=False)
+    model, _ = load_v41(source)
+    experts, hidden, inter, rank, layer = 4, 32, 32, 1, 0
+    tensors = {}
+
+    def put(name, a, b):
+        key = f"base_model.model.language_model.layers.{layer}.{name}"
+        tensors[f"{key}.lora_A.weight"] = a
+        tensors[f"{key}.lora_B.weight"] = b
+
+    mx.random.seed(2)
+    put("ffn.experts.w1", mx.random.normal((1, rank, hidden)), mx.random.normal((experts, inter, rank)))
+    put("ffn.experts.w3", mx.random.normal((1, rank, hidden)), mx.random.normal((experts, inter, rank)))
+    put("ffn.experts.w2", mx.random.normal((experts, rank, inter)), mx.random.normal((1, hidden, rank)))
+    put("ffn.shared_experts.down_proj", mx.random.normal((rank, inter)), mx.random.normal((hidden, rank)))
+    put("attn.wo_b", mx.random.normal((rank, 32)), mx.random.normal((32, rank)))
+    adapter = tmp_path / "adapter"
+    adapter.mkdir()
+    (adapter / "adapter_config.json").write_text(
+        json.dumps({"peft_type": "LORA", "r": rank, "lora_alpha": 1})
+    )
+    mx.save_safetensors(str(adapter / "adapter_model.safetensors"), tensors)
+
+    moe = model.language_model.layers[layer].ffn
+    before = model.language_model(mx.array([[3, 4, 5, 6]]), cache=model.language_model.make_cache())[0]
+    assert apply_adapter(model, adapter) == 3
+    delta = expert_delta(moe)
+    assert delta is not None
+    assert expert_delta(moe.experts) is delta
+    assert delta.a_gu.shape == (2, rank, hidden)
+    assert delta.b_gu.shape == (2, experts, inter, rank)
+    assert delta.a_dn.shape == (experts, rank, inter)
+    assert delta.b_dn.shape == (hidden, rank)
+    after = model.language_model(mx.array([[3, 4, 5, 6]]), cache=model.language_model.make_cache())[0]
+    mx.eval(before, after)
+    assert mx.abs(after - before).max() > 0
+    info = adapter_info(adapter)
+    assert info is not None and info.problem is None
+    assert 32 in info.dims
