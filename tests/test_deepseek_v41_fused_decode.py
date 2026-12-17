@@ -299,7 +299,8 @@ def test_fused_blocks_hold_wo_a_once_as_mxfp8():
     assert mx.array_equal(model(ids, cache=model.make_cache()), ref).item()
 
 
-def test_offloaded_experts_decode_on_the_unfused_path(tmp_path):
+def test_offloaded_experts_decode_on_the_fused_path(tmp_path):
+    resident = build()
     model = build()
     c = model._config
     specs, tensors = {}, {}
@@ -309,16 +310,33 @@ def test_offloaded_experts_decode_on_the_unfused_path(tmp_path):
         tensors.update({f"{prefix}.{k}": v for k, v in tree_flatten(layer.ffn.experts.parameters())})
     mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)
     raw = {"omlx_deepseek_v41": {"version": 1, "quantized_modules": specs}}
-    plan = ExpertOffloadPlan(tmp_path, raw, {k: "model.safetensors" for k in tensors}, c, 0.5)
+    plan = ExpertOffloadPlan(tmp_path, raw, {k: "model.safetensors" for k in tensors}, c, 0.25)
     try:
         for i, layer in enumerate(model.layers):
             layer.ffn.experts = OffloadedExpert(layer.ffn.experts, plan, f"language_model.layers.{i}.ffn.experts")
-        assert not decode_fused.supported(model.layers[0], c)
-        # Requests then verify one by one, so the batch policy must not cap their depth.
-        assert model.mtp_shared_verify_rows() == 0
-        cache = model.make_cache()
-        mx.eval(model(mx.array([[1, 2]]), cache=cache))
-        assert mx.isfinite(model(mx.array([[3]]), cache=cache)).all().item()
+        assert all(decode_fused.supported(layer, c) for layer in model.layers)
+        assert model.mtp_shared_verify_rows() == decode_fused.MAX_BATCH
+        ref_cache, off_cache = resident.make_cache(), model.make_cache()
+        mx.eval(resident(mx.array([[1, 2]]), cache=ref_cache), model(mx.array([[1, 2]]), cache=off_cache))
+        for tok in (3, 4, 5, 6):
+            ref = resident(mx.array([[tok]]), cache=ref_cache)
+            got = model(mx.array([[tok]]), cache=off_cache)
+            mx.eval(ref, got)
+            np.testing.assert_array_equal(got.astype(mx.float32), ref.astype(mx.float32))
+        assert sum(layer.ffn.experts.slots.misses for layer in model.layers) > 0
+        # Multi-token batched decode / verify path through fused_decode_moe_nb.
+        x = mx.random.normal((3, c.dim)).astype(mx.bfloat16)
+        ref_nb = decode_fused.DM.fused_decode_moe_nb(resident.layers[0].ffn, x, c, mma=False)
+        got_nb = decode_fused.DM.fused_decode_moe_nb(model.layers[0].ffn, x, c, mma=False)
+        mx.eval(ref_nb, got_nb)
+        np.testing.assert_array_equal(got_nb[0].astype(mx.float32), ref_nb[0].astype(mx.float32))
+        np.testing.assert_array_equal(got_nb[1], ref_nb[1])
+        np.testing.assert_array_equal(got_nb[2], ref_nb[2])
+        # Verify block (n_confirmed=1) matches resident bit-for-bit across all layers.
+        ref_v = resident(mx.array([[7, 8, 9]]), cache=ref_cache, n_confirmed=1)
+        got_v = model(mx.array([[7, 8, 9]]), cache=off_cache, n_confirmed=1)
+        mx.eval(ref_v, got_v)
+        np.testing.assert_array_equal(got_v.astype(mx.float32), ref_v.astype(mx.float32))
     finally:
         plan.close()
 

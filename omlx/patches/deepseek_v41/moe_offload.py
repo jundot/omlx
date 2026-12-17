@@ -548,8 +548,16 @@ class _ExpertSlots:
                 fields = {}
                 for slab in self.plan.slabs(self.prefix, proj, 0):
                     field = slab.key.rsplit(".", 1)[1]
-                    owner = lin[field]
-                    if raw_dtypes.get(slab.dtype) != owner.dtype:
+                    owner = lin["scales" if field == "scale" else field]
+                    spec = self.plan.layers[self.prefix][proj]
+                    mxfp4_raw = spec is not None and spec.get("mode") == "mxfp4"
+                    if mxfp4_raw and field == "weight" and slab.dtype in ("I8", "U8"):
+                        dtype = mx.uint32
+                    elif mxfp4_raw and field == "scale" and slab.dtype.startswith("F8_E8M0"):
+                        dtype = mx.uint8
+                    else:
+                        dtype = raw_dtypes.get(slab.dtype)
+                    if dtype != owner.dtype:
                         return None
                     target = owner.view(mx.uint16) if owner.dtype == mx.bfloat16 else owner
                     mx.eval(target)
@@ -577,7 +585,7 @@ class _ExpertSlots:
         for proj, fields in views.items():
             lin = getattr(self.expert, proj)
             for field, (owner, _, view) in fields.items():
-                current = lin[field]
+                current = lin["scales" if field == "scale" else field]
                 if current is not owner or _data_ptr(current) != view.ctypes.data:
                     self._views = None
                     return False
