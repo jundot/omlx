@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+# QwenViTSlices and Gemma4ViTSlices adapt the vision forward passes in
+# mlx-vlm's qwen3_vl/vision.py and gemma4/vision.py (Copyright (c) 2025
+# Prince Canuma, MIT license).
 """Vision encoding in time-bounded slices between decode steps.
 
 A ViT's only state between two layers is its patch hidden states, so an
