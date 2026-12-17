@@ -1884,6 +1884,147 @@ def test_batched_rows_attention_leaves_rows_within_the_block_budget():
     assert _rows_attention(inputs, [0, 400 - 16 * RATIO], 400, 16) is None
 
 
+@pytest.fixture
+def nax_verify():
+    if not qsa_fast.qsa_nax.nax_available():
+        pytest.skip("requires NAX")
+    with mx.config.scoped_update(MLX_ENABLE_TF32=1):
+        yield
+
+
+@pytest.mark.usefixtures("nax_verify")
+@pytest.mark.parametrize(
+    "window,pads,tails",
+    [
+        (1, [3, 10], [0, 0]),
+        (2, [0, 7, 2314], [3, 0, 1]),
+        (8, [1, 0, 266, 1292], [2, 1, 0, 3]),
+    ],
+)
+def test_long_qsa_rows_match_mlx_after_uneven_rollback(
+    monkeypatch, window, pads, tails
+):
+    batch, width = len(pads), 2317
+    iq, pool, q, k, v = _rows_inputs(batch, window, width, seed=window)
+    visible = mx.array([width - pad - tail for pad, tail in zip(pads, tails)])[:, None]
+    visible = visible - mx.arange(window - 1, -1, -1)[None]
+    tokens, mask = qsa_fast.batched_causal_block_selection(
+        iq,
+        pool,
+        visible,
+        compress_ratio=RATIO,
+        block_topk=TOPK,
+        indexer_head_dim=HEAD_DIM,
+    )
+    gather = (tokens + mx.array(pads)[:, None, None]).reshape(batch, 1, -1, 1)
+
+    k = mx.repeat(mx.pad(k, [(0, 0), (0, 0), (3, 17), (0, 0)]), 2, axis=-1)[
+        :, :, 3:-17, 1::2
+    ]
+    v = mx.repeat(v, 2, axis=2)[:, :, 1::2]
+
+    def per_query(bank):
+        rows = mx.take_along_axis(bank, gather, axis=2)
+        return (
+            rows.reshape(batch, ROWS_KV_HEADS, window, -1, ROWS_DIM)
+            .transpose(0, 2, 1, 3, 4)
+            .reshape(batch * window, ROWS_KV_HEADS, -1, ROWS_DIM)
+        )
+
+    scale = ROWS_DIM**-0.5
+    reference = mx.fast.scaled_dot_product_attention(
+        q.transpose(0, 2, 1, 3).reshape(batch * window, ROWS_HEADS, 1, ROWS_DIM),
+        per_query(k),
+        per_query(v),
+        scale=scale,
+        mask=mask.reshape(batch * window, 1, 1, -1),
+    ).reshape(batch, window, ROWS_HEADS, ROWS_DIM)
+
+    monkeypatch.setattr(qsa_fast, "_DECODE_SELECT_MAX_PER_THREAD", 0)
+    output = qsa_batch_rows.batched_rows_attention(
+        iq,
+        pool,
+        q,
+        k,
+        v,
+        pads,
+        width,
+        compress_ratio=RATIO,
+        block_topk=TOPK,
+        scale=scale,
+        tails=tails,
+    )
+    assert output is not None
+    assert mx.array_equal(output.view(mx.uint16), reference.view(mx.uint16)).item()
+
+
+@pytest.mark.usefixtures("nax_verify")
+def test_long_qsa_selector_keeps_ties_in_mlx_order():
+    blocks = [32769, 32770, 32768, 32768]
+    iq = mx.zeros((2, ROWS_INDEX_HEADS, 2, HEAD_DIM), dtype=mx.bfloat16)
+    pool = mx.ones((2, max(blocks), HEAD_DIM), dtype=mx.bfloat16)
+    reference, _ = qsa_fast.batched_causal_block_selection(
+        iq,
+        pool,
+        mx.array(blocks).reshape(2, 2) * RATIO,
+        compress_ratio=RATIO,
+        block_topk=TOPK,
+        indexer_head_dim=HEAD_DIM,
+    )
+    selected = qsa_batch_rows.qsa_verify._select_blocks(
+        iq, pool, [b * RATIO for b in blocks]
+    )
+    expected = reference[:, :, : TOPK * RATIO : RATIO] // RATIO
+    assert mx.array_equal(selected, expected.reshape(4, TOPK)).item()
+
+
+@pytest.mark.usefixtures("nax_verify")
+def test_long_qsa_single_token_keeps_mlx_rounding_at_cutoff():
+    blocks = 32769
+    tiny = 2**-24
+    bank = np.zeros((2, blocks, HEAD_DIM), dtype=np.float32)
+    bank[:, : TOPK - 1] = 1
+    bank[:, TOPK - 1, 1:4] = [1, tiny, tiny]
+    bank[:, TOPK, :3] = [1, tiny, tiny]
+    pooled = mx.array(bank, dtype=mx.bfloat16)
+    query = mx.ones((2, ROWS_INDEX_HEADS, 1, HEAD_DIM), dtype=mx.bfloat16)
+    ends = [blocks * RATIO] * 2
+    tokens, _ = qsa_fast.batched_causal_block_selection(
+        query,
+        pooled,
+        mx.array(ends)[:, None],
+        compress_ratio=RATIO,
+        block_topk=TOPK,
+        indexer_head_dim=HEAD_DIM,
+    )
+    selected = qsa_batch_rows.qsa_verify._select_blocks(query, pooled, ends)
+    assert mx.array_equal(
+        selected, tokens[:, 0, : TOPK * RATIO : RATIO] // RATIO
+    ).item()
+
+
+@pytest.mark.usefixtures("nax_verify")
+def test_long_qsa_dispatch_uses_completed_blocks_after_padding(monkeypatch):
+    width = 131076
+    iq = mx.zeros((2, ROWS_INDEX_HEADS, 2, HEAD_DIM), dtype=mx.bfloat16)
+    pool = mx.ones((2, width // RATIO, HEAD_DIM), dtype=mx.bfloat16)
+    q = mx.zeros((2, ROWS_HEADS, 2, ROWS_DIM), dtype=mx.bfloat16)
+    bank = mx.broadcast_to(
+        mx.ones((1, 1, 1, ROWS_DIM), dtype=mx.bfloat16),
+        (2, ROWS_KV_HEADS, width, ROWS_DIM),
+    )
+
+    def run(pad):
+        return _rows_attention((iq, pool, q, bank, bank), [pad, width - 3], width, TOPK)
+
+    assert run(1) is None
+    actual = run(0)
+    assert actual is not None
+    assert mx.array_equal(actual, mx.ones((2, 2, ROWS_HEADS, ROWS_DIM), mx.bfloat16)).item()
+    monkeypatch.setattr(qsa_fast.qsa_nax, "nax_available", lambda: False)
+    assert run(0) is None
+
+
 def _stock_rollback(retained, window):
     def apply(cache):
         keep = max(retained)
