@@ -31,6 +31,7 @@ try:
     from omlx import oq_sensitivity
     from omlx.patches import m5_gather_qmm
     from omlx.patches.deepseek_v4 import apply_deepseek_v4_patch
+    from omlx.patches.flint_decode import apply_flint_decode_patch
     from omlx.oqh import loading as oqh_loading
     from omlx.oqh.trellis import TrellisExperts
     from omlx.patches import mlx_vlm_qwen4_exp_compat
@@ -9361,6 +9362,7 @@ class TestFlintCalibration:
 
         import omlx.oq as oq
 
+        assert apply_flint_decode_patch()
         source = tmp_path / "source"
         _flint_checkpoint(source)
         tokens = (mx.arange(128).reshape(8, 16) % 100).astype(mx.int32)
