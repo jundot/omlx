@@ -211,8 +211,8 @@ def batched_rows_attention(
     index_queries: mx.array,
     pooled: mx.array,
     queries: mx.array,
-    keys: mx.array | tuple[mx.array, ...],
-    values: mx.array | tuple[mx.array, ...],
+    keys: mx.array,
+    values: mx.array,
     paddings: list[int],
     width: int,
     *,
@@ -224,16 +224,15 @@ def batched_rows_attention(
     """QSA attention ``[B, L, H, D]`` of a left-padded batch, or None.
 
     ``index_queries`` ``[B, IH, L, ID]``, ``pooled`` ``[B, >= blocks, ID]``,
-    ``queries`` ``[B, H, L, D]``. K/V are either unpadded per-request
-    tensors or a shared ``[B, KVH, width, D]`` bank. In the shared layout
-    sequence ``b`` starts at column ``paddings[b]`` and ends
+    ``queries`` ``[B, H, L, D]``, ``keys``/``values`` ``[B, KVH, width, D]``
+    with sequence ``b`` starting at column ``paddings[b]`` and ending
     ``tails[b]`` columns before ``width`` (0 when omitted). None when a row
     is within budget on the standard path or the shape is unsupported.
     Above the Metal selector limit, packed verification also handles rows
     that attend every visible token.
     """
     batch, heads, length, dim = queries.shape
-    kv_heads = (keys[0] if isinstance(keys, tuple) else keys).shape[1]
+    kv_heads = keys.shape[1]
     gqa = heads // kv_heads
     if dim % 32 or gqa * 32 > 1024 or index_queries.shape[-1] % 32:
         return None
@@ -261,9 +260,6 @@ def batched_rows_attention(
         )
     signature = (block_topk, compress_ratio, per)
     if min(blocks) <= block_topk or signature in _SELECT_FAILED:
-        return None
-    # The tiled attention kernel addresses one padded bank per K/V tensor.
-    if isinstance(keys, tuple):
         return None
     rows = batch * length
     index_heads, index_dim = index_queries.shape[1], index_queries.shape[-1]
