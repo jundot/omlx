@@ -16,6 +16,7 @@ from omlx.cache.paged_ssd_cache import PagedSSDCacheManager
 from omlx.cache.prefix_cache import BlockAwarePrefixCache
 from omlx.patches.deepseek_v41 import apply_patch
 from omlx.patches.deepseek_v41.language import LanguageModel
+from omlx.prefill_helper.adapters import adapter_for
 from omlx.scheduler import Scheduler
 
 META = ("deepseek_v41", "3", "2")
@@ -239,7 +240,8 @@ def test_real_ssd_reopen_full_and_partial_prefix(
         ssd.close()
 
 
-def test_ced_rebuilds_only_the_missing_block(tmp_path, monkeypatch):
+@pytest.mark.parametrize("split", [None, 2])
+def test_ced_rebuilds_only_the_missing_block(tmp_path, monkeypatch, split):
     apply_patch()
     mx.random.seed(18)
     model = LanguageModel(tiny_ced())
@@ -297,14 +299,25 @@ def test_ced_rebuilds_only_the_missing_block(tmp_path, monkeypatch):
                 for start in range(0, n, 12):
                     advance(fresh, start)
 
-                def finish(state):
-                    if length:
-                        model._omlx_prefill(mx.array([ids[n:-1]]), cache=state)
+                def finish(state, k=None):
+                    chunk = mx.array([ids[n:-1]])
+                    if length and k is None:
+                        model._omlx_prefill(chunk, cache=state)
+                    elif length:
+                        adapter = adapter_for("deepseek_v41")
+                        with adapter.use_first(model, k):
+                            first = model.make_cache()
+                            adapter.load_prefix(first, adapter.prefix_state(state, k))
+                            boundary, part = adapter.run_first(model, first, chunk, 0)
+                        adapter.run_rest(
+                            model._omlx_prefill, model, state, chunk, k, boundary, part
+                        )
+                        adapter.apply_state(state, k, part)
                     return model(mx.array([[ids[-1]]]), cache=state)
 
                 expected = finish(fresh)
                 calls.clear()
-                np.testing.assert_array_equal(finish(restored), expected)
+                np.testing.assert_array_equal(finish(restored, split), expected)
                 expected_calls = [(12, n - 24), (12, n - 12)] if length < 10 else []
                 assert budget == expected_calls
                 assert calls.count(12) == len(expected_calls)
