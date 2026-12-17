@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import math
 import random
@@ -11,14 +12,18 @@ from types import SimpleNamespace
 import mlx.core as mx
 import numpy as np
 import pytest
+from mlx.utils import tree_map
 from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.speculative import cache_state
 
 from omlx import memory_monitor
+from omlx.custom_kernels.attention import fast as attn_fast
 from omlx.patches import kv_roll
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches import qwen35_deferred_realign as deferred
 from omlx.patches import vlm_batch_kv_capacity
+from omlx.patches.mlx_vlm_mtp import qwen35_verify_attention
+from omlx.scheduler import Scheduler
 from test_mlx_vlm_qwen4_exp_compat import _tiny_config
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
@@ -2356,3 +2361,219 @@ def test_decode_pads_follow_the_rows_after_a_join(leaves):
     for row, (prefix, token) in enumerate(zip(rows, step)):
         want = model(mx.array([prefix + token]), cache=model.make_cache()).logits
         assert mx.allclose(got[row, -1], want[0, -1], atol=1e-4, rtol=1e-4).item(), row
+
+
+@pytest.mark.parametrize("bits", [8, 4])
+def test_qsa_quantized_gathered_prefill_decode_and_batch_parity(
+    monkeypatch, bits
+):
+    monkeypatch.setattr(memory_monitor, "_QWEN4_GATHERED_MIN_QUERY_TOKENS", 2)
+    config = _tiny_text_config()
+    config.hidden_size = config.head_dim = config.ple_embed_dim = 64
+    config.indexer_head_dim = 16
+    config.rope_parameters = {
+        "rope_type": "default",
+        "mrope_section": [4, 2, 2],
+        "rope_theta": 10_000,
+        "partial_rotary_factor": 0.25,
+    }
+
+    mx.random.seed(23)
+    attention = language.Qwen4ExpAttention(config)
+    attention.update(tree_map(lambda w: w.astype(mx.bfloat16), attention.parameters()))
+    mx.eval(attention.parameters())
+
+    prefix = mx.random.normal((1, 14, 64)).astype(mx.bfloat16)
+    step1 = mx.random.normal((1, 1, 64)).astype(mx.bfloat16)
+    tol = 0.01 if bits == 8 else 0.08
+
+    q_cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+    fp_cache = language.QSAKVCache()
+    q_prefill = attention(prefix, mask="causal", cache=q_cache)
+    fp_prefill = attention(prefix, mask="causal", cache=fp_cache)
+    mx.eval(q_prefill, fp_prefill)
+    assert q_cache._omlx_last_prefill_gathered is True
+    assert mx.max(mx.abs((q_prefill - fp_prefill).astype(mx.float32))).item() < tol
+
+    assert attention._gathered_text_decode_eligible(
+        step1, "causal", q_cache, None, None, False
+    )
+    q_dec = attention(step1, mask="causal", cache=q_cache)
+    fp_dec = attention(step1, mask="causal", cache=fp_cache)
+    mx.eval(q_dec, fp_dec)
+    assert mx.max(mx.abs((q_dec - fp_dec).astype(mx.float32))).item() < tol
+
+    q_cache2 = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+    mx.eval(
+        attention(
+            mx.random.normal((1, 11, 64)).astype(mx.bfloat16),
+            mask="causal",
+            cache=q_cache2,
+        )
+    )
+    batch_cache = language.QSAQuantizedKVCache.merge(
+        [q_cache.extract(0), q_cache2.extract(0)]
+    )
+    assert (
+        qwen35_verify_attention.verify_attention(
+            mx.zeros((2, 4, 2, 64), dtype=mx.bfloat16),
+            batch_cache.keys,
+            batch_cache.values,
+            cache=batch_cache,
+            scale=0.125,
+            mask="causal",
+        )
+        is None
+    )
+    single = q_cache.extract(0)
+    for step in (mx.random.normal((2, 1, 64)), mx.random.normal((1, 1, 64))):
+        step = step.astype(mx.bfloat16)
+        mask = language._create_qwen3_5_attention_mask(step, batch_cache)
+        assert (
+            attention._gathered_batch_paddings(step, mask, batch_cache, None, None, False)
+            == batch_cache.left_padding.tolist()
+        )
+        out = attention(step, mask=mask, cache=batch_cache)
+        ref = attention(step[:1], mask="causal", cache=single)
+        mx.eval(out, ref)
+        assert mx.array_equal(out[:1], ref).item()
+        batch_cache.filter(mx.array([0]))
+
+
+@pytest.mark.parametrize("bits", [8, 4])
+def test_qwen4_qsa_quantized_native_sparse_gqa_parity(bits, monkeypatch):
+    if not (
+        attn_fast.is_native_available()
+        and attn_fast.has_symbol("sparse_gqa_attention")
+    ):
+        pytest.skip("native sparse_gqa_attention extension not built")
+
+    mx.random.seed(123 + bits)
+    queries = mx.random.normal((1, 16, 32, 256)).astype(mx.bfloat16)
+    kv_shape = (1, 2, 2112, 256)
+    q_k = tuple(mx.quantize(mx.random.normal(kv_shape).astype(mx.bfloat16), 64, bits))
+    q_v = tuple(mx.quantize(mx.random.normal(kv_shape).astype(mx.bfloat16), 64, bits))
+    iq = mx.random.normal((1, 32, 4, 128)).astype(mx.bfloat16)
+    ik = mx.random.normal((1, 2112, 128)).astype(mx.bfloat16)
+    ipos = mx.arange(2112, dtype=mx.int32)[None]
+    kw = dict(
+        num_query_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        indexer_head_dim=128,
+        compress_ratio=4,
+        token_budget=2048,
+        index_key_norm=lambda x: x,
+        apply_index_rope=lambda x, pos: x,
+        kv_group_size=64,
+        kv_bits=bits,
+    )
+    fn = qsa_fast.contiguous_causal_gathered_qsa
+    native_out = fn(queries, q_k, q_v, iq, ik, ipos, **kw)
+    monkeypatch.setattr(qsa_fast, "_NATIVE_QSA_MAIN_DISABLED", True)
+    portable_out = fn(queries, q_k, q_v, iq, ik, ipos, **kw)
+    mx.eval(native_out, portable_out)
+    assert mx.max(mx.abs((native_out - portable_out).astype(mx.float32))).item() < 0.02
+
+
+def _quantized_qsa_attention(budget, seed, mrope_section, **sizes):
+    cfg = dataclasses.replace(
+        _tiny_text_config(budget=budget, ratio=4, max_positions=4096),
+        hidden_size=128,
+        indexer_n_heads=4,
+        rope_parameters={
+            "rope_type": "default",
+            "mrope_interleaved": True,
+            "mrope_section": mrope_section,
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10_000,
+        },
+        **sizes,
+    )
+    mx.random.seed(seed)
+    attn = language.Qwen4ExpAttention(cfg)
+    attn.set_dtype(mx.bfloat16)
+    mx.eval(attn.parameters())
+    return attn, cfg.hidden_size
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_qwen4_quantized_batch_left_padded_decode_masks_padding(bits):
+    attn, hidden = _quantized_qsa_attention(
+        2048,
+        601 + bits,
+        [11, 11, 10],
+        num_attention_heads=24,
+        head_dim=256,
+        indexer_head_dim=128,
+    )
+    rows = []
+    for length in (1800, 400):
+        cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+        prompt = mx.random.normal((1, length, hidden)).astype(mx.bfloat16)
+        mx.eval(attn(prompt, mask="causal", cache=cache))
+        rows.append(cache)
+    solo = rows[1].extract(0)
+    batch = language.QSAQuantizedKVCache.merge(rows)
+    step = mx.random.normal((2, 1, hidden)).astype(mx.bfloat16)
+    mask = language._create_qwen3_5_attention_mask(step, batch)
+    assert mask == "left_padded_decode"
+    out = attn(step, mask=mask, cache=batch, position_ids=mx.array([[1800], [400]]))
+    ref = attn(step[1:], mask=None, cache=solo, position_ids=mx.array([[400]]))
+    mx.eval(out, ref)
+    diff = (out[1:] - ref).astype(mx.float32)
+    rel_err = mx.linalg.norm(diff) / mx.linalg.norm(ref.astype(mx.float32))
+    assert rel_err.item() < 0.01
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_qwen4_quantized_mrope_prefill_uses_gathered_path_and_matches_reference(
+    bits,
+):
+    attn, hidden = _quantized_qsa_attention(
+        32, 701 + bits, [3, 3, 2], head_dim=64, indexer_head_dim=32
+    )
+    prefix_len, query_len = 64, 32
+    prefix_pos = mx.broadcast_to(
+        mx.arange(prefix_len, dtype=mx.int32)[None, None, :], (3, 1, prefix_len)
+    )
+    q_cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+    attn(
+        mx.random.normal((1, prefix_len, hidden)).astype(mx.bfloat16),
+        mask="causal",
+        cache=q_cache,
+        position_ids=prefix_pos,
+    )
+    ref_cache = q_cache.extract(0)
+    mx.eval(q_cache.state, ref_cache.state)
+
+    grid = mx.arange(query_len, dtype=mx.int32)
+    img_pos = mx.stack(
+        [
+            mx.full((query_len,), prefix_len, dtype=mx.int32),
+            prefix_len + grid // 4,
+            prefix_len + grid % 4,
+        ]
+    )[:, None]
+    img_x = mx.random.normal((1, query_len, hidden)).astype(mx.bfloat16)
+    pricing = SimpleNamespace(
+        memory_monitor=SimpleNamespace(qwen4_gathered_prefill_route=lambda q, c: True)
+    )
+    assert Scheduler._qwen4_text_gathered_pricing(
+        pricing,
+        query_tokens=query_len,
+        cache_tokens=prefix_len,
+        position_ids=img_pos,
+        prompt_cache=[q_cache],
+    )
+
+    actual = attn(img_x, mask="causal", cache=q_cache, position_ids=img_pos)
+    dense_mask = mx.tril(
+        mx.ones((query_len, prefix_len + query_len), dtype=mx.bool_), k=prefix_len
+    )
+    reference = attn(img_x, mask=dense_mask, cache=ref_cache, position_ids=img_pos)
+    mx.eval(actual, reference)
+    assert q_cache._omlx_last_prefill_gathered is True
+    diff = (actual - reference).astype(mx.float32)
+    rel_err = mx.linalg.norm(diff) / mx.linalg.norm(reference.astype(mx.float32))
+    assert rel_err.item() < 1e-2

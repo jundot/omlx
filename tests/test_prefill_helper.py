@@ -2267,6 +2267,22 @@ def test_qwen4_prefix_of_a_decoded_cache_sends_text_positions():
     np.testing.assert_array_equal(np.asarray(sent), np.asarray(text))
 
 
+def test_qwen4_prefix_of_a_quantized_cache_sends_dequantized_rows():
+    cache = type(_qwen4(4).make_cache()[2])()
+    cache.update_and_fetch(
+        mx.random.normal((1, 2, 9, 64)).astype(mx.bfloat16),
+        mx.random.normal((1, 2, 9, 64)).astype(mx.bfloat16),
+    )
+    cache.update_indexer(
+        mx.random.normal((1, 9, 8)).astype(mx.bfloat16),
+        mx.arange(9, dtype=mx.int32)[None],
+    )
+    cache = cache.to_quantized(group_size=64, bits=4)
+    sent = QWEN4.prefix_state([cache], 1)
+    keys = mx.dequantize(*(p[..., :9, :] for p in cache.keys), group_size=64, bits=4)
+    assert mx.array_equal(sent["0.k"], keys).item()
+
+
 # ---------------------------------------------------------------------------
 # Qwen3.5: Gated DeltaNet and full-attention layers on either side of the cut.
 # ---------------------------------------------------------------------------
