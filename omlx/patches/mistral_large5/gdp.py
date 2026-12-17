@@ -10,9 +10,12 @@ from .config import TextConfig
 from .kernels import rms_norm_gated_64
 
 _GDP_METAL_SOURCE = """
+    // 8 lanes per value row -> 4 rows in parallel per simdgroup (32 threads/tg).
+    // Grid: (32, Dv/4, B*Hv), threadgroup: (32, 1, 1).
     uint lane = thread_position_in_threadgroup.x;       // 0..31
-    uint sg = thread_position_in_threadgroup.y;         // 0..3
-    uint v_tile = threadgroup_position_in_grid.y;       // 0..(Dv/16 - 1)
+    uint row_in_sg = lane >> 3;                         // 0..3
+    uint rlane = lane & 7;                              // 0..7
+    uint v_row = threadgroup_position_in_grid.y * 4 + row_in_sg;
     uint bh = threadgroup_position_in_grid.z;           // 0..(B*Hv - 1)
 
     const uint T = q_shape[1];
@@ -22,119 +25,118 @@ _GDP_METAL_SOURCE = """
 
     uint b = bh / HV;
     uint h = bh % HV;
-    uint v_base = v_tile * 16 + sg * 4;
 
-    // Load initial state slice s[4][K_PER_LANE] into registers (fp32).
+    // Coalesced 4-element chunks per lane: 8 lanes * 4 = 32 contiguous K-elements/chunk.
     // State layout: [B, HV, DV, DK]
-    const uint state_bh_off = bh * DV * DK;
-    float s[4][K_PER_LANE];
-    for (uint vi = 0; vi < 4; ++vi) {
-        uint v_row = v_base + vi;
-        const uint row_off = state_bh_off + v_row * DK;
-        for (uint ki = 0; ki < K_PER_LANE; ++ki) {
-            uint k_col = lane + ki * 32;
-            s[vi][ki] = state_in[row_off + k_col];
-        }
+    const uint state_row_off = (bh * DV + v_row) * DK;
+    float s[K_PER_LANE];
+    for (uint c = 0; c < K_CHUNKS; ++c) {
+        const uint base = state_row_off + c * 32 + rlane * 4;
+        s[c * 4 + 0] = state_in[base + 0];
+        s[c * 4 + 1] = state_in[base + 1];
+        s[c * 4 + 2] = state_in[base + 2];
+        s[c * 4 + 3] = state_in[base + 3];
     }
 
     const float q_scale = rsqrt(float(DK));
     const float eps = 1e-6f;
 
     for (uint t = 0; t < T; ++t) {
+        const uint bth = (b * T + t) * HV + h;
 __MASK_CHECK__
 
         // 1. Apply per-token scalar decay once before Householder updates.
-        float g_val = g[(b * T + t) * HV + h];
-        for (uint vi = 0; vi < 4; ++vi) {
-            for (uint ki = 0; ki < K_PER_LANE; ++ki) {
-                s[vi][ki] *= g_val;
-            }
+        float g_val = g[bth];
+        for (uint ki = 0; ki < K_PER_LANE; ++ki) {
+            s[ki] *= g_val;
         }
 
         // 2. Apply H_STEPS sequential rank-1 Householder delta updates.
-        // k layout: [B, T, HV, H_STEPS, DK]
-        // v layout: [B, T, HV, H_STEPS, DV]
-        // beta layout: [B, T, HV, H_STEPS]
-        const uint bth = (b * T + t) * HV + h;
+        // k: [B, T, HV, H_STEPS, DK], v: [B, T, HV, H_STEPS, DV], beta: [B, T, HV, H_STEPS]
         for (uint m = 0; m < H_STEPS; ++m) {
             const uint bthm = bth * H_STEPS + m;
-            const uint k_off = bthm * DK;
+            const uint k_base = bthm * DK;
             float kv[K_PER_LANE];
             float k_sq = 0.0f;
-            for (uint ki = 0; ki < K_PER_LANE; ++ki) {
-                float val = float(k[k_off + lane + ki * 32]);
-                kv[ki] = val;
-                k_sq += val * val;
+            for (uint c = 0; c < K_CHUNKS; ++c) {
+                const uint off = k_base + c * 32 + rlane * 4;
+                float k0 = float(k[off + 0]);
+                float k1 = float(k[off + 1]);
+                float k2 = float(k[off + 2]);
+                float k3 = float(k[off + 3]);
+                kv[c * 4 + 0] = k0;
+                kv[c * 4 + 1] = k1;
+                kv[c * 4 + 2] = k2;
+                kv[c * 4 + 3] = k3;
+                k_sq = fma(k0, k0, fma(k1, k1, fma(k2, k2, fma(k3, k3, k_sq))));
             }
-            k_sq = simd_sum(k_sq);
+            k_sq += simd_shuffle_xor(k_sq, 4);
+            k_sq += simd_shuffle_xor(k_sq, 2);
+            k_sq += simd_shuffle_xor(k_sq, 1);
             float k_inv = rsqrt(k_sq + eps);
+
+            float pred = 0.0f;
             for (uint ki = 0; ki < K_PER_LANE; ++ki) {
                 kv[ki] *= k_inv;
+                pred = fma(s[ki], kv[ki], pred);
             }
+            pred += simd_shuffle_xor(pred, 4);
+            pred += simd_shuffle_xor(pred, 2);
+            pred += simd_shuffle_xor(pred, 1);
 
-            float beta_val = beta[bthm];
-            const uint v_off = bthm * DV + v_base;
-            for (uint vi = 0; vi < 4; ++vi) {
-                float pred = 0.0f;
-                for (uint ki = 0; ki < K_PER_LANE; ++ki) {
-                    pred += s[vi][ki] * kv[ki];
-                }
-                pred = simd_sum(pred);
-                float v_val = float(v[v_off + vi]);
-                float delta = beta_val * (v_val - pred);
-                for (uint ki = 0; ki < K_PER_LANE; ++ki) {
-                    s[vi][ki] = fma(delta, kv[ki], s[vi][ki]);
-                }
+            float delta = beta[bthm] * (float(v[bthm * DV + v_row]) - pred);
+            for (uint ki = 0; ki < K_PER_LANE; ++ki) {
+                s[ki] = fma(delta, kv[ki], s[ki]);
             }
         }
 
         // 3. Read output with L2-normalized & scaled q after all updates.
-        // q layout: [B, T, HV, DK]
-        const uint q_off = bth * DK;
+        const uint q_base = bth * DK;
         float qv[K_PER_LANE];
         float q_sq = 0.0f;
-        for (uint ki = 0; ki < K_PER_LANE; ++ki) {
-            float val = float(q[q_off + lane + ki * 32]);
-            qv[ki] = val;
-            q_sq += val * val;
+        for (uint c = 0; c < K_CHUNKS; ++c) {
+            const uint off = q_base + c * 32 + rlane * 4;
+            float q0 = float(q[off + 0]);
+            float q1 = float(q[off + 1]);
+            float q2 = float(q[off + 2]);
+            float q3 = float(q[off + 3]);
+            qv[c * 4 + 0] = q0;
+            qv[c * 4 + 1] = q1;
+            qv[c * 4 + 2] = q2;
+            qv[c * 4 + 3] = q3;
+            q_sq = fma(q0, q0, fma(q1, q1, fma(q2, q2, fma(q3, q3, q_sq))));
         }
-        q_sq = simd_sum(q_sq);
+        q_sq += simd_shuffle_xor(q_sq, 4);
+        q_sq += simd_shuffle_xor(q_sq, 2);
+        q_sq += simd_shuffle_xor(q_sq, 1);
         float q_inv = rsqrt(q_sq + eps) * q_scale;
-        for (uint ki = 0; ki < K_PER_LANE; ++ki) {
-            qv[ki] *= q_inv;
-        }
 
-        const uint y_off = bth * DV + v_base;
-        for (uint vi = 0; vi < 4; ++vi) {
-            float acc = 0.0f;
-            for (uint ki = 0; ki < K_PER_LANE; ++ki) {
-                acc += s[vi][ki] * qv[ki];
-            }
-            acc = simd_sum(acc);
-            if (lane == 0) {
-                y[y_off + vi] = T_IO(acc);
-            }
+        float acc = 0.0f;
+        for (uint ki = 0; ki < K_PER_LANE; ++ki) {
+            acc = fma(s[ki], qv[ki] * q_inv, acc);
+        }
+        acc += simd_shuffle_xor(acc, 4);
+        acc += simd_shuffle_xor(acc, 2);
+        acc += simd_shuffle_xor(acc, 1);
+        if (rlane == 0) {
+            y[bth * DV + v_row] = T_IO(acc);
         }
     }
 
     // Store final state slice back to global memory.
-    for (uint vi = 0; vi < 4; ++vi) {
-        uint v_row = v_base + vi;
-        const uint row_off = state_bh_off + v_row * DK;
-        for (uint ki = 0; ki < K_PER_LANE; ++ki) {
-            uint k_col = lane + ki * 32;
-            state_out[row_off + k_col] = s[vi][ki];
-        }
+    for (uint c = 0; c < K_CHUNKS; ++c) {
+        const uint base = state_row_off + c * 32 + rlane * 4;
+        state_out[base + 0] = s[c * 4 + 0];
+        state_out[base + 1] = s[c * 4 + 1];
+        state_out[base + 2] = s[c * 4 + 2];
+        state_out[base + 3] = s[c * 4 + 3];
     }
 """
 
 _GDP_MASK_CHECK = """
         if (!mask[b * T + t]) {
-            if (lane == 0) {
-                const uint y_off = ((b * T + t) * HV + h) * DV + v_base;
-                for (uint vi = 0; vi < 4; ++vi) {
-                    y[y_off + vi] = T_IO(0.0f);
-                }
+            if (rlane == 0) {
+                y[bth * DV + v_row] = T_IO(0.0f);
             }
             continue;
         }
@@ -143,8 +145,8 @@ _GDP_MASK_CHECK = """
 _GDP_KERNEL_CACHE: dict[tuple[bool, int], Any] = {}
 
 
-def _get_gdp_kernel(has_mask: bool, k_per_lane: int) -> Any:
-    key = (has_mask, k_per_lane)
+def _get_gdp_kernel(has_mask: bool, k_chunks: int) -> Any:
+    key = (has_mask, k_chunks)
     kernel = _GDP_KERNEL_CACHE.get(key)
     if kernel is None:
         inputs = ["q", "k", "v", "g", "beta", "state_in"]
@@ -154,7 +156,7 @@ def _get_gdp_kernel(has_mask: bool, k_per_lane: int) -> Any:
             "__MASK_CHECK__", _GDP_MASK_CHECK if has_mask else ""
         )
         kernel = mx.fast.metal_kernel(
-            name=f"ml5_gdp_recur_m{int(has_mask)}_k{k_per_lane}",
+            name=f"ml5_gdp_recur8_m{int(has_mask)}_c{k_chunks}",
             input_names=inputs,
             output_names=["y", "state_out"],
             source=source,
@@ -224,11 +226,11 @@ def gdp_recurrence(
     state: mx.array | None = None,
     mask: mx.array | None = None,
 ) -> tuple[mx.array, mx.array]:
-    """Run Gated DeltaProduct recurrence on Metal when dimensions align, else fallback."""
+    """Run Gated DeltaProduct recurrence using 8-lane-per-row register-resident Metal kernel."""
     batch, seq_len, n_heads, head_k = q.shape
     h_steps = k.shape[3]
     head_v = v.shape[-1]
-    if head_k % 32 != 0 or head_v % 16 != 0 or not mx.metal.is_available():
+    if head_k % 32 != 0 or head_v % 4 != 0 or not mx.metal.is_available():
         return gdp_recurrence_ref(q, k, v, g, beta, state=state, mask=mask)
 
     io_dtype = q.dtype
@@ -237,9 +239,10 @@ def gdp_recurrence(
     else:
         state_in = state.astype(mx.float32)
 
-    k_per_lane = head_k // 32
+    k_chunks = head_k // 32
+    k_per_lane = head_k // 8
     has_mask = mask is not None
-    kernel = _get_gdp_kernel(has_mask, k_per_lane)
+    kernel = _get_gdp_kernel(has_mask, k_chunks)
 
     inputs = [
         mx.contiguous(q),
@@ -252,7 +255,6 @@ def gdp_recurrence(
     if has_mask:
         inputs.append(mx.contiguous(mask.astype(mx.bool_)))
 
-    v_tiles = head_v // 16
     y, state_out = kernel(
         inputs=inputs,
         template=[
@@ -261,9 +263,10 @@ def gdp_recurrence(
             ("DK", head_k),
             ("H_STEPS", h_steps),
             ("K_PER_LANE", k_per_lane),
+            ("K_CHUNKS", k_chunks),
         ],
-        grid=(32, v_tiles * 4, batch * n_heads),
-        threadgroup=(32, 4, 1),
+        grid=(32, head_v // 4, batch * n_heads),
+        threadgroup=(32, 1, 1),
         output_shapes=[(batch, seq_len, n_heads, head_v), (batch, n_heads, head_v, head_k)],
         output_dtypes=[io_dtype, mx.float32],
     )

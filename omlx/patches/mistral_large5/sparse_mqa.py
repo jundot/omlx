@@ -6,7 +6,29 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
+from ...custom_kernels.nax import is_nax_available
+from ...custom_kernels.sparse_index import fast as index_fast
+from ..glm_moe_dsa.indexer_nax import indexer_scores_nax, max_rows_per_call
 from .config import TextConfig
+
+_NATIVE_TOPK_SIZES = (512, 2048)
+_NAX_INDEXER_MIN_ROWS = 8
+_SPARSE_MQA_MICRO_CHUNK = 16
+
+
+def _select_topk(scores: mx.array, topk: int) -> mx.array:
+    """Select top-k key indices per query row using native radix top-k when supported."""
+    if (
+        mx.metal.is_available()
+        and index_fast.is_native_available()
+        and topk in _NATIVE_TOPK_SIZES
+        and scores.dtype in (mx.bfloat16, mx.float16)
+    ):
+        idx = index_fast.dsa_topk_indices(
+            scores[:, None, :, :], topk, causal_valid_prefix=False
+        )
+        return idx[:, 0, :, :].astype(mx.int32)
+    return mx.argpartition(-scores, kth=topk - 1, axis=-1)[..., :topk].astype(mx.int32)
 
 
 class MistralLarge5Indexer(nn.Module):
@@ -32,6 +54,69 @@ class MistralLarge5Indexer(nn.Module):
         self.weights_proj = nn.Linear(hidden_size, n_heads, bias=False)
         self.k_norm = nn.LayerNorm(head_dim, eps=norm_eps)
 
+    def _score_chunk(
+        self,
+        q_chunk: mx.array,
+        k: mx.array,
+        w_chunk: mx.array,
+        q_offset: int,
+        mask_chunk: Any | None,
+    ) -> mx.array:
+        batch, lc, _, head_dim = q_chunk.shape
+        kv_len = k.shape[2]
+
+        # M5 NAX tensor-unit path: head_dim=128, bf16, single-batch causal.
+        if (
+            batch == 1
+            and mask_chunk is None
+            and head_dim == 128
+            and lc >= _NAX_INDEXER_MIN_ROWS
+            and q_chunk.dtype == mx.bfloat16
+            and k.dtype == mx.bfloat16
+            and is_nax_available()
+        ):
+            out = indexer_scores_nax(
+                mx.contiguous(q_chunk[0]),
+                mx.contiguous(k[0, 0]),
+                mx.contiguous(w_chunk[0].astype(mx.bfloat16)),
+                q_offset,
+                kv_len,
+                1,
+            )
+            if out is not None:
+                return out[None, :, :]
+
+        # Batched GEMM path (uses NAX on M5 for small chunks / general dtypes, MMA on M1-M4).
+        # q_h: [B, H, lc, D], k_t: [B, 1, D, kv_len] -> dots: [B, H, lc, kv_len]
+        q_h = q_chunk.transpose(0, 2, 1, 3)
+        dots = mx.matmul(q_h, k.swapaxes(-1, -2)).astype(mx.float32)
+        scores = mx.sum(
+            mx.maximum(dots, 0.0) * w_chunk.transpose(0, 2, 1)[..., None],
+            axis=1,
+        )
+
+        q_pos = mx.arange(q_offset, q_offset + lc, dtype=mx.int32)[None, :, None]
+        k_pos = mx.arange(kv_len, dtype=mx.int32)[None, None, :]
+        causal_allowed = k_pos <= q_pos
+        neg_inf = mx.array(-float("inf"), dtype=mx.float32)
+        scores = mx.where(causal_allowed, scores, neg_inf)
+
+        if isinstance(mask_chunk, mx.array):
+            if mask_chunk.dtype == mx.bool_:
+                scores = mx.where(mask_chunk.squeeze(1), scores, neg_inf)
+            else:
+                scores = scores + mask_chunk.squeeze(1).astype(mx.float32)
+
+        if (
+            mx.metal.is_available()
+            and index_fast.is_native_available()
+            and self.index_topk in _NATIVE_TOPK_SIZES
+            and q_chunk.dtype in (mx.bfloat16, mx.float16)
+        ):
+            sentinel = mx.array(-1e30, dtype=mx.float32)
+            scores = mx.where(mx.isfinite(scores), scores, sentinel).astype(q_chunk.dtype)
+        return scores
+
     def __call__(
         self,
         x: mx.array,
@@ -54,31 +139,27 @@ class MistralLarge5Indexer(nn.Module):
         if self.index_topk >= kv_len:
             return None
 
-        k_mat = k.squeeze(1).astype(mx.float32)
-        q_mat = q.astype(mx.float32)
-        dots = mx.einsum("blhd,bsd->blhs", q_mat, k_mat)
-        scores = mx.sum(mx.maximum(dots, 0.0) * weights[..., None], axis=-2)
-
         offset = kv_len - q_len
-        q_pos = mx.arange(offset, kv_len, dtype=mx.int32)[None, :, None]
-        k_pos = mx.arange(kv_len, dtype=mx.int32)[None, None, :]
-        causal_allowed = k_pos <= q_pos
-        scores = mx.where(
-            causal_allowed, scores, mx.array(-float("inf"), dtype=mx.float32)
-        )
-
-        if isinstance(mask, mx.array):
-            if mask.dtype == mx.bool_:
-                scores = mx.where(
-                    mask.squeeze(1), scores, mx.array(-float("inf"), dtype=mx.float32)
-                )
-            else:
-                scores = scores + mask.squeeze(1).astype(mx.float32)
-
-        topk_idx = mx.argpartition(-scores, kth=self.index_topk - 1, axis=-1)[
-            ..., : self.index_topk
-        ]
-        return topk_idx
+        step = max_rows_per_call(kv_len)
+        picks: list[mx.array] = []
+        for lo in range(0, q_len, step):
+            hi = min(q_len, lo + step)
+            mask_chunk = (
+                mask[:, :, lo:hi, :]
+                if isinstance(mask, mx.array) and mask.ndim == 4
+                else None
+            )
+            scores = self._score_chunk(
+                q[:, lo:hi],
+                k,
+                weights[:, lo:hi],
+                offset + lo,
+                mask_chunk,
+            )
+            picks.append(_select_topk(scores, self.index_topk))
+            if hi < q_len:
+                mx.eval(picks[-1])
+        return picks[0] if len(picks) == 1 else mx.concatenate(picks, axis=1)
 
 
 class MistralSparseMQAAttention(nn.Module):
@@ -155,31 +236,40 @@ class MistralSparseMQAAttention(nn.Module):
                 queries, k_sel, v_sel, scale=self.scale, mask=sel_mask
             )
 
-        chunk_size = 256
-        outs = []
+        outs: list[mx.array] = []
         k_flat = keys.squeeze(1)
         v_flat = values.squeeze(1)
-        for start in range(0, q_len, chunk_size):
-            end = min(start + chunk_size, q_len)
-            q_c = queries[:, :, start:end, :]
+        neg_inf = mx.array(-float("inf"), dtype=mx.float32)
+        b_idx = (
+            mx.arange(batch, dtype=mx.int32)[:, None, None] if batch > 1 else None
+        )
+        for start in range(0, q_len, _SPARSE_MQA_MICRO_CHUNK):
+            end = min(start + _SPARSE_MQA_MICRO_CHUNK, q_len)
+            # q_c: [B, lc, H, D] -> [B, lc, 16, 256] (NAX 16x16 aligned)
+            q_c = queries[:, :, start:end, :].transpose(0, 2, 1, 3)
             idx_c = topk_idx[:, start:end, :]
             val_c = valid[:, start:end, :]
-            lc = end - start
-            sel_mask = mx.zeros((batch, lc, kv_len), dtype=mx.bool_)
-            b_idx = mx.arange(batch, dtype=mx.int32)[:, None, None]
-            l_idx = mx.arange(lc, dtype=mx.int32)[None, :, None]
-            sel_mask = sel_mask.at[b_idx, l_idx, idx_c].add(val_c)
-            if isinstance(mask, mx.array) and mask.dtype == mx.bool_:
-                sel_mask = sel_mask & mask[:, 0, start:end, :]
-            out_c = mx.fast.scaled_dot_product_attention(
-                q_c,
-                k_flat[:, None, :, :],
-                v_flat[:, None, :, :],
-                scale=self.scale,
-                mask=sel_mask[:, None, :, :],
+            if b_idx is None:
+                k_sel = k_flat[0][idx_c]
+                v_sel = v_flat[0][idx_c]
+            else:
+                k_sel = k_flat[b_idx, idx_c]
+                v_sel = v_flat[b_idx, idx_c]
+
+            scores = (
+                mx.matmul(q_c, k_sel.swapaxes(-1, -2)).astype(mx.float32) * self.scale
             )
+            if isinstance(mask, mx.array) and mask.ndim == 4:
+                m_sel = mx.take_along_axis(mask[:, 0, start:end, :], idx_c, axis=-1)
+                if mask.dtype == mx.bool_:
+                    val_c = val_c & m_sel
+                else:
+                    scores = scores + m_sel[:, :, None, :].astype(mx.float32)
+            scores = mx.where(val_c[:, :, None, :], scores, neg_inf)
+            probs = mx.softmax(scores, axis=-1).astype(v_sel.dtype)
+            out_c = mx.matmul(probs, v_sel).transpose(0, 2, 1, 3)
             outs.append(out_c)
-        return mx.concatenate(outs, axis=2)
+        return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
 
     def __call__(
         self,

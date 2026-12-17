@@ -9,6 +9,7 @@ from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
 
 from omlx.adapter.output_parser import detect_output_parser
 from omlx.model_discovery import VLM_MODEL_TYPES, VLM_NATIVE_TEXT_MODEL_TYPES
+from omlx.patches.mistral_large5 import sparse_mqa as mistral5_sparse_mqa
 from omlx.patches.mistral_large5.config import (
     ModelConfig,
     TextConfig,
@@ -452,3 +453,102 @@ def test_mtp_compatibility_registration() -> None:
     assert cfg["text_config"]["num_nextn_predict_layers"] == 1
     assert _has_mtp_heads(cfg) is True
     assert _is_mtp_compatible(cfg, "mistral_large5") is True
+
+
+def test_dsa_indexer_nax_dispatch_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    mx.random.seed(21)
+    idx_mod = mistral5_sparse_mqa.MistralLarge5Indexer(
+        hidden_size=128, n_heads=4, head_dim=128, topk=8, norm_eps=1e-6
+    )
+    for sub in (idx_mod.q_input_norm, idx_mod.wq_b, idx_mod.wk, idx_mod.weights_proj, idx_mod.k_norm):
+        for name, val in sub.parameters().items():
+            setattr(sub, name, val.astype(mx.bfloat16))
+
+    x = mx.random.normal((1, 16, 128)).astype(mx.bfloat16)
+    ref_topk = idx_mod(x)
+    assert ref_topk is not None
+
+    calls: list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], int, int, int]] = []
+
+    def fake_nax(q, k, w, before, pool_len, ratio, rounded=False, out_dtype=mx.bfloat16):
+        del rounded
+        calls.append((q.shape, k.shape, w.shape, before, pool_len, ratio))
+        assert q.dtype == mx.bfloat16
+        assert k.dtype == mx.bfloat16
+        assert w.dtype == mx.bfloat16
+        dots = mx.einsum("shd,pd->shp", q.astype(mx.float32), k.astype(mx.float32))
+        scores = mx.sum(mx.maximum(dots, 0.0) * w.astype(mx.float32)[..., None], axis=1)
+        s_idx = mx.arange(q.shape[0], dtype=mx.int32)[:, None] + before
+        p_idx = mx.arange(pool_len, dtype=mx.int32)[None, :]
+        scores = mx.where(p_idx <= s_idx, scores, mx.array(-1e30, dtype=mx.float32))
+        return scores.astype(out_dtype)
+
+    monkeypatch.setattr(mistral5_sparse_mqa, "is_nax_available", lambda: True)
+    monkeypatch.setattr(mistral5_sparse_mqa, "indexer_scores_nax", fake_nax)
+
+    nax_topk = idx_mod(x)
+    assert nax_topk is not None
+    assert calls == [((16, 4, 128), (16, 128), (16, 4), 0, 16, 1)]
+    assert nax_topk.shape == (1, 16, 8)
+    # Last row attends all 16 keys; top-8 index sets should agree.
+    assert set(nax_topk[0, -1].tolist()) == set(ref_topk[0, -1].tolist())
+
+
+def test_sparse_mqa_gathered_matches_dense_masked_sdpa() -> None:
+    mx.random.seed(37)
+    cfg = TextConfig(
+        hidden_size=128,
+        num_attention_heads=16,
+        num_key_value_heads=1,
+        head_dim=64,
+        intermediate_size=256,
+        hybrid_layer_pattern="*",
+        index_topk=16,
+    )
+    attn = mistral5_sparse_mqa.MistralSparseMQAAttention(cfg, has_indexer=False)
+
+    for batch in (1, 2):
+        q_len, kv_len, topk = 20, 40, 16
+        q = mx.random.normal((batch, 16, q_len, 64)).astype(mx.bfloat16)
+        k = mx.random.normal((batch, 1, kv_len, 64)).astype(mx.bfloat16)
+        v = mx.random.normal((batch, 1, kv_len, 64)).astype(mx.bfloat16)
+        q_pos = mx.arange(kv_len - q_len, kv_len, dtype=mx.int32)[None, :, None]
+        rand_scores = mx.random.normal((batch, q_len, kv_len))
+        rand_scores = mx.where(
+            mx.arange(kv_len)[None, None, :] <= q_pos, rand_scores, -1e9
+        )
+        idx = mx.argpartition(-rand_scores, kth=topk - 1, axis=-1)[..., :topk].astype(
+            mx.int32
+        )
+        valid = idx <= q_pos
+
+        got = attn._sparse_mqa(q, k, v, idx, None)
+        sel_mask = mx.zeros((batch, q_len, kv_len), dtype=mx.bool_)
+        b_i = mx.arange(batch, dtype=mx.int32)[:, None, None]
+        l_i = mx.arange(q_len, dtype=mx.int32)[None, :, None]
+        sel_mask = sel_mask.at[b_i, l_i, idx].add(valid)
+        ref = mx.fast.scaled_dot_product_attention(
+            q, k, v, scale=attn.scale, mask=sel_mask[:, None, :, :]
+        )
+        diff = mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item()
+        assert diff < 2e-2
+
+
+def test_gdp_8lane_kernel_parity_production_dims() -> None:
+    mx.random.seed(55)
+    for seq_len in (1, 4, 24):
+        q = mx.random.normal((1, seq_len, 4, 128)).astype(mx.bfloat16)
+        k = mx.random.normal((1, seq_len, 4, 3, 128)).astype(mx.bfloat16)
+        v = mx.random.normal((1, seq_len, 4, 3, 64)).astype(mx.bfloat16)
+        g = mx.exp(-mx.abs(mx.random.normal((1, seq_len, 4))) * 0.1).astype(mx.float32)
+        beta = mx.sigmoid(mx.random.normal((1, seq_len, 4, 3))).astype(mx.float32)
+        s0 = mx.random.normal((1, 4, 64, 128)).astype(mx.float32) * 0.1
+        mask = (
+            mx.array([[i % 3 != 0 for i in range(seq_len)]], dtype=mx.bool_)
+            if seq_len == 4
+            else None
+        )
+        y_got, s_got = gdp_recurrence(q, k, v, g, beta, state=s0, mask=mask)
+        y_ref, s_ref = gdp_recurrence_ref(q, k, v, g, beta, state=s0, mask=mask)
+        assert mx.max(mx.abs(y_got.astype(mx.float32) - y_ref.astype(mx.float32))).item() < 2e-2
+        assert mx.max(mx.abs(s_got - s_ref)).item() < 1e-4
