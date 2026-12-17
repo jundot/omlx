@@ -461,6 +461,7 @@
   "models.oq.precision_oq_help": "標準の MLX モデルです。",
   "models.oq.precision_oqe_help": "標準の MLX モデルで、丸めがより丁寧です。おすすめです。",
   "models.oq.precision_oqh_help": "低ビットで最も高精度です。oMLX でのみ動作します。",
+  "models.oq.precision_oqh_time_warning": "oQh can take hours to days, about 20 hours for Qwen3.8-Flash-Next on an M3 Ultra 512GB. CUDA helpers make it faster.",
   "models.oq.search_helpers": "CUDA ヘルパーで探索",
   "models.oq.search_helpers_help": "oQh のトレリス探索をペアリング済みの NVIDIA ヘルパーと分担します。結果は同じで、早く終わるだけです。",
   "models.oq.search_helpers_gpus": "GPU 数: {count}",

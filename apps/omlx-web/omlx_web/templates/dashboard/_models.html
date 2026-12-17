@@ -1453,6 +1453,7 @@
                                     <p x-show="oqPrecision === 'oq'" x-cloak class="text-xs text-neutral-400 leading-relaxed">{{ t('models.oq.precision_oq_help') }}</p>
                                     <p x-show="oqPrecision === 'oqe'" x-cloak class="text-xs text-neutral-400 leading-relaxed">{{ t('models.oq.precision_oqe_help') }}</p>
                                     <p x-show="oqPrecision === 'oqh'" x-cloak class="text-xs text-neutral-400 leading-relaxed">{{ t('models.oq.precision_oqh_help') }}</p>
+                                    <p x-show="oqPrecision === 'oqh'" x-cloak class="text-xs text-amber-700 leading-relaxed">{{ t('models.oq.precision_oqh_time_warning') }}</p>
                                     <div x-show="oqPrecision !== 'oq'" x-cloak x-transition class="pl-4 border-l border-neutral-200 space-y-3">
                                         <div x-show="oqPrecision === 'oqh' && oqSearchHelpers.length > 0" x-cloak
                                              x-effect="oqSearchHelpersShown() && oqLoadSearchHelpers()">

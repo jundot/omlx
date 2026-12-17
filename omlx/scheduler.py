@@ -456,7 +456,8 @@ def _eval_generation_batch_cache(batch_generator) -> int:
         return 0
     arrays: list[mx.array] = []
     for cache in prompt_cache:
-        state = getattr(cache, "state", None)
+        live_arrays = getattr(cache, "live_arrays", None)
+        state = live_arrays() if live_arrays else getattr(cache, "state", None)
         if state is not None:
             _collect_mx_arrays(state, arrays)
     if arrays:

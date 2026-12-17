@@ -461,6 +461,7 @@
   "models.oq.precision_oq_help": "標準 MLX 模型。",
   "models.oq.precision_oqe_help": "標準 MLX 模型，捨入更精細。建議使用。",
   "models.oq.precision_oqh_help": "低位元時最精確。僅在 oMLX 中執行。",
+  "models.oq.precision_oqh_time_warning": "oQh can take hours to days, about 20 hours for Qwen3.8-Flash-Next on an M3 Ultra 512GB. CUDA helpers make it faster.",
   "models.oq.search_helpers": "在 CUDA 輔助裝置上搜尋",
   "models.oq.search_helpers_help": "與已配對的 NVIDIA 輔助裝置分擔 oQh 的 trellis 搜尋。結果相同，只是更快完成。",
   "models.oq.search_helpers_gpus": "GPU：{count}",
