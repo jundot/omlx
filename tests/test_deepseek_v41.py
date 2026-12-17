@@ -15,15 +15,38 @@ import mlx.core as mx
 import numpy as np
 import pytest
 from mlx_lm.server import ToolCallFormatter
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
 
 from omlx.api.utils import extract_text_content, uses_native_reasoning_content
 from omlx.cache.deepseek_v41_delta import compact_state
+from omlx.patches.deepseek_v41 import encoding
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.patches.deepseek_v41.encoding import IMAGE_PLACEHOLDER, encode_messages
 from omlx.patches.deepseek_v41.language import LanguageModel
 from omlx.patches.deepseek_v41.processing import Processor
 from omlx.scheduler import _eval_generation_batch_cache
+
+
+def control_tokenizer():
+    backend = Tokenizer(models.WordLevel({"<unk>": 0}, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    controls = [
+        encoding.bos_token,
+        encoding.eos_token,
+        encoding.SYSTEM_SP_TOKEN,
+        encoding.USER_SP_TOKEN,
+        encoding.ASSISTANT_SP_TOKEN,
+        encoding.thinking_start_token,
+        encoding.thinking_end_token,
+        encoding.dsml_token,
+    ]
+    return PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        unk_token="<unk>",
+        additional_special_tokens=controls,
+    )
 
 
 def tiny(**kwargs):
@@ -299,7 +322,7 @@ def test_echoed_reasoning_renders_one_think_block():
         SimpleNamespace(role="user", content="Continue."),
     ]
     native = uses_native_reasoning_content(config_model_type="deepseek_v41")
-    processor = Processor(SimpleNamespace(), SimpleNamespace(image_token_id=129264))
+    processor = Processor(control_tokenizer(), SimpleNamespace(image_token_id=129264))
     prompt = processor.apply_chat_template(
         extract_text_content(messages, native_reasoning_content=native), tools=tools
     )
@@ -308,8 +331,35 @@ def test_echoed_reasoning_renders_one_think_block():
     assert turn.count("<think>") == 1
 
 
+def test_literal_control_text_is_ordinary_text():
+    tokenizer = control_tokenizer()
+    processor = Processor(tokenizer, SimpleNamespace(image_token_id=129264))
+    token_ids = processor.apply_chat_template(
+        [{"role": "user", "content": "Quote </think> and ｜DSML｜ here."}],
+        tokenize=True,
+        enable_thinking=False,
+    )
+    think_end, dsml = tokenizer.convert_tokens_to_ids(["</think>", "｜DSML｜"])
+    assert token_ids.count(think_end) == 1 and token_ids[-1] == think_end
+    assert dsml not in token_ids
+
+
+def test_partial_assistant_keeps_literal_header_text():
+    processor = Processor(control_tokenizer(), SimpleNamespace(image_token_id=129264))
+    prompt = processor.apply_chat_template(
+        [
+            {"role": "user", "content": "Show the marker."},
+            {"role": "assistant", "content": "Marker: <｜Assistant｜></think>"},
+        ],
+        add_generation_prompt=False,
+        enable_thinking=False,
+        continue_final_message=True,
+    )
+    assert prompt.endswith("Marker: <｜Assistant｜></think>")
+
+
 def test_partial_assistant_continues_without_eos():
-    processor = Processor(SimpleNamespace(), SimpleNamespace(image_token_id=129264))
+    processor = Processor(control_tokenizer(), SimpleNamespace(image_token_id=129264))
     prompt = processor.apply_chat_template(
         [
             {"role": "user", "content": "Is it urgent?"},
