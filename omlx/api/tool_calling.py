@@ -25,7 +25,7 @@ import re
 import unicodedata
 import uuid
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import regex
 from jsonschema import Draft202012Validator, SchemaError, ValidationError, validate
@@ -887,13 +887,6 @@ _ATTR_PARAM_RE = re.compile(
 )
 
 
-_QWEN_PARSER_MODULES = (
-    "mlx_lm.tool_parsers.qwen3_coder",
-    "mlx_vlm.tools.parsers.qwen3_coder",
-)
-_STRING_PARAMETER_TYPES = frozenset(
-    {"string", "str", "text", "varchar", "char", "enum"}
-)
 _THINK_TAG = r"</?(?:mm:think|think(?::opensource)?)>"
 _XML_CLOSING_TAG_RE = re.compile(r"</[A-Za-z][\w:.-]*>")
 _XML_PARAMETER_TAG_RE = re.compile(
@@ -901,7 +894,7 @@ _XML_PARAMETER_TAG_RE = re.compile(
 )
 _LINE_ENDS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
 _SAME_LINE_BLANK_RE = re.compile(
-    rf"(?:[^\S{_LINE_ENDS}]|</[A-Za-z][\w:.-]*>|{_THINK_TAG})*"
+    rf"(?:[^\S{_LINE_ENDS}]|{_XML_CLOSING_TAG_RE.pattern}|{_THINK_TAG})*"
 )
 _BETWEEN_ELEMENTS_RE = re.compile(rf"(?:\s|{_THINK_TAG})*")
 _BLANK_LETTERS = "\u115f\u1160\u2800\u3164\uffa0\ufffc"
@@ -980,40 +973,32 @@ def _quoted_close_values(body: str) -> tuple[dict[str, str], list[str]]:
 
 def _is_string_parameter(spec: object) -> bool:
     kind = spec.get("type") if isinstance(spec, dict) else None
-    return isinstance(kind, str) and kind.strip().lower() in _STRING_PARAMETER_TYPES
+    return isinstance(kind, str) and kind.strip().lower() in _SCHEMA_STRING_TYPES
 
 
-def _with_quoted_parameter_closes(
-    parse: Callable[[str, Optional[list]], dict],
-    payload: str,
-    tools: Optional[list],
-    native: dict,
-) -> dict:
-    if getattr(parse, "__module__", None) not in _QWEN_PARSER_MODULES:
-        return native
-    props = _tool_param_properties(native["name"], tools)
+def _with_quoted_parameter_closes(payload: str, props: dict, arguments: dict) -> dict:
     opens = len(_XML_PARAMETER_OPEN_RE.findall(payload))
     if not props or payload.lower().count(_XML_PARAMETER_OPEN) != opens:
-        return native
+        return arguments
     body = payload[: payload.rfind(_XML_FUNCTION_CLOSE)]
     values, names = _quoted_close_values(body)
     if len(set(names)) < len(names) or names != _first_close_parameter_names(body):
-        return native
-    arguments = dict(native["arguments"])
+        return arguments
+    grown_arguments = dict(arguments)
     for name, raw in values.items():
         before = arguments.get(name)
         grown = raw.removeprefix("\n").removesuffix("\n")
         if not _is_string_parameter(props.get(name)) or not isinstance(before, str):
-            return native
+            return arguments
         tail = grown[len(before) :].removeprefix("\n")
         if (
             not grown.startswith(before)
             or not tail.startswith(_XML_PARAMETER_CLOSE)
             or not _has_visible_text(tail)
         ):
-            return native
-        arguments[name] = grown
-    return {**native, "arguments": arguments} if values else native
+            return arguments
+        grown_arguments[name] = grown
+    return grown_arguments
 
 
 def _iter_attr_xml_parameters(params_text: str) -> Iterator[Tuple[str, str]]:
@@ -2382,11 +2367,7 @@ def _parse_tool_calls_impl(
             for match in matches:
                 match = repair_parameter_open_tags(match)
                 try:
-                    payload = match.strip()
-                    parsed = tool_parser(payload, tools)
-                    parsed = _with_quoted_parameter_closes(
-                        tool_parser, payload, tools, parsed
-                    )
+                    parsed = tool_parser(match.strip(), tools)
                     # MiniMax M2 parser returns a list when a single
                     # <minimax:tool_call> block contains multiple <invoke>s.
                     items = parsed if isinstance(parsed, list) else [parsed]
@@ -2402,6 +2383,9 @@ def _parse_tool_calls_impl(
                             and isinstance(arguments, dict)
                         ):
                             props = _tool_param_properties(name, tools)
+                            arguments = _with_quoted_parameter_closes(
+                                match, props, arguments
+                            )
                             # Use XML values to avoid decoding parsed strings twice.
                             for key, val in _iter_xml_parameters(match):
                                 spec = props.get(key)
