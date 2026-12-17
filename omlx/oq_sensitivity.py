@@ -248,6 +248,11 @@ _OPS_INSTEAD_OF_KERNELS: tuple[tuple[str, str, Callable], ...] = (
     ),
     ("omlx.patches.hy_v4.layers", "attn_fast", _native_attention_hidden),
     (
+        "omlx.patches.flint_decode",
+        "_fused_rows",
+        lambda m: _while_measuring(lambda x: False, m._fused_rows),
+    ),
+    (
         "omlx.custom_kernels.quant_matmul.fast",
         "has_symbol",
         lambda m: _while_measuring(lambda name: False, m.has_symbol),

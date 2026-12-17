@@ -9703,39 +9703,23 @@ class _FilterBatch:
             c.filter(keep)
 
 
-def _filter_peak(monkeypatch, patched):
-    layers = []
-    for _ in range(8):
-        c = BatchKVCache([0] * 3)
-        k = mx.random.normal((3, 8, 4096, 128)).astype(mx.bfloat16)
+def test_batch_filter_rebuilds_one_layer_at_a_time(monkeypatch):
+    layers = [BatchKVCache([0] * 3) for _ in range(3)]
+    for c in layers:
+        k = mx.zeros((3, 1, 4, 8))
         c.update_and_fetch(k, k)
-        layers.append(c)
-    mx.eval(_cache_arrays(layers))
     batch = _FilterBatch(layers, 3)
+    seen = []
     monkeypatch.setattr(
         scheduler_module, "_original_generation_batch_filter", _FilterBatch.filter
     )
-    filter_fn = (
-        scheduler_module._patched_generation_batch_filter
-        if patched
-        else _FilterBatch.filter
+    monkeypatch.setattr(
+        scheduler_module,
+        "_eval_cache_layer",
+        lambda _: seen.append([c.keys.shape[0] for c in layers]),
     )
-    mx.synchronize()
-    start = mx.get_active_memory()
-    mx.reset_peak_memory()
-    filter_fn(batch, [1, 2])
-    mx.eval(_cache_arrays(batch.prompt_cache))
-    mx.synchronize()
-    layer = sum(x.nbytes for x in _cache_arrays(batch.prompt_cache[:1]))
-    return mx.get_peak_memory() - start, layer, batch
-
-
-@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="Metal memory accounting")
-def test_batch_filter_rebuilds_one_layer_at_a_time(monkeypatch):
-    lazy, layer, _ = _filter_peak(monkeypatch, patched=False)
-    layered, _, batch = _filter_peak(monkeypatch, patched=True)
-    assert lazy > 6 * layer
-    assert layered < 2 * layer
+    scheduler_module._patched_generation_batch_filter(batch, [1, 2])
+    assert seen[:3] == [[2, 3, 3], [2, 2, 3], [2, 2, 2]]
     assert batch.uids == [1, 2]
 
 

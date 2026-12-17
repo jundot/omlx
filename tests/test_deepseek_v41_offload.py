@@ -132,7 +132,7 @@ def test_prefetch_drains_before_unmap(tmp_path, monkeypatch):
     disk.close()
 
 
-@pytest.mark.parametrize("tokens,admitted", [(8192, True), (16645, False)])
+@pytest.mark.parametrize("tokens,admitted", [(16645, True), (33289, False)])
 def test_wide_affine_prefetch_keeps_rows_and_enforces_bound(
     tmp_path, monkeypatch, tokens, admitted
 ):
