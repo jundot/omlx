@@ -2,6 +2,7 @@
 """Unit tests for Mistral Large 5 (NemoChonk) architecture and oMLX integration."""
 
 import tempfile
+from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -16,6 +17,7 @@ from omlx.api.utils import (
     chat_template_preserves_mid_system,
     uses_native_reasoning_content,
 )
+from omlx.engine.vlm import TOKENIZER_CHAT_TEMPLATE_MODEL_TYPES, VLMBatchedEngine
 from omlx.model_discovery import VLM_MODEL_TYPES, VLM_NATIVE_TEXT_MODEL_TYPES
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.mistral_large5 import sparse_mqa as mistral5_sparse_mqa
@@ -692,3 +694,86 @@ def test_scheduler_hot_cache_only_prefix_hit_mistral_large5() -> None:
         while not r2.is_finished():
             sched.step()
         assert r2.cached_tokens == 2099
+
+
+def test_vlm_prompt_formatting_preserves_text_prefix_for_image_turns() -> None:
+    assert "mistral_large5" in TOKENIZER_CHAT_TEMPLATE_MODEL_TYPES
+    tpl = Template(_CHAT_TEMPLATE)
+
+    class _TemplateTok:
+        chat_template = _CHAT_TEMPLATE
+        bos_token = "<s>"
+        eos_token = "</s>"
+
+        def apply_chat_template(
+            self,
+            messages,
+            *,
+            tools=None,
+            tokenize=False,
+            add_generation_prompt=False,
+            continue_final_message=False,
+            **kwargs,
+        ):
+            del tokenize, add_generation_prompt
+            return tpl.render(
+                messages=messages,
+                tools=tools,
+                bos_token=self.bos_token,
+                eos_token=self.eos_token,
+                continue_final_message=continue_final_message,
+                **kwargs,
+            )
+
+    tok = _TemplateTok()
+    eng = VLMBatchedEngine.__new__(VLMBatchedEngine)
+    eng._tokenizer = tok
+    eng._processor = SimpleNamespace(tokenizer=tok)
+    eng._vlm_model = SimpleNamespace(config=_tiny_config(with_vision=True))
+    eng._model_type = "mistral_large5"
+    eng._enable_thinking = None
+
+    tools = [{"type": "function", "function": {"name": "Read", "parameters": {}}}]
+    t1 = [
+        {"role": "system", "content": "You are Claude Code."},
+        {"role": "user", "content": "Read diagram.png"},
+        {
+            "role": "assistant",
+            "reasoning_content": "reading file",
+            "content": "",
+            "tool_calls": [{"function": {"name": "Read", "arguments": {"path": "a.png"}}}],
+        },
+        {"role": "tool", "content": "Image loaded"},
+    ]
+    t2 = t1 + [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,xxx"}},
+                {"type": "text", "text": "What is in this diagram?"},
+            ],
+        }
+    ]
+
+    p_text = eng._apply_chat_template(t1, tools=tools, add_generation_prompt=True)
+    p_vlm, img_ranges, fmt_msgs, tpl_target = eng._render_vlm_prompt(
+        t2,
+        model_type="mistral_large5",
+        num_images=1,
+        num_audios=0,
+        num_videos=0,
+        chat_template_kwargs=None,
+        tools=tools,
+        is_partial=False,
+    )
+    assert tpl_target is tok
+    assert img_ranges == [(4, 1)]
+    assert p_vlm.startswith(p_text)
+    assert "[IMG]What is in this diagram?" in p_vlm
+    p_prefix = tpl_target.apply_chat_template(
+        fmt_msgs[: img_ranges[0][0]],
+        tools=tools,
+        tokenize=False,
+        add_generation_prompt=False,
+    )
+    assert p_prefix == p_text

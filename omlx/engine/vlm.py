@@ -200,7 +200,12 @@ MINIMAX_M3_VL_MODEL_TYPE = "minimax_m3_vl"
 MINIMAX_M3_MODEL_TYPES = {"minimax_m3", MINIMAX_M3_VL_MODEL_TYPE}
 # mlx-vlm's Gemma4Processor.apply_chat_template renders the messages again. It
 # moves audio markers to the last user turn and prints list system content.
-TOKENIZER_CHAT_TEMPLATE_MODEL_TYPES = {"gemma4", "gemma4_unified", "diffusion_gemma"}
+TOKENIZER_CHAT_TEMPLATE_MODEL_TYPES = {
+    "gemma4",
+    "gemma4_unified",
+    "diffusion_gemma",
+    "mistral_large5",
+}
 
 DIFFUSION_PREFILL_STEP_SIZE = 2048
 
@@ -3752,6 +3757,44 @@ class VLMBatchedEngine(BaseEngine):
                 formatted_messages.append(
                     {"role": role, "content": "".join(mimo_content)}
                 )
+            elif model_type == "mistral_large5":
+                # mlx-vlm's get_message_json does not support mistral_large5,
+                # even for text-only history. Format every turn here so earlier
+                # text turns stay bit-identical to the text-only path and
+                # image-bearing turns keep {"type": "image"} in place for [IMG].
+                if msg_num_images == 0:
+                    formatted_messages.append(msg)
+                else:
+                    ml5_content: list[dict[str, Any]] = []
+                    inserted_images = 0
+                    if isinstance(raw_content, list):
+                        for item in raw_content:
+                            if isinstance(item, dict):
+                                item_type = item.get("type", "")
+                                item_text = item.get("text", "")
+                            else:
+                                item_type = getattr(item, "type", "")
+                                item_text = getattr(item, "text", "")
+                            if item_type in image_part_types:
+                                if inserted_images < msg_num_images:
+                                    ml5_content.append({"type": "image"})
+                                    inserted_images += 1
+                            elif item_type == "text":
+                                ml5_content.append({"type": "text", "text": item_text})
+                            elif isinstance(item, str):
+                                ml5_content.append({"type": "text", "text": item})
+                    missing_images = [
+                        {"type": "image"}
+                        for _ in range(msg_num_images - inserted_images)
+                    ]
+                    if missing_images:
+                        ml5_content[:0] = missing_images
+                    if (
+                        not any(part.get("type") == "text" for part in ml5_content)
+                        and content
+                    ):
+                        ml5_content.append({"type": "text", "text": content})
+                    formatted_messages.append({"role": role, "content": ml5_content})
             elif msg_num_videos > 0:
                 # Qwen3-VL chat templates render {"type": "video"} as the
                 # vision_start/video_pad/vision_end block the processor expands

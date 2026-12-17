@@ -76,4 +76,5 @@ def load_processor(path: Path, *, trust_remote_code: bool = False) -> Any:
         image_break_token=str(proc_cfg.get("image_break_token", "[IMG_BREAK]")),
         image_end_token=str(proc_cfg.get("image_end_token", "[IMG_END]")),
     )
+    processor.chat_template = tokenizer.chat_template
     return processor
