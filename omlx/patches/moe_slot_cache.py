@@ -56,6 +56,8 @@ class SlotCache:
         self.hits = self.misses = 0
         self.fetched_bytes = 0
         self.warm = False
+        # Experts whose reads a prefill started early: expert -> pending entries.
+        self._ahead: dict[int, list] = {}
         self._writes = [(proj, field, proj) for proj in projs for field in fields[proj]]
         self.expert_bytes = sum(
             view.plan(src, field, 0).nbytes for _, field, src in self._writes
@@ -69,6 +71,45 @@ class SlotCache:
     def route(self, idx):
         self.ensure(idx)
         return self.map[idx]
+
+    def _plans(self, e):
+        return [
+            (write, self.view.plan(write[2], write[1], e)) for write in self._writes
+        ]
+
+    def read_ahead(self, ids) -> int:
+        """Start reads a later ``ensure_ids`` would otherwise wait for.
+
+        The window is the ``INFLIGHT_BYTES`` bound ``ensure_ids`` enforces, and
+        carried entries count against it when that call consumes them.
+        """
+        store, pool, batch = self.view.reader()
+        if pool is None:
+            return 0
+        window = max(1, min(batch, INFLIGHT_BYTES // max(1, self.expert_bytes)))
+        room = window - len(self._ahead)
+        started = 0
+        for e in dict.fromkeys(int(v) for v in ids):
+            if started >= room:
+                break
+            if e in self.slot_of or e in self._ahead:
+                continue
+            self._ahead[e] = [
+                (write, plan, pool.submit(store.read, plan))
+                for write, plan in self._plans(e)
+            ]
+            started += 1
+        return started
+
+    def release_read_ahead(self) -> int:
+        """Drop every read-ahead entry a call did not consume."""
+        ahead, self._ahead = self._ahead, {}
+        futures = [f for group in ahead.values() for _, _, f in group]
+        for future in futures:
+            future.cancel()
+        if futures:
+            wait(futures)
+        return len(ahead)
 
     def ensure_ids(self, ids) -> None:
         """Load missing experts through the shared reader and protect current hits."""
@@ -90,11 +131,6 @@ class SlotCache:
             window = max(1, min(batch, INFLIGHT_BYTES // max(1, self.expert_bytes)))
         submitted = 0
 
-        def plans(e):
-            return [
-                (write, self.view.plan(write[2], write[1], e)) for write in self._writes
-            ]
-
         def submit(limit):
             nonlocal submitted
             if pool is None:
@@ -102,9 +138,13 @@ class SlotCache:
             while submitted < min(limit, len(misses)):
                 e = misses[submitted]
                 submitted += 1
+                carried = self._ahead.pop(e, None)
+                if carried is not None:
+                    pending[e] = carried
+                    continue
                 pending[e] = [
                     (write, plan, pool.submit(store.read, plan))
-                    for write, plan in plans(e)
+                    for write, plan in self._plans(e)
                 ]
 
         try:
@@ -114,7 +154,10 @@ class SlotCache:
                 if e in pending:
                     raws = [(write, plan, f.result()) for write, plan, f in pending[e]]
                 else:
-                    raws = [(write, plan, store.read(plan)) for write, plan in plans(e)]
+                    raws = [
+                        (write, plan, store.read(plan))
+                        for write, plan in self._plans(e)
+                    ]
                 if self.free:
                     slot = self.free.pop()
                 else:

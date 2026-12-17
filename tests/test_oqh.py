@@ -20,7 +20,13 @@ from mlx_vlm.utils import load_model as load_vlm_model  # noqa: E402
 
 from omlx import oq  # noqa: E402
 from omlx.custom_kernels.oqh import fast  # noqa: E402
-from omlx.custom_kernels.trellis import codes, encode, gemm, gemv  # noqa: E402
+from omlx.custom_kernels.trellis import (  # noqa: E402
+    codes,
+    encode,
+    gemm,
+    gemv,
+    moe as moe_kernels,
+)
 from omlx.lora_adapters import LoRALinear, apply_adapter  # noqa: E402
 from omlx.oqh import format as fmt  # noqa: E402
 from omlx.oqh import quantize, targets, writer  # noqa: E402
@@ -49,6 +55,7 @@ from omlx.patches.mlx_vlm_glm5_next_compat import (  # noqa: E402
     decode_kernels as glm_kernels,
 )
 from omlx.patches.moe_expert_offload import (  # noqa: E402
+    CheckpointExpertStore,
     apply_moe_expert_offload,
     estimate_offload_admission_bytes,
     moe_offload_stats,
@@ -1684,6 +1691,106 @@ def test_trellis_expert_offload(tmp_path, mixed):
     mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
     assert not moe_offload_compatibility(tmp_path)[0]
     assert estimate_offload_admission_bytes(tmp_path, full, 0.125) == full
+
+
+def _offloaded_trellis_moe(tmp_path, seed=31):
+    ref, _, hidden = _routed_trellis_moe(np.random.default_rng(seed))
+    model = nn.Module()
+    model.model = nn.Module()
+    model.model.layers = [nn.Module()]
+    moe = _routed_trellis_moe(np.random.default_rng(seed))[0]
+    model.model.layers[0].mlp = moe
+    base = "model.layers.0.mlp.switch_mlp"
+    weights = {f"{base}.{k}": v for k, v in tree_flatten(moe.switch_mlp.parameters())}
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    config = {
+        "model_type": "qwen4_moe",
+        "num_experts": 128,
+        "num_experts_per_tok": 8,
+        "num_hidden_layers": 1,
+        "quantization": {"bits": 8, "group_size": 64, "mode": "affine"},
+        "hidden_size": hidden,
+        "moe_intermediate_size": 128,
+        fmt.CONFIG_KEY: {
+            "version": 2,
+            "tensors": {f"{base}.{p}": {"code": "t3"} for p in moe.switch_mlp},
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    install(model)
+    assert apply_moe_expert_offload(model, tmp_path, 0.125) == 1
+    return moe, ref, hidden
+
+
+def test_trellis_paged_prefill_reads_the_next_group_ahead(tmp_path, monkeypatch):
+    """Each group's next reads start before the group's compute; the outputs
+    match the resident block bit for bit and nothing stays read ahead."""
+    moe, ref, hidden = _offloaded_trellis_moe(tmp_path)
+    cache = moe.switch_mlp.cache
+    assert cache.capacity == 16
+    events = []
+    route, ahead = cache.route, cache.read_ahead
+    contrib = moe_kernels.MoEBlock._prefill_contributions
+
+    def record_route(idx):
+        events.append(("route", idx.size))
+        return route(idx)
+
+    def record_ahead(ids):
+        events.append(("ahead", len(set(ids))))
+        return ahead(ids)
+
+    def record_contrib(self, x, inds, scores):
+        events.append(("contrib", 0))
+        return contrib(self, x, inds, scores)
+
+    mx.random.seed(23)
+    x = mx.random.normal((65, hidden)).astype(mx.bfloat16)
+    ids = (mx.arange(65 * 8, dtype=mx.uint32).reshape(65, 8) * 7) % 128
+    scores = mx.full(ids.shape, 0.125, mx.bfloat16)
+    with monkeypatch.context() as patch:
+        patch.setattr(cache, "route", record_route)
+        patch.setattr(cache, "read_ahead", record_ahead)
+        patch.setattr(moe_kernels.MoEBlock, "_prefill_contributions", record_contrib)
+        got = moe.kernels()(x, ids, scores)
+        mx.eval(got)
+    assert mx.array_equal(got, ref.kernels()(x, ids, scores)).item()
+    # Eight groups of sixteen experts: group k+1's reads start before group k
+    # computes, and nothing read ahead outlives the call.
+    assert [event[0] for event in events] == ["route", "ahead", "contrib"] * 7 + [
+        "route",
+        "contrib",
+        "contrib",
+    ]
+    assert [event[1] for event in events if event[0] == "ahead"] == [16] * 7
+    assert cache.release_read_ahead() == 0
+
+
+def test_slot_cache_read_ahead_is_consumed_by_ensure_ids(tmp_path, monkeypatch):
+    moe, _, _ = _offloaded_trellis_moe(tmp_path, seed=37)
+    cache = moe.switch_mlp.cache
+    reads = []
+    read = CheckpointExpertStore.read
+
+    def record(plan):
+        reads.append(plan)
+        return read(plan)
+
+    monkeypatch.setattr(CheckpointExpertStore, "read", staticmethod(record))
+    assert cache.read_ahead([0, 1, 2]) == 3
+    assert cache.misses == 0 and cache.fetched_bytes == 0
+    cache.ensure_ids([0, 1, 2])
+    assert cache.misses == 3
+    assert cache.fetched_bytes == 3 * cache.expert_bytes
+    assert len(reads) == 3 * len(cache._writes)  # consumed, not read again
+    assert cache.release_read_ahead() == 0
+    assert cache.read_ahead([4, 5]) == 2
+    cache.ensure_ids([4])
+    assert cache.misses == 4 and 5 not in cache.slot_of
+    assert cache.release_read_ahead() == 1
+    assert cache.release_read_ahead() == 0
+    cache.ensure_ids([5])
+    assert cache.misses == 5 and 5 in cache.slot_of
 
 
 def test_trellis_moe_verify_rows_route_like_decode_rows():
