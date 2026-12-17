@@ -7891,10 +7891,7 @@
         const stream = this.currentStream();
         if (!stream?.isStreaming) return;
         if (stream._domUpdateRaf) cancelAnimationFrame(stream._domUpdateRaf);
-        stream._domUpdateRaf = requestAnimationFrame(() => {
-            stream._domUpdateRaf = null;
-            this._updateStreamingDOMImpl();
-        });
+        stream._domUpdateRaf = requestAnimationFrame(() => this._updateStreamingDOMImpl());
     },
 
     _updateStreamingDOMImpl() {
