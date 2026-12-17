@@ -2440,6 +2440,7 @@ class BlockAwarePrefixCache(CacheManager):
             if not data or not meta:
                 return False
             types = meta.get("layer_cache_types") or []
+            token_count = int(meta.get("token_count") or self.block_size)
             new_data: list[Any] = []
             replaced_indices: list[int] = []
             for i, layer in enumerate(data):
@@ -2490,6 +2491,21 @@ class BlockAwarePrefixCache(CacheManager):
                     if subs is None:
                         return True
                     new_data.append(("__cache_list__", subs))
+                elif type_name == "DeepseekV41Cache":
+                    state = compact_v41_state(
+                        snap_state,
+                        snap_layer.get("meta_state", ()),
+                        boundary_tc - token_count,
+                        boundary_tc,
+                    )
+                    marker_class = V41_DELTA_CLASS if is_v41_delta(state) else type_name
+                    new_data.append(
+                        (
+                            "__nstate__",
+                            marker_class,
+                            [self._clone_tensor(elem) for elem in state],
+                        )
+                    )
                 else:
                     # Other non-sliceable layouts (ArraysCache family) keep
                     # today's behavior; never persist a partially-filled
@@ -2512,7 +2528,7 @@ class BlockAwarePrefixCache(CacheManager):
             saved = self.paged_ssd_cache.save_block(
                 block_hash=block_hash,
                 cache_data=new_data,
-                token_count=int(meta.get("token_count") or self.block_size),
+                token_count=token_count,
                 model_name=meta.get("model_name", self.paged_cache.model_name),
                 layer_cache_types=types or None,
                 layer_meta_states=new_meta,
