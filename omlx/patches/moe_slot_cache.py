@@ -56,7 +56,6 @@ class SlotCache:
         self.hits = self.misses = 0
         self.fetched_bytes = 0
         self.warm = False
-        # Experts whose reads a prefill started early: expert -> pending entries.
         self._ahead: dict[int, list] = {}
         self._writes = [(proj, field, proj) for proj in projs for field in fields[proj]]
         self.expert_bytes = sum(
@@ -101,15 +100,13 @@ class SlotCache:
             started += 1
         return started
 
-    def release_read_ahead(self) -> int:
+    def release_read_ahead(self) -> None:
         """Drop every read-ahead entry a call did not consume."""
         ahead, self._ahead = self._ahead, {}
         futures = [f for group in ahead.values() for _, _, f in group]
         for future in futures:
             future.cancel()
-        if futures:
-            wait(futures)
-        return len(ahead)
+        wait(futures)
 
     def ensure_ids(self, ids) -> None:
         """Load missing experts through the shared reader and protect current hits."""
@@ -138,11 +135,7 @@ class SlotCache:
             while submitted < min(limit, len(misses)):
                 e = misses[submitted]
                 submitted += 1
-                carried = self._ahead.pop(e, None)
-                if carried is not None:
-                    pending[e] = carried
-                    continue
-                pending[e] = [
+                pending[e] = self._ahead.pop(e, None) or [
                     (write, plan, pool.submit(store.read, plan))
                     for write, plan in self._plans(e)
                 ]

@@ -883,8 +883,7 @@ class _ExpertSlots:
                     fields = self._views[proj]
                     slabs, futures = carried.get(proj, (None, None))
                     if slabs is not None:
-                        # A prefill read-ahead already holds these bytes; the
-                        # copy waits until this call's misses submit their reads.
+                        # A prefill read-ahead already holds these bytes.
                         for slab, future in zip(slabs, futures):
                             view = fields[slab.key.rsplit(".", 1)[1]][2][slot]
                             reads[expert].append((slab, _Copy(future, view)))
@@ -927,7 +926,6 @@ def _data_ptr(array):
     return np.frombuffer(memoryview(array), dtype=np.uint8).ctypes.data
 
 
-# A read-ahead's bytes copied into ``view`` when the caller waits for them.
 class _Copy:
     def __init__(self, future, view):
         self._future, self._view = future, view
@@ -935,7 +933,6 @@ class _Copy:
     def result(self):
         data = np.frombuffer(self._future.result(), dtype=np.uint8)
         np.copyto(self._view.reshape(-1).view(np.uint8), data)
-        return len(data)
 
     def cancel(self):
         return self._future.cancel()
