@@ -13,7 +13,12 @@ from pathlib import Path
 import pytest
 
 APP = Path(__file__).resolve().parents[2]
-CASES = ("restart_after_stale_status", "probe_after_exit", "live_status_fallback")
+CASES = (
+    "restart_after_stale_status",
+    "manual_start_during_backoff",
+    "probe_after_exit",
+    "live_status_fallback",
+)
 
 
 @pytest.fixture(scope="module")
