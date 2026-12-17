@@ -61,6 +61,7 @@ from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from .config import ModelConfig, TextConfig
 from .qsa_batch_rows import batched_rows_attention
 from .qsa_fast import (
+    _gather_dequant_q8_kv_rows,
     _portable_indexer_head_scores,
     batched_causal_block_selection,
     batched_indexer_scores_exact,
@@ -3136,21 +3137,36 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         # Row-relative tokens -> columns of the left-padded bank.
         tokens = tokens + mx.array(paddings, dtype=mx.int32)[:, None, None]
         selected = tokens.shape[-1]
-        gather = tokens.reshape(batch, 1, length * selected, 1)
         if isinstance(cache, BatchQSAQuantizedKVCache):
-            selected_keys = mx.dequantize(
-                *(mx.take_along_axis(p, gather, axis=2) for p in keys),
-                group_size=cache.group_size,
-                bits=cache.bits,
-                dtype=queries.dtype,
-            )
-            selected_values = mx.dequantize(
-                *(mx.take_along_axis(p, gather, axis=2) for p in values),
-                group_size=cache.group_size,
-                bits=cache.bits,
-                dtype=queries.dtype,
-            )
+            if (
+                cache.bits == 8
+                and cache.group_size == 64
+                and keys[0].shape[-1] == 64
+                and queries.dtype in (mx.bfloat16, mx.float16)
+            ):
+                flat_tokens = tokens.reshape(batch, length * selected)
+                selected_keys = _gather_dequant_q8_kv_rows(
+                    keys, flat_tokens, out_dtype=queries.dtype
+                )
+                selected_values = _gather_dequant_q8_kv_rows(
+                    values, flat_tokens, out_dtype=queries.dtype
+                )
+            else:
+                gather = tokens.reshape(batch, 1, length * selected, 1)
+                selected_keys = mx.dequantize(
+                    *(mx.take_along_axis(p, gather, axis=2) for p in keys),
+                    group_size=cache.group_size,
+                    bits=cache.bits,
+                    dtype=queries.dtype,
+                )
+                selected_values = mx.dequantize(
+                    *(mx.take_along_axis(p, gather, axis=2) for p in values),
+                    group_size=cache.group_size,
+                    bits=cache.bits,
+                    dtype=queries.dtype,
+                )
         else:
+            gather = tokens.reshape(batch, 1, length * selected, 1)
             selected_keys = mx.take_along_axis(keys, gather, axis=2)
             selected_values = mx.take_along_axis(values, gather, axis=2)
         kv_heads, head_dim = selected_keys.shape[1], selected_keys.shape[-1]

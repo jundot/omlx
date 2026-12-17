@@ -2546,3 +2546,50 @@ def test_qwen4_mrope_prefill_uses_gathered_path_and_matches_reference(bits):
     diff = (actual - reference).astype(mx.float32)
     rel_err = mx.linalg.norm(diff) / mx.linalg.norm(reference.astype(mx.float32))
     assert rel_err.item() < 1e-2
+
+
+def test_gather_dequant_q8_kv_rows_bit_exact_strided(monkeypatch):
+    mx.random.seed(11)
+    for batch, indices in (
+        (1, mx.array([[0, 7, 15, 255, 511, 3]], dtype=mx.int32)),
+        (2, mx.array([[0, 9, 128, 510], [5, 19, 300, 511]], dtype=mx.int32)),
+        (1, mx.array([[[0, 2, 17, 500], [1, 3, 250, 511]]], dtype=mx.int32)),
+    ):
+        raw = mx.random.normal((batch, 2, 768, 256)).astype(mx.bfloat16)
+        w, s, b = mx.quantize(raw, group_size=64, bits=8, mode="affine")
+        strided_kv = (w[..., :512, :], s[..., :512, :], b[..., :512, :])
+        actual = qsa_fast._gather_dequant_q8_kv_rows(
+            strided_kv, indices, out_dtype=mx.bfloat16
+        )
+        expected = qsa_fast._portable_gather_dequant_q8_kv_rows(
+            strided_kv, indices, out_dtype=mx.bfloat16
+        )
+        mx.eval(actual, expected)
+        assert mx.array_equal(actual, expected).item()
+
+    raw_q8 = mx.random.normal((1, 2, 64, 256)).astype(mx.bfloat16)
+    kv_q8 = mx.quantize(raw_q8, group_size=64, bits=8, mode="affine")
+    kv_q4 = mx.quantize(raw_q8, group_size=64, bits=4, mode="affine")
+    idx = mx.array([[0, 5, 19, 63]], dtype=mx.int32)
+
+    q8_calls = 0
+    orig_gather = qsa_fast._gather_dequant_q8_kv_rows
+
+    def _spy(kv, indices, out_dtype=mx.bfloat16):
+        nonlocal q8_calls
+        q8_calls += 1
+        return orig_gather(kv, indices, out_dtype=out_dtype)
+
+    monkeypatch.setattr(qsa_fast, "_gather_dequant_q8_kv_rows", _spy)
+    out_q8 = qsa_fast._gather_qsa_kv(kv_q8, idx, True, 64, 8, mx.bfloat16)
+    out_q4 = qsa_fast._gather_qsa_kv(kv_q4, idx, True, 64, 4, mx.bfloat16)
+    ref_q4 = mx.dequantize(
+        *(qsa_fast._gather_kv_rows(p, idx) for p in kv_q4),
+        group_size=64,
+        bits=4,
+        dtype=mx.bfloat16,
+    )
+    mx.eval(out_q8, out_q4, ref_q4)
+    assert q8_calls == 1
+    assert mx.array_equal(out_q4, ref_q4).item()
+
