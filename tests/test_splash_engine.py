@@ -1138,6 +1138,78 @@ class TestStaging:
         for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
             assert (staged / name).resolve() == compat / name
 
+    @staticmethod
+    def _qwen4_without_tokenizer(path, tiktoken=b"vocab"):
+        text = {
+            **splash_mod.SPLASH_FAMILIES["Qwen4-35B-A3B"],
+            "model_type": "qwen4_moe_text",
+        }
+        model = _write_model(path, text)
+        (model / "tokenizer.json").unlink()
+        (model / "tiktoken.model").write_bytes(tiktoken)
+        return model
+
+    @staticmethod
+    def _write_compat_release(root, tiktoken=b"vocab"):
+        compat = root / "tokenizer-compat"
+        compat.mkdir(parents=True)
+        (root / "tiktoken.model").write_bytes(tiktoken)
+        (compat / "tokenizer.json").write_text("{}")
+        (compat / "tokenizer_config.json").write_text("{}")
+        (compat / "chat_template.jinja").write_text("{{ messages }}")
+        return compat
+
+    def test_qwen4_takes_tokenizer_from_sibling_with_same_tiktoken(
+        self, tmp_path, launchers
+    ):
+        model = self._qwen4_without_tokenizer(tmp_path / "models" / "oqh")
+        compat = self._write_compat_release(tmp_path / "models" / "official")
+        launchers("splash", version="1.7.6")
+
+        checked = splash_mod._check_model(model, None)
+        assert isinstance(checked, tuple) and checked[1] == "Qwen4-35B-A3B"
+        staged = stage_model(model, "omlx/qwen4", tmp_path / "hub")
+        for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+            assert (staged / name).resolve() == (compat / name).resolve()
+
+    def test_qwen4_takes_tokenizer_from_hf_cache_snapshot(
+        self, tmp_path, launchers, monkeypatch
+    ):
+        hub = tmp_path / "hf-hub"
+        snapshot = hub / "models--Qwen--Qwen4-35B-A3B" / "snapshots" / "abc123"
+        compat = self._write_compat_release(snapshot)
+        monkeypatch.setattr("huggingface_hub.constants.HF_HUB_CACHE", str(hub))
+        model = self._qwen4_without_tokenizer(tmp_path / "models" / "oqh")
+        launchers("splash", version="1.7.6")
+
+        checked = splash_mod._check_model(model, None)
+        assert isinstance(checked, tuple) and checked[1] == "Qwen4-35B-A3B"
+        staged = stage_model(model, "omlx/qwen4", tmp_path / "hub-out")
+        assert (staged / "tokenizer.json").resolve() == (
+            compat / "tokenizer.json"
+        ).resolve()
+
+    def test_qwen4_rejects_compat_with_different_tiktoken(self, tmp_path, launchers):
+        model = self._qwen4_without_tokenizer(tmp_path / "models" / "oqh")
+        self._write_compat_release(tmp_path / "models" / "other", tiktoken=b"other")
+        launchers("splash", version="1.7.6")
+
+        reason = splash_mod._check_model(model, None)
+        assert isinstance(reason, str)
+        assert "tokenizer.json" in reason and "Qwen/Qwen4-35B-A3B" in reason
+        staged = stage_model(model, "omlx/qwen4", tmp_path / "hub")
+        assert not (staged / "tokenizer.json").exists()
+
+    def test_other_family_ignores_qwen4_sibling_tokenizer(self, tmp_path, launchers):
+        model = _write_model(tmp_path / "models" / "qwen38")
+        (model / "tokenizer.json").unlink()
+        (model / "tiktoken.model").write_bytes(b"vocab")
+        self._write_compat_release(tmp_path / "models" / "official")
+        launchers("splash")
+
+        reason = splash_mod._check_model(model, None)
+        assert reason == "Splash needs tokenizer.json in the model folder"
+
     def test_changed_files_get_a_new_snapshot(self, tmp_path):
         model = _write_model(tmp_path / "m")
         first = stage_model(model, "omlx/m", tmp_path / "hub")
