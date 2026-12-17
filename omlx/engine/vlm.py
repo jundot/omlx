@@ -4579,7 +4579,11 @@ class VLMBatchedEngine(BaseEngine):
             if fast is not None:
                 fast_cached_features = fast.pop("cached_image_features", None)
                 inputs = fast
-        if inputs is None and isinstance(prompt, TokenizedPrompt):
+        if (
+            inputs is None
+            and isinstance(prompt, TokenizedPrompt)
+            and not ((num_images or num_audios) and model_type == "deepseek_v41")
+        ):
             inputs = {"input_ids": mx.array([prompt.token_ids])}
             if num_images or num_videos:
                 config = self._vlm_model.config
@@ -6558,12 +6562,15 @@ class VLMBatchedEngine(BaseEngine):
                 chat_template_kwargs=chat_template_kwargs,
                 is_partial=is_partial,
             )
-        token_ids = encode_prompt(
-            self._tokenizer,
-            getattr(self, "_prefix_tokens", None),
-            prompt,
-            add_special_tokens=not for_generation,
-        )
+        if isinstance(prompt, TokenizedPrompt):
+            token_ids = list(prompt.token_ids)
+        else:
+            token_ids = encode_prompt(
+                self._tokenizer,
+                getattr(self, "_prefix_tokens", None),
+                prompt,
+                add_special_tokens=not for_generation,
+            )
         if guard is not None:
             token_ids = guard.restore_ids(token_ids)
             prompt = guard.restore_prompt(prompt)
