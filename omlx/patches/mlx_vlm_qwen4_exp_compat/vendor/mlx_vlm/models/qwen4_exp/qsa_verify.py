@@ -10,7 +10,7 @@ import mlx.core as mx
 from . import qsa_fast, qsa_nax
 
 _MAX_SCORE_BYTES = 128 * 1024**2
-_MAX_BLOCKS = 1 << 18  # Qwen4's 1M-token context, compressed four to one.
+_MAX_BLOCKS = 1 << 18
 
 
 _INDEX = r"""
