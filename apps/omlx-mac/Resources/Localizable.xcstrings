@@ -16704,6 +16704,42 @@
         }
       }
     },
+    "integrations.tool.omp" : {
+      "comment" : "Display name for the Oh My Pi integration",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Oh My Pi"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Oh My Pi"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Oh My Pi"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Oh My Pi"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Oh My Pi"
+          }
+        }
+      }
+    },
     "integrations.tool.pi" : {
       "comment" : "Display name for the Pi integration",
       "extractionState" : "manual",

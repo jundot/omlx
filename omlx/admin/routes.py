@@ -931,6 +931,7 @@ class GlobalSettingsRequest(BaseModel):
     integrations_openclaw_model: str | None = None
     integrations_hermes_model: str | None = None
     integrations_pi_model: str | None = None
+    integrations_omp_model: str | None = None
     integrations_vibe_model: str | None = None
     integrations_dsh_model: str | None = None
     integrations_openclaw_tools_profile: (
@@ -5363,6 +5364,7 @@ def _global_settings_response(global_settings):
             "openclaw_model": global_settings.integrations.openclaw_model,
             "hermes_model": global_settings.integrations.hermes_model,
             "pi_model": global_settings.integrations.pi_model,
+            "omp_model": global_settings.integrations.omp_model,
             "vibe_model": global_settings.integrations.vibe_model,
             "copilot_model": global_settings.integrations.copilot_model,
             "dsh_model": global_settings.integrations.dsh_model,
@@ -6310,6 +6312,9 @@ async def update_global_settings(
     if "integrations_pi_model" in request.model_fields_set:
         global_settings.integrations.pi_model = request.integrations_pi_model
         integrations_changed = True
+    if "integrations_omp_model" in request.model_fields_set:
+        global_settings.integrations.omp_model = request.integrations_omp_model
+        integrations_changed = True
     if "integrations_vibe_model" in request.model_fields_set:
         global_settings.integrations.vibe_model = request.integrations_vibe_model
         integrations_changed = True
@@ -6570,6 +6575,7 @@ async def update_global_settings(
             f"openclaw={global_settings.integrations.openclaw_model}, "
             f"hermes={global_settings.integrations.hermes_model}, "
             f"pi={global_settings.integrations.pi_model}, "
+            f"omp={global_settings.integrations.omp_model}, "
             f"markitdown_enabled={global_settings.integrations.markitdown_enabled}, "
             f"markitdown_expose_model={global_settings.integrations.markitdown_expose_model}, "
             f"markitdown_pdf_processing_engine={global_settings.integrations.markitdown_pdf_processing_engine}, "

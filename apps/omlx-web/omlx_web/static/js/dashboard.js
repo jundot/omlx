@@ -205,6 +205,7 @@
                     openclaw_model: null,
                     hermes_model: null,
                     pi_model: null,
+                    omp_model: null,
                     vibe_model: null,
                     dsh_model: null,
                     openclaw_tools_profile: 'full',
@@ -4838,6 +4839,10 @@
                 return this._launchCmd('pi');
             },
 
+            get ompCommand() {
+                return this._launchCmd('omp');
+            },
+
             get vibeCommand() {
                 const model = this.globalSettings.integrations.vibe_model;
                 const command = this._launchCmd('vibe');
@@ -4872,6 +4877,7 @@
                             integrations_openclaw_model: this.globalSettings.integrations.openclaw_model,
                             integrations_hermes_model: this.globalSettings.integrations.hermes_model,
                             integrations_pi_model: this.globalSettings.integrations.pi_model,
+                            integrations_omp_model: this.globalSettings.integrations.omp_model,
                             integrations_vibe_model: this.globalSettings.integrations.vibe_model,
                             integrations_dsh_model: this.globalSettings.integrations.dsh_model,
                             integrations_openclaw_tools_profile: this.globalSettings.integrations.openclaw_tools_profile,
