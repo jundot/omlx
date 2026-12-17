@@ -109,11 +109,7 @@ def _owned_by_live_peer(name: str) -> bool:
 
 
 def reset_boundary_snapshot_root(base_dir: Path) -> None:
-    """Remove boundary snapshots of this process and of exited processes.
-
-    Other servers can share ``base_dir`` while they prefill, so sessions and
-    promotion files that a live process owns are kept.
-    """
+    """Remove boundary snapshots of this process and of exited processes."""
     snapshot_root = base_dir / "_boundary_snapshots"
     if snapshot_root.is_symlink():
         logger.warning(
@@ -123,8 +119,9 @@ def reset_boundary_snapshot_root(base_dir: Path) -> None:
         return
     snapshot_root.mkdir(parents=True, exist_ok=True)
     promote_dir = snapshot_root / "_promote"
-    entries = [entry for entry in snapshot_root.iterdir() if entry != promote_dir]
+    entries = list(snapshot_root.iterdir())
     if promote_dir.is_dir() and not promote_dir.is_symlink():
+        entries.remove(promote_dir)
         entries.extend(promote_dir.iterdir())
     for entry in entries:
         if _owned_by_live_peer(entry.name):
