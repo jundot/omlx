@@ -61,4 +61,4 @@ Draft checkpoints load through mlx-vlm's drafter classes (DFlash v1, DFlash2, La
 
 ## Tests
 
-See the "Batched DFlash drafter" section of `docs/TESTING.md`.
+`tests/test_dflash_batched.py` checks the batched drafters of each family against their mlx-vlm `draft_block`, and the `block_drafter` and drafter-target cases in `tests/test_mlx_lm_mtp_patch.py` check the Lightning MTP verify path with a drafter. Real acceptance and speed need a target checkpoint with its DFlash draft.
