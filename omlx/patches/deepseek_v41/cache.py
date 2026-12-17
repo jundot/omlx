@@ -247,7 +247,6 @@ class DeepseekV41Cache(ArraysCache):
         return self.cache, self.left_padding, self.lengths
 
     def live_arrays(self):
-        """Return the arrays this cache holds, without building the dense batch."""
         if self._rows is None:
             return self.state
         return [row.cache for row in self._rows], self.left_padding, self.lengths
