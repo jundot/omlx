@@ -117,6 +117,15 @@ def _build_inkling2(
     return VLMModelAdapter(m)
 
 
+class _DelegatingExperts(nn.Module):
+    def __init__(self, inner):
+        super().__init__()
+        self.inner = inner
+
+    def unreduced(self, *args, **kwargs):
+        return self.inner.unreduced(*args, **kwargs)
+
+
 @pytest.mark.parametrize("looped", [False, True])
 @pytest.mark.parametrize("vlm_wrapped", [False, True])
 def test_inkling2_skip_logits_matches_full_cache_and_skips_lm_head(
@@ -145,13 +154,17 @@ def test_inkling2_skip_logits_matches_full_cache_and_skips_lm_head(
     assert mx.array_equal(log_full, log_skip).item()
 
 
+@pytest.mark.parametrize("opaque_experts", [False, True])
 @pytest.mark.parametrize("looped", [False, True])
 @pytest.mark.parametrize("vlm_wrapped", [False, True])
 def test_inkling2_packed_prefill_matches_single_request_bit_exact(
-    looped, vlm_wrapped
+    looped, vlm_wrapped, opaque_experts
 ):
     model = _build_inkling2(looped=looped, vlm_wrapped=vlm_wrapped, seed=19)
     inner = model._vlm_model if vlm_wrapped else model
+    if opaque_experts:
+        for layer in inner.model.layers:
+            layer.mlp.experts = _DelegatingExperts(layer.mlp.experts)
     family = "inkling2_loop" if looped else "inkling2"
     assert packed_prefill_family(model) == family
     assert packed_min_row_tokens(model) == 64

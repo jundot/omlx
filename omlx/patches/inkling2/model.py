@@ -1563,20 +1563,29 @@ class Inkling2Layer(nn.Module):
 
         x, x32 = self._mlp_inputs(residual, blocks, messages, h.dtype)
         experts = self.mlp.experts
-        n_experts = experts.w13.weight.shape[0]
-        exact_min = max(
-            1, -(-verify_experts.PAIRS_PER_EXPERT * n_experts // self.mlp.top_k)
-        )
-        total_pairs = x.shape[1] * self.mlp.top_k
-        use_expert_mma = expert_mma.supported(
-            experts.w13, x.dtype
-        ) and expert_mma.supported(experts.w2, x.dtype)
-        split_for_mma = (
-            use_expert_mma
-            and total_pairs > expert_mma.MAX_PAIRS
-            and any((e - b) * self.mlp.top_k <= expert_mma.MAX_PAIRS for b, e in spans)
-        )
-        if all(e - b >= exact_min for b, e in spans) and not split_for_mma:
+        # Invariant: the packed-expert gate models Inkling2Experts kernel routes;
+        # other expert modules (e.g. oQh TrellisExperts) run per row to stay bit-exact.
+        pack_experts = isinstance(experts, Inkling2Experts)
+        if pack_experts:
+            n_experts = experts.w13.weight.shape[0]
+            exact_min = max(
+                1, -(-verify_experts.PAIRS_PER_EXPERT * n_experts // self.mlp.top_k)
+            )
+            total_pairs = x.shape[1] * self.mlp.top_k
+            use_expert_mma = expert_mma.supported(
+                experts.w13, x.dtype
+            ) and expert_mma.supported(experts.w2, x.dtype)
+            split_for_mma = (
+                use_expert_mma
+                and total_pairs > expert_mma.MAX_PAIRS
+                and any(
+                    (e - b) * self.mlp.top_k <= expert_mma.MAX_PAIRS for b, e in spans
+                )
+            )
+            pack_experts = (
+                all(e - b >= exact_min for b, e in spans) and not split_for_mma
+            )
+        if pack_experts:
             # Route each row independently so FP32 router matmul stays exact
             # across row counts, then run all routed experts packed.
             routes = [
