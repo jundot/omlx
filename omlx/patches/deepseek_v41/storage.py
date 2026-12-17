@@ -522,7 +522,14 @@ class DiskEngramEmbedding(nn.Module):
 
 # Include packed rows and their IDs for wider prefill chunks. Only one read
 # remains pending per model; larger gathers still use the synchronous path.
+# The budget counts ids: PREFETCH_BYTES is one wide chunk of the shipped affine
+# table (160 packed bytes/row + 8-byte id), so wider FP8 rows fit the same ids.
 PREFETCH_BYTES = 64 * 1024 * 1024
+PREFETCH_ID_BYTES = 160 + 8
+
+
+def _prefetch_fits(host) -> bool:
+    return host.size <= PREFETCH_BYTES // PREFETCH_ID_BYTES
 
 
 class EngramPrefetch:
@@ -560,7 +567,7 @@ class EngramPrefetch:
                     pending[1].add_done_callback(lambda _f: on_done())
                 return
             self.drain()
-            if embed.selected_bytes(host.size) + host.nbytes > PREFETCH_BYTES:
+            if not _prefetch_fits(host):
                 if on_done is not None:
                     on_done()
                 return
@@ -591,7 +598,7 @@ class EngramPrefetch:
             ):
                 return False
             host, _ = dedupe_tuple_ids(host)
-            if embed.selected_bytes(host.size) + host.nbytes > PREFETCH_BYTES:
+            if not _prefetch_fits(host):
                 return False
             if defer:
                 self._deferred = (embed, host)
