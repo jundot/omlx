@@ -230,7 +230,8 @@ class _PagedBlock:
     def _prefill(self, x, indices, scores, residual):
         ids = np.asarray(indices).reshape(-1)
         k = self.top_k
-        order, sorted_ids, cuts = expert_groups(self.cache, ids)
+        cache = self.cache
+        order, sorted_ids, cuts = expert_groups(cache, ids)
         rows = x.astype(mx.bfloat16)
         weights = (
             mx.ones((ids.size,), mx.bfloat16)
@@ -238,15 +239,20 @@ class _PagedBlock:
             else scores.reshape(-1).astype(mx.bfloat16)
         )
         parts = []
-        for a, b in zip(cuts, cuts[1:]):
-            pos = mx.array(order[a:b], mx.int32)
-            slots = self.cache.route(mx.array(sorted_ids[a:b, None]))
-            block = self.build(1, None)
-            part, inv = block._prefill_contributions(
-                rows[pos // k], slots, weights[pos]
-            )
-            parts.append(part[inv])
-            mx.eval(parts[-1])
+        try:
+            for i, (a, b) in enumerate(zip(cuts, cuts[1:])):
+                pos = mx.array(order[a:b], mx.int32)
+                slots = cache.route(mx.array(sorted_ids[a:b, None]))
+                if i + 2 < len(cuts):
+                    cache.read_ahead(sorted_ids[cuts[i + 1] : cuts[i + 2]].tolist())
+                block = self.build(1, None)
+                part, inv = block._prefill_contributions(
+                    rows[pos // k], slots, weights[pos]
+                )
+                parts.append(part[inv])
+                mx.eval(parts[-1])
+        finally:
+            cache.release_read_ahead()
         inverse = mx.array(np.argsort(order), mx.uint32)
         if scores is None:
             return mx.concatenate(parts)[inverse].astype(x.dtype)
