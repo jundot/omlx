@@ -33,7 +33,7 @@ from ..nax_tiles import NAX_TILE_HEADER
 from . import codes, gemm, gemv
 
 DECODE_ROWS = 64
-NAX_DECODE_ROWS = 16
+NAX_DECODE_ROWS = 32
 
 
 def decode_rows(nax: bool | None = None) -> int:
