@@ -831,6 +831,10 @@ def maybe_apply_pre_load_patches(
         apply_patch()
     if model_type == "ernie5_5_moe":
         apply_pooling_cache_support()
+    if model_type == "mistral_large5":
+        from ..patches.mistral_large5 import apply_mistral_large5_patch
+
+        apply_mistral_large5_patch()
     if not for_vlm and model_type == "deepseek_v41":
         # Cluster ranks are mlx-lm servers; see the patch docstring.
         from ..patches.deepseek_v41_mlx_lm import apply_deepseek_v41_mlx_lm_patch
@@ -1366,6 +1370,9 @@ def _has_mtp_heads(config: dict) -> bool:
         return True
     if int(text_cfg.get("num_nextn_predict_layers", 0) or 0) > 0:
         return True
+    text_mtp_cfg = text_cfg.get("mtp_config") or {}
+    if int(text_mtp_cfg.get("n_layers", 0) or 0) > 0:
+        return True
     # Inkling nests the head declaration under a top-level mtp_config.
     mtp_cfg = config.get("mtp_config") or {}
     if int(mtp_cfg.get("num_nextn_predict_layers", 0) or 0) > 0:
@@ -1606,6 +1613,7 @@ def _is_mtp_compatible(config: dict, model_type: str | None) -> bool:
         or model_type in ("bailing_hybrid", LING_VL_MODEL_TYPE)
         or model_type in ("hy_v4_vl", "hy_v4_flash")
         or model_type == "ernie5_5_moe"
+        or model_type == "mistral_large5"
     )
 
 

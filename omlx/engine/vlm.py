@@ -2269,6 +2269,16 @@ class VLMBatchedEngine(BaseEngine):
                         ),
                         trust_remote_code=self._trust_remote_code,
                     )
+                if model_type == "mistral_large5":
+                    from ..patches.mistral_large5 import loading as ml5_loading
+
+                    return ml5_loading.load(
+                        self._model_name,
+                        lazy=getattr(
+                            self._model_settings, "moe_expert_offload_enabled", False
+                        ),
+                        trust_remote_code=self._trust_remote_code,
+                    )
                 if model_type in INKLING2_MODEL_TYPES:
                     loaded = inkling2_vlm.load(
                         self._model_name,
