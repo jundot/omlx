@@ -11438,18 +11438,6 @@ class Scheduler:
     _CACHE_FRESHNESS_WAIT_TIMEOUT_S = 4.0
     _SSD_PREFETCH_MIN_BYTES = 256 * 1024**2
 
-    @staticmethod
-    def _store_extra_keys_match(
-        info: _InflightStoreInfo,
-        request: Request,
-    ) -> bool:
-        return (
-            info.extra_keys == request.vlm_extra_keys_for_cache
-            and info.extra_key_token_start
-            == request.vlm_extra_key_token_start_for_cache
-            and info.extra_key_ranges == request.vlm_extra_key_ranges_for_cache
-        )
-
     def _restorable_prefix_len(
         self, prompt_len: int, common: int, stored_len: int, shared_prefix_len: int
     ) -> int:
@@ -11477,11 +11465,11 @@ class Scheduler:
         self,
         request: Request,
     ) -> tuple[str, concurrent.futures.Future, int] | None:
-        """Find a pending store_cache job worth waiting for before lookup."""
         if not self._inflight_store_futures:
             return None
 
         prompt = request.prompt_token_ids or []
+        keys = _cache_keys(request)
 
         best_rid: str | None = None
         best_future: concurrent.futures.Future | None = None
@@ -11490,12 +11478,16 @@ class Scheduler:
             if future.done():
                 continue
             info = self._inflight_store_info.get(rid)
-            if info is None or not self._store_extra_keys_match(info, request):
+            if info is None:
                 continue
 
-            common = self._common_prefix_len(prompt, info.tokens)
-            # Filter before ranking so an ineligible larger store cannot
-            # hide a smaller one whose prefix can actually be reused.
+            common = self._common_key_prefix_len(
+                self._common_prefix_len(prompt, info.tokens),
+                keys,
+                _CacheKeys(
+                    info.extra_keys, info.extra_key_token_start, info.extra_key_ranges
+                ),
+            )
             restorable = self._restorable_prefix_len(
                 len(prompt), common, len(info.tokens), info.shared_prefix_len
             )
@@ -11602,7 +11594,6 @@ class Scheduler:
             self._prefix_cache_for(waiter) is None
             or waiter.request_id in self._prefix_cache_prepared
             or not self._abort_keeps_cache(producer)
-            or _cache_keys(producer) != _cache_keys(waiter)
         ):
             return 0
         block = max(1, self.config.paged_cache_block_size)
@@ -11615,7 +11606,12 @@ class Scheduler:
             or prompt[:checked] != source[:checked]
         ):
             return 0
-        target = min(self._common_prefix_len(prompt, source), len(source) - 1)
+        common = self._common_key_prefix_len(
+            self._common_prefix_len(prompt, source),
+            _cache_keys(waiter),
+            _cache_keys(producer),
+        )
+        target = min(common, len(source) - 1)
         restorable = self._restorable_prefix_len(len(prompt), target, len(source), 0)
         return restorable if restorable - reusable >= block else 0
 
