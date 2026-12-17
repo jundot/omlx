@@ -6548,12 +6548,15 @@ class VLMBatchedEngine(BaseEngine):
                 chat_template_kwargs=chat_template_kwargs,
                 is_partial=is_partial,
             )
-        token_ids = encode_prompt(
-            self._tokenizer,
-            getattr(self, "_prefix_tokens", None),
-            prompt,
-            add_special_tokens=not for_generation,
-        )
+        if isinstance(prompt, TokenizedPrompt):
+            token_ids = list(prompt.token_ids)
+        else:
+            token_ids = encode_prompt(
+                self._tokenizer,
+                getattr(self, "_prefix_tokens", None),
+                prompt,
+                add_special_tokens=not for_generation,
+            )
         if guard is not None:
             token_ids = guard.restore_ids(token_ids)
             prompt = guard.restore_prompt(prompt)
