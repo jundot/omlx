@@ -853,6 +853,12 @@ def maybe_apply_pre_load_patches(
         if apply_step3p7_patch():
             logger.info("Step 3.7 pre-load patch applied for %s", model_name)
 
+    if model_type == "nemochonk":
+        from ..patches.nemochonk import apply_nemochonk_patch
+
+        if apply_nemochonk_patch():
+            logger.info("NemoChonk pre-load patch applied for %s", model_name)
+
     if model_type in {"mimo_v2", "mimo_v2_flash"}:
         from ..patches.mimo_v2 import apply_mimo_v2_patch
 
@@ -1370,6 +1376,10 @@ def _has_mtp_heads(config: dict) -> bool:
     mtp_cfg = config.get("mtp_config") or {}
     if int(mtp_cfg.get("num_nextn_predict_layers", 0) or 0) > 0:
         return True
+    # NemoChonk nests its MTP layer count under a top-level mtp dict.
+    mtp_dict = config.get("mtp")
+    if isinstance(mtp_dict, dict) and int(mtp_dict.get("n_layers", 0) or 0) > 0:
+        return True
     return False
 
 
@@ -1603,6 +1613,7 @@ def _is_mtp_compatible(config: dict, model_type: str | None) -> bool:
         or model_type in ("gemma4", "gemma4_unified")
         or model_type in ("inkling", "inkling_mm_model")
         or model_type == "step3p7"
+        or model_type == "nemochonk"
         or model_type in ("bailing_hybrid", LING_VL_MODEL_TYPE)
         or model_type in ("hy_v4_vl", "hy_v4_flash")
         or model_type == "ernie5_5_moe"
