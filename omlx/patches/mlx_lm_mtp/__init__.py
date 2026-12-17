@@ -114,6 +114,7 @@ def apply_mlx_lm_mtp_patch() -> bool:
         glm_moe_dsa_model,
         nemotron_h_chain,
         nemotron_h_model,
+        sensenova_loop_lm_mtp,
         qwen35_model,
         step3p7_model,
     )
@@ -136,6 +137,8 @@ def apply_mlx_lm_mtp_patch() -> bool:
         logger.debug("nemotron_h MTP patch did not apply (likely import error)")
     elif not nemotron_h_chain.apply():
         logger.debug("nemotron_h MTP chain patch did not apply")
+    if not sensenova_loop_lm_mtp.apply():
+        logger.debug("loop9b LM MTP patch did not apply (likely not a loop9b model)")
     if not batch_generator.apply():
         logger.warning(
             "BatchGenerator MTP dispatch patch failed; MTP path will be inactive"
