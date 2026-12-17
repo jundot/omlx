@@ -6084,6 +6084,75 @@ def test_native_union_parameter_keeps_correct_python_literal_values(
     assert json.loads(calls[0].function.arguments)["v"] == expected
 
 
+@pytest.mark.parametrize(
+    "parser_module",
+    ["mlx_lm.tool_parsers.qwen3_coder", "mlx_vlm.tools.parsers.qwen3_coder"],
+)
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            "<parameter=content>\nA</parameter>B\n<cfg>\n  <parameter name=\"a\">1\n"
+            "  </parameter>\n</cfg>\n</parameter>\n<parameter=path>\nTOOLS.md\n"
+            "</parameter>",
+            {
+                "content": 'A</parameter>B\n<cfg>\n  <parameter name="a">1\n  '
+                "</parameter>\n</cfg>",
+                "path": "TOOLS.md",
+            },
+        ),
+        (
+            "<parameter=path>\na.md\n</parameter>\nnote\n<parameter=content>\nx\n"
+            "</parameter>\n</parameter>",
+            {"path": "a.md", "content": "x"},
+        ),
+        (
+            "<parameter=content>\nx\n</parameter>\n<tool_call>\n<function=write>\n"
+            "<parameter=content>\nx\n</parameter>\n</parameter>",
+            {"content": "x"},
+        ),
+        (
+            "<parameter=path>\na.md\n</parameter>\n<parameter=mode>\nw\n</parameter>\n"
+            "</parameter>",
+            {"path": "a.md", "mode": "w"},
+        ),
+        (
+            "<parameter=path>\na.md\n</parameter>\n<parameter name='content'>hi"
+            "</parameter>\n</parameter>",
+            {"path": "a.md"},
+        ),
+    ],
+    ids=[
+        "literal_close",
+        "stray_text_and_close",
+        "restarted_call",
+        "undeclared",
+        "attribute_sibling",
+    ],
+)
+def test_native_qwen_value_keeps_literal_parameter_close(
+    parser_module, body, expected
+):
+    tools = [
+        {
+            "function": {
+                "name": "write",
+                "parameters": {
+                    "properties": {
+                        "content": {"type": "string"},
+                        "path": {"type": "string"},
+                    }
+                },
+            }
+        }
+    ]
+    raw = f"<tool_call>\n<function=write>\n{body}\n</function>\n</tool_call>"
+    result = extract_tool_calls_with_thinking(
+        "", raw, _qwen_parser_tokenizer(parser_module), tools, finish_reason="stop"
+    )
+    assert json.loads(result.tool_calls[0].function.arguments) == expected
+
+
 
 @pytest.mark.parametrize(
     "raw",

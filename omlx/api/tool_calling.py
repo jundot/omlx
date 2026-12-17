@@ -22,9 +22,10 @@ import json
 import logging
 import math
 import re
+import unicodedata
 import uuid
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 import regex
 from jsonschema import Draft202012Validator, SchemaError, ValidationError, validate
@@ -884,6 +885,135 @@ _ATTR_PARAM_RE = re.compile(
     r'<(param|parameter)\s+name="([^"]+)"\s*>(?:\s*<!\[CDATA\[(.*?)\]\]>\s*|(.*?))</\1>',
     re.DOTALL,
 )
+
+
+_QWEN_PARSER_MODULES = (
+    "mlx_lm.tool_parsers.qwen3_coder",
+    "mlx_vlm.tools.parsers.qwen3_coder",
+)
+_STRING_PARAMETER_TYPES = frozenset(
+    {"string", "str", "text", "varchar", "char", "enum"}
+)
+_THINK_TAG = r"</?(?:mm:think|think(?::opensource)?)>"
+_XML_CLOSING_TAG_RE = re.compile(r"</[A-Za-z][\w:.-]*>")
+_XML_PARAMETER_TAG_RE = re.compile(
+    r"""<parameter(?:=[\w.-]+|\s+name\s*=\s*["'][^"'<>]*["'][^<>]*)?>|</parameter>"""
+)
+_LINE_ENDS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+_SAME_LINE_BLANK_RE = re.compile(
+    rf"(?:[^\S{_LINE_ENDS}]|</[A-Za-z][\w:.-]*>|{_THINK_TAG})*"
+)
+_BETWEEN_ELEMENTS_RE = re.compile(rf"(?:\s|{_THINK_TAG})*")
+_BLANK_LETTERS = "\u115f\u1160\u2800\u3164\uffa0\ufffc"
+
+
+def _is_visible(ch: str) -> bool:
+    return unicodedata.category(ch)[0] in "LNPS" and ch not in _BLANK_LETTERS
+
+
+def _has_visible_text(text: str) -> bool:
+    return any(_is_visible(ch) for ch in _XML_CLOSING_TAG_RE.sub("", text))
+
+
+def _text_follows_on_line(body: str, index: int) -> tuple[int, bool]:
+    while True:
+        index = _SAME_LINE_BLANK_RE.match(body, index).end()
+        if index >= len(body) or body[index] in _LINE_ENDS:
+            return index, False
+        if _is_visible(body[index]):
+            sibling = body[index : index + 6].lower() == "<param"
+            return index, not sibling
+        index += 1
+
+
+def _own_parameter_close(body: str, start: int) -> int:
+    pending, known_until, quoted = 0, -1, False
+    for tag in _XML_PARAMETER_TAG_RE.finditer(body, start):
+        if tag.group() != _XML_PARAMETER_CLOSE:
+            pending += not tag.group().endswith("/>")
+            continue
+        if pending:
+            pending -= 1
+            continue
+        if tag.end() > known_until:
+            known_until, quoted = _text_follows_on_line(body, tag.end())
+        if not quoted:
+            return tag.start()
+    return -1
+
+
+def _first_close_parameter_names(text: str) -> list[str]:
+    names, pos = [], 0
+    while (start := text.find(_XML_PARAMETER_OPEN, pos)) >= 0:
+        name_end = text.find(">", start)
+        close = text.find(_XML_PARAMETER_CLOSE, name_end)
+        if name_end < 0 or close < 0:
+            break
+        names.append(text[start + len(_XML_PARAMETER_OPEN) : name_end])
+        pos = close + len(_XML_PARAMETER_CLOSE)
+    return names
+
+
+def _quoted_close_values(body: str) -> tuple[dict[str, str], list[str]]:
+    values, names, pos = {}, [], 0
+    while match := _XML_PARAMETER_OPEN_RE.search(body, pos):
+        end = body.find(_XML_PARAMETER_CLOSE, match.end())
+        if end < 0:
+            return {}, names
+        if body.startswith(("\n", "\r\n"), match.end()):
+            own = _own_parameter_close(body, match.end())
+            if own < 0:
+                return {}, names
+            after = _BETWEEN_ELEMENTS_RE.match(
+                body, own + len(_XML_PARAMETER_CLOSE)
+            ).end()
+            last = after >= len(body) or body.startswith(_XML_PARAMETER_OPEN, after)
+            if own != end and not last:
+                return {}, names
+            if own != end:
+                end = own
+                values[match.group(1)] = body[match.end() : own]
+        names.append(match.group(1))
+        pos = end + len(_XML_PARAMETER_CLOSE)
+    return values, names
+
+
+def _is_string_parameter(spec: object) -> bool:
+    kind = spec.get("type") if isinstance(spec, dict) else None
+    return isinstance(kind, str) and kind.strip().lower() in _STRING_PARAMETER_TYPES
+
+
+def _with_quoted_parameter_closes(
+    parse: Callable[[str, Optional[list]], dict],
+    payload: str,
+    tools: Optional[list],
+    native: dict,
+) -> dict:
+    if getattr(parse, "__module__", None) not in _QWEN_PARSER_MODULES:
+        return native
+    props = _tool_param_properties(native["name"], tools)
+    opens = len(_XML_PARAMETER_OPEN_RE.findall(payload))
+    if not props or payload.lower().count(_XML_PARAMETER_OPEN) != opens:
+        return native
+    body = payload[: payload.rfind(_XML_FUNCTION_CLOSE)]
+    values, names = _quoted_close_values(body)
+    if len(set(names)) < len(names) or names != _first_close_parameter_names(body):
+        return native
+    arguments = dict(native["arguments"])
+    for name, raw in values.items():
+        before = arguments.get(name)
+        grown = raw.removeprefix("\n").removesuffix("\n")
+        if not _is_string_parameter(props.get(name)) or not isinstance(before, str):
+            return native
+        tail = grown[len(before) :].removeprefix("\n")
+        if (
+            not grown.startswith(before)
+            or not tail.startswith(_XML_PARAMETER_CLOSE)
+            or not _has_visible_text(tail)
+        ):
+            return native
+        arguments[name] = grown
+    return {**native, "arguments": arguments} if values else native
 
 
 def _iter_attr_xml_parameters(params_text: str) -> Iterator[Tuple[str, str]]:
@@ -2252,7 +2382,11 @@ def _parse_tool_calls_impl(
             for match in matches:
                 match = repair_parameter_open_tags(match)
                 try:
-                    parsed = tool_parser(match.strip(), tools)
+                    payload = match.strip()
+                    parsed = tool_parser(payload, tools)
+                    parsed = _with_quoted_parameter_closes(
+                        tool_parser, payload, tools, parsed
+                    )
                     # MiniMax M2 parser returns a list when a single
                     # <minimax:tool_call> block contains multiple <invoke>s.
                     items = parsed if isinstance(parsed, list) else [parsed]
