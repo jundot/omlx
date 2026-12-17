@@ -529,23 +529,19 @@ def _block_turboquant_bits(
         return None
     for i, cache_type in enumerate(layer_cache_types):
         if cache_type in _PACKED_CACHE_TYPES:
-            if i >= len(layer_meta_states):
-                continue
-            meta_state = layer_meta_states[i]
-            if isinstance(meta_state, (list, tuple)) and len(meta_state) >= 3:
-                try:
-                    return float(meta_state[1])
-                except (TypeError, ValueError):
-                    return None
+            bits_index = 1
         elif cache_type in _QSA_QUANTIZED_CACHE_TYPES:
-            if i >= len(layer_meta_states):
-                continue
-            meta_state = layer_meta_states[i]
-            if isinstance(meta_state, (list, tuple)) and len(meta_state) >= 3:
-                try:
-                    return float(meta_state[2])
-                except (TypeError, ValueError):
-                    return None
+            bits_index = 2
+        else:
+            continue
+        if i >= len(layer_meta_states):
+            continue
+        meta_state = layer_meta_states[i]
+        if isinstance(meta_state, (list, tuple)) and len(meta_state) >= 3:
+            try:
+                return float(meta_state[bits_index])
+            except (TypeError, ValueError):
+                return None
     return None
 
 

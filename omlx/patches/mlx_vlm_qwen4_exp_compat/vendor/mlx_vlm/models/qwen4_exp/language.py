@@ -47,7 +47,6 @@ from .cache import (
     BatchQuantizedKVCache,
     KVCache,
     QuantizedKVCache,
-    create_causal_mask,
     dynamic_roll,
 )
 from mlx_vlm.models.cache import ArraysCache
@@ -116,6 +115,7 @@ def _split_text_mrope_positions(
     batch: int,
     length: int,
     past_len: int,
+    keep_planes: bool = False,
 ) -> tuple[mx.array, mx.array]:
     """Indexer text ids vs rotary ids for the gathered QSA arms."""
     if position_ids is None:
@@ -128,20 +128,8 @@ def _split_text_mrope_positions(
         )
         return text_position_ids, rotary_position_ids
     if position_ids.ndim == 3:
-        return position_ids[0], position_ids
+        return (position_ids if keep_planes else position_ids[0]), position_ids
     return position_ids, position_ids
-
-
-def _split_qsa_step_positions(
-    position_ids: mx.array | None,
-    batch: int,
-    length: int,
-    past_len: int,
-) -> tuple[mx.array, mx.array]:
-    """Preserve rank-3 MRoPE positions directly instead of collapsing to channel 0."""
-    if position_ids is not None and position_ids.ndim == 3:
-        return position_ids, position_ids
-    return _split_text_mrope_positions(position_ids, batch, length, past_len)
 
 
 @dataclass(frozen=True)
@@ -1374,8 +1362,7 @@ class BatchQSAKVCache:
 
     @classmethod
     def _build_merged_batch(cls, rows):
-        out = cls([0] * len(rows))
-        return out, BatchKVCache.merge(rows) if rows else None
+        return cls([0] * len(rows)), BatchKVCache.merge(rows)
 
     @classmethod
     def merge(cls, caches):
@@ -1713,7 +1700,6 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
     """Batch quantized QSA cache keeping float indexer state aligned."""
 
     _omlx_mtp_verify_attention_cache = False
-    preserve_auxiliary_kv_state = True
 
     def __init__(self, left_padding, group_size: int = 64, bits: int = 8):
         self.kv_cache = BatchQuantizedKVCache(
@@ -1731,9 +1717,6 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
     def bits(self) -> int:
         return self.kv_cache.bits
 
-    def dequantize_for_apc(self):
-        return self.kv_cache.dequantize_for_apc()
-
     def extend(self, other):
         if not isinstance(other, BatchQSAQuantizedKVCache):
             raise TypeError(
@@ -1749,12 +1732,6 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
 
     def _new_row_cache(self):
         return QSAQuantizedKVCache(group_size=self.group_size, bits=self.bits)
-
-    def ragged_tails(self) -> Optional[list[int]]:
-        return None
-
-    def realign_tails(self) -> None:
-        return None
 
     def trim_right(self, right_padding) -> None:
         rows = [int(value) for value in right_padding]
@@ -1772,14 +1749,7 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
 
     @classmethod
     def _build_merged_batch(cls, rows):
-        group_size, bits = rows[0].group_size, rows[0].bits
-        for row in rows[1:]:
-            if row.group_size != group_size or row.bits != bits:
-                raise ValueError(
-                    "Cannot merge quantized QSA caches with mixed quantization: "
-                    f"({group_size}, {bits}) vs ({row.group_size}, {row.bits})"
-                )
-        out = cls([0] * len(rows), group_size=group_size, bits=bits)
+        out = cls([0] * len(rows), group_size=rows[0].group_size, bits=rows[0].bits)
         return out, BatchQuantizedKVCache.merge(rows)
 
 
@@ -2308,7 +2278,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         """Fail closed outside the proven contiguous batch-one text shape."""
 
         causal_mask = mask is None or (isinstance(mask, str) and mask == "causal")
-        if isinstance(cache, QSAQuantizedKVCache) and type(cache) is QSAQuantizedKVCache:
+        if type(cache) is QSAQuantizedKVCache:
             if not (
                 x.ndim == 3
                 and x.shape[0] == 1
@@ -2477,8 +2447,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             )
         )
         past_len = cache.offset
-        text_position_ids, rotary_position_ids = _split_qsa_step_positions(
-            position_ids, batch, length, past_len
+        quantized_cache = isinstance(cache, QSAQuantizedKVCache)
+        text_position_ids, rotary_position_ids = _split_text_mrope_positions(
+            position_ids, batch, length, past_len, keep_planes=quantized_cache
         )
         queries, keys, values, gate, _ = self._prepare_projected_qkv(
             q_proj_output, keys, values, cache, rotary_position_ids, None, None
@@ -2519,7 +2490,6 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         dense_rows = min(length, max(0, dense_rows - past_len))
         if length - dense_rows == 1:
             dense_rows -= 1  # Gathered QSA needs at least two query rows.
-        quantized_cache = isinstance(cache, QSAQuantizedKVCache)
         kv_group_size = cache.group_size if quantized_cache else None
         kv_bits = cache.bits if quantized_cache else None
 
@@ -2596,7 +2566,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             self.v_proj(x),
         )
         past_len = cache.offset
-        text_position_ids, rotary_position_ids = _split_qsa_step_positions(
+        text_position_ids, rotary_position_ids = _split_text_mrope_positions(
             position_ids, batch, length, past_len
         )
         queries, keys, values, gate, _ = self._prepare_projected_qkv(
@@ -2709,7 +2679,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             (self.q_proj, self.k_proj, self.v_proj), x
         )
         past_len = cache.offset
-        text_position_ids, rotary_position_ids = _split_qsa_step_positions(
+        text_position_ids, rotary_position_ids = _split_text_mrope_positions(
             position_ids, batch, length, past_len
         )
         queries, keys, values, gate, _ = self._prepare_projected_qkv(
@@ -2736,11 +2706,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         kv_group_size = cache.group_size if quantized_cache else None
         kv_bits = cache.bits if quantized_cache else None
         grouped_scores = None
-        if (
-            not quantized_cache
-            and 2 <= length <= 4
-            and (past_len + 1) // ratio > self.indexer.block_topk
-        ):
+        if 2 <= length <= 4 and (past_len + 1) // ratio > self.indexer.block_topk:
             cache.update_indexer(raw_index_keys, text_position_ids)
             bank = cache.pooled_indexer_keys(
                 ratio,
@@ -3043,7 +3009,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         ):
             return None
         batch, length = x.shape[:2]
-        if batch < 2 or not 1 <= length <= _GATHERED_BATCH_MAX_QUERY:
+        if batch < 2 and type(cache) is BatchQSAKVCache:
+            return None
+        if not 1 <= length <= _GATHERED_BATCH_MAX_QUERY:
             return None
         if target_verify:
             if length < 2 or _row_exact_verify_armed():
@@ -3350,17 +3318,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             elif isinstance(mask, str) and mask == "left_padded_decode":
                 # The indexer mask already includes each row's left padding.
                 mask = qsa_mask
-        elif isinstance(cache, BatchQSAQuantizedKVCache) and (
-            (isinstance(mask, str) and mask in ("left_padded_decode", "causal"))
-            or (mask is None and x.ndim == 3 and x.shape[0] > 1)
+        elif (
+            isinstance(cache, BatchQSAQuantizedKVCache)
+            and isinstance(mask, str)
+            and mask == "left_padded_decode"
         ):
-            return self._quantized_left_padded_attention(
-                x,
-                cache,
-                position_ids,
-                position_embeddings,
-                target_verify=target_verify,
-            )
+            mask = cache.make_mask(x.shape[1])
         if target_verify:
             return _VERIFIER._attention(
                 self, x, mask, cache, position_ids, position_embeddings
@@ -3713,77 +3676,6 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
         return self.o_proj(output * mx.sigmoid(gate))
 
-    def _quantized_left_padded_attention(
-        self,
-        x: mx.array,
-        cache: BatchQSAQuantizedKVCache,
-        position_ids: mx.array | None,
-        position_embeddings: tuple[mx.array, mx.array] | None,
-        *,
-        target_verify: bool = False,
-    ) -> mx.array:
-        """Serve unmasked/dense left-padded BatchQSAQuantizedKVCache steps per row.
-
-        Below the QSA block budget, the indexer returns no mask and MLX's
-        quantized SDPA ignores ``"left_padded_decode"`` (and shifts reductions
-        if padded columns stay in the tensor). Slicing each row from its
-        ``left_padding`` gives the exact single-request quantized SDPA output.
-        """
-
-        batch, length, _ = x.shape
-        q_proj_output, keys, values = (
-            _VERIFIER._linears((self.q_proj, self.k_proj, self.v_proj), x)
-            if target_verify
-            else (self.q_proj(x), self.k_proj(x), self.v_proj(x))
-        )
-        queries, keys, values, gate, _ = self._prepare_projected_qkv(
-            q_proj_output, keys, values, cache, position_ids, position_embeddings, None
-        )
-
-        pads = getattr(cache, "_qwen3_5_decode_left_padding", None)
-        if pads is None:
-            lp = getattr(cache, "left_padding", None)
-            pads = (
-                [int(p) for p in lp.tolist()]
-                if isinstance(lp, mx.array) and lp.ndim > 0
-                else []
-            )
-
-        key_len = int(keys[0].shape[2])
-        row_mask = "causal" if length > 1 else None
-        if not pads or max(pads) <= 0:
-            output = q35_language.scaled_dot_product_attention(
-                queries, keys, values, cache=cache, scale=self.scale, mask=row_mask
-            )
-        elif len(pads) == batch and all(0 <= pad < key_len for pad in pads):
-            row_outputs = []
-            for i, pad in enumerate(pads):
-                row_q = mx.contiguous(queries[i : i + 1])
-                row_k = tuple(p[i : i + 1, :, pad:, :] for p in keys)
-                row_v = tuple(p[i : i + 1, :, pad:, :] for p in values)
-                row_outputs.append(
-                    q35_language.scaled_dot_product_attention(
-                        row_q,
-                        row_k,
-                        row_v,
-                        cache=cache,
-                        scale=self.scale,
-                        mask=row_mask,
-                    )
-                )
-            output = mx.concatenate(row_outputs, axis=0)
-        else:
-            dense_mask = create_causal_mask(
-                length, offset=key_len - length, left_padding=cache.left_padding
-            )
-            output = q35_language.scaled_dot_product_attention(
-                queries, keys, values, cache=cache, scale=self.scale, mask=dense_mask
-            )
-
-        output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
-        gated = output * mx.sigmoid(gate)
-        return _VERIFIER._linear(self.o_proj, gated) if target_verify else self.o_proj(gated)
-
     def _quantized_fused_masked_attention(
         self,
         x: mx.array,
@@ -3793,8 +3685,6 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         position_ids: mx.array | None,
         position_embeddings: tuple[mx.array, mx.array] | None,
     ) -> mx.array:
-        """Avoid unfused quantized SDPA full score-matrix materialization on sparse/array masks."""
-
         batch, length, _ = x.shape
         q_proj_output, keys, values = self.q_proj(x), self.k_proj(x), self.v_proj(x)
         queries, keys, values, gate, mask = self._prepare_projected_qkv(

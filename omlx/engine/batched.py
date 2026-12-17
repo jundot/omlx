@@ -510,12 +510,6 @@ class BatchedEngine(BaseEngine):
                 )
 
                 apply_turboquant_attention_patch()
-                tq_bits = float(getattr(self._model_settings, "turboquant_kv_bits", 4))
-                logger.info(
-                    "KV cache compression enabled: %s, %s bits",
-                    getattr(self._model_settings, "turboquant_kv_scheme", "turboquant"),
-                    tq_bits,
-                )
 
         # Install after TurboQuant so only non-quantized, long SDPA256 prefills
         # take the bounded route used by the prefill memory estimator.
@@ -845,6 +839,12 @@ class BatchedEngine(BaseEngine):
                         tq_bits,
                     )
                     scheduler._turboquant_kv_bits = None
+                else:
+                    logger.info(
+                        "KV cache compression enabled: %s, %s bits",
+                        scheduler._turboquant_kv_scheme,
+                        tq_bits,
+                    )
                 scheduler._set_model_info_for_monitor()
         scheduler.refresh_ssd_layer_signature()
 

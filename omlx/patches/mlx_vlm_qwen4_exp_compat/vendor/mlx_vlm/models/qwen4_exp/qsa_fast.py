@@ -2113,8 +2113,6 @@ def contiguous_causal_gathered_qsa(
             raise ValueError("QSA pooled index-key cache has the wrong shape")
         pooled = None
 
-    # Dequantize one layer once when native/NAX sparse GQA can consume it directly,
-    # keeping all layers packed without materializing per-query gathered K/V tensors.
     if (
         quantized_kv
         and use_native_sparse

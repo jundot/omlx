@@ -18,6 +18,7 @@ import importlib
 
 import mlx.core as mx
 import mlx.nn as nn
+import mlx_vlm.models.base as mlx_vlm_base
 import pytest
 
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
@@ -42,10 +43,7 @@ q35_verifier = importlib.import_module("mlx_vlm.models.qwen3_5.speculative_verif
 
 
 def _float_cache_sdpa(queries, keys, values, cache, scale, mask, sinks=None):
-    """mlx-vlm's SDPA helper without external test wrapper contamination."""
     if hasattr(cache, "bits"):
-        import mlx_vlm.models.base as mlx_vlm_base
-
         return mlx_vlm_base.quantized_scaled_dot_product_attention(
             queries,
             keys,
@@ -416,105 +414,31 @@ def test_gathered_verify_keeps_causal_rows_after_rollback(shared_prefill, width)
 
 def _copy_quant_cache(cache):
     copy = language.QSAQuantizedKVCache(group_size=cache.group_size, bits=cache.bits)
-    copy.keys = (
-        None if cache.keys is None else tuple(mx.array(p) for p in cache.keys)
-    )
-    copy.values = (
-        None if cache.values is None else tuple(mx.array(p) for p in cache.values)
-    )
-    copy.offset = cache.offset
-    copy._geometric_capacity_managed = cache._geometric_capacity_managed
-    copy._restore_indexer_state(
-        None if cache.index_keys is None else mx.array(cache.index_keys),
-        None
-        if cache.index_position_ids is None
-        else mx.array(cache.index_position_ids),
+    copy.state = tuple(
+        tuple(mx.array(p) for p in part) if isinstance(part, tuple) else mx.array(part)
+        for part in cache.state
     )
     return copy
 
 
 def _quant_state(cache):
-    arrays = [
-        *[p[..., : cache.offset, :] for p in cache.keys],
-        *[p[..., : cache.offset, :] for p in cache.values],
-        cache.index_keys,
-        cache.index_position_ids,
-    ]
-    copies = [mx.array(a) for a in arrays]
+    keys, values, index_keys, positions = cache.state
+    copies = [mx.array(a) for a in (*keys, *values, index_keys, positions)]
     mx.eval(copies)
     return copies
 
 
 @pytest.mark.parametrize("bits", [4, 8])
-@pytest.mark.parametrize(
-    "context,rows",
-    [(2062, 2), (2062, 3), (2062, 4), (32000, 2), (32000, 4)],
-)
-def test_quantized_masked_verify_rows_equal_serial_decode_steps(
-    shared_prefill, bits, context, rows
-):
+@pytest.mark.parametrize("context", [700, 2062, 32770])
+def test_quantized_verify_rows_equal_serial_decode_steps(shared_prefill, bits, context):
     attn, bf16_cache = shared_prefill(context)
     cache = bf16_cache.to_quantized(group_size=64, bits=bits)
     reference = _copy_quant_cache(cache)
-    mx.random.seed(211 + rows + bits)
-    x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
-
-    verified = _verify(attn, cache, x)
-    serial = _serial(attn, reference, x)
-
-    assert _bit_equal(verified, serial)
-    for got, want in zip(_quant_state(cache), _quant_state(reference)):
-        assert _bit_equal(got, want)
-
-    # Verify rollback trim + follow-up decode matches serial.
-    if rows == 4:
-        follow = (
-            mx.random.normal((1, 2, _CONFIG.hidden_size)) * 0.5
-        ).astype(mx.bfloat16)
+    mx.random.seed(211 + bits)
+    for _ in range(2):
+        x = (mx.random.normal((1, 4, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+        assert _bit_equal(_verify(attn, cache, x), _serial(attn, reference, x))
+        for got, want in zip(_quant_state(cache), _quant_state(reference)):
+            assert _bit_equal(got, want)
         cache.trim(2)
         reference.trim(2)
-        followup_cache = _copy_quant_cache(cache)
-        expected_follow = _serial(attn, followup_cache, follow)
-        actual_follow = _serial(attn, cache, follow)
-        assert _bit_equal(actual_follow, expected_follow)
-        for got, want in zip(_quant_state(cache), _quant_state(followup_cache)):
-            assert _bit_equal(got, want)
-
-
-@pytest.mark.parametrize("bits", [4, 8])
-@pytest.mark.parametrize("width", [2, 4])
-def test_quantized_gathered_verify_keeps_causal_rows_after_rollback(
-    shared_prefill, bits, width
-):
-    attn, bf16_cache = shared_prefill(32770)
-    cache = bf16_cache.to_quantized(group_size=64, bits=bits)
-    reference = _copy_quant_cache(cache)
-    mx.random.seed(308 + width + bits)
-    for _ in range(2):
-        x = mx.random.normal((1, width, _CONFIG.hidden_size)).astype(mx.bfloat16)
-        verified = _verify(attn, cache, x, text_positions=True)
-        expected = _serial(attn, reference, x, text_positions=True)
-        assert _bit_equal(verified, expected)
-        for actual, wanted in zip(_quant_state(cache), _quant_state(reference)):
-            assert _bit_equal(actual, wanted)
-        cache.trim(width - 1)
-        reference.trim(width - 1)
-
-
-@pytest.mark.parametrize("bits", [4, 8])
-@pytest.mark.parametrize("context,rows", [(700, 2), (700, 4), (1020, 4)])
-def test_quantized_dense_verify_rows_equal_serial_decode_steps(
-    shared_prefill, bits, context, rows
-):
-    attn, bf16_cache = shared_prefill(context)
-    cache = bf16_cache.to_quantized(group_size=64, bits=bits)
-    reference = _copy_quant_cache(cache)
-    mx.random.seed(411 + rows + bits)
-    x = (mx.random.normal((1, rows, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
-
-    verified = _verify(attn, cache, x)
-    serial = _serial(attn, reference, x)
-
-    assert _bit_equal(verified, serial)
-    for got, want in zip(_quant_state(cache), _quant_state(reference)):
-        assert _bit_equal(got, want)

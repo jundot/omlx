@@ -296,7 +296,6 @@ def test_mtp_prefix_snapshot_detaches_quantized_qsa_rows(bits):
     assert mx.array_equal(snapshot.state[2], cache.state[2][:, :length]).item()
     assert mx.array_equal(snapshot.state[3], cache.state[3][..., :length]).item()
 
-    # Appending more tokens to the original cache must not alter the snapshot.
     snap_k0 = mx.array(snapshot.state[0][0])
     extra_k = mx.ones((1, 1, 2, 64), dtype=mx.bfloat16) * 7
     cache.update_and_fetch(extra_k, extra_k)

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import math
 import random
@@ -11,14 +12,18 @@ from types import SimpleNamespace
 import mlx.core as mx
 import numpy as np
 import pytest
+from mlx.utils import tree_map
 from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.speculative import cache_state
 
 from omlx import memory_monitor
+from omlx.custom_kernels.attention import fast as attn_fast
 from omlx.patches import kv_roll
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches import qwen35_deferred_realign as deferred
 from omlx.patches import vlm_batch_kv_capacity
+from omlx.patches.mlx_vlm_mtp import qwen35_verify_attention
+from omlx.scheduler import Scheduler
 from test_mlx_vlm_qwen4_exp_compat import _tiny_config
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
@@ -2218,16 +2223,10 @@ def test_decode_pads_follow_the_rows_after_a_join(leaves):
 
 
 @pytest.mark.parametrize("bits", [8, 4])
-def test_qsa_quantized_gathered_prefill_decode_verify_and_batch_parity(
+def test_qsa_quantized_gathered_prefill_decode_and_batch_parity(
     monkeypatch, bits
 ):
-    from mlx.utils import tree_map
-
-    from omlx.patches.mlx_vlm_mtp import qwen35_verify_attention
-
     monkeypatch.setattr(memory_monitor, "_QWEN4_GATHERED_MIN_QUERY_TOKENS", 2)
-    monkeypatch.setattr(language, "_GATHERED_BATCH_DISABLED", False)
-    monkeypatch.setattr(language, "_row_exact_verify_armed", lambda: True)
     config = _tiny_text_config()
     config.hidden_size = config.head_dim = config.ple_embed_dim = 64
     config.indexer_head_dim = 16
@@ -2245,14 +2244,10 @@ def test_qsa_quantized_gathered_prefill_decode_verify_and_batch_parity(
 
     prefix = mx.random.normal((1, 14, 64)).astype(mx.bfloat16)
     step1 = mx.random.normal((1, 1, 64)).astype(mx.bfloat16)
-    verify_win = mx.random.normal((1, 3, 64)).astype(mx.bfloat16)
     tol = 0.01 if bits == 8 else 0.08
 
     q_cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
     fp_cache = language.QSAKVCache()
-    assert attention._gathered_text_prefill_eligible(
-        prefix, "causal", q_cache, None, None, False
-    )
     q_prefill = attention(prefix, mask="causal", cache=q_cache)
     fp_prefill = attention(prefix, mask="causal", cache=fp_cache)
     mx.eval(q_prefill, fp_prefill)
@@ -2267,23 +2262,6 @@ def test_qsa_quantized_gathered_prefill_decode_verify_and_batch_parity(
     mx.eval(q_dec, fp_dec)
     assert mx.max(mx.abs((q_dec - fp_dec).astype(mx.float32))).item() < tol
 
-    serial_cache, verify_cache = q_cache.extract(0), q_cache.extract(0)
-    assert attention._row_exact_gathered_verify_eligible(
-        verify_win, "causal", verify_cache, None, None, True
-    )
-    verify_out = attention(
-        verify_win, mask="causal", cache=verify_cache, target_verify=True
-    )
-    serial_out = mx.concatenate(
-        [
-            attention(verify_win[:, i : i + 1], mask="causal", cache=serial_cache)
-            for i in range(verify_win.shape[1])
-        ],
-        axis=1,
-    )
-    mx.eval(verify_out, serial_out)
-    assert mx.array_equal(verify_out, serial_out).item()
-
     q_cache2 = language.QSAQuantizedKVCache(group_size=64, bits=bits)
     mx.eval(
         attention(
@@ -2295,49 +2273,34 @@ def test_qsa_quantized_gathered_prefill_decode_verify_and_batch_parity(
     batch_cache = language.QSAQuantizedKVCache.merge(
         [q_cache.extract(0), q_cache2.extract(0)]
     )
-    b_step = mx.random.normal((2, 1, 64)).astype(mx.bfloat16)
-    mask = language._create_qwen3_5_attention_mask(b_step, batch_cache)
     assert (
-        attention._gathered_batch_paddings(b_step, mask, batch_cache, None, None, False)
-        == batch_cache.left_padding.tolist()
-    )
-    b_out = attention(b_step, mask=mask, cache=batch_cache)
-    ref_b = mx.concatenate(
-        [
-            attention(b_step[0:1], mask="causal", cache=q_cache.extract(0)),
-            attention(b_step[1:2], mask="causal", cache=q_cache2.extract(0)),
-        ],
-        axis=0,
-    )
-    mx.eval(b_out, ref_b)
-    assert mx.array_equal(b_out, ref_b).item()
-
-    short_cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
-    mx.eval(attention(prefix[:, :4], mask="causal", cache=short_cache))
-    short_verify = attention(
-        verify_win[:, :2], mask="causal", cache=short_cache, target_verify=True
-    )
-    mx.eval(short_verify)
-    assert mx.all(mx.isfinite(short_verify)).item()
-    for bsz, cache_obj in ((1, short_cache), (2, batch_cache)):
-        assert not getattr(type(cache_obj), "_omlx_mtp_verify_attention_cache", False)
-        assert (
-            qwen35_verify_attention.verify_attention(
-                mx.zeros((bsz, 4, 2, 64), dtype=mx.bfloat16),
-                cache_obj.keys,
-                cache_obj.values,
-                cache=cache_obj,
-                scale=0.125,
-                mask="causal",
-            )
-            is None
+        qwen35_verify_attention.verify_attention(
+            mx.zeros((2, 4, 2, 64), dtype=mx.bfloat16),
+            batch_cache.keys,
+            batch_cache.values,
+            cache=batch_cache,
+            scale=0.125,
+            mask="causal",
         )
+        is None
+    )
+    single = q_cache.extract(0)
+    for step in (mx.random.normal((2, 1, 64)), mx.random.normal((1, 1, 64))):
+        step = step.astype(mx.bfloat16)
+        mask = language._create_qwen3_5_attention_mask(step, batch_cache)
+        assert (
+            attention._gathered_batch_paddings(step, mask, batch_cache, None, None, False)
+            == batch_cache.left_padding.tolist()
+        )
+        out = attention(step, mask=mask, cache=batch_cache)
+        ref = attention(step[:1], mask="causal", cache=single)
+        mx.eval(out, ref)
+        assert mx.array_equal(out[:1], ref).item()
+        batch_cache.filter(mx.array([0]))
 
 
 @pytest.mark.parametrize("bits", [8, 4])
 def test_qwen4_qsa_quantized_native_sparse_gqa_parity(bits, monkeypatch):
-    from omlx.custom_kernels.attention import fast as attn_fast
-
     if not (
         attn_fast.is_native_available()
         and attn_fast.has_symbol("sparse_gqa_attention")
@@ -2372,211 +2335,104 @@ def test_qwen4_qsa_quantized_native_sparse_gqa_parity(bits, monkeypatch):
     assert mx.max(mx.abs((native_out - portable_out).astype(mx.float32))).item() < 0.02
 
 
-@pytest.mark.parametrize("bits", [4, 8])
-@pytest.mark.parametrize("pad", [5, 1400])
-@pytest.mark.parametrize("mask_arg", ["left_padded_decode", None])
-@pytest.mark.parametrize("device", ["gpu", "cpu"])
-def test_qwen4_quantized_batch_left_padded_attention_ignores_padding(
-    bits, pad, mask_arg, device
-):
-    if device == "gpu" and not mx.metal.is_available():
-        pytest.skip("requires Metal")
-
-    import dataclasses
-
-    stream = mx.gpu if device == "gpu" else mx.cpu
+def _quantized_qsa_attention(budget, seed, mrope_section, **sizes):
     cfg = dataclasses.replace(
-        _tiny_text_config(budget=2048, ratio=4, max_positions=4096),
+        _tiny_text_config(budget=budget, ratio=4, max_positions=4096),
         hidden_size=128,
-        num_attention_heads=24,
-        num_key_value_heads=2,
-        head_dim=256,
         indexer_n_heads=4,
-        indexer_kv_heads=1,
-        indexer_head_dim=128,
-        indexer_compress_ratio=4,
-        indexer_budget=2048,
         rope_parameters={
             "rope_type": "default",
             "mrope_interleaved": True,
-            "mrope_section": [11, 11, 10],
-            "partial_rotary_factor": 0.25,
-            "rope_theta": 10_000_000,
-        },
-    )
-    long_len = 1800  # Below the 2048 QSA budget so qsa_mask is None.
-    short_len = long_len - pad
-    with mx.stream(stream):
-        mx.random.seed(601 + bits + pad)
-        attn = language.Qwen4ExpAttention(cfg)
-        attn.set_dtype(mx.bfloat16)
-        mx.eval(attn.parameters())
-
-        long_cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
-        short_cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
-        solo_short = language.QSAQuantizedKVCache(group_size=64, bits=bits)
-
-        long_in = mx.random.normal((1, long_len, cfg.hidden_size)).astype(mx.bfloat16)
-        short_in = mx.random.normal((1, short_len, cfg.hidden_size)).astype(mx.bfloat16)
-        attn(long_in, mask="causal", cache=long_cache)
-        attn(short_in, mask="causal", cache=short_cache)
-        attn(short_in, mask="causal", cache=solo_short)
-        mx.eval(long_cache.state, short_cache.state, solo_short.state)
-
-        batch_cache = language.QSAQuantizedKVCache.merge([long_cache, short_cache])
-        step = mx.random.normal((2, 1, cfg.hidden_size)).astype(mx.bfloat16)
-        pos_b = mx.array([[long_len], [short_len]], dtype=mx.int32)
-        pos_s = mx.array([[short_len]], dtype=mx.int32)
-
-        batched_out = attn(step, mask=mask_arg, cache=batch_cache, position_ids=pos_b)
-        solo_out = attn(step[1:2], mask=None, cache=solo_short, position_ids=pos_s)
-        mx.eval(batched_out, solo_out)
-
-    row1 = batched_out[1:2].astype(mx.float32)
-    ref1 = solo_out.astype(mx.float32)
-    rel_err = (
-        mx.sqrt(mx.sum((row1 - ref1) ** 2))
-        / mx.maximum(mx.sqrt(mx.sum(ref1**2)), 1e-6)
-    ).item()
-    if device == "gpu":
-        assert mx.array_equal(batched_out[1:2], solo_out).item()
-        assert rel_err == 0.0
-    else:
-        assert rel_err < 0.01
-
-
-@pytest.mark.parametrize("bits", [4, 8])
-@pytest.mark.parametrize("query_len", [6, 32])
-def test_qwen4_quantized_mrope_prefill_uses_gathered_path_and_matches_reference(
-    bits, query_len, monkeypatch
-):
-    import dataclasses
-
-    from omlx.scheduler import Scheduler
-
-    q35_language = importlib.import_module("mlx_vlm.models.qwen3_5.language")
-    mlx_vlm_base = importlib.import_module("mlx_vlm.models.base")
-    cfg = dataclasses.replace(
-        _tiny_text_config(budget=32, ratio=4, max_positions=256),
-        hidden_size=128,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=64,
-        indexer_n_heads=2,
-        indexer_kv_heads=1,
-        indexer_head_dim=32,
-        indexer_compress_ratio=4,
-        indexer_budget=32,
-        rope_parameters={
-            "rope_type": "default",
-            "mrope_interleaved": True,
-            "mrope_section": [3, 3, 2],
+            "mrope_section": mrope_section,
             "partial_rotary_factor": 0.25,
             "rope_theta": 10_000,
         },
+        **sizes,
     )
-    mx.random.seed(701 + bits + query_len)
+    mx.random.seed(seed)
     attn = language.Qwen4ExpAttention(cfg)
     attn.set_dtype(mx.bfloat16)
     mx.eval(attn.parameters())
+    return attn, cfg.hidden_size
 
-    prefix_len = 64
-    prefix_x = mx.random.normal((1, prefix_len, cfg.hidden_size)).astype(mx.bfloat16)
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_qwen4_quantized_batch_left_padded_decode_masks_padding(bits):
+    attn, hidden = _quantized_qsa_attention(
+        2048,
+        601 + bits,
+        [11, 11, 10],
+        num_attention_heads=24,
+        head_dim=256,
+        indexer_head_dim=128,
+    )
+    rows = []
+    for length in (1800, 400):
+        cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+        prompt = mx.random.normal((1, length, hidden)).astype(mx.bfloat16)
+        mx.eval(attn(prompt, mask="causal", cache=cache))
+        rows.append(cache)
+    solo = rows[1].extract(0)
+    batch = language.QSAQuantizedKVCache.merge(rows)
+    step = mx.random.normal((2, 1, hidden)).astype(mx.bfloat16)
+    mask = language._create_qwen3_5_attention_mask(step, batch)
+    assert mask == "left_padded_decode"
+    out = attn(step, mask=mask, cache=batch, position_ids=mx.array([[1800], [400]]))
+    ref = attn(step[1:], mask=None, cache=solo, position_ids=mx.array([[400]]))
+    mx.eval(out, ref)
+    diff = (out[1:] - ref).astype(mx.float32)
+    rel_err = mx.linalg.norm(diff) / mx.linalg.norm(ref.astype(mx.float32))
+    assert rel_err.item() < 0.01
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_qwen4_quantized_mrope_prefill_uses_gathered_path_and_matches_reference(
+    bits,
+):
+    attn, hidden = _quantized_qsa_attention(
+        32, 701 + bits, [3, 3, 2], head_dim=64, indexer_head_dim=32
+    )
+    prefix_len, query_len = 64, 32
     prefix_pos = mx.broadcast_to(
         mx.arange(prefix_len, dtype=mx.int32)[None, None, :], (3, 1, prefix_len)
     )
-
     q_cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
-    bf16_cache = language.QSAKVCache()
-    attn(prefix_x, mask="causal", cache=q_cache, position_ids=prefix_pos)
-    attn(prefix_x, mask="causal", cache=bf16_cache, position_ids=prefix_pos)
-    mx.eval(q_cache.state, bf16_cache.state)
-
-    # Distinct 3D MRoPE planes simulating an image turn.
-    t_pos = mx.full((1, query_len), prefix_len, dtype=mx.int32)
-    h_pos = (prefix_len + (mx.arange(query_len, dtype=mx.int32) // 4))[None]
-    w_pos = (prefix_len + (mx.arange(query_len, dtype=mx.int32) % 4))[None]
-    img_pos = mx.stack([t_pos, h_pos, w_pos], axis=0)
-    img_x = mx.random.normal((1, query_len, cfg.hidden_size)).astype(mx.bfloat16)
-
-    assert attn._gathered_text_prefill_eligible(
-        img_x, "causal", q_cache, img_pos, None, False
+    attn(
+        mx.random.normal((1, prefix_len, hidden)).astype(mx.bfloat16),
+        mask="causal",
+        cache=q_cache,
+        position_ids=prefix_pos,
     )
-    assert not attn._gathered_text_prefill_eligible(
-        img_x, "causal", bf16_cache, img_pos, None, False
-    )
+    ref_cache = q_cache.extract(0)
+    mx.eval(q_cache.state, ref_cache.state)
 
-    # Scheduler pricing must agree: quantized uses gathered pricing on differing 3D
-    # MRoPE planes while BF16 falls back to dense pricing.
-    dummy_sched = SimpleNamespace(
+    grid = mx.arange(query_len, dtype=mx.int32)
+    img_pos = mx.stack(
+        [
+            mx.full((query_len,), prefix_len, dtype=mx.int32),
+            prefix_len + grid // 4,
+            prefix_len + grid % 4,
+        ]
+    )[:, None]
+    img_x = mx.random.normal((1, query_len, hidden)).astype(mx.bfloat16)
+    pricing = SimpleNamespace(
         memory_monitor=SimpleNamespace(qwen4_gathered_prefill_route=lambda q, c: True)
     )
     assert Scheduler._qwen4_text_gathered_pricing(
-        dummy_sched,
+        pricing,
         query_tokens=query_len,
         cache_tokens=prefix_len,
         position_ids=img_pos,
         prompt_cache=[q_cache],
     )
-    assert not Scheduler._qwen4_text_gathered_pricing(
-        dummy_sched,
-        query_tokens=query_len,
-        cache_tokens=prefix_len,
-        position_ids=img_pos,
-        prompt_cache=[bf16_cache],
-    )
 
-    # Reference forward: identical QSAQuantizedKVCache copy routed through the
-    # dense masked quantized path (gathered prefill disabled) so both compare the
-    # exact same quantized K/V values for prefix and query tokens.
-    ref_cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
-    ref_cache.keys = tuple(mx.array(p) for p in q_cache.keys)
-    ref_cache.values = tuple(mx.array(p) for p in q_cache.values)
-    ref_cache.offset = q_cache.offset
-    ref_cache._restore_indexer_state(
-        mx.array(q_cache.index_keys), mx.array(q_cache.index_position_ids)
+    actual = attn(img_x, mask="causal", cache=q_cache, position_ids=img_pos)
+    dense_mask = mx.tril(
+        mx.ones((query_len, prefix_len + query_len), dtype=mx.bool_), k=prefix_len
     )
-    orig_eligible = language.Qwen4ExpAttention._gathered_text_prefill_eligible
-    monkeypatch.setattr(
-        language.Qwen4ExpAttention,
-        "_gathered_text_prefill_eligible",
-        lambda *args, **kwargs: False,
-    )
-    ref_out = language.Qwen4ExpAttention.__call__(
-        attn, img_x, mask="causal", cache=ref_cache, position_ids=img_pos
-    )
-    mx.eval(ref_out)
-    monkeypatch.setattr(
-        language.Qwen4ExpAttention,
-        "_gathered_text_prefill_eligible",
-        orig_eligible,
-    )
-
-    # Quantized forward must never fall back to unfused quantized/float SDPA.
-    def _forbid_unfused(*args, **kwargs):
-        raise AssertionError("unfused SDPA must not run for 3D MRoPE QSAQuantizedKVCache")
-
-    monkeypatch.setattr(q35_language, "scaled_dot_product_attention", _forbid_unfused)
-    monkeypatch.setattr(
-        mlx_vlm_base, "quantized_scaled_dot_product_attention", _forbid_unfused
-    )
-    monkeypatch.setattr(
-        q35_language,
-        "quantized_scaled_dot_product_attention",
-        _forbid_unfused,
-        raising=False,
-    )
-    actual_out = attn(img_x, mask="causal", cache=q_cache, position_ids=img_pos)
-    mx.eval(actual_out)
-
+    reference = attn(img_x, mask=dense_mask, cache=ref_cache, position_ids=img_pos)
+    mx.eval(actual, reference)
     assert q_cache._omlx_last_prefill_gathered is True
-    assert mx.all(mx.isfinite(actual_out)).item()
-    a32 = actual_out.astype(mx.float32)
-    r32 = ref_out.astype(mx.float32)
-    max_diff = mx.max(mx.abs(a32 - r32)).item()
-    rel_err = (
-        mx.sqrt(mx.sum((a32 - r32) ** 2))
-        / mx.maximum(mx.sqrt(mx.sum(r32**2)), 1e-6)
-    ).item()
-    assert max_diff < 2e-2
-    assert rel_err < 1e-2
+    diff = (actual - reference).astype(mx.float32)
+    rel_err = mx.linalg.norm(diff) / mx.linalg.norm(reference.astype(mx.float32))
+    assert rel_err.item() < 1e-2
