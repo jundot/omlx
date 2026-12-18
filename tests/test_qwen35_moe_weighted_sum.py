@@ -9,8 +9,23 @@ import types
 import mlx.core as mx
 import pytest
 
+from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
+from mlx_vlm.models.switch_layers import SwitchGLU as VLMSwitchGLU
+
+from omlx.custom_kernels.nax import is_nax_available
+from omlx.custom_kernels.quant_matmul import fast
+from omlx.patches import m5_gather_qmm
+from omlx.patches import qwen35_moe_weighted_sum as ws
+from omlx.patches.qwen35_moe_gate_up import apply_qwen35_moe_gate_up_fusion
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
+
+
+class _FakeQwen4Model:
+    pass
+
+
+_FakeQwen4Model.__module__ = "mlx_vlm.models.qwen4_exp.qwen4_exp"
 
 
 class _Switch:
@@ -61,6 +76,7 @@ def test_moe_weighted_sum_route_gate(monkeypatch):
     monkeypatch.setattr(patch.mx.metal, "is_available", lambda: True)
     x = mx.zeros((1, 1024, 128), dtype=mx.bfloat16)
     assert patch._should_route(_Block(), x, False, min_tokens=1024)
+    assert patch._should_route(_Block(), mx.zeros((4, 256, 128), dtype=mx.bfloat16), False, min_tokens=1024)
     assert not patch._should_route(_Block(), x[:, :1], False, min_tokens=1024)
     assert not patch._should_route(_Block(), x, True, min_tokens=1024)
 
@@ -198,3 +214,75 @@ def test_qwen3_moe_patch_matches_stock_and_skips_decode(monkeypatch, top_k):
     y_decode = block(x[:, :1])
     mx.eval(y_decode)
     assert calls["count"] == 0
+
+
+def test_nax_batched_switch_eligible_gates(monkeypatch):
+    def _make_switch(bits: int, experts: int = 32):
+        glu = VLMSwitchGLU(256, 128, experts)
+        glu.set_dtype(mx.bfloat16)
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            setattr(glu, name, getattr(glu, name).to_quantized(64, bits))
+        glu.eval()
+        model = _FakeQwen4Model()
+        model.named_modules = lambda: [("experts", glu)]
+        assert apply_qwen35_moe_gate_up_fusion(model) == 1
+        return glu
+
+    glu4 = _make_switch(4)
+    glu3 = _make_switch(3)
+    monkeypatch.setattr(m5_gather_qmm, "_on_nax_host", lambda: True)
+    monkeypatch.setattr(mx.gather_qmm, "_omlx_m5_reroute", True, raising=False)
+
+    assert m5_gather_qmm.nax_batched_switch_eligible(glu4, mx.bfloat16, 32, min_rows_per_expert=1)
+    assert not m5_gather_qmm.nax_batched_switch_eligible(glu4, mx.bfloat16, 31, min_rows_per_expert=1)
+    assert not m5_gather_qmm.nax_batched_switch_eligible(glu4, mx.float32, 32, min_rows_per_expert=1)
+    assert not m5_gather_qmm.nax_batched_switch_eligible(glu3, mx.bfloat16, 64, min_rows_per_expert=1)
+
+    monkeypatch.setattr(m5_gather_qmm, "_on_nax_host", lambda: False)
+    assert not m5_gather_qmm.nax_batched_switch_eligible(glu4, mx.bfloat16, 64, min_rows_per_expert=1)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is required")
+def test_routed_nax_moe_matches_stock_and_respects_crossover(monkeypatch):
+    if not is_nax_available() or not fast.has_symbol("moe_weighted_sum"):
+        pytest.skip("requires M5 NAX and native moe_weighted_sum")
+
+    m5_gather_qmm.apply_m5_gather_qmm_workaround()
+
+    mx.random.seed(41)
+    args = types.SimpleNamespace(
+        hidden_size=256,
+        moe_intermediate_size=128,
+        shared_expert_intermediate_size=128,
+        num_experts=128,
+        num_experts_per_tok=8,
+        norm_topk_prob=True,
+    )
+    block = Qwen3_5MoeSparseMoeBlock(args)
+    block.set_dtype(mx.bfloat16)
+    sm = block.switch_mlp
+    for name in ("gate_proj", "up_proj", "down_proj"):
+        setattr(sm, name, getattr(sm, name).to_quantized(64, 4))
+    block.eval()
+    model = _FakeQwen4Model()
+    model.named_modules = lambda: [("mlp.switch_mlp", sm)]
+    assert apply_qwen35_moe_gate_up_fusion(model) == 1
+    mx.eval(block.parameters())
+
+    x_small = (mx.random.normal((3, 4, 256)) * 0.2).astype(mx.bfloat16)
+    assert ws.routed_nax_moe(block, x_small, target_verify=True) is None
+
+    for shape in ((4, 4, 256), (6, 4, 256)):
+        x = (mx.random.normal(shape) * 0.2).astype(mx.bfloat16)
+        orig_call = getattr(
+            Qwen3_5MoeSparseMoeBlock,
+            "_omlx_qwen_moe_weighted_sum_original_call",
+            Qwen3_5MoeSparseMoeBlock.__call__,
+        )
+        ref = orig_call(block, x)
+        got = ws.routed_nax_moe(block, x, target_verify=True)
+        assert got is not None
+        mx.eval(ref, got)
+        assert got.shape == ref.shape and got.dtype == ref.dtype
+        diff = mx.abs(got.astype(mx.float32) - ref.astype(mx.float32)).max().item()
+        assert diff <= 2e-2

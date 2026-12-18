@@ -6,6 +6,7 @@ from __future__ import annotations
 import mlx.core as mx
 import pytest
 from mlx_lm.models.switch_layers import SwitchGLU
+from mlx_vlm.models.switch_layers import SwitchGLU as VLMSwitchGLU
 
 import omlx.patches.qwen35_moe_gate_up as patch_mod
 from omlx.patches.qwen35_moe_gate_up import apply_qwen35_moe_gate_up_fusion
@@ -420,3 +421,29 @@ def test_vlm_decode_plan_follows_replaced_experts(monkeypatch):
     )
     gate_up.scales = (gate_up.scales * 0.5).astype(gate_up.scales.dtype)
     _assert_decode_plan_matches_per_call(monkeypatch, glu, 5)
+
+
+def test_vlm_batched_short_block_keeps_fused_gate_up(monkeypatch):
+    mx.random.seed(23)
+    glu = VLMSwitchGLU(512, 64, 16)
+    glu.set_dtype(mx.bfloat16)
+    for name in ("gate_proj", "up_proj", "down_proj"):
+        setattr(glu, name, getattr(glu, name).to_quantized(64, 4))
+    glu.eval()
+    x = (mx.random.normal((12, 4, 512)) * 0.5).astype(mx.bfloat16)
+    indices = mx.random.randint(0, 16, (12, 4, 8)).astype(mx.uint32)
+    ref = glu(x, indices)
+    mx.eval(ref)
+
+    model = _FakeQwen4Model()
+    model.named_modules = lambda: [("experts", glu)]
+    assert apply_qwen35_moe_gate_up_fusion(model) == 1
+
+    def fail_unfused(*args, **kwargs):
+        pytest.fail("Batched short block fell back to unfused gate_proj/up_proj")
+
+    monkeypatch.setattr(glu.gate_proj, "__call__", fail_unfused)
+    monkeypatch.setattr(glu.up_proj, "__call__", fail_unfused)
+    out = glu(x, indices)
+    mx.eval(out)
+    assert mx.array_equal(out.view(mx.uint16), ref.view(mx.uint16)).item()

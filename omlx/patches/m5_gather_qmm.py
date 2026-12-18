@@ -158,11 +158,12 @@ def _on_nax_host() -> bool:
     return _nax_host
 
 
-def _nax_rows_ok(rows: int, w) -> bool:
-    """Same gate as mlx's own choice of the sorted rhs kernel (GatherQMM:
-    B >= 16 rows and B / E >= 4); fewer rows per expert run the per-row
-    qmv kernel, which is correct and cheaper there."""
-    return rows >= 16 and w.ndim == 3 and rows // max(int(w.shape[0]), 1) >= 4
+def _nax_rows_ok(rows: int, w, *, min_rows_per_expert: int = 4) -> bool:
+    return (
+        rows >= 16
+        and w.ndim == 3
+        and rows // max(int(w.shape[0]), 1) >= min_rows_per_expert
+    )
 
 
 def _nax_sorted_gather_qmm(x, w, args, kwargs):
@@ -267,7 +268,9 @@ def _swiglu_limit(activation):
     return _UNSUPPORTED
 
 
-def fused_gate_up_activation(proj, x, indices, activation, token_rows=None):
+def fused_gate_up_activation(
+    proj, x, indices, activation, token_rows=None, *, min_rows_per_expert: int = 4
+):
     """``activation(x_up, x_gate)`` of a fused ``[gate; up]`` projection in
     one kernel, or None.
 
@@ -275,10 +278,10 @@ def fused_gate_up_activation(proj, x, indices, activation, token_rows=None):
     rows followed by the up rows, ``x`` / ``indices`` the sorted routed rows
     (``[M, 1, K]`` / ``[M]``) of what would be a ``sorted_indices=True``
     call. Where that call would run on the NAX sorted gather kernel (this
-    wrapper installed on an M5 host, >= 16 rows and >= 4 rows per expert, a
-    layout ``m5_gather_qmm_nax`` supports, no per-expert bias) and the
-    activation is a SwiGLU this module knows, the activation runs in the
-    kernel's epilogue (``m5_gather_qmm_nax.sorted_gather_qmm_swiglu``,
+    wrapper installed on an M5 host, >= 16 rows and >= ``min_rows_per_expert``
+    rows per expert, a layout ``m5_gather_qmm_nax`` supports, no per-expert
+    bias) and the activation is a SwiGLU this module knows, the activation
+    runs in the kernel's epilogue (``m5_gather_qmm_nax.sorted_gather_qmm_swiglu``,
     self-tested bit-identical to the unfused path) and only the ``[M, 1,
     N / 2]`` result is written. None otherwise: the caller runs the
     projection, the split and the activation itself.
@@ -306,7 +309,11 @@ def fused_gate_up_activation(proj, x, indices, activation, token_rows=None):
         return None
     if not isinstance(x, mx.array) or not isinstance(indices, mx.array):
         return None
-    if not _nax_rows_ok(x.shape[0] if x.ndim == 3 else 0, w):
+    if not _nax_rows_ok(
+        x.shape[0] if x.ndim == 3 else 0,
+        w,
+        min_rows_per_expert=min_rows_per_expert,
+    ):
         return None
     kw = dict(
         group_size=int(proj.group_size),
@@ -324,6 +331,88 @@ def fused_gate_up_activation(proj, x, indices, activation, token_rows=None):
                 return out
     return _nax.sorted_gather_qmm_swiglu(
         x, w, scales, proj.get("biases"), indices, **kw
+    )
+
+
+_DUMMY_IDX = None
+
+
+def _nax_switch_linear_supported(proj, dtype, *, n_align: int) -> bool:
+    global _DUMMY_IDX
+    if proj is None or "bias" in proj or "global_scale" in proj:
+        return False
+    if not all(hasattr(proj, a) for a in ("group_size", "bits")):
+        return False
+    w = proj.get("weight")
+    scales = proj.get("scales")
+    if not isinstance(w, mx.array) or not isinstance(scales, mx.array) or w.ndim != 3:
+        return False
+    bits = int(proj.bits)
+    if bits <= 0 or int(w.shape[1]) % n_align:
+        return False
+    k = int(w.shape[2]) * 32 // bits
+    if _DUMMY_IDX is None:
+        _DUMMY_IDX = mx.zeros((16,), mx.uint32)
+    return _nax.supports(
+        mx.zeros((1, 1, k), dtype),
+        w,
+        scales,
+        proj.get("biases"),
+        _DUMMY_IDX,
+        int(proj.group_size),
+        bits,
+        getattr(proj, "mode", None) or "affine",
+        row_map=_DUMMY_IDX,
+    )
+
+
+def nax_batched_switch_eligible(
+    switch_mlp, dtype, pairs: int, *, min_rows_per_expert: int = 1
+) -> bool:
+    """Whether both gate_up_proj and down_proj of ``switch_mlp`` run on NAX."""
+    if not getattr(mx.gather_qmm, "_omlx_m5_reroute", False) or not _on_nax_host():
+        return False
+    if getattr(switch_mlp, "training", False) or dtype not in (mx.bfloat16, mx.float16):
+        return False
+    gate_up = getattr(switch_mlp, "gate_up_proj", None)
+    down = getattr(switch_mlp, "down_proj", None)
+    activation = getattr(switch_mlp, "activation", None)
+    if gate_up is None or down is None or _swiglu_limit(activation) is _UNSUPPORTED:
+        return False
+    if not (
+        _nax_switch_linear_supported(gate_up, dtype, n_align=64)
+        and _nax_switch_linear_supported(down, dtype, n_align=32)
+    ):
+        return False
+    return _nax_rows_ok(
+        pairs, gate_up["weight"], min_rows_per_expert=min_rows_per_expert
+    ) and _nax_rows_ok(
+        pairs, down["weight"], min_rows_per_expert=min_rows_per_expert
+    )
+
+
+def nax_sorted_switch_linear(proj, x, indices, *, min_rows_per_expert: int = 4):
+    """Run a sorted ``QuantizedSwitchLinear`` projection directly on M5 NAX."""
+    if not getattr(mx.gather_qmm, "_omlx_m5_reroute", False) or not _on_nax_host():
+        return None
+    if "bias" in proj or "global_scale" in proj:
+        return None
+    w = proj.get("weight")
+    if not isinstance(w, mx.array) or not _nax_rows_ok(
+        x.shape[0] if x.ndim == 3 else 0,
+        w,
+        min_rows_per_expert=min_rows_per_expert,
+    ):
+        return None
+    return _nax.sorted_gather_qmm(
+        x,
+        w,
+        proj.scales,
+        proj.get("biases"),
+        indices,
+        group_size=int(proj.group_size),
+        bits=int(proj.bits),
+        mode=getattr(proj, "mode", None) or "affine",
     )
 
 
