@@ -593,6 +593,139 @@ def rms_norm_gated_64(
     return out.reshape(orig_shape)
 
 
+_MXFP4_RELU2 = """
+    const uint lane = thread_position_in_grid.x % 32;
+    const uint slot = thread_position_in_grid.y;
+    const uint base = thread_position_in_grid.x / 32 * 4;
+    const uint row = uint(indices[slot]) * 4096 + base;
+    float acc[4] = {};
+    for (uint p = lane; p < 96; p += 32) {
+        float a[8];
+        for (uint i = 0; i < 8; ++i)
+            a[i] = float(x[slot / 10 * 768 + p * 8 + i]);
+        for (uint r = 0; r < 4; ++r) {
+            uint word = weight[(row + r) * 96 + p];
+            uint e = scales[(row + r) * 24 + p / 4];
+            // E8M0 encodes 2^-127 at zero and NaN at 255.
+            float scale = as_type<float>(e == 0 ? 0x400000u :
+                                         (e == 255 ? 0x7fc00000u : e << 23));
+            float d[8];
+            for (uint i = 0; i < 8; ++i) {
+                uint bits = word >> (4 * i);
+                ushort h = ushort(((bits & 7) << 9) | ((bits & 8) << 12));
+                d[i] = float(as_type<half>(h) * half(16384));
+            }
+            float dot = (a[0]*d[0] + a[1]*d[1] + a[2]*d[2] + a[3]*d[3])
+                      + (a[4]*d[4] + a[5]*d[5] + a[6]*d[6] + a[7]*d[7]);
+            acc[r] += dot * scale;
+        }
+    }
+    for (uint r = 0; r < 4; ++r) {
+        float value = simd_sum(acc[r]);
+        if (lane == 0) {
+            // Both the projection and tanh clamp round before the square.
+            float z = float(bfloat(value));
+            z = float(bfloat(limit[0] * tanh(z / limit[0])));
+            z = z > 0.0f ? z : 0.0f;
+            out[slot * 4096 + base + r] = bfloat(z * z);
+        }
+    }
+"""
+
+
+def mxfp4_relu2(
+    x: mx.array, weight: mx.array, scales: mx.array, indices: mx.array, limit: float
+) -> mx.array:
+    """Project ten selected 768-wide expert inputs and apply clamped ReLU2."""
+    kernel = _get_kernel(
+        "ml5_mxfp4_relu2",
+        ["x", "weight", "scales", "indices", "limit"],
+        ["out"],
+        _MXFP4_RELU2,
+    )
+    return kernel(
+        inputs=[x, weight, scales, indices, mx.array([limit], dtype=mx.float32)],
+        grid=(4096 // 4 * 32, indices.size, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(*indices.shape, 1, 4096)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+
+
+# mlx: one-row qmv adds bias * sum(x); wider qmv dequantizes first, 8-lane sums.
+_AFFINE_HEAD = """
+    const uint tid = thread_position_in_grid.x;
+    const device uint2 *packed = (const device uint2 *)weight;
+    if constexpr (M == 1) {
+        const uint lane = tid % 32;
+        const uint base = tid / 32 * 2;
+        float acc[2] = {};
+        for (uint p = lane; p < 384; p += 32) {
+            float a[8], sum = 0;
+            for (uint j = 0; j < 8; ++j) {
+                a[j] = x[p * 8 + j];
+                sum += a[j];
+            }
+            for (uint r = 0; r < 2; ++r) {
+                uint offset = (base + r) * 384 + p;
+                uint2 u = packed[offset];
+                float dot = 0;
+                for (uint j = 0; j < 8; ++j)
+                    dot += a[j] * float((u[j/4] >> (8*(j%4))) & 255);
+                acc[r] += float(scales[offset/8]) * dot + float(biases[offset/8]) * sum;
+            }
+        }
+        for (uint r = 0; r < 2; ++r) {
+            float value = simd_sum(acc[r]);
+            if (!lane) out[base + r] = value;
+        }
+    } else {
+        const uint lane = tid % 8;
+        const uint row = tid / 8;
+        float acc[M] = {};
+        for (uint g = lane; g < 48; g += 8) {
+            uint offset = row * 48 + g;
+            float scale = float(scales[offset]), bias = float(biases[offset]);
+            for (uint p = 0; p < 8; ++p) {
+                uint2 u = packed[offset * 8 + p];
+                float d[8];
+                for (uint j = 0; j < 8; ++j)
+                    d[j] = scale * float((u[j/4] >> (8*(j%4))) & 255) + bias;
+                for (uint m = 0; m < M; ++m) {
+                    float dot = 0;
+                    for (uint j = 0; j < 8; ++j)
+                        dot += x[m * 3072 + g * 64 + p * 8 + j] * d[j];
+                    acc[m] += dot;
+                }
+            }
+        }
+        for (uint m = 0; m < M; ++m) {
+            for (uint i = 4; i > 0; i /= 2)
+                acc[m] += simd_shuffle_down(acc[m], i);
+            if (!lane) out[m * weight_shape[0] + row] = acc[m];
+        }
+    }
+"""
+
+
+def affine_decode_head(
+    x: mx.array, weight: mx.array, scales: mx.array, biases: mx.array
+) -> mx.array:
+    """Project one decode block with BF16 metadata and FP32 accumulation."""
+    rows, vocab = x.shape[1], weight.shape[0]
+    kernel = _get_kernel(
+        "ml5_affine_head", ["x", "weight", "scales", "biases"], ["out"], _AFFINE_HEAD
+    )
+    return kernel(
+        inputs=[x, weight, scales, biases],
+        template=[("M", rows)],
+        grid=(vocab * (16 if rows == 1 else 8), 1, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(1, rows, vocab)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
 def clamped_relu2_fast(x: mx.array, clamp_scale: float) -> mx.array:
     """Fused tanh-clamped squared ReLU Metal kernel."""
     total = x.size

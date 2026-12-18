@@ -2,6 +2,7 @@
 """Mistral Large 5 (NemoChonk) language decoder model with sequential MTP support."""
 
 import logging
+import weakref
 from typing import Any
 
 import mlx.core as mx
@@ -10,10 +11,12 @@ from mlx_lm.models.base import create_attention_mask, create_ssm_mask
 from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
 from mlx_vlm.models.base import LanguageModelOutput
 
+from ...custom_kernels.nax import is_nax_available
+from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
 from .config import MistralLarge5LayerSpec, TextConfig
 from .gdp import MistralGDPAttention, gdp_recurrence
-from .kernels import wide_read2_rms_norm
+from .kernels import affine_decode_head, wide_read2_rms_norm
 from .moe import (
     ClampedReLU2FeedForward,
     MistralLatentMoE,
@@ -82,7 +85,55 @@ class MistralLarge5DecoderLayer(nn.Module):
         shared_topk_idx: mx.array | None = None,
         gdn_sink: list[Any] | None = None,
     ) -> tuple[mx.array, mx.array | None]:
-        shortcut_in: mx.array | None = None
+        if (
+            self.is_linear_attention
+            and not self.training
+            and mask is None
+            and gdn_sink is not None
+            and isinstance(cache, ArraysCache)
+            and cache.lengths is None
+            and cache[0] is not None
+            and cache[1] is not None
+            and streams.shape[0] == 1
+            and 2 <= streams.shape[1] <= 4
+            and streams.dtype == mx.bfloat16
+            and mx.default_device() == mx.gpu
+            and is_nax_available()
+            and not qwen35_verify_qmm.is_row_exact_armed()
+        ):
+            output = self._verify_gdp(streams, cache, gdn_sink)
+            return output, shared_topk_idx
+        return self._forward(streams, mask, cache, shared_topk_idx, gdn_sink)
+
+    def _verify_gdp(
+        self, streams: mx.array, cache: ArraysCache, sink: list
+    ) -> mx.array:
+        armed = qwen35_verify_qmm._is_armed()
+        key = f"_gdp_block_{int(armed)}_{streams.shape[1]}"
+        block = getattr(self, key, None)
+        if block is None:
+            layer = weakref.ref(self)
+
+            def forward(x, conv, state):
+                local = ArraysCache(size=2)
+                local[0], local[1] = conv, state
+                captured = []
+                y, _ = layer()._forward(x, None, local, None, captured)
+                return y, local[0], local[1], captured[0]
+
+            object.__setattr__(self, key, mx.compile(forward, inputs=self.children()))
+            y, _ = self._forward(streams, None, cache, None, sink)
+        else:
+            y, conv, state, rollback = block(streams, cache[0], cache[1])
+            sink.append(rollback)
+            cache[0], cache[1] = conv, state
+            cache.advance(streams.shape[1])
+        if armed and self.layer_idx == 8:
+            mx.async_eval(y)
+        return y
+
+    def _forward(self, streams, mask, cache, shared_topk_idx, gdn_sink):
+        shortcut_in = None
         if isinstance(self.mlp, MistralLatentMoE):
             assert self.mlp.shortcut_wide_residual is not None
             assert self.mlp.shortcut_norm is not None
@@ -268,7 +319,31 @@ class LanguageModel(nn.Module):
         if self.unemb_logits_in_fp32:
             h = h.astype(mx.float32)
         if self.lm_head is not None:
-            return self.lm_head(h)
+            head = self.lm_head
+            if (
+                not self.training
+                and h.dtype == mx.float32
+                and h.ndim == 3
+                and h.shape[0] == 1
+                and 1 <= h.shape[1] <= 4
+                and h.shape[2] == 3072
+                and type(head) is nn.QuantizedLinear
+                and head.mode == "affine"
+                and head.bits == 8
+                and head.group_size == 64
+                and head.weight.shape[0] % 8 == 0
+                and head.weight.shape[1] == 768
+                and head.scales.shape == (head.weight.shape[0], 48)
+                and head.biases.shape == head.scales.shape
+                and head.weight.dtype == mx.uint32
+                and head.scales.dtype == head.biases.dtype == mx.bfloat16
+                and "bias" not in head
+                and mx.default_device() == mx.gpu
+                and is_nax_available()
+                and not qwen35_verify_qmm.is_row_exact_armed()
+            ):
+                return affine_decode_head(h, head.weight, head.scales, head.biases)
+            return head(h)
         return self.model.embed_tokens.as_linear(h)
 
     def mtp_forward(

@@ -15,6 +15,7 @@ from mlx_lm.generate import BatchGenerator
 from omlx import oq
 from omlx.adapter.output_parser import detect_output_parser
 from omlx.api.utils import chat_template_preserves_mid_system
+from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.mistral_large5 import loading as mistral5_loading
@@ -35,14 +36,20 @@ from omlx.patches.mistral_large5.kernels import (
     wide_write,
 )
 from omlx.patches.mistral_large5.model import Model
-from omlx.patches.mistral_large5.moe import clamped_relu2
+from omlx.patches.mistral_large5.moe import SwitchClampedReLU2MLP, clamped_relu2
 from omlx.patches.mistral_large5.processing import CHAT_TEMPLATE
 from omlx.patches.mistral_large5.vision import MistralLarge5PatchMerger
+from omlx.patches.qwen35_verify_qmm import _is_armed, set_verify_qmm_armed
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
 
 NEMOCHONK_PATTERN = (
     "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+)
+
+needs_nax = pytest.mark.skipif(
+    not is_nax_available() or mx.default_device() != mx.gpu,
+    reason="requires a NAX GPU",
 )
 
 
@@ -251,6 +258,70 @@ def test_logits_are_projected_in_float32() -> None:
     )
     expected = h.astype(mx.float32) @ w.T
     assert mx.max(mx.abs(lm._project_logits(h) - expected)).item() < 1e-4
+
+
+@needs_nax
+def test_decode_logits_match_fp32_quantized_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lm = Model(_tiny_config()).language_model
+    head = nn.Linear(3072, 4096, bias=False)
+    head.set_dtype(mx.bfloat16)
+    lm.lm_head = nn.QuantizedLinear.from_linear(head, group_size=64, bits=8)
+    lm.eval()
+    h = mx.random.normal((1, 5, 3072), key=mx.random.key(17)).astype(mx.bfloat16)
+    expected = [lm.lm_head(h[:, :n].astype(mx.float32)) for n in range(1, 6)]
+    mx.eval(expected)
+
+    fallback_rows = []
+    quantized_call = nn.QuantizedLinear.__call__
+
+    def record_head_fallback(layer, x):
+        if layer is lm.lm_head:
+            fallback_rows.append(x.shape[1])
+        return quantized_call(layer, x)
+
+    monkeypatch.setattr(nn.QuantizedLinear, "__call__", record_head_fallback)
+    for n, reference in enumerate(expected, start=1):
+        actual = lm._project_logits(h[:, :n])
+        assert actual.shape == reference.shape
+        assert actual.dtype == mx.float32
+        assert mx.array_equal(actual.view(mx.uint8), reference.view(mx.uint8)).item()
+    assert fallback_rows == [5]
+
+
+@needs_nax
+def test_decode_switch_mlp_matches_stock_expert_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    experts = 12
+    switch = SwitchClampedReLU2MLP(768, 4096, experts, clamp_scale=16.0)
+    switch.set_dtype(mx.bfloat16)
+    nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
+    x = mx.random.normal((1, 7, 768), key=mx.random.key(23)).astype(mx.bfloat16)
+    indices = ((mx.arange(70).reshape(1, 7, 10) * 7 + 9) % experts).astype(mx.uint32)
+    widths = (1, 6, 7)
+    switch.train()
+    expected = [switch(x[:, :n], indices[:, :n]) for n in widths]
+    mx.eval(expected)
+
+    fallback_slots = []
+    w1_type = type(switch.w1)
+    switch_call = w1_type.__call__
+
+    def record_w1_fallback(layer, x, ids, sorted_indices=False):
+        if layer is switch.w1:
+            fallback_slots.append(ids.size)
+        return switch_call(layer, x, ids, sorted_indices=sorted_indices)
+
+    switch.eval()
+    monkeypatch.setattr(w1_type, "__call__", record_w1_fallback)
+    for n, reference in zip(widths, expected):
+        actual = switch(x[:, :n], indices[:, :n])
+        assert actual.shape == reference.shape
+        assert actual.dtype == reference.dtype
+        assert mx.array_equal(actual.view(mx.uint8), reference.view(mx.uint8)).item()
+    assert fallback_slots == [70]
 
 
 @pytest.mark.parametrize("pattern", ["*-*-", "M-M-"])
@@ -574,6 +645,82 @@ def test_mtp_verify_and_gdp_rollback_matches_clean_decode(accepted: int) -> None
     ref_next = lm(next_tok, cache=ref_cache).logits
 
     assert mx.max(mx.abs(spec_next - ref_next)).item() < 1e-4
+
+
+@needs_nax
+def test_gdp_decode_compile_preserves_verify_mode_and_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lm = Model(_tiny_config(pattern="M-")).language_model
+    lm.set_dtype(mx.bfloat16)
+    projection = lm.layers[0].self_attn.wqkv_gate
+    linear_call = nn.Linear.__call__
+    timed = set()
+
+    def project(layer, x):
+        y = linear_call(layer, x)
+        if layer is projection and _is_armed():
+            if x.shape not in timed:
+                timed.add(x.shape)
+                mx.eval(layer.weight)
+            return y + mx.array(0.25, dtype=y.dtype)
+        return y
+
+    monkeypatch.setattr(nn.Linear, "__call__", project)
+    prefix = mx.array([[3, 7, 11, 13, 17]], dtype=mx.int32)
+    draft = mx.array([[15, 21, 29, 37]], dtype=mx.int32)
+    next_token = mx.array([[42]], dtype=mx.int32)
+
+    def replay(armed):
+        cache = lm.make_cache()
+        mx.eval(lm(prefix, cache=cache).logits)
+        set_verify_qmm_armed(armed)
+        try:
+            verify = lm(draft, cache=cache, return_hidden=True, n_confirmed=1)
+        finally:
+            set_verify_qmm_armed(False)
+        result = [verify.logits, verify.hidden_states]
+        result.extend(
+            value
+            for _, value in tree_flatten(verify.gdn_states)
+            if isinstance(value, mx.array)
+        )
+        mx.eval(result)
+        lm.rollback_speculative_cache(cache, verify.gdn_states, 1, draft.shape[1])
+        result.extend(cache[0].cache)
+        result.append(lm(next_token, cache=cache).logits)
+        mx.eval(result)
+        return result
+
+    lm.train()
+    expected = {armed: replay(armed) for armed in (True, False)}
+    assert not mx.array_equal(expected[True][0], expected[False][0]).item()
+
+    compile_modes = set()
+    compile_graph = mx.compile
+
+    def record_compile(fun, *args, **kwargs):
+        compile_modes.add(_is_armed())
+        return compile_graph(fun, *args, **kwargs)
+
+    lm.eval()
+    timed.clear()
+    monkeypatch.setattr(mx, "compile", record_compile)
+    for armed in (True, False, True):
+        actual, reference = replay(armed), expected[armed]
+        assert len(actual) == len(reference)
+        for a, b in zip(actual, reference):
+            assert a.shape == b.shape and a.dtype == b.dtype
+            assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
+    assert compile_modes == {True, False}
+
+    projection.update({"weight": mx.zeros_like(projection.weight)})
+    lm.train()
+    updated = replay(True)
+    assert not mx.array_equal(updated[0], expected[True][0]).item()
+    lm.eval()
+    for a, b in zip(replay(True), updated):
+        assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
 
 
 @pytest.mark.parametrize(

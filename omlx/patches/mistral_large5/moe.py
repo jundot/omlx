@@ -4,11 +4,17 @@
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx_lm.models.switch_layers import SwitchLinear, _gather_sort, _scatter_unsort
+from mlx_lm.models.switch_layers import (
+    QuantizedSwitchLinear,
+    SwitchLinear,
+    _gather_sort,
+    _scatter_unsort,
+)
 
+from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.quant_matmul import fast as quant_fast
 from .config import TextConfig
-from .kernels import clamped_relu2_fast, wide_read_rms_norm, wide_write
+from .kernels import clamped_relu2_fast, mxfp4_relu2, wide_read_rms_norm, wide_write
 
 
 def clamped_relu2(x: mx.array, clamp_scale: float) -> mx.array:
@@ -59,7 +65,31 @@ class SwitchClampedReLU2MLP(nn.Module):
         inv_order = None
         if do_sort:
             x, idx, inv_order = _gather_sort(x, indices)
-        h = clamped_relu2(self.w1(x, idx, sorted_indices=do_sort), self.clamp_scale)
+        w = self.w1
+        if (
+            not do_sort
+            and not self.training
+            and x.ndim == 5
+            and x.shape[0] == 1
+            and 1 <= x.shape[1] <= 6
+            and x.shape[2:] == (1, 1, 768)
+            and x.dtype == mx.bfloat16
+            and indices.shape == (*x.shape[:2], 10)
+            and type(w) is QuantizedSwitchLinear
+            and w.mode == "mxfp4"
+            and w.bits == 4
+            and w.group_size == 32
+            and w.weight.shape[1:] == (4096, 96)
+            and w.scales.shape == (w.weight.shape[0], 4096, 24)
+            and w.scales.dtype == mx.uint8
+            and w.weight.dtype == mx.uint32
+            and "bias" not in w
+            and mx.default_device() == mx.gpu
+            and is_nax_available()
+        ):
+            h = mxfp4_relu2(x, w.weight, w.scales, indices, self.clamp_scale)
+        else:
+            h = clamped_relu2(w(x, idx, sorted_indices=do_sort), self.clamp_scale)
         y = self.w2(h, idx, sorted_indices=do_sort)
         if do_sort:
             if (
