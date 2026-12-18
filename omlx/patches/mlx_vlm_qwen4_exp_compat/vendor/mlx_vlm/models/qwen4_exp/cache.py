@@ -1970,7 +1970,8 @@ class BatchQuantizedKVCache(_BaseCache):
         max_idx = max(self._idx, other._idx)
         self_len = 0 if self.keys is None else self.keys[0].shape[-2]
         other_len = 0 if other.keys is None else other.keys[0].shape[-2]
-        max_size = max(max_idx, self_len, other_len)
+        min_size = ((max_idx + self.step) // self.step) * self.step
+        max_size = max(min_size, self_len, other_len)
         ref_keys = self.keys if self.keys is not None else other.keys
         ref_values = self.values if self.values is not None else other.values
 
