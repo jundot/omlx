@@ -27,6 +27,7 @@ from functools import cache
 import mlx.core as mx
 
 from . import decode_nax as DN
+from .moe_offload import OffloadedExpert
 
 _HEADER = "#include <metal_simdgroup_matrix>\n" + DN.ACT_QUANT_HEADER + r"""
 // ROWS rows of an MXFP8 matrix ([*, K] bytes as uint32, one e8m0 scale per 32) dotted with an
@@ -649,28 +650,10 @@ _ROUTE = r"""
     }
 """
 
-# M2: up projections of the K routed experts (MXFP4) + shared expert (MXFP8), SwiGLU,
-# routing weight, bf16, and act_quant over each 32-row block (= one threadgroup).
-_UP = r"""
-    threadgroup int chosen[8];
-    threadgroup float hblock[32];
-    const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
-    const uint sg = simdgroup_index_in_threadgroup;
-    topk_select<NE, TOPK>(scores, bias, chosen, tid);
-    const uint slot = threadgroup_position_in_grid.y;           // 0..TOPK-1 routed, TOPK shared
-    // routing weights (unbiased scores, normalized, scaled) -- identical in every threadgroup
-    float wsum = 0.0f;
-    for (int j = 0; j < TOPK; ++j) wsum += scores[chosen[j]];
-    const float rw = slot < uint(TOPK) ? scores[chosen[slot]] / (wsum + 1e-20f) * route_scale[0] : 1.0f;
-    if (tid == 0 && threadgroup_position_in_grid.x == 0 && slot == 0)
-        for (int j = 0; j < TOPK; ++j) {
-            out_idx[j] = chosen[j];
-            out_w[j] = scores[chosen[j]] / (wsum + 1e-20f) * route_scale[0];
-        }
+_UP_BODY = r"""
     float g4[4], u4[4];
     const uint row0 = threadgroup_position_in_grid.x * 32 + sg * 4;
     if (slot < uint(TOPK)) {
-        const uint e = uint(chosen[slot]);
         R1_ROWS(DIM, 4, w1 + size_t(e) * INTER * R1_WPR(DIM), s1p + size_t(e) * INTER * R1_SPR(DIM), b1p + size_t(e) * INTER * R1_SPR(DIM), row0, R1_X, lane, g4);
         R3_ROWS(DIM, 4, w3 + size_t(e) * INTER * R3_WPR(DIM), s3p + size_t(e) * INTER * R3_SPR(DIM), b3p + size_t(e) * INTER * R3_SPR(DIM), row0, R1_X, lane, u4);
     } else {
@@ -695,6 +678,36 @@ _UP = r"""
         hq[at] = act_quant_value(v, act_scale(max(simd_max(abs(v)), 1e-4f)));
     }
 """
+
+# M2: up projections of the K routed experts (MXFP4) + shared expert (MXFP8), SwiGLU,
+# routing weight, bf16, and act_quant over each 32-row block (= one threadgroup).
+_UP = r"""
+    threadgroup int chosen[8];
+    threadgroup float hblock[32];
+    const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    topk_select<NE, TOPK>(scores, bias, chosen, tid);
+    const uint slot = threadgroup_position_in_grid.y;           // 0..TOPK-1 routed, TOPK shared
+    // routing weights (unbiased scores, normalized, scaled) -- identical in every threadgroup
+    float wsum = 0.0f;
+    for (int j = 0; j < TOPK; ++j) wsum += scores[chosen[j]];
+    const float rw = slot < uint(TOPK) ? scores[chosen[slot]] / (wsum + 1e-20f) * route_scale[0] : 1.0f;
+    if (tid == 0 && threadgroup_position_in_grid.x == 0 && slot == 0)
+        for (int j = 0; j < TOPK; ++j) {
+            out_idx[j] = chosen[j];
+            out_w[j] = scores[chosen[j]] / (wsum + 1e-20f) * route_scale[0];
+        }
+    const uint e = slot < uint(TOPK) ? uint(chosen[slot]) : 0u;
+""" + _UP_BODY
+
+_UP_OFFLOADED = r"""
+    threadgroup float hblock[32];
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint slot = threadgroup_position_in_grid.y;
+    const float rw = slot < uint(TOPK) ? weights[slot] : 1.0f;
+    const uint e = slot < uint(TOPK) ? uint(slot_idx[slot]) : 0u;
+""" + _UP_BODY
 
 # M3: down projections of all K+1 experts per output row, bf16 per expert, fp32 sum, bf16.
 _DOWN = r"""
@@ -1050,6 +1063,8 @@ def _parts(p):
 
 def _formats(moe):
     e, s = moe.experts, moe.shared_experts
+    if isinstance(e, OffloadedExpert):
+        e = e.slots.expert
     return tuple(weight_format(getattr(m, n, None)) for m in (e, s) for n in ("w1", "w3", "w2"))
 
 
@@ -1145,6 +1160,16 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
     tiles (mma=False) and within fp32 summation rounding with them (default: use_mma(NB)).
     Matrix tiles (MXFP8 or affine shared experts) give a token the same result for any NB."""
     nb = x.shape[0]
+    if isinstance(moe.experts, OffloadedExpert):
+        rows = [
+            fused_decode_moe(moe, x[b : b + 1].reshape(1, 1, -1), config)
+            for b in range(nb)
+        ]
+        return (
+            mx.concatenate([r[0].reshape(1, -1) for r in rows], axis=0),
+            mx.stack([r[1] for r in rows]),
+            mx.stack([r[2] for r in rows]),
+        )
     formats = _formats(moe)
     mma = (use_mma(nb) if mma is None else mma) and all(f[0] in ("mxfp8", "affine") for f in formats[3:])
     dim, inter, ne, topk = config.dim, config.moe_inter_dim, config.n_routed_experts, config.n_activated_experts
@@ -1228,7 +1253,6 @@ def _kernels(formats):
 
 
 def supported(moe, x, config):
-    # Offloaded experts (OffloadedExpert) hold resident slots, not w1 / w2 / w3.
     formats = _formats(moe)
     return (
         x.size == config.dim
@@ -1249,6 +1273,8 @@ def supported(moe, x, config):
 def fused_decode_moe(moe, x, config):
     """x: [1, 1, dim] bf16 (ffn_norm output). Returns ([1, 1, dim] bf16, idx, weights)."""
     formats = _formats(moe)
+    if isinstance(moe.experts, OffloadedExpert):
+        return _fused_decode_moe_offloaded(moe, x, config, formats)
     up_k, down_k = _kernels(formats)
     dim, inter, ne, topk = config.dim, config.moe_inter_dim, config.n_routed_experts, config.n_activated_experts
     scores, xq = _gate(moe, x.reshape(1, -1), config)
@@ -1269,3 +1295,55 @@ def fused_decode_moe(moe, x, config):
         grid=(dim // 4 * (topk + 1) * 32, 1, 1), threadgroup=((topk + 1) * 32, 1, 1),
         output_shapes=[(dim,)], output_dtypes=[mx.bfloat16])[0]
     return out.reshape(x.shape), idx, w
+
+
+@cache
+def _kernels_offloaded(formats):
+    rot_x, rot_h = _oqh_io(formats)
+    up = mx.fast.metal_kernel(
+        name=f"v41_decode_moe_up_off_{format_tag(formats)}",
+        input_names=[
+            "slot_idx", "weights", "limit", "xq",
+            "w1", "s1p", "b1p", "w3", "s3p", "b3p",
+            "sw1", "ss1", "sb1", "sw3", "ss3", "sb3",
+        ] + ["xr"] * rot_x,
+        output_names=["hq"] + ["hb"] * rot_h,
+        source=_UP_OFFLOADED,
+        header=format_macros(zip(_ROLES, formats)) + _HEADER,
+    )
+    return up, _kernels(formats)[1]
+
+
+def _fused_decode_moe_offloaded(moe, x, config, formats):
+    e, s = moe.experts.slots.expert, moe.shared_experts
+    up_k, down_k = _kernels_offloaded(formats)
+    rot_x, rot_h = _oqh_io(formats)
+    dim, inter, ne, topk = config.dim, config.moe_inter_dim, config.n_routed_experts, config.n_activated_experts
+    scores, xq = _gate(moe, x.reshape(1, -1), config)
+    idx, w = _route_kernel()(
+        inputs=[scores, moe.gate.bias, _const((config.route_scale,))],
+        template=[("NE", ne), ("TOPK", topk)],
+        grid=(32, 1, 1), threadgroup=(32, 1, 1),
+        output_shapes=[(topk,), (topk,)], output_dtypes=[mx.uint32, mx.float32],
+    )
+    slot_ids = moe.experts.slots.route(idx)
+    hq, *hb = up_k(
+        inputs=[
+            slot_ids, w, _const((config.swiglu_limit,)), xq,
+            *_parts(e.w1), *_parts(e.w3), *_parts(s.w1), *_parts(s.w3),
+        ] + ([e.w1.rotate(x.reshape(1, -1))] if rot_x else []),
+        template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],
+        grid=(inter // 32 * 256, topk + 1, 1), threadgroup=(256, 1, 1),
+        output_shapes=[((topk + 1) * inter,)] + [(topk * inter,)] * rot_h,
+        output_dtypes=[mx.float32] + [mx.bfloat16] * rot_h,
+    )
+    out = down_k(
+        inputs=[hq, slot_ids, *_parts(e.w2), *_parts(s.w2)]
+        + [e.w2.rotate(h.reshape(topk, inter)) for h in hb],
+        template=[("TOPK", topk), ("DIM", dim), ("INTER", inter)],
+        grid=(dim // 4 * (topk + 1) * 32, 1, 1), threadgroup=((topk + 1) * 32, 1, 1),
+        output_shapes=[(dim,)], output_dtypes=[mx.bfloat16],
+    )[0]
+    # Submit consumers before a later route call can overwrite resident slots.
+    mx.async_eval(out)
+    return out.reshape(x.shape), idx.astype(mx.int32), w
