@@ -287,7 +287,7 @@ def _apply_metal_wired_limit(desired_bytes: int) -> tuple[int, int | None]:
         if effective_cap > 0 and effective_cap < suggestion:
             logger.warning(
                 "Metal cap (%s, Apple max_recommended_working_set_size) is "
-                "below the oMLX static ceiling (%s); leaving Apple's default "
+                "below the oMLX memory ceiling (%s); leaving Apple's default "
                 "Metal cap active because iogpu.wired_limit_mb is unset. "
                 "Raise it with: sudo sysctl iogpu.wired_limit_mb=%d",
                 _format_gb(effective_cap),
@@ -332,7 +332,7 @@ def _apply_metal_wired_limit(desired_bytes: int) -> tuple[int, int | None]:
         previous = mx.set_wired_limit(applied)
         if capped and effective_cap < suggestion:
             logger.warning(
-                "Metal cap (%s, %s) is below the oMLX static ceiling (%s); "
+                "Metal cap (%s, %s) is below the oMLX memory ceiling (%s); "
                 "Metal will clamp allocations to the cap and panic if a "
                 "request exceeds it. Raise it with: sudo sysctl "
                 "iogpu.wired_limit_mb=%d",
@@ -565,7 +565,7 @@ class ProcessMemoryEnforcer:
                 # The kernel-cap banner compares against this; the MLX wired
                 # limit itself is re-armed on the next start.
                 self._metal_wired_limit_request = _wired_limit_suggestion_bytes(
-                    self._get_static_ceiling()
+                    self._get_wired_limit_target()
                 )
             self._propagate_memory_limit()
         logger.info(f"Memory guard tier changed: {old} -> {new_tier}")
@@ -584,6 +584,9 @@ class ProcessMemoryEnforcer:
         if self._running:
             if self._prefill_memory_guard:
                 self._refresh_effective_metal_cap_bytes()
+                self._metal_wired_limit_request = _wired_limit_suggestion_bytes(
+                    self._get_wired_limit_target()
+                )
             self._propagate_memory_limit()
         logger.info(
             "Memory guard custom ceiling changed: %s -> %s",
@@ -614,8 +617,8 @@ class ProcessMemoryEnforcer:
         ceiling = self._get_hard_limit_bytes()
 
         if self._prefill_memory_guard:
-            static_ceiling = self._get_static_ceiling()
-            applied, previous = _apply_metal_wired_limit(static_ceiling)
+            target = self._get_wired_limit_target()
+            applied, previous = _apply_metal_wired_limit(target)
             # Store the *recommended* limit (static ceiling clamped below
             # physical RAM, see _wired_limit_suggestion_bytes) rather than
             # the post-clamp applied value. The admin UI compares this
@@ -623,16 +626,14 @@ class ProcessMemoryEnforcer:
             # the recommendation triggers the red sysctl-command banner;
             # clamping keeps the banner from telling users to wire nearly
             # all of physical RAM (#2184).
-            self._metal_wired_limit_request = _wired_limit_suggestion_bytes(
-                static_ceiling
-            )
+            self._metal_wired_limit_request = _wired_limit_suggestion_bytes(target)
             if applied > 0:
                 logger.info(
                     "Metal wired limit raised: %s -> %s "
                     "(target=%s, iogpu sysctl cap=%s)",
                     _format_gb(previous or 0),
                     _format_gb(applied),
-                    _format_gb(static_ceiling),
+                    _format_gb(target),
                     _format_gb(get_iogpu_wired_limit_bytes()),
                 )
 
@@ -678,6 +679,13 @@ class ProcessMemoryEnforcer:
 
         system_bytes = get_system_memory()
         return max(0, system_bytes - self._tier_reserve_bytes(system_bytes))
+
+    def _get_wired_limit_target(self) -> int:
+        static_ceiling = self._get_static_ceiling()
+        custom = self._memory_guard_custom_ceiling_bytes
+        if self._memory_guard_tier == "custom" and custom > 0:
+            return min(static_ceiling, custom)
+        return static_ceiling
 
     def _tier_reserve_bytes(self, system_bytes: int | None = None) -> int:
         """Memory the current tier leaves for the OS and other apps."""
