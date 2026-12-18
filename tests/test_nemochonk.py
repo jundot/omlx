@@ -170,3 +170,10 @@ def test_mistral_think_tags_streaming():
     c_parts.append(cd)
     assert "".join(t_parts) == "plan [a] done"
     assert "".join(c_parts) == "result [1, 2] [link](x)"
+
+
+def test_nemochonk_uses_native_reasoning_content():
+    from omlx.api.utils import uses_native_reasoning_content
+
+    assert uses_native_reasoning_content(config_model_type="nemochonk")
+    assert uses_native_reasoning_content(engine_model_type="nemochonk")
