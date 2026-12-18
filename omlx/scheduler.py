@@ -208,21 +208,22 @@ def _contains_pooling_cache(snapshot_cache: list[Any]) -> bool:
     return False
 
 
-def _apply_suppress_token_ids(logits: Any, suppress_token_ids: tuple[int, ...]) -> Any:
+def _apply_suppress_token_ids(logits: Any, suppress_token_ids: list[int]) -> Any:
     if suppress_token_ids:
-        logits[..., list(suppress_token_ids)] = mx.array(float("-inf"))
+        logits[..., suppress_token_ids] = float("-inf")
     return logits
 
 
 def _make_suppress_logits_processor(
     suppress_token_ids: set[int],
 ) -> Callable[[Any, Any], Any] | None:
-    suppress_tuple = tuple(sorted(int(t) for t in suppress_token_ids))
-    if not suppress_tuple:
+    # The id list is fixed per processor; build it once instead of per token.
+    suppress_list = sorted(int(t) for t in suppress_token_ids)
+    if not suppress_list:
         return None
 
     def _suppress_logits(tokens: Any, logits: Any) -> Any:
-        return _apply_suppress_token_ids(logits, suppress_tuple)
+        return _apply_suppress_token_ids(logits, suppress_list)
 
     # Marker for _route_to_vlm_mtp: this model-level processor is the one
     # kind the vlm_mtp path reproduces on its own (folded into the sampler
@@ -236,12 +237,12 @@ def _make_suppressing_sampler(
     sampler: Callable[[Any], Any],
     suppress_token_ids: set[int],
 ) -> Callable[[Any], Any]:
-    suppress_tuple = tuple(sorted(int(t) for t in suppress_token_ids))
-    if not suppress_tuple:
+    suppress_list = sorted(int(t) for t in suppress_token_ids)
+    if not suppress_list:
         return sampler
 
     def _sample(logits: Any) -> Any:
-        return sampler(_apply_suppress_token_ids(logits, suppress_tuple))
+        return sampler(_apply_suppress_token_ids(logits, suppress_list))
 
     return _sample
 
@@ -3925,7 +3926,21 @@ class Scheduler:
             return set()
 
     def _get_stop_tokens(self) -> set[int]:
-        """Get stop token IDs from tokenizer and generation_config."""
+        """Get stop token IDs from tokenizer and generation_config.
+
+        The base set is fixed with the tokenizer and generation config, but
+        every admission path calls this and some callers .update() the result
+        with request stop ids — so the base set is computed once and a fresh
+        copy goes to each caller.
+        """
+        base = getattr(self, "_stop_tokens_base", None)
+        if base is None:
+            base = self._stop_tokens_base = frozenset(
+                self._get_stop_tokens_uncached()
+            )
+        return set(base)
+
+    def _get_stop_tokens_uncached(self) -> set[int]:
         stop_tokens = set()
         if (
             hasattr(self.tokenizer, "eos_token_id")
@@ -8719,7 +8734,22 @@ class Scheduler:
         return _ThinkTracker(start, end, opened)
 
     def _resolve_think_start_token_ids(self) -> list[int] | None:
-        """Resolve token ID(s) for the open-think tag, parser marker first."""
+        """Resolve token ID(s) for the open-think tag, parser marker first.
+
+        Memoized on the instance: the tokenizer and parser factory are fixed
+        for a scheduler's lifetime, and this runs per request that uses
+        reasoning-aware stop sequences.
+        """
+        cache = getattr(self, "_think_start_ids_cache", None)
+        if cache is None:
+            cache = self._think_start_ids_cache = {}
+        if "ids" in cache:
+            return cache["ids"]
+        result = self._resolve_think_start_token_ids_uncached()
+        cache["ids"] = result
+        return result
+
+    def _resolve_think_start_token_ids_uncached(self) -> list[int] | None:
         parser_think_start = self._get_output_parser_thinking_start_text()
         if parser_think_start is not None:
             return self._encode_thinking_marker(parser_think_start)
@@ -9439,35 +9469,28 @@ class Scheduler:
         """
         factory = getattr(self, "_output_parser_factory", None)
         if factory is not None and factory.kind == "k2_horizon":
-            pairs = {
-                self.tokenizer.convert_tokens_to_ids(start): (
-                    self.tokenizer.convert_tokens_to_ids(end)
-                )
-                for start, end in factory.thinking_marker_pairs
-            }
+            # The marker-pair ids are fixed with the tokenizer and the parser
+            # factory; convert them once per scheduler, not once per request.
+            pairs = getattr(self, "_k2_marker_pairs", None)
+            if pairs is None:
+                pairs = self._k2_marker_pairs = {
+                    self.tokenizer.convert_tokens_to_ids(start): (
+                        self.tokenizer.convert_tokens_to_ids(end)
+                    )
+                    for start, end in factory.thinking_marker_pairs
+                }
             end = opened_think_end(request.prompt_token_ids or [], (), (), pairs)
             request.think_end_token_id = end[0] if end else None
             return end is not None
 
-        think_start_ids = None
-        think_start_id = self._get_think_token_id("think_start_id")
-        if think_start_id is not None:
-            think_start_ids = [think_start_id]
-        else:
-            think_start_text = (
-                self._get_output_parser_thinking_start_text() or "<think>"
-            )
-            try:
-                token_id = self.tokenizer.convert_tokens_to_ids(think_start_text)
-                if isinstance(token_id, int) and token_id != getattr(
-                    self.tokenizer, "unk_token_id", None
-                ):
-                    think_start_ids = [token_id]
-            except (AttributeError, KeyError, TypeError):
-                think_start_ids = None
-
-            if think_start_ids is None:
-                think_start_ids = self._encode_thinking_marker(think_start_text)
+        # The start-id resolution is fixed with the tokenizer and parser
+        # factory; only the prompt scan below is per-request.
+        cache = getattr(self, "_think_prefix_ids_cache", None)
+        if cache is None:
+            cache = self._think_prefix_ids_cache = {}
+        if "ids" not in cache:
+            cache["ids"] = self._detect_think_prefix_start_ids()
+        think_start_ids = cache["ids"]
 
         if not think_start_ids or not request.prompt_token_ids:
             return False
@@ -9481,6 +9504,26 @@ class Scheduler:
             )
             is not None
         )
+
+    def _detect_think_prefix_start_ids(self) -> list[int] | None:
+        """Start-id resolution for _detect_needs_think_prefix (constant per
+        scheduler; memoized by the caller)."""
+        think_start_id = self._get_think_token_id("think_start_id")
+        if think_start_id is not None:
+            return [think_start_id]
+        think_start_text = self._get_output_parser_thinking_start_text() or "<think>"
+        think_start_ids = None
+        try:
+            token_id = self.tokenizer.convert_tokens_to_ids(think_start_text)
+            if isinstance(token_id, int) and token_id != getattr(
+                self.tokenizer, "unk_token_id", None
+            ):
+                think_start_ids = [token_id]
+        except (AttributeError, KeyError, TypeError):
+            think_start_ids = None
+        if think_start_ids is None:
+            think_start_ids = self._encode_thinking_marker(think_start_text)
+        return think_start_ids
 
     def _ensure_batch_generator(self, sampling_params: SamplingParams) -> None:
         """Ensure BatchGenerator exists with compatible settings."""
