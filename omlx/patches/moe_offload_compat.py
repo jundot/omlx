@@ -24,6 +24,7 @@ _SUPPORTED_TYPES = frozenset(
         "glm5_next",
         "minicpmv4_7",
         "inkling2_loop",
+        "minicpm5_moe",
         "bailing_hybrid",
     }
 )
@@ -88,7 +89,7 @@ def _inspect(path, signature):
         count = int(text.get("num_experts") or 0)
         first_moe = int(text.get("first_k_dense_replace") or 0)
         moe_freq = int(text.get("moe_layer_freq") or 1)
-    elif kind in ("glm_moe_dsa", "deepseek_v4", "glm5_next", "inkling2_loop"):
+    elif kind in ("glm_moe_dsa", "deepseek_v4", "glm5_next", "inkling2_loop", "minicpm5_moe"):
         count = int(text.get("n_routed_experts") or 0)
         first_moe = int(text.get("first_k_dense_replace") or 0)
         moe_freq = int(text.get("moe_layer_freq") or 1)
@@ -134,7 +135,7 @@ def _inspect(path, signature):
         if kind in ("olmoe", "glm_moe_dsa", "bailing_hybrid"):
             parent = f"model.layers.{layer}.mlp"
             prefix = parent + ".switch_mlp"
-        elif kind in ("qwen4_exp", "qwen4_moe", "qwen3_5_moe", "minicpmv4_7"):
+        elif kind in ("qwen4_exp", "qwen4_moe", "qwen3_5_moe", "minicpmv4_7", "minicpm5_moe"):
             parent = f"language_model.model.layers.{layer}.mlp"
             prefix = parent + ".switch_mlp"
         elif kind == "deepseek_v4":
@@ -149,7 +150,7 @@ def _inspect(path, signature):
         else:
             parent = f"language_model.model.layers.{layer}.experts"
             prefix = parent + ".switch_glu"
-        if kind in ("qwen3_5_moe", "qwen4_moe", "minicpmv4_7"):
+        if kind in ("qwen3_5_moe", "qwen4_moe", "minicpmv4_7", "minicpm5_moe"):
             prefix = _qwen35_checkpoint_prefix(store, prefix)
         paths.append(prefix)
     try:
