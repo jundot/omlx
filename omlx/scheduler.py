@@ -11578,9 +11578,11 @@ class Scheduler:
         )
         return True
 
-    def _promote_past_deferred_head(self) -> bool:
+    def _promote_past_deferred_head(self, pinned: Request | None) -> bool:
         for index in range(1, len(self.waiting)):
             request = self.waiting[index]
+            if pinned is not None and request.adapter != pinned.adapter:
+                return False
             if self._should_defer_for_cache_freshness(request):
                 continue
             if self._should_defer_for_live_prefix(request):
@@ -14164,10 +14166,7 @@ class Scheduler:
         batch_vlm_status: bool | None = None
         # Track SpecPrefill: these requests must be alone (RoPE patching affects whole model)
         batch_specprefill_status: bool | None = None
-        # Track active LoRA adapter: one wrapper name per forward, so requests
-        # with different adapters never share the model at the same time.
-        # Running or prefilling requests pin the active adapter; only they
-        # decide it. With nothing in flight, the first admitted request sets it.
+        # A forward pass uses one adapter, including across prefill chunks.
         pinned = next(iter(self.running.values()), None) or (
             self.prefilling[0] if self.prefilling else None
         )
@@ -14277,6 +14276,8 @@ class Scheduler:
                     break
 
             request = self.waiting[0]
+            if pinned is not None and request.adapter != pinned.adapter:
+                break
             self._clear_memory_admission_blocker(request.request_id)
             self._clear_store_cache_admission_blocker(request.request_id)
             if self._should_defer_for_cache_freshness(request):
@@ -14284,19 +14285,13 @@ class Scheduler:
             if (
                 self._should_defer_for_live_prefix(request)
                 or self._should_defer_for_ssd_prefetch(request)
-            ) and not self._promote_past_deferred_head():
+            ) and not self._promote_past_deferred_head(pinned):
                 break
 
-            # Live prefix sharing or SSD prefetch can promote a different request.
-            # Pin it before restoring KV or forwarding any part of its prompt.
-            request = self.waiting[0]
-            if pinned is not None and request.adapter != pinned.adapter:
-                break
-            self.waiting.popleft()
+            request = self.waiting.popleft()
             if request.adapter != self._active_lora_adapter:
                 try:
-                    if hasattr(self.model, "named_modules"):
-                        set_adapter(self.model, request.adapter)
+                    set_adapter(self.model, request.adapter)
                 except AdapterError as exc:
                     self.requests.pop(request.request_id, None)
                     self._clear_request_admission_bookkeeping(request.request_id)

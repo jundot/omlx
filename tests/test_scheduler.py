@@ -955,10 +955,16 @@ class TestSchedulerAddRequest:
         cache = scheduler.block_aware_cache
         cache.fetch_cache.return_value = (None, tokens)
         request = Request(
-            "named", tokens, SamplingParams(), adapter="tone", bypass_prefix_cache=bypass
+            "named",
+            tokens,
+            SamplingParams(),
+            adapter="tone",
+            bypass_prefix_cache=bypass,
         )
         scheduler.add_request(request)
-        with patch("omlx.patches.mlx_lm_mtp.prompt_priming.prepare_prefix_context") as prime:
+        with patch(
+            "omlx.patches.mlx_lm_mtp.prompt_priming.prepare_prefix_context"
+        ) as prime:
             scheduler._prepare_prefix_cache_for_request(request)
 
         options = prime.call_args.kwargs
@@ -1571,7 +1577,8 @@ class TestSchedulerAddRequest:
         scheduler._store_cache_executor = MagicMock()
         future = scheduler._submit_abort_store(producer, (prompt, [], None, None))
         future.done.return_value = False
-        assert scheduler._should_defer_for_cache_freshness(waiter) is (shared_tokens > 0)
+        deferred = scheduler._should_defer_for_cache_freshness(waiter)
+        assert deferred is (shared_tokens > 0)
         if shared_tokens:
             wait = scheduler._cache_freshness_waits[waiter.request_id]
             assert wait.common_prefix == shared_tokens
@@ -9833,47 +9840,54 @@ class _AdapterMarkerModel(nn.Module):
         marker = self.projection(mx.ones((rows, length, 1)))
         kv = mx.broadcast_to(marker[:, None, :, :], (rows, 1, length, 4))
         keys, _ = cache[0].update_and_fetch(kv, kv)
-        # A mixed prefill/decode history must not look like either valid route.
-        markers = keys[:, 0, :, :1]
-        first = markers[:, :1, :]
-        token = mx.where(
-            mx.all(markers == first, axis=1, keepdims=True), first + 10, 13
-        )
-        logits = mx.where(mx.arange(64) == token, 100.0, -100.0)
+        markers = keys[:, 0, :, 0]
+        current = markers[:, -1:]
+        matches = markers == current
+        if isinstance(cache[0], BatchKVCache):
+            padding = mx.arange(markers.shape[1]) < cache[0].left_padding[:, None]
+            matches = matches | padding
+        token = mx.where(mx.all(matches, axis=1, keepdims=True), current + 10, 13)
+        logits = mx.where(mx.arange(64) == token[:, :, None], 100.0, -100.0)
         return mx.broadcast_to(logits, (rows, length, 64))
 
 
+def test_adapter_marker_ignores_padding_but_detects_mixed_history():
+    model = _AdapterMarkerModel()
+    cache = BatchKVCache([1, 1])
+    history = mx.array([[0, 1], [0, 2]], dtype=mx.float32)
+    keys = mx.broadcast_to(history[:, None, :, None], (2, 1, 2, 4))
+    cache.update_and_fetch(keys, keys)
+
+    logits = model(mx.ones((2, 1), dtype=mx.int32), cache=[cache])
+    assert mx.argmax(logits[:, -1, :], axis=-1).tolist() == [11, 13]
+
+
 class TestSchedulerAdapterGrouping:
-    """Requests with different LoRA adapters never share the model."""
-
-    @staticmethod
-    def _request(request_id: str, adapter: str | None):
-        req = Request(
-            request_id=request_id,
-            prompt="hello",
-            sampling_params=SamplingParams(),
-            adapter=adapter,
-        )
-        req.prompt_token_ids = [1, 2, 3]
-        req.num_prompt_tokens = 3
-        return req
-
-    def test_waiting_queue_never_mixes_adapters(self, mock_model, mock_tokenizer):
-        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
-        for rid, adapter in [("a", "tone"), ("b", "tone"), ("c", None), ("d", "tone")]:
-            scheduler.waiting.append(self._request(rid, adapter))
-        scheduled, _ = scheduler._schedule_waiting()
-        names = [r.adapter for r in scheduled]
-        assert names == ["tone", "tone"]  # stopped at the plain request, skipped "d"
-        assert [r.request_id for r in scheduler.waiting] == ["c", "d"]
+    def test_waiting_queue_never_mixes_adapters(self, mock_tokenizer):
+        scheduler = Scheduler(_AdapterMarkerModel(), mock_tokenizer)
+        try:
+            for rid, adapter in [
+                ("a", "tone"),
+                ("b", "tone"),
+                ("c", None),
+                ("d", "tone"),
+            ]:
+                self._enqueue(scheduler, rid, adapter)
+            scheduled, _ = scheduler._schedule_waiting()
+            assert [r.request_id for r in scheduled] == ["a", "b"]
+            assert [r.adapter for r in scheduled] == ["tone", "tone"]
+            assert [r.request_id for r in scheduler.waiting] == ["c", "d"]
+            assert scheduler.model.projection.active == "tone"
+        finally:
+            scheduler.shutdown()
 
     def test_running_requests_pin_the_active_adapter(self, mock_model, mock_tokenizer):
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
-        base = self._request("base", None)
-        scheduler.running["base"] = base
-        scheduler.waiting.append(self._request("adapted", "tone"))
+        scheduler.running["base"] = Request("base", [1], SamplingParams())
+        self._enqueue(scheduler, "adapted", "tone")
         scheduled, _ = scheduler._schedule_waiting()
-        assert scheduled == []  # a mid-decode swap would corrupt the running decode
+        assert scheduled == []
+        assert [r.request_id for r in scheduler.waiting] == ["adapted"]
 
     @staticmethod
     def _enqueue(scheduler: Scheduler, request_id: str, adapter: str | None) -> Request:
@@ -9907,6 +9921,44 @@ class TestSchedulerAdapterGrouping:
             self._drain(scheduler)
             assert adapted.output_token_ids == [12, 12]
             assert base.output_token_ids == [11, 11]
+        finally:
+            scheduler.shutdown()
+
+    def test_deferred_prefix_keeps_its_place_across_adapters(
+        self, mock_tokenizer, tmp_path
+    ):
+        config = SchedulerConfig(
+            model_name="marker",
+            chunked_prefill=True,
+            prefill_step_size=256,
+            paged_ssd_cache_dir=str(tmp_path),
+            paged_cache_block_size=256,
+            hot_cache_only=True,
+            hot_cache_max_size=8 << 20,
+        )
+        scheduler = Scheduler(_AdapterMarkerModel(), mock_tokenizer, config)
+        try:
+            scheduler.refresh_ssd_layer_signature()
+            shared = [4] * 1024
+            producer = Request(
+                "producer", shared + [5], SamplingParams(max_tokens=12), adapter="tone"
+            )
+            scheduler.add_request(producer)
+            scheduler.step()
+
+            waiter = Request(
+                "waiter", shared + [6], SamplingParams(max_tokens=2), adapter="tone"
+            )
+            scheduler.add_request(waiter)
+            other = self._enqueue(scheduler, "other", "style")
+            later = self._enqueue(scheduler, "later", "tone")
+            scheduler.step()
+            assert list(scheduler.waiting) == [waiter, other, later]
+
+            self._drain(scheduler)
+            assert producer.prefix_published_tokens == waiter.cached_tokens == 1024
+            assert waiter.output_token_ids == later.output_token_ids == [12, 12]
+            assert other.output_token_ids == [14, 14]
         finally:
             scheduler.shutdown()
 
