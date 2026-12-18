@@ -108,9 +108,8 @@ class MistralLarge5DecoderLayer(nn.Module):
     def _verify_gdp(
         self, streams: mx.array, cache: ArraysCache, sink: list
     ) -> mx.array:
-        # Verify QMM routing is thread-local and invisible to the MLX trace key.
         armed = qwen35_verify_qmm._is_armed()
-        key = "_verify_block" if armed else "_decode_block"
+        key = f"_gdp_block_{int(armed)}_{streams.shape[1]}"
         block = getattr(self, key, None)
         if block is None:
             layer = weakref.ref(self)
@@ -122,13 +121,13 @@ class MistralLarge5DecoderLayer(nn.Module):
                 y, _ = layer()._forward(x, None, local, None, captured)
                 return y, local[0], local[1], captured[0]
 
-            block = mx.compile(forward, inputs=self.children())
-            object.__setattr__(self, key, block)
-
-        y, conv, state, rollback = block(streams, cache[0], cache[1])
-        sink.append(rollback)
-        cache[0], cache[1] = conv, state
-        cache.advance(streams.shape[1])
+            object.__setattr__(self, key, mx.compile(forward, inputs=self.children()))
+            y, _ = self._forward(streams, None, cache, None, sink)
+        else:
+            y, conv, state, rollback = block(streams, cache[0], cache[1])
+            sink.append(rollback)
+            cache[0], cache[1] = conv, state
+            cache.advance(streams.shape[1])
         if armed and self.layer_idx == 8:
             mx.async_eval(y)
         return y

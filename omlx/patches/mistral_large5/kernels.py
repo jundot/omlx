@@ -439,8 +439,7 @@ def mxfp4_relu2(
     )[0]
 
 
-# MLX accumulates the affine bias separately for a single row. Its wide
-# matvec dequantizes first and reduces each output over eight lanes.
+# mlx: one-row qmv adds bias * sum(x); wider qmv dequantizes first, 8-lane sums.
 _AFFINE_HEAD = """
     const uint tid = thread_position_in_grid.x;
     const device uint2 *packed = (const device uint2 *)weight;

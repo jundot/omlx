@@ -652,14 +652,17 @@ def test_gdp_decode_compile_preserves_verify_mode_and_rollback(
     lm.set_dtype(mx.bfloat16)
     projection = lm.layers[0].self_attn.wqkv_gate
     linear_call = nn.Linear.__call__
+    timed = set()
 
     def project(layer, x):
         y = linear_call(layer, x)
         if layer is projection and _is_armed():
+            if x.shape not in timed:
+                timed.add(x.shape)
+                mx.eval(layer.weight)
             return y + mx.array(0.25, dtype=y.dtype)
         return y
 
-    # Tiny projections cannot enter the size-gated verify QMM route.
     monkeypatch.setattr(nn.Linear, "__call__", project)
     prefix = mx.array([[3, 7, 11, 13, 17]], dtype=mx.int32)
     draft = mx.array([[15, 21, 29, 37]], dtype=mx.int32)
@@ -698,6 +701,7 @@ def test_gdp_decode_compile_preserves_verify_mode_and_rollback(
         return compile_graph(fun, *args, **kwargs)
 
     lm.eval()
+    timed.clear()
     monkeypatch.setattr(mx, "compile", record_compile)
     for armed in (True, False, True):
         actual, reference = replay(armed), expected[armed]
