@@ -252,6 +252,7 @@ class DecisionBackbone:
         positions: mx.array,
         chunk_size: ChunkSize,
         causal: bool,
+        cache: list | None = None,
     ) -> Generator[int, None, mx.array]:
         """Run every layer over the whole prompt; return the last token's
         final-normed hidden state.
@@ -276,15 +277,19 @@ class DecisionBackbone:
         done = 0
         while done < depth:
             end = min(depth, done + max(1, chunk_size() * depth // length))
-            for layer in layers[done:end]:
+            for layer_idx in range(done, end):
+                layer = layers[layer_idx]
                 hidden = layer(
                     hidden,
                     mask=None if layer.is_linear else mask,
-                    cache=None,
+                    cache=None if cache is None else cache[layer_idx],
                     position_ids=positions,
                     position_embeddings=position_embeddings,
                 )
-            mx.eval(hidden)
+            if cache is None:
+                mx.eval(hidden)
+            else:
+                mx.eval(hidden, [c.state for c in cache[done:end]])
             yield length * end // depth - length * done // depth
             done = end
         return self._text_model.norm(hidden[0, -1])
