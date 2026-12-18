@@ -14,7 +14,7 @@ from mlx_lm.generate import BatchGenerator
 
 from omlx import oq
 from omlx.adapter.output_parser import detect_output_parser
-from omlx.admin.routes import _mtp_compat_for_model
+from omlx.admin import routes as admin_routes
 from omlx.api.utils import chat_template_preserves_mid_system
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
@@ -600,6 +600,33 @@ def test_native_release_streaming_token_bytes(tmp_path) -> None:
     assert b"".join(_token_bytes(decoder, tokenizer, i) for i in ids) == "🦦".encode()
 
 
+@pytest.mark.asyncio
+async def test_download_manager_lists_local_native_releases(tmp_path, monkeypatch):
+    _write_release(tmp_path / "direct")
+    (tmp_path / "org").mkdir()
+    _write_release(tmp_path / "org" / "nested")
+    settings = SimpleNamespace(get_effective_model_dirs=lambda: [tmp_path])
+    monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: settings)
+    monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: None)
+
+    result = await admin_routes.list_hf_models(is_admin=True)
+    assert [(m["name"], m["repo_id"]) for m in result["models"]] == [
+        ("direct", None),
+        ("nested", "org/nested"),
+    ]
+
+
+def test_zero_vision_heads_only_skips_invalid_release(tmp_path) -> None:
+    broken = tmp_path / "broken"
+    _write_release(broken)
+    params = _release_params()
+    params["vision_encoder"]["num_attention_heads"] = 0
+    (broken / "params.json").write_text(json.dumps(params))
+    _write_release(tmp_path / "good")
+
+    assert list(discover_models(tmp_path)) == ["good"]
+
+
 def test_native_release_from_hf_cache(tmp_path) -> None:
     snapshots = tmp_path / "models--org--NemoChonk" / "snapshots"
     snapshots.mkdir(parents=True)
@@ -612,7 +639,8 @@ def test_native_release_from_hf_cache(tmp_path) -> None:
     entry = discover_models(tmp_path)["org--NemoChonk"]
     assert (entry.engine_type, entry.config_model_type) == ("vlm", "mistral_large5")
     assert entry.estimated_size - entry.text_only_size == 225_792
-    assert _mtp_compat_for_model({"model_path": entry.model_path}) == (True, "")
+    info = {"model_path": entry.model_path}
+    assert admin_routes._mtp_compat_for_model(info) == (True, "")
     assert lightning_mtp_supported(entry.model_path) is True
     model, processor = mistral5_loading.load(entry.model_path, load_mtp=True)
     assert processor.tokenizer.convert_tokens_to_ids("[IMG]") == 10

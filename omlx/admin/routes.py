@@ -77,6 +77,7 @@ from ..lora_adapters import adapter_info, compatibility_problem, is_adapter_dir
 from ..model_discovery import (
     REASONING_EFFORT_LEVELS,
     _is_hf_cache_mlx_compatible,
+    _is_model_dir,
     _resolve_hf_cache_entry,
     read_model_config,
 )
@@ -8971,7 +8972,7 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
                 gguf_folders.append((subdir, subdir.name, "local"))
             elif is_adapter_dir(subdir):
                 _add_adapter(subdir, subdir.name)
-            elif (subdir / "config.json").exists():
+            elif _is_model_dir(subdir):
                 # Level 1: direct model folder
                 _add_model(subdir, subdir.name)
             else:
@@ -9009,7 +9010,7 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
                         _add_adapter(
                             child, child.name, repo_id=f"{subdir.name}/{child.name}"
                         )
-                    elif (child / "config.json").exists():
+                    elif _is_model_dir(child):
                         _add_model(
                             child, child.name, repo_id=f"{subdir.name}/{child.name}"
                         )
@@ -9069,11 +9070,7 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
 
 def _is_listed_model_folder(path: Path) -> bool:
     """A folder /api/hf/models lists whole: a checkpoint, GGUF or LoRA adapter."""
-    return (
-        (path / "config.json").exists()
-        or gguf.is_gguf_folder(path)
-        or is_adapter_dir(path)
-    )
+    return _is_model_dir(path) or gguf.is_gguf_folder(path) or is_adapter_dir(path)
 
 
 @router.delete("/api/hf/models/{model_name}")

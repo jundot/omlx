@@ -63,7 +63,10 @@ def transformers_engine_problem(
     path = Path(model_path)
     if not any(path.glob("*.safetensors")) and not any(path.glob("pytorch_model*.bin")):
         return "The Transformers engine needs safetensors or PyTorch weight files"
-    config = json.loads((path / "config.json").read_text())
+    try:
+        config = json.loads((path / "config.json").read_text())
+    except FileNotFoundError:
+        return "The Transformers engine needs a config.json file"
     quantization = config.get("quantization_config") or config.get("quantization")
     if quantization and "quant_method" not in quantization:
         return (
