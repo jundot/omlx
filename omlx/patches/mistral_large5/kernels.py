@@ -61,6 +61,58 @@ _WIDE_READ_RMS_SOURCE = """
     }
 """
 
+_WIDE_READ_RMS_1PASS_SOURCE = """
+    // Single-pass register-cached wide read + RMSNorm for D <= 4096 (<=16 elems/thread).
+    // Grid: (256, N, 1), threadgroup: (256, 1, 1)
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint N = streams_shape[0];
+    const uint S = streams_shape[1];
+    const uint D = streams_shape[2];
+    if (row >= N) return;
+
+    float factors[8];
+    for (uint s = 0; s < S; ++s) {
+        float rl = read_logit[s];
+        factors[s] = float(T_IO(1.0f / (1.0f + exp(-rl))));
+    }
+
+    const uint base = row * S * D;
+    float m_buf[16];
+    float sum_sq = 0.0f;
+    uint k = 0;
+    for (uint col = tid; col < D; col += 256, ++k) {
+        float mix = 0.0f;
+        for (uint s = 0; s < S; ++s) {
+            mix = fma(factors[s], float(streams[base + s * D + col]), mix);
+        }
+        float m_cast = float(T_IO(mix));
+        m_buf[k] = m_cast;
+        sum_sq = fma(m_cast, m_cast, sum_sq);
+    }
+
+    threadgroup float sg_sums[8];
+    float sg_sum = simd_sum(sum_sq);
+    if ((tid & 31) == 0) {
+        sg_sums[tid >> 5] = sg_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float total = (tid < 8) ? sg_sums[tid] : 0.0f;
+    total = simd_sum(total);
+    if (tid == 0) {
+        sg_sums[0] = rsqrt(total / float(D) + eps[0]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = sg_sums[0];
+
+    const uint out_base = row * D;
+    k = 0;
+    for (uint col = tid; col < D; col += 256, ++k) {
+        out[out_base + col] = T_IO(m_buf[k] * inv_rms * float(weight[col]));
+    }
+"""
+
 _WIDE_READ2_RMS_SOURCE = """
     // Grid: (256, N, 1), threadgroup: (256, 1, 1)
     // Reads streams ONCE to produce two wide-read + RMSNorm outputs (mixer_in, shortcut_in).
@@ -131,24 +183,183 @@ _WIDE_READ2_RMS_SOURCE = """
     }
 """
 
+_WIDE_READ2_RMS_1PASS_SOURCE = """
+    // Single-pass register-cached dual wide read + RMSNorm for D <= 4096.
+    // Grid: (256, N, 1), threadgroup: (256, 1, 1)
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint N = streams_shape[0];
+    const uint S = streams_shape[1];
+    const uint D = streams_shape[2];
+    if (row >= N) return;
+
+    float f1[8];
+    float f2[8];
+    for (uint s = 0; s < S; ++s) {
+        f1[s] = float(T_IO(1.0f / (1.0f + exp(-read_logit1[s]))));
+        f2[s] = float(T_IO(1.0f / (1.0f + exp(-read_logit2[s]))));
+    }
+
+    const uint base = row * S * D;
+    float m1_buf[16];
+    float m2_buf[16];
+    float sum_sq1 = 0.0f;
+    float sum_sq2 = 0.0f;
+    uint k = 0;
+    for (uint col = tid; col < D; col += 256, ++k) {
+        float m1 = 0.0f;
+        float m2 = 0.0f;
+        for (uint s = 0; s < S; ++s) {
+            float xv = float(streams[base + s * D + col]);
+            m1 = fma(f1[s], xv, m1);
+            m2 = fma(f2[s], xv, m2);
+        }
+        float c1 = float(T_IO(m1));
+        float c2 = float(T_IO(m2));
+        m1_buf[k] = c1;
+        m2_buf[k] = c2;
+        sum_sq1 = fma(c1, c1, sum_sq1);
+        sum_sq2 = fma(c2, c2, sum_sq2);
+    }
+
+    threadgroup float sg1[8];
+    threadgroup float sg2[8];
+    float s1 = simd_sum(sum_sq1);
+    float s2 = simd_sum(sum_sq2);
+    if ((tid & 31) == 0) {
+        sg1[tid >> 5] = s1;
+        sg2[tid >> 5] = s2;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float tot1 = (tid < 8) ? sg1[tid] : 0.0f;
+    float tot2 = (tid < 8) ? sg2[tid] : 0.0f;
+    tot1 = simd_sum(tot1);
+    tot2 = simd_sum(tot2);
+    if (tid == 0) {
+        sg1[0] = rsqrt(tot1 / float(D) + eps[0]);
+        sg2[0] = rsqrt(tot2 / float(D) + eps[0]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv1 = sg1[0];
+    float inv2 = sg2[0];
+
+    const uint out_base = row * D;
+    k = 0;
+    for (uint col = tid; col < D; col += 256, ++k) {
+        out1[out_base + col] = T_IO(m1_buf[k] * inv1 * float(weight1[col]));
+        out2[out_base + col] = T_IO(m2_buf[k] * inv2 * float(weight2[col]));
+    }
+"""
+
 _WIDE_WRITE_SOURCE = """
     // Grid: (D, N, 1), threadgroup: (256, 1, 1)
     // streams: [N, S, D], update: [N, D] -> out: [N, S, D]
+    const uint tid = thread_position_in_threadgroup.x;
     const uint col = thread_position_in_grid.x;
     const uint row = thread_position_in_grid.y;
     const uint N = streams_shape[0];
     const uint S = streams_shape[1];
     const uint D = streams_shape[2];
+
+    threadgroup float w_sh[8];
+    threadgroup float ret_sh[8];
+    if (tid < S && S <= 8) {
+        const float mf = max_forget[0];
+        w_sh[tid] = 2.0f / (1.0f + exp(-write_logit[tid]));
+        ret_sh[tid] = 1.0f - mf / (1.0f + exp(retention_logit[tid]));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     if (row >= N || col >= D) return;
 
     const float u = float(update[row * D + col]);
-    const float mf = max_forget[0];
     const uint base = row * S * D + col;
-    for (uint s = 0; s < S; ++s) {
-        float w = 2.0f / (1.0f + exp(-write_logit[s]));
-        float ret = 1.0f - mf / (1.0f + exp(retention_logit[s]));
-        float x = float(streams[base + s * D]);
-        out[base + s * D] = T_IO(fma(u, w, x * ret));
+    if (S <= 8) {
+        for (uint s = 0; s < S; ++s) {
+            float x = float(streams[base + s * D]);
+            out[base + s * D] = T_IO(fma(u, w_sh[s], x * ret_sh[s]));
+        }
+    } else {
+        const float mf = max_forget[0];
+        for (uint s = 0; s < S; ++s) {
+            float w = 2.0f / (1.0f + exp(-write_logit[s]));
+            float ret = 1.0f - mf / (1.0f + exp(retention_logit[s]));
+            float x = float(streams[base + s * D]);
+            out[base + s * D] = T_IO(fma(u, w, x * ret));
+        }
+    }
+"""
+
+_INDEXER_SCORES_H4_D128_SOURCE = """
+    // Fused NoPE DSA indexer score kernel for H=4, D=128 (decode, MTP verify & non-NAX).
+    // Grid: (32, ceil(kv_len / 16), B * L), threadgroup: (32, 1, 1).
+    // q: [B, L, 4, 128], k: [B, kv_len, 128], w: [B, L, 4] (fp32), meta: [q_offset, sentinel_mode]
+    // out: [B, L, kv_len] (T_OUT)
+    const uint lane = thread_position_in_threadgroup.x; // 0..31
+    const uint tile = threadgroup_position_in_grid.y;
+    const uint bl = threadgroup_position_in_grid.z;
+
+    const uint B = q_shape[0];
+    const uint L = q_shape[1];
+    const uint kv_len = k_shape[1];
+    if (bl >= B * L) return;
+
+    const uint b = bl / L;
+    const uint l = bl % L;
+    const uint k_start = tile * 16;
+    if (k_start >= kv_len) return;
+
+    const uint q_pos = uint(q_offset[0]) + l;
+
+    // Load all 4 heads of q[b, l, :, lane*4..lane*4+3] and w[b, l, :] into registers.
+    float q0[4], q1[4], q2[4], q3[4];
+    const uint q_base = (bl * 4) * 128 + lane * 4;
+    for (uint i = 0; i < 4; ++i) {
+        q0[i] = float(q[q_base + 0 * 128 + i]);
+        q1[i] = float(q[q_base + 1 * 128 + i]);
+        q2[i] = float(q[q_base + 2 * 128 + i]);
+        q3[i] = float(q[q_base + 3 * 128 + i]);
+    }
+    const float w0 = w[bl * 4 + 0];
+    const float w1 = w[bl * 4 + 1];
+    const float w2 = w[bl * 4 + 2];
+    const float w3 = w[bl * 4 + 3];
+
+    const uint k_end = min(k_start + 16, kv_len);
+    const uint k_batch_base = b * kv_len * 128;
+    const uint out_base = bl * kv_len;
+
+    for (uint kp = k_start; kp < k_end; ++kp) {
+        if (kp > q_pos) {
+            if (lane == 0) {
+                out[out_base + kp] = T_OUT(sentinel[0]);
+            }
+            continue;
+        }
+        const uint k_off = k_batch_base + kp * 128 + lane * 4;
+        float k0 = float(k[k_off + 0]);
+        float k1 = float(k[k_off + 1]);
+        float k2 = float(k[k_off + 2]);
+        float k3 = float(k[k_off + 3]);
+
+        float d0 = fma(q0[0], k0, fma(q0[1], k1, fma(q0[2], k2, q0[3] * k3)));
+        float d1 = fma(q1[0], k0, fma(q1[1], k1, fma(q1[2], k2, q1[3] * k3)));
+        float d2 = fma(q2[0], k0, fma(q2[1], k1, fma(q2[2], k2, q2[3] * k3)));
+        float d3 = fma(q3[0], k0, fma(q3[1], k1, fma(q3[2], k2, q3[3] * k3)));
+
+        d0 = simd_sum(d0);
+        d1 = simd_sum(d1);
+        d2 = simd_sum(d2);
+        d3 = simd_sum(d3);
+
+        if (lane == 0) {
+            float sc = (d0 > 0.0f ? d0 : 0.0f) * w0
+                     + (d1 > 0.0f ? d1 : 0.0f) * w1
+                     + (d2 > 0.0f ? d2 : 0.0f) * w2
+                     + (d3 > 0.0f ? d3 : 0.0f) * w3;
+            out[out_base + kp] = T_OUT(sc);
+        }
     }
 """
 
@@ -223,11 +434,12 @@ def wide_read_rms_norm(
         ).astype(streams.dtype)
         return mx.fast.rms_norm(mix, weight, eps)
 
+    use_1pass = hidden <= 4096
     kernel = _get_kernel(
-        "ml5_wide_read_rms",
+        "ml5_wide_read_rms_1p" if use_1pass else "ml5_wide_read_rms",
         ["streams", "read_logit", "weight", "eps"],
         ["out"],
-        _WIDE_READ_RMS_SOURCE,
+        _WIDE_READ_RMS_1PASS_SOURCE if use_1pass else _WIDE_READ_RMS_SOURCE,
     )
     flat = mx.contiguous(streams.reshape(num_rows, num_streams, hidden))
     (out,) = kernel(
@@ -264,11 +476,12 @@ def wide_read2_rms_norm(
             wide_read_rms_norm(streams, read_logit2, weight2, eps),
         )
 
+    use_1pass = hidden <= 4096
     kernel = _get_kernel(
-        "ml5_wide_read2_rms",
+        "ml5_wide_read2_rms_1p" if use_1pass else "ml5_wide_read2_rms",
         ["streams", "read_logit1", "weight1", "read_logit2", "weight2", "eps"],
         ["out1", "out2"],
-        _WIDE_READ2_RMS_SOURCE,
+        _WIDE_READ2_RMS_1PASS_SOURCE if use_1pass else _WIDE_READ2_RMS_SOURCE,
     )
     flat = mx.contiguous(streams.reshape(num_rows, num_streams, hidden))
     out1, out2 = kernel(
@@ -543,3 +756,49 @@ def clamped_relu2_fast(x: mx.array, clamp_scale: float) -> mx.array:
         output_dtypes=[x.dtype],
     )
     return out.reshape(x.shape)
+
+
+def indexer_scores_h4_d128(
+    q_chunk: mx.array,
+    k: mx.array,
+    w_chunk: mx.array,
+    q_offset: int,
+    *,
+    out_dtype: mx.Dtype,
+    sentinel: float,
+) -> mx.array:
+    """Fused NoPE DSA indexer score kernel for H=4, D=128.
+
+    Args:
+        q_chunk: [B, lc, 4, 128]
+        k: [B, 1, kv_len, 128]
+        w_chunk: [B, lc, 4] (float32)
+        q_offset: causal starting position of q_chunk[:, 0]
+        out_dtype: bfloat16/float16 (for native topk) or float32
+        sentinel: causal mask fill value (-1e30 for bf16/fp16, -inf for fp32)
+    """
+    batch, lc, n_heads, head_dim = q_chunk.shape
+    kv_len = k.shape[2]
+    assert n_heads == 4 and head_dim == 128
+    kernel = _get_kernel(
+        "ml5_indexer_scores_h4_d128",
+        ["q", "k", "w", "q_offset", "sentinel"],
+        ["out"],
+        _INDEXER_SCORES_H4_D128_SOURCE,
+    )
+    n_tiles = (kv_len + 15) // 16
+    (out,) = kernel(
+        inputs=[
+            mx.contiguous(q_chunk),
+            mx.contiguous(k.squeeze(1)),
+            mx.contiguous(w_chunk.astype(mx.float32)),
+            mx.array([q_offset], dtype=mx.int32),
+            mx.array([sentinel], dtype=mx.float32),
+        ],
+        template=[("T_IO", q_chunk.dtype), ("T_OUT", out_dtype)],
+        grid=(32, n_tiles, batch * lc),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(batch, lc, kv_len)],
+        output_dtypes=[out_dtype],
+    )
+    return out

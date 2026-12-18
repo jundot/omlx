@@ -533,10 +533,10 @@ try:
     from .memory_monitor import (
         MemoryMonitor,
         collect_kv_layer_specs,
+        estimate_mistral_large5_kv_bytes_per_token,
         estimate_mla_kv_bytes_per_token,
         estimate_qwen4_exp_kv_bytes_per_token,
         make_prefill_memory_profile,
-        qwen4_text_mrope_broadcast,
     )
 
     HAS_TIERED_CACHE = True
@@ -546,10 +546,10 @@ except ImportError:
     BoundarySnapshotSSDStore = None
     MemoryMonitor = None
     collect_kv_layer_specs = None
+    estimate_mistral_large5_kv_bytes_per_token = None
     estimate_mla_kv_bytes_per_token = None
     estimate_qwen4_exp_kv_bytes_per_token = None
     make_prefill_memory_profile = None
-    qwen4_text_mrope_broadcast = None
     HAS_TIERED_CACHE = False
 
 # Import cache type handlers for hybrid cache support
@@ -4642,20 +4642,8 @@ class Scheduler:
         *,
         query_tokens: int,
         cache_tokens: int,
-        position_ids: Any = None,
         prompt_cache: list[Any] | None = None,
     ) -> bool:
-        """Predict the Qwen4 prefill route for one concrete chunk.
-
-        Mirrors the runtime gate ``_gathered_text_prefill_eligible``: the
-        shared query/cache budget predicate plus the mRoPE plane test.
-        Callers that know the chunk's position_ids (the external VLM prefill
-        loop slices them from ``vlm_extra_kwargs``) pass them so image-region
-        chunks stay dense-priced; callers without them (admission) assume a
-        text chunk. The mid-prefill guard re-prices every real chunk with
-        its actual position_ids, so an image-bearing tail is still caught
-        before Metal sees it.
-        """
         if prompt_cache is not None:
             qsa_caches = [
                 cache
@@ -4667,18 +4655,9 @@ class Scheduler:
                 for cache in qsa_caches
             ):
                 return False
-            all_quantized = all(
-                type(cache).__name__ == "QSAQuantizedKVCache" for cache in qsa_caches
-            )
-        else:
-            all_quantized = False
         monitor = getattr(self, "memory_monitor", None)
         checker = getattr(monitor, "qwen4_gathered_prefill_route", None)
-        if not (callable(checker) and checker(query_tokens, cache_tokens) is True):
-            return False
-        if all_quantized or position_ids is None or qwen4_text_mrope_broadcast is None:
-            return True
-        return qwen4_text_mrope_broadcast(position_ids, query_tokens) is True
+        return callable(checker) and checker(query_tokens, cache_tokens) is True
 
     def _prepare_affine_prefill_cache(self, prompt_cache: list[Any]) -> None:
         """Keep full-attention history packed throughout affine prefill."""
@@ -4912,16 +4891,9 @@ class Scheduler:
         Scheduler._announce_first_prefill_chunk(self, input_arr, base_size, boundary_enabled, block_size, embeds_array, prompt_cache)
 
         def _chunk_route(n_tokens: int, cache_tokens: int) -> bool:
-            # Price the exact chunk execution will run: the shared
-            # query/cache predicate plus the chunk's mRoPE plane test when
-            # the VLM pipeline supplies position_ids. Image-region chunks
-            # have differing planes and stay dense-priced; text chunks
-            # gather, with or without images elsewhere in the prompt.
-            sliced = _slice_vlm_extra(extra_kwargs, n_tokens) if extra_kwargs else {}
             return self._qwen4_text_gathered_pricing(
                 query_tokens=n_tokens,
                 cache_tokens=cache_tokens,
-                position_ids=sliced.get("position_ids"),
                 prompt_cache=prompt_cache,
             )
 
@@ -17606,6 +17578,10 @@ class Scheduler:
                     cache_list_for_tq,
                     base_dtype_size,
                     latent_kv_cache=Scheduler._model_stores_mla_latent(self),
+                )
+            if kv_bytes_per_token is None:
+                kv_bytes_per_token = estimate_mistral_large5_kv_bytes_per_token(
+                    config, base_dtype_size
                 )
             prefill_memory_profile = (
                 make_prefill_memory_profile(

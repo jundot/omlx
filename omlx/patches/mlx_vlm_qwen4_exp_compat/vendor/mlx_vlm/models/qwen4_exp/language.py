@@ -26,9 +26,6 @@ import numpy as np
 
 from omlx.lora_adapters import lora_add, lora_base
 from omlx.memory_monitor import qwen4_gathered_prefill_route
-from omlx.memory_monitor import (
-    qwen4_text_mrope_broadcast as _broadcast_text_mrope_position_ids,
-)
 
 from omlx.oqh.trellis import TrellisLinear
 from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import register_ple_resource
@@ -2257,15 +2254,6 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         )
         self.indexer = Qwen4ExpQSAIndexer(config, self.rotary_emb)
 
-    @staticmethod
-    def _batch_one_text_position_ids(
-        position_ids: Optional[mx.array],
-        length: int,
-    ) -> bool:
-        """Accept absent, 2-D text, or broadcast-identical 3-D text mRoPE."""
-
-        return _broadcast_text_mrope_position_ids(position_ids, length)
-
     def _gathered_text_prefill_eligible(
         self,
         x: mx.array,
@@ -2297,23 +2285,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 or cache.index_position_ids.shape[-1] != cache.offset
             ):
                 return False
-            return (
-                position_ids is None
-                or (
-                    isinstance(position_ids, mx.array)
-                    and (
-                        (
-                            position_ids.ndim == 2
-                            and tuple(position_ids.shape) == (1, x.shape[1])
-                        )
-                        or (
-                            position_ids.ndim == 3
-                            and tuple(position_ids.shape) == (3, 1, x.shape[1])
-                        )
-                    )
-                )
-            )
-        if not (
+        elif not (
             x.ndim == 3
             and x.shape[0] == 1
             and causal_mask
@@ -2326,9 +2298,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             )
         ):
             return False
-        # Last: rank-three positions are compared on the host (a GPU sync),
-        # which one-row decode steps, never routed here, must not pay.
-        return self._batch_one_text_position_ids(position_ids, x.shape[1])
+        return position_ids is None or (
+            isinstance(position_ids, mx.array)
+            and (
+                (
+                    position_ids.ndim == 2
+                    and tuple(position_ids.shape) == (1, x.shape[1])
+                )
+                or (
+                    position_ids.ndim == 3
+                    and tuple(position_ids.shape) == (3, 1, x.shape[1])
+                )
+            )
+        )
 
     def _gathered_text_decode_eligible(
         self,
@@ -2339,13 +2321,6 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         position_embeddings: Optional[tuple[mx.array, mx.array]],
         target_verify: bool,
     ) -> bool:
-        """Fail closed outside scalar-offset batch-one text decode.
-
-        Prefill may accept broadcast-identical 3-D text mRoPE. Decode keeps
-        the 2-D / absent predicate until that arm has its own numerical
-        parity coverage.
-        """
-
         causal_mask = mask is None or (isinstance(mask, str) and mask == "causal")
         if not (
             x.ndim == 3
@@ -2449,7 +2424,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         past_len = cache.offset
         quantized_cache = isinstance(cache, QSAQuantizedKVCache)
         text_position_ids, rotary_position_ids = _split_text_mrope_positions(
-            position_ids, batch, length, past_len, keep_planes=quantized_cache
+            position_ids, batch, length, past_len, keep_planes=True
         )
         queries, keys, values, gate, _ = self._prepare_projected_qkv(
             q_proj_output, keys, values, cache, rotary_position_ids, None, None
