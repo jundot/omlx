@@ -48,7 +48,7 @@ class ContentBlockToolResult(BaseModel):
 
     type: Literal["tool_result"] = "tool_result"
     tool_use_id: str
-    content: str | list[dict[str, Any]] | dict[str, Any] | list[Any] | Any
+    content: str | list[dict[str, Any]] | dict[str, Any] | list[Any] | Any = None
     is_error: bool | None = None
     cache_control: dict[str, str] | None = None
 

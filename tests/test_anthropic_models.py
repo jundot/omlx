@@ -816,3 +816,36 @@ class TestErrorModels:
         assert resp.type == "error"
         assert resp.error.type == "api_error"
         assert resp.error.message == "Server error"
+
+
+class TestToolResultWithoutContent:
+    """tool_result.content is optional in the Anthropic Messages API."""
+
+    @pytest.mark.parametrize(
+        "block",
+        [
+            {"type": "tool_result", "tool_use_id": "t1"},
+            {"type": "tool_result", "tool_use_id": "t1", "content": None},
+        ],
+    )
+    def test_tool_result_without_content_converts_to_empty(self, block):
+        from omlx.api.anthropic_utils import convert_anthropic_to_internal
+
+        request = MessagesRequest(
+            model="m",
+            max_tokens=5,
+            messages=[
+                {"role": "user", "content": "q"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "t1", "name": "f", "input": {}}
+                    ],
+                },
+                {"role": "user", "content": [block]},
+            ],
+        )
+
+        result = convert_anthropic_to_internal(request)[-1]["content"]
+        assert "t1" in result
+        assert "None" not in result
