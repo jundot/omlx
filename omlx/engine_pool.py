@@ -675,6 +675,12 @@ class EnginePool:
             # on other weights. Keep the allowance on the resident remainder.
             removed = plan_engram_ssd(entry.model_path).table_bytes
             base = min(base, max(0, entry.estimated_size - int(removed * 1.05)))
+        if (
+            entry.config_model_type == "mistral_large5"
+            and entry.text_only_size
+            and getattr(runtime_settings, "skip_vision_encoder", False)
+        ):
+            base = min(base, entry.text_only_size)
         extra = _qwen35_cpu_share_estimated_bytes(entry.model_path, runtime_settings)
         if extra is None:
             # An enabled CPU path with unreadable geometry must not silently
@@ -1342,6 +1348,7 @@ class EnginePool:
         add("trust_remote_code", bool(data.get("trust_remote_code", False)))
         add("external_engine", data.get("external_engine") or None)
         add("index_cache_freq", normalized_index_cache_freq())
+        add("skip_vision_encoder", bool(data.get("skip_vision_encoder", False)))
         # Embedding audio tower residency is decided at load. The audio length
         # only matters while the tower is loaded.
         audio_active = bool(data.get("embedding_audio_enabled", False))
@@ -5105,6 +5112,7 @@ class EnginePool:
                     "loading_started_at": e.loading_started_at,
                     "estimated_size": e.estimated_size,
                     "resident_estimated_size": self._entry_resident_size(e),
+                    "text_only_size": e.text_only_size,
                     "distributed": deployment is not None,
                     "cluster": (
                         self._cluster_status_payload(deployment)

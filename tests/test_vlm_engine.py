@@ -3870,6 +3870,16 @@ def test_text_only_model_rejects_media_input(media, model_type):
         )
 
 
+@pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
+def test_mistral5_without_vision_encoder_rejects_images():
+    engine = _make_loaded_engine(model_type="mistral_large5")
+
+    with pytest.raises(InvalidRequestError, match="without a vision encoder"):
+        engine._prepare_vision_inputs(
+            [{"role": "user", "content": "hello"}], images=[object()]
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
 @pytest.mark.parametrize("side_limit, expected_tokens", [(2048, 3072), (0, 11750)])

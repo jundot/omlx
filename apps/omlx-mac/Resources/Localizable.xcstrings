@@ -43109,6 +43109,114 @@
         }
       }
     },
+    "settings.memory.skip_vision_encoder.label" : {
+      "comment" : "Row label for the toggle that loads a vision model without its vision encoder",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bild-Encoder überspringen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skip Vision Encoder"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Salta l'encoder di visione"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ビジョンエンコーダーを省略"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "비전 인코더 제외"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Пропустить визуальный кодировщик"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "跳过视觉编码器"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "略過視覺編碼器"
+          }
+        }
+      }
+    },
+    "settings.memory.skip_vision_encoder.sub" : {
+      "comment" : "Sublabel for the skip vision encoder toggle; placeholder is the memory it frees",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bild- und Videoeingaben funktionieren nicht mehr. Gibt etwa %@ frei."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Image and video input stops working. Frees about %@."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L'input di immagini e video smette di funzionare. Libera circa %@."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "画像と動画の入力は使えなくなります。約 %@ を解放します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이미지·영상 입력을 쓸 수 없는 대신 약 %@를 더 확보합니다."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ввод изображений и видео перестаёт работать. Освобождает около %@."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "图片和视频输入将无法使用，可释放约 %@。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "圖片與影片輸入將無法使用，可釋放約 %@。"
+          }
+        }
+      }
+    },
     "settings.memory.ssd_ngram_offload.label" : {
       "comment" : "Row label for the shared Qwen4 PLE / DeepSeek V4.1 Engram SSD offload toggle",
       "extractionState" : "manual",

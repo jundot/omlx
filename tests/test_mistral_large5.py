@@ -371,6 +371,37 @@ def test_load_reads_per_path_quantization(
     assert mx.array_equal(loaded(ids).logits, model(ids).logits).item()
 
 
+def test_load_can_skip_the_vision_encoder(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _tiny_config(with_vision=True)
+    model = Model(cfg)
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
+    )
+    (tmp_path / "config.json").write_text(json.dumps(cfg.to_dict()))
+    monkeypatch.setattr(mistral5_loading, "load_processor", lambda *a, **k: None)
+    read: list[str] = []
+    original_load = mx.load
+
+    def tracked_load(*args, **kwargs):
+        values = original_load(*args, **kwargs)
+        read.extend(values)
+        return values
+
+    monkeypatch.setattr(mx, "load", tracked_load)
+
+    loaded, _ = mistral5_loading.load(tmp_path, load_vision=False)
+
+    assert loaded.vision_tower is None
+    assert any(key.startswith("language_model.") for key in read)
+    assert not any(
+        key.startswith(("vision_tower.", "multi_modal_projector.")) for key in read
+    )
+    ids = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+    assert mx.array_equal(loaded(ids).logits, model(ids).logits).item()
+
+
 _RELEASE_VOCAB = 128
 _RELEASE_SPECIALS = [
     "<unk>",

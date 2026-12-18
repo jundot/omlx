@@ -36,12 +36,16 @@ def _quantize_model_for_weights(
     nn.quantize(model, class_predicate=predicate)
 
 
+_VISION_WEIGHT_PREFIXES = ("vision_tower.", "multi_modal_projector.")
+
+
 def load(
     path: str | Path,
     *,
     trust_remote_code: bool = False,
     lazy: bool = False,
     load_mtp: bool = False,
+    load_vision: bool = True,
     **kwargs: Any,
 ) -> tuple[Model, Any]:
     """Load a converted Mistral Large 5 MLX checkpoint and its processor."""
@@ -52,6 +56,8 @@ def load(
         raise FileNotFoundError(f"Missing config.json in {model_path}")
     raw_config = json.loads(config_path.read_text(encoding="utf-8"))
     config = ModelConfig.from_dict(raw_config)
+    if not load_vision:
+        config.vision_config = None
 
     model = Model(config)
 
@@ -60,15 +66,18 @@ def load(
         raise FileNotFoundError(f"No safetensors shards found in {model_path}")
 
     mtp_requested = bool(load_mtp or is_mtp_active())
+    skipped = () if load_vision else _VISION_WEIGHT_PREFIXES
     weights: dict[str, mx.array] = {}
     has_mtp_weights = False
     for shard in shards:
-        values = mx.load(str(shard)) if lazy else _load_shard(shard)
+        values = mx.load(str(shard)) if lazy else _load_shard(shard, skipped)
         for key, value in values.items():
             if key.startswith("language_model.mtp."):
                 if mtp_requested:
                     has_mtp_weights = True
                     weights[key] = value
+                continue
+            if not load_vision and key.startswith(_VISION_WEIGHT_PREFIXES):
                 continue
             weights[key] = value
 

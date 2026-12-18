@@ -1370,6 +1370,8 @@
   "modal.model_settings.ssd_ngram_offload": "SSD N-gram Offload",
   "modal.model_settings.ssd_ngram_offload_hint": "Keeps the large N-gram table on SSD and reads only the rows it needs. Saves memory, but speed depends on SSD reads. Changing this setting reloads the model.",
   "modal.model_settings.ssd_ngram_offload_forced": "Required because resident loading exceeds the configured model-memory limit.",
+  "modal.model_settings.skip_vision_encoder": "Skip Vision Encoder",
+  "modal.model_settings.skip_vision_encoder_hint": "Image and video input stops working. Frees about {size}.",
   "modal.model_settings.deepseek_v41_ced_prefill": "CED Prefill Acceleration (DeepSeek V4.1)",
   "modal.model_settings.deepseek_v41_ced_prefill_hint": "Improves prefill speed by approximately 74–79% in tested configurations. Uses the model’s Causal Encoder–Decoder architecture to reduce decoder prefill computation.",
   "modal.model_settings.prefill_helper": "Prefill Accelerator",
