@@ -2524,6 +2524,15 @@ class TestHfCacheDiscovery:
         assert entry.source_repo_id == "org/Original"
         assert entry.engine_type == "vlm"
         assert entry.model_path == str(snapshot)
+        (snapshot / tokenizer_name).unlink()
+        assert discover_models(tmp_path) == {}
+        (snapshot / tokenizer_name).touch()
+        for field, value in (
+            ("vision_config", "bad"),
+            ("text_config", {"dtype": "float16"}),
+        ):
+            (snapshot / "config.json").write_text(json.dumps({**config, field: value}))
+            assert discover_models(tmp_path) == {}
         config["quantization_config"] = {"quant_method": "fp8"}
         (snapshot / "config.json").write_text(json.dumps(config))
         assert discover_models(tmp_path) == {}

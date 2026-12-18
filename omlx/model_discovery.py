@@ -1661,8 +1661,10 @@ def is_ernie5_5_release_config(config: dict) -> bool:
 def is_inkling2_release_config(config: dict) -> bool:
     """True for the ModelOpt Inkling 2 release its loader repacks."""
     quantization = config.get("quantization_config")
+    model_type = config.get("model_type")
     return (
-        config.get("model_type") in INKLING2_MODEL_TYPES
+        isinstance(model_type, str)
+        and model_type in INKLING2_MODEL_TYPES
         and not isinstance(config.get("quantization"), dict)
         and isinstance(quantization, dict)
         and quantization.get("quant_method") == "modelopt"
@@ -1902,6 +1904,8 @@ def _skip_splash_package(folder: Path) -> bool:
         return False
     package_format = manifest.get("format") if isinstance(manifest, dict) else None
     name = package_format.get("name") if isinstance(package_format, dict) else None
+    if not isinstance(name, str):
+        return False
     replacement = _SPLASH_PACKAGE_REPLACEMENTS.get(name)
     if replacement is None:
         return False

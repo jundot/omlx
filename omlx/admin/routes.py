@@ -9012,6 +9012,48 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
     return {"models": models}
 
 
+def _delete_state(pool, name: str, target: Path) -> tuple[str | None, bool]:
+    if pool is None:
+        return None, False
+    target = target.resolve()
+    loaded = set(pool.get_loaded_model_ids())
+    # An incomplete folder can shadow a different, runnable model in the pool.
+    forget = name
+    for model_id in pool.get_model_ids():
+        entry = pool.get_entry(model_id)
+        if model_id != name and model_id not in loaded and not entry.is_loading:
+            continue
+        source = entry.source_path if entry.model_format == "gguf" else entry.model_path
+        if not Path(source).resolve().is_relative_to(target):
+            if model_id == name:
+                forget = None
+            continue
+        if entry.is_loading:
+            raise HTTPException(409, f"'{model_id}' is still loading.")
+        if model_id != name:
+            raise HTTPException(
+                409, f"Unload '{model_id}' before deleting its model files."
+            )
+
+    return forget, forget in loaded
+
+
+async def _prepare_model_delete(pool, name, target, download_dir, files=None):
+    owner, loaded = _delete_state(pool, name, target)
+    if loaded:
+        try:
+            await pool._unload_engine(owner)
+        except Exception as error:
+            raise HTTPException(409, f"Failed to unload '{owner}': {error}") from error
+    if _hf_downloader is not None and download_dir is not None:
+        await _hf_downloader.cancel_download_for_dir(download_dir, files)
+
+    # A load can start while the previous engine or download is stopping.
+    if _delete_state(pool, name, target) != (owner, False):
+        raise HTTPException(409, f"'{name}' changed during deletion.")
+    return owner
+
+
 @router.delete("/api/hf/models/{model_name}")
 async def delete_hf_model(
     model_name: str,
@@ -9051,33 +9093,9 @@ async def delete_hf_model(
     if model_path.is_symlink() or not model_path.is_dir():
         raise HTTPException(status_code=400, detail="Not a model directory")
 
-    if engine_pool is not None:
-        for loaded_id in engine_pool.get_loaded_model_ids():
-            if loaded_id == model_name:
-                continue
-            entry = engine_pool.get_entry(loaded_id)
-            source = (
-                entry.source_path if entry.model_format == "gguf" else entry.model_path
-            )
-            if Path(source).resolve().is_relative_to(model_path.resolve()):
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Unload '{loaded_id}' before deleting its model files.",
-                )
-
-    # A download still writing here would recreate the tree.
-    if _hf_downloader is not None:
-        await _hf_downloader.cancel_download_for_dir(model_path)
-
-    # Unload model if loaded
-    if engine_pool is not None:
-        loaded_ids = engine_pool.get_loaded_model_ids()
-        if model_name in loaded_ids:
-            try:
-                await engine_pool._unload_engine(model_name)
-                logger.info(f"Unloaded model '{model_name}' before deletion")
-            except Exception as e:
-                logger.warning(f"Failed to unload model '{model_name}': {e}")
+    forget = await _prepare_model_delete(
+        engine_pool, model_name, model_path, model_path
+    )
 
     # Delete from disk
     # Handle macOS resource fork files (._*) that may disappear on non-native
@@ -9115,11 +9133,13 @@ async def delete_hf_model(
         except OSError as e:
             logger.debug(f"Could not remove empty org folder {parent}: {e}")
 
-    _refresh_pool_after_delete(model_name, engine_pool, global_settings)
+    _refresh_pool_after_delete(forget, engine_pool, global_settings)
     return {"success": True, "message": f"Model '{model_name}' deleted"}
 
 
-def _refresh_pool_after_delete(model_name: str, engine_pool, global_settings) -> None:
+def _refresh_pool_after_delete(
+    model_name: str | None, engine_pool, global_settings
+) -> None:
     """Forget a deleted model's entry and settings, then re-discover."""
     if engine_pool is None:
         return
@@ -9128,13 +9148,12 @@ def _refresh_pool_after_delete(model_name: str, engine_pool, global_settings) ->
     if settings_manager:
         pinned_models = settings_manager.get_pinned_model_ids()
 
-    engine_pool._entries.pop(model_name, None)
-    # Release the deleted model's persisted settings (including its alias)
-    # so they can be reused by another model.
-    if settings_manager:
-        helper = settings_manager.get_settings(model_name).prefill_helper_node_id
-        settings_manager.delete_settings(model_name)
-        _release_unused_helper(settings_manager, helper)
+    if model_name is not None:
+        engine_pool._entries.pop(model_name, None)
+        if settings_manager:
+            helper = settings_manager.get_settings(model_name).prefill_helper_node_id
+            settings_manager.delete_settings(model_name)
+            _release_unused_helper(settings_manager, helper)
     engine_pool.discover_models(
         [str(d) for d in global_settings.get_effective_model_dirs()],
         pinned_models,
@@ -9179,23 +9198,14 @@ async def _delete_gguf_model(entry, model_dirs: list[Path], engine_pool) -> None
         for model in gguf.find_models(folder)
         if model.path not in parts and model.model_id != entry.model_id
     ]
-    if _hf_downloader is not None and not hf_cache:
-        # The folder goes with its last GGUF, and with it every download
-        # into it; otherwise only a download of these files stops.
-        await _hf_downloader.cancel_download_for_dir(
-            folder,
-            (
-                [part.relative_to(folder).as_posix() for part in parts]
-                if remaining
-                else None
-            ),
-        )
-    if entry.model_id in engine_pool.get_loaded_model_ids():
-        try:
-            await engine_pool._unload_engine(entry.model_id)
-            logger.info(f"Unloaded model '{entry.model_id}' before deletion")
-        except Exception as e:
-            logger.warning(f"Failed to unload model '{entry.model_id}': {e}")
+    target = repo_dir if hf_cache and not remaining else Path(entry.source_path)
+    await _prepare_model_delete(
+        engine_pool,
+        entry.model_id,
+        target,
+        None if hf_cache else folder,
+        names if remaining else None,
+    )
 
     try:
         if hf_cache and not remaining:
