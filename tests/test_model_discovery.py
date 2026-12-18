@@ -1286,7 +1286,8 @@ class TestDiscoverModels:
         assert "sharded" in models
         assert "incomplete model" not in caplog.text
 
-    def test_discover_index_with_subpath_weight_map_values(self, tmp_path):
+    @pytest.mark.parametrize("index_name", ["model", "consolidated"])
+    def test_discover_index_with_subpath_weight_map_values(self, tmp_path, index_name):
         """weight_map values are resolved against the model directory (the HF
         index convention), so ./-prefixed or subfolder entries are not
         misreported as missing."""
@@ -1300,7 +1301,7 @@ class TestDiscoverModels:
                 "layer.b": "weights/model-00002-of-00002.safetensors",
             }
         }
-        (model_dir / "model.safetensors.index.json").write_text(json.dumps(index))
+        (model_dir / f"{index_name}.safetensors.index.json").write_text(json.dumps(index))
         (model_dir / "model-00001-of-00002.safetensors").write_bytes(b"0" * 1000)
         (model_dir / "weights" / "model-00002-of-00002.safetensors").write_bytes(
             b"0" * 1000

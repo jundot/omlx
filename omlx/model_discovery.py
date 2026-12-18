@@ -1310,7 +1310,7 @@ def _missing_weight_shards(model_dir: Path) -> tuple[int, list[str], str] | None
     An interrupted download leaves config.json (fetched first) plus a subset of
     the weight shards, so the directory would otherwise register as a normal,
     load-ready model. Verify the numbered weight shard set against the
-    checkpoint's own manifest: model.safetensors.index.json when it is
+    checkpoint's standard or consolidated manifest when it is
     readable, else the ``-NNNNN-of-NNNNN`` shard filename numbering (the index
     file itself may not have been downloaded yet).
 
@@ -1318,7 +1318,7 @@ def _missing_weight_shards(model_dir: Path) -> tuple[int, list[str], str] | None
     None when the directory is complete or makes no shard promises.
     """
     idx_path = model_dir / "model.safetensors.index.json"
-    if not (model_dir / "config.json").exists():
+    if not idx_path.is_file():
         idx_path = model_dir / "consolidated.safetensors.index.json"
     index_missing: tuple[int, list[str]] | None = None
     if idx_path.is_file():
