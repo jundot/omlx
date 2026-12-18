@@ -2366,7 +2366,7 @@ function clusterWizard() {
 
         fitShortfallLabel() {
             const bytes = this.planFitFailure?.shortfallBytes;
-            return bytes ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : '';
+            return bytes ? `${(bytes / 1024 ** 3).toFixed(1)} GiB` : '';
         },
 
         // One explicit click: roles never flip on their own.

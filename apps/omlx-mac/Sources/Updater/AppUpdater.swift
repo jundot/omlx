@@ -2,9 +2,10 @@
 //
 // Flow: download .dmg -> diskutil attach -> copy the inner oMLX.app next to
 // the running bundle as `.oMLX-update.app` -> check its signature against
-// the release team -> diskutil unmount -> on confirmation, register a one-shot
-// launchd worker that waits for our PID to exit, atomically swaps the staged
-// bundle into place, strips the quarantine xattr, and `open`s the new bundle.
+// the release team -> diskutil unmount -> on confirmation, launch a detached
+// worker through LaunchServices (`/usr/bin/open -n -g`) that waits for our PID
+// to exit, atomically swaps the staged bundle into place, strips the
+// quarantine xattr, and `open`s the new bundle.
 // The quarantine strip skips Gatekeeper, so the signature check is the trust
 // boundary.
 //

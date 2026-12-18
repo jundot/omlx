@@ -374,8 +374,8 @@ def format_cluster_status(status: ClusterStatus) -> str:
         f"Chip:        {status.chip_name}",
         (
             "Memory:      "
-            f"{status.physical_memory_bytes / gib:.2f} GB physical / "
-            f"{status.recommended_working_set_bytes / gib:.2f} GB recommended"
+            f"{status.physical_memory_bytes / gib:.2f} GiB physical / "
+            f"{status.recommended_working_set_bytes / gib:.2f} GiB recommended"
         ),
         (
             "Runtime:     "

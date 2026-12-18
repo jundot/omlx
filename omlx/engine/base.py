@@ -244,6 +244,10 @@ class BaseEngine(ABC):
     allowing the server to use either without code changes.
     """
 
+    # The registry model id (directory name), stamped by the engine pool at
+    # load time; the engine's own model_name is the resolved local path.
+    model_id: str | None = None
+
     @property
     def supports_early_tool_call_streaming(self) -> bool:
         """Whether Chat may parse raw tool envelopes before engine finish.
@@ -799,6 +803,10 @@ class BaseNonStreamingEngine(ActivityTrackingMixin, ABC):
     These engines compute outputs in a single forward pass and don't
     support streaming or chat completion interfaces.
     """
+
+    # The registry model id (directory name), stamped by the engine pool at
+    # load time; the engine's own model_name is the resolved local path.
+    model_id: str | None = None
 
     def set_memory_soft_limit(self, soft_limit_bytes: int) -> None:
         """Receive the enforcer's soft watermark; override when needed."""

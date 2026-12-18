@@ -2354,8 +2354,8 @@ def _validate_deployment_admission(
         if required > admissible:
             failures.append(
                 f"rank {assignment.rank} ({assignment.node_id}) needs "
-                f"{required / gib:.1f} GB but can admit "
-                f"{admissible / gib:.1f} GB right now"
+                f"{required / gib:.1f} GiB but can admit "
+                f"{admissible / gib:.1f} GiB right now"
             )
     if failures:
         raise DistributedLaunchError(

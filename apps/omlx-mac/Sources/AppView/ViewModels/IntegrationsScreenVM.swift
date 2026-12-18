@@ -101,6 +101,24 @@ final class IntegrationsScreenVM {
     private(set) var webSearchTestMessage: String?
     private(set) var webSearchTestOK: Bool?
 
+    // OpenTelemetry (OTEL_* exporter env var conventions)
+    enum OtelField: CaseIterable {
+        case enabled, exporterOtlpEndpoint, exporterOtlpProtocol, sampleRatio, captureContent, endpointHeaders
+    }
+
+    struct OtelForm: Equatable {
+        var enabled = false
+        var exporterOtlpEndpoint = ""
+        var exporterOtlpProtocol = "http/protobuf"
+        var sampleRatio = "1"
+        var captureContent = false
+        var endpointHeaders = ""
+    }
+
+    var otel = OtelForm()
+    private var otelLoaded = OtelForm()
+    private(set) var savingOtelFields: Set<OtelField> = []
+
     // MCP
     var mcpConfigPath: String = ""
     /// Last value persisted to the server. Drives the Apply button's
@@ -343,6 +361,17 @@ final class IntegrationsScreenVM {
                 contentMaxChars: String(settings.integrations?.webSearchContentMaxChars ?? 20000)
             )
             self.webSearchLoaded = webSearch
+            if let otel = settings.otel {
+                self.otel = OtelForm(
+                    enabled: otel.enabled ?? false,
+                    exporterOtlpEndpoint: otel.exporterOtlpEndpoint ?? "",
+                    exporterOtlpProtocol: otel.exporterOtlpProtocol ?? "http/protobuf",
+                    sampleRatio: otel.sampleRatio.map { String($0) } ?? "1",
+                    captureContent: otel.captureContent ?? false,
+                    endpointHeaders: otel.endpointHeaders ?? ""
+                )
+                self.otelLoaded = self.otel
+            }
             self.splash = settings.externalEngines?.splash
             self.transformers = settings.externalEngines?.transformers
             if let mcp = settings.mcp {
@@ -668,6 +697,68 @@ final class IntegrationsScreenVM {
         case .contentMode: target.contentMode = source.contentMode
         case .contentTruncate: target.contentTruncate = source.contentTruncate
         case .contentMaxChars: target.contentMaxChars = source.contentMaxChars
+        }
+    }
+
+    func saveOtel(_ field: OtelField, client: OMLXClient) async {
+        guard !savingOtelFields.contains(field) else { return }
+        var submitted = otel
+        var patch = GlobalSettingsPatch()
+        switch field {
+        case .enabled:
+            guard submitted.enabled != otelLoaded.enabled else { lastError = nil; return }
+            patch.otelEnabled = submitted.enabled
+        case .exporterOtlpEndpoint:
+            submitted.exporterOtlpEndpoint = Self.trimmed(submitted.exporterOtlpEndpoint)
+            guard submitted.exporterOtlpEndpoint != otelLoaded.exporterOtlpEndpoint else { lastError = nil; return }
+            patch.otelExporterOtlpEndpoint = submitted.exporterOtlpEndpoint
+        case .exporterOtlpProtocol:
+            guard submitted.exporterOtlpProtocol != otelLoaded.exporterOtlpProtocol else { lastError = nil; return }
+            patch.otelExporterOtlpProtocol = submitted.exporterOtlpProtocol
+        case .sampleRatio:
+            guard let value = Double(Self.trimmed(submitted.sampleRatio)), (0.0...1.0).contains(value) else {
+                lastError = String(localized: "integrations.otel.ratio_invalid",
+                                   defaultValue: "Enter a number between 0 and 1.",
+                                   comment: "Invalid tracing sample ratio")
+                return
+            }
+            submitted.sampleRatio = String(value)
+            guard submitted.sampleRatio != otelLoaded.sampleRatio else { lastError = nil; return }
+            patch.otelSampleRatio = value
+        case .captureContent:
+            guard submitted.captureContent != otelLoaded.captureContent else { lastError = nil; return }
+            patch.otelCaptureContent = submitted.captureContent
+        case .endpointHeaders:
+            submitted.endpointHeaders = Self.trimmed(submitted.endpointHeaders)
+            guard submitted.endpointHeaders != otelLoaded.endpointHeaders else { lastError = nil; return }
+            patch.otelEndpointHeaders = submitted.endpointHeaders
+        }
+        savingOtelFields.insert(field)
+        defer { savingOtelFields.remove(field) }
+        do {
+            _ = try await client.updateGlobalSettings(patch)
+            Self.copy(field, from: submitted, to: &otelLoaded)
+            Self.copy(field, from: submitted, to: &otel)
+            lastError = nil
+        } catch {
+            switch field {
+            case .enabled, .exporterOtlpProtocol, .captureContent:
+                Self.copy(field, from: otelLoaded, to: &otel)
+            case .exporterOtlpEndpoint, .sampleRatio, .endpointHeaders:
+                break
+            }
+            lastError = error.omlxDescription
+        }
+    }
+
+    private static func copy(_ field: OtelField, from source: OtelForm, to target: inout OtelForm) {
+        switch field {
+        case .enabled: target.enabled = source.enabled
+        case .exporterOtlpEndpoint: target.exporterOtlpEndpoint = source.exporterOtlpEndpoint
+        case .exporterOtlpProtocol: target.exporterOtlpProtocol = source.exporterOtlpProtocol
+        case .sampleRatio: target.sampleRatio = source.sampleRatio
+        case .captureContent: target.captureContent = source.captureContent
+        case .endpointHeaders: target.endpointHeaders = source.endpointHeaders
         }
     }
 

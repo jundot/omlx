@@ -1468,11 +1468,11 @@ def check_disk_for_staging(
     if needed > available:
         where = plan.node_id or str(destination_dir)
         raise InsufficientDiskError(
-            f"{where} needs {plan.missing_bytes / 1024**3:.1f} GB for its "
-            f"shards but has {available / 1024**3:.1f} GB free "
-            f"(keeping {headroom_bytes / 1024**3:.0f} GB for the system). "
+            f"{where} needs {plan.missing_bytes / 1024**3:.1f} GiB for its "
+            f"shards but has {available / 1024**3:.1f} GiB free "
+            f"(keeping {headroom_bytes / 1024**3:.0f} GiB for the system). "
             f"Free up "
-            f"{(needed - available) / 1024**3:.1f} GB, or give this node "
+            f"{(needed - available) / 1024**3:.1f} GiB, or give this node "
             f"fewer layers."
         )
     return available

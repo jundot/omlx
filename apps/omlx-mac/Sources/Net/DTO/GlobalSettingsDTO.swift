@@ -52,6 +52,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
     let externalEngines: ExternalEnginesStatus?
     let mcp: MCPSettings?
     let usage: UsageSettings?
+    let otel: OtelSettings?
     let logging: LoggingSettings?
 
     struct ServerSettings: Codable, Equatable, Sendable {
@@ -295,6 +296,21 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let usageHistory: Bool?
     }
 
+    /// Mirrors `omlx.settings.OtelSettings`, keyed after the OTEL_* exporter
+    /// env vars. `exporterOtlpEndpoint` is the collector base URL; the exporter
+    /// appends the traces signal path. Patched via the flat `otel_*` keys;
+    /// toggling `enabled`, `exporterOtlpEndpoint`, `exporterOtlpProtocol`,
+    /// `sampleRatio` or `endpointHeaders` re-initializes the provider live
+    /// on save.
+    struct OtelSettings: Codable, Equatable, Sendable {
+        let enabled: Bool?
+        let exporterOtlpEndpoint: String?
+        let exporterOtlpProtocol: String?
+        let sampleRatio: Double?
+        let captureContent: Bool?
+        let endpointHeaders: String?
+    }
+
     /// Mirrors `omlx.settings.LoggingSettings`. Patched via the flat
     /// `save_logs_to_disk` key; the server reads it at start.
     struct LoggingSettings: Codable, Equatable, Sendable {
@@ -401,6 +417,17 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     /// runtime; turning it off keeps the existing usage.sqlite3 so turning
     /// it back on resumes the same history.
     var usageHistory: Bool? = nil
+
+    /// OpenTelemetry, keyed after the OTEL_* exporter env vars. Flat `otel_*`
+    /// keys. Changing enabled, endpoint, protocol, sampleRatio or headers
+    /// re-initializes the provider live; captureContent toggles without a
+    /// restart.
+    var otelEnabled: Bool? = nil
+    var otelExporterOtlpEndpoint: String? = nil
+    var otelExporterOtlpProtocol: String? = nil
+    var otelSampleRatio: Double? = nil
+    var otelCaptureContent: Bool? = nil
+    var otelEndpointHeaders: String? = nil
 
     /// Write server logs to disk. Takes effect after a server restart.
     var saveLogsToDisk: Bool? = nil

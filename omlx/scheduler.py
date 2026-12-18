@@ -120,6 +120,7 @@ from .speculative.vlm_mtp import (
     run_vlm_mtp_decode,
     vlm_mtp_positioned_sampling_available,
 )
+from .otel import emit_scheduler_spans
 from .utils.fatal import (
     FATAL_TEARDOWN_TIMEOUT_S,
     fatal_exit,
@@ -15219,6 +15220,7 @@ class Scheduler:
 
             # Handle finished requests
             if is_finished:
+                request.finished_at = time.monotonic()
                 if is_stop:
                     request.set_finished(RequestStatus.FINISHED_STOPPED)
                 elif is_length:
@@ -15386,6 +15388,7 @@ class Scheduler:
                 logger.log(
                     5, "Request %s generated text:\n%s", request_id, output.output_text
                 )
+                emit_scheduler_spans(request, self.config.model_name)
 
             outputs.extend(
                 self._buffer_stop_sequence_output(
