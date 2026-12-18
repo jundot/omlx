@@ -29,7 +29,7 @@ from transformers.utils.chat_template_utils import render_jinja_template
 from . import gguf
 from .model_settings import QWEN4_EXP_MODEL_TYPES
 from .patches.inkling2 import INKLING2_MODEL_TYPES
-from .patches.mistral_large5.config import release_config as mistral_release_config
+from .patches.mistral_large5 import config as mistral_large5
 
 logger = logging.getLogger(__name__)
 
@@ -730,9 +730,14 @@ def _architecture_indicates_causal_lm(architectures: list[str]) -> bool:
 def read_model_config(path: Path) -> dict:
     """Read the runtime configuration of a converted or native checkpoint."""
     config_path = path / "config.json"
-    if config_path.exists():
-        return json.loads(config_path.read_text())
-    return mistral_release_config(path) or {}
+    try:
+        if config_path.exists():
+            config = json.loads(config_path.read_text())
+            return config if isinstance(config, dict) else {}
+        return mistral_large5.runtime_config(path) or {}
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        logger.debug("Invalid model configuration at %s: %s", path, error)
+        return {}
 
 
 def detect_model_type(model_path: Path) -> ModelType:
@@ -760,9 +765,8 @@ def detect_model_type(model_path: Path) -> ModelType:
         Model type: "llm", "vlm", "embedding", "reranker", "audio_stt",
         "audio_tts", "audio_sts", or "decision"
     """
-    try:
-        config = read_model_config(model_path)
-    except (OSError, ValueError, KeyError, TypeError):
+    config = read_model_config(model_path)
+    if not config:
         return "llm"
 
     if decision_kind(model_path, config) is not None:
@@ -1058,13 +1062,8 @@ def _read_model_context_length(model_path: Path) -> int | None:
         Positive integer context length, or ``None`` when no usable
         value was found in any of the above.
     """
-    if (model_path / "config.json").exists() or (model_path / "params.json").exists():
-        try:
-            model_config = read_model_config(model_path)
-        except (OSError, json.JSONDecodeError) as e:
-            logger.debug(f"Failed to read config.json for {model_path}: {e}")
-            model_config = {}
-
+    model_config = read_model_config(model_path)
+    if model_config:
         for key in _CONTEXT_LENGTH_KEYS:
             value = model_config.get(key)
             if isinstance(value, int) and value > 0:
@@ -1297,19 +1296,9 @@ def _register_adapter(adapters: dict[str, str], path: Path, adapter_id: str) -> 
 
 
 def _is_model_dir(path: Path) -> bool:
-    if _is_adapter_dir(path):
-        return False
-    if (path / "config.json").exists():
-        return True
-    if not (path / "tekken.json").is_file():
-        return False
-    try:
-        return mistral_release_config(path) is not None and any(
-            shard.is_file() for shard in path.glob("consolidated*.safetensors")
-        )
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        logger.debug("Invalid Mistral release %s: %s", path, error)
-        return False
+    return not _is_adapter_dir(path) and (
+        (path / "config.json").exists() or bool(read_model_config(path))
+    )
 
 
 _SHARD_FILE_RE = re.compile(r"-(\d+)-of-(\d+)\.safetensors$")
@@ -1850,18 +1839,9 @@ def _register_model(
 
         # Read raw config model_type for sub-type detection (e.g., OCR models)
         # and flag speculative-decoding drafters (dFlash/Assistant/MTP).
-        config_model_type = ""
-        is_helper = False
-        # The routing below reads this even when config.json does not parse.
-        _config: dict = {}
-        try:
-            loaded = read_model_config(model_dir)
-            if isinstance(loaded, dict):
-                _config = loaded
-            config_model_type = _config.get("model_type", "")
-            is_helper = is_helper_model_config(_config)
-        except Exception:
-            pass
+        _config = read_model_config(model_dir)
+        config_model_type = _config.get("model_type", "")
+        is_helper = is_helper_model_config(_config)
 
         if model_type == "llm" and config_model_type in QWEN4_EXP_MODEL_TYPES:
             engine_type = "vlm"

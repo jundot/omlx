@@ -20,7 +20,7 @@ from mlx_lm.models.base import create_attention_mask
 from transformers import PreTrainedTokenizerFast
 
 from ... import oq
-from .config import ModelConfig, TextConfig, blocks_of_sublayers
+from .config import ModelConfig, TextConfig, blocks_of_sublayers, release_shards
 from .language import LanguageModel
 from .processing import tekken_tokenizer, write_processor_configs, write_tokenizer_files
 
@@ -290,7 +290,7 @@ def _release_plan(shards, config, *, text_only):
 
 def load_release_weights(model, source, config, *, load_mtp, load_vision):
     """Load the release tensors in their original precision."""
-    shards = sorted(source.glob("consolidated*.safetensors"))
+    shards = release_shards(source)
     plan = _release_plan(shards, config, text_only=not load_vision)
     use_mtp = load_mtp and any(key.startswith(_DRAFT_PREFIX) for key in plan)
     if use_mtp:

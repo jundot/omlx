@@ -244,11 +244,7 @@ OCR_MODEL_GENERATION_DEFAULTS: Dict[str, Dict[str, Any]] = {
 
 def _read_config_model_type(model_path: str | Path) -> str | None:
     # Use discovery's reader because native Mistral releases ship params.json.
-    try:
-        data = read_model_config(Path(model_path))
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    model_type = data.get("model_type")
+    model_type = read_model_config(Path(model_path)).get("model_type")
     return model_type if isinstance(model_type, str) else None
 
 

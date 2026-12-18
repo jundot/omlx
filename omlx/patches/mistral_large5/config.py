@@ -412,3 +412,15 @@ def release_config(path: Path) -> dict | None:
     if "hybrid_layer_pattern" not in params:
         return None
     return ModelConfig.from_mistral_params(params).to_dict()
+
+
+def release_shards(path: Path) -> list[Path]:
+    """Return only the native checkpoint shards, excluding auxiliary tensors."""
+    return sorted(f for f in path.glob("consolidated*.safetensors") if f.is_file())
+
+
+def runtime_config(path: Path) -> dict | None:
+    """Recognize native releases with both tokenizer and weights available."""
+    if not (path / "tekken.json").is_file() or not release_shards(path):
+        return None
+    return release_config(path)
