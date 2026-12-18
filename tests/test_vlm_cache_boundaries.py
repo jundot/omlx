@@ -140,7 +140,8 @@ def test_deepseek_v41_spans_avoid_prefix_processor_calls():
     assert calls == 1
     assert result[4] == 4
     assert result[5] == [
-        (4, compute_image_hash(images[:2])),
+        (4, compute_image_hash(images[:1])),
+        (8, compute_image_hash(images[:2])),
         (16, compute_image_hash(images)),
     ]
 
@@ -154,7 +155,8 @@ def test_adjacent_images_and_multiple_images_per_turn():
         grid=[[1, 4, 4], [1, 4, 8], [1, 4, 4]],
     )
     assert result[5] == [
-        (4, compute_image_hash(images[:2])),
+        (4, compute_image_hash(images[:1])),
+        (8, compute_image_hash(images[:2])),
         (20, compute_image_hash(images)),
     ]
     assert calls == 1
