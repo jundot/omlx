@@ -587,6 +587,28 @@ class VLMModelAdapter(nn.Module):
             0,
         )
 
+    def prefill_pause_ok(self, tokens: list[int], position: int) -> bool:
+        """Whether a media prefill may pause before ``tokens[position]``.
+
+        Gemma 4 checkpoints with two-way image attention need each image in one
+        forward, so a pause must not fall between two of its image tokens.
+        """
+        config = getattr(self._vlm_model, "config", None)
+        text_config = getattr(config, "text_config", None)
+        if getattr(text_config, "use_bidirectional_attention", None) != "vision":
+            return True
+        media_ids = {
+            token_id
+            for token_id in (
+                getattr(config, "image_token_id", None),
+                getattr(config, "video_token_id", None),
+            )
+            if isinstance(token_id, int)
+        }
+        if not media_ids or not 0 < position < len(tokens):
+            return True
+        return not (tokens[position - 1] in media_ids and tokens[position] in media_ids)
+
     def prefetch_ple(self, next_ids: mx.array, current_ids: mx.array) -> None:
         """Forward the prompt loop's next-chunk notice to a language model that gathers ahead."""
         hook = getattr(self._language_model, "prefetch_ple", None)

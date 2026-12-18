@@ -625,6 +625,10 @@ class _PrefillEvictionNeeded(Exception):
         self.request = request
 
 
+class _PrefillYieldNeeded(Exception):
+    """Raised inside scheduler.step() to pause a media prefill for decode fairness."""
+
+
 def _prefill_memory_error_output(
     request_id: str,
     message: str,
@@ -5231,8 +5235,7 @@ class Scheduler:
 
             # Reclaim Metal intermediates between prefill chunks.
             Scheduler._clear_cache(self)
-            if vlm_embeds is None:
-                self._accrue_decode_debt(time.perf_counter() - _trace_chunk_start)
+            self._accrue_decode_debt(time.perf_counter() - _trace_chunk_start)
             if getattr(request, "benchmark_trace", False):
                 _trace_total_ms = (
                     time.perf_counter() - _trace_chunk_start
@@ -5266,6 +5269,29 @@ class Scheduler:
                     _trace_total_ms,
                     max(0.0, _trace_total_ms - _trace_model_ms),
                 )
+
+            # Media prompts never take the resumable path, so this loop is
+            # their only place to yield. Pause between chunks while decodes
+            # are owed time; the retry resumes from the saved prefix (#6307).
+            if vlm_embeds is not None and Scheduler._media_prefill_should_yield(
+                self,
+                request,
+                remaining=input_arr.shape[1],
+                position=base_size + processed_tokens,
+                processed=processed_tokens,
+                minimum_prefix=minimum_prefix,
+                tail_at=tail_at,
+            ):
+                if existing_cache is None:
+                    request.prompt_cache = prompt_cache
+                request.cached_tokens += processed_tokens
+                request.prefill_resumed_tokens += processed_tokens
+                request.remaining_tokens = tokens[processed_tokens:]
+                request._prefill_resumed = True
+                if _saved_rope_deltas is not None:
+                    self.model._language_model._rope_deltas = _saved_rope_deltas
+                request._prefill_saved_rope_deltas = None
+                raise _PrefillYieldNeeded
 
         # Emit final boundary snapshot if prompt lands exactly on boundary,
         # otherwise capture the tail state the prefill just produced.
@@ -14848,6 +14874,13 @@ class Scheduler:
                     get_prefill_tracker().remove(request.request_id)
                     self._pause_for_prefill_eviction(request, e.request)
                     break
+                except _PrefillYieldNeeded:
+                    # Paused so running decodes can repay its chunks (#6307).
+                    self.uid_to_request_id.pop(temp_uid, None)
+                    self.request_id_to_uid.pop(request.request_id, None)
+                    get_prefill_tracker().remove(request.request_id)
+                    self._pause_for_decode_yield(request)
+                    break
                 except PrefillMemoryExceededError as e:
                     logger.error(
                         "Prefill capacity rejected for %s: %s",
@@ -16689,6 +16722,45 @@ class Scheduler:
         request._extracted_cache = None
         request._model_cache_config = None
         request.specprefill_indices = None
+
+    def _media_prefill_should_yield(
+        self,
+        request: "Request",
+        *,
+        remaining: int,
+        position: int,
+        processed: int,
+        minimum_prefix: int,
+        tail_at: int | None,
+    ) -> bool:
+        """Whether a media prefill pauses after this chunk for decode fairness."""
+        if remaining <= 0 or processed <= 0 or processed < minimum_prefix:
+            return False
+        # Only the generation-prompt tail is left: finish it in this step.
+        tail = tail_at if tail_at is not None else request.generation_prompt_start
+        if tail and position >= tail:
+            return False
+        if self._prefill_gate_open():
+            return False
+        pause_ok = getattr(self.model, "prefill_pause_ok", None)
+        if not callable(pause_ok):
+            return True
+        return pause_ok(request.prompt_token_ids, position) is not False
+
+    def _pause_for_decode_yield(self, request: "Request") -> None:
+        """Requeue a media prefill paused so running decodes can catch up.
+
+        prompt_cache, cached_tokens and remaining_tokens carry its progress,
+        so the retry resumes where it stopped once the fairness gate reopens.
+        """
+        request.status = RequestStatus.WAITING
+        request.batch_uid = None
+        self.waiting.appendleft(request)
+        logger.debug(
+            "Paused media prefill %s for decode fairness (%d tokens done)",
+            request.request_id,
+            request.prefill_resumed_tokens,
+        )
 
     def _pause_for_prefill_eviction(
         self,
