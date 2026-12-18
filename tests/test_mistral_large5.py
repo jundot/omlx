@@ -765,3 +765,90 @@ def test_vlm_prompt_formatting_preserves_text_prefix_for_image_turns() -> None:
         add_generation_prompt=False,
     )
     assert p_prefix == p_text
+
+
+def test_gdp_return_all_states_and_snapshot_rollback_parity() -> None:
+    from omlx.patches.mistral_large5.gdp import gdp_recurrence, gdp_recurrence_ref
+
+    for use_mask in (False, True):
+        batch, seq_len, n_heads, h_steps, dk, dv = 2, 4, 4, 3, 64, 32
+        q = mx.random.normal((batch, seq_len, n_heads, dk)).astype(mx.bfloat16)
+        k = mx.random.normal((batch, seq_len, n_heads, h_steps, dk)).astype(mx.bfloat16)
+        v = mx.random.normal((batch, seq_len, n_heads, h_steps, dv)).astype(mx.bfloat16)
+        g = mx.sigmoid(mx.random.normal((batch, seq_len, n_heads))).astype(mx.float32)
+        beta = mx.sigmoid(mx.random.normal((batch, seq_len, n_heads, h_steps))).astype(
+            mx.float32
+        )
+        s0 = mx.random.normal((batch, n_heads, dv, dk)).astype(mx.float32) * 0.1
+        mask = (
+            mx.array([[True, True, False, True], [False, True, True, True]])
+            if use_mask
+            else None
+        )
+
+        y_ref, sh_ref = gdp_recurrence_ref(
+            q, k, v, g, beta, state=s0, mask=mask, return_all_states=True
+        )
+        y_gpu, sh_gpu = gdp_recurrence(
+            q, k, v, g, beta, state=s0, mask=mask, return_all_states=True
+        )
+        mx.eval(y_ref, sh_ref, y_gpu, sh_gpu)
+        assert sh_gpu.shape == (batch, seq_len, n_heads, dv, dk)
+        assert mx.max(mx.abs(y_ref.astype(mx.float32) - y_gpu.astype(mx.float32))).item() < 5e-3
+        assert mx.max(mx.abs(sh_ref - sh_gpu)).item() < 5e-4
+
+
+def test_indexer_scores_h4_d128_matches_reference() -> None:
+    from omlx.patches.mistral_large5.kernels import indexer_scores_h4_d128
+
+    if mx.default_device() != mx.gpu:
+        return
+    batch, lc, kv_len = 1, 3, 256
+    q = mx.random.normal((batch, lc, 4, 128)).astype(mx.bfloat16)
+    k = mx.random.normal((batch, 1, kv_len, 128)).astype(mx.bfloat16)
+    w = mx.random.normal((batch, lc, 4)).astype(mx.float32)
+    q_offset = kv_len - lc
+
+    out = indexer_scores_h4_d128(
+        q, k, w, q_offset, out_dtype=mx.float32, sentinel=-float("inf")
+    )
+    dots = mx.matmul(q.transpose(0, 2, 1, 3).astype(mx.float32), k.astype(mx.float32).swapaxes(-1, -2))
+    ref = mx.sum(mx.maximum(dots, 0.0) * w.transpose(0, 2, 1)[..., None], axis=1)
+    q_pos = mx.arange(q_offset, q_offset + lc, dtype=mx.int32)[None, :, None]
+    k_pos = mx.arange(kv_len, dtype=mx.int32)[None, None, :]
+    valid = k_pos <= q_pos
+    mx.eval(out, ref, valid)
+    assert mx.max(mx.where(valid, mx.abs(out - ref), 0.0)).item() < 1e-3
+    assert mx.all(mx.where(valid, True, mx.isneginf(out))).item()
+
+
+def test_wide_residual_1pass_kernels_match_reference() -> None:
+    from omlx.patches.mistral_large5.kernels import (
+        wide_read2_rms_norm,
+        wide_read_rms_norm,
+        wide_write,
+    )
+
+    streams = mx.random.normal((1, 4, 3, 512)).astype(mx.bfloat16)
+    rl1 = mx.random.normal((3,)).astype(mx.float32)
+    rl2 = mx.random.normal((3,)).astype(mx.float32)
+    w1 = mx.random.normal((512,)).astype(mx.bfloat16)
+    w2 = mx.random.normal((512,)).astype(mx.bfloat16)
+    upd = mx.random.normal((1, 4, 512)).astype(mx.bfloat16)
+    wl = mx.random.normal((3,)).astype(mx.float32)
+    retl = mx.random.normal((3,)).astype(mx.float32)
+
+    o1 = wide_read_rms_norm(streams, rl1, w1, 1e-6)
+    o2 = wide_read_rms_norm(streams, rl2, w2, 1e-6)
+    o1_dual, o2_dual = wide_read2_rms_norm(streams, rl1, w1, rl2, w2, 1e-6)
+    ow = wide_write(streams, upd, wl, retl, 0.5)
+    ww = 2.0 * mx.sigmoid(wl)
+    ret = 1.0 - 0.5 * mx.sigmoid(-retl)
+    rw = (
+        streams.astype(mx.float32) * ret[None, None, :, None]
+        + upd.astype(mx.float32)[:, :, None, :] * ww[None, None, :, None]
+    ).astype(mx.bfloat16)
+    mx.eval(o1, o2, o1_dual, o2_dual, ow, rw)
+    assert mx.max(mx.abs(o1.astype(mx.float32) - o1_dual.astype(mx.float32))).item() == 0.0
+    assert mx.max(mx.abs(o2.astype(mx.float32) - o2_dual.astype(mx.float32))).item() == 0.0
+    assert mx.max(mx.abs(ow.astype(mx.float32) - rw.astype(mx.float32))).item() < 1e-2

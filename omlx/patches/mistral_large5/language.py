@@ -264,8 +264,8 @@ class LanguageModel(nn.Module):
             return []
         return self.mtp.make_cache()
 
-    def _project_logits(self, h: mx.array) -> mx.array:
-        if self.unemb_logits_in_fp32:
+    def _project_logits(self, h: mx.array, *, force_fp32: bool = True) -> mx.array:
+        if force_fp32 and self.unemb_logits_in_fp32:
             h = h.astype(mx.float32)
         if self.lm_head is not None:
             return self.lm_head(h)
@@ -289,7 +289,7 @@ class LanguageModel(nn.Module):
             if logits_keep and out_h.shape[1] > logits_keep
             else out_h
         )
-        logits = self._project_logits(logits_src)
+        logits = self._project_logits(logits_src, force_fp32=False)
         return (logits, out_h) if return_hidden else logits
 
     def rollback_speculative_cache(
@@ -319,30 +319,37 @@ class LanguageModel(nn.Module):
                 continue
             if _is_recurrent_cache(cache):
                 assert gdn_states is not None
-                (
-                    q,
-                    k,
-                    v,
-                    g,
-                    beta,
-                    init_state,
-                    conv_input,
-                    kernel_size,
-                    mask,
-                ) = gdn_states[gdn_idx]
+                entry = gdn_states[gdn_idx]
                 gdn_idx += 1
-                _, state_n = gdp_recurrence(
-                    q[:, :n_keep],
-                    k[:, :n_keep],
-                    v[:, :n_keep],
-                    g[:, :n_keep],
-                    beta[:, :n_keep],
-                    state=init_state,
-                    mask=mask[:, :n_keep] if mask is not None else None,
-                )
-                cache[0] = conv_input[:, n_keep : n_keep + kernel_size - 1]
-                cache[1] = state_n
-                cache.advance(-trim)
+                if entry and entry[0] == "snapshot":
+                    _, state_hist, conv_input, kernel_size = entry
+                    cache[0] = conv_input[:, n_keep : n_keep + kernel_size - 1]
+                    cache[1] = state_hist[:, n_keep - 1]
+                    cache.advance(-trim)
+                else:
+                    (
+                        q,
+                        k,
+                        v,
+                        g,
+                        beta,
+                        init_state,
+                        conv_input,
+                        kernel_size,
+                        mask,
+                    ) = entry
+                    _, state_n = gdp_recurrence(
+                        q[:, :n_keep],
+                        k[:, :n_keep],
+                        v[:, :n_keep],
+                        g[:, :n_keep],
+                        beta[:, :n_keep],
+                        state=init_state,
+                        mask=mask[:, :n_keep] if mask is not None else None,
+                    )
+                    cache[0] = conv_input[:, n_keep : n_keep + kernel_size - 1]
+                    cache[1] = state_n
+                    cache.advance(-trim)
             else:
                 cache.trim(trim)
         return accepted

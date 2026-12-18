@@ -10,6 +10,7 @@ from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.sparse_index import fast as index_fast
 from ..glm_moe_dsa.indexer_nax import indexer_scores_nax, max_rows_per_call
 from .config import TextConfig
+from .kernels import indexer_scores_h4_d128
 
 _NATIVE_TOPK_SIZES = (512, 2048)
 _NAX_INDEXER_MIN_ROWS = 8
@@ -84,6 +85,27 @@ class MistralLarge5Indexer(nn.Module):
             )
             if out is not None:
                 return out[None, :, :]
+
+        if (
+            mx.default_device() == mx.gpu
+            and mask_chunk is None
+            and head_dim == 128
+            and q_chunk.shape[2] == 4
+            and q_chunk.dtype == k.dtype
+            and q_chunk.dtype in (mx.bfloat16, mx.float16)
+        ):
+            use_native_topk = (
+                index_fast.is_native_available()
+                and self.index_topk in _NATIVE_TOPK_SIZES
+            )
+            return indexer_scores_h4_d128(
+                q_chunk,
+                k,
+                w_chunk,
+                q_offset,
+                out_dtype=q_chunk.dtype if use_native_topk else mx.float32,
+                sentinel=-1e30 if use_native_topk else -float("inf"),
+            )
 
         q_h = q_chunk.transpose(0, 2, 1, 3)
         dots = mx.matmul(q_h, k.swapaxes(-1, -2)).astype(mx.float32)
@@ -237,12 +259,13 @@ class MistralSparseMQAAttention(nn.Module):
         outs: list[mx.array] = []
         k_flat = keys.squeeze(1)
         v_flat = values.squeeze(1)
-        neg_inf = mx.array(-float("inf"), dtype=mx.float32)
+        topk = topk_idx.shape[-1]
         b_idx = (
             mx.arange(batch, dtype=mx.int32)[:, None, None] if batch > 1 else None
         )
         for start in range(0, q_len, _SPARSE_MQA_MICRO_CHUNK):
             end = min(start + _SPARSE_MQA_MICRO_CHUNK, q_len)
+            chunk_len = end - start
             q_c = queries[:, :, start:end, :].transpose(0, 2, 1, 3)
             idx_c = topk_idx[:, start:end, :]
             val_c = valid[:, start:end, :]
@@ -253,12 +276,17 @@ class MistralSparseMQAAttention(nn.Module):
                 k_sel = k_flat[b_idx, idx_c]
                 v_sel = v_flat[b_idx, idx_c]
 
-            scores = (
-                mx.matmul(q_c, k_sel.swapaxes(-1, -2)).astype(mx.float32) * self.scale
+            eff_b = batch * chunk_len
+            out_c = mx.fast.scaled_dot_product_attention(
+                q_c.reshape(eff_b, self.num_heads, 1, self.head_dim),
+                k_sel.reshape(eff_b, 1, topk, self.head_dim),
+                v_sel.reshape(eff_b, 1, topk, self.v_head_dim),
+                scale=self.scale,
+                mask=val_c.reshape(eff_b, 1, 1, topk),
             )
-            scores = mx.where(val_c[:, :, None, :], scores, neg_inf)
-            probs = mx.softmax(scores, axis=-1).astype(v_sel.dtype)
-            out_c = mx.matmul(probs, v_sel).transpose(0, 2, 1, 3)
+            out_c = out_c.reshape(
+                batch, chunk_len, self.num_heads, self.v_head_dim
+            ).transpose(0, 2, 1, 3)
             outs.append(out_c)
         return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
 

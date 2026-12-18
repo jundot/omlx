@@ -121,8 +121,26 @@ __MASK_CHECK__
         if (rlane == 0) {
             y[bth * DV + v_row] = T_IO(acc);
         }
+__STEP_STORE__
     }
 
+__FINAL_STORE__
+"""
+
+_GDP_STEP_STORE = """
+        {
+            const uint step_row_off = (bth * DV + v_row) * DK;
+            for (uint c = 0; c < K_CHUNKS; ++c) {
+                const uint sbase = step_row_off + c * 32 + rlane * 4;
+                state_out[sbase + 0] = s[c * 4 + 0];
+                state_out[sbase + 1] = s[c * 4 + 1];
+                state_out[sbase + 2] = s[c * 4 + 2];
+                state_out[sbase + 3] = s[c * 4 + 3];
+            }
+        }
+"""
+
+_GDP_FINAL_STORE = """
     // Store final state slice back to global memory.
     for (uint c = 0; c < K_CHUNKS; ++c) {
         const uint base = state_row_off + c * 32 + rlane * 4;
@@ -138,25 +156,38 @@ _GDP_MASK_CHECK = """
             if (rlane == 0) {
                 y[bth * DV + v_row] = T_IO(0.0f);
             }
+__MASK_STEP_STORE__
             continue;
         }
 """
 
-_GDP_KERNEL_CACHE: dict[tuple[bool, int], Any] = {}
+_GDP_KERNEL_CACHE: dict[tuple[bool, int, bool], Any] = {}
 
 
-def _get_gdp_kernel(has_mask: bool, k_chunks: int) -> Any:
-    key = (has_mask, k_chunks)
+def _get_gdp_kernel(
+    has_mask: bool, k_chunks: int, return_all_states: bool = False
+) -> Any:
+    key = (has_mask, k_chunks, return_all_states)
     kernel = _GDP_KERNEL_CACHE.get(key)
     if kernel is None:
         inputs = ["q", "k", "v", "g", "beta", "state_in"]
         if has_mask:
             inputs.append("mask")
-        source = _GDP_METAL_SOURCE.replace(
-            "__MASK_CHECK__", _GDP_MASK_CHECK if has_mask else ""
+        mask_code = (
+            _GDP_MASK_CHECK.replace(
+                "__MASK_STEP_STORE__",
+                _GDP_STEP_STORE if return_all_states else "",
+            )
+            if has_mask
+            else ""
+        )
+        source = (
+            _GDP_METAL_SOURCE.replace("__MASK_CHECK__", mask_code)
+            .replace("__STEP_STORE__", _GDP_STEP_STORE if return_all_states else "")
+            .replace("__FINAL_STORE__", "" if return_all_states else _GDP_FINAL_STORE)
         )
         kernel = mx.fast.metal_kernel(
-            name=f"ml5_gdp_recur8_m{int(has_mask)}_c{k_chunks}",
+            name=f"ml5_gdp_recur8_m{int(has_mask)}_c{k_chunks}_a{int(return_all_states)}",
             input_names=inputs,
             output_names=["y", "state_out"],
             source=source,
@@ -173,6 +204,7 @@ def gdp_recurrence_ref(
     beta: mx.array,
     state: mx.array | None = None,
     mask: mx.array | None = None,
+    return_all_states: bool = False,
 ) -> tuple[mx.array, mx.array]:
     """Pure-MLX reference implementation of Gated DeltaProduct recurrence."""
     batch, seq_len, n_heads, head_k = q.shape
@@ -196,6 +228,7 @@ def gdp_recurrence_ref(
     k_f = k_f * mx.rsqrt(mx.sum(k_f * k_f, axis=-1, keepdims=True) + 1e-6)
 
     outs = []
+    state_hist = [] if return_all_states else None
     for t in range(seq_len):
         s_prev = s
         s = s * g_f[:, t, :, None, None]
@@ -213,8 +246,11 @@ def gdp_recurrence_ref(
             s = mx.where(mt[:, :, :, None], s, s_prev)
             yt = mx.where(mt, yt, mx.zeros_like(yt))
         outs.append(yt)
+        if state_hist is not None:
+            state_hist.append(s)
 
-    return mx.stack(outs, axis=1).astype(io_dtype), s
+    final_state = mx.stack(state_hist, axis=1) if state_hist is not None else s
+    return mx.stack(outs, axis=1).astype(io_dtype), final_state
 
 
 def gdp_recurrence(
@@ -225,13 +261,16 @@ def gdp_recurrence(
     beta: mx.array,
     state: mx.array | None = None,
     mask: mx.array | None = None,
+    return_all_states: bool = False,
 ) -> tuple[mx.array, mx.array]:
     """Run Gated DeltaProduct recurrence using 8-lane-per-row register-resident Metal kernel."""
     batch, seq_len, n_heads, head_k = q.shape
     h_steps = k.shape[3]
     head_v = v.shape[-1]
     if head_k % 32 != 0 or head_v % 4 != 0 or mx.default_device() != mx.gpu:
-        return gdp_recurrence_ref(q, k, v, g, beta, state=state, mask=mask)
+        return gdp_recurrence_ref(
+            q, k, v, g, beta, state=state, mask=mask, return_all_states=return_all_states
+        )
 
     io_dtype = q.dtype
     if state is None:
@@ -242,7 +281,7 @@ def gdp_recurrence(
     k_chunks = head_k // 32
     k_per_lane = head_k // 8
     has_mask = mask is not None
-    kernel = _get_gdp_kernel(has_mask, k_chunks)
+    kernel = _get_gdp_kernel(has_mask, k_chunks, return_all_states=return_all_states)
 
     inputs = [
         mx.contiguous(q),
@@ -267,7 +306,12 @@ def gdp_recurrence(
         ],
         grid=(32, head_v // 4, batch * n_heads),
         threadgroup=(32, 1, 1),
-        output_shapes=[(batch, seq_len, n_heads, head_v), (batch, n_heads, head_v, head_k)],
+        output_shapes=[
+            (batch, seq_len, n_heads, head_v),
+            (batch, seq_len, n_heads, head_v, head_k)
+            if return_all_states
+            else (batch, n_heads, head_v, head_k),
+        ],
         output_dtypes=[io_dtype, mx.float32],
     )
     return y, state_out
@@ -396,11 +440,26 @@ class MistralGDPAttention(nn.Module):
         beta = mx.sigmoid(beta_logits.astype(mx.float32))
 
         state = cache[1] if cache is not None else None
-        if gdn_sink is not None:
-            gdn_sink.append(
-                (q, k, v, g, beta, state, conv_input, self.conv_kernel_size, mask)
-            )
-        out, new_state = gdp_recurrence(q, k, v, g, beta, state=state, mask=mask)
+        capture_snapshot = gdn_sink is not None and 1 < seq_len <= 8
+        out, state_out = gdp_recurrence(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state=state,
+            mask=mask,
+            return_all_states=capture_snapshot,
+        )
+        if capture_snapshot:
+            new_state = state_out[:, -1]
+            gdn_sink.append(("snapshot", state_out, conv_input, self.conv_kernel_size))
+        else:
+            new_state = state_out
+            if gdn_sink is not None:
+                gdn_sink.append(
+                    (q, k, v, g, beta, state, conv_input, self.conv_kernel_size, mask)
+                )
         if cache is not None:
             cache[1] = new_state
             cache.advance(seq_len)
