@@ -4,10 +4,17 @@
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx_lm.models.switch_layers import SwitchLinear, _gather_sort, _scatter_unsort
+from mlx_lm.models.switch_layers import (
+    QuantizedSwitchLinear,
+    SwitchLinear,
+    _gather_sort,
+    _scatter_unsort,
+)
 
+from ...custom_kernels.nax import is_nax_available
+from ...custom_kernels.quant_matmul import fast as quant_fast
 from .config import TextConfig
-from .kernels import clamped_relu2_fast, wide_read_rms_norm, wide_write
+from .kernels import clamped_relu2_fast, mxfp4_relu2, wide_read_rms_norm, wide_write
 
 
 def clamped_relu2(x: mx.array, clamp_scale: float) -> mx.array:
@@ -45,18 +52,57 @@ class SwitchClampedReLU2MLP(nn.Module):
         self.w1 = SwitchLinear(input_dims, hidden_dims, num_experts, bias=False)
         self.w2 = SwitchLinear(hidden_dims, input_dims, num_experts, bias=False)
 
-    def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
+    def __call__(
+        self,
+        x: mx.array,
+        indices: mx.array,
+        scores: mx.array | None = None,
+        weighted_sum: bool = False,
+    ) -> mx.array:
         x = mx.expand_dims(x, (-2, -3))
         do_sort = indices.size >= 64
         idx = indices
         inv_order = None
         if do_sort:
             x, idx, inv_order = _gather_sort(x, indices)
-        h = clamped_relu2(self.w1(x, idx, sorted_indices=do_sort), self.clamp_scale)
+        w = self.w1
+        if (
+            not do_sort
+            and not self.training
+            and x.ndim == 5
+            and x.shape[0] == 1
+            and 1 <= x.shape[1] <= 6
+            and x.shape[2:] == (1, 1, 768)
+            and x.dtype == mx.bfloat16
+            and indices.shape == (*x.shape[:2], 10)
+            and type(w) is QuantizedSwitchLinear
+            and w.mode == "mxfp4"
+            and w.bits == 4
+            and w.group_size == 32
+            and w.weight.shape[1:] == (4096, 96)
+            and w.scales.shape == (w.weight.shape[0], 4096, 24)
+            and w.scales.dtype == mx.uint8
+            and w.weight.dtype == mx.uint32
+            and "bias" not in w
+            and mx.default_device() == mx.gpu
+            and is_nax_available()
+        ):
+            h = mxfp4_relu2(x, w.weight, w.scales, indices, self.clamp_scale)
+        else:
+            h = clamped_relu2(w(x, idx, sorted_indices=do_sort), self.clamp_scale)
         y = self.w2(h, idx, sorted_indices=do_sort)
         if do_sort:
+            if (
+                weighted_sum
+                and y.dtype in (mx.bfloat16, mx.float16)
+                and indices.shape[-1] in quant_fast.moe_weighted_sum_top_ks()
+            ):
+                return quant_fast.moe_weighted_sum(y, inv_order, scores)
             y = _scatter_unsort(y, inv_order, indices.shape)
-        return y.squeeze(-2)
+        y = y.squeeze(-2)
+        if weighted_sum:
+            return mx.sum(y * scores[..., None].astype(y.dtype), axis=-2)
+        return y
 
 
 class WideResidualReadout(nn.Module):
@@ -173,9 +219,8 @@ class MistralLatentMoE(nn.Module):
     def __call__(self, ffn_input: mx.array, shortcut_input: mx.array) -> mx.array:
         inds, weights = self._route(shortcut_input)
         routed_in = self.routed_expert_down_proj(shortcut_input)
-        expert_outs = self.switch_mlp(routed_in, inds)
-        routed_out = mx.sum(
-            expert_outs * weights[..., None].astype(expert_outs.dtype), axis=-2
+        routed_out = self.switch_mlp(
+            routed_in, inds, scores=weights, weighted_sum=True
         )
         routed_out = self.routed_expert_up_proj(self.routed_expert_norm(routed_out))
         shared_out = self.shared_experts(ffn_input)

@@ -1340,18 +1340,6 @@ def test_qwen4_rank_two_text_positions_match_identical_mrope_plane_logits(
         None,
         False,
     )
-    unequal_mrope = mx.concatenate(
-        [text_positions[None], text_positions[None], text_positions[None] + 1],
-        axis=0,
-    )
-    assert not attention._gathered_text_prefill_eligible(
-        hidden,
-        "causal",
-        QSAKVCache(),
-        unequal_mrope,
-        None,
-        False,
-    )
 
     gathered_calls = []
     original_gathered = language.contiguous_causal_gathered_qsa

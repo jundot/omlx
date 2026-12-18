@@ -4,6 +4,7 @@
 import fcntl
 import json
 import logging
+import re
 import struct
 from contextlib import ExitStack, closing
 from dataclasses import replace
@@ -190,6 +191,14 @@ def load(
             raise ValueError("Expected a DeepSeek V4.1 checkpoint")
         format_spec = {"engram_tables": source_engram_tables(mapping, raw)}
     config = ModelConfig.from_dict(raw)
+    name = path.parent.parent.name if path.parent.name == "snapshots" else path.name
+    if (
+        re.search(r"(?<!\d)1214(?!\d)", name)
+        and config.n_layers == 40
+        and config.n_routed_experts == 384
+    ):
+        config.bos_sink_guard = True
+        logger.info("DeepSeek V4.1 1214 BOS-sink expert guard enabled")
     whole_config = None
     if stage is not None or tensor is not None:
         if source_checkpoint:

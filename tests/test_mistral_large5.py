@@ -15,6 +15,7 @@ from mlx_lm.generate import BatchGenerator
 from omlx import oq
 from omlx.adapter.output_parser import detect_output_parser
 from omlx.api.utils import chat_template_preserves_mid_system
+from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.mistral_large5 import loading as mistral5_loading
@@ -35,14 +36,20 @@ from omlx.patches.mistral_large5.kernels import (
     wide_write,
 )
 from omlx.patches.mistral_large5.model import Model
-from omlx.patches.mistral_large5.moe import clamped_relu2
+from omlx.patches.mistral_large5.moe import SwitchClampedReLU2MLP, clamped_relu2
 from omlx.patches.mistral_large5.processing import CHAT_TEMPLATE
 from omlx.patches.mistral_large5.vision import MistralLarge5PatchMerger
+from omlx.patches.qwen35_verify_qmm import _is_armed, set_verify_qmm_armed
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
 
 NEMOCHONK_PATTERN = (
     "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+)
+
+needs_nax = pytest.mark.skipif(
+    not is_nax_available() or mx.default_device() != mx.gpu,
+    reason="requires a NAX GPU",
 )
 
 
@@ -188,6 +195,7 @@ def test_fused_kernels_match_pure_mlx_path() -> None:
         (rms_norm_gated_64, (x, gate, mx.concatenate([w1, w2]), 1e-5)),
         (clamped_relu2_fast, (x * 4.0, 16.0)),
         (gdp_recurrence, (q, k, v, g, beta, state, mask)),
+        (gdp_recurrence, (q, k, v, g, beta, state, mask, True)),
     ]
     for fn, args in cases:
         got = fn(*args)
@@ -203,16 +211,18 @@ def test_fused_kernels_match_pure_mlx_path() -> None:
     indexer = mistral5_sparse_mqa.MistralLarge5Indexer(
         hidden_size=128, n_heads=4, head_dim=128, topk=512
     )
-    q_idx = mx.random.normal((1, 64, 4, 128)).astype(mx.bfloat16)
     k_idx = mx.random.normal((1, 1, 600, 128)).astype(mx.bfloat16)
-    w_idx = mx.random.normal((1, 64, 4))
-    got = indexer._score_chunk(q_idx, k_idx, w_idx, 536, None).astype(mx.float32)
-    with mx.stream(mx.cpu):
-        ref = indexer._score_chunk(q_idx, k_idx, w_idx, 536, None)
-    visible = ref > -1e29
-    assert mx.array_equal(got > -1e29, visible).item()
-    scale = mx.max(mx.abs(mx.where(visible, ref, 0))).item()
-    assert mx.max(mx.abs(mx.where(visible, got - ref, 0))).item() <= 2e-2 * scale
+    for rows in (64, 4):
+        q_idx = mx.random.normal((1, rows, 4, 128)).astype(mx.bfloat16)
+        w_idx = mx.random.normal((1, rows, 4))
+        got = indexer._score_chunk(q_idx, k_idx, w_idx, 600 - rows, None)
+        with mx.stream(mx.cpu):
+            ref = indexer._score_chunk(q_idx, k_idx, w_idx, 600 - rows, None)
+        visible = ref > -1e29
+        assert mx.array_equal(got.astype(mx.float32) > -1e29, visible).item()
+        scale = mx.max(mx.abs(mx.where(visible, ref, 0))).item()
+        err = mx.where(visible, got.astype(mx.float32) - ref, 0)
+        assert mx.max(mx.abs(err)).item() <= 2e-2 * scale
 
     scores = mx.stack([mx.random.permutation(1000) for _ in range(2)])[None]
     picked = mistral5_sparse_mqa._select_topk(scores.astype(mx.float16), 512)
@@ -248,6 +258,70 @@ def test_logits_are_projected_in_float32() -> None:
     )
     expected = h.astype(mx.float32) @ w.T
     assert mx.max(mx.abs(lm._project_logits(h) - expected)).item() < 1e-4
+
+
+@needs_nax
+def test_decode_logits_match_fp32_quantized_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lm = Model(_tiny_config()).language_model
+    head = nn.Linear(3072, 4096, bias=False)
+    head.set_dtype(mx.bfloat16)
+    lm.lm_head = nn.QuantizedLinear.from_linear(head, group_size=64, bits=8)
+    lm.eval()
+    h = mx.random.normal((1, 5, 3072), key=mx.random.key(17)).astype(mx.bfloat16)
+    expected = [lm.lm_head(h[:, :n].astype(mx.float32)) for n in range(1, 6)]
+    mx.eval(expected)
+
+    fallback_rows = []
+    quantized_call = nn.QuantizedLinear.__call__
+
+    def record_head_fallback(layer, x):
+        if layer is lm.lm_head:
+            fallback_rows.append(x.shape[1])
+        return quantized_call(layer, x)
+
+    monkeypatch.setattr(nn.QuantizedLinear, "__call__", record_head_fallback)
+    for n, reference in enumerate(expected, start=1):
+        actual = lm._project_logits(h[:, :n])
+        assert actual.shape == reference.shape
+        assert actual.dtype == mx.float32
+        assert mx.array_equal(actual.view(mx.uint8), reference.view(mx.uint8)).item()
+    assert fallback_rows == [5]
+
+
+@needs_nax
+def test_decode_switch_mlp_matches_stock_expert_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    experts = 12
+    switch = SwitchClampedReLU2MLP(768, 4096, experts, clamp_scale=16.0)
+    switch.set_dtype(mx.bfloat16)
+    nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
+    x = mx.random.normal((1, 7, 768), key=mx.random.key(23)).astype(mx.bfloat16)
+    indices = ((mx.arange(70).reshape(1, 7, 10) * 7 + 9) % experts).astype(mx.uint32)
+    widths = (1, 6, 7)
+    switch.train()
+    expected = [switch(x[:, :n], indices[:, :n]) for n in widths]
+    mx.eval(expected)
+
+    fallback_slots = []
+    w1_type = type(switch.w1)
+    switch_call = w1_type.__call__
+
+    def record_w1_fallback(layer, x, ids, sorted_indices=False):
+        if layer is switch.w1:
+            fallback_slots.append(ids.size)
+        return switch_call(layer, x, ids, sorted_indices=sorted_indices)
+
+    switch.eval()
+    monkeypatch.setattr(w1_type, "__call__", record_w1_fallback)
+    for n, reference in zip(widths, expected):
+        actual = switch(x[:, :n], indices[:, :n])
+        assert actual.shape == reference.shape
+        assert actual.dtype == reference.dtype
+        assert mx.array_equal(actual.view(mx.uint8), reference.view(mx.uint8)).item()
+    assert fallback_slots == [70]
 
 
 @pytest.mark.parametrize("pattern", ["*-*-", "M-M-"])
@@ -604,24 +678,104 @@ def test_mtp_verify_and_gdp_rollback_matches_clean_decode(accepted: int) -> None
     assert mx.max(mx.abs(spec_next - ref_next)).item() < 1e-4
 
 
-def test_sparse_mqa_gathered_matches_dense_masked_sdpa() -> None:
+@needs_nax
+def test_gdp_decode_compile_preserves_verify_mode_and_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lm = Model(_tiny_config(pattern="M-")).language_model
+    lm.set_dtype(mx.bfloat16)
+    projection = lm.layers[0].self_attn.wqkv_gate
+    linear_call = nn.Linear.__call__
+    timed = set()
+
+    def project(layer, x):
+        y = linear_call(layer, x)
+        if layer is projection and _is_armed():
+            if x.shape not in timed:
+                timed.add(x.shape)
+                mx.eval(layer.weight)
+            return y + mx.array(0.25, dtype=y.dtype)
+        return y
+
+    monkeypatch.setattr(nn.Linear, "__call__", project)
+    prefix = mx.array([[3, 7, 11, 13, 17]], dtype=mx.int32)
+    draft = mx.array([[15, 21, 29, 37]], dtype=mx.int32)
+    next_token = mx.array([[42]], dtype=mx.int32)
+
+    def replay(armed):
+        cache = lm.make_cache()
+        mx.eval(lm(prefix, cache=cache).logits)
+        set_verify_qmm_armed(armed)
+        try:
+            verify = lm(draft, cache=cache, return_hidden=True, n_confirmed=1)
+        finally:
+            set_verify_qmm_armed(False)
+        result = [verify.logits, verify.hidden_states]
+        result.extend(
+            value
+            for _, value in tree_flatten(verify.gdn_states)
+            if isinstance(value, mx.array)
+        )
+        mx.eval(result)
+        lm.rollback_speculative_cache(cache, verify.gdn_states, 1, draft.shape[1])
+        result.extend(cache[0].cache)
+        result.append(lm(next_token, cache=cache).logits)
+        mx.eval(result)
+        return result
+
+    lm.train()
+    expected = {armed: replay(armed) for armed in (True, False)}
+    assert not mx.array_equal(expected[True][0], expected[False][0]).item()
+
+    compile_modes = set()
+    compile_graph = mx.compile
+
+    def record_compile(fun, *args, **kwargs):
+        compile_modes.add(_is_armed())
+        return compile_graph(fun, *args, **kwargs)
+
+    lm.eval()
+    timed.clear()
+    monkeypatch.setattr(mx, "compile", record_compile)
+    for armed in (True, False, True):
+        actual, reference = replay(armed), expected[armed]
+        assert len(actual) == len(reference)
+        for a, b in zip(actual, reference):
+            assert a.shape == b.shape and a.dtype == b.dtype
+            assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
+    assert compile_modes == {True, False}
+
+    projection.update({"weight": mx.zeros_like(projection.weight)})
+    lm.train()
+    updated = replay(True)
+    assert not mx.array_equal(updated[0], expected[True][0]).item()
+    lm.eval()
+    for a, b in zip(replay(True), updated):
+        assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
+
+
+@pytest.mark.parametrize(
+    ("head_dim", "q_len", "kv_len", "topk"), [(64, 20, 40, 16), (256, 64, 96, 64)]
+)
+def test_sparse_mqa_gathered_matches_dense_masked_sdpa(
+    head_dim: int, q_len: int, kv_len: int, topk: int
+) -> None:
     mx.random.seed(37)
     cfg = TextConfig(
         hidden_size=128,
         num_attention_heads=16,
         num_key_value_heads=1,
-        head_dim=64,
+        head_dim=head_dim,
         intermediate_size=256,
         hybrid_layer_pattern="*",
-        index_topk=16,
+        index_topk=topk,
     )
     attn = mistral5_sparse_mqa.MistralSparseMQAAttention(cfg, has_indexer=False)
 
     for batch in (1, 2):
-        q_len, kv_len, topk = 20, 40, 16
-        q = mx.random.normal((batch, 16, q_len, 64)).astype(mx.bfloat16)
-        k = mx.random.normal((batch, 1, kv_len, 64)).astype(mx.bfloat16)
-        v = mx.random.normal((batch, 1, kv_len, 64)).astype(mx.bfloat16)
+        q = mx.random.normal((batch, 16, q_len, head_dim)).astype(mx.bfloat16)
+        k = mx.random.normal((batch, 1, kv_len, head_dim)).astype(mx.bfloat16)
+        v = mx.random.normal((batch, 1, kv_len, head_dim)).astype(mx.bfloat16)
         q_pos = mx.arange(kv_len - q_len, kv_len, dtype=mx.int32)[None, :, None]
         rand_scores = mx.random.normal((batch, q_len, kv_len))
         rand_scores = mx.where(
@@ -796,3 +950,81 @@ def test_vlm_prompt_formatting_preserves_text_prefix_for_image_turns() -> None:
         add_generation_prompt=False,
     )
     assert p_prefix == p_text
+
+
+
+def test_snapshot_rollback_all_accept_lengths_matches_serial() -> None:
+    """Force rejection at every accept length (0, 1, 2) for depth=3 (block_size=4)
+    and verify conv_state, GDP state, cache offsets, and subsequent decode logits
+    match serial decoding."""
+    from omlx.patches.mistral_large5.language import LanguageModel
+
+    mx.random.seed(7)
+    cfg = _tiny_config(with_vision=False).text_config
+    lm = LanguageModel(cfg)
+    mx.eval(lm.parameters())
+
+    prompt = mx.array([[1, 4, 7, 11, 15]], dtype=mx.int32)
+    block = [21, 22, 23, 24]  # block_size = 4 (depth = 3)
+    follow = [31, 32]
+
+    for accepted in (0, 1, 2):
+        # 1. Speculative verify + snapshot rollback + 2 follow-up decode steps
+        spec_cache = lm.make_cache()
+        _ = lm(prompt, cache=spec_cache)
+        mx.eval(spec_cache)
+
+        v_out = lm(mx.array([block], dtype=mx.int32), cache=spec_cache, return_hidden=True)
+        mx.eval(v_out.logits, spec_cache)
+        assert v_out.gdn_states is not None and len(v_out.gdn_states) > 0
+        assert all(entry[0] == "snapshot" for entry in v_out.gdn_states)
+
+        lm.rollback_speculative_cache(
+            spec_cache, v_out.gdn_states, accepted, block_size=len(block)
+        )
+        mx.eval(spec_cache)
+
+        spec_logits = []
+        for tok in follow:
+            o = lm(mx.array([[tok]], dtype=mx.int32), cache=spec_cache)
+            mx.eval(o.logits)
+            spec_logits.append(o.logits)
+
+        # 2. Pure serial decoding over the exact confirmed prefix + follow-up tokens
+        ser_cache = lm.make_cache()
+        _ = lm(prompt, cache=ser_cache)
+        for tok in block[: accepted + 1]:
+            _ = lm(mx.array([[tok]], dtype=mx.int32), cache=ser_cache)
+        ser_logits = []
+        for tok in follow:
+            o = lm(mx.array([[tok]], dtype=mx.int32), cache=ser_cache)
+            mx.eval(o.logits)
+            ser_logits.append(o.logits)
+
+        mx.eval(spec_cache, ser_cache)
+
+        # Verify cache states (conv_state, GDP recurrent state, and offsets) match
+        from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+
+        gdp_checked = 0
+        kv_checked = 0
+        for sc, rc in zip(spec_cache, ser_cache):
+            if isinstance(sc, ArraysCache):
+                gdp_checked += 1
+                conv_diff = mx.max(mx.abs(sc[0].astype(mx.float32) - rc[0].astype(mx.float32))).item()
+                gdp_diff = mx.max(mx.abs(sc[1].astype(mx.float32) - rc[1].astype(mx.float32))).item()
+                assert conv_diff < 1e-4, f"accepted={accepted} conv_diff={conv_diff}"
+                assert gdp_diff < 1e-4, f"accepted={accepted} gdp_diff={gdp_diff}"
+            elif isinstance(sc, KVCache):
+                kv_checked += 1
+                assert sc.offset == rc.offset
+            elif isinstance(sc, CacheList):
+                for s_sub, r_sub in zip(sc.caches, rc.caches):
+                    kv_checked += 1
+                    assert s_sub.offset == r_sub.offset
+        assert gdp_checked > 0 and kv_checked > 0
+
+        # Verify follow-up decode logits match serial decode
+        for step_idx, (sl, rl) in enumerate(zip(spec_logits, ser_logits)):
+            diff = mx.max(mx.abs(sl.astype(mx.float32) - rl.astype(mx.float32))).item()
+            assert diff < 1e-3, f"accepted={accepted} step={step_idx} logit_diff={diff}"
