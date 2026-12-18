@@ -24,7 +24,7 @@ import numpy as np
 from mlx.utils import tree_unflatten
 from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 
-from ..custom_kernels.trellis import codes, gemm, gemv, moe
+from ..custom_kernels.trellis import codes, gemm, gemv, moe, nax_rows
 from ..patches.moe_slot_cache import expert_groups
 from ..patches.qwen35_moe_router import (
     router_gemv,
@@ -77,6 +77,7 @@ class TrellisLinear(_Tensors):
 
     _input_key = None
     _group = None
+    _nax = None
 
     def __init__(self, path: str, weights: dict[str, mx.array]):
         super().__init__(path, weights)
@@ -124,11 +125,18 @@ class TrellisLinear(_Tensors):
             y = prefill(flat, self._rotated(x, flat, prefill))
         return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
 
-    def prefill_nax(self, x: mx.array) -> mx.array:
-        """``x @ W.T`` through the NAX GEMM directly (bit-exact across 1..16 rows)."""
-        _, prefill = self.kernels()
+    def nax_rows(self, x: mx.array) -> mx.array:
+        """``x @ W.T`` on the tensor unit in 16-row tiles, each row bit-exact at any row count."""
+        if self._nax is None:
+            object.__setattr__(self, "_nax", nax_rows.NaxRows(self.kernels()[0]))
         flat = x.reshape(-1, x.shape[-1]).astype(mx.bfloat16)
-        y = prefill(flat, self._rotated(x, flat, prefill))
+        step = nax_rows.ROWS
+        if flat.shape[0] <= step:
+            y = self._nax(flat)
+        else:
+            y = mx.concatenate(
+                [self._nax(flat[i : i + step]) for i in range(0, flat.shape[0], step)]
+            )
         return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
 
     def _decoded(self, x, decode) -> mx.array:

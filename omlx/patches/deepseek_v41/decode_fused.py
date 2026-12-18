@@ -203,16 +203,16 @@ def _trellis_ok(blk, c):
     )
 
 
-def _trellis_proj(proj, x, exact, nax_tile):
-    if nax_tile and DN.nax_enabled():
-        return proj.prefill_nax(x)
+def _trellis_proj(proj, x, exact):
+    if exact and DN.nax_enabled():
+        return proj.nax_rows(x)
     with _rows_exact(exact):
         return proj(x)
 
 
-def _trellis_q(att, qr, cos, sin, c, exact=False, nax_tile=False):
+def _trellis_q(att, qr, cos, sin, c, exact=False):
     r_n = qr.shape[0]
-    q = _trellis_proj(att.wq_b, qr, exact, nax_tile).reshape(1, r_n, c.n_heads, c.head_dim)
+    q = _trellis_proj(att.wq_b, qr, exact).reshape(1, r_n, c.n_heads, c.head_dim)
     return rope_activation(q, cos.reshape(r_n, -1), sin.reshape(r_n, -1)).reshape(r_n, -1)
 
 
@@ -232,7 +232,7 @@ def _trellis_out(att, oq, c, tiles=False, exact=False):
             for part in (oq[i : i + step] for i in range(0, oq.shape[0], step))
         ]
     y = ys[0] if len(ys) == 1 else mx.concatenate(ys)
-    return _trellis_proj(att.wo_b, y, exact, tiles and exact)
+    return _trellis_proj(att.wo_b, y, exact)
 
 
 def _rows_exact(exact):
@@ -246,10 +246,10 @@ def _qa_kv_nb(att, x, xq, mma, exact):
         return att.wq_a(x), att.wkv(x)
 
 
-def _q_nb(att, qr, qrq, cos, sin, c, mma, exact, tiles=False):
+def _q_nb(att, qr, qrq, cos, sin, c, mma, exact):
     if not isinstance(att.wq_b, TrellisLinear):
         return wqb_rope_nb(att, qrq, cos, sin, c, mma)
-    return _trellis_q(att, qr, cos, sin, c, exact, tiles and exact)
+    return _trellis_q(att, qr, cos, sin, c, exact)
 
 
 def _out_nb(att, oq, c, tiles, mma, exact):
@@ -713,7 +713,7 @@ def decode_attention(att, x, xq, cache, shared, start, c, tiles=False):
     cos, sin = _cos_sin(c, bool(ratio), start)
     qr, qrq, packed = attn_mid(att, qa, kv_in, cos, sin, c)
     if trellis:
-        q = _trellis_q(att, qr[None], cos, sin, c, tiles, tiles).reshape(-1)
+        q = _trellis_q(att, qr[None], cos, sin, c, tiles).reshape(-1)
     else:
         q = wqb_rope(att, qrq, cos, sin, c, tiles)
     oq = attention_core(att, x, qr, q, packed, cache, shared, start, cos, sin, c)
@@ -1002,7 +1002,7 @@ def decode_block_nb(blk, h, pre, caches, shareds, starts, c, together=True):
     qa, kv_in = _qa_kv_nb(att, x, xq, mx_tiles, exact)
     cos, sin = _cos_sin_nb(c, bool(ratio), starts)
     qr, qrq, packed = attn_mid_nb(att, qa, kv_in, cos, sin, c)
-    q = _q_nb(att, qr, qrq, cos, sin, c, mx_tiles, exact, tiles)
+    q = _q_nb(att, qr, qrq, cos, sin, c, mx_tiles, exact)
     oq = batched_attention(att, q, packed, x, qr, caches, shareds, starts, cos, sin, c)
     if oq is None:   # a request still filling its window: per-request attention
         xs, qrs, qs, ps = mx.split(x, b_n), mx.split(qr, b_n), mx.split(q, b_n), mx.split(packed, b_n)
@@ -1121,7 +1121,7 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
     positions = [s + j for s in starts for j in range(r_n)]
     cos, sin = _cos_sin_nb(c, bool(ratio), positions)
     qr, qrq, packed = attn_mid_nb(att, qa, kv_in, cos, sin, c)
-    q = _q_nb(att, qr, qrq, cos, sin, c, mx_tiles, True, tiles)
+    q = _q_nb(att, qr, qrq, cos, sin, c, mx_tiles, True)
     if b_n == 1:
         oq = _verify_attention(att, x, qr, q, packed, cos, sin, caches[0], shareds[0], starts[0], c)
     else:

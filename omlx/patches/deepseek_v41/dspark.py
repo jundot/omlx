@@ -96,7 +96,7 @@ class DSparkAttention(Attention):
             weight = mx.dequantize(
                 weight,
                 self.wo_a.scales,
-                None,
+                self.wo_a.get("biases"),
                 group_size=self.wo_a.group_size,
                 bits=self.wo_a.bits,
                 mode=self.wo_a.mode,

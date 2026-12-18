@@ -24,7 +24,7 @@ from mlx_lm.generate import BatchGenerator
 from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.oqh import format as oqh_format
 from omlx.oqh.modules import OqhSwitchLinear
-from omlx.oqh.trellis import TrellisExperts, install
+from omlx.oqh.trellis import TrellisExperts, TrellisLinear, install
 from omlx.patches.deepseek_v41 import decode_fused, decode_layer, decode_nax, head
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
 from omlx.patches.deepseek_v41.config import ModelConfig
@@ -34,7 +34,14 @@ from omlx.patches.deepseek_v41.moe_offload import ExpertOffloadPlan, OffloadedEx
 from omlx.patches.deepseek_v41.quantization import QuantizedProjection, pack_activation
 from omlx.patches.mlx_lm_mtp import batch_generator, batch_policy, context_copy
 from tests.test_deepseek_v41 import run_two_ranks
-from tests.test_oqh import _quantize, _sign_bits, _trellis_experts, _trellis_linear
+from tests.test_oqh import (
+    _quantize,
+    _rel,
+    _sign_bits,
+    _trellis_experts,
+    _trellis_linear,
+    _trellis_matrix,
+)
 
 _NEEDS_OQH = pytest.mark.skipif(not oqh_fast.has_native(), reason="oQh kernels not built")
 
@@ -1563,6 +1570,19 @@ def test_nax_compress_and_index_wk_respect_quantize_input():
         rtol=2e-2,
         atol=1e-2,
     )
+
+
+@pytest.mark.parametrize("code,k", [("t6", 1280), ("t6", 2048), ("t6", 8192), ("t4", 2048), ("t2", 2048)])
+def test_trellis_projection_rows_match_one_token_decode(code, k):
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+    tensors, dense = _trellis_matrix(np.random.default_rng(11), code, 256, k)
+    proj = TrellisLinear("p", {f"p.{n}": mx.array(v) for n, v in tensors.items()})
+    x = mx.random.normal((20, k)).astype(mx.bfloat16)
+    rows = mx.concatenate([decode_fused._trellis_proj(proj, x[i : i + 1], True) for i in range(20)])
+    assert _rel(rows, x.astype(mx.float32) @ mx.array(dense.astype(np.float32)).T) < 0.01
+    for m in (*range(2, 17), 20):
+        assert mx.array_equal(decode_fused._trellis_proj(proj, x[:m], True), rows[:m]).item(), m
 
 
 def test_trellis_nax_verify_exact_and_woa_bf16():
