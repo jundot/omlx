@@ -121,6 +121,7 @@ def _assert_close_to_contract(out, ref):
         192,  # G = 3: not a multiple of 4, scalar loads
         256,  # G = 4: staged
         320,  # G = 5: scalar loads
+        2048,  # G = 32: Qwen3.5/3.6 and Qwen4 MoE, staged, 8 KiB per tile
         2560,  # G = 40: Qwen3.8-Flash-Next, staged, 10 KiB per tile
         5120,  # G = 80: DeepSeek V4.1, staged, 20 KiB per tile
         5376,  # G = 84: above the staging limit, scalar loads
@@ -748,15 +749,31 @@ def test_mtp_draft_head_is_excluded_by_identity(variant):
 
 def test_other_model_families_are_not_tagged():
     """Only families whose routed Gate+Up was measured are opted in, although
-    other Qwen MoE models can enable ``a8_prefill_enabled``."""
+    other MoE families also get the fused ``gate_up_proj``."""
 
     class _OtherFamily(_Backbone):
         pass
 
-    _OtherFamily.__module__ = "mlx_lm.models.qwen3_5_moe"
+    _OtherFamily.__module__ = "mlx_lm.models.hy_v3"
     sw = _switch_glu()
     assert a8.tag_routed_a8_modules(_OtherFamily([sw]), 128) == 0
     assert getattr(sw, a8._TAG, None) is None
+
+
+@pytest.mark.parametrize(
+    "module",
+    ["mlx_lm.models.qwen3_5_moe", "mlx_vlm.models.qwen3_5_moe.qwen3_5_moe"],
+)
+def test_qwen3_5_moe_modules_are_tagged(module):
+    """Qwen3.5/3.6 MoE loads through either module; both are measured."""
+
+    class _Qwen35Moe(_Backbone):
+        pass
+
+    _Qwen35Moe.__module__ = module
+    sw = _switch_glu()
+    assert a8.tag_routed_a8_modules(_Qwen35Moe([sw]), 128) == 1
+    assert getattr(sw, a8._TAG, None) == 128
 
 
 def test_the_per_model_a8_setting_tags_the_routed_modules(monkeypatch):

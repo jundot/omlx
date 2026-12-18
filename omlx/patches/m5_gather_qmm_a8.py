@@ -1524,8 +1524,9 @@ def _self_test_extended(key: tuple):
 _TAG = "_omlx_routed_a8_min_tokens"
 
 # Model families measured for speed and NLL on this path (matched on the
-# model class module path, as ``qwen35_moe_gate_up`` does).
-_MEASURED_FAMILIES = ("qwen4_exp",)
+# model class module path, as ``qwen35_moe_gate_up`` does). ``qwen3_5``
+# covers the mlx-lm and mlx-vlm Qwen3.5/3.6 MoE modules (``qwen3_5_moe``).
+_MEASURED_FAMILIES = ("qwen4_exp", "qwen3_5")
 
 # Decode and verify windows stay A16. ``a8_prefill_min_tokens`` can raise
 # this floor but not lower it.
