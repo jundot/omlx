@@ -12,6 +12,8 @@ class Omlx < Formula
   option "with-grammar", "Install xgrammar for structured output (requires torch, ~2GB)"
 
   depends_on "rust" => :build
+  # Homebrew: builds use the CLT SDK unless Xcode is required, and mlx links Xcode SDK frameworks (#6566).
+  depends_on xcode: :build if build.with?("custom-kernel")
   depends_on arch: :arm64
   depends_on macos: :sequoia
   depends_on "python@3.11"
