@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import sys
 import threading
@@ -1137,6 +1138,17 @@ def _calc_safetensors_disk_size(safetensors: dict) -> int:
         return 0
 
 
+def _free_disk_bytes(path: str | Path) -> int:
+    """Free bytes on the volume holding `path` (or its nearest existing parent)."""
+    try:
+        check_path = Path(path).expanduser().resolve()
+        while not check_path.exists() and check_path.parent != check_path:
+            check_path = check_path.parent
+        return shutil.disk_usage(check_path).free
+    except OSError:
+        return 0
+
+
 def _format_model_size(size_bytes: int) -> str:
     """Format model size in bytes to a human-readable string."""
     if size_bytes < 1024**2:
@@ -2126,6 +2138,7 @@ class HFDownloader(_QueuePersistenceMixin):
                 # Get accurate total size via dry run so the progress
                 # denominator matches what will actually be downloaded.
                 size_estimated = False
+                needed = 0
                 stale: dict[str, tuple[int, int]] = {}
                 try:
                     dry_result = await asyncio.wait_for(
@@ -2137,6 +2150,7 @@ class HFDownloader(_QueuePersistenceMixin):
                         timeout=30,
                     )
                     task.total_size = sum(f.file_size for f in dry_result)
+                    needed = sum(f.file_size for f in dry_result if f.will_download)
                     try:
                         stale = await asyncio.to_thread(
                             _stale_local_files, target_dir, dry_result
@@ -2156,6 +2170,14 @@ class HFDownloader(_QueuePersistenceMixin):
                         detail = "Progress estimation will be unavailable."
                     logger.warning(
                         f"Dry run failed for {task.repo_id}: {e}. {detail}"
+                    )
+
+                free = await asyncio.to_thread(_free_disk_bytes, self._model_dir)
+                if free and needed > free:
+                    raise RuntimeError(
+                        f"Not enough free space in {self._model_dir}: the download "
+                        f"needs {_format_model_size(needed)}, "
+                        f"{_format_model_size(free)} free."
                     )
 
                 wire_counter = _WireCounter()
