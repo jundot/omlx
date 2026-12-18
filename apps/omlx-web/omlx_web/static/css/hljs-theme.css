@@ -1,0 +1,129 @@
+/* SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
+   highlight.js colours for the chat page, drawn from the theme tokens.
+   One stylesheet for both modes: every rule resolves against the token that
+   the active theme sets, so custom themes and theme packs recolour code too.
+
+   Selector roles and base layout are adapted from the GitHub and GitHub Dark
+   themes in highlight.js 11.9.0 (BSD-3-Clause), vendored in this directory
+   as hljs-github.min.css and hljs-github-dark.min.css.
+   Upstream: https://github.com/highlightjs/highlight.js
+
+   Theme: GitHub
+   Description: Light theme as seen on github.com
+   Author: github.com
+   Maintainer: @Hirse
+   Updated: 2021-05-15
+
+   Outdated base version: https://github.com/primer/github-syntax-light
+   Current colors taken from GitHub's CSS
+
+   Theme: GitHub Dark
+   Description: Dark theme as seen on github.com
+   Author: github.com
+   Maintainer: @Hirse
+   Updated: 2021-05-15
+
+   Outdated base version: https://github.com/primer/github-syntax-dark
+   Current colors taken from GitHub's CSS
+
+   BSD 3-Clause License
+
+   Copyright (c) 2006, Ivan Sagalaev.
+   All rights reserved.
+
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the following conditions are met:
+
+   * Redistributions of source code must retain the above copyright notice, this
+     list of conditions and the following disclaimer.
+
+   * Redistributions in binary form must reproduce the above copyright notice,
+     this list of conditions and the following disclaimer in the documentation
+     and/or other materials provided with the distribution.
+
+   * Neither the name of the copyright holder nor the names of its
+     contributors may be used to endorse or promote products derived from
+     this software without specific prior written permission.
+
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+   AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+   IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+   DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+   FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+   DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+   SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+   CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+   OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+   OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. */
+
+pre code.hljs { display: block; overflow-x: auto; padding: 1em; }
+code.hljs { padding: 3px 5px; }
+
+.hljs {
+    color: var(--text-primary);
+    background: var(--code-bg);
+}
+
+/* Comments and quoted prose read as secondary text. */
+.hljs-comment,
+.hljs-quote,
+.hljs-code,
+.hljs-formula { color: var(--text-muted); }
+
+/* Language keywords and types carry the danger role's contrast. */
+.hljs-doctag,
+.hljs-keyword,
+.hljs-meta .hljs-keyword,
+.hljs-template-tag,
+.hljs-template-variable,
+.hljs-type,
+.hljs-variable.language_ { color: var(--text-danger); }
+
+/* Strings and regexes carry the success role. */
+.hljs-string,
+.hljs-regexp,
+.hljs-meta .hljs-string { color: var(--success-text); }
+
+/* Numerals, attributes and selectors use the link role. */
+.hljs-attr,
+.hljs-attribute,
+.hljs-literal,
+.hljs-number,
+.hljs-operator,
+.hljs-selector-attr,
+.hljs-selector-class,
+.hljs-selector-id,
+.hljs-variable { color: var(--link-color); }
+
+/* Function and class names. */
+.hljs-title,
+.hljs-title.class_,
+.hljs-title.class_.inherited__,
+.hljs-title.function_ { color: var(--link-color); }
+
+/* Built-ins and symbols warm up. */
+.hljs-built_in,
+.hljs-symbol,
+.hljs-bullet { color: var(--warning); }
+
+/* Tags, names and sections read as the success role. */
+.hljs-name,
+.hljs-selector-pseudo,
+.hljs-selector-tag,
+.hljs-section { color: var(--success); }
+
+.hljs-meta { color: var(--text-secondary); }
+.hljs-subst { color: var(--text-primary); }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: 700; }
+
+/* Diff blocks keep a tinted background from the status roles. */
+.hljs-addition {
+    color: var(--success-text);
+    background-color: var(--success-soft);
+}
+
+.hljs-deletion {
+    color: var(--danger-text);
+    background-color: var(--danger-soft);
+}
