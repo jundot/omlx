@@ -712,6 +712,10 @@ class ModelSettings:
     # Embedding models with an audio tower (EmbeddingGemma 2): load it so
     # /v1/embeddings accepts items[].audio. Off by default because the tower is
     # resident even for text-only requests (EmbeddingGemma 2: 0.88 -> 1.46 GB).
+    # Skip loading the VLM vision tower and multimodal projector at load time
+    # for text-only serving (e.g., Mistral Large 5 saves ~3.3 GB).
+    skip_vision_encoder: bool = False
+
     embedding_audio_enabled: bool = False
     # Longest audio item, in seconds, an embedding model reads before cutting
     # the waveform. None keeps the processor default (Gemma 4 audio: 30 s).

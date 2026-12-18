@@ -36,15 +36,24 @@ def _quantize_model_for_weights(
     nn.quantize(model, class_predicate=predicate)
 
 
+_VISION_WEIGHT_PREFIXES = ("vision_tower.", "multi_modal_projector.")
+
+
 def load(
     path: str | Path,
     *,
     trust_remote_code: bool = False,
     lazy: bool = False,
     load_mtp: bool = False,
+    load_vision: bool = True,
     **kwargs: Any,
 ) -> tuple[Model, Any]:
-    """Load a converted Mistral Large 5 MLX checkpoint and its processor."""
+    """Load a converted Mistral Large 5 MLX checkpoint and its processor.
+
+    Set ``load_vision=False`` to skip loading the Pixtral vision tower and
+    multimodal projector (saves ~3.3 GB on 95B checkpoints for text-only use).
+    Checkpoints that omit vision weights also fall back to text-only cleanly.
+    """
     del kwargs
     model_path = Path(path)
     config_path = model_path / "config.json"
@@ -53,15 +62,15 @@ def load(
     raw_config = json.loads(config_path.read_text(encoding="utf-8"))
     config = ModelConfig.from_dict(raw_config)
 
-    model = Model(config)
-
     shards = sorted(model_path.glob("*.safetensors"))
     if not shards:
         raise FileNotFoundError(f"No safetensors shards found in {model_path}")
 
     mtp_requested = bool(load_mtp or is_mtp_active())
+    vision_requested = bool(load_vision and config.vision_config is not None)
     weights: dict[str, mx.array] = {}
     has_mtp_weights = False
+    has_vision_weights = False
     for shard in shards:
         values = mx.load(str(shard)) if lazy else _load_shard(shard)
         for key, value in values.items():
@@ -70,7 +79,17 @@ def load(
                     has_mtp_weights = True
                     weights[key] = value
                 continue
+            if key.startswith(_VISION_WEIGHT_PREFIXES):
+                if vision_requested:
+                    has_vision_weights = True
+                    weights[key] = value
+                continue
             weights[key] = value
+
+    if not (vision_requested and has_vision_weights):
+        config.vision_config = None
+
+    model = Model(config)
 
     if mtp_requested and has_mtp_weights:
         model.language_model.attach_mtp()

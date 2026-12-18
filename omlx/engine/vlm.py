@@ -2281,6 +2281,9 @@ class VLMBatchedEngine(BaseEngine):
                         lazy=getattr(
                             self._model_settings, "moe_expert_offload_enabled", False
                         ),
+                        load_vision=not bool(
+                            getattr(self._model_settings, "skip_vision_encoder", False)
+                        ),
                         trust_remote_code=self._trust_remote_code,
                     )
                 if model_type in INKLING2_MODEL_TYPES:

@@ -765,3 +765,58 @@ def test_vlm_prompt_formatting_preserves_text_prefix_for_image_turns() -> None:
         add_generation_prompt=False,
     )
     assert p_prefix == p_text
+
+
+def test_load_skip_vision_and_missing_vision_fallback(tmp_path) -> None:
+    import json
+    from unittest.mock import patch
+
+    import mlx.utils
+    import pytest
+    from omlx.patches.mistral_large5.loading import load
+    from omlx.patches.mistral_large5.model import Model
+
+    cfg = _tiny_config(with_vision=True)
+    model = Model(cfg)
+    mx.eval(model.parameters())
+    flat = dict(mlx.utils.tree_flatten(model.parameters()))
+    assert any(k.startswith("vision_tower.") for k in flat)
+    assert any(k.startswith("multi_modal_projector.") for k in flat)
+
+    # Full VLM checkpoint on disk
+    vlm_dir = tmp_path / "vlm"
+    vlm_dir.mkdir()
+    (vlm_dir / "config.json").write_text(json.dumps(cfg.to_dict()), encoding="utf-8")
+    mx.save_safetensors(str(vlm_dir / "model.safetensors"), flat)
+
+    dummy_proc = SimpleNamespace(tokenizer=_TemplateTok())
+    with patch("omlx.patches.mistral_large5.loading.load_processor", return_value=dummy_proc):
+        loaded, _ = load(vlm_dir, load_vision=False, load_mtp=False)
+
+    assert loaded.vision_tower is None
+    assert loaded.multi_modal_projector is None
+    assert loaded.config.vision_config is None
+    ids = mx.array([[1, 2, 3]], dtype=mx.int32)
+    out = loaded(ids)
+    mx.eval(out.logits)
+    assert out.logits.shape == (1, 3, cfg.text_config.vocab_size)
+    with pytest.raises(ValueError, match="Vision encoder is not loaded"):
+        loaded.get_input_embeddings(ids, pixel_values=mx.zeros((1, 3, 28, 28)))
+
+    # Checkpoint with vision_config in config.json but no vision weights on disk
+    text_only_dir = tmp_path / "missing_vision"
+    text_only_dir.mkdir()
+    (text_only_dir / "config.json").write_text(
+        json.dumps(cfg.to_dict()), encoding="utf-8"
+    )
+    text_weights = {
+        k: v
+        for k, v in flat.items()
+        if not k.startswith(("vision_tower.", "multi_modal_projector."))
+    }
+    mx.save_safetensors(str(text_only_dir / "model.safetensors"), text_weights)
+
+    with patch("omlx.patches.mistral_large5.loading.load_processor", return_value=dummy_proc):
+        loaded2, _ = load(text_only_dir, load_vision=True, load_mtp=False)
+    assert loaded2.vision_tower is None
+    assert loaded2.config.vision_config is None

@@ -1344,6 +1344,7 @@ class EnginePool:
         add("index_cache_freq", normalized_index_cache_freq())
         # Embedding audio tower residency is decided at load. The audio length
         # only matters while the tower is loaded.
+        add("skip_vision_encoder", bool(data.get("skip_vision_encoder", False)))
         audio_active = bool(data.get("embedding_audio_enabled", False))
         add("embedding_audio_enabled", audio_active)
         if audio_active:

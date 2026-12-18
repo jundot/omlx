@@ -125,7 +125,8 @@ EXCLUDED_FROM_PROFILES = frozenset(
         "external_engine",
         # Security flag must be explicit per model — never propagated via profiles.
         "trust_remote_code",
-        # Memory residency of an embedding model's audio tower; explicit per model.
+        # Memory residency of VLM vision / embedding audio towers; explicit per model.
+        "skip_vision_encoder",
         "embedding_audio_enabled",
         "embedding_audio_max_seconds",
     }
