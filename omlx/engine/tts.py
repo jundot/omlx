@@ -178,10 +178,17 @@ class TTSEngine(BaseNonStreamingEngine):
         self._kwargs = kwargs
 
     @staticmethod
-    def _audio_array_to_pcm_bytes(audio: Any) -> bytes:
-        audio_array = np.array(audio).flatten()
+    def _audio_array_to_pcm_bytes(audio: Any) -> tuple[int, bytes]:
+        audio_array = np.array(audio)
+        if audio_array.ndim == 2:
+            if 0 < audio_array.shape[0] < audio_array.shape[1]:
+                audio_array = audio_array.T
+            channels = audio_array.shape[1]
+        else:
+            audio_array = audio_array.reshape(-1)
+            channels = 1
         audio_array = np.clip(audio_array, -1.0, 1.0)
-        return (audio_array * 32767).astype(np.int16).tobytes()
+        return channels, (audio_array * 32767).astype(np.int16).tobytes()
 
     @property
     def model_name(self) -> str:
@@ -526,7 +533,8 @@ class TTSEngine(BaseNonStreamingEngine):
                     getattr(model, "sample_rate", _DEFAULT_SAMPLE_RATE),
                 )
             )
-            return sample_rate, 1, 2, self._audio_array_to_pcm_bytes(audio)
+            channels, pcm_bytes = self._audio_array_to_pcm_bytes(audio)
+            return sample_rate, channels, 2, pcm_bytes
 
         activity_id = self._begin_activity(
             "streaming speech",
