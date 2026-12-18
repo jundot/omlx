@@ -1907,6 +1907,90 @@ def test_inkling2_loop_projection_slices_match_the_stacked_call(
 
 
 @pytest.mark.parametrize(
+    "quant",
+    [
+        {"group_size": 64, "bits": 8},
+        {"group_size": 64, "bits": 4},
+        {"group_size": 32, "bits": 8, "mode": "mxfp8"},
+        {"group_size": 16, "bits": 4, "mode": "nvfp4"},
+    ],
+    ids=["affine8", "affine4", "mxfp8", "nvfp4"],
+)
+def test_inkling2_fused_sliding_qt_slice_runs_three_projections_and_invalidates(quant):
+    """Quantized sliding looped passes fuse q and tail into one QuantizedLinear
+    call (3 projections instead of 4), preserve LoRA sidecars, and invalidate
+    the cached slice when weights are replaced."""
+    import mlx.nn as nn
+
+    from omlx.patches.inkling2.model import (
+        Inkling2Attention,
+        TextArgs,
+        _fused_qt_slice,
+        _row_slice,
+    )
+
+    args = TextArgs(
+        hidden_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        swa_num_attention_heads=4,
+        swa_num_key_value_heads=2,
+        swa_head_dim=32,
+        sliding_window_size=8,
+        rel_extent=8,
+        d_rel=8,
+        local_layer_ids=[0],
+    )
+    attn = Inkling2Attention(args, layer_idx=0)
+    mx.random.seed(23)
+    attn.in_proj.weight = (mx.random.normal(attn.in_proj.weight.shape) * 0.05).astype(
+        mx.bfloat16
+    )
+    attn.in_proj = nn.QuantizedLinear.from_linear(attn.in_proj, **quant)
+
+    xq, xk, xv = (
+        (mx.random.normal((1, 5, 128)) * 0.2).astype(mx.bfloat16) for _ in range(3)
+    )
+    state = mx.random.normal((1, args.sconv_kernel_size - 1, attn.dkv)) * 0.1
+    c0, c1, c2 = attn._cuts[:3]
+
+    # Attach a q_proj LoRA sidecar to ensure it applies only to the q slice.
+    lora_scale = mx.array(0.25, dtype=mx.bfloat16)
+    attn.lora_q_proj = lambda x, base: base + lora_scale * base
+
+    got = attn.project(xq, xk, xv, state, state, None)
+    cache = attn.in_proj.__dict__["_omlx_row_slices"][1]
+    assert ("qt", c0, c2) in cache
+    assert (c0, c1) in cache and (c1, c2) in cache
+    assert (0, c0) not in cache and (c2, None) not in cache
+
+    # Compare the fused projection output directly against separate row slices.
+    fused_qt = _fused_qt_slice(attn.in_proj, c0, c2, eval_now=True)(xq)
+    ref_q = _row_slice(attn.in_proj, 0, c0)(xq)
+    ref_tail = _row_slice(attn.in_proj, c2, None)(xq)
+    assert mx.abs(fused_qt[..., :c0].astype(mx.float32) - ref_q.astype(mx.float32)).max() < 1e-5
+    assert mx.abs(fused_qt[..., c0:].astype(mx.float32) - ref_tail.astype(mx.float32)).max() < 1e-5
+
+    # Replacing weights invalidates the cached fused slice.
+    old_sub = cache[("qt", c0, c2)]
+    replacement = nn.Linear(128, attn.in_proj.weight.shape[0], bias=False)
+    replacement.weight = (mx.random.normal((attn.in_proj.weight.shape[0], 128)) * 0.05).astype(
+        mx.bfloat16
+    )
+    q_new = nn.QuantizedLinear.from_linear(replacement, **quant)
+    attn.in_proj.weight = q_new.weight
+    attn.in_proj.scales = q_new.scales
+    if q_new.get("biases") is not None:
+        attn.in_proj.biases = q_new.biases
+    got_after = attn.project(xq, xk, xv, state, state, None)
+    new_sub = attn.in_proj.__dict__["_omlx_row_slices"][1][("qt", c0, c2)]
+    assert new_sub is not old_sub
+    assert float(mx.abs(got_after[0].astype(mx.float32) - got[0].astype(mx.float32)).max().item()) > 1e-3
+
+
+@pytest.mark.parametrize(
     "kwargs, effort",
     [
         ({"enable_thinking": False}, "none"),
