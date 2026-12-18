@@ -600,6 +600,7 @@ def test_native_release_from_hf_cache(tmp_path) -> None:
 
     entry = discover_models(tmp_path)["org--NemoChonk"]
     assert (entry.engine_type, entry.config_model_type) == ("vlm", "mistral_large5")
+    assert entry.estimated_size - entry.text_only_size == 225_792
     assert _mtp_compat_for_model({"model_path": entry.model_path}) == (True, "")
     assert lightning_mtp_supported(entry.model_path) is True
     model, processor = mistral5_loading.load(entry.model_path, load_mtp=True)

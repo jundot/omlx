@@ -20,7 +20,13 @@ from mlx_lm.models.base import create_attention_mask
 from transformers import PreTrainedTokenizerFast
 
 from ... import oq
-from .config import ModelConfig, TextConfig, blocks_of_sublayers, release_shards
+from .config import (
+    RELEASE_VISION_PREFIXES,
+    ModelConfig,
+    TextConfig,
+    blocks_of_sublayers,
+    release_shards,
+)
 from .language import LanguageModel
 from .processing import tekken_tokenizer, write_processor_configs, write_tokenizer_files
 
@@ -78,12 +84,6 @@ _TOP = {
     "mtp_norm_h.weight": "mtp.norm_h.weight",
     "mtp_linear.weight": "mtp.eagle_linear.weight",
 }
-_VISION_PREFIXES = (
-    "vision_encoder.",
-    "patch_merger.",
-    "pre_mm_projector_norm.",
-    "vision_language_adapter.",
-)
 _VISION_TOP = {
     "vision_encoder.ln_pre.weight": "vision_tower.ln_pre.weight",
     "pre_mm_projector_norm.weight": "multi_modal_projector.norm.weight",
@@ -195,7 +195,7 @@ def sanitizer(config, *, text_only):
         for key, value in weights.items():
             if key.endswith(".qscale_weight"):
                 continue
-            if key.startswith(_VISION_PREFIXES):
+            if key.startswith(RELEASE_VISION_PREFIXES):
                 if not text_only:
                     name, value = _vision(
                         key, value, vision["num_attention_heads"], vision["head_dim"]

@@ -1229,6 +1229,12 @@ def _vision_weight_bytes(model_path: Path) -> int:
     """
     import struct
 
+    prefixes = _VISION_WEIGHT_PREFIXES
+    if (model_path / "params.json").is_file():
+        config = read_model_config(model_path)
+        if config and config.get("model_type") == "mistral_large5":
+            prefixes += mistral_large5.RELEASE_VISION_PREFIXES
+
     total = 0
     for shard in model_path.glob("*.safetensors"):
         try:
@@ -1240,9 +1246,7 @@ def _vision_weight_bytes(model_path: Path) -> int:
         except (OSError, ValueError, struct.error):
             continue
         for name, meta in header.items():
-            if name == "__metadata__" or not name.startswith(
-                _VISION_WEIGHT_PREFIXES
-            ):
+            if name == "__metadata__" or not name.startswith(prefixes):
                 continue
             try:
                 dtype_size = _SAFETENSORS_DTYPE_BYTES.get(meta["dtype"], 0)

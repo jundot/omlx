@@ -6,6 +6,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+RELEASE_VISION_PREFIXES = (
+    "vision_encoder.",
+    "patch_merger.",
+    "pre_mm_projector_norm.",
+    "vision_language_adapter.",
+)
+
 _HYBRID_MIXER_SYMBOLS = {
     "M": "linear_attention",
     "*": "full_attention",
