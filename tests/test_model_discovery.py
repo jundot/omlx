@@ -752,12 +752,11 @@ class TestDetectModelType:
         (tmp_path / "config.json").write_text(json.dumps(config))
         assert detect_model_type(tmp_path) == "llm"
 
-    def test_detect_sentence_transformers_gemma3_text_as_embedding(self, tmp_path):
-        """gemma3_text sentence-transformers exports should be detected as embeddings."""
-        config = {
-            "model_type": "gemma3_text",
-            "architectures": ["Gemma3TextModel"],
-        }
+    @pytest.mark.parametrize(
+        "config",
+        [{}, {"model_type": "gemma3_text", "architectures": ["Gemma3TextModel"]}],
+    )
+    def test_detect_sentence_transformers_pipeline_as_embedding(self, tmp_path, config):
         modules = [
             {
                 "idx": 0,
@@ -2113,6 +2112,16 @@ class TestHfCacheDiscovery:
         assert result is not None
         assert result.snapshot_path == snapshot
         assert "refs/main" in caplog.text
+
+    def test_malformed_native_snapshot_does_not_abort_discovery(self, tmp_path):
+        _, snapshot = self._make_hf_cache_entry(tmp_path, "org", "broken")
+        params = {"hybrid_layer_pattern": "M", "n_layers": 1, "gdp": None}
+        (snapshot / "params.json").write_text(json.dumps(params))
+        (snapshot / "tekken.json").write_text("{}")
+        (snapshot / "consolidated.safetensors").touch()
+        self._make_hf_cache_model(tmp_path, "mlx-community", "valid")
+
+        assert list(discover_models(tmp_path)) == ["mlx-community--valid"]
 
     def test_discover_hf_cache_model(self, tmp_path):
         """HF cache entries are discovered as models."""

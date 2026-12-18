@@ -727,17 +727,17 @@ def _architecture_indicates_causal_lm(architectures: list[str]) -> bool:
     return any("causallm" in arch.lower() for arch in architectures)
 
 
-def read_model_config(path: Path) -> dict:
+def read_model_config(path: Path) -> dict | None:
     """Read the runtime configuration of a converted or native checkpoint."""
     config_path = path / "config.json"
     try:
         if config_path.exists():
             config = json.loads(config_path.read_text())
-            return config if isinstance(config, dict) else {}
-        return mistral_large5.runtime_config(path) or {}
-    except (OSError, ValueError, KeyError, TypeError) as error:
+            return config if isinstance(config, dict) else None
+        return mistral_large5.runtime_config(path)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         logger.debug("Invalid model configuration at %s: %s", path, error)
-        return {}
+        return None
 
 
 def detect_model_type(model_path: Path) -> ModelType:
@@ -766,7 +766,7 @@ def detect_model_type(model_path: Path) -> ModelType:
         "audio_tts", "audio_sts", or "decision"
     """
     config = read_model_config(model_path)
-    if not config:
+    if config is None:
         return "llm"
 
     if decision_kind(model_path, config) is not None:
@@ -1297,7 +1297,7 @@ def _register_adapter(adapters: dict[str, str], path: Path, adapter_id: str) -> 
 
 def _is_model_dir(path: Path) -> bool:
     return not _is_adapter_dir(path) and (
-        (path / "config.json").exists() or bool(read_model_config(path))
+        (path / "config.json").exists() or read_model_config(path) is not None
     )
 
 
@@ -1839,7 +1839,7 @@ def _register_model(
 
         # Read raw config model_type for sub-type detection (e.g., OCR models)
         # and flag speculative-decoding drafters (dFlash/Assistant/MTP).
-        _config = read_model_config(model_dir)
+        _config = read_model_config(model_dir) or {}
         config_model_type = _config.get("model_type", "")
         is_helper = is_helper_model_config(_config)
 

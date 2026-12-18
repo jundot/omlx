@@ -1614,6 +1614,8 @@ def lightning_mtp_supported(model_path: str | Path) -> bool:
     model type (Qwen4-Exp uses its own runtime), and MTP tensors in the weights.
     """
     config = read_model_config(Path(model_path))
+    if config is None:
+        return False
     quantization = config.get("quantization_config") or {}
     if str(quantization.get("quant_method") or "").lower() == "paroquant":
         return False
