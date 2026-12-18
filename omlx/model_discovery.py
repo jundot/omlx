@@ -1303,6 +1303,19 @@ def _is_model_dir(path: Path) -> bool:
 _SHARD_FILE_RE = re.compile(r"-(\d+)-of-(\d+)\.safetensors$")
 
 
+def _indexed_weights(model_dir: Path) -> dict:
+    path = model_dir / "model.safetensors.index.json"
+    if not path.is_file():
+        return {}
+    try:
+        index = json.loads(path.read_text())
+    except (OSError, ValueError):
+        # Shard completeness can still be checked from numbered filenames.
+        return {}
+    weights = index.get("weight_map") if isinstance(index, dict) else None
+    return weights if isinstance(weights, dict) else {}
+
+
 def _missing_weight_shards(model_dir: Path) -> tuple[int, list[str], str] | None:
     """Detect weight shards missing from an incompletely downloaded checkpoint.
 
@@ -1316,54 +1329,44 @@ def _missing_weight_shards(model_dir: Path) -> tuple[int, list[str], str] | None
     Returns (missing count, up to 3 example names, manifest description), or
     None when the directory is complete or makes no shard promises.
     """
-    idx_path = model_dir / "model.safetensors.index.json"
     index_missing: tuple[int, list[str]] | None = None
-    if idx_path.is_file():
-        try:
-            index = json.loads(idx_path.read_text())
-        except (OSError, ValueError):
-            # Unreadable/corrupt index (a non-UTF-8 file raises
-            # UnicodeDecodeError, a ValueError): fall back to the filename
-            # numbering below — loaders surface the index defect itself.
-            index = None
-        weight_map = index.get("weight_map") if isinstance(index, dict) else None
-        if isinstance(weight_map, dict) and weight_map:
-            # The index may also list auxiliary safetensors that are not part
-            # of the numbered model shard set. In particular, mlx-lm downloads
-            # ``model*.safetensors`` into the shared HF cache, while OptiQ
-            # indexes can also list ``optiq/optiq_vision.safetensors``. Treat
-            # only numbered shard references as completeness promises so an
-            # intentionally filtered, text-loadable cache remains discoverable
-            # (#2742).
-            referenced_shards = {
-                value
-                for value in weight_map.values()
-                if isinstance(value, str) and _SHARD_FILE_RE.search(value)
-            }
-            if referenced_shards:
-                # Resolve shard values against the model dir (the HF index
-                # convention), so ./-prefixed or subpath entries are handled.
-                missing = sorted(
-                    {
-                        value
-                        for value in referenced_shards
-                        if not (model_dir / value).is_file()
-                    }
-                )
-                if not missing:
-                    return None
-                referenced_count = len(referenced_shards)
-                if len(missing) < referenced_count:
-                    return len(missing), missing[:3], "model.safetensors.index.json"
-                # Every shard the index references is absent. An interrupted
-                # download keeps the shards it already fetched, so
-                # zero-of-referenced is not that shape — it is a stale index
-                # describing a different sharding of the same checkpoint (seen
-                # in the wild: a 4-shard weight_map shipped over 2 actual
-                # shards). Loaders glob model*.safetensors and never consult
-                # the index, so fall through and judge by the shard files
-                # actually present.
-                index_missing = (len(missing), missing[:3])
+    if weight_map := _indexed_weights(model_dir):
+        # The index may also list auxiliary safetensors that are not part
+        # of the numbered model shard set. In particular, mlx-lm downloads
+        # ``model*.safetensors`` into the shared HF cache, while OptiQ
+        # indexes can also list ``optiq/optiq_vision.safetensors``. Treat
+        # only numbered shard references as completeness promises so an
+        # intentionally filtered, text-loadable cache remains discoverable
+        # (#2742).
+        referenced_shards = {
+            value
+            for value in weight_map.values()
+            if isinstance(value, str) and _SHARD_FILE_RE.search(value)
+        }
+        if referenced_shards:
+            # Resolve shard values against the model dir (the HF index
+            # convention), so ./-prefixed or subpath entries are handled.
+            missing = sorted(
+                {
+                    value
+                    for value in referenced_shards
+                    if not (model_dir / value).is_file()
+                }
+            )
+            if not missing:
+                return None
+            referenced_count = len(referenced_shards)
+            if len(missing) < referenced_count:
+                return len(missing), missing[:3], "model.safetensors.index.json"
+            # Every shard the index references is absent. An interrupted
+            # download keeps the shards it already fetched, so
+            # zero-of-referenced is not that shape — it is a stale index
+            # describing a different sharding of the same checkpoint (seen
+            # in the wild: a 4-shard weight_map shipped over 2 actual
+            # shards). Loaders glob model*.safetensors and never consult
+            # the index, so fall through and judge by the shard files
+            # actually present.
+            index_missing = (len(missing), missing[:3])
 
     try:
         shard_names = [
@@ -1709,6 +1712,14 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
     ):
         return False
     match model_type, config.get("architectures"):
+        case "gemma4", ["Gemma4ForConditionalGeneration"]:
+            # Some exports retain vision_config but omit the image projection.
+            return (
+                text.get("tie_word_embeddings") is True
+                and (model_dir / "tokenizer.json").is_file()
+                and "model.embed_vision.embedding_projection.weight"
+                in _indexed_weights(model_dir)
+            )
         case "qwen3_5", ["Qwen3_5ForConditionalGeneration"]:
             return (model_dir / "tokenizer.json").is_file()
         case "qwen4_moe", ["Qwen4MoeForConditionalGeneration"]:

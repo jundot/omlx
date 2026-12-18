@@ -2489,11 +2489,12 @@ class TestHfCacheDiscovery:
     @pytest.mark.parametrize(
         "model_type,architecture,tokenizer_name",
         [
+            ("gemma4", "Gemma4ForConditionalGeneration", "tokenizer.json"),
             ("qwen3_5", "Qwen3_5ForConditionalGeneration", "tokenizer.json"),
             ("qwen4_moe", "Qwen4MoeForConditionalGeneration", "tiktoken.model"),
         ],
     )
-    def test_native_qwen_hf_cache(
+    def test_native_vlm_hf_cache(
         self, tmp_path, model_type, architecture, tokenizer_name
     ):
         _, snapshot = self._make_hf_cache_entry(tmp_path, "org", "Original")
@@ -2505,6 +2506,18 @@ class TestHfCacheDiscovery:
             "text_config": {"dtype": "bfloat16"},
             "vision_config": {"hidden_size": 8},
         }
+        if model_type == "gemma4":
+            config["text_config"]["tie_word_embeddings"] = True
+            (snapshot / "config.json").write_text(json.dumps(config))
+            assert discover_models(tmp_path) == {}
+            projection = "model.embed_vision.embedding_projection.weight"
+            (snapshot / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {projection: "model.safetensors"}})
+            )
+            config["text_config"]["tie_word_embeddings"] = False
+            (snapshot / "config.json").write_text(json.dumps(config))
+            assert discover_models(tmp_path) == {}
+            config["text_config"]["tie_word_embeddings"] = True
         (snapshot / "config.json").write_text(json.dumps(config))
         entry = discover_models(tmp_path)["org--Original"]
         assert entry.source_type == "hf_cache"
