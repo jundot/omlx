@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Skinny tensor-unit (NAX) matmul for verify-width rows against affine weights.
 
-``y[M, N] = x[M, K] @ dequant(W[N, K])^T`` for M up to 48, group size 64, on M5 GPUs.
+``y[M, N] = x[M, K] @ dequant(W[N, K])^T`` for M up to 48 on M5 GPUs.
 A threadgroup owns 32 output columns and all rows, so each weight is read and
 dequantized once per call. Its S simdgroups split K by quant group and reduce in
 threadgroup memory; each issues 16x32x16 ``matmul2d`` ops with x on the left and the
@@ -9,14 +9,15 @@ dequantized weight rows as the transposed right operand.
 
 Two weight layouts:
 
-- MLX's (``packed=False``): 4-, 5-, 6- and 8-bit rows, 8 codes in ``bits`` bytes.
+- MLX's (``packed=False``): 4-, 5-, 6- and 8-bit group-64 rows and 8-bit
+  group-128 rows, 8 codes in ``bits`` bytes.
 - ``qwen35_packed_linear``'s tile layout (``packed=True``, 4-bit): codes
   [tile][group][column][32 B], scales/biases [tile][group / 4][column][4].
 
 Inside a 64-wide group, K is permuted (identically for x and w) so a lane's 16 codes of a
 weight row are one contiguous ``2 * bits``-byte load. Dequantization matches stock MLX:
 fp32 ``scale * q + bias``, rounded once to the activation dtype; float32 accumulation.
-The K split depends only on the shape, so a row gets the same bits at every row count.
+The K split depends only on the weights, so a row gets the same bits at every row count.
 """
 
 from __future__ import annotations
@@ -64,8 +65,8 @@ _SOURCE = """
                 brow[f][i] = bi + tile * GROUPS * TILE_N + col * 4;
             } else {
                 wrow[f][i] = (const device uchar*)w + ulong(n) * (K / 8 * BITS) + 2 * BITS * q4;
-                srow[f][i] = sc + ulong(n) * GROUPS;
-                brow[f][i] = bi + ulong(n) * GROUPS;
+                srow[f][i] = sc + ulong(n) * (K / GS);
+                brow[f][i] = bi + ulong(n) * (K / GS);
             }
         }
     }
@@ -117,7 +118,9 @@ _SOURCE = """
                         wv[f][i][h] = lo | (hi << 16);
                     }
                 }
-                const int at = PACKED ? (g >> 2) * TILE_N * 4 + (g & 3) : g;
+                const int at = PACKED
+                    ? (g >> 2) * TILE_N * 4 + (g & 3)
+                    : (GS == 128 ? (g >> 1) : g);
                 s[f][i] = float(srow[f][i][at]);
                 b[f][i] = float(brow[f][i][at]);
             }
@@ -249,11 +252,15 @@ def gpu_cores() -> int:
 
 
 @functools.cache
-def split(N: int) -> int:
+def split(N: int, bits: int = 4, group_size: int = 64) -> int:
     """Simdgroups splitting K: the largest power of two up to 8 that keeps 32-column
     threadgroups x split within the per-core budget. At least 2, since one is slower on
-    wide outputs, and at least 4 for vocabulary-size outputs, which exceed the budget.
+    wide outputs, at least 4 for vocabulary-size outputs, and 8 for 8-bit group-128
+    vocabulary outputs (routed up to 16 rows). Keep the split independent of M so
+    batching requests cannot change the fp32 reduction order.
     """
+    if bits == 8 and group_size == 128 and N >= _WIDE_N:
+        return 8
     budget = _SIMDGROUPS_PER_CORE * gpu_cores()
     s = 2
     while s < 8 and (N // 32) * s * 2 <= budget:
@@ -270,12 +277,13 @@ def skinny_qmm(
     N: int,
     *,
     bits: int,
+    group_size: int = 64,
     packed: bool = False,
     tile_n: int = 128,
 ) -> mx.array:
-    """``x2`` (M, K) times affine group-64 weights (N, K) -> (M, N) in x2's dtype."""
+    """``x2`` (M, K) times affine group-64/128 weights (N, K) -> (M, N) in x2's dtype."""
     M = int(x2.shape[0])
-    s = split(N)
+    s = min(split(N, bits, group_size), max(1, K // 64))
     (y,) = _kernel()(
         inputs=[mx.contiguous(x2), w, scales, biases],
         template=[
@@ -283,6 +291,7 @@ def skinny_qmm(
             ("K", K),
             ("N", N),
             ("BITS", bits),
+            ("GS", group_size),
             ("PACKED", int(packed)),
             ("TILE_N", tile_n),
             ("RF", -(-M // 16)),
