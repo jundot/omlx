@@ -34,6 +34,7 @@ from .. import live_rows
 from . import cache_rollback as _rollback_mod
 from . import context_copy as _context_copy
 from . import prompt_priming as _prompt_priming
+from .structured_copy import StructuredCopy
 
 logger = logging.getLogger(__name__)
 
@@ -912,6 +913,7 @@ class _MtpState:
     # its index (a one-off host cost the depth controller must not time as
     # the window's).
     context_copy: Optional[Any] = None
+    structured_copy: StructuredCopy | None = None
     copy_drafts: bool = False
     depth_sizer: Any = None
     live_depth: Any = None
@@ -4907,7 +4909,8 @@ def _context_copy_drafts(
     of exactly that many tokens replaces the drafter's block, except a
     verbatim copy on a target with 16-row windows, which may run past it.
     """
-    if state.context_copy is None:
+    first_copy = state.context_copy is None
+    if first_copy:
         # A wide copy verifies MAX_COPY + 1 rows. A declared verify cap decides
         # (GLM-5.3's indexer pool rolls back at most 8 rows, Inkling 2 verifies
         # 16); without one only row-exact targets cover 16-row windows.
@@ -4933,7 +4936,35 @@ def _context_copy_drafts(
         # the block replaces it: DSpark already drafts repeated text accurately.
         block = state.depth
     if block is None:
-        return copier.propose(room)
+        tokenizer = getattr(gen_batch.model, "_omlx_structured_copy_tokenizer", None)
+        if tokenizer is None or (not first_copy and state.structured_copy is None):
+            return copier.propose(room)
+        paused = copier.paused
+        native = copier.propose(room)
+        if (
+            paused
+            or not state.verifies_alone
+            or room < 3
+            or not copier.wide_window
+            or not _mtp_state_valid_for_batch(gen_batch, state)
+            or getattr(_resolve_sampler(gen_batch), "temp", None) != 0
+            or not _row_exact_verify(gen_batch.model)
+            or _drafter_for(gen_batch.model) is not None
+            or _cluster_mtp(gen_batch.model) is not None
+            or _has_grammar_processors(gen_batch)
+        ):
+            return native
+        history = gen_batch.tokens[0]
+        generated = gen_batch._num_tokens[0]
+        if first_copy:
+            state.structured_copy = StructuredCopy.prepare(
+                tokenizer, history, len(history) - generated
+            )
+        if state.structured_copy is None:
+            return native
+        return state.structured_copy.propose(
+            history, committed_ids, generated, room, native
+        )
     if copier.wide_window:
         copied = copier.propose(min(room, block), wide_limit=room)
         if len(copied) > block:

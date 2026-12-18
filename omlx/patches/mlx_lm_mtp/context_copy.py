@@ -76,6 +76,10 @@ class ContextCopy:
         self._wide = False
 
     @property
+    def paused(self) -> bool:
+        return self._quiet > 0
+
+    @property
     def wide_window(self) -> bool:
         return self._wide_window
 
