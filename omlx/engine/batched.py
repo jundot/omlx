@@ -947,6 +947,8 @@ class BatchedEngine(BaseEngine):
         chat_template_kwargs: dict[str, Any] | None = None,
         is_partial: bool | None = None,
         add_generation_prompt: bool | None = None,
+        *,
+        tool_prefix_catalog: list[dict] | None = None,
     ) -> str:
         """Apply chat template to messages.
 
@@ -962,6 +964,7 @@ class BatchedEngine(BaseEngine):
                 compatibility with direct engine callers.
             add_generation_prompt: Overrides the partial-derived default, used
                 to render the same messages without the generation prompt.
+            tool_prefix_catalog: K2 must guard even a fully deferred catalog.
         """
         if hasattr(self._tokenizer, "apply_chat_template"):
             if is_partial is None:
@@ -995,8 +998,9 @@ class BatchedEngine(BaseEngine):
                 from ..patches.k2_horizon.tool_grammar import validate_tool_prefix
 
                 validate_chat_template_kwargs(template_kwargs)
-                if tools and self.grammar_compiler is not None:
-                    validate_tool_prefix(messages, tools, is_partial)
+                catalog = tool_prefix_catalog or tools
+                if catalog and self.grammar_compiler is not None:
+                    validate_tool_prefix(messages, catalog, is_partial)
             try:
                 return apply_chat_template_with_reasoning_effort_fallback(
                     self._tokenizer,
@@ -1084,6 +1088,7 @@ class BatchedEngine(BaseEngine):
             chat_template_kwargs=chat_template_kwargs,
             is_partial=is_partial,
             add_generation_prompt=add_generation_prompt,
+            tool_prefix_catalog=tools,
         )
         if add_special_tokens is None:
             return prompt, encode_prompt(
@@ -1165,7 +1170,7 @@ class BatchedEngine(BaseEngine):
 
             kwargs["compiled_grammar"] = compile_tool_grammar(
                 self.grammar_compiler,
-                convert_tools_for_template(tools),
+                convert_tools_for_template(tools, include_deferred=True),
                 kwargs.get("compiled_grammar"),
             )
 
@@ -1455,6 +1460,7 @@ class BatchedEngine(BaseEngine):
                 template_tools,
                 chat_template_kwargs=ct_kwargs,
                 is_partial=partial,
+                tool_prefix_catalog=tools,
             )
         )
 
@@ -1519,6 +1525,7 @@ class BatchedEngine(BaseEngine):
                 template_tools,
                 chat_template_kwargs=kwargs.get("chat_template_kwargs"),
                 is_partial=kwargs.get("is_partial"),
+                tool_prefix_catalog=tools,
             )
             # Standalone preflight keeps tokenizer failures for the real chat
             # path to surface through its existing error handler.
@@ -1622,6 +1629,7 @@ class BatchedEngine(BaseEngine):
                 template_tools,
                 chat_template_kwargs=ct_kwargs,
                 is_partial=partial,
+                tool_prefix_catalog=tools,
             )
         )
 

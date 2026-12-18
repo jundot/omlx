@@ -50,6 +50,7 @@ import os
 import shutil
 import time
 import uuid
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
@@ -77,6 +78,7 @@ from .api.anthropic_models import (
 from .api.anthropic_models import (
     TokenCountRequest,
     TokenCountResponse,
+    ToolChoice as AnthropicToolChoice,
 )
 from .api.anthropic_utils import (
     convert_anthropic_to_internal,
@@ -210,8 +212,10 @@ from .api.tool_calling import (
     parse_qwen_tool_calls,
     restore_gemma4_param_names,
     sanitize_tool_call_markup,
+    tools_for_header,
 )
 from .api.utils import (
+    _TOOL_RESULT_HAS_DEFINITIONS,
     clean_special_tokens,
     detect_and_strip_partial,
     extract_multimodal_content,
@@ -8120,6 +8124,8 @@ async def stream_anthropic_messages(
 # Fits the first classifier stage in Claude Code's 60 s deadline at about
 # 10 tok/s. Reasoning models that skip thinking often break the verdict format.
 _AUTO_MODE_CLASSIFIER_THINKING_BUDGET = 256
+# A small request can repeat a reference to a large schema many times.
+_MAX_EXPANDED_TOOL_DEFINITION_BYTES = 16 * 1024 * 1024
 
 
 @dataclass
@@ -8137,6 +8143,8 @@ async def _prepare_anthropic_prompt(
     request: AnthropicMessagesRequest,
     engine: BaseEngine,
     resolved_model: str | None,
+    references: Counter[str],
+    additions: set[str],
 ) -> _AnthropicPrompt:
     """Build the messages, tools and template kwargs /v1/messages renders.
 
@@ -8179,6 +8187,73 @@ async def _prepare_anthropic_prompt(
         f"has_tokenizer={engine.tokenizer is not None}"
     )
 
+    choice = request.tool_choice
+    tools_disabled = isinstance(choice, AnthropicToolChoice) and choice.type == "none"
+    # DistributedBatchedEngine and TransformersLLMEngine keep main's conversion.
+    local_render = type(engine) in (BatchedEngine, VLMBatchedEngine)
+    # Some models repeat the search unless the loaded tool appears in the header.
+    if references and not request_has_cache_control(request):
+        additions = additions.union(references)
+        references = Counter()
+    if (
+        isinstance(choice, AnthropicToolChoice)
+        and choice.type == "tool"
+        and choice.name
+    ):
+        additions = additions | {choice.name}
+    user_internal = None
+    if not tools_disabled:
+        user_internal = convert_anthropic_tools_to_internal(
+            request.tools, visible=additions if local_render else None
+        )
+    if getattr(engine, "is_diffusion_model", False) and not getattr(
+        engine, "supports_tool_calling", False
+    ):
+        if user_internal:
+            raise InvalidRequestError(
+                "Tool calling is not supported for this diffusion model "
+                "(no tool parser matched its chat template).",
+                field="tools",
+            )
+        internal_tools = None
+    elif not tools_disabled and _server_state.mcp_manager and mcp_tools_exposed():
+        mcp_openai_tools = _server_state.mcp_manager.get_all_tools_openai()
+        combined = (mcp_openai_tools or []) + (user_internal or [])
+        if combined:
+            seen = {}
+            for tool in combined:
+                name = tool.get("function", {}).get("name", "")
+                seen[name] = tool
+            internal_tools = list(seen.values())
+        else:
+            internal_tools = None
+    else:
+        internal_tools = user_internal
+
+    # Gemma 4 drops required params that lack descriptions - enrich them
+    if internal_tools and "gemma" in (resolved_model or "").lower():
+        internal_tools = enrich_tool_params_for_gemma4(internal_tools)
+
+    tool_definitions: dict[str, str] = {}
+    if internal_tools and local_render and references:
+        referenced = {
+            tool["function"]["name"]: tool
+            for tool in internal_tools
+            if tool["function"]["name"] in references
+        }
+        definition_bytes = 0
+        for definition in convert_tools_for_template(
+            list(referenced.values()), include_deferred=True
+        ):
+            name = definition["function"]["name"]
+            line = json.dumps(definition, ensure_ascii=False)
+            definition_bytes += (len(line.encode()) + 1) * references[name]
+            if definition_bytes > _MAX_EXPANDED_TOOL_DEFINITION_BYTES:
+                raise InvalidRequestError(
+                    "Expanded tool definitions exceed the byte limit"
+                )
+            tool_definitions[name] = line
+
     # Convert Anthropic format to internal format
     # Harmony models need special handling to preserve tool format
     is_vlm = _engine_accepts_images(engine)
@@ -8200,6 +8275,7 @@ async def _prepare_anthropic_prompt(
             max_tool_result_tokens,
             engine.tokenizer,
             consolidate_system_messages=False,
+            tool_definitions=tool_definitions,
         )
     else:
         messages = convert_anthropic_to_internal(
@@ -8209,6 +8285,7 @@ async def _prepare_anthropic_prompt(
             preserve_images=is_vlm,
             native_reasoning_content=native_reasoning,
             consolidate_system_messages=False,
+            tool_definitions=tool_definitions,
         )
 
     # Apply model-specific message extraction (e.g. Gemma 4 converts
@@ -8228,6 +8305,9 @@ async def _prepare_anthropic_prompt(
             **extractor_kwargs,
         )
 
+    for message in messages:
+        message.pop(_TOOL_RESULT_HAS_DEFINITIONS, None)
+
     # Detect and strip partial mode at the API boundary — exactly once.
     is_partial = detect_and_strip_partial(messages)
 
@@ -8244,45 +8324,11 @@ async def _prepare_anthropic_prompt(
 
     _apply_preserve_thinking_default(resolved_model, merged_ct_kwargs)
 
-    # Merge MCP tools with user-provided Anthropic tools unless
-    # tool_choice is {"type": "none"}, same as /v1/chat/completions.
-    tools_disabled = getattr(request.tool_choice, "type", None) == "none"
-    user_internal = (
-        None if tools_disabled else convert_anthropic_tools_to_internal(request.tools)
-    )
-    if getattr(engine, "is_diffusion_model", False) and not getattr(
-        engine, "supports_tool_calling", False
-    ):
-        if user_internal:
-            raise InvalidRequestError(
-                "Tool calling is not supported for this diffusion model "
-                "(no tool parser matched its chat template).",
-                field="tools",
-            )
-        internal_tools = None
-    elif not tools_disabled and _server_state.mcp_manager and mcp_tools_exposed():
-        mcp_openai_tools = _server_state.mcp_manager.get_all_tools_openai()
-        combined = (mcp_openai_tools or []) + (user_internal or [])
-        # Deduplicate by function name (user tools take precedence)
-        if combined:
-            seen = {}
-            for tool in combined:
-                name = tool.get("function", {}).get("name", "")
-                seen[name] = tool
-            internal_tools = list(seen.values())
-        else:
-            internal_tools = None
-    else:
-        internal_tools = user_internal
-    # Gemma 4 drops required params that lack descriptions — enrich them
-    if internal_tools and "gemma" in (resolved_model or "").lower():
-        internal_tools = enrich_tool_params_for_gemma4(internal_tools)
-
     await _ensure_tokenizer_for_system_probe(engine, messages)
     messages = prepare_system_messages_for_template(
         messages,
         engine.tokenizer,
-        tools=internal_tools,
+        tools=tools_for_header(internal_tools),
         chat_template_kwargs=merged_ct_kwargs or None,
         is_partial=is_partial,
         unsupported_mid_system_policy=_unsupported_mid_system_policy(),
@@ -8341,7 +8387,7 @@ async def create_anthropic_message(
     Streaming is supported with `stream: true`.
     """
     _reject_lone_surrogates(request)
-    validate_anthropic_tool_references(request)
+    references, additions = validate_anthropic_tool_references(request)
     logger.debug(
         f"Anthropic Messages request: model={request.model}, "
         f"messages={len(request.messages)}, stream={request.stream}, "
@@ -8368,7 +8414,9 @@ async def create_anthropic_message(
         # Use the exact model selected by the pool, including fallback.
         resolved_model = _serving_model_id(lease, request.model)
 
-        prompt = await _prepare_anthropic_prompt(request, engine, resolved_model)
+        prompt = await _prepare_anthropic_prompt(
+            request, engine, resolved_model, references, additions
+        )
         messages = prompt.messages
         internal_tools = prompt.tools
         merged_ct_kwargs = prompt.chat_template_kwargs
@@ -8630,7 +8678,7 @@ async def count_anthropic_tokens(
     This is compatible with Anthropic's token counting API.
     """
     _reject_lone_surrogates(request)
-    validate_anthropic_tool_references(request)
+    references, additions = validate_anthropic_tool_references(request)
     if _server_state.oq_manager and _server_state.oq_manager.is_quantizing:
         raise HTTPException(
             status_code=503,
@@ -8656,7 +8704,9 @@ async def count_anthropic_tokens(
             thinking=request.thinking,
             output_config=request.output_config,
         )
-        prompt = await _prepare_anthropic_prompt(temp_request, engine, resolved_model)
+        prompt = await _prepare_anthropic_prompt(
+            temp_request, engine, resolved_model, references, additions
+        )
         input_tokens, _ = await _prepare_prompt_off_loop(
             engine, _count_anthropic_prompt, prompt
         )

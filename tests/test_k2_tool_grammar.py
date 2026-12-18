@@ -131,6 +131,33 @@ def test_optional_backend_and_conflicting_constraints(compiler):
         compile_tool_grammar(compiler, tools_for("read"), existing)
 
 
+def test_fully_deferred_catalog_stays_in_k2_grammar_and_prefix_check(compiler):
+    from omlx.api.anthropic_utils import convert_anthropic_tools_to_internal
+    from omlx.engine.batched import BatchedEngine
+
+    tools = convert_anthropic_tools_to_internal(
+        [{"name": "read", "input_schema": {"type": "object"}, "defer_loading": True}],
+        visible=set(),
+    )
+    engine = BatchedEngine(model_name="test-model")
+    engine._model = SimpleNamespace(config=SimpleNamespace(model_type="k2_horizon"))
+    engine._grammar_compiler = compiler
+    engine._tokenizer = SimpleNamespace(apply_chat_template=lambda *a, **kw: "")
+    messages = [{"role": "assistant", "content": "<ifm|tool_calls>"}]
+    with pytest.raises(InvalidRequestError, match="prefix"):
+        engine._apply_chat_template(
+            messages, [], is_partial=True, tool_prefix_catalog=tools
+        )
+
+    kwargs = {}
+    engine._prepare_k2_tool_grammar(tools, kwargs)
+    matcher = xgr.GrammarMatcher(kwargs["compiled_grammar"])
+    assert accept(
+        matcher,
+        "<ifm|tool_calls><ifm|tool_call>read</ifm|tool_call></ifm|tool_calls>",
+    )
+
+
 def test_non_k2_engine_does_not_touch_grammar():
     from omlx.engine.batched import BatchedEngine
 

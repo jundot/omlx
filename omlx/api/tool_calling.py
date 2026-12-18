@@ -4285,7 +4285,24 @@ class ToolCallStreamFilter:
         return recovered + buf
 
 
-def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:
+_DEFERRED_TOOL = "_deferred"
+
+
+def tools_for_header(tools: list | None) -> list | None:
+    """Return the tools visible in the prompt, before template normalization."""
+    if not tools:
+        return None
+    visible = [
+        tool
+        for tool in tools
+        if not isinstance(tool, dict) or not tool.get(_DEFERRED_TOOL)
+    ]
+    return visible or None
+
+
+def convert_tools_for_template(
+    tools: Optional[List], *, include_deferred: bool = False
+) -> Optional[List[dict]]:
     """
     Convert OpenAI tools format to format expected by tokenizer.apply_chat_template.
 
@@ -4297,10 +4314,13 @@ def convert_tools_for_template(tools: Optional[List]) -> Optional[List[dict]]:
 
     Args:
         tools: List of ToolDefinition objects or dicts in OpenAI format
+        include_deferred: Keep the full catalog for grammar and reference expansion.
 
     Returns:
         List of tool definitions in template format, or None if no tools
     """
+    if not include_deferred:
+        tools = tools_for_header(tools)
     if not tools:
         return None
 

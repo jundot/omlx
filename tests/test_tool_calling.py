@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from omlx.api.anthropic_utils import convert_anthropic_tools_to_internal
 from omlx.api.openai_models import (
     FunctionCall,
     ResponseFormat,
@@ -629,6 +630,20 @@ class TestConvertToolsForTemplate:
         result = convert_tools_for_template([])
 
         assert result is None
+
+    def test_deferred_tool_is_hidden_from_template_but_kept_in_catalog(self):
+        tools = convert_anthropic_tools_to_internal(
+            [
+                {"name": "read", "input_schema": {}},
+                {"name": "search", "input_schema": {}, "defer_loading": True},
+            ],
+            visible=set(),
+        )
+        rendered = convert_tools_for_template(tools)
+        assert [t["function"]["name"] for t in rendered] == ["read"]
+
+        full = convert_tools_for_template(tools, include_deferred=True)
+        assert [t["function"]["name"] for t in full] == ["read", "search"]
 
     def test_dict_tools(self):
         """Test converting tools from dict format."""

@@ -2217,6 +2217,230 @@ def test_vlm_chat_routes_tokenize_prompt_once_off_the_event_loop(
     )
 
 
+@pytest.fixture
+def tool_search_body():
+    result = {
+        "type": "tool_result",
+        "tool_use_id": "search",
+        "content": [{"type": "tool_reference", "tool_name": "read"}],
+    }
+    return {
+        "model": "test-model",
+        "max_tokens": 16,
+        "tools": [
+            {"name": "search", "input_schema": {}},
+            {"name": "read", "input_schema": {}, "defer_loading": True},
+        ],
+        "messages": [{"role": "user", "content": [result]}],
+    }
+
+
+@pytest.fixture
+def cached_search_body(tool_search_body):
+    tool_search_body["tools"][0]["cache_control"] = {"type": "ephemeral"}
+    return tool_search_body
+
+
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+def test_tool_reference_without_cache_control_promotes_only_loaded_tools(
+    served_vlm_engine, tool_search_body, path
+):
+    tool_search_body["tools"].append(
+        {"name": "write", "input_schema": {}, "defer_loading": True}
+    )
+    response = TestClient(srv.app).post(path, json=tool_search_body)
+
+    assert response.status_code == 200, response.text
+    render = served_vlm_engine.engine.tokenizer.apply_chat_template.call_args
+    assert [t["function"]["name"] for t in render.kwargs["tools"]] == ["search", "read"]
+    assert render.args[0] == [{"role": "user", "content": "[Tool Result (search)]: "}]
+
+
+_READ_DEFINITION = (
+    '{"type": "function", "function": {"name": "read", '
+    '"description": "", "parameters": {}}}'
+)
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_vl", "gpt_oss", "gemma4"])
+@pytest.mark.parametrize("single_block", [False, True])
+def test_tool_reference_expands_only_in_the_result(
+    served_vlm_engine, cached_search_body, model_type, single_block
+):
+    engine = served_vlm_engine.engine
+    engine._vlm_model.config.model_type = model_type
+    engine.tokenizer.chat_template = "{% if role == 'tool' %}{{ tool_calls }}{% endif %}"
+    body = dict(cached_search_body, stream=True)
+    if single_block:
+        result = body["messages"][0]["content"][0]
+        result["content"] = result["content"][0]
+    response = TestClient(srv.app).post("/v1/messages", json=body)
+
+    assert response.status_code == 200, response.text
+    assert "event: message_stop" in response.text, response.text
+    render = engine.tokenizer.apply_chat_template.call_args
+    assert [t["function"]["name"] for t in render.kwargs["tools"]] == ["search"]
+    catalog = served_vlm_engine.generated[0]["tools"]
+    assert [t["function"]["name"] for t in catalog] == ["search", "read"]
+    if model_type == "gemma4":
+        assert render.args[0][0]["tool_responses"] == [
+            {"name": "search", "response": json.loads(_READ_DEFINITION)}
+        ]
+    else:
+        expected = (
+            json.loads(_READ_DEFINITION) if model_type == "gpt_oss" else _READ_DEFINITION
+        )
+        assert render.args[0] == [
+            {"role": "tool", "tool_call_id": "search", "content": expected}
+        ]
+
+
+def test_error_tool_result_does_not_expand_reference(
+    served_vlm_engine, cached_search_body
+):
+    failed = {
+        "type": "tool_result",
+        "tool_use_id": "failed",
+        "is_error": True,
+        "content": [{"type": "tool_reference", "tool_name": "read"}],
+    }
+    cached_search_body["messages"][0]["content"].append(failed)
+    response = TestClient(srv.app).post(
+        "/v1/messages/count_tokens", json=cached_search_body
+    )
+    assert response.status_code == 200, response.text
+    render = served_vlm_engine.engine.tokenizer.apply_chat_template.call_args
+    assert render.args[0] == [
+        {
+            "role": "user",
+            "content": (
+                f"[Tool Result (search)]: {_READ_DEFINITION}\n"
+                "[Tool Error (failed)]: "
+            ),
+        }
+    ]
+
+
+def test_explicit_template_kwargs_override_rendered_tools(
+    served_vlm_engine, tool_search_body
+):
+    override = [{"type": "function", "function": {"name": "override"}}]
+    body = dict(
+        tool_search_body, max_tokens=16, chat_template_kwargs={"tools": override}
+    )
+    response = TestClient(srv.app).post("/v1/messages", json=body)
+    assert response.status_code == 200, response.text
+    render = served_vlm_engine.engine.tokenizer.apply_chat_template.call_args
+    assert render.kwargs["tools"] == override
+
+
+@pytest.mark.parametrize("model_type", ["gemma4", "gpt_oss", "qwen3_vl"])
+def test_tool_result_limit_truncates_text_before_definitions(
+    served_vlm_engine, cached_search_body, model_type, monkeypatch
+):
+    engine = served_vlm_engine.engine
+    engine._vlm_model.config.model_type = model_type
+    engine.tokenizer.has_tool_calling = True
+    engine.tokenizer.encode = lambda text, **kw: list(text.encode())
+    engine.tokenizer.decode = lambda ids: bytes(ids).decode()
+    settings = ModelSettings(max_tool_result_tokens=3)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: settings)
+    items = cached_search_body["messages"][0]["content"][0]["content"]
+    items *= 2
+    items.insert(0, {"type": "text", "text": "abcdef"})
+    cached_search_body["messages"].insert(0, {"role": "user", "content": "Read"})
+
+    response = TestClient(srv.app).post(
+        "/v1/messages/count_tokens", json=cached_search_body
+    )
+
+    assert response.status_code == 200, response.text
+    msg = engine.tokenizer.apply_chat_template.call_args.args[0][-1]
+    if model_type == "gemma4":
+        content = msg["tool_responses"][0]["response"]
+    else:
+        assert msg["role"] == "tool"
+        content = msg["content"]
+    assert content == (
+        'abc\n\n<truncated total_tokens="6" shown_tokens="3" />\n'
+        f"{_READ_DEFINITION}\n{_READ_DEFINITION}"
+    )
+
+
+@pytest.mark.parametrize("source", ["tool_addition", "tool", "none"])
+def test_only_selected_tools_enter_the_header(
+    served_vlm_engine, tool_search_body, source
+):
+    body = tool_search_body
+    body["tools"][0]["defer_loading"] = True
+    if source == "tool_addition":
+        addition = {"type": source, "tool": {"type": "tool_reference", "name": "read"}}
+        body["messages"] = [
+            {"role": "user", "content": "Read"},
+            {"role": "system", "content": [addition]},
+        ]
+    elif source == "tool":
+        body["messages"] = [{"role": "user", "content": "Read"}]
+        body["tool_choice"] = {"type": "tool", "name": "read"}
+    else:
+        body["tool_choice"] = {"type": "none"}
+
+    response = TestClient(srv.app).post("/v1/messages/count_tokens", json=body)
+
+    assert response.status_code == 200, response.text
+    render = served_vlm_engine.engine.tokenizer.apply_chat_template.call_args
+    names = [t["function"]["name"] for t in render.kwargs.get("tools", [])]
+    assert names == ([] if source == "none" else ["read"])
+    if source == "none":
+        assert render.args[0][0]["content"] == "[Tool Result (search)]: "
+    else:
+        assert render.args[0] == [{"role": "user", "content": "Read"}]
+
+
+def test_repeated_references_consume_the_expansion_budget(
+    served_vlm_engine, cached_search_body, monkeypatch
+):
+    monkeypatch.setattr(srv, "_MAX_EXPANDED_TOOL_DEFINITION_BYTES", 100)
+    cached_search_body["messages"][0]["content"][0]["content"] *= 2
+    response = TestClient(srv.app).post("/v1/messages", json=cached_search_body)
+    assert response.status_code == 400
+    assert response.json()["error"]["message"] == (
+        "Expanded tool definitions exceed the byte limit"
+    )
+
+
+def test_shadowed_mcp_schema_is_not_enriched(
+    prepared_chat_engine, cached_search_body, monkeypatch
+):
+    engine = prepared_chat_engine
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "get_engine_pool", _mock_pool)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    manager = MagicMock()
+    manager.get_all_tools_openai.return_value = [
+        {
+            "type": "function",
+            "function": {
+                "name": "read",
+                "parameters": {"properties": {"enabled": True}},
+            },
+        }
+    ]
+    monkeypatch.setattr(srv._server_state, "mcp_manager", manager)
+    monkeypatch.setattr(srv, "mcp_tools_exposed", lambda: True)
+    body = dict(cached_search_body, model="gemma4")
+    response = TestClient(srv.app).post("/v1/messages/count_tokens", json=body)
+    assert response.status_code == 200, response.text
+    messages, header = engine._apply_chat_template.call_args.args
+    assert [t["function"]["name"] for t in header] == ["search"]
+    assert messages[0]["content"] == (
+        f"[Tool Result (search)]: {_READ_DEFINITION}"
+    )
+
+
 def test_vlm_count_tokens_route_encodes_off_the_event_loop(served_vlm_engine):
     served = served_vlm_engine
 

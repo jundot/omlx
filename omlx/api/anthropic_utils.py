@@ -9,6 +9,7 @@ import base64
 import json
 import logging
 import uuid
+from collections import Counter
 from collections.abc import Iterator
 from typing import Any
 
@@ -28,7 +29,8 @@ from .anthropic_models import (
     TokenCountRequest,
 )
 from .openai_models import ToolCall
-from .utils import _strip_client_budget_markers
+from .tool_calling import _DEFERRED_TOOL
+from .utils import _TOOL_RESULT_HAS_DEFINITIONS, _strip_client_budget_markers
 
 _PRESERVE_ROLE_BOUNDARY = "_preserve_role_boundary"
 logger = logging.getLogger(__name__)
@@ -198,6 +200,8 @@ def convert_anthropic_to_internal(
     preserve_images: bool = False,
     native_reasoning_content: bool = False,
     consolidate_system_messages: bool = True,
+    *,
+    tool_definitions: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Convert Anthropic Messages API format to internal format.
@@ -343,6 +347,9 @@ def convert_anthropic_to_internal(
                             image_parts = []
                             audio_parts = []
                             saw_tool_result = True
+                            definitions = _tool_result_definitions(
+                                block_dict, tool_definitions
+                            )
                             processed_messages.append(
                                 {
                                     "role": "tool",
@@ -351,9 +358,13 @@ def convert_anthropic_to_internal(
                                         block_dict.get("content", ""),
                                         max_tokens=max_tool_result_tokens,
                                         tokenizer=tokenizer,
+                                        definitions=definitions,
                                     ),
                                 }
                             )
+                            if definitions:
+                                result = processed_messages[-1]
+                                result[_TOOL_RESULT_HAS_DEFINITIONS] = True
                             if preserve_images:
                                 _extract_images_from_tool_result_content(
                                     block_dict.get("content", ""), image_parts
@@ -415,6 +426,9 @@ def convert_anthropic_to_internal(
                         block_dict.get("content", ""),
                         max_tokens=max_tool_result_tokens,
                         tokenizer=tokenizer,
+                        definitions=_tool_result_definitions(
+                            block_dict, tool_definitions if role == "user" else None
+                        ),
                     )
                     is_error = block_dict.get("is_error", False)
                     prefix = "[Tool Error" if is_error else "[Tool Result"
@@ -483,6 +497,8 @@ def convert_anthropic_to_internal_harmony(
     max_tool_result_tokens: int | None = None,
     tokenizer: Any | None = None,
     consolidate_system_messages: bool = True,
+    *,
+    tool_definitions: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Convert Anthropic Messages API format to internal format for Harmony (gpt-oss) models.
@@ -565,6 +581,9 @@ def convert_anthropic_to_internal_harmony(
                     # Tool result - will be converted to role="tool" message
                     tool_use_id = block_dict.get("tool_use_id", "")
                     result_content = block_dict.get("content", "")
+                    definitions = _tool_result_definitions(
+                        block_dict, tool_definitions if role == "user" else None
+                    )
 
                     if isinstance(result_content, str):
                         # Try JSON parse BEFORE truncation so we can pretty-print
@@ -605,23 +624,22 @@ def convert_anthropic_to_internal_harmony(
                                 max_tokens=max_tool_result_tokens,
                                 tokenizer=tokenizer,
                             )
-                    elif isinstance(result_content, list):
+                    elif isinstance(result_content, list) or definitions:
                         # Extract text from content blocks
                         extracted = _extract_tool_result_content(
                             result_content,
                             max_tokens=max_tool_result_tokens,
                             tokenizer=tokenizer,
+                            definitions=definitions,
                         )
-                        # Only try json.loads if content was NOT truncated
-                        if (
-                            isinstance(extracted, str)
-                            and "<truncated " not in extracted
-                        ):
+                        if definitions:
+                            result_content = extracted
+                        elif "<truncated " not in extracted:
                             try:
                                 result_content = json.loads(extracted)
                             except (json.JSONDecodeError, ValueError):
                                 result_content = extracted
-                        elif isinstance(extracted, str) and "<truncated " in extracted:
+                        else:
                             # Check if pre-truncation content was JSON-like
                             content_part = extracted.split("\n\n<truncated")[0].strip()
                             if content_part and content_part[0] in "{[":
@@ -630,14 +648,14 @@ def convert_anthropic_to_internal_harmony(
                                 result_content = _wrap_truncated_for_harmony(extracted)
                             else:
                                 result_content = extracted
-                        else:
-                            result_content = extracted
                     tool_results.append(
                         {
                             "tool_use_id": tool_use_id,
                             "content": result_content,
                         }
                     )
+                    if definitions:
+                        tool_results[-1][_TOOL_RESULT_HAS_DEFINITIONS] = True
 
                 elif block_type == "thinking":
                     # Thinking blocks are ignored (reasoning content is not passed to model)
@@ -673,6 +691,8 @@ def convert_anthropic_to_internal_harmony(
                             "content": tr["content"],  # dict or string
                         }
                     )
+                    if tr.get(_TOOL_RESULT_HAS_DEFINITIONS):
+                        processed_messages[-1][_TOOL_RESULT_HAS_DEFINITIONS] = True
             else:
                 # Other roles
                 processed_messages.append(
@@ -838,6 +858,8 @@ def truncate_tool_result(
 
 
 def _tool_reference_names(content: object) -> Iterator[object]:
+    if isinstance(content, dict):
+        content = [content]
     if isinstance(content, list):
         for item in content:
             if isinstance(item, dict) and item.get("type") == "tool_reference":
@@ -846,26 +868,34 @@ def _tool_reference_names(content: object) -> Iterator[object]:
 
 def validate_anthropic_tool_references(
     request: MessagesRequest | TokenCountRequest,
-) -> None:
+) -> tuple[Counter[str], set[str]]:
     """Resolve references against client declarations, not server MCP tools."""
     names = {
         tool.name for tool in request.tools or [] if not _is_server_side_tool(tool.type)
     }
 
     def resolve(name: object) -> str:
-        if not isinstance(name, str) or name not in names:
+        if not isinstance(name, str):
+            raise InvalidRequestError("Tool reference name must be a string")
+        if name not in names:
             raise InvalidRequestError(
                 f"Tool reference '{name}' not found in available tools"
             )
         return name
 
+    references: Counter[str] = Counter()
+    additions: set[str] = set()
     for message in request.messages:
         if not isinstance(message.content, list):
             continue
         for block in message.content:
-            if isinstance(block, ContentBlockToolResult):
+            if (
+                message.role == "user"
+                and isinstance(block, ContentBlockToolResult)
+                and not block.is_error
+            ):
                 for name in _tool_reference_names(block.content):
-                    resolve(name)
+                    references[resolve(name)] += 1
             elif (
                 message.role == "system"
                 and isinstance(block, ContentBlockUnknown)
@@ -873,13 +903,28 @@ def validate_anthropic_tool_references(
             ):
                 tool = block.model_dump().get("tool")
                 if isinstance(tool, dict) and tool.get("type") == "tool_reference":
-                    resolve(tool.get("name"))
+                    additions.add(resolve(tool.get("name")))
+    return references, additions
+
+
+def _tool_result_definitions(
+    block: dict, definitions: dict[str, str] | None
+) -> str:
+    if not definitions or block.get("is_error"):
+        return ""
+    return "\n".join(
+        definitions[name]
+        for name in _tool_reference_names(block.get("content"))
+        if name in definitions
+    )
 
 
 def _extract_tool_result_content(
     content: Any,
     max_tokens: int | None = None,
     tokenizer: Any | None = None,
+    *,
+    definitions: str = "",
 ) -> str:
     """Extract text from tool result content.
 
@@ -904,6 +949,8 @@ def _extract_tool_result_content(
                 text_parts.append(item)
         result_text = "\n".join(text_parts)
     elif isinstance(content, dict):
+        if definitions:
+            return definitions
         if content.get("type") == "text":
             result_text = content.get("text", "")
         else:
@@ -921,6 +968,8 @@ def _extract_tool_result_content(
             f"result_len={len(result_text) if result_text else 0}"
         )
 
+    if definitions:
+        return f"{result_text}\n{definitions}" if result_text else definitions
     return result_text
 
 
@@ -949,6 +998,8 @@ def _is_server_side_tool(tool_type: object) -> bool:
 
 def convert_anthropic_tools_to_internal(
     tools: list[AnthropicTool] | None,
+    *,
+    visible: set[str] | None = None,
 ) -> list[dict[str, Any]] | None:
     """
     Convert Anthropic tools to internal/OpenAI format.
@@ -961,6 +1012,7 @@ def convert_anthropic_tools_to_internal(
 
     Args:
         tools: List of Anthropic tool definitions
+        visible: Promoted names, or None for engines that render the entire catalog.
 
     Returns:
         List of internal tool definitions, or None if no executable tools
@@ -994,6 +1046,12 @@ def convert_anthropic_tools_to_internal(
                 },
             }
         )
+        if (
+            visible is not None
+            and tool_dict.get("defer_loading") is True
+            and tool_dict.get("name") not in visible
+        ):
+            internal_tools[-1][_DEFERRED_TOOL] = True
 
     if dropped:
         logger.info(

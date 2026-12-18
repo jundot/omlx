@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 from mlx_embeddings.tokenizer_utils import TokenizerWrapper
 from starlette.datastructures import Headers
 
+import omlx.server as srv
 from omlx.api.responses_utils import ResponseStore
 from omlx.engine.base import BaseEngine
 from omlx.engine.decision import DecisionEngine
@@ -1801,17 +1802,24 @@ class TestAnthropicMessagesEndpoint:
             ("user", {
                 "type": "tool_result",
                 "tool_use_id": "search",
-                "content": [{"type": "tool_reference", "tool_name": "read"}],
+                "content": [{"type": "tool_reference", "tool_name": "mcp_search"}],
+            }),
+            ("user", {
+                "type": "tool_result",
+                "tool_use_id": "search",
+                "content": {"type": "tool_reference", "tool_name": "mcp_search"},
             }),
             ("system", {
                 "type": "tool_addition",
-                "tool": {"type": "tool_reference", "name": "read"},
+                "tool": {"type": "tool_reference", "name": "mcp_search"},
             }),
         ],
     )
     def test_unknown_tool_reference_rejected_before_loading_model(
-        self, client, mock_engine_pool, path, role, block
+        self, client, mock_engine_pool, path, role, block, monkeypatch
     ):
+        monkeypatch.setattr(srv._server_state, "mcp_manager", _RecordingMCPManager())
+        monkeypatch.setattr(srv, "mcp_tools_exposed", lambda: True)
         body = {
             "model": "test-model",
             "messages": [{"role": role, "content": [block]}],
@@ -1826,11 +1834,83 @@ class TestAnthropicMessagesEndpoint:
         assert response.status_code == 400
         assert response.json()["error"] == {
             "type": "invalid_request_error",
-            "message": "Tool reference 'read' not found in available tools",
+            "message": "Tool reference 'mcp_search' not found in available tools",
             "param": None,
             "code": None,
         }
         assert mock_engine_pool.get_engine_calls == []
+
+    def test_invalid_reference_name_is_not_echoed(self, client):
+        result = {
+            "type": "tool_result",
+            "tool_use_id": "search",
+            "content": [{"type": "tool_reference", "tool_name": ["read"]}],
+        }
+        body = {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": [result]}],
+        }
+        response = client.post("/v1/messages/count_tokens", json=body)
+        assert response.status_code == 400
+        assert response.json()["error"]["message"] == (
+            "Tool reference name must be a string"
+        )
+
+    @pytest.mark.parametrize("role, failed", [("user", True), ("assistant", False)])
+    def test_ignored_tool_results_do_not_require_declarations(
+        self, client, role, failed
+    ):
+        result = {
+            "type": "tool_result",
+            "tool_use_id": "search",
+            "is_error": failed,
+            "content": [{"type": "tool_reference", "tool_name": "gone"}],
+        }
+        body = {
+            "model": "test-model",
+            "max_tokens": 16,
+            "messages": [{"role": role, "content": [result]}],
+        }
+        response = client.post("/v1/messages", json=body)
+        assert response.status_code == 200, response.text
+
+    def test_external_engine_gets_text_and_full_catalog_without_expansion(
+        self, client, mock_llm_engine
+    ):
+        mock_llm_engine.chat = AsyncMock(wraps=mock_llm_engine.chat)
+        result = {
+            "type": "tool_result",
+            "tool_use_id": "search",
+            "content": [
+                {"type": "text", "text": "found"},
+                {"type": "tool_reference", "tool_name": "read"},
+            ],
+        }
+        response = client.post(
+            "/v1/messages",
+            json={
+                "model": "test-model",
+                "max_tokens": 16,
+                "tools": [{"name": "read", "input_schema": {}, "defer_loading": True}],
+                "messages": [{"role": "user", "content": [result]}],
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        sent = mock_llm_engine.chat.call_args.kwargs
+        assert sent["messages"] == [
+            {
+                "role": "user",
+                "content": "[Tool Result (search)]: found",
+                "_preserve_role_boundary": True,
+            }
+        ]
+        assert sent["tools"] == [
+            {
+                "type": "function",
+                "function": {"name": "read", "description": None, "parameters": {}},
+            }
+        ]
 
     def test_anthropic_messages_with_exposed_profile_model(
         self, client, mock_llm_engine, mock_engine_pool, tmp_path

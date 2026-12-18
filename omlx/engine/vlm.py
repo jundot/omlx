@@ -42,7 +42,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 import mlx.core as mx
 import numpy as np
 
-from ..api.tool_calling import convert_tools_for_template
+from ..api.tool_calling import convert_tools_for_template, tools_for_header
 from ..api.utils import (
     clean_special_tokens,
     detect_and_strip_partial,
@@ -6217,8 +6217,8 @@ class VLMBatchedEngine(BaseEngine):
         }
         if self._enable_thinking is not None:
             template_kwargs["enable_thinking"] = self._enable_thinking
-        if tools:
-            template_kwargs["tools"] = tools
+        if visible_tools := tools_for_header(tools):
+            template_kwargs["tools"] = visible_tools
         if chat_template_kwargs:
             template_kwargs.update(chat_template_kwargs)
         _apply_template_thinking_mode(model_type, template_kwargs)

@@ -39,6 +39,7 @@ from omlx.api.anthropic_utils import (
     request_has_cache_control,
 )
 from omlx.api.openai_models import ContentPart, FunctionCall, Message, ToolCall
+from omlx.api.tool_calling import extract_tool_calls_with_thinking
 from omlx.api.utils import (
     SPECIAL_TOKENS_PATTERN,
     _chat_template_supports_tool_role,
@@ -1664,6 +1665,16 @@ class TestConvertAnthropicToolsToInternal:
         assert len(result) == 1
         assert result[0]["function"]["name"] == "custom"
         assert result[0]["function"]["parameters"] == {"type": "object"}
+
+    def test_deferred_tool_is_accepted_by_tool_call_parser(self):
+        read = AnthropicTool.model_validate(
+            {"name": "read", "input_schema": {}, "defer_loading": True}
+        )
+        tools = convert_anthropic_tools_to_internal([read], visible=set())
+
+        thinking = '<tool_call>{"name":"read","arguments":{}}</tool_call>'
+        result = extract_tool_calls_with_thinking(thinking, "Reading.", None, tools)
+        assert [call.function.name for call in result.tool_calls or ()] == ["read"]
 
 
 class TestConvertInternalToAnthropicResponse:

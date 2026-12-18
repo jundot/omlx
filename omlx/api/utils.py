@@ -12,6 +12,8 @@ from .openai_models import Message
 from .responses_utils import _flush_pending_tool_images
 from .thinking import extract_thinking
 
+_TOOL_RESULT_HAS_DEFINITIONS = "_tool_result_has_definitions"
+
 # Model families whose chat templates consume message.reasoning_content directly.
 _NATIVE_REASONING_MODEL_TYPES = {
     "minimax_m3",
@@ -1650,7 +1652,9 @@ def extract_harmony_messages(
                 tool_content = _extract_text_from_content_list(content)
             else:
                 tool_content = content if content else ""
-            if max_tool_result_tokens and tokenizer and tool_content:
+            if msg.get(_TOOL_RESULT_HAS_DEFINITIONS):
+                parsed_content = _try_parse_json(tool_content)
+            elif max_tool_result_tokens and tokenizer and tool_content:
                 from .anthropic_utils import truncate_tool_result
 
                 # Parse JSON BEFORE truncation for better line-boundary cuts.

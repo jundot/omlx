@@ -7,8 +7,13 @@ import json
 import re
 from typing import Any
 
+from ..api.anthropic_utils import truncate_tool_result
 from ..api.responses_utils import _flush_pending_tool_images
-from ..api.utils import _PRESERVE_BOUNDARY_KEY, _extract_media_parts
+from ..api.utils import (
+    _PRESERVE_BOUNDARY_KEY,
+    _TOOL_RESULT_HAS_DEFINITIONS,
+    _extract_media_parts,
+)
 from ..utils.tokenizer import create_streaming_detokenizer
 from .output_parser import OutputParserFinalizeResult, OutputParserTokenResult
 
@@ -132,6 +137,21 @@ def extract_gemma4_messages(
             )
 
     tool_media: list[dict] = []
+
+    def tool_response(message: dict):
+        content = message.get("content", "")
+        if isinstance(content, list):
+            tool_media.extend(_extract_media_parts(content))
+            content = _extract_text_from_content_list(content)
+        if (
+            max_tool_result_tokens
+            and tokenizer
+            and content
+            and not message.get(_TOOL_RESULT_HAS_DEFINITIONS)
+        ):
+            content = truncate_tool_result(content, max_tool_result_tokens, tokenizer)
+        return _try_parse_json(content)
+
     i = 0
     while i < len(raw):
         msg = raw[i]
@@ -146,17 +166,7 @@ def extract_gemma4_messages(
             # Orphaned tool result with no preceding assistant turn — attach
             # to a synthetic assistant turn with no content.
             tool_call_id = msg.get("tool_call_id", "")
-            content = msg.get("content", "")
-            if isinstance(content, list):
-                tool_media += _extract_media_parts(content)
-                content = _extract_text_from_content_list(content)
-            if max_tool_result_tokens and tokenizer and content:
-                from ..api.anthropic_utils import truncate_tool_result
-
-                content = truncate_tool_result(
-                    content, max_tool_result_tokens, tokenizer
-                )
-            response = _try_parse_json(content)
+            response = tool_response(msg)
             # Fallback name: use tool_call_id
             processed.append(
                 {
@@ -238,17 +248,7 @@ def extract_gemma4_messages(
             while i < len(raw) and raw[i].get("role") == "tool":
                 tr = raw[i]
                 tc_id = tr.get("tool_call_id", "")
-                tr_content = tr.get("content", "")
-                if isinstance(tr_content, list):
-                    tool_media += _extract_media_parts(tr_content)
-                    tr_content = _extract_text_from_content_list(tr_content)
-                if max_tool_result_tokens and tokenizer and tr_content:
-                    from ..api.anthropic_utils import truncate_tool_result
-
-                    tr_content = truncate_tool_result(
-                        tr_content, max_tool_result_tokens, tokenizer
-                    )
-                response = _try_parse_json(tr_content)
+                response = tool_response(tr)
                 name = tc_id_to_name.get(tc_id) or tc_id or "unknown"
                 tool_responses.append({"name": name, "response": response})
                 i += 1
