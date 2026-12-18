@@ -898,6 +898,39 @@ def test_preflight_calibration_memory_refuses_when_resident_model_exceeds_budget
     assert seen == [0.28, 1.0]
 
 
+def test_memory_guard_headroom_falls_back_when_dynamic_ceiling_below_usage(
+    tmp_path, monkeypatch
+):
+    from omlx.patches.deepseek_v41 import calibration
+
+    gib = 1024**3
+
+    class Enforcer:
+        def __init__(self, **kwargs):
+            pass
+
+        def get_admission_ceiling(self):
+            return 700 * 1024**2
+
+        def get_admission_soft_target(self):
+            return 630 * 1024**2
+
+        def get_residency_ceiling(self):
+            return 4 * gib
+
+    monkeypatch.setattr(
+        calibration, "ProcessMemoryEnforcer", lambda **kwargs: Enforcer()
+    )
+    monkeypatch.setattr(calibration, "get_phys_footprint", lambda: 840 * 1024**2)
+    monkeypatch.setattr(calibration, "resolve_default_base_path", lambda: tmp_path)
+    monkeypatch.setattr(calibration.time, "sleep", lambda _: None)
+    assert calibration._memory_guard_headroom() == (
+        4 * gib,
+        4 * gib,
+        840 * 1024**2,
+    )
+
+
 def test_offloaded_gram_pass_uses_model_fraction_and_maps_expert_slots(
     tmp_path, monkeypatch
 ):

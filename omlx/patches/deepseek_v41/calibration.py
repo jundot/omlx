@@ -109,6 +109,14 @@ def _memory_guard_headroom() -> tuple[int, int, int]:
     ceiling = int(enforcer.get_admission_ceiling())
     soft = int(enforcer.get_admission_soft_target())
     used = int(get_phys_footprint())
+    if ceiling > 0 and ceiling <= used:
+        stable = int(enforcer.get_residency_ceiling())
+        if stable > 0:
+            ceiling = soft = stable
+    elif soft > 0 and soft <= used:
+        stable = int(enforcer.get_residency_ceiling())
+        if stable > 0:
+            soft = stable
     return ceiling, soft, used
 
 
