@@ -1794,6 +1794,44 @@ class TestAnthropicMessagesEndpoint:
         assert tool_use_blocks[0]["input"] == {"city": "SF"}
         assert data["stop_reason"] == "tool_use"
 
+    @pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+    @pytest.mark.parametrize(
+        "role, block",
+        [
+            ("user", {
+                "type": "tool_result",
+                "tool_use_id": "search",
+                "content": [{"type": "tool_reference", "tool_name": "read"}],
+            }),
+            ("system", {
+                "type": "tool_addition",
+                "tool": {"type": "tool_reference", "name": "read"},
+            }),
+        ],
+    )
+    def test_unknown_tool_reference_rejected_before_loading_model(
+        self, client, mock_engine_pool, path, role, block
+    ):
+        body = {
+            "model": "test-model",
+            "messages": [{"role": role, "content": [block]}],
+        }
+        if path == "/v1/messages":
+            body["max_tokens"] = 16
+        if role == "system":
+            body["tools"] = [{"name": "web_search", "type": "web_search_20250305"}]
+
+        response = client.post(path, json=body)
+
+        assert response.status_code == 400
+        assert response.json()["error"] == {
+            "type": "invalid_request_error",
+            "message": "Tool reference 'read' not found in available tools",
+            "param": None,
+            "code": None,
+        }
+        assert mock_engine_pool.get_engine_calls == []
+
     def test_anthropic_messages_with_exposed_profile_model(
         self, client, mock_llm_engine, mock_engine_pool, tmp_path
     ):

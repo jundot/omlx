@@ -95,6 +95,7 @@ from .api.anthropic_utils import (
     is_auto_mode_classifier_request,
     map_finish_reason_to_stop_reason,
     request_has_cache_control,
+    validate_anthropic_tool_references,
 )
 from .api.anthropic_web_search import maybe_handle_anthropic_web_search
 from .api.body_limit import RequestBodySizeLimitMiddleware
@@ -8340,6 +8341,7 @@ async def create_anthropic_message(
     Streaming is supported with `stream: true`.
     """
     _reject_lone_surrogates(request)
+    validate_anthropic_tool_references(request)
     logger.debug(
         f"Anthropic Messages request: model={request.model}, "
         f"messages={len(request.messages)}, stream={request.stream}, "
@@ -8628,6 +8630,7 @@ async def count_anthropic_tokens(
     This is compatible with Anthropic's token counting API.
     """
     _reject_lone_surrogates(request)
+    validate_anthropic_tool_references(request)
     if _server_state.oq_manager and _server_state.oq_manager.is_quantizing:
         raise HTTPException(
             status_code=503,

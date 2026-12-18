@@ -9,18 +9,23 @@ import base64
 import json
 import logging
 import uuid
+from collections.abc import Iterator
 from typing import Any
 
+from ..exceptions import InvalidRequestError
 from .anthropic_models import (
     AnthropicMessage,
     AnthropicTool,
     AnthropicUsage,
     ContentBlockText,
     ContentBlockThinking,
+    ContentBlockToolResult,
     ContentBlockToolUse,
+    ContentBlockUnknown,
     MessagesRequest,
     MessagesResponse,
     SystemContent,
+    TokenCountRequest,
 )
 from .openai_models import ToolCall
 from .utils import _strip_client_budget_markers
@@ -832,6 +837,45 @@ def truncate_tool_result(
     return truncated_text + notice
 
 
+def _tool_reference_names(content: object) -> Iterator[object]:
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "tool_reference":
+                yield item.get("tool_name")
+
+
+def validate_anthropic_tool_references(
+    request: MessagesRequest | TokenCountRequest,
+) -> None:
+    """Resolve references against client declarations, not server MCP tools."""
+    names = {
+        tool.name for tool in request.tools or [] if not _is_server_side_tool(tool.type)
+    }
+
+    def resolve(name: object) -> str:
+        if not isinstance(name, str) or name not in names:
+            raise InvalidRequestError(
+                f"Tool reference '{name}' not found in available tools"
+            )
+        return name
+
+    for message in request.messages:
+        if not isinstance(message.content, list):
+            continue
+        for block in message.content:
+            if isinstance(block, ContentBlockToolResult):
+                for name in _tool_reference_names(block.content):
+                    resolve(name)
+            elif (
+                message.role == "system"
+                and isinstance(block, ContentBlockUnknown)
+                and block.type == "tool_addition"
+            ):
+                tool = block.model_dump().get("tool")
+                if isinstance(tool, dict) and tool.get("type") == "tool_reference":
+                    resolve(tool.get("name"))
+
+
 def _extract_tool_result_content(
     content: Any,
     max_tokens: int | None = None,
@@ -897,9 +941,7 @@ SERVER_SIDE_TOOL_TYPE_PREFIXES = (
 )
 
 
-def _is_server_side_tool(tool_dict: dict[str, Any]) -> bool:
-    """Return True if the tool dict is an Anthropic server-side tool."""
-    tool_type = tool_dict.get("type")
+def _is_server_side_tool(tool_type: object) -> bool:
     if not isinstance(tool_type, str):
         return False
     return tool_type.startswith(SERVER_SIDE_TOOL_TYPE_PREFIXES)
@@ -938,7 +980,7 @@ def convert_anthropic_tools_to_internal(
         else:
             continue
 
-        if _is_server_side_tool(tool_dict):
+        if _is_server_side_tool(tool_dict.get("type")):
             dropped.append(f"{tool_dict.get('type')}:{tool_dict.get('name', '')}")
             continue
 
