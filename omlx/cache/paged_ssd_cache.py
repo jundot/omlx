@@ -5069,17 +5069,28 @@ class PagedSSDCacheManager(CacheManager):
                 ):
                     stale.append(h)
                     continue
-                if not self._signature_bits_match(meta.cache_signature):
-                    stale.append(h)
-                    continue
-                if not self._signature_numerics_match(meta.cache_signature):
-                    stale.append(h)
-                    continue
-                if self._expected_cachelist_subtypes is not None and (
-                    _signature_cachelist_subtypes(meta.cache_signature)
-                    != self._expected_cachelist_subtypes
+                # One json.loads per block: the helpers below re-parse the
+                # same string, so check the fields straight off this payload.
+                if expects_bits:
+                    raw_bits = signature_payload.get("turboquant_kv_bits")
+                    try:
+                        bits = None if raw_bits is None else float(raw_bits)
+                    except (TypeError, ValueError):
+                        bits = None
+                    if bits != self._expected_turboquant_kv_bits:
+                        stale.append(h)
+                        continue
+                if self._expected_numerics_known and (
+                    signature_payload.get("numerics") != self._expected_numerics
                 ):
                     stale.append(h)
+                    continue
+                if self._expected_cachelist_subtypes is not None:
+                    subtypes = signature_payload.get("cachelist_subtypes")
+                    if (subtypes if isinstance(subtypes, dict) else None) != (
+                        self._expected_cachelist_subtypes
+                    ):
+                        stale.append(h)
 
         for h in stale:
             self.forget_block(h)
