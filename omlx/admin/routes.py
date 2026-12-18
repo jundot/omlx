@@ -3781,19 +3781,8 @@ async def update_model_settings(
     _validate_model_settings(staged, current_settings.to_dict())
     if request.is_pinned is not None:
         current_settings.is_pinned = request.is_pinned
-        # Also update the engine pool entry
-        entry.is_pinned = request.is_pinned
     if request.is_default is not None:
         current_settings.is_default = request.is_default
-        if server_state:
-            if request.is_default:
-                server_state.default_model = model_id
-            elif server_state.default_model == model_id:
-                # Unsetting the model that IS the current default must clear
-                # the pointer, not just this model's own flag -- otherwise the
-                # server keeps treating an unpinned model as default until the
-                # next restart re-derives it from persisted settings.
-                server_state.default_model = None
     if request.is_hidden is not None:
         current_settings.is_hidden = request.is_hidden
     if request.is_favorite is not None:
@@ -3858,8 +3847,15 @@ async def update_model_settings(
                         settings=profile_settings,
                     )
 
-    # Persist settings
     settings_manager.set_settings(model_id, current_settings)
+
+    if request.is_pinned is not None:
+        entry.is_pinned = request.is_pinned
+    if request.is_default is not None and server_state:
+        if request.is_default:
+            server_state.default_model = model_id
+        elif server_state.default_model == model_id:
+            server_state.default_model = None
     if "model_type_override" in sent:
         entry.model_type = staged.model_type
         entry.engine_type = staged.engine_type
