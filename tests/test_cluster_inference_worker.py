@@ -1857,3 +1857,44 @@ def test_install_thinking_budget_support_is_noop_without_think_tokens():
     with inference_worker._install_thinking_budget_support(server, Tokenizer()):
         assert server._make_logits_processors(None) == ["base-processor"]
     assert server._make_logits_processors is FakeServer._make_logits_processors
+
+
+def test_accept_token_id_prompts_passes_list_prompts_through():
+    class FakeGenerator:
+        def _tokenize(self, tokenizer, request, args):
+            prompt = tokenizer.encode(request.prompt)
+            return prompt, [prompt], ["assistant"], "normal", None
+
+    class Tokenizer:
+        def encode(self, text):
+            if not isinstance(text, str):
+                raise ValueError("text input must be of type str")
+            return [ord(c) for c in text]
+
+    class FakeServer:
+        ResponseGenerator = FakeGenerator
+
+    server = FakeServer()
+    instance = FakeGenerator()
+    original = FakeGenerator._tokenize
+
+    with inference_worker._accept_token_id_prompts(server):
+        wrapped = server.ResponseGenerator._tokenize
+        request = SimpleNamespace(prompt=[1, 2, 3])
+        assert wrapped(instance, Tokenizer(), request, None) == (
+            [1, 2, 3],
+            [[1, 2, 3]],
+            ["assistant"],
+            "normal",
+            None,
+        )
+        request = SimpleNamespace(prompt="hi")
+        assert wrapped(instance, Tokenizer(), request, None) == (
+            [104, 105],
+            [[104, 105]],
+            ["assistant"],
+            "normal",
+            None,
+        )
+
+    assert server.ResponseGenerator._tokenize is original

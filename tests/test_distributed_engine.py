@@ -744,6 +744,49 @@ async def test_distributed_stream_waits_for_usage_before_final_output():
 
 
 @pytest.mark.asyncio
+async def test_distributed_stream_accepts_pretokenized_prompt():
+    # Benchmark prompts are token-id lists; BatchedEngine accepts them and the
+    # distributed engine must not route them through tokenizer.encode.
+    events = [
+        {"choices": [{"text": "A", "finish_reason": None}]},
+        {"choices": [{"text": "B", "finish_reason": "stop"}]},
+        {
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 3,
+                "completion_tokens": 2,
+                "total_tokens": 5,
+            },
+        },
+    ]
+    content = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+    content += "data: [DONE]\n\n"
+    posted = {}
+
+    def handler(request):
+        posted.update(json.loads(request.content))
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=content,
+        )
+
+    engine = _ready_engine(handler)
+    try:
+        outputs = [
+            output
+            async for output in engine.stream_generate([104, 105, 33])
+        ]
+    finally:
+        await engine._client.aclose()
+
+    assert posted["prompt"] == [104, 105, 33]
+    assert outputs[0].prompt_tokens == 3
+    assert outputs[-1].prompt_tokens == 3
+    assert outputs[-1].text == "AB"
+
+
+@pytest.mark.asyncio
 async def test_stream_records_real_prefill_and_decode_for_automatic_choice(
     monkeypatch,
     tmp_path,
