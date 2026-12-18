@@ -67,6 +67,8 @@ def load(
 
     mtp_requested = bool(load_mtp or is_mtp_active())
     skipped = () if load_vision else _VISION_WEIGHT_PREFIXES
+    if not mtp_requested:
+        skipped += ("language_model.mtp.",)
     weights: dict[str, mx.array] = {}
     has_mtp_weights = False
     for shard in shards:
