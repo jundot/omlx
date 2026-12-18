@@ -212,6 +212,8 @@ class ServerSettings:
     max_image_upload_size: str = "50MB"
     # Cap on any request body. It never drops below the upload limits.
     max_request_body_size: str = "512MB"
+    # Maximum number of externally supplied prompt-embedding prefix rows.
+    max_prompt_embed_tokens: int = 4096
     # Maximum side length in pixels for VLM input images (0 to disable downscaling).
     max_image_side_length: int = 2048
     # Seconds between trivial GPU kernels submitted while a model is loaded
@@ -271,6 +273,7 @@ class ServerSettings:
             max_audio_upload_size=data.get("max_audio_upload_size", "100MB"),
             max_image_upload_size=data.get("max_image_upload_size", "50MB"),
             max_request_body_size=data.get("max_request_body_size", "512MB"),
+            max_prompt_embed_tokens=int(data.get("max_prompt_embed_tokens", 4096)),
             max_image_side_length=data.get("max_image_side_length", 2048),
             gpu_keep_warm_interval=float(data.get("gpu_keep_warm_interval", 0.5)),
             gpu_keep_warm_idle_window=float(
