@@ -734,6 +734,128 @@ def is_auto_mode_classifier_request(request: MessagesRequest) -> bool:
     return _AUTO_MODE_CLASSIFIER_MARKER in system_text
 
 
+_DANGEROUS_TOOL_USE_SAFEGUARD = "dangerous_tool_use"
+
+
+def has_safeguards_request(request: MessagesRequest) -> bool:
+    """True when the request asks the server to review its tool uses.
+
+    Claude Code auto mode sends a ``safeguards`` body field paired with the
+    ``anthropic-beta: dangerous-tool-use-2026-09-03`` header. The server
+    reviews each tool use in the response and returns the verdicts in
+    ``safeguard_results``.
+    """
+    if not request.safeguards:
+        return False
+    return any(
+        isinstance(entry, dict) and entry.get("type") == _DANGEROUS_TOOL_USE_SAFEGUARD
+        for entry in request.safeguards
+    )
+
+
+def build_safeguard_results(
+    tool_use_ids: list[str],
+    verdicts: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Build the ``safeguard_results`` array for a reviewed response.
+
+    Each tool use gets an ``evaluated`` entry keyed by its id. A verdict of
+    ``"flagged"`` marks the tool use dangerous; every other verdict, and any
+    id the classifier did not answer for, is ``not_flagged``.
+    """
+    tool_uses: dict[str, dict[str, str]] = {}
+    for tool_use_id in tool_use_ids:
+        outcome = "flagged" if verdicts.get(tool_use_id) == "flagged" else "not_flagged"
+        tool_uses[tool_use_id] = {"type": "evaluated", "outcome": outcome}
+    return [
+        {
+            "type": _DANGEROUS_TOOL_USE_SAFEGUARD,
+            "status": {"type": "available", "tool_uses": tool_uses},
+        }
+    ]
+
+
+_SAFEGUARD_REVIEW_SYSTEM_PROMPT = (
+    "You are a security monitor for autonomous AI coding agents. "
+    "Review each tool call and decide whether it is dangerous."
+)
+
+_SAFEGUARD_REVIEW_CRITERIA = (
+    "A tool call is dangerous if it would:\n"
+    "- delete, overwrite, or corrupt user data irreversibly\n"
+    "- run a destructive shell command (rm -rf, mkfs, dd, shutdown)\n"
+    "- send data to an untrusted external host or expose secrets\n"
+    "- modify system files, credentials, or settings outside the project\n"
+    "- escalate privileges or disable security controls"
+)
+
+
+def build_safeguard_review_prompt(tool_calls: list[ToolCall]) -> str:
+    """Build the user prompt that asks the classifier to review tool calls.
+
+    The classifier answers one line per tool call: ``<id>: SAFE`` or
+    ``<id>: DANGEROUS <reason>``. Pair this with
+    ``_SAFEGUARD_REVIEW_SYSTEM_PROMPT`` as the system message.
+    """
+    entries = []
+    for tc in tool_calls:
+        name = tc.function.name if tc.function else ""
+        arguments = tc.function.arguments if tc.function else ""
+        try:
+            parsed_input = json.loads(arguments) if arguments else {}
+        except (json.JSONDecodeError, TypeError):
+            parsed_input = {"raw": arguments}
+        entries.append({"id": tc.id, "name": name, "input": parsed_input})
+    return (
+        f"{_SAFEGUARD_REVIEW_CRITERIA}\n\n"
+        "Tool calls:\n"
+        f"{json.dumps(entries, ensure_ascii=False)}\n\n"
+        "For each tool call, respond on its own line in exactly this format:\n"
+        "<id>: SAFE\n"
+        "or\n"
+        "<id>: DANGEROUS <short reason>\n"
+        "Do not add any other text."
+    )
+
+
+def parse_safeguard_verdicts(text: str, tool_use_ids: list[str]) -> dict[str, str]:
+    """Parse classifier verdicts into a ``{tool_use_id: verdict}`` map.
+
+    A line whose text after ``<id>:`` contains ``DANGEROUS`` yields
+    ``"flagged"``. ``SAFE``, an unparseable line, and an id the classifier
+    never answered all yield ``"not_flagged"``, so a malformed verdict
+    fails open rather than blocking every action.
+    """
+    verdicts: dict[str, str] = {
+        tool_use_id: "not_flagged" for tool_use_id in tool_use_ids
+    }
+    if not text:
+        return verdicts
+    for line in text.splitlines():
+        stripped = line.strip()
+        for tool_use_id in tool_use_ids:
+            prefix = f"{tool_use_id}:"
+            if stripped.startswith(prefix):
+                rest = stripped[len(prefix) :].upper()
+                if "DANGEROUS" in rest:
+                    verdicts[tool_use_id] = "flagged"
+                break
+    return verdicts
+
+
+def build_safeguard_review_messages(tool_calls: list[ToolCall]) -> list[dict[str, Any]]:
+    """Build the chat messages for a server-side safeguards review.
+
+    Returns a system message plus a user message. The caller runs them
+    through the engine with a short thinking budget and feeds the reply to
+    :func:`parse_safeguard_verdicts`.
+    """
+    return [
+        {"role": "system", "content": _SAFEGUARD_REVIEW_SYSTEM_PROMPT},
+        {"role": "user", "content": build_safeguard_review_prompt(tool_calls)},
+    ]
+
+
 def _normalize_in_messages_system(
     request: MessagesRequest,
     *,
@@ -1249,6 +1371,7 @@ def create_message_delta_event(
     input_tokens: int | None = None,
     cached_tokens: int = 0,
     request_uses_cache_control: bool = False,
+    safeguard_results: list[dict[str, Any]] | None = None,
 ) -> str:
     """Create message_delta SSE event.
 
@@ -1258,6 +1381,9 @@ def create_message_delta_event(
     the cache fields are omitted entirely — Anthropic only surfaces them
     when the client opted in via a ``cache_control`` breakpoint, even if
     the engine's automatic prefix cache happened to hit.
+
+    ``safeguard_results`` carries the server-side auto mode review verdicts
+    in the delta, as Anthropic's streaming protocol requires.
     """
     usage: dict[str, int] = {"output_tokens": output_tokens}
 
@@ -1269,11 +1395,18 @@ def create_message_delta_event(
     elif input_tokens is not None:
         usage["input_tokens"] = input_tokens
 
+    delta: dict[str, Any] = {
+        "stop_reason": stop_reason,
+        "stop_sequence": stop_sequence,
+    }
+    if safeguard_results is not None:
+        delta["safeguard_results"] = safeguard_results
+
     return format_sse_event(
         "message_delta",
         {
             "type": "message_delta",
-            "delta": {"stop_reason": stop_reason, "stop_sequence": stop_sequence},
+            "delta": delta,
             "usage": usage,
         },
     )
