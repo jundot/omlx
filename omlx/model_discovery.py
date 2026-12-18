@@ -2073,12 +2073,12 @@ def iter_model_folders(
             continue
         if gguf_root is not None and subdir.resolve() == gguf_root.resolve():
             continue
-        kind = _folder_kind(subdir)
-        if kind:
-            yield ModelFolder(subdir, subdir.name, subdir, kind)
-            continue
-        hf_resolved = _resolve_hf_cache_entry(subdir)
-        if hf_resolved:
+        parent_kind = _folder_kind(subdir)
+        if parent_kind:
+            yield ModelFolder(subdir, subdir.name, subdir, parent_kind)
+            if parent_kind != "gguf" or not gguf.holds_checkpoint(subdir):
+                continue
+        elif hf_resolved := _resolve_hf_cache_entry(subdir):
             snap = hf_resolved.snapshot_path
             kind = _folder_kind(snap, hf_resolved.source_repo_id)
             if kind:
@@ -2098,6 +2098,9 @@ def iter_model_folders(
             if not _is_readable_dir(
                 child, "model group entry"
             ) or child.name.startswith("."):
+                continue
+            # The parent already owns split GGUF variants in subdirectories.
+            if parent_kind == "gguf" and not (child / "config.json").is_file():
                 continue
             kind = _folder_kind(child)
             if not kind:

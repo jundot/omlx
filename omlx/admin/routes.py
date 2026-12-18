@@ -8948,7 +8948,7 @@ def _managed_models(model_dirs, gguf_root, engine_pool):
 
     # Unfinished splits and unreadable files have no registered model.
     for root, folder in pending:
-        if folder.model_id in seen:
+        if folder.model_id in seen or gguf.holds_checkpoint(folder.path):
             continue
         if any(
             path.resolve() not in registered
@@ -9198,17 +9198,18 @@ async def _delete_gguf_model(entry, model_dirs: list[Path], engine_pool) -> None
         for model in gguf.find_models(folder)
         if model.path not in parts and model.model_id != entry.model_id
     ]
-    target = repo_dir if hf_cache and not remaining else Path(entry.source_path)
+    keep_folder = bool(remaining) or gguf.holds_checkpoint(folder)
+    target = repo_dir if hf_cache and not keep_folder else Path(entry.source_path)
     await _prepare_model_delete(
         engine_pool,
         entry.model_id,
         target,
         None if hf_cache else folder,
-        names if remaining else None,
+        names if keep_folder else None,
     )
 
     try:
-        if hf_cache and not remaining:
+        if hf_cache and not keep_folder:
             shutil.rmtree(repo_dir)
         elif hf_cache:
             for part in parts:

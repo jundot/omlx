@@ -2277,6 +2277,51 @@ class TestHFDownloaderRoutes:
             assert pool._entries == {}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("cached", [False, True])
+    async def test_mixed_gguf_folder_cannot_delete_checkpoint(
+        self, tmp_path, write_gguf, cached
+    ):
+        root = tmp_path / "models"
+        if cached:
+            folder = root / "models--org--mixed" / "snapshots" / "abc"
+            name = "org--mixed"
+        else:
+            folder = root / "mixed"
+            name = "mixed"
+        raw = write_gguf(folder / "ok.gguf", {"general.architecture": "qwen35"})
+        part = write_gguf(folder / "pending-00001-of-00002.gguf", {})
+        child = folder / "keep"
+        child.mkdir()
+        (child / "config.json").write_text('{"model_type":"llama"}')
+        weights = child / "model.safetensors"
+        weights.write_bytes(bytes(2048))
+        pool = EnginePool()
+        patcher, _ = self._patch_route_state([root])
+        with (
+            patcher,
+            patch(
+                "omlx.engine_pool.get_global_settings",
+                return_value=SimpleNamespace(base_path=tmp_path),
+            ),
+            patch.object(admin_routes, "_get_engine_pool", return_value=pool),
+            patch.object(admin_routes, "_get_settings_manager", return_value=None),
+        ):
+            pool.discover_models([str(root)])
+            rows = (await admin_routes.list_hf_models(is_admin=True))["models"]
+            expected = {"ok"} if cached else {"ok", "keep"}
+            assert {row["name"] for row in rows} == expected
+            assert set(pool.get_model_ids()) == expected
+            with pytest.raises(HTTPException) as exc:
+                await admin_routes.delete_hf_model(name, is_admin=True)
+            assert exc.value.status_code == 404
+            await admin_routes.delete_hf_model("ok", is_admin=True)
+            assert not raw.exists()
+            assert part.is_file()
+            assert weights.read_bytes() == bytes(2048)
+            rows = (await admin_routes.list_hf_models(is_admin=True))["models"]
+            assert {row["name"] for row in rows} == expected - {"ok"}
+
+    @pytest.mark.asyncio
     async def test_gguf_delete_keeps_a_checkpoint_beside_it(self, tmp_path, write_gguf):
         models_dir = tmp_path / "models"
         org = models_dir / "unsloth"
