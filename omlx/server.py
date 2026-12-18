@@ -1387,6 +1387,7 @@ class DebugRequestLoggingMiddleware:
 
 
 _DISCONNECT_SIGNAL_SCOPE_KEY = "omlx.client_disconnect_signal"
+_CLIENT_WRITE_STALL_S = 60.0
 _disconnect_callback_tasks: set[asyncio.Task] = set()
 
 
@@ -1448,7 +1449,11 @@ class _ClientDisconnectSignal:
 
 
 class ClientDisconnectTrackingMiddleware:
-    """Record ``http.disconnect`` before competing ASGI consumers receive it."""
+    """Record ``http.disconnect`` before competing ASGI consumers receive it.
+
+    A client that stops reading counts as disconnected once one response write
+    stays blocked for ``_CLIENT_WRITE_STALL_S``.
+    """
 
     def __init__(self, app):
         self.app = app
@@ -1460,14 +1465,32 @@ class ClientDisconnectTrackingMiddleware:
 
         signal = _ClientDisconnectSignal()
         scope[_DISCONNECT_SIGNAL_SCOPE_KEY] = signal
+        stalled = False
 
         async def tracked_receive():
+            if stalled:
+                return {"type": "http.disconnect"}
             message = await receive()
             if message.get("type") == "http.disconnect":
                 signal.disconnect()
             return message
 
-        await self.app(scope, tracked_receive, send)
+        async def tracked_send(message):
+            nonlocal stalled
+            if stalled:
+                return
+            try:
+                async with asyncio.timeout(_CLIENT_WRITE_STALL_S):
+                    await send(message)
+            except TimeoutError:
+                stalled = True
+                logger.warning(
+                    "Client stopped reading for %.0fs, treating it as disconnected",
+                    _CLIENT_WRITE_STALL_S,
+                )
+                signal.disconnect()
+
+        await self.app(scope, tracked_receive, tracked_send)
 
 
 # Keep this outside response middleware so every consumer of ASGI ``receive``
