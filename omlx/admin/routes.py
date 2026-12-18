@@ -373,6 +373,14 @@ class DeleteSubKeyRequest(BaseModel):
     key: str
 
 
+class RegisterCacheBlocksRequest(BaseModel):
+    """Block hashes published in a loaded model's SSD cache directory."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    model_id: str = Field(min_length=1, max_length=512)
+    block_hashes: list[str] = Field(min_length=1, max_length=128)
+
+
 class CacheProbeRequest(BaseModel):
     """Request model for probing per-prompt cache state.
 
@@ -8124,6 +8132,39 @@ def _iter_loaded_schedulers():
     """
     for model_id, scheduler, _core in _iter_loaded_scheduler_records():
         yield model_id, scheduler
+
+
+@router.post("/api/ssd-cache/register-blocks")
+async def register_ssd_cache_blocks(
+    request: RegisterCacheBlocksRequest, is_admin: bool = Depends(require_admin)
+):
+    """Register specific imported KV blocks without scanning the cache."""
+    manager = None
+    for model_id, scheduler in _iter_loaded_schedulers():
+        if model_id == request.model_id:
+            manager = getattr(scheduler, "paged_ssd_cache_manager", None)
+            break
+    if manager is None:
+        raise HTTPException(status_code=404, detail="Loaded model cache not available")
+    try:
+        result = manager.register_imported_blocks(request.block_hashes)
+    except (ValueError, OSError):
+        raise HTTPException(
+            status_code=400, detail="Cache block registration rejected"
+        ) from None
+    paged = getattr(scheduler, "paged_cache_manager", None)
+    if paged is not None:
+        for digest in result["confirmed_hashes"]:
+            meta = manager.get_block_metadata(bytes.fromhex(digest))
+            if (
+                meta is not None
+                and meta.tail_terminal
+                and 0 < meta.token_count < paged.block_size
+            ):
+                paged.register_tail_block(
+                    meta.parent_hash, meta.block_hash, meta.token_count
+                )
+    return {"model_id": request.model_id, **result}
 
 
 @router.post("/api/ssd-cache/clear")
