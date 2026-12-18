@@ -499,18 +499,20 @@ final class AskAIResizeHandleView: AskAIHoverCursorView {
     override var isCursorInteractionActive: Bool { isResizing }
 
     override func mouseDown(with event: NSEvent) {
+        guard let window else { return }
         isResizing = true
         noteCursorInteractionStateChanged()
         chrome?.beginResize()
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        chrome?.resize(edge)
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        chrome?.endResize(edge)
-        isResizing = false
-        noteCursorInteractionStateChanged()
+        window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: .infinity, mode: .eventTracking) { event, stop in
+            guard let event, event.type != .leftMouseUp else {
+                stop.pointee = true
+                self.chrome?.endResize(self.edge)
+                self.isResizing = false
+                self.noteCursorInteractionStateChanged()
+                return
+            }
+            NSCursor.resizeLeftRight.set()
+            self.chrome?.resize(self.edge)
+        }
     }
 }

@@ -248,7 +248,8 @@ struct AskAIPanelView: View {
                         Text("/\(command)")
                             .font(.omlxMono(DesignTokens.FontSize.subheadline, weight: .medium))
                             .foregroundStyle(theme.accent)
-                            .fixedSize()
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
                     Text(target.model)
                         .foregroundStyle(theme.textSecondary)
