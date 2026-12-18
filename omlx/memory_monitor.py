@@ -1429,6 +1429,14 @@ class _Qwen4ExpPrefillMemoryProfile:
                 self.num_attention_heads * query_tokens * self.head_dim * 4
             )
             core = int(output + tile_scores)
+        if self.kv_dtype_size != self.dtype_size:
+            core += int(
+                2
+                * self.num_kv_heads
+                * self.head_dim
+                * (self.dtype_size + self.kv_dtype_size)
+                * kv_len
+            )
         return indexer + core
 
 

@@ -17,6 +17,7 @@ from unittest.mock import MagicMock
 
 import mlx.core as mx
 import pytest
+from mlx_lm.models.cache import ArraysCache
 
 from omlx.memory_monitor import (
     _SDPA_FALLBACK_SCORE_DTYPE_SIZE,
@@ -189,8 +190,6 @@ def test_qwen4_prefill_profile_gathered_core_caps_score_matrix():
 
 
 def test_qwen4_affine8_admission_prices_packed_qsa_kv():
-    from mlx_lm.models.cache import ArraysCache
-
     config = SimpleNamespace(
         model_type="qwen4_exp",
         num_hidden_layers=40,
@@ -221,9 +220,15 @@ def test_qwen4_affine8_admission_prices_packed_qsa_kv():
     sched._set_model_info_for_monitor()
 
     assert sched.memory_monitor.is_qwen4_gathered_prefill_profile() is True
-    # Per token: nine affine8 QSA layers at 2 x 2 x 272 B of K/V, the last one
-    # at 2 x 2 x 512 B, plus 280 B of index key and positions in each of the ten.
-    assert sched.memory_monitor.estimate_prompt_kv_bytes(1000) == 14_640 * 1000
+    per_token = 9 * 2 * 2 * 272 + 2 * 2 * 512 + 10 * 280
+    assert sched.memory_monitor.estimate_prompt_kv_bytes(1000) == per_token * 1000
+    dequantized_layer = 2 * 2 * 256 * 2 * 131_072
+    assert (
+        sched.memory_monitor.estimate_chunk_transient_bytes(
+            32, 131_072, gathered_core=True
+        )
+        > dequantized_layer
+    )
 
 
 class TestSetModelInfoForMonitorVLMWalk:
