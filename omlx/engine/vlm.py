@@ -4532,13 +4532,13 @@ class VLMBatchedEngine(BaseEngine):
                 field="messages",
             )
         if (
-            is_qwen4_exp_model_type(model_type)
+            (is_qwen4_exp_model_type(model_type) or model_type == "mistral_large5")
             and (num_images or num_videos)
             and "vision_tower" not in self._vlm_model
         ):
             raise InvalidRequestError(
-                "This checkpoint is a text-only conversion and does not support "
-                "image or video input.",
+                "This model is loaded without a vision encoder and does not "
+                "support image or video input.",
                 field="messages",
             )
 

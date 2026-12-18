@@ -70,13 +70,8 @@ class Model(nn.Module):
     ) -> InputEmbeddingsFeatures:
         assert input_ids is not None
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
-        if pixel_values is None:
+        if pixel_values is None or self.vision_tower is None or self.multi_modal_projector is None:
             return InputEmbeddingsFeatures(inputs_embeds=inputs_embeds)
-        if self.vision_tower is None or self.multi_modal_projector is None:
-            raise ValueError(
-                "Vision encoder is not loaded for this Mistral Large 5 model "
-                "(disable skip_vision_encoder in model settings to process images)."
-            )
 
         image_sizes = kwargs.get("image_sizes")
         cached = kwargs.get("cached_image_features")

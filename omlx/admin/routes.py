@@ -2744,6 +2744,10 @@ async def list_models(is_admin: bool = Depends(require_admin)):
                     model_id,
                     exc_info=True,
                 )
+        text_only_size = model_info.get("text_only_size") or 0
+        vision_encoder_bytes = 0
+        if text_only_size and model_info.get("config_model_type") == "mistral_large5":
+            vision_encoder_bytes = model_info["estimated_size"] - text_only_size
 
         model_data = {
             "id": model_id,
@@ -2815,6 +2819,8 @@ async def list_models(is_admin: bool = Depends(require_admin)):
             "deepseek_v41_engram_resident_bytes": v41_resident_bytes,
             "deepseek_v41_engram_mmap_bytes": v41_mmap_bytes,
             "hy4_engram_ssd_offload_supported": hy4_engram_ssd_offload_supported,
+            "skip_vision_encoder_supported": vision_encoder_bytes > 0,
+            "vision_encoder_bytes": vision_encoder_bytes,
             "is_paroquant": is_paroquant,
             "paroquant_reason": paroquant_reason,
             "activation_fp16_supported": activation_fp16_supported,

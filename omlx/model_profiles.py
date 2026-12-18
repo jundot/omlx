@@ -113,6 +113,7 @@ EXCLUDED_FROM_PROFILES = frozenset(
         "qwen4_ple_ssd_offload",
         "deepseek_v41_engram_ssd_offload",
         "hy4_engram_ssd_offload",
+        "skip_vision_encoder",
         # Architecture-level prefill strategy; explicit per model.
         "deepseek_v41_ced_prefill_enabled",
         # Which other Mac helps depends on this setup, not on the model.
@@ -125,8 +126,7 @@ EXCLUDED_FROM_PROFILES = frozenset(
         "external_engine",
         # Security flag must be explicit per model — never propagated via profiles.
         "trust_remote_code",
-        # Memory residency of VLM vision / embedding audio towers; explicit per model.
-        "skip_vision_encoder",
+        # Memory residency of an embedding model's audio tower; explicit per model.
         "embedding_audio_enabled",
         "embedding_audio_max_seconds",
     }

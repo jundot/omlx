@@ -1809,6 +1809,18 @@ private struct MemorySavingSection: View {
                     .disabled(vm.ssdNgramOffloadForced)
                 }
             }
+            if vm.skipVisionEncoderSupported {
+                Row(label: String(localized: "settings.memory.skip_vision_encoder.label",
+                                  defaultValue: "Skip Vision Encoder",
+                                  comment: "Row label for the toggle that loads a vision model without its vision encoder"),
+                    sublabel: String(localized: "settings.memory.skip_vision_encoder.sub",
+                                     defaultValue: "Image and video input stops working. Frees about \(formatBytes(vm.model?.visionEncoderBytes ?? 0)).",
+                                     comment: "Sublabel for the skip vision encoder toggle; placeholder is the memory it frees")) {
+                    RowSwitch(isOn: vm.bind($vm.skipVisionEncoder, save: {
+                        Task { await vm.save(.skipVisionEncoder, client: client) }
+                    }))
+                }
+            }
             if vm.moeExpertOffloadSupported {
                 Row(label: String(localized: "settings.memory.moe_offload.label",
                                   defaultValue: "MoE Expert Offload",
