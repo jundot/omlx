@@ -4806,9 +4806,16 @@ class VLMBatchedEngine(BaseEngine):
                                 break
                             boundary_tokens += 1
 
-                    images_consumed += msg_num_images
-                    cumulative_hash = cumulative_hashes[images_consumed - 1]
-                    image_cache_key_ranges.append((boundary_tokens, cumulative_hash))
+                    for _ in range(msg_num_images):
+                        start = (
+                            image_starts[images_consumed]
+                            if image_starts is not None
+                            else boundary_tokens
+                        )
+                        image_cache_key_ranges.append(
+                            (start, cumulative_hashes[images_consumed])
+                        )
+                        images_consumed += 1
 
                 # A later image's prefix can diverge earlier. Its cumulative
                 # hash must apply there, including all preceding images.
