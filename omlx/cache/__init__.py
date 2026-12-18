@@ -44,6 +44,15 @@ from .paged_ssd_cache import (
     PagedSSDCacheIndex,
     parse_size,
 )
+from .sparse_kv_pager import (
+    SparseAttentionGeometry,
+    SparseKVSlabPager,
+    SparsePagerStats,
+    deepseek_v41_csa2_geometry,
+    glm52_dsa_geometry,
+    minimax_m3_msa_geometry,
+    qwen4_qsa_geometry,
+)
 
 # Vision feature cache
 from .vision_feature_cache import (
@@ -104,6 +113,14 @@ __all__ = [
     "PagedSSDBlockMetadata",
     "PagedSSDCacheIndex",
     "parse_size",
+    # Sparse KV SSD paging
+    "SparseAttentionGeometry",
+    "SparseKVSlabPager",
+    "SparsePagerStats",
+    "qwen4_qsa_geometry",
+    "deepseek_v41_csa2_geometry",
+    "minimax_m3_msa_geometry",
+    "glm52_dsa_geometry",
     # Vision feature cache
     "VisionFeatureSSDCache",
     "VisionFeatureSSDEntry",
