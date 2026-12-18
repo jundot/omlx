@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from huggingface_hub import constants as hf_constants
 from transformers import AutoTokenizer
 
 from ..api.utils import _consolidate_system_messages
@@ -733,11 +734,42 @@ class SplashTarget:
         return requested
 
 
+_QWEN4_RELEASE_REPO = "Qwen/Qwen4-35B-A3B"
+
+
+def _tiktoken_digest(root: Path) -> str | None:
+    path = root / "tiktoken.model"
+    if not path.is_file():
+        return None
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def _release_compat_dir(model_path: Path) -> Path | None:
+    digest = _tiktoken_digest(model_path)
+    if digest is None:
+        return None
+    repo = Path(hf_constants.HF_HUB_CACHE) / (
+        "models--" + _QWEN4_RELEASE_REPO.replace("/", "--")
+    )
+    siblings = (
+        p
+        for p in model_path.parent.iterdir()
+        if p.is_dir() and p.resolve() != model_path.resolve()
+    )
+    for root in [*sorted((repo / "snapshots").glob("*")), *sorted(siblings)]:
+        compat = root / "tokenizer-compat"
+        if (compat / "tokenizer.json").is_file() and _tiktoken_digest(root) == digest:
+            return compat
+    return None
+
+
 def _tokenizer_dir(model_path: Path, family: str | None) -> Path:
     if family == _QWEN4_FAMILY and not (model_path / "tokenizer.json").is_file():
         compat = model_path / "tokenizer-compat"
         if (compat / "tokenizer.json").is_file():
             return compat
+        return _release_compat_dir(model_path) or model_path
     return model_path
 
 
@@ -780,7 +812,15 @@ def _check_model(
     tokenizer = _tokenizer_dir(path, family)
     missing = [name for name in _TOKENIZER_FILES if not (tokenizer / name).is_file()]
     if missing:
-        return f"Splash needs {', '.join(missing)} in the model folder"
+        reason = f"Splash needs {', '.join(missing)} in the model folder"
+        if family == _QWEN4_FAMILY:
+            reason += (
+                f". Put the tokenizer-compat/ folder of the official "
+                f"{_QWEN4_RELEASE_REPO} release in it, or keep that release in the "
+                "Hugging Face cache or in a sibling model folder whose "
+                "tiktoken.model is identical"
+            )
+        return reason
     return binary, family, text
 
 
