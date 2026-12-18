@@ -52,6 +52,7 @@ import mlx.core as mx
 from omlx.custom_kernels.nax import is_nax_available
 
 from . import m5_gather_qmm_nax as _nax
+from . import m5_short_gather_qmv as _short_qmv
 from .moe_routes import sort_routes
 
 logger = logging.getLogger(__name__)
@@ -166,7 +167,7 @@ def _nax_rows_ok(rows: int, w) -> bool:
 
 
 def _nax_sorted_gather_qmm(x, w, args, kwargs):
-    """Route a sorted rhs gather to the NAX kernel; None keeps mlx's path."""
+    """Select the sorted rhs projection for this expert density and device."""
     params = dict(zip(_POSITIONAL, args))
     for name in _POSITIONAL:
         if name in kwargs:
@@ -180,8 +181,6 @@ def _nax_sorted_gather_qmm(x, w, args, kwargs):
         or not params.get("transpose", True)
     ):
         return None
-    if not _nax_rows_ok(x.shape[0] if x.ndim == 3 else 0, w):
-        return None
     mode = params.get("mode") or "affine"
     group_size = params.get("group_size")
     if group_size is None:
@@ -190,6 +189,12 @@ def _nax_sorted_gather_qmm(x, w, args, kwargs):
     if bits is None:
         bits = 4
     if group_size is None or "scales" not in params:
+        return None
+    if not _nax_rows_ok(x.shape[0] if x.ndim == 3 else 0, w):
+        if mode == "affine" and bits == 4 and group_size == 64:
+            return _short_qmv.sorted_qmv(
+                x, w, params["scales"], params.get("biases"), rhs, kwargs.get("stream")
+            )
         return None
     return _nax.sorted_gather_qmm(
         x,
