@@ -146,6 +146,21 @@ def test_joint_head_parameter_names_match_checkpoint_layout():
     } <= names
 
 
+def test_joint_head_accepts_released_head_config():
+    # Every clef-2 joint_head_config.json carries the training dropout.
+    config = {
+        "dropout": 0.1,
+        "feedforward": 16,
+        "heads": 2,
+        "hidden_size": 16,
+        "layers": 1,
+        "routing_layers": 1,
+        "width": 8,
+    }
+    head = clef.JointSchemaHead(**config)
+    assert isinstance(head, nn.Module)
+
+
 def test_joint_head_scores_each_question_over_its_own_options():
     mx.random.seed(0)
     head = clef.JointSchemaHead(
