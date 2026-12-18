@@ -881,6 +881,15 @@ private struct ApplicationsSection: View {
                 modelOptions: vm.modelOptions,
                 commands: [LauncherCommand(nil, vm.piCommand)]
             )
+        case .omp:
+            ApplicationPanelRows(
+                tool: tool,
+                modelBinding: vm.bind($vm.ompModel, save: {
+                    Task { await vm.save(.ompModel, client: client) }
+                }),
+                modelOptions: vm.modelOptions,
+                commands: [LauncherCommand(nil, vm.ompCommand)]
+            )
         case .vibe:
             ApplicationPanelRows(
                 tool: tool,
@@ -905,7 +914,7 @@ private struct ApplicationsSection: View {
 
 /// The launcher's tools, in the web card's order.
 private enum IntegrationTool: String, CaseIterable, Identifiable {
-    case claude, codex, dsh, opencode, openclaw, hermes, pi, vibe, copilot
+    case claude, codex, dsh, opencode, openclaw, hermes, pi, omp, vibe, copilot
 
     var id: String { rawValue }
 
@@ -918,6 +927,7 @@ private enum IntegrationTool: String, CaseIterable, Identifiable {
         case .openclaw: return "IntegrationOpenClaw"
         case .hermes: return "IntegrationHermes"
         case .pi: return "IntegrationPi"
+        case .omp: return "IntegrationOmp"
         case .vibe: return "IntegrationVibe"
         case .copilot: return "IntegrationCopilot"
         }
@@ -953,6 +963,10 @@ private enum IntegrationTool: String, CaseIterable, Identifiable {
             return String(localized: "integrations.tool.pi",
                           defaultValue: "Pi",
                           comment: "Display name for the Pi integration")
+        case .omp:
+            return String(localized: "integrations.tool.omp",
+                          defaultValue: "Oh My Pi",
+                          comment: "Display name for the Oh My Pi integration")
         case .vibe:
             return String(localized: "integrations.tool.vibe",
                           defaultValue: "Mistral Vibe",

@@ -192,6 +192,7 @@
   "status.integrations.openclaw": "OpenClaw",
   "status.integrations.opencode": "OpenCode",
   "status.integrations.pi": "Pi",
+  "status.integrations.omp": "Oh My Pi",
   "status.integrations.vibe": "Mistral Vibe",
   "status.integrations.tools_profile": "工具配置档",
   "status.integrations.tools_profile_coding": "编程",
