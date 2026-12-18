@@ -235,6 +235,147 @@ _VHA_SOURCE = r"""
   }
 """
 
+# mlx: sum over 32 or 64 heads adds heads h and h + 32 in lane h, then the lanes
+# pairwise; a fused multiply-add would round differently, so contraction is off.
+_INDEX_HEADER = "#pragma clang fp contract(off)\n"
+
+_INDEX_SOURCE = r"""
+  const uint n = thread_position_in_grid.x;
+  if (n >= older[0]) {
+    scores[n] = -INFINITY;
+    return;
+  }
+  const size_t total = dots_shape[3];
+  float lane[32];
+  for (int l = 0; l < 32; l++) {
+    lane[l] = 0.0f;
+  }
+  for (int h = 0; h < HEADS; h++) {
+    const float dot = max(float(dots[size_t(h) * total + n]), 0.0f);
+    lane[h % 32] += dot * weights[h];
+  }
+  for (int width = 32; width > 1; width /= 2) {
+    for (int l = 0; l < width / 2; l++) {
+      lane[l] = lane[2 * l] + lane[2 * l + 1];
+    }
+  }
+  scores[n] = lane[0];
+"""
+
+_TOP_THREADS = 1024
+_TOP_PARTS = 16
+
+_TOP_HEADER = r"""
+inline uint ernie_index_key(float x) {
+  uint bits = as_type<uint>(x);
+  if ((bits << 1) == 0u) {
+    bits = 0u;
+  }
+  return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+}
+"""
+
+# Invariant: a threadgroup picks the TOPK largest keys of its part of one row.
+# - A larger score has a larger key and equal scores share one, so ties go to
+#   the lower column, as in the stable descending sort of mx.argpartition.
+# - The picks come out in column order and hold every pick of the whole row
+#   that lies in the part, so picking again over all parts' picks is exact.
+_TOP_SOURCE = r"""
+  constexpr uint T = THREADS;
+  const uint tid = thread_position_in_threadgroup.x;
+  const uint parts = groups[0];
+  const size_t cell = threadgroup_position_in_grid.y;
+  const size_t n = values_shape[1];
+  const size_t part = cell % parts;
+  const size_t first = part * n / parts;
+  const size_t count = (part + 1) * n / parts - first;
+  const size_t origin = (cell / parts) * n;
+  const uint lo = uint(first + size_t(tid) * count / T);
+  const uint hi = uint(first + size_t(tid + 1) * count / T);
+  threadgroup atomic_uint hist[256];
+  threadgroup uint found[2];
+  threadgroup uint above_count[T];
+  threadgroup uint equal_count[T];
+
+  uint cut = 0;
+  uint need = TOPK;
+  for (int level = 0; level < 4; level++) {
+    const uint shift = 24 - 8 * level;
+    if (tid < 256) {
+      atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = lo; i < hi; i++) {
+      const uint key = KEY(origin + i);
+      if (level == 0 || (key >> (shift + 8)) == cut) {
+        atomic_fetch_add_explicit(
+            &hist[(key >> shift) & 255u], 1u, memory_order_relaxed);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 256) {
+      uint above = 0;
+      for (uint b = tid + 1; b < 256; b++) {
+        above += atomic_load_explicit(&hist[b], memory_order_relaxed);
+      }
+      const uint here = atomic_load_explicit(&hist[tid], memory_order_relaxed);
+      if (above < need && need <= above + here) {
+        found[0] = (cut << 8) | tid;
+        found[1] = need - above;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    cut = found[0];
+    need = found[1];
+  }
+
+  uint above = 0;
+  uint equal = 0;
+  for (uint i = lo; i < hi; i++) {
+    const uint key = KEY(origin + i);
+    above += key > cut;
+    equal += key == cut;
+  }
+  above_count[tid] = above;
+  equal_count[tid] = equal;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    uint slots = 0;
+    uint ties = 0;
+    for (uint t = 0; t < T; t++) {
+      const uint a = above_count[t];
+      const uint e = equal_count[t];
+      above_count[t] = slots + min(ties, need);
+      equal_count[t] = ties;
+      slots += a;
+      ties += e;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  size_t slot = cell * TOPK + above_count[tid];
+  uint seen = equal_count[tid];
+  for (uint i = lo; i < hi; i++) {
+    const uint key = KEY(origin + i);
+    if (key > cut || (key == cut && seen++ < need)) {
+      picked[slot] = COLUMN(i);
+      keys[slot] = key;
+      slot++;
+    }
+  }
+"""
+
+_TOP_ORDER_SOURCE = r"""
+  const uint j = thread_position_in_grid.x;
+  const size_t row = size_t(thread_position_in_grid.y) * TOPK;
+  const uint key = keys[row + j];
+  uint rank = 0;
+  for (uint m = 0; m < TOPK; m++) {
+    const uint other = keys[row + m];
+    rank += (other > key) || (other == key && m < j);
+  }
+  top[row + rank] = picked[row + j];
+"""
+
 SITU = Activation(
     name="ernie_situ",
     source=r"""
@@ -296,6 +437,47 @@ def _vha_kernel():
         input_names=["o", "mix"],
         output_names=["out"],
         source=_VHA_SOURCE,
+    )
+
+
+@cache
+def _index_kernel():
+    return mx.fast.metal_kernel(
+        name="ernie_index_scores",
+        input_names=["dots", "weights", "older"],
+        output_names=["scores"],
+        header=_INDEX_HEADER,
+        source=_INDEX_SOURCE,
+    )
+
+
+@cache
+def _top_kernel(scores):
+    source = _TOP_SOURCE.replace("THREADS", str(_TOP_THREADS))
+    if scores:
+        source = source.replace(
+            "KEY(origin + i)", "ernie_index_key(values[origin + i])"
+        )
+        source = source.replace("COLUMN(i)", "i")
+    else:
+        source = source.replace("KEY(origin + i)", "values[origin + i]")
+        source = source.replace("COLUMN(i)", "columns[origin + i]")
+    return mx.fast.metal_kernel(
+        name="ernie_index_top_scores" if scores else "ernie_index_top_keys",
+        input_names=["values", "groups"] if scores else ["values", "columns", "groups"],
+        output_names=["picked", "keys"],
+        header=_TOP_HEADER,
+        source=source,
+    )
+
+
+@cache
+def _top_order_kernel():
+    return mx.fast.metal_kernel(
+        name="ernie_index_top_order",
+        input_names=["keys", "picked"],
+        output_names=["top"],
+        source=_TOP_ORDER_SOURCE,
     )
 
 
@@ -397,3 +579,48 @@ def route(x, weight, weight_1, bias, routed_scale, top_k, normalize):
         output_shapes=[(rows, top_k), (rows, top_k)],
         output_dtypes=[mx.uint32, mx.float32],
     )
+
+
+def index_scores(dots, weights, older):
+    heads, total = dots.shape[1], dots.shape[3]
+    if heads not in (32, 64):
+        return None
+    return _index_kernel()(
+        inputs=[dots, weights, mx.array([older], dtype=mx.uint32)],
+        template=[("HEADS", heads)],
+        grid=(total, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, total)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+def top_indices(scores, topk):
+    rows, total = scores.shape
+    parts = max(1, min(_TOP_PARTS, total // (8 * topk)))
+    template, kinds = [("TOPK", topk)], [mx.uint32, mx.uint32]
+    picked, keys = _top_kernel(True)(
+        inputs=[scores, mx.array([parts], dtype=mx.uint32)],
+        template=template,
+        grid=(_TOP_THREADS, rows * parts, 1),
+        threadgroup=(_TOP_THREADS, 1, 1),
+        output_shapes=[(rows, parts * topk)] * 2,
+        output_dtypes=kinds,
+    )
+    if parts > 1:
+        picked, keys = _top_kernel(False)(
+            inputs=[keys, picked, mx.array([1], dtype=mx.uint32)],
+            template=template,
+            grid=(_TOP_THREADS, rows, 1),
+            threadgroup=(_TOP_THREADS, 1, 1),
+            output_shapes=[(rows, topk)] * 2,
+            output_dtypes=kinds,
+        )
+    return _top_order_kernel()(
+        inputs=[keys, picked],
+        template=template,
+        grid=(topk, rows, 1),
+        threadgroup=(min(topk, 256), 1, 1),
+        output_shapes=[(rows, topk)],
+        output_dtypes=[mx.uint32],
+    )[0]
