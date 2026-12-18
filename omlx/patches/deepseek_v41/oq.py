@@ -923,6 +923,16 @@ def prepare_affine_conversion(
         )
         try:
             if offloaded:
+
+                def progress(phase, done, total):
+                    start, span = (10, 3) if phase == "capture" else (13, 7)
+                    _emit_progress(
+                        progress_callback,
+                        "sensitivity",
+                        start + span * done / max(total, 1),
+                        f"V4.1 {phase} {done}/{total}",
+                    )
+
                 sensitivity = measure_offloaded_sensitivity(
                     model,
                     processor.tokenizer,
@@ -931,6 +941,7 @@ def prepare_affine_conversion(
                     num_samples=_SENS_NUM_SAMPLES,
                     seq_length=256,
                     hadamard=hadamard,
+                    progress=progress,
                 )
             else:
                 sensitivity = _measure_sensitivity_from_model(
