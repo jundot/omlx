@@ -789,3 +789,64 @@ def test_exception_falls_back_and_warns_once(monkeypatch, caplog):
         warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
         assert len(warnings) == 1
         assert "RuntimeError" in warnings[0].getMessage()
+
+
+@needs_a8
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("act", [a8._ACT_ROW, a8._ACT_G64])
+@pytest.mark.parametrize("k_dim", [64, 192, 512, 2048])
+def test_single_launch_stage_a_natural_is_bitwise_equal(dtype, act, k_dim):
+    x = (mx.random.normal((73, 1, k_dim), key=mx.random.key(k_dim + act)) * 0.6).astype(
+        dtype
+    )
+    x = mx.where(mx.arange(73)[:, None, None] == 11, mx.zeros_like(x), x)
+    qa0, sa0, ra0 = quant_fast.oq_a8_stage_a_natural(x, act)
+    qa1, sa1, ra1 = a8._stage_a(x, 8, act)
+    mx.eval(qa0, sa0, ra0, qa1, sa1, ra1)
+    assert mx.array_equal(qa0, qa1).item()
+    assert mx.array_equal(sa0.view(mx.uint32), sa1.view(mx.uint32)).item()
+    assert mx.array_equal(ra0, ra1).item()
+
+
+@needs_a8
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("bm", [32, 64])
+def test_q8_fused_gate_up_quant_and_down_pair_matches_a16(dtype, bm):
+    tokens, idx, rmap = _routes("partial_tiles", 80, TOPK, E, 31 + bm)
+    x = (mx.random.normal((tokens, 1, H), key=mx.random.key(33)) * 0.5).astype(dtype)
+    w_gu = (mx.random.normal((E, 2 * INTER, H), key=mx.random.key(34)) * 0.05).astype(
+        dtype
+    )
+    w_dn = (mx.random.normal((E, H, INTER), key=mx.random.key(35)) * 0.05).astype(dtype)
+    gu_q = mx.quantize(w_gu, group_size=GROUP, bits=8)
+    dn_q = mx.quantize(w_dn, group_size=GROUP, bits=8)
+    packed = a8._launch_q8_gate_up_fused_quant(x, *gu_q, idx, rmap, bm=bm)
+    assert packed is not None
+    qa_h, sa_h, ra_h, tiles, tc, bm_used, max_tiles = packed
+    out = a8._launch_q8_down_prequant(
+        qa_h, sa_h, ra_h, *dn_q, idx, tiles, tc, bm_used, max_tiles, dtype
+    )
+    assert out is not None
+    gu_ref = mx.gather_qmm(
+        x[rmap],
+        *gu_q,
+        rhs_indices=idx,
+        transpose=True,
+        group_size=GROUP,
+        bits=8,
+        sorted_indices=True,
+    )
+    g, u = mx.split(gu_ref, 2, axis=-1)
+    h_ref = nax.reference_activation(u, g)
+    ref = mx.gather_qmm(
+        h_ref,
+        *dn_q,
+        rhs_indices=idx,
+        transpose=True,
+        group_size=GROUP,
+        bits=8,
+        sorted_indices=True,
+    )
+    mx.eval(out, ref)
+    assert _relative_error(out, ref) < 0.05
+
