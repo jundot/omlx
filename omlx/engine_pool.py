@@ -2137,24 +2137,6 @@ class EnginePool:
                 return mid
         return None
 
-    def get_adapter_variant_ids(self, settings_manager) -> dict[str, list[str]]:
-        """Base model IDs with named adapter sets, mapped to their variant names."""
-        if settings_manager is None:
-            return {}
-        variants = {}
-        for mid, ms in settings_manager.get_all_settings().items():
-            if ms.lora_adapters:
-                variants[mid] = list(ms.lora_adapters)
-        return variants
-
-    def _require_adapter(self, requested: str, base_id: str, settings_manager) -> str:
-        name = requested.rpartition(":")[2]
-        if name and settings_manager is not None:
-            adapters = settings_manager.get_settings(base_id).lora_adapters
-            if adapters and name in adapters:
-                return name
-        raise ModelNotFoundError(requested, list(self._entries))
-
     def resolve_adapter_variant(
         self,
         model_id_or_alias: str,
@@ -2172,7 +2154,7 @@ class EnginePool:
         if resolved in self._entries or resolved != model_id_or_alias:
             return resolved, None
 
-        base = model_id_or_alias.rpartition(":")[0]
+        base, _, adapter = model_id_or_alias.rpartition(":")
         if not base:
             return resolved, None
 
@@ -2188,16 +2170,11 @@ class EnginePool:
         base_id = self.resolve_model_id(base, settings_manager, claude_tier_aliases)
         if base_id not in self._entries:
             return resolved, None
-        adapter = self._require_adapter(model_id_or_alias, base_id, settings_manager)
+        if settings_manager is None or adapter not in (
+            settings_manager.get_settings(base_id).lora_adapters or {}
+        ):
+            raise ModelNotFoundError(model_id_or_alias, list(self._entries))
         return base_id, adapter
-
-    def _lease_owner_id(self, model_id: str) -> str:
-        # Direct pool callers use physical IDs or physical_id:adapter. Settings
-        # can change before release, so only acquisition validates the name.
-        if model_id in self._entries:
-            return model_id
-        base = model_id.rpartition(":")[0]
-        return base if base in self._entries else model_id
 
     def _tier_target(self, slot: str, aliases: dict[str, str]) -> str | None:
         target = aliases.get(slot)
@@ -3052,7 +3029,7 @@ class EnginePool:
         5. Return the engine
 
         Args:
-            model_id: The model ID to get engine for
+            model_id: Physical ID returned by request resolution.
             force_lm: Force loading as LM (BatchedEngine) even for VLM models.
                 Useful for text-only tasks like accuracy benchmarks.
             runtime_settings: Optional transient settings used for this engine
@@ -3069,10 +3046,6 @@ class EnginePool:
             InsufficientMemoryError: If can't free enough memory (all pinned)
             ModelLoadingError: If model is already being loaded
         """
-        owner_id = self._lease_owner_id(model_id)
-        if owner_id != model_id:
-            self._require_adapter(model_id, owner_id, self._settings_manager)
-            model_id = owner_id
         if isinstance(self._settings_manager, ModelSettingsManager):
             problem = self._settings_manager.lora_settings_error(model_id)
             if problem:
@@ -3422,7 +3395,6 @@ class EnginePool:
             return loaded.engine
 
     async def _release_engine_lease(self, model_id: str) -> None:
-        model_id = self._lease_owner_id(model_id)
         # A normal completed request need not wait behind unrelated teardown.
         entry = self._entries.get(model_id)
         if entry is not None and not entry.pending_unload_reason:
@@ -3524,13 +3496,11 @@ class EnginePool:
         released in finally, so the engine cannot be evicted mid-request even
         on exception.
         """
-        # A rescan can introduce a physical ID matching the variant mid-lease.
-        owner_id = self._lease_owner_id(model_id)
         engine = await self.get_engine(model_id, force_lm=force_lm, _lease=True)
         try:
             yield engine
         finally:
-            await self.release_engine(owner_id)
+            await self.release_engine(model_id)
 
     def _find_lru_victim(self, exclude_model_id: str = "") -> str | None:
         """
