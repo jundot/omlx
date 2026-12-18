@@ -17,7 +17,7 @@ import mlx.core as mx
 
 from ... import oq
 from ...oqh import targets
-from ...oqh.writer import OqhWriter
+from ...oqh.writer import _MIN_TILES, OqhWriter
 from .calibration import (
     _map_slot_indices,
     _memory_guard_headroom,
@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 # Measured extra workspace: refine writer/dequant, oQh trellis ranges and shards.
 _GRAM_PASS_REFINE_RESERVE_BYTES = 16 * 1024**3
-_GRAM_PASS_OQH_RESERVE_BYTES = 44 * 1024**3
+_GRAM_PASS_OQH_RESERVE_BYTES = 60 * 1024**3
 
 
 def _gram_pass_samples(num_samples: int) -> int:
@@ -79,7 +79,7 @@ def _gram_pass_reserve_bytes(source, reserve_bytes: int) -> int:
         layer_bytes = max(plan.layer_bytes.values(), default=0)
     finally:
         plan.close()
-    return min(max(0, int(reserve_bytes)), 8 * layer_bytes)
+    return min(max(0, int(reserve_bytes)), 10 * layer_bytes)
 
 
 def _calibration_gram_fraction(
@@ -423,6 +423,12 @@ class _ExportWriter(OqhWriter):
         scheme = targets.DEEPSEEK_V41
         super().__init__(_Unrefined(), plan, shapes, scheme, 0, progress, search)
         self.sink, self.bytes = sink, 0
+        self._min_tiles = min(self._min_tiles, _MIN_TILES)
+
+    def process(self, collector, modules, stats):
+        super().process(collector, modules, stats)
+        self._step_while(1)
+        mx.clear_cache()
 
     def _flush_oqh(self):
         self._step_while(1)
