@@ -704,6 +704,22 @@ def test_mtp_verify_and_gdp_rollback_matches_clean_decode(accepted: int) -> None
     assert mx.max(mx.abs(spec_next - ref_next)).item() < 1e-4
 
 
+def test_gdp_prefill_conv_state_does_not_hold_the_chunk() -> None:
+    lm = Model(_tiny_config()).language_model
+    attn = lm.model.layers[0].self_attn
+    cache = lm.make_cache()[0]
+    x = mx.random.normal((1, 4096, attn.hidden_size), key=mx.random.key(3))
+    mx.eval(lm.parameters(), x)
+    mx.eval(attn(x, cache=cache), cache[0], cache[1])
+    del x
+    mx.synchronize()
+    state_bytes = cache[0].nbytes
+    before = mx.get_active_memory()
+    cache[0] = None
+    mx.synchronize()
+    assert before - mx.get_active_memory() < 2 * state_bytes
+
+
 @needs_nax
 def test_gdp_decode_compile_preserves_verify_mode_and_rollback(
     monkeypatch: pytest.MonkeyPatch,
