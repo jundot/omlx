@@ -593,17 +593,53 @@ def rms_norm_gated_64(
     return out.reshape(orig_shape)
 
 
+_EXPERT_PAIRS = """
+    uint slot = thread_position_in_grid.x;
+    uint rank = 0;
+    int next = -1;
+    for (uint j = 0; j < S; ++j) {
+        if (indices[j] != indices[slot]) continue;
+        if (j < slot) ++rank;
+        if (j > slot) {
+            next = int(j);
+            break;
+        }
+    }
+    // -2 marks a slot written by its predecessor, -1 an unpaired slot.
+    peers[slot] = (rank & 1) ? -2 : next;
+"""
+
+
+def expert_pairs(indices: mx.array) -> mx.array:
+    """Pair consecutive occurrences of each expert in routing order."""
+    kernel = _get_kernel("ml5_expert_pairs", ["indices"], ["peers"], _EXPERT_PAIRS)
+    return kernel(
+        inputs=[indices],
+        template=[("S", indices.size)],
+        grid=(indices.size, 1, 1),
+        threadgroup=(indices.size, 1, 1),
+        output_shapes=[(indices.size,)],
+        output_dtypes=[mx.int32],
+    )[0]
+
+
 _MXFP4_RELU2 = """
     const uint lane = thread_position_in_grid.x % 32;
     const uint slot = thread_position_in_grid.y;
-    const uint base = thread_position_in_grid.x / 32 * 4;
+    const int peer = PAIRED ? int(peers[slot]) : -1;
+    if (peer == -2) return;
+    const uint base = thread_position_in_grid.x / 32 * R;
     const uint row = uint(indices[slot]) * 4096 + base;
-    float acc[4] = {};
+    float acc[2][R] = {};
     for (uint p = lane; p < 96; p += 32) {
-        float a[8];
-        for (uint i = 0; i < 8; ++i)
-            a[i] = float(x[slot / 10 * 768 + p * 8 + i]);
-        for (uint r = 0; r < 4; ++r) {
+        float a[2][8];
+        for (uint t = 0; t < 2; ++t) {
+            if (t && peer < 0) break;
+            uint token = (t ? uint(peer) : slot) / 10;
+            for (uint i = 0; i < 8; ++i)
+                a[t][i] = float(x[token * 768 + p * 8 + i]);
+        }
+        for (uint r = 0; r < R; ++r) {
             uint word = weight[(row + r) * 96 + p];
             uint e = scales[(row + r) * 24 + p / 4];
             // E8M0 encodes 2^-127 at zero and NaN at 255.
@@ -615,41 +651,178 @@ _MXFP4_RELU2 = """
                 ushort h = ushort(((bits & 7) << 9) | ((bits & 8) << 12));
                 d[i] = float(as_type<half>(h) * half(16384));
             }
-            float dot = (a[0]*d[0] + a[1]*d[1] + a[2]*d[2] + a[3]*d[3])
-                      + (a[4]*d[4] + a[5]*d[5] + a[6]*d[6] + a[7]*d[7]);
-            acc[r] += dot * scale;
+            for (uint t = 0; t < 2; ++t) {
+                if (t && peer < 0) break;
+                float dot = (a[t][0]*d[0] + a[t][1]*d[1] + a[t][2]*d[2] + a[t][3]*d[3])
+                          + (a[t][4]*d[4] + a[t][5]*d[5] + a[t][6]*d[6] + a[t][7]*d[7]);
+                acc[t][r] += dot * scale;
+            }
         }
     }
-    for (uint r = 0; r < 4; ++r) {
-        float value = simd_sum(acc[r]);
-        if (lane == 0) {
-            // Both the projection and tanh clamp round before the square.
-            float z = float(bfloat(value));
-            z = float(bfloat(limit[0] * tanh(z / limit[0])));
-            z = z > 0.0f ? z : 0.0f;
-            out[slot * 4096 + base + r] = bfloat(z * z);
+    for (uint t = 0; t < 2; ++t) {
+        if (t && peer < 0) break;
+        uint dst = t ? uint(peer) : slot;
+        for (uint r = 0; r < R; ++r) {
+            float value = simd_sum(acc[t][r]);
+            if (lane == 0) {
+                // Both the projection and tanh clamp round before the square.
+                float z = float(bfloat(value));
+                z = float(bfloat(limit[0] * tanh(z / limit[0])));
+                z = z > 0.0f ? z : 0.0f;
+                out[dst * 4096 + base + r] = bfloat(z * z);
+            }
         }
     }
 """
 
 
 def mxfp4_relu2(
-    x: mx.array, weight: mx.array, scales: mx.array, indices: mx.array, limit: float
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    indices: mx.array,
+    limit: float,
+    peers: mx.array | None = None,
 ) -> mx.array:
     """Project ten selected 768-wide expert inputs and apply clamped ReLU2."""
     kernel = _get_kernel(
         "ml5_mxfp4_relu2",
-        ["x", "weight", "scales", "indices", "limit"],
+        ["x", "weight", "scales", "indices", "limit", "peers"],
         ["out"],
         _MXFP4_RELU2,
     )
+    rows = 2 if peers is not None and indices.shape[1] == 2 else 4
     return kernel(
-        inputs=[x, weight, scales, indices, mx.array([limit], dtype=mx.float32)],
-        grid=(4096 // 4 * 32, indices.size, 1),
+        inputs=[
+            x,
+            weight,
+            scales,
+            indices,
+            mx.array([limit], dtype=mx.float32),
+            indices if peers is None else peers,
+        ],
+        template=[("R", rows), ("PAIRED", peers is not None)],
+        grid=(4096 // rows * 32, indices.size, 1),
         threadgroup=(64, 1, 1),
         output_shapes=[(*indices.shape, 1, 4096)],
         output_dtypes=[mx.bfloat16],
     )[0]
+
+
+_MXFP4_PAIRED_DOWN = """
+    uint lane = thread_position_in_grid.x % 32;
+    uint slot = thread_position_in_grid.y;
+    int peer = peers[slot];
+    if (peer == -2) return;
+    uint col = thread_position_in_grid.x / 32;
+    uint row = uint(indices[slot]) * 768 + col;
+    float acc[2] = {};
+    for (uint p = lane; p < 256; p += 32) {
+        uint2 pack = ((device const uint2*)weight)[row * 256 + p];
+        uint e = uint(scales[row * 128 + p / 2]);
+        float scale = as_type<float>(e == 0 ? 0x400000u :
+                                     (e == 255 ? 0x7fc00000u : e << 23));
+        float d[16];
+        for (uint j = 0; j < 16; ++j) {
+            uint bits = pack[j / 8] >> (4 * (j % 8));
+            ushort h = ushort(((bits & 7) << 9) | ((bits & 8) << 12));
+            d[j] = float(as_type<half>(h) * half(16384));
+        }
+        for (uint t = 0; t < 2; ++t) {
+            if (t && peer < 0) break;
+            uint src = t ? uint(peer) : slot;
+            float a[16];
+            for (uint j = 0; j < 16; ++j)
+                a[j] = float(x[src * 4096 + p * 16 + j]);
+            float dot = 0;
+            for (uint j = 0; j < 16; j += 4)
+                dot += a[j]*d[j] + a[j+1]*d[j+1] + a[j+2]*d[j+2] + a[j+3]*d[j+3];
+            // MLX rounds the scaled dot before accumulating the next group.
+            {
+                #pragma clang fp contract(off)
+                acc[t] += dot * scale;
+            }
+        }
+    }
+    for (uint t = 0; t < 2; ++t) {
+        if (t && peer < 0) break;
+        uint dst = t ? uint(peer) : slot;
+        float value = simd_sum(acc[t]);
+        if (lane == 0)
+            out[dst * 768 + col] = bfloat(bfloat(value) * bfloat(scores[dst]));
+    }
+"""
+
+
+def mxfp4_paired_down(
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    indices: mx.array,
+    scores: mx.array,
+    peers: mx.array,
+) -> mx.array:
+    """Project paired slots and weight their outputs in the original expert order."""
+    kernel = _get_kernel(
+        "ml5_mxfp4_paired_down",
+        ["x", "weight", "scales", "indices", "scores", "peers"],
+        ["out"],
+        _MXFP4_PAIRED_DOWN,
+    )
+    y = kernel(
+        inputs=[x, weight, scales, indices, scores, peers],
+        grid=(768 * 32, indices.size, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(*indices.shape, 768)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return mx.sum(y, axis=-2)
+
+
+_GDP_CONV = """
+    uint p = thread_position_in_grid.x;
+    bfloat history[N + 3];
+    for (uint j = 0; j < 3; ++j)
+        history[j] = state[16896 * j + p];
+    for (uint j = 0; j < N; ++j)
+        history[j + 3] = x[18432 * j + p];
+    // Partial acceptance can restore any prefix of the convolution state.
+    for (uint j = 0; j < N + 3; ++j)
+        buf[16896 * j + p] = history[j];
+    for (uint j = 0; j < N; ++j) {
+        float z = 0;
+        for (uint i = 0; i < 4; ++i)
+            z = fma(float(history[j+i]), float(weight[4*p+i]), z);
+        bfloat r = bfloat(z);
+        auto y = 1 / (1 + metal::precise::exp(metal::abs(r)));
+        bfloat res = r * bfloat((r < 0) ? y : 1-y);
+        if (p < 3072) q[3072*j + p] = res;
+        else if (p < 12288) k[9216*j + p - 3072] = res;
+        else v[4608*j + p - 12288] = res;
+    }
+"""
+
+
+def gdp_verify_conv(
+    x: mx.array, state: mx.array, weight: mx.array
+) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Apply the four-tap GDP convolution and SiLU, retaining rollback history."""
+    kernel = _get_kernel(
+        "ml5_gdp_verify_conv",
+        ["x", "state", "weight"],
+        ["buf", "q", "k", "v"],
+        _GDP_CONV,
+    )
+    n = x.shape[1]
+    buf, q, k, v = kernel(
+        inputs=[x, state, weight],
+        template=[("N", n)],
+        grid=(16896, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(1, n + 3, 16896), (1, n, 3072), (1, n, 9216), (1, n, 4608)],
+        output_dtypes=[x.dtype] * 4,
+    )
+    return buf, q, k, v
 
 
 # mlx: one-row qmv adds bias * sum(x); wider qmv dequantizes first, 8-lane sums.

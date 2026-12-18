@@ -19,6 +19,7 @@ from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.mistral_large5 import loading as mistral5_loading
+from omlx.patches.mistral_large5 import moe as mistral5_moe
 from omlx.patches.mistral_large5 import sparse_mqa as mistral5_sparse_mqa
 from omlx.patches.mistral_large5.config import (
     ModelConfig,
@@ -30,6 +31,7 @@ from omlx.patches.mistral_large5.config import (
 from omlx.patches.mistral_large5.gdp import gdp_recurrence
 from omlx.patches.mistral_large5.kernels import (
     clamped_relu2_fast,
+    gdp_verify_conv,
     rms_norm_gated_64,
     wide_read2_rms_norm,
     wide_read_rms_norm,
@@ -322,6 +324,55 @@ def test_decode_switch_mlp_matches_stock_expert_order(
         assert actual.dtype == reference.dtype
         assert mx.array_equal(actual.view(mx.uint8), reference.view(mx.uint8)).item()
     assert fallback_slots == [70]
+
+
+@needs_nax
+@pytest.mark.parametrize("experts, unsorted", [(16, ()), (20, (7,)), (21, (7, 8))])
+def test_verify_weighted_experts_preserve_slot_order(
+    monkeypatch: pytest.MonkeyPatch, experts: int, unsorted: tuple[int, ...]
+) -> None:
+    mx.random.seed(0)
+    switch = SwitchClampedReLU2MLP(768, 4096, experts, clamp_scale=16.0)
+    switch.set_dtype(mx.bfloat16)
+    nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
+    x = mx.random.normal((1, 8, 768), key=mx.random.key(32)).astype(mx.bfloat16)
+    indices = (mx.arange(80).reshape(1, 8, 10) % 16).astype(mx.uint32)
+    scores = mx.random.uniform(shape=indices.shape, key=mx.random.key(12))
+    calls = []
+    project = mistral5_moe.mxfp4_relu2
+
+    def record_projection(x, weight, scales, indices, limit, peers=None):
+        calls.append((indices.shape[1], peers is not None))
+        return project(x, weight, scales, indices, limit, peers)
+
+    monkeypatch.setattr(mistral5_moe, "mxfp4_relu2", record_projection)
+    for n in (2, 3, 4, 7, 8):
+        args = x[:, :n], indices[:, :n], scores[:, :n]
+        switch.train()
+        expected = switch(*args, weighted_sum=True)
+        switch.eval()
+        actual = switch(*args, weighted_sum=True)
+        assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
+
+    expected_calls = [(2, True), (3, True), (4, True)]
+    if 10 in mistral5_moe.quant_fast.moe_weighted_sum_top_ks():
+        expected_calls.extend((n, False) for n in unsorted)
+    assert calls == expected_calls
+
+
+@needs_nax
+@pytest.mark.parametrize("n", [2, 3, 4])
+def test_verify_conv_preserves_rollback_history(n: int) -> None:
+    conv = nn.Conv1d(16896, 16896, 4, groups=16896, bias=False)
+    conv.set_dtype(mx.bfloat16)
+    state = mx.random.normal((1, 3, 16896), key=mx.random.key(11)).astype(mx.bfloat16)
+    x = mx.random.normal((1, n, 18432), key=mx.random.key(19)).astype(mx.bfloat16)
+    expected = mx.concatenate([state, x[..., :16896]], axis=1)
+    reference = nn.silu(conv(expected))
+    history, q, k, v = gdp_verify_conv(x, state, conv.weight)
+    assert mx.array_equal(history, expected).item()
+    actual = mx.concatenate([q, k, v], axis=-1)
+    assert mx.array_equal(actual.view(mx.uint8), reference.view(mx.uint8)).item()
 
 
 @pytest.mark.parametrize("pattern", ["*-*-", "M-M-"])

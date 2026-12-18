@@ -13,8 +13,16 @@ from mlx_lm.models.switch_layers import (
 
 from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.quant_matmul import fast as quant_fast
+from ..qwen35_verify_qmm import is_row_exact_armed
 from .config import TextConfig
-from .kernels import clamped_relu2_fast, mxfp4_relu2, wide_read_rms_norm, wide_write
+from .kernels import (
+    clamped_relu2_fast,
+    expert_pairs,
+    mxfp4_paired_down,
+    mxfp4_relu2,
+    wide_read_rms_norm,
+    wide_write,
+)
 
 
 def clamped_relu2(x: mx.array, clamp_scale: float) -> mx.array:
@@ -35,6 +43,20 @@ class ClampedReLU2FeedForward(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         return self.w2(clamped_relu2(self.w1(x), self.clamp_scale))
+
+
+def _is_mxfp4_switch(layer: nn.Module, width: int, rows: int) -> bool:
+    return (
+        type(layer) is QuantizedSwitchLinear
+        and layer.mode == "mxfp4"
+        and layer.bits == 4
+        and layer.group_size == 32
+        and layer.weight.shape[1:] == (rows, width // 8)
+        and layer.scales.shape == (layer.weight.shape[0], rows, width // 32)
+        and layer.scales.dtype == mx.uint8
+        and layer.weight.dtype == mx.uint32
+        and "bias" not in layer
+    )
 
 
 class SwitchClampedReLU2MLP(nn.Module):
@@ -59,34 +81,57 @@ class SwitchClampedReLU2MLP(nn.Module):
         scores: mx.array | None = None,
         weighted_sum: bool = False,
     ) -> mx.array:
-        x = mx.expand_dims(x, (-2, -3))
+        w = self.w1
+        fused = (
+            not self.training
+            and x.ndim == 3
+            and x.shape[0] == 1
+            and 1 <= x.shape[1] <= 8
+            and x.shape[2] == 768
+            and x.dtype == mx.bfloat16
+            and indices.shape == (*x.shape[:2], 10)
+            and _is_mxfp4_switch(w, 768, 4096)
+            and mx.default_device() == mx.gpu
+            and is_nax_available()
+        )
+        verify = (
+            fused
+            and weighted_sum
+            and x.shape[1] in (2, 3, 4, 7, 8)
+            and indices.dtype == mx.uint32
+            and scores.dtype == mx.float32
+            and scores.shape == indices.shape
+            and _is_mxfp4_switch(self.w2, 4096, 768)
+            and not is_row_exact_armed()
+        )
+        if verify and x.shape[1] <= 4:
+            peers = expert_pairs(indices)
+            h = mxfp4_relu2(x, w.weight, w.scales, indices, self.clamp_scale, peers)
+            return mxfp4_paired_down(
+                h, self.w2.weight, self.w2.scales, indices, scores, peers
+            )
+
         do_sort = indices.size >= 64
+        if (
+            do_sort
+            and verify
+            # MLX switches sorted gathers to a matrix kernel at four slots per expert.
+            and indices.size < 4 * w.num_experts
+            and indices.shape[-1] in quant_fast.moe_weighted_sum_top_ks()
+        ):
+            h = mxfp4_relu2(x, w.weight, w.scales, indices, self.clamp_scale)
+            y = self.w2(h, indices).reshape(indices.size, 1, 768)
+            # Sorted windows reduce in FP32 even when the permutation is the identity.
+            return quant_fast.moe_weighted_sum(
+                y, mx.arange(indices.size, dtype=mx.uint32), scores
+            )
+
+        x = mx.expand_dims(x, (-2, -3))
         idx = indices
         inv_order = None
         if do_sort:
             x, idx, inv_order = _gather_sort(x, indices)
-        w = self.w1
-        if (
-            not do_sort
-            and not self.training
-            and x.ndim == 5
-            and x.shape[0] == 1
-            and 1 <= x.shape[1] <= 6
-            and x.shape[2:] == (1, 1, 768)
-            and x.dtype == mx.bfloat16
-            and indices.shape == (*x.shape[:2], 10)
-            and type(w) is QuantizedSwitchLinear
-            and w.mode == "mxfp4"
-            and w.bits == 4
-            and w.group_size == 32
-            and w.weight.shape[1:] == (4096, 96)
-            and w.scales.shape == (w.weight.shape[0], 4096, 24)
-            and w.scales.dtype == mx.uint8
-            and w.weight.dtype == mx.uint32
-            and "bias" not in w
-            and mx.default_device() == mx.gpu
-            and is_nax_available()
-        ):
+        if fused and not do_sort:
             h = mxfp4_relu2(x, w.weight, w.scales, indices, self.clamp_scale)
         else:
             h = clamped_relu2(w(x, idx, sorted_indices=do_sort), self.clamp_scale)
