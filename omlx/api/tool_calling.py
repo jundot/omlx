@@ -3162,6 +3162,9 @@ class ToolCallStreamFilter:
             r"^\[(?:Calling tool|Tool call):\s*([A-Za-z_][\w.-]*)(?:\(({.*?})\))?\]",
             re.DOTALL,
         )
+        self._bracket_args_open_re = re.compile(
+            r"^\[(?:Calling tool|Tool call):\s*[A-Za-z_][\w.-]*\(\{"
+        )
         self._after_naked_function = False
         self._buffer = ""
         # First character of every marker family, incl. custom pairs.
@@ -3841,7 +3844,11 @@ class ToolCallStreamFilter:
             bracket_candidate = text[bracket_idx:]
             # Hold unresolved bracket prefix until we can classify parseable
             # envelope vs literal prose.
-            if "]" not in bracket_candidate:
+            # A "]" inside the JSON arguments does not resolve the candidate.
+            if "]" not in bracket_candidate or (
+                self._bracket_args_open_re.match(bracket_candidate)
+                and "})]" not in bracket_candidate
+            ):
                 keep = max(keep, len(bracket_candidate))
                 # Do not cap unresolved bracket candidates: capping can leak
                 # raw control markup once the prefix grows past the cap.
