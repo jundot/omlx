@@ -852,3 +852,80 @@ def test_wide_residual_1pass_kernels_match_reference() -> None:
     assert mx.max(mx.abs(o1.astype(mx.float32) - o1_dual.astype(mx.float32))).item() == 0.0
     assert mx.max(mx.abs(o2.astype(mx.float32) - o2_dual.astype(mx.float32))).item() == 0.0
     assert mx.max(mx.abs(ow.astype(mx.float32) - rw.astype(mx.float32))).item() < 1e-2
+
+
+def test_snapshot_rollback_all_accept_lengths_matches_serial() -> None:
+    """Force rejection at every accept length (0, 1, 2) for depth=3 (block_size=4)
+    and verify conv_state, GDP state, cache offsets, and subsequent decode logits
+    match serial decoding."""
+    from omlx.patches.mistral_large5.language import LanguageModel
+
+    mx.random.seed(7)
+    cfg = _tiny_config(with_vision=False).text_config
+    lm = LanguageModel(cfg)
+    mx.eval(lm.parameters())
+
+    prompt = mx.array([[1, 4, 7, 11, 15]], dtype=mx.int32)
+    block = [21, 22, 23, 24]  # block_size = 4 (depth = 3)
+    follow = [31, 32]
+
+    for accepted in (0, 1, 2):
+        # 1. Speculative verify + snapshot rollback + 2 follow-up decode steps
+        spec_cache = lm.make_cache()
+        _ = lm(prompt, cache=spec_cache)
+        mx.eval(spec_cache)
+
+        v_out = lm(mx.array([block], dtype=mx.int32), cache=spec_cache, return_hidden=True)
+        mx.eval(v_out.logits, spec_cache)
+        assert v_out.gdn_states is not None and len(v_out.gdn_states) > 0
+        assert all(entry[0] == "snapshot" for entry in v_out.gdn_states)
+
+        lm.rollback_speculative_cache(
+            spec_cache, v_out.gdn_states, accepted, block_size=len(block)
+        )
+        mx.eval(spec_cache)
+
+        spec_logits = []
+        for tok in follow:
+            o = lm(mx.array([[tok]], dtype=mx.int32), cache=spec_cache)
+            mx.eval(o.logits)
+            spec_logits.append(o.logits)
+
+        # 2. Pure serial decoding over the exact confirmed prefix + follow-up tokens
+        ser_cache = lm.make_cache()
+        _ = lm(prompt, cache=ser_cache)
+        for tok in block[: accepted + 1]:
+            _ = lm(mx.array([[tok]], dtype=mx.int32), cache=ser_cache)
+        ser_logits = []
+        for tok in follow:
+            o = lm(mx.array([[tok]], dtype=mx.int32), cache=ser_cache)
+            mx.eval(o.logits)
+            ser_logits.append(o.logits)
+
+        mx.eval(spec_cache, ser_cache)
+
+        # Verify cache states (conv_state, GDP recurrent state, and offsets) match
+        from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+
+        gdp_checked = 0
+        kv_checked = 0
+        for sc, rc in zip(spec_cache, ser_cache):
+            if isinstance(sc, ArraysCache):
+                gdp_checked += 1
+                conv_diff = mx.max(mx.abs(sc[0].astype(mx.float32) - rc[0].astype(mx.float32))).item()
+                gdp_diff = mx.max(mx.abs(sc[1].astype(mx.float32) - rc[1].astype(mx.float32))).item()
+                assert conv_diff < 1e-4, f"accepted={accepted} conv_diff={conv_diff}"
+                assert gdp_diff < 1e-4, f"accepted={accepted} gdp_diff={gdp_diff}"
+            elif isinstance(sc, KVCache):
+                kv_checked += 1
+                assert sc.offset == rc.offset
+            elif isinstance(sc, CacheList):
+                for s_sub, r_sub in zip(sc.caches, rc.caches):
+                    kv_checked += 1
+                    assert s_sub.offset == r_sub.offset
+        assert gdp_checked > 0 and kv_checked > 0
+
+        # Verify follow-up decode logits match serial decode
+        for step_idx, (sl, rl) in enumerate(zip(spec_logits, ser_logits)):
+            diff = mx.max(mx.abs(sl.astype(mx.float32) - rl.astype(mx.float32))).item()
+            assert diff < 1e-3, f"accepted={accepted} step={step_idx} logit_diff={diff}"
