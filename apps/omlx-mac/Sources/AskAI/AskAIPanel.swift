@@ -436,9 +436,10 @@ final class AskAIDragHandleView: AskAIHoverCursorView {
     override func mouseDown(with event: NSEvent) {
         guard let window else { return }
         isDragging = true
-        noteCursorInteractionStateChanged()
+        window.invalidateCursorRects(for: self)
+        applyCursor()
         let origin = window.frame.origin
-        let start = NSEvent.mouseLocation
+        let start = window.convertPoint(toScreen: event.locationInWindow)
         window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: .infinity, mode: .eventTracking) { event, stop in
             guard let event, event.type != .leftMouseUp else {
                 stop.pointee = true
@@ -446,9 +447,15 @@ final class AskAIDragHandleView: AskAIHoverCursorView {
                 self.noteCursorInteractionStateChanged()
                 return
             }
-            let location = NSEvent.mouseLocation
-            window.setFrameOrigin(NSPoint(x: origin.x + location.x - start.x,
-                                          y: origin.y + location.y - start.y))
+            let location = window.convertPoint(toScreen: event.locationInWindow)
+            let proposed = NSPoint(x: origin.x + location.x - start.x,
+                                   y: origin.y + location.y - start.y)
+            let screen = NSScreen.screens.first { $0.frame.contains(location) }
+                ?? window.screen
+                ?? NSScreen.main
+            let maxY = screen.map { $0.visibleFrame.maxY - window.frame.height }
+                ?? proposed.y
+            window.setFrameOrigin(NSPoint(x: proposed.x, y: min(proposed.y, maxY)))
         }
     }
 
