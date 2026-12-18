@@ -648,6 +648,55 @@ class PagedCacheManager(CacheManager):
     # Block Allocation (vLLM style)
     # =========================================================================
 
+    def _reclaim_released_blocks(self, count: int) -> int:
+        """
+        Reclaim blocks that were released for eviction but never returned to the
+        free queue.
+
+        ``release_for_eviction`` drops a finished sequence's blocks to
+        ``ref_count == 0`` but keeps them in ``allocated_blocks`` so prefix
+        lookups can still hit them. That makes them evictable, not free: the
+        free queue does not know about them. When the pool is at ``max_blocks``
+        there is nothing left to grow, and without this step ``allocate_block``
+        returns ``None`` while evictable blocks sit unused — the engine then
+        stops caching any new prefix (prefix_cache keeps retrying the same
+        allocation) until a memory-pressure eviction happens to run.
+
+        Same LRU order as ``get_evictable_blocks``: oldest ``last_access`` first.
+        A block that gained a reference between the candidate scan and the
+        eviction is skipped by ``evict_block_permanently`` (it re-checks
+        ``ref_count`` under the lock).
+
+        Args:
+            count: Maximum number of blocks to reclaim.
+
+        Returns:
+            Number of blocks returned to the free queue.
+        """
+        if count <= 0:
+            return 0
+
+        candidates = [
+            block
+            for block in self.allocated_blocks.values()
+            if not block.is_null and block.ref_count == 0
+        ]
+        if not candidates:
+            return 0
+
+        candidates.sort(key=lambda block: block.last_access)
+        reclaimed = 0
+        for block in candidates[:count]:
+            if self.evict_block_permanently(block.block_id):
+                reclaimed += 1
+
+        if reclaimed:
+            logger.info(
+                f"Reclaimed {reclaimed} released block(s) at max_blocks "
+                f"({self._current_allocated_count}/{self.max_blocks})"
+            )
+        return reclaimed
+
     def allocate_block(self) -> Optional[CacheBlock]:
         """
         Allocate a new cache block.
@@ -660,8 +709,11 @@ class PagedCacheManager(CacheManager):
                 # Try to grow the block pool dynamically
                 grown = self._grow_blocks(min(256, self.max_blocks - self._current_allocated_count))
                 if grown == 0:
-                    logger.warning("Out of cache blocks (max reached)")
-                    return None
+                    # Pool is at its limit: take the oldest released block
+                    # instead of failing while evictable blocks sit unused.
+                    if self._reclaim_released_blocks(1) == 0:
+                        logger.warning("Out of cache blocks (max reached)")
+                        return None
 
             block = self.free_block_queue.popleft()
 
@@ -696,6 +748,13 @@ class PagedCacheManager(CacheManager):
                 # Try to grow the block pool dynamically
                 needed = num_blocks - self.free_block_queue.num_free_blocks
                 self._grow_blocks(needed + 128)  # Extra buffer for future allocations
+
+            if num_blocks > self.free_block_queue.num_free_blocks:
+                # Pool at its limit: reclaim released (ref_count == 0) blocks
+                # before giving up — see _reclaim_released_blocks.
+                self._reclaim_released_blocks(
+                    num_blocks - self.free_block_queue.num_free_blocks
+                )
 
             if num_blocks > self.free_block_queue.num_free_blocks:
                 raise ValueError(
@@ -1405,7 +1464,6 @@ class PagedCacheManager(CacheManager):
 
         new_block.token_count = source_block.token_count
         new_block.block_hash = source_block.block_hash
-
         source_block.ref_count -= 1
         if source_block.ref_count == 1:
             self.stats.shared_blocks -= 1
