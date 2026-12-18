@@ -13,6 +13,7 @@ Tests cover:
 Note: mlx_lm.load() is mocked to avoid loading real models.
 """
 
+import asyncio
 import threading
 import time
 from abc import ABC
@@ -329,8 +330,37 @@ class TestBatchedEngineInitialization:
         inner_engine.close.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_stop_drops_wrapper_refs_before_inner_close(self):
+        """EngineCore.close() reclaims MLX memory only after the wrapper lets go."""
+        from omlx.engine.batched import BatchedEngine
+
+        engine = BatchedEngine(model_name="test-model")
+        events = []
+        seen_at_close = []
+        engine._engine = MagicMock()
+        engine._engine.stop = AsyncMock(side_effect=lambda: events.append("stop"))
+
+        def close():
+            events.append("close")
+            seen_at_close.append(
+                (engine._engine, engine._model, engine._tokenizer, engine._loaded)
+            )
+
+        engine._engine.engine.close.side_effect = close
+        engine._model = object()
+        engine._tokenizer = object()
+        engine._loaded = True
+
+        await engine.stop()
+
+        assert events == ["stop", "close"]
+        assert seen_at_close == [(None, None, None, False)]
+
+    @pytest.mark.asyncio
     async def test_stop_releases_ane_state_before_dropping_model(self):
-        """stop() releases ANE banks while the model is still reachable."""
+        """stop() releases ANE banks on the engine thread, after a step in flight."""
+        import concurrent.futures
+
         from omlx.engine.batched import BatchedEngine
 
         engine = BatchedEngine(model_name="test-model")
@@ -338,11 +368,27 @@ class TestBatchedEngineInitialization:
         events = []
         engine._model = model
         engine._engine = MagicMock()
-        engine._engine.stop = AsyncMock(side_effect=lambda: events.append("stop"))
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        engine._engine.engine._mlx_executor = executor
+        step_running = threading.Event()
+
+        def step():
+            step_running.set()
+            time.sleep(0.05)
+            events.append("step done")
+
+        def stop_loop():
+            # EngineCore.stop() cancels the await, not the step on the worker.
+            executor.submit(step)
+            step_running.wait()
+            events.append("stop")
+
+        engine._engine.stop = AsyncMock(side_effect=stop_loop)
         engine._engine.engine.close.side_effect = lambda: events.append("close")
 
         def release_ane_state(value):
-            events.append(("release", value is model, engine._model is model))
+            on_worker = threading.current_thread() is not threading.main_thread()
+            events.append(("release", value is model, engine._model is model, on_worker))
             return 2, 4
 
         with patch(
@@ -350,9 +396,71 @@ class TestBatchedEngineInitialization:
             side_effect=release_ane_state,
         ):
             await engine.stop()
+        executor.shutdown()
 
-        assert events == ["stop", "close", ("release", True, True)]
+        assert events == ["stop", "step done", ("release", True, True, True), "close"]
         assert engine._model is None
+
+    @pytest.mark.asyncio
+    async def test_stop_cancelled_during_ane_release_still_closes(self):
+        """Cancelling stop() mid-release still drops refs and closes the core."""
+        from omlx.engine.batched import BatchedEngine
+
+        engine = BatchedEngine(model_name="test-model")
+        engine._model = object()
+        engine._engine = MagicMock()
+        engine._engine.stop = AsyncMock()
+        engine._engine.engine._mlx_executor = None
+        closed_with_model = []
+        engine._engine.engine.close.side_effect = lambda: closed_with_model.append(
+            engine._model
+        )
+        releasing = threading.Event()
+        finish_release = threading.Event()
+
+        def release_ane_state(_model):
+            releasing.set()
+            finish_release.wait(5)
+            return 0, 0
+
+        with patch(
+            "omlx.patches.qwen35_ane_prefill.release_qwen35_ane_prefill",
+            side_effect=release_ane_state,
+        ):
+            task = asyncio.create_task(engine.stop())
+            await asyncio.to_thread(releasing.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finish_release.set()
+
+        assert closed_with_model == [None]
+        assert engine._engine is None
+
+    @pytest.mark.asyncio
+    async def test_stop_cancelled_while_the_loop_stops_still_closes(self):
+        """A cancel during the loop stop still drops refs and closes the core."""
+        from omlx.engine.batched import BatchedEngine
+
+        engine = BatchedEngine(model_name="test-model")
+        engine._model = object()
+        engine._engine = MagicMock()
+        engine._engine.stop = AsyncMock(side_effect=asyncio.CancelledError)
+        engine._engine.engine._mlx_executor = None
+        closed_with_model = []
+        engine._engine.engine.close.side_effect = lambda: closed_with_model.append(
+            engine._model
+        )
+
+        with patch(
+            "omlx.patches.qwen35_ane_prefill.release_qwen35_ane_prefill",
+            return_value=(0, 0),
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await engine.stop()
+
+        assert closed_with_model == [None]
+        assert engine._engine is None
 
     @pytest.mark.asyncio
     async def test_stop_continues_when_ane_state_release_fails(self):
