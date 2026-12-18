@@ -66,6 +66,36 @@ def test_q8_group_128_matches_reference_at_verify_rows(dtype):
         assert mx.array_equal(part, full[:M]).item(), M
 
 
+@needs_nax
+@pytest.mark.parametrize("group_size", [64, 128])
+def test_wide_q8_verify_keeps_identical_rows_across_batches(group_size, monkeypatch):
+    assert vq.apply_verify_qmm_patch()
+    K, N = 512, 65536
+    linear = nn.QuantizedLinear(K, N, bias=False, group_size=group_size, bits=8)
+    linear.weight, linear.scales, linear.biases = _weights(
+        K, N, 8, mx.bfloat16, seed=21, group_size=group_size
+    )
+    x = _rows(16, K, mx.bfloat16, seed=22).reshape(2, 8, K)
+    stock = linear(x)
+    calls = []
+    real = nsq.skinny_qmm
+
+    def spy(x2, *args, **kwargs):
+        calls.append((x2.shape[0], kwargs["group_size"]))
+        return real(x2, *args, **kwargs)
+
+    monkeypatch.setattr(nsq, "skinny_qmm", spy)
+    vq.set_verify_qmm_armed(True)
+    try:
+        single = linear(x[:1])
+        batched = linear(x)
+    finally:
+        vq.set_verify_qmm_armed(False)
+    assert calls == [(8, group_size), (16, group_size)]
+    assert mx.array_equal(single, batched[:1]).item()
+    assert mx.allclose(batched, stock, atol=2e-2, rtol=2e-2).item()
+
+
 def test_route_takes_only_supported_9_to_48_row_calls(monkeypatch):
     monkeypatch.setattr(vq, "is_nax_available", lambda: True)
     bf16 = mx.bfloat16
@@ -87,8 +117,8 @@ def test_route_takes_only_supported_9_to_48_row_calls(monkeypatch):
     assert vq._verify_route(8, 2048, 6144, 8, 128, bf16) != "skinny"
     for M in (9, 16):
         assert vq._verify_route(M, 2048, 6144, 8, 128, bf16) == "skinny"
-    assert nsq.split(248320, 8, True) == 8
-    assert nsq.split(248320, 8, False) == 4
+    assert nsq.split(248320, 8, group_size=128) == 8
+    assert nsq.split(248320, 8, group_size=64) == 4
     # 9..16 rows replace mma only; narrower outputs keep stock's exact-code path.
     assert not vq.skinny_eligible(16, 4096, 1024, 4, 64, bf16)
     assert vq.skinny_eligible(17, 4096, 1024, 4, 64, bf16)
