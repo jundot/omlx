@@ -75,6 +75,8 @@ class BatchedEngine(BaseEngine):
     concurrent users by batching requests together.
     """
 
+    _default_lora_adapter: str | None = None
+
     def __init__(
         self,
         model_name: str,
@@ -1172,6 +1174,9 @@ class BatchedEngine(BaseEngine):
                 kwargs.get("compiled_grammar"),
             )
 
+    def _request_adapter(self, adapter: str | None) -> str | None:
+        return self._default_lora_adapter if adapter is None else adapter
+
     async def generate(
         self,
         prompt: str | list[int],
@@ -1240,15 +1245,12 @@ class BatchedEngine(BaseEngine):
         specprefill_kwargs = self._pop_specprefill_kwargs(kwargs)
         tools = kwargs.pop("tools", None)
 
-        adapter = kwargs.get("adapter")
-        if adapter is None:
-            adapter = getattr(self, "_default_lora_adapter", None)
         output = await self._engine.generate(
             prompt=prompt,
             sampling_params=sampling_params,
             request_id=kwargs.pop("_request_id", None),
             tools=tools,
-            adapter=adapter,
+            adapter=self._request_adapter(kwargs.get("adapter")),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
@@ -1336,16 +1338,12 @@ class BatchedEngine(BaseEngine):
         tools = kwargs.pop("tools", None)
 
         engine = self._engine
-        adapter = kwargs.get("adapter")
-        if adapter is None:
-            # A bare base id runs the set's "default" adapter if it has one.
-            adapter = getattr(self, "_default_lora_adapter", None)
         request_id = await engine.add_request(
             prompt=prompt,
             sampling_params=sampling_params,
             request_id=kwargs.pop("_request_id", None),
             tools=tools,
-            adapter=adapter,
+            adapter=self._request_adapter(kwargs.get("adapter")),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),

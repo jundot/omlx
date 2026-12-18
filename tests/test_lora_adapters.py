@@ -105,7 +105,6 @@ def _rel(a, b):
 
 
 def test_multi_lora_selects_active_adapter():
-    # The wrapper holds N (a, b) pairs with the scale already folded into b.
     mx.random.seed(1)
     base = nn.Linear(DIMS, DIMS, bias=False)
     pairs = {
@@ -130,8 +129,8 @@ def test_multi_lora_selects_active_adapter():
     assert _rel(m(x), y + (x @ pairs["two"][0].T) @ pairs["two"][1]) < 0.02
 
 
-def test_apply_adapter_set_wraps_targets_once(tmp_path):
-    # Adapter "one" touches q_proj and down_proj; "two" touches only q_proj.
+@pytest.fixture
+def overlapping_adapters(tmp_path):
     all_targets = _factors()
     mx.random.seed(2)
     q_only = {
@@ -140,27 +139,35 @@ def test_apply_adapter_set_wraps_targets_once(tmp_path):
             mx.random.normal((DIMS, RANK)) * 0.1,
         )
     }
-    pa = _write(tmp_path / "one", "peft", all_targets, alpha_pattern={"down_proj": 4})
-    pb = _write(tmp_path / "two", "peft", q_only)
+    paths = {
+        "one": _write(
+            tmp_path / "one", "peft", all_targets, alpha_pattern={"down_proj": 4}
+        ),
+        "two": _write(tmp_path / "two", "peft", q_only),
+    }
+    return paths, all_targets, q_only
+
+
+def test_apply_adapter_set_wraps_targets_once(overlapping_adapters):
+    paths, all_targets, q_only = overlapping_adapters
     model = _Model()
     scales = {"one": (2.0, 1.0), "two": (2.0,)}
     x = mx.random.normal((1, 3, DIMS)).astype(mx.bfloat16)
     h = mx.random.normal((1, 3, HIDDEN)).astype(mx.bfloat16)
 
-    assert apply_adapter_set(model, {"one": pa, "two": pb}) == 2
+    assert apply_adapter_set(model, paths) == 2
     q = model.layers[1].self_attn.q_proj
     down = model.layers[0].mlp.down_proj
-    assert isinstance(q, MultiLoRALinear)  # both adapters hit it
-    assert isinstance(down, MultiLoRALinear)  # "two" skips it: None pair
+    assert isinstance(q, MultiLoRALinear)
+    assert isinstance(down, MultiLoRALinear)
     assert set(q.adapters) == {"one", "two"}
 
     qa, qb = q_only["layers.1.self_attn.q_proj"]
     da, db = all_targets["layers.0.mlp.down_proj"]
     oa, ob = all_targets["layers.1.self_attn.q_proj"]
-    assert _rel(q(x), model.layers[1].self_attn.q_proj.base(x)) < 1e-5
+    assert _rel(q(x), q.base(x)) < 1e-5
     set_adapter(model, "one")
     assert _rel(q(x), q.base(x) + scales["one"][0] * (x @ oa.T) @ ob.T) < 0.02
-    # "one" alone targets down_proj: live under "one", silent under "two".
     assert _rel(down(h), down.base(h) + scales["one"][1] * (h @ da.T) @ db.T) < 0.02
     set_adapter(model, "two")
     assert _rel(q(x), q.base(x) + scales["two"][0] * (x @ qa.T) @ qb.T) < 0.02
@@ -192,28 +199,16 @@ def test_unknown_adapter_on_base_or_static_model(tmp_path):
         set_adapter(model, "tone")
 
 
-def test_set_adapter_switches_every_wrapper(tmp_path):
-    all_targets = _factors()
-    mx.random.seed(2)
-    q_only = {
-        "layers.1.self_attn.q_proj": (
-            mx.random.normal((RANK, DIMS)) * 0.1,
-            mx.random.normal((DIMS, RANK)) * 0.1,
-        )
-    }
-    pa = _write(tmp_path / "one", "peft", all_targets, alpha_pattern={"down_proj": 4})
-    pb = _write(tmp_path / "two", "peft", q_only)
+def test_set_adapter_switches_every_wrapper(overlapping_adapters):
+    paths, _, _ = overlapping_adapters
     model = _Model()
-    apply_adapter_set(model, {"one": pa, "two": pb})
+    apply_adapter_set(model, paths)
+    query = model.layers[1].self_attn.q_proj
+    down = model.layers[0].mlp.down_proj
 
-    q = model.layers[1].self_attn.q_proj
-    # The single-adapter down_proj has no switch knob; the set does.
-    assert set_adapter(model, "two") == 2
-    assert q.active == "two"
-    assert set_adapter(model, "one") == 2
-    assert q.active == "one"
-    assert set_adapter(model, None) == 2
-    assert q.active is None
+    for name in ("two", "one", None):
+        assert set_adapter(model, name) == 2
+        assert query.active == down.active == name
     with pytest.raises(AdapterError):
         set_adapter(model, "nope")
 

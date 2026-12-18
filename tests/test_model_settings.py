@@ -999,19 +999,15 @@ def test_lora_adapter_conflicts_raise_and_profile_merges_drop_them(tmp_path):
 
 
 def test_lora_adapters_dict_upgrades_and_syncs():
-    # A lone string is promoted to a named set under "default".
-    s = ModelSettings(lora_adapter="/a")
-    assert s.lora_adapters == {"default": "/a"}
-    # A dict without "default" leaves the plain base for the bare model id.
-    s = ModelSettings(lora_adapters={"tone": "/t", "pi": "/p"})
-    assert s.lora_adapter is None
-    # A dict with "default" keeps the legacy reader in sync.
-    s = ModelSettings(lora_adapters={"default": "/d"})
-    assert s.lora_adapter == "/d"
-    # The dict wins over a stale string.
-    s = ModelSettings(lora_adapter="/a", lora_adapters={"tone": "/t"})
-    assert s.lora_adapter is None
-    # Conflicts fire for a set too.
+    legacy = ModelSettings(lora_adapter="/a")
+    assert legacy.lora_adapters == {"default": "/a"}
+    named = ModelSettings(lora_adapters={"tone": "/t", "pi": "/p"})
+    assert named.lora_adapter is None
+    default = ModelSettings(lora_adapters={"default": "/d"})
+    assert default.lora_adapter == "/d"
+    stale = ModelSettings(lora_adapter="/a", lora_adapters={"tone": "/t"})
+    assert stale.lora_adapter is None
+
     with pytest.raises(ValueError, match="DFlash"):
         ModelSettings(lora_adapters={"tone": "/t"}, dflash_enabled=True)
     resolved, names = resolve_lora_conflicts(

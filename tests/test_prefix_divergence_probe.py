@@ -208,17 +208,20 @@ class TestJunctionEnd:
         sched._resolve_junction_end(request)
         return getattr(request, "junction_end", 0)
 
-    @pytest.mark.parametrize("adapter,expected", [("tone", 5000), ("other", 0), (None, 0)])
+    @pytest.mark.parametrize(
+        "adapter,expected", [("tone", 5000), ("other", 0), (None, 0)]
+    )
     def test_junction_requires_matching_adapter(self, adapter, expected):
         stored = Request("stored", "", SamplingParams(), adapter="tone")
         incoming = Request("incoming", "", SamplingParams(), adapter=adapter)
-        assert self._plan(
+        junction = self._plan(
             list(range(6000)),
             list(range(5000)) + [-1] * 200,
             0,
             stored_keys=_cache_keys(stored),
             keys=_cache_keys(incoming),
-        ) == expected
+        )
+        assert junction == expected
 
     def test_plans_the_branch_point_the_lookup_could_not_reuse(self):
         stored = list(range(6000))

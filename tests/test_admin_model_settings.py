@@ -1630,11 +1630,13 @@ async def test_invalid_named_adapter_save_leaves_engine_type_unchanged(
 @pytest.mark.asyncio
 async def test_failed_adapter_save_keeps_the_live_engine_type(adapter_admin):
     _, entry, manager, path = adapter_admin
-    with patch.object(manager, "set_settings", side_effect=OSError("disk full")):
-        with pytest.raises(OSError, match="disk full"):
-            await _save_adapter_settings(
-                model_type_override="vlm", lora_adapters={"default": path}
-            )
+    with (
+        patch.object(manager, "set_settings", side_effect=OSError("disk full")),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        await _save_adapter_settings(
+            model_type_override="vlm", lora_adapters={"default": path}
+        )
     assert (entry.model_type, entry.engine_type) == ("llm", "batched")
 
 

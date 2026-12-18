@@ -128,8 +128,7 @@ def _lora_conflicts(settings: dict) -> list[tuple[str, str]]:
     return [
         (key, label)
         for key, label in _LORA_CONFLICTS
-        if settings.get(key)
-        and not (key == "external_engine" and static_splash)
+        if settings.get(key) and not (key == "external_engine" and static_splash)
     ]
 
 
@@ -767,9 +766,7 @@ class ModelSettings:
     # The adapter is never served on its own; profiles can expose a variant.
     lora_adapter: Optional[str] = None
 
-    # Named LoRA adapters on one base, served as model_id:name variants from
-    # a single load. A "default" key runs for the bare model id; the plain
-    # string field syncs to it. The dict wins when both are set.
+    # The map takes precedence. Its "default" entry backs the legacy field.
     lora_adapters: dict[str, str] | None = None
 
     loopcd_enabled: bool = False

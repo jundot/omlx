@@ -536,11 +536,6 @@ def fingerprint(path: str | Path) -> str:
 
 
 def _plan_adapter(model: nn.Module, path: Path) -> tuple[list, list]:
-    """Resolve targets against the language model and its decoder layers.
-
-    Returns (plan, sidecars) as tuples (layer, target, base, a, b) and
-    (layer, attn, segment, a, b); touches no module, only checks them.
-    """
     if not path.is_dir():
         raise AdapterError(f"LoRA adapter folder not found: {path}")
     spec = _read_spec(path)
