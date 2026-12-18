@@ -50,7 +50,8 @@ class SwitchClampedReLU2MLP(nn.Module):
         self,
         x: mx.array,
         indices: mx.array,
-        weights: mx.array | None = None,
+        scores: mx.array | None = None,
+        weighted_sum: bool = False,
     ) -> mx.array:
         x = mx.expand_dims(x, (-2, -3))
         do_sort = indices.size >= 64
@@ -62,15 +63,15 @@ class SwitchClampedReLU2MLP(nn.Module):
         y = self.w2(h, idx, sorted_indices=do_sort)
         if do_sort:
             if (
-                weights is not None
+                weighted_sum
                 and y.dtype in (mx.bfloat16, mx.float16)
                 and indices.shape[-1] in quant_fast.moe_weighted_sum_top_ks()
             ):
-                return quant_fast.moe_weighted_sum(y, inv_order, weights)
+                return quant_fast.moe_weighted_sum(y, inv_order, scores)
             y = _scatter_unsort(y, inv_order, indices.shape)
         y = y.squeeze(-2)
-        if weights is not None:
-            return mx.sum(y * weights[..., None].astype(y.dtype), axis=-2)
+        if weighted_sum:
+            return mx.sum(y * scores[..., None].astype(y.dtype), axis=-2)
         return y
 
 
@@ -188,7 +189,9 @@ class MistralLatentMoE(nn.Module):
     def __call__(self, ffn_input: mx.array, shortcut_input: mx.array) -> mx.array:
         inds, weights = self._route(shortcut_input)
         routed_in = self.routed_expert_down_proj(shortcut_input)
-        routed_out = self.switch_mlp(routed_in, inds, weights=weights)
+        routed_out = self.switch_mlp(
+            routed_in, inds, scores=weights, weighted_sum=True
+        )
         routed_out = self.routed_expert_up_proj(self.routed_expert_norm(routed_out))
         shared_out = self.shared_experts(ffn_input)
         return routed_out + shared_out

@@ -264,8 +264,8 @@ class LanguageModel(nn.Module):
             return []
         return self.mtp.make_cache()
 
-    def _project_logits(self, h: mx.array, *, force_fp32: bool = True) -> mx.array:
-        if force_fp32 and self.unemb_logits_in_fp32:
+    def _project_logits(self, h: mx.array) -> mx.array:
+        if self.unemb_logits_in_fp32:
             h = h.astype(mx.float32)
         if self.lm_head is not None:
             return self.lm_head(h)
@@ -289,7 +289,7 @@ class LanguageModel(nn.Module):
             if logits_keep and out_h.shape[1] > logits_keep
             else out_h
         )
-        logits = self._project_logits(logits_src, force_fp32=False)
+        logits = self._project_logits(logits_src)
         return (logits, out_h) if return_hidden else logits
 
     def rollback_speculative_cache(

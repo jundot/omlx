@@ -9,12 +9,14 @@ import mlx.nn as nn
 from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.sparse_index import fast as index_fast
 from ..glm_moe_dsa.indexer_nax import indexer_scores_nax, max_rows_per_call
+from . import sparse_mqa_nax
 from .config import TextConfig
 from .kernels import indexer_scores_h4_d128
 
 _NATIVE_TOPK_SIZES = (512, 2048)
 _NAX_INDEXER_MIN_ROWS = 8
 _SPARSE_MQA_MICRO_CHUNK = 16
+_SPARSE_MQA_BATCHED_ROWS = 64
 
 
 def _select_topk(scores: mx.array, topk: int) -> mx.array:
@@ -89,6 +91,7 @@ class MistralLarge5Indexer(nn.Module):
         if (
             mx.default_device() == mx.gpu
             and mask_chunk is None
+            and lc < _NAX_INDEXER_MIN_ROWS
             and head_dim == 128
             and q_chunk.shape[2] == 4
             and q_chunk.dtype == k.dtype
@@ -256,6 +259,17 @@ class MistralSparseMQAAttention(nn.Module):
                 queries, k_sel, v_sel, scale=self.scale, mask=sel_mask
             )
 
+        if (
+            mx.default_device() == mx.gpu
+            and not isinstance(mask, mx.array)
+            and q_len >= _SPARSE_MQA_BATCHED_ROWS
+            and is_nax_available()
+            and sparse_mqa_nax.supports(queries, keys, values, topk_idx)
+        ):
+            return sparse_mqa_nax.sparse_mqa_attention(
+                queries, keys, values, topk_idx, self.scale
+            )
+
         outs: list[mx.array] = []
         k_flat = keys.squeeze(1)
         v_flat = values.squeeze(1)
@@ -275,6 +289,16 @@ class MistralSparseMQAAttention(nn.Module):
             else:
                 k_sel = k_flat[b_idx, idx_c]
                 v_sel = v_flat[b_idx, idx_c]
+
+            if q_len >= _SPARSE_MQA_BATCHED_ROWS:
+                scores = (
+                    mx.matmul(q_c, k_sel.swapaxes(-1, -2)).astype(mx.float32)
+                    * self.scale
+                )
+                scores = mx.where(val_c[:, :, None, :], scores, -mx.inf)
+                probs = mx.softmax(scores, axis=-1).astype(v_sel.dtype)
+                outs.append(mx.matmul(probs, v_sel).transpose(0, 2, 1, 3))
+                continue
 
             eff_b = batch * chunk_len
             out_c = mx.fast.scaled_dot_product_attention(
