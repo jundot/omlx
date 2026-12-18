@@ -1841,7 +1841,7 @@ def _sample_draft_sparse(sampler, lp, top_k: int):
 
     top_p = float(getattr(sampler, "top_p", 0.0) or 0.0)
     temp = float(sampler.temp)
-    ids, vals = fused_topk_logprobs(lp, top_k, normalize=False)
+    ids, vals = fused_topk_logprobs(lp, top_k, normalize=0.0 < top_p < 1.0)
     if 0.0 < top_p < 1.0:
         probs = mx.exp(vals)
         vals = mx.where(mx.cumsum(probs, axis=-1) - probs < top_p, vals, -float("inf"))
