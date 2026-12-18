@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Configuration and hybrid layer-pattern parsing for Mistral Large 5 (NemoChonk)."""
 
+import json
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 _HYBRID_MIXER_SYMBOLS = {
@@ -399,3 +401,14 @@ class ModelConfig:
         if self.quantization is not None:
             out["quantization"] = self.quantization
         return out
+
+
+def release_config(path: Path) -> dict | None:
+    """The config.json a Mistral Large 5 release directory implies, or None."""
+    params_path = path / "params.json"
+    if not params_path.is_file():
+        return None
+    params = json.loads(params_path.read_text())
+    if "hybrid_layer_pattern" not in params:
+        return None
+    return ModelConfig.from_mistral_params(params).to_dict()

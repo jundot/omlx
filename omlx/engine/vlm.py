@@ -52,6 +52,7 @@ from ..cache.paged_ssd_cache import numerics_revision_for_model
 from ..cache.vision_feature_cache import VisionFeatureSSDCache
 from ..exceptions import InvalidRequestError
 from ..lora_adapters import apply_adapter
+from ..model_discovery import read_model_config
 from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
     a8_prefill_on,
@@ -242,12 +243,9 @@ OCR_MODEL_GENERATION_DEFAULTS: Dict[str, Dict[str, Any]] = {
 
 
 def _read_config_model_type(model_path: str | Path) -> str | None:
-    config_path = Path(model_path) / "config.json"
-    if not config_path.exists():
-        return None
     try:
-        data = json.loads(config_path.read_text())
-    except Exception:
+        data = read_model_config(Path(model_path))
+    except (OSError, ValueError, KeyError, TypeError):
         return None
     model_type = data.get("model_type")
     return model_type if isinstance(model_type, str) else None

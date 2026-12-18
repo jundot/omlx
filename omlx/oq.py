@@ -50,6 +50,7 @@ try:
     from omlx.patches.inkling2 import apply_inkling2_patch
     from omlx.patches.inkling2 import oq_layout as inkling2_layout
     from omlx.patches.inkling2.dspark import bundled_inkling2_dspark_path
+    from omlx.patches.mistral_large5 import config as mistral_large5_config
     from omlx.patches.mistral_large5 import oq as mistral_large5_oq
     from omlx.patches.mlx_vlm_minimax_m3_compat import virtual_nvfp4 as minimax_nvfp4
     from omlx.utils.model_loading import _nextn_weight_prefixes_from_config
@@ -4571,7 +4572,7 @@ def source_config(model_path: str | Path) -> dict:
     """The source's config.json, or the one a Mistral Large 5 release implies."""
     source = Path(model_path)
     if not (source / "config.json").exists():
-        release = mistral_large5_oq.release_config(source)
+        release = mistral_large5_config.release_config(source)
         if release is not None:
             return release
     with open(source / "config.json") as f:

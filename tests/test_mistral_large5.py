@@ -17,6 +17,7 @@ from omlx.adapter.output_parser import detect_output_parser
 from omlx.api.utils import chat_template_preserves_mid_system
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
+from omlx.model_discovery import discover_models
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.mistral_large5 import loading as mistral5_loading
 from omlx.patches.mistral_large5 import sparse_mqa as mistral5_sparse_mqa
@@ -584,6 +585,34 @@ def _write_release(path):
     }
     (path / "tekken.json").write_text(json.dumps(tekken))
     return tensors
+
+
+def test_native_release_from_hf_cache(tmp_path) -> None:
+    snapshots = tmp_path / "models--org--NemoChonk" / "snapshots"
+    snapshots.mkdir(parents=True)
+    source = snapshots / "revision"
+    released = _write_release(source)
+    mx.save_safetensors(
+        str(source / "abliteration_edit.safetensors"), {"B.10": mx.ones(1)}
+    )
+
+    entry = discover_models(tmp_path)["org--NemoChonk"]
+    assert (entry.engine_type, entry.config_model_type) == ("vlm", "mistral_large5")
+    model, processor = mistral5_loading.load(entry.model_path, load_mtp=True)
+    assert processor.tokenizer.convert_tokens_to_ids("[IMG]") == 10
+    experts = model.language_model.model.layers[1].mlp.switch_mlp.w1
+    assert (experts.mode, experts.bits) == ("mxfp4", 4)
+    for index in range(4):
+        stem = f"layers.3.experts.{index}.w1"
+        assert mx.array_equal(
+            experts.weight[index].view(mx.uint8), released[f"{stem}.weight"]
+        ).item()
+        assert mx.array_equal(
+            experts.scales[index], released[f"{stem}.weight_scale"]
+        ).item()
+    embeddings = model.language_model.model.embed_tokens.weight
+    assert embeddings.dtype == mx.bfloat16
+    assert mx.array_equal(embeddings, released["tok_embeddings.weight"]).item()
 
 
 def test_oq_builds_load_from_the_release_directory(

@@ -10,7 +10,6 @@ Calibration runs the runtime decoder blocks one at a time on the release
 weights, each block on a single-shot prefill of every sample.
 """
 
-import json
 import re
 from collections import Counter
 from pathlib import Path
@@ -114,17 +113,6 @@ _FLOAT_MODULES = (
     ".indexer.wk",
     ".indexer.weights_proj",
 )
-
-
-def release_config(path):
-    """The config.json a Mistral Large 5 release directory implies, or None."""
-    params_path = Path(path) / "params.json"
-    if not params_path.is_file():
-        return None
-    params = json.loads(params_path.read_text())
-    if "hybrid_layer_pattern" not in params:
-        return None
-    return ModelConfig.from_mistral_params(params).to_dict()
 
 
 def check_level(config, oq_level):
@@ -294,12 +282,27 @@ def _blocks(language, plan):
         mx.clear_cache()
 
 
+def _release_plan(shards, config, *, text_only):
+    index = oq._LazyTensorIndex(shards, config=config)
+    sanitize = sanitizer(config, text_only=text_only)
+    return oq._DiscoveredPlan(oq._discover_sanitize_plan(sanitize, index), index)
+
+
+def load_release_weights(model, source, config, *, load_mtp, load_vision):
+    """Load the release tensors in their original precision."""
+    shards = sorted(source.glob("consolidated*.safetensors"))
+    plan = _release_plan(shards, config, text_only=not load_vision)
+    use_mtp = load_mtp and any(key.startswith(_DRAFT_PREFIX) for key in plan)
+    if use_mtp:
+        model.language_model.attach_mtp()
+    keys = [key for key in plan if use_mtp or not key.startswith(_DRAFT_PREFIX)]
+    _load(model, plan, "", keys)
+    return use_mtp
+
+
 def _load_language(source, config):
     language = LanguageModel(TextConfig.from_dict(config["text_config"]))
-    index = oq._LazyTensorIndex(oq._source_weight_files(source), config=config)
-    plan = oq._DiscoveredPlan(
-        oq._discover_sanitize_plan(sanitizer(config, text_only=True), index), index
-    )
+    plan = _release_plan(oq._source_weight_files(source), config, text_only=True)
     blocks, language.model.layers = language.model.layers, []
     trunk = [k for k in plan if not k.startswith((_DRAFT_PREFIX, _BLOCKS))]
     _load(language, plan, _PREFIX, trunk)
