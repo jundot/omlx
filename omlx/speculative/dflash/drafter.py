@@ -1067,6 +1067,20 @@ class DFlashDrafter:
         draft_hidden = model.norm(h) if anchor_slot else model.norm(h)[:, 1:]
         if wide:
             draft_hidden = draft_hidden.astype(dtype)
+        if markov is not None:
+            # Bidirectional DSpark layers still ran on the full trained block,
+            # so leading hidden rows are bit-identical; slice before lm_head to
+            # avoid projecting tail slots past every row's active depth cap.
+            max_needed = max(
+                (
+                    self._proposal_count(state)
+                    if commit
+                    else min(self.depth, int(getattr(state, "depth", 0) or self.depth))
+                )
+                for state, *_ in rows
+            )
+            if 0 < max_needed < int(draft_hidden.shape[1]):
+                draft_hidden = draft_hidden[:, :max_needed]
         selector = getattr(model, "candidate_selector", None)
         if head_rows is not None and not (
             selector is not None

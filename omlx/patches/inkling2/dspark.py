@@ -198,6 +198,7 @@ class Inkling2MarkovHead(nn.Module):
                 -mx.inf,
             ).astype(mx.float32)
         self._fold_weight = None
+        self._fold_q = None
         self._fold_bias = None
         self._alpha = None
         self._f_rnn: dict[Any, mx.array] = {}
@@ -207,12 +208,22 @@ class Inkling2MarkovHead(nn.Module):
         self._step = 0
 
     def fold(self, lm_head: nn.Module) -> None:
-        """Fold the target LM head into the latent projection."""
+        """Fold the target LM head into the latent projection.
+
+        When ``rank`` is a multiple of ``_DRAFT_QUANT["group_size"]`` (64),
+        each chunk is quantized to 8-bit affine inline (matching the draft
+        layers) so the folded projection takes ~55 MB instead of ~103 MB and
+        streams half the DRAM per Markov step; the target still verifies every
+        proposal.
+        """
         quantized = isinstance(lm_head, nn.QuantizedLinear)
         mode = getattr(lm_head, "mode", "affine")
         proj = self.hidden_out.weight.astype(mx.float32)
         bias = self.hidden_out.bias.astype(mx.float32)
-        rows, biases = [], []
+        q_gs = _DRAFT_QUANT["group_size"]
+        q_bits = _DRAFT_QUANT["bits"]
+        quantize_fold = (self.rank % q_gs) == 0
+        rows, qw_chunks, qs_chunks, qb_chunks, biases = [], [], [], [], []
         # A quantized head is dequantized a chunk at a time: the whole float
         # matrix would be several times the folded result.
         packed_biases = lm_head.get("biases") if quantized else None
@@ -229,12 +240,32 @@ class Inkling2MarkovHead(nn.Module):
                     mode=mode,
                 )
             head = head.astype(mx.float32)
-            rows.append((head @ proj).astype(mx.bfloat16))
-            biases.append((head @ bias).astype(mx.bfloat16))
-            mx.eval(rows[-1], biases[-1])
-        self._fold_weight = mx.concatenate(rows, axis=0)
-        self._fold_bias = mx.concatenate(biases, axis=0)
-        mx.eval(self._fold_weight, self._fold_bias)
+            folded = (head @ proj).astype(mx.bfloat16)
+            fb = (head @ bias).astype(mx.bfloat16)
+            if quantize_fold:
+                qw, qs, qb = mx.quantize(folded, group_size=q_gs, bits=q_bits)
+                mx.eval(qw, qs, qb, fb)
+                qw_chunks.append(qw)
+                qs_chunks.append(qs)
+                qb_chunks.append(qb)
+            else:
+                mx.eval(folded, fb)
+                rows.append(folded)
+            biases.append(fb)
+        if quantize_fold:
+            self._fold_weight = None
+            self._fold_q = (
+                mx.concatenate(qw_chunks, axis=0),
+                mx.concatenate(qs_chunks, axis=0),
+                mx.concatenate(qb_chunks, axis=0),
+            )
+            self._fold_bias = mx.concatenate(biases, axis=0)
+            mx.eval(*self._fold_q, self._fold_bias)
+        else:
+            self._fold_q = None
+            self._fold_weight = mx.concatenate(rows, axis=0)
+            self._fold_bias = mx.concatenate(biases, axis=0)
+            mx.eval(self._fold_weight, self._fold_bias)
 
     def prepare_block(self, draft_hidden, context, lengths, uids) -> None:
         """Reset the RNN for a new block; refresh each row's committed taps."""
@@ -274,7 +305,22 @@ class Inkling2MarkovHead(nn.Module):
         blend = ((1.0 - gate) * mx.tanh(proj[:, r : 2 * r]).astype(dtype)).astype(dtype)
         self._state = kept + blend
         latent = mx.tanh(proj[:, 2 * r :]).astype(dtype)
-        bias = latent @ self._fold_weight.T + self._fold_bias
+        if self._fold_q is not None:
+            qw, qs, qb = self._fold_q
+            bias = (
+                mx.quantized_matmul(
+                    latent,
+                    qw,
+                    qs,
+                    qb,
+                    transpose=True,
+                    group_size=_DRAFT_QUANT["group_size"],
+                    bits=_DRAFT_QUANT["bits"],
+                )
+                + self._fold_bias
+            )
+        else:
+            bias = latent @ self._fold_weight.T + self._fold_bias
         self._step += 1
         logits = base_logits.astype(mx.float32) + bias.astype(mx.float32)
         if self._softcap:
