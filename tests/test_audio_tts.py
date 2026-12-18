@@ -257,6 +257,57 @@ class TestTTSPresetVoiceRouting:
         assert captured == ["ryan", "ryan"]
 
 
+class TestTTSStreamChannels:
+    @staticmethod
+    def _engine(audio):
+        from types import SimpleNamespace
+
+        from omlx.engine.tts import TTSEngine
+
+        class FakeTTS:
+            sample_rate = 48000
+
+            def generate(
+                self,
+                *,
+                text,
+                verbose=False,
+                stream=False,
+                streaming_interval=2.0,
+                **kw,
+            ):
+                return [SimpleNamespace(audio=audio)]
+
+        engine = TTSEngine("moss-tts-nano")
+        engine._model = FakeTTS()
+        return engine
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("shape", "channels"), [((100, 2), 2), ((2, 100), 2), ((100,), 1)]
+    )
+    async def test_native_stream_keeps_channel_count(self, shape, channels):
+        import numpy as np
+
+        audio = np.zeros(shape, dtype=np.float32)
+        if len(shape) == 2:
+            if shape[0] == 2:
+                audio[1] = 0.5
+            else:
+                audio[:, 1] = 0.5
+        engine = self._engine(audio)
+
+        chunks = [c async for c in engine.stream_synthesize_pcm("hello")]
+
+        sample_rate, got_channels, sample_width, pcm_bytes = chunks[0]
+        assert (sample_rate, got_channels, sample_width) == (48000, channels, 2)
+        samples = np.frombuffer(pcm_bytes, dtype=np.int16).reshape(-1, channels)
+        assert samples.shape[0] == 100
+        if channels == 2:
+            assert not samples[:, 0].any()
+            assert (samples[:, 1] == 16383).all()
+
+
 class TestTTSCfgScale:
     @staticmethod
     def _engine(captured: list, declares_cfg_scale: bool):
