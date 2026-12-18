@@ -2528,6 +2528,21 @@ class TestHfCacheDiscovery:
         (snapshot / "config.json").write_text(json.dumps(config))
         assert discover_models(tmp_path) == {}
 
+    def test_invalid_vision_config_does_not_interrupt_scan(self, tmp_path):
+        self._make_hf_cache_model(tmp_path, "mlx-community", "Healthy")
+        _, snap = self._make_hf_cache_entry(tmp_path, "org", "Broken")
+        (snap / "model.safetensors").touch()
+        (snap / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "deepseek_v4",
+                    "text_config": {"dtype": "bfloat16"},
+                    "vision_n_layers": "bad",
+                }
+            )
+        )
+        assert list(discover_models(tmp_path)) == ["mlx-community--Healthy"]
+
     def test_mixed_flat_and_hf_cache(self, tmp_path):
         """Mix of flat models and HF cache entries."""
         self._make_model(tmp_path / "mistral-7b")
@@ -2876,8 +2891,12 @@ class TestGgufDiscovery:
         assert link.resolve() == blob.resolve()
 
 
-def test_splash_package_is_skipped_with_its_replacement(tmp_path, caplog):
-    package = tmp_path / "incoai" / "Qwen3.8-27B-Splash"
+@pytest.mark.parametrize(
+    "folder",
+    ["incoai/Qwen3.8-27B-Splash", "models--incoai--Qwen3.8-27B-Splash/snapshots/abc"],
+)
+def test_splash_package_is_skipped_with_its_replacement(tmp_path, caplog, folder):
+    package = tmp_path / folder
     (package / "tokenizer").mkdir(parents=True)
     (package / "tokenizer" / "config.json").write_text("{}")
     manifest = {"format": {"name": "splash-packed-q4"}, "model": "Qwen3.8-27B"}

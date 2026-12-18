@@ -1849,11 +1849,7 @@ class TestHFDownloaderRoutes:
         )
         return patcher, settings_manager
 
-    @pytest.mark.asyncio
-    async def test_qwen4_original_and_mlx_alias_listing_and_delete_guard(
-        self, tmp_path
-    ):
-        hub = tmp_path
+    def _make_qwen4_repo(self, hub):
         repo = self._make_hf_cache_repo(hub, "Qwen", "Original")
         snapshot = repo / "snapshots" / "abc123"
         (snapshot / "config.json").write_text(
@@ -1867,6 +1863,14 @@ class TestHFDownloaderRoutes:
             )
         )
         (snapshot / "tiktoken.model").touch()
+        return repo
+
+    @pytest.mark.asyncio
+    async def test_qwen4_original_and_mlx_alias_listing_and_delete_guard(
+        self, tmp_path
+    ):
+        hub = tmp_path
+        repo = self._make_qwen4_repo(hub)
         alias = hub / "models--Qwen--Original-mlx"
         alias.symlink_to(repo, target_is_directory=True)
         patcher, _ = self._patch_route_state([hub])
@@ -1947,6 +1951,38 @@ class TestHFDownloaderRoutes:
             assert plain.exists()
 
     @pytest.mark.asyncio
+    async def test_registered_gguf_owns_colliding_model_id(self, tmp_path, write_gguf):
+        root = tmp_path / "models"
+        name = "Qwen--Original"
+        raw = root / "a" / f"{name}.gguf"
+        write_gguf(raw, {"general.architecture": "qwen35"})
+        snapshot = self._make_qwen4_repo(root) / "snapshots" / "abc123"
+        pool = EnginePool()
+        settings = SimpleNamespace(
+            base_path=tmp_path, get_effective_model_dirs=lambda: [root]
+        )
+        with (
+            patch("omlx.engine_pool.get_global_settings", return_value=settings),
+            patch.multiple(
+                admin_routes,
+                _get_global_settings=lambda: settings,
+                _get_engine_pool=lambda: pool,
+                _get_settings_manager=lambda: None,
+            ),
+        ):
+            pool.discover_models([str(root)])
+            rows = (await admin_routes.list_hf_models(is_admin=True))["models"]
+            assert [(row["name"], row["path"]) for row in rows] == [(name, str(raw))]
+            with pytest.raises(HTTPException) as exc:
+                await admin_routes.delete_hf_model("a", is_admin=True)
+            assert exc.value.status_code == 404
+            await admin_routes.delete_hf_model(name, is_admin=True)
+            assert not raw.exists()
+            assert (snapshot / "config.json").is_file()
+            rows = (await admin_routes.list_hf_models(is_admin=True))["models"]
+            assert [row["path"] for row in rows] == [str(snapshot)]
+
+    @pytest.mark.asyncio
     async def test_gguf_models_list_and_delete_one_file_at_a_time(
         self, tmp_path, write_gguf
     ):
@@ -1993,6 +2029,12 @@ class TestHFDownloaderRoutes:
                 ("unsloth/Q-Q4_K_M", "gguf", None),
                 ("unsloth/Q-Q8_0", "gguf", None),
             ]
+
+            with patch.object(pool, "get_loaded_model_ids", return_value=["Q-Q8_0"]):
+                with pytest.raises(HTTPException) as exc:
+                    await admin_routes.delete_hf_model("Q-GGUF", is_admin=True)
+                assert exc.value.status_code == 409
+                assert (repo / "Q-Q8_0.gguf").is_file()
 
             await admin_routes.delete_hf_model("Q-Q4_K_M", is_admin=True)
             assert sorted(p.name for p in repo.iterdir()) == [

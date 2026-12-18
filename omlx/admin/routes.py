@@ -8915,6 +8915,50 @@ async def check_hf_updates(
     return await _hf_downloader.check_updates(request.repo_ids, request.hf_token)
 
 
+def _managed_models(model_dirs, gguf_root, engine_pool):
+    # A registered GGUF owns its ID before any same-name folder. Only whole
+    # folders have a deletion root. Individual files use the pool entry.
+    seen = set()
+    registered = set()
+    if engine_pool is not None:
+        for name in engine_pool.get_model_ids():
+            entry = engine_pool.get_entry(name)
+            if entry.model_format != "gguf":
+                continue
+            seen.add(name)
+            yield None, entry
+            info = gguf.source_info(entry.model_path) or {}
+            source = Path(entry.source_path)
+            directory = Path(info.get("directory") or source.parent)
+            for part in info.get("source_parts") or [source.name]:
+                registered.add((directory / part).resolve())
+
+    pending = []
+    for root in model_dirs:
+        if not root.exists():
+            continue
+        for folder in iter_model_folders(root, gguf_root):
+            if folder.model_id in seen:
+                continue
+            if folder.kind == "gguf":
+                pending.append((root, folder))
+                continue
+            seen.add(folder.model_id)
+            yield root, folder
+
+    # Unfinished splits and unreadable files have no registered model.
+    for root, folder in pending:
+        if folder.model_id in seen:
+            continue
+        if any(
+            path.resolve() not in registered
+            and (path.parent != folder.path or gguf.file_kind(path.name) == "gguf")
+            for path in folder.path.rglob("*.gguf")
+        ):
+            seen.add(folder.model_id)
+            yield root, folder
+
+
 @router.get("/api/hf/models")
 async def list_hf_models(is_admin: bool = Depends(require_admin)):
     """List models in the discovery directories with disk size info."""
@@ -8923,109 +8967,45 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
         raise HTTPException(status_code=503, detail="Server not initialized")
 
     model_dirs = global_settings.get_effective_model_dirs()
-
-    def _add_model(
-        model_path: Path,
-        model_name: str,
-        *,
-        source_repo_id: str | None = None,
-        repo_id: str | None = None,
-        source_type: str = "local",
-    ) -> None:
-        if model_name in seen_names:
-            return
-        seen_names.add(model_name)
-        total_size = sum(f.stat().st_size for f in model_path.rglob("*") if f.is_file())
-        models.append(
-            {
-                "name": model_name,
-                "path": str(model_path),
-                "display_name": _model_display_name(
-                    model_name,
-                    model_path,
-                    model_dirs,
-                    source_repo_id=source_repo_id,
-                ),
-                "size": total_size,
-                "size_formatted": format_size(total_size),
-                # Hub repo the folder came from, when its location reveals it.
-                "repo_id": repo_id or source_repo_id,
-                "source_type": source_type,
-            }
-        )
-
-    def _add_adapter(model_path: Path, model_name: str, **kwargs) -> None:
-        # Listed so it can be deleted; it is applied from a model's settings.
-        count = len(models)
-        _add_model(model_path, model_name, **kwargs)
-        if len(models) > count:
-            models[-1]["model_format"] = "lora"
-
-    models = []
-    seen_names: set[str] = set()
-    # (folder, row name, source type) of folders of GGUF models.
-    gguf_folders: list[tuple[Path, str, str]] = []
-    for model_dir in model_dirs:
-        for folder in iter_model_folders(model_dir, global_settings.base_path / "gguf"):
-            if folder.kind == "gguf":
-                gguf_folders.append((folder.path, folder.model_id, folder.source_type))
-                continue
-            add = _add_adapter if folder.kind == "adapter" else _add_model
-            add(
-                folder.path,
-                folder.model_id,
-                repo_id=folder.repo_id,
-                source_repo_id=folder.source_repo_id,
-                source_type=folder.source_type,
-            )
-
-    # One row per GGUF model, as discovery found them. No repo_id: a repo
-    # holds several GGUFs, so one of them does not make the repo downloaded.
     try:
         engine_pool = _get_engine_pool() if _get_engine_pool else None
     except HTTPException:  # the server has not created the pool yet
         engine_pool = None
-    registered: set[Path] = set()
-    for info in engine_pool.get_status()["models"] if engine_pool else []:
-        if info.get("model_format") != "gguf" or info["id"] in seen_names:
-            continue
-        seen_names.add(info["id"])
-        source = Path(info.get("source_path") or "")
-        gguf_info = gguf.source_info(info["model_path"]) or {}
-        folder = Path(gguf_info.get("directory") or source.parent)
-        parts = gguf_info.get("source_parts") or []
-        registered.update((folder / name).resolve() for name in parts)
-        models.append(
-            {
-                "name": info["id"],
-                "path": info.get("source_path"),
-                "display_name": _model_display_name(
-                    info["id"],
-                    None,
-                    model_dirs,
-                    source_repo_id=info.get("source_repo_id"),
-                    source_path=info.get("source_path"),
-                ),
-                "size": info.get("estimated_size", 0),
-                "size_formatted": format_size(info.get("estimated_size", 0)),
-                "repo_id": None,
-                "source_type": info.get("source_type", "local"),
-                "model_format": "gguf",
-            }
-        )
 
-    # A folder with GGUFs no model stands for (an unfinished split, an
-    # unreadable file, subfolder copies) is listed whole so it can be deleted.
-    for folder, name, source_type in gguf_folders:
-        stranded = [
-            path
-            for path in folder.rglob("*.gguf")
-            if path.resolve() not in registered
-            and not (path.parent == folder and gguf.file_kind(path.name) != "gguf")
-        ]
-        if stranded and name not in seen_names:
-            _add_model(folder, name, source_type=source_type)
-            models[-1]["model_format"] = "gguf"
+    models = []
+    for root, model in _managed_models(
+        model_dirs, global_settings.base_path / "gguf", engine_pool
+    ):
+        if root is None:
+            path = None
+            source = model.source_path
+            size = model.estimated_size
+            repo_id = None
+            model_format = "gguf"
+        else:
+            path = model.path
+            source = None
+            size = sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+            repo_id = model.repo_id or model.source_repo_id
+            model_format = {"adapter": "lora", "gguf": "gguf"}.get(model.kind)
+        row = {
+            "name": model.model_id,
+            "path": source or str(path),
+            "display_name": _model_display_name(
+                model.model_id,
+                path,
+                model_dirs,
+                source_repo_id=model.source_repo_id,
+                source_path=source,
+            ),
+            "size": size,
+            "size_formatted": format_size(size),
+            "repo_id": None if model_format == "gguf" else repo_id,
+            "source_type": model.source_type,
+        }
+        if model_format:
+            row["model_format"] = model_format
+        models.append(row)
 
     # Sort by the UI display name so organization prefixes group together.
     models.sort(key=lambda m: m["display_name"].lower())
@@ -9046,37 +9026,20 @@ async def delete_hf_model(
 
     model_dirs = global_settings.get_effective_model_dirs()
 
-    entry = engine_pool.get_entry(model_name) if engine_pool is not None else None
-    if entry is not None and entry.model_format == "gguf":
-        await _delete_gguf_model(entry, model_dirs, engine_pool)
+    for parent_model_dir, model in _managed_models(
+        model_dirs, global_settings.base_path / "gguf", engine_pool
+    ):
+        if model.model_id == model_name:
+            break
+    else:
+        raise HTTPException(status_code=404, detail="Model not found")
+
+    if parent_model_dir is None:
+        await _delete_gguf_model(model, model_dirs, engine_pool)
         _refresh_pool_after_delete(model_name, engine_pool, global_settings)
         return {"success": True, "message": f"Model '{model_name}' deleted"}
 
-    match = None
-    listed_paths = None
-    for root in model_dirs:
-        for folder in iter_model_folders(root, global_settings.base_path / "gguf"):
-            if folder.model_id != model_name:
-                continue
-            if folder.kind == "gguf":
-                # Only folders with stranded GGUF files get a whole-folder row.
-                if listed_paths is None:
-                    listing = await list_hf_models(is_admin=is_admin)
-                    listed_paths = {
-                        row["path"]
-                        for row in listing["models"]
-                        if row["name"] == model_name
-                    }
-                if str(folder.path) not in listed_paths:
-                    continue
-            match = folder.owner, root
-            break
-        if match:
-            break
-    if match is None:
-        raise HTTPException(status_code=404, detail="Model not found")
-    model_path, parent_model_dir = match
-
+    model_path = model.owner
     # Validate path traversal against parent model directory
     try:
         if not model_path.resolve().is_relative_to(parent_model_dir.resolve()):
@@ -9093,9 +9056,10 @@ async def delete_hf_model(
             if loaded_id == model_name:
                 continue
             entry = engine_pool.get_entry(loaded_id)
-            if entry and Path(entry.model_path).resolve().is_relative_to(
-                model_path.resolve()
-            ):
+            source = (
+                entry.source_path if entry.model_format == "gguf" else entry.model_path
+            )
+            if Path(source).resolve().is_relative_to(model_path.resolve()):
                 raise HTTPException(
                     status_code=409,
                     detail=f"Unload '{loaded_id}' before deleting its model files.",

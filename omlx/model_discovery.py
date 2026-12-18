@@ -1703,12 +1703,14 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
         return True
 
     text = config.get("text_config")
+    vision = config.get("vision_config")
     if (
         not isinstance(text, dict)
         or text.get("dtype") != "bfloat16"
         or config.get("quantization") is not None
         or config.get("quantization_config") is not None
-        or not _has_vision_subconfig(config)
+        or not isinstance(vision, dict)
+        or not vision
     ):
         return False
     match model_type, config.get("architectures"):
@@ -1910,13 +1912,27 @@ def _skip_splash_package(folder: Path) -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class ModelFolder:
+    """A load path and the folder that owns it, distinct for Hub snapshots."""
+
+    path: Path
+    model_id: str
+    owner: Path
+    kind: str
+    source_repo_id: str | None = None
+    repo_id: str | None = None
+
+    @property
+    def source_type(self) -> str:
+        return "hf_cache" if self.source_repo_id else "local"
+
+
 def _register_gguf_model(
     models: dict[str, DiscoveredModel],
     model: gguf.GgufModel,
     gguf_root: Path,
-    *,
-    source_type: str,
-    source_repo_id: str | None,
+    origin: ModelFolder,
 ) -> None:
     if model.model_id in models:
         logger.warning(
@@ -1940,8 +1956,8 @@ def _register_gguf_model(
             preserve_thinking_default=detect_preserve_thinking(folder, template_text),
             reasoning_efforts=detect_reasoning_effort(folder, template_text),
             model_context_length=_read_model_context_length(folder),
-            source_type=source_type,
-            source_repo_id=source_repo_id,
+            source_type=origin.source_type,
+            source_repo_id=origin.source_repo_id,
             model_format="gguf",
             source_path=str(model.path),
         )
@@ -1955,29 +1971,13 @@ def _register_gguf_model(
 
 def _register_gguf_folder(
     models: dict[str, DiscoveredModel],
-    folder: Path,
+    folder: ModelFolder,
     gguf_root: Path | None,
-    *,
-    source_type: str = "local",
-    source_repo_id: str | None = None,
-) -> bool:
-    """Register each GGUF model in ``folder``; False if it is no GGUF folder.
-
-    Without ``gguf_root`` the folder is claimed but nothing is registered, so
-    the config.json a GGUF repo ships never registers it as a checkpoint.
-    """
-    if not gguf.is_gguf_folder(folder):
-        return False
-    if gguf_root is not None:
-        for model in gguf.find_models(folder):
-            _register_gguf_model(
-                models,
-                model,
-                gguf_root,
-                source_type=source_type,
-                source_repo_id=source_repo_id,
-            )
-    return True
+) -> None:
+    if gguf_root is None:
+        return
+    for model in gguf.find_models(folder.path):
+        _register_gguf_model(models, model, gguf_root, folder)
 
 
 def model_display_name(
@@ -2047,22 +2047,6 @@ def _owner_folder(path: Path, model_dirs: list[Path]) -> str | None:
     return None
 
 
-@dataclass(frozen=True)
-class ModelFolder:
-    """A load path and the folder that owns it, distinct for Hub snapshots."""
-
-    path: Path
-    model_id: str
-    owner: Path
-    kind: str
-    source_repo_id: str | None = None
-    repo_id: str | None = None
-
-    @property
-    def source_type(self) -> str:
-        return "hf_cache" if self.source_repo_id else "local"
-
-
 def _folder_kind(path: Path, repo: str | None = None) -> str | None:
     if _is_adapter_dir(path):
         return "adapter"
@@ -2101,6 +2085,8 @@ def iter_model_folders(
                     kind,
                     source_repo_id=hf_resolved.source_repo_id,
                 )
+            elif not _skip_splash_package(snap):
+                logger.debug("Skipping incompatible HF cache snapshot: %s", snap)
             continue
         if _skip_splash_package(subdir):
             continue
@@ -2142,16 +2128,8 @@ def discover_models(
         if folder.kind == "adapter":
             _register_adapter(adapters, folder.path, folder.model_id)
         elif folder.kind == "gguf":
-            _register_gguf_folder(
-                models,
-                folder.path,
-                gguf_root,
-                source_type=folder.source_type,
-                source_repo_id=folder.source_repo_id,
-            )
-        elif (folder.source_repo_id or folder.repo_id) and _skip_splash_package(
-            folder.path
-        ):
+            _register_gguf_folder(models, folder, gguf_root)
+        elif folder.path.parent != model_dir and _skip_splash_package(folder.path):
             continue
         else:
             _register_model(
@@ -2162,8 +2140,9 @@ def discover_models(
                 source_repo_id=folder.source_repo_id,
             )
 
-    if _register_gguf_folder(models, model_dir, gguf_root):
-        pass
+    if gguf.is_gguf_folder(model_dir):
+        root = ModelFolder(model_dir, model_dir.name, model_dir, "gguf")
+        _register_gguf_folder(models, root, gguf_root)
     elif not models and _is_model_dir(model_dir):
         _register_model(models, model_dir, model_dir.name)
 
