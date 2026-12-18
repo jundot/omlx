@@ -1492,7 +1492,11 @@ def _checkpoint_has_mtp_weights(model_path: str | Path) -> bool:
     ``mtp/model_mtp.safetensors`` sidecar. If neither contains MTP weights,
     callers skip attaching the MTP module.
     """
-    prefixes = _MTP_WEIGHT_PREFIXES + _nextn_weight_prefixes(model_path)
+    prefixes = (
+        *_MTP_WEIGHT_PREFIXES,
+        "mtp_layers.",
+        *_nextn_weight_prefixes(model_path),
+    )
     if _checkpoint_weight_prefix(model_path, prefixes) is not None:
         return True
     return _checkpoint_weight_prefix(Path(model_path) / "mtp", prefixes) is not None
@@ -1606,6 +1610,7 @@ def _is_mtp_compatible(config: dict, model_type: str | None) -> bool:
         or model_type in ("bailing_hybrid", LING_VL_MODEL_TYPE)
         or model_type in ("hy_v4_vl", "hy_v4_flash")
         or model_type == "ernie5_5_moe"
+        or model_type == "mistral_large5"
     )
 
 

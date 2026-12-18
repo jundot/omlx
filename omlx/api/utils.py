@@ -36,6 +36,7 @@ _NATIVE_REASONING_MODEL_TYPES = {
     # Hy4 templates apply their own native markers and history-retention policy.
     "hy_v4_vl",
     "hy_v4_flash",
+    "mistral_large5",
 }
 
 

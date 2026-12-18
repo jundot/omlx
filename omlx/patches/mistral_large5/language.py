@@ -1,0 +1,381 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Mistral Large 5 (NemoChonk) language decoder model with sequential MTP support."""
+
+import logging
+from typing import Any
+
+import mlx.core as mx
+import mlx.nn as nn
+from mlx_lm.models.base import create_attention_mask, create_ssm_mask
+from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+from mlx_vlm.models.base import LanguageModelOutput
+
+from ..mlx_lm_mtp import prompt_priming
+from .config import MistralLarge5LayerSpec, TextConfig
+from .gdp import MistralGDPAttention, gdp_recurrence
+from .kernels import wide_read2_rms_norm
+from .moe import (
+    ClampedReLU2FeedForward,
+    MistralLatentMoE,
+    WideResidualConnection,
+    WideResidualReadout,
+)
+from .mtp import MistralLarge5MTP
+from .sparse_mqa import MistralSparseMQAAttention
+
+logger = logging.getLogger(__name__)
+
+
+def _is_recurrent_cache(cache: Any) -> bool:
+    return isinstance(cache, ArraysCache)
+
+
+class MistralLarge5DecoderLayer(nn.Module):
+    """One wide-residual hybrid block: GDP or SparseMQA mixer + optional FFN/MoE."""
+
+    def __init__(self, config: TextConfig, spec: MistralLarge5LayerSpec) -> None:
+        super().__init__()
+        self.spec = spec
+        self.layer_idx = spec.layer_idx
+        self.is_linear_attention = spec.is_linear_attention
+        self.has_indexer = spec.has_indexer
+
+        self.input_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.attention_wide_residual = WideResidualConnection(
+            config.num_residual_streams, config.wide_residual_max_forget
+        )
+
+        if spec.is_linear_attention:
+            self.self_attn: nn.Module = MistralGDPAttention(config)
+        else:
+            self.self_attn = MistralSparseMQAAttention(
+                config, has_indexer=spec.has_indexer
+            )
+
+        self.post_attention_layernorm: nn.RMSNorm | None = None
+        self.ffn_wide_residual: WideResidualConnection | None = None
+        self.mlp: nn.Module | None = None
+
+        if spec.has_ffn:
+            self.post_attention_layernorm = nn.RMSNorm(
+                config.hidden_size, eps=config.rms_norm_eps
+            )
+            self.ffn_wide_residual = WideResidualConnection(
+                config.num_residual_streams, config.wide_residual_max_forget
+            )
+            if spec.is_moe:
+                self.mlp = MistralLatentMoE(
+                    config, has_shortcut=True, uses_wide_residual=True
+                )
+            else:
+                self.mlp = ClampedReLU2FeedForward(
+                    config.hidden_size,
+                    config.intermediate_size,
+                    config.activation_tanh_clamp_scale,
+                )
+
+    def __call__(
+        self,
+        streams: mx.array,
+        mask: Any | None = None,
+        cache: Any | None = None,
+        shared_topk_idx: mx.array | None = None,
+        gdn_sink: list[Any] | None = None,
+    ) -> tuple[mx.array, mx.array | None]:
+        shortcut_in: mx.array | None = None
+        if isinstance(self.mlp, MistralLatentMoE):
+            assert self.mlp.shortcut_wide_residual is not None
+            assert self.mlp.shortcut_norm is not None
+            mixer_in, shortcut_in = wide_read2_rms_norm(
+                streams,
+                self.attention_wide_residual.read_logit,
+                self.input_layernorm.weight,
+                self.mlp.shortcut_wide_residual.read_logit,
+                self.mlp.shortcut_norm.weight,
+                self.input_layernorm.eps,
+            )
+        else:
+            mixer_in = self.attention_wide_residual.read_normed(
+                streams, self.input_layernorm
+            )
+
+        if self.is_linear_attention:
+            mixer_out = self.self_attn(
+                mixer_in, mask=mask, cache=cache, gdn_sink=gdn_sink
+            )
+            next_topk = shared_topk_idx
+        else:
+            mixer_out, next_topk = self.self_attn(
+                mixer_in, mask=mask, cache=cache, shared_topk_idx=shared_topk_idx
+            )
+
+        streams = self.attention_wide_residual.write(streams, mixer_out)
+
+        if self.mlp is not None:
+            assert self.ffn_wide_residual is not None
+            assert self.post_attention_layernorm is not None
+            ffn_in = self.ffn_wide_residual.read_normed(
+                streams, self.post_attention_layernorm
+            )
+            if isinstance(self.mlp, MistralLatentMoE):
+                assert shortcut_in is not None
+                ffn_out = self.mlp(ffn_in, shortcut_in)
+            else:
+                ffn_out = self.mlp(ffn_in)
+            streams = self.ffn_wide_residual.write(streams, ffn_out)
+
+        return streams, next_topk
+
+
+class MistralLarge5Model(nn.Module):
+    """Mistral Large 5 trunk with 3-stream wide residuals and hybrid GDP/DSA blocks."""
+
+    def __init__(self, config: TextConfig) -> None:
+        super().__init__()
+        self.config = config
+        self.specs = config.layer_specs()
+        self.num_residual_streams = config.num_residual_streams
+
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.layers = [
+            MistralLarge5DecoderLayer(config, spec) for spec in self.specs
+        ]
+        self.wide_residual_readout = WideResidualReadout(config.num_residual_streams)
+        self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+        self.fa_idx = next(
+            (i for i, spec in enumerate(self.specs) if not spec.is_linear_attention),
+            None,
+        )
+        self.ssm_idx = next(
+            (i for i, spec in enumerate(self.specs) if spec.is_linear_attention),
+            None,
+        )
+
+    def __call__(
+        self,
+        inputs: mx.array | None,
+        cache: list[Any] | None = None,
+        inputs_embeds: mx.array | None = None,
+        gdn_sink: list[Any] | None = None,
+    ) -> mx.array:
+        if inputs_embeds is not None:
+            h = inputs_embeds
+        else:
+            assert inputs is not None
+            h = self.embed_tokens(inputs)
+
+        layer_caches: list[Any] = (
+            cache if cache is not None else [None] * len(self.layers)
+        )
+
+        fa_mask: Any | None = None
+        if self.fa_idx is not None:
+            fa_cache = layer_caches[self.fa_idx]
+            fa_kv = fa_cache[0] if isinstance(fa_cache, CacheList) else fa_cache
+            fa_mask = create_attention_mask(h, fa_kv)
+
+        ssm_mask = (
+            create_ssm_mask(h, layer_caches[self.ssm_idx])
+            if self.ssm_idx is not None
+            else None
+        )
+
+        streams = mx.broadcast_to(
+            mx.expand_dims(h, axis=-2),
+            (h.shape[0], h.shape[1], self.num_residual_streams, h.shape[2]),
+        )
+
+        shared_topk: mx.array | None = None
+        for layer, layer_cache in zip(self.layers, layer_caches):
+            mask = ssm_mask if layer.is_linear_attention else fa_mask
+            streams, shared_topk = layer(
+                streams,
+                mask=mask,
+                cache=layer_cache,
+                shared_topk_idx=shared_topk,
+                gdn_sink=gdn_sink,
+            )
+
+        return self.wide_residual_readout.read_normed(streams, self.norm)
+
+
+class LanguageModel(nn.Module):
+    """Mistral Large 5 CausalLM with bundled sequential MTP speculative decoding."""
+
+    def __init__(self, config: TextConfig) -> None:
+        super().__init__()
+        self.args = config
+        self.config = config
+        self.model_type = config.model_type
+        self.model = MistralLarge5Model(config)
+        self.unemb_logits_in_fp32 = bool(config.unemb_logits_in_fp32)
+        self._omlx_mtp_decode_enabled = False
+        self._omlx_mtp_chain = False
+        self._omlx_mtp_depth = 3
+        self._omlx_mtp_depth_fixed = False
+        if not config.tie_word_embeddings:
+            self.lm_head: nn.Linear | None = nn.Linear(
+                config.hidden_size, config.vocab_size, bias=False
+            )
+        else:
+            self.lm_head = None
+
+    @property
+    def layers(self) -> list[MistralLarge5DecoderLayer]:
+        return self.model.layers
+
+    def attach_mtp(self) -> None:
+        """Instantiate the bundled sequential MTP module when weights are available."""
+        if self.config.mtp_config and "mtp" not in self:
+            self.mtp = MistralLarge5MTP(self.config, self.config.mtp_config)
+
+    def configure_mtp(
+        self, enabled: bool, depth: int = 3, *, depth_fixed: bool = False
+    ) -> None:
+        """Configure oMLX's Lightning MTP flags when the bundled head is attached."""
+        has_head = "mtp" in self
+        active = bool(enabled and has_head)
+        self._omlx_mtp_decode_enabled = active
+        self._omlx_mtp_chain = active
+        self._omlx_mtp_head_hidden_normed = True
+        max_depth = int((self.config.mtp_config or {}).get("depth", 3))
+        self._omlx_mtp_depth = max(1, min(int(depth), max_depth))
+        self._omlx_mtp_depth_fixed = bool(depth_fixed)
+
+    def get_mtp_module(self) -> MistralLarge5MTP | None:
+        if self._omlx_mtp_decode_enabled and "mtp" in self:
+            return self.mtp
+        return None
+
+    def make_cache(self) -> list[Any]:
+        caches: list[Any] = []
+        for layer in self.model.layers:
+            if layer.is_linear_attention:
+                caches.append(ArraysCache(size=2))
+            elif layer.has_indexer:
+                caches.append(CacheList(KVCache(), KVCache()))
+            else:
+                caches.append(KVCache())
+        return caches
+
+    def make_mtp_cache(self) -> list[Any]:
+        if "mtp" not in self:
+            return []
+        return self.mtp.make_cache()
+
+    def _project_logits(self, h: mx.array) -> mx.array:
+        if self.unemb_logits_in_fp32:
+            h = h.astype(mx.float32)
+        if self.lm_head is not None:
+            return self.lm_head(h)
+        return self.model.embed_tokens.as_linear(h)
+
+    def mtp_forward(
+        self,
+        h: mx.array,
+        input_ids: mx.array,
+        cache: list[Any] | None = None,
+        return_hidden: bool = False,
+        logits_keep: int = 0,
+    ) -> Any:
+        """Run one sequential MTP draft step and project logits via shared lm_head."""
+        if "mtp" not in self:
+            raise RuntimeError("mtp_forward called without attached MTP module")
+        inputs_embeds = self.model.embed_tokens(input_ids)
+        out_h = self.mtp(inputs_embeds, h, cache=cache)
+        logits_src = (
+            out_h[:, -logits_keep:, :]
+            if logits_keep and out_h.shape[1] > logits_keep
+            else out_h
+        )
+        logits = self._project_logits(logits_src)
+        return (logits, out_h) if return_hidden else logits
+
+    def rollback_speculative_cache(
+        self,
+        caches: list[Any],
+        gdn_states: list[Any] | None,
+        accepted: Any,
+        block_size: int,
+    ) -> int:
+        """Rewind KV caches and replay GDP recurrent states to the accepted prefix."""
+        accepted = int(accepted)
+        n_keep = accepted + 1
+        trim = int(block_size) - n_keep
+        if trim <= 0:
+            return accepted
+
+        n_recurrent = sum(1 for c in caches if c is not None and _is_recurrent_cache(c))
+        if n_recurrent and len(gdn_states or ()) < n_recurrent:
+            raise RuntimeError(
+                f"mistral_large5 rollback: {len(gdn_states or ())} captured GDP "
+                f"states for {n_recurrent} recurrent layers"
+            )
+
+        gdn_idx = 0
+        for cache in caches:
+            if cache is None:
+                continue
+            if _is_recurrent_cache(cache):
+                assert gdn_states is not None
+                (
+                    q,
+                    k,
+                    v,
+                    g,
+                    beta,
+                    init_state,
+                    conv_input,
+                    kernel_size,
+                    mask,
+                ) = gdn_states[gdn_idx]
+                gdn_idx += 1
+                _, state_n = gdp_recurrence(
+                    q[:, :n_keep],
+                    k[:, :n_keep],
+                    v[:, :n_keep],
+                    g[:, :n_keep],
+                    beta[:, :n_keep],
+                    state=init_state,
+                    mask=mask[:, :n_keep] if mask is not None else None,
+                )
+                cache[0] = conv_input[:, n_keep : n_keep + kernel_size - 1]
+                cache[1] = state_n
+                cache.advance(-trim)
+            else:
+                cache.trim(trim)
+        return accepted
+
+    def __call__(
+        self,
+        inputs: mx.array | None,
+        cache: list[Any] | None = None,
+        inputs_embeds: mx.array | None = None,
+        skip_logits: bool = False,
+        return_hidden: bool = False,
+        **kwargs: Any,
+    ) -> LanguageModelOutput:
+        n_confirmed = kwargs.pop("n_confirmed", 0)
+        gdn_sink: list[Any] | None = [] if return_hidden else None
+        out = self.model(
+            inputs, cache=cache, inputs_embeds=inputs_embeds, gdn_sink=gdn_sink
+        )
+        if (
+            not return_hidden
+            and not n_confirmed
+            and inputs is not None
+            and inputs_embeds is None
+            and self._omlx_mtp_decode_enabled
+            and "mtp" in self
+        ):
+            try:
+                prompt_priming.maybe_capture(self, inputs, out, cache)
+            except Exception:
+                logger.debug("MTP prompt-priming capture failed", exc_info=True)
+        logits = out[:, -1:, :1] if skip_logits else self._project_logits(out)
+        if return_hidden:
+            return LanguageModelOutput(
+                logits=logits, hidden_states=out, gdn_states=gdn_sink
+            )
+        return LanguageModelOutput(logits=logits)
