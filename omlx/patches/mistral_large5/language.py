@@ -319,30 +319,37 @@ class LanguageModel(nn.Module):
                 continue
             if _is_recurrent_cache(cache):
                 assert gdn_states is not None
-                (
-                    q,
-                    k,
-                    v,
-                    g,
-                    beta,
-                    init_state,
-                    conv_input,
-                    kernel_size,
-                    mask,
-                ) = gdn_states[gdn_idx]
+                entry = gdn_states[gdn_idx]
                 gdn_idx += 1
-                _, state_n = gdp_recurrence(
-                    q[:, :n_keep],
-                    k[:, :n_keep],
-                    v[:, :n_keep],
-                    g[:, :n_keep],
-                    beta[:, :n_keep],
-                    state=init_state,
-                    mask=mask[:, :n_keep] if mask is not None else None,
-                )
-                cache[0] = conv_input[:, n_keep : n_keep + kernel_size - 1]
-                cache[1] = state_n
-                cache.advance(-trim)
+                if entry and entry[0] == "snapshot":
+                    _, state_hist, conv_input, kernel_size = entry
+                    cache[0] = conv_input[:, n_keep : n_keep + kernel_size - 1]
+                    cache[1] = state_hist[:, n_keep - 1]
+                    cache.advance(-trim)
+                else:
+                    (
+                        q,
+                        k,
+                        v,
+                        g,
+                        beta,
+                        init_state,
+                        conv_input,
+                        kernel_size,
+                        mask,
+                    ) = entry
+                    _, state_n = gdp_recurrence(
+                        q[:, :n_keep],
+                        k[:, :n_keep],
+                        v[:, :n_keep],
+                        g[:, :n_keep],
+                        beta[:, :n_keep],
+                        state=init_state,
+                        mask=mask[:, :n_keep] if mask is not None else None,
+                    )
+                    cache[0] = conv_input[:, n_keep : n_keep + kernel_size - 1]
+                    cache[1] = state_n
+                    cache.advance(-trim)
             else:
                 cache.trim(trim)
         return accepted
