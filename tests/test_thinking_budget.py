@@ -360,6 +360,11 @@ class TestParserBackedThinkingBudgetWiring:
         scheduler._resolve_think_end_token_ids = (
             Scheduler._resolve_think_end_token_ids.__get__(scheduler, Scheduler)
         )
+        scheduler._resolve_think_end_token_ids_uncached = (
+            Scheduler._resolve_think_end_token_ids_uncached.__get__(
+                scheduler, Scheduler
+            )
+        )
         scheduler._resolve_think_close_pattern = MagicMock(return_value=(None, None))
         scheduler._build_sampler_and_processors = (
             Scheduler._build_sampler_and_processors.__get__(scheduler, Scheduler)
@@ -966,7 +971,9 @@ class TestResolveThinkClosePattern:
         scheduler._get_chat_template_text = MagicMock(return_value=template_text)
         tokenizer = MagicMock()
         tokenizer.think_end = "</think>"
-        tokenizer.encode = lambda text, add_special_tokens=False: self.ENCODE[text]
+        tokenizer.encode = MagicMock(
+            side_effect=lambda text, add_special_tokens=False: self.ENCODE[text]
+        )
         scheduler.tokenizer = tokenizer
         return scheduler
 
@@ -991,3 +998,37 @@ class TestResolveThinkClosePattern:
         template = "{{ '<channel|>' }} {{ '\\n<channel|>\\n\\n' }}"
         scheduler = self._make_scheduler(template)
         assert scheduler._resolve_think_close_pattern("<channel|>") == ([198], [271])
+
+    def test_resolve_is_memoized_per_instance(self):
+        """The template scan + encodes run once per scheduler, not per request."""
+        template = (
+            "{%- if '</think>' in content %}\n"
+            "{{- '\\n</think>\\n\\n' }}\n"
+        )
+        scheduler = self._make_scheduler(template)
+        first = scheduler._resolve_think_close_pattern()
+        second = scheduler._resolve_think_close_pattern()
+        assert first == second == ([198], [271])
+        assert scheduler._get_chat_template_text.call_count == 1
+        assert scheduler.tokenizer.encode.call_count == 2  # leading + trailing, once each
+
+    def test_think_end_ids_memoized_per_instance(self):
+        scheduler = MagicMock(spec=Scheduler)
+        scheduler._resolve_think_end_token_ids = (
+            Scheduler._resolve_think_end_token_ids.__get__(scheduler, Scheduler)
+        )
+        scheduler._resolve_think_end_token_ids_uncached = (
+            Scheduler._resolve_think_end_token_ids_uncached.__get__(scheduler, Scheduler)
+        )
+        scheduler._get_output_parser_thinking_end_text = MagicMock(return_value=None)
+        scheduler._get_think_token_id = MagicMock(return_value=None)
+        tokenizer = MagicMock()
+        tokenizer.think_end = "</think>"
+        tokenizer.encode = MagicMock(return_value=[151666])
+        tokenizer.unk_token_id = 0
+        tokenizer.convert_tokens_to_ids = MagicMock(return_value=151666)
+        scheduler.tokenizer = tokenizer
+        a = scheduler._resolve_think_end_token_ids()
+        b = scheduler._resolve_think_end_token_ids()
+        assert a == b == [151666]
+        assert tokenizer.encode.call_count == 1
