@@ -72,11 +72,15 @@ struct AskAIPanelView: View {
             RoundedRectangle(cornerRadius: AskAIPanelController.cornerRadius, style: .continuous)
                 .strokeBorder(theme.separator.opacity(0.6), lineWidth: 0.5)
         )
-        .overlay(alignment: .leading) {
-            AskAIPanelResizeHandle(edge: .leading, chrome: chrome).frame(width: 6)
-        }
-        .overlay(alignment: .trailing) {
-            AskAIPanelResizeHandle(edge: .trailing, chrome: chrome).frame(width: 6)
+        .overlay {
+            HStack(spacing: 0) {
+                AskAIPanelResizeHandle(edge: .leading, chrome: chrome)
+                    .frame(width: 6)
+                Spacer(minLength: 0)
+                    .allowsHitTesting(false)
+                AskAIPanelResizeHandle(edge: .trailing, chrome: chrome)
+                    .frame(width: 6)
+            }
         }
         .fixedSize(horizontal: false, vertical: true)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { total in
@@ -213,20 +217,8 @@ struct AskAIPanelView: View {
 
     private var footer: some View {
         HStack(spacing: 12) {
-            if let target = controller.pendingTarget {
-                HStack(spacing: 6) {
-                    if let command = target.command {
-                        Text("/\(command)")
-                            .font(.omlxMono(DesignTokens.FontSize.subheadline, weight: .medium))
-                            .foregroundStyle(theme.accent)
-                    }
-                    Text(target.model)
-                        .foregroundStyle(theme.textSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            }
-            Spacer(minLength: 8)
+            footerDragArea
+
             if controller.showsCopied {
                 Label(AskAIStrings.copied, systemImage: "checkmark")
                     .foregroundStyle(theme.successText)
@@ -245,6 +237,31 @@ struct AskAIPanelView: View {
         .font(.omlxText(DesignTokens.FontSize.subheadline))
         .padding(.horizontal, 16)
         .padding(.vertical, 7)
+    }
+
+    @ViewBuilder
+    private var footerDragArea: some View {
+        Group {
+            if let target = controller.pendingTarget {
+                HStack(spacing: 6) {
+                    if let command = target.command {
+                        Text("/\(command)")
+                            .font(.omlxMono(DesignTokens.FontSize.subheadline, weight: .medium))
+                            .foregroundStyle(theme.accent)
+                            .fixedSize()
+                    }
+                    Text(target.model)
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            } else {
+                Color.clear
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .overlay { AskAIPanelDragHandle(chrome: chrome) }
     }
 
     private var hintText: String {
