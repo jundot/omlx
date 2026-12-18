@@ -31,6 +31,7 @@ from ...oq import (
 )
 from ...oqh import format as oqh_format
 from ...oqh import remote_search
+from ...utils.proc_memory import release_free_malloc_memory
 from .calibration import _memory_guard_headroom, calibration_moe_offload_fraction
 from .convert import iter_source_weights, source_engram_tables, strip_draft_config
 from .moe_offload import admission_bytes
@@ -671,6 +672,9 @@ def quantize(
             written_bytes += sum(value.nbytes for value in values.values())
             quantized.update(specs)
             if i % 25 == 0:
+                mx.synchronize()
+                mx.clear_cache()
+                release_free_malloc_memory()
                 logger.info(
                     "Exported %d projection groups (including DSpark=%s)",
                     i + 1,
@@ -685,6 +689,9 @@ def quantize(
                     / max(budget["remaining_weights"]["tensor_bytes"], 1),
                     f"Exported {i + 1} projection groups",
                 )
+    mx.synchronize()
+    mx.clear_cache()
+    release_free_malloc_memory()
     oqh_report = None
     if widths:
         with remote_search.helper_search(search_helpers) as search:

@@ -4,6 +4,7 @@
 import copy
 import json
 import logging
+import time
 from pathlib import Path
 
 import mlx.core as mx
@@ -12,7 +13,7 @@ import numpy as np
 from ...oq import _ImatrixCaptureWrapper
 from ...process_memory_enforcer import ProcessMemoryEnforcer
 from ...settings import MemorySettings, resolve_default_base_path
-from ...utils.proc_memory import get_phys_footprint
+from ...utils.proc_memory import get_phys_footprint, release_free_malloc_memory
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +93,11 @@ def _memory_guard_headroom() -> tuple[int, int, int]:
             settings_file,
             exc,
         )
+    mx.synchronize()
+    mx.clear_cache()
+    release_free_malloc_memory()
+    # The Metal driver releases freed buffers asynchronously; let footprint settle.
+    time.sleep(1.0)
     enforcer = ProcessMemoryEnforcer(
         engine_pool=None,
         memory_guard_tier=memory_settings.memory_guard_tier,
