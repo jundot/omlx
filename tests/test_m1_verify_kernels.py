@@ -166,6 +166,9 @@ def mma_on(monkeypatch):
 @pytest.mark.parametrize(
     "bits,rows,n,dtype",
     [
+        (3, 5, 1024, mx.bfloat16),
+        (3, 8, 4096, mx.float16),
+        (3, 13, 1024, mx.float16),
         (4, 5, 1024, mx.float16),
         (4, 8, 4096, mx.bfloat16),
         (4, 13, 1024, mx.bfloat16),
