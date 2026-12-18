@@ -2354,6 +2354,62 @@ def test_inkling2_attn_res_fused_falls_back_when_threadgroup_rejected(monkeypatc
     assert out is not None
 
 
+def test_inkling2_attn_res_fused_retries_at_base_threadgroup_with_exact_bits(
+    monkeypatch,
+):
+    from omlx.patches.inkling2 import kernels
+
+    if mx.default_device() != mx.gpu:
+        pytest.skip("Metal kernel")
+    hidden = 2304
+    mx.random.seed(7)
+    blocks = [
+        mx.fast.rms_norm(mx.random.normal((1, 3, hidden)), None, 1e-6)
+        for _ in range(4)
+    ]
+    query = mx.random.normal((3, hidden))
+    weight = 1.0 + 0.1 * mx.random.normal((3, hidden))
+    mx.eval(blocks, query, weight)
+    scale = hidden**-0.5
+
+    real_fits = kernels._fits_threadgroup
+    seen = []
+
+    def reject_wide(key, launch):
+        seen.append(key)
+        if key[-1] != kernels._ATTN_RES_TG:
+            return False
+        return real_fits(key, launch)
+
+    monkeypatch.setattr(kernels, "_fits_threadgroup", reject_wide)
+    monkeypatch.setattr(kernels, "_launch_ok", {})
+
+    def fused(h):
+        out = kernels.attn_res_fused(
+            blocks,
+            h,
+            query,
+            scale,
+            unit_eps=1e-6,
+            norm_weight=weight,
+            norm_eps=1e-6,
+            out_dtype=h.dtype,
+            want_partial=True,
+        )
+        assert out is not None
+        return out
+
+    def reference(h):
+        h_n = mx.fast.rms_norm(h.astype(mx.float32), None, 1e-6)
+        mixed = kernels.attn_res_mix(blocks, h_n, query, scale)
+        normed = [mx.fast.rms_norm(mixed[:, :, i], weight[i], 1e-6) for i in range(3)]
+        return mx.stack(normed).astype(h.dtype), h_n
+
+    h = (mx.random.normal((1, 3, hidden)) * 2).astype(mx.bfloat16)
+    _assert_bits(fused, reference, (h,))
+    assert any(key[-1] == kernels._ATTN_RES_TG for key in seen)
+
+
 def test_inkling2_attn_res_fused_keeps_the_looped_rms_norm_bits():
     if mx.default_device() != mx.gpu:
         pytest.skip("Metal kernel")

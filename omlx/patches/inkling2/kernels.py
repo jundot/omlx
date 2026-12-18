@@ -41,8 +41,7 @@ def _fits_threadgroup(key, launch) -> bool:
             if "threads per threadgroup" not in str(exc):
                 raise
             logger.info(
-                "Inkling 2 fused kernel %s exceeds this GPU's threadgroup "
-                "limit; using the MLX ops",
+                "Inkling 2 fused kernel %s exceeds this GPU's threadgroup limit",
                 key,
             )
             ok = False
@@ -405,6 +404,7 @@ def attn_res_fused(
     want_f32: bool = False,
     want_partial: bool = False,
     _probe: bool = False,
+    _threads: int | None = None,
 ):
     """``attn_res_mix(blocks, unit_rms(partial), ...)``, then per query
     ``rms_norm(mix, norm_weight).astype(out_dtype)`` when ``norm_weight`` is
@@ -419,6 +419,8 @@ def attn_res_fused(
     # mlx: rms_norm loops over rows above 4096 values with 1024 threads.
     if tgr > 1024:
         tgr, threads = 1024, _ATTN_RES_TG
+    if _threads is not None:
+        threads = _threads
     tg_bytes = 4 * (hidden + (len(blocks) + 1) * nq * _ATTN_RES_TG // 32 + 33)
     if (
         mx.default_device() != mx.gpu
@@ -431,23 +433,32 @@ def attn_res_fused(
     f32 = norm and want_f32
     variant = ("attn_res", len(blocks), nq, norm, f32, want_partial, hidden)
     variant += (partial.dtype, out_dtype)
-    if not _probe and not _fits_threadgroup(
-        variant,
-        lambda: attn_res_fused(
-            [mx.zeros((1, 1, hidden), dtype=mx.float32) for _ in blocks],
-            mx.zeros((1, 1, hidden), dtype=partial.dtype),
-            mx.zeros(query.shape, dtype=mx.float32),
-            scale,
-            unit_eps=unit_eps,
-            norm_weight=mx.ones(norm_weight.shape, dtype=mx.float32) if norm else None,
-            norm_eps=norm_eps,
-            out_dtype=out_dtype,
-            want_f32=want_f32,
-            want_partial=want_partial,
-            _probe=True,
-        ),
-    ):
-        return None
+    if not _probe:
+
+        def _probe_launch(tt: int):
+            return attn_res_fused(
+                [mx.zeros((1, 1, hidden), dtype=mx.float32) for _ in blocks],
+                mx.zeros((1, 1, hidden), dtype=partial.dtype),
+                mx.zeros(query.shape, dtype=mx.float32),
+                scale,
+                unit_eps=unit_eps,
+                norm_weight=(
+                    mx.ones(norm_weight.shape, dtype=mx.float32) if norm else None
+                ),
+                norm_eps=norm_eps,
+                out_dtype=out_dtype,
+                want_f32=want_f32,
+                want_partial=want_partial,
+                _probe=True,
+                _threads=tt,
+            )
+
+        if not _fits_threadgroup(variant, lambda: _probe_launch(threads)):
+            if threads <= _ATTN_RES_TG or not _fits_threadgroup(
+                (*variant, _ATTN_RES_TG), lambda: _probe_launch(_ATTN_RES_TG)
+            ):
+                return None
+            threads = _ATTN_RES_TG
     kernel = _attn_res_fused_kernel(len(blocks), nq, norm, f32, want_partial)
     rows = b * length
     inputs = [
