@@ -494,6 +494,7 @@ def fake_chunk_forwards(forwards, clock):
             state=state,
             tokens=tokens,
             requested_step=step,
+            full_step=step,
             gathered_core=False,
             qwen4_accounting=False,
             throttled=False,

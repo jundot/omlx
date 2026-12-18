@@ -699,6 +699,7 @@ class _PrefillChunkPlan:
     state: _PrefillState
     tokens: int
     requested_step: int
+    full_step: int
     gathered_core: bool
     qwen4_accounting: bool
     throttled: bool
@@ -4908,6 +4909,7 @@ class Scheduler:
             prefill_step_size = self._prefill_step_size_for_progress(
                 processed_tokens, remaining
             )
+            full_step = self._base_prefill_step_size(processed_tokens, remaining)
             n_to_process = min(prefill_step_size, remaining)
 
             if processed_tokens == 0:
@@ -5123,6 +5125,7 @@ class Scheduler:
                 loop_label="external",
                 kv_len=base_size + processed_tokens,
                 requested_step=prefill_step_size,
+                full_step=full_step,
                 gathered_core=gathered_core,
             )
             self._maybe_record_fixed_state_bytes(prompt_cache)
@@ -6624,6 +6627,7 @@ class Scheduler:
         loop_label: str,
         kv_len: int = 0,
         requested_step: int | None = None,
+        full_step: int = 0,
         gathered_core: bool = False,
         unowned_pool_bytes: int = 0,
     ) -> None:
@@ -6633,7 +6637,9 @@ class Scheduler:
         without scaling it by token count. Other models retain token-linear
         observations. Negative deltas record released buffers; positive deltas
         repay reallocation charges. Partial speed-priority chunks do not
-        replace representative overhead or full-step measurements.
+        replace representative overhead or full-step measurements. Token-linear
+        samples also count a chunk cut by the decode-fairness cap
+        (``full_step``) as partial, since admission charges the uncapped width.
         """
         delta = post_bytes - pre_bytes - unowned_pool_bytes
         monitor = getattr(self, "memory_monitor", None)
@@ -6710,19 +6716,16 @@ class Scheduler:
                 delta,
             )
             return
-        if (
-            getattr(self, "_prefill_speed_priority", False)
-            and requested_step is not None
-            and n_tokens < requested_step
-        ):
+        full_width = max(requested_step or 0, full_step)
+        if getattr(self, "_prefill_speed_priority", False) and n_tokens < full_width:
             logger.debug(
                 "[throttle:%s] measure rid=%s n=%d delta=%.2fMB "
-                "(skipped: speed partial < requested_step=%d)",
+                "(skipped: speed partial < full step=%d)",
                 loop_label,
                 request_id,
                 n_tokens,
                 delta / 1024**2,
-                requested_step,
+                full_width,
             )
             return
         self._prefill_transient_tracker.update(
@@ -7464,6 +7467,7 @@ class Scheduler:
             state=state,
             tokens=n,
             requested_step=n,
+            full_step=n,
             gathered_core=gathered_core,
             qwen4_accounting=qwen4_accounting,
             throttled=False,
@@ -7734,6 +7738,7 @@ class Scheduler:
             state=state,
             tokens=n,
             requested_step=prefill_step_size,
+            full_step=self._base_prefill_step_size(state.tokens_processed, remaining),
             gathered_core=gathered_core,
             qwen4_accounting=qwen4_accounting,
             throttled=n < min(unthrottled, remaining),
@@ -7809,6 +7814,7 @@ class Scheduler:
             loop_label="chunked_step",
             kv_len=kv_len,
             requested_step=head.requested_step,
+            full_step=head.full_step,
             gathered_core=all(plan.gathered_core for plan in plans),
             unowned_pool_bytes=_unowned_pool,
         )
