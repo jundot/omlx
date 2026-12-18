@@ -547,9 +547,11 @@ def test_pipelined_defaults_to_fp32_exact_and_only_uses_nax_in_a8_scope(monkeypa
     seen_min_t = []
 
     class _FakeGDN:
-        def __call__(self, x, n_confirmed=0):
+        def __call__(self, x, mask=None, cache=None, n_confirmed=0):
             seen_min_t.append(gdn._NAX_A8_MIN_T.get())
             return x
+
+        __call__._omlx_mtp_call_marker = True
 
     wrapped = _make_patched_gdn_nax(_FakeGDN.__call__)
     untagged, tagged = _FakeGDN(), _FakeGDN()
@@ -559,7 +561,12 @@ def test_pipelined_defaults_to_fp32_exact_and_only_uses_nax_in_a8_scope(monkeypa
     wrapped(untagged, x256)
     wrapped(tagged, x128)
     wrapped(tagged, x256, n_confirmed=1)
+    wrapped(tagged, x256, None, None, 1)
+    wrapped(tagged, x256, cache=types.SimpleNamespace(is_speculating=True))
+    wrapped(tagged, x256, None, types.SimpleNamespace(is_speculating=True))
     wrapped(tagged, x256)
-    assert seen_min_t == [None, None, None, 256]
+    assert seen_min_t == [None, None, None, None, None, None, 256]
+    assert wrapped._omlx_mtp_call_marker is True
+    assert gdn._NAX_A8_MIN_T.get() is None
 
 

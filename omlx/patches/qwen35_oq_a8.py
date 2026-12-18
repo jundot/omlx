@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import wraps
 from typing import Any
 
 import mlx.core as mx
@@ -570,6 +571,7 @@ def _patch_mlp_class(module_name: str, class_name: str) -> bool:
 def _make_patched_gdn_nax(orig_call):
     """Enable M5 NAX chunked WY GDN prefill only for A8-tagged models."""
 
+    @wraps(orig_call)
     def patched(self, inputs, *args, **kwargs):
         config = getattr(self, _CONFIG_ATTR, None)
         if (
@@ -577,8 +579,11 @@ def _make_patched_gdn_nax(orig_call):
             or not isinstance(inputs, mx.array)
             or inputs.ndim != 3
             or inputs.shape[1] < config.min_tokens
-            or kwargs.get("n_confirmed")
         ):
+            return orig_call(self, inputs, *args, **kwargs)
+        cache = args[1] if len(args) > 1 else kwargs.get("cache")
+        n_confirmed = args[2] if len(args) > 2 else kwargs.get("n_confirmed")
+        if n_confirmed or getattr(cache, "is_speculating", False):
             return orig_call(self, inputs, *args, **kwargs)
         from omlx.custom_kernels.attention.gated_delta import gdn_nax_a8_scope
 
