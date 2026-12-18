@@ -3582,6 +3582,27 @@ class TestExtractMultimodalContent:
         assert "text" not in img_part
         assert "detail" not in img_part.get("image_url", {})
 
+    def test_keeps_image_token_budget_fields(self):
+        """detail low/high and max_soft_tokens reach the engine (Splash's
+        Gemma 4 picks the image's token budget from them); auto is dropped."""
+        parts = _extract_multimodal_content_list(
+            [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:a", "max_soft_tokens": 560},
+                },
+                {"type": "image_url", "image_url": {"url": "data:b", "detail": "high"}},
+                {"type": "image_url", "image_url": {"url": "data:c", "detail": "auto"}},
+                {"type": "input_image", "image_url": "data:d", "detail": "low"},
+            ]
+        )
+        assert [p["image_url"] for p in parts] == [
+            {"url": "data:a", "max_soft_tokens": 560},
+            {"url": "data:b", "detail": "high"},
+            {"url": "data:c"},
+            {"url": "data:d", "detail": "low"},
+        ]
+
     def test_normalizes_image_url_string_form(self):
         """image_url with string value (not nested dict) should be normalized."""
         parts = _extract_multimodal_content_list(
@@ -4111,6 +4132,49 @@ class TestChatTemplateSupportsToolRole:
             chat_template = template
 
         assert _chat_template_supports_tool_role(_Tok()) is False
+
+    def test_engine_that_renders_tool_messages_keeps_them(self):
+        """Gemma 4's template tests ``role != 'tool'``; an engine that renders
+        the chat itself must still get tool calls and results unflattened."""
+        template = (
+            "{%- for msg in messages %}"
+            "{%- if msg.role != 'tool' %}{{ msg.content }}{{ msg.tool_calls }}"
+            "{%- endif %}"
+            "{%- endfor %}"
+        )
+
+        class _Flat:
+            has_tool_calling = False
+            chat_template = template
+
+        class _Renders(_Flat):
+            renders_tool_messages = True
+
+        assert _chat_template_supports_tool_role(_Flat()) is False
+        assert _chat_template_supports_tool_role(_Renders()) is True
+
+        messages = [
+            Message(role="user", content="list files"),
+            Message(
+                role="assistant",
+                content="",
+                tool_calls=[
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "ls", "arguments": "{}"},
+                    }
+                ],
+            ),
+            Message(role="tool", tool_call_id="c1", content="a.txt"),
+        ]
+        kept = extract_text_content(messages, tokenizer=_Renders())
+        assert [m["role"] for m in kept] == ["user", "assistant", "tool"]
+        assert kept[1]["tool_calls"][0]["function"]["name"] == "ls"
+        assert "[Calling tool" not in str(kept)
+
+        flat = extract_text_content(messages, tokenizer=_Flat())
+        assert "tool" not in [m["role"] for m in flat]
 
     def test_returns_false_when_only_tool_role_present(self):
         """Both the tool-role check and tool_calls must appear (false-positive guard)."""
