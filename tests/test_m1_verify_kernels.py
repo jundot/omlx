@@ -39,6 +39,9 @@ def _quantized(k, n, bits, group_size, dtype, seed=0):
 @pytest.mark.parametrize(
     "bits,rows,group_size,dtype",
     [
+        (3, 2, 64, mx.float16),
+        (3, 3, 128, mx.bfloat16),
+        (3, 4, 64, mx.float16),
         (4, 2, 64, mx.float16),
         (4, 3, 128, mx.bfloat16),
         (4, 4, 64, mx.bfloat16),
@@ -78,10 +81,16 @@ def test_row_and_shape_gating(qmv_only):
     assert not m1_verify_qmv.eligible(4, 2048, 1024, 5, 64, f16)
     assert m1_verify_qmv.eligible(3, 2048, 1024, 6, 64, f16)
     assert m1_verify_qmv.eligible(4, 2048, 1024, 8, 64, f16)
+    assert m1_verify_qmv.eligible(2, 2048, 1024, 3, 64, f16)
+    assert m1_verify_qmv.eligible(4, 2048, 1024, 3, 64, f16)
+    assert not m1_verify_qmv.eligible(1, 2048, 1024, 3, 64, f16)
+    assert not m1_verify_qmv.eligible(5, 2048, 1024, 3, 64, f16)
+    # 3-bit lanes carry 32 weights per column, so K needs a 1024 block
+    assert not m1_verify_qmv.eligible(2, 2048 + 512, 1024, 3, 64, f16)
     assert not m1_verify_qmv.eligible(2, 2048, 1024, 6, 64, f16)
     assert not m1_verify_qmv.eligible(5, 2048, 1024, 8, 64, f16)
     # unsupported bit width, small N, K off the lane block, fp32 rows
-    assert not m1_verify_qmv.eligible(2, 2048, 1024, 3, 64, f16)
+    assert not m1_verify_qmv.eligible(2, 2048, 1024, 2, 64, f16)
     assert not m1_verify_qmv.eligible(2, 2048, 512, 4, 64, f16)
     assert not m1_verify_qmv.eligible(2, 2048 + 64, 1024, 4, 64, f16)
     assert not m1_verify_qmv.eligible(2, 2048, 1024, 4, 64, mx.float32)
@@ -166,6 +175,9 @@ def mma_on(monkeypatch):
 @pytest.mark.parametrize(
     "bits,rows,n,dtype",
     [
+        (3, 5, 1024, mx.bfloat16),
+        (3, 8, 4096, mx.float16),
+        (3, 13, 1024, mx.float16),
         (4, 5, 1024, mx.float16),
         (4, 8, 4096, mx.bfloat16),
         (4, 13, 1024, mx.bfloat16),
