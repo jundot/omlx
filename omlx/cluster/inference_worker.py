@@ -713,6 +713,7 @@ def _execution_settings(args: argparse.Namespace) -> ExecutionSettings:
         ced_prefill=getattr(args, "ced_prefill", False),
         a8_prefill=getattr(args, "a8_prefill", False),
         a8_prefill_min_tokens=getattr(args, "a8_prefill_min_tokens", 128),
+        pipeline_decode_pingpong=getattr(args, "pipeline_decode_pingpong", False),
     )
 
 
@@ -1915,6 +1916,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ced-prefill", action="store_true")
     parser.add_argument("--a8-prefill", action="store_true")
     parser.add_argument("--a8-prefill-min-tokens", type=int, default=128)
+    parser.add_argument("--pipeline-decode-pingpong", action="store_true")
     return parser
 
 

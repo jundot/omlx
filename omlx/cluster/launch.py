@@ -1336,6 +1336,8 @@ def build_mlx_launch_argv(
                 str(deployment.execution.a8_prefill_min_tokens),
             ]
         )
+    if deployment.execution.pipeline_decode_pingpong:
+        argv.append("--pipeline-decode-pingpong")
     if deployment.trust_remote_code:
         argv.append("--trust-remote-code")
     return argv
