@@ -771,11 +771,18 @@ def test_official_oq3_refines_routed_expert_codes_in_place(tmp_path, monkeypatch
 
     from omlx import oq
     from omlx.patches.deepseek_v41 import oq as converter
+    from omlx.patches.deepseek_v41 import oqh as v41_oqh
     from omlx.patches.deepseek_v41.loading import load
 
     source, _ = write_checkpoint(tmp_path, vision=False, dim=64)
     tokens = mx.array([[3, 4, 5, 6, 7, 8, 9, 10], [9, 8, 7, 6, 5, 4, 3, 11]])
     monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    # This test checks refinement, not the host's available memory; keep it
+    # independent of the runner's ambient process footprint (CI xdist workers).
+    gib = 1024**3
+    monkeypatch.setattr(
+        v41_oqh, "_memory_guard_headroom", lambda: (100 * gib, 90 * gib, 0)
+    )
 
     real_refine = converter.refine_experts
 
