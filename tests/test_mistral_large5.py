@@ -14,6 +14,7 @@ from mlx_lm.generate import BatchGenerator
 
 from omlx import oq
 from omlx.adapter.output_parser import detect_output_parser
+from omlx.admin.routes import _mtp_compat_for_model
 from omlx.api.utils import chat_template_preserves_mid_system
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
@@ -43,6 +44,7 @@ from omlx.patches.mistral_large5.vision import MistralLarge5PatchMerger
 from omlx.patches.qwen35_verify_qmm import _is_armed, set_verify_qmm_armed
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
+from omlx.utils.model_loading import lightning_mtp_supported
 
 NEMOCHONK_PATTERN = (
     "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
@@ -598,6 +600,8 @@ def test_native_release_from_hf_cache(tmp_path) -> None:
 
     entry = discover_models(tmp_path)["org--NemoChonk"]
     assert (entry.engine_type, entry.config_model_type) == ("vlm", "mistral_large5")
+    assert _mtp_compat_for_model({"model_path": entry.model_path}) == (True, "")
+    assert lightning_mtp_supported(entry.model_path) is True
     model, processor = mistral5_loading.load(entry.model_path, load_mtp=True)
     assert processor.tokenizer.convert_tokens_to_ids("[IMG]") == 10
     experts = model.language_model.model.layers[1].mlp.switch_mlp.w1

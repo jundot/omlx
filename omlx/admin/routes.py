@@ -78,6 +78,7 @@ from ..model_discovery import (
     REASONING_EFFORT_LEVELS,
     _is_hf_cache_mlx_compatible,
     _resolve_hf_cache_entry,
+    read_model_config,
 )
 from ..model_discovery import model_display_name as _model_display_name
 from ..model_profiles import (
@@ -1364,9 +1365,6 @@ def _mtp_compat_for_model(
     which accepts only embedded ``mtp.*`` tensors. Default mlx-lm converters
     strip ``mtp.*``; PR 990 ships a separate path that keeps them.
     """
-    import json
-    from pathlib import Path
-
     from ..utils.model_loading import (
         _checkpoint_has_mtp_weights,
         _has_mtp_heads,
@@ -1383,13 +1381,9 @@ def _mtp_compat_for_model(
     model_path = model_info.get("model_path") or ""
     if not model_path:
         return False, "model_path missing"
-    cfg_path = Path(model_path) / "config.json"
-    if not cfg_path.exists():
-        return False, "config.json not found"
-    try:
-        cfg = json.loads(cfg_path.read_text())
-    except Exception as e:
-        return False, f"failed to read config: {e}"
+    cfg = read_model_config(Path(model_path))
+    if not cfg:
+        return False, "No readable model configuration"
     model_type = cfg.get("model_type")
     if model_type in ("minimax_m3", "minimax_m3_vl"):
         # MiniMax M3.1 ships its DSpark draft in a dspark/ folder instead of
