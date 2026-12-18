@@ -66,42 +66,34 @@ class TestDashboardPage:
 
 
 class TestChatPageApiKeyInjection:
-    """Tests for GET /admin/chat API key template injection."""
+    """GET /admin/chat must not hand the main API key to the browser.
 
-    def test_chat_page_passes_api_key_in_context(self):
-        """Chat page should include API key in template context."""
-        mock_settings = _mock_global_settings(api_key="test-chat-key")
-        original = _patch_getter(mock_settings)
-        try:
-            mock_request = MagicMock()
-            with patch.object(webui, "templates") as mock_templates:
-                mock_templates.TemplateResponse.return_value = MagicMock()
-                asyncio.run(webui.chat_page(request=mock_request, is_admin=True))
-                mock_templates.TemplateResponse.assert_called_once_with(
-                    mock_request,
-                    "chat.html",
-                    {"api_key": "test-chat-key"},
-                )
-        finally:
-            _restore_getter(original)
+    The page authenticates /v1/* calls with the admin session cookie
+    (see server.verify_inference_api_key), so the template context carries no
+    key at all.
+    """
 
-    def test_chat_page_passes_empty_when_no_key(self):
-        """Chat page should pass empty string when no API key is configured."""
-        mock_settings = _mock_global_settings(api_key=None)
-        original = _patch_getter(mock_settings)
+    def _context(self, settings):
+        original = _patch_getter(settings)
         try:
             mock_request = MagicMock()
             with patch.object(webui, "templates") as mock_templates:
                 mock_templates.TemplateResponse.return_value = MagicMock()
                 asyncio.run(webui.chat_page(request=mock_request, is_admin=True))
                 call_args = mock_templates.TemplateResponse.call_args
-                context = call_args[0][2]
-                assert context["api_key"] == ""
+                return call_args[0][2]
         finally:
             _restore_getter(original)
 
-    def test_chat_page_passes_empty_when_no_settings(self):
-        """Chat page should pass empty string when global settings is None."""
+    def test_chat_page_never_passes_api_key_in_context(self):
+        context = self._context(_mock_global_settings(api_key="test-chat-key"))
+        assert context == {}
+
+    def test_chat_page_without_key(self):
+        context = self._context(_mock_global_settings(api_key=None))
+        assert context == {}
+
+    def test_chat_page_without_settings(self):
         original = admin_routes._get_global_settings
         admin_routes._get_global_settings = lambda: None
         try:
@@ -110,8 +102,7 @@ class TestChatPageApiKeyInjection:
                 mock_templates.TemplateResponse.return_value = MagicMock()
                 asyncio.run(webui.chat_page(request=mock_request, is_admin=True))
                 call_args = mock_templates.TemplateResponse.call_args
-                context = call_args[0][2]
-                assert context["api_key"] == ""
+                assert call_args[0][2] == {}
         finally:
             admin_routes._get_global_settings = original
 
