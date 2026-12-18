@@ -153,8 +153,8 @@ _METAL_CAP_RESAMPLE_INTERVAL_S = 60.0
 
 
 def _format_gb(b: int) -> str:
-    """Format bytes as GB string."""
-    return f"{b / 1024**3:.1f}GB"
+    """Format bytes as a GiB string."""
+    return f"{b / 1024**3:.1f}GiB"
 
 
 def get_macos_vm_stats() -> dict[str, int] | None:
