@@ -349,12 +349,6 @@ Point `--model-dir` at a directory containing MLX-format model subdirectories. T
 
 Models are auto-detected by type. You can also download models directly from the admin dashboard.
 
-With Hugging Face cache discovery enabled, oMLX loads native Mistral Large 5 (NemoChonk) weights directly from the cache without requantizing them or writing a second checkpoint.
-
-```bash
-hf download mistralai/NemoChonk-Nano-95B-A7B-Preview
-```
-
 | Type | Models |
 |------|--------|
 | LLM | Any model supported by [mlx-lm](https://github.com/ml-explore/mlx-lm) |
