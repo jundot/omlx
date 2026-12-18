@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Gated DeltaProduct (GDP) linear-attention layer for Mistral Large 5."""
 
+from functools import cache, partial
 from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
 
+from ...custom_kernels.nax_skinny_qmm import gpu_cores
 from .config import TextConfig
 from .kernels import rms_norm_gated_64
 
@@ -196,6 +198,260 @@ def _get_gdp_kernel(
     return kernel
 
 
+_GDP_TOKEN_BLOCK = 8
+_GDP_ROWS_PER_GROUP = 16
+# Metal: an M2 Max GPU core holds three of these groups; more run a second full wave.
+_GDP_WY_GROUPS_PER_CORE = 3
+
+
+def _gdp_wy_source(h_steps: int, return_all_states: bool) -> str:
+    steps = range(h_steps)
+    pairs = [(a, b) for a in steps for b in steps if a < b]
+    sc_g = {pair: 2 * h_steps + 1 + i for i, pair in enumerate(pairs)}
+    sc_gt = 2 * h_steps + 1 + len(pairs)
+    sc_beta = sc_gt + 1
+    sc_mask = sc_beta + h_steps
+    n_sc = sc_mask + 1
+    prework_decl = " ".join(
+        [f"float n{m} = 0.0f, kq{m} = 0.0f;" for m in steps]
+        + ["float nq = 0.0f;"]
+        + [f"float g{a}{b} = 0.0f;" for a, b in pairs]
+    )
+    prework_body = "".join(
+        [f"const float a{m} = float(k_s[r][{m}][c]);\n" for m in steps]
+        + ["const float aq = float(q_s[r][c]);\n", "nq = fma(aq, aq, nq);\n"]
+        + [
+            f"n{m} = fma(a{m}, a{m}, n{m}); kq{m} = fma(a{m}, aq, kq{m});\n"
+            for m in steps
+        ]
+        + [f"g{a}{b} = fma(a{a}, a{b}, g{a}{b});\n" for a, b in pairs]
+    )
+    prework_sum = "".join(
+        [f"n{m} = simd_sum(n{m}); kq{m} = simd_sum(kq{m});\n" for m in steps]
+        + ["nq = simd_sum(nq);\n"]
+        + [f"g{a}{b} = simd_sum(g{a}{b});\n" for a, b in pairs]
+    )
+    prework_store = "".join(
+        [
+            f"const float i{m} = rsqrt(n{m} + 1e-6f); sc_s[r][{m}] = i{m};\n"
+            for m in steps
+        ]
+        + [f"const float iq = rsqrt(nq + 1e-6f) * q_scale; sc_s[r][{h_steps}] = iq;\n"]
+        + [f"sc_s[r][{h_steps + 1 + m}] = kq{m} * i{m} * iq;\n" for m in steps]
+        + [f"sc_s[r][{sc_g[(a, b)]}] = g{a}{b} * i{a} * i{b};\n" for a, b in pairs]
+        + [f"sc_s[r][{sc_gt}] = g[bth];\n"]
+        + [f"sc_s[r][{sc_beta + m}] = beta[bth * {h_steps} + {m}];\n" for m in steps]
+        + [f"sc_s[r][{sc_mask}] = MASK_VALUE;\n"]
+    )
+
+    def tg_vec(src: str) -> str:
+        return f"float4(*(const threadgroup vec<T_IO, 4>*)(&{src}[4 * (seg + 8 * i)]))"
+
+    dots = (
+        "".join(f"float4 a{m} = 0.0f;\n" for m in steps)
+        + "float4 aq = 0.0f;\nfor (int i = 0; i < 4; ++i) {\n"
+        + "".join(
+            f"a{m} = fma(st[i], {tg_vec(f'k_s[r][{m}]')}, a{m});\n" for m in steps
+        )
+        + f"aq = fma(st[i], {tg_vec('q_s[r]')}, aq);\n}}\n"
+        + "".join(
+            f"float d{m} = (a{m}.x + a{m}.y) + (a{m}.z + a{m}.w);\n" for m in steps
+        )
+        + "float dq = (aq.x + aq.y) + (aq.z + aq.w);\n"
+    )
+    reduce = "".join(
+        "".join(f"d{m} += simd_shuffle_xor(d{m}, {lvl}); " for m in steps)
+        + f"dq += simd_shuffle_xor(dq, {lvl});\n"
+        for lvl in (4, 2, 1)
+    )
+    solve = "".join(
+        f"const float u{m} = sc_s[r][{sc_beta + m}] * (v_s[r][{m}][rg] - gt * d{m} * sc_s[r][{m}]"
+        + "".join(f" - sc_s[r][{sc_g[(a, m)]}] * u{a}" for a in range(m))
+        + ");\n"
+        for m in steps
+    )
+    out = (
+        f"const float yv = gt * dq * sc_s[r][{h_steps}]"
+        + "".join(f" + sc_s[r][{h_steps + 1 + m}] * u{m}" for m in steps)
+        + ";\n"
+        + "".join(f"const float c{m} = u{m} * sc_s[r][{m}];\n" for m in steps)
+    )
+    update = "st[i] * gt"
+    for m in steps:
+        update = f"fma(float4(c{m}), {tg_vec(f'k_s[r][{m}]')}, {update})"
+    step_store = (
+        """
+            {
+                device float4* s_step = (device float4*)(state_out
+                    + ((((size_t)b * T + t0 + r) * HV + hv) * DV + dv0 + rg) * DK);
+                for (int i = 0; i < 4; ++i) s_step[seg + 8 * i] = st[i];
+            }"""
+        if return_all_states
+        else ""
+    )
+    final_store = (
+        ""
+        if return_all_states
+        else """
+    {
+        device float4* s_out = (device float4*)(
+            state_out + (((size_t)b * HV + hv) * DV + dv0 + rg) * DK);
+        for (int i = 0; i < 4; ++i) s_out[seg + 8 * i] = st[i];
+    }"""
+    )
+    return f"""
+    constexpr int NT = DB * 8;
+    constexpr int HS = {h_steps};
+    const int tid = thread_position_in_threadgroup.x;
+    const int hv = threadgroup_position_in_grid.y;
+    const int b = threadgroup_position_in_grid.z;
+    const int dv0 = threadgroup_position_in_grid.x * DB;
+    const int rg = tid / 8;
+    const int seg = tid % 8;
+    const int sg = tid / 32;
+    const int lane = tid % 32;
+    const int T = q_shape[1];
+    const int HV = q_shape[2];
+
+    threadgroup T_IO k_s[TB][HS][DK];
+    threadgroup T_IO q_s[TB][DK];
+    threadgroup float v_s[TB][HS][DB];
+    threadgroup float sc_s[TB][{n_sc}];
+    threadgroup T_IO y_s[TB][DB];
+
+    const size_t qrow = q_strides[1];
+    const size_t krow = k_strides[1];
+    const size_t vrow = v_strides[1];
+    const size_t ksub = k_strides[3];
+    const size_t vsub = v_strides[3];
+    const size_t yrow = (size_t)HV * DV;
+    const device T_IO* q_base = q + b * q_strides[0] + hv * q_strides[2];
+    const device T_IO* k_base = k + b * k_strides[0] + hv * k_strides[2];
+    const device T_IO* v_base = v + b * v_strides[0] + hv * v_strides[2] + dv0;
+    device T_IO* y_base = y + ((size_t)b * T * HV + hv) * DV + dv0;
+
+    float4 st[4];
+    {{
+        const device float4* s_in = (const device float4*)(
+            state_in + (((size_t)b * HV + hv) * DV + dv0 + rg) * DK);
+        for (int i = 0; i < 4; ++i) st[i] = s_in[seg + 8 * i];
+    }}
+    const float q_scale = rsqrt(float(DK));
+
+    for (int t0 = 0; t0 < T; t0 += TB) {{
+        const int tt = min(TB, T - t0);
+        for (int p = tid; p < tt * (HS + 1) * (DK / 4); p += NT) {{
+            const int r = p / ((HS + 1) * (DK / 4));
+            const int which = (p % ((HS + 1) * (DK / 4))) / (DK / 4);
+            const int c4 = p % (DK / 4);
+            const size_t tok = (size_t)(t0 + r);
+            if (which < HS) {{
+                *(threadgroup vec<T_IO, 4>*)(&k_s[r][which][4 * c4]) =
+                    *(const device vec<T_IO, 4>*)(k_base + tok * krow + which * ksub + 4 * c4);
+            }} else {{
+                *(threadgroup vec<T_IO, 4>*)(&q_s[r][4 * c4]) =
+                    *(const device vec<T_IO, 4>*)(q_base + tok * qrow + 4 * c4);
+            }}
+        }}
+        for (int p = tid; p < tt * HS * DB; p += NT) {{
+            const int r = p / (HS * DB);
+            const int m = (p % (HS * DB)) / DB;
+            v_s[r][m][p % DB] = float(v_base[(size_t)(t0 + r) * vrow + m * vsub + p % DB]);
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int r = sg; r < tt; r += NT / 32) {{
+            {prework_decl}
+            for (int c = lane; c < DK; c += 32) {{
+{prework_body}
+            }}
+{prework_sum}
+            if (lane == 0) {{
+                const size_t bth = ((size_t)b * T + t0 + r) * HV + hv;
+{prework_store}
+            }}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int r = 0; r < tt; ++r) {{
+            if (sc_s[r][{sc_mask}] != 0.0f) {{
+{dots}
+{reduce}
+                const float gt = sc_s[r][{sc_gt}];
+{solve}
+{out}
+                for (int i = 0; i < 4; ++i) st[i] = {update};
+                if (seg == 0) y_s[r][rg] = T_IO(yv);
+            }} else if (seg == 0) {{
+                y_s[r][rg] = T_IO(0.0f);
+            }}{step_store}
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int p = tid; p < tt * DB; p += NT) {{
+            y_base[(size_t)(t0 + p / DB) * yrow + p % DB] = y_s[p / DB][p % DB];
+        }}
+    }}
+{final_store}
+"""
+
+
+def _use_wy(batch: int, seq_len: int, n_heads: int, head_k: int, head_v: int) -> bool:
+    if seq_len < 2 or head_k != 128 or head_v % _GDP_ROWS_PER_GROUP:
+        return False
+    groups = batch * n_heads * (head_v // _GDP_ROWS_PER_GROUP)
+    return groups <= _GDP_WY_GROUPS_PER_CORE * gpu_cores()
+
+
+@cache
+def _gdp_wy_kernel(has_mask: bool, h_steps: int, return_all_states: bool):
+    mask_value = "(mask[(size_t)b * T + t0 + r] ? 1.0f : 0.0f)" if has_mask else "1.0f"
+    return mx.fast.metal_kernel(
+        name=f"ml5_gdp_wy_m{int(has_mask)}_h{h_steps}_a{int(return_all_states)}",
+        input_names=["q", "k", "v", "g", "beta", "state_in"]
+        + (["mask"] if has_mask else []),
+        output_names=["y", "state_out"],
+        source=_gdp_wy_source(h_steps, return_all_states).replace(
+            "MASK_VALUE", mask_value
+        ),
+        ensure_row_contiguous=False,
+    )
+
+
+def _gdp_wy(q, k, v, g, beta, state_in, mask, return_all_states):
+    batch, seq_len, n_heads, head_k = q.shape
+    head_v = v.shape[-1]
+    inputs = [
+        q,
+        k,
+        v,
+        mx.contiguous(g.astype(mx.float32)),
+        mx.contiguous(beta.astype(mx.float32)),
+        mx.contiguous(state_in),
+    ]
+    if mask is not None:
+        inputs.append(mx.contiguous(mask.astype(mx.bool_)))
+    y, state_out = _gdp_wy_kernel(mask is not None, k.shape[3], return_all_states)(
+        inputs=inputs,
+        template=[
+            ("T_IO", q.dtype),
+            ("DK", head_k),
+            ("DV", head_v),
+            ("TB", _GDP_TOKEN_BLOCK),
+            ("DB", _GDP_ROWS_PER_GROUP),
+        ],
+        grid=(8 * head_v, n_heads, batch),
+        threadgroup=(8 * _GDP_ROWS_PER_GROUP, 1, 1),
+        output_shapes=[
+            (batch, seq_len, n_heads, head_v),
+            (
+                (batch, seq_len, n_heads, head_v, head_k)
+                if return_all_states
+                else (batch, n_heads, head_v, head_k)
+            ),
+        ],
+        output_dtypes=[q.dtype, mx.float32],
+    )
+    return y, state_out
+
+
 def gdp_recurrence_ref(
     q: mx.array,
     k: mx.array,
@@ -263,7 +519,13 @@ def gdp_recurrence(
     mask: mx.array | None = None,
     return_all_states: bool = False,
 ) -> tuple[mx.array, mx.array]:
-    """Run Gated DeltaProduct recurrence using 8-lane-per-row register-resident Metal kernel."""
+    """Run the Gated DeltaProduct recurrence on the GPU.
+
+    For two or more tokens whose threadgroups fit in one resident wave, a
+    token-step kernel solves each token's Householder substeps together (one
+    cross-lane reduction per token); otherwise the 8-lane-per-row
+    register-resident kernel runs.
+    """
     batch, seq_len, n_heads, head_k = q.shape
     h_steps = k.shape[3]
     head_v = v.shape[-1]
@@ -277,6 +539,8 @@ def gdp_recurrence(
         state_in = mx.zeros((batch, n_heads, head_v, head_k), dtype=mx.float32)
     else:
         state_in = state.astype(mx.float32)
+    if _use_wy(batch, seq_len, n_heads, head_k, head_v):
+        return _gdp_wy(q, k, v, g, beta, state_in, mask, return_all_states)
 
     k_chunks = head_k // 32
     k_per_lane = head_k // 8
@@ -315,6 +579,22 @@ def gdp_recurrence(
         output_dtypes=[io_dtype, mx.float32],
     )
     return y, state_out
+
+
+@partial(mx.compile, shapeless=True)
+def _gdp_gates(
+    decay: mx.array,
+    beta_logits: mx.array,
+    a_log: mx.array,
+    dt_bias: mx.array,
+    lower_bound: float | None,
+) -> tuple[mx.array, mx.array]:
+    log_decay = -mx.exp(a_log.astype(mx.float32)) * nn.softplus(
+        decay.astype(mx.float32) + dt_bias.astype(mx.float32)
+    )
+    if lower_bound is not None:
+        log_decay = mx.maximum(log_decay, lower_bound)
+    return mx.exp(log_decay), mx.sigmoid(beta_logits.astype(mx.float32))
 
 
 class RMSNormGated(nn.Module):
@@ -431,13 +711,9 @@ class MistralGDPAttention(nn.Module):
             batch, seq_len, self.num_v_heads, self.num_householder, self.head_v_dim
         )
 
-        log_decay = -mx.exp(self.A_log.astype(mx.float32)) * nn.softplus(
-            decay.astype(mx.float32) + self.dt_bias.astype(mx.float32)
+        g, beta = _gdp_gates(
+            decay, beta_logits, self.A_log, self.dt_bias, self.decay_lower_bound
         )
-        if self.decay_lower_bound is not None:
-            log_decay = mx.maximum(log_decay, self.decay_lower_bound)
-        g = mx.exp(log_decay)
-        beta = mx.sigmoid(beta_logits.astype(mx.float32))
 
         state = cache[1] if cache is not None else None
         capture_snapshot = gdn_sink is not None and 1 < seq_len <= 8
