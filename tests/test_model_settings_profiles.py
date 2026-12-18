@@ -745,6 +745,39 @@ class TestExposedProfilePersistence:
         assert mgr.list_exposed_profile_models() == []
         assert mgr.get_exposed_profile_source_model_id("qwen-base:thinking") is None
 
+    def test_exposed_profile_avoids_reserved_adapter_names(self, mgr):
+        mgr.set_settings(
+            "m", ModelSettings(model_alias="short", lora_adapters={"Tone": "/a"})
+        )
+        with pytest.raises(ValueError, match="LoRA adapter"):
+            mgr.save_profile(
+                "m", "one", "First", None, {}, expose_as_model=True, api_name="tone"
+            )
+        auto = _save_exposed_profile(mgr, model_id="m", name="tone")
+        assert auto["api_name"] == "tone-2"
+        assert mgr.get_exposed_profile_source_model_id("short:tone") is None
+
+        with pytest.raises(ValueError, match="LoRA adapter"):
+            mgr.update_profile("m", "tone", api_name="tone")
+        assert mgr.get_exposed_profile_source_model_id("short:tone-2") == "m"
+
+    def test_enabling_profile_cannot_shadow_an_adapter(self, mgr):
+        mgr.save_profile("m", "one", "Tone", None, {})
+        mgr.set_settings("m", ModelSettings(lora_adapters={"tone": "/a"}))
+        with pytest.raises(ValueError, match="LoRA adapter"):
+            mgr.update_profile("m", "one", expose_as_model=True)
+        assert mgr.list_exposed_profile_models() == []
+
+    def test_preexisting_adapter_collision_keeps_the_exposed_profile(
+        self, mgr, tmp_path
+    ):
+        _save_exposed_profile(mgr, model_id="m", name="tone")
+        mgr.set_settings("m", ModelSettings(lora_adapters={"tone": "/a"}))
+
+        reloaded = ModelSettingsManager(tmp_path)
+        reloaded.update_profile("m", "tone", display_name="Edited")
+        assert reloaded.get_exposed_profile_source_model_id("m:tone") == "m"
+
     def test_exposed_profile_rejects_alias_collision(self, mgr):
         mgr.set_settings("other", ModelSettings(model_alias="qwen-base:thinking"))
 
@@ -753,6 +786,63 @@ class TestExposedProfilePersistence:
 
 
 class TestExposedProfileRequestSettings:
+
+    def test_profile_repairs_a_bad_legacy_default(self, tmp_path):
+        path = tmp_path / "model_settings.json"
+        path.write_text(json.dumps({"models": {"m": {"lora_adapter": 42}}}))
+        manager = ModelSettingsManager(tmp_path)
+        _save_exposed_profile(manager, "m", "alt", {"lora_adapter": "/fixed"})
+        assert manager.apply_profile("m", "alt").lora_adapter == "/fixed"
+        assert manager.lora_settings_error("m") is None
+        restored = ModelSettingsManager(tmp_path)
+        assert restored.lora_settings_error("m") is None
+        assert restored.get_settings("m").lora_adapters == {"default": "/fixed"}
+
+    def test_profile_cannot_replace_an_invalid_named_registry(self, tmp_path):
+        path = tmp_path / "model_settings.json"
+        invalid = {"tone": None, "keep": "/keep"}
+        path.write_text(json.dumps({"models": {"m": {"lora_adapters": invalid}}}))
+        manager = ModelSettingsManager(tmp_path)
+        _save_exposed_profile(manager, "m", "alt", {"lora_adapter": "/default"})
+        with pytest.raises(ValueError, match="LoRA"):
+            manager.apply_profile("m", "alt")
+        assert manager.get_settings("m").lora_adapters is None
+        _save_exposed_profile(manager, "m", "sample", {"temperature": 0.9})
+        manager.apply_profile("m", "sample")
+        assert manager.lora_settings_error("m")
+        assert json.loads(path.read_text())["models"]["m"]["lora_adapters"] == invalid
+        repaired = ModelSettings(lora_adapters={"tone": "/tone", "keep": "/keep"})
+        with pytest.raises(ValueError, match="LoRA"):
+            manager.set_settings("m", repaired)
+        manager.set_settings("m", repaired, replace_lora=True)
+        assert manager.lora_settings_error("m") is None
+        assert ModelSettingsManager(tmp_path).get_settings("m") == repaired
+
+    def test_legacy_profile_overrides_only_the_lora_default(self, mgr, tmp_path):
+        original = {"default": "/a", "tone": "/tone"}
+        mgr.set_settings("m", ModelSettings(lora_adapters=original))
+        _save_exposed_profile(mgr, "m", "alt", {"lora_adapter": "/b"})
+
+        _, runtime = mgr.get_exposed_profile_runtime_settings_for_request("m:alt")
+        assert runtime.lora_adapters == {"default": "/b", "tone": "/tone"}
+        assert runtime.lora_adapter == "/b"
+        assert mgr.get_settings("m").lora_adapters == original
+
+        applied = mgr.apply_profile("m", "alt")
+        assert applied.lora_adapters == runtime.lora_adapters
+        assert ModelSettingsManager(tmp_path).get_settings("m").lora_adapter == "/b"
+
+    def test_lora_conflicts_resolved_for_runtime_and_applied_profiles(self, mgr):
+        mgr.set_settings("m", ModelSettings(dflash_enabled=True))
+        _save_exposed_profile(mgr, "m", "alt", {"lora_adapter": "/b"})
+
+        _, runtime = mgr.get_exposed_profile_runtime_settings_for_request("m:alt")
+        assert mgr.get_settings("m").dflash_enabled
+        applied = mgr.apply_profile("m", "alt")
+        for settings in (runtime, applied):
+            assert settings.lora_adapters == {"default": "/b"}
+            assert not settings.dflash_enabled
+
     def test_request_settings_overlay_base_without_mutating_it(self, mgr):
         mgr.set_settings("qwen-base", ModelSettings(temperature=0.2, top_p=0.8))
         _save_exposed_profile(mgr)

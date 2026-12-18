@@ -27,6 +27,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
 from mlx_lm.models.cache import BatchKVCache, CacheList, KVCache
 from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, SPMStreamingDetokenizer
@@ -38,6 +39,7 @@ from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
 from omlx.cache.paged_cache import PagedCacheManager
 from omlx.cache.stats import PrefixCacheStats
 from omlx.exceptions import InvalidRequestError
+from omlx.lora_adapters import LoRALinear, MultiLoRALinear
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.deepseek_v41 import output_parser as dsv41_output_parser
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
@@ -944,6 +946,36 @@ class TestSchedulerAddRequest:
         )
         scheduler._current_usage_bytes.assert_not_called()
 
+    @pytest.mark.parametrize("bypass", [False, True])
+    def test_named_adapter_prefix_priming_respects_cache_bypass(
+        self, mock_model, mock_tokenizer, bypass
+    ):
+        scheduler = self._scheduler_with_mock_block_cache(mock_model, mock_tokenizer)
+        tokens = [1, 2, 3, 4]
+        cache = scheduler.block_aware_cache
+        cache.fetch_cache.return_value = (None, tokens)
+        request = Request(
+            "named",
+            tokens,
+            SamplingParams(),
+            adapter="tone",
+            bypass_prefix_cache=bypass,
+        )
+        scheduler.add_request(request)
+        with patch(
+            "omlx.patches.mlx_lm_mtp.prompt_priming.prepare_prefix_context"
+        ) as prime:
+            scheduler._prepare_prefix_cache_for_request(request)
+
+        options = prime.call_args.kwargs
+        assert options["prefix_cache"] is (None if bypass else cache)
+        assert options["extra_keys"] == ("lora", "tone")
+        if bypass:
+            cache.fetch_cache.assert_not_called()
+            assert request.skip_cache_store
+        else:
+            assert cache.fetch_cache.call_args.kwargs["extra_keys"] == ("lora", "tone")
+
     def test_admission_defers_for_relevant_inflight_store(
         self, mock_model, mock_tokenizer
     ):
@@ -1509,6 +1541,47 @@ class TestSchedulerAddRequest:
             call.args[0]
             for call in scheduler.block_aware_cache.fetch_cache.call_args_list
         ] == ["other"]
+
+    @pytest.mark.parametrize(
+        "adapter, shared_tokens",
+        [("tone", 8192), ("style", 0), (None, 0)],
+        ids=["same-adapter", "different-adapter", "base"],
+    )
+    def test_adapter_prefix_before_different_images(
+        self, mock_model, mock_tokenizer, adapter, shared_tokens
+    ):
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler.block_aware_cache = MagicMock()
+        prompt = list(range(9001))
+        producer = Request(
+            "producer",
+            prompt,
+            SamplingParams(),
+            adapter="tone",
+            vlm_image_hash="image-a",
+            vlm_cache_key_start=8192,
+        )
+        waiter = Request(
+            "waiter",
+            prompt,
+            SamplingParams(),
+            adapter=adapter,
+            vlm_image_hash="image-b",
+            vlm_cache_key_start=8192,
+        )
+        scheduler.add_request(producer)
+        scheduler.add_request(waiter)
+
+        assert scheduler._live_prefix_len(waiter, producer) == shared_tokens
+
+        scheduler._store_cache_executor = MagicMock()
+        future = scheduler._submit_abort_store(producer, (prompt, [], None, None))
+        future.done.return_value = False
+        deferred = scheduler._should_defer_for_cache_freshness(waiter)
+        assert deferred is (shared_tokens > 0)
+        if shared_tokens:
+            wait = scheduler._cache_freshness_waits[waiter.request_id]
+            assert wait.common_prefix == shared_tokens
 
     @pytest.mark.parametrize(
         "stored_keys, request_keys, defers",
@@ -9739,3 +9812,363 @@ def test_finished_quantized_row_copy_can_still_be_stored(mock_model, mock_tokeni
     scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
     extracted, _ = scheduler._extract_cache_states(detached)
     assert len(extracted) == 1
+
+
+class _AdapterMarkerModel(nn.Module):
+
+    def __init__(self, gain=1, *, static=False):
+        super().__init__()
+        one = mx.ones((1, 1))
+        if static:
+            self.projection = LoRALinear(nn.Identity(), one, gain * one)
+            object.__setattr__(self.projection, "_omlx_lora_signature", str(gain))
+        else:
+            self.projection = MultiLoRALinear(
+                nn.Identity(), {"tone": (one, gain * one), "style": (one, 3 * one)}
+            )
+            object.__setattr__(
+                self.projection,
+                "_omlx_lora_adapters",
+                {"tone": str(gain), "style": "3"},
+            )
+
+    def make_cache(self):
+        return [KVCache()]
+
+    def __call__(self, inputs, cache, **kwargs):
+        rows, length = inputs.shape
+        marker = self.projection(mx.ones((rows, length, 1)))
+        kv = mx.broadcast_to(marker[:, None, :, :], (rows, 1, length, 4))
+        keys, _ = cache[0].update_and_fetch(kv, kv)
+        markers = keys[:, 0, :, 0]
+        current = markers[:, -1:]
+        matches = markers == current
+        if isinstance(cache[0], BatchKVCache):
+            padding = mx.arange(markers.shape[1]) < cache[0].left_padding[:, None]
+            matches = matches | padding
+        token = mx.where(mx.all(matches, axis=1, keepdims=True), current + 10, 13)
+        logits = mx.where(mx.arange(64) == token[:, :, None], 100.0, -100.0)
+        return mx.broadcast_to(logits, (rows, length, 64))
+
+
+def test_adapter_marker_ignores_padding_but_detects_mixed_history():
+    model = _AdapterMarkerModel()
+    cache = BatchKVCache([1, 1])
+    history = mx.array([[0, 1], [0, 2]], dtype=mx.float32)
+    keys = mx.broadcast_to(history[:, None, :, None], (2, 1, 2, 4))
+    cache.update_and_fetch(keys, keys)
+
+    logits = model(mx.ones((2, 1), dtype=mx.int32), cache=[cache])
+    assert mx.argmax(logits[:, -1, :], axis=-1).tolist() == [11, 13]
+
+
+class TestSchedulerAdapterGrouping:
+    def test_waiting_queue_never_mixes_adapters(self, mock_tokenizer):
+        scheduler = Scheduler(_AdapterMarkerModel(), mock_tokenizer)
+        try:
+            for rid, adapter in [
+                ("a", "tone"),
+                ("b", "tone"),
+                ("c", None),
+                ("d", "tone"),
+            ]:
+                self._enqueue(scheduler, rid, adapter)
+            scheduled, _ = scheduler._schedule_waiting()
+            assert [r.request_id for r in scheduled] == ["a", "b"]
+            assert [r.adapter for r in scheduled] == ["tone", "tone"]
+            assert [r.request_id for r in scheduler.waiting] == ["c", "d"]
+            assert scheduler.model.projection.active == "tone"
+        finally:
+            scheduler.shutdown()
+
+    def test_running_requests_pin_the_active_adapter(self, mock_model, mock_tokenizer):
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler.running["base"] = Request("base", [1], SamplingParams())
+        self._enqueue(scheduler, "adapted", "tone")
+        scheduled, _ = scheduler._schedule_waiting()
+        assert scheduled == []
+        assert [r.request_id for r in scheduler.waiting] == ["adapted"]
+
+    @staticmethod
+    def _enqueue(scheduler: Scheduler, request_id: str, adapter: str | None) -> Request:
+        request = Request(
+            request_id=request_id,
+            prompt=[4] * 19,
+            adapter=adapter,
+            sampling_params=SamplingParams(max_tokens=2, temperature=0),
+        )
+        scheduler.add_request(request)
+        return request
+
+    @staticmethod
+    def _drain(scheduler: Scheduler) -> None:
+        for _ in range(32):
+            result = scheduler.step()
+            assert not any(output.error for output in result.outputs)
+            for future in list(scheduler._inflight_store_futures.values()):
+                future.result(timeout=5)
+            if not scheduler.has_requests():
+                return
+        pytest.fail("scheduler did not drain")
+
+    @pytest.mark.parametrize("chunked", [False, True])
+    def test_prefill_uses_requested_adapter(self, mock_tokenizer, chunked):
+        config = SchedulerConfig(chunked_prefill=chunked, prefill_step_size=4)
+        scheduler = Scheduler(_AdapterMarkerModel(), mock_tokenizer, config)
+        try:
+            adapted = self._enqueue(scheduler, "adapted", "tone")
+            base = self._enqueue(scheduler, "base", None)
+            self._drain(scheduler)
+            assert adapted.output_token_ids == [12, 12]
+            assert base.output_token_ids == [11, 11]
+        finally:
+            scheduler.shutdown()
+
+    def test_deferred_prefix_keeps_its_place_across_adapters(
+        self, mock_tokenizer, tmp_path
+    ):
+        config = SchedulerConfig(
+            model_name="marker",
+            chunked_prefill=True,
+            prefill_step_size=256,
+            paged_ssd_cache_dir=str(tmp_path),
+            paged_cache_block_size=256,
+            hot_cache_only=True,
+            hot_cache_max_size=8 << 20,
+        )
+        scheduler = Scheduler(_AdapterMarkerModel(), mock_tokenizer, config)
+        try:
+            scheduler.refresh_ssd_layer_signature()
+            shared = [4] * 1024
+            producer = Request(
+                "producer", shared + [5], SamplingParams(max_tokens=12), adapter="tone"
+            )
+            scheduler.add_request(producer)
+            scheduler.step()
+
+            waiter = Request(
+                "waiter", shared + [6], SamplingParams(max_tokens=2), adapter="tone"
+            )
+            scheduler.add_request(waiter)
+            other = self._enqueue(scheduler, "other", "style")
+            later = self._enqueue(scheduler, "later", "tone")
+            scheduler.step()
+            assert list(scheduler.waiting) == [waiter, other, later]
+
+            self._drain(scheduler)
+            assert producer.prefix_published_tokens == waiter.cached_tokens == 1024
+            assert waiter.output_token_ids == later.output_token_ids == [12, 12]
+            assert other.output_token_ids == [14, 14]
+        finally:
+            scheduler.shutdown()
+
+    @pytest.mark.parametrize("hot", [False, True], ids=["ssd", "hot"])
+    def test_deferred_adapter_cannot_restore_base_prefix(
+        self, mock_tokenizer, tmp_path, hot
+    ):
+        config = SchedulerConfig(
+            model_name="marker",
+            paged_ssd_cache_dir=str(tmp_path),
+            paged_cache_block_size=8,
+            hot_cache_only=hot,
+            hot_cache_max_size=(4 << 20) if hot else 0,
+            paged_ssd_cache_max_size=16 << 20,
+        )
+        scheduler = Scheduler(_AdapterMarkerModel(), mock_tokenizer, config)
+        try:
+            scheduler.refresh_ssd_layer_signature()
+            self._enqueue(scheduler, "prime", None)
+            self._drain(scheduler)
+            assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(5)
+
+            base = self._enqueue(scheduler, "base", None)
+            adapted = self._enqueue(scheduler, "adapted", "tone")
+            assert scheduler.step().scheduled_request_ids == ["base"]
+            self._drain(scheduler)
+            assert base.cached_tokens == 16
+            assert adapted.cached_tokens == 0
+            assert adapted.output_token_ids == [12, 12]
+
+            assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(5)
+            base_again = self._enqueue(scheduler, "base-again", None)
+            adapted_again = self._enqueue(scheduler, "adapted-again", "tone")
+            self._drain(scheduler)
+            assert base_again.cached_tokens == adapted_again.cached_tokens == 16
+            assert base_again.output_token_ids == [11, 11]
+            assert adapted_again.output_token_ids == [12, 12]
+        finally:
+            scheduler.shutdown()
+
+    @pytest.mark.parametrize(
+        "adapter, failure, gain, hits",
+        [
+            ("tone", "layout", 3, 0),
+            ("default", "layout", 3, 0),
+            ("tone", "registration", 3, 0),
+            ("tone", "numerics", 1, 0),
+            ("tone", "layout", 1, 16),
+        ],
+    )
+    def test_ssd_restart_with_unknown_signature(
+        self, mock_tokenizer, tmp_path, monkeypatch, adapter, failure, gain, hits
+    ):
+        config = SchedulerConfig(
+            model_name="marker",
+            paged_ssd_cache_dir=str(tmp_path),
+            paged_cache_block_size=8,
+            paged_ssd_cache_max_size=16 << 20,
+        )
+
+        def unavailable(*args, **kwargs):
+            raise RuntimeError("signature unavailable")
+
+        def run(weight, restart):
+            model = _AdapterMarkerModel(weight, static=adapter == "default")
+            scheduler = Scheduler(model, mock_tokenizer, config)
+            manager = scheduler.paged_ssd_cache_manager
+            try:
+                if restart:
+                    if failure == "layout":
+                        monkeypatch.setattr(
+                            scheduler, "_infer_live_layer_cache_types", lambda: None
+                        )
+                    elif failure == "registration":
+                        monkeypatch.setattr(
+                            manager, "set_expected_layer_signature", unavailable
+                        )
+                    else:
+                        monkeypatch.setattr(
+                            scheduler_module, "numerics_revision_for_model", unavailable
+                        )
+                scheduler.refresh_ssd_layer_signature()
+                request = self._enqueue(scheduler, "first", adapter)
+                self._drain(scheduler)
+                assert request.cached_tokens == (hits if restart else 0)
+                assert request.output_token_ids == [11 + weight] * 2
+                assert manager.wait_for_pending_writes(5)
+                if restart:
+                    warm = self._enqueue(scheduler, "warm", adapter)
+                    self._drain(scheduler)
+                    assert warm.cached_tokens == 16
+                    assert warm.output_token_ids == request.output_token_ids
+            finally:
+                scheduler.shutdown()
+
+        run(1, restart=False)
+        run(gain, restart=True)
+
+    @pytest.fixture
+    def live_prefix_pair(self, mock_tokenizer, tmp_path):
+        config = SchedulerConfig(
+            model_name="marker",
+            chunked_prefill=False,
+            paged_ssd_cache_dir=str(tmp_path),
+            paged_cache_block_size=8,
+            hot_cache_only=True,
+            hot_cache_max_size=4 << 20,
+        )
+        scheduler = Scheduler(_AdapterMarkerModel(), mock_tokenizer, config)
+        try:
+            scheduler.refresh_ssd_layer_signature()
+            producer = self._enqueue(scheduler, "producer", "tone")
+            scheduler.step()
+            waiter = self._enqueue(scheduler, "waiter", "tone")
+            yield scheduler, producer, waiter
+        finally:
+            scheduler.shutdown()
+
+    def test_live_prefix_isolated_after_cancel(self, live_prefix_pair):
+        scheduler, producer, waiter = live_prefix_pair
+        scheduler._schedule_waiting()
+        assert producer.prefix_published_tokens == waiter.cached_tokens == 16
+        assert producer.request_id in scheduler.running
+
+        scheduler.abort_request("producer")
+        scheduler.abort_request("waiter")
+        self._drain(scheduler)
+        pool = scheduler.paged_cache_manager
+        assert pool.get_block_table("producer#prefix") is None
+        assert pool.get_block_table("waiter") is None
+
+        base = self._enqueue(scheduler, "base", None)
+        other = self._enqueue(scheduler, "other", "style")
+        retry = self._enqueue(scheduler, "retry", "tone")
+        self._drain(scheduler)
+        assert base.cached_tokens == other.cached_tokens == 0
+        assert retry.cached_tokens == 16
+        assert base.output_token_ids == [11, 11]
+        assert other.output_token_ids == [14, 14]
+        assert retry.output_token_ids == [12, 12]
+
+    def test_failed_live_prefix_store_releases_blocks(self, live_prefix_pair):
+        scheduler, producer, waiter = live_prefix_pair
+        cache = scheduler.block_aware_cache
+        pool = scheduler.paged_cache_manager
+        store = cache.store_cache
+        blocks = []
+
+        def fail_after_store(*args, **kwargs):
+            table = store(*args, **kwargs)
+            blocks.extend(pool.allocated_blocks[i] for i in table.block_ids)
+            raise OSError("interrupted prefix store")
+
+        with patch.object(cache, "store_cache", fail_after_store):
+            scheduler._publish_live_prefix(waiter)
+        assert producer.prefix_published_tokens == 0
+        assert [block.ref_count for block in blocks] == [0, 0]
+        assert pool.get_block_table("producer#prefix") is None
+        assert "producer#prefix" not in cache._request_tables
+        self._drain(scheduler)
+        assert waiter.output_token_ids == [12, 12]
+
+    def test_store_completes_after_adapter_switch(self, mock_tokenizer, tmp_path):
+        scheduler = Scheduler(
+            _AdapterMarkerModel(),
+            mock_tokenizer,
+            SchedulerConfig(
+                model_name="marker",
+                paged_ssd_cache_dir=str(tmp_path),
+                paged_cache_block_size=8,
+                paged_ssd_cache_max_size=16 << 20,
+            ),
+        )
+        release = threading.Event()
+        try:
+            scheduler.refresh_ssd_layer_signature()
+            scheduler._store_cache_executor.submit(release.wait)
+            adapted = self._enqueue(scheduler, "adapted", "tone")
+            self._enqueue(scheduler, "plain", None)
+            for _ in range(16):
+                if "plain" in scheduler.step().scheduled_request_ids:
+                    break
+            else:
+                pytest.fail("base request was blocked by the adapter store")
+            assert adapted.output_token_ids == [12, 12]
+            assert not scheduler._inflight_store_futures["adapted"].done()
+            release.set()
+            self._drain(scheduler)
+            assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(5)
+            warm_adapted = self._enqueue(scheduler, "warm-adapted", "tone")
+            warm_base = self._enqueue(scheduler, "warm-plain", None)
+            self._drain(scheduler)
+            assert warm_adapted.cached_tokens == warm_base.cached_tokens == 16
+            assert warm_adapted.output_token_ids == [12, 12]
+            assert warm_base.output_token_ids == [11, 11]
+        finally:
+            release.set()
+            scheduler.shutdown()
+
+    def test_missing_adapter_only_rejects_its_own_request(self, mock_tokenizer):
+        scheduler = Scheduler(_AdapterMarkerModel(), mock_tokenizer)
+        try:
+            self._enqueue(scheduler, "stale", "removed")
+            valid = self._enqueue(scheduler, "valid", "tone")
+            result = scheduler.step()
+            errors = [out for out in result.outputs if out.error]
+            assert [out.request_id for out in errors] == ["stale"]
+            assert errors[0].finished
+            assert errors[0].error == "no adapter named 'removed' in this model"
+            self._drain(scheduler)
+            assert valid.output_token_ids == [12, 12]
+        finally:
+            scheduler.shutdown()

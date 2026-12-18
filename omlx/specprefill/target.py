@@ -34,6 +34,7 @@ class ExactPrefixCache(Protocol):
         tokens: list[int],
         *,
         promote_to_hot_cache: bool,
+        extra_keys: tuple[str, ...] | None = None,
     ) -> list[Any] | None: ...
 
     def store_exact_prefix(
@@ -42,6 +43,8 @@ class ExactPrefixCache(Protocol):
         tokens: list[int],
         cache_data: list[dict[str, Any]],
         model_cache_config: Any = ...,
+        *,
+        extra_keys: tuple[str, ...] | None = None,
     ) -> Any: ...
 
 
@@ -125,6 +128,7 @@ def run_specprefill_target_prefill(
                     f"{request.request_id}:specprefill-static-restore",
                     full_static_prefix_tokens,
                     promote_to_hot_cache=promote_static_prefix_to_hot_cache,
+                    extra_keys=request.adapter_cache_keys,
                 )
                 if restored_cache is not None:
                     restore_cache = getattr(target_model, "restore_cache", None)
@@ -193,6 +197,7 @@ def run_specprefill_target_prefill(
                             list(static_prefix_tokens),
                             extracted_states,
                             model_cache_config=model_cache_config,
+                            extra_keys=request.adapter_cache_keys,
                         )
                 except Exception as error:
                     log.debug(

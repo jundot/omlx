@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import omlx.admin.accuracy_benchmark as accuracy_benchmark
+import omlx.admin.accuracy_upload as accuracy_upload
 from omlx.admin.accuracy_benchmark import (
     VALID_BENCHMARKS,
     AccuracyBenchmarkRequest,
@@ -25,7 +26,7 @@ from omlx.admin.accuracy_benchmark import (
     run_accuracy_benchmark,
     start_next_from_queue,
 )
-from omlx.model_settings import ModelSettings
+from omlx.model_settings import ModelSettings, ModelSettingsManager
 
 
 @pytest.fixture(autouse=True)
@@ -315,7 +316,7 @@ class TestRunAccuracyBenchmark:
 
         assert run.status == "completed"
         mock_pool.get_engine.assert_awaited_once_with(
-            "target", force_lm=True, _lease=True
+            "target", force_lm=True, _lease=True, runtime_settings=None
         )
         assert order == [
             ("unload", "other"),
@@ -787,7 +788,9 @@ class _StubEnginePool:
         if model_id in self.loaded:
             self.loaded.remove(model_id)
 
-    async def get_engine(self, model_id, force_lm=False, _lease=False):
+    async def get_engine(
+        self, model_id, force_lm=False, _lease=False, runtime_settings=None
+    ):
         if model_id not in self.loaded:
             self.loaded.append(model_id)
         return SimpleNamespace(model_id=model_id)
@@ -1042,6 +1045,67 @@ class TestCommunityUpload:
         evaluator.load_dataset = AsyncMock(return_value=[{"id": "1"}])
         evaluator.run = AsyncMock(return_value=result)
         return MagicMock(return_value=evaluator)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("adapted", [True, False], ids=["remove", "add"])
+    async def test_settings_save_during_load_preserves_upload_eligibility(
+        self, tmp_path, adapted
+    ):
+        request = AccuracyBenchmarkRequest(
+            model_id="test-model",
+            benchmarks={"mmlu": 100},
+            sampling_profile="model_settings",
+        )
+        run = create_run(request)
+        pool = self._mock_pool()
+        pool._settings_manager = manager = ModelSettingsManager(tmp_path)
+        adapters = {"tone": "/private/adapter"}
+        manager.set_settings(
+            request.model_id,
+            ModelSettings(temperature=0.2, lora_adapters=adapters if adapted else None),
+        )
+
+        async def load(model_id, *, runtime_settings=None, **kwargs):
+            loaded = runtime_settings or manager.get_settings(model_id)
+            manager.set_settings(
+                model_id,
+                ModelSettings(
+                    temperature=0.8, lora_adapters=None if adapted else adapters
+                ),
+            )
+            return loaded
+
+        pool.get_engine.side_effect = load
+        bench = self._mock_bench_cls("mmlu")
+        bench.return_value.run.return_value.total_questions = 100
+        with (
+            patch.dict("omlx.eval.BENCHMARKS", {"mmlu": bench}, clear=True),
+            patch.object(
+                accuracy_benchmark,
+                "build_upload_context",
+                accuracy_upload.build_upload_context,
+            ),
+            patch.object(accuracy_upload, "get_chip_name", return_value="Apple M4"),
+            patch.object(accuracy_upload, "get_total_memory_gb", return_value=16),
+            patch.object(accuracy_upload, "get_gpu_core_count", return_value=10),
+            patch.object(accuracy_upload, "get_io_platform_uuid", return_value=None),
+            patch.object(accuracy_upload, "_detect_quantization", return_value="4bit"),
+            patch.object(
+                accuracy_upload, "_do_upload", return_value={"id": "ok"}
+            ) as send,
+        ):
+            await run_accuracy_benchmark(run, pool)
+
+        assert run.status == "completed"
+        if adapted:
+            send.assert_not_awaited()
+            assert run.results[0]["upload"] == {"skipped": "lora_adapter"}
+        else:
+            assert run.results[0]["upload"] == {"id": "ok"}
+            assert send.await_args.args[0]["model_settings"]["temperature"] == 0.2
+        evaluation = bench.return_value.run.await_args
+        assert evaluation.args[0].lora_adapters == (adapters if adapted else None)
+        assert evaluation.kwargs["sampling_kwargs"]["temperature"] == 0.2
 
     @pytest.mark.asyncio
     async def test_local_run_uploads_per_suite(self):

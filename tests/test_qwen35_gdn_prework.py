@@ -21,7 +21,7 @@ from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantFor
 from mlx_vlm.speculative.cache_state import start_speculative_cache
 from mlx_vlm.speculative.ops import linear as linear_ops
 
-from omlx.lora_adapters import LoRALinear
+from omlx.lora_adapters import LoRALinear, MultiLoRALinear, set_adapter
 from omlx.patches import live_rows, qwen35_verify_qmm
 from omlx.patches import qwen35_gdn_prework as prework_mod
 from omlx.patches.row_exact_qmv import OneRowQmv
@@ -1982,6 +1982,21 @@ def test_qwen4_verify_step_in_a_live_window_stops_after_the_live_rows(live):
     assert _same(final, want_final)
     if live > 1:
         assert _same(history[:, : live - 1], want_history)
+
+
+def test_qwen4_cached_output_tracks_named_adapter_switches():
+    base = nn.Linear(2, 1, bias=False)
+    base.weight = mx.array([[1.0, 1.0]])
+    a = mx.array([[1.0, 0.0]])
+    out = MultiLoRALinear(
+        base,
+        {"one": (a, mx.array([[2.0]])), "two": (a, mx.array([[-1.0]])), "other": None},
+    )
+    x = mx.array([[3.0, 4.0]])
+    project = prework_mod._with_adapter(base, out)
+    for name, expected in [(None, 7), ("one", 13), ("two", 4), ("other", 7), (None, 7)]:
+        set_adapter(out, name)
+        assert project(x).item() == expected
 
 
 def _lora_out_proj(module, seed, rank=1):

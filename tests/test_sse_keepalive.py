@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import anyio
 import pytest
 from fastapi import HTTPException
+from starlette.requests import ClientDisconnect
 
 from omlx import server
 from omlx.api.responses_models import ResponsesRequest
@@ -709,7 +710,7 @@ def responses_route(monkeypatch):
 
     monkeypatch.setattr(server, "_with_sse_keepalive", fast_keepalive)
 
-    async def create(mode="chunk", **kwargs):
+    async def create(mode="chunk", *, return_response=False, **kwargs):
         settings = GlobalSettings()
         settings.server.sse_keepalive_mode = mode
         monkeypatch.setattr(
@@ -723,7 +724,7 @@ def responses_route(monkeypatch):
         )
         requests.append(http_request)
         response = await server.create_response(request, http_request)
-        return response.body_iterator
+        return response if return_response else response.body_iterator
 
     return SimpleNamespace(
         create=create,
@@ -795,6 +796,31 @@ async def test_responses_preserve_comment_and_off_modes(responses_route, mode):
     assert events[0]["type"] == "response.created"
     assert events[-1]["type"] == "response.completed"
     assert [e["sequence_number"] for e in events] == list(range(1, len(events) + 1))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_at", ["headers", "body"])
+async def test_failed_asgi_send_closes_response_before_release(
+    responses_route, fail_at
+):
+    route = responses_route
+    route.finish.clear()
+    route.ready.set()
+    response = await route.create("off", return_response=True)
+    closed_at_release = []
+    route.release.side_effect = lambda: closed_at_release.append(route.closed.is_set())
+
+    async def send(message):
+        body = message.get("body", b"")
+        if fail_at == "headers" or b"response.output_text.delta" in body:
+            raise BrokenPipeError
+
+    scope = {"type": "http", "asgi": {"spec_version": "2.4"}}
+    with pytest.raises(ClientDisconnect):
+        await response(scope, AsyncMock(), send)
+
+    assert route.started.is_set() == (fail_at == "body")
+    assert closed_at_release == [fail_at == "body"]
 
 
 @pytest.mark.asyncio

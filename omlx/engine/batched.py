@@ -17,7 +17,7 @@ from typing import Any
 from ..adapter.output_parser import repair_tool_parser
 from ..api.tool_calling import convert_tools_for_template
 from ..api.utils import clean_special_tokens, detect_and_strip_partial
-from ..lora_adapters import apply_adapter
+from ..lora_adapters import apply_adapter_set
 from ..model_settings import (
     a8_prefill_on,
     ane_prefill_backend,
@@ -74,6 +74,8 @@ class BatchedEngine(BaseEngine):
     This engine provides better throughput when serving multiple
     concurrent users by batching requests together.
     """
+
+    _default_lora_adapter: str | None = None
 
     def __init__(
         self,
@@ -454,12 +456,15 @@ class BatchedEngine(BaseEngine):
         )
         # After the fp16 recast so the adapter takes the activation dtype, and
         # before the fusions and packers that replace the projections.
-        lora_path = getattr(self._model_settings, "lora_adapter", None)
-        if lora_path:
+        lora_set = getattr(self._model_settings, "lora_adapters", None)
+        self._default_lora_adapter = (
+            "default" if "default" in (lora_set or {}) else None
+        )
+        if lora_set:
             wrapped = await loop.run_in_executor(
-                get_mlx_executor(), apply_adapter, self._model, lora_path
+                get_mlx_executor(), apply_adapter_set, self._model, lora_set
             )
-            logger.info("LoRA adapter %s: %d projections", lora_path, wrapped)
+            logger.info("LoRA adapter set %s: %d projections", list(lora_set), wrapped)
 
         # Supported MoE gate+up regroup: concatenate the routed experts'
         # gate and up projections so decode runs 2 gather_qmm launches per
@@ -1169,6 +1174,9 @@ class BatchedEngine(BaseEngine):
                 kwargs.get("compiled_grammar"),
             )
 
+    def _request_adapter(self, adapter: str | None) -> str | None:
+        return self._default_lora_adapter if adapter is None else adapter
+
     async def generate(
         self,
         prompt: str | list[int],
@@ -1242,6 +1250,7 @@ class BatchedEngine(BaseEngine):
             sampling_params=sampling_params,
             request_id=kwargs.pop("_request_id", None),
             tools=tools,
+            adapter=self._request_adapter(kwargs.get("adapter")),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
@@ -1334,6 +1343,7 @@ class BatchedEngine(BaseEngine):
             sampling_params=sampling_params,
             request_id=kwargs.pop("_request_id", None),
             tools=tools,
+            adapter=self._request_adapter(kwargs.get("adapter")),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),

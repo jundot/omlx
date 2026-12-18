@@ -127,6 +127,85 @@ class TestDisconnectGuard:
             )
 
     @pytest.mark.asyncio
+    async def test_header_disconnect_drains_json_before_pending_unload(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(server, "_JSON_KEEPALIVE_GRACE_S", 0)
+        pool = EnginePool()
+        entry = EngineEntry(
+            model_id="base",
+            model_path="/models/base",
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=1,
+            engine=MagicMock(),
+            in_use=1,
+        )
+        pool._entries["base"] = entry
+        lease = server._LLMEngineLease(model_id="base", pool=pool)
+        started = asyncio.Event()
+        sending = asyncio.Event()
+        events = []
+
+        async def generate():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                events.append("drained")
+
+        async def unload(model_id):
+            events.append((model_id, entry.in_use))
+
+        async def receive():
+            await sending.wait()
+            entry.pending_unload_reason = "manual unload"
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            assert message["type"] == "http.response.start"
+            sending.set()
+            await anyio.sleep_forever()
+
+        monkeypatch.setattr(pool, "_unload_pending_if_idle_locked", unload)
+        task = asyncio.create_task(generate())
+        try:
+            await started.wait()
+            response = await server._json_response_or_keepalive(None, task, lease=lease)
+            scope = {"type": "http", "asgi": {"spec_version": "2.3"}}
+            await response(scope, receive, send)
+            await pool._drain_lease_release_tasks()
+            assert task.cancelled()
+            assert events == ["drained", ("base", 0)]
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    async def test_stream_close_drains_generator_before_lease_release(self):
+        events = []
+
+        async def generate():
+            try:
+                yield "first"
+            finally:
+                events.append("closed")
+
+        async def release(model_id):
+            events.append(("released", model_id))
+
+        pool = MagicMock()
+        pool.get_abort_requested_reason.return_value = None
+        pool.release_engine = release
+        lease = server._LLMEngineLease(model_id="base", adapter="tone", pool=pool)
+        source = generate()
+        response = server._InferenceStreamingResponse(source, lease=lease)
+        stream = response.body_iterator
+        assert await anext(stream) == "first"
+        await stream.aclose()
+        assert events == ["closed", ("released", "base")]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("pending_unload", [False, True])
     async def test_stream_disconnect_releases_lease_with_pool_lock_held(
         self, pending_unload, monkeypatch
@@ -155,7 +234,8 @@ class TestDisconnectGuard:
             yield "unreachable"
 
         async def consume_stream():
-            async for _ in server._release_after_stream(blocked_stream(), lease):
+            response = server._InferenceStreamingResponse(blocked_stream(), lease=lease)
+            async for _ in response.body_iterator:
                 pass
 
         monkeypatch.setattr(pool, "_unload_pending_if_idle_locked", unload)

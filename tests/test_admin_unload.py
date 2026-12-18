@@ -11,7 +11,11 @@ from fastapi.testclient import TestClient
 
 from omlx import server
 from omlx.admin import routes as admin_routes
+from omlx.engine.batched import BatchedEngine
 from omlx.engine_core import _raise_request_output_error
+from omlx.engine_pool import EngineEntry, EnginePool
+from omlx.model_settings import ModelSettings, ModelSettingsManager
+from omlx.settings import GlobalSettings
 from omlx.exceptions import RequestAbortedError
 from omlx.request import RequestOutput
 
@@ -151,6 +155,46 @@ def test_unload_abort_of_scheduled_request_returns_409():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("unload", [True, False], ids=["pending-unload", "disconnect"])
+async def test_json_keepalive_drains_generation_before_release(monkeypatch, unload):
+    monkeypatch.setattr(server, "_JSON_KEEPALIVE_GRACE_S", 0)
+    started = asyncio.Event()
+    events = []
+
+    async def generate():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            events.append("drained")
+
+    async def release(model_id):
+        events.append(("released", model_id))
+
+    pool = MagicMock()
+    pool.get_abort_requested_reason.return_value = None
+    pool.release_engine = release
+    lease = server._LLMEngineLease(model_id="base", adapter="tone", pool=pool)
+    task = asyncio.create_task(generate())
+    await started.wait()
+    response = await server._json_response_or_keepalive(None, task, lease=lease)
+    body = response.body_iterator
+    try:
+        if unload:
+            pool.get_abort_requested_reason.return_value = "manual unload"
+            with pytest.raises(HTTPException) as exc:
+                await anext(body)
+            assert exc.value.status_code == 409
+        else:
+            assert await anext(body) == " "
+            await body.aclose()
+        assert events == ["drained", ("released", "base")]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_unload_abort_after_json_keepalive_started_keeps_409_body():
     result = asyncio.get_running_loop().create_future()
     stream = server._with_json_keepalive(None, result)
@@ -195,3 +239,108 @@ async def test_admin_abort_stops_one_request_or_returns_404(found):
         error_code="admin_abort",
     )
     pool.request_unload.assert_not_called()
+
+
+@pytest.fixture
+def adapter_pool(tmp_path, monkeypatch):
+    manager = ModelSettingsManager(tmp_path)
+    manager.set_settings(
+        "base",
+        ModelSettings(
+            model_alias="short",
+            max_context_window=32,
+            lora_adapters={"tone": "a"},
+        ),
+    )
+    pool = EnginePool()
+    pool._settings_manager = manager
+    pool._entries["base"] = EngineEntry(
+        model_id="base",
+        model_path=str(tmp_path),
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=1024,
+        engine=BatchedEngine(model_name="base"),
+    )
+    pool.get_entry("base").engine._tokenizer = MagicMock()
+    settings = GlobalSettings()
+    settings.model.model_fallback = True
+    state = server.ServerState(
+        engine_pool=pool,
+        settings_manager=manager,
+        global_settings=settings,
+        default_model="base",
+    )
+    monkeypatch.setattr(server, "_server_state", state)
+    return pool
+
+
+@pytest.mark.asyncio
+async def test_adapter_lease_uses_physical_id_until_release(adapter_pool):
+    lease = server._LLMEngineLease()
+    engine = await server.get_engine_for_model("omlx/short:tone", lease=lease)
+    entry = adapter_pool.get_entry("base")
+    try:
+        assert engine is entry.engine
+        assert entry.in_use == 1
+        assert lease.model_id == "base"
+        assert lease.adapter == "tone"
+        assert server.get_max_context_window("short:tone") == 32
+        adapter_pool._settings_manager.set_settings("base", ModelSettings())
+        async with adapter_pool._lock:
+            adapter_pool._mark_pending_unload_locked(
+                "base", "manual unload", abort_requested=True
+            )
+        with pytest.raises(HTTPException) as exc:
+            await server._raise_if_llm_lease_abort_requested(lease)
+        assert exc.value.status_code == 409
+    finally:
+        with patch.object(adapter_pool, "_unload_engine", new=AsyncMock()):
+            await lease.release()
+            await lease.release()
+    assert entry.in_use == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested", ["short:typo", "missing:tone"])
+async def test_missing_adapter_does_not_lease_fallback(adapter_pool, requested):
+    lease = server._LLMEngineLease()
+    with pytest.raises(HTTPException) as exc:
+        await server.get_engine_for_model(requested, lease=lease)
+    assert exc.value.status_code == 404
+    assert adapter_pool.get_entry("base").in_use == 0
+
+
+@pytest.mark.asyncio
+async def test_unsupported_engine_releases_adapter_lease(adapter_pool):
+    entry = adapter_pool.get_entry("base")
+    entry.engine = MagicMock(spec=server.BaseEngine)
+    with pytest.raises(HTTPException) as exc:
+        await server.get_engine_for_model("base:tone", lease=server._LLMEngineLease())
+    assert exc.value.status_code == 400
+    assert entry.in_use == 0
+
+
+@pytest.mark.asyncio
+async def test_fallback_inherits_default_context_limit(adapter_pool):
+    lease = server._LLMEngineLease()
+    await server.get_engine_for_model("unknown", lease=lease)
+    try:
+        assert server.get_max_context_window(lease.settings_id("unknown")) == 32
+    finally:
+        await lease.release()
+    assert adapter_pool.get_entry("base").in_use == 0
+
+
+@pytest.mark.asyncio
+async def test_adapter_cannot_run_on_backend_that_overrides_generation(adapter_pool):
+    class RemoteEngine(BatchedEngine):
+        pass
+
+    entry = adapter_pool.get_entry("base")
+    entry.engine = RemoteEngine(model_name="base")
+    entry.engine._tokenizer = MagicMock()
+    with pytest.raises(HTTPException) as exc:
+        await server.get_engine_for_model("base:tone", lease=server._LLMEngineLease())
+    assert exc.value.status_code == 400
+    assert entry.in_use == 0

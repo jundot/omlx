@@ -30,7 +30,7 @@ from omlx.engine.vlm import (
     _strip_vision_config_if_orphaned,
 )
 from omlx.exceptions import InvalidRequestError
-from omlx.lora_adapters import LoRALinear
+from omlx.lora_adapters import LoRALinear, MultiLoRALinear, set_adapter
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches import qwen35_yarn, row_exact_qmv
 from omlx.patches.ernie5_5.processing import TokenizedPrompt
@@ -3155,3 +3155,24 @@ def test_fused_output_keeps_the_tiled_launch_with_a_lora_o_proj(monkeypatch, row
     for t in range(rows):
         want = o_proj(x[:, t : t + 1])[:, 0]
         assert mx.array_equal(got[:, t].view(mx.uint16), want.view(mx.uint16)).item()
+
+
+def test_fused_output_applies_named_delta_to_tiled_result(monkeypatch):
+    base = nn.QuantizedLinear(64, 1, bias=False, group_size=64, bits=4)
+    pair = (mx.ones((1, 64)), mx.array([[0.5]]))
+    projection = MultiLoRALinear(base, {"one": pair, "other": None})
+    attention = SimpleNamespace(o_proj=projection)
+    x = mx.ones((1, 2, 64))
+    tiled = mx.array([[[3.0], [5.0]]], dtype=mx.bfloat16)
+
+    def project(linears, inputs, *args):
+        assert linears == (base,)
+        assert inputs is x
+        return (tiled,)
+
+    monkeypatch.setattr(row_exact_qmv, "quantized_linears_tiled", project)
+    for name, expected in [("one", [35, 37]), ("other", [3, 5]), (None, [3, 5])]:
+        set_adapter(projection, name)
+        result = qwen4_language.Qwen4ExpAttention._fused_output(attention, x, 2)
+        assert result.dtype == tiled.dtype
+        assert result.flatten().tolist() == expected
