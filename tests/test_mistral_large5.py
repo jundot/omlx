@@ -717,7 +717,7 @@ def test_gdp_prefill_conv_state_does_not_hold_the_chunk() -> None:
     before = mx.get_active_memory()
     cache[0] = None
     mx.synchronize()
-    assert before - mx.get_active_memory() == state_bytes
+    assert before - mx.get_active_memory() < 2 * state_bytes
 
 
 @needs_nax

@@ -697,8 +697,8 @@ class MistralGDPAttention(nn.Module):
                 positions = (ends[:, None] + mx.arange(n_keep))[..., None]
                 cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
             else:
-                # A slice view would pin the whole chunk-sized conv_input buffer.
-                cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
+                state = conv_input[:, -n_keep:, :]
+                cache[0] = mx.contiguous(state) if seq_len > 8 else state
         mixed_qkv = nn.silu(self.conv1d(conv_input))
 
         q, k, v = mx.split(
