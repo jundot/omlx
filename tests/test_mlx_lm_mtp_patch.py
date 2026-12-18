@@ -9,6 +9,7 @@ import gc
 import importlib.util
 import json
 import sys
+import time
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -40,6 +41,7 @@ from omlx.patches.mlx_lm_mtp.batch_policy import BatchPolicy
 from omlx.patches.mlx_vlm_mtp import qwen35_verify_linear
 from omlx.patches.vlm_batch_kv_capacity import apply_batch_kv_capacity_patch
 from omlx.speculative import dflash as dd
+from omlx.speculative.dflash.selection import GreedyDraft
 from omlx.utils.model_loading import (
     _has_mtp_heads,
     _is_mtp_compatible,
@@ -7392,3 +7394,305 @@ def test_a_cluster_rank_gets_no_reading_sizer(monkeypatch):
         kept = bg._make_depth_sizer(gen_batch, drafter, 4)
         assert kept is (None if sizer.reads else sizer)
     assert bg._make_depth_sizer(gen_batch, SimpleNamespace(), 4) is None
+
+
+def _tiny_dflash_drafter(apply_drafter_target, block_size=4):
+    target = _tiny_qwen3(seed=3)
+    apply_drafter_target(target)
+    config = DFlash2Config.from_dict(
+        {
+            "model_type": "qwen3",
+            "hidden_size": 32,
+            "intermediate_size": 48,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "vocab_size": 64,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 512,
+            "num_target_layers": 6,
+            "sliding_window": 16,
+            "layer_types": ["sliding_attention"],
+            "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+            "tie_word_embeddings": False,
+            "dflash_config": {
+                "block_size": block_size,
+                "conv_group_size": 8,
+                "conv_kernel_size": 2,
+                "mask_token_id": 63,
+                "selector_rank": 8,
+                "selector_top_k": 4,
+                "target_layer_ids": [1, 3, 5],
+            },
+        }
+    )
+    mx.random.seed(4)
+    draft = DFlash2DraftModel(config)
+    draft.load_weights(
+        [
+            (key, mx.random.normal(value.shape) * 0.2)
+            for key, value in tree_flatten(draft.parameters())
+        ],
+        strict=False,
+    )
+    draft.bind(target)
+    mx.eval(draft.parameters())
+    return dd.DFlashDrafter(
+        draft, block_size=block_size, source_path="tiny", adaptive=False
+    )
+
+
+def _one_hot_logits(target_rows, vocab=64):
+    batch_rows = []
+    for targets in target_rows:
+        rows = []
+        for target in targets:
+            row = [-100.0] * vocab
+            row[target] = 0.0
+            rows.append(row)
+        batch_rows.append(rows)
+    return mx.array(batch_rows, dtype=mx.float32)
+
+
+def _dflash_row_batch(model, uid, *, sampler=None):
+    return SimpleNamespace(
+        model=model,
+        uids=[uid],
+        prompt_cache=[SimpleNamespace(offset=1)],
+        tokens=[[0, 1]],
+        samplers=[sampler],
+        fallback_sampler=lambda lp: mx.argmax(lp, axis=-1).astype(mx.uint32),
+        logits_processors=[],
+        _token_context=[None],
+        max_tokens=[100],
+        _num_tokens=[0],
+        _matchers=[SimpleNamespace(advance=lambda _tok: False)],
+    )
+
+
+@pytest.mark.parametrize("rows", [1, 2])
+def test_dflash_non_predraft_counts_mtp_head_ms_once(
+    monkeypatch, apply_drafter_target, rows
+):
+    now = [100.0]
+    monkeypatch.setattr(time, "perf_counter", lambda: now[0])
+    drafter = _tiny_dflash_drafter(apply_drafter_target, block_size=4)
+    orig_draft_batched = drafter._draft_batched
+
+    def timed_draft(*args, **kwargs):
+        now[0] += 0.010
+        return orig_draft_batched(*args, **kwargs)
+
+    monkeypatch.setattr(drafter, "_draft_batched", timed_draft)
+    monkeypatch.setattr(drafter, "predraft", lambda *args: False)
+    monkeypatch.setattr(drafter, "predraft_batch", lambda _items: False)
+    monkeypatch.setattr(bg, "_clear_rollback", lambda _cache: None)
+
+    def fake_backbone(_model, inputs, _cache, **_kwargs):
+        now[0] += 0.005
+        batch_size, width = int(inputs.shape[0]), int(inputs.shape[1])
+        logits = _one_hot_logits([[1, 2, 3, 20][:width]] * batch_size)
+        hidden = mx.zeros((batch_size, width, 32), dtype=mx.float32)
+        captured = [
+            mx.zeros((batch_size, width, 32), dtype=mx.float32)
+            for _ in drafter.target_layer_ids
+        ]
+        return logits, hidden, None, captured
+
+    monkeypatch.setattr(bg, "_call_backbone_captured", fake_backbone)
+    model = SimpleNamespace(_omlx_drafter=drafter, _omlx_mtp_commit_align=0)
+    states = [
+        bg._MtpState(
+            uid=uid,
+            chain=True,
+            depth=3,
+            mtp_cache=[],
+            next_main=mx.array([15], dtype=mx.uint32),
+            drafts=mx.array([1, 2, 3], dtype=mx.uint32),
+        )
+        for uid in range(1, rows + 1)
+    ]
+    row_batches = [_dflash_row_batch(model, uid=state.uid) for state in states]
+
+    if rows == 1:
+        bg._run_verify_cycle_chain(row_batches[0], states[0])
+        assert states[0].stats.backbone_ms == pytest.approx(5.0)
+        assert states[0].stats.mtp_head_ms == pytest.approx(10.0)
+
+        bg._materialize_mtp_boundary_emit(row_batches[0], states[0])
+        assert states[0].stats.backbone_ms == pytest.approx(10.0)
+        assert states[0].stats.mtp_head_ms == pytest.approx(20.0)
+    else:
+        shared_cache = [SimpleNamespace(extract=lambda _i: SimpleNamespace())]
+        batch = SimpleNamespace(
+            model=model,
+            prompt_cache=shared_cache,
+            _token_context=[None] * rows,
+        )
+        group = [
+            (index, row_batch, state)
+            for index, (row_batch, state) in enumerate(zip(row_batches, states))
+        ]
+        fused_batch._advance_group(batch, 3, group, {}, cache=shared_cache)
+        for state in states:
+            assert state.stats.backbone_ms == pytest.approx(5.0 / rows)
+            assert state.stats.mtp_head_ms == pytest.approx(10.0 / rows)
+
+
+@pytest.mark.parametrize("rows", [1, 2])
+@pytest.mark.parametrize("sampled", [False, True])
+def test_dflash_predraft_times_mtp_head_not_backbone(
+    monkeypatch, apply_drafter_target, rows, sampled
+):
+    mx.random.seed(0)
+    now = [100.0]
+    monkeypatch.setattr(time, "perf_counter", lambda: now[0])
+    drafter = _tiny_dflash_drafter(apply_drafter_target, block_size=4)
+    orig_draft_batched = drafter._draft_batched
+    orig_adopt_batch = drafter.adopt_predraft_batch
+
+    def timed_draft(*args, **kwargs):
+        now[0] += 0.012
+        return orig_draft_batched(*args, **kwargs)
+
+    def timed_adopt(*args, **kwargs):
+        now[0] += 0.002
+        return orig_adopt_batch(*args, **kwargs)
+
+    monkeypatch.setattr(drafter, "_draft_batched", timed_draft)
+    monkeypatch.setattr(drafter, "adopt_predraft_batch", timed_adopt)
+    monkeypatch.setattr(bg, "_clear_rollback", lambda _cache: None)
+
+    def fake_backbone(_model, inputs, _cache, **_kwargs):
+        now[0] += 0.008
+        batch_size, width = int(inputs.shape[0]), int(inputs.shape[1])
+        logits = _one_hot_logits([[1, 2, 3, 20][:width]] * batch_size)
+        hidden = mx.zeros((batch_size, width, 32), dtype=mx.float32)
+        captured = [
+            mx.zeros((batch_size, width, 32), dtype=mx.float32)
+            for _ in drafter.target_layer_ids
+        ]
+        return logits, hidden, None, captured
+
+    monkeypatch.setattr(bg, "_call_backbone_captured", fake_backbone)
+    model = SimpleNamespace(_omlx_drafter=drafter, _omlx_mtp_commit_align=0)
+    sampler = make_sampler(temp=0.7, top_k=4) if sampled else None
+    states = [
+        bg._MtpState(
+            uid=uid,
+            chain=True,
+            depth=3,
+            mtp_cache=[],
+            next_main=mx.array([15], dtype=mx.uint32),
+            drafts=mx.array([1, 2, 3], dtype=mx.uint32),
+            draft_accept_lps=(
+                bg.SparseDraftQ(
+                    mx.array([[1], [2], [3]], dtype=mx.int32),
+                    mx.zeros((3, 1), dtype=mx.float32),
+                    64,
+                )
+                if sampled
+                else []
+            ),
+        )
+        for uid in range(1, rows + 1)
+    ]
+    row_batches = [
+        _dflash_row_batch(model, uid=state.uid, sampler=sampler) for state in states
+    ]
+
+    if rows == 1:
+        bg._run_verify_cycle_chain(row_batches[0], states[0])
+    else:
+        shared_cache = [SimpleNamespace(extract=lambda _i: SimpleNamespace())]
+        batch = SimpleNamespace(
+            model=model,
+            prompt_cache=shared_cache,
+            _token_context=[None] * rows,
+        )
+        group = [
+            (index, row_batch, state)
+            for index, (row_batch, state) in enumerate(zip(row_batches, states))
+        ]
+        fused_batch._advance_group(batch, 3, group, {}, cache=shared_cache)
+
+    for state in states:
+        assert state.stats.backbone_ms == pytest.approx(8.0 / rows)
+        assert state.stats.mtp_head_ms == pytest.approx((12.0 + 2.0) / rows)
+        assert state.drafts.shape == (3,)
+
+
+@pytest.mark.parametrize("sampled", [False, True])
+def test_live_verify_window_stats_stop_at_verified_depth(monkeypatch, sampled):
+    mx.random.seed(0)
+    drafter = TableDrafter(4)
+    model = SimpleNamespace(_omlx_drafter=drafter, _omlx_mtp_commit_align=0)
+    sampler = make_sampler(temp=0.7, top_k=4) if sampled else None
+    batch = _dflash_row_batch(model, uid=1, sampler=sampler)
+    noted = []
+    sizer = SimpleNamespace(
+        reads=False,
+        max_depth=4,
+        begin=lambda _earlier: None,
+        depth=lambda _conf: mx.array([2], dtype=mx.int32),
+        note=lambda verified, accepted: noted.append((verified, accepted)),
+        interrupt=lambda: None,
+    )
+    target_seq = [[1, 2, 20, 21, 22], [1, 9, 20, 21, 22]]
+
+    def fake_backbone(_model, inputs, _cache, **_kwargs):
+        width = int(inputs.shape[1])
+        logits = _one_hot_logits([target_seq.pop(0)[:width]])
+        hidden = mx.zeros((1, width, 4), dtype=mx.float32)
+        captured = [
+            mx.zeros((1, width, 4), dtype=mx.float32) for _ in drafter.target_layer_ids
+        ]
+        return logits, hidden, None, captured
+
+    monkeypatch.setattr(bg, "_call_backbone_captured", fake_backbone)
+    monkeypatch.setattr(bg, "_chain_rollback", lambda *args: True)
+
+    def arm_block(state):
+        conf = mx.array([0.9, 0.9, 0.2, 0.1], dtype=mx.float32)
+        state.drafts = mx.array([1, 2, 3, 4], dtype=mx.uint32)
+        if sampled:
+            q = bg.SparseDraftQ(
+                mx.array([[1], [2], [3], [4]], dtype=mx.int32),
+                mx.zeros((4, 1), dtype=mx.float32),
+                64,
+            )
+            q.conf = conf
+            state.draft_accept_lps = q
+        else:
+            state.draft_accept_lps = GreedyDraft(conf)
+
+    state = bg._MtpState(
+        uid=1,
+        chain=True,
+        depth=4,
+        mtp_cache=[],
+        next_main=mx.array([15], dtype=mx.uint32),
+        depth_sizer=sizer,
+    )
+
+    arm_block(state)
+    bg._run_verify_cycle_chain(batch, state)
+    assert state.stats.cycles == 1
+    assert state.stats.accepts == 2
+    assert state.stats.rejects == 0
+    assert state.stats.depth_drafted == [1, 1, 0, 0]
+    assert state.stats.depth_accepted == [1, 1, 0, 0]
+    assert [src for _, _, src in state.queue] == ["draft", "draft", "bonus"]
+    assert noted == [(2, 2)]
+
+    state.queue.clear()
+    arm_block(state)
+    bg._run_verify_cycle_chain(batch, state)
+    assert state.stats.cycles == 2
+    assert state.stats.accepts == 3
+    assert state.stats.rejects == 1
+    assert state.stats.depth_drafted == [2, 2, 0, 0]
+    assert state.stats.depth_accepted == [2, 1, 0, 0]
+    assert [src for _, _, src in state.queue] == ["draft", "verify"]
+    assert noted == [(2, 2), (2, 1)]
