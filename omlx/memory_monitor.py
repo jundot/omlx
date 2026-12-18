@@ -1358,6 +1358,7 @@ class _Qwen4ExpPrefillMemoryProfile:
     compress_ratio: int
     dtype_size: float
     score_dtype_size: float
+    kv_dtype_size: float
 
     def estimate_resident_kv_bytes(
         self, num_tokens: int, *, chunk_tokens: int = 1
@@ -1365,7 +1366,7 @@ class _Qwen4ExpPrefillMemoryProfile:
         if num_tokens <= 0 or self.qsa_layers <= 0:
             return 0
         per_layer = (
-            2 * self.num_kv_heads * self.head_dim * self.dtype_size
+            2 * self.num_kv_heads * self.head_dim * self.kv_dtype_size
             + self.indexer_head_dim * self.dtype_size
             + 3 * 8
         )
@@ -1428,6 +1429,14 @@ class _Qwen4ExpPrefillMemoryProfile:
                 self.num_attention_heads * query_tokens * self.head_dim * 4
             )
             core = int(output + tile_scores)
+        if self.kv_dtype_size != self.dtype_size:
+            core += int(
+                2
+                * self.num_kv_heads
+                * self.head_dim
+                * (self.dtype_size + self.kv_dtype_size)
+                * kv_len
+            )
         return indexer + core
 
 
@@ -1666,6 +1675,7 @@ def _make_qwen4_exp_prefill_memory_profile(
     config: Any,
     *,
     compute_dtype_size: float,
+    kv_dtype_size: float | None = None,
 ) -> PrefillMemoryProfile | None:
     num_layers = _cfg_get(config, "num_hidden_layers")
     num_attention_heads = _cfg_get(config, "num_attention_heads")
@@ -1713,6 +1723,9 @@ def _make_qwen4_exp_prefill_memory_profile(
         compress_ratio=int(compress_ratio),
         dtype_size=float(compute_dtype_size),
         score_dtype_size=float(compute_dtype_size),
+        kv_dtype_size=float(
+            compute_dtype_size if kv_dtype_size is None else kv_dtype_size
+        ),
     )
 
 
@@ -1935,14 +1948,20 @@ def make_prefill_memory_profile(
     *,
     compute_dtype_size: float,
     wsdpa_dtype_supported: bool = False,
+    kv_dtype_size: float | None = None,
 ) -> PrefillMemoryProfile | None:
-    """Build a model-specific prefill strategy when the uniform formulas fail."""
+    """Build a model-specific prefill strategy when the uniform formulas fail.
+
+    ``kv_dtype_size`` is the K/V element width of compressed Qwen4 QSA caches.
+    """
     model_type = str(_cfg_get(config, "model_type", "") or "")
     if model_type == "ernie5_5_moe":
         return _Ernie55PrefillMemoryProfile(config, float(compute_dtype_size))
     if is_qwen4_exp_model_type(model_type):
         return _make_qwen4_exp_prefill_memory_profile(
-            config, compute_dtype_size=compute_dtype_size
+            config,
+            compute_dtype_size=compute_dtype_size,
+            kv_dtype_size=kv_dtype_size,
         )
     if model_type.startswith("glm5_next"):
         return _make_glm5_next_prefill_memory_profile(
