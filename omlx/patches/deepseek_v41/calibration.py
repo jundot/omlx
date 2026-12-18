@@ -2,8 +2,229 @@
 """Collect oQe statistics through V4.1's complete cache and Engram forward."""
 
 import copy
+import json
+import logging
+import time
+from pathlib import Path
 
 import mlx.core as mx
+import numpy as np
+
+from ...oq import _ImatrixCaptureWrapper
+from ...process_memory_enforcer import ProcessMemoryEnforcer
+from ...settings import MemorySettings, resolve_default_base_path
+from ...utils.proc_memory import get_phys_footprint, release_free_malloc_memory
+
+logger = logging.getLogger(__name__)
+
+
+def calibration_moe_offload_fraction(model_path=None) -> float | None:
+    """Return the model's enabled MoE expert offload fraction, or None if disabled."""
+    settings_file = resolve_default_base_path() / "model_settings.json"
+    try:
+        data = json.loads(settings_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "V4.1 calibration: could not read %s (%s); disabling MoE expert offload",
+            settings_file,
+            exc,
+        )
+        return None
+    models = data.get("models", {}) if isinstance(data, dict) else {}
+    if not isinstance(models, dict):
+        return None
+    key = None
+    name = Path(model_path).name if model_path else ""
+    if name:
+        for candidate in models:
+            if isinstance(candidate, str) and candidate.lower() == name.lower():
+                key = candidate
+                break
+    if key is None and model_path:
+        path_text = str(Path(model_path).resolve()).lower()
+        matches = [
+            candidate
+            for candidate in models
+            if isinstance(candidate, str)
+            and candidate
+            and candidate.lower() in path_text
+        ]
+        if matches:
+            key = max(matches, key=len)
+    entry = models.get(key) if key is not None else None
+    if not isinstance(entry, dict) or not entry.get(
+        "moe_expert_offload_enabled", False
+    ):
+        logger.info(
+            "V4.1 calibration: MoE expert offload disabled for %r in model settings",
+            model_path,
+        )
+        return None
+    fraction = entry.get("moe_expert_offload_resident_fraction")
+    if (
+        isinstance(fraction, (int, float))
+        and not isinstance(fraction, bool)
+        and 0 < fraction <= 1
+    ):
+        logger.info(
+            "V4.1 calibration: MoE expert offload resident fraction=%g from model settings %r",
+            float(fraction),
+            key,
+        )
+        return float(fraction)
+    logger.warning(
+        "V4.1 calibration: enabled MoE expert offload has invalid fraction %r for %r; disabling offload",
+        fraction,
+        model_path,
+    )
+    return None
+
+
+def _memory_guard_headroom() -> tuple[int, int, int]:
+    memory_settings = MemorySettings()
+    settings_file = resolve_default_base_path() / "settings.json"
+    try:
+        data = json.loads(settings_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("memory"), dict):
+            memory_settings = MemorySettings.from_dict(data["memory"])
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "V4.1 calibration: could not read %s (%s); using default Memory Guard settings",
+            settings_file,
+            exc,
+        )
+    mx.synchronize()
+    mx.clear_cache()
+    release_free_malloc_memory()
+    # The Metal driver releases freed buffers asynchronously; let footprint settle.
+    time.sleep(1.0)
+    enforcer = ProcessMemoryEnforcer(
+        engine_pool=None,
+        memory_guard_tier=memory_settings.memory_guard_tier,
+        memory_guard_custom_ceiling_gb=memory_settings.memory_guard_custom_ceiling_gb,
+        prefill_memory_guard=memory_settings.prefill_memory_guard,
+        soft_threshold=memory_settings.soft_threshold,
+        hard_threshold=memory_settings.hard_threshold,
+    )
+    ceiling = int(enforcer.get_admission_ceiling())
+    soft = int(enforcer.get_admission_soft_target())
+    used = int(get_phys_footprint())
+    if ceiling > 0 and ceiling <= used:
+        stable = int(enforcer.get_residency_ceiling())
+        if stable > 0:
+            ceiling = soft = stable
+    elif soft > 0 and soft <= used:
+        stable = int(enforcer.get_residency_ceiling())
+        if stable > 0:
+            soft = stable
+    return ceiling, soft, used
+
+
+def _map_slot_indices(slots, indices):
+    slot_of = slots.slot_of
+    if not slot_of:
+        return None
+    inverse = {int(slot): int(expert) for expert, slot in slot_of.items()}
+    idx_np = np.asarray(indices).astype(np.int64)
+    mapped = np.array(
+        [inverse.get(int(value), -1) for value in idx_np.reshape(-1)], dtype=np.int64
+    )
+    return mapped.reshape(idx_np.shape)
+
+
+def _capture_offloaded_switch(collector, name, slots, module, x, indices):
+    if indices is None or x is None:
+        return
+    n_experts = int(slots.plan.count)
+    in_dim = int(module.input_dims)
+    if int(x.shape[-1]) != in_dim:
+        return
+    mx.eval(x, indices)
+    x_np = np.asarray(x.astype(mx.float32)).reshape(-1, in_dim)
+    mapped = _map_slot_indices(slots, indices)
+    if mapped is None or mapped.size == 0 or x_np.shape[0] == 0:
+        return
+    if not np.any(mapped >= 0):
+        return
+    idx_np = np.asarray(indices).astype(np.int64)
+    if idx_np.ndim > 1:
+        idx_2d = mapped.reshape(-1, idx_np.shape[-1])
+    else:
+        idx_2d = mapped.reshape(-1, 1)
+    if idx_np.ndim > 1 and x_np.shape[0] == idx_2d.shape[0]:
+        row_ids = np.repeat(np.arange(idx_2d.shape[0], dtype=np.int64), idx_2d.shape[1])
+        x_source = x_np
+    elif x_np.shape[0] == idx_2d.size:
+        row_ids = None
+        x_source = x_np
+    else:
+        return
+    idx_flat = idx_2d.reshape(-1)
+    valid = (idx_flat >= 0) & (idx_flat < n_experts)
+    if not np.any(valid):
+        return
+    idx_flat = idx_flat[valid]
+    if row_ids is None:
+        x_source = x_source[valid]
+    else:
+        row_ids = np.asarray(row_ids)[valid]
+    entry = collector._ensure_entry(name, (n_experts, in_dim), (n_experts,))
+    collector._accumulate_switch(
+        entry, idx_flat, x_source, n_experts, token_ids=row_ids
+    )
+
+
+class _OffloadedProjectionCapture(_ImatrixCaptureWrapper):
+    def __init__(self, module, collector, name, slots):
+        super().__init__(module, name, collector)
+        object.__setattr__(self, "_slots", slots)
+
+    def __call__(self, *args, **kwargs):
+        if args:
+            indices = args[1] if len(args) > 1 else kwargs.get("indices")
+            if indices is not None:
+                _capture_offloaded_switch(
+                    self._collector,
+                    self._name,
+                    self._slots,
+                    self._module,
+                    args[0],
+                    indices,
+                )
+        return self._module(*args, **kwargs)
+
+
+def _install_offloaded_expert_capture(model, collector):
+    handles = []
+    language = getattr(model, "language_model", None)
+    for lid, layer in enumerate(getattr(language, "layers", ()) or ()):
+        oe = getattr(getattr(layer, "ffn", None), "experts", None)
+        slots = getattr(oe, "slots", None)
+        if slots is None:
+            continue
+        expert = slots.expert
+        for proj in ("w1", "w3", "w2"):
+            module = getattr(expert, proj, None)
+            if module is None:
+                continue
+            name = f"language_model.layers.{lid}.ffn.experts.{proj}"
+            setattr(
+                expert,
+                proj,
+                _OffloadedProjectionCapture(module, collector, name, slots),
+            )
+            handles.append((expert, proj, module))
+    if handles:
+        logger.info(
+            "V4.1 calibration: capturing imatrix inputs for %d offloaded expert projections",
+            len(handles),
+        )
+    return handles
+
+
+def _restore_offloaded_expert_capture(handles):
+    for expert, proj, module in handles or ():
+        setattr(expert, proj, module)
 
 
 def collect_imatrix(
@@ -52,6 +273,7 @@ def collect_imatrix(
         collector.entries = copy.deepcopy(initial.entries)
     core = model.language_model
     installed = collector.install(model)
+    offload_handles = _install_offloaded_expert_capture(model, collector)
     processed = start
     rounds = []
     try:
@@ -82,12 +304,14 @@ def collect_imatrix(
             "rounds": rounds,
             "seq_length": seq_length,
             "capture_modules": installed,
+            "offloaded_expert_capture_modules": len(offload_handles) // 3,
             "captured_modules": len(collector.entries),
             "expert_coverage": _imatrix_expert_coverage_stats(collector.entries),
             "forward": "full_model_with_request_local_cache_and_engram",
         }
         return collector.entries, metadata
     finally:
+        _restore_offloaded_expert_capture(offload_handles)
         collector.restore(model)
 
 
@@ -105,7 +329,12 @@ def collect_checkpoint_imatrix(
     from ...oq import _emit_progress, _imatrix_expert_coverage_sufficient
     from .loading import load
 
-    model, processor = load(model_path, engram_ssd_offload=True)
+    fraction = calibration_moe_offload_fraction(model_path)
+    model, processor = load(
+        model_path,
+        engram_ssd_offload=True,
+        moe_expert_offload_resident_fraction=fraction,
+    )
     try:
 
         def progress(done, total, entries):
@@ -136,6 +365,7 @@ def collect_checkpoint_imatrix(
             coverage_sufficient=sufficient,
             collection_sufficient=sufficient,
             uncalibrated_policy="preserve_source_precision",
+            calibration_moe_offload_resident_fraction=fraction,
         )
         return entries, metadata
     finally:
