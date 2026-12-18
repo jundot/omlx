@@ -7636,9 +7636,7 @@ def quantize_oq_streaming(
         raise ValueError(
             f"oQh does not support model_type {config.get('model_type')!r}"
         )
-    if resume and normalized_model_type in (
-        "deepseek_v41", "ernie5_5_moe", mistral_large5_oq.MODEL_TYPE
-    ):
+    if resume and normalized_model_type in ("deepseek_v41", "ernie5_5_moe"):
         raise ValueError(f"Output directory already exists: {output_path}")
     oqh_cap = hadamard and oqh_targets.scheme_for(config).max_level
     if oqh_cap and oq_level >= oqh_cap:
