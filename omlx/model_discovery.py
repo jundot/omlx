@@ -20,6 +20,7 @@ import json
 import logging
 import re
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -1280,7 +1281,7 @@ def estimate_text_only_model_size(model_path: Path) -> int:
 
 def _is_adapter_dir(path: Path) -> bool:
     """Check if a directory contains a LoRA/PEFT adapter (has adapter_config.json)."""
-    return (path / "adapter_config.json").exists()
+    return (path / "adapter_config.json").is_file()
 
 
 def _register_adapter(adapters: dict[str, str], path: Path, adapter_id: str) -> None:
@@ -1606,32 +1607,6 @@ def _safetensors_has_mlx_metadata(path: Path) -> bool:
 
 _MLX_NAME_RE = re.compile(r"(^|[-_/])mlx($|[-_/])", re.IGNORECASE)
 
-# Speculative-decoding helper checkpoints (e.g. z-lab/Qwen3.6-27B-DFlash) are
-# MLX-loadable drafts even though their safetensors are saved in PyTorch ("pt")
-# format and the repo name carries no "mlx" token, so the HF-cache MLX
-# heuristic must recognise them explicitly or they vanish from the draft-model
-# picker (#1643). Detection delegates to is_helper_model_config so the drafter
-# markers stay in sync with helper flagging and engine_pool's drafter
-# resolution.
-def _is_helper_checkpoint(model_path: Path) -> bool:
-    """True if ``model_path`` is a speculative-decoding helper checkpoint.
-
-    Must never raise on an unreadable entry: unlike the config reads inside
-    _register_model, this runs outside discover_models' per-model guard, so
-    an escaped exception would abort the whole scan. UnicodeDecodeError from
-    a non-UTF-8 config.json is a ValueError, not a JSONDecodeError.
-    """
-    config_path = model_path / "config.json"
-    if not config_path.exists():
-        return False
-    try:
-        with open(config_path) as f:
-            config = json.load(f)
-    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
-        return False
-    return is_helper_model_config(config)
-
-
 def _is_deepseek_v41_loadable_config(config) -> bool:
     """Recognize official, oMLX-converted, and declared affine V4.1 checkpoints.
 
@@ -1692,18 +1667,16 @@ def is_inkling2_release_config(config: dict) -> bool:
 
 
 def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
-    """Heuristic for HF cache entries that can be loaded without conversion."""
     if not _is_model_dir(model_dir):
         return False
     try:
         config = json.loads((model_dir / "config.json").read_text())
     except (OSError, ValueError):
         config = {}
-    if (
-        isinstance(config, dict)
-        and config.get("model_type") == "k2_horizon"
-        and not config.get("model_file")
-    ):
+    if not isinstance(config, dict):
+        config = {}
+    model_type = config.get("model_type")
+    if model_type == "k2_horizon" and not config.get("model_file"):
         try:
             from .patches.k2_horizon.checkpoint import checkpoint_files
 
@@ -1715,38 +1688,31 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
     if not list(model_dir.glob("model*.safetensors")):
         logger.debug(f"Skipping HF cache model without model*.safetensors: {source_repo_id}")
         return False
-    if _is_deepseek_v41_loadable_config(config):
-        logger.info(
-            "Treating HF cache model as MLX-compatible DeepSeek V4.1 checkpoint: "
-            f"{source_repo_id}"
-        )
-        return True
-    if _safetensors_has_mlx_metadata(model_dir):
-        return True
-
-    repo_lower = source_repo_id.lower()
-    if repo_lower.startswith("mlx-community/") or _MLX_NAME_RE.search(source_repo_id):
-        logger.info(
-            f"Treating HF cache model as MLX-compatible by repo name: {source_repo_id}"
-        )
-        return True
-
-    if _is_helper_checkpoint(model_dir):
-        logger.info(
-            f"Treating HF cache model as MLX-compatible speculative-decoding "
-            f"helper: {source_repo_id}"
-        )
-        return True
-
-    if isinstance(config, dict) and (
-        is_ernie5_5_release_config(config) or is_inkling2_release_config(config)
+    if (
+        _is_deepseek_v41_loadable_config(config)
+        or _safetensors_has_mlx_metadata(model_dir)
+        or source_repo_id.lower().startswith("mlx-community/")
+        or _MLX_NAME_RE.search(source_repo_id)
+        or is_helper_model_config(config)
+        or is_ernie5_5_release_config(config)
+        or is_inkling2_release_config(config)
     ):
-        logger.info(
-            f"Treating HF cache model as repacked by an oMLX loader: {source_repo_id}"
-        )
         return True
 
-    logger.debug(f"Skipping non-MLX HF cache model: {source_repo_id}")
+    text = config.get("text_config")
+    if (
+        not isinstance(text, dict)
+        or text.get("dtype") != "bfloat16"
+        or config.get("quantization") is not None
+        or config.get("quantization_config") is not None
+        or not _has_vision_subconfig(config)
+    ):
+        return False
+    match model_type, config.get("architectures"):
+        case "qwen3_5", ["Qwen3_5ForConditionalGeneration"]:
+            return (model_dir / "tokenizer.json").is_file()
+        case "qwen4_moe", ["Qwen4MoeForConditionalGeneration"]:
+            return (model_dir / "tiktoken.model").is_file()
     return False
 
 
@@ -2070,44 +2036,86 @@ def _owner_folder(path: Path, model_dirs: list[Path]) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class ModelFolder:
+    """A load path and the folder that owns it, distinct for Hub snapshots."""
+
+    path: Path
+    model_id: str
+    owner: Path
+    kind: str
+    source_repo_id: str | None = None
+    repo_id: str | None = None
+
+    @property
+    def source_type(self) -> str:
+        return "hf_cache" if self.source_repo_id else "local"
+
+
+def _folder_kind(path: Path, repo: str | None = None) -> str | None:
+    if _is_adapter_dir(path):
+        return "adapter"
+    if gguf.is_gguf_folder(path):
+        return "gguf"
+    eligible = _is_hf_cache_mlx_compatible(path, repo) if repo else _is_model_dir(path)
+    return "model" if eligible else None
+
+
+def iter_model_folders(
+    root: Path, gguf_root: Path | None = None
+) -> Iterator[ModelFolder]:
+    """Yield flat, Hub and organization entries in the same order for all callers.
+
+    Keep the original Hub root for deletion and symlink checks. A local
+    checkpoint owns only its own folder, even inside an organization.
+    """
+    for subdir in _iter_readable_entries(root, "model directory"):
+        if not _is_readable_dir(subdir, "model entry") or subdir.name.startswith("."):
+            continue
+        if gguf_root is not None and subdir.resolve() == gguf_root.resolve():
+            continue
+        kind = _folder_kind(subdir)
+        if kind:
+            yield ModelFolder(subdir, subdir.name, subdir, kind)
+            continue
+        hf_resolved = _resolve_hf_cache_entry(subdir)
+        if hf_resolved:
+            snap = hf_resolved.snapshot_path
+            kind = _folder_kind(snap, hf_resolved.source_repo_id)
+            if kind:
+                yield ModelFolder(
+                    snap,
+                    hf_resolved.model_id,
+                    subdir,
+                    kind,
+                    source_repo_id=hf_resolved.source_repo_id,
+                )
+            continue
+        if _skip_splash_package(subdir):
+            continue
+        for child in _iter_readable_entries(subdir, "model group"):
+            if not _is_readable_dir(
+                child, "model group entry"
+            ) or child.name.startswith("."):
+                continue
+            kind = _folder_kind(child)
+            if not kind:
+                _skip_splash_package(child)
+                continue
+            yield ModelFolder(
+                child, child.name, child, kind, repo_id=f"{subdir.name}/{child.name}"
+            )
+
+
 def discover_models(
     model_dir: Path,
     gguf_root: Path | None = None,
     adapters: dict[str, str] | None = None,
 ) -> dict[str, DiscoveredModel]:
-    """
-    Scan model directory with two-level discovery.
+    """Register supported checkpoints, collecting adapters separately.
 
-    Supports both flat and organized directory layouts:
-
-    Flat (one level):
-        model_dir/
-        ├── llama-3b/          → model_id: "llama-3b"
-        │   ├── config.json
-        │   └── *.safetensors
-        └── qwen-7b/           → model_id: "qwen-7b"
-
-    Organized (two levels):
-        model_dir/
-        ├── mlx-community/
-        │   ├── llama-3b/      → model_id: "llama-3b"
-        │   └── qwen-7b/       → model_id: "qwen-7b"
-        └── Qwen/
-            └── Qwen3-8B/      → model_id: "Qwen3-8B"
-
-    If a first-level subdirectory has config.json, it's treated as a model.
-    Otherwise, its children are scanned for models (organization folder).
-    A folder of GGUF files registers one model per GGUF, each backed by a
-    folder generated under ``gguf_root`` (see omlx/gguf.py).
-
-    Args:
-        model_dir: Path to directory containing model subdirectories
-        gguf_root: Where GGUF model folders are generated; None skips GGUFs
-        adapters: Receives LoRA adapter folders as {adapter_id: path}. They are
-            never models: a model's settings apply one on top of its weights.
-
-    Returns:
-        Dictionary mapping model_id to DiscoveredModel
+    Each GGUF registers from its generated folder when gguf_root is set.
+    A root with no registered children may itself be a checkpoint.
     """
     if adapters is None:
         adapters = {}
@@ -2119,80 +2127,30 @@ def discover_models(
         raise ValueError(access_error)
 
     models: dict[str, DiscoveredModel] = {}
-
-    for subdir in _iter_readable_entries(model_dir, "model directory"):
-        if not _is_readable_dir(subdir, "model entry") or subdir.name.startswith("."):
+    for folder in iter_model_folders(model_dir, gguf_root):
+        if folder.kind == "adapter":
+            _register_adapter(adapters, folder.path, folder.model_id)
+        elif folder.kind == "gguf":
+            _register_gguf_folder(
+                models,
+                folder.path,
+                gguf_root,
+                source_type=folder.source_type,
+                source_repo_id=folder.source_repo_id,
+            )
+        elif (folder.source_repo_id or folder.repo_id) and _skip_splash_package(
+            folder.path
+        ):
             continue
-        if gguf_root is not None and subdir.resolve() == gguf_root.resolve():
-            continue
-
-        if _is_adapter_dir(subdir):
-            _register_adapter(adapters, subdir, subdir.name)
-        elif _register_gguf_folder(models, subdir, gguf_root):
-            pass
-        elif _is_model_dir(subdir):
-            # Level 1: direct model folder
-            _register_model(models, subdir, subdir.name)
         else:
-            # HF Hub cache entry: models--Org--Name/snapshots/<hash>/
-            hf_resolved = _resolve_hf_cache_entry(subdir)
-            if hf_resolved is not None:
-                if _is_adapter_dir(hf_resolved.snapshot_path):
-                    _register_adapter(
-                        adapters, hf_resolved.snapshot_path, hf_resolved.model_id
-                    )
-                elif _register_gguf_folder(
-                    models,
-                    hf_resolved.snapshot_path,
-                    gguf_root,
-                    source_type="hf_cache",
-                    source_repo_id=hf_resolved.source_repo_id,
-                ) or _skip_splash_package(hf_resolved.snapshot_path):
-                    pass
-                elif _is_hf_cache_mlx_compatible(
-                    hf_resolved.snapshot_path,
-                    hf_resolved.source_repo_id,
-                ):
-                    _register_model(
-                        models,
-                        hf_resolved.snapshot_path,
-                        hf_resolved.model_id,
-                        source_type="hf_cache",
-                        source_repo_id=hf_resolved.source_repo_id,
-                    )
-                continue
+            _register_model(
+                models,
+                folder.path,
+                folder.model_id,
+                source_type=folder.source_type,
+                source_repo_id=folder.source_repo_id,
+            )
 
-            if _skip_splash_package(subdir):
-                continue
-
-            # Level 2: organization folder — scan children
-            has_children = False
-            for child in _iter_readable_entries(subdir, "model group"):
-                if (
-                    not _is_readable_dir(child, "model group entry")
-                    or child.name.startswith(".")
-                ):
-                    continue
-                if _is_adapter_dir(child):
-                    has_children = True
-                    _register_adapter(adapters, child, child.name)
-                elif _register_gguf_folder(models, child, gguf_root):
-                    has_children = True
-                elif _skip_splash_package(child):
-                    has_children = True
-                elif _is_model_dir(child):
-                    has_children = True
-                    _register_model(models, child, child.name)
-
-            if not has_children:
-                logger.debug(
-                    f"Skipping {subdir.name}: no config.json found "
-                    f"(not a model or organization folder)"
-                )
-
-    # Fallback: if no models found and the directory itself is a model, register it.
-    # This supports pointing directly at a single model folder, e.g.:
-    #   /Models/Qwen3.5-9B-MLX-4bit/  (contains config.json and weight files)
     if _register_gguf_folder(models, model_dir, gguf_root):
         pass
     elif not models and _is_model_dir(model_dir):

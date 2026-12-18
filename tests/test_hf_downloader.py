@@ -1850,6 +1850,68 @@ class TestHFDownloaderRoutes:
         return patcher, settings_manager
 
     @pytest.mark.asyncio
+    async def test_qwen4_original_and_mlx_alias_listing_and_delete_guard(
+        self, tmp_path
+    ):
+        hub = tmp_path
+        repo = self._make_hf_cache_repo(hub, "Qwen", "Original")
+        snapshot = repo / "snapshots" / "abc123"
+        (snapshot / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "qwen4_moe",
+                    "architectures": ["Qwen4MoeForConditionalGeneration"],
+                    "text_config": {"dtype": "bfloat16"},
+                    "vision_config": {"hidden_size": 8},
+                }
+            )
+        )
+        (snapshot / "tiktoken.model").touch()
+        alias = hub / "models--Qwen--Original-mlx"
+        alias.symlink_to(repo, target_is_directory=True)
+        patcher, _ = self._patch_route_state([hub])
+        with patcher:
+            pool = admin_routes._get_engine_pool()
+            result = await admin_routes.list_hf_models(is_admin=True)
+            names = [m["name"] for m in result["models"]]
+            assert set(names) == {"Qwen--Original", "Qwen--Original-mlx"}
+            pool.get_loaded_model_ids.return_value = ["Qwen--Original-mlx"]
+            pool.get_entry.return_value.model_path = str(alias / "snapshots" / "abc123")
+            with pytest.raises(HTTPException) as exc:
+                await admin_routes.delete_hf_model(
+                    model_name="Qwen--Original", is_admin=True
+                )
+            assert exc.value.status_code == 409
+            assert repo.exists()
+            pool.get_loaded_model_ids.return_value = []
+            result = await admin_routes.delete_hf_model(
+                model_name="Qwen--Original", is_admin=True
+            )
+            assert result["success"] is True
+            assert not repo.exists()
+
+    @pytest.mark.asyncio
+    async def test_hf_model_name_collision_delete_picks_nested(self, tmp_path):
+        nested = tmp_path / "aorg" / "foo"
+        direct = tmp_path / "foo"
+        nested.mkdir(parents=True)
+        direct.mkdir()
+        sibling = nested.parent / "other"
+        sibling.mkdir()
+        for d in (nested, direct, sibling):
+            (d / "config.json").write_text("{}")
+        with self._patch_route_state([tmp_path])[0]:
+            result = await admin_routes.list_hf_models(is_admin=True)
+            assert [row["path"] for row in result["models"]] == [
+                str(nested),
+                str(sibling),
+            ]
+            await admin_routes.delete_hf_model(model_name="foo", is_admin=True)
+        assert not nested.exists()
+        assert direct.exists()
+        assert (sibling / "config.json").read_text() == "{}"
+
+    @pytest.mark.asyncio
     async def test_hf_cache_repo_is_listed_and_deleted_whole(self, tmp_path):
         """MLX repos in the HF Hub cache list and delete like discovery sees them."""
         models_dir = tmp_path / "models"
