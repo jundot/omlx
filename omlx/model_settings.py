@@ -1062,20 +1062,21 @@ class ModelSettingsManager:
             logger.error(f"Failed to load settings file: {e}")
             self._settings = {}
 
-    def _save(self) -> None:
+    def _save(self, settings: dict[str, ModelSettings] | None = None) -> None:
         """Save settings to the JSON file.
 
         Must be called while holding the lock.
         """
+        if settings is None:
+            settings = self._settings
         data = {
             "version": SETTINGS_VERSION,
             "models": {
-                model_id: settings.to_dict()
-                for model_id, settings in self._settings.items()
+                model_id: value.to_dict() for model_id, value in settings.items()
             },
         }
         self._write_settings_file(data)
-        logger.debug(f"Saved settings for {len(self._settings)} models")
+        logger.debug(f"Saved settings for {len(settings)} models")
 
     def _write_settings_file(self, data: dict) -> None:
         """Replace the settings file with ``data`` atomically."""
@@ -1194,21 +1195,17 @@ class ModelSettingsManager:
             settings: The settings to apply.
         """
         with self._lock:
-            # Handle exclusive default constraint
+            updated = self._settings.copy()
+            updated[model_id] = ModelSettings.from_dict(settings.to_dict())
             if settings.is_default:
-                for mid, s in self._settings.items():
-                    if mid != model_id and s.is_default:
-                        s.is_default = False
-                        logger.info(
-                            f"Cleared is_default from model '{mid}' "
-                            f"(new default: '{model_id}')"
-                        )
+                for mid, current in self._settings.items():
+                    if mid != model_id and current.is_default:
+                        updated[mid] = copy.copy(current)
+                        updated[mid].is_default = False
 
-            # Store a copy of the settings
-            self._settings[model_id] = ModelSettings.from_dict(settings.to_dict())
+            self._save(updated)
+            self._settings = updated
             logger.info(f"Updated settings for model '{model_id}'")
-
-            self._save()
 
     def delete_settings(self, model_id: str) -> bool:
         """Remove all persisted state for a model (settings + profiles).
