@@ -188,6 +188,44 @@ def test_qwen4_prefill_profile_gathered_core_caps_score_matrix():
     assert gathered < 12 * 1024**3
 
 
+def test_qwen4_affine8_admission_prices_packed_qsa_kv():
+    from mlx_lm.models.cache import ArraysCache
+
+    config = SimpleNamespace(
+        model_type="qwen4_exp",
+        num_hidden_layers=40,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        indexer_n_heads=4,
+        indexer_head_dim=128,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+        full_attention_interval=4,
+        layer_types=(["linear_attention"] * 3 + ["full_attention"]) * 10,
+    )
+    sched = _make_scheduler()
+    sched.model = MagicMock()
+    sched.model.config = config
+    sched.model._language_model = None
+    sched.model.language_model = None
+    del sched.model.args
+    sched.model.make_cache.return_value = [
+        QSAKVCache() if (i + 1) % 4 == 0 else ArraysCache(size=2) for i in range(40)
+    ]
+    sched.memory_monitor = MemoryMonitor(None, eviction_enabled=False)
+    sched._turboquant_kv_bits = 8.0
+    sched._turboquant_kv_scheme = "affine8"
+    sched._turboquant_skip_last = True
+
+    sched._set_model_info_for_monitor()
+
+    assert sched.memory_monitor.is_qwen4_gathered_prefill_profile() is True
+    # Per token: nine affine8 QSA layers at 2 x 2 x 272 B of K/V, the last one
+    # at 2 x 2 x 512 B, plus 280 B of index key and positions in each of the ten.
+    assert sched.memory_monitor.estimate_prompt_kv_bytes(1000) == 14_640 * 1000
+
+
 class TestSetModelInfoForMonitorVLMWalk:
     """``_set_model_info_for_monitor`` must prefer LM dimensions from a
     nested sub-config when one exists, otherwise fall back to top-level."""
