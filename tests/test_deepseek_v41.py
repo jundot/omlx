@@ -244,6 +244,22 @@ def test_chunk_boundaries_and_late_join():
     )
 
 
+def test_bos_sink_guard_keeps_first_tokens_out_of_batched_decode(monkeypatch):
+    monkeypatch.setattr(
+        "omlx.patches.deepseek_v41.decode_fused.supported", lambda layer, c: True
+    )
+    model = LanguageModel(tiny(bos_sink_guard=True))
+    filled = DeepseekV41Cache(0)
+    filled.cache[0] = mx.array([5], mx.int32)
+
+    def batch_ok(*rows):
+        cache = [DeepseekV41Cache.merge(list(rows)) for _ in model.layers]
+        return model._batched_decode_ok((len(rows), 1), cache, None, None, False, {})
+
+    assert batch_ok(filled, filled)
+    assert not batch_ok(filled, DeepseekV41Cache(0))
+
+
 def test_extract_trims_batch_padding_to_row_offset():
     model = LanguageModel(tiny(window_size=8))
     a = mx.array([[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]])
