@@ -8434,7 +8434,7 @@
             // Folders the downloader writes, which an update check can compare.
             get hfUpdateRepoIds() {
                 return this.hfModels
-                    .filter(m => m.repo_id && m.source_type === 'local')
+                    .filter(m => m.repo_id && m.source_type === 'local' && !m.incomplete)
                     .map(m => m.repo_id);
             },
 
@@ -9137,7 +9137,7 @@
                     const latest = tasks.findLast(matches);
                     return latest && latest.status !== 'completed';
                 });
-                return !unfinished && this.hfModels.some(matches);
+                return !unfinished && this.hfModels.some(m => !m.incomplete && matches(m));
             },
 
             // =================================================================
