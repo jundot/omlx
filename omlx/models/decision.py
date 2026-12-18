@@ -35,6 +35,9 @@ logger = logging.getLogger(__name__)
 
 ChunkSize = Callable[[], int]
 
+# State of a /v1/decisions request whose input has images and no text.
+IMAGE_ONLY_STATE = "(see image)"
+
 
 class DecisionRequestError(ValueError):
     """The request breaks a rule of the model's question format."""

@@ -45,7 +45,8 @@ class SystemOneRequest(BaseModel):
     """Base64 image data URIs. An oMLX extension to the System One API."""
 
     videos: list[str] | None = None
-    """Base64 video data URIs, for models that read video (Decision 3.0)."""
+    """Base64 video data URIs, for models that read video (Decision 3.0,
+    Gemma-video-classifier)."""
 
     truncate: bool = True
     """Clef only: cut the state to fit the context instead of returning 413."""

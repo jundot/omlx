@@ -2,8 +2,8 @@
 """
 Decision engine for oMLX.
 
-Serves decision models (Clef, OpenJev, Decision 3.0, d1) through
-``/v1/systemone``. A request runs prompt forwards and no decoding. The engine
+Serves decision models (Clef, OpenJev, Decision 3.0, d1,
+Gemma-video-classifier) through ``/v1/systemone``. A request runs prompt forwards and no decoding. The engine
 steps the model's generator one chunk per executor call, so active chat
 decodes get the GPU between chunks.
 """
@@ -23,6 +23,7 @@ from ..model_discovery import decision_kind
 from ..models.clef import ClefModel
 from ..models.d1 import D1Model
 from ..models.d3 import D3Model
+from ..models.gemma_video import GemmaVideoModel
 from ..models.openjev import OpenJevModel
 from ..scheduler import _CONTENDED_CHUNK_FLOOR, SchedulerConfig
 from .base import BaseNonStreamingEngine
@@ -35,8 +36,9 @@ _MODEL_CLASSES = {
     "openjev": OpenJevModel,
     "d3": D3Model,
     "d1": D1Model,
+    "gemma_video": GemmaVideoModel,
 }
-DecisionModel = ClefModel | OpenJevModel | D3Model | D1Model
+DecisionModel = ClefModel | OpenJevModel | D3Model | D1Model | GemmaVideoModel
 
 
 class DecisionEngine(BaseNonStreamingEngine):
@@ -82,7 +84,7 @@ class DecisionEngine(BaseNonStreamingEngine):
         if kind is None:
             raise ValueError(
                 f"{self._model_name} is not a supported decision model "
-                "(Clef, OpenJev, Decision 3.0 or d1)"
+                "(Clef, OpenJev, Decision 3.0, d1 or Gemma-video-classifier)"
             )
         logger.info(f"Starting decision engine ({kind}): {self._model_name}")
         model = _MODEL_CLASSES[kind](

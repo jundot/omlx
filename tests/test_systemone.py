@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the decision models behind /v1/systemone (Clef, OpenJev, d3)."""
 
+import base64
 import copy
 import inspect
 import json
@@ -18,7 +19,7 @@ import mlx.nn as nn  # noqa: E402
 from mlx.utils import tree_flatten  # noqa: E402
 
 from omlx.exceptions import InvalidRequestError  # noqa: E402
-from omlx.models import clef, d1, d3, decision, openjev  # noqa: E402
+from omlx.models import clef, d1, d3, decision, gemma_video, openjev  # noqa: E402
 from omlx.models.decision import (  # noqa: E402
     DecisionBackbone,
     DecisionContextLengthError,
@@ -1010,6 +1011,121 @@ def test_d1_rejects_media_instructions_and_videos():
                 "questions": {"q": {"type": "noul", "instructions": "?"}},
             }
         )
+
+
+# --------------------------------------------------------------------------
+# Gemma-video-classifier
+
+
+class _GemmaVideoProcessor:
+    """Two image slots per frame and one token per character."""
+
+    def __call__(self, images=None, videos=None, **kwargs):
+        frames = np.stack([np.asarray(f) for f in images]) if images else videos[0]
+        key = "pixel_values" if images else "pixel_values_videos"
+        return {"input_ids": np.ones((1, 2 * len(frames)), np.int32), key: frames}
+
+    def tokenizer(self, texts, **kwargs):
+        width = max(map(len, texts))
+        ids = np.array([_chars(text.ljust(width, "\0")) for text in texts])
+        return {"input_ids": ids, "attention_mask": (ids > 0).astype(np.int32)}
+
+
+@pytest.fixture
+def gemma_video_model(monkeypatch):
+    """The real readout over fixed embeddings: the clip is the first axis."""
+    vectors = {"on axis": [1.0, 0.0], "near": [0.8, 0.6], "off axis": [0.0, 1.0]}
+
+    def embed(inputs):
+        if "attention_mask" not in inputs:
+            return mx.array([[1.0, 0.0]])
+        texts = [_text(i for i in row if i) for row in inputs["input_ids"]]
+        prompt = gemma_video.TEXT_PROMPT
+        return mx.array([vectors[text.removeprefix(prompt)] for text in texts])
+
+    model = gemma_video.GemmaVideoModel("unused")
+    model.processor = _GemmaVideoProcessor()
+    model.action_text = mx.array([[1.0, 0.0], [0.6, 0.8]])
+    model.config = {
+        "num_frames": 4,
+        "choice_scale": 5.0,
+        "bool_calibration": {
+            "cosine": 1.0,
+            "margin": 2.0,
+            "bias": -0.5,
+            "same_meaning": 0.85,
+        },
+    }
+    monkeypatch.setattr(model, "_embed", embed)
+    return model
+
+
+def _video_uri(tmp_path, levels):
+    cv2 = pytest.importorskip("cv2")
+    path = tmp_path / "clip.avi"
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 10, (32, 32))
+    for level in levels:
+        writer.write(np.full((32, 32, 3), level, np.uint8))
+    writer.release()
+    return "data:video/avi;base64," + base64.b64encode(path.read_bytes()).decode()
+
+
+def test_gemma_video_samples_frames_across_the_video(tmp_path):
+    uri = _video_uri(tmp_path, range(0, 200, 5))
+    levels = [np.asarray(f).mean() for f in gemma_video.sample_video(uri, 4)]
+    assert levels == pytest.approx([10, 65, 130, 185], abs=6)
+
+
+def test_gemma_video_answers_choice_and_noul(gemma_video_model, tmp_path):
+    request = {
+        "state": "",
+        "questions": {
+            "what": {"type": "choice", "criteria": {"a": "off axis", "near": None}},
+            "same": {"type": "noul", "instructions": "on axis"},
+            "other": {"type": "noul", "instructions": "off axis"},
+        },
+        "videos": [_video_uri(tmp_path, range(0, 200, 5))],
+    }
+    result = _drain(gemma_video_model.run(gemma_video_model.encode(request), int))
+
+    near = round(1 / (1 + math.exp(-5 * 0.8)), 4)
+    assert result["answers"]["what"] == {
+        "type": "choice",
+        "choice": "near",
+        "confidence": near,
+        "probabilities": {"a": pytest.approx(1 - near, abs=1e-4), "near": near},
+    }
+    # The action that says the same is not a rival; the other one is.
+    same = 1 / (1 + math.exp(-(1.0 + 2 * (1.0 - 0.6) - 0.5)))
+    other = 1 / (1 + math.exp(-(0.0 + 2 * (0.0 - 1.0) - 0.5)))
+    assert result["answers"]["same"]["noul"] == pytest.approx(same, abs=1e-4)
+    assert result["answers"]["other"]["noul"] == pytest.approx(other, abs=1e-4)
+    prompt = len(gemma_video.TEXT_PROMPT)
+    texts = ["off axis", "near", "on axis", "off axis"]
+    assert result["input_tokens"] == 8 + sum(prompt + len(text) for text in texts)
+
+
+_STATEMENT = {"q": {"type": "noul", "instructions": "on axis"}}
+
+
+@pytest.mark.parametrize(
+    "request_fields, message",
+    [
+        ({"state": "some text", "images": ["x"]}, "state must be an empty string"),
+        ({}, "either images or one video"),
+        ({"images": ["x"], "videos": ["y"]}, "either images or one video"),
+        ({"videos": ["x", "y"]}, "one video per request"),
+        ({"questions": {"q": {"type": "score", "criteria": ["a", "b"]}}}, "choice and"),
+        ({"questions": {"q": {"type": "choice", "criteria": ["a"]}}}, "must map"),
+        ({"questions": {"q": {"type": "noul", "instructions": None}}}, "must be text"),
+    ],
+)
+def test_gemma_video_rejects_unsupported_requests(
+    gemma_video_model, request_fields, message
+):
+    request = {"state": "", "questions": _STATEMENT, **request_fields}
+    with pytest.raises(DecisionRequestError, match=message):
+        gemma_video_model.encode(request)
 
 
 # --------------------------------------------------------------------------
