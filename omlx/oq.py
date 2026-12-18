@@ -12085,9 +12085,12 @@ class _OQRefineWriter:
         self._read_name: str | None = None
         self._read_tensors: dict[str, mx.array] = {}
         for key, shard in weight_map.items():
-            if not key.endswith(".scales") or self.spec(key[:-7]) is None:
+            if not key.endswith(".scales"):
                 continue
-            layer = _extract_layer_index(key[:-7])
+            base = key[:-7]
+            if _is_mtp_tensor(base) or self.spec(base) is None:
+                continue
+            layer = _extract_layer_index(base)
             layer = layer if layer >= 0 else sys.maxsize
             self.last_layer[shard] = max(self.last_layer.get(shard, -1), layer)
 
@@ -12555,13 +12558,13 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
         mask = None
         position_ids = {"kind": _FLINT_LAYER_STATE_KIND}
     else:
-        _, masks, position_ids = _prepare_layer_inputs(
+        masks, position_ids = _prepare_layer_inputs(
             _StreamingNoModel(),
             [None],
             calib[:1],
             embedded[:1],
             noncausal=_noncausal_attention(config),
-        )
+        )[1:]
         mask = masks[0]
     mx.eval(embedded)
     plan = _oqe_calibration_batch_plan(
@@ -12571,6 +12574,7 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
         0, int(calib.shape[0]), max(1, int(plan["micro_batch_size"]))
     )
     working = [embedded[lo:hi] for lo, hi in ranges]
+    del embedded
     slot_states = None
     if is_qwen4_exp:
         slot_states = [
@@ -12624,7 +12628,7 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
             writer,
             stats,
         )
-        del block
+        del block, run_slots
         progress(layer_idx + 1, total_layers)
 
     if is_qwen4_exp and stats["skipped_layers"] == 0:
