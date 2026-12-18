@@ -2626,13 +2626,28 @@ def _mtp_declared_layers(config: dict) -> int:
     return max(top, text)
 
 
+_SAFETENSORS_INDEX_NAMES = (
+    "model.safetensors.index.json",
+    "consolidated.safetensors.index.json",
+)
+
+
+def _find_weight_index(directory: Path) -> Path | None:
+    """Return the first recognized safetensors index in ``directory``, if any."""
+    for name in _SAFETENSORS_INDEX_NAMES:
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _shard_key_map(model_dir: Path) -> dict:
     """Map tensor key -> shard filename without loading tensor data.
 
     Index-first; falls back to reading only the safetensors JSON headers.
     """
-    index_path = model_dir / "model.safetensors.index.json"
-    if index_path.exists():
+    index_path = _find_weight_index(model_dir)
+    if index_path is not None:
         with open(index_path) as f:
             return dict(json.load(f).get("weight_map") or {})
     key_map: dict = {}
@@ -4580,8 +4595,8 @@ def source_config(model_path: str | Path) -> dict:
 
 def _source_weight_files(model_path: str | Path) -> list[Path]:
     source = Path(model_path)
-    index_path = source / "model.safetensors.index.json"
-    if index_path.exists():
+    index_path = _find_weight_index(source)
+    if index_path is not None:
         with open(index_path) as f:
             shards = {source / name for name in json.load(f)["weight_map"].values()}
     else:
