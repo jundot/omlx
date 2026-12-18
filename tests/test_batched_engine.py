@@ -41,6 +41,7 @@ class FakeStreamingCore:
         yield SimpleNamespace(
             output_text="partial",
             new_text="partial",
+            new_token_ids=[100, 101],
             prompt_tokens=1,
             completion_tokens=1,
             finished=False,
@@ -450,6 +451,69 @@ class TestBatchedEngineStreamingCleanup:
         await stream.aclose()
 
         assert fake_engine.add_request_kwargs["request_id"] == "req-progress"
+
+
+class TestBatchedEngineTokenForwarding:
+    """Scheduler token ids must reach GenerationOutput.tokens (#5969).
+
+    The server marks real think-tag boundaries by token id; without the
+    ids the marker degrades to text matching and a quoted ``</think>``
+    splits the reasoning channel.
+    """
+
+    @pytest.mark.asyncio
+    async def test_stream_generate_forwards_new_token_ids(self):
+        from omlx.engine.batched import BatchedEngine
+
+        engine = BatchedEngine(model_name="test-model")
+        engine._loaded = True
+        engine._engine = FakeStreamingCore()
+
+        stream = engine.stream_generate("hello")
+        first = await stream.__anext__()
+        await stream.aclose()
+
+        assert first.tokens == [100, 101]
+
+    @pytest.mark.asyncio
+    async def test_generate_forwards_output_token_ids(self):
+        from omlx.engine.batched import BatchedEngine
+
+        class _Core:
+            async def generate(self, **kwargs):
+                return SimpleNamespace(
+                    output_text="done",
+                    output_token_ids=[7, 8, 9],
+                    prompt_tokens=1,
+                    completion_tokens=3,
+                    finish_reason="stop",
+                    tool_calls=None,
+                    logprobs=None,
+                    cached_tokens=0,
+                    first_token_at=None,
+                )
+
+        engine = BatchedEngine(model_name="test-model")
+        engine._loaded = True
+        engine._engine = _Core()
+
+        output = await engine.generate("hello")
+
+        assert output.tokens == [7, 8, 9]
+
+    @pytest.mark.asyncio
+    async def test_vlm_stream_generate_forwards_new_token_ids(self):
+        from omlx.engine.vlm import VLMBatchedEngine
+
+        engine = VLMBatchedEngine(model_name="test-model")
+        engine._loaded = True
+        engine._engine = FakeStreamingCore()
+
+        stream = engine.stream_generate("hello")
+        first = await stream.__anext__()
+        await stream.aclose()
+
+        assert first.tokens == [100, 101]
 
 
 class TestBatchedEngineApplyChatTemplate:
