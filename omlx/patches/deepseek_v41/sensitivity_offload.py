@@ -162,7 +162,7 @@ class _CaptureBlock:
         return out
 
 
-def _capture_layer_calls(model, calib_data):
+def _capture_layer_calls(model, calib_data, progress=None):
     core = model.language_model
     layers = list(core.layers)
     rows = [[] for _ in layers]
@@ -172,14 +172,23 @@ def _capture_layer_calls(model, calib_data):
         _CaptureBlock(i, layer, rows[i], last_outputs, last)
         for i, layer in enumerate(layers)
     ]
+    total = len(calib_data)
     try:
         core.layers = wrapped
-        for row in calib_data:
+        for index, row in enumerate(calib_data):
             cache = core.make_cache()
             out = core(row[None], cache=cache, skip_logits=True)
             mx.eval(out, [item.state for item in cache])
             del out, cache
             mx.clear_cache()
+            if progress is not None:
+                progress("capture", index + 1, total)
+            if (index + 1) % 8 == 0 or index + 1 == total:
+                logger.info(
+                    "V4.1 sensitivity: captured %d/%d samples",
+                    index + 1,
+                    total,
+                )
     finally:
         core.layers = layers
     if any(len(r) != len(last_outputs) for r in rows) or not last_outputs:
@@ -304,6 +313,7 @@ def measure_offloaded_sensitivity(
     num_samples=64,
     seq_length=256,
     hadamard=False,
+    progress=None,
 ):
     calib_data = core_oq._load_calibration_data(
         tokenizer,
@@ -319,7 +329,7 @@ def measure_offloaded_sensitivity(
     blocks = list(core.layers)
     groups = ["other", "routed"] if routed else ["other"]
     with oq_sensitivity._differentiable(model):
-        rows, last_outputs = _capture_layer_calls(model, calib_data)
+        rows, last_outputs = _capture_layer_calls(model, calib_data, progress=progress)
         n_rows = len(last_outputs)
         keys = mx.random.split(mx.random.key(0), n_rows)
         cotangents = [
@@ -425,6 +435,15 @@ def measure_offloaded_sensitivity(
                 block.ffn.experts = original
                 del targets, full
                 mx.clear_cache()
+            done = len(blocks) - layer
+            if progress is not None:
+                progress("measure", done, len(blocks))
+            logger.info(
+                "V4.1 sensitivity: layer %d done (%d/%d)",
+                layer,
+                done,
+                len(blocks),
+            )
     scores = {group: dict.fromkeys(range(len(blocks)), 0.0) for group in groups}
     for row_fisher in fisher:
         oq_sensitivity._add_normalized(scores, row_fisher)

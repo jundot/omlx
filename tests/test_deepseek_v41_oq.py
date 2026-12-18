@@ -1082,6 +1082,7 @@ def test_offloaded_sensitivity_matches_resident_fisher(tmp_path, monkeypatch):
             hadamard=True,
         )
         offloaded_config = {"model_type": "deepseek_v41", "n_routed_experts": 4}
+        events = []
         actual = sensitivity_offload.measure_offloaded_sensitivity(
             offloaded,
             offloaded_proc.tokenizer,
@@ -1090,7 +1091,13 @@ def test_offloaded_sensitivity_matches_resident_fisher(tmp_path, monkeypatch):
             num_samples=2,
             seq_length=8,
             hadamard=True,
+            progress=lambda phase, done, total: events.append((phase, done, total)),
         )
+        assert events == [
+            ("capture", 1, 2),
+            ("capture", 2, 2),
+            *[("measure", step, 5) for step in range(1, 6)],
+        ]
         assert sorted(actual) == sorted(expected)
         np.testing.assert_allclose(
             [actual[k] for k in expected],
