@@ -43,8 +43,9 @@ from omlx.patches.mistral_large5.processing import CHAT_TEMPLATE
 from omlx.patches.mistral_large5.vision import MistralLarge5PatchMerger
 from omlx.patches.qwen35_verify_qmm import _is_armed, set_verify_qmm_armed
 from omlx.request import Request, SamplingParams
-from omlx.scheduler import Scheduler, SchedulerConfig
+from omlx.scheduler import Scheduler, SchedulerConfig, _token_bytes
 from omlx.utils.model_loading import lightning_mtp_supported
+from omlx.utils.tokenizer import create_streaming_detokenizer
 
 NEMOCHONK_PATTERN = (
     "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
@@ -587,6 +588,16 @@ def _write_release(path):
     }
     (path / "tekken.json").write_text(json.dumps(tekken))
     return tensors
+
+
+def test_native_release_streaming_token_bytes(tmp_path) -> None:
+    source = tmp_path / "release"
+    _write_release(source)
+    _, processor = mistral5_loading.load(source)
+    tokenizer = processor.tokenizer
+    decoder = create_streaming_detokenizer(tokenizer, source)
+    ids = tokenizer.encode("🦦", add_special_tokens=False)
+    assert b"".join(_token_bytes(decoder, tokenizer, i) for i in ids) == "🦦".encode()
 
 
 def test_native_release_from_hf_cache(tmp_path) -> None:

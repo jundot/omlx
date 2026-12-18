@@ -4,6 +4,7 @@
 import json
 import logging
 import tempfile
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -75,9 +76,11 @@ def load(
             load_mtp=mtp_requested,
             load_vision=load_vision,
         )
-        with tempfile.TemporaryDirectory() as folder:
-            write_sidecars(model_path, folder, raw_config)
-            processor = load_processor(Path(folder))
+        folder = tempfile.TemporaryDirectory()
+        write_sidecars(model_path, folder.name, raw_config)
+        processor = load_processor(Path(folder.name))
+        # Streaming decoder selection reads tokenizer.json after model load.
+        weakref.finalize(processor.tokenizer, folder.cleanup)
     else:
         has_mtp_weights = _load_converted_weights(
             model, model_path, config, lazy, mtp_requested, load_vision
