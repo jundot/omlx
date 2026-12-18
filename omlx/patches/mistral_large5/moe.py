@@ -115,6 +115,8 @@ class SwitchClampedReLU2MLP(nn.Module):
         if (
             do_sort
             and verify
+            # MLX switches sorted gathers to a matrix kernel at four slots per expert.
+            and indices.size < 4 * w.num_experts
             and indices.shape[-1] in quant_fast.moe_weighted_sum_top_ks()
         ):
             h = mxfp4_relu2(x, w.weight, w.scales, indices, self.clamp_scale)

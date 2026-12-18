@@ -327,15 +327,16 @@ def test_decode_switch_mlp_matches_stock_expert_order(
 
 
 @needs_nax
+@pytest.mark.parametrize("experts, unsorted", [(16, ()), (20, (7,)), (21, (7, 8))])
 def test_verify_weighted_experts_preserve_slot_order(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, experts: int, unsorted: tuple[int, ...]
 ) -> None:
-    experts = 16
+    mx.random.seed(0)
     switch = SwitchClampedReLU2MLP(768, 4096, experts, clamp_scale=16.0)
     switch.set_dtype(mx.bfloat16)
     nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
     x = mx.random.normal((1, 8, 768), key=mx.random.key(32)).astype(mx.bfloat16)
-    indices = (mx.arange(80).reshape(1, 8, 10) % experts).astype(mx.uint32)
+    indices = (mx.arange(80).reshape(1, 8, 10) % 16).astype(mx.uint32)
     scores = mx.random.uniform(shape=indices.shape, key=mx.random.key(12))
     calls = []
     project = mistral5_moe.mxfp4_relu2
@@ -355,7 +356,7 @@ def test_verify_weighted_experts_preserve_slot_order(
 
     expected_calls = [(2, True), (3, True), (4, True)]
     if 10 in mistral5_moe.quant_fast.moe_weighted_sum_top_ks():
-        expected_calls.extend([(7, False), (8, False)])
+        expected_calls.extend((n, False) for n in unsorted)
     assert calls == expected_calls
 
 
