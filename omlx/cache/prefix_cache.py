@@ -39,6 +39,7 @@ from .paged_cache import (
     CacheBlock,
     PagedCacheManager,
     compute_block_hash,
+    compute_chain_hashes,
     resolve_block_extra_keys,
 )
 from .paged_ssd_cache import (
@@ -840,12 +841,26 @@ class BlockAwarePrefixCache(CacheManager):
         if not tokens:
             return None, tokens
 
+        # Both lookups below walk the prompt's chain hashes. Compute the chain
+        # once and share it - but only when the per-block salt is uniform, i.e.
+        # no segmented extra-key ranges and no token-start offset (those two
+        # paths resolve salts per block today and must keep doing so).
+        chain_hashes = None
+        if extra_key_ranges is None and extra_key_token_start is None:
+            chain_hashes = compute_chain_hashes(
+                tokens,
+                self.block_size,
+                extra_keys=extra_keys,
+                model_name=self.paged_cache.model_name,
+            )
+
         # Try to find shared prefix blocks
         shared_block_ids, shared_block_hashes, _ = self.paged_cache.find_shared_prefix(
             tokens,
             extra_keys=extra_keys,
             extra_key_token_start=extra_key_token_start,
             extra_key_ranges=extra_key_ranges,
+            precomputed_hashes=chain_hashes,
         )
 
         if shared_block_ids:
@@ -889,7 +904,9 @@ class BlockAwarePrefixCache(CacheManager):
             self.paged_cache.delete_block_table(request_id)
 
         # Try prefix index for longer matches
-        best_match = self._find_best_prefix_match(tokens, extra_keys=extra_keys)
+        best_match = self._find_best_prefix_match(
+            tokens, extra_keys=extra_keys, precomputed_hashes=chain_hashes
+        )
         if best_match:
             prefix_len, matched_block_ids, num_blocks, chain_hashes = best_match
 
@@ -5509,6 +5526,7 @@ class BlockAwarePrefixCache(CacheManager):
         self,
         tokens: list[int],
         extra_keys: tuple[Any, ...] | None = None,
+        precomputed_hashes: list | None = None,
     ) -> tuple[int, tuple[int, ...], int, list[bytes]] | None:
         """Find best matching prefix in the index.
 
@@ -5527,18 +5545,21 @@ class BlockAwarePrefixCache(CacheManager):
         num_blocks = 0
         chain_hashes: list[bytes] = []
 
-        for start in range(0, len(tokens), self.block_size):
+        for i, start in enumerate(range(0, len(tokens), self.block_size)):
             end = min(start + self.block_size, len(tokens))
             block_tokens = tokens[start:end]
             if not block_tokens:
                 break
 
-            parent_hash = compute_block_hash(
-                parent_hash,
-                block_tokens,
-                extra_keys=extra_keys,
-                model_name=self.paged_cache.model_name,
-            )
+            if precomputed_hashes is not None:
+                parent_hash = precomputed_hashes[i]
+            else:
+                parent_hash = compute_block_hash(
+                    parent_hash,
+                    block_tokens,
+                    extra_keys=extra_keys,
+                    model_name=self.paged_cache.model_name,
+                )
             prefix_len += len(block_tokens)
             num_blocks += 1
             chain_hashes.append(parent_hash)
