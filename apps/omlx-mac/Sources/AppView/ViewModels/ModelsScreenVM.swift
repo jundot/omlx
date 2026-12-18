@@ -4,7 +4,9 @@ import SwiftUI
 @Observable
 final class ModelsScreenVM {
     private(set) var allModels: [ModelDTO] = []
-    var lastError: String?
+    var lastError: String? { actionError ?? listError }
+    private var actionError: String?
+    private var listError: String?
     /// Library row the user just clicked "trash" on; non-nil drives the
     /// confirmation dialog. Cleared on cancel or after delete completes.
     var pendingRemoveID: String?
@@ -103,10 +105,11 @@ final class ModelsScreenVM {
         Task { [weak self] in
             do {
                 _ = try await client.loadModel(id: id)
+                self?.actionError = nil
                 await self?.refresh()
             } catch {
                 guard let self else { return }
-                self.lastError = error.omlxDescription
+                self.actionError = error.omlxDescription
             }
         }
     }
@@ -115,10 +118,11 @@ final class ModelsScreenVM {
         Task { [weak self] in
             do {
                 _ = try await client.unloadModel(id: id)
+                self?.actionError = nil
                 await self?.refresh()
             } catch {
                 guard let self else { return }
-                self.lastError = error.omlxDescription
+                self.actionError = error.omlxDescription
             }
         }
     }
@@ -129,10 +133,11 @@ final class ModelsScreenVM {
                 var patch = ModelSettingsPatch()
                 patch.isFavorite = favorite
                 _ = try await client.updateModelSettings(id: id, patch: patch)
+                self?.actionError = nil
                 await self?.refresh()
             } catch {
                 guard let self else { return }
-                self.lastError = error.omlxDescription
+                self.actionError = error.omlxDescription
             }
         }
     }
@@ -144,11 +149,11 @@ final class ModelsScreenVM {
             defer { Task { @MainActor [weak self] in self?.deletingID = nil } }
             do {
                 _ = try await client.deleteHFModel(modelName: id)
+                self?.actionError = nil
                 await self?.refresh()
-                self?.lastError = nil
             } catch {
                 guard let self else { return }
-                self.lastError = error.omlxDescription
+                self.actionError = error.omlxDescription
             }
         }
     }
@@ -157,9 +162,9 @@ final class ModelsScreenVM {
         guard let client else { return }
         do {
             self.allModels = sortModelsByName(try await client.listModels().models)
-            self.lastError = nil
+            self.listError = nil
         } catch {
-            self.lastError = error.omlxDescription
+            self.listError = error.omlxDescription
         }
     }
 
