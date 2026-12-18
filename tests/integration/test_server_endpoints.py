@@ -13,7 +13,7 @@ import threading
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -2171,7 +2171,7 @@ class TestSystemOneEndpoint:
                 "urgent": {"type": "noul", "noul": 0.75},
                 "team": {"type": "noul", "noul": 0.75},
             },
-            "usage": {"input_tokens": 42, "output_tokens": 0},
+            "usage": {"input_tokens": 42, "output_tokens": 0, "cached_tokens": 0},
         }
         (call,) = mock_decision_engine.encoded
         assert call["truncate"] is False
@@ -2180,6 +2180,28 @@ class TestSystemOneEndpoint:
             "billing": None,
             "tech": None,
         }
+
+    def test_systemone_surfaces_cached_tokens_in_usage_and_metrics(
+        self, client, mock_decision_engine, monkeypatch
+    ):
+        metrics = SimpleNamespace(record_request_complete=MagicMock())
+        monkeypatch.setattr("omlx.server.get_server_metrics", lambda: metrics)
+        mock_decision_engine.systemone = AsyncMock(
+            return_value={
+                "answers": {"urgent": {"type": "noul", "noul": 0.5}},
+                "input_tokens": 42,
+                "cached_tokens": 30,
+            }
+        )
+        response = client.post("/v1/systemone", json=self._BODY)
+        assert response.status_code == 200
+        assert response.json()["usage"] == {
+            "input_tokens": 42,
+            "output_tokens": 0,
+            "cached_tokens": 30,
+        }
+        kwargs = metrics.record_request_complete.call_args.kwargs
+        assert (kwargs["prompt_tokens"], kwargs["cached_tokens"]) == (42, 30)
 
     def test_systemone_leases_model_before_encode(
         self, client, mock_engine_pool, mock_decision_engine
@@ -2288,7 +2310,11 @@ class TestDecisionsEndpoint:
         assert response.status_code == 200
         data = response.json()
         assert data["model"] == "test-model"
-        assert data["usage"] == {"input_tokens": 14, "output_tokens": 0}
+        assert data["usage"] == {
+            "input_tokens": 14,
+            "output_tokens": 0,
+            "cached_tokens": 0,
+        }
         urgent, team = data["answers"]
         assert urgent == {"type": "predicate", "name": "urgent", "probability": 0.7311}
         assert team["choice"] == "billing"
