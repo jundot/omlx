@@ -25,7 +25,11 @@ from .calibration import (
 )
 from .config import ModelConfig
 from .loading import load
-from .moe_offload import admission_bytes, fit_resident_fraction
+from .moe_offload import (
+    ExpertOffloadPlan,
+    admission_bytes,
+    fit_resident_fraction,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +69,19 @@ def _gram_pass_workspace_bytes(
     )
 
 
+def _gram_pass_reserve_bytes(source, reserve_bytes: int) -> int:
+    raw = json.loads((Path(source) / "config.json").read_text())
+    mapping = json.loads((Path(source) / "model.safetensors.index.json").read_text())[
+        "weight_map"
+    ]
+    plan = ExpertOffloadPlan(source, raw, mapping, ModelConfig.from_dict(raw), 1.0)
+    try:
+        layer_bytes = max(plan.layer_bytes.values(), default=0)
+    finally:
+        plan.close()
+    return min(max(0, int(reserve_bytes)), 8 * layer_bytes)
+
+
 def _calibration_gram_fraction(
     source,
     requested_fraction: float | None,
@@ -79,7 +96,7 @@ def _calibration_gram_fraction(
         return requested_fraction
     workspace = _gram_pass_workspace_bytes(
         source, num_samples, seq_length, layers_per_pass
-    ) + max(0, int(reserve_bytes))
+    ) + _gram_pass_reserve_bytes(source, reserve_bytes)
     samples = _gram_pass_samples(num_samples)
     limit = min(ceiling, soft) if soft > 0 else ceiling
     if requested_fraction is None:
