@@ -317,6 +317,19 @@ class TestSchedulerStepOutputs:
 class TestSchedulerInitialization:
     """Tests for Scheduler initialization."""
 
+    def test_tokenizer_clone_isolates_large_vocab_tables(self):
+        encoder = {str(i): i for i in range(1001)}
+        decoder = {i: [str(i)] for i in range(1001)}
+        tokenizer = SimpleNamespace(encoder=encoder, decoder=decoder, alias=encoder)
+
+        clone = scheduler_module._clone_tokenizer_for_thread(tokenizer)
+        clone.encoder["new"] = 1001
+        clone.decoder[0].append("new")
+
+        assert clone.alias is clone.encoder
+        assert "new" not in tokenizer.encoder
+        assert tokenizer.decoder[0] == ["0"]
+
     def test_init_with_defaults(self, mock_model, mock_tokenizer):
         """Test Scheduler initializes with default config."""
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)

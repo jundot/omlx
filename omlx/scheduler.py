@@ -2545,22 +2545,12 @@ class _BoundarySnapshotProvider:
         )
 
 
-def _collect_immutable_tokenizer_memo(
+def _collect_tokenizer_memo(
     obj: Any,
     memo: dict[int, Any],
     seen: set[int] | None = None,
     depth: int = 0,
 ) -> None:
-    """Populate a deepcopy memo with immutable, thread-safe tokenizer tables.
-
-    HuggingFace Rust ``tokenizers.Tokenizer`` backends (RefCell) are NEVER
-    added to ``memo`` so they continue to receive a full independent deep copy.
-    Pure-Python / ``tiktoken`` tokenizers (e.g. ``Qwen4Tokenizer``) hold large
-    read-only vocab dicts (248K entries) and immutable ``tiktoken.Encoding``
-    instances that are thread-safe to share across threads; skipping their
-    deep-copy cuts tokenizer cloning from ~275ms to ~1ms while still deep-
-    copying every mutable tokenizer attribute.
-    """
     if depth > 4 or obj is None:
         return
     if seen is None:
@@ -2573,7 +2563,7 @@ def _collect_immutable_tokenizer_memo(
     t_name = type(obj).__name__
     if t_mod.startswith("tokenizers") or t_name == "Tokenizer":
         return
-    if "tiktoken" in t_mod and t_name == "Encoding":
+    if t_mod == "tiktoken.core" and t_name == "Encoding":
         memo[oid] = obj
         return
     if hasattr(obj, "__dict__"):
@@ -2581,10 +2571,7 @@ def _collect_immutable_tokenizer_memo(
             if v is None:
                 continue
             vm = getattr(type(v), "__module__", "") or ""
-            vn = type(v).__name__
-            if "tiktoken" in vm and vn == "Encoding":
-                memo[id(v)] = v
-            elif (
+            if (
                 k
                 in (
                     "encoder",
@@ -2593,12 +2580,19 @@ def _collect_immutable_tokenizer_memo(
                     "bpe_ranks",
                     "_mergeable_ranks",
                 )
-                and isinstance(v, dict)
+                and type(v) is dict
                 and len(v) > 1000
+                and id(v) not in memo
             ):
-                memo[id(v)] = v
+                # Only plain scalar entries are safe to share between threads.
+                table = v.copy()
+                scalars = {str, bytes, int}
+                if set(map(type, table)) <= scalars and set(
+                    map(type, table.values())
+                ) <= scalars:
+                    memo[id(v)] = table
             elif hasattr(v, "__dict__") and not vm.startswith("tokenizers"):
-                _collect_immutable_tokenizer_memo(v, memo, seen, depth + 1)
+                _collect_tokenizer_memo(v, memo, seen, depth + 1)
 
 
 def _clone_tokenizer_for_thread(tokenizer: Any) -> Any:
@@ -2606,10 +2600,8 @@ def _clone_tokenizer_for_thread(tokenizer: Any) -> Any:
     if tokenizer is None:
         return None
     memo: dict[int, Any] = {}
-    _collect_immutable_tokenizer_memo(tokenizer, memo)
-    if memo:
-        return copy.deepcopy(tokenizer, memo)
-    return copy.deepcopy(tokenizer)
+    _collect_tokenizer_memo(tokenizer, memo)
+    return copy.deepcopy(tokenizer, memo)
 
 
 class Scheduler:
@@ -2660,8 +2652,7 @@ class Scheduler:
         self.model = model
         # Clone the tokenizer so the scheduler owns an independent Rust
         # tokenizer backend (avoiding HuggingFace tokenizers Rust RefCell
-        # "RuntimeError: Already borrowed", huggingface/tokenizers#537) while
-        # sharing immutable tiktoken/Python vocab tables.
+        # "RuntimeError: Already borrowed", huggingface/tokenizers#537).
         self.tokenizer = _clone_tokenizer_for_thread(tokenizer)
         self.config = copy.copy(config) if config else SchedulerConfig()
         self._stream = stream if stream is not None else _default_generation_stream
@@ -3842,8 +3833,6 @@ class Scheduler:
             if not is_qwen4_exp_model_type(model_type):
                 return 0
             from .custom_kernels.attention import fast
-            from .custom_kernels.nax import is_nax_available
-            from .settings import get_system_memory
 
             if not (
                 fast.is_native_available()
