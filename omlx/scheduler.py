@@ -533,6 +533,7 @@ try:
     from .memory_monitor import (
         MemoryMonitor,
         collect_kv_layer_specs,
+        estimate_mistral_large5_kv_bytes_per_token,
         estimate_mla_kv_bytes_per_token,
         estimate_qwen4_exp_kv_bytes_per_token,
         make_prefill_memory_profile,
@@ -546,6 +547,7 @@ except ImportError:
     BoundarySnapshotSSDStore = None
     MemoryMonitor = None
     collect_kv_layer_specs = None
+    estimate_mistral_large5_kv_bytes_per_token = None
     estimate_mla_kv_bytes_per_token = None
     estimate_qwen4_exp_kv_bytes_per_token = None
     make_prefill_memory_profile = None
@@ -17606,6 +17608,10 @@ class Scheduler:
                     cache_list_for_tq,
                     base_dtype_size,
                     latent_kv_cache=Scheduler._model_stores_mla_latent(self),
+                )
+            if kv_bytes_per_token is None:
+                kv_bytes_per_token = estimate_mistral_large5_kv_bytes_per_token(
+                    config, base_dtype_size
                 )
             prefill_memory_profile = (
                 make_prefill_memory_profile(

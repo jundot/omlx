@@ -35,6 +35,7 @@ from omlx.patches.ernie5_5 import (
     sparse_prefill_available as ernie55_sparse_prefill_available,
 )
 from omlx.patches.glm_moe_dsa.indexer_nax import max_rows_per_call
+from omlx.patches.mistral_large5.config import TextConfig as MistralLarge5TextConfig
 from omlx.utils.hardware import format_bytes, get_max_working_set_bytes
 
 logger = logging.getLogger(__name__)
@@ -2176,6 +2177,21 @@ def estimate_qwen4_exp_kv_bytes_per_token(
         + 3 * 8
     )
     return float(qsa_layers * per_layer)
+
+
+def estimate_mistral_large5_kv_bytes_per_token(
+    config: object, dtype_size: float
+) -> float | None:
+    """Price Mistral 5 sparse MQA K/V plus each indexer's keys-only cache."""
+    if not isinstance(config, MistralLarge5TextConfig):
+        return None
+    kv_width = config.num_key_value_heads * (config.head_dim + config.v_head_dim)
+    elements = sum(
+        kv_width + config.index_head_dim * spec.has_indexer
+        for spec in config.layer_specs()
+        if not spec.is_linear_attention
+    )
+    return float(elements * dtype_size)
 
 
 # Per-layer caches that hold recurrent state instead of attention KV.
