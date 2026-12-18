@@ -831,10 +831,6 @@ def maybe_apply_pre_load_patches(
         apply_patch()
     if model_type == "ernie5_5_moe":
         apply_pooling_cache_support()
-    if model_type == "mistral_large5":
-        from ..patches.mistral_large5 import apply_mistral_large5_patch
-
-        apply_mistral_large5_patch()
     if not for_vlm and model_type == "deepseek_v41":
         # Cluster ranks are mlx-lm servers; see the patch docstring.
         from ..patches.deepseek_v41_mlx_lm import apply_deepseek_v41_mlx_lm_patch
@@ -1370,9 +1366,6 @@ def _has_mtp_heads(config: dict) -> bool:
         return True
     if int(text_cfg.get("num_nextn_predict_layers", 0) or 0) > 0:
         return True
-    text_mtp_cfg = text_cfg.get("mtp_config") or {}
-    if int(text_mtp_cfg.get("n_layers", 0) or 0) > 0:
-        return True
     # Inkling nests the head declaration under a top-level mtp_config.
     mtp_cfg = config.get("mtp_config") or {}
     if int(mtp_cfg.get("num_nextn_predict_layers", 0) or 0) > 0:
@@ -1499,7 +1492,11 @@ def _checkpoint_has_mtp_weights(model_path: str | Path) -> bool:
     ``mtp/model_mtp.safetensors`` sidecar. If neither contains MTP weights,
     callers skip attaching the MTP module.
     """
-    prefixes = _MTP_WEIGHT_PREFIXES + _nextn_weight_prefixes(model_path)
+    prefixes = (
+        *_MTP_WEIGHT_PREFIXES,
+        "mtp_layers.",
+        *_nextn_weight_prefixes(model_path),
+    )
     if _checkpoint_weight_prefix(model_path, prefixes) is not None:
         return True
     return _checkpoint_weight_prefix(Path(model_path) / "mtp", prefixes) is not None

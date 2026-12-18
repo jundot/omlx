@@ -58,8 +58,8 @@ class MistralLarge5LayerSpec:
     """Architecture spec of one Mistral Large 5 decoder block."""
 
     layer_idx: int
-    mixer_type: str  # "linear_attention" or "full_attention"
-    ffn_type: str  # "none", "dense", or "moe"
+    mixer_type: str
+    ffn_type: str
     use_sparse: bool
     has_indexer: bool
 
@@ -367,7 +367,6 @@ class ModelConfig:
             projector_gelu_tanh_approximate=gelu_tanh,
             add_pre_mm_projector_layer_norm=pre_ln,
             adapter_bias=adapter_bias,
-            quantization={"group_size": 32, "bits": 4, "mode": "mxfp4"},
         )
 
     def to_dict(self) -> dict[str, Any]:

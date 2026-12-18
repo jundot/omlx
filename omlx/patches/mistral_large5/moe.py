@@ -67,15 +67,6 @@ class WideResidualReadout(nn.Module):
         self.num_residuals = num_residuals
         self.read_logit = mx.zeros((num_residuals,), dtype=mx.float32)
 
-    def read(self, streams: mx.array) -> mx.array:
-        # streams: (B, T, S, D)
-        factors = mx.sigmoid(self.read_logit.astype(mx.float32)).astype(streams.dtype)
-        # Sum over stream axis in float32 for precision matching vLLM
-        return mx.sum(
-            streams.astype(mx.float32) * factors.astype(mx.float32)[None, None, :, None],
-            axis=-2,
-        ).astype(streams.dtype)
-
     def read_normed(self, streams: mx.array, norm: nn.RMSNorm) -> mx.array:
         return wide_read_rms_norm(streams, self.read_logit, norm.weight, norm.eps)
 

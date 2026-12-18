@@ -17,49 +17,23 @@ from .processing import load_processor
 
 logger = logging.getLogger(__name__)
 
-_MXFP4_GROUP = 32
-
-
-def _infer_quant_specs(weights: dict[str, mx.array]) -> dict[str, dict[str, Any]]:
-    """Infer per-module MLX quantization specs from loaded .scales tensors."""
-    specs: dict[str, dict[str, Any]] = {}
-    for key, scales in weights.items():
-        if not key.endswith(".scales"):
-            continue
-        stem = key.removesuffix(".scales")
-        weight = weights.get(stem + ".weight")
-        if weight is None:
-            continue
-        if f"{stem}.biases" in weights:
-            bits = (weight.shape[-1] * 32) // (scales.shape[-1] * 64)
-            specs[stem] = {"group_size": 64, "bits": bits, "mode": "affine"}
-        else:
-            bits = weight.shape[-1] // scales.shape[-1]
-            specs[stem] = {
-                "group_size": _MXFP4_GROUP,
-                "bits": bits,
-                "mode": f"mxfp{bits}",
-            }
-    return specs
-
 
 def _quantize_model_for_weights(
     model: nn.Module, weights: dict[str, mx.array], config: ModelConfig
 ) -> None:
-    specs = _infer_quant_specs(weights)
-    if not specs:
+    quantization = config.quantization
+    if quantization is None:
         return
-    default_q = config.quantization or {"group_size": _MXFP4_GROUP, "bits": 4, "mode": "mxfp4"}
     default_spec = {
-        k: default_q[k] for k in ("group_size", "bits", "mode") if k in default_q
+        k: quantization[k] for k in ("group_size", "bits", "mode") if k in quantization
     }
 
-    def predicate(path: str, _module: nn.Module) -> Any:
-        if path in specs:
-            return specs[path]
-        return False
+    def predicate(path: str, _module: nn.Module) -> bool | dict[str, Any]:
+        if f"{path}.scales" not in weights:
+            return False
+        return quantization.get(path, default_spec)
 
-    nn.quantize(model, class_predicate=predicate, **default_spec)
+    nn.quantize(model, class_predicate=predicate)
 
 
 def load(

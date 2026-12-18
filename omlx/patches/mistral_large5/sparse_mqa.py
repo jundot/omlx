@@ -17,9 +17,8 @@ _SPARSE_MQA_MICRO_CHUNK = 16
 
 
 def _select_topk(scores: mx.array, topk: int) -> mx.array:
-    """Select top-k key indices per query row using native radix top-k when supported."""
     if (
-        mx.metal.is_available()
+        mx.default_device() == mx.gpu
         and index_fast.is_native_available()
         and topk in _NATIVE_TOPK_SIZES
         and scores.dtype in (mx.bfloat16, mx.float16)
@@ -65,9 +64,9 @@ class MistralLarge5Indexer(nn.Module):
         batch, lc, _, head_dim = q_chunk.shape
         kv_len = k.shape[2]
 
-        # M5 NAX tensor-unit path: head_dim=128, bf16, single-batch causal.
         if (
-            batch == 1
+            mx.default_device() == mx.gpu
+            and batch == 1
             and mask_chunk is None
             and head_dim == 128
             and lc >= _NAX_INDEXER_MIN_ROWS
@@ -86,8 +85,6 @@ class MistralLarge5Indexer(nn.Module):
             if out is not None:
                 return out[None, :, :]
 
-        # Batched GEMM path (uses NAX on M5 for small chunks / general dtypes, MMA on M1-M4).
-        # q_h: [B, H, lc, D], k_t: [B, 1, D, kv_len] -> dots: [B, H, lc, kv_len]
         q_h = q_chunk.transpose(0, 2, 1, 3)
         dots = mx.matmul(q_h, k.swapaxes(-1, -2)).astype(mx.float32)
         scores = mx.sum(
@@ -108,7 +105,7 @@ class MistralLarge5Indexer(nn.Module):
                 scores = scores + mask_chunk.squeeze(1).astype(mx.float32)
 
         if (
-            mx.metal.is_available()
+            mx.default_device() == mx.gpu
             and index_fast.is_native_available()
             and self.index_topk in _NATIVE_TOPK_SIZES
             and q_chunk.dtype in (mx.bfloat16, mx.float16)
@@ -215,13 +212,14 @@ class MistralSparseMQAAttention(nn.Module):
         topk_idx: mx.array,
         mask: Any | None,
     ) -> mx.array:
-        """Exact top-k sparse MQA attention over selected key/value rows."""
         batch, _, q_len, _ = queries.shape
         kv_len = keys.shape[2]
 
         offset = kv_len - q_len
         q_pos = mx.arange(offset, kv_len, dtype=mx.int32)[None, :, None]
         valid = topk_idx <= q_pos
+        if isinstance(mask, mx.array) and mask.ndim == 4:
+            valid = valid & mx.take_along_axis(mask[:, 0], topk_idx, axis=-1)
 
         if q_len == 1:
             idx_1 = topk_idx[:, 0, :]
@@ -245,7 +243,6 @@ class MistralSparseMQAAttention(nn.Module):
         )
         for start in range(0, q_len, _SPARSE_MQA_MICRO_CHUNK):
             end = min(start + _SPARSE_MQA_MICRO_CHUNK, q_len)
-            # q_c: [B, lc, H, D] -> [B, lc, 16, 256] (NAX 16x16 aligned)
             q_c = queries[:, :, start:end, :].transpose(0, 2, 1, 3)
             idx_c = topk_idx[:, start:end, :]
             val_c = valid[:, start:end, :]
@@ -259,12 +256,6 @@ class MistralSparseMQAAttention(nn.Module):
             scores = (
                 mx.matmul(q_c, k_sel.swapaxes(-1, -2)).astype(mx.float32) * self.scale
             )
-            if isinstance(mask, mx.array) and mask.ndim == 4:
-                m_sel = mx.take_along_axis(mask[:, 0, start:end, :], idx_c, axis=-1)
-                if mask.dtype == mx.bool_:
-                    val_c = val_c & m_sel
-                else:
-                    scores = scores + m_sel[:, :, None, :].astype(mx.float32)
             scores = mx.where(val_c[:, :, None, :], scores, neg_inf)
             probs = mx.softmax(scores, axis=-1).astype(v_sel.dtype)
             out_c = mx.matmul(probs, v_sel).transpose(0, 2, 1, 3)

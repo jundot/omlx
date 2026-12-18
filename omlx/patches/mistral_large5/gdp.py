@@ -230,7 +230,7 @@ def gdp_recurrence(
     batch, seq_len, n_heads, head_k = q.shape
     h_steps = k.shape[3]
     head_v = v.shape[-1]
-    if head_k % 32 != 0 or head_v % 4 != 0 or not mx.metal.is_available():
+    if head_k % 32 != 0 or head_v % 4 != 0 or mx.default_device() != mx.gpu:
         return gdp_recurrence_ref(q, k, v, g, beta, state=state, mask=mask)
 
     io_dtype = q.dtype
@@ -355,13 +355,8 @@ class MistralGDPAttention(nn.Module):
             batch, seq_len, self.num_v_heads, self.num_householder
         )
 
-        # Causal depthwise conv1d + SiLU over [q, k, v]
         if cache is not None and cache[0] is not None:
             conv_state = cache[0]
-            if conv_state.shape[0] != batch:
-                conv_state = mx.zeros(
-                    (batch, self.conv_kernel_size - 1, self.conv_dim), dtype=x.dtype
-                )
         else:
             conv_state = mx.zeros(
                 (batch, self.conv_kernel_size - 1, self.conv_dim), dtype=x.dtype
@@ -372,7 +367,13 @@ class MistralGDPAttention(nn.Module):
 
         conv_input = mx.concatenate([conv_state, mixed_qkv], axis=1)
         if cache is not None:
-            cache[0] = conv_input[:, -(self.conv_kernel_size - 1) :, :]
+            n_keep = self.conv_kernel_size - 1
+            if cache.lengths is not None:
+                ends = mx.clip(cache.lengths, 0, seq_len)
+                positions = (ends[:, None] + mx.arange(n_keep))[..., None]
+                cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
+            else:
+                cache[0] = conv_input[:, -n_keep:, :]
         mixed_qkv = nn.silu(self.conv1d(conv_input))
 
         q, k, v = mx.split(
@@ -402,6 +403,7 @@ class MistralGDPAttention(nn.Module):
         out, new_state = gdp_recurrence(q, k, v, g, beta, state=state, mask=mask)
         if cache is not None:
             cache[1] = new_state
+            cache.advance(seq_len)
 
         out = out.reshape(batch, seq_len, self.output_dim)
         out = self.o_norm(out, gate)

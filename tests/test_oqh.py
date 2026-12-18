@@ -46,6 +46,7 @@ from omlx.patches.deepseek_v41.oq import quantize as quantize_v41  # noqa: E402
 from omlx.patches.deepseek_v41.sharding import ShardWriter  # noqa: E402
 from omlx.patches.flint_decode import apply_flint_decode_patch  # noqa: E402
 from omlx.patches.hy_v4 import verify_dispatch  # noqa: E402
+from omlx.patches.mistral_large5.moe import SwitchClampedReLU2MLP  # noqa: E402
 from omlx.patches.mlx_lm_mtp import cache_rollback  # noqa: E402
 from omlx.patches.mlx_vlm_qwen4_exp_compat import (  # noqa: E402
     apply_mlx_vlm_qwen4_exp_compat_patch,
@@ -1843,6 +1844,95 @@ def test_trellis_fold_refuses_a_shared_expert_on_another_code():
     )
     with pytest.raises(ValueError, match="codes t4/t4/t3"):
         fold_shared(experts, shared, 2)
+
+
+def _non_gated_outputs(x, w1, w2):
+    pre = mx.einsum("rh,eih->rei", x.astype(mx.float32), w1)
+    c = mx.maximum(16.0 * mx.tanh(pre / 16.0), 0.0)
+    return mx.einsum("rei,ehi->reh", c * c, w2)
+
+
+def _stacked(tensors):
+    e, isign = len(tensors["tq_words"]), tensors["tq_isign"]
+    return moe_kernels.Experts(
+        mx.array(tensors["tq_words"].reshape(e, -1)),
+        mx.array(tensors["tq_rscale"]),
+        mx.array(tensors["tq_osign"].reshape(e, -1)),
+        mx.array(isign.reshape(e, -1) if isign.ndim == 3 else isign.reshape(-1)),
+    )
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["routed", "shared"])
+@pytest.mark.parametrize("hidden,inter", [(768, 1536), (1536, 512)])
+def test_non_gated_trellis_moe_matches_its_decoded_experts(hidden, inter, shared):
+    rng = np.random.default_rng(29)
+    isign = _sign_bits(rng, hidden)
+    w1, d1 = _trellis_experts(rng, "t4", inter, hidden, isign)
+    w2, d2 = _trellis_experts(rng, "t4", hidden, inter)
+    dense = [mx.array(d.astype(np.float32)) for d in (d1, d2)]
+    sh = None
+    if shared:
+        s1, ds1 = _trellis_matrix(rng, "t4", inter, hidden, isign)
+        s2, ds2 = _trellis_matrix(rng, "t4", hidden, inter)
+        gate = mx.array(rng.normal(0, 0.05, (1, hidden)), mx.bfloat16)
+        names = ("tq_words", "tq_rscale", "tq_osign")
+        sh = moe_kernels.Shared(
+            *(mx.array(s1[n].reshape(-1)) for n in names),
+            *(mx.array(s2[n].reshape(-1)) for n in (*names, "tq_isign")),
+            gate,
+        )
+        shared_dense = [mx.array(d.astype(np.float32))[None] for d in (ds1, ds2)]
+    block = moe_kernels.MoEBlock(
+        "t4", "t4", hidden, inter, 2, _stacked(w1), _stacked(w2), sh, ("relu2", 16.0)
+    )
+    for rows in (1, 3, 80):
+        x = (mx.random.normal((rows, hidden)) * 10).astype(mx.bfloat16)
+        inds = mx.argsort(mx.random.uniform(shape=(rows, 8)), axis=-1)[:, :2]
+        scores = mx.random.uniform(shape=(rows, 2)).astype(mx.bfloat16)
+        slots = _non_gated_outputs(x, *dense)[mx.arange(rows)[:, None], inds]
+        want = (slots * scores[..., None].astype(mx.float32)).sum(axis=1)
+        if shared:
+            g = mx.sigmoid(x.astype(mx.float32) @ gate.T.astype(mx.float32))
+            want += g * _non_gated_outputs(x, *shared_dense)[:, 0]
+        assert _rel(block(x, inds, scores), want) < 0.02, rows
+
+
+def test_load_hook_swaps_non_gated_experts_for_trellis_experts():
+    rng = np.random.default_rng(37)
+    isign = _sign_bits(rng, 512)
+    w1, d1 = _trellis_experts(rng, "t4", 256, 512, isign)
+    w2, d2 = _trellis_experts(rng, "t4", 512, 256)
+    path = "layers.0.mlp.switch_mlp"
+    weights = {
+        f"{path}.{proj}.{name}": mx.array(v)
+        for proj, t in (("gate_up_proj", w1), ("down_proj", w2))
+        for name, v in t.items()
+    }
+    model = nn.Module()
+    model.layers = [nn.Module()]
+    model.layers[0].mlp = nn.Module()
+    model.layers[0].mlp.switch_mlp = SwitchClampedReLU2MLP(512, 256, 8, 16.0)
+    install_load_hook()
+    model.load_weights(list(weights.items()))
+    experts = model.layers[0].mlp.switch_mlp
+    assert isinstance(experts, TrellisExperts)
+    dense = [mx.array(d.astype(np.float32)) for d in (d1, d2)]
+    for rows in (3, 80):
+        x = (mx.random.normal((1, rows, 512)) * 10).astype(mx.bfloat16)
+        inds = mx.argsort(mx.random.uniform(shape=(1, rows, 8)), axis=-1)[..., :2]
+        want = _non_gated_outputs(x[0], *dense)[mx.arange(rows)[:, None], inds[0]]
+        assert _rel(experts(x, inds), want[None]) < 0.02, rows
+    with pytest.raises(ValueError, match="gate_up rows"):
+        TrellisExperts(nn.Module(), path, weights).kernels(2)
+
+
+def test_non_gated_expert_units_stay_whole_at_their_rows():
+    path = "model.layers.0.mlp.switch_mlp"
+    units = {f"{path}.w1": (8, 256, 512), f"{path}.w2": (8, 512, 256)}
+    assert targets.whole_units(units, gated=False) == set(units)
+    assert targets.whole_units(units) == set()
+    gate_up = (f"{path}.gate_up_proj", (8, 256, 512), True)
+    assert targets.trellis_outputs(units)[0] == gate_up
 
 
 def _tiny_hy_v4(tmp_path, kind):

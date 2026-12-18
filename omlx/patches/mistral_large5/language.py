@@ -242,8 +242,6 @@ class LanguageModel(nn.Module):
         max_depth = int((self.config.mtp_config or {}).get("depth", 3))
         self._omlx_mtp_depth = max(1, min(int(depth), max_depth))
         self._omlx_mtp_depth_fixed = bool(depth_fixed)
-        # Empirically ~5ms marginal verify cost per extra draft row on M3 Ultra.
-        self._omlx_mtp_marginal_ms = 5.0
 
     def get_mtp_module(self) -> MistralLarge5MTP | None:
         if self._omlx_mtp_decode_enabled and "mtp" in self:
@@ -267,11 +265,11 @@ class LanguageModel(nn.Module):
         return self.mtp.make_cache()
 
     def _project_logits(self, h: mx.array) -> mx.array:
+        if self.unemb_logits_in_fp32:
+            h = h.astype(mx.float32)
         if self.lm_head is not None:
-            logits = self.lm_head(h)
-        else:
-            logits = self.model.embed_tokens.as_linear(h)
-        return logits.astype(mx.float32) if self.unemb_logits_in_fp32 else logits
+            return self.lm_head(h)
+        return self.model.embed_tokens.as_linear(h)
 
     def mtp_forward(
         self,
@@ -302,18 +300,11 @@ class LanguageModel(nn.Module):
         block_size: int,
     ) -> int:
         """Rewind KV caches and replay GDP recurrent states to the accepted prefix."""
-        if isinstance(accepted, int):
-            max_a = accepted
-        elif isinstance(accepted, mx.array):
-            max_a = max(int(x) for x in accepted.reshape(-1).tolist())
-        else:
-            vals = [int(x) for x in accepted]
-            max_a = max(vals) if vals else 0
-
-        n_keep = max_a + 1
+        accepted = int(accepted)
+        n_keep = accepted + 1
         trim = int(block_size) - n_keep
         if trim <= 0:
-            return max_a
+            return accepted
 
         n_recurrent = sum(1 for c in caches if c is not None and _is_recurrent_cache(c))
         if n_recurrent and len(gdn_states or ()) < n_recurrent:
@@ -351,14 +342,10 @@ class LanguageModel(nn.Module):
                 )
                 cache[0] = conv_input[:, n_keep : n_keep + kernel_size - 1]
                 cache[1] = state_n
-                if (
-                    getattr(cache, "lengths", None) is not None
-                    or getattr(cache, "left_padding", None) is not None
-                ):
-                    cache.advance(-trim)
+                cache.advance(-trim)
             else:
                 cache.trim(trim)
-        return max_a
+        return accepted
 
     def __call__(
         self,
@@ -392,15 +379,3 @@ class LanguageModel(nn.Module):
                 logits=logits, hidden_states=out, gdn_states=gdn_sink
             )
         return LanguageModelOutput(logits=logits)
-
-    def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
-        cleaned: dict[str, mx.array] = {}
-        for k, v in weights.items():
-            if k.endswith((".qscale_weight", ".qscale_act")):
-                continue
-            if self.config.tie_word_embeddings and k == "lm_head.weight":
-                continue
-            if k.startswith("mtp.") and "mtp" not in self:
-                continue
-            cleaned[k] = v
-        return cleaned

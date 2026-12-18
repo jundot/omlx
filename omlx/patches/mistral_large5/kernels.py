@@ -215,7 +215,7 @@ def wide_read_rms_norm(
     orig_shape = streams.shape
     num_rows = orig_shape[0] * orig_shape[1]
     num_streams, hidden = orig_shape[2], orig_shape[3]
-    if not mx.metal.is_available() or num_streams > 8 or num_rows == 0:
+    if mx.default_device() != mx.gpu or num_streams > 8 or num_rows == 0:
         factors = mx.sigmoid(read_logit.astype(mx.float32)).astype(streams.dtype)
         mix = mx.sum(
             streams.astype(mx.float32) * factors.astype(mx.float32)[None, None, :, None],
@@ -258,7 +258,7 @@ def wide_read2_rms_norm(
     orig_shape = streams.shape
     num_rows = orig_shape[0] * orig_shape[1]
     num_streams, hidden = orig_shape[2], orig_shape[3]
-    if not mx.metal.is_available() or num_streams > 8 or num_rows == 0:
+    if mx.default_device() != mx.gpu or num_streams > 8 or num_rows == 0:
         return (
             wide_read_rms_norm(streams, read_logit1, weight1, eps),
             wide_read_rms_norm(streams, read_logit2, weight2, eps),
@@ -301,7 +301,7 @@ def wide_write(
     orig_shape = streams.shape
     num_rows = orig_shape[0] * orig_shape[1]
     num_streams, hidden = orig_shape[2], orig_shape[3]
-    if not mx.metal.is_available() or num_rows == 0:
+    if mx.default_device() != mx.gpu or num_rows == 0:
         write_w = 2.0 * mx.sigmoid(write_logit.astype(mx.float32))
         retention = 1.0 - max_forget * mx.sigmoid(-retention_logit.astype(mx.float32))
         out = (
@@ -345,7 +345,7 @@ def rms_norm_gated_64(
     dim = orig_shape[-1]
     num_groups = dim // 64
     num_rows = x.size // dim
-    if not mx.metal.is_available() or dim % 64 != 0 or num_rows == 0:
+    if mx.default_device() != mx.gpu or dim % 64 != 0 or num_rows == 0:
         xf = x.astype(mx.float32) * (
             gate.astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))
         )
@@ -383,7 +383,7 @@ def rms_norm_gated_64(
 def clamped_relu2_fast(x: mx.array, clamp_scale: float) -> mx.array:
     """Fused tanh-clamped squared ReLU Metal kernel."""
     total = x.size
-    if not mx.metal.is_available() or total == 0:
+    if mx.default_device() != mx.gpu or total == 0:
         clamped = (clamp_scale * mx.tanh(x.astype(mx.float32) / clamp_scale)).astype(
             x.dtype
         )

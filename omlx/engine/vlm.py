@@ -73,6 +73,7 @@ from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.inkling2 import vlm as inkling2_vlm
 from ..patches.inkling2.loopcd import apply_loopcd
 from ..patches.inkling2.processing import Inkling2LiteralImageTokenGuard
+from ..patches.mistral_large5 import loading as mistral_large5_loading
 from ..patches.mlx_lm_mtp import drafter_target
 from ..patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
 from ..patches.mlx_vlm_pixtral_torch_free import apply_pixtral_torch_free_patch
@@ -2275,9 +2276,7 @@ class VLMBatchedEngine(BaseEngine):
                         trust_remote_code=self._trust_remote_code,
                     )
                 if model_type == "mistral_large5":
-                    from ..patches.mistral_large5 import loading as ml5_loading
-
-                    return ml5_loading.load(
+                    return mistral_large5_loading.load(
                         self._model_name,
                         lazy=getattr(
                             self._model_settings, "moe_expert_offload_enabled", False
@@ -3651,7 +3650,7 @@ class VLMBatchedEngine(BaseEngine):
                 )
             ):
                 formatted_messages.append(msg)
-            elif model_type == "glm5_next" and (
+            elif model_type in {"glm5_next", "mistral_large5"} and (
                 msg_num_images > 0 or msg_num_audios > 0
             ):
                 # mlx-vlm does not register GLM-5 in MODEL_CONFIG. Preserve
@@ -3758,43 +3757,7 @@ class VLMBatchedEngine(BaseEngine):
                     {"role": role, "content": "".join(mimo_content)}
                 )
             elif model_type == "mistral_large5":
-                # mlx-vlm's get_message_json does not support mistral_large5,
-                # even for text-only history. Format every turn here so earlier
-                # text turns stay bit-identical to the text-only path and
-                # image-bearing turns keep {"type": "image"} in place for [IMG].
-                if msg_num_images == 0:
-                    formatted_messages.append(msg)
-                else:
-                    ml5_content: list[dict[str, Any]] = []
-                    inserted_images = 0
-                    if isinstance(raw_content, list):
-                        for item in raw_content:
-                            if isinstance(item, dict):
-                                item_type = item.get("type", "")
-                                item_text = item.get("text", "")
-                            else:
-                                item_type = getattr(item, "type", "")
-                                item_text = getattr(item, "text", "")
-                            if item_type in image_part_types:
-                                if inserted_images < msg_num_images:
-                                    ml5_content.append({"type": "image"})
-                                    inserted_images += 1
-                            elif item_type == "text":
-                                ml5_content.append({"type": "text", "text": item_text})
-                            elif isinstance(item, str):
-                                ml5_content.append({"type": "text", "text": item})
-                    missing_images = [
-                        {"type": "image"}
-                        for _ in range(msg_num_images - inserted_images)
-                    ]
-                    if missing_images:
-                        ml5_content[:0] = missing_images
-                    if (
-                        not any(part.get("type") == "text" for part in ml5_content)
-                        and content
-                    ):
-                        ml5_content.append({"type": "text", "text": content})
-                    formatted_messages.append({"role": role, "content": ml5_content})
+                formatted_messages.append(msg)
             elif msg_num_videos > 0:
                 # Qwen3-VL chat templates render {"type": "video"} as the
                 # vision_start/video_pad/vision_end block the processor expands

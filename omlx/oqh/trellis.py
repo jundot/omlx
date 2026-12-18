@@ -7,8 +7,9 @@ and the sign bits of its input and output rotations, ``tq_isign``
 ``[K / rot_in, rot_in / 32]`` and ``tq_osign`` ``[N / 128, 4]``, whose last
 axes give the Hadamard blocks. The routed experts of a MoE block
 stack these on a leading expert axis under ``switch_mlp.gate_up_proj`` (gate and
-up rows of each expert as one ``[2I, H]`` matrix, one input sign vector shared
-with the shared expert's gate_up) and ``switch_mlp.down_proj``; the shared
+up rows of each expert as one ``[2I, H]`` matrix, or the ``[I, H]`` input
+projection of non-gated experts, one input sign vector shared with the shared
+expert's gate_up) and ``switch_mlp.down_proj``; the shared
 expert keeps the same two names. The code type, input rotation block and unit
 of every path follow from these shapes. Weight values follow FITQ
 FORMAT.md sections 6-7 (https://github.com/Morrowmake/fitq, CC BY 4.0).
@@ -449,6 +450,8 @@ def _activation(experts: nn.Module) -> tuple:
         return ("silu", float(experts._limit))
     if module is None and hasattr(experts, "_gcap"):
         return ("situ", experts._gcap.item(), experts._ucap.item())
+    if module is None and hasattr(experts, "clamp_scale"):
+        return ("relu2", float(experts.clamp_scale))
     if module is None or type(module).__name__ == "SwiGLU":
         return ("silu",)
     if hasattr(module, "beta") and hasattr(module, "linear_beta"):
@@ -466,8 +469,9 @@ class TrellisExperts(nn.Module):
     ``(x, indices)`` gives each selected expert's output ``[..., k, hidden]`` like
     ``SwitchGLU``; with ``scores`` and ``weighted_sum`` the score-weighted sum
     ``[..., hidden]``. The activation is the replaced module's: SiLU, SiLU with
-    its clamp ``limit``, or SiTU with its ``beta`` and ``linear_beta`` (Inkling 2's
-    gate and up softcaps).
+    its clamp ``limit``, SiTU with its ``beta`` and ``linear_beta`` (Inkling 2's
+    gate and up softcaps), or for non-gated ``w1`` / ``w2`` experts with a
+    ``clamp_scale`` the clamped squared ReLU, whose ``gate_up_proj`` holds ``w1``.
     """
 
     def __init__(self, experts: nn.Module, path: str, weights: dict):

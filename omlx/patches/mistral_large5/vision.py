@@ -3,6 +3,7 @@
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx_vlm.models.pixtral.config import VisionConfig as PixtralVisionConfig
 from mlx_vlm.models.pixtral.vision import PixtralVisionModel
 
 from .config import ModelConfig, VisionConfig
@@ -43,7 +44,6 @@ class MistralLarge5PatchMerger(nn.Module):
             tokens = image_features[offset : offset + n_toks]
             offset += n_toks
             h_m, w_m = h // m, w // m
-            # Channel-major unfold order: (h_m, m, w_m, m, d) -> (h_m, w_m, d, m, m)
             grid = (
                 tokens.reshape(h_m, m, w_m, m, d)
                 .transpose(0, 2, 4, 1, 3)
@@ -81,8 +81,6 @@ class MistralLarge5MultiModalProjector(nn.Module):
 
 def build_vision_tower(config: VisionConfig) -> PixtralVisionModel:
     """Instantiate mlx_vlm's PixtralVisionModel from our VisionConfig."""
-    from mlx_vlm.models.pixtral.config import VisionConfig as PixtralVisionConfig
-
     pix_cfg = PixtralVisionConfig.from_dict(
         {
             "model_type": "pixtral",

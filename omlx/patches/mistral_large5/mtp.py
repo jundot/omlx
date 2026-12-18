@@ -31,7 +31,7 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
             index_head_dim=int(dsa.get("head_dim", config.index_head_dim)),
             indexer_norm_eps=float(dsa.get("norm_eps", config.indexer_norm_eps)),
         )
-        self.has_shortcut = bool(mtp_cfg.get("shortcut_moe", True))
+        self.has_shortcut = bool(mtp_cfg.get("shortcut_moe"))
         is_moe = bool(mtp_cfg.get("is_moe", True))
         if is_moe:
             self.mlp: nn.Module = MistralLatentMoE(
