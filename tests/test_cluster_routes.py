@@ -837,6 +837,60 @@ def test_cluster_activation_rolls_back_when_canary_fails(
         assert pool.reloads == 2
 
 
+def test_cluster_activation_reports_a_model_that_does_not_fit_as_507(
+    tmp_path, monkeypatch
+):
+    from omlx.cluster.planner import ModelLayout
+    from omlx.cluster.registry import configure_cluster_registry
+    from omlx.exceptions import InsufficientMemoryError
+
+    registry = configure_cluster_registry(tmp_path)
+    model_path = tmp_path / "models" / "no-room"
+    model_path.mkdir(parents=True)
+    pool = _install_ready_pool(monkeypatch, model_path)
+
+    async def refuse_load(model_id):
+        raise InsufficientMemoryError(100, 90, "Not enough memory after eviction")
+
+    pool.get_engine = refuse_load
+    monkeypatch.setattr(
+        routes,
+        "inspect_safetensors_layout",
+        lambda path: ModelLayout(
+            source=path,
+            fixed_weight_bytes=1,
+            layer_weight_bytes=(10, 10, 10, 10),
+            supports_pipeline=True,
+        ),
+    )
+    monkeypatch.setattr(
+        routes,
+        "preflight_remote_hosts",
+        lambda deployment: [{"rank": 0}, {"rank": 1}],
+    )
+
+    body = {
+        "deployment_id": "no-room",
+        "model_path": str(model_path),
+        "backend": "ring",
+        "auto_tune": False,
+        "nodes": [
+            {"node_id": "large", "capacity_bytes": 100, "reserve_bytes": 10},
+            {"node_id": "small", "capacity_bytes": 60, "reserve_bytes": 10},
+        ],
+        "hosts": [
+            {"node_id": "large", "ssh": "127.0.0.1", "ips": ["10.0.0.1"]},
+            {"node_id": "small", "ssh": "studio.local", "ips": ["10.0.0.2"]},
+        ],
+    }
+    body["approved_placement"] = _approval_for(body)
+    response = _client().post("/admin/api/cluster/deployments", json=body)
+
+    assert response.status_code == 507
+    assert "Not enough memory after eviction" in response.json()["detail"]
+    assert registry.list() == ()
+
+
 def test_cluster_deployment_rejects_unsafe_ssh_target(tmp_path, monkeypatch):
     from omlx.cluster.planner import ModelLayout
     from omlx.cluster.registry import configure_cluster_registry
