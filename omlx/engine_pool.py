@@ -1512,6 +1512,11 @@ class EnginePool:
                 data.get("moe_expert_offload_resident_fraction", 0.25),
             )
 
+        prompt_lookup_active = (
+            bool(data.get("prompt_lookup_enabled", False)) and not is_diffusion
+        )
+        add("prompt_lookup_enabled", prompt_lookup_active)
+
         dflash_enabled = bool(data.get("dflash_enabled", False)) and not is_diffusion
         dflash_draft = data.get("dflash_draft_model")
         if dflash_enabled and not dflash_draft and entry is not None:
@@ -4858,6 +4863,24 @@ class EnginePool:
                         )
                     else:
                         engine.set_dflash_drafter(drafter)
+
+            # Standalone prompt lookup: zero-weight n-gram speculation through
+            # the existing block-drafter verify and rollback path.
+            if (
+                model_settings is not None
+                and not transformers
+                and not self._entry_is_diffusion_model(entry)
+                and getattr(model_settings, "prompt_lookup_enabled", False)
+                and hasattr(engine, "prepare_dflash_target")
+                and hasattr(engine, "set_dflash_drafter")
+                and getattr(engine, "dflash_drafter", None) is None
+            ):
+                from .patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
+                from .speculative.prompt_lookup import PromptLookupDrafter
+
+                apply_mlx_lm_mtp_patch()
+                engine.prepare_dflash_target()
+                engine.set_dflash_drafter(PromptLookupDrafter())
 
             # VLM MTP: load MTP drafter (gemma4_assistant or qwen3_5_mtp) and attach to engine.
             # Fail-soft -- drafter load issues never block the target engine.

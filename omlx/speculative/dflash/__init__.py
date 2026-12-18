@@ -426,9 +426,12 @@ def detach_drafter(language_model: Any) -> DFlashDrafter | None:
     drafter.clear()
     language_model._omlx_drafter = None
     language_model._omlx_mtp_decode_enabled = False
-    drafter.model.embed_tokens = drafter.model.lm_head = None
-    drafter.model.argmax_from_hidden = None
-    drafter.vocabulary = None
+    model = getattr(drafter, "model", None)
+    if model is not None:
+        model.embed_tokens = model.lm_head = None
+        model.argmax_from_hidden = None
+    if hasattr(drafter, "vocabulary"):
+        drafter.vocabulary = None
     return drafter
 
 
