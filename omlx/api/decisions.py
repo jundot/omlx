@@ -27,7 +27,7 @@ import mlx.core as mx
 import numpy as np
 from pydantic import ValidationError
 
-from ..models.decision import round4
+from ..models.decision import IMAGE_ONLY_STATE, round4
 from ..models.openjev import (
     choice_confidence,
     compose_groups,
@@ -411,7 +411,7 @@ def to_systemone(request: DecisionRequest) -> dict:
             }
     return {
         "model": request.model,
-        "state": "\n\n".join(texts) if texts else "(see image)",
+        "state": "\n\n".join(texts) if texts else IMAGE_ONLY_STATE,
         "questions": questions,
         "images": images or None,
     }
