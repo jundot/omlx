@@ -206,7 +206,7 @@ _SCHEMES = {
     "hy_v4_flash": HY_V4,
     "inkling2_loop": INKLING2,
     "mistral_large5": Scheme(
-        _MISTRAL_LARGE5_ROLES, tensor_parallel=False, max_level=4, gated_experts=False
+        _MISTRAL_LARGE5_ROLES, tensor_parallel=False, max_level=3.5, gated_experts=False
     ),
     "qwen3_5": QWEN,
     "qwen3_5_moe": QWEN,

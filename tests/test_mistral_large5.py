@@ -626,6 +626,29 @@ def test_oq_builds_load_from_the_release_directory(
             assert report["refine"]["status"] == "done"
 
 
+def test_oq3_5_keeps_the_oq3_plan_and_the_release_routed_up(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "release"
+    _write_release(source)
+    tokens = mx.random.randint(14, _RELEASE_VOCAB, (4, 32), key=mx.random.key(1))
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+    with pytest.raises(ValueError, match="choose oQ3 or a higher level"):
+        oq.quantize_oq_streaming(str(source), str(tmp_path / "oq2.5"), 2.5)
+    with pytest.raises(ValueError, match="below oQ3.5"):
+        oq.quantize_oq_streaming(
+            str(source), str(tmp_path / "oq3.5h"), 3.5, hadamard=True
+        )
+    plans = {}
+    for level in (3, 3.5):
+        output = tmp_path / f"oq{level}"
+        oq.quantize_oq_streaming(str(source), str(output), level)
+        plans[level] = json.loads((output / "config.json").read_text())["quantization"]
+    up = plans[3.5].pop("language_model.model.layers.1.mlp.switch_mlp.w1")
+    assert up == {"bits": 4, "group_size": 32, "mode": "mxfp4"}
+    assert plans[3.5] == plans[3]
+
+
 def test_patch_merger_matches_unfold_order() -> None:
     merger = MistralLarge5PatchMerger(_tiny_config(with_vision=True))
     x = mx.arange(16 * 32, dtype=mx.float32).reshape(16, 32)
