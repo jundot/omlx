@@ -3143,3 +3143,53 @@ def test_fused_output_keeps_the_tiled_launch_with_a_lora_o_proj(monkeypatch, row
     for t in range(rows):
         want = o_proj(x[:, t : t + 1])[:, 0]
         assert mx.array_equal(got[:, t].view(mx.uint16), want.view(mx.uint16)).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_qwen4_model_forward_with_mixed_qsa_caches_after_trim_right():
+    mx.random.seed(0)
+    args = _tiny_config().text_config
+    args.num_hidden_layers = 3
+    args.head_dim = 32
+    args.layer_types = ["full_attention", "linear_attention", "full_attention"]
+    args.ple_layer_ids = []
+    args.indexer_budget = 4
+    args.indexer_compress_ratio = 4
+    args.rope_parameters = {
+        "rope_type": "default",
+        "mrope_section": [2, 1, 1],
+        "rope_theta": 10_000,
+        "partial_rotary_factor": 0.25,
+    }
+    model = qwen4_language.Qwen4ExpModel(args)
+
+    row_caches = []
+    for prompt_len in (12, 9):
+        caches = [
+            qwen4_language.QSAQuantizedKVCache(group_size=32, bits=4),
+            qwen4_language.ArraysCache(size=2),
+            qwen4_language.QSAKVCache(),
+        ]
+        tokens = mx.arange(1, prompt_len + 1, dtype=mx.int32)[None]
+        mx.eval(model(tokens, cache=caches))
+        row_caches.append(caches)
+
+    batch_caches = [
+        qwen4_language.BatchQSAQuantizedKVCache.merge(
+            [row_caches[0][0], row_caches[1][0]]
+        ),
+        type(row_caches[0][1]).merge([row_caches[0][1], row_caches[1][1]]),
+        qwen4_language.BatchQSAKVCache.merge([row_caches[0][2], row_caches[1][2]]),
+    ]
+
+    for trim_rows in ([1, 2], [0, 1], [1, 0]):
+        verify_tokens = mx.array([[5, 6, 7], [8, 9, 10]], dtype=mx.int32)
+        mx.eval(model(verify_tokens, cache=batch_caches))
+
+        batch_caches[0].trim_right(trim_rows)
+        batch_caches[2].trim_right(trim_rows)
+
+        next_tokens = mx.array([[11, 12], [13, 14]], dtype=mx.int32)
+        out = model(next_tokens, cache=batch_caches)
+        mx.eval(out)
+        assert out.shape == (2, 2, args.hidden_size)
