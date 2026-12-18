@@ -1,8 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Configuration and hybrid layer-pattern parsing for Mistral Large 5 (NemoChonk)."""
 
+import json
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+
+RELEASE_VISION_PREFIXES = (
+    "vision_encoder.",
+    "patch_merger.",
+    "pre_mm_projector_norm.",
+    "vision_language_adapter.",
+)
 
 _HYBRID_MIXER_SYMBOLS = {
     "M": "linear_attention",
@@ -335,13 +344,16 @@ class ModelConfig:
         pre_ln = True
         adapter_bias = False
         if isinstance(vis_raw, dict):
+            vision_heads = int(vis_raw["num_attention_heads"])
+            if vision_heads <= 0:
+                raise ValueError("vision_encoder.num_attention_heads must be positive")
             vis_cfg = VisionConfig(
                 model_type="pixtral",
                 hidden_size=int(vis_raw["hidden_size"]),
                 intermediate_size=int(vis_raw["intermediate_size"]),
                 num_hidden_layers=int(vis_raw["num_hidden_layers"]),
-                num_attention_heads=int(vis_raw["num_attention_heads"]),
-                head_dim=int(vis_raw["hidden_size"]) // int(vis_raw["num_attention_heads"]),
+                num_attention_heads=vision_heads,
+                head_dim=int(vis_raw["hidden_size"]) // vision_heads,
                 num_channels=int(vis_raw.get("num_channels", 3)),
                 image_size=int(vis_raw.get("max_image_size", vis_raw.get("image_size", 1540))),
                 patch_size=int(vis_raw.get("patch_size", 14)),
@@ -399,3 +411,26 @@ class ModelConfig:
         if self.quantization is not None:
             out["quantization"] = self.quantization
         return out
+
+
+def release_config(path: Path) -> dict | None:
+    """The config.json a Mistral Large 5 release directory implies, or None."""
+    params_path = path / "params.json"
+    if not params_path.is_file():
+        return None
+    params = json.loads(params_path.read_text())
+    if "hybrid_layer_pattern" not in params:
+        return None
+    return ModelConfig.from_mistral_params(params).to_dict()
+
+
+def release_shards(path: Path) -> list[Path]:
+    """Return only the native checkpoint shards, excluding auxiliary tensors."""
+    return sorted(f for f in path.glob("consolidated*.safetensors") if f.is_file())
+
+
+def runtime_config(path: Path) -> dict | None:
+    """Recognize native releases with both tokenizer and weights available."""
+    if not (path / "tekken.json").is_file() or not release_shards(path):
+        return None
+    return release_config(path)

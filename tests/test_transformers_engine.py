@@ -111,6 +111,12 @@ async def _put_engine(pool: EnginePool, model_id: str, engine_id: str) -> str:
     return manager.set_settings.call_args.args[1].external_engine
 
 
+def test_transformers_requires_hugging_face_config(tmp_path):
+    (tmp_path / "consolidated.safetensors").touch()
+    reason = transformers_engine.transformers_engine_problem("vlm", True, str(tmp_path))
+    assert reason == "The Transformers engine needs a config.json file"
+
+
 async def test_settings_pick_transformers_for_hugging_face_checkpoints(
     tmp_path, monkeypatch, global_settings
 ):

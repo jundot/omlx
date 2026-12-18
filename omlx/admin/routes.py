@@ -77,7 +77,9 @@ from ..lora_adapters import adapter_info, compatibility_problem, is_adapter_dir
 from ..model_discovery import (
     REASONING_EFFORT_LEVELS,
     _is_hf_cache_mlx_compatible,
+    _is_model_dir,
     _resolve_hf_cache_entry,
+    read_model_config,
 )
 from ..model_discovery import model_display_name as _model_display_name
 from ..model_profiles import (
@@ -1364,9 +1366,6 @@ def _mtp_compat_for_model(
     which accepts only embedded ``mtp.*`` tensors. Default mlx-lm converters
     strip ``mtp.*``; PR 990 ships a separate path that keeps them.
     """
-    import json
-    from pathlib import Path
-
     from ..utils.model_loading import (
         _checkpoint_has_mtp_weights,
         _has_mtp_heads,
@@ -1383,13 +1382,9 @@ def _mtp_compat_for_model(
     model_path = model_info.get("model_path") or ""
     if not model_path:
         return False, "model_path missing"
-    cfg_path = Path(model_path) / "config.json"
-    if not cfg_path.exists():
-        return False, "config.json not found"
-    try:
-        cfg = json.loads(cfg_path.read_text())
-    except Exception as e:
-        return False, f"failed to read config: {e}"
+    cfg = read_model_config(Path(model_path))
+    if not cfg:
+        return False, "No readable model configuration"
     model_type = cfg.get("model_type")
     if model_type in ("minimax_m3", "minimax_m3_vl"):
         # MiniMax M3.1 ships its DSpark draft in a dspark/ folder instead of
@@ -8977,7 +8972,7 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
                 gguf_folders.append((subdir, subdir.name, "local"))
             elif is_adapter_dir(subdir):
                 _add_adapter(subdir, subdir.name)
-            elif (subdir / "config.json").exists():
+            elif _is_model_dir(subdir):
                 # Level 1: direct model folder
                 _add_model(subdir, subdir.name)
             else:
@@ -9015,7 +9010,7 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
                         _add_adapter(
                             child, child.name, repo_id=f"{subdir.name}/{child.name}"
                         )
-                    elif (child / "config.json").exists():
+                    elif _is_model_dir(child):
                         _add_model(
                             child, child.name, repo_id=f"{subdir.name}/{child.name}"
                         )
@@ -9075,11 +9070,7 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
 
 def _is_listed_model_folder(path: Path) -> bool:
     """A folder /api/hf/models lists whole: a checkpoint, GGUF or LoRA adapter."""
-    return (
-        (path / "config.json").exists()
-        or gguf.is_gguf_folder(path)
-        or is_adapter_dir(path)
-    )
+    return _is_model_dir(path) or gguf.is_gguf_folder(path) or is_adapter_dir(path)
 
 
 @router.delete("/api/hf/models/{model_name}")

@@ -13,7 +13,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_unflatten
 
-from ..model_discovery import is_inkling2_release_config
+from ..model_discovery import is_inkling2_release_config, read_model_config
 from ..model_settings import is_qwen4_exp_model_type
 from ..patches.arrays_cache_metadata import apply_arrays_cache_metadata_patch
 from ..patches.bailing_moe_v3_vl import MODEL_TYPE as LING_VL_MODEL_TYPE
@@ -758,15 +758,8 @@ def maybe_apply_pre_load_patches(
     apply_qwen35_yarn_patch()
     set_context_window(model_name, getattr(model_settings, "max_context_window", None))
 
-    config_path = Path(model_name) / "config.json"
-    if not config_path.exists():
-        return
-    try:
-        config = json.loads(config_path.read_text())
-    except Exception as e:
-        logger.debug(
-            "Could not read %s for pre-load patch dispatch: %s", config_path, e
-        )
+    config = read_model_config(Path(model_name))
+    if not config:
         return
 
     normalize_qwen35_text_config(config)
@@ -1620,11 +1613,8 @@ def lightning_mtp_supported(model_path: str | Path) -> bool:
     Same gates as the admin toggle: not paroquant, MTP heads on a supported
     model type (Qwen4-Exp uses its own runtime), and MTP tensors in the weights.
     """
-    try:
-        config = json.loads((Path(model_path) / "config.json").read_text())
-    except (OSError, ValueError):
-        return False
-    if not isinstance(config, dict):
+    config = read_model_config(Path(model_path))
+    if config is None:
         return False
     quantization = config.get("quantization_config") or {}
     if str(quantization.get("quant_method") or "").lower() == "paroquant":

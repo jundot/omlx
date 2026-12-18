@@ -3,6 +3,8 @@
 
 import json
 import logging
+import tempfile
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -11,8 +13,9 @@ import mlx.nn as nn
 
 from ..deepseek_v41.loading import _load_shard
 from ..mlx_lm_mtp import get_mtp_depth, is_mtp_active, is_mtp_depth_fixed
-from .config import ModelConfig
+from .config import ModelConfig, release_config
 from .model import Model
+from .oq import load_release_weights, write_sidecars
 from .processing import load_processor
 
 logger = logging.getLogger(__name__)
@@ -48,24 +51,60 @@ def load(
     load_vision: bool = True,
     **kwargs: Any,
 ) -> tuple[Model, Any]:
-    """Load a converted Mistral Large 5 MLX checkpoint and its processor."""
+    """Load a native or converted Mistral Large 5 checkpoint and its processor."""
     del kwargs
     model_path = Path(path)
     config_path = model_path / "config.json"
-    if not config_path.exists():
+    native = not config_path.exists()
+    raw_config = (
+        release_config(model_path) if native else json.loads(config_path.read_text())
+    )
+    if raw_config is None:
         raise FileNotFoundError(f"Missing config.json in {model_path}")
-    raw_config = json.loads(config_path.read_text(encoding="utf-8"))
     config = ModelConfig.from_dict(raw_config)
     if not load_vision:
         config.vision_config = None
 
     model = Model(config)
 
+    mtp_requested = bool(load_mtp or is_mtp_active())
+    if native:
+        has_mtp_weights = load_release_weights(
+            model,
+            model_path,
+            raw_config,
+            load_mtp=mtp_requested,
+            load_vision=load_vision,
+        )
+        folder = tempfile.TemporaryDirectory()
+        write_sidecars(model_path, folder.name, raw_config)
+        processor = load_processor(Path(folder.name))
+        # Streaming decoder selection reads tokenizer.json after model load.
+        weakref.finalize(processor.tokenizer, folder.cleanup)
+    else:
+        has_mtp_weights = _load_converted_weights(
+            model, model_path, config, lazy, mtp_requested, load_vision
+        )
+        processor = load_processor(model_path, trust_remote_code=trust_remote_code)
+    if not lazy:
+        mx.eval(model.parameters())
+    model.eval()
+    model.language_model.configure_mtp(
+        mtp_requested and has_mtp_weights,
+        get_mtp_depth(),
+        depth_fixed=is_mtp_depth_fixed(),
+    )
+
+    return model, processor
+
+
+def _load_converted_weights(
+    model, model_path, config, lazy, mtp_requested, load_vision
+):
     shards = sorted(model_path.glob("*.safetensors"))
     if not shards:
         raise FileNotFoundError(f"No safetensors shards found in {model_path}")
 
-    mtp_requested = bool(load_mtp or is_mtp_active())
     skipped = () if load_vision else _VISION_WEIGHT_PREFIXES
     if not mtp_requested:
         skipped += ("language_model.mtp.",)
@@ -89,14 +128,4 @@ def load(
     weights = model.sanitize(weights)
     _quantize_model_for_weights(model, weights, config)
     model.load_weights(list(weights.items()), strict=True)
-    if not lazy:
-        mx.eval(model.parameters())
-    model.eval()
-    model.language_model.configure_mtp(
-        mtp_requested and has_mtp_weights,
-        get_mtp_depth(),
-        depth_fixed=is_mtp_depth_fixed(),
-    )
-
-    processor = load_processor(model_path, trust_remote_code=trust_remote_code)
-    return model, processor
+    return has_mtp_weights
