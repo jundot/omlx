@@ -953,6 +953,9 @@ def test_offloaded_gram_pass_uses_model_fraction_and_maps_expert_slots(
     monkeypatch.setattr(oqh, "calibration_moe_offload_fraction", lambda path: 0.5)
     monkeypatch.setattr(oqh, "_memory_guard_headroom", lambda: (100 * gib, 90 * gib, 0))
     monkeypatch.setattr(oqh, "_gram_pass_workspace_bytes", lambda *args: 2 * gib)
+    monkeypatch.setattr(
+        oqh, "_gram_pass_reserve_bytes", lambda source, reserve: reserve
+    )
     budgets = []
 
     def fit_fraction(source, budget, **kwargs):
@@ -1015,6 +1018,9 @@ def test_gram_pass_lowers_offload_fraction_instead_of_samples(tmp_path, monkeypa
         return 2 * gib
 
     monkeypatch.setattr(oqh, "_gram_pass_workspace_bytes", workspace)
+    monkeypatch.setattr(
+        oqh, "_gram_pass_reserve_bytes", lambda source, reserve: reserve
+    )
     budgets = []
 
     def fit_fraction(source, budget, **kwargs):
@@ -1048,6 +1054,16 @@ def test_gram_pass_lowers_offload_fraction_instead_of_samples(tmp_path, monkeypa
         assert any("resident fraction 0.5 -> 0.125" in m for m in messages)
     finally:
         grams.close()
+
+
+def test_gram_pass_reserve_scales_with_model_layer_size(tmp_path):
+    from test_deepseek_v41 import write_checkpoint
+
+    from omlx.patches.deepseek_v41 import oqh
+
+    source, _ = write_checkpoint(tmp_path, vision=False, dim=64)
+    reserve = oqh._gram_pass_reserve_bytes(str(source), 16 * 1024**3)
+    assert 0 < reserve < 1024**2
 
 
 def test_gram_pass_refuses_when_minimum_offload_does_not_fit(tmp_path, monkeypatch):
