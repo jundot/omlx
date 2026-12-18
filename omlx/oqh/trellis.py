@@ -513,7 +513,7 @@ class TrellisExperts(nn.Module):
             return block(x, indices, scores)
         return block.slots(x, indices)
 
-    def unreduced(self, x, indices, weights, sorted_rows=False):
+    def unreduced(self, x, indices, weights, sorted_rows=False, *, batched: bool = False):
         """Each selected expert's output and its weight, as the Inkling 2 MoE
         block reads them before their sum."""
         z = self(x, indices)
