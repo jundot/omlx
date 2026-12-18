@@ -27,6 +27,7 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 import mlx.core as mx
 import numpy as np
 
+from omlx.model_settings import is_qwen4_exp_model_type
 from omlx.prefill_progress import get_prefill_tracker
 from omlx.utils.sampling import fused_topk_logprobs, top_k_indices_wide
 
@@ -69,6 +70,17 @@ def _row_exact_verify(model: Any) -> bool:
         if getattr(candidate, "_omlx_mtp_row_exact_verify", False):
             return True
     return False
+
+
+def _qwen4_wide_verify(model):
+    return any(
+        is_qwen4_exp_model_type(getattr(target, "model_type", None))
+        for target in (
+            model,
+            getattr(model, "_language_model", None),
+            getattr(model, "language_model", None),
+        )
+    )
 
 
 def _exact_verify_host(model: Any) -> Optional[Any]:
@@ -1298,26 +1310,31 @@ def _replace_cache_rows(
 
 
 def _initial_batch_forward(gen_batch):
-    """Advance fresh Qwen rows together without extracting target caches.
-
-    The per-row fallback extracts every row and merges the batch again, which
-    copies the whole KV bank at each activation, join, finish and unpark.
-    Rows still sample in order from their own logits, as on that fallback.
-    """
     from .fused_batch import _supports_batch_rollback
 
     host = getattr(gen_batch.model, "_language_model", None)
+    activation_ok = getattr(
+        _dspark_host(gen_batch.model), "mtp_batch_activation_ok", None
+    )
     chain, _, head_clone = _resolve_mtp_chain_depth(gen_batch.model)
     if not (
         len(gen_batch.uids) > 1
         and chain
         and not head_clone
-        and getattr(host, "_omlx_mtp_batch_rollback", False)
         and gen_batch._next_tokens is not None
-        and all(_supports_batch_rollback(c) for c in gen_batch.prompt_cache)
         and not any(
             _row_value(gen_batch.logits_processors, i)
             for i in range(len(gen_batch.uids))
+        )
+        and (
+            (
+                getattr(host, "_omlx_mtp_batch_rollback", False)
+                and all(_supports_batch_rollback(c) for c in gen_batch.prompt_cache)
+            )
+            or (
+                callable(activation_ok)
+                and activation_ok(gen_batch.prompt_cache, len(gen_batch.uids))
+            )
         )
     ):
         return None
@@ -2384,8 +2401,8 @@ def _call_backbone_impl(
     _set_verify_qmm_armed(
         not exact_verify,
         row_exact=inputs.shape[0] == 1
-        and inputs.shape[1] <= 16
-        and _row_exact_verify(model),
+        and _row_exact_verify(model)
+        and (inputs.shape[1] <= _context_copy.MAX_COPY + 1 or not _qwen4_wide_verify(model)),
     )
     _set_dspark_target_verify(model, exact_verify)
     try:
@@ -4901,7 +4918,7 @@ def _context_copy_wide_cap(model: Any) -> int:
     cap = _max_verify_rows(model)
     if cap is not None:
         return max(0, cap - 1)
-    if not _row_exact_verify(model):
+    if not _qwen4_wide_verify(model):
         return _context_copy.MAX_COPY
     try:
         from .. import qwen35_gdn_prework

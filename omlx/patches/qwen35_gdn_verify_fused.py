@@ -918,7 +918,6 @@ def apply_arrays_cache_replay_patch() -> bool:
             or init_meta != (None, 0, None, 0)
         ):
             self._restore_speculative_metadata(resolved, init_meta)
-        self._speculation = None
         uniform = len(resolved) == 1 or len(set(resolved)) == 1
         keep0 = resolved[0]
         for index, record in records.items():
@@ -951,6 +950,7 @@ def apply_arrays_cache_replay_patch() -> bool:
                     self.cache[index] = self._select_speculative_window(
                         record, resolved
                     )
+        self._speculation = None
 
     ArraysCache._recorded_length = _recorded_length
     ArraysCache.validate_speculation = validate_speculation

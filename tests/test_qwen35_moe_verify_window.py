@@ -61,14 +61,14 @@ def _patched(monkeypatch):
 _BLOCKS: dict = {}
 
 
-def _quantized_experts(experts, out_dims, in_dims, bits, dtype, chunk=32):
-    """Stacked gs64 expert weights, quantized a few experts at a time so the
-    FP32 draws never exceed one chunk."""
+def _quantized_experts(
+    experts, out_dims, in_dims, bits, dtype, chunk=32, group_size=64, mode="affine"
+):
     scale = in_dims**-0.5
     parts = []
     for _ in range(0, experts, chunk):
         w = mx.random.uniform(-scale, scale, (chunk, out_dims, in_dims)).astype(dtype)
-        parts.append(mx.quantize(w, 64, bits))
+        parts.append(mx.quantize(w, group_size, bits, mode=mode))
         mx.eval(parts[-1])
     return tuple(mx.concatenate(p) for p in zip(*parts, strict=True))
 
@@ -492,7 +492,17 @@ def test_mxfp8_dense_shared_verify_window_is_bit_identical(engaged):
     block.set_dtype(mx.bfloat16)
     sm = block.switch_mlp
     for name in ("gate_proj", "up_proj", "down_proj"):
-        setattr(sm, name, getattr(sm, name).to_quantized(32, 8, mode="mxfp8"))
+        layer = getattr(sm, name).to_quantized(32, 8, mode="mxfp8")
+        layer.weight, layer.scales = _quantized_experts(
+            experts,
+            layer.output_dims,
+            layer.input_dims,
+            8,
+            mx.bfloat16,
+            group_size=32,
+            mode="mxfp8",
+        )
+        setattr(sm, name, layer)
     block.eval()
     model = _FakeQwen4Model()
     model.named_modules = lambda: [("mlp.switch_mlp", sm)]

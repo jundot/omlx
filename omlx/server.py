@@ -1175,11 +1175,7 @@ async def distributed_unavailable_handler(
 
 def _prefill_memory_error_detail(exc: PrefillMemoryExceededError) -> str:
     if isinstance(exc, PrefillMemoryAbortedError):
-        # This request was admitted and then killed mid-prefill, so "rejected
-        # this prompt" would be wrong. The message already names usage, the
-        # watermark and the binding ceiling with its own advice, so the
-        # generic ladder below is not appended.
-        return f"oMLX memory guard aborted this request mid-prefill: {str(exc)}"
+        return f"oMLX memory guard: {str(exc)}"
     return (
         "oMLX prefill memory guard rejected this prompt: "
         f"{str(exc)} "
@@ -2544,7 +2540,7 @@ def _prepare_chat_prompt_for_request(
         prepared = engine.prepare_chat_prompt(
             messages, tools, chat_template_kwargs, is_partial
         )
-        return len(prepared[1]), prepared
+        return len(prepared[1]) + getattr(prepared, "image_tokens", 0), prepared
     return (
         engine.count_chat_tokens(
             messages,
@@ -6593,7 +6589,7 @@ def _render_chat_prompt_for_thinking_detection(
 ) -> tuple[str, list[int] | None]:
     prepared = kwargs.get("_prepared_prompt")
     if prepared is not None:
-        return prepared
+        return prepared[0], prepared[1]
     tokenizer = getattr(engine, "tokenizer", None)
     if tokenizer is None:
         return "", None

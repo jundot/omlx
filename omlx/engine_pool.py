@@ -2631,6 +2631,9 @@ class EnginePool:
                     if a8_prefill_on(settings)
                     else None
                 ),
+                "activation_fp16": bool(
+                    getattr(settings, "activation_fp16_enabled", False)
+                ),
             },
         )
         return True

@@ -23,6 +23,9 @@ class Omlx < Formula
     skip_clean "libexec" if MacOS.version >= "27"
   end
 
+  # Homebrew: rewriting the @rpath dylib ID of a prebuilt wheel without header room fails the install (#6557).
+  preserve_rpath
+
   # Kokoro's English G2P path uses misaki + spaCy. Bundle the spaCy
   # language model so the first TTS request does not download into the
   # Homebrew venv at runtime.

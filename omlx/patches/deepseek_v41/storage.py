@@ -522,7 +522,7 @@ class DiskEngramEmbedding(nn.Module):
 
 # Include packed rows and their IDs for wider prefill chunks. Only one read
 # remains pending per model; larger gathers still use the synchronous path.
-PREFETCH_BYTES = 64 * 1024 * 1024
+PREFETCH_BYTES = 128 * 1024 * 1024
 
 
 class EngramPrefetch:

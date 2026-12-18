@@ -456,7 +456,8 @@ def _eval_generation_batch_cache(batch_generator) -> int:
         return 0
     arrays: list[mx.array] = []
     for cache in prompt_cache:
-        state = getattr(cache, "state", None)
+        live_arrays = getattr(cache, "live_arrays", None)
+        state = live_arrays() if live_arrays else getattr(cache, "state", None)
         if state is not None:
             _collect_mx_arrays(state, arrays)
     if arrays:
@@ -1473,6 +1474,15 @@ _TURBOQUANT_KV_CACHE_TYPES = frozenset(
     }
 )
 
+_QSA_KV_CACHE_TYPES = frozenset(
+    {
+        "QSAKVCache",
+        "QSAQuantizedKVCache",
+        "BatchQSAKVCache",
+        "BatchQSAQuantizedKVCache",
+    }
+)
+
 
 # The one snapshot source allowed off the block grid.
 _TAIL_SNAPSHOT_SOURCE = "prefill_tail"
@@ -1482,11 +1492,17 @@ def _is_turboquant_kv_cache(cache_obj: Any) -> bool:
     return type(cache_obj).__name__ in _TURBOQUANT_KV_CACHE_TYPES
 
 
+def _is_qsa_kv_cache(cache_obj: Any) -> bool:
+    return type(cache_obj).__name__ in _QSA_KV_CACHE_TYPES
+
+
 def _is_turboquant_kv_family_cache(cache_obj: Any) -> bool:
     """Cache layer counted by TurboQuant's skip-last full-attention rule."""
-    return isinstance(
-        cache_obj, (_MLXKVCache, _vlm_cache.KVCache)
-    ) or _is_turboquant_kv_cache(cache_obj)
+    return (
+        isinstance(cache_obj, (_MLXKVCache, _vlm_cache.KVCache))
+        or _is_turboquant_kv_cache(cache_obj)
+        or _is_qsa_kv_cache(cache_obj)
+    )
 
 
 class _BoundaryStoreUnavailable(Exception):
@@ -4349,18 +4365,23 @@ class Scheduler:
         ):
             return False
 
+        scheme = getattr(self, "_turboquant_kv_scheme", "turboquant")
+        uniform_qsa = scheme in ("affine4", "affine8")
+
         def _ok(c: Any) -> bool:
+            class_name = type(c).__name__
+            if uniform_qsa and class_name in _QSA_KV_CACHE_TYPES:
+                return True
             # Unlimited-OCR's DASH caches keep router state beside K/V and its
             # R-SWA cache overwrites a decode ring. A packed cache drops both.
             if getattr(c, "preserve_auxiliary_kv_state", False) or (
-                type(c).__name__ == "RingSlidingKVCache"
+                class_name == "RingSlidingKVCache"
             ):
                 return False
             if isinstance(c, (KVCache, _vlm_cache.KVCache)):
                 return True
             if isinstance(c, (ArraysCache, _vlm_cache.ArraysCache)):
                 return True
-            class_name = type(c).__name__
             if class_name in (
                 "SizedArraysCache",
                 "RotatingKVCache",
@@ -4427,8 +4448,17 @@ class Scheduler:
 
         converted = 0
         bits = float(self._turboquant_kv_bits)
+        qsa_bits = int(round(bits))
         for i, cache_obj in enumerate(prompt_cache):
-            if isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
+            if type(cache_obj).__name__ == "QSAKVCache" and scheme in (
+                "affine4",
+                "affine8",
+            ):
+                if i == last_kv_idx:
+                    continue
+                prompt_cache[i] = cache_obj.to_quantized(group_size=64, bits=qsa_bits)
+                converted += 1
+            elif isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
                 if i == last_kv_idx:
                     continue
                 prompt_cache[i] = cache_class(bits=bits)
@@ -4471,8 +4501,17 @@ class Scheduler:
 
         converted = 0
         bits = float(self._turboquant_kv_bits)
+        qsa_bits = int(round(bits))
         for i, cache_obj in enumerate(prompt_cache):
-            if isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
+            if type(cache_obj).__name__ == "QSAKVCache" and scheme in (
+                "affine4",
+                "affine8",
+            ):
+                if i == last_kv_idx:
+                    continue
+                prompt_cache[i] = cache_obj.to_quantized(group_size=64, bits=qsa_bits)
+                converted += 1
+            elif isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
                 restored_prefix = getattr(cache_obj, _RESTORED_TQ_PREFIX_ATTR, None)
                 if restored_prefix is not None:
                     prompt_cache[i] = _requantize_onto_restored_prefix(
@@ -4623,16 +4662,21 @@ class Scheduler:
                 for cache in prompt_cache
                 if callable(getattr(cache, "reserve_index_capacity", None))
             ]
-            # Runtime gathers only on the exact float QSAKVCache type.
             if not qsa_caches or any(
-                type(cache).__name__ != "QSAKVCache" for cache in qsa_caches
+                type(cache).__name__ not in ("QSAKVCache", "QSAQuantizedKVCache")
+                for cache in qsa_caches
             ):
                 return False
+            all_quantized = all(
+                type(cache).__name__ == "QSAQuantizedKVCache" for cache in qsa_caches
+            )
+        else:
+            all_quantized = False
         monitor = getattr(self, "memory_monitor", None)
         checker = getattr(monitor, "qwen4_gathered_prefill_route", None)
         if not (callable(checker) and checker(query_tokens, cache_tokens) is True):
             return False
-        if position_ids is None or qwen4_text_mrope_broadcast is None:
+        if all_quantized or position_ids is None or qwen4_text_mrope_broadcast is None:
             return True
         return qwen4_text_mrope_broadcast(position_ids, query_tokens) is True
 
@@ -11399,18 +11443,6 @@ class Scheduler:
     _CACHE_FRESHNESS_WAIT_TIMEOUT_S = 4.0
     _SSD_PREFETCH_MIN_BYTES = 256 * 1024**2
 
-    @staticmethod
-    def _store_extra_keys_match(
-        info: _InflightStoreInfo,
-        request: Request,
-    ) -> bool:
-        return (
-            info.extra_keys == request.vlm_extra_keys_for_cache
-            and info.extra_key_token_start
-            == request.vlm_extra_key_token_start_for_cache
-            and info.extra_key_ranges == request.vlm_extra_key_ranges_for_cache
-        )
-
     def _restorable_prefix_len(
         self, prompt_len: int, common: int, stored_len: int, shared_prefix_len: int
     ) -> int:
@@ -11438,11 +11470,11 @@ class Scheduler:
         self,
         request: Request,
     ) -> tuple[str, concurrent.futures.Future, int] | None:
-        """Find a pending store_cache job worth waiting for before lookup."""
         if not self._inflight_store_futures:
             return None
 
         prompt = request.prompt_token_ids or []
+        keys = _cache_keys(request)
 
         best_rid: str | None = None
         best_future: concurrent.futures.Future | None = None
@@ -11451,12 +11483,16 @@ class Scheduler:
             if future.done():
                 continue
             info = self._inflight_store_info.get(rid)
-            if info is None or not self._store_extra_keys_match(info, request):
+            if info is None:
                 continue
 
-            common = self._common_prefix_len(prompt, info.tokens)
-            # Filter before ranking so an ineligible larger store cannot
-            # hide a smaller one whose prefix can actually be reused.
+            common = self._common_key_prefix_len(
+                self._common_prefix_len(prompt, info.tokens),
+                keys,
+                _CacheKeys(
+                    info.extra_keys, info.extra_key_token_start, info.extra_key_ranges
+                ),
+            )
             restorable = self._restorable_prefix_len(
                 len(prompt), common, len(info.tokens), info.shared_prefix_len
             )
@@ -11563,7 +11599,6 @@ class Scheduler:
             self._prefix_cache_for(waiter) is None
             or waiter.request_id in self._prefix_cache_prepared
             or not self._abort_keeps_cache(producer)
-            or _cache_keys(producer) != _cache_keys(waiter)
         ):
             return 0
         block = max(1, self.config.paged_cache_block_size)
@@ -11576,7 +11611,12 @@ class Scheduler:
             or prompt[:checked] != source[:checked]
         ):
             return 0
-        target = min(self._common_prefix_len(prompt, source), len(source) - 1)
+        common = self._common_key_prefix_len(
+            self._common_prefix_len(prompt, source),
+            _cache_keys(waiter),
+            _cache_keys(producer),
+        )
+        target = min(common, len(source) - 1)
         restorable = self._restorable_prefix_len(len(prompt), target, len(source), 0)
         return restorable if restorable - reusable >= block else 0
 
@@ -13094,17 +13134,22 @@ class Scheduler:
         """Ask the inference thread to store and requeue every live request.
 
         Called by ProcessMemoryEnforcer on the asyncio thread in place of an
-        abort-all at hard pressure. Returns how many requests will be
-        requeued, or 0 when they cannot all be kept, in which case the caller
-        aborts as before. Only flags and GIL-atomic reads happen here.
+        abort-all at hard pressure. Returns how many requests are kept: the
+        live ones it will requeue, or the waiting ones when none has left the
+        queue. 0 means they cannot all be kept and the caller aborts as
+        before. Only flags and GIL-atomic reads happen here.
         """
         if self._pending_memory_requeue:
             return len(self.running) + len(self.prefilling)
-        if not self._memory_requeue_storage_ready():
-            return 0
         try:
             live = [*self.running.values(), *self.prefilling]
+            unfinished = [r for r in self.requests.values() if not r.is_finished()]
+            queued = {r.request_id for r in self.waiting}
         except RuntimeError:  # The inference thread changed a queue mid-read.
+            return 0
+        if queued and all(r.request_id in queued for r in unfinished):
+            return len(queued)
+        if not self._memory_requeue_storage_ready():
             return 0
         # A lone request is re-admitted at once and needs the same memory.
         if len(live) < 2 or any(self._memory_requeue_blocker(r) for r in live):
@@ -16426,9 +16471,8 @@ class Scheduler:
         ssd = self.paged_ssd_cache_manager
         with ssd.bounded_pending_writes(self._MEMORY_REQUEUE_PENDING_WRITES):
             for request in live:
-                # An emergency abort ends these requests anyway.
-                if self._pending_abort_ids:
-                    break
+                if request.request_id in self._pending_abort_ids:
+                    continue
                 state = self._prefill_states.get(request.request_id)
                 live_tokens = (
                     _cache_base_sizes(state.cache)
@@ -16538,6 +16582,7 @@ class Scheduler:
             f"{request_id}#requeue{request.memory_requeues}",
             prepared,
             hot_cache_write_back=False,
+            should_stop=lambda: request_id in self._pending_abort_ids,
         )
 
     def _store_live_cache(
@@ -16548,6 +16593,7 @@ class Scheduler:
         *,
         hot_cache_write_back: bool,
         keep_staged_files: bool = False,
+        should_stop: Callable[[], bool] | None = None,
     ) -> int:
         tokens, cache_to_store, model_cache_config, snapshots = prepared
         if snapshots is not None:
@@ -16567,6 +16613,7 @@ class Scheduler:
                     extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
                     hot_cache_write_back=hot_cache_write_back,
                     _store_tail_terminal=tail_terminal == len(tokens),
+                    should_stop=should_stop,
                 )
             return table.num_tokens if table else 0
         finally:
@@ -17526,10 +17573,34 @@ class Scheduler:
 
             kv_bytes_per_token = None
             if estimate_qwen4_exp_kv_bytes_per_token is not None:
+                qsa_kv_dtype_size = base_dtype_size
+                if (
+                    self._turboquant_kv_bits is not None
+                    and getattr(self, "_turboquant_kv_scheme", "turboquant")
+                    in ("affine4", "affine8")
+                    and cache_list_for_tq is not None
+                    and any(_is_qsa_kv_cache(c) for c in cache_list_for_tq)
+                    and self._turboquant_eligible(cache_list_for_tq)
+                    and isinstance(head_dim, int)
+                    and head_dim > 0
+                ):
+                    qsa_bits = int(round(float(self._turboquant_kv_bits)))
+                    quant_dtype_size = (
+                        (head_dim * qsa_bits + 31) // 32 * 4
+                        + 2 * max(1, head_dim // 64) * base_dtype_size
+                    ) / head_dim
+                    qsa_count = sum(1 for c in cache_list_for_tq if _is_qsa_kv_cache(c))
+                    if self._turboquant_skip_last and qsa_count > 1:
+                        qsa_kv_dtype_size = (
+                            (qsa_count - 1) * quant_dtype_size + base_dtype_size
+                        ) / qsa_count
+                    else:
+                        qsa_kv_dtype_size = quant_dtype_size
                 kv_bytes_per_token = estimate_qwen4_exp_kv_bytes_per_token(
                     config,
                     cache_list_for_tq,
                     base_dtype_size,
+                    kv_dtype_size=qsa_kv_dtype_size,
                 )
             if (
                 kv_bytes_per_token is None
@@ -17709,7 +17780,10 @@ class Scheduler:
         }.get(scheme, "TurboQuantKVCache")
         for idx in kv_indices:
             if idx != last_kv_idx and idx < len(layer_cache_types):
-                layer_cache_types[idx] = packed_type
+                if _is_qsa_kv_cache(cache_list[idx]):
+                    layer_cache_types[idx] = "QSAQuantizedKVCache"
+                else:
+                    layer_cache_types[idx] = packed_type
 
         # The depth is keyed off the same eligibility gate the request path
         # uses, not the rewritten names: models whose convertible caches sit

@@ -21,8 +21,10 @@ from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantFor
 from mlx_vlm.speculative.cache_state import start_speculative_cache
 from mlx_vlm.speculative.ops import linear as linear_ops
 
-from omlx.patches import live_rows, qwen35_verify_qmm
+from omlx.lora_adapters import LoRALinear
+from omlx.patches import live_rows, qwen35_gdn_verify_fused, qwen35_verify_qmm
 from omlx.patches import qwen35_gdn_prework as prework_mod
+from omlx.patches.row_exact_qmv import OneRowQmv
 from omlx.utils.hardware import get_apple_gpu_generation
 from tests.test_qwen4_hc_fused import _trellis_linear
 
@@ -1886,6 +1888,50 @@ def test_qwen4_batch_verify_rollback_matches_b1(
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_wide_verify_mixed_rollback_matches_uniform_commits(qwen4_verify):
+    lengths = [0, 3, 30, 40]
+    batch, rows = len(lengths), 40
+    module = _real_qwen4_decode_module(None, 53)
+    mx.random.seed(59)
+    inputs = (mx.random.normal((batch, rows, 2560)) * 0.5).astype(mx.bfloat16)
+    conv = (mx.random.normal((batch, 3, module.conv_dim)) * 0.5).astype(mx.bfloat16)
+    state = mx.random.normal((batch, HV, DV, DK)) * 0.05
+
+    def committed(keep):
+        _, cache, tx = _verify_block(module, inputs, conv, state, row_exact=False)
+        assert cache._speculation["records"][1][0] == "deferred"
+        tx.commit(keep)
+        mx.eval(cache.state)
+        return cache
+
+    mixed = committed(lengths)
+    for row, length in enumerate(lengths):
+        uniform = committed([length] * batch)
+        assert _same(mixed[0][row], uniform[0][row])
+        assert _same(mixed[1][row], uniform[1][row])
+
+
+def test_failed_deferred_commit_can_still_abort():
+    qwen35_gdn_verify_fused.apply_arrays_cache_replay_patch()
+    cache = ArraysCache(size=1)
+    initial = mx.zeros((1, 2))
+    final = mx.ones((1, 2))
+    cache[0] = initial
+
+    def fail(keep):
+        raise RuntimeError("prefix recomputation failed")
+
+    with pytest.raises(RuntimeError, match="prefix recomputation failed"):
+        with start_speculative_cache([cache], 40) as tx:
+            qwen35_gdn_verify_fused.record_deferred_states(
+                cache, 0, initial, final, 40, fail
+            )
+            cache[0] = final
+            tx.commit([3])
+    assert _same(cache[0], initial)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize("signatures", [((4, 64),) * 4, None, "trellis"])
 def test_qwen4_batch_verify_non_row_exact_engages_and_bounds(qwen4_verify, signatures):
     batch, rows = 2, 4
@@ -1980,3 +2026,52 @@ def test_qwen4_verify_step_in_a_live_window_stops_after_the_live_rows(live):
     assert _same(final, want_final)
     if live > 1:
         assert _same(history[:, : live - 1], want_history)
+
+
+def _lora_out_proj(module, seed, rank=1):
+    mx.random.seed(seed)
+    base = module.out_proj
+    k = base.weight.shape[1] * 32 // base.bits
+    a = (mx.random.normal((rank, k)) * 0.05).astype(mx.bfloat16)
+    b = (mx.random.normal((rank, base.weight.shape[0])) * 0.05).astype(mx.bfloat16)
+    module.out_proj = LoRALinear(base, a, b)
+    return module
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("rank", [1, 8])
+def test_qwen4_planned_decode_keeps_its_launches_with_a_lora_out_proj(
+    monkeypatch, patched_decode, rank
+):
+    launches = []
+    projection = OneRowQmv.__call__
+
+    def counted_projection(self, x):
+        launches.append("qmv")
+        return projection(self, x)
+
+    monkeypatch.setattr(OneRowQmv, "__call__", counted_projection)
+    module = _lora_out_proj(_real_qwen4_decode_module(((6, 64),) * 4, 3), 4, rank)
+    assert prework_mod._qwen4_decode_static_check(module)
+    _assert_planned_decode_matches_per_call_path(monkeypatch, module, 3, 3)
+    assert launches.count("qmv") == 3 * 2
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("rows", [2, 3, 5])
+def test_qwen4_fused_verify_rows_equal_serial_decode_with_a_lora_out_proj(
+    qwen4_verify, rows
+):
+    module = _lora_out_proj(_real_qwen4_decode_module(((6, 64),) * 4, 5), 6)
+    inputs, conv_state, recurrent_state = _verify_inputs(rows, 5)
+    serial = ArraysCache(size=2)
+    serial[0], serial[1] = conv_state, recurrent_state
+    outputs = []
+    for t in range(rows):
+        outputs.append(module(inputs[:, t : t + 1], cache=serial))
+        mx.eval(outputs[-1], serial[0], serial[1])
+    got, _, transaction = _verify_block(module, inputs, conv_state, recurrent_state)
+    assert qwen4_verify == [rows]
+    for t in range(rows):
+        assert _same(outputs[t][:, 0], got[:, t]), t
+    transaction.abort()
