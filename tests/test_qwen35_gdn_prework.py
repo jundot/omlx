@@ -22,7 +22,7 @@ from mlx_vlm.speculative.cache_state import start_speculative_cache
 from mlx_vlm.speculative.ops import linear as linear_ops
 
 from omlx.lora_adapters import LoRALinear
-from omlx.patches import live_rows, qwen35_verify_qmm
+from omlx.patches import live_rows, qwen35_gdn_verify_fused, qwen35_verify_qmm
 from omlx.patches import qwen35_gdn_prework as prework_mod
 from omlx.patches.row_exact_qmv import OneRowQmv
 from omlx.utils.hardware import get_apple_gpu_generation
@@ -1885,6 +1885,50 @@ def test_qwen4_batch_verify_rollback_matches_b1(
         assert _same(out1, got[b : b + 1]), b
         assert _same(c1[0], cache[0][b : b + 1]), b
         assert _same(c1[1], cache[1][b : b + 1]), b
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_wide_verify_mixed_rollback_matches_uniform_commits(qwen4_verify):
+    lengths = [0, 3, 30, 40]
+    batch, rows = len(lengths), 40
+    module = _real_qwen4_decode_module(None, 53)
+    mx.random.seed(59)
+    inputs = (mx.random.normal((batch, rows, 2560)) * 0.5).astype(mx.bfloat16)
+    conv = (mx.random.normal((batch, 3, module.conv_dim)) * 0.5).astype(mx.bfloat16)
+    state = mx.random.normal((batch, HV, DV, DK)) * 0.05
+
+    def committed(keep):
+        _, cache, tx = _verify_block(module, inputs, conv, state, row_exact=False)
+        assert cache._speculation["records"][1][0] == "deferred"
+        tx.commit(keep)
+        mx.eval(cache.state)
+        return cache
+
+    mixed = committed(lengths)
+    for row, length in enumerate(lengths):
+        uniform = committed([length] * batch)
+        assert _same(mixed[0][row], uniform[0][row])
+        assert _same(mixed[1][row], uniform[1][row])
+
+
+def test_failed_deferred_commit_can_still_abort():
+    qwen35_gdn_verify_fused.apply_arrays_cache_replay_patch()
+    cache = ArraysCache(size=1)
+    initial = mx.zeros((1, 2))
+    final = mx.ones((1, 2))
+    cache[0] = initial
+
+    def fail(keep):
+        raise RuntimeError("prefix recomputation failed")
+
+    with pytest.raises(RuntimeError, match="prefix recomputation failed"):
+        with start_speculative_cache([cache], 40) as tx:
+            qwen35_gdn_verify_fused.record_deferred_states(
+                cache, 0, initial, final, 40, fail
+            )
+            cache[0] = final
+            tx.commit([3])
+    assert _same(cache[0], initial)
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")

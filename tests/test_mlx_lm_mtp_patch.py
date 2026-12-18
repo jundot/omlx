@@ -2305,8 +2305,20 @@ class TestMtpCompatibilityHelpers:
 
 
 class TestRowExactVerifyGate:
-    @pytest.mark.parametrize("batch, armed", [(1, True), (4, False)])
-    def test_row_exact_verify_arms_single_stream_only(self, monkeypatch, batch, armed):
+    @pytest.mark.parametrize(
+        "family, batch, rows, armed",
+        [
+            ("qwen4_moe", 1, 4, True),
+            ("qwen4_moe", 1, 8, True),
+            ("qwen4_exp", 1, 16, True),
+            ("qwen4_moe_text", 1, 17, False),
+            ("qwen4_moe", 4, 4, False),
+            ("minimax_m3_vl", 1, 17, True),
+        ],
+    )
+    def test_row_exact_verify_arms_single_stream_only(
+        self, monkeypatch, family, batch, rows, armed
+    ):
         # B > 1 verify has no one-row decode to match, and row-exact would run
         # its B x R rows one by one.
         calls = []
@@ -2317,12 +2329,13 @@ class TestRowExactVerifyGate:
         )
 
         class _Model:
+            model_type = family
             _omlx_mtp_row_exact_verify = True
 
             def __call__(self, inputs, **kwargs):
                 return mx.zeros((*inputs.shape, 8)), mx.zeros((*inputs.shape, 4))
 
-        bg._call_backbone(_Model(), mx.zeros((batch, 4), dtype=mx.int32), [])
+        bg._call_backbone(_Model(), mx.zeros((batch, rows), dtype=mx.int32), [])
         assert calls[0] == (True, armed)
 
 
@@ -7287,6 +7300,26 @@ def test_batch_park_backoff_survives_cohort_changes():
     memory.seed(fresh)
     fresh.park()
     assert fresh.remaining == 128
+
+
+def test_batch_policy_stale_probe_skips_depths_never_timed():
+    policy = BatchPolicy(range(4), 4)
+    for _ in range(8):
+        policy.observe_standard(10.0)
+    policy.acceptance = [0.95] * 4
+    for _ in range(400):
+        depth = policy.cur
+        policy.observe_mtp(depth, [depth] * 4, 10.0 + 0.5 * depth, stable=True)
+    assert set(policy.costs) == {4}
+    assert set(policy.last_seen) == {4}
+    assert policy.cur == 4
+
+    # Shrinking depth_limit below the only timed depth must measure within the
+    # new window rather than comparing against the now-excluded depth.
+    policy.limit_depth(2)
+    policy.observe_mtp(policy.cur, [policy.cur] * 4, 11.0, stable=True)
+    assert policy.cur <= 2
+    assert 2 in policy.costs
 
 def test_rows_rebuilt_under_a_lowered_policy_depth_keep_tokens(monkeypatch):
     """A fallback rebuilds rows that draft deeper than the lowered policy depth."""

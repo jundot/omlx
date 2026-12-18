@@ -1023,6 +1023,12 @@ def apply_qwen35_verify_sdpa_split_patch() -> bool:
                         out = _gqa_causal_sdpa(queries, keys, values, scale)
                     elif wide_from <= q_len <= _WIDE_MAX_ROWS and keys.shape[-2] >= 8:
                         out = _wide_causal_sdpa(queries, keys, values, scale)
+                    elif q_len > _WIDE_MAX_ROWS:
+                        # Wide verify (ContextCopy M>=16): one fused MLX NAX Flash SDPA
+                        # avoids reading the KV cache ceil(q_len / 4) times.
+                        out = mx.fast.scaled_dot_product_attention(
+                            queries, keys, values, scale=scale, mask="causal"
+                        )
                     else:
                         out = _chunked_causal_sdpa(queries, keys, values, scale, limit)
                     _log_engaged(queries.shape[-2])

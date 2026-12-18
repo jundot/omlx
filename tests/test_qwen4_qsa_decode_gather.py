@@ -686,6 +686,25 @@ def test_qwen4_verify_gather_requires_rank_two_positions():
     assert eligible(None) is True
     assert eligible(planes) is False
 
+    from omlx.patches import qwen35_verify_qmm
+
+    # Armed non-row-exact verify accepts broadcast-identical rank-three text
+    # positions past the budget, while keeping row-exact and multimodal image
+    # planes on the masked path.
+    qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=True)
+    try:
+        assert eligible(planes) is False
+    finally:
+        qwen35_verify_qmm.set_verify_qmm_armed(False)
+
+    image_planes = mx.stack([text, text + 1, text + 2], axis=0)
+    qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=False)
+    try:
+        assert eligible(planes) is True
+        assert eligible(image_planes) is False
+    finally:
+        qwen35_verify_qmm.set_verify_qmm_armed(False)
+
 
 def test_qwen4_gathered_prefill_requires_minimum_query_width(monkeypatch):
     """Narrow multi-row windows (MTP passes) stay on the cheaper official path."""
@@ -2526,6 +2545,9 @@ def test_qwen4_mrope_prefill_uses_gathered_path_and_matches_reference(bits):
         ]
     )[:, None]
     img_x = mx.random.normal((1, query_len, hidden)).astype(mx.bfloat16)
+    assert attn._gathered_text_verify_eligible(
+        img_x, "causal", q_cache, img_pos, None, True
+    )
     pricing = SimpleNamespace(
         memory_monitor=SimpleNamespace(qwen4_gathered_prefill_route=lambda q, c: True)
     )
