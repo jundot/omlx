@@ -1607,6 +1607,7 @@ def _safetensors_has_mlx_metadata(path: Path) -> bool:
 
 _MLX_NAME_RE = re.compile(r"(^|[-_/])mlx($|[-_/])", re.IGNORECASE)
 
+
 def _is_deepseek_v41_loadable_config(config) -> bool:
     """Recognize official, oMLX-converted, and declared affine V4.1 checkpoints.
 
@@ -1888,24 +1889,16 @@ _SPLASH_PACKAGE_REPLACEMENTS = {
 }
 
 
-def _skip_splash_package(folder: Path) -> bool:
-    """Log and skip a Splash package, which nothing loads any more."""
+def _splash_replacement(folder: Path) -> str | None:
     try:
         manifest = json.loads((folder / "manifest.json").read_text())
     except (OSError, ValueError):
-        return False
+        return None
     package_format = manifest.get("format") if isinstance(manifest, dict) else None
     name = package_format.get("name") if isinstance(package_format, dict) else None
     if not isinstance(name, str):
-        return False
-    replacement = _SPLASH_PACKAGE_REPLACEMENTS.get(name)
-    if replacement is None:
-        return False
-    logger.warning(
-        f"Skipping {folder}: a Splash package, a prebuilt format Splash stopped "
-        f"loading in 1.3.1; {replacement} holds the same weights"
-    )
-    return True
+        return None
+    return _SPLASH_PACKAGE_REPLACEMENTS.get(name)
 
 
 FolderKind = Literal["adapter", "gguf", "model", "splash"]
@@ -2046,38 +2039,47 @@ def _owner_folder(path: Path, model_dirs: list[Path]) -> str | None:
     return None
 
 
-def _folder_kind(
-    path: Path, repo: str | None = None
-) -> FolderKind | Literal["group"] | None:
-    if _is_adapter_dir(path):
-        return "adapter"
-    if gguf.is_gguf_folder(path):
-        return "gguf"
-    splash = _skip_splash_package(path)
-    eligible = _is_hf_cache_mlx_compatible(path, repo) if repo else _is_model_dir(path)
-    if eligible:
-        return "splash" if splash else "model"
-    # A package can contain tokenizer/config.json, which is not a model.
-    return None if splash or repo else "group"
-
-
 def iter_model_folders(
-    root: Path, gguf_root: Path | None = None
+    root: Path, gguf_root: Path | None = None, *, warn_splash: bool = False
 ) -> Iterator[ModelFolder]:
     """Yield local and Hub checkpoints in discovery order, including cleanup targets."""
+
+    def classify(
+        path: Path, repo: str | None = None
+    ) -> FolderKind | Literal["group"] | None:
+        if _is_adapter_dir(path):
+            return "adapter"
+        if gguf.is_gguf_folder(path):
+            return "gguf"
+        replacement = _splash_replacement(path)
+        if replacement and warn_splash:
+            logger.warning(
+                "Skipping %s: a Splash package, a prebuilt format Splash stopped "
+                "loading in 1.3.1; %s holds the same weights",
+                path,
+                replacement,
+            )
+        eligible = (
+            _is_hf_cache_mlx_compatible(path, repo) if repo else _is_model_dir(path)
+        )
+        if eligible:
+            return "splash" if replacement else "model"
+        # A package can contain tokenizer/config.json, which is not a model.
+        return None if replacement or repo else "group"
+
     for subdir in _iter_readable_entries(root, "model directory"):
         if not _is_readable_dir(subdir, "model entry") or subdir.name.startswith("."):
             continue
         if gguf_root is not None and subdir.resolve() == gguf_root.resolve():
             continue
-        kind = _folder_kind(subdir)
+        kind = classify(subdir)
         if kind is None:
             continue
         if kind != "group":
             yield ModelFolder(subdir, subdir.name, subdir, kind)
             continue
         if hub := _resolve_hf_cache_entry(subdir):
-            kind = _folder_kind(hub.snapshot_path, hub.source_repo_id)
+            kind = classify(hub.snapshot_path, hub.source_repo_id)
             if kind and kind != "group":
                 yield ModelFolder(
                     hub.snapshot_path,
@@ -2092,7 +2094,7 @@ def iter_model_folders(
                 child, "model group entry"
             ) or child.name.startswith("."):
                 continue
-            kind = _folder_kind(child)
+            kind = classify(child)
             if kind and kind != "group":
                 yield ModelFolder(
                     child,
@@ -2123,7 +2125,7 @@ def discover_models(
         raise ValueError(access_error)
 
     models: dict[str, DiscoveredModel] = {}
-    for folder in iter_model_folders(model_dir, gguf_root):
+    for folder in iter_model_folders(model_dir, gguf_root, warn_splash=True):
         if folder.kind == "adapter":
             _register_adapter(adapters, folder.path, folder.model_id)
         elif folder.kind == "gguf":

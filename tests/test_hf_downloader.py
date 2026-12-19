@@ -2030,23 +2030,30 @@ class TestHFDownloaderRoutes:
         assert not good.exists()
 
     @pytest.mark.asyncio
-    async def test_manager_lists_checkpoints_skipped_by_engine(self, tmp_path):
-        org = tmp_path / "org"
+    @pytest.mark.parametrize("parent", ["", "org"])
+    async def test_manager_lists_checkpoints_skipped_by_engine(
+        self, tmp_path, caplog, parent
+    ):
+        org = tmp_path / parent
         for name in ("incomplete", "splash", "unsupported"):
             folder = org / name
             folder.mkdir(parents=True)
             model_type = "florence2" if name == "unsupported" else "llama"
             (folder / "config.json").write_text(json.dumps({"model_type": model_type}))
         (org / "incomplete" / "model-00001-of-00002.safetensors").touch()
+        (org / "splash" / "model.safetensors").write_bytes(bytes(2048))
         (org / "splash" / "manifest.json").write_text(
             '{"format": {"name": "splash-packed-q4"}}'
         )
         pool = EnginePool()
         pool.discover_models([str(tmp_path)])
         assert pool.get_model_ids() == []
+        assert "mlx-community/Qwen3.8-27B-4bit holds the same weights" in caplog.text
+        caplog.clear()
         with self._patch_route_state([tmp_path])[0]:
             rows = (await admin_routes.list_hf_models(is_admin=True))["models"]
         assert [row["name"] for row in rows] == ["incomplete", "splash", "unsupported"]
+        assert "holds the same weights" not in caplog.text
 
     @pytest.mark.asyncio
     async def test_hf_model_name_collision_delete_picks_nested(self, tmp_path):

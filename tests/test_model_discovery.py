@@ -2486,20 +2486,15 @@ class TestHfCacheDiscovery:
             (tmp_path / "config.json").write_bytes(config_bytes)
         assert _is_hf_cache_mlx_compatible(tmp_path, "org/draft") is expected
 
-    def test_invalid_vision_config_does_not_interrupt_scan(self, tmp_path):
-        self._make_hf_cache_model(tmp_path, "mlx-community", "Healthy")
-        _, snap = self._make_hf_cache_entry(tmp_path, "org", "Broken")
-        (snap / "model.safetensors").touch()
+    def test_invalid_vision_config_does_not_interrupt_scan(self, tmp_path, caplog):
+        _, snap = self._make_hf_cache_entry(tmp_path, "mlx-community", "Broken")
+        _write_safetensors(snap / "model.safetensors", {"x": ("BF16", (32, 32))})
         (snap / "config.json").write_text(
-            json.dumps(
-                {
-                    "model_type": "deepseek_v4",
-                    "text_config": {"dtype": "bfloat16"},
-                    "vision_n_layers": "bad",
-                }
-            )
+            json.dumps({"model_type": "deepseek_v4", "vision_n_layers": "bad"})
         )
+        self._make_hf_cache_model(tmp_path, "mlx-community", "Healthy")
         assert list(discover_models(tmp_path)) == ["mlx-community--Healthy"]
+        assert "Failed to discover model mlx-community--Broken" in caplog.text
 
     def test_mixed_flat_and_hf_cache(self, tmp_path):
         """Mix of flat models and HF cache entries."""
