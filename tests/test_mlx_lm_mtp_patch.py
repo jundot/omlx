@@ -30,8 +30,11 @@ from mlx_vlm.models.cache import BatchPoolingCache
 from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
 
+from omlx.affine4 import Affine8KVCache
 from omlx.api.grammar import GrammarConstraintProcessor
+from omlx.engine.vlm import VLMBatchedEngine
 from omlx.model_settings import ModelSettings
+from omlx.models.vlm import VLMModelAdapter
 from omlx.patches import batched_decode_qmm, mlx_lm_mtp, qwen35_verify_qmm
 from omlx.patches.laguna import laguna_model
 from omlx.patches.mlx_lm_mtp import batch_generator as bg
@@ -43,6 +46,10 @@ from omlx.patches.mlx_lm_mtp import (
 )
 from omlx.patches.mlx_lm_mtp.batch_policy import BatchPolicy
 from omlx.patches.mlx_vlm_mtp import qwen35_verify_linear
+from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+    apply_mlx_vlm_muse_glimmer_compat_patch,
+)
+from omlx.patches.turboquant_attention import apply_turboquant_attention_patch
 from omlx.patches.vlm_batch_kv_capacity import apply_batch_kv_capacity_patch
 from omlx.speculative import dflash as dd
 from omlx.utils.model_loading import (
@@ -51,6 +58,7 @@ from omlx.utils.model_loading import (
     maybe_apply_pre_load_patches,
 )
 from omlx.utils.sampling import make_sampler
+from test_mlx_vlm_muse_glimmer_compat import _tiny_config as _tiny_glimmer_config
 from test_scheduler_logits_processors import branchy_dfa, dfa_processor, forced_dfa
 
 # ---------------------------------------------------------------------------
@@ -4545,6 +4553,51 @@ def test_text_targets_return_drafter_layer_captures(family, apply_drafter_target
     assert uids == (3,) and caps[0].shape[:2] == (1, 1)
 
 
+def _attach_tiny_dflash2(target, host, *, hidden, layer_ids, seed):
+    """Bind a random block-4 DFlash2 drafter to ``target`` and attach it to
+    ``host``, the language model that carries the drafter markers."""
+    config = DFlash2Config.from_dict(
+        {
+            "model_type": "qwen3",
+            "hidden_size": hidden,
+            "intermediate_size": hidden * 3 // 2,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": hidden // 4,
+            "vocab_size": 64,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 512,
+            "num_target_layers": layer_ids[-1] + 1,
+            "sliding_window": 16,
+            "layer_types": ["sliding_attention"],
+            "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+            "tie_word_embeddings": False,
+            "dflash_config": {
+                "block_size": 4,
+                "conv_group_size": 8,
+                "conv_kernel_size": 2,
+                "mask_token_id": 63,
+                "selector_rank": 8,
+                "selector_top_k": 4,
+                "target_layer_ids": layer_ids,
+            },
+        }
+    )
+    mx.random.seed(seed)
+    draft = DFlash2DraftModel(config)
+    draft.load_weights(
+        [
+            (key, mx.random.normal(value.shape) * 0.2)
+            for key, value in tree_flatten(draft.parameters())
+        ],
+        strict=False,
+    )
+    draft.bind(target)
+    drafter = dd.DFlashDrafter(draft, block_size=4, source_path="tiny", adaptive=False)
+    dd.attach_drafter(host, drafter)
+
+
 @pytest.mark.parametrize("make_target", [_tiny_qwen3, _tiny_laguna])
 def test_plain_attention_target_drafts_like_plain_decode(
     monkeypatch, apply_drafter_target, make_target
@@ -4559,46 +4612,7 @@ def test_plain_attention_target_drafts_like_plain_decode(
 
     model = make_target(seed=3)
     apply_drafter_target(model)
-    config = DFlash2Config.from_dict(
-        {
-            "model_type": "qwen3",
-            "hidden_size": 32,
-            "intermediate_size": 48,
-            "num_hidden_layers": 1,
-            "num_attention_heads": 4,
-            "num_key_value_heads": 2,
-            "head_dim": 8,
-            "vocab_size": 64,
-            "rms_norm_eps": 1e-6,
-            "max_position_embeddings": 512,
-            "num_target_layers": 6,
-            "sliding_window": 16,
-            "layer_types": ["sliding_attention"],
-            "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
-            "tie_word_embeddings": False,
-            "dflash_config": {
-                "block_size": 4,
-                "conv_group_size": 8,
-                "conv_kernel_size": 2,
-                "mask_token_id": 63,
-                "selector_rank": 8,
-                "selector_top_k": 4,
-                "target_layer_ids": [1, 3, 5],
-            },
-        }
-    )
-    mx.random.seed(4)
-    draft = DFlash2DraftModel(config)
-    draft.load_weights(
-        [
-            (key, mx.random.normal(value.shape) * 0.2)
-            for key, value in tree_flatten(draft.parameters())
-        ],
-        strict=False,
-    )
-    draft.bind(model)
-    drafter = dd.DFlashDrafter(draft, block_size=4, source_path="tiny", adaptive=False)
-    dd.attach_drafter(model, drafter)
+    _attach_tiny_dflash2(model, model, hidden=32, layer_ids=[1, 3, 5], seed=4)
     assert model._omlx_mtp_multi_request is False
     trims = []
     rollback = type(model).mtp_partial_rollback
@@ -4611,6 +4625,76 @@ def test_plain_attention_target_drafts_like_plain_decode(
     output, _ = generate(model, prompts, limits)
     assert output == expected
     assert any(trim > 0 for trim in trims)
+
+
+def _tiny_glimmer(seed, kv):
+    """Muse Glimmer behind the VLM adapter: a sliding layer with an 8-token
+    window and a global layer, whose cache is plain or 8-bit affine."""
+    apply_mlx_vlm_muse_glimmer_compat_patch()
+    from mlx_vlm.models.muse_glimmer import Model
+
+    mx.random.seed(seed)
+    vlm = Model(_tiny_glimmer_config())
+    mx.eval(vlm.parameters())
+    model = VLMModelAdapter(vlm)
+    if kv == "affine8":
+        apply_turboquant_attention_patch()
+        make_cache = vlm.language_model.make_cache
+        model.make_cache = lambda: [
+            Affine8KVCache(bits=8) if type(layer) is vlm_cache.KVCache else layer
+            for layer in make_cache()
+        ]
+    return model
+
+
+@pytest.mark.parametrize("kv", ["plain", "affine8"])
+def test_vlm_target_drafts_three_requests_like_each_alone(
+    monkeypatch, apply_drafter_target, kv
+):
+    """A Muse Glimmer target with a DFlash2 drafter verifies the blocks of
+    three requests in one forward and commits each row by its own accepted
+    count. Every request emits the tokens of its prompt decoded alone, across
+    a late join, an early finish and wrapped sliding windows."""
+    monkeypatch.setattr(bg, "_batch_policy_for_next", lambda batch: None)
+    prompts, limits = [[1, 2, 3, 4], list(range(10, 22)), [30, 31]], [40, 30, 12]
+    expected = {
+        uid: generate(_tiny_glimmer(285, kv), [prompt], [limit])[0][0]
+        for uid, (prompt, limit) in enumerate(zip(prompts, limits))
+    }
+
+    model = _tiny_glimmer(285, kv)
+    vlm, language_model = model._vlm_model, model._language_model
+    apply_drafter_target(language_model)
+    engine = VLMBatchedEngine.__new__(VLMBatchedEngine)
+    engine._vlm_model = vlm
+    assert engine.prepare_dflash_target() is vlm
+    _attach_tiny_dflash2(vlm, language_model, hidden=16, layer_ids=[0, 1], seed=1285)
+    assert language_model._omlx_mtp_multi_request is True
+
+    verified, commits = [], []
+    forward = type(language_model).__call__
+    rollback = type(language_model).rollback_speculative_cache
+
+    def counted_forward(self, inputs=None, cache=None, *args, **kwargs):
+        if kwargs.get("n_confirmed"):
+            verified.append(inputs.shape[0])
+        return forward(self, inputs, cache, *args, **kwargs)
+
+    def counted_rollback(self, caches, gdn_states, accepted, block_size):
+        commits.append(accepted)
+        return rollback(self, caches, gdn_states, accepted, block_size)
+
+    monkeypatch.setattr(type(language_model), "__call__", counted_forward)
+    monkeypatch.setattr(
+        type(language_model), "rollback_speculative_cache", counted_rollback
+    )
+    output, _ = generate(model, prompts, limits, late_join=True, join_step=3)
+    assert output == expected
+    # Each shared verify is one forward, committed in place with a count per row.
+    shared = [accepted for accepted in commits if isinstance(accepted, list)]
+    assert [rows for rows in verified if rows > 1] == [len(row) for row in shared]
+    assert 3 in verified
+    assert any(len(set(accepted)) > 1 for accepted in shared)
 
 
 def test_clip_block_drafts_keeps_aligned_proposal_prefix():
