@@ -27569,7 +27569,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Wird bei der Quantisierung automatisch beibehalten."
+            "value" : "Bei der Quantisierung automatisch beibehalten."
           }
         },
         "en" : {
@@ -29413,7 +29413,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "oQh kann Stunden bis Tage dauern, etwa 20 Stunden für Qwen3.8-Flash-Next auf einem M3 Ultra 512GB. CUDA-Hilfsprogramme machen es schneller."
+            "value" : "oQh kann Stunden bis Tage dauern, etwa 20 Stunden für Qwen3.8-Flash-Next auf einem M3 Ultra 512GB. CUDA-Helfer machen es schneller."
           }
         },
         "en" : {
@@ -36786,7 +36786,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Aus: Es werden keine Protokolldateien geschrieben, und die Server-Ausgabe wird verworfen. Bestehende Protokolle bleiben erhalten. Tritt nach einem Server-Neustart in Kraft."
+            "value" : "Aus: Es werden keine Protokolldateien geschrieben, und die Server-Ausgabe wird verworfen. Bestehende Protokolle bleiben erhalten. Wirkt nach einem Server-Neustart."
           }
         },
         "en" : {
