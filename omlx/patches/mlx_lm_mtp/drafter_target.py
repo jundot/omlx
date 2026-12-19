@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any
 
 _CAPTURE = threading.local()
+_CANNOT_TRIM = "drafter target cache cannot trim the rejected tokens"
 
 
 class _Sink:
@@ -127,7 +128,8 @@ def _patch_model(model_cls: Any) -> None:
     def rollback_speculative_cache(self, caches, gdn_states, accepted, block_size):
         # mlx-vlm's drafter bind checks for this hook; one count trims.
         if isinstance(accepted, int):
-            self.mtp_partial_rollback(caches, accepted, int(block_size) - 1)
+            if not self.mtp_partial_rollback(caches, accepted, int(block_size) - 1):
+                raise RuntimeError(_CANNOT_TRIM)
             return accepted
         drops = [int(block_size) - 1 - int(count) for count in accepted]
         if not any(drops):
@@ -138,7 +140,8 @@ def _patch_model(model_cls: Any) -> None:
             if getattr(cache, "is_speculating", False):
                 continue
             if hasattr(cache, "trim_rows"):
-                cache.trim_rows(drops)
+                if cache.trim_rows(drops) != max(drops):
+                    raise RuntimeError(_CANNOT_TRIM)
                 continue
             cache.trim(shared)
             cache.prepare(right_padding=[drop - shared for drop in drops])

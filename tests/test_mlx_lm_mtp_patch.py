@@ -4750,6 +4750,25 @@ def test_vlm_target_drafts_three_requests_like_each_alone(
     )
 
 
+def test_drafter_target_rollback_reports_a_cache_that_cannot_trim(
+    apply_drafter_target,
+):
+    """A full sliding window with no verify undo cannot drop rejected tokens.
+    The rollback then fails for one count and raises for a count per row,
+    instead of keeping them."""
+    cache_rollback.apply()
+    model = _tiny_qwen3(seed=3)
+    apply_drafter_target(model)
+    cache = vlm_cache.BatchRotatingKVCache(8, [0, 0])
+    for width in (12, 4):
+        block = mx.zeros((2, 2, width, 4))
+        cache.update_and_fetch(block, block)
+    assert not bg._chain_rollback(model, [cache], 1, 3, [])
+    with pytest.raises(RuntimeError, match="cannot trim"):
+        model.rollback_speculative_cache([cache], [], [1, 2], 4)
+    assert cache.offset.tolist() == [16, 16]
+
+
 def test_clip_block_drafts_keeps_aligned_proposal_prefix():
     ids = mx.array([[1, 2], [3, 4], [5, 6], [7, 8]], dtype=mx.int32)
     logq = mx.log(mx.full((4, 2), 0.5))
