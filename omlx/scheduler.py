@@ -19,6 +19,7 @@ import inspect
 import logging
 import threading
 import time
+import weakref
 from array import array
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection, Container
@@ -81,6 +82,7 @@ from .patches.mlx_lm_mtp import prompt_priming as _mtp_priming
 from .patches.mlx_lm_mtp.batch_generator import _drafter_for as _block_drafter_for
 from .patches.mlx_lm_mtp.batch_generator import interrupt_batch_timing
 from .patches.vlm_batch_kv_capacity import (
+    _EARLY_GROWTH_MIN_BYTES,
     allow_early_kv_growth,
     apply_batch_kv_capacity_patch,
     take_early_kv_growth,
@@ -1272,26 +1274,55 @@ PromptProcessingBatch.split = _patched_ppb_split
 
 class _EvalEachLayer(list):
     # mlx-lm: GenerationBatch.filter filters every layer before anything evaluates.
+    def __init__(self, layers, extracted):
+        super().__init__(layers)
+        self.extracted = extracted
+
     def __iter__(self):
-        for layer in list.__iter__(self):
+        for i, layer in enumerate(list.__iter__(self)):
             yield layer
+            _detach_finished_row([row[i]() for row in self.extracted])
             _eval_cache_layer(layer)
+            # Metal returns the old bank to the pool after the eval has returned.
+            mx.synchronize()
+            BlockAwarePrefixCache._flush_restore_pool_if_over(_EARLY_GROWTH_MIN_BYTES)
 
 
+_original_generation_batch_extract_cache = GenerationBatch.extract_cache
 _original_generation_batch_filter = GenerationBatch.filter
+_original_batch_generator_extract_cache = BatchGenerator.extract_cache
+
+
+def _patched_generation_batch_extract_cache(self, idx):
+    row = _original_generation_batch_extract_cache(self, idx)
+    extracted = self.__dict__.setdefault("_omlx_extracted", {})
+    extracted[idx] = [weakref.ref(cache) for cache in row]
+    return row
 
 
 def _patched_generation_batch_filter(self, keep):
-    if len(keep) == len(self.uids):
+    extracted = list(self.__dict__.pop("_omlx_extracted", {}).values())
+    # With no row left, the finished rows are the only owners of the old batch.
+    if not keep or len(keep) == len(self.uids):
         return _original_generation_batch_filter(self, keep)
-    self.prompt_cache = _EvalEachLayer(self.prompt_cache)
+    layers = self.prompt_cache
+    self.prompt_cache = _EvalEachLayer(layers, extracted)
     try:
         return _original_generation_batch_filter(self, keep)
     finally:
-        self.prompt_cache = list(self.prompt_cache)
+        self.prompt_cache = layers
 
 
+def _patched_batch_generator_extract_cache(self, uids):
+    caches = _original_batch_generator_extract_cache(self, uids)
+    # Snapshots taken between steps can be read by the store worker.
+    self._generation_batch.__dict__.pop("_omlx_extracted", None)
+    return caches
+
+
+GenerationBatch.extract_cache = _patched_generation_batch_extract_cache
 GenerationBatch.filter = _patched_generation_batch_filter
+BatchGenerator.extract_cache = _patched_batch_generator_extract_cache
 
 
 # Monkey-patch ChunkedKVCache for Llama-4 (Scout / Maverick): mlx_lm's
@@ -15335,9 +15366,6 @@ class Scheduler:
                 # Extract cache for future reuse.
                 # In the new API, prompt_cache is a direct value (not callable).
                 raw_cache = getattr(response, "prompt_cache", None)
-                if raw_cache is not None and len(self.uid_to_request_id) > 1:
-                    with mx.stream(self._stream):
-                        raw_cache = _detach_finished_row(raw_cache)
                 if raw_cache is not None:
                     try:
                         # Sparse or unsupported layouts cannot round-trip through

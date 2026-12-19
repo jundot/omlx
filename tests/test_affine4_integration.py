@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import mlx.core as mx
 import pytest
+from mlx_lm.generate import BatchGenerator, GenerationBatch, StopSequences
 from mlx_lm.models.cache import (
     ArraysCache,
     KVCache,
@@ -601,3 +602,118 @@ def test_qwen4_qsa_quantized_ssd_prefix_cache_roundtrip_zero_shift(
         scheduler._turboquant_kv_bits = bits
         scheduler._apply_turboquant_kv_convert(restored)
         assert mx.array_equal(packed, restored[1].keys[0]).item()
+
+
+def _attend_packed(inputs, cache):
+    embed = mx.random.normal((32, 2, 1, 64), key=mx.random.key(7))
+    head = mx.random.normal((128, 32), key=mx.random.key(8))
+    hidden = embed[inputs[:, 0]]
+    for layer in cache:
+        mask = layer.make_mask(1)
+        keys, values = layer.update_and_fetch(hidden, hidden)
+        hidden = layer.attention(hidden, keys, values, scale=0.125, mask=mask)
+    return hidden.reshape(hidden.shape[0], 1, -1) @ head
+
+
+def _append_zeros(inputs, cache):
+    token = mx.zeros((inputs.shape[0], 2, 1, 64), mx.float16)
+    for layer in cache:
+        layer.update_and_fetch(token, token)
+    states = [part for layer in cache for state in layer.state for part in state]
+    return mx.depends(mx.zeros((inputs.shape[0], 1, 32)), states)
+
+
+def _three_row_batch(model, length, leaver, steps):
+    # The leaving row is the longest, so the rows that stay share left padding.
+    lengths = [length if row == leaver else length - 16 - 8 * row for row in range(3)]
+    layers = [
+        BatchAffine8KVCache.merge(
+            [_affine8_cache(n, 10 * i + row) for row, n in enumerate(lengths)]
+        )
+        for i in range(4)
+    ]
+    return GenerationBatch(
+        model,
+        [0, 1, 2],
+        mx.array([1, 2, 3]),
+        layers,
+        [[], [], []],
+        [None] * 3,
+        lambda logprobs: mx.argmax(logprobs, axis=-1),
+        [[], [], []],
+        [StopSequences()] * 3,
+        [steps if row == leaver else 100 for row in range(3)],
+    )
+
+
+@pytest.mark.parametrize("leaver", [0, 1, 2])
+def test_a_row_leaves_a_packed_batch_one_layer_at_a_time(monkeypatch, leaver):
+    monkeypatch.setattr("omlx.scheduler._EARLY_GROWTH_MIN_BYTES", 1)
+    batch = _three_row_batch(_append_zeros, 4096, leaver, steps=2)
+    batch.next()
+    mx.synchronize()
+    mx.clear_cache()
+    bank = sum(a.nbytes for s in batch.prompt_cache[0].state for a in s)
+
+    def step():
+        mx.synchronize()
+        before = mx.get_active_memory()
+        mx.reset_peak_memory()
+        responses = batch.next()
+        mx.synchronize()
+        return responses, mx.get_peak_memory() - before
+
+    clears = []
+    clear_cache = mx.clear_cache
+    monkeypatch.setattr(mx, "clear_cache", lambda: clears.append(clear_cache()))
+    responses, leave_peak = step()
+    assert [r.uid for r in responses if r.prompt_cache] == [leaver]
+    assert leave_peak < 1.25 * bank
+    assert len(clears) == len(batch.prompt_cache)
+    _, append_peak = step()
+    assert append_peak < 0.25 * bank
+
+
+@pytest.mark.parametrize("leaver", [0, 1, 2])
+def test_a_row_leaving_a_packed_batch_changes_no_row(scheduler, leaver):
+    def decode(steps):
+        batch = _three_row_batch(_attend_packed, 300, leaver, steps)
+        responses = [r for _ in range(12) for r in batch.next()]
+        rows = [[r for r in responses if r.uid == uid] for uid in range(3)]
+        return batch, rows
+
+    with mx.stream(mx.cpu):
+        whole, expected = decode(100)
+        batch, rows = decode(3)
+        expected[leaver] = expected[leaver][:3]
+        for got, want in zip(rows, expected):
+            assert [r.token for r in got] == [r.token for r in want]
+            for a, b in zip(got, want):
+                assert mx.allclose(a.logprobs, b.logprobs, atol=1e-4).item()
+
+        stored, _ = scheduler._extract_cache_states(rows[leaver][-1].prompt_cache)
+        for i, layer in enumerate(batch.prompt_cache):
+            want = whole.prompt_cache[i]
+            parts = [part for state in stored[i]["state"] for part in state]
+            assert _fields_equal(parts, _row_fields(want, leaver, 0, 304))
+            for row, uid in enumerate(batch.uids):
+                length = layer.offset[row].item()
+                start, end = layer.left_padding[row].item(), layer._phys_end
+                assert end - start == length == want.offset[uid].item()
+                assert _fields_equal(
+                    _row_fields(layer, row, start, end),
+                    _row_fields(want, uid, want._phys_end - length, want._phys_end),
+                )
+
+
+def test_a_snapshot_taken_between_steps_is_left_alone_when_a_row_leaves():
+    batch = _three_row_batch(_append_zeros, 300, 0, steps=2)
+    batch.next()
+    generator = BatchGenerator(_append_zeros)
+    generator._generation_batch = batch
+    snapshot, _ = generator.extract_cache([1])[1]
+    keys = snapshot[0].keys
+    batch.next()
+    assert batch.uids == [2, 1]
+    assert snapshot[0].keys is keys
+    generator.close()
