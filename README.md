@@ -295,6 +295,12 @@ Drop-in replacement for OpenAI and Anthropic APIs. Supports streaming usage stat
 
 The admin API for settings, models, downloads, quantization, and benchmarks takes the main API key as a Bearer token and also works in headless mode. See [Admin API](docs/admin-api.md).
 
+#### Deferred tools in Anthropic Messages
+
+On the batched text and vision engines, `/v1/messages` and `/v1/messages/count_tokens` omit tools marked `defer_loading: true` from the initial prompt. Keep each referenced tool in the request's `tools` list. A successful tool result or system addition that references an undeclared tool returns HTTP 400.
+
+With `cache_control` on a system, tool or message block, oMLX puts the referenced schema in the search result to preserve the cached prefix. Some models may repeat the search on short prompts. Without these markers, oMLX puts loaded tools in the prompt header, which can reduce cache reuse.
+
 #### Transcription with speaker labels
 
 Select an installed speech model that supports timed speaker attribution, such as VibeVoice-ASR or Nemotron 3.5 Transcribe. Send a multipart request with the model ID from `GET /v1/models`:
