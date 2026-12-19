@@ -18,6 +18,7 @@ from mlx_lm.models.cache import (
 )
 from mlx_vlm.turboquant import _state_length
 
+import omlx.scheduler as scheduler_module
 from omlx.affine4 import (
     Affine4KVCache,
     Affine8KVCache,
@@ -623,9 +624,11 @@ def _append_zeros(inputs, cache):
     return mx.depends(mx.zeros((inputs.shape[0], 1, 32)), states)
 
 
-def _three_row_batch(model, length, leaver, steps):
-    # The leaving row is the longest, so the rows that stay share left padding.
-    lengths = [length if row == leaver else length - 16 - 8 * row for row in range(3)]
+def _three_row_batch(model, length, leavers, steps):
+    # The first leaving row is the longest, so the rows that stay share left padding.
+    lengths = [
+        length if row == leavers[0] else length - 16 - 8 * row for row in range(3)
+    ]
     layers = [
         BatchAffine8KVCache.merge(
             [_affine8_cache(n, 10 * i + row) for row, n in enumerate(lengths)]
@@ -642,14 +645,14 @@ def _three_row_batch(model, length, leaver, steps):
         lambda logprobs: mx.argmax(logprobs, axis=-1),
         [[], [], []],
         [StopSequences()] * 3,
-        [steps if row == leaver else 100 for row in range(3)],
+        [steps if row in leavers else 100 for row in range(3)],
     )
 
 
-@pytest.mark.parametrize("leaver", [0, 1, 2])
-def test_a_row_leaves_a_packed_batch_one_layer_at_a_time(monkeypatch, leaver):
+@pytest.mark.parametrize("leavers", [(0,), (1,), (2,), (0, 2)])
+def test_a_leave_peaks_at_one_packed_layer(monkeypatch, leavers):
     monkeypatch.setattr("omlx.scheduler._EARLY_GROWTH_MIN_BYTES", 1)
-    batch = _three_row_batch(_append_zeros, 4096, leaver, steps=2)
+    batch = _three_row_batch(_append_zeros, 4096, leavers, steps=2)
     batch.next()
     mx.synchronize()
     mx.clear_cache()
@@ -663,21 +666,56 @@ def test_a_row_leaves_a_packed_batch_one_layer_at_a_time(monkeypatch, leaver):
         mx.synchronize()
         return responses, mx.get_peak_memory() - before
 
-    clears = []
-    clear_cache = mx.clear_cache
-    monkeypatch.setattr(mx, "clear_cache", lambda: clears.append(clear_cache()))
     responses, leave_peak = step()
-    assert [r.uid for r in responses if r.prompt_cache] == [leaver]
+    assert tuple(r.uid for r in responses if r.prompt_cache) == leavers
     assert leave_peak < 1.25 * bank
-    assert len(clears) == len(batch.prompt_cache)
     _, append_peak = step()
     assert append_peak < 0.25 * bank
+
+
+@pytest.mark.parametrize("large", [True, False])
+@pytest.mark.parametrize("leavers", [(0, 2), (0, 1, 2)])
+def test_a_leave_releases_each_packed_layer_before_the_next(
+    monkeypatch, leavers, large
+):
+    batch = _three_row_batch(_append_zeros, 300, leavers, steps=2)
+    batch.next()
+    layers = list(batch.prompt_cache)
+    if large:
+        monkeypatch.setattr("omlx.scheduler._EARLY_GROWTH_MIN_BYTES", 1)
+    events = []
+
+    def spy(owner, name, event):
+        original = getattr(owner, name)
+
+        def call(*args):
+            events.append(event(*args))
+            return original(*args)
+
+        monkeypatch.setattr(owner, name, call)
+
+    spy(BatchAffine8KVCache, "filter", lambda c, keep: ("gather", layers.index(c)))
+    spy(scheduler_module, "_detach_finished_row", lambda row: ("copy out", len(row)))
+    spy(mx, "synchronize", lambda *args: "synchronize")
+    monkeypatch.setattr(
+        BlockAwarePrefixCache,
+        "_flush_restore_pool_if_over",
+        lambda limit: events.append(("flush over", limit)),
+    )
+    batch.next()
+
+    expected = []
+    for i, layer in enumerate(layers if len(leavers) < 3 else []):
+        expected += [("gather", i), ("copy out", 2), ("flush over", 4 * 1024**3)]
+        if large:
+            expected += ["synchronize", ("flush over", layer.nbytes)]
+    assert events == expected
 
 
 @pytest.mark.parametrize("leaver", [0, 1, 2])
 def test_a_row_leaving_a_packed_batch_changes_no_row(scheduler, leaver):
     def decode(steps):
-        batch = _three_row_batch(_attend_packed, 300, leaver, steps)
+        batch = _three_row_batch(_attend_packed, 300, [leaver], steps)
         responses = [r for _ in range(12) for r in batch.next()]
         rows = [[r for r in responses if r.uid == uid] for uid in range(3)]
         return batch, rows
@@ -707,7 +745,7 @@ def test_a_row_leaving_a_packed_batch_changes_no_row(scheduler, leaver):
 
 
 def test_a_snapshot_taken_between_steps_is_left_alone_when_a_row_leaves():
-    batch = _three_row_batch(_append_zeros, 300, 0, steps=2)
+    batch = _three_row_batch(_append_zeros, 300, [0], steps=2)
     batch.next()
     generator = BatchGenerator(_append_zeros)
     generator._generation_batch = batch

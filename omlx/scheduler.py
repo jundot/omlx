@@ -1214,6 +1214,20 @@ def _eval_cache_layer(layer: Any) -> None:
     BlockAwarePrefixCache._flush_restore_pool_if_over(_RESTORE_POOL_FLUSH_BYTES)
 
 
+def _clear_replaced_bank(layer: Any) -> None:
+    """Clear the pool once a large layer's rows changed: no later layer fits its old buffers."""
+    try:
+        state = layer.state
+    except (AttributeError, NotImplementedError):
+        return
+    size = sum(a.nbytes for _, a in tree_flatten(state) if isinstance(a, mx.array))
+    if size < _EARLY_GROWTH_MIN_BYTES:
+        return
+    # Metal returns the old buffers to the pool after the eval has returned.
+    mx.synchronize()
+    BlockAwarePrefixCache._flush_restore_pool_if_over(size)
+
+
 def _patched_extend_cache(cache_a, cache_b):
     if not cache_a:
         return cache_b
@@ -1283,9 +1297,7 @@ class _EvalEachLayer(list):
             yield layer
             _detach_finished_row([row[i]() for row in self.extracted])
             _eval_cache_layer(layer)
-            # Metal returns the old bank to the pool after the eval has returned.
-            mx.synchronize()
-            BlockAwarePrefixCache._flush_restore_pool_if_over(_EARLY_GROWTH_MIN_BYTES)
+            _clear_replaced_bank(layer)
 
 
 _original_generation_batch_extract_cache = GenerationBatch.extract_cache
