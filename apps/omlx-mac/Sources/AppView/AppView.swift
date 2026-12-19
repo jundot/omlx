@@ -386,9 +386,10 @@ struct ReleaseNotesImage: Identifiable, Equatable {
 
 enum ReleaseNotesHTML {
     // GitHub release bodies place img tags on their own line.
-    private static let imageBlockPattern = #"(?ism)<p\b[^>]*>\s*((?:<img\b[^>]*>\s*)+)</p>|^[ \t]*((?:<img\b[^>\n]*>[ \t]*)+(?:\r?\n[ \t]*(?:<img\b[^>\n]*>[ \t]*)+)*)(?=\r?\n|\z)"#
-    private static let imagePattern = #"(?is)<img\b([^>]*)>"#
-    private static let attributePattern = #"([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(['"])(.*?)\2"#
+    private static let imageTagPattern = #"(?:\s+[A-Za-z_:][-A-Za-z0-9_:.]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))*\s*/?"#
+    private static let imageBlockPattern = #"(?is)<p\b[^>]*>\s*((?:<img\b\#(imageTagPattern)>\s*)+)</p>|<p\b[^>]*>(?:(?!</p>).)*<img\b(?:(?!</p>).)*</p>|```(?:(?!```).)*<img\b(?:(?!```).)*```|(?:^|\r?\n\r?\n)[ \t]*((?:<img\b\#(imageTagPattern)>[ \t]*)+(?:\r?\n[ \t]*(?:<img\b\#(imageTagPattern)>[ \t]*)+)*)(?=\r?\n\r?\n|\z)"#
+    private static let imagePattern = #"(?is)<img\b(\#(imageTagPattern))>"#
+    private static let attributePattern = #"([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#
 
     static func blocks(from raw: String) -> [ReleaseNotesBlock] {
         guard let blockRegex = try? NSRegularExpression(pattern: imageBlockPattern) else {
@@ -404,15 +405,19 @@ enum ReleaseNotesHTML {
             guard let matchRange = Range(match.range, in: raw) else { continue }
             appendMarkdown(String(raw[cursor..<matchRange.lowerBound]), to: &blocks)
 
-            if let bodyRange = Range(match.range(at: 1), in: raw) ?? Range(match.range(at: 2), in: raw) {
-                let images = extractImages(from: String(raw[bodyRange]))
-                if images.isEmpty {
-                    appendMarkdown(String(raw[matchRange]), to: &blocks)
-                } else {
-                    blocks.append(.imageGroup(images))
-                }
+            guard let bodyRange = Range(match.range(at: 1), in: raw) ?? Range(match.range(at: 2), in: raw) else {
+                appendMarkdown(String(raw[matchRange]), to: &blocks)
+                cursor = matchRange.upperBound
+                continue
             }
 
+            guard let images = extractImages(from: String(raw[bodyRange])), !images.isEmpty else {
+                appendMarkdown(String(raw[matchRange]), to: &blocks)
+                cursor = matchRange.upperBound
+                continue
+            }
+
+            blocks.append(.imageGroup(images))
             cursor = matchRange.upperBound
         }
 
@@ -432,24 +437,24 @@ enum ReleaseNotesHTML {
         }
     }
 
-    private static func extractImages(from html: String) -> [ReleaseNotesImage] {
-        guard let imageRegex = try? NSRegularExpression(pattern: imagePattern) else { return [] }
+    private static func extractImages(from html: String) -> [ReleaseNotesImage]? {
+        guard let imageRegex = try? NSRegularExpression(pattern: imagePattern) else { return nil }
         let fullRange = NSRange(html.startIndex..<html.endIndex, in: html)
-        return imageRegex.matches(in: html, range: fullRange).compactMap { match in
+        var images: [ReleaseNotesImage] = []
+        for match in imageRegex.matches(in: html, range: fullRange) {
             guard match.numberOfRanges > 1,
-                  let attrsRange = Range(match.range(at: 1), in: html)
-            else { return nil }
+                  let attrsRange = Range(match.range(at: 1), in: html) else { return nil }
 
             let attrs = attributes(from: String(html[attrsRange]))
             guard let src = attrs["src"],
-                  let url = URL(string: decodeHTMLEntities(src))
-            else { return nil }
+                  let url = URL(string: decodeHTMLEntities(src)) else { return nil }
 
-            return ReleaseNotesImage(
+            images.append(ReleaseNotesImage(
                 url: url,
                 alt: attrs["alt"].map(decodeHTMLEntities) ?? ""
-            )
+            ))
         }
+        return images
     }
 
     private static func attributes(from raw: String) -> [String: String] {
@@ -457,11 +462,15 @@ enum ReleaseNotesHTML {
         var attrs: [String: String] = [:]
         let fullRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
         for match in attrRegex.matches(in: raw, range: fullRange) {
-            guard match.numberOfRanges > 3,
-                  let keyRange = Range(match.range(at: 1), in: raw),
-                  let valueRange = Range(match.range(at: 3), in: raw)
-            else { continue }
-            attrs[String(raw[keyRange]).lowercased()] = String(raw[valueRange])
+            guard match.numberOfRanges > 1,
+                  let keyRange = Range(match.range(at: 1), in: raw) else { continue }
+
+            for index in 2...4 {
+                guard match.numberOfRanges > index,
+                      let valueRange = Range(match.range(at: index), in: raw) else { continue }
+                attrs[String(raw[keyRange]).lowercased()] = String(raw[valueRange])
+                break
+            }
         }
         return attrs
     }
