@@ -115,4 +115,84 @@ final class ReleaseNotesHTMLTests: XCTestCase {
             ]
         )
     }
+
+    func testUnclosedFenceStaysMarkdown() {
+        let notes = "```\n\n<img src=\"https://example.com/a.png\">"
+        XCTAssertEqual(ReleaseNotesHTML.blocks(from: notes), [.markdown(notes)])
+    }
+
+    func testMarkdownStructurePreserved() {
+        let notes = "- first\n\n<p>Intro <img src=\"https://example.com/a.png\"> Outro</p>\n\n- second"
+        XCTAssertEqual(ReleaseNotesHTML.blocks(from: notes), [.markdown(notes)])
+    }
+
+    func testImageAfterFenceBecomesImageGroup() {
+        let notes = "```\n\ncode\n```\n\n<img src=\"https://example.com/a.png\" alt=\"a\">"
+        XCTAssertEqual(
+            ReleaseNotesHTML.blocks(from: notes),
+            [
+                .markdown("```\n\ncode\n```"),
+                .imageGroup([
+                    ReleaseNotesImage(url: URL(string: "https://example.com/a.png")!, alt: "a"),
+                ]),
+            ]
+        )
+    }
+
+    func testSameLineFenceDoesNotBlockImages() {
+        let notes = "```code```\n\n<img src=\"https://example.com/a.png\" alt=\"a\">"
+        XCTAssertEqual(
+            ReleaseNotesHTML.blocks(from: notes),
+            [
+                .markdown("```code```"),
+                .imageGroup([
+                    ReleaseNotesImage(url: URL(string: "https://example.com/a.png")!, alt: "a"),
+                ]),
+            ]
+        )
+    }
+
+    func testIndentedFenceStaysMarkdown() {
+        let notes = "  ```\ncode\n\n<img src=\"https://example.com/a.png\" alt=\"a\">\n\n  ```"
+        XCTAssertEqual(
+            ReleaseNotesHTML.blocks(from: notes),
+            [.markdown("```\ncode\n\n<img src=\"https://example.com/a.png\" alt=\"a\">\n\n  ```")]
+        )
+    }
+
+    func testUppercaseParagraphStaysMarkdown() {
+        let notes = "<P>Intro\n\n<img src=\"https://example.com/a.png\" alt=\"a\">\n\nOutro</P>"
+        XCTAssertEqual(ReleaseNotesHTML.blocks(from: notes), [.markdown(notes)])
+    }
+
+    func testWhitespaceAroundParagraphImageBecomesImageGroup() {
+        let notes = "  <p><img src=\"https://example.com/a.png\" alt=\"a\"></p>  "
+        XCTAssertEqual(
+            ReleaseNotesHTML.blocks(from: notes),
+            [
+                .imageGroup([
+                    ReleaseNotesImage(url: URL(string: "https://example.com/a.png")!, alt: "a"),
+                ]),
+            ]
+        )
+    }
+
+    func testBlankLinesPreserved() {
+        let notes = "Intro\n\n\n\n- item\n\n<img src=\"https://example.com/a.png\" alt=\"a\">\n\nAfter"
+        XCTAssertEqual(
+            ReleaseNotesHTML.blocks(from: notes),
+            [
+                .markdown("Intro\n\n\n\n- item"),
+                .imageGroup([
+                    ReleaseNotesImage(url: URL(string: "https://example.com/a.png")!, alt: "a"),
+                ]),
+                .markdown("After"),
+            ]
+        )
+    }
+
+    func testUnclosedParagraphBlankLineImageStaysMarkdown() {
+        let notes = "<p>Intro\n\n<img src=\"https://example.com/a.png\" alt=\"a\">\n\nPost"
+        XCTAssertEqual(ReleaseNotesHTML.blocks(from: notes), [.markdown(notes)])
+    }
 }

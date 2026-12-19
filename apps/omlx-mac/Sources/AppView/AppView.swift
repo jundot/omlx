@@ -388,17 +388,20 @@ enum ReleaseNotesHTML {
     // GitHub release bodies place img tags on their own line.
     private static let imageTagPattern = #"(?:\s+[A-Za-z_:][-A-Za-z0-9_:.]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))*\s*/?"#
     private static let paragraphTagPattern = #"(?:[^>"']|"[^"]*"|'[^']*')*"#
-    private static let imageBlockPattern = #"(?is)<p\b\#(paragraphTagPattern)>\s*((?:<img\b\#(imageTagPattern)>\s*)+)</p>|<p\b\#(paragraphTagPattern)>(?:(?!</p>).)*<img\b(?:(?!</p>).)*</p>|```(?:(?!```).)*<img\b(?:(?!```).)*```|(?:^|\r?\n\r?\n)[ \t]*((?:<img\b\#(imageTagPattern)>[ \t]*)+(?:\r?\n[ \t]*(?:<img\b\#(imageTagPattern)>[ \t]*)+)*)(?=\r?\n\r?\n|\z)"#
+    private static let imageBlockPattern = #"(?is)<p\b\#(paragraphTagPattern)>\s*((?:<img\b\#(imageTagPattern)>\s*)+)</p>|<p\b\#(paragraphTagPattern)>(?:(?!</p>).)*<img\b(?:(?!</p>).)*</p>|```(?:(?!```).)*<img\b(?:(?!```).)*```|<p\b\#(paragraphTagPattern)>(?:(?!</p>).)*\z|(?:^|\r?\n\r?\n)[ \t]*((?:<img\b\#(imageTagPattern)>[ \t]*)+(?:\r?\n[ \t]*(?:<img\b\#(imageTagPattern)>[ \t]*)+)*)(?=\r?\n\r?\n|\z)"#
     private static let imagePattern = #"(?is)<img\b(\#(imageTagPattern))>"#
     private static let attributePattern = #"([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#
 
     static func blocks(from raw: String) -> [ReleaseNotesBlock] {
         let blockRegex = try! NSRegularExpression(pattern: imageBlockPattern)
 
+        let fenceStart = unclosedFenceStart(in: raw)
+        let extractEnd = fenceStart ?? raw.endIndex
+        let matches = blockRegex.matches(in: raw, range: NSRange(raw.startIndex..<extractEnd, in: raw))
+
         var blocks: [ReleaseNotesBlock] = []
+        var hasImages = false
         var cursor = raw.startIndex
-        let fullRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
-        let matches = blockRegex.matches(in: raw, range: fullRange)
 
         for match in matches {
             let matchRange = Range(match.range, in: raw)!
@@ -417,11 +420,43 @@ enum ReleaseNotesHTML {
             }
 
             blocks.append(.imageGroup(images))
+            hasImages = true
             cursor = matchRange.upperBound
         }
 
-        appendMarkdown(String(raw[cursor..<raw.endIndex]), to: &blocks)
-        return blocks.isEmpty ? markdownBlocks(raw) : blocks
+        appendMarkdown(String(raw[cursor..<extractEnd]), to: &blocks)
+        if let fenceStart {
+            appendMarkdown(String(raw[fenceStart..<raw.endIndex]), to: &blocks)
+        }
+        return hasImages ? blocks : markdownBlocks(raw)
+    }
+
+    private static func unclosedFenceStart(in raw: String) -> String.Index? {
+        var inFence = false
+        var fenceStart: String.Index?
+        var lineStart = raw.startIndex
+        while lineStart < raw.endIndex {
+            let lineEnd = raw[lineStart...].firstIndex(of: "\n") ?? raw.endIndex
+            if isFenceLine(String(raw[lineStart..<lineEnd])) {
+                if inFence {
+                    inFence = false
+                    fenceStart = nil
+                } else {
+                    inFence = true
+                    fenceStart = lineStart
+                }
+            }
+            lineStart = lineEnd == raw.endIndex ? raw.endIndex : raw.index(after: lineEnd)
+        }
+        return inFence ? fenceStart : nil
+    }
+
+    private static func isFenceLine(_ line: String) -> Bool {
+        let content = line.trimmingCharacters(in: .whitespaces)
+        guard let marker = content.first, marker == "`" || marker == "~" else { return false }
+        let rest = content.drop(while: { $0 == marker })
+        guard content.count - rest.count >= 3 else { return false }
+        return !rest.contains(marker)
     }
 
     private static func markdownBlocks(_ raw: String) -> [ReleaseNotesBlock] {
