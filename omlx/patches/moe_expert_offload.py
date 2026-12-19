@@ -45,11 +45,7 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-from mlx_lm.models.switch_layers import (
-    SwitchGLU,
-    _gather_sort,
-    _scatter_unsort,
-)
+from mlx_lm.models.switch_layers import SwitchGLU
 
 from ..custom_kernels.moe_staging import EXPERTS, MAX_BYTES, Staging
 from ..custom_kernels.moe_staging import NATIVE_AVAILABLE as STAGING_AVAILABLE
@@ -705,10 +701,6 @@ def _pad_floor(capacity: int) -> int:
     return max(16, 4 * capacity)
 
 
-def _sorted_qmm(routes: int, experts: int) -> bool:
-    return routes >= max(_SORT_MIN_ROUTES, _pad_floor(experts))
-
-
 def _expert_route_chunks(
     run_starts: np.ndarray, n_routes: int, capacity: int
 ) -> list[tuple[int, int]]:
@@ -833,19 +825,18 @@ class OffloadSwitchGLU(nn.Module):
         c.ensure(indices)
         slots = mx.take(c.map, indices)
         x = mx.expand_dims(x, (-2, -3))
-        do_sort = _sorted_qmm(indices.size, c.n_experts)
-        inv = None
-        if do_sort:
-            x, slots, inv = _gather_sort(x, slots)
-        up = c.qmm("up_proj", x, slots, do_sort)
-        gate = c.qmm("gate_proj", x, slots, do_sort)
-        out = c.qmm("down_proj", self.activation(up, gate), slots, do_sort)
-        if do_sort:
-            out = _scatter_unsort(out, inv, indices.shape)
+        # The unsorted kernel is per-row invariant to batch shape; the sorted
+        # one is not (#5721). Which batch a route lands in depends on live
+        # residency, so sorting here makes the same prompt's numerics vary
+        # run to run; the unsorted kernel — the one decode already uses —
+        # keeps every route's bits a function of the call alone.
+        up = c.qmm("up_proj", x, slots)
+        gate = c.qmm("gate_proj", x, slots)
+        out = c.qmm("down_proj", self.activation(up, gate), slots)
         return out.squeeze(-2)
 
     def _forward_expert_major(
-        self, flat_x: mx.array, ids: list[int], k: int, do_sort: bool
+        self, flat_x: mx.array, ids: list[int], k: int
     ) -> mx.array:
         """Over-capacity prefill: chunk the routes on expert boundaries.
 
@@ -857,12 +848,11 @@ class OffloadSwitchGLU(nn.Module):
         (the token-chunked path re-fetched an expert in every chunk that
         touched it, evicting on the way). Routes within a chunk are
         independent — the cross-expert weighted sum happens in the caller —
-        so the chunk runs with one expert index per route, under the kernel
-        the resident model would choose for the whole call (sorted at or
-        above the stock threshold, else unsorted), and the outputs are put
-        back in route order once at the end. Each chunk is evaluated before
-        the next is built, which bounds the prefill transient. The next
-        chunk's first reads start before that eval; their slot writes wait.
+        so the chunk runs with one expert index per route, under the unsorted
+        kernel, the same one decode uses, and the outputs are put back in
+        route order once at the end. Each chunk is evaluated before the next
+        is built, which bounds the prefill transient. The next chunk's first
+        reads start before that eval; their slot writes wait.
         """
         c = self.cache
         d_model = flat_x.shape[-1]
@@ -885,31 +875,14 @@ class OffloadSwitchGLU(nn.Module):
                 c._ensure_ids(np.unique(chunk_ids).tolist(), pending=ahead)
                 ahead = {}
                 n_routes = end - start
-                padded_routes = n_routes
-                if do_sort:
-                    padded_routes = max(
-                        _pad_floor(c.capacity), 1 << (n_routes - 1).bit_length()
-                    )
                 token_ids = order[start:end] // k
-                if padded_routes != n_routes:
-                    chunk_ids = np.pad(
-                        chunk_ids, (0, padded_routes - n_routes), mode="edge"
-                    )
-                    token_ids = np.pad(
-                        token_ids, (0, padded_routes - n_routes), mode="edge"
-                    )
                 slots = mx.take(c.map, mx.array(chunk_ids, dtype=mx.int32))
                 slots = slots.reshape(-1, 1)
                 t_idx = mx.array(token_ids, dtype=mx.int32)
                 xe = mx.expand_dims(mx.take(flat_x, t_idx, axis=0), (-2, -3))
-                inv = None
-                if do_sort:
-                    xe, slots, inv = _gather_sort(xe, slots)
-                up = c.qmm("up_proj", xe, slots, do_sort)
-                gate = c.qmm("gate_proj", xe, slots, do_sort)
-                o = c.qmm("down_proj", self.activation(up, gate), slots, do_sort)
-                if do_sort:
-                    o = _scatter_unsort(o, inv, (padded_routes, 1))
+                up = c.qmm("up_proj", xe, slots)
+                gate = c.qmm("gate_proj", xe, slots)
+                o = c.qmm("down_proj", self.activation(up, gate), slots)
                 o = o.squeeze(-2)[:n_routes, 0, :]
                 if n + 1 < len(chunks):
                     s1, e1 = chunks[n + 1]
@@ -943,8 +916,7 @@ class OffloadSwitchGLU(nn.Module):
         if len(set(ids)) <= c.capacity:
             return self._forward(x, indices)
         flat_x = x.reshape(-1, x.shape[-1])
-        do_sort = _sorted_qmm(indices.size, c.n_experts)
-        out = self._forward_expert_major(flat_x, ids, k, do_sort)
+        out = self._forward_expert_major(flat_x, ids, k)
         return out.reshape(indices.shape + (x.shape[-1],))
 
 

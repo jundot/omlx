@@ -2,13 +2,14 @@
 """Tests for MoE expert offloading (omlx/patches/moe_expert_offload.py).
 
 Assertion policy (measured against the pinned mlx-lm, see module docstring):
-decode and unsorted/chunked prefill are BIT-EXACT at any residency; the
-sorted prefill kernel is presentation-invariant at real model dimensions, so
-full-residency prefill is bit-exact there too. Where partial residency
-legitimately chunks below the sort threshold, the sorted and unsorted
-gather_qmm kernels differ by ~4e-3 absolute (measured at gemma-26B geometry,
-output magnitude ~5), so those cases assert a rounding-scale tolerance —
-head-room for kernel choice, not for wrong experts, which show as O(1).
+the offload path always runs the unsorted gather_qmm kernel — the one decode
+uses — because the sorted kernel is not per-row invariant to batch shape and
+offload chunk shapes follow live residency (#5721). Every offload call is
+therefore BIT-EXACT across residency masks, slot counts and the
+_forward/expert-major branch. Resident models still sort from 64 routes, so
+offload-vs-resident prefill asserts a rounding-scale tolerance (~4e-3
+absolute, measured at gemma-26B geometry, output magnitude ~5) — head-room
+for kernel choice, not for wrong experts, which show as O(1).
 """
 
 import gc
@@ -316,12 +317,58 @@ class TestApplyAndForward:
             assert cache.capacity == (full if restored else cache.floor)
             assert bool(mx.array_equal(got, ref_decode))
 
-    def test_prefill_padding_preserves_small_chunk_kernel(self, tmp_path):
+    def test_same_call_bit_exact_across_capacity_states(self, tmp_path):
+        """#5721: which code path a call takes — ``_forward`` when the working
+        set fits the slots, ``_forward_expert_major`` when it does not —
+        follows live capacity. Both paths must give the same bits, or a
+        release/restore between two runs of one prompt changes its tokens."""
+        model, _ = self._wrapped_model(tmp_path, n_layers=1)
+        apply_moe_expert_offload(model, tmp_path, 0.5)  # 16 slots, floor 8
+        glu = model.layers[0].experts.switch_glu
+        caches = moe_offload_caches(model)
+        assert glu.cache.capacity == 16 and glu.cache.floor == 8
+        # 12 distinct experts over 240 routes: fits the full cache (the
+        # gather path) but not the released floor (the chunked path).
+        idx = mx.array((np.arange(240) % 12).astype(np.int32).reshape(2, 60, 2))
+        x = mx.random.normal((2, 60, D))
+        full_out = glu(x, idx)
+        mx.eval(full_out)
+        release_moe_offload_slots(caches)
+        released_out = glu(x, idx)
+        mx.eval(released_out)
+        assert bool(mx.array_equal(full_out, released_out))
+
+    def test_chunked_prefill_bit_exact_across_resident_masks(self, tmp_path):
+        """#5721: the expert-major path orders routes resident-first, so a
+        different resident set hands the gathers different chunks. Every
+        route's bits must still be identical."""
+        model, _ = self._wrapped_model(tmp_path, n_layers=1)
+        apply_moe_expert_offload(model, tmp_path, 0.25)  # 8 slots
+        glu = model.layers[0].experts.switch_glu
+        # 16 distinct experts over 240 routes: chunked path every time, but
+        # the resident mask — and so the chunk composition — differs.
+        idx = mx.array((np.arange(240) % 16).astype(np.int32).reshape(2, 60, 2))
+        x = mx.random.normal((2, 60, D))
+        ref = glu(x, idx)
+        mx.eval(ref)
+        # Churn the cache with a disjoint working set, then re-run.
+        churn = mx.array(
+            ((np.arange(240) % 16) + 16).astype(np.int32).reshape(2, 60, 2)
+        )
+        churn_out = glu(mx.random.normal((2, 60, D)), churn)
+        mx.eval(churn_out)
+        got = glu(x, idx)
+        mx.eval(got)
+        assert bool(mx.array_equal(ref, got))
+
+    def test_prefill_above_sort_threshold_matches_resident(self, tmp_path):
+        # 124 routes over 32 experts: the resident model sorts; the offload
+        # stays on the unsorted kernel, so the agreement is rounding-scale —
+        # the same head-room the sorted/unsorted kernel pair always carried.
         glu = _make_glu(seed=42, d=128, inter=128)
         _save_checkpoint(tmp_path, _glu_tensors(glu, "layers.0.experts.switch_glu"))
         model = _MiniMoE([glu])
         x = mx.random.normal((2, 31, 128)).astype(mx.bfloat16)
-        # Each eight-expert chunk has 31 routes; padding to 32 would select QMM.
         indices = mx.array(
             [group * 8 + route % 8 for group in range(4) for route in range(31)]
         ).reshape(2, 31, 2)
@@ -330,7 +377,7 @@ class TestApplyAndForward:
         apply_moe_expert_offload(model, tmp_path, 0.25)
         actual = model.layers[0].experts.switch_glu(x, indices)
         mx.eval(actual)
-        assert mx.array_equal(actual, expected).item()
+        assert mx.allclose(actual, expected, rtol=1e-3, atol=1e-3).item()
 
     def test_padded_prefill_on_concurrent_streams(self, tmp_path, monkeypatch):
         from concurrent.futures import ThreadPoolExecutor
