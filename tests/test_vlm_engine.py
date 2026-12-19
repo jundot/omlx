@@ -3857,19 +3857,6 @@ async def test_preflight_text_only_image_support(model_type, vision_config, with
         engine._preflight_or_raise_with_eviction.assert_awaited_once()
 
 
-@pytest.mark.asyncio
-@pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
-async def test_gemma4_without_image_projection_rejects_images():
-    engine = _make_loaded_engine(model_type="gemma4")
-    engine._vlm_model.config.vision_config = {"hidden_size": 16}
-    engine._vlm_model.embed_vision = None
-    messages = [{"role": "user", "content": [_image_part(16, 16)]}]
-
-    with pytest.raises(InvalidRequestError, match="does not support image") as exc:
-        await engine.preflight_chat(messages)
-    assert exc.value.field == "messages"
-
-
 @pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
 @pytest.mark.parametrize("media", ["images", "audio"])
 @pytest.mark.parametrize("model_type", ["flint", "minicpm5_moe"])

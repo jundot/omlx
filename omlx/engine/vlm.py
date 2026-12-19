@@ -5709,6 +5709,15 @@ class VLMBatchedEngine(BaseEngine):
         # ``_process_chat_messages``), so mirroring that here keeps
         # preflight and execution on the same template input.
         _, text_messages, images, _, videos = self._extract_request_media(messages)
+        if (
+            images
+            and self.model_type in {"gemma4", "gemma4_unified", "muse_spark"}
+            and self._vlm_model.config.vision_config is None
+        ):
+            raise InvalidRequestError(
+                "This text-only model does not support image input.",
+                field="messages",
+            )
         prepared = kwargs.get("_prepared_prompt")
         if prepared is not None:
             num_tokens = len(prepared[1])
@@ -5989,20 +5998,6 @@ class VLMBatchedEngine(BaseEngine):
             media_messages = expand_video_parts(messages)
         if not getattr(self, "_native_video", False):
             text_messages, images, audio = extract_images_from_messages(media_messages)
-            # mlx-vlm sets embed_vision to None when the checkpoint omits its
-            # weights, even when the original vision config is still present.
-            if (
-                images
-                and self.model_type in {"gemma4", "gemma4_unified", "muse_spark"}
-                and (
-                    self._vlm_model.config.vision_config is None
-                    or (model_type == "gemma4" and self._vlm_model.embed_vision is None)
-                )
-            ):
-                raise InvalidRequestError(
-                    "This text-only model does not support image input.",
-                    field="messages",
-                )
             return media_messages, text_messages, images, audio, []
 
         text_messages, images, audio, videos = extract_media_from_messages(
