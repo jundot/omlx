@@ -47,9 +47,8 @@ _MIN_NATIVE_TOKENS = 256
 # 16-row chunks were faster than 32 rows on M3 Ultra and M5 Max and 24 rows on M5 Pro.
 # 16 rows at dim 512 use 23 KiB of the 32 KiB threadgroup memory.
 _MAX_PADDED_ROWS = 16
-# The rows kernel runs one simdgroup per 16 query rows. 320 simdgroups a launch
-# were faster than 160, 240, 480 and 640 on M5 Pro, where it beat the chunked
-# kernel up to dim 128 and not at 256 or 512.
+# Rows kernel: 320 simdgroups a launch were faster than 160, 240, 480 and 640 on
+# M5 Pro, where it beat the chunked kernel up to dim 128 and not at 256 or 512.
 _ROWS_SIMDGROUPS = 320
 _ROWS_MAX_DIM = 128
 # Longer query blocks keep the dequantized fused-SDPA route.
@@ -820,7 +819,7 @@ _MPP_ROWS_SOURCE = r"""
     float gain[2];
     int row_end[2];
     bool live[2];
-    int mask_row[2];
+    long mask_row[2];
     int unmasked_end = valid_end;
     #pragma clang loop unroll(full)
     for (short i = 0; i < 2; ++i) {
@@ -829,9 +828,9 @@ _MPP_ROWS_SOURCE = r"""
         live[i] = row < TotalRows;
         gain[i] = query_scales[fm + 8 * i] * attention_scale;
         row_end[i] = causal ? valid_end - QueryLength + position + 1 : valid_end;
-        mask_row[i] = batch * int(mask_strides[0]) +
-            (kv_head * Repeats + row / QueryLength) * int(mask_strides[1]) +
-            position * int(mask_strides[2]);
+        mask_row[i] = batch * long(mask_strides[0]) +
+            (kv_head * Repeats + row / QueryLength) * long(mask_strides[1]) +
+            position * long(mask_strides[2]);
         if (live[i])
             unmasked_end = min(unmasked_end, row_end[i]);
     }
@@ -850,6 +849,23 @@ _MPP_ROWS_SOURCE = r"""
         decltype(q_slice), decltype(k_first), float>());
     using OTile = decltype(pv_op.template get_destination_cooperative_tensor<
         decltype(p_slice), decltype(v_first), float>());
+    if (LaneLayout) {
+        // Report the destination elements this lane owns, as row * 64 + column.
+        STile s_ct;
+        OTile o_ct;
+        #pragma clang loop unroll(full)
+        for (short e = 0; e < BK / 2; ++e) {
+            auto at = s_ct.get_multidimensional_index(e);
+            partials[int(lane) * (BK / 2 + OCap) + e] = float(at[1] * BK + at[0]);
+        }
+        #pragma clang loop unroll(full)
+        for (short e = 0; e < OCap; ++e) {
+            auto at = o_ct.get_multidimensional_index(e);
+            partials[int(lane) * (BK / 2 + OCap) + BK / 2 + e] =
+                float(at[1] * BK + at[0]);
+        }
+        return;
+    }
     float o[(Dim / PD) * OCap];
     #pragma clang loop unroll(full)
     for (short k = 0; k < (Dim / PD) * OCap; ++k) o[k] = 0.0f;
@@ -1051,6 +1067,72 @@ def _attention_warps(dim: int) -> int:
     return 4
 
 
+@cache
+def _rows_lanes_as_assumed(dim: int, bits: int) -> bool:
+    values_per_word = 32 // bits
+    packed = mx.zeros((1, 1, 64, dim // values_per_word), dtype=mx.uint32)
+    scales = mx.ones((1, 1, 64))
+    columns = 64 if dim % 64 == 0 else 32
+    try:
+        owned = _mpp_attention_kernel(dim, 1, 1, 16, 1, 16, 1, 1, bits, True)(
+            inputs=[
+                mx.zeros((1, 1, 1, dim), dtype=mx.float16),
+                packed,
+                scales,
+                packed,
+                scales,
+                mx.zeros((1,), dtype=mx.int32),
+                mx.full((1,), 64, dtype=mx.int32),
+                mx.ones((1, 1, 1, 64), dtype=mx.bool_),
+                mx.array([64, 1, 0, 0], dtype=mx.uint32),
+            ],
+            template=[
+                ("Dim", dim),
+                ("Repeats", 1),
+                ("QueryLength", 1),
+                ("ChunkRows", 16),
+                ("Chunks", 1),
+                ("PaddedRows", 16),
+                ("Warps", 1),
+                ("NumKvHeads", 1),
+                ("Bits", bits),
+                ("ValuesPerWord", values_per_word),
+                ("Accumulator", mx.float32),
+                ("HasMask", False),
+                ("LaneLayout", True),
+            ],
+            output_shapes=[(32, 32 + columns // 2), (1,), (1,)],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+            grid=(32, 1, 1),
+            threadgroup=(32, 1, 1),
+        )[0].tolist()
+    except (RuntimeError, ValueError) as error:
+        if is_command_buffer_error(error):
+            raise
+        owned = []
+    holds = len(owned) == 32
+    for lane, elements in enumerate(owned):
+        # The rows kernel hard-codes these rows and columns of both destinations.
+        fm = ((lane >> 2) & 4) | ((lane >> 1) & 3)
+        fn = (((lane >> 2) & 2) | (lane & 1)) * 4
+        assumed = [
+            row * 64 + block + fn + column
+            for width in (64, columns)
+            for row in (fm, fm + 8)
+            for block in range(0, width, 16)
+            for column in range(4)
+        ]
+        holds = holds and sorted(elements[:32]) + sorted(elements[32:]) == assumed
+    if not holds:
+        logger.warning(
+            "Affine%d rows attention is off for d=%d: its lane layout check "
+            "failed; using the chunked kernel",
+            bits,
+            dim,
+        )
+    return holds
+
+
 def _native_attention(
     cache,
     queries: mx.array,
@@ -1145,7 +1227,12 @@ def _native_attention(
     else:
         valid_ends = mx.full((batch,), tokens, dtype=mx.int32)
 
-    if rows_kernel is None and dim <= _ROWS_MAX_DIM and is_nax_available():
+    if (
+        rows_kernel is None
+        and dim <= _ROWS_MAX_DIM
+        and is_nax_available()
+        and _rows_lanes_as_assumed(dim, cache.key_codec.bits)
+    ):
         candidate, stock = (
             partial(
                 _native_attention,
@@ -1243,6 +1330,7 @@ def _native_attention(
                 ("ValuesPerWord", cache.key_codec.values_per_word),
                 ("Accumulator", accumulator),
                 ("HasMask", has_mask),
+                ("LaneLayout", False),
             ],
             output_shapes=[
                 (rows, blocks, dim),
