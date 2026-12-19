@@ -38,7 +38,7 @@ import re
 import struct
 import threading
 import time
-from collections import Counter, namedtuple
+from collections import Counter, OrderedDict, namedtuple
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
@@ -53,7 +53,6 @@ from mlx_lm.models.switch_layers import (
 
 from ..custom_kernels.moe_staging import EXPERTS, MAX_BYTES, Staging
 from ..custom_kernels.moe_staging import NATIVE_AVAILABLE as STAGING_AVAILABLE
-from ..model_settings import is_qwen4_exp_model_type
 from ..oqh import offload as trellis_offload
 from ..scheduler import _sync_and_clear_cache
 from .moe_offload_compat import oqh_switch_layout
@@ -65,8 +64,17 @@ _PROJS = ("gate_proj", "up_proj", "down_proj")
 
 _PER_EXPERT_PROJ_RE = re.compile(
     r"^(?P<parent>.+)\.experts\.(?P<idx>\d+)\."
-    r"(?P<proj>gate_proj|up_proj|down_proj)\.(?P<field>weight|scales|biases)$"
+    r"(?P<proj>gate_proj|up_proj|down_proj|w1|w2|w3)\."
+    r"(?P<field>weight|scales|biases|weight_scale_inv|weight_scale|scale)$"
 )
+
+# Native packed packs name their scale tensors differently per family; the
+# admission estimator folds every alias onto "scales" for its coverage set.
+_FIELD_ALIASES = {"weight_scale_inv": "scales", "weight_scale": "scales", "scale": "scales"}
+
+# Mixtral-style proj names (ernie5_5's block_sparse_moe shards), folded onto
+# the module names the coverage set is built from.
+_PROJ_ALIASES = {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}
 
 # A pending slab read: everything needed to turn a byte range of a shard
 # into an mx.array, and nothing that touches MLX or cache state — so the
@@ -83,6 +91,13 @@ _DTYPES = {
     "U32": (np.uint32, None),
     "I32": (np.int32, None),
     "U8": (np.uint8, None),
+    "I8": (np.int8, None),
+    # FP8 tensors are moved as raw bytes: the slot tensors they feed are
+    # uint32-packed (weights) or uint8 exponent scales, so nothing at this
+    # layer ever interprets them as floating point.
+    "F8_E4M3": (np.uint8, mx.uint8),
+    "F8_E5M2": (np.uint8, mx.uint8),
+    "F8_E8M0": (np.uint8, mx.uint8),
 }
 
 
@@ -103,6 +118,63 @@ def _minimum_experts(model_dir):
             )
         ),
     )
+
+
+class _HostCache:
+    """Bounded inclusive host tier over expert slab reads.
+
+    LUMI-style inclusion: every fetched slab's bytes land here (GPU slots ⊆
+    host ⊆ storage), so an expert evicted from the slot tensor re-installs
+    from RAM instead of touching storage again. Reads are rounded to 4 KiB
+    boundaries — the alignment every tier of that design shares — which also
+    lets neighbouring experts inside one expert row share the cached tail
+    pages. Replacement is plain LRU by bytes: routing gives no usable
+    look-ahead, so nothing smarter survives contact with real traffic.
+
+    Callers see the plan's exact byte range; the alignment padding never
+    leaves this class.
+    """
+
+    _PAGE = 4096
+
+    def __init__(self, budget_bytes: int):
+        self._budget = budget_bytes
+        self._bytes = 0
+        self._map: OrderedDict[tuple[int, int, int], bytes] = OrderedDict()
+        self._lock = threading.Lock()
+        self.hits = self.reads = 0
+
+    def read(self, plan: _ReadPlan) -> bytes:
+        off = plan.offset & ~(self._PAGE - 1)
+        end = (plan.offset + plan.nbytes + self._PAGE - 1) & ~(self._PAGE - 1)
+        key = (plan.fd, off, end - off)
+        with self._lock:
+            data = self._map.get(key)
+            if data is not None:
+                self._map.move_to_end(key)
+                self.hits += 1
+                return data[
+                    plan.offset - off : plan.offset - off + plan.nbytes
+                ]
+        start, got = off, end - off
+        chunks = []
+        while got:
+            chunk = os.pread(plan.fd, got, start)
+            if not chunk:
+                raise OSError(f"short read of {end - off} bytes at {off}")
+            chunks.append(chunk)
+            start += len(chunk)
+            got -= len(chunk)
+        data = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        with self._lock:
+            self.reads += 1
+            if len(data) <= self._budget:
+                while self._bytes + len(data) > self._budget and self._map:
+                    _, evicted = self._map.popitem(last=False)
+                    self._bytes -= len(evicted)
+                self._map[key] = data
+                self._bytes += len(data)
+        return data[plan.offset - off : plan.offset - off + plan.nbytes]
 
 
 class CheckpointExpertStore:
@@ -156,6 +228,11 @@ class CheckpointExpertStore:
             # store is fully populated before any fetch, which is what makes
             # concurrent reads against it safe without a lock.
             self._fds[shard] = os.open(shard, os.O_RDONLY)
+        # Optional inclusive host tier: see ``_HostCache``. Off by default —
+        # buffered pread already gets a host tier from the kernel page cache,
+        # so this buys pinning + explicit accounting at a real RAM cost.
+        budget = int(os.environ.get("OMLX_MOE_HOST_CACHE_MIB", "0") or 0)
+        self._host = _HostCache(budget << 20) if budget > 0 else None
 
     def __del__(self):
         for fd in self._fds.values():
@@ -200,6 +277,45 @@ class CheckpointExpertStore:
         _, _, shape, _ = self._specs[name]
         return self._plan(name, 0, math.prod(shape), shape)
 
+    def _plan_as(
+        self,
+        name: str,
+        start_byte: int,
+        nbytes: int,
+        np_dtype,
+        mx_view,
+        out_shape: tuple[int, ...],
+    ) -> _ReadPlan:
+        shard, _, _, offset = self._specs[name]
+        if math.prod(out_shape) * np.dtype(np_dtype).itemsize != nbytes:
+            raise ValueError(f"Packed view of {name!r} changes its byte count")
+        return _ReadPlan(
+            self._fds[shard], offset + start_byte, nbytes, np_dtype, mx_view, out_shape
+        )
+
+    def plan_expert_as(
+        self, name: str, expert: int, np_dtype, out_shape: tuple[int, ...]
+    ) -> _ReadPlan:
+        """One expert's slab re-typed for packed storage.
+
+        Native FP8/MXFP4 checkpoints carry expert weights as byte tensors
+        (``U8``/``I8``/``F8_E4M3``) that the loader views as ``uint32`` on
+        the MLX side. The same bytes read as ``np.uint32`` are bit-identical
+        to ``weight.view(mx.uint32)`` (little-endian hardware), so the slot
+        can be filled straight from the shard.
+        """
+        _, dtype, shape, _ = self._specs[name]
+        slab = math.prod(shape[1:]) * np.dtype(_DTYPES[dtype][0]).itemsize
+        return self._plan_as(name, expert * slab, slab, np_dtype, None, out_shape)
+
+    def plan_tensor_as(
+        self, name: str, np_dtype, out_shape: tuple[int, ...]
+    ) -> _ReadPlan:
+        """A whole tensor re-typed (per-expert packed layouts)."""
+        _, dtype, shape, _ = self._specs[name]
+        slab = math.prod(shape) * np.dtype(_DTYPES[dtype][0]).itemsize
+        return self._plan_as(name, 0, slab, np_dtype, None, out_shape)
+
     @staticmethod
     def read(plan: _ReadPlan) -> bytes:
         """The plan's raw bytes. Thread-safe: positional reads only."""
@@ -213,6 +329,11 @@ class CheckpointExpertStore:
             got += len(chunk)
         return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
+    def read_cached(self, plan: _ReadPlan) -> bytes:
+        """``read`` through the inclusive host tier when it is enabled."""
+        host = self._host
+        return host.read(plan) if host is not None else self.read(plan)
+
     @staticmethod
     def to_mx(plan: _ReadPlan, raw: bytes) -> mx.array:
         """Reinterpret a plan's bytes as its array (host-side, one copy)."""
@@ -222,12 +343,12 @@ class CheckpointExpertStore:
     def fetch_expert(self, name: str, expert: int) -> mx.array:
         """One expert's slab of a stacked ``[num_experts, ...]`` tensor."""
         plan = self.plan_expert(name, expert)
-        return self.to_mx(plan, self.read(plan))
+        return self.to_mx(plan, self.read_cached(plan))
 
     def fetch_tensor(self, name: str) -> mx.array:
         """A whole tensor (per-expert checkpoint layouts)."""
         plan = self.plan_tensor(name)
-        return self.to_mx(plan, self.read(plan))
+        return self.to_mx(plan, self.read_cached(plan))
 
 
 class _GLUStoreView:
@@ -250,6 +371,17 @@ class _GLUStoreView:
     def reader(self):
         return self._store, _io_pool(), _io_batch()
 
+    def read(self, plan: _ReadPlan) -> bytes:
+        return self._store.read_cached(plan)
+
+    def plans(self, proj: str, field: str, expert: int) -> list:
+        """The plans one expert's ``field`` needs, in part order."""
+        return [self.plan(proj, field, expert)]
+
+    def combine(self, proj: str, field: str, parts: list) -> mx.array:
+        """Fold a field's parts into the value the slot tensor stores."""
+        return parts[0]
+
     def _name(self, proj: str, field: str, expert: int) -> str:
         if self._per_expert:
             return f"{self._prefix}.experts.{expert}.{proj}.{field}"
@@ -267,6 +399,83 @@ class _GLUStoreView:
         if self._per_expert:
             return self._store.fetch_tensor(self._name(proj, field, expert))
         return self._store.fetch_expert(self._name(proj, field, 0), expert)
+
+
+_E8M0_MIN_F32_BITS = 0x400000
+
+
+class _PackedGLUStoreView(_GLUStoreView):
+    """``_GLUStoreView`` for native FP8/MXFP4/MXFP8 safetensors.
+
+    Native packs keep the packed weight under ``<proj>.weight`` as bytes
+    (``U8``/``I8``/``F8_E4M3``) and the block scales under a family-specific
+    name — ``weight_scale_inv``, ``weight_scale`` or ``scale`` — instead of
+    the ``weight`` + ``scales`` pair converted oQ checkpoints carry. Each
+    field's plans therefore read the source slab re-typed to the module's
+    packed layout (the same bytes ``view`` produces, bit for bit), and
+    ``combine`` mirrors the transform the checkpoint's own sanitize applies:
+
+    - identity: one scale byte per 32-value group, already in slot shape;
+    - ``block``: an ``[sm, sn]`` E8M0 grid expanded to ``[rows, cols/32]``
+      (``oq._LazyIndex._load_packed``'s fp8_block expansion);
+    - ``ue8m0``: an ``[sm, sn]`` F32 grid of power-of-two scales collapsed
+      to exponent bytes, then expanded the same way (ernie5_5's repack).
+    """
+
+    def __init__(self, store, prefix, fields, per_expert=False):
+        super().__init__(store, prefix, per_expert)
+        # {proj: {field: spec}}; spec kinds:
+        #   ("packed", name, out_shape)   byte slab read as the module's
+        #                                  uint32-packed weight
+        #   ("identity", name)          byte/float slab already in slot form
+        #   ("block", name, reps)       E8M0 grid -> repeat-expand
+        #   ("ue8m0", name, out)        F32 power-of-two grid -> e8m0 + expand
+        #   ("affine", name)            ordinary name/shape slab (mixed packs)
+        self._fields = fields
+
+    def has(self, proj: str, field: str) -> bool:
+        return field in self._fields.get(proj, ())
+
+    def plans(self, proj: str, field: str, expert: int) -> list:
+        spec = self._fields[proj][field]
+        kind = spec[0]
+        name = spec[1].format(e=expert) if self._per_expert else spec[1]
+        if kind == "packed":
+            if self._per_expert:
+                return [self._store.plan_tensor_as(name, np.uint32, spec[2])]
+            return [
+                self._store.plan_expert_as(name, expert, np.uint32, spec[2])
+            ]
+        if self._per_expert:
+            return [self._store.plan_tensor(name)]
+        return [self._store.plan_expert(name, expert)]
+
+    def combine(self, proj: str, field: str, parts: list) -> mx.array:
+        spec = self._fields[proj][field]
+        kind = spec[0]
+        if kind in ("packed", "identity", "affine"):
+            return parts[0]
+        s = parts[0]
+        if kind == "ue8m0":
+            bits = s.view(mx.uint32)
+            biased = bits >> 23
+            normal = ((bits & 0x7FFFFF) == 0) & (biased >= 1) & (biased <= 254)
+            ok = mx.all(normal | (bits == _E8M0_MIN_F32_BITS))
+            if not bool(ok):
+                raise ValueError(f"{proj}: FP8 block scales are not powers of two")
+            s = biased.astype(mx.uint8)
+            rows, cols32 = spec[2]
+            s = mx.repeat(s, 128, 0)[:rows]
+            return mx.repeat(s, 4, 1)[:, :cols32]
+        row_rep, col_rep = spec[2]
+        if col_rep > 1:
+            s = mx.repeat(s, col_rep, -1)
+        if row_rep > 1:
+            s = mx.repeat(s, row_rep, 0)
+        return s
+
+
+_FIELD_NAMES = ("weight", "scales", "biases")
 
 
 # One reader pool for the whole process. A miss is IO, not compute: the
@@ -364,7 +573,9 @@ def _gpu_keepalive() -> _GpuKeepalive:
 
 def _drain(pending: dict) -> None:
     """Cancel or finish unused reads, so no read outlives the shard descriptors."""
-    futures = [f for group in pending.values() for _, _, _, f in group]
+    futures = [
+        f for group in pending.values() for _, _, _, fs in group for f in fs
+    ]
     for future in futures:
         future.cancel()
     if futures:
@@ -416,10 +627,19 @@ class ExpertCache:
         }
         self.score = np.zeros(self.n_experts, dtype=np.float32)
         self._calls = 0
+        # LUMI's anchor: the layer's most-routed expert keeps its slot, so a
+        # flat score-LRU cannot evict the one expert every step needs most.
+        self.anchor = -1
         self.hits = self.misses = 0
         self.fetched_bytes = 0
         self._allocate(self.full_capacity)
-        self.expert_bytes = sum(plan.nbytes for _, _, plan in self._plans(0))
+        # Slot bytes, not disk bytes: packed scale grids expand in _write.
+        self.expert_bytes = sum(
+            math.prod(spec[0]) * spec[1].size
+            for specs in self._slot_specs.values()
+            for spec in specs
+            if spec is not None
+        )
 
     def _allocate(self, capacity: int) -> None:
         """Replace the slots with ``capacity`` empty ones, dropping every expert."""
@@ -506,18 +726,18 @@ class ExpertCache:
         out = []
         for name in self.projs:
             rb = self.resident[name][2]
-            out.append((name, 0, self.disk.plan(name, "weight", e)))
-            out.append((name, 1, self.disk.plan(name, "scales", e)))
+            out.append((name, 0, self.disk.plans(name, "weight", e)))
+            out.append((name, 1, self.disk.plans(name, "scales", e)))
             if rb is not None and self.disk.has(name, "biases"):
-                out.append((name, 2, self.disk.plan(name, "biases", e)))
+                out.append((name, 2, self.disk.plans(name, "biases", e)))
         return out
 
     def _submit(self, pool, e: int) -> list:
         """Start reading expert ``e``; a task per tensor keeps its reads parallel."""
-        read = self._staging.read if self._staging else CheckpointExpertStore.read
+        read = self._staging.read if self._staging else self.disk.read
         return [
-            (name, field, plan, pool.submit(read, plan))
-            for name, field, plan in self._plans(e)
+            (name, field, plans, [pool.submit(read, plan) for plan in plans])
+            for name, field, plans in self._plans(e)
         ]
 
     def _reserve(self, protected=frozenset()) -> int:
@@ -529,7 +749,15 @@ class ExpertCache:
             slot = self.slot_of.get(e)
             if slot is not None:
                 scores[slot] = np.inf
-        slot = int(np.argmin(scores))
+        order = np.argsort(scores, kind="stable")
+        slot = int(order[0])
+        if self.slot_expert[slot] == self.anchor:
+            # The anchor (this layer's most-used expert) keeps its slot
+            # unless it is the only evictable one left.
+            for cand in order[1:]:
+                if not np.isinf(scores[cand]):
+                    slot = int(cand)
+                    break
         old_e = int(self.slot_expert[slot])
         del self.slot_of[old_e]
         self.slot_expert[slot] = -1
@@ -539,15 +767,20 @@ class ExpertCache:
     def _write(self, slot: int, payload: list) -> None:
         """Copy one expert's fetched bytes into ``slot``."""
         convert = self._staging.to_mx if self._staging else CheckpointExpertStore.to_mx
-        for name, field, plan, raw in payload:
-            self.resident[name][field][slot] = convert(plan, raw)
+        for name, field, plans, raws in payload:
+            parts = [convert(plan, raw) for plan, raw in zip(plans, raws)]
+            self.resident[name][field][slot] = self.disk.combine(
+                name, _FIELD_NAMES[field], parts
+            )
 
     def _install(
         self, e: int, payload: list | None = None, protected=frozenset()
     ) -> int:
         if payload is None:
-            read = self._staging.read if self._staging else CheckpointExpertStore.read
-            payload = [(n, f, pl, read(pl)) for n, f, pl in self._plans(e)]
+            read = self._staging.read if self._staging else self.disk.read
+            payload = [
+                (n, f, ps, [read(pl) for pl in ps]) for n, f, ps in self._plans(e)
+            ]
         slot = self._reserve(protected)
         try:
             self._write(slot, payload)
@@ -613,6 +846,8 @@ class ExpertCache:
         self._calls += 1
         if self._calls % _SCORE_DECAY_EVERY == 0:
             self.score *= _SCORE_DECAY
+        if np.any(self.score):
+            self.anchor = int(np.argmax(self.score))
         misses = [e for e in needed if e not in self.slot_of]
         self.hits += len(needed) - len(misses)
         if not misses:
@@ -644,7 +879,7 @@ class ExpertCache:
                 prefetch(done + window)
                 group = pending.get(e)
                 if on_slow_read is not None:  # the first miss: nothing written yet
-                    futures = [f for _, _, _, f in group or ()]
+                    futures = [f for _, _, _, fs in group or () for f in fs]
                     timeout = max(0.0, deadline - time.perf_counter())
                     if futures and wait(futures, timeout=timeout).not_done:
                         slow = True
@@ -655,13 +890,16 @@ class ExpertCache:
                     self._install(e, protected=protected)
                     continue
                 if keepalive is not None:
-                    keepalive.wait([f for _, _, _, f in group])
+                    keepalive.wait([f for _, _, _, fs in group for f in fs])
                 if barrier is not None:
                     mx.eval(barrier)  # right before the first slot write
                     barrier = None
                 self._install(
                     e,
-                    [(name, field, plan, f.result()) for name, field, plan, f in group],
+                    [
+                        (name, field, plans, [f.result() for f in fs])
+                        for name, field, plans, fs in group
+                    ],
                     protected,
                 )
                 del pending[e], group
@@ -1050,8 +1288,160 @@ def _qwen35_checkpoint_prefix(store, path):
     return path
 
 
+_SCALE_SUFFIXES = ("weight_scale_inv", "weight_scale", "scale", "scales")
+
+_PACKED_WEIGHT_DTYPES = {"U8", "I8", "F8_E4M3", "F8_E5M2"}
+
+
+def _packed_field_spec(
+    store, base, proj, dproj, field, lin, per_expert, n_experts
+):
+    """One ``_PackedGLUStoreView`` field spec, or None when the disk misses it.
+
+    ``base`` is the GLU path (stacked) or a ``{e}``-templated per-expert
+    parent; ``dproj`` is the projection's name on disk (families whose
+    checkpoint uses different names map them through ``proj_names``). Every
+    expert's tensor is verified, matching the affine path's "one complete
+    expert cannot vouch for incomplete ones" rule.
+    """
+    module_shape = tuple(lin[field].shape)
+
+    def covered(tmpl):
+        if not per_expert:
+            return store.has(tmpl)
+        return all(store.has(tmpl.format(e=e)) for e in range(n_experts))
+
+    want = module_shape if not per_expert else module_shape[1:]
+
+    if lin.mode == "affine" or field == "biases":
+        tmpl = f"{base}.{dproj}.{field}"
+        name = tmpl.format(e=0) if per_expert else tmpl
+        if not store.has(name) or not covered(tmpl):
+            return None
+        shape, dtype = store.spec(name)
+        if shape != want or dtype not in _DTYPES:
+            return None
+        return ("affine", tmpl)
+
+    if field == "weight":
+        # Packed bytes: the module's uint32 view is the same bits read as
+        # uint32 — byte-count equality is the full shape contract.
+        tmpl = f"{base}.{dproj}.weight"
+        name = tmpl.format(e=0) if per_expert else tmpl
+        if not store.has(name) or not covered(tmpl):
+            return None
+        shape, dtype = store.spec(name)
+        if dtype not in _PACKED_WEIGHT_DTYPES:
+            return None
+        if math.prod(shape) * np.dtype(_DTYPES[dtype][0]).itemsize != math.prod(
+            want
+        ) * 4:
+            return None
+        return ("packed", tmpl, module_shape[1:])
+
+    # scales: try each family naming; the module's scales are the e8m0 grid.
+    for suffix in _SCALE_SUFFIXES:
+        tmpl = f"{base}.{dproj}.{suffix}"
+        name = tmpl.format(e=0) if per_expert else tmpl
+        if not store.has(name) or not covered(tmpl):
+            continue
+        shape, dtype = store.spec(name)
+        if dtype == "F32":
+            # ue8m0: power-of-two float 128x128 blocks -> exponent bytes,
+            # then the repack's fixed repeat+truncate (ernie5_5's repack).
+            if len(shape) != len(want):
+                continue
+            if shape[-2] * 128 < want[-2] or shape[-1] * 4 < want[-1]:
+                continue
+            return ("ue8m0", tmpl, want[-2:])
+        if dtype not in ("U8", "F8_E8M0"):
+            continue
+        if shape == want:
+            return ("identity", tmpl)
+        if len(shape) != len(want):
+            continue
+        sm, sn = shape[-2], shape[-1]
+        if want[-2] % sm or want[-1] % sn:
+            continue
+        return ("block", tmpl, (want[-2] // sm, want[-1] // sn))
+    return None
+
+
+# Native-pack disk layouts whose expert naming differs from the loaded
+# module's: ``parent`` replaces the last segment of the module parent path,
+# and ``proj`` maps each projection onto its checkpoint name.
+_PACKED_DISK_LAYOUTS = {
+    # ERNIE 5.5 shards keep Mixtral-style experts under block_sparse_moe:
+    # model.layers.{i}.block_sparse_moe.experts.{e}.{w1,w3,w2}(.weight_scale_inv).
+    "ernie5_5_moe": {
+        "parent": "block_sparse_moe",
+        "proj": {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"},
+    },
+}
+
+
+def _resolve_packed_view(glu, store, path, n_experts, fields_of, layout=None):
+    """Native FP8/MXFP4/MXFP8 layouts -> a ``_PackedGLUStoreView``.
+
+    Tried when the affine naming (``.scales``/``.biases``) misses: native
+    packs store byte tensors + a family-specific scale name. Modules whose
+    mode is affine can still live beside packed ones — a mixed checkpoint
+    resolves those fields with ordinary naming (``("affine",)`` specs).
+    """
+    parent = path.rsplit(".", 1)[0] if "." in path else ""
+    disk_parent = parent
+    if layout and "parent" in layout:
+        disk_parent = parent.rsplit(".", 1)[0] + "." + layout["parent"]
+    proj_names = (layout or {}).get("proj", {})
+    for per_expert in (False, True):
+        if per_expert:
+            base = disk_parent + ".experts.{e}"
+        elif layout and "parent" in layout:
+            # Remapped families stack under the disk parent's experts tree
+            # (ernie's model.layers.{i}.block_sparse_moe.experts.{w1,...}).
+            base = disk_parent + ".experts"
+        else:
+            base = path
+        fields, ok = {}, True
+        for proj in _PROJS:
+            lin = getattr(glu, proj)
+            if lin.mode != "affine" and (
+                lin["weight"].dtype != mx.uint32
+                or lin["scales"].dtype != mx.uint8
+            ):
+                # The packed transforms only produce mlx's packed layout;
+                # anything else is a module variant this view cannot fill.
+                ok = False
+                break
+            fields[proj] = {}
+            for field in fields_of[proj]:
+                spec = _packed_field_spec(
+                    store,
+                    base,
+                    proj,
+                    proj_names.get(proj, proj),
+                    field,
+                    lin,
+                    per_expert,
+                    n_experts,
+                )
+                if spec is None:
+                    ok = False
+                    break
+                fields[proj][field] = spec
+            if not ok:
+                break
+        if ok:
+            prefix = parent if per_expert else path
+            return _PackedGLUStoreView(store, prefix, fields, per_expert), None
+    return None, "checkpoint has no matching native packed expert layout"
+
+
 def _resolve_store_view(
-    glu: SwitchGLU, store: CheckpointExpertStore, path: str
+    glu: SwitchGLU,
+    store: CheckpointExpertStore,
+    path: str,
+    kind: str | None = None,
 ) -> tuple[_GLUStoreView | None, str | None]:
     """Validate coverage and return a view in whichever naming scheme the
     checkpoint uses, or ``(None, reason)``.
@@ -1094,6 +1484,11 @@ def _resolve_store_view(
         if stacked.has("gate_proj", "weight")
         else _GLUStoreView(store, parent, per_expert=True)
     )
+
+    if not all(getattr(glu, p).mode == "affine" for p in _PROJS):
+        return _resolve_packed_view(
+            glu, store, path, n, fields_of, _PACKED_DISK_LAYOUTS.get(kind)
+        )
 
     for proj in _PROJS:
         lin = getattr(glu, proj)
@@ -1199,10 +1594,7 @@ def apply_moe_expert_offload(
     total_bytes = resident_bytes = 0
     staging_sizes = {}
     staging_requested = (
-        is_qwen4_exp_model_type(kind)
-        and not mtp_resident
-        and resident_fraction < 1
-        and STAGING_AVAILABLE
+        not mtp_resident and resident_fraction < 1 and STAGING_AVAILABLE
     )
     for parent, key, glu, path in list(_iter_switch_glus(model)):
         if mtp_resident and _is_mtp_path(path):
@@ -1218,7 +1610,7 @@ def apply_moe_expert_offload(
         )
         if layout and checkpoint_path not in layout:
             continue
-        view, reason = _resolve_store_view(glu, store, checkpoint_path)
+        view, reason = _resolve_store_view(glu, store, checkpoint_path, kind)
         if view is None:
             logger.info("moe expert offload: skipping %s (%s)", path, reason)
             continue
@@ -1243,7 +1635,9 @@ def apply_moe_expert_offload(
                 setattr(new, name, child)
         if staging_requested:
             for size, count in Counter(
-                p.nbytes for _, _, p in new.cache._plans(0)
+                p.nbytes
+                for _, _, plans in new.cache._plans(0)
+                for p in plans
             ).items():
                 staging_sizes[size] = max(staging_sizes.get(size, 0), count)
         if isinstance(parent, nn.Module):
@@ -1324,7 +1718,15 @@ def estimate_offload_admission_bytes(
                 return full_size - (count - capacity) * sum(layout.values())
             if kind == "inkling2_loop":
                 projs, nvfp4_ok = ("w13", "w2"), True
-            if kind in ("qwen3_5_moe", "qwen4_moe", "inkling2_loop", "flint"):
+            if kind in (
+                "qwen3_5_moe",
+                "qwen4_moe",
+                "inkling2_loop",
+                "flint",
+                "mimo_v2",
+                "mimo_v2_flash",
+                "ernie5_5_moe",
+            ):
                 from .moe_offload_compat import moe_offload_compatibility
 
                 if not moe_offload_compatibility(model_dir)[0]:
@@ -1361,7 +1763,10 @@ def estimate_offload_admission_bytes(
                     )
                     b["bytes"] += b1 - b0
                     b["per_e"].setdefault(int(m.group("idx")), set()).add(
-                        (m.group("proj"), m.group("field"))
+                        (
+                            _PROJ_ALIASES.get(m.group("proj"), m.group("proj")),
+                            _FIELD_ALIASES.get(m.group("field"), m.group("field")),
+                        )
                     )
                     continue
                 shape = spec.get("shape", ())
@@ -1371,13 +1776,15 @@ def estimate_offload_admission_bytes(
                 elif len(shape) == 3:
                     parts = name.rsplit(".", 2)
                     if len(parts) == 3 and parts[1] in projs and parts[2] in (
-                        "weight", "scales", "biases"
+                        "weight", "scales", "biases", *_FIELD_ALIASES
                     ):
                         b = stacked.setdefault(
                             parts[0], {"bytes": 0, "fields": set(), "e": set()}
                         )
                         b["bytes"] += b1 - b0
-                        b["fields"].add((parts[1], parts[2]))
+                        b["fields"].add(
+                            (parts[1], _FIELD_ALIASES.get(parts[2], parts[2]))
+                        )
                         b["e"].add(int(shape[0]))
 
         required = {(p, f) for p in projs for f in ("weight", "scales")}

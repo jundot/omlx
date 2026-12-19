@@ -13,6 +13,8 @@ head-room for kernel choice, not for wrong experts, which show as O(1).
 
 import gc
 import json
+import os
+import struct
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -1641,7 +1643,12 @@ def test_staging_matches_bytes_transport(tmp_path, monkeypatch, buffers):
         staging = cache.disk._store._staging
         assert (staging is not None) == staged
         if staging is not None:
-            sizes = [p.nbytes for e in range(10) for _, _, p in cache._plans(e)]
+            sizes = [
+                p.nbytes
+                for e in range(10)
+                for _, _, plans in cache._plans(e)
+                for p in plans
+            ]
             staging.sizes = sizes[:buffers]
         outs = []
         for x, indices in calls:
@@ -1701,3 +1708,387 @@ def test_staging_lease_outlives_lazy_graph(tmp_path):
         mx.synchronize()
         gc.collect()
         assert staging.pool.stats()["busy"] == 0
+
+
+def _make_packed_glu(seed=0, e=E, d=D, inter=INTER, bits=4, mode="mxfp4"):
+    mx.random.seed(seed)
+    glu = SwitchGLU(d, inter, e)
+    spec = {"group_size": 32, "bits": bits, "mode": mode}
+    nn.quantize(glu, class_predicate=lambda *_: spec)
+    return glu
+
+
+def _native_expert_tensors(
+    glu, parent, scale_suffix="weight_scale", proj_names=None, scales=None
+):
+    """<parent>.experts.<e>.<dproj>.weight as packed bytes + scale tensors."""
+    out = {}
+    for proj in ("gate_proj", "up_proj", "down_proj"):
+        dproj = (proj_names or {}).get(proj, proj)
+        lin = getattr(glu, proj)
+        w, s = lin["weight"], lin["scales"]
+        for e in range(w.shape[0]):
+            out[f"{parent}.experts.{e}.{dproj}.weight"] = w[e].view(mx.uint8)
+            disk_s = s[e] if scales is None else scales[proj][e]
+            out[f"{parent}.experts.{e}.{dproj}.{scale_suffix}"] = disk_s
+    return out
+
+
+class _PackedMLP(nn.Module):
+    def __init__(self, glu):
+        super().__init__()
+        self.switch_mlp = glu
+
+
+class _PackedLayer(nn.Module):
+    """layers.{i}.<attr>.switch_mlp — mimo_v2 uses ``mlp``, ernie5_5 ``ffn``."""
+
+    def __init__(self, glu, attr="mlp"):
+        super().__init__()
+        setattr(self, attr, _PackedMLP(glu))
+
+
+class _PackedModel(nn.Module):
+    def __init__(self, glus, attr="mlp"):
+        super().__init__()
+        self._attr = attr
+        self.layers = [_PackedLayer(g, attr) for g in glus]
+
+    def __call__(self, x, indices):
+        for layer in self.layers:
+            x = x + getattr(layer, self._attr).switch_mlp(x, indices).sum(axis=-2)
+        return x
+
+
+def _repack_scales(weight, scale):
+    from omlx.patches.ernie5_5.loading import repack
+
+    _, scales, ok = repack(weight, scale)
+    assert bool(ok)
+    return scales
+
+
+def _pow2_grid(*shape, seed=1):
+    rng = np.random.default_rng(seed)
+    return mx.array(2.0 ** rng.integers(-6, 6, shape), dtype=mx.float32)
+
+
+class TestPackedNativeExperts:
+    """Native FP8/MXFP4/MXFP8 safetensors -> _PackedGLUStoreView -> slots."""
+
+    def test_native_mxfp4_per_expert_bit_exact(self, tmp_path):
+        glu = _make_packed_glu()
+        _save_checkpoint(
+            tmp_path, _native_expert_tensors(glu, "layers.0.mlp")
+        )
+        model = _PackedModel([glu])
+        cases = [
+            (mx.random.normal((1, 1, D)), _ri(1, 1, K)),
+            (mx.random.normal((4, 1, D)), _ri(4, 1, K)),
+        ]
+        refs = [model(x, i) for x, i in cases]
+        mx.eval(*refs)
+        assert apply_moe_expert_offload(model, tmp_path, 0.25) == 1
+        switch = model.layers[0].mlp.switch_mlp
+        assert isinstance(
+            switch.cache.disk, offload_module._PackedGLUStoreView
+        )
+        for (x, i), ref in zip(cases, refs):
+            got = model(x, i)
+            mx.eval(got)
+            assert bool(mx.array_equal(ref, got))
+
+    def test_native_stacked_block_grid_bit_exact(self, tmp_path):
+        # fp8_block layout: stacked [E, ...] byte weights + a coarse E8M0
+        # grid expanded per-32-column group at install time.
+        glu = _make_packed_glu(e=32, d=256, inter=128, bits=8, mode="mxfp8")
+        rng = np.random.default_rng(7)
+        tensors = {}
+        for proj, (sm, sn) in {
+            "gate_proj": (2, 2),
+            "up_proj": (2, 2),
+            "down_proj": (4, 1),
+        }.items():
+            lin = getattr(glu, proj)
+            w, s = lin["weight"], lin["scales"]
+            coarse = mx.array(
+                rng.integers(0, 256, (32, sm, sn)), dtype=mx.uint8
+            )
+            row_rep, col_rep = s.shape[1] // sm, s.shape[2] // sn
+            lin["scales"] = mx.repeat(
+                mx.repeat(coarse, col_rep, -1), row_rep, 1
+            )
+            tensors[f"layers.0.mlp.switch_mlp.{proj}.weight"] = w.view(
+                mx.uint8
+            )
+            tensors[f"layers.0.mlp.switch_mlp.{proj}.scale"] = coarse
+        _save_checkpoint(tmp_path, tensors)
+        model = _PackedModel([glu])
+        x = mx.random.normal((4, 1, 256))
+        i = _ri(4, 1, K, e=32)
+        ref = model(x, i)
+        mx.eval(ref)
+        assert apply_moe_expert_offload(model, tmp_path, 0.25) == 1
+        assert isinstance(
+            model.layers[0].mlp.switch_mlp.cache.disk,
+            offload_module._PackedGLUStoreView,
+        )
+        got = model(x, i)
+        mx.eval(got)
+        assert bool(mx.array_equal(ref, got))
+
+    def test_ernie_layout_ue8m0_repack_bit_exact(self, tmp_path):
+        # ernie5_5: Mixtral-style names under block_sparse_moe and F32
+        # power-of-two scale grids repacked to E8M0 at install.
+        e, d, inter = 32, 256, 128
+        glu = _make_packed_glu(e=e, d=d, inter=inter, bits=8, mode="mxfp8")
+        projs = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
+        base = "layers.0.block_sparse_moe"
+        tensors = {}
+        for proj, dproj in projs.items():
+            lin = getattr(glu, proj)
+            w, s = lin["weight"], lin["scales"]
+            sm, sn = (s.shape[1] + 127) // 128, (s.shape[2] + 3) // 4
+            grid = _pow2_grid(
+                e, sm, sn, seed={"gate_proj": 1, "up_proj": 2, "down_proj": 3}[proj]
+            )
+            lin["scales"] = mx.stack(
+                [
+                    _repack_scales(w[e_i].view(mx.uint8), grid[e_i])
+                    for e_i in range(e)
+                ]
+            )
+            for e_i in range(e):
+                tensors[f"{base}.experts.{e_i}.{dproj}.weight"] = w[
+                    e_i
+                ].view(mx.uint8)
+                tensors[f"{base}.experts.{e_i}.{dproj}.weight_scale_inv"] = (
+                    grid[e_i]
+                )
+        _save_checkpoint(tmp_path, tensors)
+        (tmp_path / "config.json").write_text(
+            json.dumps({"model_type": "ernie5_5_moe"})
+        )
+        model = _PackedModel([glu], attr="ffn")
+        x = mx.random.normal((4, 1, d))
+        i = _ri(4, 1, K, e=32)
+        ref = model(x, i)
+        mx.eval(ref)
+        assert apply_moe_expert_offload(model, tmp_path, 0.25) == 1
+        switch = model.layers[0].ffn.switch_mlp
+        assert isinstance(
+            switch.cache.disk, offload_module._PackedGLUStoreView
+        )
+        got = model(x, i)
+        mx.eval(got)
+        assert bool(mx.array_equal(ref, got))
+
+    def test_ernie_layout_requires_config_model_type(self, tmp_path):
+        # Without the family hint the disk names (block_sparse_moe / w1)
+        # are invisible: the layer must not be wrapped.
+        glu = _make_packed_glu(e=8, d=256, inter=128, bits=8, mode="mxfp8")
+        base = "layers.0.block_sparse_moe"
+        tensors = _native_expert_tensors(
+            glu,
+            base,
+            scale_suffix="weight_scale_inv",
+            proj_names={
+                "gate_proj": "w1",
+                "up_proj": "w3",
+                "down_proj": "w2",
+            },
+        )
+        _save_checkpoint(tmp_path, tensors)
+        model = _PackedModel([glu], attr="ffn")
+        assert apply_moe_expert_offload(model, tmp_path, 0.25) == 0
+
+    def test_packed_view_declines_on_missing_scale(self, tmp_path):
+        glu = _make_packed_glu()
+        tensors = _native_expert_tensors(glu, "layers.0.mlp")
+        del tensors["layers.0.mlp.experts.7.up_proj.weight_scale"]
+        _save_checkpoint(tmp_path, tensors)
+        model = _PackedModel([glu])
+        assert apply_moe_expert_offload(model, tmp_path, 0.25) == 0
+
+    def test_f8_weight_dtype_tag_accepted(self, tmp_path):
+        # Hand-written header: mx has no public f8 save path, but shards
+        # in the wild carry the F8_E4M3 tag for these byte tensors.
+        data = np.arange(64, dtype=np.uint8).tobytes()
+        header = json.dumps(
+            {
+                "t.weight": {
+                    "dtype": "F8_E4M3",
+                    "shape": [8, 8],
+                    "data_offsets": [0, len(data)],
+                }
+            }
+        ).encode()
+        with open(tmp_path / "model.safetensors", "wb") as f:
+            f.write(struct.pack("<Q", len(header)))
+            f.write(header)
+            f.write(data)
+        store = CheckpointExpertStore(tmp_path)
+        assert store.spec("t.weight") == ((8, 8), "F8_E4M3")
+        got = store.fetch_tensor("t.weight")
+        mx.eval(got)
+        assert got.dtype == mx.uint8
+        assert np.array_equal(np.array(got), np.arange(64).reshape(8, 8))
+
+    def test_anchor_slot_is_pinned_in_eviction(self, tmp_path):
+        glu = _make_glu()
+        _save_checkpoint(
+            tmp_path, _glu_tensors(glu, "layers.0.experts.switch_glu")
+        )
+        model = _MiniMoE([glu])
+        assert apply_moe_expert_offload(model, tmp_path, 0.25) == 1
+        cache = model.layers[0].experts.switch_glu.cache
+        cache.ensure(mx.array([0, 1, 2, 3, 4, 5, 6, 7]))  # fills all 8 slots
+        anchor = int(cache.slot_expert[0])
+        occupant1 = int(cache.slot_expert[1])
+        # Flat scores put slot 0 first on the eviction order; pinning the
+        # anchor there must move the pick to slot 1.
+        cache.score[:] = 1.0
+        cache.anchor = anchor
+        assert cache._reserve() == 1
+        # Restore the displaced occupant so every slot is claimed again.
+        cache.slot_expert[1] = occupant1
+        cache.slot_of[occupant1] = 1
+        cache.map[occupant1] = 1
+        # The anchor still goes when it is the only evictable slot left.
+        protected = frozenset(
+            int(e) for e in cache.slot_expert if e >= 0 and int(e) != anchor
+        )
+        assert cache._reserve(protected=protected) == 0
+
+    def test_anchor_tracks_hottest_expert(self, tmp_path):
+        glu = _make_glu()
+        _save_checkpoint(
+            tmp_path, _glu_tensors(glu, "layers.0.experts.switch_glu")
+        )
+        model = _MiniMoE([glu])
+        apply_moe_expert_offload(model, tmp_path, 0.25)
+        cache = model.layers[0].experts.switch_glu.cache
+        for _ in range(3):
+            cache.ensure(mx.array([5, 9]))
+        cache.ensure(mx.array([9, 12]))
+        assert cache.anchor == 9
+
+
+class TestHostCache:
+    def test_aligned_pages_shared_and_evicted(self, tmp_path):
+        data = np.arange(16384, dtype=np.uint8).tobytes()
+        path = tmp_path / "shard.bin"
+        path.write_bytes(data)
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            cache = offload_module._HostCache(8192)
+            plan = offload_module._ReadPlan(fd, 100, 50, np.uint8, None, (50,))
+            assert cache.read(plan) == data[100:150]
+            assert cache.read(plan) == data[100:150]
+            assert cache.hits == 1 and cache.reads == 1
+            # A different range in the same aligned page hits too.
+            plan2 = offload_module._ReadPlan(
+                fd, 200, 16, np.uint8, None, (16,)
+            )
+            assert cache.read(plan2) == data[200:216]
+            assert cache.hits == 2 and cache.reads == 1
+            # Two more pages fill the budget; a fourth evicts the oldest.
+            for off in (4096, 8192):
+                cache.read(
+                    offload_module._ReadPlan(
+                        fd, off, 4096, np.uint8, None, (4096,)
+                    )
+                )
+            assert len(cache._map) == 2
+            cache.read(
+                offload_module._ReadPlan(
+                    fd, 12288, 100, np.uint8, None, (100,)
+                )
+            )
+            assert len(cache._map) == 2
+            assert (fd, 0, 4096) not in cache._map
+            assert (fd, 4096, 4096) not in cache._map
+            assert (fd, 8192, 4096) in cache._map
+        finally:
+            os.close(fd)
+
+    def test_store_host_cache_env(self, tmp_path, monkeypatch):
+        glu = _make_glu()
+        _save_checkpoint(
+            tmp_path, _glu_tensors(glu, "layers.0.experts.switch_glu")
+        )
+        monkeypatch.setenv("OMLX_MOE_HOST_CACHE_MIB", "8")
+        store = CheckpointExpertStore(tmp_path)
+        name = "layers.0.experts.switch_glu.gate_proj.weight"
+        a = store.fetch_expert(name, 0)
+        b = store.fetch_expert(name, 0)
+        mx.eval(a, b)
+        assert store._host is not None and store._host.hits == 1
+        assert bool(mx.array_equal(a, b))
+
+
+class TestPackedCompatGate:
+    def _checkpoint(self, tmp_path, kind, extra=None):
+        glu = _make_packed_glu()
+        if kind == "ernie5_5_moe":
+            projs = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
+            tensors = _native_expert_tensors(
+                glu,
+                "model.layers.0.block_sparse_moe",
+                scale_suffix="weight_scale_inv",
+                proj_names=projs,
+            )
+            # weight_scale_inv is an F32 128x128-block grid on disk, not
+            # the module's E8M0 bytes.
+            for proj, dproj in projs.items():
+                s = getattr(glu, proj)["scales"]
+                for e in range(E):
+                    key = (
+                        f"model.layers.0.block_sparse_moe.experts.{e}"
+                        f".{dproj}.weight_scale_inv"
+                    )
+                    tensors[key] = _pow2_grid(
+                        (s.shape[1] + 127) // 128,
+                        (s.shape[2] + 3) // 4,
+                        seed=e,
+                    )
+        else:
+            tensors = _native_expert_tensors(
+                glu, "model.layers.0.mlp"
+            )
+        _save_checkpoint(tmp_path, tensors)
+        config = {
+            "model_type": kind,
+            "n_routed_experts": E,
+            "num_hidden_layers": 1,
+            "hidden_size": D,
+            "moe_intermediate_size": INTER,
+            "num_experts_per_tok": K,
+            "first_k_dense_replace": 0,
+        }
+        config.update(extra or {})
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        return glu
+
+    def test_mimo_v2_compat(self, tmp_path):
+        self._checkpoint(
+            tmp_path, "mimo_v2", {"moe_layer_freq": [1]}
+        )
+        from omlx.patches.moe_offload_compat import moe_offload_compatibility
+
+        ok, reason = moe_offload_compatibility(tmp_path)
+        assert ok, reason
+
+    def test_ernie5_5_compat(self, tmp_path):
+        self._checkpoint(tmp_path, "ernie5_5_moe")
+        from omlx.patches.moe_offload_compat import moe_offload_compatibility
+
+        ok, reason = moe_offload_compatibility(tmp_path)
+        assert ok, reason
+
+    def test_unsupported_type_still_declined(self, tmp_path):
+        self._checkpoint(tmp_path, "some_other_type")
+        from omlx.patches.moe_offload_compat import moe_offload_compatibility
+
+        ok, _ = moe_offload_compatibility(tmp_path)
+        assert not ok
