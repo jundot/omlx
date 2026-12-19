@@ -1703,6 +1703,9 @@ class BlockAwarePrefixCache(CacheManager):
                                 block_table.num_tokens -= len(block_tokens)
                                 break
                         blocks_saved_to_ssd += 1
+                        release = getattr(boundary_snapshots, "release", None)
+                        if snapshot_cache_data is not None and callable(release):
+                            release(block_boundary_tc)
                         if is_last_block:
                             tip_block_saved = True
                         if is_tail_terminal:

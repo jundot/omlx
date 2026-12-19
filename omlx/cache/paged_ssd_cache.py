@@ -5271,6 +5271,16 @@ class PagedSSDCacheManager(CacheManager):
         actual size avoids cache oscillation around the configured limit.
         """
         effective_max = self._get_effective_max_size()
+        if (
+            not self._auto_size
+            and effective_max < self._max_size
+            and self._tracked_ssd_size() + estimated_new_size > effective_max
+        ):
+            # The disk sample behind this limit can be 30 s old: measure again
+            # before it evicts anything.
+            with self._lock:
+                self._disk_usage_cache = None
+            effective_max = self._get_effective_max_size()
 
         # Warn when disk pressure shrinks effective limit well below configured
         # (throttled to once per 60s to avoid log spam)
