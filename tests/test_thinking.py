@@ -565,6 +565,30 @@ def test_qwen_keeps_quoted_think_tags_in_the_answer(name):
     )
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["Jundot/gemma-4-26B-A4B-it-oQ6e-mtp", "mlx-community/gemma4-26b-a4b-it"],
+)
+def test_gemma4_keeps_quoted_think_tags_in_the_answer(name):
+    gemma4 = SimpleNamespace(name_or_path=name)
+    gemma3 = SimpleNamespace(name_or_path="google/gemma-3-27b-it")
+    assert leading_thinking_only(gemma4)
+    assert not leading_thinking_only(gemma3)
+    answer = "Use `<think>` literally in the reply."
+    parser = ThinkingParser(leading_only=leading_thinking_only(gemma4))
+    thinking = content = ""
+    for start in range(0, len(answer), 4):
+        t, c = parser.feed(answer[start : start + 4])
+        thinking += t
+        content += c
+    t, c = parser.finish()
+    assert (thinking + t, content + c) == ("", answer)
+    assert extract_thinking(answer, leading_only=leading_thinking_only(gemma4)) == (
+        "",
+        answer,
+    )
+
+
 def test_prompt_opens_thinking_scans_the_final_turn():
     tokenizer = SimpleNamespace(
         think_start="",
