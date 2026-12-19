@@ -1754,6 +1754,78 @@ def _verify_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
     return None
 
 
+_STOCK_PROBE_LAUNCHES = 8
+_STOCK_ROUTES: dict = {}
+
+
+def _stock_tensor_qmv(rows: int, K: int, N: int, bits: int) -> bool:
+    # mlx: use_qmv_mma, the affine shapes stock qmm reads on the tensor unit
+    return (
+        6 <= rows <= 16
+        and bits != 2
+        and K >= 1024
+        and K % 128 == 0
+        and N % 32 == 0
+        and is_nax_available()
+    )
+
+
+def _route_beats_stock(layer, route: str, rows: int, dtype, stock) -> bool:
+    """Whether ``route`` runs ``rows`` rows of ``layer`` faster than stock qmm.
+
+    Stock MLX runs 6..16-row affine projections on the tensor unit, and for
+    wide projections it is faster than the verify kernels. Each routed shape
+    is timed once against ``stock`` on the running GPU and keeps the kernel
+    only where it wins.
+    """
+    K = layer.weight.shape[-1] * 32 // int(layer.bits)
+    key = (
+        route,
+        rows,
+        K,
+        int(layer.scales.shape[0]),
+        int(layer.bits),
+        int(layer.group_size),
+        dtype,
+        layer.scales.dtype,
+    )
+    verdict = _STOCK_ROUTES.get(key)
+    if verdict is None:
+        x = mx.random.normal((rows, K), key=mx.random.key(0)).astype(dtype)
+
+        def chained(step):
+            def build():
+                h, outs = x, []
+                for _ in range(_STOCK_PROBE_LAUNCHES):
+                    out = step(h)
+                    outs.append(out)
+                    repeats = -(-K // out.shape[1])
+                    h = (mx.tile(out, (1, repeats))[:, :K] * 0.01).astype(dtype)
+                return outs
+
+            return build
+
+        def kernel(h):
+            out = run_route(layer, h, route)
+            if out is None:
+                raise TypeError("route declines this dtype")
+            return out
+
+        try:
+            verdict = faster_on_this_gpu(
+                ("verify-stock", *key),
+                chained(kernel),
+                chained(lambda h: stock(layer, h[None])[0]),
+            )
+        except Exception:
+            logger.debug(
+                "verify kernel timing failed, keeping %s", route, exc_info=True
+            )
+            verdict = True
+        _STOCK_ROUTES[key] = verdict
+    return verdict
+
+
 def run_route(layer, x2, route: str, *, sums=None):
     """``layer`` applied to the (rows, K) input ``x2`` through the ``route`` kernel.
 
@@ -1835,6 +1907,13 @@ def apply_verify_qmm_patch() -> bool:
         else:
             route = _verify_route(rows, K, N, self.bits, self.group_size, x.dtype)
         if route is None:
+            return orig_call(self, x)
+        # The m1 kernels run only on GPUs without the tensor unit.
+        if (
+            route not in ("m1", "m1_mma")
+            and _stock_tensor_qmv(rows, K, N, self.bits)
+            and not _route_beats_stock(self, route, rows, x.dtype, orig_call)
+        ):
             return orig_call(self, x)
         try:
             # Batched verify rows (requests x block) share one weight pass.

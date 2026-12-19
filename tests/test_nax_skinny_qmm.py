@@ -178,6 +178,7 @@ def test_armed_eight_row_call_follows_the_timing(monkeypatch):
     assert isinstance(vq._tensor_swiglu(linear, linear, 8, mx.bfloat16), bool)
     assert isinstance(vq._tensor_group([linear, linear], 8, mx.bfloat16), bool)
     monkeypatch.setattr(nsq, "skinny_qmm", spy)
+    monkeypatch.setattr(vq, "_route_beats_stock", lambda *args: True, raising=False)
     vq.set_verify_qmm_armed(True)
     try:
         monkeypatch.setattr(vq, "_tensor_wins", lambda *args: False)
@@ -193,3 +194,37 @@ def test_armed_eight_row_call_follows_the_timing(monkeypatch):
     assert calls == [8, 16]
     assert mx.array_equal(routed[0], sixteen[0, :8]).item()
     assert mx.allclose(routed, sg8, atol=2e-2, rtol=2e-2).item()
+
+
+@needs_nax
+def test_armed_route_keeps_stock_where_stock_times_faster(monkeypatch):
+    assert vq.apply_verify_qmm_patch()
+    linear = _linear(4096, 4096, 4, mx.bfloat16, seed=17)
+    x = _rows(17, 4096, mx.bfloat16, seed=18)
+    nine = x[:9].reshape(1, 9, 4096)
+    stock = linear(nine)
+    calls = []
+    real = nsq.skinny_qmm
+
+    def spy(x2, *args, **kwargs):
+        calls.append(int(x2.shape[0]))
+        return real(x2, *args, **kwargs)
+
+    monkeypatch.setattr(nsq, "skinny_qmm", spy)
+    monkeypatch.setattr(vq, "is_nax_available", lambda: True)
+    vq.set_verify_qmm_armed(True)
+    try:
+        monkeypatch.setattr(vq, "faster_on_this_gpu", lambda *args, **kwargs: False)
+        monkeypatch.setattr(vq, "_STOCK_ROUTES", {}, raising=False)
+        kept = linear(nine)
+        assert calls == []
+        linear(x.reshape(1, 17, 4096))  # stock has no tensor-unit kernel at 17 rows
+        assert calls == [17]
+        monkeypatch.setattr(vq, "faster_on_this_gpu", lambda *args, **kwargs: True)
+        monkeypatch.setattr(vq, "_STOCK_ROUTES", {}, raising=False)
+        routed = linear(nine)
+    finally:
+        vq.set_verify_qmm_armed(False)
+    assert calls == [17, 9]
+    assert mx.array_equal(kept, stock).item()
+    assert mx.allclose(routed, stock, atol=2e-2, rtol=2e-2).item()
