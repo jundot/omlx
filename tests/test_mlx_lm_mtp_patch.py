@@ -19,7 +19,12 @@ from omlx.cache.type_registry import CacheTypeRegistry
 from mlx_lm.generate_utils import BatchCounters
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models import qwen3, qwen3_5
-from mlx_lm.models.cache import KVCache, RotatingKVCache, make_prompt_cache
+from mlx_lm.models.cache import (
+    BatchRotatingKVCache,
+    KVCache,
+    RotatingKVCache,
+    make_prompt_cache,
+)
 from mlx_vlm.models import cache as vlm_cache
 from mlx_vlm.models.cache import BatchPoolingCache
 from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
@@ -2794,6 +2799,150 @@ class TestRotatingCacheMtpUndo:
         self._run_equivalence(
             lambda: vlm_cache.BatchRotatingKVCache(8, [0]), num_drafts=num_drafts
         )
+
+    @pytest.mark.parametrize(
+        "cache_cls",
+        [BatchRotatingKVCache, vlm_cache.BatchRotatingKVCache],
+        ids=["mlx_lm", "mlx_vlm"],
+    )
+    def test_wrapped_batch_window_masks_a_block_like_one_row(self, cache_cls):
+        """A multi-token update of a wrapped batch window shows a left-padded
+        row every key its own one-row cache shows."""
+        cache_rollback.apply()
+
+        def ids(tag, start, count):
+            values = (100 * tag + mx.arange(start, start + count)).astype(mx.float32)
+            return mx.broadcast_to(values.reshape(1, 1, count, 1), (1, 1, count, 4))
+
+        def read(cache, keys):
+            mask = cache.make_mask(keys.shape[2])
+            fetched, _ = cache.update_and_fetch(keys, keys)
+            return [
+                [sorted(v for v, on in zip(row, query) if on) for query in queries]
+                for row, queries in zip(
+                    fetched[:, 0, :, 0].tolist(), mask[:, 0].tolist()
+                )
+            ]
+
+        batch = cache_cls(6, [0, 6])
+        rows = [ids(0, 0, 9), ids(1, 0, 3)]
+        padded = mx.concatenate([mx.zeros((1, 1, 6, 4)), rows[1]], axis=2)
+        batch.update_and_fetch(*[mx.concatenate([rows[0], padded])] * 2)
+        refs = [cache_cls(6, [0]), cache_cls(6, [0])]
+        for ref, row in zip(refs, rows):
+            ref.update_and_fetch(row, row)
+        # Two one-token steps wrap the window in place; then a 3-token block.
+        for start, count in ((0, 1), (1, 1), (2, 3)):
+            rows = [ids(0, 9 + start, count), ids(1, 3 + start, count)]
+            assert read(batch, mx.concatenate(rows)) == [
+                read(ref, row)[0] for ref, row in zip(refs, rows)
+            ]
+
+    @pytest.mark.parametrize("window", [32, 256], ids=["wrapped", "unfilled"])
+    @pytest.mark.parametrize(
+        "cache_cls",
+        [BatchRotatingKVCache, vlm_cache.BatchRotatingKVCache],
+        ids=["mlx_lm", "mlx_vlm"],
+    )
+    def test_batch_rows_keep_different_counts(self, cache_cls, window):
+        """Rows of one verify block keep different prefixes. Each row then
+        reads what a one-row cache that never saw its rejected tokens reads:
+        in the next block, the next token, after extract and after
+        filter/extend. A 32-token window wraps and one row stays shorter than
+        it; no row fills a 256-token window."""
+        cache_rollback.apply()
+        lengths, tags = [70, 45, 3], [0, 1, 2]
+
+        def ids(tag, start, count, keep=None):
+            values = (1000 * tag + mx.arange(start, start + count)).astype(mx.float32)
+            if keep is not None:
+                # Rejected positions are negative, so a stale column shows.
+                values = mx.where(mx.arange(count) < keep, values, -values)
+            return mx.broadcast_to(values.reshape(1, 1, count, 1), (1, 1, count, 4))
+
+        def read(cache, keys):
+            mask = cache.make_mask(keys.shape[2])
+            fetched, _ = cache.update_and_fetch(keys, keys)
+            return [
+                [sorted(v for v, on in zip(row, query) if on) for query in queries]
+                for row, queries in zip(
+                    fetched[:, 0, :, 0].tolist(), mask[:, 0].tolist()
+                )
+            ]
+
+        cache = cache_cls(window, [max(lengths) - n for n in lengths])
+        prompt = [ids(tag, 0, n) for tag, n in zip(tags, lengths)]
+        cache.update_and_fetch(
+            *[
+                mx.concatenate(
+                    [
+                        mx.concatenate(
+                            [mx.zeros((1, 1, max(lengths) - n, 4)), row], axis=2
+                        )
+                        for row, n in zip(prompt, lengths)
+                    ]
+                )
+            ]
+            * 2
+        )
+        refs = [cache_cls(window, [0]) for _ in tags]
+        for ref, row in zip(refs, prompt):
+            ref.update_and_fetch(row, row)
+        assert fused_batch._supports_batch_rollback(cache)
+
+        def token():
+            rows = [ids(tag, n, 1) for tag, n in zip(tags, lengths)]
+            assert read(cache, mx.concatenate(rows)) == [
+                read(ref, row)[0] for ref, row in zip(refs, rows)
+            ]
+            lengths[:] = [n + 1 for n in lengths]
+
+        def verify(drops):
+            rows = [
+                ids(tag, n, 9, keep=9 - drop)
+                for tag, n, drop in zip(tags, lengths, drops)
+            ]
+            cache_rollback.set_undo_armed(True)
+            try:
+                seen = read(cache, mx.concatenate(rows))
+            finally:
+                cache_rollback.set_undo_armed(False)
+            assert seen == [
+                read(copy.deepcopy(ref), row)[0] for ref, row in zip(refs, rows)
+            ]
+            assert cache.trim_rows(drops) == max(drops)
+            for ref, row, drop in zip(refs, rows, drops):
+                ref.update_and_fetch(row[..., : 9 - drop, :], row[..., : 9 - drop, :])
+            lengths[:] = [n + 9 - drop for n, drop in zip(lengths, drops)]
+            assert cache.offset.tolist() == lengths
+
+        for _ in range(3):
+            token()
+        verify([0, 8, 3])
+        verify([5, 2, 8])
+        token()
+        verify([3, 3, 3])
+        verify([8, 0, 4])
+        assert lengths[2] < window
+        for index, (tag, ref, n) in enumerate(zip(tags, refs, lengths)):
+            row, solo = cache.extract(index), ref.extract(0)
+            assert row.offset == solo.offset == n
+            got, _ = row.update_and_fetch(ids(tag, n, 1), ids(tag, n, 1))
+            want, _ = solo.update_and_fetch(ids(tag, n, 1), ids(tag, n, 1))
+            assert sorted(got[0, 0, :, 0].tolist()) == sorted(want[0, 0, :, 0].tolist())
+
+        cache.filter(mx.array([0, 2]))
+        joined, joined_ref = cache_cls(window, [0]), cache_cls(window, [0])
+        joined.update_and_fetch(ids(3, 0, 11), ids(3, 0, 11))
+        joined_ref.update_and_fetch(ids(3, 0, 11), ids(3, 0, 11))
+        cache.extend(joined)
+        tags[:], lengths[:] = [0, 2, 3], [lengths[0], lengths[2], 11]
+        refs[:] = [refs[0], refs[2], joined_ref]
+        token()
+        verify([1, 7, 0])
+        token()
+        verify([8, 2, 6])
+        token()
 
     def test_unarmed_update_keeps_stock_semantics(self):
         import mlx.core as mx
