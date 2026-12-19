@@ -4669,6 +4669,10 @@ class Scheduler:
         ):
             with mx.stream(self._stream):
                 self._apply_turboquant_kv_convert(prompt_cache)
+            from .affine4 import Affine4KVCache
+
+            if prompt_cache and isinstance(prompt_cache[-1], Affine4KVCache):
+                prompt_cache[-1].final_layer = True
 
     @staticmethod
     def _qwen4_actual_gathered_pricing(

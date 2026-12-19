@@ -1037,6 +1037,8 @@ class Affine4KVCache(TurboQuantKVCache):
     bits = 4
     codec_class = Affine4Codec
     quantization_scheme = AFFINE4_SCHEME
+    # True on the cache of the model's last layer.
+    final_layer = False
 
     def __init__(self, bits: float | None = None, seed: int = 0):
         bits = self.bits if bits is None else bits
@@ -1472,6 +1474,10 @@ class Affine4KVCache(TurboQuantKVCache):
             output = self.value_codec._rotate_inverse(
                 rotated_output.astype(mx.float32)
             ).astype(queries.dtype)
+            if self.final_layer:
+                # No later layer can retain this workspace, and a prefill that
+                # evaluates only the cache states never computes this output.
+                return output
             # Copy evaluated output into a graph leaf so later layers do not
             # retain this layer's unpacked KV workspace.
             mx.eval(output)

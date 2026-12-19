@@ -232,6 +232,18 @@ def test_merge_of_several_requests_drops_donors_and_keeps_empty_rows_zero():
         assert _fields_equal(_row_fields(batch, 2, 300, 600), expected[1][i])
 
 
+def test_prefill_marks_the_last_layer_cache(scheduler):
+    scheduler._turboquant_kv_scheme = "affine8"
+    scheduler._turboquant_kv_bits = 8
+    scheduler._turboquant_skip_last = False
+    caches = [KVCache(), KVCache()]
+
+    scheduler._prepare_affine_prefill_cache(caches)
+
+    assert [type(cache) for cache in caches] == [Affine8KVCache, Affine8KVCache]
+    assert [cache.final_layer for cache in caches] == [False, True]
+
+
 @pytest.mark.parametrize(
     "scheme,bits,cache_class",
     [
