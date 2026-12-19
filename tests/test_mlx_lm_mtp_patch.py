@@ -2731,9 +2731,9 @@ def _row_ids(tag, start, count, keep=None):
     return mx.broadcast_to(values.reshape(1, 1, count, 1), (1, 1, count, 4))
 
 
-def _masked_reads(cache, keys):
+def _masked_reads(cache, keys, **mask):
     """Append ``keys`` and list, per row and query, the keys its mask shows."""
-    mask = cache.make_mask(keys.shape[2])
+    mask = cache.make_mask(keys.shape[2], **mask)
     fetched, _ = cache.update_and_fetch(keys, keys)
     return [
         [sorted(v for v, on in zip(row, query) if on) for query in queries]
@@ -4791,9 +4791,10 @@ def test_vlm_target_with_a_layer_the_rollback_cannot_trim_stays_single_row(
 def test_drafter_target_keeps_plain_kv_rows_in_place(apply_drafter_target, cache_cls):
     """A drafter target commits the rows of one verify block with different
     counts on a plain batch KV cache without moving a row: the bank and the
-    left padding stay. Each row then reads what a one-row cache that never saw
-    its rejected tokens reads: in the next block, the next token, after
-    extract and after filter/extend."""
+    left padding stay, and the bank ends at the longest row. A snapshot of
+    each row and a row that leaves move no row either. Each row reads what a
+    one-row cache that never saw its rejected tokens reads: in the next block,
+    under a window, in the next token, in its snapshot and after a join."""
     apply_qwen35_deferred_realign_patch()
     model = _tiny_qwen3(seed=3)
     apply_drafter_target(model)
@@ -4810,13 +4811,13 @@ def test_drafter_target_keeps_plain_kv_rows_in_place(apply_drafter_target, cache
     for ref, row in zip(refs, prompt):
         ref.update_and_fetch(row, row)
 
-    def step(count, drops=(0, 0, 0)):
+    def step(count, drops=(0, 0, 0), **mask):
         rows = [
             ids(tag, n, count, keep=count - drop)
             for tag, n, drop in zip(tags, lengths, drops)
         ]
-        assert read(cache, mx.concatenate(rows)) == [
-            read(copy.deepcopy(ref), row)[0] for ref, row in zip(refs, rows)
+        assert read(cache, mx.concatenate(rows), **mask) == [
+            read(copy.deepcopy(ref), row, **mask)[0] for ref, row in zip(refs, rows)
         ]
         bank, padding = cache._keys, cache.left_padding.tolist()
         accepted = [count - 1 - drop for drop in drops]
@@ -4827,36 +4828,46 @@ def test_drafter_target_keeps_plain_kv_rows_in_place(apply_drafter_target, cache
             ref.update_and_fetch(*[row[..., : count - drop, :]] * 2)
         lengths[:] = [n + count - drop for n, drop in zip(lengths, drops)]
         assert cache.offset.tolist() == lengths
+        assert cache._idx == max(pad + n for pad, n in zip(padding, lengths))
 
     step(1)
     step(9, [0, 8, 3])
-    step(9, [5, 2, 8])
+    step(9, [0, 8, 8], window_size=5)
     step(1)
     step(9, [3, 3, 3])
-    step(9, [8, 0, 4])
+    step(9, [0, 8, 8])
+    bank, padding = cache._keys, cache.left_padding.tolist()
     for index, (tag, ref, n) in enumerate(zip(tags, refs, lengths)):
         row, solo = cache.extract(index), ref.extract(0)
         assert row.offset == solo.offset == n
         got, _ = row.update_and_fetch(ids(tag, n, 1), ids(tag, n, 1))
         want, _ = solo.update_and_fetch(ids(tag, n, 1), ids(tag, n, 1))
         assert got[0, 0, :, 0].tolist() == want[0, 0, :, 0].tolist()
+    assert cache.left_padding.tolist() == padding
+    assert cache._keys is bank
 
     step(9, [2, 6, 0])
     cache.filter(mx.array([0, 2]))
+    assert cache.left_padding.tolist() == [padding[0], padding[2]]
+    tags[:], lengths[:], refs[:] = [0, 2], [lengths[0], lengths[2]], [refs[0], refs[2]]
+    step(9, [4, 0])
     joined, joined_ref = cache_cls([0]), cache_cls([0])
     joined.update_and_fetch(ids(3, 0, 11), ids(3, 0, 11))
     joined_ref.update_and_fetch(ids(3, 0, 11), ids(3, 0, 11))
     cache.extend(joined)
-    tags[:], lengths[:] = [0, 2, 3], [lengths[0], lengths[2], 11]
-    refs[:] = [refs[0], refs[2], joined_ref]
+    tags.append(3), lengths.append(11), refs.append(joined_ref)
     step(1)
     step(9, [1, 7, 0])
     step(1)
 
 
-def _ragged_skip_last_batch(apply_drafter_target):
-    """The language model and the batch caches of a skip-last Muse Glimmer
-    after one shared verify whose three rows keep different counts."""
+def test_snapshot_and_leave_keep_one_mask_for_a_ragged_skip_last_batch(
+    apply_drafter_target,
+):
+    """After a ragged commit the plain last layer of a skip-last Muse Glimmer
+    batch ends each row where the quantized layer does, so the mask of either
+    layer serves both. A snapshot of a live row and a request that leaves keep
+    that and move no row."""
     bg.apply()
     cache_rollback.apply()
     model = _tiny_glimmer(0, "skip_last")
@@ -4878,32 +4889,16 @@ def _ragged_skip_last_batch(apply_drafter_target):
     accepted = [3, 0, 2]
     with fused_batch._ragged_trim_rows(cache, accepted, 3):
         language_model.rollback_speculative_cache(cache, [], accepted, 4)
-    return language_model, cache
 
+    def layouts():
+        quantized, plain = cache[1], cache[2]
+        assert mx.array_equal(quantized.make_mask(1), plain.make_mask(1)).item()
+        return quantized.left_padding.tolist(), plain.left_padding.tolist()
 
-def test_glimmer_masks_each_cache_class_by_its_own_rows(apply_drafter_target):
-    """A snapshot of a live row realigns the plain last layer of a skip-last
-    batch and leaves the rows of the quantized layer where they end. The next
-    token still decodes like the same batch without the snapshot."""
-    language_model, cache = _ragged_skip_last_batch(apply_drafter_target)
-    twin = copy.deepcopy(cache)
-    cache[-1].extract(0)
-    assert cache[1].left_padding.tolist() == [8, 0, 10]
-    assert cache[-1].left_padding.tolist() == [8, 3, 11]
-    tokens = mx.array([[52], [53], [54]])
-    got = language_model(tokens, cache=cache).logits
-    want = language_model(tokens, cache=twin).logits
-    assert mx.allclose(got, want, atol=1e-5).item()
-
-
-def test_request_leaving_a_ragged_skip_last_batch_keeps_its_layers_aligned(
-    apply_drafter_target,
-):
-    """The plain last layer ends each row where the quantized layer does after
-    a ragged commit, and still does after a request leaves the batch, so later
-    commits move no row."""
-    language_model, cache = _ragged_skip_last_batch(apply_drafter_target)
-    assert fused_batch._mixed_rows_agree(cache)
+    assert layouts() == ([8, 0, 10], [8, 0, 10])
+    for layer in cache:
+        layer.extract(1)
+    assert layouts() == ([8, 0, 10], [8, 0, 10])
     batch = SimpleNamespace(
         model=language_model,
         uids=[0, 1, 2],
@@ -4925,8 +4920,7 @@ def test_request_leaving_a_ragged_skip_last_batch_keeps_its_layers_aligned(
         },
     )
     GenerationBatch.filter(batch, [1, 2])
-    assert fused_batch._mixed_rows_agree(cache)
-    assert cache[1].left_padding.tolist() == cache[2].left_padding.tolist()
+    assert layouts() == ([10, 0], [10, 0])
 
 
 def test_clip_block_drafts_keeps_aligned_proposal_prefix():

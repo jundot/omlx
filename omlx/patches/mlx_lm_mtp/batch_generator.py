@@ -299,13 +299,7 @@ def apply() -> bool:
             return result
 
         def patched_filter(self, keep, *args, **kwargs):
-            from .fused_batch import _align_mixed_rows, _ragged_mixed_with_plain_kv
-
             old_uids = list(getattr(self, "uids", []) or [])
-            # The filter realigns the plain layer alone. The quantized layers
-            # follow, or every later ragged commit realigns the whole batch.
-            if keep and _ragged_mixed_with_plain_kv(self.prompt_cache):
-                _align_mixed_rows(self.prompt_cache)
             result = original_filter(self, keep, *args, **kwargs)
             _prompt_priming.release_uids(self.model, set(old_uids) - set(self.uids))
             _release_drafter_uids(self.model, set(old_uids) - set(self.uids))

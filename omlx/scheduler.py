@@ -1203,8 +1203,9 @@ def _patched_merge_caches(caches):
 
 def _eval_cache_layer(layer: Any) -> None:
     """Materialize a merged or joined layer and flush the pool of its donors."""
+    live_arrays = getattr(layer, "live_arrays", None)
     try:
-        state = layer.state
+        state = live_arrays() if live_arrays else layer.state
     except (AttributeError, NotImplementedError):
         state = None
     if state is not None:
