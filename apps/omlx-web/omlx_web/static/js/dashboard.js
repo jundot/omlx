@@ -2349,6 +2349,7 @@
                         model?.deepseek_v41_engram_ssd_offload_forced === true,
                     hy4_engram_ssd_offload: s.hy4_engram_ssd_offload === true,
                     hy4_engram_ssd_offload_supported: model?.hy4_engram_ssd_offload_supported === true,
+                    skip_vision_encoder: s.skip_vision_encoder === true,
                     enableThinkingBudget: !!(s.thinking_budget_tokens),
                     thinking_budget_tokens: s.thinking_budget_tokens || null,
                     enableGpuPowerLimit: !!(s.gpu_power_limit_w),
@@ -3786,6 +3787,9 @@
                 if (this.showsA8Prefill(this.selectedModel)) {
                     payload.a8_prefill_enabled = !!ms.a8_prefill_enabled;
                     payload.a8_prefill_min_tokens = Number(ms.a8_prefill_min_tokens) || 128;
+                }
+                if (this.selectedModel?.skip_vision_encoder_supported) {
+                    payload.skip_vision_encoder = !!ms.skip_vision_encoder;
                 }
                 if (isDiffusion) {
                     Object.assign(payload, {
@@ -7725,17 +7729,6 @@
 
             // ---- Manager (Browse Models > Local) filter + sort ----
 
-            // Cross-reference the richer /api/models entry (has model_type,
-            // settings) for a manager row keyed by its model name.
-            // Loaded state of a manager row. Requests can load and unload models
-            // on their own, so the list refreshes while the Models tab is open.
-            managerModelStatus(name) {
-                const info = this.managerModelInfo(name);
-                if (!info) return '';
-                if (info.is_loading) return 'loading';
-                return info.loaded ? 'loaded' : 'unloaded';
-            },
-
             startManagerStatusRefresh() {
                 this.stopManagerStatusRefresh();
                 this._managerStatusTimer = setInterval(() => {
@@ -7793,6 +7786,10 @@
                         case 'size':
                             aVal = a.size || 0;
                             bVal = b.size || 0;
+                            break;
+                        case 'loaded':
+                            aVal = this.managerModelInfo(a.name)?.loaded ? 1 : 0;
+                            bVal = this.managerModelInfo(b.name)?.loaded ? 1 : 0;
                             break;
                         default:
                             return 0;

@@ -1175,11 +1175,7 @@ async def distributed_unavailable_handler(
 
 def _prefill_memory_error_detail(exc: PrefillMemoryExceededError) -> str:
     if isinstance(exc, PrefillMemoryAbortedError):
-        # This request was admitted and then killed mid-prefill, so "rejected
-        # this prompt" would be wrong. The message already names usage, the
-        # watermark and the binding ceiling with its own advice, so the
-        # generic ladder below is not appended.
-        return f"oMLX memory guard aborted this request mid-prefill: {str(exc)}"
+        return f"oMLX memory guard: {str(exc)}"
     return (
         "oMLX prefill memory guard rejected this prompt: "
         f"{str(exc)} "
@@ -1391,6 +1387,7 @@ class DebugRequestLoggingMiddleware:
 
 
 _DISCONNECT_SIGNAL_SCOPE_KEY = "omlx.client_disconnect_signal"
+_CLIENT_WRITE_STALL_S = 60.0
 _disconnect_callback_tasks: set[asyncio.Task] = set()
 
 
@@ -1452,7 +1449,11 @@ class _ClientDisconnectSignal:
 
 
 class ClientDisconnectTrackingMiddleware:
-    """Record ``http.disconnect`` before competing ASGI consumers receive it."""
+    """Record ``http.disconnect`` before competing ASGI consumers receive it.
+
+    A client that stops reading counts as disconnected once one response write
+    stays blocked for ``_CLIENT_WRITE_STALL_S``.
+    """
 
     def __init__(self, app):
         self.app = app
@@ -1464,14 +1465,32 @@ class ClientDisconnectTrackingMiddleware:
 
         signal = _ClientDisconnectSignal()
         scope[_DISCONNECT_SIGNAL_SCOPE_KEY] = signal
+        stalled = False
 
         async def tracked_receive():
+            if stalled:
+                return {"type": "http.disconnect"}
             message = await receive()
             if message.get("type") == "http.disconnect":
                 signal.disconnect()
             return message
 
-        await self.app(scope, tracked_receive, send)
+        async def tracked_send(message):
+            nonlocal stalled
+            if stalled:
+                return
+            try:
+                async with asyncio.timeout(_CLIENT_WRITE_STALL_S):
+                    await send(message)
+            except TimeoutError:
+                stalled = True
+                logger.warning(
+                    "Client stopped reading for %.0fs, treating it as disconnected",
+                    _CLIENT_WRITE_STALL_S,
+                )
+                signal.disconnect()
+
+        await self.app(scope, tracked_receive, tracked_send)
 
 
 # Keep this outside response middleware so every consumer of ASGI ``receive``
@@ -2544,7 +2563,7 @@ def _prepare_chat_prompt_for_request(
         prepared = engine.prepare_chat_prompt(
             messages, tools, chat_template_kwargs, is_partial
         )
-        return len(prepared[1]), prepared
+        return len(prepared[1]) + getattr(prepared, "image_tokens", 0), prepared
     return (
         engine.count_chat_tokens(
             messages,
@@ -6593,7 +6612,7 @@ def _render_chat_prompt_for_thinking_detection(
 ) -> tuple[str, list[int] | None]:
     prepared = kwargs.get("_prepared_prompt")
     if prepared is not None:
-        return prepared
+        return prepared[0], prepared[1]
     tokenizer = getattr(engine, "tokenizer", None)
     if tokenizer is None:
         return "", None

@@ -565,6 +565,7 @@ class ModelSettingsRequest(BaseModel):
     is_favorite: bool | None = None
     # Security: per-model opt-in for trust_remote_code (issue #926)
     trust_remote_code: bool | None = None
+    skip_vision_encoder: bool | None = None
     embedding_audio_enabled: bool | None = None
     embedding_audio_max_seconds: float | None = Field(default=None, gt=0)
 
@@ -2507,6 +2508,8 @@ def reasoning_levels(model_info: dict) -> list[str]:
     model_type = (model_info.get("config_model_type") or "").lower().replace("-", "_")
     if model_type == "qwen4_moe":
         return ["off", "low", "high", "xhigh"]
+    if model_type == "mistral_large5":
+        return ["low", "high", "max"]
     # K2 Horizon always thinks, so it has no "off" stop.
     forced = model_type == "k2_horizon"
     toggle = model_info.get("thinking_default") is not None or model_type.startswith(
@@ -2743,6 +2746,10 @@ async def list_models(is_admin: bool = Depends(require_admin)):
                     model_id,
                     exc_info=True,
                 )
+        text_only_size = model_info.get("text_only_size") or 0
+        vision_encoder_bytes = 0
+        if text_only_size and model_info.get("config_model_type") == "mistral_large5":
+            vision_encoder_bytes = model_info["estimated_size"] - text_only_size
 
         model_data = {
             "id": model_id,
@@ -2814,6 +2821,8 @@ async def list_models(is_admin: bool = Depends(require_admin)):
             "deepseek_v41_engram_resident_bytes": v41_resident_bytes,
             "deepseek_v41_engram_mmap_bytes": v41_mmap_bytes,
             "hy4_engram_ssd_offload_supported": hy4_engram_ssd_offload_supported,
+            "skip_vision_encoder_supported": vision_encoder_bytes > 0,
+            "vision_encoder_bytes": vision_encoder_bytes,
             "is_paroquant": is_paroquant,
             "paroquant_reason": paroquant_reason,
             "activation_fp16_supported": activation_fp16_supported,
@@ -3793,6 +3802,8 @@ async def update_model_settings(
         current_settings.is_favorite = request.is_favorite
     if "trust_remote_code" in sent:
         current_settings.trust_remote_code = bool(request.trust_remote_code)
+    if "skip_vision_encoder" in sent:
+        current_settings.skip_vision_encoder = bool(request.skip_vision_encoder)
     if "embedding_audio_enabled" in sent:
         current_settings.embedding_audio_enabled = bool(
             request.embedding_audio_enabled
@@ -3929,7 +3940,7 @@ async def update_model_settings(
             logger.warning(f"Auto-unload failed for {model_id}: {e}")
         if auto_unloaded and was_pinned:
             try:
-                await engine_pool._load_engine(model_id)
+                await engine_pool.get_engine(model_id)
                 auto_reloaded = True
                 logger.info(f"Auto-reloaded pinned model {model_id} with new settings.")
             except Exception as e:

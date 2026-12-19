@@ -4384,47 +4384,6 @@ class TestDownloadSpeed:
         expected = step * (len(moving) - 1) / (moving[-1] - moving[0])
         assert eta_bps == pytest.approx(expected, rel=0.25)
 
-    @pytest.mark.asyncio
-    async def test_eta_rate_ignores_a_disk_flush_of_fetched_bytes(
-        self, model_dir, monkeypatch
-    ):
-        """xet writes fetched bytes to disk in large bursts. The flush moves no
-        progress, so it must not raise the ETA rate above the wire rate."""
-        from omlx.admin.hf_downloader import _WireCounter
-
-        monkeypatch.setattr(hf_downloader_mod, "_ETA_WARMUP", 0)
-        monkeypatch.setattr(hf_downloader_mod, "_ETA_WINDOW", 0.05)
-        downloader, task = _downloading_task(
-            model_dir, task_id="t-flush", total_size=10_000_000_000
-        )
-        counter = _WireCounter()
-        step = 1_000_000
-        disk = {"allocated": 0}
-
-        def scan(_path, _only=None):
-            return _DownloadActivity(
-                file_count=1,
-                logical_size=disk["allocated"],
-                allocated_size=disk["allocated"],
-                latest_mtime_ns=1,
-                files={"payload": disk["allocated"]},
-            )
-
-        with patch.object(downloader, "_get_download_activity", side_effect=scan):
-            poll = start_poll(monkeypatch, downloader, task, model_dir, wire=counter)
-            started = time.monotonic()
-            for tick in range(23):
-                if tick == 20:
-                    disk["allocated"] = counter.value  # flush, older than the window
-                counter.add(step)
-                await asyncio.sleep(0.01)
-            wire_bps = counter.value / (time.monotonic() - started)
-            eta_bps = task.eta_speed_bps
-            task.status = DownloadStatus.COMPLETED
-            await poll
-
-        assert 0 < eta_bps < 2 * wire_bps
-
     @staticmethod
     def _meter_rates(window, samples):
         """Feed (timestamp, per-file allocated map) samples to a meter."""

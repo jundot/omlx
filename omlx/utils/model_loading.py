@@ -24,7 +24,9 @@ from ..patches.inkling2.loader import is_mlx_vlm_quantization, mlx_vlm_quantizat
 from ..patches.inkling2.loopcd import apply_loopcd
 from ..patches.inkling2.model import TextArgs
 from ..patches.kimi_k31 import apply_kimi_k31_patch
+from ..patches.minicpm5_moe import apply_minicpm5_moe_patch
 from ..patches.mlx_vlm_chat_template_sandbox import apply_chat_template_sandbox_patch
+from ..patches.mlx_vlm_masked_scatter import apply_mlx_vlm_masked_scatter_patch
 from ..patches.mlx_vlm_minimax_m3_compat import adopt_expert_global_scales
 from ..patches.qwen35_yarn import apply_qwen35_yarn_patch, set_context_window
 from ..patches.raon1_mini import normalize_raon1_mini_model_file
@@ -796,6 +798,8 @@ def maybe_apply_pre_load_patches(
     if for_vlm and apply_chat_template_sandbox_patch(model_type):
         logger.info("Sandboxed %s chat template rendering", model_type)
 
+    if for_vlm and model_type == "minicpm5_moe":
+        apply_minicpm5_moe_patch()
     if for_vlm and (
         model_type in {"qwen3_5", "qwen3_5_moe"} or is_qwen4_exp_model_type(model_type)
     ):
@@ -1329,6 +1333,9 @@ def maybe_apply_pre_load_patches(
                     model_name,
                 )
 
+    if for_vlm:
+        apply_mlx_vlm_masked_scatter_patch()
+
 
 def _has_dspark_heads(config: dict) -> bool:
     """True for checkpoints with an embedded DSpark drafter."""
@@ -1485,7 +1492,11 @@ def _checkpoint_has_mtp_weights(model_path: str | Path) -> bool:
     ``mtp/model_mtp.safetensors`` sidecar. If neither contains MTP weights,
     callers skip attaching the MTP module.
     """
-    prefixes = _MTP_WEIGHT_PREFIXES + _nextn_weight_prefixes(model_path)
+    prefixes = (
+        *_MTP_WEIGHT_PREFIXES,
+        "mtp_layers.",
+        *_nextn_weight_prefixes(model_path),
+    )
     if _checkpoint_weight_prefix(model_path, prefixes) is not None:
         return True
     return _checkpoint_weight_prefix(Path(model_path) / "mtp", prefixes) is not None
@@ -1599,6 +1610,7 @@ def _is_mtp_compatible(config: dict, model_type: str | None) -> bool:
         or model_type in ("bailing_hybrid", LING_VL_MODEL_TYPE)
         or model_type in ("hy_v4_vl", "hy_v4_flash")
         or model_type == "ernie5_5_moe"
+        or model_type == "mistral_large5"
     )
 
 
