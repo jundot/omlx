@@ -2420,6 +2420,87 @@ class TestHfCacheDiscovery:
 
         assert (f"{org}--{name}" in discover_models(tmp_path)) is discovered
 
+    @pytest.mark.parametrize(
+        "model_type,architecture,tokenizer_name",
+        [
+            ("gemma4", "Gemma4ForConditionalGeneration", "tokenizer.json"),
+            ("qwen3_5", "Qwen3_5ForConditionalGeneration", "tokenizer.json"),
+            ("qwen4_moe", "Qwen4MoeForConditionalGeneration", "tiktoken.model"),
+        ],
+    )
+    def test_native_vlm_hf_cache(
+        self, tmp_path, model_type, architecture, tokenizer_name
+    ):
+        _, snapshot = self._make_hf_cache_entry(tmp_path, "org", "Original")
+        weights = snapshot / "model.safetensors"
+        (snapshot / tokenizer_name).touch()
+        config = {
+            "model_type": model_type,
+            "architectures": [architecture],
+            "text_config": {"dtype": "bfloat16"},
+            "vision_config": {"hidden_size": 8},
+        }
+        if model_type == "gemma4":
+            config["text_config"]["tie_word_embeddings"] = True
+            key = "model.language_model.embed_tokens.weight"
+        else:
+            key = "model.visual.merger.linear_fc2.weight"
+        (snapshot / "config.json").write_text(json.dumps(config))
+        _write_safetensors(weights, {key: ("BF16", (8, 8))})
+        entry = discover_models(tmp_path)["org--Original"]
+        assert entry.source_type == "hf_cache"
+        assert entry.source_repo_id == "org/Original"
+        assert entry.engine_type == "vlm"
+        assert entry.model_path == str(snapshot)
+
+    @pytest.mark.parametrize(
+        "change,tokenizer,weight_dtype",
+        [
+            ({"architectures": ["OtherModel"]}, True, "BF16"),
+            ({"vision_config": "bad"}, True, "BF16"),
+            (
+                {"text_config": {"dtype": "float16", "tie_word_embeddings": True}},
+                True,
+                "BF16",
+            ),
+            (
+                {"text_config": {"dtype": "bfloat16", "tie_word_embeddings": False}},
+                True,
+                "BF16",
+            ),
+            ({"quantization_config": {"quant_method": "fp8"}}, True, "BF16"),
+            ({}, False, "BF16"),
+            ({}, True, "F16"),
+            ({}, True, None),
+        ],
+    )
+    def test_incompatible_native_gemma_export(
+        self, tmp_path, change, tokenizer, weight_dtype
+    ):
+        _, snap = self._make_hf_cache_entry(tmp_path, "org", "Export")
+        config = {
+            "model_type": "gemma4",
+            "architectures": ["Gemma4ForConditionalGeneration"],
+            "text_config": {"dtype": "bfloat16", "tie_word_embeddings": True},
+            "vision_config": {"hidden_size": 8},
+            **change,
+        }
+        (snap / "config.json").write_text(json.dumps(config))
+        if tokenizer:
+            (snap / "tokenizer.json").touch()
+        weights = {"text.weight": ("BF16", (8, 8))}
+        if weight_dtype:
+            weights["model.language_model.embed_tokens.weight"] = (weight_dtype, (8, 8))
+        _write_safetensors(snap / "model.safetensors", weights)
+        assert discover_models(tmp_path) == {}
+
+    def test_non_object_config_does_not_interrupt_hub_scan(self, tmp_path):
+        _, snap = self._make_hf_cache_entry(tmp_path, "acme", "Broken")
+        (snap / "config.json").write_text("[]")
+        (snap / "model.safetensors").touch()
+        self._make_hf_cache_model(tmp_path, "mlx-community", "Healthy")
+        assert list(discover_models(tmp_path)) == ["mlx-community--Healthy"]
+
     def test_hf_cache_mlx_metadata_is_discovered(self, tmp_path):
         """HF cache entries with safetensors format=mlx metadata are discovered."""
         np = pytest.importorskip("numpy")
