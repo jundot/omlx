@@ -8,6 +8,7 @@ import copy
 import gc
 import importlib.util
 import json
+import random
 import sys
 from types import SimpleNamespace
 
@@ -3582,6 +3583,7 @@ def generate(
     join_step=2,
     processors=None,
     samplers=None,
+    stream=None,
 ):
     bg.apply()
     cache_rollback.apply()
@@ -3591,6 +3593,7 @@ def generate(
         prefill_batch_size=len(prompts),
         max_tokens=max(limits),
         stop_tokens=stop_tokens,
+        stream=stream,
     )
     output, terminal = {}, {}
     try:
@@ -4629,72 +4632,122 @@ def test_plain_attention_target_drafts_like_plain_decode(
 
 def _tiny_glimmer(seed, kv):
     """Muse Glimmer behind the VLM adapter: a sliding layer with an 8-token
-    window and a global layer, whose cache is plain or 8-bit affine."""
+    window, then global layers. ``kv`` names their caches: ``plain``,
+    ``affine8`` (8-bit affine) or ``skip_last`` (an affine layer, then a
+    plain last layer, the layout ``turboquant_skip_last`` leaves)."""
     apply_mlx_vlm_muse_glimmer_compat_patch()
     from mlx_vlm.models.muse_glimmer import Model
 
+    affine = {"plain": [False], "affine8": [True], "skip_last": [True, False]}[kv]
+    config = _tiny_glimmer_config()
+    text = config.text_config
+    text.num_hidden_layers = 1 + len(affine)
+    text.layer_types = ["sliding_attention"] + ["full_attention"] * len(affine)
+    text.layer_rope_theta = [10000.0] + [0] * len(affine)
     mx.random.seed(seed)
-    vlm = Model(_tiny_glimmer_config())
+    vlm = Model(config)
     mx.eval(vlm.parameters())
     model = VLMModelAdapter(vlm)
-    if kv == "affine8":
+    if any(affine):
         apply_turboquant_attention_patch()
         make_cache = vlm.language_model.make_cache
         model.make_cache = lambda: [
-            Affine8KVCache(bits=8) if type(layer) is vlm_cache.KVCache else layer
-            for layer in make_cache()
+            Affine8KVCache(bits=8) if quantized else layer
+            for quantized, layer in zip([False, *affine], make_cache())
         ]
     return model
 
 
-@pytest.mark.parametrize("kv", ["plain", "affine8"])
+@pytest.mark.parametrize("kv", ["plain", "affine8", "skip_last"])
 def test_vlm_target_drafts_three_requests_like_each_alone(
     monkeypatch, apply_drafter_target, kv
 ):
-    """A Muse Glimmer target with a DFlash2 drafter verifies the blocks of
-    three requests in one forward and commits each row by its own accepted
-    count. Every request emits the tokens of its prompt decoded alone, across
-    a late join, an early finish and wrapped sliding windows."""
+    """A Muse Glimmer target verifies the draft blocks of three requests in
+    one forward and commits each row by its own accepted count. Every request
+    emits the tokens of its prompt decoded alone, across a late join, an
+    early finish, wrapped sliding windows and commit boundaries. A shared
+    verify drafts each row's own continuation with a quarter of the positions
+    wrong, so the rows accept different counts, and a row near its limit
+    drafts a shorter block, so the others verify without it."""
     monkeypatch.setattr(bg, "_batch_policy_for_next", lambda batch: None)
     prompts, limits = [[1, 2, 3, 4], list(range(10, 22)), [30, 31]], [40, 30, 12]
-    expected = {
-        uid: generate(_tiny_glimmer(285, kv), [prompt], [limit])[0][0]
-        for uid, (prompt, limit) in enumerate(zip(prompts, limits))
-    }
+    calls = []
+    # mlx-lm binds its generation stream to the device it was imported on,
+    # so a CPU run needs its own stream.
+    stream = mx.new_thread_local_stream(mx.cpu)
+    previous_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        expected = {
+            uid: generate(_tiny_glimmer(0, kv), [prompt], [limit], stream=stream)[0][0]
+            for uid, (prompt, limit) in enumerate(zip(prompts, limits))
+        }
+        rng = random.Random(0)
+        scripted = {
+            uid: [(token + (rng.random() < 0.25)) % 64 for token in tokens]
+            for uid, tokens in expected.items()
+        }
 
-    model = _tiny_glimmer(285, kv)
-    vlm, language_model = model._vlm_model, model._language_model
-    apply_drafter_target(language_model)
-    engine = VLMBatchedEngine.__new__(VLMBatchedEngine)
-    engine._vlm_model = vlm
-    assert engine.prepare_dflash_target() is vlm
-    _attach_tiny_dflash2(vlm, language_model, hidden=16, layer_ids=[0, 1], seed=1285)
-    assert language_model._omlx_mtp_multi_request is True
+        model = _tiny_glimmer(0, kv)
+        model._omlx_mtp_commit_align = 4
+        vlm, language_model = model._vlm_model, model._language_model
+        apply_drafter_target(language_model)
+        engine = VLMBatchedEngine.__new__(VLMBatchedEngine)
+        engine._vlm_model, engine._adapter = vlm, model
+        assert engine.prepare_dflash_target() is vlm
+        last = len(language_model.model.layers) - 1
+        _attach_tiny_dflash2(
+            vlm, language_model, hidden=16, layer_ids=[0, last], seed=1
+        )
+        assert language_model._omlx_mtp_multi_request is True
 
-    verified, commits = [], []
-    forward = type(language_model).__call__
-    rollback = type(language_model).rollback_speculative_cache
+        forward = type(language_model).__call__
+        rollback = type(language_model).rollback_speculative_cache
+        advance = fused_batch.advance
 
-    def counted_forward(self, inputs=None, cache=None, *args, **kwargs):
-        if kwargs.get("n_confirmed"):
-            verified.append(inputs.shape[0])
-        return forward(self, inputs, cache, *args, **kwargs)
+        def counted_forward(self, inputs=None, cache=None, *args, **kwargs):
+            if kwargs.get("n_confirmed"):
+                calls.append(("verify", inputs.shape[0]))
+            return forward(self, inputs, cache, *args, **kwargs)
 
-    def counted_rollback(self, caches, gdn_states, accepted, block_size):
-        commits.append(accepted)
-        return rollback(self, caches, gdn_states, accepted, block_size)
+        def counted_rollback(self, caches, gdn_states, accepted, block_size):
+            calls.append(("commit", accepted))
+            return rollback(self, caches, gdn_states, accepted, block_size)
 
-    monkeypatch.setattr(type(language_model), "__call__", counted_forward)
-    monkeypatch.setattr(
-        type(language_model), "rollback_speculative_cache", counted_rollback
-    )
-    output, _ = generate(model, prompts, limits, late_join=True, join_step=3)
+        def scripted_advance(batch, batch_state):
+            for index, uid in enumerate(batch.uids):
+                state = batch_state.states[uid]
+                if state.drafts is not None and not state.queue:
+                    start = batch._num_tokens[index]
+                    stop = start + state.drafts.shape[0]
+                    state.drafts = mx.array(scripted[uid][start:stop], dtype=mx.uint32)
+            return advance(batch, batch_state)
+
+        monkeypatch.setattr(type(language_model), "__call__", counted_forward)
+        monkeypatch.setattr(
+            type(language_model), "rollback_speculative_cache", counted_rollback
+        )
+        monkeypatch.setattr(fused_batch, "advance", scripted_advance)
+        output, _ = generate(
+            model, prompts, limits, late_join=True, join_step=3, stream=stream
+        )
+    finally:
+        mx.set_default_device(previous_device)
     assert output == expected
-    # Each shared verify is one forward, committed in place with a count per row.
-    shared = [accepted for accepted in commits if isinstance(accepted, list)]
-    assert [rows for rows in verified if rows > 1] == [len(row) for row in shared]
-    assert 3 in verified
-    assert any(len(set(accepted)) > 1 for accepted in shared)
+    # A commit with a count per row follows one forward over those rows.
+    shared = [
+        (calls[index - 1], accepted)
+        for index, (kind, accepted) in enumerate(calls)
+        if kind == "commit" and isinstance(accepted, list)
+    ]
+    assert all(before == ("verify", len(accepted)) for before, accepted in shared)
+    assert ("verify", 3) in calls
+    # Rows of one commit accept different counts above zero.
+    assert any(len(set(accepted) - {0}) > 1 for _, accepted in shared)
+    # A verify of part of the batch commits through the one-count rollback.
+    assert any(
+        isinstance(accepted, int) for kind, accepted in calls if kind == "commit"
+    )
 
 
 def test_clip_block_drafts_keeps_aligned_proposal_prefix():
