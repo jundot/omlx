@@ -12,6 +12,9 @@ from .openai_models import Message
 from .responses_utils import _flush_pending_tool_images
 from .thinking import extract_thinking
 
+# Set on a converted tool result that carries expanded tool definitions, so
+# the tool-result converters do not truncate it. The server pops it before
+# rendering.
 _TOOL_RESULT_HAS_DEFINITIONS = "_tool_result_has_definitions"
 
 # Model families whose chat templates consume message.reasoning_content directly.

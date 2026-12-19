@@ -8189,9 +8189,12 @@ async def _prepare_anthropic_prompt(
 
     choice = request.tool_choice
     tools_disabled = isinstance(choice, AnthropicToolChoice) and choice.type == "none"
-    # DistributedBatchedEngine and TransformersLLMEngine keep main's conversion.
+    # Exact types: every other engine, subclasses included, gets the full tool
+    # list and text-only results.
     local_render = type(engine) in (BatchedEngine, VLMBatchedEngine)
-    # Some models repeat the search unless the loaded tool appears in the header.
+    # A cache marker means the client asked for prompt caching, so definitions
+    # go inline in the result. Without one, loaded tools go in the header, because
+    # some models repeat the search when the definition is only in the result.
     if references and not request_has_cache_control(request):
         additions = additions.union(references)
         references = Counter()
@@ -8220,6 +8223,8 @@ async def _prepare_anthropic_prompt(
         mcp_openai_tools = _server_state.mcp_manager.get_all_tools_openai()
         combined = (mcp_openai_tools or []) + (user_internal or [])
         if combined:
+            # User tools come last, so they win a name clash. Reference
+            # expansion reads its definitions from this merged list.
             seen = {}
             for tool in combined:
                 name = tool.get("function", {}).get("name", "")

@@ -2409,7 +2409,7 @@ def test_repeated_references_consume_the_expansion_budget(
     )
 
 
-def test_shadowed_mcp_schema_is_not_enriched(
+def test_user_tool_schema_shadows_mcp_tool_in_expanded_reference(
     prepared_chat_engine, cached_search_body, monkeypatch
 ):
     engine = prepared_chat_engine
