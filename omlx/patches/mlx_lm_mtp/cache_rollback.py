@@ -205,6 +205,26 @@ def _wrap_rotating(cls, fields, grow_in_place=False) -> None:
     cls._omlx_mtp_undo_attached = True
 
 
+def _fix_wrapped_mask(cls) -> None:
+    if getattr(cls, "_omlx_wrapped_mask_fixed", False):
+        return
+    original = cls.make_mask
+
+    def make_mask(self, length, window_size=None, return_array=False):
+        # The stock mask (mlx-lm and mlx-vlm) reads _idx as the window length.
+        # In a wrapped window _idx is the ring cursor.
+        cursor = self._idx
+        if length > 1 and self.rotated:
+            self._idx = self.keys.shape[2]
+        try:
+            return original(self, length, window_size, return_array)
+        finally:
+            self._idx = cursor
+
+    cls.make_mask = make_mask
+    cls._omlx_wrapped_mask_fixed = True
+
+
 def _attach_rotating_undo() -> bool:
     try:
         from mlx_lm.models.cache import BatchRotatingKVCache, RotatingKVCache
@@ -219,6 +239,7 @@ def _attach_rotating_undo() -> bool:
         BatchRotatingKVCache,
         ("keys", "values", "offset", "_offset", "_idx", "rotated", "left_padding"),
     )
+    _fix_wrapped_mask(BatchRotatingKVCache)
     if vlm_cache is None:
         return True
     # mlx-vlm's own rotating caches (Gemma 4 sliding layers) share the
@@ -232,6 +253,7 @@ def _attach_rotating_undo() -> bool:
         vlm_cache.BatchRotatingKVCache,
         ("keys", "values", "offset", "_offset", "_idx", "rotated", "left_padding"),
     )
+    _fix_wrapped_mask(vlm_cache.BatchRotatingKVCache)
     return True
 
 
