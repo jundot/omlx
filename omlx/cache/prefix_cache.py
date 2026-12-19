@@ -1228,6 +1228,8 @@ class BlockAwarePrefixCache(CacheManager):
                     # A full snapshot can follow an indivisible image prefix.
                     snapshot_base_tokens = first_boundary
 
+        release_snapshot = getattr(boundary_snapshots, "release", None)
+
         # Supersede-on-extend tracking (rotating models only, see below).
         first_new_block_idx: int | None = None
         tip_block_saved = False
@@ -1417,6 +1419,8 @@ class BlockAwarePrefixCache(CacheManager):
                                 self._backfill_checked_hashes.clear()
                     block_table.block_ids.append(existing_block.block_id)
                     block_table.num_tokens += len(block_tokens)
+                    if has_boundary_snapshot and callable(release_snapshot):
+                        release_snapshot(global_end)
                     if is_tail_terminal:
                         # The tail can age out of the index while still cached.
                         self.paged_cache.register_tail_block(
@@ -1703,9 +1707,10 @@ class BlockAwarePrefixCache(CacheManager):
                                 block_table.num_tokens -= len(block_tokens)
                                 break
                         blocks_saved_to_ssd += 1
-                        release = getattr(boundary_snapshots, "release", None)
-                        if snapshot_cache_data is not None and callable(release):
-                            release(block_boundary_tc)
+                        if snapshot_cache_data is not None and callable(
+                            release_snapshot
+                        ):
+                            release_snapshot(block_boundary_tc)
                         if is_last_block:
                             tip_block_saved = True
                         if is_tail_terminal:

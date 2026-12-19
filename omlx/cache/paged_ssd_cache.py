@@ -5272,10 +5272,8 @@ class PagedSSDCacheManager(CacheManager):
         """
         effective_max = self._get_effective_max_size()
         if (
-            not self._auto_size
-            and effective_max < self._max_size
-            and self._tracked_ssd_size() + estimated_new_size > effective_max
-        ):
+            self._auto_size or effective_max < self._max_size
+        ) and self._tracked_ssd_size() + estimated_new_size > effective_max:
             # The disk sample behind this limit can be 30 s old: measure again
             # before it evicts anything.
             with self._lock:

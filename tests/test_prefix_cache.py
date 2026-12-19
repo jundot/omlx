@@ -5298,6 +5298,8 @@ def test_store_deletes_each_staged_snapshot_once_its_block_is_saved(tmp_path):
             assert staged._pending_cond.wait_for(
                 lambda: not staged._pending_writes, timeout=5
             )
+        files = [staged._file_path(request_id, boundary) for boundary in boundaries]
+        assert all(path.is_file() for path in files)
         provider = _BoundarySnapshotProvider(staged, request_id, boundaries, {})
         provider.keep_staged_files = keep
         table = cache.store_cache(
@@ -5310,11 +5312,13 @@ def test_store_deletes_each_staged_snapshot_once_its_block_is_saved(tmp_path):
             boundary_snapshots=provider,
         )
         assert len(table.block_ids) == NUM_BLOCKS
-        return [staged.has(request_id, boundary) for boundary in boundaries]
+        return [path.exists() for path in files]
 
     try:
         assert staged_after_store("released", 0, keep=False) == [False] * NUM_BLOCKS
         assert staged_after_store("kept", 100, keep=True) == [True] * NUM_BLOCKS
+        # The same prompt again: every block is already stored.
+        assert staged_after_store("repeated", 0, keep=False) == [False] * NUM_BLOCKS
         _, restored_tokens = _restore(cache, total, "after")
         assert restored_tokens == total
     finally:
