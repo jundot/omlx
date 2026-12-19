@@ -2838,18 +2838,20 @@ class TestRotatingCacheMtpUndo:
                 read(ref, row)[0] for ref, row in zip(refs, rows)
             ]
 
+    @pytest.mark.parametrize("window", [32, 256], ids=["wrapped", "unfilled"])
     @pytest.mark.parametrize(
         "cache_cls",
         [BatchRotatingKVCache, vlm_cache.BatchRotatingKVCache],
         ids=["mlx_lm", "mlx_vlm"],
     )
-    def test_batch_rows_keep_different_counts(self, cache_cls):
+    def test_batch_rows_keep_different_counts(self, cache_cls, window):
         """Rows of one verify block keep different prefixes. Each row then
         reads what a one-row cache that never saw its rejected tokens reads:
         in the next block, the next token, after extract and after
-        filter/extend. One row stays shorter than the wrapped window."""
+        filter/extend. A 32-token window wraps and one row stays shorter than
+        it; no row fills a 256-token window."""
         cache_rollback.apply()
-        window, lengths, tags = 32, [70, 45, 3], [0, 1, 2]
+        lengths, tags = [70, 45, 3], [0, 1, 2]
 
         def ids(tag, start, count, keep=None):
             values = (1000 * tag + mx.arange(start, start + count)).astype(mx.float32)
