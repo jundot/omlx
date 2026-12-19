@@ -217,10 +217,10 @@ def _wrap_rotating(cls, fields, grow_in_place=False, per_row=False) -> None:
         longest = max(keep)
         for f, v in snap.items():
             setattr(self, f, v)
+        orig_update(self, keys[..., :longest, :], values[..., :longest, :])
         # finalize() rolls a shorter row's rejected tail to the front, where
         # left_padding masks it or the next update trims it before any read.
-        self.prepare(lengths=keep, right_padding=[longest - k for k in keep])
-        orig_update(self, keys[..., :longest, :], values[..., :longest, :])
+        self._lengths = self.offset - mx.array([longest - k for k in keep])
         self.finalize()
         return max(counts)
 
