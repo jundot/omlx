@@ -21,6 +21,7 @@ from mlx_lm.generate_utils import BatchCounters
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models import qwen3, qwen3_5
 from mlx_lm.models.cache import (
+    BatchKVCache,
     BatchRotatingKVCache,
     KVCache,
     RotatingKVCache,
@@ -50,6 +51,7 @@ from omlx.patches.mlx_vlm_mtp import qwen35_verify_linear
 from omlx.patches.mlx_vlm_muse_glimmer_compat import (
     apply_mlx_vlm_muse_glimmer_compat_patch,
 )
+from omlx.patches.qwen35_deferred_realign import apply_qwen35_deferred_realign_patch
 from omlx.patches.turboquant_attention import apply_turboquant_attention_patch
 from omlx.patches.vlm_batch_kv_capacity import apply_batch_kv_capacity_patch
 from omlx.speculative import dflash as dd
@@ -2721,6 +2723,24 @@ class TestRestoreOrTrimAtomicity:
 # ---------------------------------------------------------------------------
 
 
+def _row_ids(tag, start, count, keep=None):
+    values = (1000 * tag + mx.arange(start, start + count)).astype(mx.float32)
+    if keep is not None:
+        # Rejected positions are negative, so a stale column shows.
+        values = mx.where(mx.arange(count) < keep, values, -values)
+    return mx.broadcast_to(values.reshape(1, 1, count, 1), (1, 1, count, 4))
+
+
+def _masked_reads(cache, keys):
+    """Append ``keys`` and list, per row and query, the keys its mask shows."""
+    mask = cache.make_mask(keys.shape[2])
+    fetched, _ = cache.update_and_fetch(keys, keys)
+    return [
+        [sorted(v for v, on in zip(row, query) if on) for query in queries]
+        for row, queries in zip(fetched[:, 0, :, 0].tolist(), mask[:, 0].tolist())
+    ]
+
+
 class TestRotatingCacheMtpUndo:
     """A rotated RotatingKVCache cannot trim, so MTP draft rejection needs
     the armed verify-block undo log: restore the pre-verify state and replay
@@ -2823,16 +2843,7 @@ class TestRotatingCacheMtpUndo:
             values = (100 * tag + mx.arange(start, start + count)).astype(mx.float32)
             return mx.broadcast_to(values.reshape(1, 1, count, 1), (1, 1, count, 4))
 
-        def read(cache, keys):
-            mask = cache.make_mask(keys.shape[2])
-            fetched, _ = cache.update_and_fetch(keys, keys)
-            return [
-                [sorted(v for v, on in zip(row, query) if on) for query in queries]
-                for row, queries in zip(
-                    fetched[:, 0, :, 0].tolist(), mask[:, 0].tolist()
-                )
-            ]
-
+        read = _masked_reads
         batch = cache_cls(6, [0, 6])
         rows = [ids(0, 0, 9), ids(1, 0, 3)]
         padded = mx.concatenate([mx.zeros((1, 1, 6, 4)), rows[1]], axis=2)
@@ -2862,23 +2873,7 @@ class TestRotatingCacheMtpUndo:
         cache_rollback.apply()
         lengths, tags = [70, 45, 3], [0, 1, 2]
 
-        def ids(tag, start, count, keep=None):
-            values = (1000 * tag + mx.arange(start, start + count)).astype(mx.float32)
-            if keep is not None:
-                # Rejected positions are negative, so a stale column shows.
-                values = mx.where(mx.arange(count) < keep, values, -values)
-            return mx.broadcast_to(values.reshape(1, 1, count, 1), (1, 1, count, 4))
-
-        def read(cache, keys):
-            mask = cache.make_mask(keys.shape[2])
-            fetched, _ = cache.update_and_fetch(keys, keys)
-            return [
-                [sorted(v for v, on in zip(row, query) if on) for query in queries]
-                for row, queries in zip(
-                    fetched[:, 0, :, 0].tolist(), mask[:, 0].tolist()
-                )
-            ]
-
+        ids, read = _row_ids, _masked_reads
         cache = cache_cls(window, [max(lengths) - n for n in lengths])
         prompt = [ids(tag, 0, n) for tag, n in zip(tags, lengths)]
         cache.update_and_fetch(
@@ -4788,6 +4783,117 @@ def test_vlm_target_with_a_layer_the_rollback_cannot_trim_stays_single_row(
     engine.prepare_dflash_target()
     _attach_tiny_dflash2(vlm, language_model, hidden=16, layer_ids=[0, 1], seed=1)
     assert language_model._omlx_mtp_multi_request is False
+
+
+@pytest.mark.parametrize(
+    "cache_cls", [BatchKVCache, vlm_cache.BatchKVCache], ids=["mlx_lm", "mlx_vlm"]
+)
+def test_drafter_target_keeps_plain_kv_rows_in_place(apply_drafter_target, cache_cls):
+    """A drafter target commits the rows of one verify block with different
+    counts on a plain batch KV cache without moving a row: the bank and the
+    left padding stay. Each row then reads what a one-row cache that never saw
+    its rejected tokens reads: in the next block, the next token, after
+    extract and after filter/extend."""
+    apply_qwen35_deferred_realign_patch()
+    model = _tiny_qwen3(seed=3)
+    apply_drafter_target(model)
+    ids, read = _row_ids, _masked_reads
+    lengths, tags = [70, 45, 3], [0, 1, 2]
+    cache = cache_cls([max(lengths) - n for n in lengths])
+    refs = [cache_cls([0]) for _ in tags]
+    prompt = [ids(tag, 0, n) for tag, n in zip(tags, lengths)]
+    padded = [
+        mx.concatenate([mx.zeros((1, 1, max(lengths) - n, 4)), row], axis=2)
+        for row, n in zip(prompt, lengths)
+    ]
+    cache.update_and_fetch(*[mx.concatenate(padded)] * 2)
+    for ref, row in zip(refs, prompt):
+        ref.update_and_fetch(row, row)
+
+    def step(count, drops=(0, 0, 0)):
+        rows = [
+            ids(tag, n, count, keep=count - drop)
+            for tag, n, drop in zip(tags, lengths, drops)
+        ]
+        assert read(cache, mx.concatenate(rows)) == [
+            read(copy.deepcopy(ref), row)[0] for ref, row in zip(refs, rows)
+        ]
+        bank, padding = cache._keys, cache.left_padding.tolist()
+        accepted = [count - 1 - drop for drop in drops]
+        model.rollback_speculative_cache([cache], [], accepted, count)
+        assert cache.left_padding.tolist() == padding
+        assert cache._keys is bank
+        for ref, row, drop in zip(refs, rows, drops):
+            ref.update_and_fetch(*[row[..., : count - drop, :]] * 2)
+        lengths[:] = [n + count - drop for n, drop in zip(lengths, drops)]
+        assert cache.offset.tolist() == lengths
+
+    step(1)
+    step(9, [0, 8, 3])
+    step(9, [5, 2, 8])
+    step(1)
+    step(9, [3, 3, 3])
+    step(9, [8, 0, 4])
+    for index, (tag, ref, n) in enumerate(zip(tags, refs, lengths)):
+        row, solo = cache.extract(index), ref.extract(0)
+        assert row.offset == solo.offset == n
+        got, _ = row.update_and_fetch(ids(tag, n, 1), ids(tag, n, 1))
+        want, _ = solo.update_and_fetch(ids(tag, n, 1), ids(tag, n, 1))
+        assert got[0, 0, :, 0].tolist() == want[0, 0, :, 0].tolist()
+
+    step(9, [2, 6, 0])
+    cache.filter(mx.array([0, 2]))
+    joined, joined_ref = cache_cls([0]), cache_cls([0])
+    joined.update_and_fetch(ids(3, 0, 11), ids(3, 0, 11))
+    joined_ref.update_and_fetch(ids(3, 0, 11), ids(3, 0, 11))
+    cache.extend(joined)
+    tags[:], lengths[:] = [0, 2, 3], [lengths[0], lengths[2], 11]
+    refs[:] = [refs[0], refs[2], joined_ref]
+    step(1)
+    step(9, [1, 7, 0])
+    step(1)
+
+
+def _ragged_skip_last_batch(apply_drafter_target):
+    """The language model and the batch caches of a skip-last Muse Glimmer
+    after one shared verify whose three rows keep different counts."""
+    bg.apply()
+    cache_rollback.apply()
+    model = _tiny_glimmer(0, "skip_last")
+    language_model = model._language_model
+    apply_drafter_target(language_model)
+    engine = VLMBatchedEngine.__new__(VLMBatchedEngine)
+    engine._vlm_model, engine._adapter = model._vlm_model, model
+    engine.prepare_dflash_target()
+    rows = []
+    for prompt in ([1, 2, 3, 4], list(range(10, 22)), [30, 31]):
+        rows.append(model.make_cache())
+        language_model(mx.array([prompt]), cache=rows[-1])
+    cache = bg._merge_row_caches(rows)
+    cache_rollback.set_undo_armed(True)
+    try:
+        language_model(mx.arange(40, 52).reshape(3, 4), cache=cache)
+    finally:
+        cache_rollback.set_undo_armed(False)
+    accepted = [3, 0, 2]
+    with fused_batch._ragged_trim_rows(cache, accepted, 3):
+        language_model.rollback_speculative_cache(cache, [], accepted, 4)
+    return language_model, cache
+
+
+def test_glimmer_masks_each_cache_class_by_its_own_rows(apply_drafter_target):
+    """A snapshot of a live row realigns the plain last layer of a skip-last
+    batch and leaves the rows of the quantized layer where they end. The next
+    token still decodes like the same batch without the snapshot."""
+    language_model, cache = _ragged_skip_last_batch(apply_drafter_target)
+    twin = copy.deepcopy(cache)
+    cache[-1].extract(0)
+    assert cache[1].left_padding.tolist() == [8, 0, 10]
+    assert cache[-1].left_padding.tolist() == [8, 3, 11]
+    tokens = mx.array([[52], [53], [54]])
+    got = language_model(tokens, cache=cache).logits
+    want = language_model(tokens, cache=twin).logits
+    assert mx.allclose(got, want, atol=1e-5).item()
 
 
 def test_clip_block_drafts_keeps_aligned_proposal_prefix():

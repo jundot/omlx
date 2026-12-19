@@ -134,18 +134,12 @@ def _patch_model(model_cls: Any) -> None:
         drops = [int(block_size) - 1 - int(count) for count in accepted]
         if not any(drops):
             return max(accepted)
-        shared = min(drops)
         for cache in caches:
             # The engine has already trimmed a cache that reads as speculating.
             if getattr(cache, "is_speculating", False):
                 continue
-            if hasattr(cache, "trim_rows"):
-                if cache.trim_rows(drops) != max(drops):
-                    raise RuntimeError(_CANNOT_TRIM)
-                continue
-            cache.trim(shared)
-            cache.prepare(right_padding=[drop - shared for drop in drops])
-            cache.finalize()
+            if cache.trim_rows(drops) != max(drops):
+                raise RuntimeError(_CANNOT_TRIM)
         return max(accepted)
 
     model_cls.__call__ = __call__

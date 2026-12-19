@@ -249,7 +249,6 @@ class TextModel(nn.Module):
         if cache is None:
             cache = [None] * len(self.layers)
 
-        full_mask = create_attention_mask(hidden_states, cache[self.full_attention_idx])
         sliding_mask = None
         if self.sliding_attention_idx is not None:
             sliding_mask = create_attention_mask(
@@ -258,8 +257,17 @@ class TextModel(nn.Module):
                 window_size=self.sliding_window,
             )
 
+        # oMLX: a plain and a quantized batch cache can hold the same row at
+        # different columns, so each cache class gets its own mask.
+        full_masks = {}
         for layer, layer_cache in zip(self.layers, cache):
-            mask = sliding_mask if layer.is_sliding else full_mask
+            if layer.is_sliding:
+                mask = sliding_mask
+            else:
+                kind = type(layer_cache)
+                if kind not in full_masks:
+                    full_masks[kind] = create_attention_mask(hidden_states, layer_cache)
+                mask = full_masks[kind]
             hidden_states = layer(hidden_states, mask=mask, cache=layer_cache)
         return self.norm(hidden_states)
 

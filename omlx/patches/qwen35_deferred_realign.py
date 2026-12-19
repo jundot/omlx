@@ -6,7 +6,9 @@ lagging row over the whole logical width so all rows end at ``_idx`` again.
 Here a rollback on a marked cache records a per-row *tail* instead: row ``r``
 keeps its keys in ``[left_padding[r], _idx - tail[r])`` and writes its next
 block at ``_idx - tail[r]``. The padded-row attention (which marks the caches
-it serves) and Inkling 2's flash decode read tails.
+it serves) and Inkling 2's flash decode read tails. A drafter target drops
+per row with ``trim_rows``, and ``make_mask`` hides each row's tail from its
+attention.
 
 The bank is realigned (the stock roll, all tails at once) when a tail exceeds
 ``_MAX_TAIL`` or before anything else touches the cache: ``filter``,
@@ -25,6 +27,7 @@ from mlx_vlm.models.cache import BatchKVCache
 from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 from mlx_vlm.speculative import cache_state
 
+from ..turboquant_kv import row_end_mask
 from .kv_roll import _roll_logical_prefix
 from .vlm_batch_kv_capacity import _early_growth, apply_batch_kv_capacity_patch
 
@@ -65,6 +68,19 @@ def realign(cache) -> None:
         cache._values, shifts, width, axis=2, max_shift=max(t)
     )
     cache.left_padding = cache.left_padding + mx.array(t, dtype=dtype)
+
+
+def trim_rows(cache, counts) -> int:
+    """Drop row ``r``'s newest ``counts[r]`` tokens and leave the bank in place."""
+    grown = [
+        tail + count
+        for tail, count in zip(cache.__dict__.get(TAIL) or [0] * len(counts), counts)
+    ]
+    common = min(grown)
+    cache._idx -= common
+    cache.offset = cache.offset - mx.array(counts, dtype=cache.offset.dtype)
+    cache.__dict__[TAIL] = [tail - common for tail in grown]
+    return max(counts)
 
 
 def append_with_tails(cache, keys, values, t) -> tuple:
@@ -150,6 +166,7 @@ def _wrap_class(cls) -> None:
     keys_prop, values_prop = cls.keys, cls.values
     orig_prepare, orig_finalize = cls.prepare, cls.finalize
     orig_update = cls.update_and_fetch
+    orig_make_mask = cls.make_mask
 
     def _guarded_prop(prop):
         def getter(self):
@@ -207,9 +224,25 @@ def _wrap_class(cls) -> None:
             return orig_update(self, keys, values)
         return append_with_tails(self, keys, values, t)
 
+    def make_mask(self, length, return_array=False, **kwargs):
+        t = tails(self)
+        # The padded-row attention reads the tails of the caches it marks itself
+        # and checks for the stock mask.
+        if t is None or self.__dict__.get(MARK):
+            return orig_make_mask(self, length, return_array=return_array, **kwargs)
+        return row_end_mask(
+            [self._idx - tail for tail in t],
+            self.left_padding,
+            self._idx,
+            length,
+            kwargs.get("window_size"),
+        )
+
     cls.prepare = prepare
     cls.finalize = finalize
     cls.update_and_fetch = update_and_fetch
+    cls.make_mask = make_mask
+    cls.trim_rows = trim_rows
 
     for name in ("filter", "extend", "extract"):
         orig = getattr(cls, name)
