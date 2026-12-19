@@ -442,3 +442,28 @@ def test_quantized_verify_rows_equal_serial_decode_steps(shared_prefill, bits, c
             assert _bit_equal(got, want)
         cache.trim(2)
         reference.trim(2)
+
+
+def test_verify_attention_returns_none_for_quantized_kv_tuples():
+    from omlx.patches.mlx_vlm_mtp.qwen35_verify_attention import verify_attention
+
+    class _VerifyEligibleCache:
+        _omlx_mtp_verify_attention_cache = True
+
+    k_raw = mx.random.normal((1, 2, 32, 256)).astype(mx.bfloat16)
+    v_raw = mx.random.normal((1, 2, 32, 256)).astype(mx.bfloat16)
+    q_keys = mx.quantize(k_raw, group_size=64, bits=4)
+    q_values = mx.quantize(v_raw, group_size=64, bits=4)
+    queries = mx.random.normal((1, 16, 4, 256)).astype(mx.bfloat16)
+
+    assert (
+        verify_attention(
+            queries,
+            q_keys,
+            q_values,
+            cache=_VerifyEligibleCache(),
+            scale=256**-0.5,
+            mask="causal",
+        )
+        is None
+    )

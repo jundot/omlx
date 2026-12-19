@@ -186,6 +186,8 @@ def verify_attention(queries, keys, values, *, cache, scale, mask):
             or getattr(type(cache), "_omlx_mtp_verify_attention_cache", False)
         )
         or queries.ndim != 4
+        or not isinstance(keys, mx.array)
+        or not isinstance(values, mx.array)
         or keys.ndim != 4
         or values.ndim != 4
         or queries.shape[2] <= 1
