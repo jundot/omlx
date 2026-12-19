@@ -99,6 +99,12 @@ from .qwen35_moe_router import (
     softmax_topk_row,
     softmax_topk_rows,
 )
+from .qwen35_moe_verify_dedup import (
+    DEDUP_MIN_ROWS,
+    build_dedup_kernels,
+    is_dedup_enabled,
+    run_dedup_down,
+)
 from .qwen35_verify_qmm import _is_armed as is_verify_armed
 from .qwen35_verify_qmm import is_row_exact_armed
 from .row_exact_qmv import quantized_linear as row_exact_linear
@@ -903,6 +909,7 @@ class _Plan(NamedTuple):
     topk_kernel: object = None  # gate+up with the router top-k folded in
     topk_blocks: int = 0  # its blocks per row
     topk_width: int = 0  # its gate+up output per row
+    dedup: tuple | None = None  # 8-token packet CSR + Split-TG down dedup kernels
 
 
 def _mxfp8_activation_dtype(block) -> mx.Dtype | None:
@@ -1104,6 +1111,9 @@ def _build_plan(block) -> _Plan | None:
         topk_kernel=_gate_up_topk_kernel(gu_fmt, sgu_fmt, g_fmt),
         topk_blocks=1 + width // rows + top_k * inter // rows,
         topk_width=top_k * inter + width + 1,
+        dedup=build_dedup_kernels(
+            d_fmt, sd_fmt, gate_up["weight"].shape[0], hidden, inter, width
+        ),
     )
 
 
@@ -1190,8 +1200,20 @@ def routed_decode_logits(plan: _Plan, x, logits, shared=None, gate=None):
     return _down(plan, h, indices, scores, x.shape, shared, gate)
 
 
+def _dedup_eligible(plan: _Plan, rows: int) -> bool:
+    return (
+        plan.dedup is not None
+        and rows >= DEDUP_MIN_ROWS
+        and rows * plan.top_k <= 65535
+        and not live_rows.active(rows)
+        and is_dedup_enabled()
+    )
+
+
 def _window_down(plan: _Plan, h, indices, scores):
     rows = indices.shape[0]
+    if _dedup_eligible(plan, rows):
+        return run_dedup_down(plan, h, indices, scores)
     rps = _down_rows(rows)
     return plan.window_down_kernel(
         inputs=[h, *plan.down_operands, *plan.shared_down_operands, indices, scores],

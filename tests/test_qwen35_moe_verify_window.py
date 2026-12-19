@@ -529,3 +529,70 @@ def test_live_window_rows_equal_one_token_decode(live, engaged):
         new = _verify(block, x, window=True)
     assert engaged == [True]
     assert _same_bits(new[:, :live], _serial(block, x[:, :live]))
+
+
+@pytest.mark.parametrize(
+    "rows,bits,hidden,inter,top_k,pattern",
+    [
+        (24, 4, 2048, 512, 8, "hot_heavy"),
+        (32, 4, 2048, 512, 8, "hot_heavy"),
+        (64, 4, 2048, 512, 8, "hot_heavy"),
+        (24, 4, 2048, 512, 8, "all_same"),
+        (24, 4, 2048, 512, 8, "distinct"),
+        (24, 5, 2560, 640, 10, "hot_heavy"),
+        (32, 4, 2048, 512, 8, "logits_topk"),
+    ],
+)
+def test_verify_dedup_down_bit_exact(
+    monkeypatch, rows, bits, hidden, inter, top_k, pattern
+):
+    """Wide verify down deduplication (M >= 24) is 0-ULP bit-exact to the
+    per-row window down kernel across Q4/Q5, hot/same/distinct routes, and
+    both explicit-index and folded-topk paths."""
+    block = _block(
+        seed=71,
+        bits=bits,
+        experts=BLOCK_EXPERTS,
+        hidden=hidden,
+        inter=inter,
+        top_k=top_k,
+    )
+    plan = routed._build_plan(block)
+    assert plan is not None and plan.dedup is not None
+
+    mx.random.seed(900 + rows + bits)
+    x = (mx.random.normal((rows, hidden)) * 0.5).astype(mx.bfloat16)
+
+    if pattern == "logits_topk":
+        logits = (mx.random.normal((rows, BLOCK_EXPERTS)) * 1.5).astype(mx.bfloat16)
+        mx.eval(x, logits)
+        monkeypatch.setenv("OMLX_QWEN35_MOE_VERIFY_DEDUP", "0")
+        y_base = routed.routed_window_logits(plan, x, logits)
+        monkeypatch.setenv("OMLX_QWEN35_MOE_VERIFY_DEDUP", "1")
+        y_dedup = routed.routed_window_logits(plan, x, logits)
+    else:
+        inds = []
+        for t in range(rows):
+            if pattern == "all_same":
+                row = list(range(top_k))
+            elif pattern == "distinct":
+                row = [(t * top_k + k) % BLOCK_EXPERTS for k in range(top_k)]
+            else:
+                row = [0, 1, 2, 3]
+                for k in range(top_k - 4):
+                    e = 4 + ((t * 5 + k * 7) % 36)
+                    while e in row:
+                        e = (e + 1) % BLOCK_EXPERTS
+                    row.append(e)
+            inds.append(row)
+        indices = mx.array(inds, dtype=mx.uint32)
+        scores = mx.softmax(mx.random.normal((rows, top_k)), axis=-1).astype(mx.bfloat16)
+        mx.eval(x, indices, scores)
+        monkeypatch.setenv("OMLX_QWEN35_MOE_VERIFY_DEDUP", "0")
+        y_base = routed.routed_window(plan, x, indices, scores)
+        monkeypatch.setenv("OMLX_QWEN35_MOE_VERIFY_DEDUP", "1")
+        y_dedup = routed.routed_window(plan, x, indices, scores)
+
+    mx.eval(y_base, y_dedup)
+    assert y_base.shape == y_dedup.shape
+    assert y_base.view(mx.uint16).tolist() == y_dedup.view(mx.uint16).tolist()
