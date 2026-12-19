@@ -363,7 +363,7 @@ private struct UpdateConfirmationSheet: View {
     }
 }
 
-private enum ReleaseNotesBlock: Identifiable {
+enum ReleaseNotesBlock: Identifiable, Equatable {
     case markdown(String)
     case imageGroup([ReleaseNotesImage])
 
@@ -377,34 +377,34 @@ private enum ReleaseNotesBlock: Identifiable {
     }
 }
 
-private struct ReleaseNotesImage: Identifiable, Equatable {
+struct ReleaseNotesImage: Identifiable, Equatable {
     let url: URL
     let alt: String
 
     var id: String { "\(url.absoluteString):\(alt)" }
 }
 
-private enum ReleaseNotesHTML {
-    private static let imageParagraphPattern = #"(?is)<p\b[^>]*>\s*((?:<img\b[^>]*>\s*)+)</p>"#
+enum ReleaseNotesHTML {
+    // GitHub release bodies place img tags on their own line, not inside <p>.
+    private static let imageBlockPattern = #"(?ism)<p\b[^>]*>\s*((?:<img\b[^>]*>\s*)+)</p>|^[ \t]*((?:<img\b[^>]*>[ \t]*)+(?:\r?\n[ \t]*(?:<img\b[^>]*>[ \t]*)+)*)(?=\r?\n|\z)"#
     private static let imagePattern = #"(?is)<img\b([^>]*)>"#
     private static let attributePattern = #"([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(['"])(.*?)\2"#
 
     static func blocks(from raw: String) -> [ReleaseNotesBlock] {
-        guard let paragraphRegex = try? NSRegularExpression(pattern: imageParagraphPattern) else {
+        guard let blockRegex = try? NSRegularExpression(pattern: imageBlockPattern) else {
             return markdownBlocks(raw)
         }
 
         var blocks: [ReleaseNotesBlock] = []
         var cursor = raw.startIndex
         let fullRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
-        let matches = paragraphRegex.matches(in: raw, range: fullRange)
+        let matches = blockRegex.matches(in: raw, range: fullRange)
 
         for match in matches {
             guard let matchRange = Range(match.range, in: raw) else { continue }
             appendMarkdown(String(raw[cursor..<matchRange.lowerBound]), to: &blocks)
 
-            if match.numberOfRanges > 1,
-               let bodyRange = Range(match.range(at: 1), in: raw) {
+            if let bodyRange = Range(match.range(at: 1), in: raw) ?? Range(match.range(at: 2), in: raw) {
                 let images = extractImages(from: String(raw[bodyRange]))
                 if images.isEmpty {
                     appendMarkdown(String(raw[matchRange]), to: &blocks)
