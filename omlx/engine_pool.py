@@ -43,7 +43,6 @@ from .engine.splash import (
     SplashEngine,
     SplashOptions,
     SplashTarget,
-    _read_config,
     find_splash_binary,
     resolve_splash_target,
     splash_draft_to_download,
@@ -65,6 +64,7 @@ from .engine.sushi import (
     SushiOptions,
     find_sushi_binary,
     is_sushi_pack,
+    read_sushi_config,
     parse_size_bytes,
     physical_memory_bytes,
     resolve_sushi_target,
@@ -93,6 +93,7 @@ from .model_discovery import (
     detect_model_type,
     format_size,
     is_realtime_stt_model,
+    sushi_mistral5_params,
 )
 from .custom_kernels.quant_matmul import fast as quant_fast
 from .model_settings import (
@@ -2134,7 +2135,10 @@ class EnginePool:
         source = entry.source_path
         if (
             model_path.exists()
-            and (model_path / "config.json").exists()
+            and (
+                (model_path / "config.json").exists()
+                or sushi_mistral5_params(model_path) is not None
+            )
             and (source is None or Path(source).exists())
         ):
             return
@@ -2555,7 +2559,7 @@ class EnginePool:
     @staticmethod
     def _is_sushi_pack(entry: EngineEntry) -> bool:
         try:
-            config = _read_config(Path(entry.model_path)) or {}
+            config = read_sushi_config(entry.model_path) or {}
         except Exception:  # noqa: BLE001
             logger.debug("sushi pack check failed", exc_info=True)
             return False
@@ -2615,7 +2619,7 @@ class EnginePool:
 
     @staticmethod
     def _sushi_model_type(entry: EngineEntry) -> str:
-        return str((_read_config(Path(entry.model_path)) or {}).get("model_type") or "")
+        return str((read_sushi_config(entry.model_path) or {}).get("model_type") or "")
 
     def _sushi_ssd_budget_gb(
         self, entry: EngineEntry, options: SushiOptions

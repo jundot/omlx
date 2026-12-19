@@ -33,6 +33,11 @@ from typing import Any
 import httpx
 
 from ..exceptions import InvalidRequestError
+from ..model_discovery import (
+    SUSHI_MISTRAL5_MODEL_TYPE,
+    SUSHI_MISTRAL5_PACK_KEY,
+    sushi_mistral5_params,
+)
 from .base import GenerationOutput
 from .splash import (
     REQUEST_TIMEOUT_SECONDS,
@@ -61,12 +66,14 @@ SUSHI_INSTALL_HINT = (
 )
 
 # Architectures Sushi serves (its README / docs/*-arch.md), by config model_type.
-SUSHI_MODEL_TYPES = frozenset({"qwen4_exp", "glm5_next", "mimo_v2", "deepseek_v41"})
+SUSHI_MODEL_TYPES = frozenset(
+    {"qwen4_exp", "glm5_next", "mimo_v2", "deepseek_v41", SUSHI_MISTRAL5_MODEL_TYPE}
+)
 # Routed-expert formats Sushi packs store and no in-process engine reads.
 SUSHI_EXPERT_FORMATS = frozenset({"exl3", "stq"})
 # The oldest Sushi that serves a pack: by architecture, then by expert format
 # (README "Model support list").
-_MIN_VERSION_BY_TYPE = {"deepseek_v41": (1, 5, 0)}
+_MIN_VERSION_BY_TYPE = {"deepseek_v41": (1, 5, 0), SUSHI_MISTRAL5_MODEL_TYPE: (1, 11, 0)}
 _MIN_VERSION_BY_FORMAT = {"stq": (1, 3, 0)}
 # The launch flags tuned for Qwen packs (--kv-quant, --mtp-head-kv-quant,
 # context, prefill chunk...). Other architectures refuse some of them
@@ -186,6 +193,22 @@ def find_sushi_binary(configured: str | None) -> tuple[SushiBinary | None, str]:
 # -- model compatibility ---------------------------------------------------------
 
 
+def read_sushi_config(model_path: str | Path) -> dict | None:
+    """A pack's config.json, or a Mistral 5 pack's params.json shaped like one."""
+    path = Path(model_path)
+    config = _read_config(path)
+    if config is not None:
+        return config
+    params = sushi_mistral5_params(path)
+    if params is None:
+        return None
+    return {
+        "model_type": SUSHI_MISTRAL5_MODEL_TYPE,
+        "max_position_embeddings": params.get("max_position_embeddings"),
+        SUSHI_MISTRAL5_PACK_KEY: params[SUSHI_MISTRAL5_PACK_KEY],
+    }
+
+
 def sushi_expert_format(config: dict) -> str | None:
     """The Sushi expert format a config declares (``exl3``, ``stq``), else None."""
     for block in (config, config.get("text_config") or {}):
@@ -198,7 +221,9 @@ def sushi_expert_format(config: dict) -> str | None:
 
 
 def is_sushi_pack(config: dict) -> bool:
-    """Whether a config describes a Sushi pack (EXL3 or STQ routed experts)."""
+    """Whether a config describes a Sushi pack (EXL3, STQ or Mistral 5)."""
+    if isinstance(config.get(SUSHI_MISTRAL5_PACK_KEY), dict):
+        return True
     return sushi_expert_format(config) is not None
 
 
@@ -252,9 +277,9 @@ def resolve_sushi_target(
 ) -> tuple[SushiTarget | None, str]:
     """Check whether Sushi can serve ``model_path``; else say why not."""
     path = Path(model_path)
-    config = _read_config(path)
+    config = read_sushi_config(path)
     if config is None:
-        return None, "failed to read config.json"
+        return None, "failed to read config.json or a Sushi params.json"
     model_type = sushi_model_type(config)
     if model_type is None:
         return None, (
@@ -463,7 +488,7 @@ def sushi_memory_estimate(
     if model_type not in _QWEN_TUNED_TYPES:
         return resident + _OTHER_ARCH_RESERVE_BYTES + prefix_cache_mem_bytes
     if not ctx_size:
-        text = (_read_config(path) or {}).get("text_config") or {}
+        text = (read_sushi_config(path) or {}).get("text_config") or {}
         ctx_size = int(text.get("max_position_embeddings") or 262_144)
     per_token = _KV_BYTES_PER_TOKEN_KV8
     if kv_quant == "4":
@@ -642,7 +667,7 @@ class SushiEngine(SplashEngine):
         self._served_id: str = str(self._path)
         self._efforts: list[str] = []
         self._context_length: int | None = None
-        config = _read_config(self._path) or {}
+        config = read_sushi_config(self._path) or {}
         self._vision = bool(config.get("vision_config")) and not config.get(
             "language_model_only", False
         )
@@ -679,7 +704,7 @@ class SushiEngine(SplashEngine):
     # -- lifecycle -----------------------------------------------------------------
 
     def _load_tokenizer(self) -> None:
-        config = _read_config(self._path) or {}
+        config = read_sushi_config(self._path) or {}
         self._model_type = config.get("model_type")
         self._tokenizer = _cached_tokenizer(self._path)
 
@@ -694,7 +719,7 @@ class SushiEngine(SplashEngine):
             binary, reason = inspect_sushi_binary(path, auto_detected=True)
             if binary is None:
                 raise RuntimeError(f"Sushi was downloaded but does not run: {reason}")
-        minimum = sushi_min_version(_read_config(self._path) or {})
+        minimum = sushi_min_version(read_sushi_config(self._path) or {})
         have = _version_tuple(binary.version)
         if minimum and have is not None and have < minimum:
             raise RuntimeError(

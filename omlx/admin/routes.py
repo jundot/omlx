@@ -55,9 +55,6 @@ from ..engine.splash import (
     inspect_splash_binary,
 )
 from ..engine.splash import (
-    _read_config as _read_splash_config,
-)
-from ..engine.splash import (
     scan_ssd_cache as scan_splash_ssd_cache,
 )
 from ..engine.transformers_engine import (
@@ -74,6 +71,7 @@ from ..engine.sushi import (
     find_sushi_binary,
     inspect_sushi_binary,
     is_sushi_pack,
+    read_sushi_config,
 )
 from ..exceptions import (
     InsufficientMemoryError,
@@ -89,6 +87,7 @@ from ..model_discovery import (
     JINA_OMNI_MODEL_TYPES,
     REASONING_EFFORT_LEVELS,
     SKIP_VISION_ENCODER_MODEL_TYPES,
+    SUSHI_MISTRAL5_MODEL_TYPE,
     _is_hf_cache_mlx_compatible,
     _resolve_hf_cache_entry,
     is_dflash_draft_config,
@@ -1195,7 +1194,7 @@ def _sushi_pack_engine(model_info: dict) -> str | None:
         return None
     # The cached, mtime-keyed read the engine pool uses: this runs for every
     # Sushi-type model each time the model list is fetched.
-    config = _read_splash_config(Path(model_path)) or {}
+    config = read_sushi_config(model_path) or {}
     return "sushi" if is_sushi_pack(config) else None
 
 
@@ -1206,6 +1205,9 @@ def _external_engines_for_model(engine_pool, model_info: dict, settings) -> list
     model keeps upstream's Splash and Transformers options.
     """
     engine_type = model_info.get("engine_type")
+    if model_info.get("config_model_type") == SUSHI_MISTRAL5_MODEL_TYPE:
+        # Mistral's own layout (params.json, no config.json): Sushi only.
+        return [_sushi_engine_option(engine_pool, model_info)]
     if engine_type not in TRANSFORMERS_ENGINE_TYPES or model_info.get("is_helper"):
         return []
     global_settings = _get_global_settings()
@@ -1248,17 +1250,19 @@ def _external_engines_for_model(engine_pool, model_info: dict, settings) -> list
         }
     ]
     if model_info.get("config_model_type") in SUSHI_MODEL_TYPES:
-        target, reason = engine_pool.sushi_target(model_info["id"])
-        options.append(
-            {
-                "id": "sushi",
-                "label": EXTERNAL_ENGINES["sushi"],
-                "compatible": target is not None,
-                "reason": reason,
-                "draft_repo": None,
-            }
-        )
+        options.append(_sushi_engine_option(engine_pool, model_info))
     return options + engines
+
+
+def _sushi_engine_option(engine_pool, model_info: dict) -> dict:
+    target, reason = engine_pool.sushi_target(model_info["id"])
+    return {
+        "id": "sushi",
+        "label": EXTERNAL_ENGINES["sushi"],
+        "compatible": target is not None,
+        "reason": reason,
+        "draft_repo": None,
+    }
 
 
 def _entry_is_diffusion_model(entry) -> bool:

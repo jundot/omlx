@@ -651,3 +651,72 @@ def test_parent_pid_follows_sushi_version(
     cmd = engine._serve_command(1)
     # Sushi 1.10 refuses --parent-pid by name.
     assert ("--parent-pid" in cmd) is sends_parent_pid
+
+
+@pytest.fixture
+def mistral5_pack(tmp_path):
+    model = tmp_path / "models" / "beamster" / "NemoChonk-Nano-95B-A7B-Preview-Sushi"
+    model.mkdir(parents=True)
+    (model / "params.json").write_text(
+        json.dumps(
+            {
+                "dim": 3072,
+                "max_position_embeddings": 1048576,
+                "sushi_mistral5_pack": {
+                    "format": "mistral5_lossless_v1",
+                    "pack_version": 1,
+                    "expert_format": "mxfp4",
+                },
+            }
+        )
+    )
+    (model / "tekken.json").write_text("{}")
+    (model / "consolidated-00001.safetensors").write_bytes(b"\0" * 64)
+    return model
+
+
+def _sushi_reporting(monkeypatch, version):
+    real = sushi_mod.find_sushi_binary
+
+    def find(configured):
+        binary, reason = real(configured)
+        return sushi_mod.SushiBinary(binary.path, version, False), reason
+
+    monkeypatch.setattr(sushi_mod, "find_sushi_binary", find)
+
+
+def test_mistral5_pack_is_discovered_and_routed_to_sushi(
+    mistral5_pack, fake_sushi, monkeypatch
+):
+    from omlx.model_discovery import discover_models
+
+    _sushi_reporting(monkeypatch, "1.11.1")
+
+    models = discover_models(mistral5_pack.parent.parent)
+    model = models["NemoChonk-Nano-95B-A7B-Preview-Sushi"]
+    assert model.config_model_type == "mistral5"
+    assert model.engine_type == "batched"
+    assert model.estimated_size == 64
+    assert model.model_context_length == 1048576
+
+    config = sushi_mod.read_sushi_config(mistral5_pack)
+    assert sushi_mod.is_sushi_pack(config)
+    assert sushi_mod.sushi_min_version(config) == (1, 11, 0)
+    target, reason = sushi_mod.resolve_sushi_target(mistral5_pack, str(fake_sushi))
+    assert reason == "" and target.model_type == "mistral5"
+
+
+def test_mistral5_pack_needs_sushi_1_11(mistral5_pack, fake_sushi, monkeypatch):
+    _sushi_reporting(monkeypatch, "1.10.0")
+    target, reason = sushi_mod.resolve_sushi_target(mistral5_pack, str(fake_sushi))
+    assert target is None and "Sushi 1.11.0 or later" in reason
+
+
+def test_params_json_without_sushi_block_is_not_a_model(tmp_path):
+    from omlx.model_discovery import discover_models
+
+    model = tmp_path / "models" / "Raw-Mistral"
+    model.mkdir(parents=True)
+    (model / "params.json").write_text(json.dumps({"dim": 1}))
+    assert discover_models(tmp_path / "models") == {}
+    assert sushi_mod.read_sushi_config(model) is None
