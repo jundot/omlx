@@ -2,6 +2,7 @@
 """Exact MXFP4 expert packing and ordered decode/prefill regression tests."""
 
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -13,8 +14,14 @@ except ModuleNotFoundError as exc:
     mx = None
 
 if mx is not None:
+    from omlx.custom_kernels.nax import is_nax_available
+    from omlx.patches import m5_gather_qmm_nax as nax
+    from omlx.patches.mistral_large5 import compact
+    from omlx.patches.mistral_large5.compact import _use_qmv
     from omlx.patches.mistral_large5.compact_decode import decode
+    from omlx.patches.mistral_large5.compact_down import project_down
     from omlx.patches.mistral_large5.compact_pack import pack_experts
+    from omlx.patches.mistral_large5.compact_up import project_up
     from omlx.patches.mistral_large5.kernels import clamped_relu2_fast
 
 
@@ -214,21 +221,22 @@ class TestCompactExperts(unittest.TestCase):
                 )
 
     def test_ready_before_first_prefill(self):
-        from unittest.mock import patch
-
-        from omlx.custom_kernels.nax import is_nax_available
-        from omlx.patches.mistral_large5 import compact
-
         if not is_nax_available():
             self.skipTest("NAX unavailable")
         self.assertTrue(hasattr(compact, "prepare_prefill"), "no startup check")
-        with patch.object(compact, "_can_prefill", return_value=False), patch.object(
-            compact, "project_up", side_effect=AssertionError("unsupported hardware")
+        with (
+            patch.object(compact, "_can_prefill", return_value=False),
+            patch.object(
+                compact,
+                "project_up",
+                side_effect=AssertionError("unsupported hardware"),
+            ),
         ):
-            self.assertEqual(compact.prepare_prefill(), 0)
+            self.assertEqual(compact.prepare_prefill(), frozenset())
         with patch.object(compact, "_can_prefill", return_value=True):
             with patch.object(compact, "project_up", wraps=compact.project_up) as up:
-                self.assertEqual(compact.prepare_prefill(), 4)
+                checked = compact.prepare_prefill()
+                self.assertEqual(len(checked), 4)
             for args, _ in up.call_args_list:
                 # Short offsets would compile a different Metal address space.
                 self.assertGreaterEqual(args[5].size, 8)
@@ -236,21 +244,100 @@ class TestCompactExperts(unittest.TestCase):
                 compact.nax._plan(args[2].size, args[5].size - 1, 1536, 7168)
                 for args, _ in up.call_args_list
             }
+            self.assertEqual(checked, plans)
             self.assertEqual(
                 plans,
-                {compact.nax._plan(i * 10, 512, 1536, 7168) for i in (205, 2048, 4096, 8192)},
+                {
+                    compact.nax._plan(i * 10, 512, 1536, 7168)
+                    for i in (205, 2048, 4096, 8192)
+                },
             )
-            with patch.object(compact, "project_down", return_value=mx.zeros((1,))):
-                with self.assertRaisesRegex(RuntimeError, "prefill canary"):
-                    compact.prepare_prefill()
+            with (
+                patch.object(compact, "project_down", return_value=mx.zeros((1,))),
+                self.assertRaisesRegex(RuntimeError, "prefill canary"),
+            ):
+                compact.prepare_prefill()
+
+    def test_duplicate_plan_does_not_authorize_packing(self):
+        if not is_nax_available():
+            self.skipTest("NAX unavailable")
+        plan = nax._plan(2050, 512, _D, _W)
+        with (
+            patch.object(compact, "_can_prefill", return_value=True),
+            patch.object(nax, "_plan", return_value=plan),
+        ):
+            self.assertFalse(compact.prepare_compaction())
+
+    def test_only_checked_matching_plans_can_prefill(self):
+        # Simulate a change in either or both projections after model load.
+        # Only exercise dispatch; the real kernels are checked separately.
+        plan = nax._plan(2050, 512, _D, _W)
+        other = plan._replace(pad=plan.pad + 1)
+        empty = mx.zeros((1,))
+        ranks = mx.zeros((512, 1), dtype=mx.int32)
+        switch = compact.CompactSwitch(
+            compact.nn.Module(), empty, empty, ranks, 8, frozenset({plan})
+        )
+        switch.eval()
+        x = mx.zeros((1, 205, _D), dtype=mx.bfloat16)
+        idx = mx.zeros((1, 205, 10), dtype=mx.uint32)
+        with (
+            patch.object(compact, "_can_prefill", return_value=True),
+            patch.object(compact.CompactSwitch, "_prefill", return_value=mx.array(1)),
+            patch.object(
+                compact.CompactSwitch,
+                "_expanded",
+                return_value=lambda *args: mx.array(2),
+            ),
+        ):
+            self.assertEqual(switch(x, idx).item(), 1)
+            for pair in ((plan, other), (other, plan), (other, other)):
+                with (
+                    self.subTest(plans=pair),
+                    patch.object(nax, "_plan", side_effect=pair),
+                ):
+                    self.assertEqual(switch(x, idx).item(), 2)
+
+    def test_pack_and_decode_canary(self):
+        if not is_nax_available():
+            self.skipTest("NAX unavailable")
+        with patch.object(compact, "_can_prefill", return_value=True):
+            self.assertEqual(len(compact.prepare_compaction()), 4)
+            with (
+                patch.object(
+                    compact, "decode", return_value=mx.zeros((1, 1, 10, 1536))
+                ),
+                self.assertRaisesRegex(RuntimeError, "decode canary"),
+            ):
+                compact.prepare_compaction()
+
+    def test_reconstruction_canary(self):
+        if not is_nax_available():
+            self.skipTest("NAX unavailable")
+        up, down = compact._expand_kernels()
+
+        def corrupt(**kw):
+            return [mx.zeros(kw["output_shapes"][0], dtype=kw["output_dtypes"][0])]
+
+        def bad_scales(**kw):
+            if kw["output_dtypes"][0] == mx.uint8:
+                return [mx.full(kw["output_shapes"][0], 127, dtype=mx.uint8)]
+            return up(**kw)
+
+        with patch.object(compact, "_can_prefill", return_value=True):
+            for part, kernels in (
+                ("up", (corrupt, down)),
+                ("scales", (bad_scales, down)),
+                ("down", (up, corrupt)),
+            ):
+                with (
+                    self.subTest(part=part),
+                    patch.object(compact, "_expand_kernels", return_value=kernels),
+                    self.assertRaisesRegex(RuntimeError, "reconstruction canary"),
+                ):
+                    compact.prepare_compaction()
 
     def test_sorted_prefill(self):
-        from omlx.custom_kernels.nax import is_nax_available
-        from omlx.patches import m5_gather_qmm_nax as nax
-        from omlx.patches.mistral_large5.compact import _use_qmv
-        from omlx.patches.mistral_large5.compact_down import project_down
-        from omlx.patches.mistral_large5.compact_up import project_up
-
         self.assertTrue(_use_qmv(2040, 512))
         self.assertFalse(_use_qmv(2050, 512))
         if not is_nax_available():
@@ -268,7 +355,9 @@ class TestCompactExperts(unittest.TestCase):
         rng = np.random.default_rng(8183)
         for rows in (33, 320, 640, 817):
             with self.subTest(rows=rows):
-                xt = mx.array(rng.standard_normal((rows // 3, 1, _D)), dtype=mx.bfloat16)
+                xt = mx.array(
+                    rng.standard_normal((rows // 3, 1, _D)), dtype=mx.bfloat16
+                )
                 row_map = mx.arange(rows, dtype=mx.uint32) % (rows // 3)
                 ids = mx.array(np.sort(rng.integers(0, 8, rows, dtype=np.uint32)))
                 ref = nax.sorted_gather_qmm(
@@ -276,7 +365,9 @@ class TestCompactExperts(unittest.TestCase):
                 )
                 self.assertIsNotNone(ref)
                 h = project_up(xt, row_map, ids, a, b, offsets, ranks, cap)
-                masked = mx.where(mx.array(live)[ids][:, None, :], ref, mx.zeros_like(ref))
+                masked = mx.where(
+                    mx.array(live)[ids][:, None, :], ref, mx.zeros_like(ref)
+                )
                 np.testing.assert_array_equal(
                     np.asarray(h.view(mx.uint16)), np.asarray(masked.view(mx.uint16))
                 )
@@ -284,7 +375,10 @@ class TestCompactExperts(unittest.TestCase):
                     clamped_relu2_fast(ref, 16.0), *weights[2:], None, ids, **opts
                 )
                 self.assertIsNotNone(expected)
-                out = project_down(clamped_relu2_fast(h, 16.0), ids, c, d, offsets, segments)
+                out = project_down(
+                    clamped_relu2_fast(h, 16.0), ids, c, d, offsets, segments
+                )
                 np.testing.assert_array_equal(
-                    np.asarray(out.view(mx.uint16)), np.asarray(expected.view(mx.uint16))
+                    np.asarray(out.view(mx.uint16)),
+                    np.asarray(expected.view(mx.uint16)),
                 )

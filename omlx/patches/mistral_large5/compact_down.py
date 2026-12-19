@@ -138,7 +138,14 @@ def _kernel():
     return mx.fast.metal_kernel(
         name="ml5_compact_nax_down",
         input_names=[
-            "x", "w", "scales", "offsets", "segments", "tiles", "tile_count", "params"
+            "x",
+            "w",
+            "scales",
+            "offsets",
+            "segments",
+            "tiles",
+            "tile_count",
+            "params",
         ],
         output_names=["y"],
         header=mlx_src + _header(),

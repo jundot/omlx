@@ -7,7 +7,6 @@ import mlx.core as mx
 
 from .. import m5_gather_qmm_nax as nax
 
-
 # Use the mapped kernel with a single expert view based at this tile's expert.
 # N stays the aligned activation stride, not the expert's packed row count.
 _INIT = """

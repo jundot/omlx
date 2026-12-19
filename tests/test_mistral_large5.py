@@ -329,12 +329,14 @@ def test_decode_switch_mlp_matches_stock_expert_order(
 
 
 @needs_nax
-def test_compact_switch_preserves_score_precision(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_compact_switch_preserves_score_precision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     empty = mx.zeros((1,))
     inner = SwitchClampedReLU2MLP(32, 32, 10, clamp_scale=16.0)
     nn.quantize(inner, group_size=32, bits=4, mode="mxfp4")
     ranks = mx.zeros((512, 1), dtype=mx.int32)
-    switch = mistral5_compact.CompactSwitch(inner, empty, empty, ranks, 8)
+    switch = mistral5_compact.CompactSwitch(inner, empty, empty, ranks, 8, frozenset())
     switch.eval()
 
     def one_contribution(x, indices, bank, cap):
@@ -398,6 +400,65 @@ def test_load_reads_per_path_quantization(
 
     ids = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
     assert mx.array_equal(loaded(ids).logits, model(ids).logits).item()
+
+
+def test_compaction_requires_two_mxfp4_projections() -> None:
+    cfg = _tiny_config()
+    text = cfg.text_config
+    text.moe_latent_size = 1536
+    text.moe_intermediate_size = 7168
+    text.n_routed_experts = 512
+    text.num_experts_per_tok = 10
+    prefix = "language_model.model.layers.2.mlp.switch_mlp."
+    spec = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+    cfg.quantization = {"group_size": 64, "bits": 2, "mode": "affine"}
+    for name in ("w1", "w2"):
+        cfg.quantization[prefix + name] = spec
+        assert mistral5_loading._compact_candidates(cfg) == {}
+        del cfg.quantization[prefix + name]
+    cfg.quantization.update({prefix + "w1": spec, prefix + "w2": spec})
+    assert mistral5_loading._compact_candidates(cfg) == {prefix: 2}
+
+
+@needs_nax
+@pytest.mark.parametrize("mode", ["partial", "failed", "ok"])
+def test_compact_load_policy(tmp_path, monkeypatch, mode):
+    cfg = _tiny_config()
+    source = Model(cfg)
+    items = list(tree_flatten(source.parameters()))
+    for i in range(2):
+        mx.save_safetensors(str(tmp_path / f"{i}.safetensors"), dict(items[i::2]))
+    (tmp_path / "config.json").write_text(json.dumps(cfg.to_dict()))
+    events = []
+    read = mistral5_loading._load_shard
+
+    def read_shard(*args):
+        events.append("read")
+        return read(*args)
+
+    def check(rows, plan):
+        events.append("check")
+        if mode == "failed":
+            raise RuntimeError("forced canary failure")
+        return mode != "partial" or events.count("check") != 3
+
+    def pack(weights, pending):
+        events.append("pack")
+        return {}
+
+    monkeypatch.setattr(mistral5_loading, "_load_shard", read_shard)
+    monkeypatch.setattr(mistral5_loading, "load_processor", lambda *a, **k: None)
+    monkeypatch.setattr(
+        mistral5_loading, "_compact_candidates", lambda cfg: {"bank.": 2}
+    )
+    monkeypatch.setattr(mistral5_compact, "_can_prefill", check)
+    monkeypatch.setattr(mistral5_loading, "pack_available", pack)
+    loaded, _ = mistral5_loading.load(tmp_path)
+    expected = ["check"] * (1 if mode == "failed" else 4)
+    expected += ["read", "pack"] * 2 if mode == "ok" else ["read"] * 2
+    assert events == expected
+    ids = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+    assert mx.array_equal(loaded(ids).logits, source(ids).logits).item()
 
 
 def test_load_skips_the_vision_encoder_and_unrequested_mtp(

@@ -12,7 +12,7 @@ import mlx.nn as nn
 from ...custom_kernels.nax import is_nax_available
 from ..deepseek_v41.loading import _load_shard
 from ..mlx_lm_mtp import get_mtp_depth, is_mtp_active, is_mtp_depth_fixed
-from .compact import CompactSwitch, pack_available, prepare_prefill
+from .compact import CompactSwitch, pack_available, prepare_compaction
 from .config import ModelConfig
 from .model import Model
 from .processing import load_processor
@@ -97,8 +97,22 @@ def load(
         skipped += ("language_model.mtp.",)
     weights: dict[str, mx.array] = {}
     has_mtp_weights = False
-    eager_gpu = not lazy and mx.default_device() == mx.gpu and is_nax_available()
-    pending = _compact_candidates(config) if eager_gpu else {}
+    pending = (
+        _compact_candidates(config)
+        if not lazy and mx.default_device() == mx.gpu
+        else {}
+    )
+    checked_plans = frozenset()
+    if pending:
+        try:
+            if is_nax_available():
+                checked_plans = prepare_compaction()
+        except (RuntimeError, ValueError, ImportError, OSError) as exc:
+            logger.warning(
+                "Compact MXFP4 check failed; using original weights: %s", exc
+            )
+        if not checked_plans:
+            pending = {}
     packed = {}
     for shard in shards:
         values = mx.load(str(shard)) if lazy else _load_shard(shard, skipped)
@@ -128,7 +142,7 @@ def load(
     model.load_weights(list(weights.items()), strict=True)
     for index, tensors in packed.items():
         mlp = model.language_model.model.layers[index].mlp
-        mlp.switch_mlp = CompactSwitch(mlp.switch_mlp, *tensors[4:])
+        mlp.switch_mlp = CompactSwitch(mlp.switch_mlp, *tensors[4:], checked_plans)
     if packed:
         # Keep the full one-layer charge for unsupported fallback inputs.
         language = model.language_model
@@ -140,8 +154,6 @@ def load(
         logger.info("Compacted exact-zero MXFP4 experts in %d layers", len(packed))
     if not lazy:
         mx.eval(model.parameters())
-    if packed:
-        logger.info("Checked %d packed prefill schedules", prepare_prefill())
     model.eval()
     model.language_model.configure_mtp(
         mtp_requested and has_mtp_weights,

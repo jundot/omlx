@@ -143,9 +143,10 @@ def pack_experts(
     s2: mx.array,
     *,
     min_saving: float = 0.05,
-) -> tuple[
-    mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, int
-] | None:
+) -> (
+    tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, int]
+    | None
+):
     """Pack a contiguous MXFP4 bank, or return None to retain the original layout.
 
     Offsets count padded W1 rows. Ranks are local to each expert. Each 16-column
