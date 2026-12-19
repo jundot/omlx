@@ -79,7 +79,7 @@ Send `X-oMLX-Cache: off` on the same endpoints to skip both reading and writing 
 | `POST /admin/api/hf/download` | Start a download, `{"repo_id": "mlx-community/..."}`; `"files": [...]` fetches only those repo paths. One download runs per repo |
 | `GET /admin/api/hf/tasks` | Download progress |
 | `POST /admin/api/hf/cancel/{task_id}`, `POST .../retry/{task_id}`, `DELETE .../task/{task_id}` | Cancel, retry, or remove a task |
-| `GET /admin/api/hf/models`, `DELETE /admin/api/hf/models/{model_name}` | List or delete downloaded models; a GGUF lists and deletes per file |
+| `GET /admin/api/hf/models`, `DELETE /admin/api/hf/models/{model_name}` | List or delete downloaded models. GGUF models are managed per file. A registered GGUF takes precedence over a same-name folder. DELETE returns 409 if the model is loading, a loaded alias uses its files, unloading is refused, or the target changes while stopping the engine or download. |
 | `/admin/api/ms/...` | The same for ModelScope |
 | `/admin/api/upload/...` | Upload oQ models to Hugging Face |
 

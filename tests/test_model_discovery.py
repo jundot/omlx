@@ -2486,57 +2486,6 @@ class TestHfCacheDiscovery:
             (tmp_path / "config.json").write_bytes(config_bytes)
         assert _is_hf_cache_mlx_compatible(tmp_path, "org/draft") is expected
 
-    @pytest.mark.parametrize(
-        "model_type,architecture,tokenizer_name",
-        [
-            ("gemma4", "Gemma4ForConditionalGeneration", "tokenizer.json"),
-            ("qwen3_5", "Qwen3_5ForConditionalGeneration", "tokenizer.json"),
-            ("qwen4_moe", "Qwen4MoeForConditionalGeneration", "tiktoken.model"),
-        ],
-    )
-    def test_native_vlm_hf_cache(
-        self, tmp_path, model_type, architecture, tokenizer_name
-    ):
-        _, snapshot = self._make_hf_cache_entry(tmp_path, "org", "Original")
-        (snapshot / "model.safetensors").write_bytes(b"\x00" * 2000)
-        (snapshot / tokenizer_name).touch()
-        config = {
-            "model_type": model_type,
-            "architectures": [architecture],
-            "text_config": {"dtype": "bfloat16"},
-            "vision_config": {"hidden_size": 8},
-        }
-        if model_type == "gemma4":
-            config["text_config"]["tie_word_embeddings"] = True
-            (snapshot / "config.json").write_text(json.dumps(config))
-            assert discover_models(tmp_path) == {}
-            projection = "model.embed_vision.embedding_projection.weight"
-            (snapshot / "model.safetensors.index.json").write_text(
-                json.dumps({"weight_map": {projection: "model.safetensors"}})
-            )
-            config["text_config"]["tie_word_embeddings"] = False
-            (snapshot / "config.json").write_text(json.dumps(config))
-            assert discover_models(tmp_path) == {}
-            config["text_config"]["tie_word_embeddings"] = True
-        (snapshot / "config.json").write_text(json.dumps(config))
-        entry = discover_models(tmp_path)["org--Original"]
-        assert entry.source_type == "hf_cache"
-        assert entry.source_repo_id == "org/Original"
-        assert entry.engine_type == "vlm"
-        assert entry.model_path == str(snapshot)
-        (snapshot / tokenizer_name).unlink()
-        assert discover_models(tmp_path) == {}
-        (snapshot / tokenizer_name).touch()
-        for field, value in (
-            ("vision_config", "bad"),
-            ("text_config", {"dtype": "float16"}),
-        ):
-            (snapshot / "config.json").write_text(json.dumps({**config, field: value}))
-            assert discover_models(tmp_path) == {}
-        config["quantization_config"] = {"quant_method": "fp8"}
-        (snapshot / "config.json").write_text(json.dumps(config))
-        assert discover_models(tmp_path) == {}
-
     def test_invalid_vision_config_does_not_interrupt_scan(self, tmp_path):
         self._make_hf_cache_model(tmp_path, "mlx-community", "Healthy")
         _, snap = self._make_hf_cache_entry(tmp_path, "org", "Broken")

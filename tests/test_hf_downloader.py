@@ -1849,49 +1849,34 @@ class TestHFDownloaderRoutes:
         )
         return patcher, settings_manager
 
-    def _make_qwen4_repo(self, hub):
-        repo = self._make_hf_cache_repo(hub, "Qwen", "Original")
-        snapshot = repo / "snapshots" / "abc123"
-        (snapshot / "config.json").write_text(
-            json.dumps(
-                {
-                    "model_type": "qwen4_moe",
-                    "architectures": ["Qwen4MoeForConditionalGeneration"],
-                    "text_config": {"dtype": "bfloat16"},
-                    "vision_config": {"hidden_size": 8},
-                }
-            )
-        )
-        (snapshot / "tiktoken.model").touch()
-        return repo
-
     @pytest.mark.asyncio
-    async def test_qwen4_original_and_mlx_alias_listing_and_delete_guard(
-        self, tmp_path
-    ):
+    async def test_hub_alias_listing_and_delete_guard(self, tmp_path):
         hub = tmp_path
-        repo = self._make_qwen4_repo(hub)
-        alias = hub / "models--Qwen--Original-mlx"
+        repo = self._make_hf_cache_repo(hub, "mlx-community", "Original")
+        alias = hub / "models--mlx-community--Original-mlx"
         alias.symlink_to(repo, target_is_directory=True)
         patcher, _ = self._patch_route_state([hub])
         with patcher:
             pool = admin_routes._get_engine_pool()
             result = await admin_routes.list_hf_models(is_admin=True)
             names = [m["name"] for m in result["models"]]
-            assert set(names) == {"Qwen--Original", "Qwen--Original-mlx"}
-            pool.get_model_ids.return_value = ["Qwen--Original-mlx"]
+            assert set(names) == {
+                "mlx-community--Original",
+                "mlx-community--Original-mlx",
+            }
+            pool.get_model_ids.return_value = ["mlx-community--Original-mlx"]
             pool.get_entry.return_value.is_loading = False
-            pool.get_loaded_model_ids.return_value = ["Qwen--Original-mlx"]
+            pool.get_loaded_model_ids.return_value = ["mlx-community--Original-mlx"]
             pool.get_entry.return_value.model_path = str(alias / "snapshots" / "abc123")
             with pytest.raises(HTTPException) as exc:
                 await admin_routes.delete_hf_model(
-                    model_name="Qwen--Original", is_admin=True
+                    model_name="mlx-community--Original", is_admin=True
                 )
             assert exc.value.status_code == 409
             assert repo.exists()
             pool.get_loaded_model_ids.return_value = []
             result = await admin_routes.delete_hf_model(
-                model_name="Qwen--Original", is_admin=True
+                model_name="mlx-community--Original", is_admin=True
             )
             assert result["success"] is True
             assert not repo.exists()
@@ -1899,27 +1884,30 @@ class TestHFDownloaderRoutes:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("alias", [False, True])
     async def test_delete_refuses_loading_snapshot(self, tmp_path, alias):
-        repo = self._make_qwen4_repo(tmp_path)
-        name = "Qwen--Original"
+        repo = self._make_hf_cache_repo(tmp_path, "mlx-community", "Original")
+        name = "mlx-community--Original"
         if alias:
-            (tmp_path / "models--Qwen--Original-mlx").symlink_to(repo)
+            (tmp_path / "models--mlx-community--Original-mlx").symlink_to(repo)
         pool = EnginePool()
         pool.discover_models([str(tmp_path)])
         pool.get_entry(name + ("-mlx" if alias else "")).is_loading = True
         patcher, manager = self._patch_route_state([tmp_path])
-        with patcher, patch.object(admin_routes, "_get_engine_pool", return_value=pool):
-            with pytest.raises(HTTPException) as exc:
-                await admin_routes.delete_hf_model(name, is_admin=True)
+        with (
+            patcher,
+            patch.object(admin_routes, "_get_engine_pool", return_value=pool),
+            pytest.raises(HTTPException) as exc,
+        ):
+            await admin_routes.delete_hf_model(name, is_admin=True)
         assert exc.value.status_code == 409
         assert (repo / "snapshots" / "abc123" / "config.json").is_file()
         manager.delete_settings.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_delete_rechecks_load_started_during_cancellation(self, tmp_path):
-        repo = self._make_qwen4_repo(tmp_path)
+        repo = self._make_hf_cache_repo(tmp_path, "mlx-community", "Original")
         pool = EnginePool()
         pool.discover_models([str(tmp_path)])
-        entry = pool.get_entry("Qwen--Original")
+        entry = pool.get_entry("mlx-community--Original")
 
         async def start_loading(path, files):
             entry.is_loading = True
@@ -1933,9 +1921,9 @@ class TestHFDownloaderRoutes:
                 "_hf_downloader",
                 SimpleNamespace(cancel_download_for_dir=start_loading),
             ),
+            pytest.raises(HTTPException) as exc,
         ):
-            with pytest.raises(HTTPException) as exc:
-                await admin_routes.delete_hf_model("Qwen--Original", is_admin=True)
+            await admin_routes.delete_hf_model("mlx-community--Original", is_admin=True)
         assert exc.value.status_code == 409
         assert repo.is_dir()
         manager.delete_settings.assert_not_called()
@@ -1972,8 +1960,17 @@ class TestHFDownloaderRoutes:
         manager.delete_settings.assert_not_called()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("gguf", [False, True])
-    async def test_delete_stops_on_unload_error(self, tmp_path, gguf, write_gguf):
+    @pytest.mark.parametrize(
+        "gguf,error,status",
+        [
+            (False, RuntimeError, 409),
+            (True, RuntimeError, 409),
+            (False, ValueError, 500),
+        ],
+    )
+    async def test_delete_stops_on_unload_error(
+        self, tmp_path, gguf, error, status, write_gguf
+    ):
         root = tmp_path / "models"
         if gguf:
             source = write_gguf(
@@ -1996,13 +1993,11 @@ class TestHFDownloaderRoutes:
         with (
             patcher,
             patch.object(admin_routes, "_get_engine_pool", return_value=pool),
-            patch.object(
-                pool, "_unload_engine", side_effect=RuntimeError("still running")
-            ),
+            patch.object(pool, "_unload_engine", side_effect=error("still running")),
+            pytest.raises(HTTPException) as exc,
         ):
-            with pytest.raises(HTTPException) as exc:
-                await admin_routes.delete_hf_model("foo", is_admin=True)
-        assert exc.value.status_code == 409
+            await admin_routes.delete_hf_model("foo", is_admin=True)
+        assert exc.value.status_code == status
         assert source.is_file()
         assert pool.get_entry("foo") is entry
         manager.delete_settings.assert_not_called()
@@ -2033,6 +2028,25 @@ class TestHFDownloaderRoutes:
             await admin_routes.delete_hf_model("z", is_admin=True)
         assert repo.is_dir()
         assert not good.exists()
+
+    @pytest.mark.asyncio
+    async def test_manager_lists_checkpoints_skipped_by_engine(self, tmp_path):
+        org = tmp_path / "org"
+        for name in ("incomplete", "splash", "unsupported"):
+            folder = org / name
+            folder.mkdir(parents=True)
+            model_type = "florence2" if name == "unsupported" else "llama"
+            (folder / "config.json").write_text(json.dumps({"model_type": model_type}))
+        (org / "incomplete" / "model-00001-of-00002.safetensors").touch()
+        (org / "splash" / "manifest.json").write_text(
+            '{"format": {"name": "splash-packed-q4"}}'
+        )
+        pool = EnginePool()
+        pool.discover_models([str(tmp_path)])
+        assert pool.get_model_ids() == []
+        with self._patch_route_state([tmp_path])[0]:
+            rows = (await admin_routes.list_hf_models(is_admin=True))["models"]
+        assert [row["name"] for row in rows] == ["incomplete", "splash", "unsupported"]
 
     @pytest.mark.asyncio
     async def test_hf_model_name_collision_delete_picks_nested(self, tmp_path):
@@ -2093,11 +2107,14 @@ class TestHFDownloaderRoutes:
     @pytest.mark.asyncio
     async def test_registered_gguf_owns_colliding_model_id(self, tmp_path, write_gguf):
         root = tmp_path / "models"
-        name = "Qwen--Original"
+        name = "mlx-community--Original"
         raw = root / "a" / f"{name}.gguf"
         write_gguf(raw, {"general.architecture": "qwen35"})
-        snapshot = self._make_qwen4_repo(root) / "snapshots" / "abc123"
+        repo = self._make_hf_cache_repo(root, "mlx-community", "Original")
+        snapshot = repo / "snapshots" / "abc123"
         pool = EnginePool()
+        manager = MagicMock()
+        manager.get_pinned_model_ids.return_value = []
         settings = SimpleNamespace(
             base_path=tmp_path, get_effective_model_dirs=lambda: [root]
         )
@@ -2107,7 +2124,7 @@ class TestHFDownloaderRoutes:
                 admin_routes,
                 _get_global_settings=lambda: settings,
                 _get_engine_pool=lambda: pool,
-                _get_settings_manager=lambda: None,
+                _get_settings_manager=lambda: manager,
             ),
         ):
             pool.discover_models([str(root)])
@@ -2124,6 +2141,7 @@ class TestHFDownloaderRoutes:
             assert raw.is_file()
             entry.is_loading = False
             await admin_routes.delete_hf_model(name, is_admin=True)
+            manager.delete_settings.assert_called_once_with(name)
             assert not raw.exists()
             assert (snapshot / "config.json").is_file()
             rows = (await admin_routes.list_hf_models(is_admin=True))["models"]
@@ -2308,7 +2326,7 @@ class TestHFDownloaderRoutes:
         ):
             pool.discover_models([str(root)])
             rows = (await admin_routes.list_hf_models(is_admin=True))["models"]
-            expected = {"ok"} if cached else {"ok", "keep"}
+            expected = {"ok"}
             assert {row["name"] for row in rows} == expected
             assert set(pool.get_model_ids()) == expected
             with pytest.raises(HTTPException) as exc:

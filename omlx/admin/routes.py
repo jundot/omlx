@@ -9039,19 +9039,22 @@ def _delete_state(pool, name: str, target: Path) -> tuple[str | None, bool]:
 
 
 async def _prepare_model_delete(pool, name, target, download_dir, files=None):
-    owner, loaded = _delete_state(pool, name, target)
+    forget, loaded = _delete_state(pool, name, target)
     if loaded:
         try:
-            await pool._unload_engine(owner)
+            await pool._unload_engine(forget)
+        except RuntimeError as error:
+            raise HTTPException(409, f"Failed to unload '{forget}': {error}") from error
         except Exception as error:
-            raise HTTPException(409, f"Failed to unload '{owner}': {error}") from error
+            logger.exception("Failed to unload %s before deletion", forget)
+            raise HTTPException(500, "Failed to unload model") from error
     if _hf_downloader is not None and download_dir is not None:
         await _hf_downloader.cancel_download_for_dir(download_dir, files)
 
     # A load can start while the previous engine or download is stopping.
-    if _delete_state(pool, name, target) != (owner, False):
+    if _delete_state(pool, name, target) != (forget, False):
         raise HTTPException(409, f"'{name}' changed during deletion.")
-    return owner
+    return forget
 
 
 @router.delete("/api/hf/models/{model_name}")
@@ -9071,15 +9074,15 @@ async def delete_hf_model(
     for parent_model_dir, model in _managed_models(
         model_dirs, global_settings.base_path / "gguf", engine_pool
     ):
-        if model.model_id == model_name:
-            break
+        if model.model_id != model_name:
+            continue
+        if parent_model_dir is None:
+            forget = await _delete_gguf_model(model, model_dirs, engine_pool)
+            _refresh_pool_after_delete(forget, engine_pool, global_settings)
+            return {"success": True, "message": f"Model '{model_name}' deleted"}
+        break
     else:
         raise HTTPException(status_code=404, detail="Model not found")
-
-    if parent_model_dir is None:
-        await _delete_gguf_model(model, model_dirs, engine_pool)
-        _refresh_pool_after_delete(model_name, engine_pool, global_settings)
-        return {"success": True, "message": f"Model '{model_name}' deleted"}
 
     model_path = model.owner
     # Validate path traversal against parent model directory
@@ -9175,7 +9178,7 @@ def _unlink_hf_cache_file(link: Path, repo_dir: Path) -> None:
     blob.unlink(missing_ok=True)
 
 
-async def _delete_gguf_model(entry, model_dirs: list[Path], engine_pool) -> None:
+async def _delete_gguf_model(entry, model_dirs: list[Path], engine_pool) -> str | None:
     """Delete one GGUF model's files; its folder goes with its last GGUF.
 
     Vision projectors stay while another GGUF in the folder pairs with them.
@@ -9200,7 +9203,7 @@ async def _delete_gguf_model(entry, model_dirs: list[Path], engine_pool) -> None
     ]
     keep_folder = bool(remaining) or gguf.holds_checkpoint(folder)
     target = repo_dir if hf_cache and not keep_folder else Path(entry.source_path)
-    await _prepare_model_delete(
+    forget = await _prepare_model_delete(
         engine_pool,
         entry.model_id,
         target,
@@ -9243,6 +9246,7 @@ async def _delete_gguf_model(entry, model_dirs: list[Path], engine_pool) -> None
         logger.error(f"Failed to delete GGUF model {entry.model_id}: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to delete model: {e}")
     shutil.rmtree(entry.model_path, ignore_errors=True)
+    return forget
 
 
 # =============================================================================

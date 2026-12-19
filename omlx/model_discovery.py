@@ -1303,19 +1303,6 @@ def _is_model_dir(path: Path) -> bool:
 _SHARD_FILE_RE = re.compile(r"-(\d+)-of-(\d+)\.safetensors$")
 
 
-def _indexed_weights(model_dir: Path) -> dict:
-    path = model_dir / "model.safetensors.index.json"
-    if not path.is_file():
-        return {}
-    try:
-        index = json.loads(path.read_text())
-    except (OSError, ValueError):
-        # Shard completeness can still be checked from numbered filenames.
-        return {}
-    weights = index.get("weight_map") if isinstance(index, dict) else None
-    return weights if isinstance(weights, dict) else {}
-
-
 def _missing_weight_shards(model_dir: Path) -> tuple[int, list[str], str] | None:
     """Detect weight shards missing from an incompletely downloaded checkpoint.
 
@@ -1329,44 +1316,54 @@ def _missing_weight_shards(model_dir: Path) -> tuple[int, list[str], str] | None
     Returns (missing count, up to 3 example names, manifest description), or
     None when the directory is complete or makes no shard promises.
     """
+    idx_path = model_dir / "model.safetensors.index.json"
     index_missing: tuple[int, list[str]] | None = None
-    if weight_map := _indexed_weights(model_dir):
-        # The index may also list auxiliary safetensors that are not part
-        # of the numbered model shard set. In particular, mlx-lm downloads
-        # ``model*.safetensors`` into the shared HF cache, while OptiQ
-        # indexes can also list ``optiq/optiq_vision.safetensors``. Treat
-        # only numbered shard references as completeness promises so an
-        # intentionally filtered, text-loadable cache remains discoverable
-        # (#2742).
-        referenced_shards = {
-            value
-            for value in weight_map.values()
-            if isinstance(value, str) and _SHARD_FILE_RE.search(value)
-        }
-        if referenced_shards:
-            # Resolve shard values against the model dir (the HF index
-            # convention), so ./-prefixed or subpath entries are handled.
-            missing = sorted(
-                {
-                    value
-                    for value in referenced_shards
-                    if not (model_dir / value).is_file()
-                }
-            )
-            if not missing:
-                return None
-            referenced_count = len(referenced_shards)
-            if len(missing) < referenced_count:
-                return len(missing), missing[:3], "model.safetensors.index.json"
-            # Every shard the index references is absent. An interrupted
-            # download keeps the shards it already fetched, so
-            # zero-of-referenced is not that shape — it is a stale index
-            # describing a different sharding of the same checkpoint (seen
-            # in the wild: a 4-shard weight_map shipped over 2 actual
-            # shards). Loaders glob model*.safetensors and never consult
-            # the index, so fall through and judge by the shard files
-            # actually present.
-            index_missing = (len(missing), missing[:3])
+    if idx_path.is_file():
+        try:
+            index = json.loads(idx_path.read_text())
+        except (OSError, ValueError):
+            # Unreadable/corrupt index (a non-UTF-8 file raises
+            # UnicodeDecodeError, a ValueError): fall back to the filename
+            # numbering below — loaders surface the index defect itself.
+            index = None
+        weight_map = index.get("weight_map") if isinstance(index, dict) else None
+        if isinstance(weight_map, dict) and weight_map:
+            # The index may also list auxiliary safetensors that are not part
+            # of the numbered model shard set. In particular, mlx-lm downloads
+            # ``model*.safetensors`` into the shared HF cache, while OptiQ
+            # indexes can also list ``optiq/optiq_vision.safetensors``. Treat
+            # only numbered shard references as completeness promises so an
+            # intentionally filtered, text-loadable cache remains discoverable
+            # (#2742).
+            referenced_shards = {
+                value
+                for value in weight_map.values()
+                if isinstance(value, str) and _SHARD_FILE_RE.search(value)
+            }
+            if referenced_shards:
+                # Resolve shard values against the model dir (the HF index
+                # convention), so ./-prefixed or subpath entries are handled.
+                missing = sorted(
+                    {
+                        value
+                        for value in referenced_shards
+                        if not (model_dir / value).is_file()
+                    }
+                )
+                if not missing:
+                    return None
+                referenced_count = len(referenced_shards)
+                if len(missing) < referenced_count:
+                    return len(missing), missing[:3], "model.safetensors.index.json"
+                # Every shard the index references is absent. An interrupted
+                # download keeps the shards it already fetched, so
+                # zero-of-referenced is not that shape — it is a stale index
+                # describing a different sharding of the same checkpoint (seen
+                # in the wild: a 4-shard weight_map shipped over 2 actual
+                # shards). Loaders glob model*.safetensors and never consult
+                # the index, so fall through and judge by the shard files
+                # actually present.
+                index_missing = (len(missing), missing[:3])
 
     try:
         shard_names = [
@@ -1693,41 +1690,36 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
     if not list(model_dir.glob("model*.safetensors")):
         logger.debug(f"Skipping HF cache model without model*.safetensors: {source_repo_id}")
         return False
-    if (
-        _is_deepseek_v41_loadable_config(config)
-        or _safetensors_has_mlx_metadata(model_dir)
-        or source_repo_id.lower().startswith("mlx-community/")
-        or _MLX_NAME_RE.search(source_repo_id)
-        or is_helper_model_config(config)
-        or is_ernie5_5_release_config(config)
-        or is_inkling2_release_config(config)
-    ):
+    if _is_deepseek_v41_loadable_config(config):
+        logger.info(
+            "Treating HF cache model as MLX-compatible DeepSeek V4.1 checkpoint: "
+            f"{source_repo_id}"
+        )
+        return True
+    if _safetensors_has_mlx_metadata(model_dir):
         return True
 
-    text = config.get("text_config")
-    vision = config.get("vision_config")
-    if (
-        not isinstance(text, dict)
-        or text.get("dtype") != "bfloat16"
-        or config.get("quantization") is not None
-        or config.get("quantization_config") is not None
-        or not isinstance(vision, dict)
-        or not vision
-    ):
-        return False
-    match model_type, config.get("architectures"):
-        case "gemma4", ["Gemma4ForConditionalGeneration"]:
-            # Some exports retain vision_config but omit the image projection.
-            return (
-                text.get("tie_word_embeddings") is True
-                and (model_dir / "tokenizer.json").is_file()
-                and "model.embed_vision.embedding_projection.weight"
-                in _indexed_weights(model_dir)
-            )
-        case "qwen3_5", ["Qwen3_5ForConditionalGeneration"]:
-            return (model_dir / "tokenizer.json").is_file()
-        case "qwen4_moe", ["Qwen4MoeForConditionalGeneration"]:
-            return (model_dir / "tiktoken.model").is_file()
+    repo_lower = source_repo_id.lower()
+    if repo_lower.startswith("mlx-community/") or _MLX_NAME_RE.search(source_repo_id):
+        logger.info(
+            f"Treating HF cache model as MLX-compatible by repo name: {source_repo_id}"
+        )
+        return True
+
+    if is_helper_model_config(config):
+        logger.info(
+            f"Treating HF cache model as MLX-compatible speculative-decoding "
+            f"helper: {source_repo_id}"
+        )
+        return True
+
+    if is_ernie5_5_release_config(config) or is_inkling2_release_config(config):
+        logger.info(
+            f"Treating HF cache model as repacked by an oMLX loader: {source_repo_id}"
+        )
+        return True
+
+    logger.debug(f"Skipping non-MLX HF cache model: {source_repo_id}")
     return False
 
 
@@ -1916,6 +1908,9 @@ def _skip_splash_package(folder: Path) -> bool:
     return True
 
 
+FolderKind = Literal["adapter", "gguf", "model", "splash"]
+
+
 @dataclass(frozen=True)
 class ModelFolder:
     """A load path and the folder that owns it, distinct for Hub snapshots."""
@@ -1923,7 +1918,7 @@ class ModelFolder:
     path: Path
     model_id: str
     owner: Path
-    kind: str
+    kind: FolderKind
     source_repo_id: str | None = None
     repo_id: str | None = None
 
@@ -2051,64 +2046,61 @@ def _owner_folder(path: Path, model_dirs: list[Path]) -> str | None:
     return None
 
 
-def _folder_kind(path: Path, repo: str | None = None) -> str | None:
+def _folder_kind(
+    path: Path, repo: str | None = None
+) -> FolderKind | Literal["group"] | None:
     if _is_adapter_dir(path):
         return "adapter"
     if gguf.is_gguf_folder(path):
         return "gguf"
+    splash = _skip_splash_package(path)
     eligible = _is_hf_cache_mlx_compatible(path, repo) if repo else _is_model_dir(path)
-    return "model" if eligible else None
+    if eligible:
+        return "splash" if splash else "model"
+    # A package can contain tokenizer/config.json, which is not a model.
+    return None if splash or repo else "group"
 
 
 def iter_model_folders(
     root: Path, gguf_root: Path | None = None
 ) -> Iterator[ModelFolder]:
-    """Yield flat, Hub and organization entries in the same order for all callers.
-
-    Keep the original Hub root for deletion and symlink checks. A local
-    checkpoint owns only its own folder, even inside an organization.
-    """
+    """Yield local and Hub checkpoints in discovery order, including cleanup targets."""
     for subdir in _iter_readable_entries(root, "model directory"):
         if not _is_readable_dir(subdir, "model entry") or subdir.name.startswith("."):
             continue
         if gguf_root is not None and subdir.resolve() == gguf_root.resolve():
             continue
-        parent_kind = _folder_kind(subdir)
-        if parent_kind:
-            yield ModelFolder(subdir, subdir.name, subdir, parent_kind)
-            if parent_kind != "gguf" or not gguf.holds_checkpoint(subdir):
-                continue
-        elif hf_resolved := _resolve_hf_cache_entry(subdir):
-            snap = hf_resolved.snapshot_path
-            kind = _folder_kind(snap, hf_resolved.source_repo_id)
-            if kind:
+        kind = _folder_kind(subdir)
+        if kind is None:
+            continue
+        if kind != "group":
+            yield ModelFolder(subdir, subdir.name, subdir, kind)
+            continue
+        if hub := _resolve_hf_cache_entry(subdir):
+            kind = _folder_kind(hub.snapshot_path, hub.source_repo_id)
+            if kind and kind != "group":
                 yield ModelFolder(
-                    snap,
-                    hf_resolved.model_id,
+                    hub.snapshot_path,
+                    hub.model_id,
                     subdir,
                     kind,
-                    source_repo_id=hf_resolved.source_repo_id,
+                    source_repo_id=hub.source_repo_id,
                 )
-            elif not _skip_splash_package(snap):
-                logger.debug("Skipping incompatible HF cache snapshot: %s", snap)
-            continue
-        if _skip_splash_package(subdir):
             continue
         for child in _iter_readable_entries(subdir, "model group"):
             if not _is_readable_dir(
                 child, "model group entry"
             ) or child.name.startswith("."):
                 continue
-            # The parent already owns split GGUF variants in subdirectories.
-            if parent_kind == "gguf" and not (child / "config.json").is_file():
-                continue
             kind = _folder_kind(child)
-            if not kind:
-                _skip_splash_package(child)
-                continue
-            yield ModelFolder(
-                child, child.name, child, kind, repo_id=f"{subdir.name}/{child.name}"
-            )
+            if kind and kind != "group":
+                yield ModelFolder(
+                    child,
+                    child.name,
+                    child,
+                    kind,
+                    repo_id=f"{subdir.name}/{child.name}",
+                )
 
 
 def discover_models(
@@ -2136,9 +2128,7 @@ def discover_models(
             _register_adapter(adapters, folder.path, folder.model_id)
         elif folder.kind == "gguf":
             _register_gguf_folder(models, folder, gguf_root)
-        elif folder.path.parent != model_dir and _skip_splash_package(folder.path):
-            continue
-        else:
+        elif folder.kind == "model":
             _register_model(
                 models,
                 folder.path,
