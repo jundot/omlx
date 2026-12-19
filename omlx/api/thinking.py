@@ -13,7 +13,7 @@ import re
 from collections.abc import Callable, Sequence
 from typing import List, Optional, Tuple
 
-from ..utils.tokenizer import is_qwen3_model
+from ..utils.tokenizer import is_gemma4_model, is_qwen3_model
 
 # Tags used for thinking blocks
 _OPEN_TAG = "<think>"
@@ -135,13 +135,15 @@ def leading_thinking_only(tokenizer) -> bool:
     MiniMax M3 wraps the reasoning of a turn in one ``<mm:think>`` block
     before the response and starts a new turn to think again, so a think tag
     later in the output is text the model wrote (code that handles such tags,
-    for example), not a reasoning boundary. Qwen3 and Qwen4 chat templates
-    put the reasoning of a turn in one leading ``<think>`` block the same way.
+    for example), not a reasoning boundary. Qwen3, Qwen4, and Gemma 4 chat
+    templates put the reasoning of a turn in one leading block the same way.
     """
     if _safe_tokenizer_attr(tokenizer, "think_start") == _MINIMAX_OPEN_TAG:
         return True
     name = _safe_tokenizer_attr(tokenizer, "name_or_path")
-    return isinstance(name, str) and (is_qwen3_model(name) or "qwen4" in name.lower())
+    return isinstance(name, str) and (
+        is_qwen3_model(name) or "qwen4" in name.lower() or is_gemma4_model(name)
+    )
 
 
 def prompt_opens_thinking(
