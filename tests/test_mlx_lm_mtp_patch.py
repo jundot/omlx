@@ -7392,3 +7392,27 @@ def test_a_cluster_rank_gets_no_reading_sizer(monkeypatch):
         kept = bg._make_depth_sizer(gen_batch, drafter, 4)
         assert kept is (None if sizer.reads else sizer)
     assert bg._make_depth_sizer(gen_batch, SimpleNamespace(), 4) is None
+
+
+def test_context_copy_copies_json_escaped_line_numbered_tool_text():
+    from omlx.patches.mlx_lm_mtp import context_copy
+
+    class CharTokenizer:
+        def decode(self, ids):
+            return "".join(map(chr, ids))
+
+        def encode(self, text):
+            return list(map(ord, text))
+
+    source = "".join(f'def f{i}(x):\n    return "value {i}" + x\n' for i in range(12))
+    numbered = "\n".join(f"{n}|{line}" for n, line in enumerate(source.split("\n"), 1))
+    history = list(map(ord, json.dumps({"content": numbered}) + "\nWrite it back:\n"))
+    written = list(map(ord, 'def f3(x):\n    return "va'))
+
+    with_text = context_copy.ContextCopy(tokenizer=CharTokenizer())
+    with_text.extend(history, written)
+    tokens_only = context_copy.ContextCopy()
+    tokens_only.extend(history, written)
+
+    assert with_text.propose(7) == list(map(ord, 'lue 3" '))
+    assert tokens_only.propose(7) == []

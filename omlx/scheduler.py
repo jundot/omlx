@@ -2614,6 +2614,8 @@ class Scheduler:
         # "RuntimeError: Already borrowed" from the HuggingFace tokenizers
         # Rust RefCell.  See: https://github.com/huggingface/tokenizers/issues/537
         self.tokenizer = copy.deepcopy(tokenizer)
+        # ContextCopy decodes the prompt with it inside step(), on this thread.
+        self.model._omlx_copy_tokenizer = self.tokenizer
         self.config = copy.copy(config) if config else SchedulerConfig()
         self._stream = stream if stream is not None else _default_generation_stream
         serial_model_type = _serial_model_type(model)
