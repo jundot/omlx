@@ -34,6 +34,7 @@ from ..utils.model_loading import cast_bf16_params_to_fp16
 from . import wire
 from .adapter import Capture
 from .adapters import adapter_for
+from .lease import WorkerBusyError, legacy_guard, nonpreemptive, worker_lease
 from .lending import active_lending, active_marker_path
 
 WINDOW = wire.WINDOW
@@ -351,7 +352,22 @@ def main(argv: list[str] | None = None) -> int:
             f"prefill helper: unsupported model type {args.model_type}", file=sys.stderr
         )
         return 2
-    _replace_running_helper()
+    try:
+        if not nonpreemptive():
+            with legacy_guard():
+                _replace_running_helper()
+                return _run(args, adapter, token)
+        with worker_lease():
+            # Older workers publish a marker but do not take the lease.
+            if active_lending() is not None:
+                raise WorkerBusyError("prefill helper: busy")
+            return _run(args, adapter, token)
+    except WorkerBusyError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+
+def _run(args: argparse.Namespace, adapter: Any, token: bytes) -> int:
     info = mx.device_info()
     mx.set_cache_limit(int(info["memory_size"]))
     mx.set_wired_limit(int(info["max_recommended_working_set_size"]))
