@@ -18,6 +18,7 @@ from omlx.api.utils import chat_template_preserves_mid_system
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
 from omlx.models.vlm import VLMModelAdapter
+from omlx.patches.mistral_large5 import compact as mistral5_compact
 from omlx.patches.mistral_large5 import loading as mistral5_loading
 from omlx.patches.mistral_large5 import sparse_mqa as mistral5_sparse_mqa
 from omlx.patches.mistral_large5.config import (
@@ -325,6 +326,31 @@ def test_decode_switch_mlp_matches_stock_expert_order(
         assert actual.dtype == reference.dtype
         assert mx.array_equal(actual.view(mx.uint8), reference.view(mx.uint8)).item()
     assert fallback_slots == []
+
+
+@needs_nax
+def test_compact_switch_preserves_score_precision(monkeypatch: pytest.MonkeyPatch) -> None:
+    empty = mx.zeros((1,))
+    inner = SwitchClampedReLU2MLP(32, 32, 10, clamp_scale=16.0)
+    nn.quantize(inner, group_size=32, bits=4, mode="mxfp4")
+    ranks = mx.zeros((512, 1), dtype=mx.int32)
+    switch = mistral5_compact.CompactSwitch(inner, empty, empty, ranks, 8)
+    switch.eval()
+
+    def one_contribution(x, indices, bank, cap):
+        row = mx.array([0.30078125] + [0.0] * 9, dtype=mx.bfloat16)
+        return mx.broadcast_to(row[:, None], (*indices.shape, 1536))
+
+    monkeypatch.setattr(mistral5_compact, "decode", one_contribution)
+    native = 10 in mistral5_compact.quant_fast.moe_weighted_sum_top_ks()
+    for batch, length in ((3, 2), (2, 3)):
+        x = mx.zeros((batch, length, 1536), dtype=mx.bfloat16)
+        ids = mx.broadcast_to(mx.arange(10, dtype=mx.uint32), (batch, length, 10))
+        scores = mx.full(ids.shape, 0.1, dtype=mx.float32)
+        out = switch(x, ids, scores, weighted_sum=True)
+        expected = 0.030029296875 if native and length == 3 else 0.0301513671875
+        assert out.shape == x.shape and out.dtype == x.dtype
+        assert mx.all(out == expected).item()
 
 
 @pytest.mark.parametrize("pattern", ["*-*-", "M-M-"])
