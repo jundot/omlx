@@ -755,3 +755,25 @@ def test_a_snapshot_taken_between_steps_is_left_alone_when_a_row_leaves():
     assert batch.uids == [2, 1]
     assert snapshot[0].keys is keys
     generator.close()
+
+
+def test_large_bank_clear_waits_for_iokit(monkeypatch):
+    import omlx.scheduler as scheduler_module
+
+    events = []
+    monkeypatch.setattr(scheduler_module, "_EARLY_GROWTH_MIN_BYTES", 1)
+    monkeypatch.setattr(
+        scheduler_module.mx, "synchronize", lambda *args: events.append("sync")
+    )
+    monkeypatch.setattr(scheduler_module.time, "sleep", events.append)
+    monkeypatch.setattr(
+        scheduler_module.BlockAwarePrefixCache,
+        "_flush_restore_pool_if_over",
+        staticmethod(lambda size: events.append("flush")),
+    )
+    cache = KVCache()
+    cache.update_and_fetch(mx.ones((1, 1, 4, 8)), mx.ones((1, 1, 4, 8)))
+
+    scheduler_module._clear_replaced_bank(cache)
+
+    assert events == ["sync", scheduler_module._REPLACED_BANK_SETTLE_S, "flush"]

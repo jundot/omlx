@@ -1214,6 +1214,9 @@ def _eval_cache_layer(layer: Any) -> None:
     BlockAwarePrefixCache._flush_restore_pool_if_over(_RESTORE_POOL_FLUSH_BYTES)
 
 
+_REPLACED_BANK_SETTLE_S = 0.05
+
+
 def _clear_replaced_bank(layer: Any) -> None:
     """Clear the pool once a large layer's rows changed: no later layer fits its old buffers."""
     live_arrays = getattr(layer, "live_arrays", None)
@@ -1224,8 +1227,10 @@ def _clear_replaced_bank(layer: Any) -> None:
     size = sum(a.nbytes for _, a in tree_flatten(state) if isinstance(a, mx.array))
     if size < _EARLY_GROWTH_MIN_BYTES:
         return
-    # Metal returns the old buffers to the pool after the eval has returned.
+    # Metal returns the old buffers to the pool after the eval has returned, and
+    # IOKit finishes its own accounting some 10-40 ms after that (#435).
     mx.synchronize()
+    time.sleep(_REPLACED_BANK_SETTLE_S)
     BlockAwarePrefixCache._flush_restore_pool_if_over(size)
 
 
