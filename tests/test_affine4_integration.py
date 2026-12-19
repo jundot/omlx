@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import mlx.core as mx
+import numpy as np
 import pytest
 from mlx_lm.models.cache import (
     ArraysCache,
@@ -232,16 +233,79 @@ def test_merge_of_several_requests_drops_donors_and_keeps_empty_rows_zero():
         assert _fields_equal(_row_fields(batch, 2, 300, 600), expected[1][i])
 
 
-def test_prefill_marks_the_last_layer_cache(scheduler):
+@pytest.mark.parametrize("skip_last", [True, False])
+def test_prefill_marks_the_last_layer_cache_only_when_it_is_packed(
+    scheduler, skip_last
+):
     scheduler._turboquant_kv_scheme = "affine8"
     scheduler._turboquant_kv_bits = 8
-    scheduler._turboquant_skip_last = False
+    # The default keeps the last layer a plain KVCache, whose output is lazy already.
+    scheduler._turboquant_skip_last = skip_last
     caches = [KVCache(), KVCache()]
 
     scheduler._prepare_affine_prefill_cache(caches)
 
-    assert [type(cache) for cache in caches] == [Affine8KVCache, Affine8KVCache]
-    assert [cache.final_layer for cache in caches] == [False, True]
+    last = KVCache if skip_last else Affine8KVCache
+    assert [type(cache) for cache in caches] == [Affine8KVCache, last]
+    assert caches[0].final_layer is False
+    assert getattr(caches[1], "final_layer", False) is not skip_last
+
+
+@pytest.mark.parametrize("captures_last_layer", [False, True])
+def test_external_prefill_updates_the_last_layer_state_in_place(
+    scheduler, monkeypatch, apply_drafter_target, captures_last_layer
+):
+    module = importlib.import_module("mlx_lm.models.llama")
+    model = module.Model(
+        module.ModelArgs(
+            model_type="llama",
+            hidden_size=256,
+            num_hidden_layers=2,
+            intermediate_size=256,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            rms_norm_eps=1e-5,
+            vocab_size=64,
+        )
+    )
+    model.set_dtype(mx.bfloat16)
+    seeds = []
+    if captures_last_layer:
+        apply_drafter_target(model)
+        model._omlx_drafter = SimpleNamespace(
+            window=2048,
+            target_layer_ids=[1],
+            seed_request=lambda request_id, captured, position: seeds.append(captured),
+        )
+    scheduler.model = model
+    scheduler._turboquant_kv_scheme = "affine8"
+    scheduler._turboquant_kv_bits = 8
+    scheduler._turboquant_skip_last = False
+    scheduler.config.prefill_step_size = 256
+    scheduler.config.paged_cache_block_size = 0
+    apply_turboquant_attention_patch()
+    prompt = [i % 64 for i in range(1025)]
+    request = Request("in-place", prompt=prompt, sampling_params=SamplingParams())
+    request.prompt_token_ids = prompt
+    buffers = []
+    original = Affine8KVCache.update_and_fetch
+
+    def record(self, keys, values):
+        if self.final_layer and self.offset >= 256:
+            buffers.append(
+                tuple(
+                    np.asarray(state.indices).__array_interface__["data"][0]
+                    for state in (self.keys, self.values)
+                )
+            )
+        return original(self, keys, values)
+
+    monkeypatch.setattr(Affine8KVCache, "update_and_fetch", record)
+    scheduler._do_external_prefill(request, prompt, None)
+
+    assert len(seeds) == (4 if captures_last_layer else 0)
+    assert len(buffers) == 3
+    assert buffers[1:] == buffers[:1] * 2
 
 
 @pytest.mark.parametrize(
