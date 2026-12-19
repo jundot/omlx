@@ -26,7 +26,8 @@ on such a run.
 
 from __future__ import annotations
 
-from typing import Dict, List, Sequence
+import re
+from typing import Any, Dict, List, Sequence
 
 import numpy as np
 
@@ -57,6 +58,48 @@ def _key(a: int, b: int, c: int) -> int:
     return (a << (2 * _KEY_BITS)) | (b << _KEY_BITS) | c
 
 
+def _index(ids: Sequence[int]) -> tuple[np.ndarray, np.ndarray]:
+    if len(ids) < 3:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    t = np.asarray(ids, dtype=np.int64)
+    keys = (t[:-2] << (2 * _KEY_BITS)) | (t[1:-1] << _KEY_BITS) | t[2:]
+    order = np.argsort(keys, kind="stable")
+    return keys[order], order + 2
+
+
+# Agent tools return file text JSON-escaped and with line numbers ("12|code",
+# "    12\tcode"), which the model never writes back token for token.
+_JSON_ESCAPE = re.compile(r'\\(u[0-9a-fA-F]{4}|["\\/bfnrt])')
+_JSON_ESCAPED = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+_LINE_NUMBER = re.compile(r"(?m)^ *\d+[|\t]")
+_MIN_TOOL_TEXT_EDITS = 16
+
+
+def _unescape(match: re.Match[str]) -> str:
+    code = match.group(1)
+    if code[0] != "u":
+        return _JSON_ESCAPED[code]
+    point = int(code[1:], 16)
+    return match.group(0) if 0xD800 <= point <= 0xDFFF else chr(point)
+
+
+def tool_text(text: str) -> str | None:
+    """``text`` with JSON string escapes undone and line numbers dropped, or
+    None when it holds too few of either to be worth a second index."""
+    unescaped, escapes = _JSON_ESCAPE.subn(_unescape, text)
+    plain, numbers = _LINE_NUMBER.subn("", unescaped)
+    return plain if escapes + numbers >= _MIN_TOOL_TEXT_EDITS else None
+
+
 class ContextCopy:
     """Suffix lookup over one request's committed tokens.
 
@@ -71,10 +114,14 @@ class ContextCopy:
         *,
         wide_after_one_window: bool = False,
         block: int | None = None,
+        tokenizer: Any = None,
     ) -> None:
         """``wide_window``: the target verifies 16-row windows (MAX_COPY + 1).
 
         ``block``: tokens of the drafter's block, which a narrow copy fills.
+
+        ``tokenizer`` (``decode``/``encode``) adds the prompt's tool text, with
+        JSON escapes and line numbers removed, as a second copy source.
         """
         self._wide_window = wide_window
         self._narrow_copy = block or _NARROW_COPY
@@ -89,23 +136,35 @@ class ContextCopy:
         self._misses = 0
         self._quiet = 0
         self._whole_copies = 0
+        self._tokenizer = tokenizer
+        self._text_source: tuple[int, int, int] | None = None
+        self._text_ids: list[int] = []
+        self._text_keys, self._text_ends = _index(())
 
     @property
     def wide_window(self) -> bool:
         return self._wide_window
 
+    def _index_tool_text(self, history: Sequence[int]) -> None:
+        # A rebuild after a fallback keeps the prompt; index its text once.
+        source = self._text_source
+        if (
+            source
+            and len(history) >= source[0]
+            and source == (source[0], history[0], history[source[0] - 1])
+        ):
+            return
+        self._text_source = (len(history), history[0], history[-1])
+        text = tool_text(self._tokenizer.decode(list(history)))
+        self._text_ids = list(self._tokenizer.encode(text)) if text else []
+        self._text_keys, self._text_ends = _index(self._text_ids)
+
     def _rebuild(self, history: Sequence[int]) -> None:
         self._ids = list(history)
         self._recent = {}
-        if len(history) < 3:
-            self._sorted_keys = np.zeros(0, dtype=np.int64)
-            self._sorted_ends = np.zeros(0, dtype=np.int64)
-            return
-        t = np.asarray(history, dtype=np.int64)
-        keys = (t[:-2] << (2 * _KEY_BITS)) | (t[1:-1] << _KEY_BITS) | t[2:]
-        order = np.argsort(keys, kind="stable")
-        self._sorted_keys = keys[order]
-        self._sorted_ends = order + 2
+        self._sorted_keys, self._sorted_ends = _index(history)
+        if self._tokenizer is not None and len(history) >= 3:
+            self._index_tool_text(history)
 
     def extend(self, history: Sequence[int], committed: Sequence[int]) -> bool:
         """Index ``history + committed``; True when the index was rebuilt.
@@ -156,7 +215,7 @@ class ContextCopy:
             hi = int(np.searchsorted(self._sorted_keys, key, "right"))
             lo = max(lo, hi - (_CANDIDATES - len(candidates)))
             candidates.extend(reversed(self._sorted_ends[lo:hi].tolist()))
-        best_end, best_len = -1, 0
+        best_end, best_len, source = -1, 0, ids
         tail = n - 1
         for end in candidates[:_CANDIDATES]:
             if end >= tail:
@@ -169,6 +228,18 @@ class ContextCopy:
                 best_end, best_len = end, length
                 if length == _MAX_MATCH:
                     break
+        if best_len < _MAX_MATCH and self._text_ids:
+            text_ids = self._text_ids
+            lo = int(np.searchsorted(self._text_keys, key, "left"))
+            hi = int(np.searchsorted(self._text_keys, key, "right"))
+            text_ends = self._text_ends[max(lo, hi - _CANDIDATES) : hi]
+            for end in reversed(text_ends.tolist()):
+                length = 3
+                cap = min(_MAX_MATCH, end + 1, n)
+                while length < cap and text_ids[end - length] == ids[tail - length]:
+                    length += 1
+                if length > best_len:
+                    best_end, best_len, source = end, length, text_ids
         if best_len < self._enter_match:
             return []
         verbatim = (
@@ -183,7 +254,7 @@ class ContextCopy:
             take = min(limit if wide_limit is None else wide_limit, widest)
         else:
             take = min(limit, self._narrow_copy)
-        copied = ids[best_end + 1 : best_end + 1 + take]
+        copied = source[best_end + 1 : best_end + 1 + take]
         return copied if len(copied) >= _MIN_COPY else []
 
     def observe(self, accepted: int, drafted: int) -> None:
