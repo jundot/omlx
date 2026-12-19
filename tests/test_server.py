@@ -2269,7 +2269,9 @@ def test_tool_reference_expands_only_in_the_result(
 ):
     engine = served_vlm_engine.engine
     engine._vlm_model.config.model_type = model_type
-    engine.tokenizer.chat_template = "{% if role == 'tool' %}{{ tool_calls }}{% endif %}"
+    engine.tokenizer.chat_template = (
+        "{% if role == 'tool' %}{{ tool_calls }}{% endif %}"
+    )
     body = dict(cached_search_body, stream=True)
     if single_block:
         result = body["messages"][0]["content"][0]
@@ -2288,7 +2290,9 @@ def test_tool_reference_expands_only_in_the_result(
         ]
     else:
         expected = (
-            json.loads(_READ_DEFINITION) if model_type == "gpt_oss" else _READ_DEFINITION
+            json.loads(_READ_DEFINITION)
+            if model_type == "gpt_oss"
+            else _READ_DEFINITION
         )
         assert render.args[0] == [
             {"role": "tool", "tool_call_id": "search", "content": expected}
@@ -2436,9 +2440,7 @@ def test_user_tool_schema_shadows_mcp_tool_in_expanded_reference(
     assert response.status_code == 200, response.text
     messages, header = engine._apply_chat_template.call_args.args
     assert [t["function"]["name"] for t in header] == ["search"]
-    assert messages[0]["content"] == (
-        f"[Tool Result (search)]: {_READ_DEFINITION}"
-    )
+    assert messages[0]["content"] == (f"[Tool Result (search)]: {_READ_DEFINITION}")
 
 
 def test_vlm_count_tokens_route_encodes_off_the_event_loop(served_vlm_engine):

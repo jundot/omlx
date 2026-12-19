@@ -1799,20 +1799,29 @@ class TestAnthropicMessagesEndpoint:
     @pytest.mark.parametrize(
         "role, block",
         [
-            ("user", {
-                "type": "tool_result",
-                "tool_use_id": "search",
-                "content": [{"type": "tool_reference", "tool_name": "mcp_search"}],
-            }),
-            ("user", {
-                "type": "tool_result",
-                "tool_use_id": "search",
-                "content": {"type": "tool_reference", "tool_name": "mcp_search"},
-            }),
-            ("system", {
-                "type": "tool_addition",
-                "tool": {"type": "tool_reference", "name": "mcp_search"},
-            }),
+            (
+                "user",
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "search",
+                    "content": [{"type": "tool_reference", "tool_name": "mcp_search"}],
+                },
+            ),
+            (
+                "user",
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "search",
+                    "content": {"type": "tool_reference", "tool_name": "mcp_search"},
+                },
+            ),
+            (
+                "system",
+                {
+                    "type": "tool_addition",
+                    "tool": {"type": "tool_reference", "name": "mcp_search"},
+                },
+            ),
         ],
     )
     def test_unknown_tool_reference_rejected_before_loading_model(

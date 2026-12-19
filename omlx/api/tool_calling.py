@@ -4301,8 +4301,8 @@ def tools_for_header(tools: list | None) -> list | None:
 
 
 def convert_tools_for_template(
-    tools: Optional[List], *, include_deferred: bool = False
-) -> Optional[List[dict]]:
+    tools: list | None, *, include_deferred: bool = False
+) -> list[dict] | None:
     """
     Convert OpenAI tools format to format expected by tokenizer.apply_chat_template.
 

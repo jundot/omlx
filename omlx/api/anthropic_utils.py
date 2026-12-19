@@ -907,9 +907,7 @@ def validate_anthropic_tool_references(
     return references, additions
 
 
-def _tool_result_definitions(
-    block: dict, definitions: dict[str, str] | None
-) -> str:
+def _tool_result_definitions(block: dict, definitions: dict[str, str] | None) -> str:
     if not definitions or block.get("is_error"):
         return ""
     return "\n".join(
