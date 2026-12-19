@@ -30,6 +30,11 @@ from . import gguf
 from .model_settings import QWEN4_EXP_MODEL_TYPES
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 
+try:
+    from safetensors import SafetensorError, safe_open
+except ImportError:
+    safe_open = None
+
 logger = logging.getLogger(__name__)
 
 ModelType = Literal[
@@ -1584,52 +1589,61 @@ def _resolve_hf_cache_entry(path: Path) -> HfCacheEntry | None:
     return HfCacheEntry(snapshot, model_id, source_repo_id)
 
 
-def _safetensors_has_mlx_metadata(path: Path) -> bool:
-    """Return True if any model safetensors shard declares MLX format."""
-    try:
-        from safetensors import safe_open
-    except Exception as e:
-        logger.debug(f"safetensors import failed while checking {path}: {e}")
-        return False
+def _native_bf16_weight(path: Path, config: dict) -> str | None:
+    text = config.get("text_config")
+    vision = config.get("vision_config")
+    if (
+        not isinstance(text, dict)
+        or text.get("dtype") != "bfloat16"
+        or not isinstance(vision, dict)
+        or not vision
+        or config.get("quantization") is not None
+        or config.get("quantization_config") is not None
+    ):
+        return None
 
+    match config.get("model_type"), config.get("architectures"):
+        case "gemma4", ["Gemma4ForConditionalGeneration"]:
+            if text.get("tie_word_embeddings") is not True:
+                return None
+            if not (path / "tokenizer.json").is_file():
+                return None
+            return "model.embed_vision.embedding_projection.weight"
+        case "qwen3_5", ["Qwen3_5ForConditionalGeneration"]:
+            tokenizer = "tokenizer.json"
+        case "qwen4_moe", ["Qwen4MoeForConditionalGeneration"]:
+            tokenizer = "tiktoken.model"
+        case _:
+            return None
+    if not (path / tokenizer).is_file():
+        return None
+    return "model.visual.merger.linear_fc2.weight"
+
+
+def _has_compatible_safetensors(path: Path, config: dict) -> bool:
+    if safe_open is None:
+        return False
+    native_weight = _native_bf16_weight(path, config)
     for shard in sorted(path.glob("model*.safetensors")):
         try:
             with safe_open(str(shard), framework="numpy") as f:
-                metadata = f.metadata() or {}
-        except Exception as e:
-            logger.debug(f"Could not read safetensors metadata from {shard}: {e}")
-            continue
-        if str(metadata.get("format", "")).lower() == "mlx":
-            return True
+                if str((f.metadata() or {}).get("format", "")).lower() == "mlx":
+                    return True
+                if native_weight is None:
+                    continue
+                names = f.keys()
+                if (
+                    native_weight in names
+                    and f.get_slice(native_weight).get_dtype() == "BF16"
+                ):
+                    logger.debug("Found BF16 weight %s in %s", native_weight, shard)
+                    return True
+        except (OSError, ValueError, SafetensorError) as error:
+            logger.debug("Could not read safetensors header %s: %s", shard, error)
     return False
 
 
 _MLX_NAME_RE = re.compile(r"(^|[-_/])mlx($|[-_/])", re.IGNORECASE)
-
-# Speculative-decoding helper checkpoints (e.g. z-lab/Qwen3.6-27B-DFlash) are
-# MLX-loadable drafts even though their safetensors are saved in PyTorch ("pt")
-# format and the repo name carries no "mlx" token, so the HF-cache MLX
-# heuristic must recognise them explicitly or they vanish from the draft-model
-# picker (#1643). Detection delegates to is_helper_model_config so the drafter
-# markers stay in sync with helper flagging and engine_pool's drafter
-# resolution.
-def _is_helper_checkpoint(model_path: Path) -> bool:
-    """True if ``model_path`` is a speculative-decoding helper checkpoint.
-
-    Must never raise on an unreadable entry: unlike the config reads inside
-    _register_model, this runs outside discover_models' per-model guard, so
-    an escaped exception would abort the whole scan. UnicodeDecodeError from
-    a non-UTF-8 config.json is a ValueError, not a JSONDecodeError.
-    """
-    config_path = model_path / "config.json"
-    if not config_path.exists():
-        return False
-    try:
-        with open(config_path) as f:
-            config = json.load(f)
-    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
-        return False
-    return is_helper_model_config(config)
 
 
 def _is_deepseek_v41_loadable_config(config) -> bool:
@@ -1699,11 +1713,10 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
         config = json.loads((model_dir / "config.json").read_text())
     except (OSError, ValueError):
         config = {}
-    if (
-        isinstance(config, dict)
-        and config.get("model_type") == "k2_horizon"
-        and not config.get("model_file")
-    ):
+    if not isinstance(config, dict):
+        config = {}
+    model_type = config.get("model_type")
+    if model_type == "k2_horizon" and not config.get("model_file"):
         try:
             from .patches.k2_horizon.checkpoint import checkpoint_files
 
@@ -1721,7 +1734,7 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
             f"{source_repo_id}"
         )
         return True
-    if _safetensors_has_mlx_metadata(model_dir):
+    if _has_compatible_safetensors(model_dir, config):
         return True
 
     repo_lower = source_repo_id.lower()
@@ -1731,16 +1744,14 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
         )
         return True
 
-    if _is_helper_checkpoint(model_dir):
+    if is_helper_model_config(config):
         logger.info(
             f"Treating HF cache model as MLX-compatible speculative-decoding "
             f"helper: {source_repo_id}"
         )
         return True
 
-    if isinstance(config, dict) and (
-        is_ernie5_5_release_config(config) or is_inkling2_release_config(config)
-    ):
+    if is_ernie5_5_release_config(config) or is_inkling2_release_config(config):
         logger.info(
             f"Treating HF cache model as repacked by an oMLX loader: {source_repo_id}"
         )
