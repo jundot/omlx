@@ -19,7 +19,12 @@ from omlx.cache.type_registry import CacheTypeRegistry
 from mlx_lm.generate_utils import BatchCounters
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models import qwen3, qwen3_5
-from mlx_lm.models.cache import KVCache, RotatingKVCache, make_prompt_cache
+from mlx_lm.models.cache import (
+    BatchRotatingKVCache,
+    KVCache,
+    RotatingKVCache,
+    make_prompt_cache,
+)
 from mlx_vlm.models import cache as vlm_cache
 from mlx_vlm.models.cache import BatchPoolingCache
 from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
@@ -2794,6 +2799,44 @@ class TestRotatingCacheMtpUndo:
         self._run_equivalence(
             lambda: vlm_cache.BatchRotatingKVCache(8, [0]), num_drafts=num_drafts
         )
+
+    @pytest.mark.parametrize(
+        "cache_cls",
+        [BatchRotatingKVCache, vlm_cache.BatchRotatingKVCache],
+        ids=["mlx_lm", "mlx_vlm"],
+    )
+    def test_wrapped_batch_window_masks_a_block_like_one_row(self, cache_cls):
+        """A multi-token update of a wrapped batch window shows a left-padded
+        row every key its own one-row cache shows."""
+        cache_rollback.apply()
+
+        def ids(tag, start, count):
+            values = (100 * tag + mx.arange(start, start + count)).astype(mx.float32)
+            return mx.broadcast_to(values.reshape(1, 1, count, 1), (1, 1, count, 4))
+
+        def read(cache, keys):
+            mask = cache.make_mask(keys.shape[2])
+            fetched, _ = cache.update_and_fetch(keys, keys)
+            return [
+                [sorted(v for v, on in zip(row, query) if on) for query in queries]
+                for row, queries in zip(
+                    fetched[:, 0, :, 0].tolist(), mask[:, 0].tolist()
+                )
+            ]
+
+        batch = cache_cls(6, [0, 6])
+        rows = [ids(0, 0, 9), ids(1, 0, 3)]
+        padded = mx.concatenate([mx.zeros((1, 1, 6, 4)), rows[1]], axis=2)
+        batch.update_and_fetch(*[mx.concatenate([rows[0], padded])] * 2)
+        refs = [cache_cls(6, [0]), cache_cls(6, [0])]
+        for ref, row in zip(refs, rows):
+            ref.update_and_fetch(row, row)
+        # Two one-token steps wrap the window in place; then a 3-token block.
+        for start, count in ((0, 1), (1, 1), (2, 3)):
+            rows = [ids(0, 9 + start, count), ids(1, 3 + start, count)]
+            assert read(batch, mx.concatenate(rows)) == [
+                read(ref, row)[0] for ref, row in zip(refs, rows)
+            ]
 
     def test_unarmed_update_keeps_stock_semantics(self):
         import mlx.core as mx
