@@ -632,3 +632,22 @@ def test_prefill_flags_follow_sushi_version(
     # Sushi 1.8 refuses both of these by name.
     assert ("--prefill-chunk" in cmd) is legacy
     assert ("--prefix-cache-entries" in cmd) is legacy
+
+
+@pytest.mark.parametrize(
+    "version, sends_parent_pid",
+    [("1.9.3", True), ("1.10.0-dev1", False), ("1.10.0", False), ("1.11.1", False)],
+)
+def test_parent_pid_follows_sushi_version(
+    sushi_pack, fake_sushi, tmp_path, version, sends_parent_pid
+):
+    binary, _ = find_sushi_binary(str(fake_sushi))
+    binary = sushi_mod.SushiBinary(binary.path, version, False)
+    engine = SushiEngine(
+        model_name=str(sushi_pack), model_id="q",
+        target=SushiTarget(binary, "qwen4_exp", True),
+        log_dir=tmp_path, options=SushiOptions(),
+    )
+    cmd = engine._serve_command(1)
+    # Sushi 1.10 refuses --parent-pid by name.
+    assert ("--parent-pid" in cmd) is sends_parent_pid
