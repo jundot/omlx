@@ -385,8 +385,8 @@ struct ReleaseNotesImage: Identifiable, Equatable {
 }
 
 enum ReleaseNotesHTML {
-    // GitHub release bodies place img tags on their own line, not inside <p>.
-    private static let imageBlockPattern = #"(?ism)<p\b[^>]*>\s*((?:<img\b[^>]*>\s*)+)</p>|^[ \t]*((?:<img\b[^>]*>[ \t]*)+(?:\r?\n[ \t]*(?:<img\b[^>]*>[ \t]*)+)*)(?=\r?\n|\z)"#
+    // GitHub release bodies place img tags on their own line.
+    private static let imageBlockPattern = #"(?ism)<p\b[^>]*>\s*((?:<img\b[^>]*>\s*)+)</p>|^[ \t]*((?:<img\b[^>\n]*>[ \t]*)+(?:\r?\n[ \t]*(?:<img\b[^>\n]*>[ \t]*)+)*)(?=\r?\n|\z)"#
     private static let imagePattern = #"(?is)<img\b([^>]*)>"#
     private static let attributePattern = #"([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(['"])(.*?)\2"#
 

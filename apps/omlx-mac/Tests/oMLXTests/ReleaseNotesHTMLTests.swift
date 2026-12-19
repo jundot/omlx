@@ -39,6 +39,28 @@ final class ReleaseNotesHTMLTests: XCTestCase {
         )
     }
 
+    func testConsecutiveBareImageLinesFormOneGroup() {
+        let notes = """
+            Pre
+
+            <img src="https://example.com/a.png" alt="a" />
+            <img src="https://example.com/b.png" alt="b" />
+
+            Post
+            """
+        XCTAssertEqual(
+            ReleaseNotesHTML.blocks(from: notes),
+            [
+                .markdown("Pre"),
+                .imageGroup([
+                    ReleaseNotesImage(url: URL(string: "https://example.com/a.png")!, alt: "a"),
+                    ReleaseNotesImage(url: URL(string: "https://example.com/b.png")!, alt: "b"),
+                ]),
+                .markdown("Post"),
+            ]
+        )
+    }
+
     func testImageInsideTextParagraphStaysMarkdown() {
         let notes = #"See <img src="https://example.com/a.png" alt="a"> inline."#
         XCTAssertEqual(ReleaseNotesHTML.blocks(from: notes), [.markdown(notes)])
