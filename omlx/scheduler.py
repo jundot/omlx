@@ -1216,8 +1216,9 @@ def _eval_cache_layer(layer: Any) -> None:
 
 def _clear_replaced_bank(layer: Any) -> None:
     """Clear the pool once a large layer's rows changed: no later layer fits its old buffers."""
+    live_arrays = getattr(layer, "live_arrays", None)
     try:
-        state = layer.state
+        state = live_arrays() if live_arrays else layer.state
     except (AttributeError, NotImplementedError):
         return
     size = sum(a.nbytes for _, a in tree_flatten(state) if isinstance(a, mx.array))
