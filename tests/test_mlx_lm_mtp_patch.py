@@ -4769,6 +4769,27 @@ def test_drafter_target_rollback_reports_a_cache_that_cannot_trim(
     assert cache.offset.tolist() == [16, 16]
 
 
+@pytest.mark.parametrize(
+    "layer",
+    [vlm_cache.CacheList(vlm_cache.KVCache()), vlm_cache.ArraysCache(1)],
+    ids=["nested", "arrays"],
+)
+def test_vlm_target_with_a_layer_the_rollback_cannot_trim_stays_single_row(
+    apply_drafter_target, layer
+):
+    """The per-row rollback trims top-level KV layers. A target whose cache
+    list has a nested layer or one that cannot trim drafts for one request."""
+    model = _tiny_glimmer(0, "plain")
+    model.make_cache = lambda: [vlm_cache.RotatingKVCache(8), layer]
+    vlm, language_model = model._vlm_model, model._language_model
+    apply_drafter_target(language_model)
+    engine = VLMBatchedEngine.__new__(VLMBatchedEngine)
+    engine._vlm_model, engine._adapter = vlm, model
+    engine.prepare_dflash_target()
+    _attach_tiny_dflash2(vlm, language_model, hidden=16, layer_ids=[0, 1], seed=1)
+    assert language_model._omlx_mtp_multi_request is False
+
+
 def test_clip_block_drafts_keeps_aligned_proposal_prefix():
     ids = mx.array([[1, 2], [3, 4], [5, 6], [7, 8]], dtype=mx.int32)
     logq = mx.log(mx.full((4, 2), 0.5))
