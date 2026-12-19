@@ -13,6 +13,7 @@ from omlx.model_discovery import (
     DiscoveredModel,
     _is_adapter_dir,
     _is_causal_lm_reranker,
+    _is_helper_checkpoint,
     _is_hf_cache_mlx_compatible,
     _is_unsupported_model,
     _read_model_context_length,
@@ -2469,22 +2470,53 @@ class TestHfCacheDiscovery:
         # a helper so it lands in the draft picker, not the chat-model list.
         assert models["z-lab--Qwen3.6-27B-DFlash"].is_helper is True
 
-    @pytest.mark.parametrize(
-        "config_bytes,expected",
-        [
-            (b'{"model_type":"qwen3","architectures":["DFlashDraftModel"]}', True),
-            (b'{"model_type":"llama","architectures":["LlamaForCausalLM"]}', False),
-            (None, False),
-            (b"{not json", False),
-            (b'\xff\xfe{"a": 1}', False),
-            (b'{"model_type":"qwen3","architectures":123}', False),
-        ],
-    )
-    def test_hf_cache_helper_configs(self, tmp_path, config_bytes, expected):
-        (tmp_path / "model.safetensors").write_bytes(b"\x00" * 8)
-        if config_bytes is not None:
-            (tmp_path / "config.json").write_bytes(config_bytes)
-        assert _is_hf_cache_mlx_compatible(tmp_path, "org/draft") is expected
+    def test_is_helper_checkpoint_on_disk_edge_cases(self, tmp_path):
+        """The on-disk wrapper qualifies a drafter config and never raises on
+        unreadable entries (it runs outside discover_models' per-model guard).
+
+        Marker-family coverage lives in TestIsHelperModelConfig; this pins
+        only the wrapper's own file-handling behavior.
+        """
+        draft = tmp_path / "draft"
+        draft.mkdir()
+        (draft / "config.json").write_text(
+            json.dumps({"model_type": "qwen3", "architectures": ["DFlashDraftModel"]})
+        )
+        assert _is_helper_checkpoint(draft) is True
+
+        # plain (non-draft) model config stays excluded
+        plain = tmp_path / "plain"
+        plain.mkdir()
+        (plain / "config.json").write_text(
+            json.dumps({"model_type": "llama", "architectures": ["LlamaForCausalLM"]})
+        )
+        assert _is_helper_checkpoint(plain) is False
+
+        # no config.json at all
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        assert _is_helper_checkpoint(empty) is False
+
+        # malformed JSON must not raise
+        bad_json = tmp_path / "bad-json"
+        bad_json.mkdir()
+        (bad_json / "config.json").write_text("{not json")
+        assert _is_helper_checkpoint(bad_json) is False
+
+        # non-UTF-8 bytes must not raise: UnicodeDecodeError is a ValueError,
+        # not a JSONDecodeError, and an escape here aborts the whole scan
+        bad_bytes = tmp_path / "bad-bytes"
+        bad_bytes.mkdir()
+        (bad_bytes / "config.json").write_bytes(b'\xff\xfe{"a": 1}')
+        assert _is_helper_checkpoint(bad_bytes) is False
+
+        # valid JSON with an unexpected schema must not raise either
+        bad_schema = tmp_path / "bad-schema"
+        bad_schema.mkdir()
+        (bad_schema / "config.json").write_text(
+            json.dumps({"model_type": "qwen3", "architectures": 123})
+        )
+        assert _is_helper_checkpoint(bad_schema) is False
 
     def test_invalid_vision_config_does_not_interrupt_scan(self, tmp_path, caplog):
         _, snap = self._make_hf_cache_entry(tmp_path, "mlx-community", "Broken")

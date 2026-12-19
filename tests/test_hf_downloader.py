@@ -2120,19 +2120,14 @@ class TestHFDownloaderRoutes:
         repo = self._make_hf_cache_repo(root, "mlx-community", "Original")
         snapshot = repo / "snapshots" / "abc123"
         pool = EnginePool()
-        manager = MagicMock()
-        manager.get_pinned_model_ids.return_value = []
-        settings = SimpleNamespace(
-            base_path=tmp_path, get_effective_model_dirs=lambda: [root]
-        )
+        patcher, manager = self._patch_route_state([root])
         with (
-            patch("omlx.engine_pool.get_global_settings", return_value=settings),
-            patch.multiple(
-                admin_routes,
-                _get_global_settings=lambda: settings,
-                _get_engine_pool=lambda: pool,
-                _get_settings_manager=lambda: manager,
+            patcher,
+            patch(
+                "omlx.engine_pool.get_global_settings",
+                return_value=SimpleNamespace(base_path=tmp_path),
             ),
+            patch.object(admin_routes, "_get_engine_pool", return_value=pool),
         ):
             pool.discover_models([str(root)])
             rows = (await admin_routes.list_hf_models(is_admin=True))["models"]
