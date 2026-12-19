@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 from mlx_vlm.tools.parsers import qwen3_coder
 
-from ...exceptions import InvalidRequestError
 from ..ernie5_5.processing import TokenizedPrompt
+
+_TURN_END = "<|im_end|>\n"
 
 
 def install_segment_chat(processor) -> None:
@@ -12,15 +13,17 @@ def install_segment_chat(processor) -> None:
     def apply_chat_template(
         messages, tokenize=False, continue_final_message=False, **kwargs
     ):
-        if continue_final_message:
-            raise InvalidRequestError(
-                "This model cannot continue a partial assistant message.",
-                field="messages",
-            )
+        # The Qwen4 tokenizer ignores continue_final_message and closes every turn.
+        partial = continue_final_message and messages[-1]["role"] == "assistant"
         token_ids = render(messages, tokenize=True, return_dict=False, **kwargs)
+        if partial:
+            token_ids = token_ids[: -len(tokenizer.encode(_TURN_END))]
         if tokenize:
             return token_ids
-        return TokenizedPrompt(render(messages, tokenize=False, **kwargs), token_ids)
+        text = render(messages, tokenize=False, **kwargs)
+        if partial:
+            text = text.removesuffix(_TURN_END)
+        return TokenizedPrompt(text, token_ids)
 
     processor.apply_chat_template = apply_chat_template
     tokenizer.has_tool_calling = True
