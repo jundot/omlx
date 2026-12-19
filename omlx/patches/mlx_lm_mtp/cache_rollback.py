@@ -240,9 +240,8 @@ def _fix_wrapped_mask(cls) -> None:
     original = cls.make_mask
 
     def make_mask(self, length, window_size=None, return_array=False):
-        # The stock mask takes _idx for the window length. In a wrapped window
-        # it is the ring cursor, so a multi-token update hid a padded row's
-        # oldest key.
+        # The stock mask (mlx-lm and mlx-vlm) reads _idx as the window length.
+        # In a wrapped window _idx is the ring cursor.
         cursor = self._idx
         if length > 1 and self.rotated:
             self._idx = self.keys.shape[2]
