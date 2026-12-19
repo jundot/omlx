@@ -312,6 +312,31 @@ def test_bf16_prefill_forces_fused_sdpa_only_where_supported(
     close(output, dense(cache, queries, mask), atol=8e-3, rtol=8e-3)
 
 
+def test_final_layer_prefill_output_stays_lazy(monkeypatch):
+    if not mx.metal.is_available():
+        pytest.skip("Fused prefill requires Metal")
+    dim = 128
+    cache = Affine8KVCache()
+    cache.update_and_fetch(
+        random((1, 2, 513, dim), mx.bfloat16),
+        random((1, 2, 513, dim), mx.bfloat16, 1),
+    )
+    queries = random((1, 16, 64, dim), mx.bfloat16, 2)
+    eager = cache.attention(queries, scale=dim**-0.5, mask="causal")
+    evaluations = []
+    original = mx.eval
+
+    def count(*args, **kwargs):
+        evaluations.append(len(args))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(mx, "eval", count)
+    cache.final_layer = True
+    lazy = cache.attention(queries, scale=dim**-0.5, mask="causal")
+    assert evaluations == []
+    assert mx.array_equal(lazy, eager).item()
+
+
 @pytest.mark.parametrize(
     "dim,repeats,rows,mask,force_fused,cache_class",
     [
