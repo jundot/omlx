@@ -50,6 +50,8 @@ _MAX_NATIVE_QUERY_LENGTH = 39
 _MAX_NATIVE_QUERY_LENGTH_SMALL_DIM = 48
 # Bound each unfused float32 score matrix to 64 MiB, or one query row.
 _MAX_SCORE_ELEMENTS = 16 * 1024 * 1024
+# Largest unpacked K/V a layer leaves lazy; 32 such layers held 34.5 MiB on M5 Pro.
+_MAX_LAZY_UNPACKED_BYTES = 1024 * 1024
 _NATIVE_LAUNCHABLE = {}
 _FUSED_QUANTIZE_LAUNCHABLE = {}
 _DEQUANTIZE_LAUNCHABLE = {}
@@ -1489,9 +1491,8 @@ class Affine4KVCache(TurboQuantKVCache):
             sinks,
         )
         output = self.value_codec._rotate_inverse(rotated_output).astype(queries.dtype)
-        if _state_length(keys_state) < _MIN_NATIVE_TOKENS:
-            # A cache this short unpacks to well under a megabyte; evaluating
-            # here would stop the forward once per layer for nothing.
+        if rotated_keys.nbytes + rotated_values.nbytes <= _MAX_LAZY_UNPACKED_BYTES:
+            # Evaluating here would stop the forward once per layer for nothing.
             return output
         # Copy evaluated output into a graph leaf so later layers do not
         # retain this layer's unpacked KV workspace.

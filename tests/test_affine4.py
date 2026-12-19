@@ -312,15 +312,20 @@ def test_bf16_prefill_forces_fused_sdpa_only_where_supported(
     close(output, dense(cache, queries, mask), atol=8e-3, rtol=8e-3)
 
 
-@pytest.mark.parametrize("rows", [1, 9])
-def test_short_cache_attention_stays_lazy(monkeypatch, rows):
+@pytest.mark.parametrize(
+    "heads,tokens,rows,evaluated",
+    [(2, 100, 1, []), (2, 100, 9, []), (4, 255, 1, []), (5, 255, 1, [1, 1])],
+)
+def test_attention_stays_lazy_up_to_one_mebibyte_of_unpacked_kv(
+    monkeypatch, heads, tokens, rows, evaluated
+):
     dim = 128
     cache = Affine8KVCache()
     cache.update_and_fetch(
-        random((1, 2, 100, dim), mx.bfloat16),
-        random((1, 2, 100, dim), mx.bfloat16, 1),
+        random((1, heads, tokens, dim), mx.bfloat16),
+        random((1, heads, tokens, dim), mx.bfloat16, 1),
     )
-    queries = random((1, 32, rows, dim), mx.bfloat16, 2)
+    queries = random((1, heads * 16, rows, dim), mx.bfloat16, 2)
     mask = "causal" if rows > 1 else None
     expected = dense(cache, queries, mask)
     cache.attention(queries, scale=dim**-0.5, mask=mask)
@@ -333,7 +338,7 @@ def test_short_cache_attention_stays_lazy(monkeypatch, rows):
 
     monkeypatch.setattr(mx, "eval", count)
     output = cache.attention(queries, scale=dim**-0.5, mask=mask)
-    assert evaluations == []
+    assert evaluations == evaluated
     monkeypatch.undo()
     close(output, expected, atol=8e-3, rtol=8e-3)
 
@@ -645,22 +650,27 @@ def test_bounded_prefill_preserves_masks_and_sinks(
 
 
 @pytest.mark.parametrize(
-    "cache_class,rows", [(Affine4KVCache, 16), (Affine8KVCache, 1)]
+    "cache_class,rows,heads,tokens",
+    [
+        (Affine4KVCache, 16, 4, 8192),
+        (Affine8KVCache, 1, 4, 8192),
+        (Affine8KVCache, 1, 128, 255),
+    ],
 )
 def test_portable_attention_peak_is_bounded_across_layers(
-    monkeypatch, cache_class, rows
+    monkeypatch, cache_class, rows, heads, tokens
 ):
     if not mx.metal.is_available():
         pytest.skip("Peak allocation tracking requires Metal")
     monkeypatch.setattr(affine4, "_tensor_ops_available", lambda: False)
     source = cache_class()
     source.update_and_fetch(
-        random((1, 4, 8192, 128), mx.bfloat16),
-        random((1, 4, 8192, 128), mx.bfloat16, seed=1),
+        random((1, heads, tokens, 128), mx.bfloat16),
+        random((1, heads, tokens, 128), mx.bfloat16, seed=1),
     )
     mx.eval(source.state)
     caches = [cache_class.from_state(source.state, source.meta_state) for _ in range(16)]
-    output = random((1, 16, rows, 128), mx.bfloat16, seed=2)
+    output = random((1, heads * 4, rows, 128), mx.bfloat16, seed=2)
     mx.eval(output, *[part for cache in caches for state in cache.state for part in state])
     mx.synchronize()
     mx.clear_cache()
