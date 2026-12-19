@@ -239,6 +239,96 @@ def test_actual_native_matches_portable(
     close(native, portable, atol=6e-3 if dtype == mx.bfloat16 else 2e-3)
 
 
+def _rows_kernel_launches(monkeypatch, verdict):
+    """Force the rows-kernel timing verdict and record each attention launch."""
+    require_tensor_ops()
+    if not affine4.is_nax_available():
+        pytest.skip("The rows kernel needs the tensor unit")
+    launches = []
+    kernel_for = affine4._mpp_attention_kernel
+
+    def recording(*geometry):
+        launches.append(geometry)
+        return kernel_for(*geometry)
+
+    monkeypatch.setattr(affine4, "_mpp_attention_kernel", recording)
+    monkeypatch.setattr(affine4, "faster_on_this_gpu", lambda *args: verdict)
+    return launches
+
+
+@pytest.mark.parametrize(
+    "cache_class,heads,repeats,rows,dim,tokens,with_sinks",
+    [
+        (Affine8KVCache, 2, 16, 1, 128, 1000, False),
+        (Affine8KVCache, 2, 16, 9, 128, 4100, True),
+        (Affine4KVCache, 2, 16, 3, 128, 1500, False),
+        (Affine4KVCache, 3, 4, 2, 96, 257, True),
+        (Affine8KVCache, 2, 3, 48, 64, 700, False),
+    ],
+)
+def test_rows_kernel_matches_dense_attention(
+    monkeypatch, cache_class, heads, repeats, rows, dim, tokens, with_sinks
+):
+    launches = _rows_kernel_launches(monkeypatch, True)
+    cache = cache_class()
+    cache.update_and_fetch(
+        random((1, heads, tokens, dim), mx.bfloat16),
+        random((1, heads, tokens, dim), mx.bfloat16, 1),
+    )
+    q = random((1, heads * repeats, rows, dim), mx.bfloat16, 2)
+    mask = "causal" if rows > 1 else None
+    sinks = mx.linspace(4, 9, heads * repeats) if with_sinks else None
+    out = affine4._native_attention(cache, q, *cache.state, dim**-0.5, mask, sinks)
+    row_groups = -(-repeats * rows // 16)
+    assert launches == [
+        (dim, repeats, rows, 16, row_groups, 16, 1, heads, cache.key_codec.bits, True)
+    ]
+    close(out, dense(cache, q, mask, sinks), atol=6e-3)
+
+
+@pytest.mark.parametrize("cache_class", [BatchAffine4KVCache, BatchAffine8KVCache])
+def test_rows_kernel_batch_padding_mask_and_row_ends(monkeypatch, cache_class):
+    launches = _rows_kernel_launches(monkeypatch, True)
+    cache = cache_class([37, 0])
+    cache.update_and_fetch(random((2, 2, 260, 64)), random((2, 2, 260, 64), seed=1))
+    mask = cache.make_mask(7) & (mx.arange(267) % 3 != 0)
+    cache.update_and_fetch(random((2, 2, 7, 64), seed=3), random((2, 2, 7, 64), seed=4))
+    q = random((2, 6, 7, 64), seed=2)
+    out = affine4._native_attention(cache, q, *cache.state, 0.125, mask)
+    close(out, dense(cache, q, mask))
+
+    ragged = cache_class([0, 0, 0])
+    q = _ragged(ragged, 2, 128, 700, 5, [0, 4, 2], 1)
+    out = affine4._native_attention(ragged, q, *ragged.state, 128**-0.5, None)
+    close(out, _row_reference(ragged, q, ragged._row_ends), atol=4e-3, rtol=4e-3)
+    assert [launch[-1] for launch in launches] == [True, True]
+
+
+def test_rows_kernel_runs_only_where_timed_faster(monkeypatch):
+    launches = _rows_kernel_launches(monkeypatch, False)
+    cache = Affine8KVCache()
+    cache.update_and_fetch(
+        random((1, 2, 1000, 128), mx.bfloat16),
+        random((1, 2, 1000, 128), mx.bfloat16, 1),
+    )
+    q = random((1, 32, 3, 128), mx.bfloat16, 2)
+    out = affine4._native_attention(cache, q, *cache.state, 128**-0.5, "causal")
+    assert launches == [(128, 16, 3, 16, 3, 16, 4, 2, 8, False)]
+    close(out, dense(cache, q, "causal"), atol=6e-3)
+
+    def untimed(*args):
+        raise AssertionError("wide heads keep the chunked kernel without a timing")
+
+    monkeypatch.setattr(affine4, "faster_on_this_gpu", untimed)
+    wide = Affine8KVCache()
+    wide.update_and_fetch(
+        random((1, 2, 300, 256), mx.bfloat16), random((1, 2, 300, 256), mx.bfloat16, 1)
+    )
+    q = random((1, 16, 1, 256), mx.bfloat16, 2)
+    assert affine4._native_attention(wide, q, *wide.state, 0.0625, None) is not None
+    assert launches[-1] == (256, 8, 1, 8, 1, 8, 4, 2, 8, False)
+
+
 @pytest.mark.parametrize(
     "cache_class,codec_class,packed_code,decoded_code,tokens",
     [

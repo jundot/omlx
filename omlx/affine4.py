@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import struct
-from functools import cache, lru_cache
+from functools import cache, lru_cache, partial
 
 import mlx.core as mx
 from mlx_vlm.turboquant import (
@@ -20,8 +20,10 @@ from mlx_vlm.turboquant import (
     _unpack_lowbit,
 )
 
+from .custom_kernels.nax import is_nax_available
 from .turboquant_kv import BatchTurboQuantKVCache, _growth_step
 from .utils.fatal import is_command_buffer_error
+from .utils.gpu_timing import faster_on_this_gpu
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +47,11 @@ _MIN_NATIVE_TOKENS = 256
 # 16-row chunks were faster than 32 rows on M3 Ultra and M5 Max and 24 rows on M5 Pro.
 # 16 rows at dim 512 use 23 KiB of the 32 KiB threadgroup memory.
 _MAX_PADDED_ROWS = 16
+# The rows kernel runs one simdgroup per 16 query rows. 320 simdgroups a launch
+# were faster than 160, 240, 480 and 640 on M5 Pro, where it beat the chunked
+# kernel up to dim 128 and not at 256 or 512.
+_ROWS_SIMDGROUPS = 320
+_ROWS_MAX_DIM = 128
 # Longer query blocks keep the dequantized fused-SDPA route.
 _MAX_NATIVE_QUERY_LENGTH = 39
 _MAX_NATIVE_QUERY_LENGTH_SMALL_DIM = 48
@@ -723,6 +730,248 @@ _MPP_REDUCE_SOURCE = r"""
 """
 
 
+_MPP_ROWS_SOURCE = r"""
+    // One simdgroup scores 16 of its KV head's (repeat, position) rows; scores and
+    // value accumulators stay in its registers. On the tensor unit a lane owns rows
+    // {fm, fm + 8} and columns fn..fn+3 of every 16 of a matmul2d destination.
+    constexpr int BK = 64;
+    constexpr int PD = Dim % 64 == 0 ? 64 : 32;
+    constexpr int Slots = BK / 4;
+    constexpr int OCap = PD / 2;
+    constexpr int TotalRows = Repeats * QueryLength;
+    constexpr float Masked = -3.0e38f;
+    constexpr float Live = -1.0e38f;
+    uint lane = thread_index_in_simdgroup;
+    uint3 group = threadgroup_position_in_grid;
+    int fm = int(((lane >> 2) & 4) | ((lane >> 1) & 3));
+    int fn = int((((lane >> 2) & 2) | (lane & 1)) * 4);
+
+    int batch = int(group.y);
+    int kv_head = int(group.x) / Chunks;
+    int row_base = (int(group.x) % Chunks) * 16;
+    int block = int(group.z);
+    int tokens = int(params[0]);
+    int blocks = int(params[1]);
+    float attention_scale = as_type<float>(params[2]);
+    bool causal = bool(params[3]);
+    int valid_start = int(valid_starts[batch]);
+    int valid_end = int(valid_ends[batch]);
+    int ntiles = (tokens + BK - 1) / BK;
+    int tiles_per_block = (ntiles + blocks - 1) / blocks;
+    int tile_begin = block * tiles_per_block;
+    int tile_end = min(ntiles, tile_begin + tiles_per_block);
+
+    auto key_scale = key_scales + batch * int(key_scales_strides[0]) +
+        kv_head * int(key_scales_strides[1]);
+    auto value_scale = value_scales + batch * int(value_scales_strides[0]) +
+        kv_head * int(value_scales_strides[1]);
+    int key_scale_stride = int(key_scales_strides[2]);
+    int value_scale_stride = int(value_scales_strides[2]);
+    int mask_stride = int(mask_strides[3]);
+
+    using KVFormat = metal::conditional_t<Bits == 4, int4b_format, int8_t>;
+    using KVStorage = metal::conditional_t<Bits == 4, uchar, int8_t>;
+    using KVTensor = tensor<device KVFormat, dextents<int, 2>, tensor_inline>;
+    using RowTensor = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
+    KVTensor k_tensor(
+        reinterpret_cast<device KVStorage*>((device uchar*)(keys +
+            batch * int(keys_strides[0]) + kv_head * int(keys_strides[1]))),
+        dextents<int, 2>{Dim, tokens},
+        array<int, 2>{1, int(keys_strides[2]) * ValuesPerWord});
+    KVTensor v_tensor(
+        reinterpret_cast<device KVStorage*>((device uchar*)(values +
+            batch * int(values_strides[0]) + kv_head * int(values_strides[1]))),
+        dextents<int, 2>{Dim, tokens},
+        array<int, 2>{1, int(values_strides[2]) * ValuesPerWord});
+
+    threadgroup half q_tile[16 * Dim];
+    threadgroup half p_tile[16 * BK];
+    threadgroup float query_scales[16];
+    if (lane < 16) {
+        int row = row_base + int(lane);
+        float maximum = 0.0f;
+        if (row < TotalRows) {
+            int offset = batch * int(queries_strides[0]) +
+                (kv_head * Repeats + row / QueryLength) * int(queries_strides[1]) +
+                (row % QueryLength) * int(queries_strides[2]);
+            for (int d = 0; d < Dim; ++d)
+                maximum = max(maximum, abs(float(queries[offset + d])));
+        }
+        query_scales[lane] = max(1.0f, maximum / 60000.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = int(lane); i < 16 * Dim; i += 32) {
+        int row = row_base + i / Dim;
+        if (row < TotalRows) {
+            int offset = batch * int(queries_strides[0]) +
+                (kv_head * Repeats + row / QueryLength) * int(queries_strides[1]) +
+                (row % QueryLength) * int(queries_strides[2]);
+            q_tile[i] = half(float(queries[offset + i % Dim]) / query_scales[i / Dim]);
+        } else {
+            q_tile[i] = half(0.0f);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    RowTensor q_tensor(q_tile, dextents<int, 2>{Dim, 16});
+    RowTensor p_tensor(p_tile, dextents<int, 2>{BK, 16});
+    auto q_slice = q_tensor.template slice<Dim, 16>(0, 0);
+    auto p_slice = p_tensor.template slice<BK, 16>(0, 0);
+
+    float gain[2];
+    int row_end[2];
+    bool live[2];
+    int mask_row[2];
+    int unmasked_end = valid_end;
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 2; ++i) {
+        int row = row_base + fm + 8 * i;
+        int position = row % QueryLength;
+        live[i] = row < TotalRows;
+        gain[i] = query_scales[fm + 8 * i] * attention_scale;
+        row_end[i] = causal ? valid_end - QueryLength + position + 1 : valid_end;
+        mask_row[i] = batch * int(mask_strides[0]) +
+            (kv_head * Repeats + row / QueryLength) * int(mask_strides[1]) +
+            position * int(mask_strides[2]);
+        if (live[i])
+            unmasked_end = min(unmasked_end, row_end[i]);
+    }
+    // Tiles inside [valid_start, unmasked_end) skip the per-element mask test.
+    unmasked_end = HasMask ? 0 : simd_min(unmasked_end);
+
+    constexpr auto qk_desc = matmul2d_descriptor(16, BK, Dim, false, true, false);
+    matmul2d<qk_desc, execution_simdgroup> qk_op;
+    constexpr auto pv_desc = matmul2d_descriptor(
+        16, PD, BK, false, false, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<pv_desc, execution_simdgroup> pv_op;
+    auto k_first = k_tensor.template slice<Dim, BK>(0, tile_begin * BK);
+    auto v_first = v_tensor.template slice<PD, BK>(0, tile_begin * BK);
+    using STile = decltype(qk_op.template get_destination_cooperative_tensor<
+        decltype(q_slice), decltype(k_first), float>());
+    using OTile = decltype(pv_op.template get_destination_cooperative_tensor<
+        decltype(p_slice), decltype(v_first), float>());
+    float o[(Dim / PD) * OCap];
+    #pragma clang loop unroll(full)
+    for (short k = 0; k < (Dim / PD) * OCap; ++k) o[k] = 0.0f;
+
+    // The partition's largest value scale keeps the FP16 probabilities <= 1.
+    float block_scale = 0.0f;
+    for (int t = tile_begin * BK + int(lane); t < min(tokens, tile_end * BK); t += 32)
+        block_scale = max(block_scale, float(value_scale[t * value_scale_stride]));
+    block_scale = simd_max(block_scale);
+    block_scale = block_scale > 0.0f ? block_scale : 1.0f;
+
+    float row_m[2] = {Masked, Masked};
+    float row_l[2] = {0.0f, 0.0f};
+    for (int tile = tile_begin; tile < tile_end; ++tile) {
+        int token = tile * BK;
+        if (token + BK <= valid_start || token >= valid_end)
+            continue;
+
+        STile s_ct;
+        auto k_slice = k_tensor.template slice<Dim, BK>(0, token);
+        qk_op.run(q_slice, k_slice, s_ct);
+        float s[2][Slots];
+        #pragma clang loop unroll(full)
+        for (short e = 0; e < BK / 2; ++e) {
+            auto at = s_ct.get_multidimensional_index(e);
+            s[at[1] >> 3][(at[0] >> 4) * 4 + (at[0] & 3)] = s_ct[e];
+        }
+
+        float value_gain[Slots];
+        float tile_m[2] = {Masked, Masked};
+        if (token >= valid_start && token + BK <= unmasked_end) {
+            #pragma clang loop unroll(full)
+            for (short k = 0; k < Slots; ++k) {
+                int t = token + (k / 4) * 16 + fn + k % 4;
+                float ks = float(key_scale[t * key_scale_stride]);
+                value_gain[k] = float(value_scale[t * value_scale_stride]) / block_scale;
+                #pragma clang loop unroll(full)
+                for (short i = 0; i < 2; ++i) {
+                    s[i][k] *= gain[i] * ks;
+                    tile_m[i] = max(tile_m[i], s[i][k]);
+                }
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (short k = 0; k < Slots; ++k) {
+                int t = token + (k / 4) * 16 + fn + k % 4;
+                int stored = min(t, tokens - 1);
+                float ks = float(key_scale[stored * key_scale_stride]);
+                value_gain[k] =
+                    float(value_scale[stored * value_scale_stride]) / block_scale;
+                #pragma clang loop unroll(full)
+                for (short i = 0; i < 2; ++i) {
+                    bool on = live[i] && t >= valid_start && t < row_end[i];
+                    if (HasMask)
+                        on = on && mask[mask_row[i] + t * mask_stride];
+                    s[i][k] = on ? s[i][k] * gain[i] * ks : Masked;
+                    tile_m[i] = max(tile_m[i], s[i][k]);
+                }
+            }
+        }
+
+        // Online softmax; the four lanes of a row differ in lane bits 0 and 3.
+        float factor[2];
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 2; ++i) {
+            tile_m[i] = max(tile_m[i], simd_shuffle_xor(tile_m[i], ushort(1)));
+            tile_m[i] = max(tile_m[i], simd_shuffle_xor(tile_m[i], ushort(8)));
+            float new_m = max(row_m[i], tile_m[i]);
+            factor[i] = row_m[i] > Live ? fast::exp(row_m[i] - new_m) : 0.0f;
+            row_m[i] = new_m;
+            float part = 0.0f;
+            #pragma clang loop unroll(full)
+            for (short k = 0; k < Slots; ++k) {
+                float weight = s[i][k] > Live ? fast::exp(s[i][k] - new_m) : 0.0f;
+                part += weight;
+                p_tile[(fm + 8 * i) * BK + (k / 4) * 16 + fn + k % 4] =
+                    half(weight * value_gain[k]);
+            }
+            part += simd_shuffle_xor(part, ushort(1));
+            part += simd_shuffle_xor(part, ushort(8));
+            row_l[i] = row_l[i] * factor[i] + part;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (short d = 0; d < Dim / PD; ++d) {
+            OTile o_ct;
+            #pragma clang loop unroll(full)
+            for (short e = 0; e < OCap; ++e) {
+                auto at = o_ct.get_multidimensional_index(e);
+                o_ct[e] = o[d * OCap + e] * factor[at[1] >> 3];
+            }
+            auto v_slice = v_tensor.template slice<PD, BK>(PD * d, token);
+            pv_op.run(p_slice, v_slice, o_ct);
+            #pragma clang loop unroll(full)
+            for (short e = 0; e < OCap; ++e) o[d * OCap + e] = o_ct[e];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    int out_row = (int(group.y) * NumKvHeads + int(group.x)) * 16;
+    OTile o_ct;
+    #pragma clang loop unroll(full)
+    for (short d = 0; d < Dim / PD; ++d) {
+        #pragma clang loop unroll(full)
+        for (short e = 0; e < OCap; ++e) {
+            auto at = o_ct.get_multidimensional_index(e);
+            partials[((out_row + at[1]) * blocks + block) * Dim + PD * d + at[0]] =
+                o[d * OCap + e] * block_scale;
+        }
+    }
+    if (fn == 0) {
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 2; ++i) {
+            int idx = (out_row + fm + 8 * i) * blocks + block;
+            sums[idx] = row_l[i];
+            maxs[idx] = row_m[i];
+        }
+    }
+"""
+
+
 @cache
 def _mpp_attention_kernel(
     dim: int,
@@ -734,11 +983,13 @@ def _mpp_attention_kernel(
     warps: int,
     kv_heads: int,
     bits: int = _BITS,
+    rows: bool = False,
 ):
     return mx.fast.metal_kernel(
         name=(
-            f"affine{bits}_mpp_d{dim}_r{repeats}_l{query_length}_"
-            f"c{chunk_rows}x{chunks}_m{padded_rows}_w{warps}_h{kv_heads}"
+            f"affine{bits}_{'rows' if rows else 'mpp'}_d{dim}_r{repeats}_"
+            f"l{query_length}_c{chunk_rows}x{chunks}_m{padded_rows}_w{warps}_"
+            f"h{kv_heads}"
         ),
         input_names=[
             "queries",
@@ -753,7 +1004,7 @@ def _mpp_attention_kernel(
         ],
         output_names=["partials", "sums", "maxs"],
         header=_MPP_HEADER,
-        source=_MPP_ATTENTION_SOURCE,
+        source=_MPP_ROWS_SOURCE if rows else _MPP_ATTENTION_SOURCE,
         ensure_row_contiguous=False,
         compile_options={"math_mode": "fast"},
     )
@@ -808,6 +1059,7 @@ def _native_attention(
     scale: float,
     mask,
     sinks: mx.array | None = None,
+    rows_kernel: bool | None = None,
 ) -> mx.array | None:
     if (
         mx.default_device() != mx.gpu
@@ -853,9 +1105,9 @@ def _native_attention(
     ):
         return None
     repeats = query_heads // kv_heads
-    warps = _attention_warps(dim)
+    warps = 1 if rows_kernel else _attention_warps(dim)
     total_rows = repeats * query_length
-    group = min(total_rows, _MAX_PADDED_ROWS)
+    group = 16 if rows_kernel else min(total_rows, _MAX_PADDED_ROWS)
     max_query_length = (
         _MAX_NATIVE_QUERY_LENGTH if dim > 128 else _MAX_NATIVE_QUERY_LENGTH_SMALL_DIM
     )
@@ -893,13 +1145,42 @@ def _native_attention(
     else:
         valid_ends = mx.full((batch,), tokens, dtype=mx.int32)
 
-    blocks = _attention_blocks(tokens, kv_heads, dim)
+    if rows_kernel is None and dim <= _ROWS_MAX_DIM and is_nax_available():
+        candidate, stock = (
+            partial(
+                _native_attention,
+                cache,
+                queries,
+                keys_state,
+                values_state,
+                scale,
+                "causal" if causal else mask if has_mask else None,
+                sinks,
+                choice,
+            )
+            for choice in (True, False)
+        )
+        shape = (batch, kv_heads, repeats, query_length, dim, cache.key_codec.bits)
+        if faster_on_this_gpu(
+            ("affine_rows", shape, has_mask, tokens.bit_length()), candidate, stock
+        ):
+            return candidate()
+
+    blocks = (
+        min(
+            (tokens + 63) // 64, max(1, _ROWS_SIMDGROUPS // (batch * kv_heads * chunks))
+        )
+        if rows_kernel
+        else _attention_blocks(tokens, kv_heads, dim)
+    )
     partition_tiles = ((tokens + 63) // 64 + blocks - 1) // blocks
     # Normalized probabilities are <= 1. Keep FP16 partials only when the
     # signed-code bound leaves headroom below 65,504.
     max_code = -cache.value_codec.minimum_code
     accumulator = (
-        mx.float16 if partition_tiles * 64 * max_code <= 49_152 else mx.float32
+        mx.float16
+        if not rows_kernel and partition_tiles * 64 * max_code <= 49_152
+        else mx.float32
     )
     params = mx.array(
         [tokens, blocks, _float_bits(float(scale)), int(causal)], dtype=mx.uint32
@@ -926,12 +1207,15 @@ def _native_attention(
         accumulator,
         has_mask,
         has_sinks,
+        bool(rows_kernel),
     )
     if _NATIVE_LAUNCHABLE.get(signature) is False:
         return None
 
     try:
-        pass1 = _mpp_attention_kernel(*geometry, cache.key_codec.bits)
+        pass1 = _mpp_attention_kernel(
+            *geometry, cache.key_codec.bits, bool(rows_kernel)
+        )
         # One launch: threadgroup x = kv_head * chunks + chunk, chunk fastest,
         # so the chunks of a KV head stream the same K/V tiles together.
         partials, sums, maxs = pass1(
