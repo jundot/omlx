@@ -216,6 +216,8 @@ def sushi_min_version(config: dict) -> tuple[int, int, int] | None:
 # these widths) and dropped --prefix-cache-entries (the RAM cache keeps one
 # conversation per --max-concurrent slot, default 1); both now refuse by name.
 _SPLIT_PREFILL_VERSION = (1, 8, 0)
+# Sushi 1.10 refuses --parent-pid by name; oMLX's watchdog shell covers it.
+_NO_PARENT_PID_VERSION = (1, 10, 0)
 _PREFILL_CHUNK_WIDTHS = (512, 1024, 2048, 4096, 8192)
 
 
@@ -745,9 +747,6 @@ class SushiEngine(SplashEngine):
             str(port),
             "--api-key-env",
             SUSHI_API_KEY_ENV,
-            # Exit with oMLX even if the watchdog shell is killed first.
-            "--parent-pid",
-            str(os.getpid()),
             # oMLX owns loading and eviction; one model per Sushi process.
             "--max-resident-models",
             "1",
@@ -755,6 +754,9 @@ class SushiEngine(SplashEngine):
             "--log-file",
             "off",
         ]
+        if version is None or version < _NO_PARENT_PID_VERSION:
+            # Exit with oMLX even if the watchdog shell is killed first.
+            command += ["--parent-pid", str(os.getpid())]
         if self._target.model_type in _QWEN_TUNED_TYPES:
             command += ["--kv-quant", o.kv_quant]
             command.append("--mtp" if o.mtp else "--no-mtp")
