@@ -196,6 +196,7 @@ def test_armed_eight_row_call_follows_the_timing(monkeypatch):
     assert mx.allclose(routed, sg8, atol=2e-2, rtol=2e-2).item()
 
 
+@needs_nax
 def test_armed_route_keeps_stock_where_stock_times_faster(monkeypatch):
     assert vq.apply_verify_qmm_patch()
     linear = _linear(4096, 4096, 4, mx.bfloat16, seed=17)
