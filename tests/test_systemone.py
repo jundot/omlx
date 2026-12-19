@@ -125,6 +125,46 @@ def test_clef_answer_format():
     assert noul == {"type": "noul", "noul": 0.1235}
 
 
+def test_clef2_rejects_mismatched_hidden_size_before_backbone_load(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "qwen4_moe", "text_config": {"hidden_size": 2048}})
+    )
+    (tmp_path / "joint_head_config.json").write_text(json.dumps({"hidden_size": 8192}))
+    model = clef.ClefModel(str(tmp_path))
+    monkeypatch.setattr(model.backbone, "load", lambda: pytest.fail("loaded backbone"))
+    with pytest.raises(ValueError, match="hidden_size"):
+        model.load()
+
+
+def test_clef2_indexed_backbone_uses_local_processor_view(tmp_path):
+    for name in (
+        "joint_head.safetensors",
+        "model.safetensors.index.json",
+        "tiktoken.model",
+    ):
+        (tmp_path / name).touch()
+    original = json.dumps({"tokenizer_class": "Qwen4Tokenizer", "auto_map": {"x": "y"}})
+    (tmp_path / "tokenizer_config.json").write_text(original)
+    (tmp_path / "processor_config.json").write_text(
+        '{"processor_class":"Qwen4Processor"}'
+    )
+    with decision._backbone_files(tmp_path, "qwen4_moe") as view:
+        assert view != tmp_path
+        assert not (view / "joint_head.safetensors").exists()
+        assert (view / "tiktoken.model").samefile(tmp_path / "tiktoken.model")
+        tokenizer = json.loads((view / "tokenizer_config.json").read_text())
+        assert tokenizer["tokenizer_class"] == "TokenizersBackend"
+        assert "auto_map" not in tokenizer
+        processor = json.loads((view / "processor_config.json").read_text())
+        assert processor["processor_class"] == "Qwen3VLProcessor"
+    assert not view.exists()
+    assert (tmp_path / "tokenizer_config.json").read_text() == original
+    with decision._backbone_files(tmp_path, "qwen3_5") as unchanged:
+        assert unchanged == tmp_path
+
+
 def test_joint_head_parameter_names_match_checkpoint_layout():
     head = clef.JointSchemaHead(
         hidden_size=16, width=8, routing_layers=2, layers=4, heads=2, feedforward=16
