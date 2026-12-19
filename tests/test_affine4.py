@@ -312,6 +312,32 @@ def test_bf16_prefill_forces_fused_sdpa_only_where_supported(
     close(output, dense(cache, queries, mask), atol=8e-3, rtol=8e-3)
 
 
+@pytest.mark.parametrize("rows", [1, 9])
+def test_short_cache_attention_stays_lazy(monkeypatch, rows):
+    dim = 128
+    cache = Affine8KVCache()
+    cache.update_and_fetch(
+        random((1, 2, 100, dim), mx.bfloat16),
+        random((1, 2, 100, dim), mx.bfloat16, 1),
+    )
+    queries = random((1, 32, rows, dim), mx.bfloat16, 2)
+    mask = "causal" if rows > 1 else None
+    expected = dense(cache, queries, mask)
+    cache.attention(queries, scale=dim**-0.5, mask=mask)
+    evaluations = []
+    original = mx.eval
+
+    def count(*args, **kwargs):
+        evaluations.append(len(args))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(mx, "eval", count)
+    output = cache.attention(queries, scale=dim**-0.5, mask=mask)
+    assert evaluations == []
+    monkeypatch.undo()
+    close(output, expected, atol=8e-3, rtol=8e-3)
+
+
 @pytest.mark.parametrize(
     "dim,repeats,rows,mask,force_fused,cache_class",
     [

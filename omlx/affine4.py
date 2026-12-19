@@ -1489,6 +1489,10 @@ class Affine4KVCache(TurboQuantKVCache):
             sinks,
         )
         output = self.value_codec._rotate_inverse(rotated_output).astype(queries.dtype)
+        if _state_length(keys_state) < _MIN_NATIVE_TOKENS:
+            # A cache this short unpacks to well under a megabyte; evaluating
+            # here would stop the forward once per layer for nothing.
+            return output
         # Copy evaluated output into a graph leaf so later layers do not
         # retain this layer's unpacked KV workspace.
         mx.eval(output)
