@@ -18,7 +18,7 @@ import pytest
 from mlx.utils import tree_flatten
 from omlx.cache.type_registry import CacheTypeRegistry
 from mlx_lm.generate_utils import BatchCounters
-from mlx_lm.generate import BatchGenerator
+from mlx_lm.generate import BatchGenerator, GenerationBatch
 from mlx_lm.models import qwen3, qwen3_5
 from mlx_lm.models.cache import (
     BatchKVCache,
@@ -4894,6 +4894,39 @@ def test_glimmer_masks_each_cache_class_by_its_own_rows(apply_drafter_target):
     got = language_model(tokens, cache=cache).logits
     want = language_model(tokens, cache=twin).logits
     assert mx.allclose(got, want, atol=1e-5).item()
+
+
+def test_request_leaving_a_ragged_skip_last_batch_keeps_its_layers_aligned(
+    apply_drafter_target,
+):
+    """The plain last layer ends each row where the quantized layer does after
+    a ragged commit, and still does after a request leaves the batch, so later
+    commits move no row."""
+    language_model, cache = _ragged_skip_last_batch(apply_drafter_target)
+    assert fused_batch._mixed_rows_agree(cache)
+    batch = SimpleNamespace(
+        model=language_model,
+        uids=[0, 1, 2],
+        prompt_cache=cache,
+        _next_tokens=mx.array([52, 53, 54]),
+        **{
+            name: [None] * 3
+            for name in (
+                "tokens",
+                "samplers",
+                "logits_processors",
+                "max_tokens",
+                "stop_sequences",
+                "_next_logprobs",
+                "_token_context",
+                "_num_tokens",
+                "_matchers",
+            )
+        },
+    )
+    GenerationBatch.filter(batch, [1, 2])
+    assert fused_batch._mixed_rows_agree(cache)
+    assert cache[1].left_padding.tolist() == cache[2].left_padding.tolist()
 
 
 def test_clip_block_drafts_keeps_aligned_proposal_prefix():
