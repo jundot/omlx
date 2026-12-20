@@ -4813,6 +4813,68 @@ class TestSchedulerArraysCacheBlockAlignment:
     def test_plain_kv_cache_is_not_arrays_cache(self):
         assert not Scheduler._cache_tree_has_arrays_cache(KVCache())
 
+    @pytest.mark.parametrize(
+        "offload,speed,nax,ram_gb,expected",
+        [
+            (True, True, True, 64, 16384),
+            (True, False, True, 64, 2048),
+            (False, True, True, 64, 2048),
+            (True, True, False, 64, 2048),
+            (True, True, True, 48, 2048),
+        ],
+    )
+    def test_mistral_offload_prefill_aligns_cache_boundaries(
+        self, mock_tokenizer, tmp_path, offload, speed, nax, ram_gb, expected
+    ):
+        with (
+            patch("omlx.settings.get_system_memory", return_value=ram_gb * 1024**3),
+            patch("omlx.custom_kernels.nax.is_nax_available", return_value=nax),
+        ):
+            scheduler = Scheduler(
+                model=self._hybrid_model("mistral_large5"),
+                tokenizer=mock_tokenizer,
+                config=SchedulerConfig(
+                    paged_ssd_cache_dir=str(tmp_path),
+                    moe_offload_active=offload,
+                    prefill_speed_priority=speed,
+                ),
+            )
+        try:
+            assert scheduler._prefill_step_size_for_progress(0, 14790) == expected
+            assert scheduler.config.paged_cache_block_size == expected
+            if speed:
+                assert scheduler._admission_charge_tokens(32768) == expected
+                scheduler.config.prefill_speed_priority = False
+                scheduler._prefill_speed_priority = False
+                assert scheduler._prefill_step_size_for_progress(0, 14790) == 2048
+                assert scheduler.config.paged_cache_block_size == expected
+        finally:
+            scheduler.shutdown()
+
+    @pytest.mark.parametrize("paged,expected", [(False, 16384), (True, 2048)])
+    def test_mistral_live_speed_priority_respects_existing_blocks(
+        self, mock_tokenizer, tmp_path, paged, expected
+    ):
+        with (
+            patch("omlx.settings.get_system_memory", return_value=64 * 1024**3),
+            patch("omlx.custom_kernels.nax.is_nax_available", return_value=True),
+        ):
+            scheduler = Scheduler(
+                model=self._hybrid_model("mistral_large5"),
+                tokenizer=mock_tokenizer,
+                config=SchedulerConfig(
+                    paged_ssd_cache_dir=str(tmp_path) if paged else None,
+                    moe_offload_active=True,
+                ),
+            )
+        try:
+            scheduler.config.prefill_speed_priority = True
+            scheduler._prefill_speed_priority = True
+            assert scheduler._prefill_step_size_for_progress(0, 14790) == expected
+            assert scheduler._admission_charge_tokens(32768) == expected
+        finally:
+            scheduler.shutdown()
+
     @staticmethod
     def _hybrid_model(model_type="qwen3_5_moe"):
         class ArraysCache:

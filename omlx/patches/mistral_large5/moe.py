@@ -274,26 +274,32 @@ class MistralLatentMoE(nn.Module):
         )
         return inds, weights
 
+    def _routed_inputs(self, shortcut_input, routes=None):
+        if routes is None:
+            routes = self._route(shortcut_input)
+        return decode_exact_linear(
+            self.routed_expert_down_proj, shortcut_input
+        ), *routes
+
+    def _combine(self, ffn_input, routed_out, shared_out=None):
+        routed_out = decode_exact_linear(
+            self.routed_expert_up_proj, self.routed_expert_norm(routed_out)
+        )
+        if shared_out is None:
+            shared_out = self.shared_experts(ffn_input)
+        return routed_out + shared_out
+
     def __call__(
         self,
         ffn_input: mx.array,
         shortcut_input: mx.array,
         routes: tuple[mx.array, mx.array, mx.array | None] | None = None,
     ) -> mx.array:
+        inputs = self._routed_inputs(shortcut_input, routes)
         if routes is None:
-            inds, weights = self._route(shortcut_input)
-        routed_in = decode_exact_linear(self.routed_expert_down_proj, shortcut_input)
-        if routes is None:
-            routed_out = self.switch_mlp(
-                routed_in, inds, scores=weights, weighted_sum=True
-            )
-        else:
-            routed_out, shared_out = self.switch_mlp.decode(
-                self.shared_experts, ffn_input, routed_in, *routes
-            )
-        routed_out = decode_exact_linear(
-            self.routed_expert_up_proj, self.routed_expert_norm(routed_out)
+            routed_out = self.switch_mlp(*inputs, weighted_sum=True)
+            return self._combine(ffn_input, routed_out)
+        routed_out, shared_out = self.switch_mlp.decode(
+            self.shared_experts, ffn_input, *inputs
         )
-        if routes is None:
-            shared_out = self.shared_experts(ffn_input)
-        return routed_out + shared_out
+        return self._combine(ffn_input, routed_out, shared_out)

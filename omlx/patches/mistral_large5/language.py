@@ -138,7 +138,7 @@ class MistralLarge5DecoderLayer(nn.Module):
             mx.async_eval(y)
         return y
 
-    def _forward(
+    def _prepare_ffn(
         self, streams, mask, cache, shared_topk_idx, gdn_sink, expert_reads=None
     ):
         shortcut_in = None
@@ -181,12 +181,22 @@ class MistralLarge5DecoderLayer(nn.Module):
 
         streams = self.attention_wide_residual.write(streams, mixer_out)
 
+        ffn_in = None
         if self.mlp is not None:
             assert self.ffn_wide_residual is not None
             assert self.post_attention_layernorm is not None
             ffn_in = self.ffn_wide_residual.read_normed(
                 streams, self.post_attention_layernorm
             )
+        return streams, next_topk, ffn_in, shortcut_in, routes
+
+    def _forward(
+        self, streams, mask, cache, shared_topk_idx, gdn_sink, expert_reads=None
+    ):
+        streams, next_topk, ffn_in, shortcut_in, routes = self._prepare_ffn(
+            streams, mask, cache, shared_topk_idx, gdn_sink, expert_reads
+        )
+        if self.mlp is not None:
             if isinstance(self.mlp, MistralLatentMoE):
                 assert shortcut_in is not None
                 ffn_out = self.mlp(ffn_in, shortcut_in, routes)
@@ -228,6 +238,7 @@ class MistralLarge5Model(nn.Module):
         cache: list[Any] | None = None,
         inputs_embeds: mx.array | None = None,
         gdn_sink: list[Any] | None = None,
+        expert_batch_step: int = 0,
     ) -> mx.array:
         if inputs_embeds is not None:
             h = inputs_embeds
@@ -238,6 +249,12 @@ class MistralLarge5Model(nn.Module):
         layer_caches: list[Any] = (
             cache if cache is not None else [None] * len(self.layers)
         )
+        streams = mx.broadcast_to(
+            mx.expand_dims(h, axis=-2),
+            (h.shape[0], h.shape[1], self.num_residual_streams, h.shape[2]),
+        )
+        if expert_batch_step:
+            return self._wide_prefill(streams, layer_caches, expert_batch_step)
 
         fa_mask: Any | None = None
         if self.fa_idx is not None:
@@ -249,11 +266,6 @@ class MistralLarge5Model(nn.Module):
             create_ssm_mask(h, layer_caches[self.ssm_idx])
             if self.ssm_idx is not None
             else None
-        )
-
-        streams = mx.broadcast_to(
-            mx.expand_dims(h, axis=-2),
-            (h.shape[0], h.shape[1], self.num_residual_streams, h.shape[2]),
         )
 
         shared_topk: mx.array | None = None
@@ -272,6 +284,37 @@ class MistralLarge5Model(nn.Module):
                 )
 
         return self.wide_residual_readout.read_normed(streams, self.norm)
+
+    def _wide_prefill(self, streams, caches, step):
+        # Chunk shape determines dense vs sparse attention and projection rounding.
+        chunks = mx.split(streams, list(range(step, streams.shape[1], step)), axis=1)
+        topk = [None] * len(chunks)
+        for layer, cache in zip(self.layers, caches):
+            kv = cache[0] if isinstance(cache, CacheList) else cache
+            shared, routes = [], []
+            for i, chunk in enumerate(chunks):
+                mask = (
+                    create_ssm_mask(chunk, cache)
+                    if layer.is_linear_attention
+                    else create_attention_mask(chunk, kv)
+                )
+                if not layer.spec.is_moe:
+                    chunks[i], topk[i] = layer(chunk, mask, cache, topk[i])
+                    continue
+                chunks[i], topk[i], ffn_in, shortcut, _ = layer._prepare_ffn(
+                    chunk, mask, cache, topk[i], None
+                )
+                shared.append(ffn_in)
+                routes.append(layer.mlp._routed_inputs(shortcut))
+            if routes:
+                outputs = layer.mlp.switch_mlp.prefill(routes)
+                chunks = [
+                    layer.ffn_wide_residual.write(x, layer.mlp._combine(f, y))
+                    for x, f, y in zip(chunks, shared, outputs)
+                ]
+        return self.wide_residual_readout.read_normed(
+            mx.concatenate(chunks, axis=1), self.norm
+        )
 
 
 class LanguageModel(nn.Module):
@@ -469,7 +512,11 @@ class LanguageModel(nn.Module):
         n_confirmed = kwargs.pop("n_confirmed", 0)
         gdn_sink: list[Any] | None = [] if return_hidden else None
         out = self.model(
-            inputs, cache=cache, inputs_embeds=inputs_embeds, gdn_sink=gdn_sink
+            inputs,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            gdn_sink=gdn_sink,
+            expert_batch_step=kwargs.get("expert_batch_step", 0),
         )
         if (
             not return_hidden

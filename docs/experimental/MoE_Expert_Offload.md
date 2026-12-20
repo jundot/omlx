@@ -49,6 +49,10 @@ Missing experts are read by 12 threads, with at most 48 experts' reads in flight
 
 ## Performance
 
+On a NAX Mac with at least 64 GB of memory, speed priority lets offloaded Mistral Large 5 process 16,384 tokens per prefill step. Attention and routing keep the configured chunk size. Compatible chunks share a pass over the expert weights. A short final chunk runs separately if it would otherwise use a different expert kernel.
+
+With the prefix cache enabled, select speed priority before loading the model. Switching later keeps the existing cache block size, which limits the step until reload.
+
 `gemma-4-26b-a4b-it-4bit`, 585-token prompt, 256 generated tokens, warm
 cache (second request; the cold first request additionally pays the initial
 fill):

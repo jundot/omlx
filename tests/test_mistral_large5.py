@@ -1297,6 +1297,30 @@ def test_gdp_decode_compile_preserves_verify_mode_and_rollback(
         assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
 
 
+@needs_nax
+def test_offloaded_wide_prefill_matches_split_at_sparse_threshold(tmp_path):
+    mx.random.seed(37)
+    cfg = _tiny_config(index_topk=64)
+    cfg.text_config.num_attention_heads = 16
+    cfg.text_config.head_dim = cfg.text_config.v_head_dim = 256
+    cfg.text_config.n_routed_experts = 16
+    model = Model(cfg)
+    model.set_dtype(mx.bfloat16)
+    model.eval()
+    _save_offload_checkpoint(model, tmp_path)
+    assert apply_moe_expert_offload(model, tmp_path, 0.5) == 1
+    lm = model.language_model
+    ids = mx.random.randint(0, 128, (1, 131))
+    cache = lm.make_cache()
+    expected = []
+    for chunk in (ids[:, :64], ids[:, 64:128], ids[:, 128:]):
+        expected.append(lm(chunk, cache=cache).logits)
+        mx.eval(expected[-1])
+
+    actual = lm(ids, cache=lm.make_cache(), expert_batch_step=64).logits
+    assert mx.array_equal(actual, mx.concatenate(expected, axis=1)).item()
+
+
 @pytest.mark.parametrize(
     ("head_dim", "q_len", "kv_len", "topk"), [(64, 20, 40, 16), (256, 64, 96, 64)]
 )
