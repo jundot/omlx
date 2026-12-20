@@ -180,6 +180,8 @@ def test_fused_kernels_match_pure_mlx_path() -> None:
     streams = mx.random.normal((2, 3, 3, 128)).astype(mx.bfloat16)
     logits = [mx.random.normal((3,)) for _ in range(4)]
     w1, w2 = (mx.random.normal((128,)).astype(mx.bfloat16) for _ in range(2))
+    wide = mx.random.normal((1, 3, 3, 5632)).astype(mx.bfloat16)
+    v1, v2 = (mx.random.normal((5632,)).astype(mx.bfloat16) for _ in range(2))
     x, gate = (mx.random.normal((2, 4, 256)).astype(mx.bfloat16) for _ in range(2))
     q = mx.random.normal((1, 24, 4, 128)).astype(mx.bfloat16)
     k = mx.random.normal((1, 24, 4, 3, 128)).astype(mx.bfloat16)
@@ -191,6 +193,8 @@ def test_fused_kernels_match_pure_mlx_path() -> None:
     cases = [
         (wide_read_rms_norm, (streams, logits[0], w1, 1e-5)),
         (wide_read2_rms_norm, (streams, logits[0], w1, logits[1], w2, 1e-5)),
+        (wide_read_rms_norm, (wide, logits[0], v1, 1e-5)),
+        (wide_read2_rms_norm, (wide, logits[0], v1, logits[1], v2, 1e-5)),
         (wide_write, (streams, streams[:, :, 0], logits[2], logits[3], 0.1)),
         (rms_norm_gated_64, (x, gate, mx.concatenate([w1, w2]), 1e-5)),
         (clamped_relu2_fast, (x * 4.0, 16.0)),
