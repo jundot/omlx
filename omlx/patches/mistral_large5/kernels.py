@@ -872,7 +872,7 @@ def mxfp4_w2_weighted_sum(
 
 
 # Vectorized 32-lane Q8 affine lm_head (K=3072, g=64, BF16 scales/biases, FP32 I/O).
-# M==1 uses uint4 (128-bit/lane = 512 B/simdgroup, 6 iters); M=2..8 uses uint2 + float4 x
+# M==1 uses uint4 (128-bit/lane = 512 B/simdgroup, 6 iters); M=2..10 uses uint2 + float4 x
 # with bias * sum(x) factorization to keep register pressure low.
 _AFFINE_HEAD_M1_U4 = """
     constexpr uint R = 2;
@@ -1036,7 +1036,7 @@ def affine_decode_head(
 ) -> mx.array:
     """Project one decode/verify/batched block with BF16 metadata and FP32 accumulation."""
     rows, vocab = x.shape[1], weight.shape[0]
-    if rows < 1 or rows > 8 or vocab % 2 != 0:
+    if rows < 1 or rows > 10 or vocab % 2 != 0:
         return mx.quantized_matmul(
             x, weight, scales, biases, transpose=True, group_size=64, bits=8, mode="affine"
         )

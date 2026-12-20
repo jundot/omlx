@@ -94,7 +94,7 @@ class MistralLarge5DecoderLayer(nn.Module):
             and cache[0] is not None
             and cache[1] is not None
             and streams.shape[0] == 1
-            and 2 <= streams.shape[1] <= 4
+            and 2 <= streams.shape[1] <= 16
             and streams.dtype == mx.bfloat16
             and mx.default_device() == mx.gpu
             and not qwen35_verify_qmm.is_row_exact_armed()
@@ -327,8 +327,8 @@ class LanguageModel(nn.Module):
                 and h.dtype == mx.float32
                 and h.ndim == 3
                 and (
-                    (h.shape[0] == 1 and 1 <= h.shape[1] <= 4)
-                    or (h.shape[1] == 1 and 2 <= h.shape[0] <= 8)
+                    (h.shape[0] == 1 and 1 <= h.shape[1] <= 10)
+                    or (h.shape[1] == 1 and 2 <= h.shape[0] <= 10)
                 )
                 and h.shape[2] == 3072
                 and type(head) is nn.QuantizedLinear

@@ -97,8 +97,8 @@ class SwitchClampedReLU2MLP(nn.Module):
             not self.training
             and x.ndim == 5
             and (
-                (x.shape[0] == 1 and 1 <= x.shape[1] <= 6)
-                or (x.shape[1] == 1 and 2 <= x.shape[0] <= 8)
+                (x.shape[0] == 1 and 1 <= x.shape[1] <= 16)
+                or (x.shape[1] == 1 and 2 <= x.shape[0] <= 16)
             )
             and x.shape[2:] == (1, 1, 768)
             and x.dtype == mx.bfloat16

@@ -273,8 +273,9 @@ def test_decode_logits_match_fp32_quantized_head(
     head.set_dtype(mx.bfloat16)
     lm.lm_head = nn.QuantizedLinear.from_linear(head, group_size=64, bits=8)
     lm.eval()
-    h = mx.random.normal((1, 5, 3072), key=mx.random.key(17)).astype(mx.bfloat16)
-    expected = [lm.lm_head(h[:, :n].astype(mx.float32)) for n in range(1, 6)]
+    h = mx.random.normal((1, 16, 3072), key=mx.random.key(17)).astype(mx.bfloat16)
+    widths = (1, 4, 8, 10, 11, 16)
+    expected = [lm.lm_head(h[:, :n].astype(mx.float32)) for n in widths]
     mx.eval(expected)
 
     fallback_rows = []
@@ -286,7 +287,7 @@ def test_decode_logits_match_fp32_quantized_head(
         return quantized_call(layer, x)
 
     monkeypatch.setattr(nn.QuantizedLinear, "__call__", record_head_fallback)
-    for n, reference in enumerate(expected, start=1):
+    for n, reference in zip(widths, expected):
         actual = lm._project_logits(h[:, :n])
         assert actual.shape == reference.shape
         assert actual.dtype == mx.float32
@@ -294,16 +295,16 @@ def test_decode_logits_match_fp32_quantized_head(
         assert mx.array_equal(
             mx.argmax(actual, axis=-1), mx.argmax(reference, axis=-1)
         ).item()
-    assert fallback_rows == [5]
+    assert fallback_rows == [11, 16]
 
     # Row-exact mode must bypass the custom kernel and match stock bit-identically.
     set_verify_qmm_armed(True, row_exact=True)
     try:
         exact = lm._project_logits(h[:, :4])
-        assert mx.array_equal(exact.view(mx.uint8), expected[3].view(mx.uint8)).item()
+        assert mx.array_equal(exact.view(mx.uint8), expected[1].view(mx.uint8)).item()
     finally:
         set_verify_qmm_armed(False)
-    assert fallback_rows == [5, 4]
+    assert fallback_rows == [11, 16, 4]
 
 
 @needs_metal
@@ -315,8 +316,8 @@ def test_batched_decode_logits_match_fp32_quantized_head(
     head.set_dtype(mx.bfloat16)
     lm.lm_head = nn.QuantizedLinear.from_linear(head, group_size=64, bits=8)
     lm.eval()
-    h = mx.random.normal((9, 1, 3072), key=mx.random.key(19)).astype(mx.bfloat16)
-    batch_sizes = (2, 4, 8, 9)
+    h = mx.random.normal((16, 1, 3072), key=mx.random.key(19)).astype(mx.bfloat16)
+    batch_sizes = (2, 4, 8, 10, 11, 16)
     expected = [lm.lm_head(h[:b].astype(mx.float32)) for b in batch_sizes]
     mx.eval(expected)
 
@@ -337,7 +338,7 @@ def test_batched_decode_logits_match_fp32_quantized_head(
         assert mx.array_equal(
             mx.argmax(actual, axis=-1), mx.argmax(reference, axis=-1)
         ).item()
-    assert fallback_batches == [9]
+    assert fallback_batches == [11, 16]
 
     set_verify_qmm_armed(True, row_exact=True)
     try:
@@ -345,7 +346,7 @@ def test_batched_decode_logits_match_fp32_quantized_head(
         assert mx.array_equal(exact.view(mx.uint8), expected[1].view(mx.uint8)).item()
     finally:
         set_verify_qmm_armed(False)
-    assert fallback_batches == [9, 4]
+    assert fallback_batches == [11, 16, 4]
 
 
 @needs_metal
@@ -356,9 +357,9 @@ def test_decode_switch_mlp_matches_stock_expert_order(
     switch = SwitchClampedReLU2MLP(768, 4096, experts, clamp_scale=16.0)
     switch.set_dtype(mx.bfloat16)
     nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
-    x = mx.random.normal((1, 7, 768), key=mx.random.key(23)).astype(mx.bfloat16)
-    indices = ((mx.arange(70).reshape(1, 7, 10) * 7 + 9) % experts).astype(mx.uint32)
-    widths = (1, 6)
+    x = mx.random.normal((1, 16, 768), key=mx.random.key(23)).astype(mx.bfloat16)
+    indices = ((mx.arange(160).reshape(1, 16, 10) * 7 + 9) % experts).astype(mx.uint32)
+    widths = (1, 6, 10, 16)
     expected = []
     for n in widths:
         h = switch.w1(mx.expand_dims(x[:, :n], (-2, -3)), indices[:, :n])
@@ -407,12 +408,12 @@ def test_batched_decode_switch_mlp_matches_stock_expert_order(
     switch = SwitchClampedReLU2MLP(768, 4096, experts, clamp_scale=16.0)
     switch.set_dtype(mx.bfloat16)
     nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
-    x = mx.random.normal((9, 1, 768), key=mx.random.key(29)).astype(mx.bfloat16)
-    indices = ((mx.arange(90).reshape(9, 1, 10) * 7 + 9) % experts).astype(mx.uint32)
+    x = mx.random.normal((17, 1, 768), key=mx.random.key(29)).astype(mx.bfloat16)
+    indices = ((mx.arange(170).reshape(17, 1, 10) * 7 + 9) % experts).astype(mx.uint32)
     scores = (
-        mx.softmax(mx.random.normal((9, 1, 10), key=mx.random.key(31)), axis=-1) * 3.16
+        mx.softmax(mx.random.normal((17, 1, 10), key=mx.random.key(31)), axis=-1) * 3.16
     ).astype(mx.float32)
-    batch_sizes = (2, 4, 8)
+    batch_sizes = (2, 4, 8, 12, 16)
     expected = []
     expected_weighted = []
     for b in batch_sizes:
@@ -472,16 +473,16 @@ def test_batched_decode_switch_mlp_matches_stock_expert_order(
             rtol=2e-2,
             atol=5e-2,
         ).item()
-    assert fused_w1_batches == [2, 2, 4, 4, 8, 8]
-    assert fused_w2_batches == [2, 4, 8]
+    assert fused_w1_batches == [2, 2, 4, 4, 8, 8, 12, 12, 16, 16]
+    assert fused_w2_batches == [2, 4, 8, 12, 16]
     assert fallback_slots == []
 
-    # B=9 falls outside the fused batch window (2..8) and takes the sorted path.
-    out_9 = switch(x, indices)
-    mx.eval(out_9)
-    assert out_9.shape == (9, 1, 10, 768)
-    assert fused_w1_batches == [2, 2, 4, 4, 8, 8]
-    assert fused_w2_batches == [2, 4, 8]
+    # B=17 falls outside the fused batch window (2..16) and takes the sorted path.
+    out_17 = switch(x, indices)
+    mx.eval(out_17)
+    assert out_17.shape == (17, 1, 10, 768)
+    assert fused_w1_batches == [2, 2, 4, 4, 8, 8, 12, 12, 16, 16]
+    assert fused_w2_batches == [2, 4, 8, 12, 16]
 
 
 @needs_metal
@@ -503,7 +504,18 @@ def test_mxfp4_w2_weighted_sum_matches_stock(
 
     monkeypatch.setattr(mistral5_moe, "mxfp4_w2_weighted_sum", record_w2)
 
-    shapes = [(1, 1), (1, 2), (1, 3), (1, 4), (2, 1), (4, 1), (8, 1)]
+    shapes = [
+        (1, 1),
+        (1, 2),
+        (1, 4),
+        (1, 8),
+        (1, 16),
+        (2, 1),
+        (4, 1),
+        (8, 1),
+        (12, 1),
+        (16, 1),
+    ]
     for idx_case, (b, t) in enumerate(shapes):
         x = mx.random.normal((b, t, 768), key=mx.random.key(40 + idx_case)).astype(
             mx.bfloat16
@@ -1606,3 +1618,54 @@ def test_metal3_sparse_mqa_and_indexer_match_reference() -> None:
         scale_val = max(mx.max(mx.abs(mx.where(visible, ref_f, 0.0))).item(), 1e-4)
         err = mx.where(visible, got_f - ref_f, 0.0)
         assert mx.max(mx.abs(err)).item() <= 2e-2 * scale_val
+
+
+@needs_metal
+def test_gdp_verify_and_snapshot_rollback_wide_block_16(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wide speculative verify blocks (M=16) engage compiled _verify_gdp and O(1)
+    GDP snapshot capture and match serial decoding after rollback."""
+    mx.random.seed(123)
+    lm = Model(_tiny_config(pattern="M-M*E")).language_model
+    lm.set_dtype(mx.bfloat16)
+    lm.eval()
+    mx.eval(lm.parameters())
+
+    prefix = mx.array([[3, 7, 11, 13, 17]], dtype=mx.int32)
+    draft_16 = mx.array([list(range(20, 36))], dtype=mx.int32)
+    next_tok = mx.array([[42]], dtype=mx.int32)
+    accepted = 7
+
+    compiled_widths = []
+    orig_verify_gdp = mistral5_language.MistralLarge5DecoderLayer._verify_gdp
+
+    def record_verify_gdp(self, streams, cache, sink):
+        compiled_widths.append(streams.shape[1])
+        return orig_verify_gdp(self, streams, cache, sink)
+
+    monkeypatch.setattr(
+        mistral5_language.MistralLarge5DecoderLayer, "_verify_gdp", record_verify_gdp
+    )
+
+    # Run twice so the second pass exercises the compiled block for M=16.
+    for _ in range(2):
+        spec_cache = lm.make_cache()
+        mx.eval(lm(prefix, cache=spec_cache).logits)
+        verify_out = lm(draft_16, cache=spec_cache, return_hidden=True)
+        mx.eval(verify_out.logits, spec_cache)
+        assert verify_out.gdn_states is not None and len(verify_out.gdn_states) > 0
+        assert all(entry[0] == "snapshot" for entry in verify_out.gdn_states)
+        lm.rollback_speculative_cache(spec_cache, verify_out.gdn_states, accepted, 16)
+        spec_next = lm(next_tok, cache=spec_cache).logits
+        mx.eval(spec_next)
+
+    assert compiled_widths and all(w == 16 for w in compiled_widths)
+
+    ref_cache = lm.make_cache()
+    lm(prefix, cache=ref_cache)
+    lm(draft_16[:, : accepted + 1], cache=ref_cache)
+    ref_next = lm(next_tok, cache=ref_cache).logits
+    mx.eval(ref_next)
+
+    assert mx.max(mx.abs(spec_next.astype(mx.float32) - ref_next.astype(mx.float32))).item() < 2e-2
