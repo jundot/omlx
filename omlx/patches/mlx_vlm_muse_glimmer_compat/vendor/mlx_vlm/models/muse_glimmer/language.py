@@ -16,6 +16,7 @@ from ..cache import KVCache, RotatingKVCache
 from mlx_lm.models.rope_utils import initialize_rope
 
 from .config import TextConfig
+from omlx.affine4 import BatchAffine4KVCache
 
 
 @mx.compile
@@ -236,6 +237,18 @@ class TextModel(nn.Module):
             if "sliding_attention" in self.layer_types
             else None
         )
+        self._full_indices = tuple(
+            i for i, kind in enumerate(self.layer_types) if kind == "full_attention"
+        )
+
+    def _full_mask(self, hidden_states, cache):
+        # Affine attention enforces each row's padding and end in the kernel.
+        # A dense last layer shares this mask and still needs the array.
+        if hidden_states.shape[0] > 1 and all(
+            isinstance(cache[i], BatchAffine4KVCache) for i in self._full_indices
+        ):
+            return "causal"
+        return create_attention_mask(hidden_states, cache[self.full_attention_idx])
 
     def __call__(
         self,
@@ -249,7 +262,7 @@ class TextModel(nn.Module):
         if cache is None:
             cache = [None] * len(self.layers)
 
-        full_mask = create_attention_mask(hidden_states, cache[self.full_attention_idx])
+        full_mask = self._full_mask(hidden_states, cache)
         sliding_mask = None
         if self.sliding_attention_idx is not None:
             sliding_mask = create_attention_mask(

@@ -223,6 +223,25 @@ def test_sliding_window_decode_past_window(applied):
     assert bool(mx.isfinite(step.logits).all().item())
 
 
+def test_glimmer_full_mask_handles_packed_and_mixed_batches(applied):
+    from mlx_vlm.models.muse_glimmer.language import TextModel
+    from omlx.affine4 import BatchAffine8KVCache
+
+    config = _tiny_config().text_config
+    config.layer_types = ["full_attention", "full_attention"]
+    model = TextModel(config)
+    first = BatchAffine8KVCache([0, 1])
+    first._phys_end = 4
+    first._row_ends = [4, 3]
+    hidden = mx.zeros((2, 2, 16))
+    assert model._full_mask(hidden, [first, first]) == "causal"
+    mixed = model._full_mask(hidden, [first, object()])
+    assert mixed.tolist() == [
+        [[[True, True, True, True, True, False], [True] * 6]],
+        [[[False, True, True, True, False, False], [False, True, True, True, True, False]]],
+    ]
+
+
 def test_multimodal_forward_and_masked_scatter(applied):
     from mlx_vlm.models.muse_glimmer import Model
     from mlx_vlm.models.muse_glimmer.muse_glimmer import masked_scatter
