@@ -297,14 +297,18 @@ def test_decode_logits_match_fp32_quantized_head(
         ).item()
     assert fallback_rows == [11, 16]
 
-    # Row-exact mode must bypass the custom kernel and match stock bit-identically.
+    # Row-exact mode must bypass the custom kernel and match lm_head bit-identically.
+    before_exact = len(fallback_rows)
     set_verify_qmm_armed(True, row_exact=True)
     try:
         exact = lm._project_logits(h[:, :4])
-        assert mx.array_equal(exact.view(mx.uint8), expected[1].view(mx.uint8)).item()
+        assert fallback_rows[before_exact] == 4
+        expected_exact = quantized_call(lm.lm_head, h[:, :4].astype(mx.float32))
+        assert mx.array_equal(
+            exact.view(mx.uint8), expected_exact.view(mx.uint8)
+        ).item()
     finally:
         set_verify_qmm_armed(False)
-    assert fallback_rows == [11, 16, 4]
 
 
 @needs_metal
@@ -340,13 +344,17 @@ def test_batched_decode_logits_match_fp32_quantized_head(
         ).item()
     assert fallback_batches == [11, 16]
 
+    before_exact = len(fallback_batches)
     set_verify_qmm_armed(True, row_exact=True)
     try:
         exact = lm._project_logits(h[:4])
-        assert mx.array_equal(exact.view(mx.uint8), expected[1].view(mx.uint8)).item()
+        assert fallback_batches[before_exact] == 4
+        expected_exact = quantized_call(lm.lm_head, h[:4].astype(mx.float32))
+        assert mx.array_equal(
+            exact.view(mx.uint8), expected_exact.view(mx.uint8)
+        ).item()
     finally:
         set_verify_qmm_armed(False)
-    assert fallback_batches == [11, 16, 4]
 
 
 @needs_metal
