@@ -1764,6 +1764,7 @@ def test_shared_block_uses_one_tensor_tile_without_limiting_singletons():
     assert reader.batch_depth_limit(states) == 4
     assert reader._next_block(states[:2]) == 8
     assert reader._next_block(states[:1]) == 9
+    assert [reader.tile_depth(n) for n in (4, 5, 8, 9)] == [3, 2, 1, 8]
     assert drafter._next_block(states) == BLOCK
 
 

@@ -213,9 +213,9 @@ class DFlashDrafter:
 
     def tile_depth(self, batch: int) -> int:
         """The anchor and its proposals share the tensor tile across requests."""
-        if self.batch_row_budget is None or batch <= 1:
+        if self.batch_row_budget is None or batch <= 1 or batch * 2 > self.batch_row_budget:
             return self.fixed_block - 1
-        block = max(2, self.batch_row_budget // batch)
+        block = self.batch_row_budget // batch
         return min(block, self.fixed_block) - 1
 
     def batch_depth_limit(self, states) -> int:
