@@ -1387,6 +1387,36 @@ def test_cache_settings_roundtrip_preserves_engines(tmp_path, cache_size):
         assert pool._scheduler_config.initial_cache_blocks == 512
 
 
+def test_ssd_auto_policy_update(tmp_path):
+    from omlx.scheduler import SchedulerConfig
+    from omlx.server import _server_state
+
+    gs = GlobalSettings(base_path=tmp_path)
+    gs.save = MagicMock()
+    pool = MagicMock()
+    pool._scheduler_config = SchedulerConfig()
+    pool.get_loaded_model_ids.return_value = ["loaded-model"]
+    pool._unload_engine = AsyncMock()
+    request = GlobalSettingsRequest(ssd_cache_auto_ratio=0.8, ssd_cache_min_free_size="30")
+    with (
+        _patched_global_settings(gs),
+        patch.object(_server_state, "engine_pool", pool),
+        patch("shutil.disk_usage") as usage,
+    ):
+        usage.return_value.free = 100
+        for _ in range(2):
+            asyncio.run(admin_routes.update_global_settings(request, is_admin=True))
+        pool._unload_engine.assert_awaited_once_with("loaded-model")
+        cfg = pool._scheduler_config
+        assert cfg.paged_ssd_cache_auto_ratio == 0.8
+        assert cfg.paged_ssd_cache_min_free_bytes == 30
+        assert cfg.paged_ssd_cache_max_size == 70
+        cache = asyncio.run(admin_routes.get_global_settings(is_admin=True))["cache"]
+        assert cache["ssd_cache_auto_ratio"] == 0.8
+        assert cache["ssd_cache_min_free_size"] == "30"
+        assert cache["ssd_cache_auto_size_bytes"] == 70
+
+
 @pytest.mark.parametrize("alias, split", [("ssd", True), ("hot", False)])
 def test_gdn_storage_alias_only_rebuilds_on_policy_change(alias, split):
     gs = GlobalSettings()

@@ -39,6 +39,7 @@ import numpy as np
 
 from omlx.utils.formatting import format_bytes
 
+from ..config import auto_ssd_budget, validate_ssd_auto_policy
 from ..utils.fatal import fatal_exit
 from .interface import CacheManager
 from .pooling_delta import (
@@ -1890,6 +1891,8 @@ class PagedSSDCacheManager(CacheManager):
         gdn_ssd_split_enabled: bool = False,
         gdn_sidecar_state_dtype: str = "fp32",
         auto_size: bool = False,
+        ssd_cache_auto_ratio: float = 0.5,
+        ssd_cache_min_free_bytes: int = 0,
     ):
         """
         Initialize the SSD cache manager.
@@ -1897,7 +1900,9 @@ class PagedSSDCacheManager(CacheManager):
         Args:
             cache_dir: Directory for SSD cache files.
             max_size_bytes: Maximum total size of SSD cache.
-            auto_size: Use 50% of the sum of free space and existing SSD cache.
+            auto_size: Apply the automatic ratio and free space reserve.
+            ssd_cache_auto_ratio: Fraction of free plus tracked storage in (0, 1].
+            ssd_cache_min_free_bytes: Minimum free space targeted in auto mode.
             hot_cache_max_bytes: Maximum in-memory hot cache size in bytes.
                 0 means disabled (default).
             hot_cache_only: When True, skip directory init and writer thread.
@@ -1945,6 +1950,9 @@ class PagedSSDCacheManager(CacheManager):
                 mode; split blocks use format version 5.
         """
         self._cache_dir = cache_dir
+        validate_ssd_auto_policy(ssd_cache_auto_ratio, ssd_cache_min_free_bytes)
+        self._ssd_cache_auto_ratio = ssd_cache_auto_ratio
+        self._ssd_cache_min_free_bytes = ssd_cache_min_free_bytes
         self._auto_size = auto_size
         self._max_size = max_size_bytes
         # Released in close(), so a directory with no open manager is rescanned.
@@ -5164,7 +5172,7 @@ class PagedSSDCacheManager(CacheManager):
     def _get_effective_max_size(self) -> int:
         """Get effective max size considering actual disk free space.
 
-        Auto mode uses 50% of the sum of free space and existing cache.
+        Auto mode applies the ratio and reserve to free plus tracked space.
         Explicit limits retain the 99% disk-space guard.
         Sampling both sizes together keeps writes from increasing the cached budget.
 
@@ -5213,7 +5221,11 @@ class PagedSSDCacheManager(CacheManager):
                 self._disk_cache_size_at_check + self._disk_usage_cache.free
             )
             if self._auto_size:
-                return disk_available // 2
+                return auto_ssd_budget(
+                    disk_available,
+                    self._ssd_cache_auto_ratio,
+                    self._ssd_cache_min_free_bytes,
+                )
             disk_limit = int(disk_available * self._DISK_SAFE_RATIO)
             return min(self._max_size, disk_limit)
 
@@ -5552,6 +5564,9 @@ class PagedSSDCacheManager(CacheManager):
                 total_size_bytes=self._tracked_ssd_size(),
                 max_size_bytes=self._get_effective_max_size(),
                 configured_max_size_bytes=self._max_size,
+                ssd_cache_auto_size=self._auto_size,
+                ssd_cache_auto_ratio=self._ssd_cache_auto_ratio,
+                ssd_cache_min_free_bytes=self._ssd_cache_min_free_bytes,
                 num_files=self._tracked_ssd_count(),
                 hot_cache_entries=hot_entries,
                 hot_cache_size_bytes=hot_size,
@@ -5652,6 +5667,9 @@ class PagedSSDCacheManager(CacheManager):
                 total_size_bytes=tracked_size,
                 max_size_bytes=self._get_effective_max_size(),
                 configured_max_size_bytes=self._max_size,
+                ssd_cache_auto_size=self._auto_size,
+                ssd_cache_auto_ratio=self._ssd_cache_auto_ratio,
+                ssd_cache_min_free_bytes=self._ssd_cache_min_free_bytes,
                 num_files=len(tracked_entries),
                 hot_cache_entries=len(hot_entries),
                 hot_cache_size_bytes=hot_size,
@@ -5685,6 +5703,9 @@ class PagedSSDCacheManager(CacheManager):
                 "max_size": effective_max,
                 "max_size_formatted": format_bytes(effective_max),
                 "configured_max_size": self._max_size,
+                "ssd_cache_auto_size": self._auto_size,
+                "ssd_cache_auto_ratio": self._ssd_cache_auto_ratio,
+                "ssd_cache_min_free_bytes": self._ssd_cache_min_free_bytes,
                 "configured_max_size_formatted": format_bytes(self._max_size),
                 "total_size": self._tracked_ssd_size(),
                 "total_size_formatted": format_bytes(self._tracked_ssd_size()),
