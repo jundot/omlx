@@ -283,7 +283,10 @@ class MistralSparseMQAAttention(nn.Module):
             q_c = queries[:, :, start:end, :].transpose(0, 2, 1, 3)
             idx_c = topk_idx[:, start:end, :]
             val_c = valid[:, start:end, :]
-            if b_idx is None:
+            if b_idx is None and 2 <= q_len <= 4 and kv_len >= 8192:
+                k_sel = mx.take(k_flat.reshape(-1, k_flat.shape[-1]), idx_c, axis=0)
+                v_sel = mx.take(v_flat.reshape(-1, v_flat.shape[-1]), idx_c, axis=0)
+            elif b_idx is None:
                 k_sel = k_flat[0][idx_c]
                 v_sel = v_flat[0][idx_c]
             else:

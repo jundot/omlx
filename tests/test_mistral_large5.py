@@ -164,6 +164,36 @@ def test_nemochonk_hybrid_layer_pattern() -> None:
     assert sub_blocks[-1] == 39
 
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_indexer_short_window_matches_longer_window() -> None:
+    mx.random.seed(61)
+    indexer = mistral5_sparse_mqa.MistralLarge5Indexer(
+        hidden_size=128, n_heads=4, head_dim=128, topk=2048
+    )
+    length = 53249
+    keys = mx.random.normal((1, 1, length, 128)).astype(mx.bfloat16)
+    queries = mx.random.normal((1, 5, 4, 128)).astype(mx.bfloat16)
+    weights = mx.random.normal((1, 5, 4))
+    expected = indexer._score_chunk(queries, keys, weights, length - 5, None)
+    for rows in (1, 4):
+        actual = indexer._score_chunk(
+            queries[:, -rows:], keys, weights[:, -rows:], length - rows, None
+        )
+        assert mx.array_equal(actual, expected[:, -rows:]).item()
+
+
+def test_sparse_mqa_window_matches_batched_gather() -> None:
+    mx.random.seed(62)
+    attn = mistral5_sparse_mqa.MistralSparseMQAAttention(_tiny_config().text_config)
+    queries = mx.random.normal((1, 4, 3, 32))
+    keys, values = (mx.random.normal((1, 1, 8192, 32)) for _ in range(2))
+    indices = mx.array([[[8189, 8190, 2], [8190, 3, 4], [8191, 6, 7]]])
+    args = (queries, keys, values, indices)
+    actual = attn._sparse_mqa(*args, mask=None)
+    batched = attn._sparse_mqa(*(mx.concatenate([x, x]) for x in args), mask=None)
+    assert mx.array_equal(actual, batched[:1]).item()
+
+
 def test_clamped_relu2_bounds() -> None:
     x = mx.array([-100.0, -1.0, 0.0, 2.0, 100.0], dtype=mx.float32)
     y = clamped_relu2(x, clamp_scale=16.0)
