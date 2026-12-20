@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import mlx.core as mx
+import numpy as np
 import pytest
 from mlx_lm.models.cache import (
     ArraysCache,
