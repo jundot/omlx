@@ -2079,6 +2079,15 @@ def _expected_chunk_len(step_size: int, remaining: int, kv_total: int, boundary_
     return max(1, next_n)
 
 
+def _clamp_to_snapshot_stops(
+    n: int, cache_tokens: int, stops: tuple[int | None, ...]
+) -> int:
+    for stop in stops:
+        if stop is not None and cache_tokens < stop:
+            n = min(n, stop - cache_tokens)
+    return n
+
+
 _HY_V4_PREFILL_FLOOR = 4096
 
 
@@ -4888,7 +4897,9 @@ class Scheduler:
         reserve_tokens = _cache_base_sizes(prompt_cache) + n_tokens
         self._reserve_qsa_index_capacity(prompt_cache, reserve_tokens)
 
-        Scheduler._announce_first_prefill_chunk(self, input_arr, base_size, boundary_enabled, block_size, embeds_array, prompt_cache)
+        Scheduler._prefetch_first_ple_chunk(
+            self, input_arr, base_size, boundary_enabled, block_size, embeds_array
+        )
 
         def _chunk_route(n_tokens: int, cache_tokens: int) -> bool:
             return self._qwen4_text_gathered_pricing(
@@ -4920,12 +4931,9 @@ class Scheduler:
                     cache_tokens=base_size + processed_tokens,
                     block_size=block_size,
                 )
-            # Stop once more at each tail position so its state is captured.
-            for stop_at in (system_at, tail_at):
-                if stop_at is not None and base_size + processed_tokens < stop_at:
-                    n_to_process = min(
-                        n_to_process, stop_at - base_size - processed_tokens
-                    )
+            n_to_process = _clamp_to_snapshot_stops(
+                n_to_process, base_size + processed_tokens, (system_at, tail_at)
+            )
 
             atomic_prefix = minimum_prefix if processed_tokens == 0 else 0
             if atomic_prefix:
@@ -5027,7 +5035,8 @@ class Scheduler:
                 # the next chunk's rows; Engram starts its first table read,
                 # including on the final chunk so it can activate the carry.
                 prefetch = getattr(self.model, "prefetch_ple", None)
-                engram_prefetch = getattr(self.model, "prefetch_engram", None)
+                chunk = input_arr[:, :n_to_process]
+                following = input_arr[:, n_to_process:]
                 rest = remaining - n_to_process
                 if embeds_array is None:
                     next_n = (
@@ -5043,17 +5052,18 @@ class Scheduler:
                         if rest > 0
                         else 0
                     )
-                    if engram_prefetch is not None:
-                        engram_prefetch(
-                            input_arr[:, n_to_process : n_to_process + next_n],
-                            input_arr[:, :n_to_process],
-                            cache=prompt_cache,
-                        )
+                    Scheduler._prefetch_engram(
+                        self,
+                        chunk,
+                        following,
+                        next_n,
+                        prompt_cache,
+                        first=processed_tokens == 0,
+                        next_offset=cache_tokens + n_to_process,
+                        stops=(system_at, tail_at),
+                    )
                     if prefetch is not None and rest > 0:
-                        prefetch(
-                            input_arr[:, n_to_process : n_to_process + next_n],
-                            input_arr[:, :n_to_process],
-                        )
+                        prefetch(following[:, :next_n], chunk)
                 prefill_model = getattr(self.model, "_omlx_prefill", self.model)
                 if _takes_next_prefill_tokens(prefill_model):
                     # A cache-only model may skip work the next chunk replaces.
@@ -5079,17 +5089,13 @@ class Scheduler:
                     first_chunk=processed_tokens == 0,
                 )
                 _bind_prefill_prompt_ids(self.model, request)
-                prefill_out = prefill_model(
-                    input_arr[:, :n_to_process],
-                    cache=prompt_cache,
-                    **model_kwargs,
-                )
+                prefill_out = prefill_model(chunk, cache=prompt_cache, **model_kwargs)
                 if capture_from is not None:
                     self._dflash_seed_prefill(
                         request, prefill_out, capture_from, chunk_start + capture_from
                     )
                 mx.eval([c.state for c in prompt_cache])
-                input_arr = input_arr[:, n_to_process:]
+                input_arr = following
                 if embeds_array is not None:
                     embeds_array = embeds_array[:, n_to_process:]
                     if extra_kwargs:
@@ -7296,20 +7302,32 @@ class Scheduler:
         )
         return state
 
-    def _announce_first_prefill_chunk(self, tokens, base_size, boundary_enabled, block_size, embeds_array, cache=None) -> None:
-        """Let gather-ahead models start on the first chunk before the loop reaches it (empty current chunk)."""
+    def _prefetch_first_ple_chunk(
+        self, tokens, base_size, boundary_enabled, block_size, embeds_array
+    ) -> None:
         prefetch = getattr(self.model, "prefetch_ple", None)
-        engram_prefetch = getattr(self.model, "prefetch_engram", None)
-        if (prefetch is None and engram_prefetch is None) or embeds_array is not None or tokens.shape[1] == 0:
+        if prefetch is None or embeds_array is not None or tokens.shape[1] == 0:
             return
         remaining = tokens.shape[1]
         first_n = _expected_chunk_len(
-            self._prefill_step_size_for_progress(0, remaining), remaining, base_size, boundary_enabled, block_size
+            self._prefill_step_size_for_progress(0, remaining),
+            remaining,
+            base_size,
+            boundary_enabled,
+            block_size,
         )
-        if prefetch is not None:
-            prefetch(tokens[:, :first_n], tokens[:, :0])
-        if engram_prefetch is not None:
-            engram_prefetch(tokens[:, :first_n], tokens[:, :0], cache=cache)
+        prefetch(tokens[:, :first_n], tokens[:, :0])
+
+    def _prefetch_engram(
+        self, chunk, following, next_n, cache, *, first, next_offset, stops
+    ) -> None:
+        prefetch = getattr(self.model, "prefetch_engram", None)
+        if prefetch is None:
+            return
+        if first:
+            prefetch(chunk, chunk[:, :0], cache=cache)
+        n = _clamp_to_snapshot_stops(next_n, next_offset, stops)
+        prefetch(following[:, :n], chunk, cache=cache)
 
     def attach_prefill_helper(self, session: Any) -> None:
         """Use a Prefill Accelerator session, or stop using one with None.
@@ -7390,9 +7408,9 @@ class Scheduler:
                 n = clamp_prefill_chunk_to_boundary(
                     n, cache_tokens=cache_tokens, block_size=state.block_size
                 )
-            for stop_at in (state.system_at, state.tail_at):
-                if stop_at is not None and cache_tokens < stop_at:
-                    n = min(n, stop_at - cache_tokens)
+            n = _clamp_to_snapshot_stops(
+                n, cache_tokens, (state.system_at, state.tail_at)
+            )
             grid.append(n)
             processed += n
             remaining -= n
@@ -7647,7 +7665,14 @@ class Scheduler:
             if guarded:
                 Scheduler._clear_cache(self)
                 if state.helper is None:
-                    Scheduler._announce_first_prefill_chunk(self, state.tokens_remaining, state.base_size, state.boundary_enabled, state.block_size, None, state.cache)
+                    Scheduler._prefetch_first_ple_chunk(
+                        self,
+                        state.tokens_remaining,
+                        state.base_size,
+                        state.boundary_enabled,
+                        state.block_size,
+                        None,
+                    )
             # Known horizon: size the QSA indexer once instead of doubling
             # mid-prefill (see _reserve_qsa_index_capacity).
             self._reserve_qsa_index_capacity(
@@ -7676,11 +7701,8 @@ class Scheduler:
                 cache_tokens=state.base_size + state.tokens_processed,
                 block_size=state.block_size,
             )
-        # Stop once more at each tail position so its state is captured.
         cache_tokens = state.base_size + state.tokens_processed
-        for stop_at in (state.system_at, state.tail_at):
-            if stop_at is not None and cache_tokens < stop_at:
-                n = min(n, stop_at - cache_tokens)
+        n = _clamp_to_snapshot_stops(n, cache_tokens, (state.system_at, state.tail_at))
 
         # Adaptive throttle — see _adaptive_chunk_size docstring. Raises
         # if even prefill_min_chunk_tokens would exceed the cap; #1405
@@ -7916,15 +7938,21 @@ class Scheduler:
         # Tell gather-ahead models which tokens come next; the final chunk gets
         # an empty successor so an Engram carry can still activate.
         prefetch = getattr(self.model, "prefetch_ple", None)
-        engram_prefetch = getattr(self.model, "prefetch_engram", None)
         remaining = state.tokens_remaining.shape[1]
         next_n = (
             Scheduler._next_prefill_chunk_len(self, state, n) if remaining > 0 else 0
         )
         helper_chunk = state.helper is not None and state.helper.chunk is not None
-        if engram_prefetch is not None and not helper_chunk:
-            engram_prefetch(
-                state.tokens_remaining[:, :next_n], chunk, cache=state.cache
+        if not helper_chunk:
+            Scheduler._prefetch_engram(
+                self,
+                chunk,
+                state.tokens_remaining,
+                next_n,
+                state.cache,
+                first=state.tokens_processed == 0,
+                next_offset=state.base_size + state.tokens_processed + n,
+                stops=(state.system_at, state.tail_at),
             )
         if prefetch is not None and remaining > 0 and not helper_chunk:
             prefetch(state.tokens_remaining[:, :next_n], chunk)

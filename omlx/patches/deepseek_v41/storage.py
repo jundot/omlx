@@ -497,14 +497,37 @@ class DiskEngramEmbedding(nn.Module):
         settings = (self._bits, self._group_size, self._scale_key is not None)
         return self._read_rows(host), settings
 
+    def _reuse_prefetched(self, host):
+        requested, future, indices = self._prefetched
+        if np.array_equal(requested, host):
+            return True
+        if indices is not None:
+            return False
+        packed = self.selected_bytes(requested.size + host.size)
+        if packed + requested.nbytes + 2 * host.nbytes > PREFETCH_BYTES:
+            return False
+
+        # Tuple deduplication can reorder the rows when a chunk shrinks.
+        rows, first = np.unique(requested, return_index=True)
+        wanted = host.reshape(-1)
+        positions = np.searchsorted(rows, wanted)
+        if np.any(positions == rows.size) or not np.array_equal(
+            rows[positions], wanted
+        ):
+            return False
+        self._prefetched = (host, future, first[positions])
+        return True
+
     def __call__(self, indices):
         host = np.asarray(indices).astype(np.int64)
         pending, self._prefetched = self._prefetched, None
         if pending is not None:
-            requested, future = pending
+            requested, future, take = pending
             data = future.result()
             if not np.array_equal(requested, host):
                 data = self._read_rows(host)
+            elif take is not None:
+                data = [(raw[take], dtype) for raw, dtype in data]
         else:
             data = self._read_rows(host)
         return decode_rows(
@@ -555,7 +578,7 @@ class EngramPrefetch:
                 return
             host, _ = dedupe_tuple_ids(host, verify)
             pending = embed._prefetched
-            if pending is not None and np.array_equal(pending[0], host):
+            if pending is not None and embed._reuse_prefetched(host):
                 if on_done is not None:
                     pending[1].add_done_callback(lambda _f: on_done())
                 return
@@ -565,7 +588,7 @@ class EngramPrefetch:
                     on_done()
                 return
             future = self._executor.submit(embed._read_rows, host)
-            embed._prefetched = (host, future)
+            embed._prefetched = (host, future, None)
             self._pending = (embed, future, host)
             if on_done is not None:
                 future.add_done_callback(lambda _f: on_done())
@@ -620,7 +643,7 @@ class EngramPrefetch:
             if pending is None:
                 return False
             embed, future, host = pending
-            embed._prefetched = (host, future)
+            embed._prefetched = (host, future, None)
             return True
 
     def drain(self):

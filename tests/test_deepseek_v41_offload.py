@@ -236,6 +236,42 @@ def test_activated_carry_is_not_read_again(tmp_path, monkeypatch):
         disk.close()
 
 
+@pytest.mark.parametrize("missing", [False, True])
+def test_shortened_carry_reuses_only_matching_rows(tmp_path, monkeypatch, missing):
+    disk = table(tmp_path)
+    carry = EngramPrefetch()
+    ids = np.array([[[5, 1], [3, 5], [2, 0]] * 4])
+    chunk = ids[:, :2].copy()
+    if missing:
+        chunk[0, 1, 0] = 4
+    expected = disk(mx.array(chunk))
+    original = disk._read_rows
+    calls = []
+
+    def read(rows):
+        calls.append(rows.tolist())
+        return original(rows)
+
+    monkeypatch.setattr(disk, "_read_rows", read)
+    try:
+        carry.submit_carry(disk, ids)
+        carry._pending[1].result(timeout=5)
+        carry.activate()
+        with carry.forward():
+            carry.submit(disk, chunk)
+            actual = disk(mx.array(chunk))
+        np.testing.assert_array_equal(
+            actual.astype(mx.float32), expected.astype(mx.float32)
+        )
+        expected_reads = [[[2, 0], [3, 5], [5, 1]]]
+        if missing:
+            expected_reads.append(chunk.tolist())
+        assert calls == expected_reads
+    finally:
+        carry.close()
+        disk.close()
+
+
 def test_prefetch_forward_error_releases_pending_rows(tmp_path):
     disk = table(tmp_path)
     prefetch = EngramPrefetch()

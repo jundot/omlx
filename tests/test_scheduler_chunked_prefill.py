@@ -1682,6 +1682,43 @@ def test_external_prefill_announces_engram_next_chunk_to_the_model():
     ]
 
 
+@pytest.mark.parametrize("chunked", [False, True])
+def test_engram_prefetch_respects_guard_and_snapshot_stops(chunked):
+    scheduler, model = _make_recording_scheduler("deepseek_v41")
+    request = _make_request("engram-stops", n_tokens=11)
+    tokens = request.prompt_token_ids
+    seen = []
+
+    def record(next_ids, current_ids, cache):
+        seen.append(next_ids.tolist()[0])
+
+    model.prefetch_engram = record
+    with (
+        patch("omlx.scheduler._sync_and_clear_cache"),
+        patch.object(
+            scheduler,
+            "_guard_prefill_chunk",
+            side_effect=lambda n, progress, **kw: 2 if progress == 0 else n,
+        ),
+    ):
+        if chunked:
+            state = _make_prefill_state(scheduler, request, n_remaining=10)
+            state.tokens_remaining = mx.array(tokens[:-1])[None]
+            state.system_at, state.tail_at = 5, 8
+            while not scheduler._step_prefill_chunk(state):
+                pass
+        else:
+            cache = [SimpleNamespace(state=mx.array([0]))]
+            with (
+                patch.object(scheduler, "_prefill_system_stop", return_value=5),
+                patch.object(scheduler, "_prefill_tail_plan", return_value=(8, False)),
+            ):
+                scheduler._do_external_prefill(request, tokens, cache)
+
+    assert model.chunk_lengths == [2, 3, 3, 2]
+    assert seen == [[0, 1], [2, 3, 4], [5, 6, 7], [8, 9], []]
+
+
 def test_step_prefill_chunk_announces_engram_next_chunk_to_the_model():
     """Chunked prefill passes the Engram successor through every step, with
     an empty successor on the final step."""
