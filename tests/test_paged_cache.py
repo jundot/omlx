@@ -1067,6 +1067,33 @@ class TestPagedCacheManager:
         assert len(tails) == _TAIL_INDEX_PER_PARENT + half
         assert [h for h in tails if manager.is_shared_tail(h)] == shared[-half:]
 
+    def test_tail_index_evicts_least_recently_used_parent(self, monkeypatch):
+        """Adding a parent past the cap evicts only the oldest parent."""
+        manager = PagedCacheManager(
+            block_size=4, max_blocks=100, model_name="test-model", initial_blocks=100
+        )
+        monkeypatch.setattr("omlx.cache.paged_cache._TAIL_INDEX_MAX_PARENTS", 2)
+        first_parent = self._register_full(manager, None, [1, 2, 3, 4])
+        first_tail = self._register_tail(manager, first_parent, [5, 6])
+        second_parent = self._register_full(manager, None, [7, 8, 9, 10])
+        second_tail = self._register_tail(manager, second_parent, [11, 12])
+        manager.register_tail_block(first_parent, first_tail, 2, shared=True)
+        manager.register_tail_block(second_parent, second_tail, 2, shared=True)
+
+        # A lookup touches the first parent, so the second is now oldest.
+        _, num_tokens = manager.get_computed_blocks([1, 2, 3, 4, 5, 6])
+        assert num_tokens == 6
+
+        third_parent = self._register_full(manager, None, [13, 14, 15, 16])
+        self._register_tail(manager, third_parent, [17, 18])
+
+        _, num_tokens = manager.get_computed_blocks([1, 2, 3, 4, 5, 6])
+        assert num_tokens == 6
+        _, num_tokens = manager.get_computed_blocks([7, 8, 9, 10, 11, 12])
+        assert num_tokens == 4
+        assert manager.is_shared_tail(first_tail)
+        assert not manager.is_shared_tail(second_tail)
+
     def test_get_computed_blocks_tail_cold_registration_and_stale_pruning(self):
         """Indexed tails are verified against the tiers on every lookup."""
         manager = PagedCacheManager(
