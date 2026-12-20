@@ -267,12 +267,24 @@ class MistralLatentMoE(nn.Module):
         )
         return inds, weights
 
-    def __call__(self, ffn_input: mx.array, shortcut_input: mx.array) -> mx.array:
-        inds, weights = self._route(shortcut_input)
+    def __call__(
+        self,
+        ffn_input: mx.array,
+        shortcut_input: mx.array,
+        routes: tuple[mx.array, mx.array, mx.array | None] | None = None,
+    ) -> mx.array:
+        if routes is None:
+            inds, weights = self._route(shortcut_input)
         routed_in = self.routed_expert_down_proj(shortcut_input)
-        routed_out = self.switch_mlp(
-            routed_in, inds, scores=weights, weighted_sum=True
-        )
+        if routes is None:
+            routed_out = self.switch_mlp(
+                routed_in, inds, scores=weights, weighted_sum=True
+            )
+        else:
+            routed_out, shared_out = self.switch_mlp.decode(
+                self.shared_experts, ffn_input, routed_in, *routes
+            )
         routed_out = self.routed_expert_up_proj(self.routed_expert_norm(routed_out))
-        shared_out = self.shared_experts(ffn_input)
+        if routes is None:
+            shared_out = self.shared_experts(ffn_input)
         return routed_out + shared_out

@@ -979,10 +979,18 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         self._fields = [(name, field) for name, field, _ in layout]
         self._slabs = [(p.fd, p.offset, p.nbytes) for _, _, p in layout]
 
+    def can_overlap(self, shape, top_k):
+        """Check that the entire decode batch fits in resident slots."""
+        return (
+            not self.cache.warm
+            and shape[1] == 1
+            and shape[0] * top_k <= self.cache.capacity
+        )
+
     def _start_reads(self, indices):
-        c = self.cache
-        if load_routes is None or c.warm or indices.size > c.capacity:
+        if load_routes is None:
             return None
+        c = self.cache
         decay = (c._calls + 1) % _SCORE_DECAY_EVERY == 0
         return load_routes(
             mx.contiguous(indices),
@@ -1018,12 +1026,46 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         if error:
             raise OSError(error, os.strerror(error))
 
+    def prepare_routes(self, indices, scores, expert_reads):
+        """Schedule independent expert reads before attention."""
+        batch = self._start_reads(indices)
+        if batch is None:
+            mx.async_eval(indices, scores)
+            return indices, scores, None
+        slots, result = batch
+        expert_reads.callback(self._finish_reads, slots, result)
+        mx.async_eval(slots)
+        return indices, scores, slots
+
+    def decode(self, shared_experts, ffn_input, x, indices, scores, slots):
+        """Run shared experts while routed experts are being read."""
+        c = self.cache
+        if slots is None:
+            mx.async_eval(ffn_input)
+            ids = indices.reshape(-1).tolist()
+            ahead = c._read_ahead(ids, _io_batch())
+        try:
+            shared = shared_experts(ffn_input)
+            mx.async_eval(shared, x)
+        except BaseException:
+            if slots is None:
+                _drain(ahead)
+            raise
+        if slots is None:
+            c._ensure_ids(ids, pending=ahead)
+            slots = mx.take(c.map, indices)
+        out = self._gather_slots(x, slots)
+        return self._weighted_sum(x, indices, scores, out), shared
+
+    def _gather_slots(self, x, slots):
+        return self._glu(mx.expand_dims(x, (-2, -3)), slots).squeeze(-2)
+
     def _forward(self, x, indices):
-        if indices.shape[-2] == 1:
+        if self.can_overlap(indices.shape, indices.shape[-1]):
             batch = self._start_reads(indices)
             if batch is not None:
                 self._finish_reads(*batch)
-                return self._glu(mx.expand_dims(x, (-2, -3)), batch[0]).squeeze(-2)
+                return self._gather_slots(x, batch[0])
         return super()._forward(x, indices)
 
     def _glu(self, x, slots, do_sort=False):
@@ -1034,6 +1076,9 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         out = super().__call__(x, indices)
         if not weighted_sum:
             return out
+        return self._weighted_sum(x, indices, scores, out)
+
+    def _weighted_sum(self, x, indices, scores, out):
         if _sort_experts(indices) and _can_sum_routes(out, indices):
             w, scales, _ = self.cache.resident["w1"]
             if self.training or not _can_fuse_relu2(

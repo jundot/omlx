@@ -455,17 +455,25 @@ def test_offloaded_mxfp4_experts_match_resident_after_eviction(tmp_path):
     assert mx.array_equal(actual, logits).item()
 
 
-def test_offloaded_top10_prefill_matches_resident_logits(tmp_path):
+@pytest.mark.parametrize(
+    "experts,tokens",
+    [
+        (32, [[118, 60, 79, 89, 52, 24, 50, 38, 100]]),
+        (160, [[i] for i in range(10, 17)]),
+    ],
+    ids=["prefill", "batched-decode"],
+)
+def test_offloaded_top10_matches_resident_logits(tmp_path, experts, tokens):
     mx.random.seed(23)
     cfg = _tiny_config(index_topk=32)
-    cfg.text_config.n_routed_experts = 32
+    cfg.text_config.n_routed_experts = experts
     cfg.text_config.num_experts_per_tok = 10
     model = Model(cfg)
     model.set_dtype(mx.bfloat16)
     model.eval()
     _save_offload_checkpoint(model, tmp_path)
     lm = model.language_model
-    tokens = mx.array([[118, 60, 79, 89, 52, 24, 50, 38, 100]])
+    tokens = mx.array(tokens)
     expected = lm(tokens, cache=lm.make_cache()).logits
     mx.eval(expected)
     assert apply_moe_expert_offload(model, tmp_path, 0.5) == 1
@@ -514,11 +522,11 @@ def native_experts(tmp_path):
     cache.ensure(mx.arange(8))
     mx.eval(cache.resident, cache.map)
     mx.synchronize()
-    return mlp.switch_mlp, stock
+    return model, mlp.switch_mlp, stock
 
 
 def test_native_route_reads_preserve_lazy_gathers_and_retry(native_experts, tmp_path):
-    switch, stock = native_experts
+    _, switch, stock = native_experts
     cache = switch.cache
     x = mx.random.normal((1, 1, 32), key=mx.random.key(93))
     ids = mx.array([[[8, 9, 9, 10]]], dtype=mx.uint32)
@@ -545,7 +553,7 @@ def test_native_route_reads_preserve_lazy_gathers_and_retry(native_experts, tmp_
 
 @pytest.mark.parametrize("error", [MemoryError, ValueError])
 def test_failed_route_handoff_cannot_reuse_overwritten_experts(native_experts, error):
-    switch, stock = native_experts
+    _, switch, stock = native_experts
     slots, result = switch._start_reads(mx.array([[[8, 9]]], dtype=mx.uint32))
     mx.eval(slots)
     assert switch._start_reads(mx.array([[[10, 11]]], dtype=mx.uint32)) is None
@@ -562,7 +570,7 @@ def test_failed_route_handoff_cannot_reuse_overwritten_experts(native_experts, e
 
 
 def test_invalid_route_does_not_count_or_evict_valid_experts(native_experts):
-    switch, _ = native_experts
+    _, switch, _ = native_experts
     cache = switch.cache
     ids = mx.array([[[3, 16]]], dtype=mx.uint32)
     with pytest.raises(ValueError, match="Invalid expert index"):
@@ -570,6 +578,43 @@ def test_invalid_route_does_not_count_or_evict_valid_experts(native_experts):
     assert cache.map.tolist() == list(reversed(range(8))) + [-1] * 8
     assert cache.score.tolist() == [1] * 8 + [0] * 8
     assert (cache.hits, cache.misses) == (0, 8)
+
+
+def test_attention_failure_still_finishes_expert_reads(native_experts, monkeypatch):
+    model, switch, stock = native_experts
+    layer = model.language_model.model.layers[2]
+    ids = mx.array([[[8, 9]]], dtype=mx.uint32)
+    monkeypatch.setattr(
+        type(layer.mlp), "_route", lambda self, x: (ids, mx.ones(ids.shape))
+    )
+
+    def fail_attention(self, *args, **kwargs):
+        raise RuntimeError("attention failed")
+
+    monkeypatch.setattr(type(layer.self_attn), "__call__", fail_attention)
+    with pytest.raises(RuntimeError, match="attention failed"):
+        model.language_model(mx.array([[11]]))
+    cache = switch.cache
+    assert cache.fetched_bytes == 10 * cache.expert_bytes
+    x = mx.random.normal((1, 1, 32), key=mx.random.key(93))
+    assert mx.array_equal(switch(x, ids), stock(x, ids)).item()
+    assert cache.fetched_bytes == 10 * cache.expert_bytes
+
+
+def test_forward_reports_overlapped_read_failure_before_return(
+    native_experts, tmp_path, monkeypatch
+):
+    model, switch, _ = native_experts
+    layer = model.language_model.model.layers[2]
+    ids = mx.array([[[8, 9]]], dtype=mx.uint32)
+    monkeypatch.setattr(
+        type(layer.mlp), "_route", lambda self, x: (ids, mx.ones(ids.shape))
+    )
+    (tmp_path / "model.safetensors").write_bytes(b"")
+    with pytest.raises(OSError) as exc:
+        model.language_model(mx.array([[11]]))
+    assert exc.value.errno == errno.EIO
+    assert switch.cache.map.tolist() == [7, 6, 5, 4, 3, 2] + [-1] * 10
 
 
 def test_load_reads_per_path_quantization(
