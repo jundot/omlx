@@ -68,14 +68,14 @@ class SplitSearch:
 
     def __init__(
         self,
-        open_helper: Callable[[str], agent.TrellisSearch] = _open_helper,
+        open_helper: Callable[[str], agent.TrellisSearch] | None = None,
         delays: tuple[float, ...] = _RETRY_DELAYS,
         *,
         node_ids: tuple[str, ...] = (),
     ):
         self.helpers: list[agent.TrellisSearch] = []
         self.warnings: list[str] = []
-        self._open_helper = open_helper
+        self._open_helper = open_helper or _open_helper
         self._delays = tuple(delays)
         self._attempts: dict[tuple[str, str], int] = {}
         self._lock = threading.RLock()
