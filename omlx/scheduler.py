@@ -13254,10 +13254,10 @@ class Scheduler:
         if self._memory_requeue_ids:
             # Requeued requests re-enter one at a time: at most one restore in
             # flight, on top of the rows that already decode again.
-            restoring = len(self.prefilling) + sum(
-                1 for request_id in self.running if request_id in self._memory_requeue_ids
+            decoding = sum(
+                1 for request_id in self.running if request_id not in self._memory_requeue_ids
             )
-            return min(limit, self._num_admitted_requests() - restoring + 1)
+            return min(limit, decoding + 1)
         return limit
 
     def _drop_boundary_snapshots_for_request(self, request_id: str) -> None:
