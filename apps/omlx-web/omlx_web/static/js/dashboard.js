@@ -671,6 +671,8 @@
             oqeStrictImatrix: false,
             oqSearchHelpers: [],
             oqSearchHelperIds: [],
+            oqTaskHelperError: '',
+            _oqTaskHelpersAt: 0,
 
             // oQ Uploader state
             uploadHfUsername: '',
@@ -8687,6 +8689,14 @@
                         this.oqTasks = data.tasks || [];
                         const hasActive = this.oqTasks.some(t =>
                             ['pending', 'loading', 'quantizing', 'saving'].includes(t.status));
+                        if (hasActive && this.oqTasks.some(t =>
+                            t.hadamard && ['pending', 'loading', 'quantizing', 'saving'].includes(t.status))) {
+                            const now = Date.now();
+                            if (now - (this._oqTaskHelpersAt || 0) > 10000) {
+                                this._oqTaskHelpersAt = now;
+                                this.oqLoadSearchHelpers();
+                            }
+                        }
                         if (!hasActive) {
                             this.stopOQRefresh();
                             if (this.oqTasks.some(t => t.status === 'completed')) {
@@ -8717,6 +8727,48 @@
                 } catch (err) {
                     console.error('Failed to remove oQ task:', err);
                 }
+            },
+
+            async oqSearchHelperAction(taskId, nodeId, action) {
+                this.oqTaskHelperError = '';
+                try {
+                    const response = await fetch(
+                        `/admin/api/oq/tasks/${encodeURIComponent(taskId)}/helpers/${encodeURIComponent(nodeId)}/${action}`,
+                        { method: 'POST' });
+                    const data = await response.json().catch(() => ({}));
+                    if (!response.ok) {
+                        this.oqTaskHelperError = data.detail || window.t('models.oq.helper_action_failed');
+                    }
+                    await this.loadOQTasks();
+                } catch (err) {
+                    this.oqTaskHelperError = window.t('models.oq.helper_action_failed');
+                }
+            },
+
+            async addOQSearchHelper(taskId, nodeId) {
+                this.oqTaskHelperError = '';
+                try {
+                    const response = await fetch(
+                        `/admin/api/oq/tasks/${encodeURIComponent(taskId)}/helpers`,
+                        {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ node_id: nodeId }),
+                        });
+                    const data = await response.json().catch(() => ({}));
+                    if (!response.ok) {
+                        this.oqTaskHelperError = data.detail || window.t('models.oq.helper_action_failed');
+                    }
+                    await this.loadOQTasks();
+                    await this.oqLoadSearchHelpers();
+                } catch (err) {
+                    this.oqTaskHelperError = window.t('models.oq.helper_action_failed');
+                }
+            },
+
+            oqAddableSearchHelpers(task) {
+                const known = new Set((task.search_helper_status || []).map(h => h.node_id));
+                return (this.oqSearchHelpers || []).filter(h => h.available && !known.has(h.node_id));
             },
 
             startOQRefresh() {

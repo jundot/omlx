@@ -105,6 +105,12 @@ enum AdminAPI {
     static let oqSearchHelpers = "\(prefix)/oq/search-helpers"
     static func oqCancel(_ taskId: String) -> String { "\(prefix)/oq/cancel/\(taskId)" }
     static func oqTask(_ taskId: String) -> String   { "\(prefix)/oq/task/\(taskId)" }
+    static func oqTaskHelpers(_ taskId: String) -> String {
+        "\(prefix)/oq/tasks/\(taskId)/helpers"
+    }
+    static func oqTaskHelperAction(_ taskId: String, _ nodeId: String, _ action: String) -> String {
+        "\(prefix)/oq/tasks/\(taskId)/helpers/\(nodeId)/\(action)"
+    }
 
     // PR 13 — HF Upload
     static let uploadValidateToken = "\(prefix)/upload/validate-token"

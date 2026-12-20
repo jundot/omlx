@@ -52,6 +52,8 @@ final class QuantizationScreenVM {
     private var estimateDebounceTask: Task<Void, Never>?
     @ObservationIgnored
     private var successClearTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var helperPollAt = Date.distantPast
 
     // Settings (no Codable persistence — form lives only while screen is open).
     private static let groupSize = 64
@@ -202,6 +204,11 @@ final class QuantizationScreenVM {
             let hadActive = self.tasks.contains(where: { $0.isActive })
             let hasActiveNow = resp.tasks.contains(where: { $0.isActive })
             self.tasks = resp.tasks
+            if resp.tasks.contains(where: { $0.isActive && $0.hadamard == true }),
+               Date().timeIntervalSince(helperPollAt) >= 10 {
+                helperPollAt = Date()
+                await loadSearchHelpers(client: client)
+            }
             if hadActive && !hasActiveNow {
                 await loadModels()
                 await loadUploadCandidates()
@@ -383,6 +390,44 @@ final class QuantizationScreenVM {
                     self?.lastError = String(localized: "quant.error.remove_failed",
                                              defaultValue: "Remove failed: \(error)",
                                              comment: "Banner error when removing a quant task throws. Placeholder is the underlying error")
+                }
+            }
+        }
+    }
+
+    func searchHelperAction(taskId: String, nodeId: String, action: String, client: OMLXClient) {
+        Task { [weak self] in
+            do {
+                switch action {
+                case "pause":
+                    _ = try await client.pauseOQSearchHelper(taskId: taskId, nodeId: nodeId)
+                case "resume":
+                    _ = try await client.resumeOQSearchHelper(taskId: taskId, nodeId: nodeId)
+                default:
+                    _ = try await client.reconnectOQSearchHelper(taskId: taskId, nodeId: nodeId)
+                }
+                await self?.loadTasks()
+            } catch {
+                await MainActor.run {
+                    self?.lastError = String(localized: "quant.error.helper_action",
+                                             defaultValue: "Helper update failed: \(error)",
+                                             comment: "Banner error when pausing, resuming or reconnecting a CUDA search helper fails. Placeholder is the underlying error")
+                }
+            }
+        }
+    }
+
+    func addSearchHelper(taskId: String, nodeId: String, client: OMLXClient) {
+        Task { [weak self] in
+            do {
+                _ = try await client.addOQSearchHelper(taskId: taskId, nodeId: nodeId)
+                await self?.loadTasks()
+                await self?.loadSearchHelpers(client: client)
+            } catch {
+                await MainActor.run {
+                    self?.lastError = String(localized: "quant.error.helper_action",
+                                             defaultValue: "Helper update failed: \(error)",
+                                             comment: "Banner error when pausing, resuming or reconnecting a CUDA search helper fails. Placeholder is the underlying error")
                 }
             }
         }
