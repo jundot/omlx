@@ -61,9 +61,9 @@ class SplitSearch:
     Chunks a failed helper held go to the next round. ``warnings`` collects
     one line per helper that was skipped or left the build.
 
-    The helper set is live: :meth:`open_helper` and :meth:`pause_helper` can
-    be called while the search is running. Intentional pauses never trigger
-    the automatic failure retries.
+    The helper set is live: :meth:`open_helper`, :meth:`pause_helper` and
+    :meth:`remove_helper` can be called while the search is running.
+    Intentional pauses never trigger the automatic failure retries.
     """
 
     def __init__(
@@ -84,6 +84,7 @@ class SplitSearch:
         self._entries: dict[str, dict] = {}
         self._epochs: dict[str, int] = {}
         self._warning_by_key: dict[tuple[str, str], str] = {}
+        self._removed: set[str] = set()
         for node_id in node_ids:
             self._ensure_entry(str(node_id), state="pending")
 
@@ -170,6 +171,8 @@ class SplitSearch:
             self._started = True
             for raw in node_ids:
                 node_id = str(raw)
+                if node_id in self._removed:
+                    continue
                 entry = self._ensure_entry(node_id)
                 if entry["state"] == "pending":
                     entry["state"] = "connecting"
@@ -188,8 +191,8 @@ class SplitSearch:
             helper = self._open_helper(node_id)
         except LaunchError as error:
             with self._lock:
-                entry = self._ensure_entry(node_id)
-                if entry["state"] != "paused":
+                entry = self._entries.get(node_id)
+                if entry is not None and entry["state"] != "paused":
                     entry["state"] = "disconnected"
                     entry["last_error"] = str(error)
                     self._add_warning_locked(
@@ -199,9 +202,15 @@ class SplitSearch:
             return
         close_now = None
         with self._lock:
-            entry = self._ensure_entry(node_id)
+            entry = self._entries.get(node_id)
             duplicate = any(str(h.node_id) == node_id for h in self.helpers)
-            if self._closed.is_set() or entry["state"] == "paused" or duplicate:
+            if (
+                entry is None
+                or node_id in self._removed
+                or self._closed.is_set()
+                or entry["state"] == "paused"
+                or duplicate
+            ):
                 close_now = helper
             else:
                 self.helpers.append(helper)
@@ -219,6 +228,7 @@ class SplitSearch:
         with self._lock:
             if self._closed.is_set():
                 raise RuntimeError("oQh search is closed")
+            self._removed.discard(node_id)
             entry = self._ensure_entry(node_id)
             if not self._started:
                 self._bump_epoch_locked(node_id)
@@ -242,15 +252,22 @@ class SplitSearch:
             helper = self._open_helper(node_id)
         except LaunchError as error:
             with self._lock:
-                entry = self._ensure_entry(node_id)
-                entry["state"] = "disconnected"
-                entry["last_error"] = str(error)
+                entry = self._entries.get(node_id)
+                if entry is not None:
+                    entry["state"] = "disconnected"
+                    entry["last_error"] = str(error)
             raise
         close_now = None
         with self._lock:
-            entry = self._ensure_entry(node_id)
+            entry = self._entries.get(node_id)
             duplicate = any(str(h.node_id) == node_id for h in self.helpers)
-            if self._closed.is_set() or entry["state"] == "paused" or duplicate:
+            if (
+                entry is None
+                or node_id in self._removed
+                or self._closed.is_set()
+                or entry["state"] == "paused"
+                or duplicate
+            ):
                 close_now = helper
             else:
                 self.helpers.append(helper)
@@ -266,7 +283,10 @@ class SplitSearch:
         with self._lock:
             if self._closed.is_set():
                 raise RuntimeError("oQh search is closed")
-            return dict(self._ensure_entry(node_id))
+            entry = self._entries.get(node_id)
+            if entry is None:
+                raise ValueError(f"Unknown search helper: {node_id}")
+            return dict(entry)
 
     def pause_helper(self, node_id: str) -> dict:
         """Stop assigning chunks to a helper and free its GPU session."""
@@ -291,6 +311,33 @@ class SplitSearch:
                 self._attempts.pop(key, None)
             self._clear_helper_warnings_locked(node_id)
             result = dict(entry)
+        if helper_to_close is not None:
+            helper_to_close.close()
+        return result
+
+    def remove_helper(self, node_id: str) -> dict:
+        """Remove a helper from the task; open_helper can add it again later."""
+        node_id = str(node_id)
+        helper_to_close = None
+        with self._lock:
+            self._sync_entries_locked()
+            if self._closed.is_set():
+                raise RuntimeError("oQh search is closed")
+            entry = self._entries.pop(node_id, None)
+            if entry is None:
+                raise ValueError(f"Unknown search helper: {node_id}")
+            self._bump_epoch_locked(node_id)
+            self._removed.add(node_id)
+            helper_to_close = next(
+                (h for h in self.helpers if str(h.node_id) == node_id), None
+            )
+            if helper_to_close is not None:
+                self.helpers.remove(helper_to_close)
+            for key in [k for k in self._attempts if k[0] == node_id]:
+                self._attempts.pop(key, None)
+            self._clear_helper_warnings_locked(node_id)
+            result = dict(entry)
+            result["state"] = "removed"
         if helper_to_close is not None:
             helper_to_close.close()
         return result

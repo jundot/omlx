@@ -28774,7 +28774,7 @@
       }
     },
     "quant.error.helper_action" : {
-      "comment" : "Banner error when adding, pausing, resuming or reconnecting a CUDA search helper fails. Placeholder is the underlying error",
+      "comment" : "Banner error when adding, pausing, resuming, reconnecting or removing a CUDA search helper fails. Placeholder is the underlying error",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
@@ -29198,6 +29198,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Reconnect"
+          }
+        }
+      }
+    },
+    "quant.queue.helper.remove" : {
+      "comment" : "Button that removes a CUDA search helper from an oQh task",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove"
           }
         }
       }

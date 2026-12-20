@@ -889,6 +889,10 @@ async def test_oq_helper_routes_control_running_task(monkeypatch):
             self.calls.append(("pause_helper", node_id))
             return {**self.helper_status()[0], "state": "paused"}
 
+        def remove_helper(self, node_id):
+            self.calls.append(("remove_helper", node_id))
+            return {**self.helper_status()[0], "state": "removed"}
+
     controller = FakeController()
     manager = OQManager(model_dirs=[])
     task = SimpleNamespace(
@@ -911,6 +915,9 @@ async def test_oq_helper_routes_control_running_task(monkeypatch):
         assert response["success"] is True
         assert response["helper"]["node_id"] == "gpu"
         assert controller.calls[-1] == (method, "gpu")
+    response = await admin_routes.remove_oq_search_helper("task-1", "gpu")
+    assert response["success"] is True and response["helper"]["state"] == "removed"
+    assert controller.calls[-1] == ("remove_helper", "gpu")
 
     with pytest.raises(HTTPException) as error:
         await admin_routes.pause_oq_search_helper("missing", "gpu")

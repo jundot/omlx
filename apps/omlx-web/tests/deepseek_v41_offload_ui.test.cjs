@@ -253,10 +253,12 @@ vm.runInContext(fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js
     await app.oqSearchHelperAction(task.task_id, 'gpu-a', 'pause');
     await app.oqSearchHelperAction(task.task_id, 'gpu-b', 'reconnect');
     await app.addOQSearchHelper(task.task_id, 'gpu-c');
+    await app.oqRemoveSearchHelper(task.task_id, 'gpu-b');
     assert.deepEqual(requests.map(r => [r.method, r.url]), [
         ['POST', '/admin/api/oq/tasks/task%201/helpers/gpu-a/pause'],
         ['POST', '/admin/api/oq/tasks/task%201/helpers/gpu-b/reconnect'],
         ['POST', '/admin/api/oq/tasks/task%201/helpers'],
+        ['DELETE', '/admin/api/oq/tasks/task%201/helpers/gpu-b'],
     ]);
     assert.deepEqual(JSON.parse(requests[2].body), {node_id: 'gpu-c'});
 
@@ -269,9 +271,11 @@ vm.runInContext(fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js
         'task.search_helper_status',
         'oqSearchHelperAction(task.task_id',
         'addOQSearchHelper(task.task_id',
-        "helper.state === 'active'",
+        'oqRemoveSearchHelper(task.task_id',
+        "['active', 'pending'].includes(helper.state)",
         "helper.state === 'paused'",
         'helper_reconnect',
+        'helper_remove',
     ]) {
         assert.ok(html.includes(needle), `template missing ${needle}`);
     }
@@ -280,6 +284,7 @@ vm.runInContext(fs.readFileSync(path.join(root, 'omlx_web/static/js/dashboard.js
         'models.oq.helper_pause',
         'models.oq.helper_resume',
         'models.oq.helper_reconnect',
+        'models.oq.helper_remove',
         'models.oq.helper_action_failed',
         'models.oq.helper_state_active',
         'models.oq.helper_state_paused',

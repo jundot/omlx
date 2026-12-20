@@ -111,6 +111,9 @@ enum AdminAPI {
     static func oqTaskHelperAction(_ taskId: String, _ nodeId: String, _ action: String) -> String {
         "\(prefix)/oq/tasks/\(taskId)/helpers/\(nodeId)/\(action)"
     }
+    static func oqTaskHelperRemove(_ taskId: String, _ nodeId: String) -> String {
+        "\(prefix)/oq/tasks/\(taskId)/helpers/\(nodeId)"
+    }
 
     // PR 13 — HF Upload
     static let uploadValidateToken = "\(prefix)/upload/validate-token"

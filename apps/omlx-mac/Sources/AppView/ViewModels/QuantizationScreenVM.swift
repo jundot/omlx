@@ -405,15 +405,20 @@ final class QuantizationScreenVM {
                     _ = try await client.resumeOQSearchHelper(taskId: taskId, nodeId: nodeId)
                 case "reconnect":
                     _ = try await client.reconnectOQSearchHelper(taskId: taskId, nodeId: nodeId)
+                case "remove":
+                    _ = try await client.removeOQSearchHelper(taskId: taskId, nodeId: nodeId)
                 default:
                     return
                 }
                 await self?.loadTasks()
+                if action == "remove" {
+                    await self?.loadSearchHelpers(client: client)
+                }
             } catch {
                 await MainActor.run {
                     self?.lastError = String(localized: "quant.error.helper_action",
                                              defaultValue: "Helper update failed: \(error)",
-                                             comment: "Banner error when adding, pausing, resuming or reconnecting a CUDA search helper fails. Placeholder is the underlying error")
+                                             comment: "Banner error when adding, pausing, resuming, reconnecting or removing a CUDA search helper fails. Placeholder is the underlying error")
                 }
             }
         }
@@ -429,7 +434,7 @@ final class QuantizationScreenVM {
                 await MainActor.run {
                     self?.lastError = String(localized: "quant.error.helper_action",
                                              defaultValue: "Helper update failed: \(error)",
-                                             comment: "Banner error when adding, pausing, resuming or reconnecting a CUDA search helper fails. Placeholder is the underlying error")
+                                             comment: "Banner error when adding, pausing, resuming, reconnecting or removing a CUDA search helper fails. Placeholder is the underlying error")
                 }
             }
         }

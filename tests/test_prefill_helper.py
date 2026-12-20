@@ -2121,6 +2121,30 @@ def test_helper_search_keeps_an_unopened_helper_reconnectable(monkeypatch):
     assert search.helper_status()[0]["state"] == "disconnected"
 
 
+def test_oqh_split_search_removes_a_helper_and_opens_it_again(monkeypatch):
+    opened = []
+
+    def open_helper(node_id):
+        helper = _FakeSearch(node_id)
+        opened.append(helper)
+        return helper
+
+    split = remote_search.SplitSearch(open_helper, node_ids=("a",))
+    removed = split.remove_helper("a")
+    assert removed["node_id"] == "a" and removed["state"] == "removed"
+    assert split.helper_status() == []
+    split.start(("a",))
+    assert opened == []
+    assert split.open_helper("a")["state"] == "active"
+    first = opened[-1]
+    assert split.helpers == [first]
+    removed = split.remove_helper("a")
+    assert removed["state"] == "removed" and first.closed and split.helpers == []
+    assert split.open_helper("a")["state"] == "active"
+    assert opened[-1] is not first and split.helpers == [opened[-1]]
+    split.close()
+
+
 def test_helper_search_uses_a_task_controller_created_before_the_pass(monkeypatch):
     opened = []
 

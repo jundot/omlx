@@ -1709,7 +1709,7 @@
                                                                         </div>
                                                                         <div class="flex items-center gap-1 shrink-0">
                                                                             <button type="button"
-                                                                                    x-show="helper.state === 'active'"
+                                                                                    x-show="['active', 'pending'].includes(helper.state)"
                                                                                     @click="oqSearchHelperAction(task.task_id, helper.node_id, 'pause')"
                                                                                     class="px-2 py-1 rounded-md border border-neutral-200 text-neutral-600 hover:bg-neutral-100 transition-colors">{{ t('models.oq.helper_pause') }}</button>
                                                                             <button type="button"
@@ -1720,6 +1720,9 @@
                                                                                     x-show="['connecting','disconnected'].includes(helper.state)"
                                                                                     @click="oqSearchHelperAction(task.task_id, helper.node_id, 'reconnect')"
                                                                                     class="px-2 py-1 rounded-md border border-neutral-200 text-neutral-600 hover:bg-neutral-100 transition-colors">{{ t('models.oq.helper_reconnect') }}</button>
+                                                                            <button type="button"
+                                                                                    @click="oqRemoveSearchHelper(task.task_id, helper.node_id)"
+                                                                                    class="px-2 py-1 rounded-md border border-neutral-200 text-red-600 hover:bg-red-50 transition-colors">{{ t('models.oq.helper_remove') }}</button>
                                                                         </div>
                                                                     </div>
                                                                 </template>

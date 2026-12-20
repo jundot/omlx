@@ -10727,6 +10727,16 @@ async def reconnect_oq_search_helper(
     return await _oq_run_helper_control(task_id, node_id, "open_helper")
 
 
+@router.delete("/api/oq/tasks/{task_id}/helpers/{node_id}")
+async def remove_oq_search_helper(
+    task_id: str,
+    node_id: str,
+    is_admin: bool = Depends(require_admin),
+):
+    """Remove a CUDA search helper from the oQh task."""
+    return await _oq_run_helper_control(task_id, node_id, "remove_helper")
+
+
 @router.post("/api/oq/cancel/{task_id}")
 async def cancel_oq_task(task_id: str, is_admin: bool = Depends(require_admin)):
     """Cancel an active quantization task."""

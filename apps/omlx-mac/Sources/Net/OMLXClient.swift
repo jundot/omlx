@@ -551,6 +551,11 @@ final class OMLXClient: ObservableObject {
         try await postEmpty(AdminAPI.oqTaskHelperAction(taskId, nodeId, "reconnect"))
     }
 
+    @discardableResult
+    func removeOQSearchHelper(taskId: String, nodeId: String) async throws -> SimpleStatusResponse {
+        try await delete(AdminAPI.oqTaskHelperRemove(taskId, nodeId))
+    }
+
     // PR 13 — HF Upload (merged into QuantizationScreen)
 
     func validateHFUploadToken() async throws -> HFValidateTokenResponse {

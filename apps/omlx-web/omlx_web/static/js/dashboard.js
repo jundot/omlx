@@ -8766,6 +8766,23 @@
                 }
             },
 
+            async oqRemoveSearchHelper(taskId, nodeId) {
+                this.oqTaskHelperError = '';
+                try {
+                    const response = await fetch(
+                        `/admin/api/oq/tasks/${encodeURIComponent(taskId)}/helpers/${encodeURIComponent(nodeId)}`,
+                        { method: 'DELETE' });
+                    const data = await response.json().catch(() => ({}));
+                    if (!response.ok) {
+                        this.oqTaskHelperError = data.detail || window.t('models.oq.helper_action_failed');
+                    }
+                    await this.loadOQTasks();
+                    await this.oqLoadSearchHelpers();
+                } catch (err) {
+                    this.oqTaskHelperError = window.t('models.oq.helper_action_failed');
+                }
+            },
+
             oqAddableSearchHelpers(task) {
                 const known = new Set((task.search_helper_status || []).map(h => h.node_id));
                 return (this.oqSearchHelpers || []).filter(h => h.available && !known.has(h.node_id));

@@ -467,6 +467,7 @@
   "models.oq.helper_pause": "Pause",
   "models.oq.helper_resume": "Resume",
   "models.oq.helper_reconnect": "Reconnect",
+  "models.oq.helper_remove": "Remove",
   "models.oq.helper_action_failed": "Could not update the search helper.",
   "models.oq.helper_state_active": "active",
   "models.oq.helper_state_paused": "paused",

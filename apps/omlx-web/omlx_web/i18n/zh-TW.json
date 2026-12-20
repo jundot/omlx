@@ -467,6 +467,7 @@
   "models.oq.helper_pause": "暂停",
   "models.oq.helper_resume": "恢复",
   "models.oq.helper_reconnect": "重连",
+  "models.oq.helper_remove": "移除",
   "models.oq.helper_action_failed": "无法更新搜索 helper。",
   "models.oq.helper_state_active": "运行中",
   "models.oq.helper_state_paused": "已暂停",
