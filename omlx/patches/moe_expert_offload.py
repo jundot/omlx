@@ -57,7 +57,8 @@ from ..custom_kernels.quant_matmul import fast as quant_fast
 from ..model_settings import is_qwen4_exp_model_type
 from ..oqh import offload as trellis_offload
 from ..scheduler import _sync_and_clear_cache
-from .mistral_large5.config import TextConfig
+from . import qwen35_verify_qmm
+from .mistral_large5.config import MAX_VERIFY_ROWS, TextConfig
 from .mistral_large5.gdp import MistralGDPAttention
 from .mistral_large5.moe import (
     SwitchClampedReLU2MLP,
@@ -980,11 +981,11 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         self._slabs = [(p.fd, p.offset, p.nbytes) for _, _, p in layout]
 
     def can_overlap(self, shape, top_k):
-        """Check that the entire decode batch fits in resident slots."""
+        """Check that the entire decode or verify block fits in resident slots."""
         return (
             not self.cache.warm
-            and shape[1] == 1
-            and shape[0] * top_k <= self.cache.capacity
+            and (shape[1] == 1 or qwen35_verify_qmm.is_row_exact_armed())
+            and shape[0] * shape[1] * top_k <= self.cache.capacity
         )
 
     def _start_reads(self, indices):
@@ -1079,7 +1080,11 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         return self._weighted_sum(x, indices, scores, out)
 
     def _weighted_sum(self, x, indices, scores, out):
-        if _sort_experts(indices) and _can_sum_routes(out, indices):
+        if (
+            _sort_experts(indices)
+            and not qwen35_verify_qmm.is_row_exact_armed()
+            and _can_sum_routes(out, indices)
+        ):
             w, scales, _ = self.cache.resident["w1"]
             if self.training or not _can_fuse_relu2(
                 mx.expand_dims(x, (-2, -3)),
@@ -1291,11 +1296,8 @@ def apply_moe_expert_offload(
     SwitchGLU or the checkpoint does not cover them). Must run before lazy
     weights are materialized for the memory saving to exist.
 
-    ``mtp_resident`` keeps the embedded MTP draft head's experts resident
-    (glm5_next Lightning MTP + offload; see
-    ``omlx.patches.deepseek_v4.moe_offload``; qwen4_exp's native head under
-    ``mtp.*`` is skipped by the generic traversal below). Other families
-    reject the combination at validation.
+    ``mtp_resident`` keeps the embedded draft head's experts resident for
+    the families supported by ``validate_moe_expert_offload``.
     """
     model_dir = _resolve_model_dir(model_path)
     if model_dir is None:
@@ -1326,7 +1328,13 @@ def apply_moe_expert_offload(
                     plan.nbytes for _, _, plan in mlp.switch_mlp.cache._plans(0)
                 )
         _configure_staging(store, staging_sizes)
-        for layer in model.language_model.model.layers:
+        lm = model.language_model
+        if mtp_resident:
+            lm._omlx_mtp_row_exact_verify = True
+            lm._omlx_mtp_max_verify_rows = MAX_VERIFY_ROWS
+            lm._omlx_mtp_depth = min(lm._omlx_mtp_depth, MAX_VERIFY_ROWS - 1)
+            lm._omlx_mtp_greedy_coarse = True
+        for layer in lm.model.layers:
             if isinstance(layer.self_attn, MistralGDPAttention):
                 layer.self_attn.offloaded_prefill = True
         return len(layout)

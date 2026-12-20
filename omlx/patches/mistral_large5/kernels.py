@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused Metal kernels for Mistral Large 5 wide residuals, norms, and activations."""
 
+from collections.abc import Callable
 from typing import Any
 
 import mlx.core as mx
+import mlx.nn as nn
+
+from .. import qwen35_verify_qmm, row_exact_gemv
 
 _WIDE_READ_RMS_SOURCE = """
     // Grid: (256, N, 1), threadgroup: (256, 1, 1)
@@ -415,6 +419,21 @@ def _get_kernel(name: str, inputs: list[str], outputs: list[str], source: str) -
     return k
 
 
+def decode_exact_linear(proj: Callable[[mx.array], mx.array], x: mx.array) -> mx.array:
+    """Run a bias-free dense projection with one-token arithmetic during verification."""
+    if (
+        type(proj) is nn.QuantizedLinear
+        or x.shape[1] == 1
+        or not qwen35_verify_qmm.is_row_exact_armed()
+    ):
+        return proj(x)
+    if type(proj) is nn.Linear:
+        out = row_exact_gemv.linear(proj.weight, x)
+        if out is not None:
+            return out
+    return mx.concatenate([proj(x[:, i : i + 1]) for i in range(x.shape[1])], axis=1)
+
+
 def wide_read_rms_norm(
     streams: mx.array, read_logit: mx.array, weight: mx.array, eps: float
 ) -> mx.array:
@@ -652,28 +671,35 @@ def mxfp4_relu2(
 _AFFINE_HEAD = """
     const uint tid = thread_position_in_grid.x;
     const device uint2 *packed = (const device uint2 *)weight;
-    if constexpr (M == 1) {
+    if constexpr (ROW_EXACT) {
         const uint lane = tid % 32;
         const uint base = tid / 32 * 2;
-        float acc[2] = {};
+        float acc[M][2] = {};
         for (uint p = lane; p < K / 8; p += 32) {
-            float a[8], sum = 0;
-            for (uint j = 0; j < 8; ++j) {
-                a[j] = x[p * 8 + j];
-                sum += a[j];
+            float a[M][8], sums[M] = {};
+            for (uint m = 0; m < M; ++m) {
+                for (uint j = 0; j < 8; ++j) {
+                    a[m][j] = x[m * K + p * 8 + j];
+                    sums[m] += a[m][j];
+                }
             }
             for (uint r = 0; r < 2; ++r) {
                 uint offset = (base + r) * (K / 8) + p;
                 uint2 u = packed[offset];
-                float dot = 0;
-                for (uint j = 0; j < 8; ++j)
-                    dot += a[j] * float((u[j/4] >> (8*(j%4))) & 255);
-                acc[r] += float(scales[offset/8]) * dot + float(biases[offset/8]) * sum;
+                float scale = float(scales[offset/8]), bias = float(biases[offset/8]);
+                for (uint m = 0; m < M; ++m) {
+                    float dot = 0;
+                    for (uint j = 0; j < 8; ++j)
+                        dot += a[m][j] * float((u[j/4] >> (8*(j%4))) & 255);
+                    acc[m][r] += scale * dot + bias * sums[m];
+                }
             }
         }
-        for (uint r = 0; r < 2; ++r) {
-            float value = simd_sum(acc[r]);
-            if (!lane) out[base + r] = value;
+        for (uint m = 0; m < M; ++m) {
+            for (uint r = 0; r < 2; ++r) {
+                float value = simd_sum(acc[m][r]);
+                if (!lane) out[m * weight_shape[0] + base + r] = value;
+            }
         }
     } else {
         const uint lane = tid % 8;
@@ -705,17 +731,23 @@ _AFFINE_HEAD = """
 
 
 def affine_decode_head(
-    x: mx.array, weight: mx.array, scales: mx.array, biases: mx.array
+    x: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    *,
+    row_exact: bool,
 ) -> mx.array:
     """Project one decode block with BF16 metadata and FP32 accumulation."""
     rows, vocab = x.shape[1], weight.shape[0]
+    row_exact = row_exact or rows == 1
     kernel = _get_kernel(
         "ml5_affine_head", ["x", "weight", "scales", "biases"], ["out"], _AFFINE_HEAD
     )
     return kernel(
         inputs=[x, weight, scales, biases],
-        template=[("M", rows), ("K", x.shape[2])],
-        grid=(vocab * (16 if rows == 1 else 8), 1, 1),
+        template=[("M", rows), ("K", x.shape[2]), ("ROW_EXACT", row_exact)],
+        grid=(vocab * (16 if row_exact else 8), 1, 1),
         threadgroup=(64, 1, 1),
         output_shapes=[(1, rows, vocab)],
         output_dtypes=[mx.float32],

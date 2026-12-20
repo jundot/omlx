@@ -15,9 +15,9 @@ from mlx_vlm.models.base import LanguageModelOutput
 from ...custom_kernels.nax import is_nax_available
 from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
-from .config import MistralLarge5LayerSpec, TextConfig
+from .config import MAX_VERIFY_ROWS, MistralLarge5LayerSpec, TextConfig
 from .gdp import MistralGDPAttention, gdp_recurrence
-from .kernels import affine_decode_head, wide_read2_rms_norm
+from .kernels import affine_decode_head, decode_exact_linear, wide_read2_rms_norm
 from .moe import (
     ClampedReLU2FeedForward,
     MistralLatentMoE,
@@ -343,12 +343,13 @@ class LanguageModel(nn.Module):
             h = h.astype(mx.float32)
         if self.lm_head is not None:
             head = self.lm_head
+            row_exact = qwen35_verify_qmm.is_row_exact_armed()
             if (
                 not self.training
                 and h.dtype == mx.float32
                 and h.ndim == 3
                 and h.shape[0] == 1
-                and 1 <= h.shape[1] <= 4
+                and 1 <= h.shape[1] <= (MAX_VERIFY_ROWS if row_exact else 4)
                 and h.shape[2] % 512 == 0
                 and type(head) is nn.QuantizedLinear
                 and head.mode == "affine"
@@ -363,11 +364,16 @@ class LanguageModel(nn.Module):
                 and "bias" not in head
                 and mx.default_device() == mx.gpu
                 and is_nax_available()
-                and not qwen35_verify_qmm.is_row_exact_armed()
             ):
-                return affine_decode_head(h, head.weight, head.scales, head.biases)
-            return head(h)
-        return self.model.embed_tokens.as_linear(h)
+                return affine_decode_head(
+                    h,
+                    head.weight,
+                    head.scales,
+                    head.biases,
+                    row_exact=row_exact,
+                )
+            return decode_exact_linear(head, h)
+        return decode_exact_linear(self.model.embed_tokens.as_linear, h)
 
     def mtp_forward(
         self,
@@ -380,8 +386,7 @@ class LanguageModel(nn.Module):
         """Run one sequential MTP draft step and project logits via shared lm_head."""
         if "mtp" not in self:
             raise RuntimeError("mtp_forward called without attached MTP module")
-        inputs_embeds = self.model.embed_tokens(input_ids)
-        out_h = self.mtp(inputs_embeds, h, cache=cache)
+        out_h = self.mtp(h, input_ids, self.model.embed_tokens, cache)
         logits_src = (
             out_h[:, -logits_keep:, :]
             if logits_keep and out_h.shape[1] > logits_keep
