@@ -253,6 +253,7 @@ def test_adaptive_calibration_stops_on_coverage_or_available_data(
 
     class Core:
         calls = 0
+        layers = []
 
         def make_cache(self):
             return []
