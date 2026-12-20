@@ -2151,6 +2151,9 @@
             },
 
             isDflashDraftModel(model) {
+                if (model?.is_dflash_draft) {
+                    return true;
+                }
                 const configType = String(model?.config_model_type || '').toLowerCase();
                 if (DFLASH_DRAFTER_CONFIG_MODEL_TYPES.has(configType)) {
                     return true;

@@ -202,6 +202,22 @@ def is_helper_model_config(config: dict) -> bool:
     return False
 
 
+def is_dflash_draft_config(config: dict) -> bool:
+    """True when a config.json marks a DFlash-family draft checkpoint."""
+    if not isinstance(config, dict):
+        return False
+    if "dflash_config" in config:
+        return True
+    architectures = config.get("architectures") or []
+    if isinstance(architectures, str):
+        architectures = [architectures]
+    elif not isinstance(architectures, list | tuple | set):
+        architectures = []
+    if any("dflash" in str(arch).lower() for arch in architectures):
+        return True
+    return str(config.get("model_type") or "").lower() == "muse_glimmer_assistant"
+
+
 # Known VLM architectures
 VLM_ARCHITECTURES = {
     "LlavaForConditionalGeneration",
