@@ -756,8 +756,10 @@ def test_tiled_portable_verify_respects_each_rows_future(monkeypatch):
     cache = BatchAffine8KVCache([0, 0])
     keys = mx.ones((2, 1, 6, 64))
     keys[0, :, 4] = 100
+    keys[1, :, 5] = 100
     values = mx.ones_like(keys)
     values[0, :, 4] = 20
+    values[1, :, 5] = -20
     cache.update_and_fetch(keys, values)
     cache.trim_rows([1, 0])
     queries = mx.ones((2, 1, 2, 64))
