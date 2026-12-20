@@ -1125,19 +1125,26 @@ _QUOTED = re.compile(r"['\"]([^'\"]+)['\"]")
 # `reasoning_effort in levels` where the template sets `levels` to a literal.
 _EFFORT_NAME_CHECK = re.compile(r"reasoning_effort\s+(?:not\s+)?in\s+([A-Za-z_]\w*)")
 _DICT_KEY = re.compile(r"['\"]([^'\"]+)['\"]\s*:")
+# Python-rendered checkpoints declare effort levels in their tokenizer source.
+_PYTHON_EFFORT_LITERAL = re.compile(r"reasoning_effort\s*:\s*Literal\[([^\]]*)\]")
+_PYTHON_EFFORT_CONSTANT = re.compile(
+    r"SUPPORTED_REASONING_EFFORTS\s*[:=]\s*([\[(][^\])]*[\])])"
+)
 
 
 def detect_reasoning_effort(
     model_path: Path, template_text: str | None = None
 ) -> list[str] | None:
-    """Return the effort levels the chat template accepts.
+    """Return the effort levels the chat template or tokenizer source accepts.
 
-    None means the template does not read ``reasoning_effort``. An empty list
-    means it reads the value but names none of the standard levels.
+    None means no standard effort levels were declared. An empty list means
+    a template reads the value but names none of the standard levels.
     """
     if template_text is None:
         template_text = _read_chat_template_text(model_path)
-    if not template_text or "reasoning_effort" not in template_text:
+    if not template_text:
+        return _detect_python_reasoning_effort(model_path)
+    if "reasoning_effort" not in template_text:
         return None
     named = set()
     for match in _EFFORT_CHECK.finditer(template_text):
@@ -1152,6 +1159,23 @@ def detect_reasoning_effort(
             # A dict literal names the accepted levels as its keys.
             pattern = _DICT_KEY if text.startswith("{") else _QUOTED
             named.update(pattern.findall(text))
+    return [level for level in REASONING_EFFORT_LEVELS if level in named]
+
+
+def _detect_python_reasoning_effort(model_path: Path) -> list[str] | None:
+    named: set[str] = set()
+    for source in model_path.glob("*.py"):
+        try:
+            text = source.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if "reasoning_effort" not in text and "REASONING_EFFORT" not in text:
+            continue
+        for pattern in (_PYTHON_EFFORT_LITERAL, _PYTHON_EFFORT_CONSTANT):
+            for match in pattern.finditer(text):
+                named.update(_QUOTED.findall(match.group(1)))
+    if not named:
+        return None
     return [level for level in REASONING_EFFORT_LEVELS if level in named]
 
 

@@ -270,3 +270,33 @@ def test_detect_reasoning_effort_reads_the_accepted_levels(tmp_path, template, l
     tc = {"chat_template": template}
     (tmp_path / "tokenizer_config.json").write_text(json.dumps(tc))
     assert detect_reasoning_effort(tmp_path) == levels
+
+
+@pytest.mark.parametrize(
+    ("filename", "source", "levels"),
+    [
+        (
+            "tokenization_qwen4.py",
+            "def apply_chat_template(self, messages, "
+            "reasoning_effort: Literal['xhigh', 'high', 'low', 'off'] = None):\n"
+            "    ...\n",
+            ["low", "high", "xhigh"],
+        ),
+        (
+            "encoding_qwen4.py",
+            'SUPPORTED_REASONING_EFFORTS = ("xhigh", "high", "low", "off")\n',
+            ["low", "high", "xhigh"],
+        ),
+        ("helpers.py", "def helper():\n    return 1\n", None),
+    ],
+)
+def test_detect_reasoning_effort_reads_python_renderer(
+    tmp_path, filename, source, levels
+):
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps(
+            {"auto_map": {"AutoTokenizer": ["tokenization_qwen4.Qwen4Tokenizer", None]}}
+        )
+    )
+    (tmp_path / filename).write_text(source)
+    assert detect_reasoning_effort(tmp_path) == levels
