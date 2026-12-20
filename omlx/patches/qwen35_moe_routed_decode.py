@@ -1210,13 +1210,8 @@ def _ensure_routes(cache, ids, inplace: bool) -> None:
         finally:
             cache._inplace = False
     else:
-        from .moe_expert_offload import _SCORE_DECAY, _SCORE_DECAY_EVERY
-
         cache.hits += len(set(ids))
-        np.add.at(cache.score, np.asarray(ids, dtype=np.int64), 1.0)
-        cache._calls += 1
-        if cache._calls % _SCORE_DECAY_EVERY == 0:
-            cache.score *= _SCORE_DECAY
+        cache._score_routes(ids)
 
 
 def offload_check_resolve() -> None:

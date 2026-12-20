@@ -748,6 +748,12 @@ class ExpertCache:
                 out[e] = self._submit(pool, e)
         return out
 
+    def _score_routes(self, ids: list[int]) -> None:
+        np.add.at(self.score, np.asarray(ids, dtype=np.int64), 1.0)
+        self._calls += 1
+        if self._calls % _SCORE_DECAY_EVERY == 0:
+            self.score *= _SCORE_DECAY
+
     def _ensure_ids(self, ids, on_slow_read=None, pending=None) -> bool:
         """:meth:`ensure` for routes already read back from the device.
 
@@ -766,10 +772,7 @@ class ExpertCache:
         if len(needed) > self.capacity:
             _drain(pending)
             raise ValueError("Expert cache capacity is smaller than the call's routes")
-        np.add.at(self.score, np.asarray(ids, dtype=np.int64), 1.0)
-        self._calls += 1
-        if self._calls % _SCORE_DECAY_EVERY == 0:
-            self.score *= _SCORE_DECAY
+        self._score_routes(ids)
         misses = [e for e in needed if e not in self.slot_of]
         self.hits += len(needed) - len(misses)
         if not misses:
