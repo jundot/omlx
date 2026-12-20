@@ -51,7 +51,7 @@ from mlx_lm.models.switch_layers import (
     _scatter_unsort,
 )
 
-from ..custom_kernels.moe_staging import EXPERTS, MAX_BYTES, Staging
+from ..custom_kernels.moe_staging import EXPERTS, MAX_BYTES, Staging, load_routes
 from ..custom_kernels.moe_staging import NATIVE_AVAILABLE as STAGING_AVAILABLE
 from ..custom_kernels.quant_matmul import fast as quant_fast
 from ..model_settings import is_qwen4_exp_model_type
@@ -975,6 +975,56 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         self.cache = ExpertCache(mlp, capacity, disk, floor, projs=("w1", "w2"))
         self.clamp_scale = mlp.clamp_scale
         self._overlap = True
+        layout = self.cache._plans(0)
+        self._fields = [(name, field) for name, field, _ in layout]
+        self._slabs = [(p.fd, p.offset, p.nbytes) for _, _, p in layout]
+
+    def _start_reads(self, indices):
+        c = self.cache
+        if load_routes is None or c.warm or indices.size > c.capacity:
+            return None
+        decay = (c._calls + 1) % _SCORE_DECAY_EVERY == 0
+        return load_routes(
+            mx.contiguous(indices),
+            [c.resident[name][field] for name, field in self._fields],
+            self._slabs,
+            c.slot_expert.tolist(),
+            c.free,
+            c.score.tobytes(),
+            _SCORE_DECAY if decay else 1.0,
+        )
+
+    def _finish_reads(self, slots, result):
+        c = self.cache
+        try:
+            mx.eval(slots)
+            outcome = result()
+            if outcome is not None:
+                scores, hits, misses, update, error = outcome
+                if update is not None:
+                    c.free, c.slot_expert[:], c.slot_of, c.map = update
+                    c.warm = len(c.slot_of) == c.n_experts
+                c.score[:] = np.frombuffer(scores, dtype=np.float32)
+        except BaseException:
+            # A failed handoff can leave old mappings pointing to new weights.
+            c._allocate(c.capacity)
+            raise
+        if outcome is None:
+            raise ValueError("Invalid expert index")
+        c._calls += 1
+        c.hits += hits
+        c.misses += misses
+        c.fetched_bytes += misses * c.expert_bytes
+        if error:
+            raise OSError(error, os.strerror(error))
+
+    def _forward(self, x, indices):
+        if indices.shape[-2] == 1:
+            batch = self._start_reads(indices)
+            if batch is not None:
+                self._finish_reads(*batch)
+                return self._glu(mx.expand_dims(x, (-2, -3)), batch[0]).squeeze(-2)
+        return super()._forward(x, indices)
 
     def _glu(self, x, slots, do_sort=False):
         h = clamped_relu2(self.cache.qmm("w1", x, slots, do_sort), self.clamp_scale)
