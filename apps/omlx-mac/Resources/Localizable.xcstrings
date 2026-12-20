@@ -29274,6 +29274,18 @@
         }
       }
     },
+    "quant.queue.helper.state.pausing" : {
+      "comment" : "State label for a CUDA search helper waiting for in-flight chunks to finish",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "pausing"
+          }
+        }
+      }
+    },
     "quant.queue.helper.state.pending" : {
       "comment" : "State label for a CUDA search helper queued until the oQh search starts",
       "extractionState" : "manual",

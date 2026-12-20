@@ -785,7 +785,7 @@ private struct QueueRow: View {
                                 .font(.omlxText(DesignTokens.FontSize.subheadline))
                                 .foregroundStyle(theme.textTertiary)
                             Spacer(minLength: 4)
-                            if helper.state == "active" || helper.state == "pending" {
+                            if helper.state == "active" {
                                 Button(String(localized: "quant.queue.helper.pause",
                                               defaultValue: "Pause",
                                               comment: "Button that pauses a CUDA search helper during oQh quantization")) {
@@ -853,6 +853,10 @@ private struct QueueRow: View {
             return String(localized: "quant.queue.helper.state.paused",
                           defaultValue: "paused",
                           comment: "State label for a paused CUDA search helper")
+        case "pausing":
+            return String(localized: "quant.queue.helper.state.pausing",
+                          defaultValue: "pausing",
+                          comment: "State label for a CUDA search helper waiting for in-flight chunks to finish")
         case "connecting":
             return String(localized: "quant.queue.helper.state.connecting",
                           defaultValue: "connecting",

@@ -471,6 +471,7 @@
   "models.oq.helper_action_failed": "无法更新搜索 helper。",
   "models.oq.helper_state_active": "运行中",
   "models.oq.helper_state_paused": "已暂停",
+  "models.oq.helper_state_pausing": "暫停中",
   "models.oq.helper_state_connecting": "连接中",
   "models.oq.helper_state_disconnected": "已断开",
   "models.oq.helper_state_pending": "等待进入 oQh",

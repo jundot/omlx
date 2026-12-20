@@ -65,7 +65,7 @@ The imatrix is saved in `.oqe_imatrix` and reused by later builds. On an M3 Ultr
 
 The file stays the size of the plan. Building takes longer than oQe, under an hour for Qwen3.5-9B on an M5 Ultra.
 
-Paired CUDA helpers can share the oQh tile search. Pick them before a build starts, or pause, resume, reconnect, add or remove one from the Quantization queue while an oQh task runs. A removed helper can be added again from the same queue. The result is the same; the helpers only finish sooner.
+Paired CUDA helpers can share the oQh tile search. Pick them before a build starts, or pause, resume, reconnect, add or remove one from the Quantization queue while an oQh task runs. Pausing stops new chunks, waits for the helper's in-flight chunks to finish, then frees its session; removing an active helper closes it at once like a disconnect, while removing a paused helper is graceful. A removed helper can be added again from the same queue. The result is the same; the helpers only finish sooner.
 
 ### What gets protected
 

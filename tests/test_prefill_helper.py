@@ -1994,7 +1994,7 @@ def test_oqh_split_search_adds_pauses_resumes_and_reconnects_helpers(monkeypatch
     split.close()
 
 
-def test_oqh_split_search_queues_add_and_pause_before_start(monkeypatch):
+def test_oqh_split_search_queues_add_and_remove_before_start(monkeypatch):
     opened = []
 
     def open_helper(node_id):
@@ -2004,12 +2004,15 @@ def test_oqh_split_search_queues_add_and_pause_before_start(monkeypatch):
 
     split = remote_search.SplitSearch(open_helper, node_ids=("a",))
     assert split.helper_status()[0]["state"] == "pending"
-    assert split.pause_helper("a")["state"] == "paused"
+    with pytest.raises(ValueError, match="Cannot pause a pending helper"):
+        split.pause_helper("a")
+    assert split.remove_helper("a")["state"] == "removed"
+    assert split.helper_status() == []
     assert split.open_helper("b")["state"] == "pending"
     split.start(("a",))
     assert [helper.node_id for helper in opened] == ["b"]
     states = {entry["node_id"]: entry["state"] for entry in split.helper_status()}
-    assert states == {"a": "paused", "b": "active"}
+    assert states == {"b": "active"}
     assert split.open_helper("a")["state"] == "active"
     assert [helper.node_id for helper in opened] == ["b", "a"]
     split.close()
@@ -2042,7 +2045,69 @@ def test_oqh_split_search_manual_reconnect_after_retries_exhausted(monkeypatch):
     split.close()
 
 
-def test_oqh_split_search_pause_during_round_requeues_without_retry(monkeypatch):
+def test_oqh_split_search_pause_during_round_drains_in_flight_chunks(monkeypatch):
+    release = threading.Event()
+    opened = []
+
+    class DrainingSearch(_FakeSearch):
+        def search_stream(self, take, code):
+            while (item := take()) is not None:
+                key, chunk = item
+                self.calls.append(len(chunk))
+                self.took[code].set()
+                release.wait(10)
+                yield key, *_searched(chunk)
+
+    def open_helper(node_id):
+        helper = DrainingSearch(node_id)
+        opened.append(helper)
+        return helper
+
+    def search_here(x, code):
+        if x.any():
+            assert opened[-1].took[code].wait(10), "the helper took no chunk"
+        return tuple(mx.array(a) for a in _searched(np.array(x)))
+
+    monkeypatch.setattr(remote_search.quantize, "search_tiles", search_here)
+    monkeypatch.setattr(remote_search, "_CHUNK_TILES", 4)
+    monkeypatch.setattr(remote_search, "_MIN_CHUNK_TILES", 4)
+    split = remote_search.SplitSearch(open_helper, delays=(0, 0, 0))
+    split.start(())
+    split.open_helper("b")
+    helper = opened[-1]
+    tiles = np.ones((20, 64, 4), np.float32)
+    result = []
+
+    def run():
+        with mx.stream(mx.cpu):
+            result.append(split(mx.array(tiles), "t4"))
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert helper.took["t4"].wait(10)
+    status = split.pause_helper("b")
+    assert status["state"] == "pausing" and split.helpers == []
+    assert not helper.closed and helper.calls == [4]
+    assert {entry["node_id"]: entry["state"] for entry in split.helper_status()} == {
+        "b": "pausing"
+    }
+    with pytest.raises(ValueError, match="still pausing"):
+        split.open_helper("b")
+    release.set()
+    thread.join(10)
+    assert not thread.is_alive() and result
+    for array, want in zip(result[0], _searched(tiles)):
+        assert np.array_equal(np.array(array), want)
+    assert helper.closed and helper.calls == [4] and split.warnings == []
+    assert {entry["node_id"]: entry["state"] for entry in split.helper_status()} == {
+        "b": "paused"
+    }
+    assert split.remove_helper("b")["state"] == "removed"
+    assert split.helper_status() == []
+    split.close()
+
+
+def test_oqh_split_search_remove_during_round_requeues_without_retry(monkeypatch):
     started, release = threading.Event(), threading.Event()
     opened = []
 
@@ -2077,16 +2142,14 @@ def test_oqh_split_search_pause_during_round_requeues_without_retry(monkeypatch)
     thread = threading.Thread(target=run)
     thread.start()
     assert started.wait(10)
-    assert split.pause_helper("b")["state"] == "paused"
+    assert split.remove_helper("b")["state"] == "removed"
+    assert helper.closed and split.helpers == [] and split.helper_status() == []
     release.set()
     thread.join(10)
     assert not thread.is_alive() and result
     for array, want in zip(result[0], _searched(tiles)):
         assert np.array_equal(np.array(array), want)
-    assert split.helpers == [] and split.warnings == []
-    assert len(opened) == 1 and helper.closed
-    status = {entry["node_id"]: entry for entry in split.helper_status()}["b"]
-    assert status["state"] == "paused"
+    assert split.warnings == []
     split.close()
 
 

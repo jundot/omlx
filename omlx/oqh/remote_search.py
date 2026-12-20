@@ -85,6 +85,8 @@ class SplitSearch:
         self._epochs: dict[str, int] = {}
         self._warning_by_key: dict[tuple[str, str], str] = {}
         self._removed: set[str] = set()
+        self._serving: dict[str, dict[str, threading.Event]] = {}
+        self._draining: dict[str, agent.TrellisSearch] = {}
         for node_id in node_ids:
             self._ensure_entry(str(node_id), state="pending")
 
@@ -228,6 +230,9 @@ class SplitSearch:
         with self._lock:
             if self._closed.is_set():
                 raise RuntimeError("oQh search is closed")
+            existing = self._entries.get(node_id)
+            if existing is not None and existing["state"] == "pausing":
+                raise ValueError("Helper is still pausing; wait until paused to resume")
             self._removed.discard(node_id)
             entry = self._ensure_entry(node_id)
             if not self._started:
@@ -289,7 +294,7 @@ class SplitSearch:
             return dict(entry)
 
     def pause_helper(self, node_id: str) -> dict:
-        """Stop assigning chunks to a helper and free its GPU session."""
+        """Drain in-flight chunks, then pause the helper and close its session."""
         node_id = str(node_id)
         helper_to_close = None
         with self._lock:
@@ -299,14 +304,26 @@ class SplitSearch:
             entry = self._entries.get(node_id)
             if entry is None:
                 raise ValueError(f"Unknown search helper: {node_id}")
+            state = entry["state"]
+            if state == "pending":
+                raise ValueError("Cannot pause a pending helper; remove it instead")
+            if state in ("pausing", "paused"):
+                return dict(entry)
+            if state != "active":
+                raise ValueError("Cannot pause a helper that is not active")
             self._bump_epoch_locked(node_id)
-            entry["state"] = "paused"
+            helper = next((h for h in self.helpers if str(h.node_id) == node_id), None)
+            if helper is not None:
+                self.helpers.remove(helper)
+            control = self._serving.get(node_id)
+            if helper is not None and control is not None:
+                control["pause"].set()
+                self._draining[node_id] = helper
+                entry["state"] = "pausing"
+            else:
+                helper_to_close = helper
+                entry["state"] = "paused"
             entry["last_error"] = ""
-            helper_to_close = next(
-                (h for h in self.helpers if str(h.node_id) == node_id), None
-            )
-            if helper_to_close is not None:
-                self.helpers.remove(helper_to_close)
             for key in [k for k in self._attempts if k[0] == node_id]:
                 self._attempts.pop(key, None)
             self._clear_helper_warnings_locked(node_id)
@@ -318,7 +335,7 @@ class SplitSearch:
     def remove_helper(self, node_id: str) -> dict:
         """Remove a helper from the task; open_helper can add it again later."""
         node_id = str(node_id)
-        helper_to_close = None
+        helpers_to_close = []
         with self._lock:
             self._sync_entries_locked()
             if self._closed.is_set():
@@ -328,18 +345,20 @@ class SplitSearch:
                 raise ValueError(f"Unknown search helper: {node_id}")
             self._bump_epoch_locked(node_id)
             self._removed.add(node_id)
-            helper_to_close = next(
-                (h for h in self.helpers if str(h.node_id) == node_id), None
-            )
-            if helper_to_close is not None:
-                self.helpers.remove(helper_to_close)
+            active = next((h for h in self.helpers if str(h.node_id) == node_id), None)
+            if active is not None:
+                self.helpers.remove(active)
+                helpers_to_close.append(active)
+            draining = self._draining.pop(node_id, None)
+            if draining is not None and draining is not active:
+                helpers_to_close.append(draining)
             for key in [k for k in self._attempts if k[0] == node_id]:
                 self._attempts.pop(key, None)
             self._clear_helper_warnings_locked(node_id)
             result = dict(entry)
             result["state"] = "removed"
-        if helper_to_close is not None:
-            helper_to_close.close()
+        for helper in helpers_to_close:
+            helper.close()
         return result
 
     def __call__(self, x: mx.array, code: str) -> tuple[mx.array, mx.array]:
@@ -376,11 +395,23 @@ class SplitSearch:
         if helpers and len(searched):
             host = np.array(x)
             for helper in helpers:
+                node_id = str(helper.node_id)
+                control = {"pause": threading.Event()}
+                with self._lock:
+                    self._serving[node_id] = control
 
-                def serve(helper=helper):
+                def serve(helper=helper, control=control, node_id=node_id):
+                    unfinished = np.empty(0, int)
+                    error = None
                     try:
                         unfinished, error = self._serve(
-                            helper, chunks, host, code, states, fine
+                            helper,
+                            chunks,
+                            host,
+                            code,
+                            states,
+                            fine,
+                            control["pause"],
                         )
                     except Exception as exc:
                         error = (
@@ -388,7 +419,10 @@ class SplitSearch:
                             if isinstance(exc, LaunchError)
                             else LaunchError(str(exc))
                         )
-                        unfinished = np.empty(0, int)
+                    finally:
+                        with self._lock:
+                            if self._serving.get(node_id) is control:
+                                del self._serving[node_id]
                     results.put((helper, unfinished, error))
 
                 threading.Thread(
@@ -405,21 +439,37 @@ class SplitSearch:
         failed = [np.empty(0, int)]
         for _ in range(spawned):
             helper, unfinished, error = results.get()
+            node_id = str(helper.node_id)
+            with self._lock:
+                entry = self._entries.get(node_id)
+                state = entry.get("state") if entry is not None else None
+                pausing = state == "pausing"
+                paused = state == "paused"
+                still_active = helper in self.helpers
+                if self._draining.get(node_id) is helper:
+                    del self._draining[node_id]
             if error is not None:
-                node_id = str(helper.node_id)
-                with self._lock:
-                    entry = self._entries.get(node_id, {})
-                    paused = entry.get("state") == "paused"
-                    still_active = helper in self.helpers
-                if paused or not still_active:
+                if paused or pausing or not still_active:
                     failed.append(unfinished)
                     helper.close()
+                    if pausing:
+                        with self._lock:
+                            entry = self._entries.get(node_id)
+                            if entry is not None and entry.get("state") == "pausing":
+                                entry["state"] = "paused"
+                                entry["last_error"] = ""
                 else:
                     self._reopen_later(helper, code, error)
                     failed.append(unfinished)
             else:
                 with self._lock:
-                    self._attempts[(str(helper.node_id), code)] = 0
+                    if entry is not None:
+                        self._attempts[(node_id, code)] = 0
+                    if pausing:
+                        entry["state"] = "paused"
+                        entry["last_error"] = ""
+                if pausing or not still_active:
+                    helper.close()
         return np.concatenate(failed)
 
     @staticmethod
@@ -428,10 +478,12 @@ class SplitSearch:
         states[part], fine[part] = np.array(st), np.array(fi)
 
     @staticmethod
-    def _serve(helper, chunks, host, code, states, fine):
+    def _serve(helper, chunks, host, code, states, fine, pause=None):
         pending: deque = deque()
 
         def take():
+            if pause is not None and pause.is_set():
+                return None
             part = chunks.take()
             if part is None:
                 return None
@@ -544,14 +596,18 @@ class SplitSearch:
             already_closed = self._closed.is_set()
             self._closed.set()
             helpers, self.helpers = self.helpers, []
+            draining = list(self._draining.values())
+            self._draining.clear()
             for entry in self._entries.values():
-                if entry["state"] in ("active", "connecting", "pending"):
+                if entry["state"] in ("active", "connecting", "pending", "pausing"):
                     entry["state"] = "disconnected"
             for node_id in list(self._entries):
                 self._bump_epoch_locked(node_id)
         if already_closed:
             return
         for helper in helpers:
+            helper.close()
+        for helper in draining:
             helper.close()
 
 
