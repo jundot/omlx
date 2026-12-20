@@ -190,6 +190,24 @@ def _fields_equal(left, right):
     return all(mx.array_equal(a, b).item() for a, b in zip(left, right))
 
 
+def test_one_row_merge_reuses_packed_storage_without_mutating_the_donor():
+    source = _affine8_cache(300, 17)
+    mx.eval(source.keys, source.values)
+    batch = source.merge([source])
+    mx.eval(batch.keys, batch.values)
+    for side in ("keys", "values"):
+        for src, dst in zip(getattr(source, side), getattr(batch, side)):
+            assert np.shares_memory(np.asarray(src), np.asarray(dst))
+    original = np.asarray(source.keys.indices).copy()
+    batch.trim(1)
+    update = mx.zeros((1, 2, 1, 64), mx.float16)
+    batch.update_and_fetch(update, update)
+    mx.eval(batch.keys, batch.values)
+    assert batch.offset.tolist() == [300]
+    assert not np.array_equal(np.asarray(batch.keys.indices)[..., 299, :], original[..., 299, :])
+    np.testing.assert_array_equal(np.asarray(source.keys.indices), original)
+
+
 def test_join_writes_end_aligned_rows_with_room_to_grow():
     generate = importlib.import_module("mlx_lm.generate")
     running, joining = _affine8_cache(300, 1), _affine8_cache(700, 2)
