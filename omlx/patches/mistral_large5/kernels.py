@@ -1031,6 +1031,62 @@ _AFFINE_Q4_HEAD_M1_U2 = """
 """
 
 
+# Vectorized 32-lane Q4 affine multi-row lm_head (K=3072, g=64, M=2..8, FP32 I/O).
+_AFFINE_Q4_HEAD_MULTI_U2 = """
+    constexpr uint R = 2;
+    const uint tid = thread_position_in_grid.x;
+    const uint lane = tid & 31u;
+    const uint base = (tid >> 5) * R;
+    const uint vocab = uint(weight_shape[0]);
+    if (base >= vocab) return;
+
+    const device uint2 *packed2 = (const device uint2 *)weight;
+    const device float4 *x4 = (const device float4 *)x;
+    float acc[R][M] = {};
+
+    for (uint p = lane; p < 192; p += 32) {
+        const uint g = p >> 2;
+        float4 d0[R], d1[R], d2[R], d3[R];
+        float sc[R], bi[R];
+        #pragma unroll
+        for (uint r = 0; r < R; ++r) {
+            size_t row = size_t(base + r);
+            uint2 u = packed2[row * 192 + p];
+            unpack_u4x8(u.x, d0[r], d1[r]);
+            unpack_u4x8(u.y, d2[r], d3[r]);
+            size_t sb = row * 48 + g;
+            sc[r] = float(scales[sb]);
+            bi[r] = float(biases[sb]);
+        }
+        #pragma unroll
+        for (uint m = 0; m < M; ++m) {
+            uint xm = m * 768 + p * 4;
+            float4 a0 = x4[xm + 0];
+            float4 a1 = x4[xm + 1];
+            float4 a2 = x4[xm + 2];
+            float4 a3 = x4[xm + 3];
+            float4 s = (a0 + a1) + (a2 + a3);
+            float sx = (s.x + s.y) + (s.z + s.w);
+            #pragma unroll
+            for (uint r = 0; r < R; ++r) {
+                float dp = (dot(a0, d0[r]) + dot(a1, d1[r]))
+                         + (dot(a2, d2[r]) + dot(a3, d3[r]));
+                acc[r][m] = fma(sc[r], dp, fma(bi[r], sx, acc[r][m]));
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint r = 0; r < R; ++r) {
+        #pragma unroll
+        for (uint m = 0; m < M; ++m) {
+            float val = simd_sum(acc[r][m]);
+            if (lane == 0) out[size_t(m) * vocab + base + r] = val;
+        }
+    }
+"""
+
+
 def affine_decode_head(
     x: mx.array, weight: mx.array, scales: mx.array, biases: mx.array
 ) -> mx.array:
@@ -1074,25 +1130,49 @@ def affine_decode_head(
 def affine_q4_decode_head(
     x: mx.array, weight: mx.array, scales: mx.array, biases: mx.array
 ) -> mx.array:
-    """Project a single MTP draft row through a 4-bit affine head with FP32 I/O."""
-    vocab = weight.shape[0]
-    if x.shape != (1, 1, 3072) or vocab % 2 != 0:
+    """Project 1..8 MTP draft rows through a 4-bit affine head with FP32 I/O."""
+    rows, vocab = x.shape[1], weight.shape[0]
+    if (
+        x.ndim != 3
+        or x.shape[0] != 1
+        or rows < 1
+        or rows > 8
+        or x.shape[2] != 3072
+        or vocab % 2 != 0
+    ):
         return mx.quantized_matmul(
             x, weight, scales, biases, transpose=True, group_size=64, bits=4, mode="affine"
         )
-    grid_x = (((vocab // 2) * 32 + 63) // 64) * 64
+    if rows == 1:
+        grid_x = (((vocab // 2) * 32 + 63) // 64) * 64
+        kernel = _get_kernel(
+            "ml5_affine_q4_head_m1_u2",
+            ["x", "weight", "scales", "biases"],
+            ["out"],
+            _AFFINE_Q4_HEAD_M1_U2,
+            header=_AFFINE_Q4_HEADER,
+        )
+        return kernel(
+            inputs=[x, weight, scales, biases],
+            grid=(grid_x, 1, 1),
+            threadgroup=(64, 1, 1),
+            output_shapes=[(1, 1, vocab)],
+            output_dtypes=[mx.float32],
+        )[0]
+    grid_x = (((vocab // 2) * 32 + 127) // 128) * 128
     kernel = _get_kernel(
-        "ml5_affine_q4_head_m1_u2",
+        "ml5_affine_q4_head_multi_u2",
         ["x", "weight", "scales", "biases"],
         ["out"],
-        _AFFINE_Q4_HEAD_M1_U2,
+        _AFFINE_Q4_HEAD_MULTI_U2,
         header=_AFFINE_Q4_HEADER,
     )
     return kernel(
         inputs=[x, weight, scales, biases],
+        template=[("M", rows)],
         grid=(grid_x, 1, 1),
-        threadgroup=(64, 1, 1),
-        output_shapes=[(1, 1, vocab)],
+        threadgroup=(128, 1, 1),
+        output_shapes=[(1, rows, vocab)],
         output_dtypes=[mx.float32],
     )[0]
 

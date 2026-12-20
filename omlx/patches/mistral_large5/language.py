@@ -93,8 +93,9 @@ class MistralLarge5DecoderLayer(nn.Module):
             and cache.lengths is None
             and cache[0] is not None
             and cache[1] is not None
-            and streams.shape[0] == 1
+            and streams.shape[0] >= 1
             and 2 <= streams.shape[1] <= 16
+            and streams.shape[0] * streams.shape[1] <= 16
             and streams.dtype == mx.bfloat16
             and mx.default_device() == mx.gpu
             and not qwen35_verify_qmm.is_row_exact_armed()
@@ -107,7 +108,7 @@ class MistralLarge5DecoderLayer(nn.Module):
         self, streams: mx.array, cache: ArraysCache, sink: list
     ) -> mx.array:
         armed = qwen35_verify_qmm._is_armed()
-        key = f"_gdp_block_{int(armed)}_{streams.shape[1]}"
+        key = f"_gdp_block_{int(armed)}_{streams.shape[0]}_{streams.shape[1]}"
         block = getattr(self, key, None)
         if block is None:
             layer = weakref.ref(self)
@@ -326,10 +327,7 @@ class LanguageModel(nn.Module):
                 not self.training
                 and h.dtype == mx.float32
                 and h.ndim == 3
-                and (
-                    (h.shape[0] == 1 and 1 <= h.shape[1] <= 10)
-                    or (h.shape[1] == 1 and 2 <= h.shape[0] <= 10)
-                )
+                and 1 <= h.shape[0] * h.shape[1] <= 10
                 and h.shape[2] == 3072
                 and type(head) is nn.QuantizedLinear
                 and head.mode == "affine"
@@ -345,14 +343,15 @@ class LanguageModel(nn.Module):
                 and mx.default_device() == mx.gpu
                 and not qwen35_verify_qmm.is_row_exact_armed()
             ):
+                rows = h.shape[0] * h.shape[1]
                 if h.shape[0] > 1:
                     out = affine_decode_head(
-                        h.reshape(1, h.shape[0], 3072),
+                        h.reshape(1, rows, 3072),
                         head.weight,
                         head.scales,
                         head.biases,
                     )
-                    return out.reshape(h.shape[0], 1, head.weight.shape[0])
+                    return out.reshape(h.shape[0], h.shape[1], head.weight.shape[0])
                 return affine_decode_head(h, head.weight, head.scales, head.biases)
             return head(h)
         return self.model.embed_tokens.as_linear(h)
@@ -417,18 +416,26 @@ class LanguageModel(nn.Module):
         return bundle
 
     def _project_mtp_draft_logits(self, h: mx.array) -> mx.array:
-        """Project single-token MTP draft logits via the lossless Q4 shadow head when eligible."""
+        """Project MTP draft logits via the lossless Q4 shadow head when eligible."""
         if (
             not self.training
             and h.ndim == 3
-            and h.shape == (1, 1, 3072)
+            and 1 <= h.shape[0] * h.shape[1] <= 8
+            and h.shape[2] == 3072
             and mx.default_device() == mx.gpu
             and not qwen35_verify_qmm.is_row_exact_armed()
         ):
             draft_head = self._get_mtp_draft_lm_head()
             if draft_head is not None:
                 wq, scales, biases = draft_head
-                return affine_q4_decode_head(h.astype(mx.float32), wq, scales, biases)
+                h_f32 = h.astype(mx.float32)
+                rows = h.shape[0] * h.shape[1]
+                if h.shape[0] > 1:
+                    out = affine_q4_decode_head(
+                        h_f32.reshape(1, rows, 3072), wq, scales, biases
+                    )
+                    return out.reshape(h.shape[0], h.shape[1], wq.shape[0])
+                return affine_q4_decode_head(h_f32, wq, scales, biases)
         return self._project_logits(h)
 
     def mtp_forward(

@@ -96,10 +96,7 @@ class SwitchClampedReLU2MLP(nn.Module):
         fused = (
             not self.training
             and x.ndim == 5
-            and (
-                (x.shape[0] == 1 and 1 <= x.shape[1] <= 16)
-                or (x.shape[1] == 1 and 2 <= x.shape[0] <= 16)
-            )
+            and 1 <= x.shape[0] * x.shape[1] <= 16
             and x.shape[2:] == (1, 1, 768)
             and x.dtype == mx.bfloat16
             and indices.shape == (*x.shape[:2], 10)

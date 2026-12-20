@@ -1669,3 +1669,237 @@ def test_gdp_verify_and_snapshot_rollback_wide_block_16(
     mx.eval(ref_next)
 
     assert mx.max(mx.abs(spec_next.astype(mx.float32) - ref_next.astype(mx.float32))).item() < 2e-2
+
+
+@needs_metal
+def test_2d_batched_mtp_fast_paths_moe_and_logits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2D batched MTP verify/draft shapes (B>1, T>1 and B>1, T=1) dispatch on B*T
+    across SwitchClampedReLU2MLP, _project_logits, and _project_mtp_draft_logits."""
+    # 1. SwitchClampedReLU2MLP: (2, 4) and (4, 3) use fused w1+w2; (5, 4) falls back.
+    experts = 12
+    switch = SwitchClampedReLU2MLP(768, 4096, experts, clamp_scale=16.0)
+    switch.set_dtype(mx.bfloat16)
+    nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
+    switch.eval()
+
+    w1_shapes: list[tuple[int, int]] = []
+    w2_shapes: list[tuple[int, int]] = []
+    orig_w1 = mistral5_moe.mxfp4_relu2
+    orig_w2 = mistral5_moe.mxfp4_w2_weighted_sum
+
+    def rec_w1(x_in, weight, scales, ids, limit):
+        w1_shapes.append(tuple(ids.shape[:2]))
+        return orig_w1(x_in, weight, scales, ids, limit)
+
+    def rec_w2(h_in, weight, scales, ids, sc):
+        w2_shapes.append(tuple(ids.shape[:2]))
+        return orig_w2(h_in, weight, scales, ids, sc)
+
+    monkeypatch.setattr(mistral5_moe, "mxfp4_relu2", rec_w1)
+    monkeypatch.setattr(mistral5_moe, "mxfp4_w2_weighted_sum", rec_w2)
+
+    for idx_case, (b, t) in enumerate(((2, 4), (4, 3))):
+        x = mx.random.normal((b, t, 768), key=mx.random.key(210 + idx_case)).astype(
+            mx.bfloat16
+        )
+        ids = ((mx.arange(b * t * 10).reshape(b, t, 10) * 5 + 3) % experts).astype(
+            mx.uint32
+        )
+        sc = (
+            mx.softmax(
+                mx.random.normal((b, t, 10), key=mx.random.key(220 + idx_case)), axis=-1
+            )
+            * 3.16
+        ).astype(mx.float32)
+        h_ref = clamped_relu2(
+            switch.w1(mx.expand_dims(x, (-2, -3)), ids), switch.clamp_scale
+        )
+        y_ref = mistral5_moe._combine_experts(switch.w2(h_ref, ids).squeeze(-2), sc)
+        actual = switch(x, ids, scores=sc, weighted_sum=True)
+        mx.eval(y_ref, actual)
+        assert actual.shape == (b, t, 768) and actual.dtype == mx.bfloat16
+        assert mx.allclose(
+            actual.astype(mx.float32),
+            y_ref.astype(mx.float32),
+            rtol=2e-2,
+            atol=5e-2,
+        ).item()
+    assert w1_shapes == [(2, 4), (4, 3)]
+    assert w2_shapes == [(2, 4), (4, 3)]
+
+    # (5, 4) -> 20 rows (> 16) must fall outside the fused window.
+    x_big = mx.random.normal((5, 4, 768), key=mx.random.key(225)).astype(mx.bfloat16)
+    ids_big = ((mx.arange(200).reshape(5, 4, 10) * 3 + 1) % experts).astype(mx.uint32)
+    sc_big = mx.softmax(mx.random.normal((5, 4, 10), key=mx.random.key(226)), axis=-1)
+    out_big = switch(x_big, ids_big, scores=sc_big, weighted_sum=True)
+    mx.eval(out_big)
+    assert out_big.shape == (5, 4, 768)
+    assert w1_shapes == [(2, 4), (4, 3)]
+    assert w2_shapes == [(2, 4), (4, 3)]
+
+    # 2. _project_logits: (2, 4) -> 8 rows hits affine_decode_head; (4, 3) -> 12 falls back.
+    lm = Model(_tiny_config()).language_model
+    head = nn.Linear(3072, 4096, bias=False)
+    head.set_dtype(mx.bfloat16)
+    lm.lm_head = nn.QuantizedLinear.from_linear(head, group_size=64, bits=8)
+    lm.eval()
+
+    h_24 = mx.random.normal((2, 4, 3072), key=mx.random.key(230)).astype(mx.bfloat16)
+    h_43 = mx.random.normal((4, 3, 3072), key=mx.random.key(231)).astype(mx.bfloat16)
+    ref_24 = lm.lm_head(h_24.astype(mx.float32))
+    ref_43 = lm.lm_head(h_43.astype(mx.float32))
+    mx.eval(ref_24, ref_43)
+
+    fallback_shapes: list[tuple[int, int]] = []
+    qcall = nn.QuantizedLinear.__call__
+
+    def rec_head_fb(layer, x_in):
+        if layer is lm.lm_head:
+            fallback_shapes.append(tuple(x_in.shape[:2]))
+        return qcall(layer, x_in)
+
+    monkeypatch.setattr(nn.QuantizedLinear, "__call__", rec_head_fb)
+    got_24 = lm._project_logits(h_24)
+    got_43 = lm._project_logits(h_43)
+    mx.eval(got_24, got_43)
+    assert got_24.shape == ref_24.shape == (2, 4, 4096) and got_24.dtype == mx.float32
+    assert mx.allclose(got_24, ref_24, rtol=1e-5, atol=2e-5).item()
+    assert mx.array_equal(mx.argmax(got_24, axis=-1), mx.argmax(ref_24, axis=-1)).item()
+    assert got_43.shape == ref_43.shape == (4, 3, 4096)
+    assert fallback_shapes == [(4, 3)]
+
+    # 3. Multi-row affine_q4_decode_head parity (M=2, 4, 8) + _project_mtp_draft_logits
+    #    on batched draft shapes (2, 1, 3072) and (4, 1, 3072).
+    lin_q4 = nn.Linear(3072, 4096, bias=False)
+    lin_q4.set_dtype(mx.bfloat16)
+    q4_mod = nn.QuantizedLinear.from_linear(lin_q4, group_size=64, bits=4)
+    for m in (2, 4, 8):
+        x_m = mx.random.normal((1, m, 3072), key=mx.random.key(240 + m)).astype(
+            mx.float32
+        )
+        ref_m = q4_mod(x_m)
+        got_m = affine_q4_decode_head(x_m, q4_mod.weight, q4_mod.scales, q4_mod.biases)
+        mx.eval(ref_m, got_m)
+        assert got_m.shape == ref_m.shape == (1, m, 4096) and got_m.dtype == mx.float32
+        assert mx.allclose(got_m, ref_m, rtol=1e-5, atol=2e-5).item()
+        assert mx.array_equal(
+            mx.argmax(got_m, axis=-1), mx.argmax(ref_m, axis=-1)
+        ).item()
+
+    w_bf16 = (mx.random.normal((65536, 3072), key=mx.random.key(250)) * 0.02).astype(
+        mx.bfloat16
+    )
+    wq8, s8, b8 = mx.quantize(w_bf16, group_size=64, bits=8, mode="affine")
+    head8 = nn.QuantizedLinear(64, 64, bias=False, group_size=64, bits=8, mode="affine")
+    head8.weight = mx.contiguous(wq8)
+    head8.scales = mx.contiguous(s8.astype(mx.bfloat16))
+    head8.biases = mx.contiguous(b8.astype(mx.bfloat16))
+    mx.eval(head8.weight, head8.scales, head8.biases)
+    del w_bf16
+    lm.lm_head = head8
+
+    q4_rows: list[int] = []
+    orig_q4 = mistral5_language.affine_q4_decode_head
+
+    def rec_q4(x_in, weight, scales, biases):
+        q4_rows.append(int(x_in.shape[1]))
+        return orig_q4(x_in, weight, scales, biases)
+
+    monkeypatch.setattr(mistral5_language, "affine_q4_decode_head", rec_q4)
+    for b in (2, 4):
+        hb = mx.random.normal((b, 1, 3072), key=mx.random.key(255 + b)).astype(
+            mx.bfloat16
+        )
+        out_b = lm._project_mtp_draft_logits(hb)
+        mx.eval(out_b)
+        assert out_b.shape == (b, 1, 65536) and out_b.dtype == mx.float32
+        assert mx.all(mx.isfinite(out_b)).item()
+    assert q4_rows == [2, 4]
+
+
+@needs_metal
+def test_2d_batched_verify_gdp_compile_and_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2D batched verify shapes (B=2, T=4) and (B=4, T=3) engage per-(B,T) compiled
+    _verify_gdp, O(1) snapshot rollback, and match per-row serial decode."""
+    from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
+
+    mx.random.seed(29)
+    lm = Model(_tiny_config(pattern="M-M*E")).language_model
+    lm.set_dtype(mx.bfloat16)
+    lm.eval()
+    mx.eval(lm.parameters())
+
+    seen_shapes: list[tuple[int, int]] = []
+    orig_verify = mistral5_language.MistralLarge5DecoderLayer._verify_gdp
+
+    def rec_verify(self, streams, cache, sink):
+        seen_shapes.append((int(streams.shape[0]), int(streams.shape[1])))
+        return orig_verify(self, streams, cache, sink)
+
+    monkeypatch.setattr(
+        mistral5_language.MistralLarge5DecoderLayer, "_verify_gdp", rec_verify
+    )
+
+    cases = [
+        (
+            [[1, 4, 7, 11, 15], [2, 5, 8, 12, 16, 20, 24]],
+            [[31, 32, 33, 34], [41, 42, 43, 44]],
+            [0, 2],
+            [51, 52],
+        ),
+        (
+            [[3, 6, 9, 13], [4, 7, 10, 14, 18], [5, 8, 11, 15, 19, 23], [6, 9, 12]],
+            [[61, 62, 63], [71, 72, 73], [81, 82, 83], [91, 92, 93]],
+            [0, 1, 2, 1],
+            [101, 102, 103, 104],
+        ),
+    ]
+
+    for prompts, blocks, accepted, follow in cases:
+        b, t = len(prompts), len(blocks[0])
+        # Run twice per shape so the second pass executes the compiled trace.
+        for _ in range(2):
+            row_caches = []
+            for p in prompts:
+                c = lm.make_cache()
+                mx.eval(lm(mx.array([p], dtype=mx.int32), cache=c).logits)
+                row_caches.append(c)
+            batched_cache = mtp_bg._merge_row_caches(row_caches)
+
+            v_out = lm(
+                mx.array(blocks, dtype=mx.int32),
+                cache=batched_cache,
+                return_hidden=True,
+            )
+            mx.eval(v_out.logits, batched_cache)
+            assert v_out.gdn_states is not None and len(v_out.gdn_states) > 0
+            assert all(entry[0] == "snapshot" for entry in v_out.gdn_states)
+
+            lm.rollback_speculative_cache(batched_cache, v_out.gdn_states, accepted, t)
+            next_logits = lm(
+                mx.array([[tok] for tok in follow], dtype=mx.int32), cache=batched_cache
+            ).logits
+            mx.eval(next_logits)
+
+        for r in range(b):
+            sc = lm.make_cache()
+            lm(mx.array([prompts[r]], dtype=mx.int32), cache=sc)
+            for tok in blocks[r][: accepted[r] + 1]:
+                lm(mx.array([[tok]], dtype=mx.int32), cache=sc)
+            ref = lm(mx.array([[follow[r]]], dtype=mx.int32), cache=sc).logits
+            mx.eval(ref)
+            diff = mx.max(
+                mx.abs(
+                    next_logits[r : r + 1].astype(mx.float32) - ref.astype(mx.float32)
+                )
+            ).item()
+            assert diff < 2e-2, f"shape={(b, t)} row={r} diff={diff}"
+
+    assert (2, 4) in seen_shapes and (4, 3) in seen_shapes
+    gdp_layer = next(layer for layer in lm.layers if layer.is_linear_attention)
+    assert hasattr(gdp_layer, "_gdp_block_0_2_4")
+    assert hasattr(gdp_layer, "_gdp_block_0_4_3")
