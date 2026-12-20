@@ -750,6 +750,22 @@ def test_trim_rows_then_attention_without_native_kernel(
     close(out, ref, atol=4e-3, rtol=4e-3)
 
 
+def test_tiled_portable_verify_respects_each_rows_future(monkeypatch):
+    monkeypatch.setattr(affine4, "_tensor_ops_available", lambda: False)
+    monkeypatch.setattr(affine4, "_MAX_SCORE_ELEMENTS", 1)
+    cache = BatchAffine8KVCache([0, 0])
+    keys = mx.ones((2, 1, 6, 64))
+    keys[0, :, 4] = 100
+    values = mx.ones_like(keys)
+    values[0, :, 4] = 20
+    cache.update_and_fetch(keys, values)
+    cache.trim_rows([1, 0])
+    queries = mx.ones((2, 1, 2, 64))
+    result = cache.attention(queries, scale=0.125, mask="causal")
+    ref = _row_reference(cache, queries, cache._row_ends, causal=True)
+    close(result, ref, atol=4e-3, rtol=4e-3)
+
+
 def test_trim_rows_then_causal_verify_block():
     require_tensor_ops()
     cache = BatchAffine8KVCache([0, 0])

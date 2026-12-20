@@ -1485,7 +1485,7 @@ class Affine4KVCache(TurboQuantKVCache):
             rotated_keys,
             rotated_values,
             scale,
-            mask,
+            effective_mask,
             sinks,
         )
         output = self.value_codec._rotate_inverse(rotated_output).astype(queries.dtype)
