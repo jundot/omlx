@@ -122,6 +122,7 @@ def test_calibration_resume_matches_single_pass(monkeypatch):
         def __init__(self):
             super().__init__()
             self.proj = nn.Linear(4, 8)
+            self.layers = []
 
         def make_cache(self):
             return []

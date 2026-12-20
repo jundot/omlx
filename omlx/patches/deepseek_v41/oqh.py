@@ -174,8 +174,7 @@ class _OffloadedGramCapture(oq._ImatrixCaptureWrapper):
 
 
 def _install_offloaded_gram_capture(layer, collector, prefix, names):
-    oe = getattr(getattr(layer, "ffn", None), "experts", None)
-    slots = getattr(oe, "slots", None)
+    slots = getattr(layer.ffn.experts, "slots", None)
     if slots is None:
         return []
     expert = slots.expert
@@ -185,9 +184,7 @@ def _install_offloaded_gram_capture(layer, collector, prefix, names):
         name = f"{prefix}ffn.experts.{proj}"
         if name not in names:
             continue
-        module = getattr(expert, proj, None)
-        if module is None:
-            continue
+        module = getattr(expert, proj)
         setattr(
             expert,
             proj,

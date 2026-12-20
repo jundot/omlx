@@ -49,7 +49,10 @@ def offloaded_sensitivity_fraction(
         "weight_map"
     ]
     plan = ExpertOffloadPlan(source, raw, mapping, ModelConfig.from_dict(raw), 1.0)
-    layer_bytes = max(plan.layer_bytes.values(), default=0)
+    try:
+        layer_bytes = max(plan.layer_bytes.values(), default=0)
+    finally:
+        plan.close()
     w2_dequant = n_routed * dim * moe_inter * 2
     deltas = samples * seq * hc_mult * dim * 4
     fetch_peak = 2 * layer_bytes
@@ -200,7 +203,7 @@ def _full_expert(plan, prefix, template):
     expert_cls = type(template)
     expert = expert_cls.__new__(expert_cls)
     nn.Module.__init__(expert)
-    expert._limit = getattr(template, "_limit", 0.0)
+    expert._limit = template._limit
     for proj in ("w1", "w3", "w2"):
         sample = plan.fetch(prefix, proj, 0)
         parts = [sample]

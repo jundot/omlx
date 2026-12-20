@@ -196,17 +196,14 @@ class _OffloadedProjectionCapture(_ImatrixCaptureWrapper):
 
 def _install_offloaded_expert_capture(model, collector):
     handles = []
-    language = getattr(model, "language_model", None)
-    for lid, layer in enumerate(getattr(language, "layers", ()) or ()):
-        oe = getattr(getattr(layer, "ffn", None), "experts", None)
+    for lid, layer in enumerate(model.language_model.layers):
+        oe = layer.ffn.experts
         slots = getattr(oe, "slots", None)
         if slots is None:
             continue
         expert = slots.expert
         for proj in ("w1", "w3", "w2"):
-            module = getattr(expert, proj, None)
-            if module is None:
-                continue
+            module = getattr(expert, proj)
             name = f"language_model.layers.{lid}.ffn.experts.{proj}"
             setattr(
                 expert,
@@ -223,7 +220,7 @@ def _install_offloaded_expert_capture(model, collector):
 
 
 def _restore_offloaded_expert_capture(handles):
-    for expert, proj, module in handles or ():
+    for expert, proj, module in handles:
         setattr(expert, proj, module)
 
 
