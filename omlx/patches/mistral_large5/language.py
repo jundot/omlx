@@ -264,6 +264,7 @@ class LanguageModel(nn.Module):
         self._omlx_mtp_chain = False
         self._omlx_mtp_multi_request = False
         self._omlx_mtp_batch_rollback = False
+        self._omlx_mtp_max_batch = 2
         self._omlx_mtp_depth = 3
         self._omlx_mtp_depth_fixed = False
         if not config.tie_word_embeddings:
@@ -292,6 +293,7 @@ class LanguageModel(nn.Module):
         self._omlx_mtp_chain = active
         self._omlx_mtp_multi_request = active
         self._omlx_mtp_batch_rollback = active
+        self._omlx_mtp_max_batch = 2
         self._omlx_mtp_head_hidden_normed = True
         max_depth = int((self.config.mtp_config or {}).get("depth", 3))
         self._omlx_mtp_depth = max(1, min(int(depth), max_depth))

@@ -39,6 +39,10 @@ class Model(nn.Module):
     def _omlx_mtp_batch_rollback(self) -> bool:
         return bool(getattr(self.language_model, "_omlx_mtp_batch_rollback", False))
 
+    @property
+    def _omlx_mtp_max_batch(self) -> int | None:
+        return getattr(self.language_model, "_omlx_mtp_max_batch", None)
+
     @staticmethod
     def _merge_image_features(
         image_token_index: int,

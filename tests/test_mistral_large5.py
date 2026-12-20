@@ -1501,15 +1501,16 @@ def test_batched_multi_request_mtp_matches_standard_decode() -> None:
     prompts = [
         mx.random.randint(3, 128, (24,), key=mx.random.key(101)).tolist(),
         mx.random.randint(3, 128, (9,), key=mx.random.key(102)).tolist(),
-        mx.random.randint(3, 128, (15,), key=mx.random.key(103)).tolist(),
     ]
 
     def run(use_mtp: bool) -> list[list[int]]:
         lm.configure_mtp(use_mtp, depth=3)
         assert lm._omlx_mtp_multi_request is use_mtp
         assert lm._omlx_mtp_batch_rollback is use_mtp
+        assert lm._omlx_mtp_max_batch == 2
         assert model._omlx_mtp_multi_request is use_mtp
         assert model._omlx_mtp_batch_rollback is use_mtp
+        assert model._omlx_mtp_max_batch == 2
         gen = BatchGenerator(
             VLMModelAdapter(model),
             max_tokens=10,
@@ -1529,6 +1530,44 @@ def test_batched_multi_request_mtp_matches_standard_decode() -> None:
         return [tokens[uid][:10] for uid in uids]
 
     assert run(True) == run(False)
+
+
+def test_mtp_max_batch_cap_eligibility() -> None:
+    """_is_mtp_batch_eligible respects optional _omlx_mtp_max_batch (2 on mistral_large5)
+    while leaving uncapped models unaffected."""
+    from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
+
+    model = Model(_tiny_config(pattern="M-M*E"))
+    lm = model.language_model
+    lm.attach_mtp()
+    lm.configure_mtp(True, depth=3)
+    adapter = VLMModelAdapter(model)
+
+    def fake_batch(host, uids):
+        return SimpleNamespace(
+            model=host,
+            uids=uids,
+            samplers=[None] * len(uids),
+            logits_processors=[None] * len(uids),
+        )
+
+    assert mtp_bg._is_mtp_batch_eligible(fake_batch(adapter, [1, 2])) is True
+    assert mtp_bg._ineligibility_reason(fake_batch(adapter, [1, 2])) == ""
+    assert mtp_bg._is_mtp_batch_eligible(fake_batch(adapter, [1, 2, 3])) is False
+    assert mtp_bg._is_mtp_batch_eligible(fake_batch(adapter, [1, 2, 3, 4])) is False
+    assert "_omlx_mtp_max_batch=2" in mtp_bg._ineligibility_reason(
+        fake_batch(adapter, [1, 2, 3, 4])
+    )
+
+    # Models without _omlx_mtp_max_batch remain eligible for larger batches.
+    uncapped = SimpleNamespace(
+        mtp=object(),
+        mtp_forward=lambda *a, **k: None,
+        _omlx_mtp_decode_enabled=True,
+        _omlx_mtp_multi_request=True,
+    )
+    assert mtp_bg._is_mtp_batch_eligible(fake_batch(uncapped, [1, 2, 3, 4])) is True
+    assert mtp_bg._ineligibility_reason(fake_batch(uncapped, [1, 2, 3, 4])) == ""
 
 
 @needs_metal
