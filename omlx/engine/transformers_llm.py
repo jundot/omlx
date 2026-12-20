@@ -415,7 +415,11 @@ class _PrefixCache:
             paged_ssd_manager=self.ssd,
             tail_terminal_token_count=token_count if is_tail else None,
         )
-        return Scheduler._merge_boundary_with_full_cache(latest, full), provider
+        merged = Scheduler._merge_boundary_with_full_cache(latest, full)
+        if merged is None:
+            # A placeholder could only be filled with later recurrent state.
+            return None
+        return merged, provider
 
     def _store_shared_tail(
         self,

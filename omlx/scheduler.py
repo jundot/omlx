@@ -578,6 +578,7 @@ except ImportError:
     detect_output_parser = None
     HAS_OUTPUT_PARSER = False
 
+from .cache.paged_ssd_cache import _PM_SLICEABLE_SUB_CLASSES
 logger = logging.getLogger(__name__)
 
 
@@ -3412,9 +3413,12 @@ class Scheduler:
         tokens, boundary_cache, model_cache_config, provider = override
         if getattr(provider, "tail_terminal_token_count", None) != system_end:
             return None
+        merged = self._merge_boundary_with_full_cache(boundary_cache, full_cache)
+        if merged is None:
+            return None
         return (
             tokens,
-            self._merge_boundary_with_full_cache(boundary_cache, full_cache),
+            merged,
             model_cache_config or getattr(request, "_model_cache_config", None),
             provider,
         )
@@ -10352,8 +10356,11 @@ class Scheduler:
     def _merge_boundary_with_full_cache(
         boundary_cache: list[dict[str, Any]],
         full_cache: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
+    ) -> list[dict[str, Any]] | None:
         """Fill placeholder layers in boundary cache from full extracted cache.
+
+        Returns ``None`` when a placeholder can only be filled from a
+        non-sliceable layer; callers must then skip the store.
 
         Boundary snapshots skip sliceable (KVCache) layers to save memory,
         leaving them as ``{'state': (), ...}`` placeholders.  For block
@@ -10361,6 +10368,14 @@ class Scheduler:
         extracted cache (which contains the complete sequence).
         """
         if not full_cache or len(boundary_cache) != len(full_cache):
+            # Nothing to fill from: only a snapshot with no placeholders and
+            # no blanked members is complete enough to store as-is.
+            if any(
+                Scheduler._is_empty_boundary_placeholder(layer)
+                or Scheduler._has_blanked_cachelist_members(layer)
+                for layer in boundary_cache
+            ):
+                return None
             return boundary_cache
 
         merged = []
@@ -10368,36 +10383,112 @@ class Scheduler:
             state = bc.get("state", ())
             # Placeholder layers have state == () (empty tuple).
             if isinstance(state, tuple) and len(state) == 0:
-                # Take full cache layer instead.
+                # Only a sliceable layer may be filled from the full cache:
+                # the store slices it back to the boundary. A non-sliceable
+                # layer (ArraysCache / SSM / GDN state) holds the state at the
+                # END of the sequence, so standing it in for a boundary
+                # snapshot would store post-output recurrent state under the
+                # boundary's token key. Refuse, as
+                # _fill_boundary_placeholders_from_live_cache already does.
+                if not (
+                    isinstance(fc, dict)
+                    and Scheduler._is_sliceable_extracted_layer(fc)
+                    and Scheduler._is_complete_extracted_layer(fc)
+                ):
+                    return None
                 merged.append(fc)
                 continue
             # Member-filtered CacheList snapshots
-            # (_extract_snapshot_cache_states) blank sliceable members to
-            # ``()``. Refill those member-wise from the full extracted
-            # layer so the store path sees real KV tensors to slice; the
-            # snapshot's non-sliceable members stay authoritative.
-            full_state = fc.get("state") if isinstance(fc, dict) else None
-            if (
-                isinstance(state, list)
-                and isinstance(full_state, list)
-                and len(state) == len(full_state)
-                and any(
-                    isinstance(s, (list, tuple)) and len(s) == 0 for s in state
-                )
-            ):
-                refilled = dict(bc)
-                refilled["state"] = [
-                    (
-                        full_sub
-                        if isinstance(sub, (list, tuple)) and len(sub) == 0
-                        else sub
-                    )
-                    for sub, full_sub in zip(state, full_state)
-                ]
+            # (_extract_snapshot_cache_states) blank only the members the
+            # per-member plan marks "slice". Refill exactly those from the
+            # full extracted layer; an empty non-sliceable member (e.g. an
+            # uninitialized ArraysCache round-tripped through the SSD store)
+            # must not be replaced with later state.
+            if Scheduler._has_blanked_cachelist_members(bc):
+                refilled = Scheduler._refill_cachelist_layer(bc, fc)
+                if refilled is None:
+                    return None
                 merged.append(refilled)
             else:
                 merged.append(bc)
         return merged
+
+    @staticmethod
+    def _is_populated_state(state: Any) -> bool:
+        """True when a (sub-)state actually holds data.
+
+        An uninitialized cache serializes as ``()`` or with ``None`` in its
+        required leading parts (e.g. ``(None, None)`` for KV); neither can
+        stand in for real state. Trailing parts may be optional and ``None``
+        in a populated state, e.g. ``MiniMaxM3KVCache`` without its index
+        serializes as ``(keys, values, None)``.
+        """
+        if not isinstance(state, (list, tuple)) or len(state) == 0:
+            return False
+        required = state[:2] if len(state) >= 2 else state[:1]
+        return all(part is not None for part in required)
+
+    @staticmethod
+    def _is_complete_extracted_layer(layer_state: Any) -> bool:
+        """A layer usable as a refill source: populated, and for a CacheList
+        every member populated."""
+        if not isinstance(layer_state, dict):
+            return False
+        state = layer_state.get("state")
+        if layer_state.get("class_name") == "CacheList" or isinstance(state, list):
+            return (
+                isinstance(state, list)
+                and len(state) > 0
+                and all(Scheduler._is_populated_state(sub) for sub in state)
+            )
+        return Scheduler._is_populated_state(state)
+
+    @staticmethod
+    def _refill_cachelist_layer(
+        boundary_layer: dict[str, Any], full_layer: Any
+    ) -> dict[str, Any] | None:
+        """Refill the blanked members of a member-filtered CacheList layer.
+
+        A member is refilled only if it is a sliceable KV class (the only
+        members capture blanks) and the full layer supplies it. Anything else returns None so the caller
+        skips the store instead of persisting later state for a
+        non-sliceable member.
+        """
+        if not isinstance(full_layer, dict):
+            return None
+        state = boundary_layer.get("state")
+        full_state = full_layer.get("state")
+        if not (
+            isinstance(state, list)
+            and isinstance(full_state, list)
+            and len(state) == len(full_state)
+        ):
+            return None
+        meta = boundary_layer.get("meta_state") or full_layer.get("meta_state")
+        names = (
+            meta[0]
+            if isinstance(meta, (list, tuple))
+            and meta
+            and isinstance(meta[0], (list, tuple))
+            else None
+        )
+        if not names or len(names) != len(state):
+            return None
+        refilled_state = []
+        for name, sub, full_sub in zip(names, state, full_state):
+            if isinstance(sub, (list, tuple)) and len(sub) == 0:
+                # Capture blanks only sliceable KV members; any other empty
+                # member (e.g. an uninitialized ArraysCache) is not ours to fill.
+                if str(name) not in _PM_SLICEABLE_SUB_CLASSES or not (
+                    Scheduler._is_populated_state(full_sub)
+                ):
+                    return None
+                refilled_state.append(full_sub)
+            else:
+                refilled_state.append(sub)
+        refilled = dict(boundary_layer)
+        refilled["state"] = refilled_state
+        return refilled
 
     @staticmethod
     def _is_empty_boundary_placeholder(layer_state: Any) -> bool:
@@ -10448,22 +10539,8 @@ class Scheduler:
             if not Scheduler._has_blanked_cachelist_members(boundary_layer):
                 merged.append(boundary_layer)
                 continue
-            state = boundary_layer.get("state")
-            live_state = (
-                live_layer.get("state") if isinstance(live_layer, dict) else None
-            )
-            if not isinstance(live_state, list) or len(live_state) != len(state):
-                return None
-            refilled = dict(boundary_layer)
-            refilled["state"] = [
-                (
-                    live_sub
-                    if isinstance(sub, (list, tuple)) and len(sub) == 0
-                    else sub
-                )
-                for sub, live_sub in zip(state, live_state)
-            ]
-            if Scheduler._has_blanked_cachelist_members(refilled):
+            refilled = Scheduler._refill_cachelist_layer(boundary_layer, live_layer)
+            if refilled is None:
                 return None
             merged.append(refilled)
         return merged
@@ -10490,6 +10567,17 @@ class Scheduler:
     @staticmethod
     def _is_sliceable_extracted_layer(layer_state: dict[str, Any]) -> bool:
         type_name = Scheduler._extracted_layer_type_name(layer_state)
+        # Rotating caches keep a window, not a prefix, so they can never be
+        # sliced to a boundary. BatchRotatingKVCache has no registered
+        # handler and would otherwise fall through to the default handler,
+        # which reports supports_block_slicing=True.
+        if (
+            HAS_CACHE_TYPE_HANDLERS
+            and CacheTypeRegistry is not None
+            and type_name
+            and CacheTypeRegistry.is_rotating_family(type_name)
+        ):
+            return False
         if type_name in _KNOWN_SLICEABLE_CACHE_TYPES:
             return True
         if Scheduler._is_kv_cachelist(layer_state):
@@ -10527,9 +10615,11 @@ class Scheduler:
                 merged.append(boundary_layer)
                 continue
 
-            if not isinstance(
-                live_layer, dict
-            ) or not self._is_sliceable_extracted_layer(live_layer):
+            if (
+                not isinstance(live_layer, dict)
+                or not self._is_sliceable_extracted_layer(live_layer)
+                or not self._is_complete_extracted_layer(live_layer)
+            ):
                 logger.debug(
                     "Cannot fill boundary placeholder for layer %s from non-sliceable "
                     "live cache type %s",
@@ -15584,6 +15674,8 @@ class Scheduler:
                                                     request._extracted_cache,
                                                 )
                                             )
+                                            if cache_to_store is None:
+                                                raise _BoundaryStoreUnavailable()
                                             if boundary_model_config is not None:
                                                 model_cache_config = (
                                                     boundary_model_config
@@ -16504,6 +16596,8 @@ class Scheduler:
             cache_to_store = self._merge_boundary_with_full_cache(
                 boundary_cache, extracted
             )
+            if cache_to_store is None:
+                return None
             if boundary_config is not None:
                 model_cache_config = boundary_config
         arrays = self._collect_arrays_from_extracted_cache(cache_to_store)
