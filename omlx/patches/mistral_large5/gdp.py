@@ -621,6 +621,8 @@ class RMSNormGated(nn.Module):
 class MistralGDPAttention(nn.Module):
     """Mistral Large 5 Gated DeltaProduct linear-attention mixer."""
 
+    offloaded_prefill = False
+
     def __init__(self, config: TextConfig) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -743,4 +745,9 @@ class MistralGDPAttention(nn.Module):
 
         out = out.reshape(batch, seq_len, self.output_dim)
         out = self.o_norm(out, gate)
-        return self.o_proj(out)
+        out = self.o_proj(out)
+        if self.offloaded_prefill and cache is not None and seq_len > 8:
+            # Expert routing evaluates the layer before the cache. A lazy
+            # three-row tail would pin the full conv_input until chunk end.
+            mx.async_eval(out, cache[0])
+        return out

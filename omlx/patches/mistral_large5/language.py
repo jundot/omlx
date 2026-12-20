@@ -99,6 +99,8 @@ class MistralLarge5DecoderLayer(nn.Module):
             and streams.dtype == mx.bfloat16
             and mx.default_device() == mx.gpu
             and is_nax_available()
+            # A compiled layer cannot read routes back to the host to fill slots.
+            and not (self.spec.is_moe and self.mlp.switch_mlp.offloaded)
             and not qwen35_verify_qmm.is_row_exact_armed()
         ):
             output = self._verify_gdp(streams, cache, gdn_sink)

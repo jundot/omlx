@@ -738,14 +738,16 @@ class EnginePool:
                         ),
                     )
             elif qwen4_estimate is None:
-                base = estimate_offload_admission_bytes(
+                resident = estimate_offload_admission_bytes(
                     entry.model_path,
                     base,
                     fraction,
-                    mtp_resident=bool(
-                        getattr(runtime_settings, "mtp_enabled", False)
-                    ),
+                    mtp_resident=bool(getattr(runtime_settings, "mtp_enabled", False)),
                 )
+                if entry.config_model_type == "mistral_large5":
+                    # Discovery's runtime allowance applies only to resident weights.
+                    resident = base - int((base - resident) * 1.05)
+                base = resident
         drafter_id = dflash_draft_for(runtime_settings, entry.model_path)
         if drafter_id and dflash_batched_supported(
             entry.config_model_type, entry.engine_type

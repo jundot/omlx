@@ -66,6 +66,8 @@ class ClampedReLU2FeedForward(nn.Module):
 class SwitchClampedReLU2MLP(nn.Module):
     """Non-gated switched expert MLP with clamped squared-ReLU activation."""
 
+    offloaded = False
+
     def __init__(
         self,
         input_dims: int,
