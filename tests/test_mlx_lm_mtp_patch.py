@@ -2943,6 +2943,8 @@ class TestRotatingCacheMtpUndo:
         token()
         verify([8, 2, 6])
         token()
+        verify([8, 8, 8])
+        token()
 
     def test_unarmed_update_keeps_stock_semantics(self):
         import mlx.core as mx
