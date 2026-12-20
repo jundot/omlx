@@ -614,14 +614,99 @@ def decode_scope(model, uids):
             _DECODE_SCOPE.reset(token)
 
 
+def _prepare_dspark_prefix_context(
+    host: Any,
+    state: _OwnedPriming,
+    *,
+    request_id: str,
+    prompt_tokens: list[int],
+    cached_tokens: int,
+    prefix_cache: Any,
+    extra_keys: tuple[Any, ...] | None = None,
+    extra_key_token_start: int | None = None,
+    extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
+) -> bool:
+    """Prepare or restore a DSpark prefix snapshot without touching the live host slot."""
+    from .deepseek_v4_dspark import (
+        DSparkContextCache,
+        _DSparkPrefixSnapshot,
+        _DSparkPrimeContext,
+        _valid_dspark_rings,
+    )
+
+    tokens = tuple(int(token) for token in prompt_tokens)
+    cached_tokens = max(0, int(cached_tokens))
+    existing_rec = state.requests.get(request_id)
+    if existing_rec is not None:
+        existing_ctx, existing_plan = existing_rec
+        if (
+            isinstance(existing_plan, _PrimePlan)
+            and existing_plan.request_id == request_id
+            and existing_plan.prompt_tokens == tokens
+        ):
+            return (
+                isinstance(existing_ctx, _DSparkPrimeContext)
+                and existing_ctx.expected_target_offset >= cached_tokens
+            )
+
+    plan = _PrimePlan(
+        request_id=request_id,
+        prompt_tokens=tokens,
+        block_size=max(0, int(getattr(prefix_cache, "block_size", 0) or 0)),
+        prefix_cache=prefix_cache,
+        extra_keys=extra_keys,
+        extra_key_token_start=extra_key_token_start,
+        extra_key_ranges=(
+            list(extra_key_ranges) if extra_key_ranges is not None else None
+        ),
+    )
+    state.requests[request_id] = (None, plan)
+    restore = getattr(prefix_cache, "restore_mtp_prefix_snapshot", None)
+    make_cache = getattr(host, "make_mtp_cache", None)
+    if cached_tokens <= 0 or not callable(restore) or not callable(make_cache):
+        return False
+    try:
+        snapshot = restore(
+            list(tokens),
+            cached_tokens,
+            extra_keys=extra_keys,
+            extra_key_token_start=extra_key_token_start,
+            extra_key_ranges=extra_key_ranges,
+        )
+        if (
+            not isinstance(snapshot, _DSparkPrefixSnapshot)
+            or snapshot.boundary_tokens != cached_tokens
+            or not _valid_dspark_rings(snapshot.caches, cached_tokens)
+        ):
+            return False
+        restored = make_cache()
+    except Exception as exc:
+        logger.debug("DSpark prefix sidecar restore failed closed: %s", exc)
+        return False
+    if len(restored) != len(snapshot.caches) or any(
+        not isinstance(dst, DSparkContextCache) or dst.max_size != src.max_size
+        for dst, src in zip(restored, snapshot.caches)
+    ):
+        return False
+
+    for dst, src in zip(restored, snapshot.caches):
+        dst.offset, dst.keys = int(src.offset), src.keys
+    mx.async_eval([dst.keys for dst in restored if dst.keys is not None])
+    state.requests[request_id] = (
+        _DSparkPrimeContext(caches=restored, expected_target_offset=cached_tokens),
+        plan,
+    )
+    return True
+
+
 def prepare_prefix_context(model, *, request_id, **kwargs):
     host, state = _owned(model, create=True)
     if state is None:
         return _prepare_prefix_context(model, request_id=request_id, **kwargs)
     if _dspark(host):
-        # Register only; another request's context may still occupy the slot.
-        state.requests.setdefault(request_id, (None, None))
-        return False
+        return _prepare_dspark_prefix_context(
+            host, state, request_id=request_id, **kwargs
+        )
     activate_request(model, request_id)
     result = _prepare_prefix_context(model, request_id=request_id, **kwargs)
     record = _slot(host)
@@ -753,6 +838,35 @@ def _prepare_prefix_context(
 
 def capture_tail_boundary(model: Any, request_id: str, boundary_tokens: int) -> None:
     """Retain MTP history at the scheduler's current backbone tail boundary."""
+    host, state = _owned(model)
+    if host is not None and _dspark(host):
+        from .deepseek_v4_dspark import (
+            _DSparkPrimeContext,
+            clone_dspark_caches,
+            publish_dspark_snapshot,
+        )
+
+        record = state.requests.get(request_id) if state is not None else None
+        if record is None:
+            slot_ctx, slot_plan = _slot(host)
+            if isinstance(slot_plan, _PrimePlan) and slot_plan.request_id == request_id:
+                record = (slot_ctx, slot_plan)
+        if not record:
+            return
+        d_ctx, d_plan = record
+        if (
+            isinstance(d_ctx, _DSparkPrimeContext)
+            and isinstance(d_plan, _PrimePlan)
+            and d_ctx.expected_target_offset == boundary_tokens
+        ):
+            snap = clone_dspark_caches(d_ctx.caches)
+            d_ctx.boundary_snapshots[boundary_tokens] = snap
+            if (
+                boundary_tokens not in d_ctx.published_boundaries
+                and publish_dspark_snapshot(d_plan, boundary_tokens, snap)
+            ):
+                d_ctx.published_boundaries.add(boundary_tokens)
+        return
     ctx = _find_ctx(model)
     if (
         not isinstance(ctx, _PrimeCtx)

@@ -264,7 +264,10 @@ def test_second_request_prefix_preparation_preserves_dspark_owner(
     )
     assert getattr(model, "_omlx_mtp_prime_ctx", None) is before
     assert getattr(model, "_omlx_mtp_prime_plan", None) is None
-    sidecar.restore_mtp_prefix_snapshot.assert_not_called()
+    if cached_tokens:
+        sidecar.restore_mtp_prefix_snapshot.assert_called_once()
+    else:
+        sidecar.restore_mtp_prefix_snapshot.assert_not_called()
     if has_active_prompt:
         model(mx.array([[6]]), cache=first_cache, return_hidden=True)
         primed = prompt_priming.take_primed(adapter, first_cache, mx.array([6]))

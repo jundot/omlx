@@ -988,3 +988,231 @@ def test_lightning_hosts_get_decode_consistent_attention(dsv4, monkeypatch):
     no_head = dsv4.ModelArgs.from_dict({**config.__dict__, "num_nextn_predict_layers": 0})
     monkeypatch.setattr(dsv4, "_LIGHTNING_DECODE_CONSISTENT", True)
     assert dsv4._lightning_decode_consistent(no_head) is False
+
+
+def _greedy_sampler(logprobs):
+    return mx.argmax(logprobs, axis=-1).astype(mx.uint32)
+
+
+_greedy_sampler.temp = 0.0
+
+
+def _make_dspark_model(dsv4, depth: int = 3):
+    from omlx.patches.mlx_lm_mtp import set_mtp_active, set_mtp_depth
+
+    set_mtp_active(True)
+    set_mtp_depth(depth)
+    try:
+        return dsv4.Model(_tiny_config(dsv4))
+    finally:
+        set_mtp_active(False)
+
+
+def _make_prefix_cache(block_size: int = 4):
+    import threading
+    from collections import OrderedDict
+
+    from omlx.cache.prefix_cache import BlockAwarePrefixCache
+
+    blocks: dict[bytes, object] = {}
+    cache = BlockAwarePrefixCache.__new__(BlockAwarePrefixCache)
+    cache.block_size = block_size
+    cache.paged_cache = SimpleNamespace(
+        model_name="tiny-dspark-test",
+        cached_block_hash_to_block=SimpleNamespace(get_block=blocks.get),
+        is_shared_tail=lambda _tip: False,
+    )
+    cache._prefix_index = {}
+    cache._mtp_prefix_snapshots = OrderedDict()
+    cache._mtp_prefix_snapshot_lock = threading.RLock()
+    return cache, blocks
+
+
+def test_dspark_prefix_snapshot_roundtrip_and_lru_bound(dsv4):
+    from omlx.patches.mlx_lm_mtp import prompt_priming
+    from omlx.patches.mlx_lm_mtp.deepseek_v4_dspark import _DSparkPrefixSnapshot
+
+    model = _make_dspark_model(dsv4)
+    prefix_cache, live_blocks = _make_prefix_cache(block_size=4)
+    prompt, boundary = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 8
+    main_tok = mx.array([11], dtype=mx.uint32)
+
+    ref_cache = model.make_cache()
+    model(mx.array([prompt], dtype=mx.uint32), cache=ref_cache)
+    ref = prompt_priming.take_primed(
+        model, ref_cache, main_tok, cache_offset=len(prompt) + 1
+    )
+    assert ref is not None and ref[1] == len(prompt)
+
+    def prep(target, rid, cached):
+        return prompt_priming.prepare_prefix_context(
+            target,
+            request_id=rid,
+            prompt_tokens=prompt,
+            cached_tokens=cached,
+            prefix_cache=prefix_cache,
+        )
+
+    assert not prep(model, "req-1", 0)
+    prompt_priming.activate_request(model, "req-1")
+    cache1 = model.make_cache()
+    model(mx.array([prompt], dtype=mx.uint32), cache=cache1)
+    prompt_priming.bind_uid(model, "req-1", 101)
+    assert prompt_priming.take_primed(
+        model, cache1, main_tok, uid=101, cache_offset=len(prompt) + 1
+    )
+    live_blocks[prefix_cache._mtp_prefix_chain_tip(prompt, boundary)] = object()
+
+    assert prep(model, "req-2", boundary)
+    prompt_priming.activate_request(model, "req-2")
+    cache2 = model.make_cache()
+    model(mx.array([prompt[:boundary]], dtype=mx.uint32), cache=cache2, return_hidden=True)
+    model(mx.array([prompt[boundary:]], dtype=mx.uint32), cache=cache2)
+    prompt_priming.bind_uid(model, "req-2", 102)
+    primed2 = prompt_priming.take_primed(
+        model, cache2, main_tok, uid=102, cache_offset=len(prompt) + 1
+    )
+    assert primed2 is not None and primed2[1] == len(prompt)
+    for want, got in zip(ref[0], primed2[0]):
+        mx.eval(want.keys, got.keys)
+        assert got.offset == want.offset == len(prompt)
+        assert mx.array_equal(got.keys, want.keys).item()
+
+    bad_host = SimpleNamespace(
+        _omlx_dspark_decode_enabled=True,
+        make_mtp_cache=lambda: [dsv4.DSparkContextCache(model.args.sliding_window)],
+    )
+    assert not prep(bad_host, "req-mismatch", boundary)
+
+    lru_cache, lru_blocks = _make_prefix_cache(block_size=4)
+    stored = []
+    for i in range(65):
+        toks = [100 + i, 1, 2, 3, 4]
+        snap = _DSparkPrefixSnapshot(boundary_tokens=4, caches=[])
+        assert lru_cache.store_mtp_prefix_snapshot(toks, 4, snap)
+        lru_blocks[lru_cache._mtp_prefix_chain_tip(toks, 4)] = object()
+        stored.append((toks, snap))
+    assert len(lru_cache._mtp_prefix_snapshots) == 64
+    assert lru_cache.restore_mtp_prefix_snapshot(stored[0][0], 4) is None
+    assert lru_cache.restore_mtp_prefix_snapshot(stored[1][0], 4) is stored[1][1]
+    assert lru_cache.restore_mtp_prefix_snapshot(stored[-1][0], 4) is stored[-1][1]
+
+
+def test_dspark_fast_init_skips_redundant_backbone_forward(dsv4, monkeypatch):
+    from mlx_lm.generate import BatchGenerator
+
+    from omlx.patches.mlx_lm_mtp import batch_generator as bg
+
+    model = _make_dspark_model(dsv4)
+    prompt, max_tokens = [1, 2, 3, 4, 5, 6], 8
+    expected, ref_cache, ids = [], model.make_cache(), mx.array([prompt], dtype=mx.uint32)
+    for _ in range(max_tokens):
+        tok = int(mx.argmax(model(ids, cache=ref_cache)[0, -1]).item())
+        expected.append(tok)
+        ids = mx.array([[tok]], dtype=mx.uint32)
+
+    widths, dspark_calls = [], []
+    orig_bb, orig_ds = bg._call_backbone_captured, type(model).dspark_forward
+
+    def tracked_bb(m, inputs, *args, **kwargs):
+        widths.append(int(inputs.shape[1]))
+        return orig_bb(m, inputs, *args, **kwargs)
+
+    def tracked_ds(self, main_hidden, anchor_ids, cache=None, **kwargs):
+        dspark_calls.append((main_hidden is None, int(cache[0].offset) if cache else -1))
+        return orig_ds(self, main_hidden, anchor_ids, cache, **kwargs)
+
+    monkeypatch.setattr(bg, "_call_backbone_captured", tracked_bb)
+    monkeypatch.setattr(type(model), "dspark_forward", tracked_ds)
+
+    gen = BatchGenerator(
+        model, max_tokens=max_tokens, prefill_step_size=4, sampler=_greedy_sampler
+    )
+    result = []
+    try:
+        gen.insert([prompt])
+        for _ in range(32):
+            _, responses = gen.next()
+            result.extend(r.token for r in responses)
+            if len(result) >= max_tokens:
+                break
+    finally:
+        gen.close()
+
+    assert result == expected
+    assert dspark_calls and dspark_calls[0] == (True, len(prompt))
+    assert widths and widths[0] > 1
+
+
+def test_dspark_terminal_cycle_skips_draft_and_caps_trailing_depth(dsv4, monkeypatch):
+    from omlx.patches.mlx_lm_mtp import batch_generator as bg
+
+    model = _make_dspark_model(dsv4)
+    vocab = model.args.vocab_size
+
+    def run_cycle(*, max_tokens: int, num_tokens: int, targets, stop_id=None):
+        prep_calls, depths = 0, []
+
+        def fake_prepare(*_a, **_kw):
+            nonlocal prep_calls
+            prep_calls += 1
+            return lambda: mx.zeros((1, 3, vocab))
+
+        def fake_dspark(self, main_hidden, _anchor, cache=None, *, draft_length=None):
+            depths.append(int(draft_length))
+            self.dspark_append_context(main_hidden, cache)
+            return mx.zeros((1, draft_length, vocab)), mx.zeros((1, draft_length, 8))
+
+        def fake_bb(_m, inputs, _cache, **_kw):
+            w = int(inputs.shape[1])
+            rows = [[-100.0] * vocab for _ in range(w)]
+            for r, tok in zip(rows, targets[:w]):
+                r[tok] = 0.0
+            return mx.array([rows], dtype=mx.float32), mx.zeros((1, w, 24)), None, None
+
+        monkeypatch.setattr(model, "dspark_prepare_block", fake_prepare, raising=False)
+        monkeypatch.setattr(model, "dspark_forward", fake_dspark.__get__(model))
+        monkeypatch.setattr(bg, "_call_backbone_captured", fake_bb)
+        monkeypatch.setattr(bg, "_chain_rollback", lambda *_a, **_kw: True)
+
+        matcher = SimpleNamespace(
+            advance=lambda tok: stop_id is not None and int(tok) == stop_id
+        )
+        state = bg._MtpState(
+            uid=1,
+            chain=True,
+            depth=3,
+            mtp_cache=model.make_mtp_cache(),
+            next_main=mx.array([1], dtype=mx.uint32),
+            drafts=mx.array([2, 3, 4], dtype=mx.uint32),
+            draft_lps=[mx.zeros((vocab,)) for _ in range(3)],
+        )
+        gen_batch = SimpleNamespace(
+            model=model,
+            uids=[1],
+            prompt_cache=model.make_cache(),
+            tokens=[[1]],
+            max_tokens=[max_tokens],
+            _num_tokens=[num_tokens],
+            samplers=[None],
+            fallback_sampler=_greedy_sampler,
+            logits_processors=[[]],
+            _matchers=[matcher],
+        )
+        bg._run_verify_cycle_chain(gen_batch, state)
+        return state, prep_calls, depths
+
+    # Terminal max_tokens cycle skips both _queue_dspark_block and draft_next.
+    state, prep, depths = run_cycle(max_tokens=4, num_tokens=1, targets=[2, 3, 4, 5])
+    assert prep == 0 and depths == [] and int(state.drafts.shape[0]) == 0
+    # Stop token matched skips draft_next even with large max_tokens.
+    state, _prep, depths = run_cycle(
+        max_tokens=20, num_tokens=1, targets=[2, 9, 4, 5], stop_id=9
+    )
+    assert depths == [] and int(state.drafts.shape[0]) == 0
+    # Trailing cycle (rem_after=2 <= base_d=3) caps next draft depth to rem_after-1=1.
+    state, prep, depths = run_cycle(max_tokens=4, num_tokens=1, targets=[9, 3, 4, 5])
+    assert prep == 0 and depths == [1] and int(state.drafts.shape[0]) == 1
+    # Final 1-token tail (rem_after=1) caps draft depth to 0 (no draft forward).
+    state, prep, depths = run_cycle(max_tokens=3, num_tokens=1, targets=[9, 3, 4, 5])
+    assert prep == 0 and depths == [] and int(state.drafts.shape[0]) == 0

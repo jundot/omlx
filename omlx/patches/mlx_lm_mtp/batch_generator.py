@@ -33,6 +33,7 @@ from omlx.utils.sampling import fused_topk_logprobs, top_k_indices_wide
 from .. import live_rows
 from . import cache_rollback as _rollback_mod
 from . import context_copy as _context_copy
+from . import deepseek_v4_dspark as _dspark_mod
 from . import prompt_priming as _prompt_priming
 from .batch_policy import BatchPolicy, ParkMemory, StepPolicy
 
@@ -3456,10 +3457,11 @@ def _dspark_next_drafts(
         raise _MtpStepFallback("embedded DSpark host is unavailable")
 
     depth = _dspark_draft_depth(host, state, depth)
-    n = int(committed.shape[0])
+    n = 0 if hidden_rows is None else int(committed.shape[0])
     if depth <= 0:
-        host.dspark_append_context(hidden_rows, state.mtp_cache)
-        state.hist_offset += n
+        if hidden_rows is not None:
+            host.dspark_append_context(hidden_rows, state.mtp_cache)
+            state.hist_offset += n
         state.drafts = mx.zeros((0,), dtype=mx.uint32)
         state.draft_lps = []
         state.draft_accept_lps = []
@@ -3834,9 +3836,56 @@ def _attach_depth_control(gen_batch: Any, state: _MtpState, drafter, depth: int)
         seed=getattr(gen_batch.model, "_omlx_mtp_depth_seed", None),
     )
     with contextlib.suppress(Exception):
+        # The next sequence starts from this one's latest estimates.
         gen_batch.model._omlx_mtp_depth_seed = state.controller
 
 
+def _try_fast_init_dspark(
+    gen_batch: Any, main_tok: Any, main_lp: Any, procs: Any
+) -> bool:
+    """Draft directly from primed DSpark context and skip the 1-token backbone step."""
+    max_tokens = getattr(gen_batch, "max_tokens", None)
+    if max_tokens and max_tokens[0] <= 1:
+        return False
+    chain, depth, head_clone = _resolve_mtp_chain_depth(gen_batch.model)
+    cur_offset = _prompt_priming._activation_offset(gen_batch.prompt_cache)
+    if not chain or cur_offset is None or cur_offset <= 0:
+        return False
+    primed = _prompt_priming.take_primed(
+        gen_batch.model,
+        gen_batch.prompt_cache,
+        main_tok,
+        uid=gen_batch.uids[0],
+        cache_offset=cur_offset + 1,
+    )
+    if not (
+        primed
+        and primed[0]
+        and all(
+            isinstance(c, _dspark_mod.DSparkContextCache)
+            and c.keys is not None
+            and int(c.keys.shape[2]) > 0
+            for c in primed[0]
+        )
+    ):
+        return False
+    mx.eval(main_tok)
+    state = _MtpState(
+        uid=gen_batch.uids[0],
+        chain=True,
+        depth=depth,
+        head_clone=head_clone,
+        mtp_cache=primed[0],
+        hist_offset=primed[1],
+        head_history_primed=True,
+        next_main=main_tok,
+    )
+    _attach_depth_control(gen_batch, state, None, depth)
+    state.queue.append((int(main_tok.tolist()[0]), main_lp, "init"))
+    prev_buf = gen_batch._token_context[0].tokens if procs is not None else None
+    _chain_next_drafts(gen_batch, state, None, state.next_main, prev_buf)
+    gen_batch._omlx_mtp_state = state
+    return True
 def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -> None:
     """Bridge from standard ``__init__``'s ``_step()`` into PR 990's cycle 1.
 
@@ -3873,6 +3922,16 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
     main_tok = _ensure_uint32(gen_batch._next_tokens)  # (1,)
     main_lp = gen_batch._next_logprobs[0]  # (vocab,)
 
+    drafter = _drafter_for(gen_batch.model)
+    if (
+        verify_result is None
+        and sync is None
+        and drafter is None
+        and _dspark_host(gen_batch.model) is not None
+        and _try_fast_init_dspark(gen_batch, main_tok, main_lp, procs)
+    ):
+        return
+
     if procs is not None:
         prev_buf = gen_batch._token_context[0].update_and_fetch(main_tok)
     else:
@@ -3881,7 +3940,6 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
     # 1-token backbone forward at main_tok with hidden state. No draft yet,
     # so no rollback is possible — discard gdn_states.
     # Inherits the per-engine stream from the enclosing BatchGenerator context.
-    drafter = _drafter_for(gen_batch.model)
     if verify_result is None:
         verify_result = _call_backbone_captured(
             gen_batch.model,
@@ -5460,19 +5518,20 @@ def _run_verify_cycle_chain(
     )
     predrafted = False
     prepared_block = None
-    dspark = None
+    dspark = _dspark_host(gen_batch.model) if drafter is None and sync is None else None
     prepare_block = None
     if (
         k > 0
-        and drafter is None
-        and sync is None
+        and dspark is not None
         and not defer_commit
         and draft_jobs is None
         and commit_cache is None
         and gdn_states is None
     ):
-        dspark = _dspark_host(gen_batch.model)
         prepare_block = getattr(dspark, "dspark_prepare_block", None)
+
+    rem_before = gen_batch.max_tokens[0] - gen_batch._num_tokens[0]
+    skip_terminal_queue = dspark is not None and rem_before <= k + 1
 
     if k == 0:
         # Depth-0 cycle (controller escape hatch): the forward above was a
@@ -5511,7 +5570,7 @@ def _run_verify_cycle_chain(
                     m_arr,
                     mx.take(targets, m_arr),
                 )
-            elif prepare_block is not None:
+            elif prepare_block is not None and not skip_terminal_queue:
                 prepared_block = _queue_dspark_block(
                     dspark,
                     prepare_block,
@@ -5574,7 +5633,7 @@ def _run_verify_cycle_chain(
                 predrafted = _predraft(
                     gen_batch, state, drafter, captured, result, m_arr, anchor
                 )
-            elif prepare_block is not None:
+            elif prepare_block is not None and not skip_terminal_queue:
                 prepared_block = _queue_dspark_block(
                     dspark,
                     prepare_block,
@@ -5644,11 +5703,13 @@ def _run_verify_cycle_chain(
 
     remaining = gen_batch.max_tokens[0] - gen_batch._num_tokens[0]
     limit = max(0, remaining - 1)
+    stop_matched = False
     from copy import copy
 
     matcher = copy(gen_batch._matchers[0])
     for j, token in enumerate(draft_ids[:m] + [emit_last_id]):
         if matcher.advance(token):
+            stop_matched = True
             limit = min(limit, j)
             break
     if limit < m:
@@ -5716,6 +5777,18 @@ def _run_verify_cycle_chain(
             state.next_main = mx.array([int(emit_last_id)], dtype=mx.uint32)
             state.drafts = None
             return
+        rem_after = remaining - (m + 1)
+        if (
+            dspark is not None
+            and not materialize_boundary_emit
+            and draft_jobs is None
+            and (rem_after <= 0 or stop_matched)
+        ):
+            state.next_main = mx.array([int(emit_last_id)], dtype=mx.uint32)
+            state.drafts = mx.zeros((0,), dtype=mx.uint32)
+            state.draft_lps = []
+            state.draft_accept_lps = []
+            return
         # --- MTP-head history + next draft chain (async-dispatched) ---
         t0 = time.perf_counter()
         if draft_jobs is None and not state.head_clone:
@@ -5754,13 +5827,23 @@ def _run_verify_cycle_chain(
                 draft_jobs.append(job)
         elif draft_jobs is None:
             copied = _context_copy_drafts(gen_batch, state, committed_ids)
+            draft_depth_override = 0 if copied else None
+            if (
+                draft_depth_override is None
+                and dspark is not None
+                and prepared_block is None
+                and rem_after > 0
+            ):
+                base_d = _dspark_draft_depth(dspark, state)
+                if rem_after <= base_d:
+                    draft_depth_override = rem_after - 1
             _chain_next_drafts(
                 gen_batch,
                 state,
                 hidden_rows,
                 committed,
                 prev_buf,
-                depth=0 if copied else None,
+                depth=draft_depth_override,
                 prepared_block=prepared_block if m == m_gpu and not copied else None,
             )
         else:
