@@ -1017,3 +1017,95 @@ class TestRealChatTemplate:
         )
         assert "Reasoning strength: low." in rendered
         assert rendered.endswith("<|start|>assistant")
+
+
+@pytest.mark.parametrize(
+    "tq, tkv, offset",
+    [
+        (2048, 2048, 0),
+        (2048, 4095, 2047),
+        (512, 2559, 2047),
+        (1, 2048, 2047),
+    ],
+)
+def test_sliding_window_native_sdpa_matches_dense_bool_mask_bit_exact(
+    tq, tkv, offset
+):
+    import mlx.core as mx
+    import numpy as np
+
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+        apply_mlx_vlm_muse_glimmer_compat_patch,
+    )
+
+    apply_mlx_vlm_muse_glimmer_compat_patch()
+    from mlx_vlm.models.base import create_attention_mask
+    from mlx_vlm.models.cache import RotatingKVCache
+    from mlx_vlm.models.muse_glimmer import language as muse_lang
+
+    win = 2048
+    scale = 128**-0.5
+    rng = mx.random.key(42 + tq)
+    q = mx.random.normal((1, 4, tq, 128), dtype=mx.bfloat16, key=rng)
+    k = mx.random.normal((1, 2, tkv, 128), dtype=mx.bfloat16, key=rng)
+    v = mx.random.normal((1, 2, tkv, 128), dtype=mx.bfloat16, key=rng)
+    cache = RotatingKVCache(max_size=win)
+    cache.offset = offset
+    mask = create_attention_mask(
+        mx.zeros((1, tq, 128), dtype=mx.bfloat16), cache, window_size=win
+    )
+    ref = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+    got = muse_lang._attention_sdpa(
+        q, k, v, cache=cache, scale=scale, mask=None, sliding_window=win
+    )
+    mx.eval(ref, got)
+    np.testing.assert_array_equal(
+        np.array(got.astype(mx.float32)).view(np.uint32),
+        np.array(ref.astype(mx.float32)).view(np.uint32),
+    )
+
+
+def test_text_model_skips_dense_sliding_mask_creation(monkeypatch):
+    import mlx.core as mx
+
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+        apply_mlx_vlm_muse_glimmer_compat_patch,
+    )
+
+    apply_mlx_vlm_muse_glimmer_compat_patch()
+    from mlx_vlm.models.muse_glimmer import language as muse_lang
+    from mlx_vlm.models.muse_glimmer.config import TextConfig
+
+    cfg = TextConfig(
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        vocab_size=128,
+        sliding_window=16,
+        layer_types=["sliding_attention", "full_attention"],
+        layer_rope_theta=[500000.0, 0.0],
+        rope_parameters={"rope_theta": 500000.0, "rope_type": "default"},
+        qk_scale_factor=1.0,
+        rms_norm_eps=1e-5,
+        post_norm_eps=1e-8,
+        max_position_embeddings=256,
+        output_multiplier=1.0,
+        final_logit_softcapping=20.0,
+    )
+    lm = muse_lang.LanguageModel(cfg)
+    cache = lm.make_cache()
+    calls = []
+    orig_cam = muse_lang.create_attention_mask
+
+    def tracking_cam(h, c=None, window_size=None, return_array=False):
+        calls.append(window_size)
+        return orig_cam(h, c, window_size=window_size, return_array=return_array)
+
+    monkeypatch.setattr(muse_lang, "create_attention_mask", tracking_cam)
+    toks = mx.array([[1, 2, 3, 4] * 8], dtype=mx.int32)
+    out = lm(toks, cache=cache)
+    mx.eval(out.logits)
+    assert calls == [None]
