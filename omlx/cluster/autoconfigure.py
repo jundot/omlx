@@ -28,7 +28,7 @@ from typing import Any
 
 from .link_bandwidth import bandwidth_between, bandwidth_graph, slowest_link_in
 from .planner import ModelLayout, NodeBudget, PlanningError, ShardPlan, plan_hybrid
-from .transport import shared_link_addresses
+from .transport import LinkVerifier, rdma_rails, shared_link_addresses
 
 # Tensor parallelism is the chatty axis: an all-reduce per layer per token. It is
 # only worth spanning nodes that share a fast link.
@@ -378,8 +378,9 @@ def choose_backend(transports: Sequence[Any]) -> tuple[str, str]:
 class RDMAMatrix:
     """The per-peer RDMA paths a jaccl deployment needs, or why there are none."""
 
-    rows: tuple[tuple[str | None, ...], ...] = ()
+    rows: tuple[tuple[str | tuple[str, ...] | None, ...], ...] = ()
     reason: str = ""
+    warnings: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -399,7 +400,13 @@ THUNDERBOLT_BRIDGE_FIX = (
 )
 
 
-def build_rdma_matrix(interfaces: Sequence[Any]) -> RDMAMatrix:
+def _rdma_path(devices: list[str]) -> str | tuple[str, ...]:
+    return devices[0] if len(devices) == 1 else tuple(devices)
+
+
+def build_rdma_matrix(
+    interfaces: Sequence[Any], verify: LinkVerifier | None = None
+) -> RDMAMatrix:
     """Assemble the RDMA connectivity matrix ``ClusterDeployment`` demands.
 
     ``choose_backend`` answers "jaccl" the moment an RDMA device is detected,
@@ -417,8 +424,12 @@ def build_rdma_matrix(interfaces: Sequence[Any]) -> RDMAMatrix:
     hosts is also the only form that survives macOS renumbering a port.
 
     Entry ``[i][j]`` is the RDMA device rank ``i`` uses to reach rank ``j``,
-    with a null diagonal, matching MLX's own hostfile. Each pair's link is
-    chosen once, so ``[i][j]`` and ``[j][i]`` are the two ends of one cable.
+    with a null diagonal, matching MLX's own hostfile. A pair joined by several
+    cables gets one device per cable, as a tuple in the same cable order on both
+    ends so that position ``k`` of ``[i][j]`` is wired to position ``k`` of
+    ``[j][i]``; a pair with one cable keeps the plain device name. The preferred
+    cable is always first. Every further cable must pass ``verify`` and is left
+    out, with a warning, when it does not.
     """
 
     if len(interfaces) < 2:
@@ -435,7 +446,10 @@ def build_rdma_matrix(interfaces: Sequence[Any]) -> RDMAMatrix:
             )
         )
 
-    rows: list[list[str | None]] = [[None] * len(interfaces) for _ in interfaces]
+    rows: list[list[str | tuple[str, ...] | None]] = [
+        [None] * len(interfaces) for _ in interfaces
+    ]
+    warnings: list[str] = []
     for index, source in enumerate(interfaces):
         for peer_index in range(index + 1, len(interfaces)):
             peer = interfaces[peer_index]
@@ -458,11 +472,27 @@ def build_rdma_matrix(interfaces: Sequence[Any]) -> RDMAMatrix:
                         f"{fix}, so the RDMA path is the one they share."
                     )
                 )
-            rows[index][peer_index] = f"rdma_{endpoint.interface}"
-            rows[peer_index][index] = f"rdma_{link.peer.interface}"
+            first, *extra = rdma_rails(source, peer)
+            rails = [first]
+            for rail in extra:
+                reachable, detail = verify(rail) if verify else (True, "")
+                if reachable:
+                    rails.append(rail)
+                else:
+                    warnings.append(
+                        f"Not using {rail.source.interface} on {source.host} and "
+                        f"{rail.peer.interface} on {peer.host} for RDMA: {detail}"
+                    )
+            rows[index][peer_index] = _rdma_path(
+                [f"rdma_{rail.source.interface}" for rail in rails]
+            )
+            rows[peer_index][index] = _rdma_path(
+                [f"rdma_{rail.peer.interface}" for rail in rails]
+            )
     return RDMAMatrix(
         rows=tuple(tuple(row) for row in rows),
         reason=f"every pair of {len(interfaces)} hosts has an RDMA path",
+        warnings=tuple(warnings),
     )
 
 

@@ -90,6 +90,12 @@ on every one of those addresses. Two Macs, and Macs that share one subnet, are
 launched as before. The TCP ring still addresses each Mac by one IP, so it
 needs a subnet every Mac can reach.
 
+Two Macs joined by more than one Thunderbolt cable use all of them. Give each
+cable its own subnet and turn the Thunderbolt Bridge off. JACCL then sends
+large messages over every cable at once, and oMLX writes the devices to the
+hostfile in the same cable order on both Macs. A cable whose address does not
+answer is left out, and the proposal warns about it.
+
 Rank zero is the Mac whose dashboard activates the deployment. It owns the
 late pipeline layers and the private inference coordinator. For a 256 GiB Mac
 paired with a 128 GiB Mac, rank zero should normally be the larger machine.

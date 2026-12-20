@@ -812,6 +812,29 @@ def shared_link_addresses(
     return links[0]
 
 
+def rdma_rails(source: HostInterfaces, peer: HostInterfaces) -> tuple[SharedLink, ...]:
+    """Every RDMA cable between two hosts, the preferred one first.
+
+    A cable is a pair of interfaces, so each interface on either host appears
+    in at most one rail.
+    """
+
+    rails: list[SharedLink] = []
+    used_source: set[str] = set()
+    used_peer: set[str] = set()
+    for link in _candidate_links(source, peer):
+        if (
+            link.kind != "rdma"
+            or link.source.interface in used_source
+            or link.peer.interface in used_peer
+        ):
+            continue
+        used_source.add(link.source.interface)
+        used_peer.add(link.peer.interface)
+        rails.append(link)
+    return tuple(rails)
+
+
 def link_warnings(
     source: HostInterfaces, peer: HostInterfaces, link: SharedLink
 ) -> tuple[str, ...]:
