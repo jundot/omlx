@@ -1804,6 +1804,51 @@ def test_qwen38_flash_next_dflash_rollback_matches_plain_decode():
     assert mx.allclose(got.logits, expected.logits, rtol=1e-3, atol=1e-3).item()
 
 
+def test_qwen38_flash_next_dflash_target_keeps_native_rollback(monkeypatch):
+    # jundot/omlx#4785: binding the drafter must not install the generic
+    # drafter_target hooks (positional cache forward, trim-only rollback,
+    # gdn_states=None) over the model's own capture and transaction rollback,
+    # and the engine adapter must hand verify rollback to that native hook.
+    from omlx.engine.vlm import VLMBatchedEngine
+    from omlx.models.vlm import VLMModelAdapter
+    from omlx.patches.mlx_lm_mtp import drafter_target
+
+    config = _tiny_config()
+    model = qwen4_language.LanguageModel(config.text_config, config)
+    model_cls = type(model)
+    native = model_cls.rollback_speculative_cache
+    native_call = model_cls.__call__
+    applied = []
+    monkeypatch.setattr(drafter_target, "apply", lambda target: applied.append(target))
+    vlm_model = SimpleNamespace(language_model=model)
+
+    bound = VLMBatchedEngine.prepare_dflash_target(SimpleNamespace(_vlm_model=vlm_model))
+
+    assert bound is vlm_model
+    assert applied == []
+    assert model_cls.rollback_speculative_cache is native
+    assert model_cls.__call__ is native_call
+    assert not getattr(model_cls, "_omlx_drafter_target", False)
+
+    model._omlx_drafter = SimpleNamespace(
+        target_layer_ids=[0, 1], scope_uids=(7,), observe=lambda uids, hidden: None
+    )
+    cache = model.make_cache()
+    model(mx.array([[2, 3, 4]]), cache=cache, capture_layer_ids=[0, 1])
+    verified = model(
+        mx.array([[5, 6]]), cache=cache, capture_layer_ids=[0, 1], return_hidden=True
+    )
+    assert verified.gdn_states is not None
+    calls = []
+    inner = SimpleNamespace(rollback_speculative_cache=lambda *a: calls.append(a) or 1)
+    adapter = SimpleNamespace(_language_model=inner)
+    assert VLMModelAdapter.rollback_speculative_cache(
+        adapter, cache, verified.gdn_states, 1, 2
+    ) == 1
+    assert calls == [(cache, verified.gdn_states, 1, 2)]
+    model.rollback_speculative_cache(cache, verified.gdn_states, accepted=1, block_size=2)
+
+
 def test_qwen4_dflash_captures_next_attention_input_and_rolls_back(monkeypatch):
     config = _tiny_config()
     config.text_config.model_type = "qwen4_moe_text"
