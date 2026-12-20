@@ -313,7 +313,10 @@ class GlimmerVideoProcessor:
         groups = max(1, frames // step)
         patch = self.patch_size
         h, w = smart_resize(
-            info.height, info.width, patch * self.merge_size, self.max_video_frame_tokens
+            info.height,
+            info.width,
+            patch * self.merge_size,
+            self.max_video_frame_tokens,
         )
         if h * w > self.max_video_frame_tokens * (patch * self.merge_size) ** 2:
             raise InvalidRequestError("Unsupported video dimensions.", field="messages")
@@ -326,7 +329,8 @@ class GlimmerVideoProcessor:
         parts = prompt.split("<|video|>")
         if len(parts) != len(paths) + 1:
             raise InvalidRequestError(
-                "Video placeholder count does not match attached clips.", field="messages"
+                "Video placeholder count does not match attached clips.",
+                field="messages",
             )
         cv2 = require_opencv()
         rendered = [parts[0]]
@@ -349,7 +353,9 @@ class GlimmerVideoProcessor:
                         if group:
                             rendered.append("<|vid_frame_separator|>")
                         timestamp = index / (info.fps if info.fps > 0 else 24.0)
-                        rendered.append(self.timestamp_format.format(timestamp=timestamp))
+                        rendered.append(
+                            self.timestamp_format.format(timestamp=timestamp)
+                        )
                         rendered.append(tokens)
                     if not capture.set(cv2.CAP_PROP_POS_FRAMES, int(index)):
                         raise InvalidRequestError(
