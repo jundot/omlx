@@ -423,16 +423,40 @@ def _apply_qwen4_moe_reasoning_mode(
         template_kwargs["reasoning_effort"] = mapped
 
 
+_MISTRAL_LARGE5_EFFORT_ALIASES: dict[str, str] = {
+    "off": "low",
+    "none": "low",
+    "minimal": "low",
+    "moderate": "high",
+    "medium": "high",
+    "xhigh": "max",
+    "maximum": "max",
+    "ultra": "max",
+}
+
+
+def _apply_mistral_large5_reasoning_mode(
+    model_type: str | None,
+    template_kwargs: dict[str, Any],
+) -> None:
+    effort = template_kwargs.get("reasoning_effort")
+    if model_type != "mistral_large5" or not isinstance(effort, str):
+        return
+    mapped = _MISTRAL_LARGE5_EFFORT_ALIASES.get(effort.strip().lower())
+    if mapped is not None:
+        template_kwargs["reasoning_effort"] = mapped
+
+
 def _apply_template_thinking_mode(
     model_type: str | None,
     template_kwargs: dict[str, Any],
 ) -> None:
-    """Translate oMLX thinking switches into model-specific template kwargs."""
     _apply_minimax_m3_thinking_mode(model_type, template_kwargs)
     _apply_hy_v4_reasoning_mode(model_type, template_kwargs)
     _apply_inkling2_reasoning_mode(model_type, template_kwargs)
     _apply_ernie5_5_reasoning_mode(model_type, template_kwargs)
     _apply_qwen4_moe_reasoning_mode(model_type, template_kwargs)
+    _apply_mistral_large5_reasoning_mode(model_type, template_kwargs)
 
 
 def _attach_vlm_tokenizer_runtime(tokenizer: Any, model_path: Path, eos_token_id: Any):

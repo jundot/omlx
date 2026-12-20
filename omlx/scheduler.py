@@ -17539,6 +17539,7 @@ class Scheduler:
                     dtype_size = tq_dtype_size
 
             kv_bytes_per_token = None
+            qsa_kv_dtype_size = None
             if estimate_qwen4_exp_kv_bytes_per_token is not None:
                 qsa_kv_dtype_size = base_dtype_size
                 if (
@@ -17588,6 +17589,7 @@ class Scheduler:
                     config,
                     compute_dtype_size=base_dtype_size,
                     wsdpa_dtype_supported=_dtype_matches(model_dtype, mx.bfloat16),
+                    kv_dtype_size=qsa_kv_dtype_size,
                 )
                 if make_prefill_memory_profile is not None
                 else None

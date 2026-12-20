@@ -3,7 +3,9 @@
 
 oQ reads params.json, consolidated-*.safetensors and tekken.json as released.
 The routed experts are native MXFP4 and pass through at oQ4, the BF16 trunk
-follows the oQ plan, and the vision tower keeps its release precision.
+follows the oQ plan, and the vision tower keeps its release precision. oQ3.5
+follows the oQ3 plan and keeps the routed up projections, which feed the
+squared ReLU, in the release MXFP4. Levels below oQ3 are refused.
 Calibration runs the runtime decoder blocks one at a time on the release
 weights, each block on a single-shot prefill of every sample.
 """
@@ -30,6 +32,8 @@ _BLOCKS = _PREFIX + "model.layers."
 _SUBLAYER = re.compile(r"layers\.(\d+)\.(.+)")
 _MTP_LAYER = re.compile(r"mtp_layers\.(\d+)\.(.+)")
 _EXPERT = re.compile(r"experts\.(\d+)\.(w[12])\.weight")
+_ROUTED_UP = re.compile(re.escape(_BLOCKS) + r"\d+\.mlp\.switch_mlp\.w1")
+_RELEASE_EXPERTS = {"bits": 4, "group_size": 32, "mode": "mxfp4"}
 _FUSED_PART = re.compile(
     r"attention\.(wq|wk|wv|wo_gate|w_decay|w_beta|[qkv]_conv1d)\.weight"
 )
@@ -130,6 +134,24 @@ def check_level(config, oq_level):
             "Mistral Large 5 release. oQ4 keeps those experts as they are; "
             "choose oQ4 or a lower level."
         )
+    if config.get("model_type") == MODEL_TYPE and oq_level < 3:
+        raise ValueError(
+            f"oQ{oq_level:g} puts the Mistral Large 5 routed experts below 3 bits, "
+            "where quality drops sharply; choose oQ3 or a higher level."
+        )
+
+
+def plan_level(config, oq_level):
+    """The level whose plan a build follows, and whether it keeps the routed up."""
+    if config.get("model_type") == MODEL_TYPE and oq_level == 3.5:
+        return 3, True
+    return oq_level, False
+
+
+def routed_up_formats(paths):
+    return {
+        path: dict(_RELEASE_EXPERTS) for path in paths if _ROUTED_UP.fullmatch(path)
+    }
 
 
 def quant_override(path, config):

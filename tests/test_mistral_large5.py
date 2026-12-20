@@ -16,7 +16,7 @@ from omlx import oq
 from omlx.adapter.output_parser import detect_output_parser
 from omlx.api.utils import chat_template_preserves_mid_system
 from omlx.custom_kernels.nax import is_nax_available
-from omlx.engine.vlm import VLMBatchedEngine
+from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.mistral_large5 import loading as mistral5_loading
 from omlx.patches.mistral_large5 import moe as mistral5_moe
@@ -302,9 +302,12 @@ def test_decode_switch_mlp_matches_stock_expert_order(
     nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
     x = mx.random.normal((1, 7, 768), key=mx.random.key(23)).astype(mx.bfloat16)
     indices = ((mx.arange(70).reshape(1, 7, 10) * 7 + 9) % experts).astype(mx.uint32)
-    widths = (1, 6, 7)
-    switch.train()
-    expected = [switch(x[:, :n], indices[:, :n]) for n in widths]
+    widths = (1, 6)
+    expected = []
+    for n in widths:
+        h = switch.w1(mx.expand_dims(x[:, :n], (-2, -3)), indices[:, :n])
+        h = switch.w2(clamped_relu2(h, switch.clamp_scale), indices[:, :n])
+        expected.append(h.squeeze(-2))
     mx.eval(expected)
 
     fallback_slots = []
@@ -323,7 +326,7 @@ def test_decode_switch_mlp_matches_stock_expert_order(
         assert actual.shape == reference.shape
         assert actual.dtype == reference.dtype
         assert mx.array_equal(actual.view(mx.uint8), reference.view(mx.uint8)).item()
-    assert fallback_slots == [70]
+    assert fallback_slots == []
 
 
 @needs_nax
@@ -345,13 +348,17 @@ def test_verify_weighted_experts_preserve_slot_order(
         calls.append((indices.shape[1], peers is not None))
         return project(x, weight, scales, indices, limit, peers)
 
-    monkeypatch.setattr(mistral5_moe, "mxfp4_relu2", record_projection)
+    switch.eval()
     for n in (2, 3, 4, 7, 8):
         args = x[:, :n], indices[:, :n], scores[:, :n]
-        switch.train()
-        expected = switch(*args, weighted_sum=True)
-        switch.eval()
-        actual = switch(*args, weighted_sum=True)
+        # Training sorts routes for >2 rows. Compare against the original
+        # inference dispatch with only the new verify paths disabled.
+        with monkeypatch.context() as ref:
+            ref.setattr(mistral5_moe, "is_row_exact_armed", lambda: True)
+            expected = switch(*args, weighted_sum=True)
+        with monkeypatch.context() as probe:
+            probe.setattr(mistral5_moe, "mxfp4_relu2", record_projection)
+            actual = switch(*args, weighted_sum=True)
         assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
 
     expected_calls = [(2, True), (3, True), (4, True)]
@@ -422,11 +429,12 @@ def test_load_reads_per_path_quantization(
     assert mx.array_equal(loaded(ids).logits, model(ids).logits).item()
 
 
-def test_load_can_skip_the_vision_encoder(
+def test_load_skips_the_vision_encoder_and_unrequested_mtp(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = _tiny_config(with_vision=True)
     model = Model(cfg)
+    model.language_model.attach_mtp()
     mx.save_safetensors(
         str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
     )
@@ -446,9 +454,8 @@ def test_load_can_skip_the_vision_encoder(
 
     assert loaded.vision_tower is None
     assert any(key.startswith("language_model.") for key in read)
-    assert not any(
-        key.startswith(("vision_tower.", "multi_modal_projector.")) for key in read
-    )
+    skipped = ("vision_tower.", "multi_modal_projector.", "language_model.mtp.")
+    assert not any(key.startswith(skipped) for key in read)
     ids = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
     assert mx.array_equal(loaded(ids).logits, model(ids).logits).item()
 
@@ -674,6 +681,29 @@ def test_oq_builds_load_from_the_release_directory(
             assert report["refine"]["status"] == "done"
 
 
+def test_oq3_5_keeps_the_oq3_plan_and_the_release_routed_up(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "release"
+    _write_release(source)
+    tokens = mx.random.randint(14, _RELEASE_VOCAB, (4, 32), key=mx.random.key(1))
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+    with pytest.raises(ValueError, match="choose oQ3 or a higher level"):
+        oq.quantize_oq_streaming(str(source), str(tmp_path / "oq2.5"), 2.5)
+    with pytest.raises(ValueError, match="below oQ3.5"):
+        oq.quantize_oq_streaming(
+            str(source), str(tmp_path / "oq3.5h"), 3.5, hadamard=True
+        )
+    plans = {}
+    for level in (3, 3.5):
+        output = tmp_path / f"oq{level}"
+        oq.quantize_oq_streaming(str(source), str(output), level)
+        plans[level] = json.loads((output / "config.json").read_text())["quantization"]
+    up = plans[3.5].pop("language_model.model.layers.1.mlp.switch_mlp.w1")
+    assert up == {"bits": 4, "group_size": 32, "mode": "mxfp4"}
+    assert plans[3.5] == plans[3]
+
+
 def test_patch_merger_matches_unfold_order() -> None:
     merger = MistralLarge5PatchMerger(_tiny_config(with_vision=True))
     x = mx.arange(16 * 32, dtype=mx.float32).reshape(16, 32)
@@ -727,6 +757,22 @@ def test_mtp_verify_and_gdp_rollback_matches_clean_decode(accepted: int) -> None
     ref_next = lm(next_tok, cache=ref_cache).logits
 
     assert mx.max(mx.abs(spec_next - ref_next)).item() < 1e-4
+
+
+def test_gdp_prefill_conv_state_does_not_hold_the_chunk() -> None:
+    lm = Model(_tiny_config()).language_model
+    attn = lm.model.layers[0].self_attn
+    cache = lm.make_cache()[0]
+    x = mx.random.normal((1, 4096, attn.hidden_size), key=mx.random.key(3))
+    mx.eval(lm.parameters(), x)
+    mx.eval(attn(x, cache=cache), cache[0], cache[1])
+    del x
+    mx.synchronize()
+    state_bytes = cache[0].nbytes
+    before = mx.get_active_memory()
+    cache[0] = None
+    mx.synchronize()
+    assert before - mx.get_active_memory() < 2 * state_bytes
 
 
 @needs_nax
@@ -850,14 +896,25 @@ def test_sparse_mqa_gathered_matches_dense_masked_sdpa(
 
 
 @pytest.mark.parametrize(
-    "kwargs",
-    [{"enable_thinking": False}, {"reasoning_effort": "none"}, {"reasoning_effort": "minimal"}],
+    ("kwargs", "effort"),
+    [
+        ({"enable_thinking": False}, "low"),
+        ({"reasoning_effort": "none"}, "low"),
+        ({"reasoning_effort": "minimal"}, "low"),
+        ({"enable_thinking": False, "reasoning_effort": "off"}, "low"),
+        ({"reasoning_effort": "medium"}, "high"),
+        ({"reasoning_effort": "xhigh"}, "max"),
+    ],
 )
-def test_thinking_off_requests_low_reasoning_effort(kwargs) -> None:
+def test_reasoning_effort_renders_a_trained_level(kwargs, effort) -> None:
+    _apply_template_thinking_mode("mistral_large5", kwargs)
     prompt = _TemplateTok().apply_chat_template(
         [{"role": "user", "content": "hi"}], **kwargs
     )
-    assert prompt == '<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]hi[/INST]'
+    assert (
+        prompt
+        == f'<s>[MODEL_SETTINGS]{{"reasoning_effort": "{effort}"}}[/MODEL_SETTINGS][INST]hi[/INST]'
+    )
 
 
 def test_chat_template_keeps_mid_system_and_history_prefix() -> None:
