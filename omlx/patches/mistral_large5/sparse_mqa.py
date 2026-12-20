@@ -284,8 +284,9 @@ class MistralSparseMQAAttention(nn.Module):
             idx_c = topk_idx[:, start:end, :]
             val_c = valid[:, start:end, :]
             if b_idx is None:
-                k_sel = k_flat[0][idx_c]
-                v_sel = v_flat[0][idx_c]
+                # One slice: squeeze(1)[0] copies the whole cache before the gather.
+                k_sel = keys[0, 0][idx_c]
+                v_sel = values[0, 0][idx_c]
             else:
                 k_sel = k_flat[b_idx, idx_c]
                 v_sel = v_flat[b_idx, idx_c]
