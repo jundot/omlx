@@ -208,13 +208,13 @@ def test_fused_kernels_match_pure_mlx_path() -> None:
                 a.astype(mx.float32), b.astype(mx.float32), rtol=2e-2, atol=2e-2
             ).item(), fn.__name__
 
-    indexer = mistral5_sparse_mqa.MistralLarge5Indexer(
-        hidden_size=128, n_heads=4, head_dim=128, topk=512
-    )
     k_idx = mx.random.normal((1, 1, 600, 128)).astype(mx.bfloat16)
-    for rows in (64, 4):
-        q_idx = mx.random.normal((1, rows, 4, 128)).astype(mx.bfloat16)
-        w_idx = mx.random.normal((1, rows, 4))
+    for rows, heads in ((64, 4), (4, 4), (4, 8)):
+        indexer = mistral5_sparse_mqa.MistralLarge5Indexer(
+            hidden_size=128, n_heads=heads, head_dim=128, topk=512
+        )
+        q_idx = mx.random.normal((1, rows, heads, 128)).astype(mx.bfloat16)
+        w_idx = mx.random.normal((1, rows, heads))
         got = indexer._score_chunk(q_idx, k_idx, w_idx, 600 - rows, None)
         with mx.stream(mx.cpu):
             ref = indexer._score_chunk(q_idx, k_idx, w_idx, 600 - rows, None)
@@ -261,15 +261,16 @@ def test_logits_are_projected_in_float32() -> None:
 
 
 @needs_nax
+@pytest.mark.parametrize("hidden", [3072, 5632])
 def test_decode_logits_match_fp32_quantized_head(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, hidden: int
 ) -> None:
     lm = Model(_tiny_config()).language_model
-    head = nn.Linear(3072, 4096, bias=False)
+    head = nn.Linear(hidden, 4096, bias=False)
     head.set_dtype(mx.bfloat16)
     lm.lm_head = nn.QuantizedLinear.from_linear(head, group_size=64, bits=8)
     lm.eval()
-    h = mx.random.normal((1, 5, 3072), key=mx.random.key(17)).astype(mx.bfloat16)
+    h = mx.random.normal((1, 5, hidden), key=mx.random.key(17)).astype(mx.bfloat16)
     expected = [lm.lm_head(h[:, :n].astype(mx.float32)) for n in range(1, 6)]
     mx.eval(expected)
 
@@ -291,14 +292,15 @@ def test_decode_logits_match_fp32_quantized_head(
 
 
 @needs_nax
+@pytest.mark.parametrize("latent, width", [(768, 4096), (1536, 7168)])
 def test_decode_switch_mlp_matches_stock_expert_order(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, latent: int, width: int
 ) -> None:
     experts = 12
-    switch = SwitchClampedReLU2MLP(768, 4096, experts, clamp_scale=16.0)
+    switch = SwitchClampedReLU2MLP(latent, width, experts, clamp_scale=16.0)
     switch.set_dtype(mx.bfloat16)
     nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
-    x = mx.random.normal((1, 7, 768), key=mx.random.key(23)).astype(mx.bfloat16)
+    x = mx.random.normal((1, 7, latent), key=mx.random.key(23)).astype(mx.bfloat16)
     indices = ((mx.arange(70).reshape(1, 7, 10) * 7 + 9) % experts).astype(mx.uint32)
     widths = (1, 6)
     expected = []

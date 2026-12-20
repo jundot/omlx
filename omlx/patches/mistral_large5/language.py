@@ -326,14 +326,14 @@ class LanguageModel(nn.Module):
                 and h.ndim == 3
                 and h.shape[0] == 1
                 and 1 <= h.shape[1] <= 4
-                and h.shape[2] == 3072
+                and h.shape[2] % 512 == 0
                 and type(head) is nn.QuantizedLinear
                 and head.mode == "affine"
                 and head.bits == 8
                 and head.group_size == 64
                 and head.weight.shape[0] % 8 == 0
-                and head.weight.shape[1] == 768
-                and head.scales.shape == (head.weight.shape[0], 48)
+                and head.weight.shape[1] == h.shape[2] // 4
+                and head.scales.shape == (head.weight.shape[0], h.shape[2] // 64)
                 and head.biases.shape == head.scales.shape
                 and head.weight.dtype == mx.uint32
                 and head.scales.dtype == head.biases.dtype == mx.bfloat16
