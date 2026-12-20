@@ -6176,6 +6176,93 @@ def test_batched_head_survives_join_and_staggered_finish(monkeypatch, family):
         mlx_lm_mtp.set_mtp_active(active)
 
 
+def _aligned_cycles(monkeypatch, model, prompts, limits, *, rows_alone, accept_all):
+    cycles, batched, materialized = {}, [], []
+    verify = bg._run_verify_cycle_chain
+    draft = batched_head.draft
+    materialize = bg._materialize_mtp_boundary_emit
+    backbone = bg._call_backbone_captured
+
+    def record_cycle(row, state, **kwargs):
+        key = (state.uid, len(row.tokens[0]))
+        cycles[key] = (tuple(state.drafts.tolist()), state.hist_offset)
+        return verify(row, state, **kwargs)
+
+    def record_draft(batch, jobs):
+        batched.append(len(jobs))
+        return draft(batch, jobs)
+
+    def record_materialize(row, state):
+        materialized.append(state.uid)
+        return materialize(row, state)
+
+    def accept_drafts(model, inputs, *args, **kwargs):
+        logits, *rest = backbone(model, inputs, *args, **kwargs)
+        targets = mx.concatenate(
+            [inputs[:, 1:], mx.argmax(logits[:, -1:], axis=-1)], axis=1
+        )
+        vocab = mx.arange(logits.shape[-1])
+        logits = mx.where(vocab == targets[..., None], 0.0, -float("inf"))
+        return (logits, *rest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bg, "_run_verify_cycle_chain", record_cycle)
+        patch.setattr(batched_head, "draft", record_draft)
+        patch.setattr(bg, "_materialize_mtp_boundary_emit", record_materialize)
+        if rows_alone:
+            patch.setattr(batched_head, "eligible", lambda batch, rows: False)
+        if accept_all:
+            patch.setattr(bg, "_call_backbone_captured", accept_drafts)
+        output, _ = generate(model, prompts, limits)
+    return SimpleNamespace(
+        output=output, cycles=cycles, batched=batched, materialized=materialized
+    )
+
+
+# With every draft accepted, a row whose align % (depth + 1) == 1 ends cycles on
+# the boundary token after a full commit.
+@pytest.mark.parametrize("align,depth,accept_all", [(8, 2, False), (13, 3, True)])
+@pytest.mark.parametrize("family", ["qwen_vlm", "qwen4"])
+def test_batched_head_drafts_between_commit_boundaries(
+    monkeypatch, family, align, depth, accept_all
+):
+    """Aligned batches draft together between boundaries, as each row alone."""
+    previous = mlx_lm_mtp.is_mtp_active()
+    previous_depth = mlx_lm_mtp.get_mtp_depth()
+    mlx_lm_mtp.set_mtp_active(True)
+    mlx_lm_mtp.set_mtp_depth(depth)
+    monkeypatch.setattr(bg, "_DepthController", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bg, "_batch_policy_for_next", lambda batch: None)
+    try:
+        mx.random.seed(173)
+        model = _model(family)
+        mx.eval(model.parameters())
+        model._omlx_mtp_commit_align = align
+        prompts = [[3, 4, 5, 6, 7], [3, 6, 7, 8, 4, 5, 6], [4, 5, 6]]
+        limits = [41, 45, 43]
+        runs = [
+            _aligned_cycles(
+                monkeypatch,
+                model,
+                prompts,
+                limits,
+                rows_alone=rows_alone,
+                accept_all=accept_all,
+            )
+            for rows_alone in (True, False)
+        ]
+        alone, together = runs
+
+        assert not alone.batched
+        assert together.batched, "No batched head draft"
+        assert alone.materialized and together.materialized == alone.materialized
+        assert together.output == alone.output
+        assert together.cycles == alone.cycles
+    finally:
+        mlx_lm_mtp.set_mtp_active(previous)
+        mlx_lm_mtp.set_mtp_depth(previous_depth)
+
+
 @pytest.mark.parametrize("family", ["qwen_vlm", "qwen4"])
 def test_cancel_restores_surviving_head_cache(monkeypatch, family):
     from mlx_lm.generate import BatchGenerator
