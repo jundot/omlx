@@ -1713,6 +1713,97 @@ def _cache_arrays(cache):
     return arrays
 
 
+def _record_completed_layer_outputs(monkeypatch):
+    real = qwen4_language.Qwen4ExpDecoderLayer.__call__
+    outputs = []
+
+    def record(self, *args, **kwargs):
+        out = real(self, *args, **kwargs)
+        outputs.append(
+            qwen4_language._hc_write(*out) if isinstance(out, tuple) else out
+        )
+        return out
+
+    monkeypatch.setattr(qwen4_language.Qwen4ExpDecoderLayer, "__call__", record)
+    return outputs
+
+
+def _stream_mean(hidden, hc_count):
+    return hidden.reshape(*hidden.shape[:-1], hc_count, -1).mean(axis=-2)
+
+
+def test_qwen38_flash_next_dflash_captures_stream_mean_of_layer_outputs(monkeypatch):
+    # incoai/Qwen3.8-Flash-Next-DFlash2 was trained on completed layer outputs
+    # averaged over the hyper-connection streams (its SGLang capture patch).
+    config = _tiny_config()
+    assert config.text_config.model_type == "qwen4_exp_text"
+    hc = config.text_config.hc_count
+    model = qwen4_language.LanguageModel(config.text_config, config)
+    seen = []
+    model._omlx_drafter = SimpleNamespace(
+        target_layer_ids=[0, 1],
+        scope_uids=(7,),
+        observe=lambda uids, hidden: seen.append((uids, hidden)),
+    )
+    outputs = _record_completed_layer_outputs(monkeypatch)
+    cache = model.make_cache()
+    prefill = model(mx.array([[2, 3, 4]]), cache=cache, capture_layer_ids=[0, 1])
+    layer_outputs = outputs[-2:]
+    assert len(prefill.hidden_states) == 2
+    for got, layer_output in zip(prefill.hidden_states, layer_outputs):
+        assert got.shape[-1] == config.text_config.hidden_size
+        assert mx.array_equal(got, _stream_mean(layer_output, hc)).item()
+
+    verified = model(
+        mx.array([[5, 6]]), cache=cache, capture_layer_ids=[0, 1], return_hidden=True
+    )
+    for got, layer_output in zip(verified.hidden_states, outputs[-2:]):
+        assert mx.array_equal(got, _stream_mean(layer_output, hc)).item()
+    model.rollback_speculative_cache(cache, verified.gdn_states, accepted=0, block_size=2)
+
+    model(mx.array([[5]]), cache=cache)
+    uids, hidden = seen[-1]
+    assert uids == (7,) and len(hidden) == 2
+    for got, layer_output in zip(hidden, outputs[-2:]):
+        assert mx.array_equal(got, _stream_mean(layer_output, hc)).item()
+
+
+def test_qwen38_flash_next_dflash_capture_leaves_target_logits_unchanged():
+    config = _tiny_config()
+    model = qwen4_language.LanguageModel(config.text_config, config)
+    prompt, step = mx.array([[2, 3, 4]]), mx.array([[5]])
+    plain_cache = model.make_cache()
+    model(prompt, cache=plain_cache)
+    plain = model(step, cache=plain_cache).logits
+    model._omlx_drafter = SimpleNamespace(
+        target_layer_ids=[0, 1], scope_uids=(7,), observe=lambda uids, hidden: None
+    )
+    cache = model.make_cache()
+    model(prompt, cache=cache, capture_layer_ids=[0, 1])
+    captured = model(step, cache=cache).logits
+    assert mx.array_equal(captured, plain).item()
+
+
+def test_qwen38_flash_next_dflash_rollback_matches_plain_decode():
+    config = _tiny_config()
+    model = qwen4_language.LanguageModel(config.text_config, config)
+    model._omlx_drafter = SimpleNamespace(
+        target_layer_ids=[0, 1], scope_uids=(7,), observe=lambda uids, hidden: None
+    )
+    cache, replay = model.make_cache(), model.make_cache()
+    prefix = mx.array([[2, 3, 4]])
+    model(prefix, cache=cache, capture_layer_ids=[0, 1])
+    model(prefix, cache=replay)
+    verified = model(
+        mx.array([[5, 6]]), cache=cache, capture_layer_ids=[0, 1], return_hidden=True
+    )
+    model.rollback_speculative_cache(cache, verified.gdn_states, accepted=0, block_size=2)
+    model(mx.array([[5]]), cache=replay)
+    expected = model(mx.array([[7]]), cache=replay)
+    got = model(mx.array([[7]]), cache=cache)
+    assert mx.allclose(got.logits, expected.logits, rtol=1e-3, atol=1e-3).item()
+
+
 def test_qwen4_dflash_captures_next_attention_input_and_rolls_back(monkeypatch):
     config = _tiny_config()
     config.text_config.model_type = "qwen4_moe_text"

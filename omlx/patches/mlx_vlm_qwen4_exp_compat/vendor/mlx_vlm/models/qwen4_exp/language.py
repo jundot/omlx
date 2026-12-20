@@ -5948,6 +5948,16 @@ class Qwen4ExpDecoderLayer(nn.Module):
         return _hc_write(hyper_input, branch, injection_weights)
 
 
+# The target feature each Qwen4 text model's DFlash2 draft was trained on:
+# Qwen4 MoE reads the next layer's mixed attention input, after its optional
+# PLE; Qwen3.8 Flash Next reads the completed layer output averaged over the
+# hyper-connection streams.
+_DRAFT_FEATURES = {
+    "qwen4_moe_text": "attention_input",
+    "qwen4_exp_text": "stream_mean",
+}
+
+
 class Qwen4ExpModel(nn.Module):
     def __init__(self, config: TextConfig):
         super().__init__()
@@ -6003,12 +6013,12 @@ class Qwen4ExpModel(nn.Module):
             ssm_mask = mask
 
         capture = set(capture_layer_ids or [])
-        # Draft layer ids name layer outputs. On Qwen4 MoE the trained feature
-        # is the next layer's mixed attention input, after its optional PLE.
-        draft_capture = False
-        if capture and self.args.model_type == "qwen4_moe_text":
+        # Draft layer ids name layer outputs (see _DRAFT_FEATURES).
+        draft_capture = None
+        if capture and self.args.model_type in _DRAFT_FEATURES:
             owner = getattr(self, "_omlx_mtp_prime_host", None)
-            draft_capture = owner is not None and getattr(owner(), "_omlx_drafter", None) is not None
+            if owner is not None and getattr(owner(), "_omlx_drafter", None) is not None:
+                draft_capture = _DRAFT_FEATURES[self.args.model_type]
         target_verify = gdn_sink is not None
         # Each layer's tail residual write stays pending and is applied inside
         # the next hyper-connection norm; ``hidden_states`` is the residual
@@ -6038,7 +6048,11 @@ class Qwen4ExpModel(nn.Module):
                 target_verify=target_verify,
                 write=write,
                 defer_write=defer_write,
-                attention_sink=hidden_sink if draft_capture and index - 1 in capture else None,
+                attention_sink=(
+                    hidden_sink
+                    if draft_capture == "attention_input" and index - 1 in capture
+                    else None
+                ),
             )
             if defer_write:
                 hidden_states, write = hidden_states[0], hidden_states[1:]
@@ -6046,6 +6060,14 @@ class Qwen4ExpModel(nn.Module):
                 index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
             ):
                 mx.async_eval(hidden_states, *(write or ()))
+            if hidden_sink is not None and draft_capture == "stream_mean" and index in capture:
+                # The pending write stays pending: the target's own path is unchanged.
+                completed = hidden_states if write is None else _hc_write(hidden_states, *write)
+                hidden_sink.append(
+                    completed.reshape(
+                        *completed.shape[:-1], self.args.hc_count, -1
+                    ).mean(axis=-2)
+                )
             if hidden_sink is not None and not draft_capture and index in capture:
                 if write is None:
                     mixed = self.hyper_connection_mixer(
@@ -6089,7 +6111,7 @@ class Qwen4ExpModel(nn.Module):
                 hidden_states, target_verify=target_verify
             )
         if (
-            draft_capture
+            draft_capture == "attention_input"
             and len(self.layers) - 1 in capture
             and hidden_sink is not None
         ):

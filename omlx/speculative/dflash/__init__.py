@@ -46,6 +46,8 @@ _READ_WIDE_BLOCK = 16
 
 
 _qwen4_target_depth = ContextVar("qwen4_dflash2_target_depth", default=None)
+# Native Qwen4 text models (Qwen4 MoE, Qwen3.8 Flash Next) that verify DFlash2 drafts.
+_QWEN4_TEXT_MODEL_TYPES = frozenset({"qwen4_moe_text", "qwen4_exp_text"})
 _upstream_dflash2_from_dict = DFlash2Config.from_dict.__func__
 
 
@@ -303,7 +305,7 @@ def load_dflash_drafter(
         language_model = getattr(target_model, "language_model", target_model)
         depth = (
             len(language_model.model.layers)
-            if getattr(language_model, "model_type", None) == "qwen4_moe_text"
+            if getattr(language_model, "model_type", None) in _QWEN4_TEXT_MODEL_TYPES
             else None
         )
         token = _qwen4_target_depth.set(depth)
@@ -392,7 +394,7 @@ def load_dflash_drafter(
         valid_vocab_size=valid_vocab_size,
         vocabulary=vocabulary,
     )
-    if getattr(language_model, "model_type", None) == "qwen4_moe_text":
+    if getattr(language_model, "model_type", None) in _QWEN4_TEXT_MODEL_TYPES:
         drafter.context_copy = True
         drafter.wide_after_one_window = True
     logger.info(
