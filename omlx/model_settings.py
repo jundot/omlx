@@ -476,8 +476,9 @@ class ModelSettings:
         moe_expert_offload_enabled: Stream MoE expert weights from the
             checkpoint on demand instead of keeping them all resident (fits
             models larger than memory; costs decode speed). Requires reload.
-        moe_expert_offload_resident_fraction: Fraction of each layer's experts
-            kept resident (0 < f <= 1, default 0.25).
+        moe_expert_offload_resident_fraction: Fraction of routed experts kept
+            resident (0 < f <= 1, default 0.25). Nano can distribute this
+            budget unevenly across layers.
         specprefill_enabled: Enable SpecPrefill (experimental sparse prefill for MoE).
         specprefill_draft_model: Path to draft model for SpecPrefill.
         specprefill_keep_pct: Keep rate for SpecPrefill (0.1–0.5).

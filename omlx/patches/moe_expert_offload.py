@@ -2,7 +2,7 @@
 """MoE expert offloading: stream non-resident experts from the checkpoint.
 
 For Mixture-of-Experts models whose expert tables do not fit in memory, keep
-only ``resident_fraction`` of each layer's experts in a contiguous slot tensor
+only ``resident_fraction`` of routed experts in per-layer slot tensors
 and fetch the rest on demand from the model's own safetensors shards
 (positional slab reads — no converted copy of the checkpoint, no write
 path). Routing is computed exactly as shipped; a cache miss changes *when*
@@ -438,7 +438,21 @@ class ExpertCache:
         self._calls = 0
         self.hits = self.misses = 0
         self.fetched_bytes = 0
-        self._allocate(self.full_capacity)
+        if self.full_capacity == self.n_experts and isinstance(
+            glu, SwitchClampedReLU2MLP
+        ):
+            self.capacity = self.n_experts
+            self.resident = {
+                name: [glu[name].get(f) for f in ("weight", "scales", "biases")]
+                for name in self.projs
+            }
+            self.slot_of = {i: i for i in range(self.capacity)}
+            self.slot_expert = np.arange(self.capacity, dtype=np.int64)
+            self.free = []
+            self.map = mx.arange(self.capacity, dtype=mx.int32)
+            self.warm = True
+        else:
+            self._allocate(self.full_capacity)
         self.expert_bytes = sum(plan.nbytes for _, _, plan in self._plans(0))
 
     def _allocate(self, capacity: int) -> None:
@@ -1287,6 +1301,24 @@ def _resolve_store_view(
     return view, None
 
 
+def _mistral_capacities(layout, count, capacity, minimum):
+    layers = len(layout)
+    target = count // 4
+    if (
+        count != 512
+        or layers != 28
+        or len(set(layout.values())) != 1
+        or not minimum < target < capacity < count
+    ):
+        return [capacity] * layers
+    # Nano's early layers miss most often. Spend the slots above a quarter
+    # residency on full layers, retaining at least top-k slots in the rest.
+    full = round(layers * (capacity - target) / (count - target))
+    full = min(full, layers * (capacity - minimum) // (count - minimum))
+    slots, extra = divmod(layers * capacity - full * count, layers - full)
+    return [count] * full + [slots + 1] * extra + [slots] * (layers - full - extra)
+
+
 def _configure_staging(store, counts):
     if not counts:
         return
@@ -1334,13 +1366,14 @@ def apply_moe_expert_offload(
     if kind == "mistral_large5":
         count, layout = mistral_expert_layout(config, store)
         capacity = min(count, max(minimum, round(count * resident_fraction)))
+        capacities = _mistral_capacities(layout, count, capacity, minimum)
         modules = dict(model.named_modules())
-        for path in layout:
+        for path, slots in zip(layout, capacities, strict=True):
             mlp = modules[path.rsplit(".", 1)[0]]
             mlp.switch_mlp = OffloadSwitchReLU2(
-                mlp.switch_mlp, capacity, _GLUStoreView(store, path), minimum
+                mlp.switch_mlp, slots, _GLUStoreView(store, path), minimum
             )
-            if STAGING_AVAILABLE and capacity < count:
+            if STAGING_AVAILABLE and slots < count:
                 staging_sizes |= Counter(
                     plan.nbytes for _, _, plan in mlp.switch_mlp.cache._plans(0)
                 )

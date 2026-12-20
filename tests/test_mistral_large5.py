@@ -50,6 +50,7 @@ from omlx.patches.mistral_large5.processing import CHAT_TEMPLATE
 from omlx.patches.mistral_large5.vision import MistralLarge5PatchMerger
 from omlx.patches.mlx_lm_mtp import batch_generator as mtp_batch
 from omlx.patches.moe_expert_offload import (
+    _mistral_capacities,
     apply_moe_expert_offload,
     estimate_offload_admission_bytes,
     moe_offload_caches,
@@ -480,6 +481,19 @@ def test_short_row_batched_with_long_row_matches_alone(pattern: str) -> None:
     assert mx.max(mx.abs(batched - alone)).item() < 1e-4
 
 
+def test_nano_residency_preserves_admitted_bytes():
+    layout = dict.fromkeys(range(28), 3342336)
+    assert (
+        _mistral_capacities(layout, 512, 256, 10) == [512] * 9 + [135] * 14 + [134] * 5
+    )
+    for capacity in range(10, 513):
+        slots = _mistral_capacities(layout, 512, capacity, 10)
+        assert min(slots) >= 10 and max(slots) <= 512
+        assert sum(slots) == 28 * capacity
+    layout[0] *= 2
+    assert _mistral_capacities(layout, 512, 256, 10) == [256] * 28
+
+
 def _save_offload_checkpoint(model, tmp_path):
     quant = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
     nn.quantize(model.language_model.model.layers[2].mlp.switch_mlp, **quant)
@@ -523,6 +537,28 @@ def test_offload_requires_both_mistral_projections(tmp_path):
     )
     full = estimate_model_size(tmp_path)
     assert estimate_offload_admission_bytes(tmp_path, full, 0.5) == full
+
+
+def test_full_expert_layer_can_release_and_refill_slots(tmp_path):
+    cfg = _tiny_config()
+    cfg.text_config.n_routed_experts = 16
+    model = Model(cfg)
+    _save_offload_checkpoint(model, tmp_path)
+    mlp = model.language_model.model.layers[2].mlp
+    original = mlp.switch_mlp
+    apply_moe_expert_offload(model, tmp_path, 1.0)
+    (cache,) = moe_offload_caches(model)
+    x = mx.random.normal((1, 1, 32))
+    ids = mx.array([[[14, 15]]], dtype=mx.uint32)
+    expected = original(x, ids)
+    assert mx.array_equal(mlp.switch_mlp(x, ids), expected).item()
+    assert cache.fetched_bytes == 0
+    assert cache.release_slots() == 8 * cache.expert_bytes
+    assert mx.array_equal(mlp.switch_mlp(x, ids), expected).item()
+    assert cache.fetched_bytes == 2 * cache.expert_bytes
+    assert cache.restore_slots() == 8 * cache.expert_bytes
+    cache.ensure(mx.arange(16))
+    assert mx.array_equal(mlp.switch_mlp(x, ids), expected).item()
 
 
 def test_offloaded_mxfp4_experts_match_resident_after_eviction(tmp_path):

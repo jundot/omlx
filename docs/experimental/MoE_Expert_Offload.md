@@ -2,7 +2,7 @@
 
 For Mixture-of-Experts models, most parameters sit idle on any given token —
 only the routed experts do work. Expert offload keeps a configurable fraction
-of each layer's experts resident in a fixed slot cache and streams the rest
+of routed experts resident in per-layer slot caches and streams the rest
 **from the checkpoint's own safetensors** on demand (positional `pread`
 slab reads — no converted copy, no extra disk). Routing is computed exactly as shipped: a
 cache miss changes *when* an expert's weights are read, never *which* expert
@@ -123,6 +123,8 @@ For oQh v2, the same toggle works on MoE builds of Qwen3.5/3.6, Qwen4, Qwen3.8-F
 Each trellis slot holds the selected expert's packed codes, row scales, output signs and down projection input signs. The gate and up projections share one input sign vector across experts. This vector and any shared experts stay in memory.
 
 Mistral Large 5 (NemoChonk) supports converted MLX checkpoints with stacked, quantized `w1` and `w2` projections in every routed backbone layer. The resident fraction applies to these experts. Shared experts, routers, attention and the latent projections stay in memory. With Lightning MTP enabled, the bundled draft head also stays resident. Verification covers up to eight rows, including the confirmed token.
+
+On Nano with equally sized experts, the fraction sets the total budget across the 28 routed layers. At 50%, the first nine routed layers keep all 512 experts, fourteen keep 135 each, and five keep 134 each. That is 7,168 slots, the same as 256 per layer. The memory guard can still release slots from any of these layers.
 
 Qwen3.5/3.6 supports stacked expert projections under `language_model.model.layers.*.mlp.switch_mlp` and `model.layers.*.mlp.switch_mlp`. The offload adapter resolves the original checkpoint path after the loader normalizes the text-only naming layout.
 
