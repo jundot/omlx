@@ -772,12 +772,21 @@ def test_reprefill_retry_discards_failed_drafter_context(
         scheduler.deep_reset()
 
 
-def test_sampled_rows_get_sparse_candidate_distributions():
+@pytest.mark.parametrize("budget, proposals_per_row", [(None, BLOCK - 1), (8, 1)])
+def test_sampled_rows_get_sparse_candidate_distributions(budget, proposals_per_row):
     """Stochastic rows sample from the selector's candidates and expose q."""
     from omlx.utils.sampling import make_sampler
 
     mx.random.seed(5)
     drafter = _tiny_drafter()
+    if budget:
+        drafter = dd.DFlashDrafter(
+            drafter.model,
+            block_size=BLOCK,
+            sizes_verify=True,
+            source_path="tiny",
+            batch_row_budget=budget,
+        )
     sampler = make_sampler(temp=1.0)
     rows = []
     for uid, seed in ((0, None), (1, sampler), (2, sampler)):
@@ -793,10 +802,10 @@ def test_sampled_rows_get_sparse_candidate_distributions():
     proposals = drafter._draft_batched(rows)
     assert len(proposals) == 3
     greedy_tokens, greedy_q = proposals[0]
-    assert greedy_tokens.shape == (1, BLOCK - 1) and greedy_q == []
+    assert greedy_tokens.shape == (1, proposals_per_row) and greedy_q == []
     for tokens, accept in proposals[1:]:
-        assert tokens.shape == (1, BLOCK - 1)
-        assert len(accept) == BLOCK - 1
+        assert tokens.shape == (1, proposals_per_row)
+        assert len(accept) == proposals_per_row
         for position, q in enumerate(accept):
             assert q.shape == (VOCAB,)
             probs = mx.exp(q)
