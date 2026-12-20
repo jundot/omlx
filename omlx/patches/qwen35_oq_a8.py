@@ -1,7 +1,7 @@
 # ruff: noqa: N806
-"""Model-local routing for Qwen INT8-activation prefill.
+"""Model-local routing for Qwen and Muse Glimmer INT8-activation prefill.
 
-Eligible Q4/Q5/Q8 projections cache a dispatch plan and share activation
+Eligible Q4/Q5/Q6/Q8 projections cache a dispatch plan and share activation
 quantization where possible. Class wrappers are installed once, but only
 modules tagged by an enabled model are routed. Importing this module installs
 no patches.
@@ -9,7 +9,9 @@ no patches.
 
 from __future__ import annotations
 
+import importlib
 import logging
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,14 +23,16 @@ from .qwen35_packed_linear import PackedLinear
 
 logger = logging.getLogger(__name__)
 
-# Only Q4, Q5 and Q8 GS64 affine are routed; everything else is fallback.
-_SUPPORTED_BITS = frozenset((4, 5, 8))
+# Only Q4, Q5, Q6 and Q8 GS64 affine are routed; everything else is fallback.
+# The native Q6 path shares Q5's three-word decode window and is covered by the
+# kernel tests; oQ4e checkpoints place Q6 on individual attention projections.
+_SUPPORTED_BITS = frozenset((4, 5, 6, 8))
 _GROUP_SIZE = 64
 
 _PLAN_ATTR = "_omlx_oq_a8_plan"
 _PREPARED_ATTR = "_omlx_oq_a8_prepared"
 
-# Packed weights and Q8 metadata are reused; Q4/Q5 metadata is transposed once.
+# Packed weights and Q8 metadata are reused; Q4/Q5/Q6 metadata is transposed once.
 # Rowwise and GS64 activation scaling are supported independently per bit width.
 _ACT_MODE_ROW = 0
 _ACT_MODE_G64 = 1
@@ -118,8 +122,8 @@ def _act_mode_for_bits(bits: int) -> int:
     return _ACT_MODE_ROW
 
 
-# Q4/Q5 read Qa in Stage A v8's permuted K order. A Q8 byte is a whole code, so
-# the Q8 kernel reads Qa in checkpoint order and no permuting copy is needed.
+# Q4/Q5/Q6 read Qa in Stage A v8's permuted K order. A Q8 byte is a whole code,
+# so the Q8 kernel reads Qa in checkpoint order and no permuting copy is needed.
 _LAYOUT_V8 = 0
 _LAYOUT_NATURAL = 1
 
@@ -251,7 +255,7 @@ def _variant_bn(variant: int) -> int:
 
 
 def _prepared_weights(linear: Any):
-    """Cache transposed Q4/Q5 metadata; Q8 and PackedLinear are read as stored."""
+    """Cache transposed Q4/Q5/Q6 metadata; Q8 and PackedLinear are read as stored."""
     if not isinstance(linear, PackedLinear) and linear.bits == 8:
         return (linear.weight, linear.scales, linear.biases)
     cached = getattr(linear, _PREPARED_ATTR, None)
@@ -296,7 +300,7 @@ def stage_a(
 ) -> StageA:
     """Quantize one activation into the layout the kernel reads.
 
-    For Q4/Q5, Qa carries the schedule's within-group K order, and Ra (and Sa
+    For Q4/Q5/Q6, Qa carries the schedule's within-group K order, and Ra (and Sa
     in per-group mode) come back group-major to match the weight metadata. Q8
     keeps Qa in checkpoint order and only transposes the metadata. Qa is
     rebuilt on every prefill, which uses temporary activation memory without
@@ -542,9 +546,149 @@ def _prefill_linear_backend(linear: Any, x: mx.array) -> mx.array | None:
     return apply_plan(linear, stage_a(x, plan.act_mode, plan.layout), plan)
 
 
-def _patch_mlp_class(module_name: str, class_name: str) -> bool:
-    import importlib
+def oq_a8_muse_projections(
+    module: Any,
+    x: mx.array,
+    names: tuple[str, ...],
+) -> dict[str, mx.array] | None:
+    """Muse Glimmer projections that share one input activation.
 
+    Attention feeds q/k/v/gate from the same hidden state, so Stage A runs once
+    per activation policy and every projection consumes the same quantized
+    input even when their checkpoint bit widths differ. Returns None when any
+    projection is ineligible, leaving the caller on its existing path.
+    """
+    config = _config_for(module)
+    if config is None or not _shape_eligible(x, config):
+        return None
+
+    plans: dict[str, OqA8Plan] = {}
+    for name in names:
+        linear = getattr(module, name, None)
+        if linear is None:
+            return None
+        plan = classify_linear(linear)
+        if plan is None:
+            return None
+        plans[name] = plan
+
+    stages: dict[tuple[int, int], StageA] = {}
+    outputs: dict[str, mx.array] = {}
+    for name, plan in plans.items():
+        key = (plan.act_mode, plan.layout)
+        stage = stages.get(key)
+        if stage is None:
+            stage = stage_a(x, plan.act_mode, plan.layout)
+            stages[key] = stage
+        outputs[name] = apply_plan(getattr(module, name), stage, plan)
+    return outputs
+
+
+def _make_patched_muse_attention(orig_call):
+    def patched(self, x, mask=None, cache=None):
+        config = getattr(self, _CONFIG_ATTR, None)
+        if (
+            config is None
+            or x.ndim < 3
+            or x.shape[-2] <= 1
+            or x.shape[-2] < config.min_tokens
+        ):
+            return orig_call(self, x, mask=mask, cache=cache)
+        if (self.n_heads * self.head_dim) % _GROUP_SIZE != 0:
+            return orig_call(self, x, mask=mask, cache=cache)
+        o_plan = classify_linear(self.o_proj)
+        if o_plan is None:
+            return orig_call(self, x, mask=mask, cache=cache)
+        projections = oq_a8_muse_projections(
+            self, x, ("q_proj", "k_proj", "v_proj", "gate_proj")
+        )
+        if projections is None:
+            return orig_call(self, x, mask=mask, cache=cache)
+
+        # Mirrors the vendored muse_glimmer Attention.__call__ body with the
+        # projections routed through the QxA8 kernels.
+        from mlx_vlm.models.muse_glimmer import language as muse_language
+
+        batch, length, _ = x.shape
+        queries = projections["q_proj"].reshape(
+            batch, length, self.n_heads, self.head_dim
+        )
+        keys = projections["k_proj"].reshape(
+            batch, length, self.n_kv_heads, self.head_dim
+        )
+        values = projections["v_proj"].reshape(
+            batch, length, self.n_kv_heads, self.head_dim
+        )
+
+        queries = self.qk_norm(queries)
+        queries = (queries.astype(mx.float32) * self.qk_scale_factor).astype(
+            queries.dtype
+        )
+        queries = queries.transpose(0, 2, 1, 3)
+        keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
+        values = values.transpose(0, 2, 1, 3)
+
+        if self.use_rope:
+            offset = cache.offset if cache is not None else 0
+            queries = self.rope(queries, offset=offset)
+            keys = self.rope(keys, offset=offset)
+
+        if cache is not None:
+            keys, values = cache.update_and_fetch(keys, values)
+
+        output = muse_language.scaled_dot_product_attention(
+            queries,
+            keys,
+            values,
+            cache=cache,
+            scale=self.scale,
+            mask=mask,
+        )
+        output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
+        output = output * mx.sigmoid(projections["gate_proj"])
+        return apply_plan(
+            self.o_proj,
+            stage_a(output, o_plan.act_mode, o_plan.layout),
+            o_plan,
+        )
+
+    return patched
+
+
+_MUSE_PATCHED = False
+
+
+def _patch_muse_glimmer_a8() -> bool:
+    # Waits for the compat patch (or an already-imported vendored module):
+    # importing the module first would cache upstream's copy and hide the vendored one.
+    global _MUSE_PATCHED
+    if _MUSE_PATCHED:
+        return True
+
+    module_name = "mlx_vlm.models.muse_glimmer.language"
+    from .mlx_vlm_muse_glimmer_compat import is_applied as muse_compat_applied
+
+    if not muse_compat_applied() and module_name not in sys.modules:
+        return False
+    try:
+        module = importlib.import_module(module_name)
+    except Exception:
+        logger.debug("oq_a8: muse glimmer module import failed", exc_info=True)
+        return False
+
+    patched = _patch_mlp_class(module_name, "MLP")
+    attn_cls = getattr(module, "Attention", None)
+    if attn_cls is not None and not getattr(attn_cls, "_omlx_oq_a8_patched", False):
+        orig = attn_cls.__call__
+        attn_cls.__call__ = _make_patched_muse_attention(orig)
+        attn_cls._omlx_oq_a8_patched = True
+        attn_cls._omlx_oq_a8_original_call = orig
+        patched = True
+    _MUSE_PATCHED = patched
+    return patched
+
+
+def _patch_mlp_class(module_name: str, class_name: str) -> bool:
     try:
         module = importlib.import_module(module_name)
     except ImportError:
@@ -592,6 +736,8 @@ def apply_qwen35_oq_a8_patch(
             patched |= _patch_mlp_class(module_name, class_name)
         _MLP_PATCHED = patched
 
+    muse_patched = _patch_muse_glimmer_a8()
+
     if not _GDN_REGISTERED:
         try:
             from omlx.patches.qwen35_q4_mlp import (
@@ -605,13 +751,14 @@ def apply_qwen35_oq_a8_patch(
         except Exception:
             logger.debug("oq_a8: GDN backend not registered", exc_info=True)
 
-    if _MLP_PATCHED or _GDN_REGISTERED:
+    if _MLP_PATCHED or _GDN_REGISTERED or muse_patched:
         logger.info(
-            "oQ A8 prefill kernels enabled (mlp=%s, gdn=%s, modules=%d, "
+            "oQ A8 prefill kernels enabled (mlp=%s, gdn=%s, muse=%s, modules=%d, "
             "min_tokens=%d)",
             _MLP_PATCHED,
             _GDN_REGISTERED,
+            muse_patched,
             tagged,
             config.min_tokens,
         )
-    return _MLP_PATCHED or _GDN_REGISTERED
+    return _MLP_PATCHED or _GDN_REGISTERED or muse_patched

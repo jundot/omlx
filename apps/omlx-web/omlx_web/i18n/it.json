@@ -1498,7 +1498,7 @@
   "modal.model_settings.qwen_ane_tune_throughput": "tok/s prompt",
   "modal.model_settings.qwen_oq_a8": "Prefill con attivazioni INT8",
   "modal.model_settings.qwen_oq_a8_quality_badge": "Può ridurre la qualità",
-  "modal.model_settings.qwen_oq_a8_hint": "Esegue il prefill con attivazioni INT8 sui modelli Qwen, DeepSeek V4.1 e MiniMax M3 supportati. Richiede M5 o successivo e i kernel nativi. La qualità dell'output può variare e non è combinabile con il prefill ANE. Si applica dopo il ricaricamento del modello.",
+  "modal.model_settings.qwen_oq_a8_hint": "Esegue il prefill con attivazioni INT8 sui modelli Qwen, DeepSeek V4.1, MiniMax M3 e Muse Glimmer supportati. Richiede M5 o successivo e i kernel nativi. La qualità dell'output può variare e non è combinabile con il prefill ANE. Si applica dopo il ricaricamento del modello.",
   "modal.model_settings.qwen_oq_a8_helper_only": "Questo Mac non ha unità tensoriali INT8, quindi solo i livelli sul Mac Prefill Accelerator usano attivazioni INT8.",
   "modal.model_settings.qwen_oq_a8_min_tokens": "Token minimi del prompt",
   "modal.model_settings.moe_expert_offload": "Offload degli esperti MoE",

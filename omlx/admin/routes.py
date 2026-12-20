@@ -525,7 +525,8 @@ class ModelSettingsRequest(BaseModel):
     qwen35_ane_prefill_causal_pipeline: bool | None = None
     qwen35_ane_prefill_attn_mlp_fraction: float | None = None
     qwen35_ane_prefill_attn_q_gate: bool | None = None
-    # A8 prefill (Qwen3.5/3.6/3.8, Qwen3.8 Flash-Next, DeepSeek V4.1, MiniMax M3)
+    # A8 prefill (Qwen3.5/3.6/3.8, Qwen3.8 Flash-Next, DeepSeek V4.1, MiniMax M3,
+    # Muse Glimmer)
     a8_prefill_enabled: bool | None = None
     a8_prefill_min_tokens: int | None = None
     # MoE expert offload (stream non-resident experts from the checkpoint)
@@ -4100,7 +4101,8 @@ def _validate_model_settings(entry, settings):
                 status_code=400,
                 detail=(
                     "A8 prefill is available only for Qwen3.5/3.6/3.8, "
-                    "Qwen3.8-Flash-Next, DeepSeek V4.1 and MiniMax M3 models."
+                    "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3 and "
+                    "Muse Glimmer models."
                 ),
             )
         if settings.get("qwen35_ane_prefill_enabled"):
@@ -4469,7 +4471,8 @@ def _feature_problem(
         if not _oq_a8_model_supported(entry.config_model_type):
             return (
                 "A8 prefill is available only for Qwen3.5/3.6/3.8, "
-                "Qwen3.8-Flash-Next, DeepSeek V4.1 and MiniMax M3 models."
+                "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3 and "
+                "Muse Glimmer models."
             )
         if not _oq_a8_kernels_available() and not snapshot.get(
             "prefill_helper_node_id"
