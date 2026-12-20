@@ -29,6 +29,7 @@ import logging
 import re
 from typing import Any
 
+from ..api.grammar import mark_grammar_thinking_phase
 from ..utils.tokenizer import create_streaming_detokenizer
 from .output_parser import (
     OutputParserFinalizeResult,
@@ -50,6 +51,14 @@ _MUSE_MARKERS = (
     _MUSE_EOT,
     _MUSE_END_OF_TEXT,
 )
+
+MUSE_GLIMMER_MODEL_TYPES = frozenset({"muse_glimmer", "muse_spark"})
+
+# The generation prompt ends at "<|start|>assistant"; the streaming
+# detokenizer may strip the leading space before "to=", so allow both.
+_MUSE_ANSWER_AFTER_HEADER = f"{_MUSE_START}assistant to=user{_MUSE_MESSAGE}"
+_MUSE_DIRECT_HEADERS = (f" to=user{_MUSE_MESSAGE}", f"to=user{_MUSE_MESSAGE}")
+_MUSE_THINKING_HEADERS = (f" to=self{_MUSE_MESSAGE}", f"to=self{_MUSE_MESSAGE}")
 
 _RECIPIENT_RE = re.compile(r"\bto=([^\s<]+)")
 
@@ -375,3 +384,47 @@ class MuseGlimmerOutputParserSession:
             tool_calls=tool_calls,
             finish_reason="tool_calls" if tool_calls else None,
         )
+
+
+def compile_muse_glimmer_grammar(compiler, fmt: dict, *, max_whitespace_cnt: int):
+    """Compile a constrained answer inside Muse Glimmer/Spark channel framing.
+
+    Keeps the optional ``to=self`` reasoning channel open on every request
+    alongside direct ``to=user`` answers: oMLX remaps ``off``/``none`` effort
+    to ``low`` for templates without an off level, so masking ``to=self``
+    would block the model's reasoning header.
+    """
+    if fmt["type"] == "json_schema":
+        # Allow bounded leading whitespace after <|message|> without mutating fmt.
+        fmt = {
+            "type": "sequence",
+            "elements": [
+                {"type": "regex", "pattern": rf"[ \t\r\n]{{0,{max_whitespace_cnt}}}"},
+                {**fmt, "max_whitespace_cnt": max_whitespace_cnt},
+            ],
+        }
+    # Leave end empty so either stop token (<|eot|> or <|end_of_text|>) closes
+    # the turn once the constrained payload completes.
+    turns = [
+        {"type": "tag", "begin": header, "content": fmt, "end": ""}
+        for header in _MUSE_DIRECT_HEADERS
+    ]
+    answer_after = {
+        "type": "tag",
+        "begin": _MUSE_ANSWER_AFTER_HEADER,
+        "content": fmt,
+        "end": "",
+    }
+    for header in _MUSE_THINKING_HEADERS:
+        # Exclude channel markers so reasoning stays inside one to=self block.
+        thought = {
+            "type": "tag",
+            "begin": header,
+            "content": {"type": "any_text", "excludes": list(_MUSE_MARKERS)},
+            "end": _MUSE_EOM,
+        }
+        turns.append({"type": "sequence", "elements": [thought, answer_after]})
+    compiled = compiler.compile_structural_tag(
+        {"type": "structural_tag", "format": {"type": "or", "elements": turns}}
+    )
+    return mark_grammar_thinking_phase(compiled, enabled=True, optional=True)
