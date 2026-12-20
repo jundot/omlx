@@ -1017,3 +1017,59 @@ class TestRealChatTemplate:
         )
         assert "Reasoning strength: low." in rendered
         assert rendered.endswith("<|start|>assistant")
+
+
+def test_muse_glimmer_skip_logits_wiring(monkeypatch):
+    import mlx.core as mx
+
+    from omlx.models.vlm import _SKIP_LOGITS_MODEL_TYPES
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+        apply_mlx_vlm_muse_glimmer_compat_patch,
+    )
+
+    assert "muse_glimmer" in _SKIP_LOGITS_MODEL_TYPES
+
+    apply_mlx_vlm_muse_glimmer_compat_patch()
+    from mlx_vlm.models.muse_glimmer import language as muse_lang
+    from mlx_vlm.models.muse_glimmer.config import TextConfig
+
+    cfg = TextConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        vocab_size=128,
+        sliding_window=16,
+        layer_types=["full_attention"],
+        layer_rope_theta=[0.0],
+        rope_parameters={"rope_theta": 500000.0, "rope_type": "default"},
+        qk_scale_factor=1.0,
+        rms_norm_eps=1e-5,
+        post_norm_eps=1e-8,
+        max_position_embeddings=256,
+        output_multiplier=1.0,
+        final_logit_softcapping=20.0,
+    )
+    lm = muse_lang.LanguageModel(cfg)
+    lm_head_calls = 0
+    orig_lm_head = lm.lm_head
+
+    def tracking_lm_head(x):
+        nonlocal lm_head_calls
+        lm_head_calls += 1
+        return orig_lm_head(x)
+
+    monkeypatch.setattr(lm, "lm_head", tracking_lm_head)
+    toks = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+
+    skipped = lm(toks, skip_logits=True)
+    mx.eval(skipped.logits)
+    assert lm_head_calls == 0
+    assert skipped.logits.shape == (1, 1, 1)
+
+    normal = lm(toks, skip_logits=False)
+    mx.eval(normal.logits)
+    assert lm_head_calls == 1
+    assert normal.logits.shape == (1, 4, 128)
