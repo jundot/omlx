@@ -589,44 +589,64 @@ def rms_norm_gated_64(
     return out.reshape(orig_shape)
 
 
-_MXFP4_RELU2 = """
+_MXFP4_PROJECT = """
+    constexpr uint K = UP ? 768 : 4096;
+    constexpr uint N = UP ? 4096 : 768;
+    constexpr uint R = UP ? 4 : 8;
+    constexpr uint V = UP ? 8 : 16;
     const uint lane = thread_position_in_grid.x % 32;
-    const uint slot = thread_position_in_grid.y;
-    const uint base = thread_position_in_grid.x / 32 * 4;
-    const uint row = uint(indices[slot]) * 4096 + base;
-    float acc[4] = {};
-    for (uint p = lane; p < 96; p += 32) {
-        float a[8];
-        for (uint i = 0; i < 8; ++i)
-            a[i] = float(x[slot / 10 * 768 + p * 8 + i]);
-        for (uint r = 0; r < 4; ++r) {
-            uint word = weight[(row + r) * 96 + p];
-            uint e = scales[(row + r) * 24 + p / 4];
+    const uint slot = thread_position_in_grid.y + 10 * thread_position_in_grid.z;
+    const uint base = thread_position_in_grid.x / 32 * R;
+    const uint row = uint(indices[slot]) * N + base;
+    float acc[R] = {};
+    for (uint p = lane * V; p < K; p += 32 * V) {
+        float a[V];
+        for (uint i = 0; i < V; ++i)
+            a[i] = float(x[(UP ? slot / 10 : slot) * K + p + i]);
+        for (uint r = 0; r < R; ++r) {
+            uint word_offset = (row + r) * (K / 8) + p / 8;
+            uint e = scales[word_offset / 4];
             // E8M0 encodes 2^-127 at zero and NaN at 255.
             float scale = as_type<float>(e == 0 ? 0x400000u :
                                          (e == 255 ? 0x7fc00000u : e << 23));
-            float d[8];
-            for (uint i = 0; i < 8; ++i) {
-                uint bits = word >> (4 * i);
-                ushort h = ushort(((bits & 7) << 9) | ((bits & 8) << 12));
-                d[i] = float(as_type<half>(h) * half(16384));
+            float d[V];
+            for (uint j = 0; j < V; j += 8) {
+                uint word = weight[word_offset + j / 8];
+                for (uint i = 0; i < 4; ++i) {
+                    uint bits = word >> (4 * i);
+                    uint pair = ((bits & 0x00070007u) << 9) | ((bits & 0x00080008u) << 12);
+                    half2 vals = as_type<half2>(pair) * half(16384);
+                    d[j + i] = float(vals.x);
+                    d[j + i + 4] = float(vals.y);
+                }
             }
+            // Match gather_qmm's four-product groups before applying the scale.
             float dot = (a[0]*d[0] + a[1]*d[1] + a[2]*d[2] + a[3]*d[3])
                       + (a[4]*d[4] + a[5]*d[5] + a[6]*d[6] + a[7]*d[7]);
+            if constexpr (!UP) {
+                dot += (a[8]*d[8] + a[9]*d[9] + a[10]*d[10] + a[11]*d[11]);
+                dot += (a[12]*d[12] + a[13]*d[13] + a[14]*d[14] + a[15]*d[15]);
+            }
             acc[r] += dot * scale;
         }
     }
-    for (uint r = 0; r < 4; ++r) {
+"""
+
+_MXFP4_RELU2 = (
+    _MXFP4_PROJECT
+    + """
+    for (uint r = 0; r < R; ++r) {
         float value = simd_sum(acc[r]);
         if (lane == 0) {
             // Both the projection and tanh clamp round before the square.
             float z = float(bfloat(value));
             z = float(bfloat(limit[0] * tanh(z / limit[0])));
             z = z > 0.0f ? z : 0.0f;
-            out[slot * 4096 + base + r] = bfloat(z * z);
+            out[slot * N + base + r] = bfloat(z * z);
         }
     }
 """
+)
 
 
 def mxfp4_relu2(
@@ -641,9 +661,39 @@ def mxfp4_relu2(
     )
     return kernel(
         inputs=[x, weight, scales, indices, mx.array([limit], dtype=mx.float32)],
+        template=[("UP", True)],
         grid=(4096 // 4 * 32, indices.size, 1),
         threadgroup=(64, 1, 1),
         output_shapes=[(*indices.shape, 1, 4096)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+
+
+_MXFP4_DOWN = (
+    _MXFP4_PROJECT
+    + """
+    for (uint r = 0; r < R; ++r) {
+        float value = simd_sum(acc[r]);
+        if (lane == 0)
+            out[slot * N + base + r] = bfloat(value);
+    }
+"""
+)
+
+
+def mxfp4_down(
+    x: mx.array, weight: mx.array, scales: mx.array, indices: mx.array
+) -> mx.array:
+    """Project ten routed activations per token back to the 768-wide latent."""
+    kernel = _get_kernel(
+        "ml5_mxfp4_down", ["x", "weight", "scales", "indices"], ["out"], _MXFP4_DOWN
+    )
+    return kernel(
+        inputs=[x, weight, scales, indices],
+        template=[("UP", False)],
+        grid=(768 // 8 * 32, 10, indices.size // 10),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(*indices.shape, 1, 768)],
         output_dtypes=[mx.bfloat16],
     )[0]
 

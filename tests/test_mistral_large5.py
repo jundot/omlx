@@ -337,7 +337,7 @@ def test_decode_switch_mlp_matches_stock_expert_order(
     nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
     x = mx.random.normal((1, 7, 768), key=mx.random.key(23)).astype(mx.bfloat16)
     indices = ((mx.arange(70).reshape(1, 7, 10) * 7 + 9) % experts).astype(mx.uint32)
-    widths = (1, 6)
+    widths = (1, 2, 3, 4, 5, 6)
     expected = []
     for n in widths:
         h = switch.w1(mx.expand_dims(x[:, :n], (-2, -3)), indices[:, :n])
@@ -362,6 +362,35 @@ def test_decode_switch_mlp_matches_stock_expert_order(
         assert actual.dtype == reference.dtype
         assert mx.array_equal(actual.view(mx.uint8), reference.view(mx.uint8)).item()
     assert fallback_slots == []
+
+
+@needs_nax
+def test_offloaded_decode_matches_stock_mxfp4_projections(tmp_path, monkeypatch):
+    cfg = _tiny_config()
+    cfg.text_config.n_routed_experts = 20
+    cfg.text_config.num_experts_per_tok = 10
+    cfg.text_config.moe_latent_size = 768
+    cfg.text_config.moe_intermediate_size = 4096
+    model = Model(cfg)
+    mlp = model.language_model.model.layers[2].mlp
+    _save_offload_checkpoint(model, tmp_path)
+    model.eval()
+    stock = mlp.switch_mlp
+    assert apply_moe_expert_offload(model, tmp_path, 0.5) == 1
+
+    def unexpected_fallback(name, *args):
+        pytest.fail(f"{name} fell back to gather_qmm")
+
+    monkeypatch.setattr(mlp.switch_mlp.cache, "qmm", unexpected_fallback)
+    x = mx.random.normal((1, 6, 768), key=mx.random.key(42)).astype(mx.bfloat16)
+    for n in range(1, 7):
+        ids = ((mx.arange(n * 10).reshape(1, n, 10) * 7) % 10 + 10 * (n % 2)).astype(
+            mx.uint32
+        )
+        h = stock.w1(mx.expand_dims(x[:, :n], (-2, -3)), ids)
+        expected = stock.w2(clamped_relu2(h, stock.clamp_scale), ids).squeeze(-2)
+        actual = mlp.switch_mlp(x[:, :n], ids)
+        assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
 
 
 @pytest.mark.parametrize("pattern", ["*-*-", "M-M-"])
