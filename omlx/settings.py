@@ -598,8 +598,8 @@ VALID_MEMORY_GUARD_TIERS: set[str] = {"safe", "balanced", "aggressive", "custom"
 SPLASH_KV_FORMATS = frozenset({"int8", "bf16", "nvfp4"})
 # Activation precisions `splash serve --activations` accepts (Splash 1.6.1+).
 SPLASH_ACTIVATIONS = frozenset({"auto", "bf16"})
-# `splash serve --max-concurrent-requests` accepts 1-8.
-SPLASH_MAX_CONCURRENT_REQUESTS = 8
+# `splash serve --max-concurrent-requests` accepts 1-64 from Splash 1.9.0.
+SPLASH_MAX_CONCURRENT_REQUESTS = 64
 
 
 @dataclass
