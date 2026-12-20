@@ -302,7 +302,7 @@ def test_decode_switch_mlp_matches_stock_expert_order(
     nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
     x = mx.random.normal((1, 7, latent), key=mx.random.key(23)).astype(mx.bfloat16)
     indices = ((mx.arange(70).reshape(1, 7, 10) * 7 + 9) % experts).astype(mx.uint32)
-    widths = (1, 6)
+    widths = (1, 2, 3, 4, 6)
     expected = []
     for n in widths:
         h = switch.w1(mx.expand_dims(x[:, :n], (-2, -3)), indices[:, :n])
