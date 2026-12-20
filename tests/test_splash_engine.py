@@ -401,6 +401,23 @@ class TestBinary:
         assert binary.path == custom
         assert binary.auto_detected is False
 
+    def test_version_refreshes_when_only_the_wrapped_program_changes(
+        self, launchers, monkeypatch
+    ):
+        launcher = launchers("splash", version='$(cat "$0.version")')
+        version = launcher.with_suffix(".version")
+        version.write_text("1.8.2")
+        clock = SimpleNamespace(monotonic=lambda: now)
+        monkeypatch.setattr(splash_mod, "time", clock)
+        now = 0
+        assert find_splash_binary(None)[0].version == "1.8.2"
+
+        version.write_text("1.9.0")
+        now = 59
+        assert find_splash_binary(None)[0].version == "1.8.2"
+        now = 60
+        assert find_splash_binary(None)[0].version == "1.9.0"
+
     def test_failed_version_read_is_retried(self, launchers, monkeypatch):
         launcher = launchers("splash")
         answers = iter([None, "1.3.1"])
@@ -411,10 +428,12 @@ class TestBinary:
             return next(answers)
 
         monkeypatch.setattr(splash_mod, "_read_version", read)
-        monkeypatch.setattr(splash_mod, "VERSION_RETRY_SECONDS", 0)
+        now = 0
+        monkeypatch.setattr(splash_mod, "time", SimpleNamespace(monotonic=lambda: now))
         splash_mod._versions.clear()
 
         assert find_splash_binary(None)[0] is None
+        now = 60
         assert find_splash_binary(None)[0].path == launcher
         assert find_splash_binary(None)[0].path == launcher
         assert len(calls) == 2

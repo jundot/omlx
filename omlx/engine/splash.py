@@ -136,8 +136,7 @@ WATCHDOG_POLL_SECONDS = 2
 REQUEST_TIMEOUT_SECONDS = 3600
 STATUS_POLL_SECONDS = 5
 VERSION_TIMEOUT_SECONDS = 30
-# A launcher that failed to report its version is asked again after this.
-VERSION_RETRY_SECONDS = 60
+VERSION_CACHE_SECONDS = 60
 LOG_TAIL_LINES = 5
 
 # 1.3.0 is the first release that loads MLX checkpoints from a local
@@ -431,20 +430,14 @@ def _read_version(path: str) -> str | None:
 
 
 def _splash_version(path: Path) -> str | None:
-    """The version ``<launcher> --version`` reports, read once per file.
-
-    A failed read is retried after VERSION_RETRY_SECONDS: a first run may
-    still be setting the launcher up.
-    """
+    # A launcher can delegate to a program that upgrades independently.
     try:
         key = (str(path), path.stat().st_mtime_ns)
     except OSError:
         return None
     cached = _versions.get(key)
     now = time.monotonic()
-    if cached is not None and (
-        cached[0] is not None or now - cached[1] < VERSION_RETRY_SECONDS
-    ):
+    if cached is not None and now - cached[1] < VERSION_CACHE_SECONDS:
         return cached[0]
     version = _read_version(str(path))
     _versions[key] = (version, now)
