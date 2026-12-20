@@ -2048,11 +2048,6 @@ def test_oqh_split_search_pause_during_round_requeues_without_retry(monkeypatch)
 
     class BlockingSearch(_FakeSearch):
         def search_stream(self, take, code):
-            item = take()
-            if item is None:
-                return
-            key, tiles = item
-            self.calls.append(len(tiles))
             started.set()
             release.wait(10)
             raise launcher.LaunchError("worker closed")
