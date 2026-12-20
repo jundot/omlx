@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -64,6 +65,42 @@ def test_the_local_rank_needs_no_ssh():
 
     assert probe_peer("127.0.0.1", runner=explode) is True
     assert probe_peer("localhost", runner=explode) is True
+
+
+def test_probe_peer_retries_a_failed_ssh_round_trip(monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+    calls = []
+
+    def runner(argv, **_kwargs):
+        calls.append(argv)
+        returncode = 255 if len(calls) == 1 else 0
+        return subprocess.CompletedProcess(
+            argv, returncode, "", "Could not resolve hostname"
+        )
+
+    assert probe_peer("studio.local", runner=runner) is True
+    assert len(calls) == 2
+
+
+def test_read_remote_marker_retries_a_failed_ssh_round_trip(monkeypatch):
+    from omlx.cluster.liveness import read_remote_marker
+
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+    calls = []
+    payload = '{"marker":{"rank":1},"process_live":true,"peer_now":123.0}'
+
+    def runner(argv, **_kwargs):
+        calls.append(argv)
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(
+                argv, 255, "", "Could not resolve hostname"
+            )
+        return subprocess.CompletedProcess(argv, 0, payload, "")
+
+    result = read_remote_marker("studio.local", "/tmp/x.json", runner=runner)
+
+    assert result == ({"rank": 1}, True, 123.0, "")
+    assert len(calls) == 2
 
 
 def test_an_unreachable_peer_is_reported_not_raised(tmp_path):

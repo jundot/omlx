@@ -18,7 +18,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any
 
-from .ssh_policy import apply_cluster_ssh_policy, cluster_ssh_options
+from .ssh_policy import apply_cluster_ssh_policy, cluster_ssh_options, run_ssh_retrying
 
 # Link speed thresholds for distinguishing TB4 from TB5
 _TB4_MAX_SPEED_GTBS = 40  # TB4 is up to 40 Gb/s
@@ -194,22 +194,28 @@ def _rdma_devices(ssh_hostname: str) -> list[str]:
     """
 
     if ssh_hostname in _LOCAL_HOSTS:
-        command = ["ibv_devices"]
+        try:
+            result = subprocess.run(
+                ["ibv_devices"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(
+                f"RDMA device probe failed for {ssh_hostname}: {exc}"
+            ) from exc
     else:
-        command = [
-            "ssh",
-            *cluster_ssh_options(connect_timeout=10),
-            ssh_hostname,
-            "ibv_devices",
-        ]
-    try:
-        result = subprocess.run(
-            command, capture_output=True, text=True, check=False, timeout=30
+        result = run_ssh_retrying(
+            [
+                "ssh",
+                *cluster_ssh_options(connect_timeout=10),
+                ssh_hostname,
+                "ibv_devices",
+            ],
+            timeout=30,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError(
-            f"RDMA device probe failed for {ssh_hostname}: {exc}"
-        ) from exc
     if getattr(result, "returncode", 0) != 0:
         detail = str(result.stderr or result.stdout or "").strip()
         raise RuntimeError(
@@ -649,19 +655,23 @@ def parse_wifi_interfaces(output: str) -> frozenset[str]:
 def _read(ssh_hostname: str, command: list[str]) -> str:
     """Run one read-only command on a host, returning "" when it cannot run."""
 
-    if ssh_hostname not in _LOCAL_HOSTS:
-        command = [
-            "ssh",
-            *cluster_ssh_options(connect_timeout=10),
-            ssh_hostname,
-            *command,
-        ]
-    try:
-        result = subprocess.run(
-            command, capture_output=True, text=True, check=False, timeout=30
+    if ssh_hostname in _LOCAL_HOSTS:
+        try:
+            result = subprocess.run(
+                command, capture_output=True, text=True, check=False, timeout=30
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    else:
+        result = run_ssh_retrying(
+            [
+                "ssh",
+                *cluster_ssh_options(connect_timeout=10),
+                ssh_hostname,
+                *command,
+            ],
+            timeout=30,
         )
-    except (OSError, subprocess.SubprocessError):
-        return ""
     return result.stdout
 
 

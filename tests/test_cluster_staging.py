@@ -911,6 +911,28 @@ def test_remote_default_uses_published_worker_shim(monkeypatch):
     assert commands[0][-1].startswith(CLUSTER_PYTHON_SHIM + " -c ")
 
 
+def test_remote_python_retries_a_failed_ssh_round_trip(monkeypatch):
+    from omlx.cluster.staging import run_remote_python
+
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if len(calls) == 1:
+            return SimpleNamespace(
+                returncode=255, stdout="", stderr="Could not resolve hostname"
+            )
+        return SimpleNamespace(returncode=0, stdout='{"ok": true}', stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    assert run_remote_python(
+        "studio.local", "print('{}')", "model", description="test"
+    ) == {"ok": True}
+    assert len(calls) == 2
+
+
 @pytest.mark.parametrize(
     "source_local,destination_local", [(True, False), (False, True), (False, False)]
 )
