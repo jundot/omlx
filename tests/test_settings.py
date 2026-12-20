@@ -636,6 +636,7 @@ class TestCacheSettings:
             "hot_cache_max_size": "0",
             "ssd_cache_auto_ratio": 0.5,
             "ssd_cache_min_free_size": "0",
+            "ssd_cache_volumes": [],
             "hot_cache_write_through": False,
             "ane_compile_cache": False,
             "initial_cache_blocks": 256,

@@ -30,9 +30,11 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from ..ssd_volumes import read_only
 from ..utils.gpu_power import _pid_alive
 from .deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .paged_ssd_cache import (
+    PagedSSDCacheManager,
     HAS_MLX,
     _encode_shape,
     _extract_tensor_bytes,
@@ -110,6 +112,8 @@ def _owned_by_live_peer(name: str) -> bool:
 
 def reset_boundary_snapshot_root(base_dir: Path) -> None:
     """Remove boundary snapshots of this process and of exited processes."""
+    if base_dir.is_dir() and read_only(base_dir):
+        return
     snapshot_root = base_dir / "_boundary_snapshots"
     if snapshot_root.is_symlink():
         logger.warning(
@@ -165,6 +169,7 @@ class BoundarySnapshotSSDStore:
         self,
         base_dir: Path,
         *,
+        ssd_manager: PagedSSDCacheManager | None = None,
         pending_max_bytes: int = _DEFAULT_PENDING_MAX_BYTES,
         gdn_sidecar_state_dtype: str = "fp32",
     ) -> None:
@@ -188,7 +193,9 @@ class BoundarySnapshotSSDStore:
             )
         self._session_id = f"{os.getpid()}-{uuid.uuid4().hex}"
         self._snapshot_dir = self._snapshot_root / self._session_id
-        self._snapshot_dir.mkdir(parents=True, exist_ok=True)
+        self._ssd_manager = ssd_manager
+        if self._can_stage():
+            self._snapshot_dir.mkdir(parents=True, exist_ok=True)
         if self._snapshot_dir.is_symlink():
             raise ValueError(
                 f"Refusing to use symlinked boundary snapshot session: {self._snapshot_dir}"
@@ -237,6 +244,11 @@ class BoundarySnapshotSSDStore:
     # Public API
     # ------------------------------------------------------------------
 
+    def _can_stage(self):
+        if self._ssd_manager is None or not self._ssd_manager._volumes:
+            return True
+        return self._ssd_manager._volumes[self._snapshot_root.parent].writable()
+
     def save(
         self,
         request_id: str,
@@ -270,7 +282,7 @@ class BoundarySnapshotSSDStore:
         bool
             True if successfully enqueued for writing.
         """
-        if not HAS_MLX:
+        if not HAS_MLX or not self._can_stage():
             return False
 
         try:
@@ -468,6 +480,14 @@ class BoundarySnapshotSSDStore:
     def load_file(self, file_path: Path) -> list[dict[str, Any]] | None:
         """Load a committed recurrent checkpoint from an explicit path."""
         file_path = Path(file_path)
+        if (self._ssd_manager is not None and self._ssd_manager._volumes
+                and not file_path.is_relative_to(self._snapshot_root)):
+            try:
+                data = self._ssd_manager.load_sidecar_tensors(file_path)
+                return self._decode_file(data)
+            except Exception as exc:
+                logger.debug("Unavailable SSD checkpoint %s: %s", file_path, exc)
+                return None
         try:
             file_path.resolve(strict=True).relative_to(
                 self._snapshot_root.parent.resolve(strict=True)
@@ -483,21 +503,24 @@ class BoundarySnapshotSSDStore:
             return None
         try:
             data = mx.load(str(file_path), return_metadata=True)
-            if not (isinstance(data, tuple) and len(data) == 2):
-                return None
-            arrays, metadata = data
-            reconstructed = self._reconstruct_from_safetensors(arrays, metadata)
-            if reconstructed is None:
-                return None
-            # ``take_staged_file`` transfers this path to a caller that may
-            # move or unlink it immediately after load_file returns. Detach
-            # every lazy input from the file before returning cache state.
-            if arrays:
-                mx.eval(*arrays.values())
-            return reconstructed
+            return self._decode_file(data)
         except Exception as e:
             logger.debug("Failed to load committed boundary snapshot %s: %s", file_path, e)
             return None
+
+    def _decode_file(self, data):
+        if not (isinstance(data, tuple) and len(data) == 2):
+            return None
+        arrays, metadata = data
+        reconstructed = self._reconstruct_from_safetensors(arrays, metadata)
+        if reconstructed is None:
+            return None
+        # ``take_staged_file`` transfers this path to a caller that may
+        # move or unlink it immediately after load_file returns. Detach
+        # every lazy input from the file before returning cache state.
+        if arrays:
+            mx.eval(*arrays.values())
+        return reconstructed
 
     def take_staged_file(
         self,
@@ -729,7 +752,7 @@ class BoundarySnapshotSSDStore:
         try:
             # Remove files.
             req_dir = self._request_dir(request_id)
-            if self._is_safe_snapshot_path(req_dir) and req_dir.exists():
+            if self._can_stage() and self._is_safe_snapshot_path(req_dir) and req_dir.exists():
                 try:
                     shutil.rmtree(req_dir)
                 except Exception as e:
@@ -843,6 +866,8 @@ class BoundarySnapshotSSDStore:
                 if acquired:
                     self._cancelled_requests.clear()
 
+            if not self._can_stage():
+                return
             if self._snapshot_dir.exists():
                 try:
                     shutil.rmtree(self._snapshot_dir)

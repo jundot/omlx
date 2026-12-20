@@ -2201,6 +2201,7 @@ class SchedulerConfig:
     # Appended to preserve positional SchedulerConfig callers.
     paged_ssd_cache_auto_ratio: float = 0.5
     paged_ssd_cache_min_free_bytes: int = 0
+    paged_ssd_cache_volumes: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -12289,6 +12290,7 @@ class Scheduler:
                     auto_size=self.config.paged_ssd_cache_auto_size,
                     ssd_cache_auto_ratio=self.config.paged_ssd_cache_auto_ratio,
                     ssd_cache_min_free_bytes=self.config.paged_ssd_cache_min_free_bytes,
+                    ssd_cache_volumes=self.config.paged_ssd_cache_volumes,
                     hot_cache_max_bytes=self.config.hot_cache_max_size,
                     hot_cache_only=self.config.hot_cache_only,
                     hot_cache_write_through=self.config.hot_cache_write_through,
@@ -17899,6 +17901,7 @@ class Scheduler:
                 auto_size=self.config.paged_ssd_cache_auto_size,
                 ssd_cache_auto_ratio=self.config.paged_ssd_cache_auto_ratio,
                 ssd_cache_min_free_bytes=self.config.paged_ssd_cache_min_free_bytes,
+                ssd_cache_volumes=self.config.paged_ssd_cache_volumes,
                 hot_cache_max_bytes=self.config.hot_cache_max_size,
                 hot_cache_only=self.config.hot_cache_only,
                 hot_cache_write_through=self.config.hot_cache_write_through,
@@ -17931,6 +17934,7 @@ class Scheduler:
                 try:
                     self._boundary_snapshot_store = BoundarySnapshotSSDStore(
                         base_dir=Path(self.config.paged_ssd_cache_dir),
+                        ssd_manager=self.paged_ssd_cache_manager,
                         pending_max_bytes=self.config.gdn_ssd_pending_max_bytes,
                         gdn_sidecar_state_dtype=(
                             self.config.gdn_sidecar_state_dtype

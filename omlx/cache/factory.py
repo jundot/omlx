@@ -10,7 +10,7 @@ by mlx-lm's BatchGenerator. When paged SSD cache is disabled, no oMLX caching
 is performed.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, TYPE_CHECKING
 
@@ -49,6 +49,7 @@ class CacheConfig:
     paged_ssd_cache_auto_size: bool = False
     paged_ssd_cache_auto_ratio: float = 0.5
     paged_ssd_cache_min_free_bytes: int = 0
+    paged_ssd_cache_volumes: list[dict] = field(default_factory=list)
 
 
 class CacheFactory:
@@ -130,6 +131,7 @@ class CacheFactory:
             auto_size=config.paged_ssd_cache_auto_size,
             ssd_cache_auto_ratio=config.paged_ssd_cache_auto_ratio,
             ssd_cache_min_free_bytes=config.paged_ssd_cache_min_free_bytes,
+            ssd_cache_volumes=config.paged_ssd_cache_volumes,
             expected_model_name=config.model_name or "",
             expected_block_size=config.block_size,
             expected_block_size_tokens=config.block_size,

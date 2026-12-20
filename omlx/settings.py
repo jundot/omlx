@@ -37,6 +37,7 @@ from .config import (
     parse_ssd_min_free_size,
     validate_ssd_auto_ratio,
 )
+from .ssd_volumes import validate_volumes
 from .utils.tls import normalize_tls_path, tls_config_error
 
 if TYPE_CHECKING:
@@ -444,6 +445,7 @@ class CacheSettings:
     gdn_sidecar_state_dtype: str = "fp32"
     ssd_cache_auto_ratio: float = 0.5
     ssd_cache_min_free_size: str = "0"
+    ssd_cache_volumes: list[dict] = field(default_factory=list)
     # Runtime-only: the configured dir that GlobalSettings.ensure_directories()
     # could not create, e.g. on a disconnected external drive.
     unavailable_ssd_cache_dir: Path | None = field(
@@ -550,6 +552,7 @@ class CacheSettings:
             "ssd_cache_max_size": self.ssd_cache_max_size,
             "ssd_cache_auto_ratio": self.ssd_cache_auto_ratio,
             "ssd_cache_min_free_size": self.ssd_cache_min_free_size,
+            "ssd_cache_volumes": self.ssd_cache_volumes,
             "hot_cache_max_size": self.hot_cache_max_size,
             "hot_cache_write_through": self.hot_cache_write_through,
             "ane_compile_cache": self.ane_compile_cache,
@@ -600,6 +603,7 @@ class CacheSettings:
             ssd_cache_max_size=data.get("ssd_cache_max_size", "auto"),
             ssd_cache_auto_ratio=data.get("ssd_cache_auto_ratio", 0.5),
             ssd_cache_min_free_size=data.get("ssd_cache_min_free_size", "0"),
+            ssd_cache_volumes=validate_volumes(data.get("ssd_cache_volumes", [])),
             hot_cache_max_size=hot_cache_max_size,
             hot_cache_write_through=bool(
                 data.get("hot_cache_write_through", False)
@@ -1818,7 +1822,8 @@ class GlobalSettings:
         # dir is unavailable. Writing to another disk could fill it unnoticed.
         cache_dir = self.cache.get_ssd_cache_dir(self.base_path)
         try:
-            cache_dir.mkdir(parents=True, exist_ok=True)
+            if not cache_dir.is_dir():
+                cache_dir.mkdir(parents=True, exist_ok=True)
         except OSError as e:
             if cache_dir == self.base_path / "cache":
                 logger.error(f"Failed to create directory {cache_dir}: {e}")
@@ -2199,6 +2204,7 @@ class GlobalSettings:
             paged_ssd_cache_auto_size=self.cache.ssd_cache_max_size.lower() == "auto",
             paged_ssd_cache_auto_ratio=self.cache.ssd_cache_auto_ratio,
             paged_ssd_cache_min_free_bytes=self.cache.get_ssd_cache_min_free_bytes(),
+            paged_ssd_cache_volumes=self.cache.ssd_cache_volumes,
             hot_cache_max_size=self.cache.get_hot_cache_max_size_bytes(),
             hot_cache_write_through=self.cache.hot_cache_write_through,
             gdn_ssd_split_enabled=self.cache.get_gdn_ssd_split_enabled(),
