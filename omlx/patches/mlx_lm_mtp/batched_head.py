@@ -135,6 +135,21 @@ def draft(batch, jobs):
         )
         selected = mx.take_along_axis(raw_hidden, positions, axis=1)
         logits = mx.take_along_axis(all_logits, positions, axis=1)
+    elif getattr(host, "_omlx_mtp_head_hidden_normed", False):
+        head = host.mtp(host.model.embed_tokens(tokens), hidden, cache=cache)
+        selected = mx.take_along_axis(head, positions, axis=1)
+        project = getattr(host, "_project_mtp_draft_logits", None) or getattr(
+            host, "_project_logits", None
+        )
+        logits = (
+            project(selected)
+            if callable(project)
+            else (
+                host.model.embed_tokens.as_linear(selected)
+                if host.args.tie_word_embeddings
+                else host.lm_head(selected)
+            )
+        )
     else:
         head = host.mtp(hidden, tokens, host.model.embed_tokens, cache)
         selected = mx.take_along_axis(head, positions, axis=1)

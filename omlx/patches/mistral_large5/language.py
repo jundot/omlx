@@ -11,12 +11,11 @@ from mlx_lm.models.base import create_attention_mask, create_ssm_mask
 from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
 from mlx_vlm.models.base import LanguageModelOutput
 
-from ...custom_kernels.nax import is_nax_available
 from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
 from .config import MistralLarge5LayerSpec, TextConfig
 from .gdp import MistralGDPAttention, gdp_recurrence
-from .kernels import affine_decode_head, wide_read2_rms_norm
+from .kernels import affine_decode_head, affine_q4_decode_head, wide_read2_rms_norm
 from .moe import (
     ClampedReLU2FeedForward,
     MistralLatentMoE,
@@ -98,7 +97,6 @@ class MistralLarge5DecoderLayer(nn.Module):
             and 2 <= streams.shape[1] <= 4
             and streams.dtype == mx.bfloat16
             and mx.default_device() == mx.gpu
-            and is_nax_available()
             and not qwen35_verify_qmm.is_row_exact_armed()
         ):
             output = self._verify_gdp(streams, cache, gdn_sink)
@@ -263,6 +261,8 @@ class LanguageModel(nn.Module):
         self.unemb_logits_in_fp32 = bool(config.unemb_logits_in_fp32)
         self._omlx_mtp_decode_enabled = False
         self._omlx_mtp_chain = False
+        self._omlx_mtp_multi_request = False
+        self._omlx_mtp_batch_rollback = False
         self._omlx_mtp_depth = 3
         self._omlx_mtp_depth_fixed = False
         if not config.tie_word_embeddings:
@@ -289,6 +289,8 @@ class LanguageModel(nn.Module):
         active = bool(enabled and has_head)
         self._omlx_mtp_decode_enabled = active
         self._omlx_mtp_chain = active
+        self._omlx_mtp_multi_request = active
+        self._omlx_mtp_batch_rollback = active
         self._omlx_mtp_head_hidden_normed = True
         max_depth = int((self.config.mtp_config or {}).get("depth", 3))
         self._omlx_mtp_depth = max(1, min(int(depth), max_depth))
@@ -324,8 +326,10 @@ class LanguageModel(nn.Module):
                 not self.training
                 and h.dtype == mx.float32
                 and h.ndim == 3
-                and h.shape[0] == 1
-                and 1 <= h.shape[1] <= 4
+                and (
+                    (h.shape[0] == 1 and 1 <= h.shape[1] <= 4)
+                    or (h.shape[1] == 1 and 2 <= h.shape[0] <= 8)
+                )
                 and h.shape[2] == 3072
                 and type(head) is nn.QuantizedLinear
                 and head.mode == "affine"
@@ -339,12 +343,93 @@ class LanguageModel(nn.Module):
                 and head.scales.dtype == head.biases.dtype == mx.bfloat16
                 and "bias" not in head
                 and mx.default_device() == mx.gpu
-                and is_nax_available()
                 and not qwen35_verify_qmm.is_row_exact_armed()
             ):
+                if h.shape[0] > 1:
+                    out = affine_decode_head(
+                        h.reshape(1, h.shape[0], 3072),
+                        head.weight,
+                        head.scales,
+                        head.biases,
+                    )
+                    return out.reshape(h.shape[0], 1, head.weight.shape[0])
                 return affine_decode_head(h, head.weight, head.scales, head.biases)
             return head(h)
         return self.model.embed_tokens.as_linear(h)
+
+    def _get_mtp_draft_lm_head(
+        self,
+    ) -> tuple[mx.array, mx.array, mx.array] | None:
+        """Lazily build and cache a 4-bit affine shadow lm_head for MTP draft steps."""
+        head = self.lm_head
+        cached = self.__dict__.get("_mtp_draft_lm_head")
+        if cached is not None and cached[0] is head:
+            return cached[1]
+        if not (
+            head is not None
+            and type(head) is nn.QuantizedLinear
+            and head.mode == "affine"
+            and head.bits >= 6
+            and head.group_size == 64
+            and head.weight.shape[0] >= 65536
+            and head.weight.shape[0] % 8 == 0
+            and head.weight.shape[1] * 32 == 3072 * head.bits
+            and head.scales.shape == (head.weight.shape[0], 48)
+            and head.biases.shape == head.scales.shape
+            and head.weight.dtype == mx.uint32
+            and head.scales.dtype == head.biases.dtype == mx.bfloat16
+            and "bias" not in head
+            and mx.default_device() == mx.gpu
+        ):
+            object.__setattr__(self, "_mtp_draft_lm_head", (head, None))
+            return None
+
+        vocab = head.weight.shape[0]
+        chunk_rows = 32768
+        w_chunks: list[mx.array] = []
+        s_chunks: list[mx.array] = []
+        b_chunks: list[mx.array] = []
+        for start in range(0, vocab, chunk_rows):
+            end = min(start + chunk_rows, vocab)
+            w_bf16 = mx.dequantize(
+                head.weight[start:end],
+                head.scales[start:end],
+                head.biases[start:end],
+                group_size=head.group_size,
+                bits=head.bits,
+                mode=head.mode,
+            ).astype(mx.bfloat16)
+            wq_c, sc_c, bi_c = mx.quantize(
+                w_bf16, group_size=64, bits=4, mode="affine"
+            )
+            sc_c = sc_c.astype(mx.bfloat16)
+            bi_c = bi_c.astype(mx.bfloat16)
+            mx.eval(wq_c, sc_c, bi_c)
+            w_chunks.append(wq_c)
+            s_chunks.append(sc_c)
+            b_chunks.append(bi_c)
+        wq = mx.contiguous(mx.concatenate(w_chunks, axis=0))
+        scales = mx.contiguous(mx.concatenate(s_chunks, axis=0))
+        biases = mx.contiguous(mx.concatenate(b_chunks, axis=0))
+        mx.eval(wq, scales, biases)
+        bundle = (wq, scales, biases)
+        object.__setattr__(self, "_mtp_draft_lm_head", (head, bundle))
+        return bundle
+
+    def _project_mtp_draft_logits(self, h: mx.array) -> mx.array:
+        """Project single-token MTP draft logits via the lossless Q4 shadow head when eligible."""
+        if (
+            not self.training
+            and h.ndim == 3
+            and h.shape == (1, 1, 3072)
+            and mx.default_device() == mx.gpu
+            and not qwen35_verify_qmm.is_row_exact_armed()
+        ):
+            draft_head = self._get_mtp_draft_lm_head()
+            if draft_head is not None:
+                wq, scales, biases = draft_head
+                return affine_q4_decode_head(h.astype(mx.float32), wq, scales, biases)
+        return self._project_logits(h)
 
     def mtp_forward(
         self,
@@ -364,7 +449,7 @@ class LanguageModel(nn.Module):
             if logits_keep and out_h.shape[1] > logits_keep
             else out_h
         )
-        logits = self._project_logits(logits_src)
+        logits = self._project_mtp_draft_logits(logits_src)
         return (logits, out_h) if return_hidden else logits
 
     def rollback_speculative_cache(
@@ -374,12 +459,20 @@ class LanguageModel(nn.Module):
         accepted: Any,
         block_size: int,
     ) -> int:
-        """Rewind KV caches and replay GDP recurrent states to the accepted prefix."""
-        accepted = int(accepted)
-        n_keep = accepted + 1
-        trim = int(block_size) - n_keep
-        if trim <= 0:
-            return accepted
+        """Rewind KV caches and replay/select GDP recurrent states to accepted prefix(es)."""
+        block_size = int(block_size)
+        if isinstance(accepted, mx.array):
+            accepted_list = [int(v) for v in accepted.reshape(-1).tolist()]
+        elif isinstance(accepted, (list, tuple)):
+            accepted_list = [int(v) for v in accepted]
+        else:
+            accepted_list = [int(accepted)]
+
+        if not accepted_list:
+            return 0
+        n_keep_list = [a + 1 for a in accepted_list]
+        if all(nk >= block_size for nk in n_keep_list):
+            return max(accepted_list)
 
         n_recurrent = sum(1 for c in caches if c is not None and _is_recurrent_cache(c))
         if n_recurrent and len(gdn_states or ()) < n_recurrent:
@@ -388,6 +481,8 @@ class LanguageModel(nn.Module):
                 f"states for {n_recurrent} recurrent layers"
             )
 
+        uniform = len(set(n_keep_list)) == 1
+        kv_leaves: list[Any] = []
         gdn_idx = 0
         for cache in caches:
             if cache is None:
@@ -398,9 +493,43 @@ class LanguageModel(nn.Module):
                 gdn_idx += 1
                 if entry and entry[0] == "snapshot":
                     _, state_hist, conv_input, kernel_size = entry
-                    cache[0] = conv_input[:, n_keep : n_keep + kernel_size - 1]
-                    cache[1] = state_hist[:, n_keep - 1]
-                    cache.advance(-trim)
+                    batch = int(state_hist.shape[0])
+                    row_keeps = (
+                        n_keep_list * batch
+                        if len(n_keep_list) == 1 and batch > 1
+                        else n_keep_list
+                    )
+                    if len(set(row_keeps)) == 1:
+                        nk = row_keeps[0]
+                        trim = block_size - nk
+                        cache[0] = conv_input[:, nk : nk + kernel_size - 1]
+                        cache[1] = state_hist[:, nk - 1]
+                        if trim > 0:
+                            cache.advance(-trim)
+                    else:
+                        row_idx = mx.arange(batch, dtype=mx.int32)
+                        state_idx = mx.array(
+                            [nk - 1 for nk in row_keeps], dtype=mx.int32
+                        )
+                        cache[1] = state_hist[row_idx, state_idx]
+                        conv_pos = (
+                            mx.array(row_keeps, dtype=mx.int32)[:, None]
+                            + mx.arange(kernel_size - 1, dtype=mx.int32)[None, :]
+                        )
+                        cache[0] = mx.take_along_axis(
+                            conv_input, conv_pos[:, :, None], axis=1
+                        )
+                        trims = mx.array(
+                            [block_size - nk for nk in row_keeps], dtype=mx.int32
+                        )
+                        if cache.lengths is not None:
+                            cache.lengths = cache.lengths + trims.astype(
+                                cache.lengths.dtype
+                            )
+                        if getattr(cache, "left_padding", None) is not None:
+                            cache.left_padding = cache.left_padding + trims.astype(
+                                cache.left_padding.dtype
+                            )
                 else:
                     (
                         q,
@@ -413,21 +542,101 @@ class LanguageModel(nn.Module):
                         kernel_size,
                         mask,
                     ) = entry
-                    _, state_n = gdp_recurrence(
-                        q[:, :n_keep],
-                        k[:, :n_keep],
-                        v[:, :n_keep],
-                        g[:, :n_keep],
-                        beta[:, :n_keep],
-                        state=init_state,
-                        mask=mask[:, :n_keep] if mask is not None else None,
+                    batch = int(q.shape[0])
+                    row_keeps = (
+                        n_keep_list * batch
+                        if len(n_keep_list) == 1 and batch > 1
+                        else n_keep_list
                     )
-                    cache[0] = conv_input[:, n_keep : n_keep + kernel_size - 1]
-                    cache[1] = state_n
-                    cache.advance(-trim)
+                    if len(set(row_keeps)) == 1:
+                        nk = row_keeps[0]
+                        trim = block_size - nk
+                        _, state_n = gdp_recurrence(
+                            q[:, :nk],
+                            k[:, :nk],
+                            v[:, :nk],
+                            g[:, :nk],
+                            beta[:, :nk],
+                            state=init_state,
+                            mask=mask[:, :nk] if mask is not None else None,
+                        )
+                        cache[0] = conv_input[:, nk : nk + kernel_size - 1]
+                        cache[1] = state_n
+                        if trim > 0:
+                            cache.advance(-trim)
+                    else:
+                        max_keep = max(row_keeps)
+                        ends = mx.array(row_keeps, dtype=mx.int32)
+                        step_mask = (
+                            mx.arange(max_keep, dtype=mx.int32)[None, :]
+                            < ends[:, None]
+                        )
+                        combined_mask = (
+                            step_mask
+                            if mask is None
+                            else step_mask & mask[:, :max_keep].astype(mx.bool_)
+                        )
+                        _, state_n = gdp_recurrence(
+                            q[:, :max_keep],
+                            k[:, :max_keep],
+                            v[:, :max_keep],
+                            g[:, :max_keep],
+                            beta[:, :max_keep],
+                            state=init_state,
+                            mask=combined_mask,
+                        )
+                        conv_pos = (
+                            ends[:, None]
+                            + mx.arange(kernel_size - 1, dtype=mx.int32)[None, :]
+                        )
+                        cache[0] = mx.take_along_axis(
+                            conv_input, conv_pos[:, :, None], axis=1
+                        )
+                        cache[1] = state_n
+                        trims = mx.array(
+                            [block_size - nk for nk in row_keeps], dtype=mx.int32
+                        )
+                        if cache.lengths is not None:
+                            cache.lengths = cache.lengths + trims.astype(
+                                cache.lengths.dtype
+                            )
+                        if getattr(cache, "left_padding", None) is not None:
+                            cache.left_padding = cache.left_padding + trims.astype(
+                                cache.left_padding.dtype
+                            )
             else:
-                cache.trim(trim)
-        return accepted
+                subs = getattr(cache, "caches", None)
+                if subs is not None:
+                    kv_leaves.extend(c for c in subs if c is not None)
+                else:
+                    kv_leaves.append(cache)
+
+        active_kv = [c for c in kv_leaves if not getattr(c, "is_speculating", False)]
+        if active_kv:
+            if uniform:
+                trim = block_size - n_keep_list[0]
+                if trim > 0:
+                    for leaf in active_kv:
+                        leaf.trim(trim)
+            else:
+                try:
+                    from mlx_vlm.speculative import cache_state as vlm_cache_state
+
+                    vlm_cache_state._trim_append_caches(
+                        active_kv, n_keep_list, block_size
+                    )
+                except ImportError:
+                    max_keep = max(n_keep_list)
+                    uniform_trim = block_size - max_keep
+                    extra = [max_keep - nk for nk in n_keep_list]
+                    for leaf in active_kv:
+                        if uniform_trim > 0:
+                            leaf.trim(uniform_trim)
+                        if any(extra):
+                            leaf.prepare(right_padding=extra)
+                            leaf.finalize()
+
+        return max(accepted_list)
 
     def __call__(
         self,

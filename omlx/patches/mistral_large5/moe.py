@@ -11,12 +11,18 @@ from mlx_lm.models.switch_layers import (
     _scatter_unsort,
 )
 
-from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.quant_matmul import fast as quant_fast
+from .. import qwen35_verify_qmm
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
 from .config import TextConfig
-from .kernels import clamped_relu2_fast, mxfp4_relu2, wide_read_rms_norm, wide_write
+from .kernels import (
+    clamped_relu2_fast,
+    mxfp4_relu2,
+    mxfp4_w2_weighted_sum,
+    wide_read_rms_norm,
+    wide_write,
+)
 
 
 def clamped_relu2(x: mx.array, clamp_scale: float) -> mx.array:
@@ -90,8 +96,10 @@ class SwitchClampedReLU2MLP(nn.Module):
         fused = (
             not self.training
             and x.ndim == 5
-            and x.shape[0] == 1
-            and 1 <= x.shape[1] <= 6
+            and (
+                (x.shape[0] == 1 and 1 <= x.shape[1] <= 6)
+                or (x.shape[1] == 1 and 2 <= x.shape[0] <= 8)
+            )
             and x.shape[2:] == (1, 1, 768)
             and x.dtype == mx.bfloat16
             and indices.shape == (*x.shape[:2], 10)
@@ -105,7 +113,7 @@ class SwitchClampedReLU2MLP(nn.Module):
             and w.weight.dtype == mx.uint32
             and "bias" not in w
             and mx.default_device() == mx.gpu
-            and is_nax_available()
+            and not qwen35_verify_qmm.is_row_exact_armed()
         )
         do_sort = not fused and (indices.size >= 64 or indices.shape[-2] > 2)
         idx = indices
@@ -128,6 +136,21 @@ class SwitchClampedReLU2MLP(nn.Module):
             x = x_tok[row_map]
         if fused:
             h = mxfp4_relu2(x, w.weight, w.scales, indices, self.clamp_scale)
+            w2 = self.w2
+            if (
+                weighted_sum
+                and scores is not None
+                and type(w2) is QuantizedSwitchLinear
+                and w2.mode == "mxfp4"
+                and w2.bits == 4
+                and w2.group_size == 32
+                and w2.weight.shape[1:] == (768, 512)
+                and w2.scales.shape == (w2.weight.shape[0], 768, 128)
+                and w2.weight.dtype == mx.uint32
+                and w2.scales.dtype == mx.uint8
+                and "bias" not in w2
+            ):
+                return mxfp4_w2_weighted_sum(h, w2.weight, w2.scales, indices, scores)
         else:
             if h is None:
                 h = w(x, idx, sorted_indices=do_sort)

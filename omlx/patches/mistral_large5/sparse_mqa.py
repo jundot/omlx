@@ -9,7 +9,7 @@ import mlx.nn as nn
 from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.sparse_index import fast as index_fast
 from ..glm_moe_dsa.indexer_nax import indexer_scores_nax, max_rows_per_call
-from . import sparse_mqa_nax
+from . import sparse_mqa_metal3, sparse_mqa_nax
 from .config import TextConfig
 from .kernels import indexer_scores_h4_d128
 
@@ -87,6 +87,26 @@ class MistralLarge5Indexer(nn.Module):
             )
             if out is not None:
                 return out[None, :, :]
+
+        if (
+            mx.default_device() == mx.gpu
+            and mask_chunk is None
+            and lc >= _NAX_INDEXER_MIN_ROWS
+            and not is_nax_available()
+            and sparse_mqa_metal3.supports_indexer(q_chunk, k, w_chunk)
+        ):
+            use_native_topk = (
+                index_fast.is_native_available()
+                and self.index_topk in _NATIVE_TOPK_SIZES
+            )
+            return sparse_mqa_metal3.indexer_scores_tiled(
+                q_chunk,
+                k,
+                w_chunk,
+                q_offset,
+                out_dtype=q_chunk.dtype if use_native_topk else mx.float32,
+                sentinel=-1e30 if use_native_topk else -float("inf"),
+            )
 
         if (
             mx.default_device() == mx.gpu
@@ -267,6 +287,17 @@ class MistralSparseMQAAttention(nn.Module):
             and sparse_mqa_nax.supports(queries, keys, values, topk_idx)
         ):
             return sparse_mqa_nax.sparse_mqa_attention(
+                queries, keys, values, topk_idx, self.scale
+            )
+
+        if (
+            mx.default_device() == mx.gpu
+            and not isinstance(mask, mx.array)
+            and q_len >= _SPARSE_MQA_BATCHED_ROWS
+            and not is_nax_available()
+            and sparse_mqa_metal3.supports_sparse_mqa(queries, keys, values, topk_idx)
+        ):
+            return sparse_mqa_metal3.sparse_mqa_attention(
                 queries, keys, values, topk_idx, self.scale
             )
 
