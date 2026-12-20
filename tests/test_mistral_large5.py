@@ -442,6 +442,24 @@ def test_offloaded_mxfp4_experts_match_resident_after_eviction(tmp_path):
     assert mx.array_equal(actual, logits).item()
 
 
+def test_offloaded_top10_prefill_matches_resident_logits(tmp_path):
+    mx.random.seed(23)
+    cfg = _tiny_config(index_topk=32)
+    cfg.text_config.n_routed_experts = 32
+    cfg.text_config.num_experts_per_tok = 10
+    model = Model(cfg)
+    model.set_dtype(mx.bfloat16)
+    model.eval()
+    _save_offload_checkpoint(model, tmp_path)
+    lm = model.language_model
+    tokens = mx.array([[118, 60, 79, 89, 52, 24, 50, 38, 100]])
+    expected = lm(tokens, cache=lm.make_cache()).logits
+    mx.eval(expected)
+    assert apply_moe_expert_offload(model, tmp_path, 0.5) == 1
+    actual = lm(tokens, cache=lm.make_cache()).logits
+    assert mx.array_equal(actual, expected).item()
+
+
 @needs_nax
 def test_offloaded_gdp_keeps_route_reads_outside_compiled_verify(tmp_path):
     mx.random.seed(123)

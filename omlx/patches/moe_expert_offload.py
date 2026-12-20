@@ -53,12 +53,20 @@ from mlx_lm.models.switch_layers import (
 
 from ..custom_kernels.moe_staging import EXPERTS, MAX_BYTES, Staging
 from ..custom_kernels.moe_staging import NATIVE_AVAILABLE as STAGING_AVAILABLE
+from ..custom_kernels.quant_matmul import fast as quant_fast
 from ..model_settings import is_qwen4_exp_model_type
 from ..oqh import offload as trellis_offload
 from ..scheduler import _sync_and_clear_cache
 from .mistral_large5.config import TextConfig
 from .mistral_large5.gdp import MistralGDPAttention
-from .mistral_large5.moe import SwitchClampedReLU2MLP, _combine_experts, clamped_relu2
+from .mistral_large5.moe import (
+    SwitchClampedReLU2MLP,
+    _can_fuse_relu2,
+    _can_sum_routes,
+    _combine_experts,
+    _sort_experts,
+    clamped_relu2,
+)
 from .moe_offload_compat import mistral_expert_layout, oqh_switch_layout
 from .moe_slot_cache import SlotCache
 
@@ -962,6 +970,7 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
 
     def __init__(self, mlp: SwitchClampedReLU2MLP, capacity, disk, floor):
         nn.Module.__init__(self)
+        self.train(mlp.training)
         self.cache = ExpertCache(mlp, capacity, disk, floor, projs=("w1", "w2"))
         self.clamp_scale = mlp.clamp_scale
         self._overlap = True
@@ -972,7 +981,24 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
 
     def __call__(self, x, indices, scores=None, weighted_sum=False):
         out = super().__call__(x, indices)
-        return _combine_experts(out, scores) if weighted_sum else out
+        if not weighted_sum:
+            return out
+        if _sort_experts(indices) and _can_sum_routes(out, indices):
+            w, scales, _ = self.cache.resident["w1"]
+            if self.training or not _can_fuse_relu2(
+                mx.expand_dims(x, (-2, -3)),
+                indices,
+                w,
+                scales,
+                self.cache.qparams["w1"],
+            ):
+                # Sorted resident routes accumulate in FP32. Slots already return route order.
+                return quant_fast.moe_weighted_sum(
+                    out.reshape(indices.size, 1, -1),
+                    mx.arange(indices.size, dtype=mx.uint32),
+                    scores,
+                )
+        return _combine_experts(out, scores)
 
 
 def _resolve_model_dir(model_path: str | Path) -> Path | None:
