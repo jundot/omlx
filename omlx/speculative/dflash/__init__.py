@@ -32,6 +32,7 @@ from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
 from mlx_vlm.utils import get_model_path
 
+from ...custom_kernels.nax import is_nax_available
 from ...model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
 from ...patches import qwen35_packed_linear
 from .drafter import DFlashDrafter
@@ -383,6 +384,13 @@ def load_dflash_drafter(
         block_size=block,
         sized_block=sized_block,
         sizes_verify=sizes_verify,
+        batch_row_budget=(
+            16
+            if sizes_verify
+            and getattr(target_model, "model_type", None) == "muse_glimmer"
+            and is_nax_available()
+            else None
+        ),
         source_path=path,
         adaptive=adaptive,
         window_size=window_size,

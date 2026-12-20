@@ -1749,6 +1749,24 @@ def test_load_inkling2_casts_only_the_drafter_weights(tmp_path, monkeypatch):
     assert head.weight.dtype == mx.bfloat16
 
 
+def test_shared_block_uses_one_tensor_tile_without_limiting_singletons():
+    drafter = _tiny_drafter()
+    reader = dd.DFlashDrafter(
+        drafter.model,
+        block_size=9,
+        sized_block=16,
+        sizes_verify=True,
+        source_path="tiny",
+        batch_row_budget=16,
+    )
+    states = [SimpleNamespace(depth=8, depth_sizer=None) for _ in range(3)]
+    assert reader._next_block(states) == 5
+    assert reader.batch_depth_limit(states) == 4
+    assert reader._next_block(states[:2]) == 8
+    assert reader._next_block(states[:1]) == 9
+    assert drafter._next_block(states) == BLOCK
+
+
 def test_drafter_without_a_wide_block_reads_confidences_when_asked():
     drafter = _tiny_drafter()
     gen_batch = SimpleNamespace(
