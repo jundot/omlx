@@ -4724,12 +4724,42 @@ class PagedSSDCacheManager(CacheManager):
         return files
 
     @staticmethod
+    def _rotating_snapshots(f, size: int) -> list[tuple[int, int]]:
+        length = int.from_bytes(f.read(8), "little")
+        if not 0 < length <= min(size - 8, 8 * 1024**2):
+            return []
+        try:
+            header = json.loads(f.read(length))
+            types = json.loads(header["__metadata__"]["layer_cache_types"])
+            prefixes = tuple(
+                f"layer_{i}_state_"
+                for i, kind in enumerate(types)
+                if kind in _ROTATING_CACHE_TYPES
+            )
+            if not prefixes:
+                return []
+            base = 8 + length
+            skips = []
+            for name, tensor in header.items():
+                if name.startswith(prefixes):
+                    start, end = tensor["data_offsets"]
+                    if type(start) is not int or type(end) is not int:
+                        return []
+                    if not 0 <= start <= end <= size - base:
+                        return []
+                    skips.append((base + start, base + end))
+            return sorted(skips)
+        except (KeyError, ValueError, TypeError, RecursionError):
+            # The restore owns format validation. Warm unrecognized blocks whole.
+            return []
+
+    @staticmethod
     def warm_files(
         files: list[tuple[Path, int]],
         stop: threading.Event,
         chunk_bytes: int = 8 * 1024**2,
     ) -> tuple[int, int]:
-        """Read ``files`` once so that the OS page cache holds them.
+        """Warm the pages consumed by a prefix restore.
 
         Plain file I/O without MLX, so it can run beside inference. Returns
         the number of files and bytes read. Stops early once ``stop`` is set.
@@ -4737,13 +4767,30 @@ class PagedSSDCacheManager(CacheManager):
         view = memoryview(bytearray(chunk_bytes))
         n_files = 0
         n_bytes = 0
-        for path, _size in files:
+        for i, (path, _size) in enumerate(files):
             try:
                 with open(path, "rb", buffering=0) as f:
-                    while got := f.readinto(view):
-                        n_bytes += got
+                    # Restore concatenates global layers but uses only the
+                    # final block's rotating state. mx.load reads tensors lazily.
+                    size = os.fstat(f.fileno()).st_size
+                    skips = []
+                    if i + 1 < len(files):
+                        skips = PagedSSDCacheManager._rotating_snapshots(f, size)
+                        n_bytes += f.tell()
                         if stop.is_set():
                             return n_files, n_bytes
+                    for start, end in [*skips, (size, size)]:
+                        left = start - f.tell()
+                        while left > 0:
+                            got = f.readinto(view[:left])
+                            if not got:
+                                break
+                            n_bytes += got
+                            left -= got
+                            if stop.is_set():
+                                return n_files, n_bytes
+                        if end > f.tell():
+                            f.seek(end)
             except OSError as exc:
                 logger.debug("SSD prefetch skipped %s: %s", path, exc)
                 continue
