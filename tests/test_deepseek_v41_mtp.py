@@ -438,3 +438,303 @@ def test_confidence_cut_keeps_drafts_likely_to_all_be_accepted():
     assert cut.choose([1.0] * 9) == 5
     conf = [0.93, 0.91, 0.88, 0.97]
     assert len({ConfidenceCut(0.8, 5).choose(conf) for _ in range(8)}) == 1
+
+
+@pytest.mark.parametrize("suffix_len", [2, 4, 8])
+def test_single_pass_short_suffix_matches_two_pass_and_primes_dspark(
+    suffix_len, monkeypatch
+):
+    from mlx_lm.generate import BatchGenerator
+
+    from omlx.patches.mlx_lm_mtp import batch_generator, prompt_priming
+
+    batch_generator.apply()
+    model = LanguageModel(mtp_config())
+    load_reference_weights(model)
+    model.configure_mtp(True, 3)
+
+    prefix = [3, 4, 5, 6, 7, 8]
+    suffix = [10 + i for i in range(suffix_len)]
+
+    # 2-pass reference: prefill suffix[:-1], then 1-token decode on suffix[-1:].
+    ref_cache = model.make_cache()
+    model(mx.array([prefix]), cache=ref_cache)
+    prompt_priming.drop_ctx(model)
+    model(mx.array([suffix[:-1]]), cache=ref_cache)
+    ref_logits = model(mx.array([suffix[-1:]]), cache=ref_cache)
+    ref_token = int(mx.argmax(ref_logits[0, -1]).item())
+    ref_ctx = getattr(model, "_omlx_mtp_prime_ctx", None)
+    assert ref_ctx is not None
+    ref_primed_keys = [mx.array(ring.keys) for ring in ref_ctx.caches]
+    ref_primed_offset = ref_ctx.expected_target_offset
+
+    # Single-pass fused suffix via BatchGenerator + register_short_suffix.
+    fused_cache = model.make_cache()
+    model(mx.array([prefix]), cache=fused_cache)
+    prompt_priming.drop_ctx(model)
+    forward_shapes = []
+    orig_forward = model._forward
+
+    def tracked_forward(input_ids, *args, **kwargs):
+        forward_shapes.append(tuple(input_ids.shape))
+        return orig_forward(input_ids, *args, **kwargs)
+
+    monkeypatch.setattr(model, "_forward", tracked_forward)
+    gen = BatchGenerator(
+        model,
+        max_tokens=4,
+        prefill_step_size=16,
+        sampler=lambda lp: mx.argmax(lp, -1),
+    )
+    try:
+        uids = gen.insert([suffix[-1:]], caches=[fused_cache], max_tokens=[4])
+        batch_generator.register_short_suffix(model, uids[0], suffix)
+        _, responses = gen.next()
+        assert not responses
+        assert forward_shapes == [(1, suffix_len)]
+        fused_ctx = getattr(model, "_omlx_mtp_prime_ctx", None)
+        assert fused_ctx is not None
+        assert fused_ctx.expected_target_offset == ref_primed_offset
+        for a, b in zip(fused_ctx.caches, ref_primed_keys, strict=True):
+            np.testing.assert_allclose(a.keys, b, atol=1e-5, rtol=1e-5)
+        gen_cache = gen._generation_batch.extract_cache(0)
+        assert gen_cache[0].size() == ref_cache[0].size() == len(prefix) + suffix_len
+        assert all(not hasattr(item, "_mtp_verify_state") for item in gen_cache)
+        assert getattr(gen_cache[0], "_mtp_draft_stash", None) is None
+        for actual, wanted in zip(gen_cache, ref_cache, strict=True):
+            for a, b in zip(actual.cache, wanted.cache, strict=True):
+                np.testing.assert_allclose(a, b, atol=1e-5, rtol=1e-5)
+        _, responses = gen.next()
+        assert len(responses) == 1 and responses[0].token == ref_token
+        assert forward_shapes == [(1, suffix_len)]
+    finally:
+        gen.close()
+
+
+def test_single_pass_short_suffix_guards_and_remove_cleanup():
+    from types import SimpleNamespace
+
+    from mlx_lm.generate import BatchGenerator
+
+    from omlx.patches.mlx_lm_mtp import batch_generator
+    from omlx.scheduler import Scheduler
+
+    batch_generator.apply()
+    model = LanguageModel(mtp_config())
+    load_reference_weights(model)
+    model.configure_mtp(True, 3)
+    cache = model.make_cache()
+    model(mx.array([[3, 4, 5, 6, 7, 8]]), cache=cache)
+
+    def mk_sched(**kw):
+        return SimpleNamespace(
+            **{
+                "model": model,
+                "_vlm_mtp_drafter": None,
+                "_turboquant_kv_bits": None,
+                "batch_generator": SimpleNamespace(
+                    _unprocessed_sequences=[], _prompt_batch=SimpleNamespace(uids=[])
+                ),
+                "config": SimpleNamespace(paged_cache_block_size=0),
+                "block_aware_cache": None,
+                "_model_has_unreconstructible_cache": lambda: False,
+                "_prefill_tail_plan": lambda *a: (None, None),
+                "_prefill_system_stop": lambda *a: None,
+                **kw,
+            }
+        )
+
+    def mk_req(**kw):
+        return SimpleNamespace(
+            **{
+                "cached_tokens": 6,
+                "specprefill_indices": None,
+                "vlm_inputs_embeds": None,
+                "vlm_image_hash": None,
+                "vlm_cache_key_ranges": None,
+                "skip_cache_store": False,
+                **kw,
+            }
+        )
+
+    check = Scheduler._can_single_pass_short_suffix
+    assert check(mk_sched(), mk_req(), [10, 11], cache)
+    assert check(mk_sched(), mk_req(), list(range(10, 18)), cache)
+    assert not check(mk_sched(), mk_req(), [10], cache)
+    assert not check(mk_sched(), mk_req(), list(range(10, 19)), cache)
+    assert not check(mk_sched(), mk_req(cached_tokens=0), [10, 11], cache)
+    assert not check(mk_sched(), mk_req(vlm_inputs_embeds=object()), [10, 11], cache)
+    assert not check(mk_sched(), mk_req(vlm_image_hash="img"), [10, 11], cache)
+    assert not check(mk_sched(), mk_req(specprefill_indices=[0]), [10, 11], cache)
+    assert not check(mk_sched(_turboquant_kv_bits=4), mk_req(), [10, 11], cache)
+    assert not check(mk_sched(_vlm_mtp_drafter=object()), mk_req(), [10, 11], cache)
+    b_sched = mk_sched(
+        config=SimpleNamespace(paged_cache_block_size=8), block_aware_cache=object()
+    )
+    assert check(b_sched, mk_req(), [10, 11], cache)
+    assert not check(b_sched, mk_req(), [10, 11, 12, 13], cache)
+    assert not check(
+        mk_sched(
+            config=SimpleNamespace(paged_cache_block_size=8),
+            block_aware_cache=object(),
+            _prefill_tail_plan=lambda *a: (7, True),
+        ),
+        mk_req(),
+        [10, 11],
+        cache,
+    )
+
+    gen = BatchGenerator(model, max_tokens=2, sampler=lambda lp: mx.argmax(lp, -1))
+    try:
+        uid = gen.insert([[10]], caches=[cache], max_tokens=[2])[0]
+        batch_generator.register_short_suffix(model, uid, [9, 10])
+        gen.remove([uid])
+        assert batch_generator.pop_short_suffix(model, uid) is None
+    finally:
+        gen.close()
+
+
+def test_mtp_batch_drain_cuts_steps_and_preserves_cutoffs(monkeypatch):
+    from collections import deque
+    from types import SimpleNamespace
+
+    from omlx.patches.deepseek_v41 import output_parser
+    from omlx.patches.deepseek_v41.tool_parser import tool_call_end, tool_call_start
+    from omlx.patches.mlx_lm_mtp import batch_generator as bg
+    from omlx.request import Request, RequestStatus, SamplingParams
+    from omlx.scheduler import Scheduler, SchedulerConfig
+
+    class _FakeBatch:
+        class Response(SimpleNamespace):
+            pass
+
+        def __init__(self, max_tokens, stop_id=None):
+            self.model, self.uids, self.tokens = SimpleNamespace(), [7], [[1, 2]]
+            self._num_tokens, self.max_tokens = [0], [max_tokens]
+            self._matchers = [
+                SimpleNamespace(advance=lambda t: stop_id is not None and t == stop_id)
+            ]
+
+        def extract_cache(self, idx):
+            return f"cache-{idx}"
+
+        def filter(self, keep):
+            if not keep:
+                self.uids = []
+
+    def run_drain(batches, max_tokens, stop_id=None):
+        batch = _FakeBatch(max_tokens, stop_id=stop_id)
+        state = bg._MtpState(
+            uid=7, depth=4, mtp_cache=[], next_main=None, drafts=None, queue=deque()
+        )
+        cycles = iter(batches)
+
+        def fake_verify(_b, st):
+            for i, tok in enumerate(next(cycles)):
+                st.queue.append((tok, None, "draft" if i < 4 else "bonus"))
+
+        monkeypatch.setattr(bg, "_run_verify_cycle", fake_verify)
+        monkeypatch.setattr(bg, "_set_singleton_mrope_delta", lambda _b: None)
+        emitted, steps = [], 0
+        while batch.uids:
+            steps += 1
+            emitted.extend(bg._mtp_next(batch, state))
+        return emitted, steps, list(state.queue)
+
+    # 1) Normal completion: 4 x 5 tokens -> 4 steps (5x fewer than 20).
+    four = [[10 + c * 5 + i for i in range(5)] for c in range(4)]
+    emitted, steps, leftover = run_drain(four, max_tokens=20)
+    assert steps == 4 and not leftover and emitted[-1].finish_reason == "length"
+    assert [r.token for r in emitted] == [t for cyc in four for t in cyc]
+
+    # 2) max_tokens & 3) EOS mid-queue cutoffs clear trailing queue tokens.
+    emitted, steps, leftover = run_drain([[11, 12, 13, 14, 15]], max_tokens=3)
+    assert steps == 1 and not leftover and [r.token for r in emitted] == [11, 12, 13]
+    assert emitted[-1].finish_reason == "length"
+
+    emitted, steps, leftover = run_drain([[11, 12, 99, 14, 15]], max_tokens=10, stop_id=99)
+    assert steps == 1 and not leftover and [r.token for r in emitted] == [11, 12, 99]
+    assert emitted[-1].finish_reason == "stop"
+
+    # 4) stop_string & 5) tool-call parser cutoffs via Scheduler.step() vs 1-token steps.
+    class _Detok:
+        def __init__(self, pieces):
+            self.pieces, self.text, self.last_segment = pieces, "", ""
+
+        def reset(self):
+            self.text = self.last_segment = ""
+
+        def add_token(self, tok):
+            self.last_segment = self.pieces.get(tok, "")
+            self.text += self.last_segment
+
+        def finalize(self):
+            self.last_segment = ""
+
+    def run_sched(pieces, tok_ids, *, stop=None, use_parser=False, burst=True):
+        tok = SimpleNamespace(
+            eos_token_id=2,
+            eos_token_ids={2},
+            encode=lambda _s, add_special_tokens=False: [999],
+            decode=lambda ids: "".join(pieces.get(t, "") for t in ids),
+        )
+        sched = Scheduler(
+            model=SimpleNamespace(config=SimpleNamespace(model_type="deepseek_v41")),
+            tokenizer=tok,
+            config=SchedulerConfig(model_name="deepseek-v41"),
+        )
+        req = Request(
+            request_id="req-1",
+            prompt="p",
+            sampling_params=SamplingParams(max_tokens=16, stop=stop),
+            prompt_token_ids=[1, 2, 3],
+            num_prompt_tokens=3,
+            status=RequestStatus.RUNNING,
+            batch_uid=7,
+        )
+        sched.running["req-1"] = sched.requests["req-1"] = req
+        sched.uid_to_request_id[7], sched.request_id_to_uid["req-1"] = "req-1", 7
+        sched._get_detokenizer = lambda rid: sched._request_detokenizers.setdefault(
+            rid, _Detok(pieces)
+        )
+        if use_parser:
+            monkeypatch.setattr(
+                output_parser, "create_streaming_detokenizer", lambda _t, _p: _Detok(pieces)
+            )
+            sess = output_parser.DeepSeekV41OutputParserSession(tok)
+            sched._output_parser_sessions["req-1"] = sess
+            sched._get_output_parser_session = lambda _rid: sess
+        resps = [SimpleNamespace(uid=7, token=t, finish_reason=None) for t in tok_ids]
+        it = iter([resps] if burst else [[r] for r in resps])
+        sched.batch_generator = SimpleNamespace(
+            next_generated=lambda: next(it, []), remove=lambda _u: None
+        )
+        outs = []
+        while "req-1" in sched.running:
+            step_out = sched.step()
+            outs.extend(step_out.outputs)
+            if not step_out.outputs:
+                break
+        return outs
+
+    stop_p = {10: "Hello", 11: " wor", 12: "ld STOP", 13: " trailing", 14: " x"}
+    b_stop = run_sched(stop_p, [10, 11, 12, 13, 14], stop=["STOP"], burst=True)
+    s_stop = run_sched(stop_p, [10, 11, 12, 13, 14], stop=["STOP"], burst=False)
+    assert len(b_stop) == 1 and b_stop[0].finished and b_stop[0].finish_reason == "stop"
+    assert b_stop[0].new_text == "".join(o.new_text for o in s_stop) == "Hello world "
+    assert b_stop[0].output_text == s_stop[-1].output_text == "Hello world "
+
+    tool_p = {
+        10: "Checking.\n",
+        11: f'{tool_call_start}\n<｜DSML｜ invoke name="get">\n',
+        12: '<｜DSML｜ parameter name="city" string="true">Seoul</｜DSML｜ parameter>\n',
+        13: f"</｜DSML｜ invoke>\n{tool_call_end}",
+        14: "ignored after tool stop",
+    }
+    b_tool = run_sched(tool_p, [10, 11, 12, 13, 14], use_parser=True, burst=True)
+    s_tool = run_sched(tool_p, [10, 11, 12, 13, 14], use_parser=True, burst=False)
+    assert len(b_tool) == 1 and b_tool[0].finished and b_tool[0].finish_reason == "tool_calls"
+    assert b_tool[0].new_text == "".join(o.new_text for o in s_tool) == "Checking.\n"
+    assert b_tool[0].output_text == s_tool[-1].output_text == "Checking.\n"
+    assert b_tool[0].tool_calls == s_tool[-1].tool_calls
+    assert [c["name"] for c in b_tool[0].tool_calls] == ["get"]

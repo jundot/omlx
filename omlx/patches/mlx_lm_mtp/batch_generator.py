@@ -142,8 +142,58 @@ def apply() -> bool:
         original_extend = GenerationBatch.extend
 
         def patched_init(self, model, uids, *args, **kwargs):
-            with _prompt_priming.decode_scope(model, uids), _drafter_scope(model, uids):
-                original_init(self, model, uids, *args, **kwargs)
+            pending_suffixes = {
+                uid: sfx
+                for uid in (uids or ())
+                if (sfx := pop_short_suffix(model, uid)) is not None
+            }
+            if len(uids) == 1 and pending_suffixes:
+                suffix_tokens = pending_suffixes[uids[0]]
+                host = _dspark_host(model) or model
+                try:
+                    object.__setattr__(host, "_omlx_active_short_suffix", suffix_tokens)
+                except Exception:
+                    host._omlx_active_short_suffix = suffix_tokens
+                try:
+                    with (
+                        _prompt_priming.decode_scope(model, uids),
+                        _drafter_scope(model, uids),
+                    ):
+                        original_init(self, model, uids, *args, **kwargs)
+                finally:
+                    try:
+                        object.__setattr__(host, "_omlx_active_short_suffix", None)
+                    except Exception:
+                        with contextlib.suppress(Exception):
+                            delattr(host, "_omlx_active_short_suffix")
+            else:
+                if pending_suffixes:
+                    import mlx.core as mx
+
+                    prompt_cache = (
+                        args[1] if len(args) > 1 else kwargs.get("prompt_cache")
+                    )
+                    if prompt_cache is not None:
+                        for idx, uid in enumerate(uids):
+                            sfx = pending_suffixes.get(uid)
+                            if not sfx or len(sfx) <= 1:
+                                continue
+                            row_cache = [c.extract(idx) for c in prompt_cache]
+                            with _prompt_priming.decode_scope(model, [uid]):
+                                model(
+                                    mx.array([sfx[:-1]], dtype=mx.int32),
+                                    cache=row_cache,
+                                )
+                            for c, rc in zip(prompt_cache, row_cache):
+                                if getattr(c, "_rows", None) is not None:
+                                    c._rows[idx] = rc
+                                elif len(uids) == 1 and hasattr(c, "adopt_rows"):
+                                    c.adopt_rows([rc])
+                with (
+                    _prompt_priming.decode_scope(model, uids),
+                    _drafter_scope(model, uids),
+                ):
+                    original_init(self, model, uids, *args, **kwargs)
             # Do not activate MTP here. Fresh singleton batches created by
             # PromptProcessingBatch.generate() may still be merged into a larger
             # continuous batch; mutating their cache in __init__ can corrupt the
@@ -314,8 +364,10 @@ def apply() -> bool:
         def patched_filter(self, keep, *args, **kwargs):
             old_uids = list(getattr(self, "uids", []) or [])
             result = original_filter(self, keep, *args, **kwargs)
-            _prompt_priming.release_uids(self.model, set(old_uids) - set(self.uids))
-            _release_drafter_uids(self.model, set(old_uids) - set(self.uids))
+            removed_uids = set(old_uids) - set(self.uids)
+            _prompt_priming.release_uids(self.model, removed_uids)
+            _release_drafter_uids(self.model, removed_uids)
+            clear_short_suffixes(self.model, removed_uids)
             _drop_invalid_mtp_state(self, "filter", log_empty=True)
             _drop_invalid_mtp_batch_state(
                 self,
@@ -352,6 +404,7 @@ def apply() -> bool:
             result = original_bg_remove(self, uids, *args, **kwargs)
             _prompt_priming.release_uids(self.model, uids)
             _release_drafter_uids(self.model, uids)
+            clear_short_suffixes(self.model, uids)
             return result
 
         def patched_bg_close(self):
@@ -364,6 +417,7 @@ def apply() -> bool:
             finally:
                 _prompt_priming.release_uids(getattr(self, "model", None), uids)
                 _release_drafter_uids(getattr(self, "model", None), uids)
+                clear_short_suffixes(getattr(self, "model", None), uids)
 
         def patched_bg_next(self, *args, **kwargs):
             gen_batch = getattr(self, "_generation_batch", None)
@@ -4506,12 +4560,65 @@ def _handoff_mtp_for_late_join(gen_batch: Any, state: _MtpState) -> bool:
     return True
 
 
-def _mtp_next(gen_batch: Any, state: _MtpState) -> Any:
-    """Emit one token; run a verify cycle if the queue is empty."""
-    if state.queue:
+def register_short_suffix(model: Any, uid: Any, suffix_tokens: list[int]) -> None:
+    """Register a 2..8-token cached suffix for single-pass GenerationBatch init."""
+    if model is None or not suffix_tokens or len(suffix_tokens) < 2:
+        return
+    host = _dspark_host(model) or model
+    reg = getattr(host, "_omlx_short_suffix_by_uid", None)
+    if reg is None:
+        reg = {}
+        try:
+            object.__setattr__(host, "_omlx_short_suffix_by_uid", reg)
+        except Exception:
+            host._omlx_short_suffix_by_uid = reg
+    reg[uid] = list(suffix_tokens)
+
+
+def pop_short_suffix(model: Any, uid: Any) -> list[int] | None:
+    if model is None:
+        return None
+    host = _dspark_host(model) or model
+    reg = getattr(host, "_omlx_short_suffix_by_uid", None)
+    if not reg:
+        return None
+    return reg.pop(uid, None)
+
+
+def clear_short_suffixes(model: Any, uids: Any) -> None:
+    if model is None or not uids:
+        return
+    host = _dspark_host(model) or model
+    reg = getattr(host, "_omlx_short_suffix_by_uid", None)
+    if not reg:
+        return
+    for uid in uids:
+        reg.pop(uid, None)
+
+
+def _drain_mtp_queue(gen_batch: Any, state: _MtpState) -> list[Any]:
+    """Drain all ready GPU-verified tokens from ``state.queue`` in one step.
+
+    Stops immediately at the first terminal token (``max_tokens`` or stop
+    sequence/EOS matcher) and discards any subsequent speculative tokens so
+    exact cutoff semantics are preserved.
+    """
+    responses: list[Any] = []
+    while state.queue:
         token_id, logprobs_1d, source = state.queue.popleft()
         _bump_emit_stat(state, source)
-        return _emit_response(gen_batch, token_id, logprobs_1d, state.stats)
+        emitted = _emit_response(gen_batch, token_id, logprobs_1d, state.stats)
+        responses.extend(emitted)
+        if emitted and emitted[-1].finish_reason is not None:
+            state.queue.clear()
+            break
+    return responses
+
+
+def _mtp_next(gen_batch: Any, state: _MtpState) -> Any:
+    """Emit verified token(s); run a verify cycle if the queue is empty."""
+    if state.queue:
+        return _drain_mtp_queue(gen_batch, state)
 
     # Another request's prefill may have cleared the shared adapter state.
     _set_singleton_mrope_delta(gen_batch)
@@ -4522,16 +4629,15 @@ def _mtp_next(gen_batch: Any, state: _MtpState) -> Any:
         # step rather than yield an undefined response.
         raise _MtpStepFallback("verify cycle produced no emit tokens")
 
-    token_id, logprobs_1d, source = state.queue.popleft()
-    _bump_emit_stat(state, source)
-    result = _emit_response(gen_batch, token_id, logprobs_1d, state.stats)
+    result = _drain_mtp_queue(gen_batch, state)
     if (
         state.chain
         and state.controller is not None
         and _cluster_mtp(gen_batch.model) is None
         and state.controller.should_exit()
         and not state.queue
-        and result[0].finish_reason is None
+        and result
+        and result[-1].finish_reason is None
     ):
         # Record the emitted token before a handoff can rebuild its history.
         _park_mtp_to_standard(gen_batch, state)

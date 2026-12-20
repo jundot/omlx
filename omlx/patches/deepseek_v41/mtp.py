@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 """DSpark integration with oMLX's shared speculative acceptance loop."""
 
+from contextlib import suppress
+
 import mlx.core as mx
 
 from omlx.prefill.packed import packed_batch_of
@@ -283,6 +285,7 @@ class DSparkMixin:
         return_hidden = bool(kwargs.pop("return_hidden", False))
         target_verify = kwargs.pop("target_verify", False)
         n_confirmed = kwargs.pop("n_confirmed", 0)
+        fused_short_suffix = bool(kwargs.pop("_fused_short_suffix", False))
         verify = bool(target_verify or n_confirmed)
         verify_only = getattr(self, "_omlx_mtp_verify_only", False)
         active = getattr(self, "_omlx_dspark_decode_enabled", False) and not verify_only
@@ -294,6 +297,31 @@ class DSparkMixin:
                 raise ValueError("CED scheduler prefill requires one request row")
             if capture or verify:
                 raise ValueError("CED prefill cannot supply full hidden/verify states")
+        # One-shot single-pass short-suffix fusion: when GenerationBatch.__init__
+        # runs its initial 1-token forward on a cached prefix hit with 2..8
+        # remaining suffix tokens, prepend the suffix prefix and execute all
+        # suffix tokens in ONE row-exact fused decode pass while keeping DSpark
+        # prompt priming active.
+        short_suffix = getattr(self, "_omlx_active_short_suffix", None)
+        if short_suffix is not None:
+            try:
+                object.__setattr__(self, "_omlx_active_short_suffix", None)
+            except Exception:
+                with suppress(Exception):
+                    delattr(self, "_omlx_active_short_suffix")
+            if (
+                not verify
+                and not capture
+                and inputs_embeds is None
+                and input_ids.ndim == 2
+                and input_ids.shape == (1, 1)
+                and 2 <= len(short_suffix) <= decode_fused.MAX_BATCH
+                and cache
+                and cache[0].size() > 0
+            ):
+                prefix_arr = mx.array([short_suffix[:-1]], dtype=input_ids.dtype)
+                input_ids = mx.concatenate([prefix_arr, input_ids], axis=1)
+                fused_short_suffix = True
         prime = active and not capture and not verify and input_ids.shape[0] == 1
         verify_states = None
         rows = input_ids.shape[0]
@@ -314,6 +342,18 @@ class DSparkMixin:
                     for rc in row_caches
                 ]
                 verify_states = [[{} for _ in cache] for _ in range(rows)]
+        elif (
+            fused_short_suffix
+            and rows == 1
+            and inputs_embeds is None
+            and 1 < input_ids.shape[1] <= decode_fused.MAX_BATCH
+            and cache
+            and cache[0].size() > 0
+        ):
+            # Route the short suffix through decode_fused.decode_block_verify so
+            # every token is bit-exact with 1-token decode, without creating a
+            # speculative rollback stash or disabling DSpark prompt priming.
+            verify_states = [{} for _ in cache]
         result = self._forward(
             input_ids,
             cache=cache,
@@ -324,6 +364,11 @@ class DSparkMixin:
             _dspark_prime=prime,
             **kwargs,
         )
+        if fused_short_suffix and not verify and cache:
+            for item in cache:
+                if hasattr(item, "_mtp_verify_state"):
+                    with suppress(Exception):
+                        delattr(item, "_mtp_verify_state")
         if verify and rows == 1:
             cache[0]._mtp_draft_stash = (input_ids, snapshots, before, verify_states)
         elif verify:
