@@ -881,21 +881,13 @@ async def test_oq_helper_routes_control_running_task(monkeypatch):
                 }
             ]
 
-        def add_helper(self, node_id):
-            self.calls.append(("add_helper", node_id))
+        def open_helper(self, node_id):
+            self.calls.append(("open_helper", node_id))
             return self.helper_status()[0]
 
         def pause_helper(self, node_id):
             self.calls.append(("pause_helper", node_id))
             return {**self.helper_status()[0], "state": "paused"}
-
-        def resume_helper(self, node_id):
-            self.calls.append(("resume_helper", node_id))
-            return self.helper_status()[0]
-
-        def reconnect_helper(self, node_id):
-            self.calls.append(("reconnect_helper", node_id))
-            return self.helper_status()[0]
 
     controller = FakeController()
     manager = OQManager(model_dirs=[])
@@ -909,15 +901,16 @@ async def test_oq_helper_routes_control_running_task(monkeypatch):
         "task-1", admin_routes.OQHelperRequest(node_id="gpu")
     )
     assert result["success"] is True and result["helper"]["node_id"] == "gpu"
-    for action, handler in (
-        ("pause", admin_routes.pause_oq_search_helper),
-        ("resume", admin_routes.resume_oq_search_helper),
-        ("reconnect", admin_routes.reconnect_oq_search_helper),
+    assert controller.calls == [("open_helper", "gpu")]
+    for handler, method in (
+        (admin_routes.pause_oq_search_helper, "pause_helper"),
+        (admin_routes.resume_oq_search_helper, "open_helper"),
+        (admin_routes.reconnect_oq_search_helper, "open_helper"),
     ):
         response = await handler("task-1", "gpu")
         assert response["success"] is True
         assert response["helper"]["node_id"] == "gpu"
-        assert controller.calls[-1] == (f"{action}_helper", "gpu")
+        assert controller.calls[-1] == (method, "gpu")
 
     with pytest.raises(HTTPException) as error:
         await admin_routes.pause_oq_search_helper("missing", "gpu")

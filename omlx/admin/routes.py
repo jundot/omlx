@@ -10676,12 +10676,9 @@ def _oq_search_controller(task_id: str):
 
 async def _oq_run_helper_control(task_id: str, node_id: str, action: str):
     controller = _oq_search_controller(task_id)
-    method = getattr(controller, action, None)
-    if not callable(method):
-        raise HTTPException(status_code=400, detail=f"Unsupported action: {action}")
     try:
-        helper = await asyncio.to_thread(method, node_id)
-    except (remote_search.LaunchError, ValueError, RuntimeError) as e:
+        helper = await asyncio.to_thread(getattr(controller, action), node_id)
+    except (ValueError, RuntimeError) as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     return {
         "success": True,
@@ -10697,7 +10694,7 @@ async def add_oq_search_helper(
     is_admin: bool = Depends(require_admin),
 ):
     """Add a paired CUDA helper to a running oQh task."""
-    return await _oq_run_helper_control(task_id, request.node_id, "add_helper")
+    return await _oq_run_helper_control(task_id, request.node_id, "open_helper")
 
 
 @router.post("/api/oq/tasks/{task_id}/helpers/{node_id}/pause")
@@ -10717,7 +10714,7 @@ async def resume_oq_search_helper(
     is_admin: bool = Depends(require_admin),
 ):
     """Resume a paused CUDA helper in a running oQh task."""
-    return await _oq_run_helper_control(task_id, node_id, "resume_helper")
+    return await _oq_run_helper_control(task_id, node_id, "open_helper")
 
 
 @router.post("/api/oq/tasks/{task_id}/helpers/{node_id}/reconnect")
@@ -10727,7 +10724,7 @@ async def reconnect_oq_search_helper(
     is_admin: bool = Depends(require_admin),
 ):
     """Manually reconnect a helper, including one whose retries were exhausted."""
-    return await _oq_run_helper_control(task_id, node_id, "reconnect_helper")
+    return await _oq_run_helper_control(task_id, node_id, "open_helper")
 
 
 @router.post("/api/oq/cancel/{task_id}")

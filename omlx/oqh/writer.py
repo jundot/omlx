@@ -82,14 +82,11 @@ class OqhWriter:
         self.entries: dict[str, dict] = {}
         self.done: set[str] = set()
         self.engine = quantize.Engine(search)
-        helper_flag = getattr(search, "has_active_helpers", None)
-        if isinstance(helper_flag, bool):
-            has_helpers = helper_flag
-        elif callable(helper_flag):
-            has_helpers = bool(helper_flag())
-        else:
-            has_helpers = search is not None
-        self._min_tiles = _HELPER_MIN_TILES if has_helpers else _MIN_TILES
+        self._min_tiles = (
+            _HELPER_MIN_TILES
+            if search is not None and search.has_active_helpers
+            else _MIN_TILES
+        )
         self.total_tiles = sum(math.prod(shapes[p]) // 256 for p in self.specs)
         self._out: dict[str, mx.array] = {}
         self._parts: dict[str, dict[int, dict]] = {}

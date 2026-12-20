@@ -781,7 +781,7 @@ private struct QueueRow: View {
                             Text(helper.name)
                                 .font(.omlxMono(DesignTokens.FontSize.subheadline))
                                 .foregroundStyle(theme.text)
-                            Text(helper.state)
+                            Text(helperStateLabel(helper.state))
                                 .font(.omlxText(DesignTokens.FontSize.subheadline))
                                 .foregroundStyle(theme.textTertiary)
                             Spacer(minLength: 4)
@@ -834,6 +834,33 @@ private struct QueueRow: View {
                     .foregroundStyle(theme.redDot)
                     .lineLimit(3)
             }
+        }
+    }
+
+    private func helperStateLabel(_ state: String) -> String {
+        switch state {
+        case "active":
+            return String(localized: "quant.queue.helper.state.active",
+                          defaultValue: "active",
+                          comment: "State label for a CUDA search helper taking oQh search chunks")
+        case "paused":
+            return String(localized: "quant.queue.helper.state.paused",
+                          defaultValue: "paused",
+                          comment: "State label for a paused CUDA search helper")
+        case "connecting":
+            return String(localized: "quant.queue.helper.state.connecting",
+                          defaultValue: "connecting",
+                          comment: "State label for a CUDA search helper being reconnected")
+        case "disconnected":
+            return String(localized: "quant.queue.helper.state.disconnected",
+                          defaultValue: "disconnected",
+                          comment: "State label for a disconnected CUDA search helper")
+        case "pending":
+            return String(localized: "quant.queue.helper.state.pending",
+                          defaultValue: "waiting for oQh",
+                          comment: "State label for a CUDA search helper queued until the oQh search starts")
+        default:
+            return state
         }
     }
 

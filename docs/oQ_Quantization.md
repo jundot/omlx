@@ -65,6 +65,8 @@ The imatrix is saved in `.oqe_imatrix` and reused by later builds. On an M3 Ultr
 
 The file stays the size of the plan. Building takes longer than oQe, under an hour for Qwen3.5-9B on an M5 Ultra.
 
+Paired CUDA helpers can share the oQh tile search. Pick them before a build starts, or pause, resume, reconnect or add one from the Quantization queue while an oQh task runs. The result is the same; the helpers only finish sooner.
+
 ### What gets protected
 
 - Output head and embeddings: 8-bit when the budget allows.

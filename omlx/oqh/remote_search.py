@@ -8,7 +8,7 @@ through every delay.
 Helpers can also be paused, resumed, added and reconnected while the search is
 running. A paused helper stops taking chunks and closes its session so its
 GPU is free; the Mac and the other helpers continue the build. Reconnecting a
-helper — including one that exhausted its automatic retries — puts it back in
+helper, including one that exhausted its automatic retries, puts it back in
 the round-robin for the next search round.
 """
 
@@ -61,10 +61,9 @@ class SplitSearch:
     Chunks a failed helper held go to the next round. ``warnings`` collects
     one line per helper that was skipped or left the build.
 
-    The helper set is live: :meth:`add_helper`, :meth:`pause_helper`,
-    :meth:`resume_helper` and :meth:`reconnect_helper` can be called while the
-    search is running. Intentional pauses never trigger the automatic failure
-    retries.
+    The helper set is live: :meth:`open_helper` and :meth:`pause_helper` can
+    be called while the search is running. Intentional pauses never trigger
+    the automatic failure retries.
     """
 
     def __init__(
@@ -109,7 +108,7 @@ class SplitSearch:
     def _sync_entries_locked(self) -> None:
         for helper in self.helpers:
             node_id = str(helper.node_id)
-            name = str(getattr(helper, "name", node_id))
+            name = str(helper.name)
             entry = self._entries.get(node_id)
             if entry is None:
                 entry = {
@@ -117,14 +116,14 @@ class SplitSearch:
                     "name": name,
                     "state": "active",
                     "last_error": "",
-                    "gpus": int(getattr(helper, "gpus", 0) or 0),
+                    "gpus": int(helper.gpus),
                 }
                 self._entries[node_id] = entry
             else:
                 entry["name"] = name
                 entry["state"] = "active"
                 entry["last_error"] = ""
-                entry["gpus"] = int(getattr(helper, "gpus", 0) or 0)
+                entry["gpus"] = int(helper.gpus)
 
     def _bump_epoch_locked(self, node_id: str) -> int:
         epoch = self._epochs.get(node_id, 0) + 1
@@ -142,6 +141,7 @@ class SplitSearch:
             self._warning_by_key[key] = message
         if message not in self.warnings:
             self.warnings.append(message)
+            logger.warning(message)
 
     def _clear_helper_warnings_locked(self, node_id: str) -> None:
         for key in [k for k in self._warning_by_key if k[0] == node_id]:
@@ -205,15 +205,16 @@ class SplitSearch:
                 close_now = helper
             else:
                 self.helpers.append(helper)
-                entry["name"] = str(getattr(helper, "name", node_id))
+                entry["name"] = str(helper.name)
                 entry["state"] = "active"
                 entry["last_error"] = ""
-                entry["gpus"] = int(getattr(helper, "gpus", 0) or 0)
+                entry["gpus"] = int(helper.gpus)
                 self._clear_helper_warnings_locked(node_id)
         if close_now is not None:
             close_now.close()
 
-    def _open_manual_helper(self, node_id: str) -> dict:
+    def open_helper(self, node_id: str) -> dict:
+        """Open a helper for the next search round, or queue it until the search starts."""
         node_id = str(node_id)
         with self._lock:
             if self._closed.is_set():
@@ -253,10 +254,10 @@ class SplitSearch:
                 close_now = helper
             else:
                 self.helpers.append(helper)
-                entry["name"] = str(getattr(helper, "name", node_id))
+                entry["name"] = str(helper.name)
                 entry["state"] = "active"
                 entry["last_error"] = ""
-                entry["gpus"] = int(getattr(helper, "gpus", 0) or 0)
+                entry["gpus"] = int(helper.gpus)
                 for key in [k for k in self._attempts if k[0] == node_id]:
                     self._attempts.pop(key, None)
                 self._clear_helper_warnings_locked(node_id)
@@ -266,18 +267,6 @@ class SplitSearch:
             if self._closed.is_set():
                 raise RuntimeError("oQh search is closed")
             return dict(self._ensure_entry(node_id))
-
-    def add_helper(self, node_id: str) -> dict:
-        """Add a paired helper to a running or pending search."""
-        return self._open_manual_helper(node_id)
-
-    def resume_helper(self, node_id: str) -> dict:
-        """Resume a paused helper (or open a pending helper)."""
-        return self._open_manual_helper(node_id)
-
-    def reconnect_helper(self, node_id: str) -> dict:
-        """Manually reconnect a helper, even after automatic retries gave up."""
-        return self._open_manual_helper(node_id)
 
     def pause_helper(self, node_id: str) -> dict:
         """Stop assigning chunks to a helper and free its GPU session."""
@@ -357,7 +346,7 @@ class SplitSearch:
 
                 threading.Thread(
                     target=serve,
-                    name=f"oqh-helper-{getattr(helper, 'name', helper.node_id)}",
+                    name=f"oqh-helper-{helper.name}",
                     daemon=True,
                 ).start()
                 spawned += 1
@@ -417,9 +406,7 @@ class SplitSearch:
         with self._lock:
             if helper in self.helpers:
                 self.helpers.remove(helper)
-            entry = self._ensure_entry(
-                node_id, name=str(getattr(helper, "name", node_id))
-            )
+            entry = self._ensure_entry(node_id, name=helper.name)
             entry["state"] = "disconnected"
             entry["last_error"] = str(error)
         helper.close()
@@ -456,7 +443,7 @@ class SplitSearch:
         key: tuple[str, str],
         name: str,
         delay: float,
-        epoch: int | None = None,
+        epoch: int,
     ) -> None:
         if self._closed.wait(delay):
             return
@@ -464,7 +451,7 @@ class SplitSearch:
         with self._lock:
             if self._closed.is_set():
                 return
-            if epoch is not None and self._epochs.get(node_id, 0) != epoch:
+            if self._epochs.get(node_id, 0) != epoch:
                 return
             entry = self._ensure_entry(node_id, name=name)
             if entry.get("state") == "paused":
@@ -478,7 +465,7 @@ class SplitSearch:
             with self._lock:
                 if self._closed.is_set():
                     return
-                if epoch is not None and self._epochs.get(node_id, 0) != epoch:
+                if self._epochs.get(node_id, 0) != epoch:
                     return
                 entry = self._entries.get(node_id)
                 if entry is not None and entry.get("state") == "paused":
@@ -491,17 +478,17 @@ class SplitSearch:
             duplicate = any(str(h.node_id) == node_id for h in self.helpers)
             if (
                 self._closed.is_set()
-                or (epoch is not None and self._epochs.get(node_id, 0) != epoch)
+                or self._epochs.get(node_id, 0) != epoch
                 or entry.get("state") == "paused"
                 or duplicate
             ):
                 close_now = True
             else:
                 self.helpers.append(helper)
-                entry["name"] = str(getattr(helper, "name", name))
+                entry["name"] = str(helper.name)
                 entry["state"] = "active"
                 entry["last_error"] = ""
-                entry["gpus"] = int(getattr(helper, "gpus", 0) or 0)
+                entry["gpus"] = int(helper.gpus)
         if close_now:
             helper.close()
 
@@ -510,6 +497,9 @@ class SplitSearch:
             already_closed = self._closed.is_set()
             self._closed.set()
             helpers, self.helpers = self.helpers, []
+            for entry in self._entries.values():
+                if entry["state"] in ("active", "connecting", "pending"):
+                    entry["state"] = "disconnected"
             for node_id in list(self._entries):
                 self._bump_epoch_locked(node_id)
         if already_closed:

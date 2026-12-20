@@ -131,7 +131,6 @@ class QuantTask:
             "search_helper_status": (
                 self.search_controller.helper_status()
                 if self.search_controller is not None
-                and hasattr(self.search_controller, "helper_status")
                 else []
             ),
         }
