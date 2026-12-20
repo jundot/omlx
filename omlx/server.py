@@ -9202,7 +9202,12 @@ async def create_response(
             request.model,
             req_top_k=getattr(request, "top_k", None),
             req_repetition_penalty=getattr(request, "repetition_penalty", None),
+            req_min_p=getattr(request, "min_p", None),
+            req_presence_penalty=getattr(request, "presence_penalty", None),
+            req_frequency_penalty=getattr(request, "frequency_penalty", None),
             req_max_tokens=request.max_output_tokens,
+            req_xtc_probability=getattr(request, "xtc_probability", None),
+            req_xtc_threshold=getattr(request, "xtc_threshold", None),
         )
         chat_kwargs = {
             "max_tokens": max_tokens,
