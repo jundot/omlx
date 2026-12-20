@@ -452,6 +452,13 @@ def apply_top_k(logprobs: mx.array, top_k: int) -> mx.array:
     )
 
 
+def filter_top_p_candidates(vals: mx.array, top_p: float | mx.array) -> mx.array:
+    """Keep cutoff ties among descending top-k log-probabilities."""
+    mass_above = mx.cumsum(mx.exp(vals), axis=-1, inclusive=False)
+    cutoff = mx.min(mx.where(mass_above < top_p, vals, mx.inf), axis=-1, keepdims=True)
+    return mx.where(vals < cutoff, -mx.inf, vals)
+
+
 def apply_top_p_top_k(logprobs: mx.array, top_p: float, top_k: int) -> mx.array:
     """``apply_top_k(apply_top_p(logprobs, top_p), top_k)`` without a vocab sort.
 
@@ -464,9 +471,7 @@ def apply_top_p_top_k(logprobs: mx.array, top_p: float, top_k: int) -> mx.array:
     if top_k >= vocab_size:
         return apply_top_p(logprobs, top_p)
     idx, vals = fused_topk_logprobs(logprobs, top_k, normalize=False)
-    probs = mx.exp(vals)
-    mass_above = mx.cumsum(probs, axis=-1) - probs
-    vals = mx.where(mass_above < top_p, vals, -float("inf"))
+    vals = filter_top_p_candidates(vals, top_p)
     out = mx.full(logprobs.shape, -float("inf"), dtype=logprobs.dtype)
     return mx.put_along_axis(out, idx, vals.astype(logprobs.dtype), axis=-1)
 
@@ -572,7 +577,7 @@ _FUSED_TOPK_SAMPLE_SOURCE = """
             float mass_above = 0.0f;
             for (int j = 0; j < K; ++j) {
                 float o = simd_shuffle(lp, ushort(j));
-                if (o > lp || (o == lp && j < int(lane)))
+                if (o > lp)
                     mass_above += exp(o);
             }
             if (!(mass_above < top_p))
@@ -606,9 +611,9 @@ _FUSED_TOPK_SAMPLE_SOURCE = """
             for (int j = 0; j < K; ++j) {
                 float o = sv[j];
                 float eo = exp(o);
-                if (o > lp0 || (o == lp0 && j < int(lane)))
+                if (o > lp0)
                     m0 += eo;
-                if (int(lane) + 32 < K && (o > lp1 || (o == lp1 && j < int(lane) + 32)))
+                if (int(lane) + 32 < K && o > lp1)
                     m1 += eo;
             }
             if (!(m0 < top_p))
