@@ -1190,6 +1190,21 @@ class TestBatchedEngineSpecPrefillForwarding:
         await engine.chat(messages[1:])
         assert "system_prefix_ids" not in engine._engine.generate.call_args.kwargs
 
+    @pytest.mark.asyncio
+    async def test_generate_cleans_only_tokenizer_special_tokens(self):
+        from omlx.engine.batched import BatchedEngine
+
+        engine = BatchedEngine(model_name="test-model")
+        engine._loaded = True
+        engine._tokenizer = SimpleNamespace(all_special_tokens=["<|im_end|>"])
+        output = self._fake_output()
+        output.output_text = '<s>kept</s> <pad> "(?P<s>\\d+)" <|im_end|>'
+        engine._engine = SimpleNamespace(generate=AsyncMock(return_value=output))
+
+        result = await engine.generate("a prompt")
+
+        assert result.text == '<s>kept</s> <pad> "(?P<s>\\d+)"'
+
 
 class _TemplateTokenizer:
     """Renders a readable prompt and encodes one id per character."""

@@ -6,6 +6,7 @@ Utility functions for text processing.
 
 import json
 import re
+from functools import lru_cache
 from typing import Any, List
 
 from .openai_models import Message
@@ -167,52 +168,89 @@ def detect_and_strip_partial(messages: list[dict]) -> bool:
 # Special Token Patterns
 # =============================================================================
 
-# Pattern to match special tokens that should be removed from output
+# Fallback for callers without a tokenizer. Tokens that are only special to
+# some tokenizers are matched from the loaded tokenizer below.
 SPECIAL_TOKENS_PATTERN = re.compile(
     r"<\|im_end\|>|<\|im_start\|>|<\|endoftext\|>|"
     r"<\|end\|>|<\|eot_id\|>|<\|start_header_id\|>|<\|end_header_id\|>|"
     r"<\|image\|>|<\|audio\|>|"  # Gemma 4 VLM special tokens
-    r"\[e~\[|\]~b\]|\]~!b\[|\]!p~\[|\]!d~\[|"  # MiniMax M3 special tokens
-    r"</s>|<s>|<pad>|\[PAD\]|\[SEP\]|\[CLS\]|"
-    r"<eos>|<bos>|<end_of_turn>|<start_of_turn>"  # Gemma special tokens (fixes #1087)
+    r"\[e~\[|\]~b\]|\]~!b\[|\]!p~\[|\]!d~\["  # MiniMax M3 special tokens
 )
 
 
-def clean_special_tokens(text: str) -> str:
+@lru_cache(maxsize=64)
+def _compile_special_tokens_pattern(
+    tokens: tuple[str, ...],
+) -> re.Pattern[str] | None:
+    if not tokens:
+        return None
+    return re.compile("|".join(re.escape(token) for token in tokens))
+
+
+def _special_tokens_pattern(tokenizer: Any | None) -> re.Pattern[str] | None:
+    if tokenizer is None:
+        return SPECIAL_TOKENS_PATTERN
+    tokens = {
+        token
+        for token in (getattr(tokenizer, "all_special_tokens", None) or ())
+        if isinstance(token, str) and token
+    }
+    # added_tokens_decoder carries special tokens missing from all_special_tokens.
+    for token in (getattr(tokenizer, "added_tokens_decoder", None) or {}).values():
+        if getattr(token, "special", False):
+            content = getattr(token, "content", None)
+            if content:
+                tokens.add(content)
+    return _compile_special_tokens_pattern(tuple(sorted(tokens, key=len, reverse=True)))
+
+
+def clean_special_tokens(text: str, tokenizer: Any | None = None) -> str:
     """Clean model output by removing only special tokens.
 
     Preserves <think>...</think> blocks for downstream processing.
 
     Args:
         text: Raw model output
+        tokenizer: Loaded tokenizer whose special tokens are removed
 
     Returns:
         Text with special tokens removed but think tags preserved
     """
     if not text:
         return text
-    return SPECIAL_TOKENS_PATTERN.sub("", text).strip()
+    pattern = _special_tokens_pattern(tokenizer)
+    if pattern is not None:
+        text = pattern.sub("", text)
+    return text.strip()
 
 
-def remove_special_tokens_preserve_whitespace(text: str) -> str:
+def remove_special_tokens_preserve_whitespace(
+    text: str, tokenizer: Any | None = None
+) -> str:
     """Remove special tokens without trimming surrounding whitespace."""
     if not text:
         return text
-    return SPECIAL_TOKENS_PATTERN.sub("", text)
+    pattern = _special_tokens_pattern(tokenizer)
+    if pattern is None:
+        return text
+    return pattern.sub("", text)
 
 
-def clean_output_text(text: str) -> str:
+def clean_output_text(text: str, tokenizer: Any | None = None) -> str:
     """Clean model output by removing special tokens and thinking blocks.
 
     Args:
         text: Raw model output
+        tokenizer: Loaded tokenizer whose special tokens are removed
 
     Returns:
         Cleaned text with special tokens and <think> blocks removed
     """
     if not text:
         return text
-    text = SPECIAL_TOKENS_PATTERN.sub("", text)
+    pattern = _special_tokens_pattern(tokenizer)
+    if pattern is not None:
+        text = pattern.sub("", text)
     _, content = extract_thinking(text)
     return content.strip()
 

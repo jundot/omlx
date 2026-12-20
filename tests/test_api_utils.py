@@ -7,6 +7,7 @@ text processing, content extraction, and format conversion.
 """
 
 import logging
+from types import SimpleNamespace
 
 import pytest
 
@@ -49,6 +50,7 @@ from omlx.api.utils import (
     cache_reasoning_output,
     chat_template_preserves_mid_system,
     clean_output_text,
+    clean_special_tokens,
     detect_and_strip_partial,
     extract_harmony_messages,
     extract_multimodal_content,
@@ -56,6 +58,7 @@ from omlx.api.utils import (
     find_lone_surrogate,
     merge_reasoning_effort_chat_template_kwargs,
     prepare_system_messages_for_template,
+    remove_special_tokens_preserve_whitespace,
     uses_native_reasoning_content,
 )
 from omlx.exceptions import InvalidRequestError
@@ -121,6 +124,23 @@ class TestReasoningEffortChatTemplateKwargs:
 class TestCleanOutputText:
     """Tests for clean_output_text function."""
 
+    @pytest.fixture
+    def legacy_tokenizer(self):
+        return SimpleNamespace(
+            all_special_tokens=[
+                "</s>",
+                "<s>",
+                "<pad>",
+                "[PAD]",
+                "[SEP]",
+                "[CLS]",
+                "<eos>",
+                "<bos>",
+                "<end_of_turn>",
+                "<start_of_turn>",
+            ]
+        )
+
     def test_clean_empty_text(self):
         """Test cleaning empty text."""
         result = clean_output_text("")
@@ -166,27 +186,27 @@ class TestCleanOutputText:
         result = clean_output_text("<|start_header_id|>assistant<|end_header_id|>Hello")
         assert result == "assistantHello"
 
-    def test_clean_eos_bos_tokens(self):
-        """Test removing </s>, <s>, <pad> tokens."""
-        result = clean_output_text("<s>Hello</s>")
+    def test_clean_eos_bos_tokens(self, legacy_tokenizer):
+        """Test removing </s>, <s> tokens the tokenizer marks special."""
+        result = clean_output_text("<s>Hello</s>", legacy_tokenizer)
         assert result == "Hello"
 
-    def test_clean_pad_token(self):
-        """Test removing <pad> token."""
-        result = clean_output_text("Hello<pad>World")
+    def test_clean_pad_token(self, legacy_tokenizer):
+        """Test removing <pad> token the tokenizer marks special."""
+        result = clean_output_text("Hello<pad>World", legacy_tokenizer)
         assert result == "HelloWorld"
 
-    def test_clean_bracket_tokens(self):
-        """Test removing [PAD], [SEP], [CLS] tokens."""
-        result = clean_output_text("[CLS]Hello[SEP]World[PAD]")
+    def test_clean_bracket_tokens(self, legacy_tokenizer):
+        """Test removing [PAD], [SEP], [CLS] tokens marked special."""
+        result = clean_output_text("[CLS]Hello[SEP]World[PAD]", legacy_tokenizer)
         assert result == "HelloWorld"
 
-    def test_clean_gemma_special_tokens(self):
+    def test_clean_gemma_special_tokens(self, legacy_tokenizer):
         """Gemma special tokens must be stripped from output too (#1087)."""
-        assert clean_output_text("answer<eos>") == "answer"
-        assert clean_output_text("answer<end_of_turn>") == "answer"
-        assert clean_output_text("<start_of_turn>hi") == "hi"
-        assert clean_output_text("<bos>hello<eos>") == "hello"
+        assert clean_output_text("answer<eos>", legacy_tokenizer) == "answer"
+        assert clean_output_text("answer<end_of_turn>", legacy_tokenizer) == "answer"
+        assert clean_output_text("<start_of_turn>hi", legacy_tokenizer) == "hi"
+        assert clean_output_text("<bos>hello<eos>", legacy_tokenizer) == "hello"
 
     def test_clean_multiple_tokens(self):
         """Test removing multiple special tokens."""
@@ -235,6 +255,35 @@ class TestCleanOutputText:
         result = clean_output_text("  Hello<|im_end|>  ")
         assert result == "Hello"
 
+    def test_preserves_literals_not_special_to_tokenizer(self):
+        tokenizer = SimpleNamespace(all_special_tokens=["<|im_end|>", "<|endoftext|>"])
+        samples = [
+            r're.compile(r"(?P<s>\d+)s")',
+            "<s>old price</s> new price",
+            'tokens = ["<pad>", "<eos>", "[CLS]"]',
+        ]
+        for sample in samples:
+            assert clean_output_text(sample) == sample
+            assert clean_output_text(sample, tokenizer) == sample
+        assert clean_output_text("Hello<|im_end|>World", tokenizer) == "HelloWorld"
+
+    def test_clean_special_tokens_uses_added_special_tokens(self):
+        tokenizer = SimpleNamespace(
+            all_special_tokens=[],
+            added_tokens_decoder={
+                1: SimpleNamespace(content="<|im_start|>", special=True),
+                2: SimpleNamespace(content="<s>", special=False),
+            },
+        )
+        assert clean_special_tokens("<|im_start|>Hello<s>", tokenizer) == "Hello<s>"
+
+    def test_remove_special_tokens_preserves_whitespace_with_tokenizer(self):
+        tokenizer = SimpleNamespace(all_special_tokens=["<|im_end|>"])
+        assert (
+            remove_special_tokens_preserve_whitespace(" <|im_end|>x ", tokenizer)
+            == " x "
+        )
+
 
 class TestSpecialTokensPattern:
     """Tests for SPECIAL_TOKENS_PATTERN regex."""
@@ -255,14 +304,21 @@ class TestSpecialTokensPattern:
         assert SPECIAL_TOKENS_PATTERN.search("<|start_header_id|>")
         assert SPECIAL_TOKENS_PATTERN.search("<|end_header_id|>")
 
-    def test_pattern_matches_legacy_tokens(self):
-        """Test pattern matches legacy tokens."""
-        assert SPECIAL_TOKENS_PATTERN.search("</s>")
-        assert SPECIAL_TOKENS_PATTERN.search("<s>")
-        assert SPECIAL_TOKENS_PATTERN.search("<pad>")
-        assert SPECIAL_TOKENS_PATTERN.search("[PAD]")
-        assert SPECIAL_TOKENS_PATTERN.search("[SEP]")
-        assert SPECIAL_TOKENS_PATTERN.search("[CLS]")
+    def test_pattern_does_not_match_tokenizer_specific_tokens(self):
+        """Tokenizer-specific tokens are matched from the loaded tokenizer only."""
+        for token in (
+            "</s>",
+            "<s>",
+            "<pad>",
+            "[PAD]",
+            "[SEP]",
+            "[CLS]",
+            "<eos>",
+            "<bos>",
+            "<end_of_turn>",
+            "<start_of_turn>",
+        ):
+            assert SPECIAL_TOKENS_PATTERN.search(token) is None
 
 
 class TestExtractTextContent:
