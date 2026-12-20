@@ -363,7 +363,7 @@ _INDEXER_TILED_32X32_SOURCE = r"""
 """
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _sparse_mqa_kernel():
     return mx.fast.metal_kernel(
         name="ml5_sparse_mqa_metal3_sg4_bk32",
@@ -375,7 +375,7 @@ def _sparse_mqa_kernel():
     )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _indexer_tiled_kernel():
     return mx.fast.metal_kernel(
         name="ml5_indexer_metal3_tiled_32x32",
