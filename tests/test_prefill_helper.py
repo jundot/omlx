@@ -1862,7 +1862,7 @@ def _split_search(monkeypatch, open_helper, *helpers, local=None):
     monkeypatch.setattr(remote_search.quantize, "search_tiles", search_here)
     monkeypatch.setattr(remote_search, "_CHUNK_TILES", 4)
     monkeypatch.setattr(remote_search, "_MIN_CHUNK_TILES", 4)
-    split = remote_search.SplitSearch(open_helper, 2, delays=(0.0, 0.0, 0.0))
+    split = remote_search.SplitSearch(open_helper, delays=(0.0, 0.0, 0.0))
     split.helpers += helpers
     tiles = np.random.default_rng(3).standard_normal((40, 64, 4)).astype(np.float32)
     tiles[::5] = 0.0
@@ -1938,7 +1938,7 @@ def test_oqh_split_search_adds_pauses_resumes_and_reconnects_helpers(monkeypatch
         opened.append(helper)
         return helper
 
-    split = remote_search.SplitSearch(open_helper, 2, delays=(0, 0, 0))
+    split = remote_search.SplitSearch(open_helper, delays=(0, 0, 0))
     local = []
 
     def search_here(x, code):
@@ -2002,7 +2002,7 @@ def test_oqh_split_search_queues_add_and_pause_before_start(monkeypatch):
         opened.append(helper)
         return helper
 
-    split = remote_search.SplitSearch(open_helper, 2, node_ids=("a",))
+    split = remote_search.SplitSearch(open_helper, node_ids=("a",))
     assert split.helper_status()[0]["state"] == "pending"
     assert split.pause_helper("a")["state"] == "paused"
     assert split.add_helper("b")["state"] == "pending"
@@ -2063,7 +2063,7 @@ def test_oqh_split_search_pause_during_round_requeues_without_retry(monkeypatch)
     monkeypatch.setattr(remote_search.quantize, "search_tiles", search_here)
     monkeypatch.setattr(remote_search, "_CHUNK_TILES", 4)
     monkeypatch.setattr(remote_search, "_MIN_CHUNK_TILES", 4)
-    split = remote_search.SplitSearch(open_helper, 1, delays=(0, 0, 0))
+    split = remote_search.SplitSearch(open_helper, delays=(0, 0, 0))
     split.start(())
     split.add_helper("b")
     helper = opened[-1]
@@ -2113,9 +2113,7 @@ def test_helper_search_keeps_an_unopened_helper_reconnectable(monkeypatch):
                 "gpus": 0,
             }
         ]
-        assert search.warnings == [
-            "oQh search skips a helper: gpu does not answer."
-        ]
+        assert search.warnings == ["oQh search skips a helper: gpu does not answer."]
         offline[0] = False
         resumed = search.reconnect_helper("gpu")
         assert resumed["state"] == "active" and resumed["last_error"] == ""
@@ -2131,7 +2129,7 @@ def test_helper_search_uses_a_task_controller_created_before_the_pass(monkeypatc
         return helper
 
     monkeypatch.setattr(remote_search, "_open_helper", open_helper)
-    search = remote_search.make_split_search(("gpu-a",))
+    search = remote_search.SplitSearch(node_ids=("gpu-a",))
     assert [e["state"] for e in search.helper_status()] == ["pending"]
     assert search.add_helper("gpu-b")["state"] == "pending"
     with remote_search.helper_search(("gpu-a",), controller=search) as live:

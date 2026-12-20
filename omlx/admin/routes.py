@@ -10682,7 +10682,7 @@ async def _oq_run_helper_control(task_id: str, node_id: str, action: str):
     try:
         helper = await asyncio.to_thread(method, node_id)
     except (remote_search.LaunchError, ValueError, RuntimeError) as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e)) from e
     return {
         "success": True,
         "helper": helper,

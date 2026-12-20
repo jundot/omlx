@@ -19,7 +19,7 @@ from typing import Callable, Optional
 try:
     import mlx.core as mx
 
-    from ..oqh import targets as oqh_targets
+    from ..oqh import remote_search, targets as oqh_targets
     from ..patches.inkling2.dspark import bundled_inkling2_dspark_path
 
     HAS_MLX = True
@@ -512,10 +512,8 @@ class OQManager:
                 )
 
         search_controller = None
-        if hadamard:
-            from ..oqh.remote_search import make_split_search
-
-            search_controller = make_split_search(search_helpers)
+        if hadamard and HAS_MLX:
+            search_controller = remote_search.SplitSearch(node_ids=search_helpers)
 
         task_id = str(uuid.uuid4())
         task = QuantTask(
@@ -638,7 +636,7 @@ class OQManager:
         self._cancelled.discard(task_id)
         return True
 
-    def get_task(self, task_id: str) -> Optional[QuantTask]:
+    def get_task(self, task_id: str) -> QuantTask | None:
         """Return one task by id, or None."""
         return self._tasks.get(task_id)
 

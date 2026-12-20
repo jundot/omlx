@@ -20,7 +20,7 @@ import threading
 from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 import mlx.core as mx
 import numpy as np
@@ -40,10 +40,6 @@ _MIN_CHUNK_TILES = 256
 
 def _open_helper(node_id: str) -> agent.TrellisSearch:
     return agent.open_trellis_search(agent.resolve_target(node_id))
-
-
-def _display_name(node_id: str) -> str:
-    return node_id if len(node_id) <= 16 else node_id[:8]
 
 
 class _Chunks:
@@ -73,8 +69,7 @@ class SplitSearch:
 
     def __init__(
         self,
-        open_helper: Callable[[str], agent.TrellisSearch],
-        max_helpers: int,
+        open_helper: Callable[[str], agent.TrellisSearch] = _open_helper,
         delays: tuple[float, ...] = _RETRY_DELAYS,
         *,
         node_ids: tuple[str, ...] = (),
@@ -83,7 +78,6 @@ class SplitSearch:
         self.warnings: list[str] = []
         self._open_helper = open_helper
         self._delays = tuple(delays)
-        self._max_helpers = max(1, int(max_helpers))
         self._attempts: dict[tuple[str, str], int] = {}
         self._lock = threading.RLock()
         self._closed = threading.Event()
@@ -94,10 +88,6 @@ class SplitSearch:
         for node_id in node_ids:
             self._ensure_entry(str(node_id), state="pending")
 
-    # ------------------------------------------------------------------
-    # Helper status and lifecycle controls
-    # ------------------------------------------------------------------
-
     def _ensure_entry(
         self, node_id: str, *, name: str | None = None, state: str = "pending"
     ) -> dict:
@@ -106,7 +96,7 @@ class SplitSearch:
         if entry is None:
             entry = {
                 "node_id": node_id,
-                "name": name or _display_name(node_id),
+                "name": name or (node_id if len(node_id) <= 16 else node_id[:8]),
                 "state": state,
                 "last_error": "",
                 "gpus": 0,
@@ -117,7 +107,6 @@ class SplitSearch:
         return entry
 
     def _sync_entries_locked(self) -> None:
-        """Register helpers injected directly into ``helpers`` (tests/compat)."""
         for helper in self.helpers:
             node_id = str(helper.node_id)
             name = str(getattr(helper, "name", node_id))
@@ -148,10 +137,8 @@ class SplitSearch:
             if old == message:
                 return
             if old is not None:
-                try:
+                with suppress(ValueError):
                     self.warnings.remove(old)
-                except ValueError:
-                    pass
             self._warning_by_key[key] = message
         if message not in self.warnings:
             self.warnings.append(message)
@@ -159,10 +146,8 @@ class SplitSearch:
     def _clear_helper_warnings_locked(self, node_id: str) -> None:
         for key in [k for k in self._warning_by_key if k[0] == node_id]:
             message = self._warning_by_key.pop(key)
-            try:
+            with suppress(ValueError):
                 self.warnings.remove(message)
-            except ValueError:
-                pass
 
     def helper_status(self) -> list[dict]:
         """Snapshot of every known helper and its current state."""
@@ -229,7 +214,6 @@ class SplitSearch:
             close_now.close()
 
     def _open_manual_helper(self, node_id: str) -> dict:
-        """Open one helper for an in-flight search (add/resume/reconnect)."""
         node_id = str(node_id)
         with self._lock:
             if self._closed.is_set():
@@ -244,9 +228,7 @@ class SplitSearch:
                     self._attempts.pop(key, None)
                 return dict(entry)
             self._sync_entries_locked()
-            active = next(
-                (h for h in self.helpers if str(h.node_id) == node_id), None
-            )
+            active = next((h for h in self.helpers if str(h.node_id) == node_id), None)
             if active is not None:
                 entry["state"] = "active"
                 entry["last_error"] = ""
@@ -324,10 +306,6 @@ class SplitSearch:
             helper_to_close.close()
         return result
 
-    # ------------------------------------------------------------------
-    # Search
-    # ------------------------------------------------------------------
-
     def __call__(self, x: mx.array, code: str) -> tuple[mx.array, mx.array]:
         with self._lock:
             self._sync_entries_locked()
@@ -347,9 +325,7 @@ class SplitSearch:
             self._sync_entries_locked()
             helpers = [h for h in self.helpers if code in h.codes]
             unable = [
-                (str(h.node_id), h.name)
-                for h in self.helpers
-                if code not in h.codes
+                (str(h.node_id), h.name) for h in self.helpers if code not in h.codes
             ]
         for node_id, name in unable:
             note = f"oQh search skips {name} for {code} tiles; update it"
@@ -370,7 +346,7 @@ class SplitSearch:
                         unfinished, error = self._serve(
                             helper, chunks, host, code, states, fine
                         )
-                    except Exception as exc:  # keep the round alive
+                    except Exception as exc:
                         error = (
                             exc
                             if isinstance(exc, LaunchError)
@@ -400,7 +376,6 @@ class SplitSearch:
                     paused = entry.get("state") == "paused"
                     still_active = helper in self.helpers
                 if paused or not still_active:
-                    # Intentional pause/disconnect: no retry, just requeue.
                     failed.append(unfinished)
                     helper.close()
                 else:
@@ -434,10 +409,6 @@ class SplitSearch:
         except LaunchError as error:
             return np.concatenate([np.empty(0, int), *pending]), error
         return np.empty(0, int), None
-
-    # ------------------------------------------------------------------
-    # Automatic reconnect on unexpected errors
-    # ------------------------------------------------------------------
 
     def _reopen_later(
         self, helper: agent.TrellisSearch, code: str, error: LaunchError
@@ -552,11 +523,6 @@ def progress_detail(detail: str, search: SplitSearch | None) -> str:
     return "; ".join([detail, *(search.warnings if search else [])])
 
 
-def _warn(warnings: list[str], message: str) -> None:
-    logger.warning(message)
-    warnings.append(message)
-
-
 @contextmanager
 def helper_search(
     node_ids: tuple[str, ...], controller: SplitSearch | None = None
@@ -568,19 +534,12 @@ def helper_search(
     """
     search = controller
     if search is None:
-        search = SplitSearch(
-            _open_helper, max(1, len(node_ids)), node_ids=tuple(node_ids)
-        )
+        search = SplitSearch(node_ids=tuple(node_ids))
     try:
         search.start(tuple(node_ids))
         yield search
     finally:
         search.close()
-
-
-def make_split_search(node_ids: tuple[str, ...] = ()) -> SplitSearch:
-    """Create a live search controller for a task before the oQh pass starts."""
-    return SplitSearch(_open_helper, max(1, len(node_ids)), node_ids=tuple(node_ids))
 
 
 def _helper_row(device: dict) -> dict:
