@@ -1190,6 +1190,28 @@ class TestBatchedEngineSpecPrefillForwarding:
         await engine.chat(messages[1:])
         assert "system_prefix_ids" not in engine._engine.generate.call_args.kwargs
 
+    @pytest.mark.asyncio
+    async def test_chat_forwards_explicit_thinking_disable_to_sampling_params(self):
+        from omlx.engine.batched import BatchedEngine
+
+        engine = BatchedEngine(model_name="test-model")
+        engine._loaded = True
+        engine._preprocess_messages = lambda messages: messages
+        engine._apply_chat_template = lambda messages, *args, **kwargs: "PROMPT"
+        engine._engine = SimpleNamespace(
+            generate=AsyncMock(return_value=self._fake_output())
+        )
+
+        await engine.chat(
+            [{"role": "user", "content": "hello"}],
+            thinking_budget=128,
+            chat_template_kwargs={"enable_thinking": False},
+        )
+
+        params = engine._engine.generate.call_args.kwargs["sampling_params"]
+        assert params.thinking_budget == 128
+        assert params.enable_thinking is False
+
 
 class _TemplateTokenizer:
     """Renders a readable prompt and encodes one id per character."""

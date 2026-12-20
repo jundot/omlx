@@ -3767,6 +3767,42 @@ class TestVLMEngineFrequencyPenalty:
         assert call_kwargs["sampling_params"].frequency_penalty == 0.42
 
 
+class TestVLMEngineThinkingMode:
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(
+        not HAS_MLX, reason="mlx is required to import VLMBatchedEngine"
+    )
+    async def test_chat_forwards_explicit_thinking_disable_to_sampling_params(self):
+        engine = _make_loaded_engine(model_type="test-vlm")
+        mlx_executor = ThreadPoolExecutor(max_workers=1)
+        engine._engine = SimpleNamespace(
+            _mlx_executor=mlx_executor,
+            generate=AsyncMock(
+                return_value=TestVLMEngineFrequencyPenalty._fake_output()
+            ),
+        )
+
+        def _mock_process(messages, tools, kwargs):
+            kwargs.pop("chat_template_kwargs", None)
+            return "<prompt>", None, {}, None, 0, []
+
+        try:
+            with patch.object(
+                engine, "_process_chat_messages", side_effect=_mock_process
+            ):
+                await engine.chat(
+                    messages=[{"role": "user", "content": "Hello"}],
+                    thinking_budget=128,
+                    chat_template_kwargs={"enable_thinking": False},
+                )
+        finally:
+            mlx_executor.shutdown(wait=False)
+
+        params = engine._engine.generate.call_args.kwargs["sampling_params"]
+        assert params.thinking_budget == 128
+        assert params.enable_thinking is False
+
+
 # ---------------------------------------------------------------------------
 # TestCaptureVLMPositionState
 # ---------------------------------------------------------------------------
