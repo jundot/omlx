@@ -9430,9 +9430,9 @@ async def create_response(
             reasoning_text = (cleaned_thinking or "").strip()
             if reasoning_text:
                 output_items.append(build_reasoning_output_item(reasoning_text))
-            output_items.append(
-                build_message_output_item(cleaned_text.strip() if cleaned_text else "")
-            )
+            message_text = cleaned_text.strip() if cleaned_text else ""
+            if message_text or not tool_calls:
+                output_items.append(build_message_output_item(message_text))
 
             if tool_calls:
                 for tc in tool_calls:
@@ -9822,14 +9822,14 @@ async def stream_responses_api(
                         yield ev
 
                 if content_delta:
-                    if reasoning_opened and not reasoning_closed:
-                        for ev in _close_reasoning():
-                            yield ev
-                    for ev in _open_message():
-                        yield ev
                     if tool_filter:
                         content_delta = tool_filter.feed(content_delta)
                     if content_delta:
+                        if reasoning_opened and not reasoning_closed:
+                            for ev in _close_reasoning():
+                                yield ev
+                        for ev in _open_message():
+                            yield ev
                         message_deltas.append(content_delta)
                         seq = stream_state.next_sequence()
                         yield format_sse_event(
@@ -9894,14 +9894,14 @@ async def stream_responses_api(
             for ev in _emit_reasoning_delta(remaining_thinking):
                 yield ev
         if content_delta:
-            if reasoning_opened and not reasoning_closed:
-                for ev in _close_reasoning():
-                    yield ev
-            for ev in _open_message():
-                yield ev
             if tool_filter:
                 content_delta = tool_filter.feed(content_delta)
             if content_delta:
+                if reasoning_opened and not reasoning_closed:
+                    for ev in _close_reasoning():
+                        yield ev
+                for ev in _open_message():
+                    yield ev
                 message_deltas.append(content_delta)
                 seq = stream_state.next_sequence()
                 yield format_sse_event(
@@ -10061,57 +10061,58 @@ async def stream_responses_api(
         for ev in _close_reasoning():
             yield ev
 
-    # Ensure message item is opened (even if no content was streamed).
-    for ev in _open_message():
-        yield ev
+    has_message = message_opened or not tool_calls
+    if has_message:
+        for ev in _open_message():
+            yield ev
 
-    # response.output_text.done
-    seq = stream_state.next_sequence()
-    yield format_sse_event(
-        "response.output_text.done",
-        {
-            "type": "response.output_text.done",
-            "item_id": msg_id,
-            "output_index": msg_output_index,
-            "content_index": 0,
-            "text": final_text,
-            "sequence_number": seq,
-        },
-    )
-
-    # response.content_part.done
-    seq = stream_state.next_sequence()
-    yield format_sse_event(
-        "response.content_part.done",
-        {
-            "type": "response.content_part.done",
-            "item_id": msg_id,
-            "output_index": msg_output_index,
-            "content_index": 0,
-            "part": {"type": "output_text", "text": final_text, "annotations": []},
-            "sequence_number": seq,
-        },
-    )
-
-    # response.output_item.done (message)
-    seq = stream_state.next_sequence()
-    yield format_sse_event(
-        "response.output_item.done",
-        {
-            "type": "response.output_item.done",
-            "output_index": msg_output_index,
-            "item": {
-                "type": "message",
-                "id": msg_id,
-                "status": "completed",
-                "role": "assistant",
-                "content": [
-                    {"type": "output_text", "text": final_text, "annotations": []}
-                ],
+        # response.output_text.done
+        seq = stream_state.next_sequence()
+        yield format_sse_event(
+            "response.output_text.done",
+            {
+                "type": "response.output_text.done",
+                "item_id": msg_id,
+                "output_index": msg_output_index,
+                "content_index": 0,
+                "text": final_text,
+                "sequence_number": seq,
             },
-            "sequence_number": seq,
-        },
-    )
+        )
+
+        # response.content_part.done
+        seq = stream_state.next_sequence()
+        yield format_sse_event(
+            "response.content_part.done",
+            {
+                "type": "response.content_part.done",
+                "item_id": msg_id,
+                "output_index": msg_output_index,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": final_text, "annotations": []},
+                "sequence_number": seq,
+            },
+        )
+
+        # response.output_item.done (message)
+        seq = stream_state.next_sequence()
+        yield format_sse_event(
+            "response.output_item.done",
+            {
+                "type": "response.output_item.done",
+                "output_index": msg_output_index,
+                "item": {
+                    "type": "message",
+                    "id": msg_id,
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [
+                        {"type": "output_text", "text": final_text, "annotations": []}
+                    ],
+                },
+                "sequence_number": seq,
+            },
+        )
 
     # Build output items for final response
     output_items = []
@@ -10125,15 +10126,18 @@ async def stream_responses_api(
                 "summary": [{"type": "summary_text", "text": reasoning_text}],
             }
         )
-    output_items.append(
-        {
-            "type": "message",
-            "id": msg_id,
-            "status": "completed",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": final_text, "annotations": []}],
-        }
-    )
+    if has_message:
+        output_items.append(
+            {
+                "type": "message",
+                "id": msg_id,
+                "status": "completed",
+                "role": "assistant",
+                "content": [
+                    {"type": "output_text", "text": final_text, "annotations": []}
+                ],
+            }
+        )
 
     # Emit function call items if present
     if tool_calls:
