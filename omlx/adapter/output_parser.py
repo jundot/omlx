@@ -187,7 +187,7 @@ _MINIMAX_TOOL_CALL_START = "]<]minimax[>[<tool_call>"
 _MINIMAX_TOOL_CALL_END = "]<]minimax[>[</tool_call>"
 _DEEPSEEK_V4_TOOL_CALL_START = "<｜DSML｜tool_calls>"
 _DEEPSEEK_V4_TOOL_CALL_END = "</｜DSML｜tool_calls>"
-_BAILING_HYBRID_MODEL_TYPE = "bailing_hybrid"
+_BAILING_MODEL_TYPES = frozenset({"bailing_hybrid", "bailing_moe_v3_vl"})
 _BAILING_ROLE_MARKERS = ("<role>", "</role>")
 
 
@@ -1379,15 +1379,24 @@ def _k2_horizon_marker_ids(tokenizer: Any) -> dict[str, int]:
 
 _ERNIE55_THINK_START = "<ernie:think>"
 _ERNIE55_THINK_END = "</ernie:think>"
+_MISTRAL5_THINK_START = "[THINK]"
+_MISTRAL5_THINK_END = "[/THINK]"
 
 
 class Ernie55OutputParserSession:
-    """Normalize ERNIE 5.5 think markers; leave tool parsing to the shared API path."""
+    """Normalize token-based think markers; leave tool parsing to the shared API path."""
 
-    def __init__(self, tokenizer: Any, model_path: str | None = None):
+    def __init__(
+        self,
+        tokenizer: Any,
+        model_path: str | None = None,
+        *,
+        open_marker: str = _ERNIE55_THINK_START,
+        close_marker: str = _ERNIE55_THINK_END,
+    ):
         self._tokenizer = tokenizer
-        self._open_id = _token_id_for_text(tokenizer, _ERNIE55_THINK_START)
-        self._close_id = _token_id_for_text(tokenizer, _ERNIE55_THINK_END)
+        self._open_id = _token_id_for_text(tokenizer, open_marker)
+        self._close_id = _token_id_for_text(tokenizer, close_marker)
         self._in_reasoning = False
         self._detokenizer = create_streaming_detokenizer(tokenizer, model_path)
         if self._detokenizer is not None:
@@ -1442,7 +1451,7 @@ def detect_output_parser(
     session_model_path = model_path or model_name
 
     model_type = model_config.get("model_type") if model_config else None
-    if model_type == _BAILING_HYBRID_MODEL_TYPE:
+    if model_type in _BAILING_MODEL_TYPES:
         marker_token_ids = {
             token_id
             for marker in _BAILING_ROLE_MARKERS
@@ -1496,6 +1505,20 @@ def detect_output_parser(
             thinking_start_text=_ERNIE55_THINK_START,
             thinking_start_output_text="<think>\n",
             thinking_end_text=_ERNIE55_THINK_END,
+        )
+
+    if model_type == "mistral_large5":
+        return OutputParserFactory(
+            kind="mistral_large5",
+            create_session=lambda session_tokenizer: Ernie55OutputParserSession(
+                session_tokenizer,
+                model_path=session_model_path,
+                open_marker=_MISTRAL5_THINK_START,
+                close_marker=_MISTRAL5_THINK_END,
+            ),
+            thinking_start_text=_MISTRAL5_THINK_START,
+            thinking_start_output_text="<think>\n",
+            thinking_end_text=_MISTRAL5_THINK_END,
         )
 
     if is_harmony_model(model_name, model_config):

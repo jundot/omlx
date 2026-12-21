@@ -25,6 +25,7 @@ The processor supports two usage modes:
 """
 
 import logging
+import re
 from typing import List, Optional
 
 import mlx.core as mx
@@ -35,6 +36,36 @@ logger = logging.getLogger(__name__)
 # xgrammar keeps each compiled grammar for the compiler lifetime. Bound its LRU
 # so distinct schemas cannot grow the process footprint without limit.
 GRAMMAR_CACHE_LIMIT_BYTES = 1024**3
+
+
+def with_tool_call_alternative(output_format: dict, begin: str, end: str) -> dict:
+    """Allow a tool response independently of the final answer's format.
+
+    Keep tool payload validation with the existing output parser.
+    """
+    payload_pattern = r"[\s\S]*" if end else r"[\s\S]+"
+    tool_format = {
+        "type": "regex",
+        "pattern": re.escape(begin) + payload_pattern + re.escape(end),
+    }
+
+    whitespace = {"type": "regex", "pattern": r"[ \t\r\n]{0,32}"}
+    tool_calls = {"type": "sequence", "elements": [whitespace, tool_format, whitespace]}
+    if output_format["type"] == "json_schema":
+        output_format = {
+            "type": "sequence",
+            "elements": [
+                whitespace,
+                {
+                    "type": "json_schema",
+                    "json_schema": output_format["json_schema"]
+                    or {"type": ["object", "array"]},
+                    "max_whitespace_cnt": 32,
+                },
+                whitespace,
+            ],
+        }
+    return {"type": "or", "elements": [output_format, tool_calls]}
 
 
 def create_grammar_compiler(
@@ -80,6 +111,41 @@ def mark_grammar_thinking_phase(
         compiled_grammar._omlx_has_thinking_phase = enabled
         compiled_grammar._omlx_thinking_phase_optional = optional
     return compiled_grammar
+
+
+def compile_qwen4_grammar(
+    compiler, fmt: dict, *, thinking: bool, max_whitespace_cnt: int
+):
+    """Compile an answer after Qwen4's prefilled thinking control tokens."""
+    if fmt["type"] == "json_schema":
+        fmt = {
+            "type": "sequence",
+            "elements": [
+                {"type": "regex", "pattern": rf"[ \t\r\n]{{0,{max_whitespace_cnt}}}"},
+                {**fmt, "max_whitespace_cnt": max_whitespace_cnt},
+            ],
+        }
+    output = fmt
+    if thinking:
+        output = {
+            "type": "sequence",
+            "elements": [
+                {
+                    "type": "tag",
+                    "begin": "",
+                    "content": {
+                        "type": "any_text",
+                        "excludes": ["<think>", "</think>"],
+                    },
+                    "end": "</think>",
+                },
+                fmt,
+            ],
+        }
+    return mark_grammar_thinking_phase(
+        compiler.compile_structural_tag({"type": "structural_tag", "format": output}),
+        enabled=thinking,
+    )
 
 
 class GrammarConstraintProcessor:

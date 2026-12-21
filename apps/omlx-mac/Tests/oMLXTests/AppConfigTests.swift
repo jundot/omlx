@@ -198,6 +198,21 @@ final class AppConfigTests: XCTestCase {
         XCTAssertEqual(AppConfig.connectableHost(for: "[::1]"), "::1")
     }
 
+    func testTLSUsesLoopbackHTTPListener() throws {
+        let url = AppConfig.settingsURL(basePath: tempBase)
+        let original: [String: Any] = [
+            "server": ["host": "192.168.1.10", "port": 9000],
+            "tls": ["enabled": true, "port": 9443]
+        ]
+        try JSONSerialization.data(withJSONObject: original, options: [.prettyPrinted])
+            .write(to: url)
+
+        let slice = try AppConfig.readSettingsForTests(basePath: tempBase)
+
+        XCTAssertEqual(slice.tlsEnabled, true)
+        XCTAssertEqual(AppConfig.connectableHost(for: "192.168.1.10", tlsEnabled: true), "127.0.0.1")
+    }
+
     func testHTTPURLBuildsIPv6URL() throws {
         let url = try XCTUnwrap(AppConfig.httpURL(host: "::1", port: 9000, path: "/health"))
         XCTAssertEqual(url.absoluteString, "http://[::1]:9000/health")

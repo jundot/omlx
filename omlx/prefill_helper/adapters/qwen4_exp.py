@@ -29,10 +29,7 @@ from ...patches.mlx_vlm_qwen4_exp_compat import configure_qwen4_exp_runtime
 from ...patches.moe_gate_up_fusion import apply_moe_gate_up_fusion
 from ...patches.qwen35_fa256_attention import apply_qwen35_fa256_attention_patch
 from ...patches.qwen35_gdn_chunked import apply_qwen35_gdn_prefill_patch
-from ...patches.qwen35_gdn_prework import (
-    apply_qwen35_gdn_prework_patch,
-    configure_qwen4_decode,
-)
+from ...patches.qwen35_gdn_prework import apply_qwen35_gdn_prework_patch
 from ...patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
 from ...patches.qwen35_q4_mlp import (
     apply_qwen35_q4_mlp_patch,
@@ -235,10 +232,22 @@ def _cache_state(i: int, item: Any, since: int | None) -> Arrays:
     if not _is_qsa(item):
         return {f"{i}.{s}": v for s, v in enumerate(item.cache) if v is not None}
     start = since or 0
+    keys, values = (
+        (
+            mx.dequantize(
+                *(p[..., start : item.offset, :] for p in kv),
+                group_size=item.group_size,
+                bits=item.bits,
+            )
+            if isinstance(kv, tuple)
+            else kv[..., start : item.offset, :]
+        )
+        for kv in (item.keys, item.values)
+    )
     positions = item.index_position_ids[..., start:]
     return {
-        f"{i}.k": item.keys[..., start : item.offset, :],
-        f"{i}.v": item.values[..., start : item.offset, :],
+        f"{i}.k": keys,
+        f"{i}.v": values,
         f"{i}.ik": item.index_keys[:, start:],
         # Decoding promotes the ids to MRoPE [3, 1, n]; text planes are equal.
         f"{i}.ip": positions[0] if positions.ndim == 3 else positions,
@@ -246,7 +255,7 @@ def _cache_state(i: int, item: Any, since: int | None) -> Arrays:
 
 
 class Qwen4ExpAdapter(StageAdapter):
-    model_types = ("qwen4_exp",)
+    model_types = ("qwen4_exp", "qwen4_moe")
     contract = 1
 
     def layer_count(self, lm: Any) -> int:
@@ -301,7 +310,6 @@ class Qwen4ExpAdapter(StageAdapter):
         # The server's engine start installs these prefill kernels.
         apply_sdpa256_attention_patch()
         apply_qwen35_fa256_attention_patch()
-        configure_qwen4_decode(model, wide_projections=False)
         apply_qwen35_gdn_prework_patch()
         apply_qwen35_gdn_prefill_patch()
         apply_qwen35_q4_mlp_patch()

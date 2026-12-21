@@ -517,6 +517,10 @@ final class OMLXClient: ObservableObject {
         try await get(AdminAPI.oqTasks)
     }
 
+    func listOQSearchHelpers() async throws -> OQSearchHelpersResponse {
+        try await get(AdminAPI.oqSearchHelpers)
+    }
+
     @discardableResult
     func cancelOQTask(taskId: String) async throws -> SimpleStatusResponse {
         try await postEmpty(AdminAPI.oqCancel(taskId))
@@ -529,8 +533,8 @@ final class OMLXClient: ObservableObject {
 
     // PR 13 — HF Upload (merged into QuantizationScreen)
 
-    func validateHFUploadToken(hfToken: String) async throws -> HFValidateTokenResponse {
-        try await post(AdminAPI.uploadValidateToken, body: HFValidateTokenRequest(hfToken: hfToken))
+    func validateHFUploadToken() async throws -> HFValidateTokenResponse {
+        try await post(AdminAPI.uploadValidateToken, body: HFValidateTokenRequest())
     }
 
     func listHFUploadModels() async throws -> HFUploadModelsResponse {

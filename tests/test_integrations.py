@@ -310,6 +310,7 @@ class TestCodexIntegration:
             "PYTHONHOME": "/bundle/python",
             "PYTHONPATH": "/bundle/lib",
             "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONNOUSERSITE": "1",
         }
         with (
             patch("omlx.integrations.codex.write_codex_config") as writer,
@@ -342,6 +343,7 @@ class TestCodexIntegration:
         assert "PYTHONHOME" not in captured["env"]
         assert "PYTHONPATH" not in captured["env"]
         assert "PYTHONDONTWRITEBYTECODE" not in captured["env"]
+        assert "PYTHONNOUSERSITE" not in captured["env"]
         writer.assert_not_called()
 
 
@@ -1734,6 +1736,18 @@ class TestClaudeCodeIntegration:
         assert "small-model" in output
         assert "unavailable" in output
         assert "Cannot select small-model" in output
+
+    def test_select_model_eof_exits_with_error(self):
+        cc = ClaudeCodeIntegration()
+
+        with (
+            patch("omlx.integrations.base.sys.stdout.isatty", return_value=False),
+            patch("builtins.input", side_effect=[EOFError, AssertionError]),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            cc.select_model([{"id": "model-a"}, {"id": "model-b"}])
+
+        assert exc_info.value.code == 1
 
     def test_launch_rejects_max_context_tokens_below_48k(self, capsys):
         cc = ClaudeCodeIntegration()

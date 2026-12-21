@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any, Dict, Tuple
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
 from mlx_lm.models.cache import make_prompt_cache, trim_prompt_cache
 from transformers import PreTrainedTokenizerBase
@@ -1129,43 +1128,23 @@ class MLXRerankerModel:
     def _causal_lm_scores(
         self, all_input_ids: list[list[int]], shared_len: int
     ) -> list[float]:
-        backbone = getattr(self.model, "model", None)
-        head = None
-        if isinstance(self.model, nn.Module) and isinstance(backbone, nn.Module):
-            args = getattr(self.model, "args", None)
-            if getattr(args, "tie_word_embeddings", False):
-                embed_tokens = getattr(backbone, "embed_tokens", None)
-                as_linear = getattr(embed_tokens, "as_linear", None)
-                if callable(as_linear):
-                    head = as_linear
-            else:
-                lm_head = getattr(self.model, "lm_head", None)
-                if isinstance(lm_head, nn.Module):
-                    head = lm_head
-
         scores = []
         cache = make_prompt_cache(self.model)
         for index, ids in enumerate(all_input_ids):
             tail = ids if index == 0 else ids[shared_len:]
-            input_ids = mx.array([tail])
-            if head is not None:
-                last_logits = head(backbone(input_ids, cache=cache)[:, -1:, :])[0, 0, :]
-            else:
-                last_logits = self.model(input_ids, cache=cache)[0, -1, :]
+            hidden = self.model.model(mx.array([tail]), cache=cache)
             trim_prompt_cache(cache, len(ids) - shared_len)
+            last_hidden = hidden[:, -1:, :]
+            if self.model.args.tie_word_embeddings:
+                last_logits = self.model.model.embed_tokens.as_linear(last_hidden)
+            else:
+                last_logits = self.model.lm_head(last_hidden)
             scores.append(
                 self._yes_probability(
-                    last_logits[self._token_true_id].item(),
-                    last_logits[self._token_false_id].item(),
+                    last_logits[0, -1, self._token_true_id].item(),
+                    last_logits[0, -1, self._token_false_id].item(),
                 )
             )
-            del input_ids, last_logits
-            # MLX's Metal buffer cache keys by exact size, so varying document
-            # lengths miss the pool and accumulate dead buffers across the loop.
-            mx.clear_cache()
-        del cache
-        mx.synchronize()
-        mx.clear_cache()
         return scores
 
     @staticmethod

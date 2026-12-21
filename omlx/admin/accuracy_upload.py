@@ -239,6 +239,14 @@ async def upload_intelligence_result(
         return {"skipped": "min_questions"}
     if ctx.get("lora_adapter"):
         return {"skipped": "lora_adapter"}
+    errors = sum(
+        q.get("finish_reason") == "error" for q in result_data["question_results"]
+    )
+    if errors:
+        return {
+            "error": f"{errors} of {result_data['total']} questions failed "
+            "with an engine error"
+        }
     try:
         return await _do_upload(ctx, result_data)
     except Exception as e:  # noqa: BLE001

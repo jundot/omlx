@@ -205,6 +205,21 @@ final class GlobalSettingsSamplingTests: XCTestCase {
         XCTAssertEqual(json["hf_cache_enabled"] as? Bool, false)
     }
 
+    func testPatchEncodesHfTokenAsSnakeCaseFlatKey() throws {
+        var patch = GlobalSettingsPatch()
+        patch.hfToken = ""
+
+        let data = try encoder.encode(patch)
+        let json = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+
+        XCTAssertEqual(json["hf_token"] as? String, "")
+
+        let untouched = try JSONSerialization.jsonObject(
+            with: encoder.encode(GlobalSettingsPatch())
+        ) as! [String: Any]
+        XCTAssertNil(untouched["hf_token"])
+    }
+
     func testPatchEncodesHotCacheMaxSizeAsSnakeCaseFlatKey() throws {
         var patch = GlobalSettingsPatch()
         patch.hotCacheMaxSize = "8GB"

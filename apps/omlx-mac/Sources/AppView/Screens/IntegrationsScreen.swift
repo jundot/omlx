@@ -62,44 +62,49 @@ private struct ExternalEnginesSection: View {
                                  comment: "Sublabel for the Splash launcher path field")
                         : (vm.splash?.reason ?? "")
                 ) {
-                    HStack(spacing: 7) {
-                        TextInput(text: $vm.splashPathDraft,
-                                  placeholder: "/opt/homebrew/bin/splash",
-                                  mono: true,
-                                  width: .controlMedium)
-                        Button {
-                            vm.chooseSplashLauncher()
-                        } label: {
-                            Image(systemName: "folder")
-                        }
-                        .buttonStyle(.omlx(.plain, size: .small))
-                        .help(String(localized: "integrations.splash.browse.help",
-                                     defaultValue: "Choose launcher",
-                                     comment: "Tooltip for choosing the Splash launcher"))
-                        Button(String(localized: "integrations.splash.apply",
-                                      defaultValue: "Apply",
-                                      comment: "Apply button for the Splash launcher path")) {
-                            Task { await vm.save(.splashPath, client: client) }
-                        }
-                        .buttonStyle(.omlx(.primary, size: .small))
-                        .disabled(vm.splashPathDraft.trimmingCharacters(in: .whitespaces).isEmpty)
-                        if !vm.splashPathSetting.isEmpty {
-                            Button(String(localized: "integrations.splash.use_auto",
-                                          defaultValue: "Detect Automatically",
-                                          comment: "Button that clears the Splash path so the server detects the launcher")) {
-                                vm.splashPathDraft = ""
-                                Task { await vm.save(.splashPath, client: client) }
-                            }
-                            .buttonStyle(.omlx(.normal, size: .small))
-                        }
-                        if vm.editingSplashPath {
-                            Button(String(localized: "integrations.splash.cancel",
-                                          defaultValue: "Cancel",
-                                          comment: "Cancel editing the Splash launcher path")) {
-                                vm.editingSplashPath = false
+                    VStack(alignment: .trailing, spacing: 7) {
+                        HStack(spacing: 7) {
+                            TextInput(text: $vm.splashPathDraft,
+                                      placeholder: "/opt/homebrew/bin/splash",
+                                      mono: true,
+                                      width: .controlMedium)
+                            Button {
+                                vm.chooseSplashLauncher()
+                            } label: {
+                                Image(systemName: "folder")
                             }
                             .buttonStyle(.omlx(.plain, size: .small))
+                            .help(String(localized: "integrations.splash.browse.help",
+                                         defaultValue: "Choose launcher",
+                                         comment: "Tooltip for choosing the Splash launcher"))
                         }
+                        HStack(spacing: 7) {
+                            Button(String(localized: "integrations.splash.apply",
+                                          defaultValue: "Apply",
+                                          comment: "Apply button for the Splash launcher path")) {
+                                Task { await vm.save(.splashPath, client: client) }
+                            }
+                            .buttonStyle(.omlx(.primary, size: .small))
+                            .disabled(vm.splashPathDraft.trimmingCharacters(in: .whitespaces).isEmpty)
+                            if !vm.splashPathSetting.isEmpty {
+                                Button(String(localized: "integrations.splash.use_auto",
+                                              defaultValue: "Detect Automatically",
+                                              comment: "Button that clears the Splash path so the server detects the launcher")) {
+                                    vm.splashPathDraft = ""
+                                    Task { await vm.save(.splashPath, client: client) }
+                                }
+                                .buttonStyle(.omlx(.normal, size: .small))
+                            }
+                            if vm.editingSplashPath {
+                                Button(String(localized: "integrations.splash.cancel",
+                                              defaultValue: "Cancel",
+                                              comment: "Cancel editing the Splash launcher path")) {
+                                    vm.editingSplashPath = false
+                                }
+                                .buttonStyle(.omlx(.plain, size: .small))
+                            }
+                        }
+                        .fixedSize()
                     }
                 }
             } else if let splash = vm.splash {
@@ -136,11 +141,13 @@ private struct ExternalEnginesSection: View {
                               defaultValue: "KV Cache Precision",
                               comment: "Row label for the Splash KV cache format"),
                 sublabel: String(localized: "integrations.splash.kv_format.sub",
-                                 defaultValue: "int8 holds about twice the context of bf16 in the same memory.",
+                                 defaultValue: "int8 holds about twice the context of bf16 in the same memory. nvfp4 holds about 1.7 times int8's on Qwen4-35B-A3B alone, the KV that model was trained with; other Splash models stay on int8. Needs Splash 1.8.0 or later.",
                                  comment: "Sublabel for the Splash KV cache format")) {
                 Popup(selection: vm.bind($vm.splashKvFormat, save: {
                     Task { await vm.save(.splashKvFormat, client: client) }
-                }), width: .controlCompact, options: [("int8", "int8"), ("bf16", "bf16")])
+                }), width: .controlCompact, options: [
+                    ("int8", "int8"), ("bf16", "bf16"), ("nvfp4", "nvfp4")
+                ])
             }
 
             Row(label: String(localized: "integrations.splash.activations",
@@ -185,6 +192,20 @@ private struct ExternalEnginesSection: View {
                           width: .controlNarrow)
             }
 
+            Row(label: String(localized: "integrations.splash.sparse_kv_memory",
+                              defaultValue: "Sparse KV Memory",
+                              comment: "Row label for the Splash sparse KV memory cache size"),
+                sublabel: String(localized: "integrations.splash.sparse_kv_memory.sub",
+                                 defaultValue: "RAM that Qwen3.8-Flash-Next and Qwen4-35B-A3B keep for KV blocks they read back from the SSD. Empty uses Splash's minimum. Applies to Splash 1.4.0 and later.",
+                                 comment: "Sublabel for the Splash sparse KV memory cache size")) {
+                TextInput(text: $vm.splashSparseKvMemoryGb,
+                          placeholder: String(localized: "integrations.splash.auto",
+                                              defaultValue: "Auto",
+                                              comment: "Placeholder for an automatic Splash size"),
+                          suffix: "GB",
+                          width: .controlNarrow)
+            }
+
             Row(label: String(localized: "integrations.splash.max_concurrent",
                               defaultValue: "Concurrent Requests",
                               comment: "Row label for the Splash concurrent request limit"),
@@ -207,9 +228,21 @@ private struct ExternalEnginesSection: View {
                 sublabel: String(localized: "integrations.splash.ane_prefill.sub",
                                  defaultValue: "Let Splash run part of long prompts on the Neural Engine when that is faster.",
                                  comment: "Sublabel for Splash Neural Engine prefill"),
-                isLast: running.isEmpty) {
+                isLast: false) {
                 RowSwitch(isOn: vm.bind($vm.splashAnePrefill, save: {
                     Task { await vm.save(.splashAnePrefill, client: client) }
+                }))
+            }
+
+            Row(label: String(localized: "integrations.splash.strict_thinking",
+                              defaultValue: "Finish Thinking",
+                              comment: "Row label for Splash strict thinking"),
+                sublabel: String(localized: "integrations.splash.strict_thinking.sub",
+                                 defaultValue: "Stop a reply from ending while the model is still thinking. Needs Splash 1.7.8 or later and applies the next time the model loads.",
+                                 comment: "Sublabel for Splash strict thinking"),
+                isLast: running.isEmpty) {
+                RowSwitch(isOn: vm.bind($vm.splashStrictThinking, save: {
+                    Task { await vm.save(.splashStrictThinking, client: client) }
                 }))
             }
 

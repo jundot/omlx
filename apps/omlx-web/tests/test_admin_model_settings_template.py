@@ -92,6 +92,27 @@ for (const [scheme, bits] of [['affine8', 8], ['affine4', 4], ['turboquant', 4]]
     assert result.returncode == 0, result.stderr
 
 
+def test_skip_vision_encoder_is_sent_only_where_the_toggle_shows():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise dashboard state")
+    script = """
+const assert = require('node:assert/strict');
+globalThis.localStorage = {getItem: () => null};
+globalThis.window = {t: key => key};
+""" + _dashboard_script() + """
+const app = dashboard();
+for (const supported of [true, false]) {
+    app.selectedModel = {skip_vision_encoder_supported: supported};
+    app.modelSettings = app.buildModelSettingsState(app.selectedModel, {skip_vision_encoder: true});
+    const payload = app.buildModelSettingsPayload(app.modelSettings);
+    assert.equal(payload.skip_vision_encoder, supported ? true : undefined);
+}
+"""
+    result = subprocess.run([node], input=script, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
 def test_reasoning_effort_has_presets_and_custom_input():
     """Common strings stay convenient while model-specific values remain usable."""
     html = _model_settings_template()
@@ -222,6 +243,8 @@ def test_model_settings_feature_i18n_keys_exist_in_every_locale():
         "modal.model_settings.qwen_ane_tune_test",
         "modal.model_settings.qwen_ane_tune_throughput",
         "modal.model_settings.qwen_ane_tail_padding",
+        "modal.model_settings.skip_vision_encoder",
+        "modal.model_settings.skip_vision_encoder_hint",
     }
 
     for locale_path in sorted(i18n_dir.glob("*.json")):
@@ -285,34 +308,69 @@ def test_qwen_ane_numeric_controls_accept_arbitrary_valid_values():
     assert 'min="0" max="64" step="1"' in section
 
 
-def test_qwen_ane_web_tuner_is_wired_to_transient_benchmark_and_apply():
+def test_ane_tuner_applies_only_completed_measurements_to_the_original_model():
     html = _model_settings_template()
     script = _dashboard_script()
 
     assert "startANETuning()" in html
     assert "cancelANETuning()" in html
-    assert "applyANETuningRecommendation()" in html
+    assert "applyANETuningRecommendation()" not in html
+    assert "qwen35_ane_prefill_enabled && advanced" in html
     assert "aneTuningRecommendationText()" in html
     assert "aneTuning.status?.message" in html
     assert "aneTuningProgressPercent()" in html
     assert "aneTuning.status?.termination_reason" in html
-    assert "!aneTuning.running && aneTuning.status?.recommendation" in html
     assert 'x-model="aneTuningOverrides.allowCpu"' in html
     assert 'x-model="aneTuningOverrides.allowAneGdn"' in html
     assert 'x-model="aneTuningOverrides.allowCpuGdn"' in html
     assert "'/admin/api/bench/ane-tune/start'" in script
     assert "/admin/api/bench/ane-tune/${encodeURIComponent(tuningId)}/results" in script
     assert "/admin/api/bench/ane-tune/${encodeURIComponent(tuningId)}/cancel" in script
-    assert "qwen35_ane_prefill_fraction = Number(recommendation.mlp_fraction)" in script
-    assert "qwen35_ane_prefill_gdn_fraction = Number(" in script
-    assert "qwen35_ane_prefill_cpu_enabled = !!recommendation.cpu_enabled" in script
-    assert "qwen35_ane_prefill_cpu_fraction = Number(" in script
-    assert "allow_cpu: this.aneTuningOverrides.allowCpu" in script
-    assert "allow_ane_gdn: this.aneTuningOverrides.allowAneGdn" in script
-    assert "allow_cpu_gdn: this.aneTuningOverrides.allowCpu" in script
-    assert "qwen35_ane_prefill_cpu_down_fraction = Number(" in script
-    assert "qwen35_ane_prefill_cpu_gdn_fraction = Number(" in script
-    assert "recommendation.cpu_shared_resource" in script
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise dashboard state")
+    check = """
+const assert = require('node:assert/strict');
+globalThis.localStorage = {getItem: () => null};
+globalThis.window = {t: key => key};
+const app = dashboard();
+const saved = [];
+const result = {model_id: 'qwen', recommendation: {enabled: false, processing_tps: 400}};
+globalThis.fetch = async (url, options) => {
+    if (options?.method === 'PUT') saved.push([url, JSON.parse(options.body)]);
+    return {ok: true, json: async () => result};
+};
+async function finish(status) {
+    app.aneTuning = {running: true, tuningId: 'run', modelId: 'qwen'};
+    result.status = status;
+    await app.pollANETuning();
+}
+(async () => {
+    app.selectedModel = {id: 'qwen'};
+    app.modelSettings.qwen35_ane_prefill_enabled = true;
+    await finish('cancelled');
+    await finish('error');
+    result.recommendation.processing_tps = null;
+    await finish('completed');
+    assert.deepEqual(saved, []);
+    assert.equal(app.modelSettings.qwen35_ane_prefill_enabled, true);
+    result.recommendation.processing_tps = 400;
+    await finish('completed');
+    assert.deepEqual(saved, [['/admin/api/models/qwen/settings', {qwen35_ane_prefill_enabled: false}]]);
+    assert.equal(app.modelSettings.qwen35_ane_prefill_enabled, false);
+    app.selectedModel = {id: 'other'};
+    Object.assign(result.recommendation, {enabled: true, causal_pipeline: true,
+        dual_ane: true, mlp_fraction: 0.88, gdn_enabled: true, gdn_fraction: 0.375,
+        attn_mlp_fraction: 0.88, attn_q_gate: true, sequence_length: 2048});
+    await finish('completed');
+    assert.equal(saved[1][0], '/admin/api/models/qwen/settings');
+    assert.equal(saved[1][1].qwen35_ane_prefill_causal_pipeline, true);
+    assert.equal(saved[1][1].qwen35_ane_prefill_attn_q_gate, true);
+    assert.equal(saved[1][1].qwen35_ane_prefill_gdn_fraction, 0.375);
+    assert.equal(app.modelSettings.qwen35_ane_prefill_enabled, false);
+})();
+"""
+    subprocess.run([node], input=script + check, text=True, check=True)
 
 
 def test_qwen_ane_arbitrary_inputs_are_validated_before_save():
@@ -463,31 +521,6 @@ def test_a8_prefill_toggle_is_gated_to_supported_models():
     # The detail controls only appear once the feature is on.
     assert 'x-show="modelSettings.a8_prefill_enabled"' in section
     assert "modelSettings.a8_prefill_min_tokens" in section
-
-
-def test_qwen4_wide_decode_is_a_qwen4_acceleration_setting():
-    root = Path(__file__).resolve().parents[1]
-    html = _model_settings_template()
-    acceleration = _section(html, "<!-- Acceleration -->", "<!-- Memory Saving -->")
-    row = _section(
-        acceleration,
-        "<!-- Qwen4 Extended Fused Decode -->",
-        "<!-- INT8-activation (A8) prefill kernels -->",
-    )
-    assert 'x-show="modelSettings.qwen4_gdn_decode_wide_proj_supported"' in row
-    assert "modelSettings.qwen4_gdn_decode_wide_proj =" in row
-
-    js = _dashboard_script()
-    supported = js.split("qwen4_gdn_decode_wide_proj_supported:", 1)[1]
-    assert "=== 'qwen4_exp'" in supported.split("\n", 2)[1]
-    assert "!!ms.qwen4_gdn_decode_wide_proj," in js
-    assert "globalSettings.server.qwen4_gdn_decode_wide_proj" not in js
-    global_html = (root / "omlx_web/templates/dashboard/_settings.html").read_text()
-    assert "qwen4_gdn_decode_wide_proj" not in global_html
-
-    catalog = json.loads((root / "omlx_web/i18n/en.json").read_text())
-    assert "modal.model_settings.qwen4_gdn_decode_wide_proj" in catalog
-    assert "modal.model_settings.qwen4_gdn_decode_wide_proj_hint" in catalog
 
 
 def test_oq_a8_offers_no_kernel_choice():

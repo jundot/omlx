@@ -393,6 +393,12 @@ class RDMAMatrix:
         }
 
 
+THUNDERBOLT_BRIDGE_FIX = (
+    "Turn the Thunderbolt Bridge off and give the Thunderbolt "
+    "port itself the address"
+)
+
+
 def build_rdma_matrix(interfaces: Sequence[Any]) -> RDMAMatrix:
     """Assemble the RDMA connectivity matrix ``ClusterDeployment`` demands.
 
@@ -443,8 +449,7 @@ def build_rdma_matrix(interfaces: Sequence[Any]) -> RDMAMatrix:
                 # RDMA devices sit on the Thunderbolt ports; MLX's own setup turns
                 # the bridge off and addresses each port.
                 fix = (
-                    "Turn the Thunderbolt Bridge off and give the Thunderbolt "
-                    "port itself the address"
+                    THUNDERBOLT_BRIDGE_FIX
                     if endpoint.interface.startswith("bridge")
                     else "Give the Thunderbolt ports between them an address"
                 )

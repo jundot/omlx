@@ -19,9 +19,11 @@ from typing import Any
 import mlx_lm.utils as lm_utils
 from mlx_lm.models.rope_utils import initialize_rope
 
+from ..model_settings import QWEN4_EXP_MODEL_TYPES
+
 logger = logging.getLogger(__name__)
 
-YARN_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_moe", "qwen4_exp"})
+YARN_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_moe"}) | QWEN4_EXP_MODEL_TYPES
 
 _APPLIED = False
 _context_windows: dict[str, int] = {}

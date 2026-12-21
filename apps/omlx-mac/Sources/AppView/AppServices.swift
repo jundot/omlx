@@ -57,6 +57,14 @@ final class AppServices: NSObject {
     let throughputBench = ThroughputBenchScreenVM()
     let accuracyBench   = AccuracyBenchScreenVM()
     let contextBench    = ContextBenchScreenVM()
+    @ObservationIgnored private var modelSettingsVMs: [String: ModelSettingsScreenVM] = [:]
+
+    func modelSettingsVM(for id: String) -> ModelSettingsScreenVM {
+        if let vm = modelSettingsVMs[id] { return vm }
+        let vm = ModelSettingsScreenVM()
+        modelSettingsVMs[id] = vm
+        return vm
+    }
 
     /// Ask AI bar. Lives for the whole app so an answer keeps streaming
     /// while the panel is hidden.
@@ -109,6 +117,7 @@ final class AppServices: NSObject {
         serverState = proc.state
         var updated = config
         updated.bindAddress = proc.bindAddress
+        updated.tlsEnabled = proc.tlsEnabled
         updated.port = proc.port
         updateConfig(updated)
     }

@@ -2,6 +2,8 @@
 """Tests for omlx.server module - sampling parameter resolution and exception handlers."""
 
 import asyncio
+import base64
+import io
 import json
 import threading
 import time
@@ -11,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from PIL import Image
 
 import omlx.api.body_limit as body_limit
 import omlx.server as srv
@@ -20,7 +23,7 @@ from omlx.api.tool_calling import extract_tool_calls_with_thinking
 from omlx.engine.base import GenerationOutput
 from omlx.engine.batched import BatchedEngine
 from omlx.engine.decision import DecisionEngine
-from omlx.engine.vlm import VLMBatchedEngine
+from omlx.engine.vlm import VLMBatchedEngine, _VLMMediaPrompt
 from omlx.engine_pool import EngineEntry
 from omlx.exceptions import (
     InvalidRequestError,
@@ -1332,6 +1335,8 @@ class TestExposedProfileModels:
                         {"id": "dsv41", "config_model_type": "deepseek_v41"},
                         {"id": "oss", "config_model_type": "gpt_oss"},
                         {"id": "k2", "config_model_type": "k2_horizon"},
+                        {"id": "qwen4", "config_model_type": "qwen4_moe"},
+                        {"id": "mistral5", "config_model_type": "mistral_large5"},
                     ]
                 }
 
@@ -1343,6 +1348,8 @@ class TestExposedProfileModels:
             "dsv41": ["off", "low", "high", "max"],
             "oss": ["low", "medium", "high"],
             "k2": ["low", "medium", "high"],
+            "qwen4": ["off", "low", "high", "xhigh"],
+            "mistral5": ["low", "high", "max"],
         }
 
     @pytest.mark.asyncio
@@ -1886,6 +1893,54 @@ def test_chat_completion_returns_token_logprobs(
 
 
 @pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hi"}]}),
+        ("/v1/completions", {"prompt": "Hi"}),
+    ],
+)
+def test_logit_bias_forwarded_and_validated(
+    monkeypatch, prepared_chat_engine, path, payload
+):
+    engine = prepared_chat_engine
+    engine._model = SimpleNamespace(config=SimpleNamespace(vocab_size=100))
+    engine.preflight_chat = engine.preflight_completion = AsyncMock()
+    engine.chat = engine.generate = AsyncMock(return_value=GenerationOutput(text="Hi"))
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        ok = client.post(
+            path,
+            json={"model": "test-model", **payload, "logit_bias": {"5": 2.5, "9": -100}},
+        )
+        assert ok.status_code == 200, ok.text
+        call = engine.chat if "chat" in path else engine.generate
+        assert call.call_args.kwargs["logit_bias"] == {5: 2.5, 9: -100.0}
+
+        for bad_bias in [{"-1": 1.0}, {"5": 100.5}, {"100": 1.0}]:
+            bad = client.post(
+                path,
+                json={"model": "test-model", **payload, "logit_bias": bad_bias},
+            )
+            assert bad.status_code == 400, (bad_bias, bad.status_code, bad.text)
+            assert bad.json()["error"]["param"] == "logit_bias"
+
+
+@pytest.mark.parametrize(
     "path", ["/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/completions"]
 )
 def test_specprefill_values_follow_the_requested_model(
@@ -2089,6 +2144,7 @@ def served_vlm_engine(monkeypatch):
         think_start="<think>",
         think_start_id=7,
     )
+    engine._processor = SimpleNamespace(tokenizer=engine._tokenizer)
     engine._engine = SimpleNamespace(engine=SimpleNamespace(scheduler=scheduler))
     engine.start = AsyncMock()
     output = GenerationOutput(
@@ -2124,6 +2180,7 @@ def served_vlm_engine(monkeypatch):
         srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
     )
     return SimpleNamespace(
+        engine=engine,
         encode_threads=encode_threads,
         loop_threads=loop_threads,
         generated=generated,
@@ -2176,6 +2233,39 @@ def test_vlm_count_tokens_route_encodes_off_the_event_loop(served_vlm_engine):
     assert response.json()["input_tokens"] == 3
     assert len(served.encode_threads) == 1
     assert served.encode_threads[0] not in served.loop_threads
+
+
+def test_vlm_count_tokens_route_adds_image_tokens(served_vlm_engine):
+    served_vlm_engine.engine._processor.image_processor = SimpleNamespace(
+        patch_size=16, merge_size=2, min_pixels=65_536, max_pixels=16_777_216
+    )
+    png = io.BytesIO()
+    Image.new("RGB", (1920, 1080)).save(png, format="PNG")
+    image = {
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": "image/png",
+            "data": base64.b64encode(png.getvalue()).decode(),
+        },
+    }
+    messages = [{"role": "user", "content": [image, {"type": "text", "text": "Hi"}]}]
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/v1/messages/count_tokens",
+            json={"model": "test-model", "messages": messages},
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["input_tokens"] == 3 + 2040
+
+
+def test_thinking_detection_reads_a_vlm_media_prompt():
+    kwargs = {"_prepared_prompt": _VLMMediaPrompt("prompt", [7, 8], 2040)}
+    prompt = srv._render_chat_prompt_for_thinking_detection(MagicMock(), [], kwargs)
+
+    assert prompt == ("prompt", [7, 8])
 
 
 @pytest.mark.parametrize("ignore_eos", [None, True])
@@ -2255,3 +2345,64 @@ def test_nonstream_recovery_reads_reasoning_the_prompt_opened():
     assert srv._nonstream_recovery_text(
         extraction, content, output, tok, tools, start_in_thinking=True
     ) == (None, False)
+
+
+@pytest.mark.parametrize(
+    ("stream", "field_name", "compile_error"),
+    [
+        (False, "grammar", None),
+        (True, "guided_grammar", None),
+        (True, "grammar", RuntimeError("invalid rule")),
+    ],
+)
+def test_completions_grammar_reaches_the_engine(
+    monkeypatch, prepared_chat_engine, stream, field_name, compile_error
+):
+    gbnf = 'root ::= "yes" | "no"'
+    compiled = object()
+    compiler = MagicMock()
+    compiler.compile_grammar.return_value = compiled
+    compiler.compile_grammar.side_effect = compile_error
+    engine = prepared_chat_engine
+    monkeypatch.setattr(
+        type(engine), "grammar_compiler", property(lambda _self: compiler)
+    )
+    output = GenerationOutput(text="yes", finished=True, finish_reason="stop")
+    engine.generate = AsyncMock(return_value=output)
+    streamed_kwargs = []
+
+    async def streamed(**kwargs):
+        streamed_kwargs.append(kwargs)
+        yield output
+
+    engine.stream_generate = streamed
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    body = {"model": "test-model", "prompt": "Yes or no:", "stream": stream}
+    body[field_name] = gbnf
+
+    with TestClient(srv.app, raise_server_exceptions=False) as client:
+        response = client.post("/v1/completions", json=body)
+
+    compiler.compile_grammar.assert_called_once_with(gbnf)
+    if compile_error is not None:
+        assert response.status_code == 400
+        assert "Grammar compilation error" in response.text
+        assert streamed_kwargs == []
+        return
+    assert response.status_code == 200, response.text
+    generated = streamed_kwargs[0] if stream else engine.generate.call_args.kwargs
+    assert generated["compiled_grammar"] is compiled
