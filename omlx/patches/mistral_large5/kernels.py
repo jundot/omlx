@@ -291,42 +291,6 @@ _WIDE_WRITE_SOURCE = """
     }
 """
 
-_INDEXER_SHARED_KEYS = """
-    const uint lane = thread_position_in_threadgroup.x;
-    const uint N = k_shape[1];
-    const uint start = threadgroup_position_in_grid.y * TILE;
-    const uint end = min(start + uint(TILE), N);
-    float query[ROWS][4][4];
-    float weights[ROWS][4];
-    for (uint r = 0; r < ROWS; ++r) {
-        for (uint h = 0; h < 4; ++h) {
-            weights[r][h] = w[r * 4 + h];
-            for (uint i = 0; i < 4; ++i) {
-                query[r][h][i] = float(q[(r * 4 + h) * 128 + lane * 4 + i]);
-            }
-        }
-    }
-    for (uint kp = start; kp < end; ++kp) {
-        const uint off = kp * 128 + lane * 4;
-        float a = float(k[off]), b = float(k[off + 1]);
-        float c = float(k[off + 2]), d = float(k[off + 3]);
-        for (uint r = 0; r < ROWS; ++r) {
-            float dots[4];
-            for (uint h = 0; h < 4; ++h) {
-                dots[h] = simd_sum(fma(query[r][h][0], a,
-                    fma(query[r][h][1], b, fma(query[r][h][2], c, query[r][h][3] * d))));
-            }
-            if (lane == 0) {
-                float sc = (dots[0] > 0.0f ? dots[0] : 0.0f) * weights[r][0]
-                         + (dots[1] > 0.0f ? dots[1] : 0.0f) * weights[r][1]
-                         + (dots[2] > 0.0f ? dots[2] : 0.0f) * weights[r][2]
-                         + (dots[3] > 0.0f ? dots[3] : 0.0f) * weights[r][3];
-                out[r * N + kp] = T_OUT(kp > uint(q_offset[0]) + r ? sentinel[0] : sc);
-            }
-        }
-    }
-"""
-
 _INDEXER_SCORES_H4_D128_SOURCE = """
     // Fused NoPE DSA indexer score kernel for H=4, D=128 (decode, MTP verify & non-NAX).
     // Grid: (32, ceil(kv_len / 16), B * L), threadgroup: (32, 1, 1).
@@ -816,29 +780,6 @@ def indexer_scores_h4_d128(
     batch, lc, n_heads, head_dim = q_chunk.shape
     kv_len = k.shape[2]
     assert n_heads == 4 and head_dim == 128
-    if batch == 1 and 1 <= lc <= 4 and kv_len >= 53248 and q_chunk.dtype == mx.bfloat16:
-        tile = 8
-        kernel = _get_kernel(
-            "ml5_indexer_shared_keys",
-            ["q", "k", "w", "q_offset", "sentinel"],
-            ["out"],
-            _INDEXER_SHARED_KEYS,
-        )
-        return kernel(
-            inputs=[
-                q_chunk,
-                k.squeeze(1),
-                w_chunk.astype(mx.float32),
-                mx.array([q_offset], dtype=mx.int32),
-                mx.array([sentinel], dtype=mx.float32),
-            ],
-            template=[("T_OUT", out_dtype), ("ROWS", lc), ("TILE", tile)],
-            grid=(32, (kv_len + tile - 1) // tile, 1),
-            threadgroup=(32, 1, 1),
-            output_shapes=[(1, lc, kv_len)],
-            output_dtypes=[out_dtype],
-        )[0]
-
     kernel = _get_kernel(
         "ml5_indexer_scores_h4_d128",
         ["q", "k", "w", "q_offset", "sentinel"],
