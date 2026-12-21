@@ -7658,9 +7658,9 @@ class TestOutputParserSmoke:
 
         assert finished_ids == {request.request_id}
         assert "".join(output.new_text for output in outputs) == (
-            "<think>\nreasoning</think>\nanswer"
+            "<think>reasoning</think>\nanswer"
         )
-        assert outputs[-1].output_text == "<think>\nreasoning</think>\nanswer"
+        assert outputs[-1].output_text == "<think>reasoning</think>\nanswer"
 
         disabled = Request(
             request_id="gemma-thinking-disabled",
@@ -8804,7 +8804,7 @@ class TestStopStringsSkipReasoning:
         output_text, streamed = self._run(scheduler, tokens)
 
         assert output_text == text
-        assert streamed == ("<think>\n" if prompt_opened else "") + text
+        assert streamed == ("<think>" if prompt_opened else "") + text
 
     @pytest.mark.parametrize(
         "prompt_opened, tokens, stops, flagged, text",
