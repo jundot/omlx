@@ -1081,3 +1081,25 @@ def test_scheduler_reserves_affine_prefill_capacity(monkeypatch, cache_class):
     for got, want in zip(cache.state, ref.state):
         for a, b in zip(got, want):
             assert mx.array_equal(a, b)
+
+
+def test_attention_blocks_wide_dim_split(monkeypatch):
+    blocks = affine4._attention_blocks
+    monkeypatch.setattr(affine4, "is_nax_available", lambda: True)
+    monkeypatch.setattr(affine4, "get_gpu_core_count", lambda: 20)
+    assert blocks(65_535, 4, 256, 8, 1) == 42
+    assert blocks(65_536, 4, 256, 8, 2) == 168
+    assert blocks(65_536, 4, 256, 8, 3) == 42
+    assert blocks(131_072, 4, 256, 8, 3) == 168
+    assert blocks(131_072, 4, 256, 8, 4) == 42
+    assert blocks(131_071, 4, 256, 4, 1) == 42
+    assert blocks(131_072, 4, 256, 4, 3) == 84
+    assert blocks(131_072, 4, 128, 8, 1) == 42
+    assert blocks(1000, 4, 256, 8, 1) == 16
+
+    for cores in (80, None):
+        monkeypatch.setattr(affine4, "get_gpu_core_count", lambda cores=cores: cores)
+        assert blocks(245_000, 4, 256, 8, 1) == 42
+    monkeypatch.setattr(affine4, "get_gpu_core_count", lambda: 20)
+    monkeypatch.setattr(affine4, "is_nax_available", lambda: False)
+    assert blocks(245_000, 4, 256, 8, 1) == 42
