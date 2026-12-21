@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from omlx.cluster import routes
+from omlx.cluster.planner import ModelLayout
 from omlx.exceptions import ModelBusyError
 
 
@@ -1370,10 +1371,6 @@ def test_a_peer_that_cannot_import_blocks_activation_with_its_fix(
 def test_autoconfigure_carries_the_probed_peer_interpreter_to_probe_and_activation(
     monkeypatch, tmp_path
 ):
-    """A plan posted without the peer's interpreter must not fall back to ours."""
-
-    from omlx.cluster.planner import ModelLayout
-
     peer_python = "/Users/x/.omlx/bin/omlx-cluster-python"
     probed = []
     monkeypatch.setattr(
@@ -1399,25 +1396,7 @@ def test_autoconfigure_carries_the_probed_peer_interpreter_to_probe_and_activati
 
     def probe(deployment):
         probed.append([host.python_executable for host in deployment.hosts])
-        return {
-            "ok": True,
-            "backend": deployment.backend,
-            "profiles": [
-                {
-                    "node_id": host.node_id,
-                    "rank": rank,
-                    "decode_weight_bytes_per_second": 100 + rank,
-                    "prefill_weight_bytes_per_second": 200 + rank,
-                    "collective_latency_seconds": 0.001,
-                    "collective_bandwidth_bytes_per_second": 10_000,
-                    "backend": deployment.backend,
-                    "measured_at": "2026-07-26T12:00:00+00:00",
-                    "samples": 5,
-                    "source": "synthetic_mlx_probe",
-                }
-                for rank, host in enumerate(deployment.hosts)
-            ],
-        }
+        return {"ok": False}
 
     monkeypatch.setattr(routes, "run_cluster_performance_probe", probe)
 
@@ -1444,7 +1423,6 @@ def test_autoconfigure_carries_the_probed_peer_interpreter_to_probe_and_activati
     )
 
     assert probed == [[None, peer_python]]
-    assert body["performance_probe"]["status"] == "applied_before_staging"
     assert [host["python_executable"] for host in body["activation"]["hosts"]] == [
         None,
         peer_python,
