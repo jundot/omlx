@@ -135,7 +135,7 @@ def _meta_text(meta: dict) -> str:
 
 
 def record(family: str, force: bool) -> None:
-    adapter, _, k, prefix = cases._CONTRACT_CASES[family]
+    adapter, _, k, prefix, _ = cases._CONTRACT_CASES[family]
     folder = cases._CONTRACT_DIR / family
     meta_path = folder / "meta.json"
     if meta_path.exists() and not force:

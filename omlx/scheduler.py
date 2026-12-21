@@ -7545,15 +7545,21 @@ class Scheduler:
             helper.layers = part.layers
         drafter = _block_drafter_for(self.model) if helper.capture else None
         capture = None
+        offset = 0
         if drafter is not None:
             layers, window_start = helper.capture
             if part.index == 0:
                 Scheduler._dflash_prepare_request(
                     self, state.request, Scheduler._prefill_start(state)
                 )
+            # cap.{i} is produced inside layer i + offset; the helper holds
+            # layers below helper.layers, this side the rest.
+            offset = session.adapter.capture_offset(
+                session.adapter.language_model(self.model)
+            )
             if part.start + part.size > window_start:
                 capture = Capture(
-                    [i for i in layers if i >= helper.layers],
+                    [i for i in layers if i >= helper.layers - offset],
                     max(0, window_start - part.start),
                 )
         if "next_prefill_tokens" in chunk_kwargs:
@@ -7595,7 +7601,9 @@ class Scheduler:
             drafter.seed_request(
                 state.request.request_id,
                 [
-                    capture.out[i] if i >= helper.layers else part.boundary[f"cap.{i}"]
+                    capture.out[i]
+                    if i + offset >= helper.layers
+                    else part.boundary[f"cap.{i}"]
                     for i in helper.capture[0]
                 ],
                 Scheduler._prefill_start(state) + part.start + capture.start,

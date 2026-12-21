@@ -423,7 +423,10 @@ class StageServer:
                 earlier(state, below)
         capture = None
         if own and job.capture:
-            wanted = [i for i in job.capture["layers"] if i >= stage.first]
+            # A capture id is produced inside the layer after it
+            # (capture_lookahead), so this stage also takes ids one below.
+            lookahead = getattr(stage, "capture_lookahead", 0)
+            wanted = [i for i in job.capture["layers"] if i >= stage.first - lookahead]
             capture = (
                 {"layers": wanted, "from": job.capture["from"]} if wanted else None
             )

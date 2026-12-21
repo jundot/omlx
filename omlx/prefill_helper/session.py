@@ -192,7 +192,8 @@ class PrefillHelperSession:
             return None
         wanted = None
         if capture is not None:
-            below = [i for i in capture[0] if i < layers]
+            offset = self.adapter.capture_offset(self.lm)
+            below = [i for i in capture[0] if i + offset < layers]
             wanted = {"layers": below, "from": int(capture[1])} if below else None
         try:
             prefix = self.adapter.prefix_state(cache, layers) if cache else None

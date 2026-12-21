@@ -2282,6 +2282,86 @@ def test_qwen4_prefix_of_a_quantized_cache_sends_dequantized_rows():
     assert mx.array_equal(sent["0.k"], keys).item()
 
 
+def _qwen4_captures(lm, model_type, ids, capture_ids):
+    """The drafter features one model forward leaves in ``hidden_sink``."""
+    lm.model.args.model_type = model_type
+    lm._omlx_drafter = SimpleNamespace()
+    sink = []
+    lm.model(
+        ids,
+        cache=lm.make_cache(),
+        capture_layer_ids=capture_ids,
+        hidden_sink=sink,
+    )
+    mx.eval(*sink)
+    return sink
+
+
+def _qwen4_split_captures(host, helper, k, ids, below, above, start):
+    """The same features through the helper/host split."""
+    QWEN4.keep_first(helper, k)
+    cache = host.make_cache()
+    there, here = Capture(below, start), Capture(above, start)
+    inputs = QWEN4.job_feed(host, None, np.asarray(ids[0]), [ids.shape[1]], k)(0)
+    boundary, state = QWEN4.run_first(
+        helper, helper.make_cache(), ids, 0, inputs, there
+    )
+    QWEN4.run_rest(None, host, cache, ids, k, boundary, state, capture=here)
+    QWEN4.apply_state(cache, k, state)
+    return there.out, here.out
+
+
+def test_qwen4_moe_split_captures_the_next_layer_mix():
+    """attention_input: cap.{i} is layer i + 1's mixed block input, so the
+    helper returns only the ids whose producing layer it holds."""
+    k, start, capture_ids = 3, 2, [0, 1, 2, 3]
+    host, helper = _qwen4(4), _qwen4(4)
+    for lm in (host, helper):
+        lm.model.args.model_type = "qwen4_moe_text"
+    ids = mx.array(np.random.default_rng(5).integers(3, 58, (1, 12)))
+    assert QWEN4.capture_offset(host) == 1
+    sink = _qwen4_captures(host, "qwen4_moe_text", ids, capture_ids)
+    want = dict(zip(capture_ids, sink))
+    # i + 1 < k on the helper, the rest on this Mac (n - 1 by the final mix).
+    below = [i for i in capture_ids if i + 1 < k]
+    above = [i for i in capture_ids if i + 1 >= k]
+    there, here = _qwen4_split_captures(host, helper, k, ids, below, above, start)
+    assert sorted(there) == below and sorted(here) == above
+    for i in below:
+        np.testing.assert_allclose(
+            np.asarray(there[i]), np.asarray(want[i][:, start:]), rtol=1e-4, atol=1e-5
+        )
+    for i in above:
+        np.testing.assert_allclose(
+            np.asarray(here[i]), np.asarray(want[i][:, start:]), rtol=1e-4, atol=1e-5
+        )
+
+
+def test_qwen4_exp_split_captures_the_stream_mean():
+    """stream_mean: cap.{i} is the write-applied residual's stream mean after
+    layer i, produced by the side that holds layer i."""
+    k, start, capture_ids = 3, 2, [0, 2, 3]
+    host, helper = _qwen4(4), _qwen4(4)
+    for lm in (host, helper):
+        lm.model.args.model_type = "qwen4_exp_text"
+    ids = mx.array(np.random.default_rng(5).integers(3, 58, (1, 12)))
+    assert QWEN4.capture_offset(host) == 0
+    sink = _qwen4_captures(host, "qwen4_exp_text", ids, capture_ids)
+    want = dict(zip(capture_ids, sink))
+    below = [i for i in capture_ids if i < k]
+    above = [i for i in capture_ids if i >= k]
+    there, here = _qwen4_split_captures(host, helper, k, ids, below, above, start)
+    assert sorted(there) == below and sorted(here) == above
+    for i in below:
+        np.testing.assert_allclose(
+            np.asarray(there[i]), np.asarray(want[i][:, start:]), rtol=1e-4, atol=1e-5
+        )
+    for i in above:
+        np.testing.assert_allclose(
+            np.asarray(here[i]), np.asarray(want[i][:, start:]), rtol=1e-4, atol=1e-5
+        )
+
+
 # ---------------------------------------------------------------------------
 # Qwen3.5: Gated DeltaNet and full-attention layers on either side of the cut.
 # ---------------------------------------------------------------------------
@@ -2662,14 +2742,15 @@ def test_scheduler_seeds_a_block_drafter_from_both_macs(
 
 _CONTRACT_DIR = Path(__file__).parent / "fixtures" / "prefill_contract"
 _CONTRACT_SIZES, _CONTRACT_PREFIX = [9, 6, 7], 1
-# family -> (adapter, tiny model, layers on the helper, checkpoint name prefix)
+# family -> (adapter, tiny model, layers on the helper, checkpoint name prefix,
+# drafter capture ids or None)
 _CONTRACT_CASES = {
-    "qwen4_exp": (QWEN4, lambda: _qwen4(4), 3, "language_model."),
-    "minimax_m3_vl": (MINIMAX, _minimax_contract, 3, "language_model."),
-    "qwen3_5": (QWEN35, _qwen35_contract, 5, "language_model."),
-    "glm5_next": (GLM, _glm_contract, 3, "language_model."),
-    "deepseek_v41": (DSV41, _dsv41_contract, 6, "language_model."),
-    "inkling2": (INKLING2, _inkling2_contract, 7, ""),
+    "qwen4_exp": (QWEN4, lambda: _qwen4(4), 3, "language_model.", [0, 1, 2, 3]),
+    "minimax_m3_vl": (MINIMAX, _minimax_contract, 3, "language_model.", None),
+    "qwen3_5": (QWEN35, _qwen35_contract, 5, "language_model.", None),
+    "glm5_next": (GLM, _glm_contract, 3, "language_model.", None),
+    "deepseek_v41": (DSV41, _dsv41_contract, 6, "language_model.", None),
+    "inkling2": (INKLING2, _inkling2_contract, 7, "", None),
 }
 
 
@@ -2680,12 +2761,17 @@ def _contract_case(family, weights=None):
     link: ``p:`` prefix state, ``in<chunk>:`` host-fed rows, ``b<chunk>:``
     boundary and ``s<chunk>:`` state.
     """
-    adapter, make, k, _ = _CONTRACT_CASES[family]
+    adapter, make, k, _, capture_ids = _CONTRACT_CASES[family]
     host, helper = make(), make()
     if weights is not None:
         for model in (host, helper):
             model.update(tree_unflatten(list(weights.items())))
     adapter.keep_first(helper, k)
+    # The ids each side of the cut returns, as the session and scheduler split
+    # them for a block drafter (cap.{i} is made inside layer i + offset).
+    offset = adapter.capture_offset(host) if capture_ids else 0
+    below = [i for i in capture_ids or [] if i + offset < k]
+    above = [i for i in capture_ids or [] if i + offset >= k]
     rng = np.random.default_rng(5)
     ids = mx.array(rng.integers(3, 58, (1, sum(_CONTRACT_SIZES))))
     chunks = _chunks(ids, _CONTRACT_SIZES)
@@ -2701,12 +2787,27 @@ def _contract_case(family, weights=None):
     for index, chunk in enumerate(rest):
         inputs = feed(index) if feed else {}
         arrays.update({f"in{index}:{n}": v for n, v in inputs.items()})
-        boundary, state = adapter.run_first(helper, helper_cache, chunk, 0, inputs)
+        there = Capture(below, 0) if below else None
+        boundary, state = adapter.run_first(
+            helper, helper_cache, chunk, 0, inputs, there
+        )
+        if there is not None:
+            # The helper worker sends its captures with the boundary.
+            boundary.update({f"cap.{i}": v for i, v in there.out.items()})
         arrays.update({f"b{index}:{n}": wire.to_host(v) for n, v in boundary.items()})
         arrays.update({f"s{index}:{n}": wire.to_host(v) for n, v in state.items()})
         # DeepSeek runs its layers through the prefill entry point.
         prefill = getattr(host, "_omlx_prefill", None)
-        adapter.run_rest(prefill, host, cache, chunk, k, boundary, state)
+        adapter.run_rest(
+            prefill,
+            host,
+            cache,
+            chunk,
+            k,
+            boundary,
+            state,
+            capture=Capture(above, 0) if above else None,
+        )
         adapter.apply_state(cache, k, state)
         mx.eval([c.state for c in cache])
     return host, np.asarray(ids), arrays
@@ -2720,7 +2821,7 @@ def _contract_manifest(arrays):
 def test_payload_matches_the_contract_fixture(family):
     folder = _CONTRACT_DIR / family
     meta = json.loads((folder / "meta.json").read_text())
-    adapter, _, _, prefix = _CONTRACT_CASES[family]
+    adapter, _, _, prefix, _ = _CONTRACT_CASES[family]
     hint = (
         f"the {family} payload changed: raise {type(adapter).__name__}.contract "
         "and run tests/fixtures/record_prefill_contract.py"

@@ -34,6 +34,16 @@ from .ops import Weights
 Arrays = dict[str, HostArray]
 _QSA_SLOTS = ("k", "v", "ik", "ip")
 
+# The drafter features the host adapter captures for this family, keyed by
+# the text config's model_type (mirrors the vendored model's _DRAFT_FEATURES;
+# the helper app cannot import it).
+_DRAFT_FEATURES = {
+    "qwen4_moe_text": "attention_input",
+    "qwen4_moe": "attention_input",
+    "qwen4_exp_text": "stream_mean",
+    "qwen4_exp": "stream_mean",
+}
+
 
 class Stage:
     def __init__(self, model_dir: str | Path, first: int, last: int):
@@ -50,6 +60,12 @@ class Stage:
         self.streams = text.get("hc_count", 4)
         self.hidden = text["hidden_size"]
         self.vocab = text["vocab_size"]
+        # The drafter feature the host adapter captures; None is the plain
+        # per-layer mix, whose weights stay on the host.
+        self.capture_feature = _DRAFT_FEATURES.get(
+            text.get("model_type") or config.get("model_type") or ""
+        )
+        self.capture_lookahead = 1 if self.capture_feature == "attention_input" else 0
 
         index = checkpoint.tensors(model_dir)
         embedding = next(n for n in index if n.endswith("embed_tokens.weight"))
@@ -142,23 +158,58 @@ class Stage:
         held = [c.arrays() if isinstance(c, QSACache) else c for c in job]
         mx.eval([a for arrays in held for a in arrays if a is not None])
 
+    def _capture_keep(self, layers: list[int]) -> dict[int, int] | None:
+        """Global layer index -> capture id this stage can produce.
+
+        ``attention_input`` is the next layer's mixed block input, so layer
+        ``i + 1`` produces ``cap.{i}``; ``stream_mean`` sits at layer ``i``.
+        """
+        if self.capture_feature == "attention_input":
+            keep = {i + 1: i for i in layers if self.first <= i + 1 < self.last}
+        elif self.capture_feature == "stream_mean":
+            keep = {i: i for i in layers if self.first <= i < self.last}
+        else:
+            return None
+        return keep or None
+
     def _forward(
         self,
         job: list,
         tokens: mx.array,
         h: mx.array | None,
         inputs: Arrays | None,
-    ) -> tuple[mx.array, dict[str, mx.array]]:
-        """Run the job's layers; ``inputs`` is None only for a warm-up chunk."""
+        keep: dict[int, int] | None = None,
+        row: int = 0,
+    ) -> tuple[mx.array, dict[str, mx.array], dict[int, mx.array]]:
+        """Run the job's layers; ``inputs`` is None only for a warm-up chunk.
+
+        ``keep`` maps a global layer index to the capture id it produces;
+        each kept value starts at chunk row ``row``.
+        """
         if h is None:
             h = mx.tile(self._embed(tokens)[None], (1, 1, self.streams))
         state: dict[str, mx.array] = {}
+        kept: dict[int, mx.array] = {}
         for j, cache in enumerate(job):
             layer, index = self.layers[j], self.first + j
             rows = None
             if layer.ple is not None and inputs is not None:
                 rows = ple_rows(inputs, f"p{index}.", tokens.shape[0])
-            h = layer(h, tokens, rows, cache)
+            sink = (
+                []
+                if keep and index in keep and self.capture_feature == "attention_input"
+                else None
+            )
+            h = layer(h, tokens, rows, cache, attention_sink=sink)
+            captured = None
+            if sink:
+                captured = sink[0][:, row:]
+                kept[keep[index]] = captured
+            elif keep and index in keep and self.capture_feature == "stream_mean":
+                captured = h.reshape(*h.shape[:-1], self.streams, self.hidden).mean(
+                    axis=-2
+                )[:, row:]
+                kept[keep[index]] = captured
             if isinstance(cache, QSACache):
                 state.update(
                     {f"{index}.{s}": a for s, a in zip(_QSA_SLOTS, cache.appended)}
@@ -168,8 +219,13 @@ class Stage:
                     {f"{index}.{s}": a for s, a in enumerate(cache) if a is not None}
                 )
             # Bound the lazy graph (and its temporaries) to one layer.
-            mx.eval(h, *state.values(), *(cache.arrays() if layer.qsa else ()))
-        return h, state
+            mx.eval(
+                h,
+                *state.values(),
+                *(cache.arrays() if layer.qsa else ()),
+                *(() if captured is None else (captured,)),
+            )
+        return h, state, kept
 
     def enable_kernels(self) -> None:
         """Take the CUDA kernels whose results match the plain-ops reference."""
@@ -206,11 +262,20 @@ class Stage:
         following: int,
         capture: dict | None,
     ) -> tuple[Arrays, Arrays]:
-        # The host adapter of this family captures no layer outputs.
         h = None if boundary is None else from_host(boundary["h"])
         ids = mx.array(np.asarray(tokens, dtype=np.int32))
-        h, state = self._forward(job, ids, h, inputs)
-        return {"h": to_host(h)}, {name: to_host(a) for name, a in state.items()}
+        keep = row = None
+        if capture and start + ids.shape[0] > capture["from"]:
+            row = max(0, capture["from"] - start)
+            keep = self._capture_keep(capture["layers"])
+            if capture["layers"] and keep is None and self.capture_feature is None:
+                raise RuntimeError(
+                    "This family's drafter capture needs the host's layer mix"
+                )
+        h, state, kept = self._forward(job, ids, h, inputs, keep, row or 0)
+        out = {f"cap.{i}": to_host(rows) for i, rows in kept.items()}
+        out["h"] = to_host(h)
+        return out, {name: to_host(a) for name, a in state.items()}
 
 
 def load_stage(model_dir: str | Path, first: int, last: int) -> Stage:

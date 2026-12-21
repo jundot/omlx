@@ -693,11 +693,18 @@ class Layer:
         return [None] * (4 if self.ple is not None else 2)
 
     def __call__(
-        self, h: mx.array, tokens: mx.array, rows: mx.array | None, cache: Any
+        self,
+        h: mx.array,
+        tokens: mx.array,
+        rows: mx.array | None,
+        cache: Any,
+        attention_sink: list | None = None,
     ) -> mx.array:
         if self.ple is not None:
             h = h + self.ple(h, tokens, rows, cache)
         mixed, inject = self.attn_hc(h)
+        if attention_sink is not None:
+            attention_sink.append(mixed)
         h = self.attn_hc.write(h, self.mixer(mixed, cache), inject)
         mixed, inject = self.mlp_hc(h)
         return self.mlp_hc.write(h, self.mlp(mixed), inject)

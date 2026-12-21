@@ -57,6 +57,16 @@ def test_stages_reproduce_the_contract_fixture(bounds, mrope_prefix):
     k, sizes, skip = meta["layers"], meta["sizes"], meta["prefix_chunks"]
     assert meta["contract"] == qwen4_exp.CONTRACT
     assert all(a >= qwen4_exp.FIRST_STAGE_MIN for a in bounds[1:-1])
+    # The drafter captures the fixture recorded; every stage takes the whole
+    # list and keeps the ids its layers can produce, as the workers do.
+    cap_ids = sorted(
+        {
+            int(name.rsplit(".", 1)[1])
+            for name, *_ in meta["manifest"]
+            if ":cap." in name
+        }
+    )
+    capture = {"layers": cap_ids, "from": 0} if cap_ids else None
     stages = [
         load_stage(FIXTURE / "model", first, last)
         for first, last in zip(bounds, bounds[1:])
@@ -75,20 +85,24 @@ def test_stages_reproduce_the_contract_fixture(bounds, mrope_prefix):
     tokens = np.asarray(meta["ids"], dtype=np.int32)[sum(sizes[:skip]) :]
     start = 0
     for index, size in enumerate(sizes[skip:]):
-        boundary, state = None, {}
+        boundary, state, caps = None, {}, {}
         for stage, job in zip(stages, jobs):
-            boundary, own = stage.run(
+            out, own = stage.run(
                 job,
                 start=start,
                 tokens=tokens[start : start + size],
                 boundary=boundary,
                 inputs=_group(arrays, f"in{index}:"),
                 following=0,
-                capture=None,
+                capture=capture,
             )
+            # cap.* rides the link past this stage to the host.
+            caps.update({n: v for n, v in out.items() if n != "h"})
+            boundary = {"h": out["h"]}
             assert all(stage.first <= int(n.split(".")[0]) < stage.last for n in own)
             state.update(own)
         start += size
+        boundary = {**boundary, **caps}
         for tag, got in ((f"b{index}:", boundary), (f"s{index}:", state)):
             want = _group(arrays, tag)
             assert sorted(got) == sorted(want), tag

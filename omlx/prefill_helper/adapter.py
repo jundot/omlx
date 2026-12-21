@@ -82,6 +82,15 @@ class StageAdapter:
     # Whether run_first/run_rest fill a Capture (block drafters need it).
     captures_layers = False
 
+    def capture_offset(self, lm: Any) -> int:
+        """Layers between a capture id and the layer that produces it.
+
+        ``cap.{i}`` is computed inside layer ``i + capture_offset(lm)`` (one
+        past the last layer for a model-level final mix), so a side holding
+        layers ``[a, b)`` can return only ids with ``a <= i + offset < b``.
+        """
+        return 0
+
     def language_model(self, model: Any) -> Any:
         """The module that owns ``layers`` (the scheduler holds an adapter)."""
         return getattr(model, "_language_model", None) or getattr(
