@@ -23,6 +23,7 @@ from omlx.model_discovery import estimate_model_size
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches import m5_gather_qmm_nax as nax
 from omlx.patches.mistral_large5 import compact as mistral5_compact
+from omlx.patches.mistral_large5 import language as mistral5_language
 from omlx.patches.mistral_large5 import loading as mistral5_loading
 from omlx.patches.mistral_large5 import sparse_mqa as mistral5_sparse_mqa
 from omlx.patches.mistral_large5.compact_decode import decode as compact_decode
@@ -1381,6 +1382,60 @@ def test_gdp_decode_compile_preserves_verify_mode_and_rollback(
     lm.eval()
     for a, b in zip(replay(True), updated):
         assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
+
+
+@pytest.mark.skipif(
+    not mx.metal.is_available() or mx.default_device() != mx.gpu,
+    reason="requires Metal GPU",
+)
+def test_gdp_single_token_decode_compile_matches_eager(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lm = Model(_tiny_config(pattern="M-ME")).language_model
+    lm.set_dtype(mx.bfloat16)
+    prefix = mx.array([[3, 7, 11, 13, 17]], dtype=mx.int32)
+    tokens = [mx.array([[tok]], dtype=mx.int32) for tok in (21, 29, 37)]
+
+    def run(return_hidden: bool):
+        cache = lm.make_cache()
+        mx.eval(lm(prefix, cache=cache).logits)
+        out = []
+        for tok in tokens:
+            res = lm(tok, cache=cache, return_hidden=return_hidden)
+            out.append(res.logits)
+            if return_hidden:
+                out.append(res.hidden_states)
+                out.extend(
+                    value
+                    for _, value in tree_flatten(res.gdn_states)
+                    if isinstance(value, mx.array)
+                )
+        for layer_cache in cache:
+            out.extend(layer_cache.cache)
+        mx.eval(out)
+        return out
+
+    lm.train()
+    expected = {rh: run(rh) for rh in (False, True)}
+
+    compiled = 0
+    compile_graph = mx.compile
+
+    def record_compile(fun, *args, **kwargs):
+        nonlocal compiled
+        compiled += 1
+        return compile_graph(fun, *args, **kwargs)
+
+    monkeypatch.setattr(mistral5_language, "is_nax_available", lambda: True)
+    monkeypatch.setattr(mx, "compile", record_compile)
+    lm.eval()
+    for rh in (False, True):
+        actual, reference = run(rh), expected[rh]
+        assert len(actual) == len(reference)
+        for a, b in zip(actual, reference):
+            assert a.shape == b.shape and a.dtype == b.dtype
+            assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
+    assert compiled == 4
 
 
 @pytest.mark.parametrize(

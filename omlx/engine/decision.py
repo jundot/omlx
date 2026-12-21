@@ -23,6 +23,7 @@ from ..model_discovery import decision_kind
 from ..models.clef import ClefModel
 from ..models.d1 import D1Model
 from ..models.d3 import D3Model
+from ..models.decision import PrefixCache
 from ..models.hindsight import HindsightModel
 from ..models.openjev import OpenJevModel
 from ..scheduler import _CONTENDED_CHUNK_FLOOR, SchedulerConfig
@@ -40,6 +41,8 @@ _MODEL_CLASSES = {
 }
 DecisionModel = ClefModel | OpenJevModel | D3Model | D1Model | HindsightModel
 
+DECISION_PREFIX_CACHE_BYTES = 1024**3
+
 
 class DecisionEngine(BaseNonStreamingEngine):
     """Engine for ``/v1/systemone`` decision models."""
@@ -55,6 +58,9 @@ class DecisionEngine(BaseNonStreamingEngine):
         self._trust_remote_code = trust_remote_code
         self._prefill_step = max(
             1, int(getattr(scheduler_config, "prefill_step_size", 0) or 2048)
+        )
+        self._prefix_cache_enabled = bool(
+            getattr(scheduler_config, "paged_ssd_cache_dir", None)
         )
         self._model: DecisionModel | None = None
         self._kind: str | None = None
@@ -92,6 +98,8 @@ class DecisionEngine(BaseNonStreamingEngine):
         )
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(get_mlx_executor(), model.load)
+        if self._prefix_cache_enabled and isinstance(model, ClefModel | OpenJevModel):
+            model.backbone.prefix_cache = PrefixCache(DECISION_PREFIX_CACHE_BYTES)
         self._model = model
         self._kind = kind
         logger.info(f"Decision engine started: {self._model_name}")
