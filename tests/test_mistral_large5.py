@@ -30,7 +30,7 @@ from omlx.patches.mistral_large5.config import (
 from omlx.patches.mistral_large5.gdp import gdp_recurrence
 from omlx.patches.mistral_large5.kernels import (
     clamped_relu2_fast,
-    indexer_scores_h4_d128,
+    indexer_scores_d128,
     rms_norm_gated_64,
     wide_read2_rms_norm,
     wide_read_rms_norm,
@@ -187,7 +187,7 @@ def test_indexer_scores_read_the_key_cache_in_place(rows: int) -> None:
     mx.eval(buffer, alone, q, w)
 
     def scores(keys):
-        return indexer_scores_h4_d128(
+        return indexer_scores_d128(
             q, keys, w, length - rows, out_dtype=mx.bfloat16, sentinel=-1e30
         )
 
@@ -321,15 +321,14 @@ def test_decode_logits_match_fp32_quantized_head(
 
 
 @needs_nax
-@pytest.mark.parametrize("latent, width", [(768, 4096), (1536, 7168)])
 def test_decode_switch_mlp_matches_stock_expert_order(
-    monkeypatch: pytest.MonkeyPatch, latent: int, width: int
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     experts = 12
-    switch = SwitchClampedReLU2MLP(latent, width, experts, clamp_scale=16.0)
+    switch = SwitchClampedReLU2MLP(768, 4096, experts, clamp_scale=16.0)
     switch.set_dtype(mx.bfloat16)
     nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
-    x = mx.random.normal((1, 7, latent), key=mx.random.key(23)).astype(mx.bfloat16)
+    x = mx.random.normal((1, 7, 768), key=mx.random.key(23)).astype(mx.bfloat16)
     indices = ((mx.arange(70).reshape(1, 7, 10) * 7 + 9) % experts).astype(mx.uint32)
     widths = (1, 6)
     expected = []

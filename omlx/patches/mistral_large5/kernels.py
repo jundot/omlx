@@ -593,30 +593,27 @@ _MXFP4_RELU2 = """
     const uint lane = thread_position_in_grid.x % 32;
     const uint slot = thread_position_in_grid.y;
     const uint base = thread_position_in_grid.x / 32 * 4;
-    const size_t row = size_t(indices[slot]) * N + base;
-    const device ushort* quads = (const device ushort*)weight;
+    const uint row = uint(indices[slot]) * 4096 + base;
     float acc[4] = {};
-    for (uint p = lane; p < K / VPT; p += 32) {
-        float a[VPT];
-        for (uint i = 0; i < VPT; ++i)
-            a[i] = float(x[slot / 10 * K + p * VPT + i]);
+    for (uint p = lane; p < 96; p += 32) {
+        float a[8];
+        for (uint i = 0; i < 8; ++i)
+            a[i] = float(x[slot / 10 * 768 + p * 8 + i]);
         for (uint r = 0; r < 4; ++r) {
-            uint e = scales[(row + r) * (K / 32) + p * VPT / 32];
+            uint word = weight[(row + r) * 96 + p];
+            uint e = scales[(row + r) * 24 + p / 4];
             // E8M0 encodes 2^-127 at zero and NaN at 255.
             float scale = as_type<float>(e == 0 ? 0x400000u :
                                          (e == 255 ? 0x7fc00000u : e << 23));
-            float dot = 0;
-            for (uint j = 0; j < VPT / 4; ++j) {
-                uint bits = quads[(row + r) * (K / 4) + p * (VPT / 4) + j];
-                float d[4];
-                for (uint i = 0; i < 4; ++i) {
-                    uint code = bits >> (4 * i);
-                    ushort h = ushort(((code & 7) << 9) | ((code & 8) << 12));
-                    d[i] = float(as_type<half>(h) * half(16384));
-                }
-                dot += a[4*j]*d[0] + a[4*j+1]*d[1] + a[4*j+2]*d[2] + a[4*j+3]*d[3];
+            float d[8];
+            for (uint i = 0; i < 8; ++i) {
+                uint bits = word >> (4 * i);
+                ushort h = ushort(((bits & 7) << 9) | ((bits & 8) << 12));
+                d[i] = float(as_type<half>(h) * half(16384));
             }
-            acc[r] += scale * dot;
+            float dot = (a[0]*d[0] + a[1]*d[1] + a[2]*d[2] + a[3]*d[3])
+                      + (a[4]*d[4] + a[5]*d[5] + a[6]*d[6] + a[7]*d[7]);
+            acc[r] += dot * scale;
         }
     }
     for (uint r = 0; r < 4; ++r) {
@@ -626,7 +623,7 @@ _MXFP4_RELU2 = """
             float z = float(bfloat(value));
             z = float(bfloat(limit[0] * tanh(z / limit[0])));
             z = z > 0.0f ? z : 0.0f;
-            out[slot * N + base + r] = bfloat(z * z);
+            out[slot * 4096 + base + r] = bfloat(z * z);
         }
     }
 """
@@ -635,8 +632,7 @@ _MXFP4_RELU2 = """
 def mxfp4_relu2(
     x: mx.array, weight: mx.array, scales: mx.array, indices: mx.array, limit: float
 ) -> mx.array:
-    """Project ten selected expert inputs and apply clamped ReLU2."""
-    width, rows = x.shape[-1], weight.shape[1]
+    """Project ten selected 768-wide expert inputs and apply clamped ReLU2."""
     kernel = _get_kernel(
         "ml5_mxfp4_relu2",
         ["x", "weight", "scales", "indices", "limit"],
@@ -645,11 +641,9 @@ def mxfp4_relu2(
     )
     return kernel(
         inputs=[x, weight, scales, indices, mx.array([limit], dtype=mx.float32)],
-        # mlx: fp_qmv_fast (K % 512 == 0) loads 16 values per lane, fp_qmv 8.
-        template=[("K", width), ("N", rows), ("VPT", 8 if width % 512 else 16)],
-        grid=(rows // 4 * 32, indices.size, 1),
+        grid=(4096 // 4 * 32, indices.size, 1),
         threadgroup=(64, 1, 1),
-        output_shapes=[(*indices.shape, 1, rows)],
+        output_shapes=[(*indices.shape, 1, 4096)],
         output_dtypes=[mx.bfloat16],
     )[0]
 

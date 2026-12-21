@@ -92,17 +92,15 @@ class SwitchClampedReLU2MLP(nn.Module):
             and x.ndim == 5
             and x.shape[0] == 1
             and 1 <= x.shape[1] <= 6
-            and x.shape[2:4] == (1, 1)
-            and x.shape[4] % 256 == 0
+            and x.shape[2:] == (1, 1, 768)
             and x.dtype == mx.bfloat16
             and indices.shape == (*x.shape[:2], 10)
             and type(w) is QuantizedSwitchLinear
             and w.mode == "mxfp4"
             and w.bits == 4
             and w.group_size == 32
-            and w.weight.shape[1] % 8 == 0
-            and w.weight.shape[2] == x.shape[4] // 8
-            and w.scales.shape == (*w.weight.shape[:2], x.shape[4] // 32)
+            and w.weight.shape[1:] == (4096, 96)
+            and w.scales.shape == (w.weight.shape[0], 4096, 24)
             and w.scales.dtype == mx.uint8
             and w.weight.dtype == mx.uint32
             and "bias" not in w
