@@ -205,7 +205,8 @@ def test_one_row_merge_reuses_packed_storage_without_mutating_the_donor():
     batch.update_and_fetch(update, update)
     mx.eval(batch.keys, batch.values)
     assert batch.offset.tolist() == [300]
-    assert not np.array_equal(np.asarray(batch.keys.indices)[..., 299, :], original[..., 299, :])
+    written = np.asarray(batch.keys.indices)[..., 299, :]
+    assert not np.array_equal(written, original[..., 299, :])
     np.testing.assert_array_equal(np.asarray(source.keys.indices), original)
 
 

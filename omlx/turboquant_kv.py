@@ -854,8 +854,6 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
             rows += _state_rows(ks)
 
         if len(caches) == 1 and rows == 1:
-            # MLX slice views share storage but keep independent assignment
-            # targets. A subsequent extend places the row in its final bank.
             source = caches[0]
             batch.keys = _slice_state(source.keys, _state_length(source.keys))
             batch.values = _slice_state(source.values, _state_length(source.values))
