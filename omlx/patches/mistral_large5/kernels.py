@@ -553,6 +553,124 @@ def wide_write(
     return out.reshape(orig_shape)
 
 
+_WIDE_WRITE_READ_RMS_1PASS_SOURCE = """
+    // Single-pass register-cached wide_write + wide_read_rms_norm for D <= 4096.
+    // Grid: (256, N, 1), threadgroup: (256, 1, 1)
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint N = streams_shape[0];
+    const uint S = streams_shape[1];
+    const uint D = streams_shape[2];
+    if (row >= N) return;
+
+    const float mf = max_forget[0];
+    float wf[8], rf[8], read_f[8];
+    for (uint s = 0; s < S; ++s) {
+        wf[s] = 2.0f / (1.0f + exp(-write_logit[s]));
+        rf[s] = 1.0f - mf / (1.0f + exp(retention_logit[s]));
+        read_f[s] = float(T_IO(1.0f / (1.0f + exp(-read_logit[s]))));
+    }
+
+    const uint base = row * S * D;
+    const uint u_base = row * D;
+    float m_buf[16];
+    float sum_sq = 0.0f;
+    uint k = 0;
+    for (uint col = tid; col < D; col += 256, ++k) {
+        const float u = float(update[u_base + col]);
+        float mix = 0.0f;
+        for (uint s = 0; s < S; ++s) {
+            const uint idx = base + s * D + col;
+            const float x = float(streams[idx]);
+            const T_IO ns = T_IO(fma(u, wf[s], x * rf[s]));
+            streams_out[idx] = ns;
+            mix = fma(read_f[s], float(ns), mix);
+        }
+        const float m_cast = float(T_IO(mix));
+        m_buf[k] = m_cast;
+        sum_sq = fma(m_cast, m_cast, sum_sq);
+    }
+
+    threadgroup float sg_sums[8];
+    float sg_sum = simd_sum(sum_sq);
+    if ((tid & 31) == 0) sg_sums[tid >> 5] = sg_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float total = simd_sum((tid < 8) ? sg_sums[tid] : 0.0f);
+    if (tid == 0) sg_sums[0] = rsqrt(total / float(D) + eps[0]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_rms = sg_sums[0];
+
+    k = 0;
+    for (uint col = tid; col < D; col += 256, ++k) {
+        normed_out[u_base + col] = T_IO(m_buf[k] * inv_rms * float(weight[col]));
+    }
+"""
+
+
+def wide_write_read_rms_norm(
+    streams: mx.array,
+    update: mx.array,
+    write_logit: mx.array,
+    retention_logit: mx.array,
+    max_forget: float,
+    read_logit: mx.array,
+    weight: mx.array,
+    eps: float,
+) -> tuple[mx.array, mx.array]:
+    """Fused wide_write followed by wide_read_rms_norm in one GPU pass."""
+    orig_shape = streams.shape
+    num_rows = orig_shape[0] * orig_shape[1]
+    num_streams, hidden = orig_shape[2], orig_shape[3]
+    if (
+        mx.default_device() != mx.gpu
+        or num_rows == 0
+        or num_streams > 8
+        or hidden > 4096
+    ):
+        updated = wide_write(streams, update, write_logit, retention_logit, max_forget)
+        normed = wide_read_rms_norm(updated, read_logit, weight, eps)
+        return updated, normed
+
+    kernel = _get_kernel(
+        "ml5_wide_write_read_rms_1p",
+        [
+            "streams",
+            "update",
+            "write_logit",
+            "retention_logit",
+            "max_forget",
+            "read_logit",
+            "weight",
+            "eps",
+        ],
+        ["streams_out", "normed_out"],
+        _WIDE_WRITE_READ_RMS_1PASS_SOURCE,
+    )
+    flat_s = mx.contiguous(streams.reshape(num_rows, num_streams, hidden))
+    flat_u = mx.contiguous(update.reshape(num_rows, hidden))
+    streams_out, normed_out = kernel(
+        inputs=[
+            flat_s,
+            flat_u,
+            mx.contiguous(write_logit.astype(mx.float32)),
+            mx.contiguous(retention_logit.astype(mx.float32)),
+            mx.array([max_forget], dtype=mx.float32),
+            mx.contiguous(read_logit.astype(mx.float32)),
+            mx.contiguous(weight),
+            mx.array([eps], dtype=mx.float32),
+        ],
+        template=[("T_IO", streams.dtype)],
+        grid=(256, num_rows, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(num_rows, num_streams, hidden), (num_rows, hidden)],
+        output_dtypes=[streams.dtype, streams.dtype],
+    )
+    return streams_out.reshape(orig_shape), normed_out.reshape(
+        orig_shape[0], orig_shape[1], hidden
+    )
+
+
 def rms_norm_gated_64(
     x: mx.array, gate: mx.array, weight: mx.array, eps: float
 ) -> mx.array:
@@ -917,6 +1035,311 @@ def mxfp4_w2_weighted_sum(
     )[0]
 
 
+_SPARSE_MXFP4_W2_HEADER = """
+inline float e8m0_to_float(uint e) {
+    return as_type<float>(e == 0u ? 0x400000u : (e == 255u ? 0x7fc00000u : (e << 23)));
+}
+
+inline void unpack_fp4x8(uint w, thread float4 &lo, thread float4 &hi) {
+    uint b0 = ((w & 0x00070007u) << 9) | ((w & 0x00080008u) << 12);
+    half2 h0 = as_type<half2>(b0) * half(16384);
+    uint w1 = w >> 4;
+    uint b1 = ((w1 & 0x00070007u) << 9) | ((w1 & 0x00080008u) << 12);
+    half2 h1 = as_type<half2>(b1) * half(16384);
+    uint w2 = w >> 8;
+    uint b2 = ((w2 & 0x00070007u) << 9) | ((w2 & 0x00080008u) << 12);
+    half2 h2 = as_type<half2>(b2) * half(16384);
+    uint w3 = w >> 12;
+    uint b3 = ((w3 & 0x00070007u) << 9) | ((w3 & 0x00080008u) << 12);
+    half2 h3 = as_type<half2>(b3) * half(16384);
+    lo = float4(float(h0.x), float(h1.x), float(h2.x), float(h3.x));
+    hi = float4(float(h0.y), float(h1.y), float(h2.y), float(h3.y));
+}
+"""
+
+_REPACK_MXFP4_W2_SPARSE_SOURCE = """
+    // Repack MXFP4 w2 [E, 768, 512] uint32 -> [E, 3, 4096, 32] uint32.
+    // Each active neuron k becomes 3 x 128-byte coalesced cache lines (256 rows/block).
+    const uint x = thread_position_in_grid.x;
+    const uint blk = thread_position_in_grid.y;
+    const uint e = thread_position_in_grid.z;
+    const uint lane = x & 31u;
+    const uint kw = x >> 5;
+    if (kw >= 512u) return;
+
+    const uint row0 = blk * 256u + lane * 8u;
+    uint src[8];
+    #pragma unroll
+    for (uint r = 0u; r < 8u; ++r) {
+        src[r] = w_in[(size_t(e) * 768u + row0 + r) * 512u + kw];
+    }
+
+    const size_t dst_base = (size_t(e) * 3u + blk) * 4096u * 32u + size_t(kw * 8u) * 32u + lane;
+    #pragma unroll
+    for (uint kb = 0u; kb < 8u; ++kb) {
+        uint sh = kb * 4u;
+        uint out_w = ((src[0] >> sh) & 0xFu)
+                   | (((src[1] >> sh) & 0xFu) << 4u)
+                   | (((src[2] >> sh) & 0xFu) << 8u)
+                   | (((src[3] >> sh) & 0xFu) << 12u)
+                   | (((src[4] >> sh) & 0xFu) << 16u)
+                   | (((src[5] >> sh) & 0xFu) << 20u)
+                   | (((src[6] >> sh) & 0xFu) << 24u)
+                   | (((src[7] >> sh) & 0xFu) << 28u);
+        w_out[dst_base + size_t(kb) * 32u] = out_w;
+    }
+"""
+
+_SPARSE_MXFP4_W2_10SG_SOURCE = """
+    // Bit-exact ClampedReLU2 zero-skipping MXFP4 w2 weighted sum (top_k=10).
+    // Uses simd_ballot + ctz to skip exact-zero ReLU2 neurons without divergence.
+    constexpr uint G_PER_SPLIT = 128u / K_SPLITS;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint tg_x = threadgroup_position_in_grid.x;
+    const uint tok = threadgroup_position_in_grid.y;
+
+    const uint blk = tg_x % 3u;
+    const uint ksp = tg_x / 3u;
+    const uint g_start = ksp * G_PER_SPLIT;
+    const uint g_end = g_start + G_PER_SPLIT;
+
+    const size_t slot = size_t(tok) * 10u + sg;
+    const uint expert = uint(indices[slot]);
+    const float r_sc = float(scores[slot]);
+    const device bfloat* h_ptr = h + slot * 4096u;
+    const size_t w_eb = (size_t(expert) * 3u + blk) * 4096u * 32u;
+    const size_t s_eb = (size_t(expert) * 3u + blk) * 128u * 64u;
+    const device uchar4* sc4 = (const device uchar4*)scales_t;
+
+    float4 acc_lo = float4(0.0f);
+    float4 acc_hi = float4(0.0f);
+
+    for (uint g = g_start; g < g_end; ++g) {
+        const float hv = float(h_ptr[g * 32u + lane]);
+        uint mask = uint(simd_vote::vote_t(simd_ballot(hv != 0.0f)));
+        if (mask == 0u) continue;
+
+        const uchar4 sb0 = sc4[s_eb + g * 64u + lane * 2u + 0u];
+        const uchar4 sb1 = sc4[s_eb + g * 64u + lane * 2u + 1u];
+        const float4 sc0 = float4(
+            e8m0_to_float(uint(sb0.x)), e8m0_to_float(uint(sb0.y)),
+            e8m0_to_float(uint(sb0.z)), e8m0_to_float(uint(sb0.w))
+        ) * r_sc;
+        const float4 sc1 = float4(
+            e8m0_to_float(uint(sb1.x)), e8m0_to_float(uint(sb1.y)),
+            e8m0_to_float(uint(sb1.z)), e8m0_to_float(uint(sb1.w))
+        ) * r_sc;
+
+        float4 g_lo = float4(0.0f);
+        float4 g_hi = float4(0.0f);
+        while (mask != 0u) {
+            const uint bit = ctz(mask);
+            mask &= (mask - 1u);
+            const float a = simd_broadcast(hv, ushort(bit));
+            const uint k = g * 32u + bit;
+            const uint w32 = w2_t[w_eb + size_t(k) * 32u + lane];
+            float4 wlo, whi;
+            unpack_fp4x8(w32, wlo, whi);
+            g_lo = fma(wlo, a, g_lo);
+            g_hi = fma(whi, a, g_hi);
+        }
+        acc_lo = fma(g_lo, sc0, acc_lo);
+        acc_hi = fma(g_hi, sc1, acc_hi);
+    }
+
+    threadgroup float4 sg_lo[10][32];
+    threadgroup float4 sg_hi[10][32];
+    sg_lo[sg][lane] = acc_lo;
+    sg_hi[sg][lane] = acc_hi;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0) {
+        float4 t_lo = sg_lo[0][lane] + sg_lo[1][lane] + sg_lo[2][lane] + sg_lo[3][lane] + sg_lo[4][lane]
+                    + sg_lo[5][lane] + sg_lo[6][lane] + sg_lo[7][lane] + sg_lo[8][lane] + sg_lo[9][lane];
+        float4 t_hi = sg_hi[0][lane] + sg_hi[1][lane] + sg_hi[2][lane] + sg_hi[3][lane] + sg_hi[4][lane]
+                    + sg_hi[5][lane] + sg_hi[6][lane] + sg_hi[7][lane] + sg_hi[8][lane] + sg_hi[9][lane];
+        const size_t out_row = (size_t(tok) * K_SPLITS + ksp) * 768u + blk * 256u + lane * 8u;
+        out[out_row + 0] = t_lo.x;
+        out[out_row + 1] = t_lo.y;
+        out[out_row + 2] = t_lo.z;
+        out[out_row + 3] = t_lo.w;
+        out[out_row + 4] = t_hi.x;
+        out[out_row + 5] = t_hi.y;
+        out[out_row + 6] = t_hi.z;
+        out[out_row + 7] = t_hi.w;
+    }
+"""
+
+_SPARSE_MXFP4_W2_REDUCE_SOURCE = """
+    const uint col = thread_position_in_grid.x;
+    const uint tok = thread_position_in_grid.y;
+    if (col >= 768u) return;
+    float acc = 0.0f;
+    const size_t base = size_t(tok) * P * 768u + col;
+    for (uint p = 0u; p < P; ++p) {
+        acc += part[base + size_t(p) * 768u];
+    }
+    out[size_t(tok) * 768u + col] = bfloat(acc);
+"""
+
+
+def repack_mxfp4_w2_for_sparse(
+    weight: mx.array, scales: mx.array
+) -> tuple[mx.array, mx.array]:
+    """Repack MXFP4 w2 [E, 768, 512] + scales [E, 768, 128] for column-major sparse decode."""
+    num_experts = int(weight.shape[0])
+    kernel = _get_kernel(
+        "ml5_repack_mxfp4_w2_sparse",
+        ["w_in"],
+        ["w_out"],
+        _REPACK_MXFP4_W2_SPARSE_SOURCE,
+    )
+    w2_t = kernel(
+        inputs=[mx.contiguous(weight)],
+        grid=(32 * 512, 3, num_experts),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(num_experts, 3, 4096, 32)],
+        output_dtypes=[mx.uint32],
+    )[0]
+    scales_t = mx.contiguous(
+        scales.reshape(num_experts, 3, 256, 128).transpose(0, 1, 3, 2)
+    )
+    return w2_t, scales_t
+
+
+_SPARSE_MXFP4_W2_SORTED_SOURCE = """
+    // Bit-exact ReLU2 zero-skipping MXFP4 w2 for sorted/arbitrary-M prefill & batch paths.
+    // 1 SIMDgroup (32 lanes) per (blk in 0..2, slot in 0..S-1); adjacent sorted slots share expert in L2!
+    const uint lane = thread_position_in_threadgroup.x;
+    const uint blk = threadgroup_position_in_grid.x;
+    const uint slot = threadgroup_position_in_grid.y;
+
+    const uint expert = uint(indices[slot]);
+    const device bfloat* h_ptr = h + size_t(slot) * 4096u;
+    const size_t w_eb = (size_t(expert) * 3u + blk) * 4096u * 32u;
+    const size_t s_eb = (size_t(expert) * 3u + blk) * 128u * 64u;
+    const device uchar4* sc4 = (const device uchar4*)scales_t;
+
+    float4 acc_lo = float4(0.0f);
+    float4 acc_hi = float4(0.0f);
+
+    for (uint g = 0u; g < 128u; ++g) {
+        const float hv = float(h_ptr[g * 32u + lane]);
+        uint mask = uint(simd_vote::vote_t(simd_ballot(hv != 0.0f)));
+        if (mask == 0u) continue;
+
+        const uchar4 sb0 = sc4[s_eb + g * 64u + lane * 2u + 0u];
+        const uchar4 sb1 = sc4[s_eb + g * 64u + lane * 2u + 1u];
+        const float4 sc0 = float4(
+            e8m0_to_float(uint(sb0.x)), e8m0_to_float(uint(sb0.y)),
+            e8m0_to_float(uint(sb0.z)), e8m0_to_float(uint(sb0.w))
+        );
+        const float4 sc1 = float4(
+            e8m0_to_float(uint(sb1.x)), e8m0_to_float(uint(sb1.y)),
+            e8m0_to_float(uint(sb1.z)), e8m0_to_float(uint(sb1.w))
+        );
+
+        float4 g_lo = float4(0.0f);
+        float4 g_hi = float4(0.0f);
+        while (mask != 0u) {
+            const uint bit = ctz(mask);
+            mask &= (mask - 1u);
+            const float a = simd_broadcast(hv, ushort(bit));
+            const uint k = g * 32u + bit;
+            const uint w32 = w2_t[w_eb + size_t(k) * 32u + lane];
+            float4 wlo, whi;
+            unpack_fp4x8(w32, wlo, whi);
+            g_lo = fma(wlo, a, g_lo);
+            g_hi = fma(whi, a, g_hi);
+        }
+        acc_lo = fma(g_lo, sc0, acc_lo);
+        acc_hi = fma(g_hi, sc1, acc_hi);
+    }
+
+    const size_t out_row = size_t(slot) * 768u + blk * 256u + lane * 8u;
+    out[out_row + 0] = bfloat(acc_lo.x);
+    out[out_row + 1] = bfloat(acc_lo.y);
+    out[out_row + 2] = bfloat(acc_lo.z);
+    out[out_row + 3] = bfloat(acc_lo.w);
+    out[out_row + 4] = bfloat(acc_hi.x);
+    out[out_row + 5] = bfloat(acc_hi.y);
+    out[out_row + 6] = bfloat(acc_hi.z);
+    out[out_row + 7] = bfloat(acc_hi.w);
+"""
+
+
+def mxfp4_w2_sparse_slots(
+    h: mx.array,
+    w2_t: mx.array,
+    scales_t: mx.array,
+    indices: mx.array,
+) -> mx.array:
+    """Bit-exact ReLU2 zero-skipping MXFP4 w2 per expert slot (sorted prefill/batch path)."""
+    n_slots = int(indices.size)
+    kernel = _get_kernel(
+        "ml5_mxfp4_w2_sparse_slots",
+        ["h", "w2_t", "scales_t", "indices"],
+        ["out"],
+        _SPARSE_MXFP4_W2_SORTED_SOURCE,
+        header=_SPARSE_MXFP4_W2_HEADER,
+    )
+    out = kernel(
+        inputs=[mx.contiguous(h), w2_t, scales_t, mx.contiguous(indices.reshape(-1))],
+        grid=(3 * 32, n_slots, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(n_slots, 1, 768)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    if h.ndim > 3:
+        return out.reshape(*indices.shape, 1, 768)
+    return out
+
+
+def mxfp4_w2_sparse_weighted_sum(
+    h: mx.array,
+    w2_t: mx.array,
+    scales_t: mx.array,
+    indices: mx.array,
+    scores: mx.array,
+    *,
+    k_splits: int = 32,
+) -> mx.array:
+    """Bit-exact ReLU2 zero-skipping MXFP4 w2 down-projection + weighted sum."""
+    b, t = indices.shape[:2]
+    m = b * t
+    main_kernel = _get_kernel(
+        "ml5_mxfp4_w2_sparse_10sg",
+        ["h", "w2_t", "scales_t", "indices", "scores"],
+        ["out"],
+        _SPARSE_MXFP4_W2_10SG_SOURCE,
+        header=_SPARSE_MXFP4_W2_HEADER,
+    )
+    reduce_kernel = _get_kernel(
+        "ml5_mxfp4_w2_sparse_reduce",
+        ["part"],
+        ["out"],
+        _SPARSE_MXFP4_W2_REDUCE_SOURCE,
+    )
+    part = main_kernel(
+        inputs=[h, w2_t, scales_t, indices, scores],
+        template=[("K_SPLITS", k_splits)],
+        grid=(3 * k_splits * 320, m, 1),
+        threadgroup=(320, 1, 1),
+        output_shapes=[(m, k_splits, 768)],
+        output_dtypes=[mx.float32],
+    )[0]
+    return reduce_kernel(
+        inputs=[part],
+        template=[("P", k_splits)],
+        grid=(768, m, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(b, t, 768)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+
+
 _AFFINE_HEAD_M1_U4 = """
     constexpr uint R = 2;
     constexpr uint P_END = K / 16;
@@ -1035,7 +1458,7 @@ static inline void unpack_u4x8(uint w, thread float4 &lo, thread float4 &hi) {
 }
 """
 
-_AFFINE_Q4_HEAD_M1_U2 = """
+_AFFINE_Q4_HEAD_M1_U4 = """
     constexpr uint R = 2;
     const uint tid = thread_position_in_grid.x;
     const uint lane = tid & 31u;
@@ -1043,29 +1466,36 @@ _AFFINE_Q4_HEAD_M1_U2 = """
     const uint vocab = uint(weight_shape[0]);
     if (base >= vocab) return;
 
-    const device uint2 *packed2 = (const device uint2 *)weight;
+    const device uint4 *packed4 = (const device uint4 *)weight;
     const device float4 *x4 = (const device float4 *)x;
     float acc[R] = {};
 
-    for (uint p = lane; p < 192; p += 32) {
-        const uint g = p >> 2;
-        const uint x_off = p * 4;
-        float4 a0 = x4[x_off + 0];
-        float4 a1 = x4[x_off + 1];
-        float4 a2 = x4[x_off + 2];
-        float4 a3 = x4[x_off + 3];
-        float4 s = (a0 + a1) + (a2 + a3);
+    for (uint p = lane; p < 96u; p += 32u) {
+        const uint g = p >> 1;
+        const uint x_off = p * 8u;
+        float4 a0 = x4[x_off + 0u];
+        float4 a1 = x4[x_off + 1u];
+        float4 a2 = x4[x_off + 2u];
+        float4 a3 = x4[x_off + 3u];
+        float4 a4 = x4[x_off + 4u];
+        float4 a5 = x4[x_off + 5u];
+        float4 a6 = x4[x_off + 6u];
+        float4 a7 = x4[x_off + 7u];
+        float4 s = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
         float sx = (s.x + s.y) + (s.z + s.w);
 
         #pragma unroll
         for (uint r = 0; r < R; ++r) {
             size_t row = size_t(base + r);
-            uint2 u = packed2[row * 192 + p];
-            float4 d0, d1, d2, d3;
+            uint4 u = packed4[row * 96u + p];
+            float4 d0, d1, d2, d3, d4, d5, d6, d7;
             unpack_u4x8(u.x, d0, d1);
             unpack_u4x8(u.y, d2, d3);
-            float dp = (dot(a0, d0) + dot(a1, d1)) + (dot(a2, d2) + dot(a3, d3));
-            size_t sb = row * 48 + g;
+            unpack_u4x8(u.z, d4, d5);
+            unpack_u4x8(u.w, d6, d7);
+            float dp = ((dot(a0, d0) + dot(a1, d1)) + (dot(a2, d2) + dot(a3, d3)))
+                     + ((dot(a4, d4) + dot(a5, d5)) + (dot(a6, d6) + dot(a7, d7)));
+            size_t sb = row * 48u + g;
             acc[r] = fma(float(scales[sb]), dp, fma(float(biases[sb]), sx, acc[r]));
         }
     }
@@ -1175,18 +1605,18 @@ def affine_q4_decode_head(
     """Project 1..8 MTP draft rows through a 4-bit affine head with FP32 I/O."""
     rows, vocab = x.shape[1], weight.shape[0]
     if rows == 1:
-        grid_x = (((vocab // 2) * 32 + 63) // 64) * 64
+        grid_x = (((vocab // 2) * 32 + 127) // 128) * 128
         kernel = _get_kernel(
-            "ml5_affine_q4_head_m1_u2",
+            "ml5_affine_q4_head_m1_u4",
             ["x", "weight", "scales", "biases"],
             ["out"],
-            _AFFINE_Q4_HEAD_M1_U2,
+            _AFFINE_Q4_HEAD_M1_U4,
             header=_AFFINE_Q4_HEADER,
         )
         return kernel(
             inputs=[x, weight, scales, biases],
             grid=(grid_x, 1, 1),
-            threadgroup=(64, 1, 1),
+            threadgroup=(128, 1, 1),
             output_shapes=[(1, 1, vocab)],
             output_dtypes=[mx.float32],
         )[0]

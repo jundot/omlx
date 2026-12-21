@@ -16,7 +16,12 @@ from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
 from .config import MistralLarge5LayerSpec, TextConfig
 from .gdp import MistralGDPAttention, gdp_recurrence
-from .kernels import affine_decode_head, affine_q4_decode_head, wide_read2_rms_norm
+from .kernels import (
+    affine_decode_head,
+    affine_q4_decode_head,
+    wide_read2_rms_norm,
+    wide_write_read_rms_norm,
+)
 from .moe import (
     ClampedReLU2FeedForward,
     MistralLatentMoE,
@@ -193,13 +198,18 @@ class MistralLarge5DecoderLayer(nn.Module):
                 mixer_in, mask=mask, cache=cache, shared_topk_idx=shared_topk_idx
             )
 
-        streams = self.attention_wide_residual.write(streams, mixer_out)
-
         if self.mlp is not None:
             assert self.ffn_wide_residual is not None
             assert self.post_attention_layernorm is not None
-            ffn_in = self.ffn_wide_residual.read_normed(
-                streams, self.post_attention_layernorm
+            streams, ffn_in = wide_write_read_rms_norm(
+                streams,
+                mixer_out,
+                self.attention_wide_residual.write_logit,
+                self.attention_wide_residual.retention_logit,
+                self.attention_wide_residual.max_forget,
+                self.ffn_wide_residual.read_logit,
+                self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.eps,
             )
             if isinstance(self.mlp, MistralLatentMoE):
                 assert shortcut_in is not None
@@ -207,6 +217,8 @@ class MistralLarge5DecoderLayer(nn.Module):
             else:
                 ffn_out = self.mlp(ffn_in)
             streams = self.ffn_wide_residual.write(streams, ffn_out)
+        else:
+            streams = self.attention_wide_residual.write(streams, mixer_out)
 
         return streams, next_topk
 
@@ -365,6 +377,8 @@ class LanguageModel(nn.Module):
         self._omlx_mtp_multi_request = active
         self._omlx_mtp_batch_rollback = active
         self._omlx_mtp_head_hidden_normed = True
+        self._omlx_mtp_max_verify_rows = 16
+        self._omlx_mtp_wide_after_one_window = True
         max_depth = int((self.config.mtp_config or {}).get("depth", 3))
         self._omlx_mtp_depth = max(1, min(int(depth), max_depth))
         self._omlx_mtp_depth_fixed = bool(depth_fixed)

@@ -20,6 +20,8 @@ from .config import TextConfig
 from .kernels import (
     clamped_relu2_fast,
     mxfp4_relu2,
+    mxfp4_w2_sparse_slots,
+    mxfp4_w2_sparse_weighted_sum,
     mxfp4_w2_weighted_sum,
     wide_read_rms_norm,
     wide_write,
@@ -160,6 +162,7 @@ class SwitchClampedReLU2MLP(nn.Module):
                     mode=w.mode,
                 )
             x = x_tok[row_map]
+        sparse_inplace = bool(self.__dict__.get("_omlx_sparse_w2_inplace", False))
         if fused:
             h = mxfp4_relu2(x, w.weight, w.scales, indices, self.clamp_scale)
             w2 = self.w2
@@ -169,15 +172,24 @@ class SwitchClampedReLU2MLP(nn.Module):
                 and w2.mode == "mxfp4"
                 and w2.bits == 4
                 and w2.group_size == 32
-                and w2.weight.shape[1:] == (768, 512)
                 and "bias" not in w2
             ):
-                return mxfp4_w2_weighted_sum(h, w2.weight, w2.scales, indices, scores)
+                if sparse_inplace:
+                    return mxfp4_w2_sparse_weighted_sum(
+                        h, w2.weight, w2.scales, indices, scores
+                    )
+                if w2.weight.shape[1:] == (768, 512):
+                    return mxfp4_w2_weighted_sum(
+                        h, w2.weight, w2.scales, indices, scores
+                    )
         else:
             if h is None:
                 h = w(x, idx, sorted_indices=do_sort)
             h = clamped_relu2(h, self.clamp_scale)
-        y = self.w2(h, idx, sorted_indices=do_sort)
+        if sparse_inplace:
+            y = mxfp4_w2_sparse_slots(h, self.w2.weight, self.w2.scales, idx)
+        else:
+            y = self.w2(h, idx, sorted_indices=do_sort)
         if do_sort:
             if weighted_sum and _can_sum_routes(y, indices):
                 return quant_fast.moe_weighted_sum(y, inv_order, scores)

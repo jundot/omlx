@@ -2008,3 +2008,129 @@ def test_metal3_indexer_matches_reference() -> None:
         scale = mx.max(mx.abs(mx.where(visible, reference, 0.0))).item()
         error = mx.max(mx.abs(mx.where(visible, got - reference, 0.0))).item()
         assert error <= 2e-2 * scale
+
+
+@needs_metal
+def test_sparse_mxfp4_w2_decode_matches_stock_exact() -> None:
+    from omlx.patches.mistral_large5.kernels import (
+        mxfp4_w2_sparse_weighted_sum,
+        mxfp4_w2_weighted_sum,
+        repack_mxfp4_w2_for_sparse,
+    )
+
+    experts = 16
+    switch = SwitchClampedReLU2MLP(768, 4096, experts, clamp_scale=16.0)
+    switch.set_dtype(mx.bfloat16)
+    nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
+    w2_t, s2_t = repack_mxfp4_w2_for_sparse(switch.w2.weight, switch.w2.scales)
+    mx.eval(w2_t, s2_t)
+
+    for seed, m in ((101, 1), (102, 4), (103, 16)):
+        keys = mx.random.split(mx.random.key(seed), 4)
+        mask = mx.random.uniform(shape=(1, m, 10, 1, 4096), key=keys[0]) > 0.85
+        raw = (mx.random.normal((1, m, 10, 1, 4096), key=keys[1]) * 0.25).astype(
+            mx.bfloat16
+        )
+        h = mx.where(mask, raw * raw, mx.zeros_like(raw))
+        # Also exercise an all-zero slot edge case
+        if m >= 4:
+            h = mx.concatenate([mx.zeros_like(h[:, :1]), h[:, 1:]], axis=1)
+        inds = mx.random.randint(0, experts, (1, m, 10), key=keys[2]).astype(mx.uint32)
+        scores = mx.softmax(mx.random.normal((1, m, 10), key=keys[3]), axis=-1)
+        mx.eval(h, inds, scores)
+
+        ref = mxfp4_w2_weighted_sum(h, switch.w2.weight, switch.w2.scales, inds, scores)
+        got = mxfp4_w2_sparse_weighted_sum(h, w2_t, s2_t, inds, scores)
+        mx.eval(ref, got)
+        assert got.shape == ref.shape and got.dtype == ref.dtype
+        max_err = float(
+            mx.max(mx.abs(ref.astype(mx.float32) - got.astype(mx.float32))).item()
+        )
+        assert max_err <= 2e-2
+
+
+@needs_metal
+def test_sparse_mxfp4_w2_slots_prefill_matches_gather_qmm() -> None:
+    from omlx.patches.mistral_large5.kernels import (
+        mxfp4_w2_sparse_slots,
+        repack_mxfp4_w2_for_sparse,
+    )
+
+    experts = 16
+    switch = SwitchClampedReLU2MLP(768, 4096, experts, clamp_scale=16.0)
+    switch.set_dtype(mx.bfloat16)
+    nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
+    w2_t, s2_t = repack_mxfp4_w2_for_sparse(switch.w2.weight, switch.w2.scales)
+    mx.eval(w2_t, s2_t)
+
+    keys = mx.random.split(mx.random.key(202), 3)
+    m = 32
+    mask = mx.random.uniform(shape=(m * 10, 1, 4096), key=keys[0]) > 0.85
+    raw = (mx.random.normal((m * 10, 1, 4096), key=keys[1]) * 0.25).astype(mx.bfloat16)
+    h = mx.where(mask, raw * raw, mx.zeros_like(raw))
+    inds = mx.sort(mx.random.randint(0, experts, (m * 10,), key=keys[2])).astype(
+        mx.uint32
+    )
+    mx.eval(h, inds)
+
+    ref = switch.w2(h, inds, sorted_indices=True)
+    got = mxfp4_w2_sparse_slots(h, w2_t, s2_t, inds)
+    mx.eval(ref, got)
+    assert got.shape == ref.shape and got.dtype == ref.dtype
+    assert mx.allclose(got, ref, rtol=2e-2, atol=2e-2).item()
+
+
+@needs_metal
+def test_wide_write_read_rms_norm_matches_unfused_exact() -> None:
+    from omlx.patches.mistral_large5.kernels import (
+        wide_read_rms_norm,
+        wide_write,
+        wide_write_read_rms_norm,
+    )
+
+    keys = mx.random.split(mx.random.key(303), 6)
+    wl = mx.random.normal((3,), key=keys[0])
+    rl = mx.random.normal((3,), key=keys[1])
+    rd = mx.random.normal((3,), key=keys[2])
+    wt = mx.random.normal((3072,), key=keys[3]).astype(mx.bfloat16)
+    for m in (1, 4, 16):
+        streams = mx.random.normal((1, m, 3, 3072), key=keys[4]).astype(mx.bfloat16)
+        update = mx.random.normal((1, m, 3072), key=keys[5]).astype(mx.bfloat16)
+        ref_s = wide_write(streams, update, wl, rl, 0.1)
+        ref_n = wide_read_rms_norm(ref_s, rd, wt, 1e-5)
+        got_s, got_n = wide_write_read_rms_norm(
+            streams, update, wl, rl, 0.1, rd, wt, 1e-5
+        )
+        mx.eval(ref_s, ref_n, got_s, got_n)
+        assert mx.array_equal(got_s, ref_s).item()
+        assert mx.array_equal(got_n, ref_n).item()
+
+
+@needs_metal
+def test_affine_q4_decode_head_u4_matches_quantized_matmul() -> None:
+    from omlx.patches.mistral_large5.kernels import affine_q4_decode_head
+
+    head = nn.Linear(3072, 4096, bias=False)
+    head.set_dtype(mx.bfloat16)
+    qhead = nn.QuantizedLinear.from_linear(head, group_size=64, bits=4)
+    x = mx.random.normal((1, 1, 3072), key=mx.random.key(404)).astype(mx.float32)
+    ref = qhead(x)
+    got = affine_q4_decode_head(x, qhead.weight, qhead.scales, qhead.biases)
+    mx.eval(ref, got)
+    assert got.shape == ref.shape and got.dtype == mx.float32
+    assert mx.allclose(got, ref, rtol=1e-4, atol=1e-3).item()
+
+
+def test_mistral_large5_configure_mtp_enables_wide_context_copy() -> None:
+    from omlx.patches.mlx_lm_mtp.batch_generator import (
+        _max_verify_rows,
+        _wide_after_one_window,
+    )
+
+    cfg = _tiny_config()
+    cfg.text_config.mtp_config = {"n_layers": 1, "depth": 3, "is_moe": False}
+    model = Model(cfg)
+    model.language_model.attach_mtp()
+    model.language_model.configure_mtp(True, depth=3)
+    assert _max_verify_rows(model) == 16
+    assert _wide_after_one_window(model) is True

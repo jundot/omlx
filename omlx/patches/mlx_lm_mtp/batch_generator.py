@@ -4967,6 +4967,19 @@ def _tokens_to_commit_boundary(gen_batch):
     return align - len(gen_batch.tokens[0]) % align if align > 0 else 0
 
 
+def _wide_after_one_window(model: Any) -> bool:
+    if getattr(_drafter_for(model), "wide_after_one_window", False):
+        return True
+    for candidate in (
+        model,
+        getattr(model, "_language_model", None),
+        getattr(model, "language_model", None),
+    ):
+        if getattr(candidate, "_omlx_mtp_wide_after_one_window", False):
+            return True
+    return False
+
+
 def _context_copy_drafts(
     gen_batch: Any,
     state: _MtpState,
@@ -4995,9 +5008,7 @@ def _context_copy_drafts(
                 if cap is not None
                 else _row_exact_verify(gen_batch.model)
             ),
-            wide_after_one_window=getattr(
-                _drafter_for(gen_batch.model), "wide_after_one_window", False
-            ),
+            wide_after_one_window=_wide_after_one_window(gen_batch.model),
         )
     copier = state.context_copy
     state.copy_untimed = copier.extend(gen_batch.tokens[0], committed_ids)

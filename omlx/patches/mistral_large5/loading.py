@@ -3,18 +3,22 @@
 
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
+from mlx_lm.models.switch_layers import QuantizedSwitchLinear
 
 from ...custom_kernels.nax import is_nax_available
 from ..deepseek_v41.loading import _load_shard
 from ..mlx_lm_mtp import get_mtp_depth, is_mtp_active, is_mtp_depth_fixed
 from .compact import CompactSwitch, pack_available, prepare_compaction
 from .config import ModelConfig
+from .kernels import repack_mxfp4_w2_for_sparse
 from .model import Model
+from .moe import MistralLatentMoE
 from .processing import load_processor
 
 logger = logging.getLogger(__name__)
@@ -63,6 +67,64 @@ def _compact_candidates(config: ModelConfig) -> dict[str, int]:
 
 
 _VISION_WEIGHT_PREFIXES = ("vision_tower.", "multi_modal_projector.")
+
+
+def _should_enable_sparse_mxfp4_w2() -> bool:
+    env = os.environ.get("OMLX_ML5_SPARSE_W2", "").strip().lower()
+    if env in ("0", "false", "no", "off"):
+        return False
+    return mx.default_device() == mx.gpu
+
+
+def prepare_sparse_mxfp4_w2(model: Model) -> int:
+    """Repack MXFP4 w2 in-place (zero extra RAM) for bit-exact ReLU2 zero-skipping."""
+    if not _should_enable_sparse_mxfp4_w2():
+        return 0
+    lm = getattr(model, "language_model", None)
+    if lm is None:
+        return 0
+
+    candidates = []
+    for layer in getattr(getattr(lm, "model", None), "layers", ()):
+        mlp = getattr(layer, "mlp", None)
+        if isinstance(mlp, MistralLatentMoE):
+            candidates.append(mlp.switch_mlp)
+    mtp = getattr(lm, "mtp", None)
+    if mtp is not None:
+        for layer in getattr(mtp, "layers", ()):
+            mlp = getattr(layer, "mlp", None)
+            if isinstance(mlp, MistralLatentMoE):
+                candidates.append(mlp.switch_mlp)
+
+    prepared = 0
+    for switch in candidates:
+        if getattr(switch, "offloaded", False):
+            continue
+        w2 = getattr(switch, "w2", None)
+        if not (
+            type(w2) is QuantizedSwitchLinear
+            and w2.mode == "mxfp4"
+            and w2.bits == 4
+            and w2.group_size == 32
+            and tuple(w2.weight.shape[1:]) == (768, 512)
+            and tuple(w2.scales.shape[1:]) == (768, 128)
+            and "bias" not in w2
+        ):
+            continue
+        w2_t, scales_t = repack_mxfp4_w2_for_sparse(w2.weight, w2.scales)
+        mx.eval(w2_t, scales_t)
+        w2.weight = w2_t
+        w2.scales = scales_t
+        object.__setattr__(switch, "_omlx_sparse_w2_inplace", True)
+        prepared += 1
+        if prepared % 4 == 0:
+            mx.clear_cache()
+    if prepared:
+        logger.info(
+            "Repacked MXFP4 w2 in-place for bit-exact ReLU2 zero-skipping in %d layers",
+            prepared,
+        )
+    return prepared
 
 
 def load(
@@ -153,6 +215,7 @@ def load(
         logger.info("Compacted exact-zero MXFP4 experts in %d layers", len(packed))
     if not lazy:
         mx.eval(model.parameters())
+        prepare_sparse_mxfp4_w2(model)
     model.eval()
     model.language_model.configure_mtp(
         mtp_requested and has_mtp_weights,
