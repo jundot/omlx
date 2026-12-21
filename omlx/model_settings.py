@@ -200,9 +200,6 @@ def validate_ane_prefill(settings: dict, model_type: str | None) -> None:
                 raise ValueError(f"K2 ANE prefill cannot be combined with {name}.")
 
 
-QSA_UNIFORM_SCHEMES = ("affine4", "affine8", "nvfp4")
-
-
 def qsa_quant_params(scheme: str, bits: float) -> tuple[int, int, str]:
     """``(group_size, bits, mode)`` of a uniform Qwen4 QSA KV scheme."""
     if scheme == "nvfp4":
@@ -212,13 +209,13 @@ def qsa_quant_params(scheme: str, bits: float) -> tuple[int, int, str]:
 
 def validate_kv_compression_settings(scheme: str, bits: float) -> None:
     """Validate the persisted KV cache format and bit depth."""
-    affine_bits = {"affine4": 4, "affine8": 8, "nvfp4": 4}
-    if scheme not in ("turboquant", *affine_bits):
+    uniform_bits = {"affine4": 4, "affine8": 8, "nvfp4": 4}
+    if scheme not in ("turboquant", *uniform_bits):
         raise ValueError(
             "turboquant_kv_scheme must be 'turboquant', 'affine4', 'affine8', or 'nvfp4'"
         )
-    if scheme in affine_bits and bits != affine_bits[scheme]:
-        raise ValueError(f"{scheme} requires turboquant_kv_bits={affine_bits[scheme]}")
+    if scheme in uniform_bits and bits != uniform_bits[scheme]:
+        raise ValueError(f"{scheme} requires turboquant_kv_bits={uniform_bits[scheme]}")
     if bits not in (2, 2.5, 3, 3.5, 4, 6, 8):
         raise ValueError("turboquant_kv_bits must be one of 2, 2.5, 3, 3.5, 4, 6, 8")
 

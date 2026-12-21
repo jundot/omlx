@@ -2160,8 +2160,6 @@ def _decode_qsa_sdpa_nvfp4(
         return None
 
 
-
-
 def _decode_qsa_sdpa(
     queries: mx.array,
     keys: mx.array,
