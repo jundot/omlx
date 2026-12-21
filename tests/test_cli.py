@@ -16,6 +16,8 @@ import sys
 import threading
 import time
 import urllib.request
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -145,6 +147,174 @@ class TestLifecycleCommand:
         values = {"command": command, "timeout": 1.0, "no_wait": False}
         values.update(overrides)
         return SimpleNamespace(**values)
+
+    @pytest.fixture(autouse=True)
+    def lifecycle_settings(self, tmp_path, monkeypatch):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        settings = tmp_path / "settings.json"
+        settings.write_text(json.dumps({"server": {"port": port}}))
+        monkeypatch.setenv("OMLX_BASE_PATH", str(tmp_path))
+        monkeypatch.delenv("OMLX_PORT", raising=False)
+        monkeypatch.delenv("OMLX_HOST", raising=False)
+        return tmp_path
+
+    @staticmethod
+    def _set_settings_port(base_path, port):
+        (base_path / "settings.json").write_text(json.dumps({"server": {"port": port}}))
+
+    @contextmanager
+    def _omlx_health_server(self, pid):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps(
+                    {
+                        "status": "healthy",
+                        "default_model": None,
+                        "engine_pool": None,
+                        "mcp": None,
+                        "pid": pid,
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    @pytest.mark.parametrize(
+        ("reply", "later"),
+        [
+            ({"ok": True, "state": "stopped"}, OSError()),
+            ({"ok": True, "state": "stopping"}, OSError()),
+        ],
+    )
+    def test_app_bundle_stop_checks_a_live_server_despite_the_reply(
+        self, monkeypatch, capsys, lifecycle_settings, reply, later
+    ):
+        from omlx import cli
+        import omlx.utils.install as install
+
+        monkeypatch.setattr(install, "is_app_bundle", lambda: True)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        with self._omlx_health_server(pid=4242) as server:
+            self._set_settings_port(lifecycle_settings, server.server_port)
+            monkeypatch.setattr(
+                cli, "_send_app_control", MagicMock(side_effect=[reply, later])
+            )
+            assert cli.lifecycle_command(self._args("stop", timeout=0.2)) == 1
+            port = server.server_port
+        out = capsys.readouterr().out
+        assert f"still running on port {port}" in out
+        assert "PID 4242" in out
+
+    def test_app_bundle_stop_uses_current_settings_port_and_health_identity(
+        self, monkeypatch, capsys, lifecycle_settings
+    ):
+        from omlx import cli
+        import omlx.utils.install as install
+
+        monkeypatch.setattr(install, "is_app_bundle", lambda: True)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        home = lifecycle_settings / "home"
+        legacy = home / "Library" / "Application Support" / "oMLX" / "config.json"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text(json.dumps({"port": 6553}))
+        monkeypatch.setenv("HOME", str(home))
+        with self._omlx_health_server(pid=5353) as server:
+            self._set_settings_port(lifecycle_settings, server.server_port)
+            monkeypatch.setattr(
+                cli, "_send_app_control", MagicMock(side_effect=OSError)
+            )
+            assert cli.lifecycle_command(self._args("stop", timeout=0.2)) == 1
+            port = server.server_port
+        out = capsys.readouterr().out
+        assert f"still running on port {port} (PID 5353)" in out
+        assert "6553" not in out
+
+    def test_app_bundle_stop_waits_for_a_slow_stop_to_close_the_port(
+        self, monkeypatch, capsys, lifecycle_settings
+    ):
+        from omlx import cli
+        import omlx.utils.install as install
+
+        monkeypatch.setattr(install, "is_app_bundle", lambda: True)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        with self._omlx_health_server(pid=6363) as server:
+            self._set_settings_port(lifecycle_settings, server.server_port)
+
+            def stop_app(command, timeout=2.0):
+                def close_port():
+                    server.shutdown()
+                    server.server_close()
+
+                threading.Thread(target=close_port, daemon=True).start()
+                return {"ok": True, "state": "stopping"}
+
+            monkeypatch.setattr(cli, "_send_app_control", stop_app)
+            assert cli.lifecycle_command(self._args("stop", timeout=5.0)) == 0
+        assert capsys.readouterr().out.strip() == "oMLX stopped"
+
+    def test_app_bundle_stop_after_control_timeout_reports_success_only_if_port_closes(
+        self, monkeypatch, capsys, lifecycle_settings
+    ):
+        from omlx import cli
+        import omlx.utils.install as install
+
+        monkeypatch.setattr(install, "is_app_bundle", lambda: True)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        send = MagicMock(side_effect=TimeoutError)
+        monkeypatch.setattr(cli, "_send_app_control", send)
+
+        assert cli.lifecycle_command(self._args("stop", timeout=0.2)) == 0
+        send.assert_called_once_with("stop", timeout=0.2)
+        assert capsys.readouterr().out.strip() == "oMLX stopped"
+
+    def test_app_bundle_stop_does_not_treat_a_foreign_listener_as_omlx(
+        self, monkeypatch, capsys, lifecycle_settings
+    ):
+        from omlx import cli
+        import omlx.utils.install as install
+
+        monkeypatch.setattr(install, "is_app_bundle", lambda: True)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            self._set_settings_port(lifecycle_settings, port)
+
+            def accept_and_close():
+                while True:
+                    try:
+                        connection, _ = listener.accept()
+                    except OSError:
+                        return
+                    connection.close()
+
+            threading.Thread(target=accept_and_close, daemon=True).start()
+            monkeypatch.setattr(
+                cli, "_send_app_control", MagicMock(side_effect=OSError)
+            )
+            assert cli.lifecycle_command(self._args("stop", timeout=0.2)) == 1
+        out = capsys.readouterr().out
+        assert f"Could not verify that oMLX stopped on port {port}" in out
 
     def test_app_bundle_stop_without_running_app_is_success(self, monkeypatch, capsys):
         """`omlx stop` must not launch the macOS app just to stop it."""
