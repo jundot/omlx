@@ -206,12 +206,8 @@ def _raise_request_output_error(output: RequestOutput) -> None:
 
 
 class _StepBurstError(Exception):
-    """Carries already-completed burst outputs when a later step raises."""
-
-    def __init__(self, outputs: list[Any], cause: Exception) -> None:
-        super().__init__(str(cause))
+    def __init__(self, outputs: list) -> None:
         self.outputs = outputs
-        self.cause = cause
 
 
 _global_mlx_executor: concurrent.futures.ThreadPoolExecutor | None = None
@@ -581,103 +577,52 @@ class EngineCore:
         """
         max_steps = self.config.decode_burst_max_steps
         started = time.monotonic()
-        outputs: list[Any] = []
-        try:
-            outputs.append(self.scheduler.step())
-            if max_steps <= 1:
-                return outputs
-            # Adaptive budget: single active request -> aggressive (nothing else to
-            # stay responsive to); concurrent -> tight to keep admission/abort low.
-            running = getattr(self.scheduler, "running", None)
-            single = running is None or len(running) <= 1
-            budget = (
-                self.config.decode_burst_budget_single_s
-                if single
-                else self.config.decode_burst_budget_s
-            )
-            if budget <= 0:
-                return outputs
-            now = time.monotonic()
-            if now - started >= budget and getattr(outputs[0], "ran_prefill_chunk", False):
-                # A chunk that spent the whole budget hands control back, so queued
-                # admissions and aborts do not wait for a second chunk (#5148).
-                return outputs
-            deadline = now + budget
-            while len(outputs) < max_steps:
-                last = outputs[-1]
-                # Release a request's opening chunks one step at a time, including
-                # a request admitted mid-burst. Later chunks retain normal bursts.
-                # No short-circuit: every item must update its request.
-                if any([self._awaits_first_text(item, running) for item in last.outputs]):
-                    break
-                # A finished request's last output (finish reason, usage) would
-                # otherwise wait for the rest of the burst, which can be a whole
-                # prefill chunk while a prefill is in flight.
-                if last.finished_request_ids and getattr(
-                    self.scheduler, "prefilling", None
-                ):
-                    break
-                if (
-                    not last.has_work  # throttled/idle: stop and let the loop wait
-                    or not self.scheduler.has_requests()
-                    or last.prefill_eviction_request is not None
-                    or time.monotonic() >= deadline
-                ):
-                    break
-                outputs.append(self.scheduler.step())
+        outputs = [self.scheduler.step()]
+        if max_steps <= 1:
             return outputs
-        except Exception as exc:
-            raise _StepBurstError(outputs, exc) from exc
-
-    def _distribute_step_outputs(
-        self,
-        step_outputs: list[Any],
-        *,
-        use_simple_streaming: bool,
-    ) -> tuple[bool, Any | None]:
-        """Distribute burst step outputs to collectors on the event loop thread."""
-        collectors = self._output_collectors
-        states = self._stream_states
-        eviction_request = None
-        distributed = False
-
-        for output in step_outputs:
-            if (
-                eviction_request is None
-                and output.prefill_eviction_request is not None
+        # Adaptive budget: single active request -> aggressive (nothing else to
+        # stay responsive to); concurrent -> tight to keep admission/abort low.
+        running = getattr(self.scheduler, "running", None)
+        single = running is None or len(running) <= 1
+        budget = (
+            self.config.decode_burst_budget_single_s
+            if single
+            else self.config.decode_burst_budget_s
+        )
+        if budget <= 0:
+            return outputs
+        now = time.monotonic()
+        if now - started >= budget and getattr(outputs[0], "ran_prefill_chunk", False):
+            # A chunk that spent the whole budget hands control back, so queued
+            # admissions and aborts do not wait for a second chunk (#5148).
+            return outputs
+        deadline = now + budget
+        while len(outputs) < max_steps:
+            last = outputs[-1]
+            # Release a request's opening chunks one step at a time, including
+            # a request admitted mid-burst. Later chunks retain normal bursts.
+            # No short-circuit: every item must update its request.
+            if any([self._awaits_first_text(item, running) for item in last.outputs]):
+                break
+            # A finished request's last output (finish reason, usage) would
+            # otherwise wait for the rest of the burst, which can be a whole
+            # prefill chunk while a prefill is in flight.
+            if last.finished_request_ids and getattr(
+                self.scheduler, "prefilling", None
             ):
-                eviction_request = output.prefill_eviction_request
-
-            outputs = output.outputs
-            if not outputs:
-                continue
-            distributed = True
-
-            for req_output in outputs:
-                rid = req_output.request_id
-                collector = collectors.get(rid)
-
-                if collector is not None:
-                    # Optimized: skip stream_interval check when interval=1
-                    if use_simple_streaming:
-                        collector.put(req_output)
-                    else:
-                        state = states.get(rid)
-                        if state and state.should_send(
-                            req_output.completion_tokens,
-                            req_output.finished,
-                        ):
-                            collector.put(req_output)
-                            state.mark_sent(req_output.completion_tokens)
-
-                if req_output.finished:
-                    self._mark_request_finished(rid)
-                    # Cleanup normally happens in the consumer
-                    # (stream_outputs()/generate()); collectors left
-                    # behind by a disconnected client are swept by
-                    # _reap_orphaned_collectors() via _finished_at.
-
-        return distributed, eviction_request
+                break
+            if (
+                not last.has_work  # throttled/idle: stop and let the loop wait
+                or not self.scheduler.has_requests()
+                or last.prefill_eviction_request is not None
+                or time.monotonic() >= deadline
+            ):
+                break
+            try:
+                outputs.append(self.scheduler.step())
+            except Exception as e:
+                raise _StepBurstError(outputs) from e
+        return outputs
 
     async def _engine_loop(self) -> None:
         """Main engine loop - runs scheduler steps on the MLX executor.
@@ -702,19 +647,62 @@ class EngineCore:
                     self._reap_orphaned_collectors(now)
 
                 if self.scheduler.has_requests():
-                    step_outputs = await loop.run_in_executor(
-                        self._mlx_executor, self._step_burst
-                    )
+                    burst_error = None
+                    try:
+                        step_outputs = await loop.run_in_executor(
+                            self._mlx_executor, self._step_burst
+                        )
+                    except _StepBurstError as e:
+                        step_outputs, burst_error = e.outputs, e.__cause__
                     self._steps_executed += len(step_outputs)
 
                     # Distribute every step's outputs to collectors (one or
                     # more decode tokens per burst). collector.put() runs on the
                     # loop thread, keeping the asyncio.Event signalling
                     # thread-safe and per-token streaming intact.
-                    distributed, eviction_request = self._distribute_step_outputs(
-                        step_outputs,
-                        use_simple_streaming=use_simple_streaming,
-                    )
+                    collectors = self._output_collectors
+                    states = self._stream_states
+                    eviction_request = None
+                    distributed = False
+
+                    for output in step_outputs:
+                        if (
+                            eviction_request is None
+                            and output.prefill_eviction_request is not None
+                        ):
+                            eviction_request = output.prefill_eviction_request
+
+                        outputs = output.outputs
+                        if not outputs:
+                            continue
+                        distributed = True
+
+                        for req_output in outputs:
+                            rid = req_output.request_id
+                            collector = collectors.get(rid)
+
+                            if collector is not None:
+                                # Optimized: skip stream_interval check when interval=1
+                                if use_simple_streaming:
+                                    collector.put(req_output)
+                                else:
+                                    state = states.get(rid)
+                                    if state and state.should_send(
+                                        req_output.completion_tokens,
+                                        req_output.finished,
+                                    ):
+                                        collector.put(req_output)
+                                        state.mark_sent(req_output.completion_tokens)
+
+                            if req_output.finished:
+                                self._mark_request_finished(rid)
+                                # Cleanup normally happens in the consumer
+                                # (stream_outputs()/generate()); collectors left
+                                # behind by a disconnected client are swept by
+                                # _reap_orphaned_collectors() via _finished_at.
+
+                    if burst_error is not None:
+                        raise burst_error
 
                     if distributed:
                         # Always yield to prevent event loop starvation.
@@ -788,46 +776,20 @@ class EngineCore:
             except asyncio.CancelledError:
                 break
             except Exception as e:
+                burst_error = None
+                exit_if_gpu_submissions_ignored(e)
                 import traceback
 
-                if isinstance(e, _StepBurstError):
-                    if e.outputs:
-                        self._steps_executed += len(e.outputs)
-                        self._distribute_step_outputs(
-                            e.outputs,
-                            use_simple_streaming=use_simple_streaming,
-                        )
-                    cause = e.cause
-                    tb_str = "".join(
-                        traceback.format_exception(
-                            type(cause), cause, cause.__traceback__
-                        )
-                    )
-                else:
-                    cause = e
-                    tb_str = traceback.format_exc()
-
-                exit_if_gpu_submissions_ignored(cause)
-                logger.error(f"Engine loop error: {cause}\n{tb_str}")
+                logger.error(f"Engine loop error: {e}\n{traceback.format_exc()}")
                 # Fail all requests and remove from scheduler to prevent
                 # infinite loop (has_requests() must go False; a pending
                 # idle reclaim may hold it True for one extra step, which
                 # drains and clears it).
-                pending_before_fail = set(self._output_collectors) - set(
-                    self._finished_at
-                )
+                pending_ids = self._output_collectors.keys() - self._finished_at.keys()
                 failed_ids = await loop.run_in_executor(
                     self._mlx_executor, self.scheduler.fail_all_requests
                 )
-                failed_set = set(failed_ids)
-                orphan_ids = [
-                    rid
-                    for rid in pending_before_fail
-                    if rid not in failed_set
-                    and rid not in self._finished_at
-                    and rid in self._output_collectors
-                ]
-                for rid in list(failed_ids) + orphan_ids:
+                for rid in pending_ids.union(failed_ids):
                     collector = self._output_collectors.get(rid)
                     if collector is not None:
                         collector.put(
@@ -835,7 +797,7 @@ class EngineCore:
                                 request_id=rid,
                                 finished=True,
                                 finish_reason="error",
-                                error=str(cause),
+                                error=str(e),
                             )
                         )
                     self._mark_request_finished(rid)

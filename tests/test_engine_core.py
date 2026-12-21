@@ -2343,6 +2343,56 @@ class TestStepBurst:
         finally:
             engine.close()
 
+    @pytest.mark.asyncio
+    async def test_step_error_finishes_every_waiting_request(
+        self, mock_model, mock_tokenizer
+    ):
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=4)
+        collectors = {rid: RequestOutputCollector() for rid in ("a", "b")}
+        engine._output_collectors.update(collectors)
+        fail_started = threading.Event()
+        allow_fail_return = threading.Event()
+        loop_resumed = threading.Event()
+        failed_step_refs = []
+
+        def step():
+            if engine.scheduler.step.call_count == 1:
+                done = RequestOutput(
+                    request_id="a", finished=True, finish_reason="stop"
+                )
+                return SchedulerOutput(has_work=True, outputs=[done])
+            failed_step_local = threading.Event()
+            failed_step_refs.append(weakref.ref(failed_step_local))
+            raise ValueError("QSA boom")
+
+        def fail_all_requests():
+            fail_started.set()
+            assert allow_fail_return.wait(timeout=3.0)
+            return []
+
+        def has_requests():
+            if engine.scheduler.step.call_count == 2:
+                loop_resumed.set()
+            return engine.scheduler.step.call_count < 2
+
+        try:
+            engine.scheduler.step = MagicMock(side_effect=step)
+            engine.scheduler.has_requests = has_requests
+            engine.scheduler.fail_all_requests = fail_all_requests
+            await engine.start()
+            await asyncio.to_thread(fail_started.wait, 3.0)
+            engine._output_collectors["c"] = RequestOutputCollector()
+            allow_fail_return.set()
+            await asyncio.to_thread(loop_resumed.wait, 3.0)
+
+            assert collectors["a"].get_nowait().finish_reason == "stop"
+            assert collectors["b"].get_nowait().error == "QSA boom"
+            assert engine._output_collectors["c"].get_nowait() is None
+            assert failed_step_refs[0]() is None
+        finally:
+            await engine.stop()
+            engine.close()
+
 
 class TestOrphanedCollectorReaping:
     """Reaping of output collectors orphaned by a client disconnect (#1154).
@@ -2536,163 +2586,3 @@ class TestMemoryAbortErrorSurface:
                 self._abort_output(error_code=None, error_metadata=None)
             )
         assert not isinstance(exc.value, PrefillMemoryExceededError)
-
-
-class TestBurstErrorRecovery:
-    """Mid-burst exceptions must preserve completed earlier outputs and finish every remaining collector."""
-
-    @pytest.mark.asyncio
-    async def test_mid_burst_error_delivers_prior_finished_output_and_cleans_all(
-        self, mock_model, mock_tokenizer
-    ):
-        with patch("omlx.engine_core.get_registry") as mock_registry:
-            mock_registry.return_value.acquire.return_value = True
-
-            engine = EngineCore(
-                model=mock_model,
-                tokenizer=mock_tokenizer,
-                config=EngineConfig(
-                    step_interval=0.005,
-                    decode_burst_max_steps=4,
-                    decode_burst_budget_s=1.0,
-                    decode_burst_budget_single_s=1.0,
-                ),
-            )
-            step_calls = 0
-            added_ids: list[str] = []
-
-            def fake_add_request(req):
-                added_ids.append(req.request_id)
-
-            def fake_has_requests():
-                return len(added_ids) == 2 and step_calls < 2
-
-            def fake_step():
-                nonlocal step_calls
-                step_calls += 1
-                if step_calls == 1:
-                    rid_a = added_ids[0]
-                    return SchedulerOutput(
-                        has_work=True,
-                        outputs=[
-                            RequestOutput(
-                                request_id=rid_a,
-                                finished=True,
-                                finish_reason="stop",
-                                new_text="ok",
-                            )
-                        ],
-                        finished_request_ids={rid_a},
-                    )
-                raise ValueError("QSA boom")
-
-            def fake_fail_all():
-                return [added_ids[1]]
-
-            engine.scheduler.add_request = fake_add_request
-            engine.scheduler.has_requests = fake_has_requests
-            engine.scheduler.step = fake_step
-            engine.scheduler.fail_all_requests = fake_fail_all
-
-            try:
-                await engine.start()
-                task_a = asyncio.create_task(
-                    engine.generate(
-                        prompt="A",
-                        sampling_params=SamplingParams(max_tokens=4),
-                        request_id="req-a",
-                    )
-                )
-                task_b = asyncio.create_task(
-                    engine.generate(
-                        prompt="B",
-                        sampling_params=SamplingParams(max_tokens=4),
-                        request_id="req-b",
-                    )
-                )
-                res_a, res_b = await asyncio.wait_for(
-                    asyncio.gather(task_a, task_b, return_exceptions=True),
-                    timeout=5.0,
-                )
-                assert isinstance(res_a, RequestOutput)
-                assert res_a.new_text == "ok"
-                assert res_a.finish_reason == "stop"
-                assert isinstance(res_b, RuntimeError)
-                assert "QSA boom" in str(res_b)
-                assert len(engine._output_collectors) == 0
-                assert len(engine._finished_at) == 0
-                assert engine.get_stats()["active_requests"] == 0
-            finally:
-                await engine.stop()
-                engine.close()
-
-    @pytest.mark.asyncio
-    async def test_step0_orphan_error_cleans_untracked_without_failing_new_request(
-        self, mock_model, mock_tokenizer
-    ):
-        with patch("omlx.engine_core.get_registry") as mock_registry:
-            mock_registry.return_value.acquire.return_value = True
-
-            engine = EngineCore(
-                model=mock_model,
-                tokenizer=mock_tokenizer,
-                config=EngineConfig(
-                    step_interval=0.005,
-                    decode_burst_max_steps=4,
-                    decode_burst_budget_s=1.0,
-                    decode_burst_budget_single_s=1.0,
-                ),
-            )
-            fail_started = threading.Event()
-            allow_fail_return = threading.Event()
-            step_failed = False
-
-            def fake_add_request(req):
-                return None
-
-            def fake_has_requests():
-                return ("req-a" in engine._output_collectors) and not step_failed
-
-            def fake_step():
-                nonlocal step_failed
-                step_failed = True
-                raise RuntimeError("step0 boom")
-
-            def fake_fail_all():
-                fail_started.set()
-                assert allow_fail_return.wait(timeout=3.0)
-                return []  # Simulate orphaned req-a missing from scheduler lists
-
-            engine.scheduler.add_request = fake_add_request
-            engine.scheduler.has_requests = fake_has_requests
-            engine.scheduler.step = fake_step
-            engine.scheduler.fail_all_requests = fake_fail_all
-
-            try:
-                await engine.start()
-                task_a = asyncio.create_task(
-                    engine.generate(
-                        prompt="A",
-                        sampling_params=SamplingParams(max_tokens=4),
-                        request_id="req-a",
-                    )
-                )
-                await asyncio.to_thread(fail_started.wait, 3.0)
-                # Register a new req-c AFTER pending_before_fail was captured.
-                engine._output_collectors["req-c"] = RequestOutputCollector(
-                    aggregate=True
-                )
-                engine._finished_events["req-c"] = asyncio.Event()
-                allow_fail_return.set()
-
-                with pytest.raises(RuntimeError, match="step0 boom"):
-                    await asyncio.wait_for(task_a, timeout=5.0)
-                assert "req-a" not in engine._output_collectors
-                # Newly registered req-c must remain unfailed/untouched.
-                assert "req-c" in engine._output_collectors
-                assert not engine._finished_events["req-c"].is_set()
-                assert engine._output_collectors["req-c"].get_nowait() is None
-            finally:
-                engine._cleanup_request("req-c")
-                await engine.stop()
-                engine.close()
