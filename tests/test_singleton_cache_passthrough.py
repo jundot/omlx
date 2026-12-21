@@ -175,3 +175,22 @@ def test_prompt_batch_full_split_moves_cache_without_copy():
     assert moved.uids == [42]
     assert moved.prompt_cache[0] is arrays
     assert moved.prompt_cache[1] is kv
+
+
+def test_join_two_singletons_allocates_only_the_destination_bank(monkeypatch):
+    gen = importlib.import_module("mlx_lm.generate")
+    a, b = [_kv_cache(32768)], [_kv_cache(32767)]
+    monkeypatch.setattr(omlx.scheduler, "_EARLY_GROWTH_MIN_BYTES", a[0].nbytes)
+    mx.synchronize()
+    before = mx.get_active_memory()
+    mx.reset_peak_memory()
+
+    batch = gen._extend_cache(a, b)[0]
+    mx.synchronize()
+    peak = mx.get_peak_memory() - before
+    pooled = mx.get_cache_memory()
+
+    assert a == b == [None]
+    assert batch.left_padding.tolist() == [0, 1]
+    assert peak < batch.nbytes + batch.keys[0].nbytes
+    assert pooled < batch.keys[0].nbytes

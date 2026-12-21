@@ -1219,7 +1219,9 @@ def _row_local_pool_limit(layer: Any) -> int | None:
     return min(limit, index.nbytes) if index is not None else None
 
 
-def _eval_cache_layer(layer: Any) -> None:
+def _eval_cache_layer(
+    layer: Any, large_pool_limit: int = _RESTORE_POOL_FLUSH_BYTES
+) -> None:
     try:
         state = _live_cache_arrays(layer)
     except (AttributeError, NotImplementedError):
@@ -1232,7 +1234,7 @@ def _eval_cache_layer(layer: Any) -> None:
     if size >= _EARLY_GROWTH_MIN_BYTES:
         # Metal can return donor buffers to the pool after eval returns.
         mx.synchronize()
-        limit = min(limit, size)
+        limit = min(limit, size, large_pool_limit)
     BlockAwarePrefixCache._flush_restore_pool_if_over(limit)
 
 
@@ -1247,14 +1249,20 @@ def _patched_extend_cache(cache_a, cache_b):
     # Indexed: zip/enumerate would keep the last donor tuple alive.
     for i in range(min(len(cache_a), len(cache_b))):
         ca, cb = cache_a[i], cache_b[i]
-        layer = _extend_cache_layer(ca, cb)
+        if type(ca) is _MLXKVCache and type(cb) is _MLXKVCache:
+            layer = ca.merge([ca, cb])
+            # The two donors together can be smaller than the padded destination.
+            large_pool_limit = _EARLY_GROWTH_MIN_BYTES
+        else:
+            layer = _extend_cache_layer(ca, cb)
+            large_pool_limit = _RESTORE_POOL_FLUSH_BYTES
         if isinstance(cache_b, list):
             cache_b[i] = None
         # A singleton converted to a new batch layer is a donor too.
         if isinstance(cache_a, list) and layer is not ca:
             cache_a[i] = None
         del ca, cb
-        _eval_cache_layer(layer)
+        _eval_cache_layer(layer, large_pool_limit)
         extended.append(layer)
     return extended
 
