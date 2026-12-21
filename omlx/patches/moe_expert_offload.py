@@ -1108,8 +1108,9 @@ class OffloadSwitchGLU(nn.Module):
         finally:
             _drain(ahead)
         out = mx.concatenate(outs, axis=0)
-        inverse = mx.array(np.argsort(order, kind="stable"), dtype=mx.int32)
-        return mx.take(out, inverse, axis=0).reshape(-1, k, d_model)
+        inverse = np.empty(order.size, dtype=np.int32)
+        inverse[order] = np.arange(order.size, dtype=np.int32)
+        return mx.take(out, mx.array(inverse), axis=0).reshape(-1, k, d_model)
 
     def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
         # A single _forward must have every expert it routes to resident AT

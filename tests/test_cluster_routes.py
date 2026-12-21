@@ -992,6 +992,38 @@ def test_a_thunderbolt_cable_the_cluster_cannot_use_is_named_before_activation(
     assert "self-assigned 169.254" in warning and "Wi-Fi" in warning
 
 
+def test_a_bridge_that_hides_the_rdma_ports_is_named_with_its_fix(monkeypatch):
+    def mac(name, port, octet):
+        return _interfaces(
+            name,
+            [(port, f"10.99.1.{octet}", 30), ("bridge0", f"10.99.0.{octet}", 30)],
+            rdma={port},
+            thunderbolt={port, "bridge0"},
+        )
+
+    monkeypatch.setattr(
+        routes,
+        "probe_host_interfaces",
+        lambda host: {
+            "127.0.0.1": mac("127.0.0.1", "en4", 1),
+            "studio.local": mac("studio.local", "en2", 2),
+        }[host],
+    )
+
+    fabric = routes._resolve_fabric(
+        ["127.0.0.1", "studio.local"],
+        verifier=lambda link: (link.source.interface == "bridge0", link.reason),
+    )
+
+    assert fabric["backend"] == "ring"
+    assert (
+        "The cluster uses the TCP ring instead of JACCL, because the RDMA "
+        "ports do not answer while the hosts reach each other over bridge0. "
+        "Turn the Thunderbolt Bridge off and give the Thunderbolt port itself "
+        "the address."
+    ) in fabric["warnings"]
+
+
 def test_autoconfigure_gives_the_third_mac_of_a_mesh_its_own_route_to_rank_zero(
     monkeypatch,
 ):
