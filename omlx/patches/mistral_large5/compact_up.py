@@ -7,8 +7,6 @@ import mlx.core as mx
 
 from .. import m5_gather_qmm_nax as nax
 
-# Use the mapped kernel with a single expert view based at this tile's expert.
-# N stays the aligned activation stride, not the expert's packed row count.
 _INIT = """
     const int first = offsets[desc.y];
     const int remaining = offsets[desc.y + 1u] - first - y_col;
@@ -28,8 +26,6 @@ _RESTORE = """
 
 
 def _header():
-    # Both schedules share TileLoader. Clamp only the source row (words and
-    # scales); duplicate tail lanes have distinct destinations and no rank.
     header = nax._MM_HEADER
     fp4 = "struct Fp4Q {"
     offset = "const size_t w_off = PAIR ? size_t(pair_row(row, half_n)) : size_t(row);"

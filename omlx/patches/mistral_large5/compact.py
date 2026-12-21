@@ -16,14 +16,19 @@ from .compact_decode import decode
 from .compact_down import project_down
 from .compact_pack import pack_experts
 from .compact_up import project_up
-from .moe import SwitchClampedReLU2MLP, _combine_experts, clamped_relu2
+from .moe import (
+    SwitchClampedReLU2MLP,
+    _can_sum_routes,
+    _combine_experts,
+    _sort_experts,
+    clamped_relu2,
+)
 
 _PREFILL_ROWS_PER_EXPERT = (16, 40, 64, 100)
 
 
 def _use_qmv(rows: int, experts: int) -> bool:
-    # Exactly the complement of m5._nax_rows_ok for the original 3-D bank.
-    # The stock per-row and tiled reductions are not interchangeable.
+    # mlx: GatherQMM runs per-row qmv below 16 rows or 4 rows per expert.
     return rows < 16 or rows // experts < 4
 
 
@@ -53,12 +58,9 @@ def prepare_compaction() -> frozenset[nax.Plan]:
     if len(checked) != len(_PREFILL_ROWS_PER_EXPERT):
         return frozenset()
 
-    # Use the same eight live unit weights as the prefill canary, but build
-    # them through the real packer. Nine offsets select device addressing.
     experts = 8
     w1 = mx.full((experts, 7168, 192), 0x22222222, dtype=mx.uint32)
     s1 = mx.full((experts, 7168, 48), 127, dtype=mx.uint8)
-    # Mark a live scale outside the unit input so blank filling cannot pass.
     s1[-1, 7, -1] = 126
     w2 = mx.concatenate(
         [
@@ -73,13 +75,10 @@ def prepare_compaction() -> frozenset[nax.Plan]:
         raise RuntimeError("Compact MXFP4 packing canary failed")
     x = mx.array([[[1] + [0] * 1535]], dtype=mx.bfloat16)
     indices = mx.array([[[*range(experts), 0, 7]]], dtype=mx.uint32)
-    # At the BF16 clamp rounding point the unit input still rounds to one.
     y = decode(x, indices, packed[:6], packed[-1])
     if y.shape != (1, 1, 10, 1536) or not mx.all(y == 8).item():
         raise RuntimeError("Compact MXFP4 decode canary failed")
 
-    # Unsupported routes need both restoration kernels after the original
-    # weights are gone. Check the live rows and the canonical dead values.
     up, scales, down = _restore_weights(*packed[:3], packed[4], packed[6])
     good = (
         mx.array_equal(up[:, :8], w1[:, :8])
@@ -99,9 +98,6 @@ def prepare_prefill() -> frozenset[nax.Plan]:
     Keep offsets in device memory as in the full bank. No model forward,
     prompt, random draw, or persistent GPU buffer is needed.
     """
-    # Eight live columns, at indices 0..7. E2M1 code 2 at E8M0 scale 127
-    # is 1. The unit input selects one weight in each live W1 row; W2
-    # must sum exactly eight ones at every output, including tail tiles.
     experts = 8
     offsets = mx.arange(experts + 1, dtype=mx.int32) * 8
     ranks = mx.array([[*range(8), *([-1] * (7168 - 8))]] * experts, dtype=mx.int32)
@@ -191,7 +187,6 @@ def _expand_kernels():
 
 
 def _restore_weights(w1, s1, w2, offsets, ranks):
-    """Rebuild one dense layer from its packed banks and original column ranks."""
     up, down = _expand_kernels()
     experts = ranks.shape[0]
 
@@ -215,6 +210,8 @@ def _restore_weights(w1, s1, w2, offsets, ranks):
 
 class CompactSwitch(nn.Module):
     """Match stock per-row and sorted arithmetic using compact routed weights."""
+
+    offloaded = False
 
     def __init__(
         self,
@@ -262,7 +259,7 @@ class CompactSwitch(nn.Module):
         )
         h = clamped_relu2(h, self.switch.clamp_scale)
         y = project_down(h, idx, w2.weight, w2.scales, self.offsets, self.segments)
-        if weighted_sum and indices.shape[-1] in quant_fast.moe_weighted_sum_top_ks():
+        if weighted_sum and _can_sum_routes(y, indices):
             return quant_fast.moe_weighted_sum(y, inv, scores)
         y = _scatter_unsort(y, inv, indices.shape).squeeze(-2)
         return _combine_experts(y, scores) if weighted_sum else y
@@ -290,13 +287,7 @@ class CompactSwitch(nn.Module):
             y = decode(x, indices.astype(mx.uint32), bank, self.cap)
             if not weighted_sum:
                 return y
-            # Mirror the stock sorted path's FP32 accumulation. The output is
-            # already in router order, so its inverse permutation is identity.
-            sorted_path = indices.size >= 64 or indices.shape[-2] > 2
-            if (
-                sorted_path
-                and indices.shape[-1] in quant_fast.moe_weighted_sum_top_ks()
-            ):
+            if _sort_experts(indices) and _can_sum_routes(y, indices):
                 inv_order = mx.arange(indices.size, dtype=mx.uint32)
                 return quant_fast.moe_weighted_sum(
                     y.reshape(-1, 1, 1536), inv_order, scores
@@ -307,6 +298,6 @@ class CompactSwitch(nn.Module):
             return self._prefill(x, indices, scores, weighted_sum)
 
         y = self._expanded()(x, indices, scores, weighted_sum)
-        # Retaining the lazy graph across layers retains every expanded bank.
+        # mlx: an unevaluated graph keeps every layer's expanded bank alive.
         mx.eval(y)
         return y

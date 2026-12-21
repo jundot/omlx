@@ -144,7 +144,6 @@ def load(
         mlp = model.language_model.model.layers[index].mlp
         mlp.switch_mlp = CompactSwitch(mlp.switch_mlp, *tensors[4:], checked_plans)
     if packed:
-        # Keep the full one-layer charge for unsupported fallback inputs.
         language = model.language_model
         workspace = 512 * 7168 * (2 * 192 * 4 + 48)
         language._omlx_prefill_scratch_bytes = (

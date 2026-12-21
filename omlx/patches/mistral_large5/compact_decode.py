@@ -172,7 +172,6 @@ def decode(
         raise ValueError("Unsupported compact decode inputs")
     w1, s1, w2, s2, offsets, segments = tensors
     up, down = _kernels()
-    # Each SIMD group computes four rows. Widths are multiples of eight.
     (act,) = up(
         inputs=[x, w1, s1, offsets, indices],
         grid=(cap * 8, indices.size, 1),

@@ -131,7 +131,6 @@ def _meets_threshold(experts: int, rows: int, min_saving: float) -> bool:
     full = experts * 7168
     original = full * (2 * 192 * 4 + 2 * 48)
     metadata = 4 * (full + experts * 448 + experts + 1)
-    # W2 scale groups keep their original column numbering, even when empty.
     saved = (full - rows) * (2 * 192 * 4 + 48) - metadata
     return saved > 0 and saved / original >= min_saving
 
@@ -156,7 +155,6 @@ def pack_experts(
     if not all(isinstance(a, mx.array) and a.ndim == 3 for a in arrays):
         return None
     experts = w1.shape[0]
-    # At 512 experts the largest element index is below 2**30, even before packing.
     if (
         not 1 <= experts <= 512
         or w1.shape != (experts, 7168, 192)
@@ -173,7 +171,7 @@ def pack_experts(
     ):
         return None
 
-    # MLX otherwise materializes row-contiguous copies for custom kernels.
+    # mlx: metal_kernel copies non-contiguous inputs to row-contiguous arrays.
     mx.eval(*arrays)
     if not all(memoryview(a).c_contiguous for a in arrays):
         return None

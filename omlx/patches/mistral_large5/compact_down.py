@@ -117,8 +117,6 @@ _INIT = r"""const uint start = uint(offsets[desc.y]);
 
 
 def _header() -> str:
-    # Both schedules normally form a dense W pointer. Only the scale offset
-    # remains dense; the loader computes its own packed W pointer from the bank.
     header = nax._MM_HEADER
     for anchor, replacement, count in (
         ("w + w_row * K_w, K, q,", "w, K, q,", 2),
