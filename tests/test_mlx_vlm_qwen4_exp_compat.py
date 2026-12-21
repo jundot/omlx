@@ -1713,6 +1713,59 @@ def _cache_arrays(cache):
     return arrays
 
 
+def _record_completed_layer_outputs(monkeypatch):
+    real = qwen4_language.Qwen4ExpDecoderLayer.__call__
+    outputs = []
+
+    def record(self, *args, **kwargs):
+        out = real(self, *args, **kwargs)
+        outputs.append(
+            qwen4_language._hc_write(*out) if isinstance(out, tuple) else out
+        )
+        return out
+
+    monkeypatch.setattr(qwen4_language.Qwen4ExpDecoderLayer, "__call__", record)
+    return outputs
+
+
+def _stream_mean(hidden, hc_count):
+    return hidden.reshape(*hidden.shape[:-1], hc_count, -1).mean(axis=-2)
+
+
+def test_qwen38_flash_next_dflash_captures_stream_mean_of_layer_outputs(monkeypatch):
+    config = _tiny_config()
+    assert config.text_config.model_type == "qwen4_exp_text"
+    hc = config.text_config.hc_count
+    model = qwen4_language.LanguageModel(config.text_config, config)
+    seen = []
+    model._omlx_drafter = SimpleNamespace(
+        target_layer_ids=[0, 1],
+        scope_uids=(7,),
+        observe=lambda uids, hidden: seen.append((uids, hidden)),
+    )
+    outputs = _record_completed_layer_outputs(monkeypatch)
+    cache = model.make_cache()
+    prefill = model(mx.array([[2, 3, 4]]), cache=cache, capture_layer_ids=[0, 1])
+    layer_outputs = outputs[-2:]
+    assert len(prefill.hidden_states) == 2
+    for got, layer_output in zip(prefill.hidden_states, layer_outputs):
+        assert got.shape[-1] == config.text_config.hidden_size
+        assert mx.array_equal(got, _stream_mean(layer_output, hc)).item()
+
+    verified = model(
+        mx.array([[5, 6]]), cache=cache, capture_layer_ids=[0, 1], return_hidden=True
+    )
+    for got, layer_output in zip(verified.hidden_states, outputs[-2:]):
+        assert mx.array_equal(got, _stream_mean(layer_output, hc)).item()
+    model.rollback_speculative_cache(cache, verified.gdn_states, accepted=0, block_size=2)
+
+    model(mx.array([[5]]), cache=cache)
+    uids, hidden = seen[-1]
+    assert uids == (7,) and len(hidden) == 2
+    for got, layer_output in zip(hidden, outputs[-2:]):
+        assert mx.array_equal(got, _stream_mean(layer_output, hc)).item()
+
+
 def test_qwen4_dflash_captures_next_attention_input_and_rolls_back(monkeypatch):
     config = _tiny_config()
     config.text_config.model_type = "qwen4_moe_text"
