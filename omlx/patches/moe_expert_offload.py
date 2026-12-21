@@ -983,15 +983,8 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
             x, slots, w, scales, self.cache.qparams["w1"]
         ):
             h = mxfp4_relu2(x, w, scales, slots, self.clamp_scale)
-            down, down_scales, biases = self.cache.resident["w2"]
-            if (
-                self.cache.qparams["w2"] == (32, 4, "mxfp4")
-                and biases is None
-                and down.shape == (w.shape[0], 768, 512)
-                and down.dtype == mx.uint32
-                and down_scales.shape == (w.shape[0], 768, 128)
-                and down_scales.dtype == mx.uint8
-            ):
+            if self.cache.qparams["w2"] == (32, 4, "mxfp4"):
+                down, down_scales, _ = self.cache.resident["w2"]
                 return mxfp4_down(h, down, down_scales, slots)
         else:
             h = clamped_relu2(self.cache.qmm("w1", x, slots, do_sort), self.clamp_scale)

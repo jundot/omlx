@@ -620,7 +620,7 @@ _MXFP4_PROJECT = """
                     d[j + i + 4] = float(vals.y);
                 }
             }
-            // Match gather_qmm's four-product groups before applying the scale.
+            // mlx: qdot adds four-product sums in order, then applies the scale.
             float dot = (a[0]*d[0] + a[1]*d[1] + a[2]*d[2] + a[3]*d[3])
                       + (a[4]*d[4] + a[5]*d[5] + a[6]*d[6] + a[7]*d[7]);
             if constexpr (!UP) {
