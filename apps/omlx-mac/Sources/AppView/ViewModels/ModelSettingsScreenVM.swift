@@ -1258,6 +1258,9 @@ final class ModelSettingsScreenVM {
             return
         }
         if recommendation.backend == "qwen4" {
+            qwen35AnePrefillTailPaddingMinTokens = String(
+                recommendation.tailPaddingMinTokens ?? 0
+            )
             qwen35AnePrefillFraction = "0"
             qwen35AnePrefillSharedFraction = Self.formatPct(recommendation.sharedFraction ?? 0)
             qwen35AnePrefillGdn = recommendation.gdnEnabled

@@ -2796,9 +2796,20 @@ class VLMBatchedEngine(BaseEngine):
                 )
 
                 def _enable_qwen4_ane_prefill():
+                    raw_tail_pad = int(
+                        getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_tail_padding_min_tokens",
+                            0,
+                        )
+                        or 0
+                    )
                     return enable_qwen4_ane_prefill(
                         self._vlm_model,
                         sequence_length=requested_ane_sequence_length,
+                        tail_padding_min_tokens=(
+                            raw_tail_pad if raw_tail_pad > 0 else None
+                        ),
                         shared_fraction=ane_shared_fraction,
                         max_layers=getattr(
                             self._model_settings,

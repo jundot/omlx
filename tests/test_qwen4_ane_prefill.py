@@ -593,9 +593,9 @@ def test_qwen4_guards_row_exact_and_multimodal(monkeypatch):
     _ = model(prompt, inputs_embeds=embeds, cache=model.make_cache())
     assert counters["launch"] == 0
 
-    # 3. Non-matching length well outside profitable window (e.g. T + 8) must bypass ANE
-    odd_prompt = mx.random.randint(0, 256, (1, seq_len + 8), dtype=mx.int32)
-    _ = model(odd_prompt, cache=model.make_cache())
+    # 3. Short prompt below tail_padding_min_tokens must bypass ANE
+    short_prompt = mx.random.randint(0, 256, (1, seq_len // 2), dtype=mx.int32)
+    _ = model(short_prompt, cache=model.make_cache())
     assert counters["launch"] == 0
 
 
@@ -789,3 +789,68 @@ def test_qwen4_tuner_settings_and_full_flow(monkeypatch):
     assert run.recommendation["dual_ane"] is True
     assert run.recommendation["processing_tps"] == 2554.2
     assert run.recommendation["speedup_percent"] > 25.0
+    assert run.recommendation["tail_padding_min_tokens"] == 3236
+
+
+def test_qwen4_ane_tiles_wide_chunks_and_gpu_tails(monkeypatch):
+    """Chunks > 2*T (e.g. Qwen4 8k wide step with T=2048) tile across pairs cleanly."""
+    from omlx.memory_monitor import _ane_prefill_transient_bytes
+
+    _install_fake_ane(monkeypatch)
+    mx.random.seed(7)
+    model = _tiny_qwen4_model(bits=8, group_size=64)
+    seq_len = 1024
+
+    enable_qwen4_ane_prefill(
+        model,
+        sequence_length=seq_len,
+        shared_fraction=0.0,
+        dual_ane=True,
+        causal_pipeline=True,
+    )
+    assert _ane_prefill_transient_bytes(model) == qwen4_ane_prefill_transient_bytes(
+        model
+    )
+    assert _ane_prefill_transient_bytes(model) > 0
+
+    # 1. Wide 4*T - 1 chunk -> 2 causal pairs (2*T + (T + T-1 padded))
+    wide_len = 4 * seq_len - 1
+    tokens = mx.random.randint(0, 256, (1, wide_len))
+    mx.eval(tokens)
+
+    cache = model.make_cache()
+    out = model(tokens, cache=cache)
+    logits = out.logits if hasattr(out, "logits") else out
+    mx.eval(logits, *[c.state for c in cache])
+    assert logits.shape == (1, wide_len, 256)
+    assert qwen4_ane_prefill_status(model)["causal_pairs"] == 2
+
+    # 2. T + short tail (below T + T//4) -> 1 single-chunk ANE + short GPU tail
+    short_len = seq_len + 16
+    tok_short = mx.random.randint(0, 256, (1, short_len))
+    mx.eval(tok_short)
+
+    disable_qwen4_ane_prefill(model)
+    ref_cache = model.make_cache()
+    ref_out = model(tok_short, cache=ref_cache)
+    ref_logits = ref_out.logits if hasattr(ref_out, "logits") else ref_out
+    mx.eval(ref_logits, *[c.state for c in ref_cache])
+
+    enable_qwen4_ane_prefill(
+        model,
+        sequence_length=seq_len,
+        shared_fraction=0.0,
+        dual_ane=True,
+        causal_pipeline=True,
+    )
+    ane_cache = model.make_cache()
+    ane_out = model(tok_short, cache=ane_cache)
+    ane_logits = ane_out.logits if hasattr(ane_out, "logits") else ane_out
+    mx.eval(ane_logits, *[c.state for c in ane_cache])
+
+    st = qwen4_ane_prefill_status(model)
+    assert st["causal_pairs"] == 0
+    assert st["single_chunks"] == 1
+    diff = mx.max(mx.abs(ref_logits.astype(mx.float32) - ane_logits.astype(mx.float32))).item()
+    assert diff < 0.08
+    disable_qwen4_ane_prefill(model)

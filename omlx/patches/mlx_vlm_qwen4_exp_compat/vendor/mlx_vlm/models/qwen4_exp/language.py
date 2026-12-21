@@ -6423,43 +6423,23 @@ class Qwen4ExpModel(nn.Module):
             and not any(isinstance(m, mx.array) for m in fa_masks.values())
             and not _row_exact_verify_armed()
             and (
-                (
-                    ane_cfg.causal_pipeline
-                    and (ane_cfg.sequence_length + ane_cfg.sequence_length // 4)
-                    <= hidden_states.shape[1]
-                    <= 2 * ane_cfg.sequence_length
+                hidden_states.shape[1] >= ane_cfg.sequence_length
+                or (
+                    ane_cfg.tail_padding_min_tokens > 0
+                    and hidden_states.shape[1] >= ane_cfg.tail_padding_min_tokens
                 )
-                or int(ane_cfg.sequence_length * 0.95)
-                <= hidden_states.shape[1]
-                <= ane_cfg.sequence_length
             )
         ):
-            from omlx.patches.qwen4_ane_prefill import (
-                run_qwen4_causal_pair,
-                run_qwen4_single_chunk,
-            )
+            from omlx.patches.qwen4_ane_prefill import run_qwen4_ane_tiled
 
-            if (
-                ane_cfg.causal_pipeline
-                and hidden_states.shape[1] > ane_cfg.sequence_length
-            ):
-                mixed, hidden_states = run_qwen4_causal_pair(
-                    self,
-                    hidden_states,
-                    inputs,
-                    cache,
-                    ane_cfg,
-                    position_ids=position_ids,
-                )
-            else:
-                mixed, hidden_states = run_qwen4_single_chunk(
-                    self,
-                    hidden_states,
-                    inputs,
-                    cache,
-                    ane_cfg,
-                    position_ids=position_ids,
-                )
+            mixed, hidden_states = run_qwen4_ane_tiled(
+                self,
+                hidden_states,
+                inputs,
+                cache,
+                ane_cfg,
+                position_ids=position_ids,
+            )
         else:
             if inputs is not None:
                 for index in self._ple_layer_ids:

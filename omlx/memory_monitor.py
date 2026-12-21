@@ -2264,6 +2264,12 @@ def _ane_prefill_transient_bytes(model: Any) -> int:
             )
 
             return int(mistral5_ane_prefill_transient_bytes(model))
+        if getattr(model, "_omlx_ane_backend", None) == "qwen4":
+            from omlx.patches.qwen4_ane_prefill import (
+                qwen4_ane_prefill_transient_bytes,
+            )
+
+            return int(qwen4_ane_prefill_transient_bytes(model))
         from omlx.patches.qwen35_ane_prefill import ane_prefill_transient_bytes
 
         return int(ane_prefill_transient_bytes(model))

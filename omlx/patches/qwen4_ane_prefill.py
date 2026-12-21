@@ -54,7 +54,26 @@ logger = logging.getLogger(__name__)
 
 _MIN_SEQUENCE_LENGTH = 1024
 _SEQUENCE_ALIGNMENT = 64
+_DEFAULT_NEAR_FULL_TAIL_SLACK = 64
 _MAX_PROCS_PER_BANK = 256
+
+
+def _resolve_tail_padding_min_tokens(
+    sequence_length: int, tail_padding_min_tokens: int | None
+) -> int:
+    """Resolve tokenwise tail-padding threshold for ``sequence_length``."""
+    if tail_padding_min_tokens is None:
+        return max(
+            int(sequence_length * 0.95),
+            sequence_length - _DEFAULT_NEAR_FULL_TAIL_SLACK,
+        )
+    threshold = int(tail_padding_min_tokens)
+    if not 0 <= threshold < sequence_length:
+        raise ValueError(
+            "Qwen4 ANE tail_padding_min_tokens must be in "
+            f"[0, {sequence_length}), got {threshold}"
+        )
+    return threshold
 # Keep each per-die bank well inside the ~4 GiB ANE address window.
 _MAX_BANK_BYTES = 1536 << 20
 _MIN_BANK_BYTES = 256 << 20
@@ -135,6 +154,7 @@ class _Qwen4CausalPipelineConfig:
     sequence_length: int
     attn_map: dict[int, _Qwen4AttnProjEntry]
     shared_map: dict[int, _Qwen4FusedSharedEntry]
+    tail_padding_min_tokens: int = 0
     causal_pipeline: bool = True
     active: bool = True
     attn_q_gate: bool = False
@@ -602,6 +622,143 @@ def run_qwen4_single_chunk(
     return mixed_out, final_h
 
 
+def _run_qwen4_gpu_chunk(
+    model_inner: Any,
+    hidden_states: mx.array,
+    inputs: mx.array,
+    layer_caches: list[Any],
+    position_ids: mx.array | None = None,
+) -> tuple[mx.array, mx.array]:
+    """Run one residual short tail through ``model_inner.layers`` on GPU."""
+    from mlx_vlm.models.qwen4_exp import language as q4_lang
+
+    create_fa_mask = q4_lang._create_qwen3_5_attention_mask
+    if inputs is not None:
+        for index in getattr(model_inner, "_ple_layer_ids", ()):
+            model_inner.layers[index]["ple"].ple_embedding.schedule_host_inputs(
+                inputs, layer_caches[index]
+            )
+    fa_masks: dict[type, Any] = {}
+    h = mx.contiguous(hidden_states)
+    write: Any = None
+    for layer, layer_cache in zip(model_inner.layers, layer_caches, strict=False):
+        if layer.is_linear:
+            layer_mask = None
+        else:
+            if type(layer_cache) not in fa_masks:
+                fa_masks[type(layer_cache)] = create_fa_mask(h, layer_cache)
+            layer_mask = fa_masks[type(layer_cache)]
+        out = layer(
+            h,
+            inputs,
+            mask=layer_mask,
+            cache=layer_cache,
+            position_ids=position_ids,
+            target_verify=False,
+            write=write,
+            defer_write=True,
+        )
+        h, write = out[0], out[1:]
+    return model_inner.hyper_connection_mixer(h, target_verify=False, write=write)
+
+
+def run_qwen4_ane_tiled(
+    model_inner: Any,
+    hidden_states: mx.array,
+    inputs: mx.array,
+    layer_caches: list[Any],
+    config: _Qwen4CausalPipelineConfig,
+    position_ids: mx.array | None = None,
+) -> tuple[mx.array, mx.array]:
+    """Tile arbitrary Qwen4 prefill widths across causal pairs and single ANE tiles."""
+    total_len = int(hidden_states.shape[1])
+    seq_len = int(config.sequence_length)
+    pair_len = 2 * seq_len
+    single_pad_min = int(config.tail_padding_min_tokens)
+    causal_tail_min = min(single_pad_min, seq_len // 4) if single_pad_min > 0 else 0
+
+    mixed_parts: list[mx.array] = []
+    hidden_parts: list[mx.array] = []
+    offset = 0
+    while offset < total_len:
+        rem = total_len - offset
+        if config.causal_pipeline and rem >= pair_len:
+            end = offset + pair_len
+            pos_slice = (
+                position_ids[..., offset:end] if position_ids is not None else None
+            )
+            m_part, h_part = run_qwen4_causal_pair(
+                model_inner,
+                hidden_states[:, offset:end],
+                inputs[:, offset:end],
+                layer_caches,
+                config,
+                position_ids=pos_slice,
+            )
+        elif (
+            config.causal_pipeline
+            and causal_tail_min > 0
+            and rem >= seq_len + causal_tail_min
+        ):
+            end = total_len
+            pos_slice = (
+                position_ids[..., offset:end] if position_ids is not None else None
+            )
+            m_part, h_part = run_qwen4_causal_pair(
+                model_inner,
+                hidden_states[:, offset:end],
+                inputs[:, offset:end],
+                layer_caches,
+                config,
+                position_ids=pos_slice,
+            )
+        elif rem >= seq_len:
+            end = offset + seq_len
+            pos_slice = (
+                position_ids[..., offset:end] if position_ids is not None else None
+            )
+            m_part, h_part = run_qwen4_single_chunk(
+                model_inner,
+                hidden_states[:, offset:end],
+                inputs[:, offset:end],
+                layer_caches,
+                config,
+                position_ids=pos_slice,
+            )
+        elif single_pad_min > 0 and rem >= single_pad_min:
+            end = total_len
+            pos_slice = (
+                position_ids[..., offset:end] if position_ids is not None else None
+            )
+            m_part, h_part = run_qwen4_single_chunk(
+                model_inner,
+                hidden_states[:, offset:end],
+                inputs[:, offset:end],
+                layer_caches,
+                config,
+                position_ids=pos_slice,
+            )
+        else:
+            end = total_len
+            pos_slice = (
+                position_ids[..., offset:end] if position_ids is not None else None
+            )
+            m_part, h_part = _run_qwen4_gpu_chunk(
+                model_inner,
+                hidden_states[:, offset:end],
+                inputs[:, offset:end],
+                layer_caches,
+                position_ids=pos_slice,
+            )
+        mixed_parts.append(m_part)
+        hidden_parts.append(h_part)
+        offset = end
+
+    if len(mixed_parts) == 1:
+        return mixed_parts[0], hidden_parts[0]
+    return mx.concatenate(mixed_parts, axis=1), mx.concatenate(hidden_parts, axis=1)
+
+
 def _compile_bank_spans(
     builder: Any,
     item_bytes: list[int],
@@ -656,6 +813,7 @@ def _record_status(
     dual_count: int = 0,
     resident_programs: int = 0,
     sequence_length: int = 0,
+    tail_padding_min_tokens: int = 0,
     nax_excluded: bool = False,
     causal_pipeline: _Qwen4CausalPipelineConfig | None = None,
 ) -> None:
@@ -677,6 +835,9 @@ def _record_status(
             target, "_omlx_ane_resident_program_count", resident_programs
         )
         object.__setattr__(target, "_omlx_ane_prefill_sequence_length", sequence_length)
+        object.__setattr__(
+            target, "_omlx_ane_tail_padding_min_tokens", tail_padding_min_tokens
+        )
         object.__setattr__(target, "_omlx_ane_prefill_shed", False)
         object.__setattr__(target, "_omlx_ane_nax_excluded", nax_excluded)
         object.__setattr__(target, "_omlx_ane_causal_pipeline_config", causal_pipeline)
@@ -731,6 +892,9 @@ def qwen4_ane_prefill_status(model: Any) -> dict[str, Any]:
         ),
         "sequence_length": int(
             getattr(model, "_omlx_ane_prefill_sequence_length", 0) or 0
+        ),
+        "tail_padding_min_tokens": int(
+            getattr(model, "_omlx_ane_tail_padding_min_tokens", 0) or 0
         ),
         "causal_pipeline": bool(is_q4_cfg and cfg.active and cfg.causal_pipeline),
         "causal_pairs": int(cfg.pairs if is_q4_cfg else 0),
@@ -938,6 +1102,7 @@ def enable_qwen4_ane_prefill(
     model: Any,
     *,
     sequence_length: int = 4096,
+    tail_padding_min_tokens: int | None = None,
     shared_fraction: float = 0.0,
     max_layers: int = 64,
     gdn: bool = True,
@@ -976,6 +1141,9 @@ def enable_qwen4_ane_prefill(
             f"Qwen4 ANE sequence_length must be >= {_MIN_SEQUENCE_LENGTH} "
             f"and a multiple of {_SEQUENCE_ALIGNMENT}, got {sequence_length}"
         )
+    eff_tail_pad = _resolve_tail_padding_min_tokens(
+        sequence_length, tail_padding_min_tokens
+    )
 
     layers = _iter_qwen4_layers(model)
     if not layers or not gdn or float(gdn_fraction) <= 0.0:
@@ -1007,6 +1175,7 @@ def enable_qwen4_ane_prefill(
         sequence_length=sequence_length,
         attn_map=attn_map,
         shared_map=shared_map,
+        tail_padding_min_tokens=eff_tail_pad,
         causal_pipeline=bool(causal_pipeline),
         active=True,
     )
@@ -1021,13 +1190,15 @@ def enable_qwen4_ane_prefill(
         dual_count=(attn_total + shared_total) if effective_dual else 0,
         resident_programs=resident,
         sequence_length=sequence_length,
+        tail_padding_min_tokens=eff_tail_pad,
         causal_pipeline=cfg,
     )
     logger.info(
-        "Qwen4 ANE prefill enabled in %.2fs: T=%d dual_ane=%s causal_pipeline=%s "
-        "gdn=%d qsa=%d shared_ffn=%d banks=%d (%.2f GiB)",
+        "Qwen4 ANE prefill enabled in %.2fs: T=%d tail_pad_min=%d dual_ane=%s "
+        "causal_pipeline=%s gdn=%d qsa=%d shared_ffn=%d banks=%d (%.2f GiB)",
         time.perf_counter() - t0,
         sequence_length,
+        eff_tail_pad,
         effective_dual,
         bool(causal_pipeline),
         gdn_count,
