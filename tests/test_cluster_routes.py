@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from omlx.cluster import routes
+from omlx.cluster.planner import ModelLayout
 from omlx.exceptions import ModelBusyError
 
 
@@ -1397,6 +1398,67 @@ def test_a_peer_that_cannot_import_blocks_activation_with_its_fix(
     # The command has to survive to the page verbatim: a summary that names the
     # problem and hides the one-line fix sends the user back to the logs.
     assert issue["remediation"] == 'ssh studio.local "uv pip install mlx-vlm"'
+
+
+def test_autoconfigure_carries_the_probed_peer_interpreter_to_probe_and_activation(
+    monkeypatch, tmp_path
+):
+    peer_python = "/Users/x/.omlx/bin/omlx-cluster-python"
+    probed = []
+    monkeypatch.setattr(
+        routes,
+        "inspect_safetensors_layout",
+        lambda path: ModelLayout(
+            source=str(path),
+            fixed_weight_bytes=1024**3,
+            layer_weight_bytes=(1024**3,) * 8,
+            supports_pipeline=True,
+        ),
+    )
+    monkeypatch.setattr(
+        routes,
+        "probe_remote_host",
+        lambda ssh, **_: {
+            "ok": True,
+            "runtime_compatible": True,
+            "status": {"runtime": {"python_executable": peer_python}},
+        },
+    )
+    monkeypatch.setattr(routes, "peer_import_issues", lambda hosts, **_: ())
+
+    def probe(deployment):
+        probed.append([host.python_executable for host in deployment.hosts])
+        return {"ok": False}
+
+    monkeypatch.setattr(routes, "run_cluster_performance_probe", probe)
+
+    body = (
+        _client()
+        .post(
+            "/admin/api/cluster/autoconfigure",
+            json={
+                "model_path": str(tmp_path),
+                "layer_count": 8,
+                "nodes": [
+                    {"node_id": f"node-{index}", "capacity_bytes": 64 * 1024**3}
+                    for index in range(2)
+                ],
+                "hosts": [
+                    {"node_id": "node-0", "ssh": "127.0.0.1", "ips": ["10.0.1.1"]},
+                    {"node_id": "node-1", "ssh": "studio.local", "ips": ["10.0.1.2"]},
+                ],
+                "detect_transports": False,
+                "measure_performance": True,
+            },
+        )
+        .json()
+    )
+
+    assert probed == [[None, peer_python]]
+    assert [host["python_executable"] for host in body["activation"]["hosts"]] == [
+        None,
+        peer_python,
+    ]
 
 
 @pytest.mark.parametrize("local_only", [False, True])
