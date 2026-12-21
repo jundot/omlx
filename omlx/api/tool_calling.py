@@ -3844,10 +3844,8 @@ class ToolCallStreamFilter:
             bracket_candidate = text[bracket_idx:]
             # Hold unresolved bracket prefix until we can classify parseable
             # envelope vs literal prose.
-            # A "]" inside the JSON arguments does not resolve the candidate.
-            if "]" not in bracket_candidate or (
-                self._bracket_args_open_re.match(bracket_candidate)
-                and "})]" not in bracket_candidate
+            if "]" not in bracket_candidate or self._bracket_args_unfinished(
+                bracket_candidate
             ):
                 keep = max(keep, len(bracket_candidate))
                 # Do not cap unresolved bracket candidates: capping can leak
@@ -3856,6 +3854,20 @@ class ToolCallStreamFilter:
 
         # Cap retained suffix window to avoid unbounded buffering on malformed text.
         return min(keep, cap)
+
+    def _bracket_args_unfinished(self, candidate: str) -> bool:
+        args = self._bracket_args_open_re.match(candidate)
+        if args is None or len(candidate) > _TOOL_CALL_MAX_BOUNDARY_SCAN:
+            return False
+        try:
+            _, end = _TOOL_CALL_JSON_DECODER.raw_decode(candidate, args.end() - 1)
+        except json.JSONDecodeError as exc:
+            return exc.msg.startswith("Unterminated string") or bool(
+                re.fullmatch(r"[\w.+-]*", candidate[exc.pos :])
+            )
+        except (ValueError, *_DEEP_NEST_ERRORS):
+            return False
+        return ")]".startswith(candidate[end:])
 
     def _should_drop_tail_at_finish(self, tail: str) -> bool:
         """Whether unresolved tail should be suppressed under strict mode."""

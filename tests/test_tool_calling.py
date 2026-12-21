@@ -1433,12 +1433,17 @@ class TestToolCallStreamFilterBracketPartialPrefix:
         assert result == "Result "
 
     def test_bracket_args_with_closing_bracket_split_across_chunks(self):
-        """A ']' inside streamed JSON args must not release the held envelope."""
         f = ToolCallStreamFilter(_make_tokenizer())
-        r1 = f.feed('Hello [Tool call: search({"q":"a[0]')
-        r2 = f.feed('"})] done')
-        result = r1 + r2 + f.finish()
+        chunks = ['Hello [Tool call: search({"q": ["a[0]', '"]', "}", ")] done"]
+        result = "".join(f.feed(c) for c in chunks) + f.finish()
         assert result == "Hello  done"
+
+    @pytest.mark.parametrize("args", ['{"k": [1]}', "{...}"])
+    def test_bracket_args_closed_without_call_end_is_released(self, args):
+        text = f"x = [Tool call: g({args}) ];\nDone."
+        f = ToolCallStreamFilter(_make_tokenizer())
+        result = "".join(f.feed(c) for c in text) + f.finish()
+        assert result == text
 
     def test_bracket_partial_prefix_false_alarm(self):
         """'[' followed by non-tool text should be released."""
