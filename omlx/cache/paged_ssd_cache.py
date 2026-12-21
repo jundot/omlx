@@ -4750,13 +4750,13 @@ class PagedSSDCacheManager(CacheManager):
                     skips.append((base + start, base + end))
             return sorted(skips)
         except (KeyError, ValueError, TypeError, RecursionError):
-            # The restore owns format validation. Warm unrecognized blocks whole.
             return []
 
     @staticmethod
     def warm_files(
         files: list[tuple[Path, int]],
         stop: threading.Event,
+        skip_superseded_rotating: bool = False,
         chunk_bytes: int = 8 * 1024**2,
     ) -> tuple[int, int]:
         """Warm the pages consumed by a prefix restore.
@@ -4770,11 +4770,9 @@ class PagedSSDCacheManager(CacheManager):
         for i, (path, _size) in enumerate(files):
             try:
                 with open(path, "rb", buffering=0) as f:
-                    # Restore concatenates global layers but uses only the
-                    # final block's rotating state. mx.load reads tensors lazily.
                     size = os.fstat(f.fileno()).st_size
                     skips = []
-                    if i + 1 < len(files):
+                    if skip_superseded_rotating and i + 1 < len(files):
                         skips = PagedSSDCacheManager._rotating_snapshots(f, size)
                         n_bytes += f.tell()
                         if stop.is_set():
