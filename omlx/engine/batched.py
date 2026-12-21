@@ -578,24 +578,13 @@ class BatchedEngine(BaseEngine):
         # because it quantizes activations to INT8, which changes numerics;
         # the patch itself falls through for anything it cannot route.
         # A8 and ANE prefill read affine weights; oQh linears have none.
+        # Tagging runs after the packed-projection pass below so the
+        # PackedLinear replacements are opted in as well.
         oqh = is_oqh_checkpoint(self._model_name)
-        if oqh and a8_prefill_on(self._model_settings):
+        a8_pending = a8_prefill_on(self._model_settings)
+        if oqh and a8_pending:
             logger.warning("A8 prefill does not read oQh weights; it stays off")
-        elif a8_prefill_on(self._model_settings):
-            try:
-                from ..patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
-
-                # The model itself is what gets opted in: the patch tags its
-                # modules, so a model loaded with the setting off is never
-                # routed even though the class wrapper is process-wide.
-                apply_qwen35_oq_a8_patch(
-                    self._model,
-                    min_tokens=int(
-                        getattr(self._model_settings, "a8_prefill_min_tokens", 128)
-                    ),
-                )
-            except Exception:
-                logger.debug("oQ A8 prefill patch not applied", exc_info=True)
+            a8_pending = False
 
         ane_backend = ane_prefill_backend(self.model_type)
         ane_enabled = getattr(self._model_settings, "qwen35_ane_prefill_enabled", False)
@@ -623,6 +612,7 @@ class BatchedEngine(BaseEngine):
         ane_prefill_sequence_length = 0
         if ane_enabled and ane_backend == "qwen":
             try:
+                from ..patches import qwen35_packed_linear
                 from ..patches.qwen35_ane_prefill import enable_qwen35_ane_prefill
 
                 requested_ane_sequence_length = int(
@@ -747,6 +737,7 @@ class BatchedEngine(BaseEngine):
                                 False,
                             )
                         ),
+                        packed_projections=qwen35_packed_linear.enabled(self._model),
                     )
 
                 ane_count = await loop.run_in_executor(
@@ -759,6 +750,39 @@ class BatchedEngine(BaseEngine):
                     ane_prefill_sequence_length = requested_ane_sequence_length
             except Exception:
                 logger.warning("Qwen ANE prefill not enabled", exc_info=True)
+
+        # Dense Qwen3.5-family 4-bit projections -> tile-repacked layout for
+        # the M5 tensor units. Replaces the layers in place, so resident
+        # memory does not grow; runs on the MLX executor before any forward.
+        try:
+            from ..patches import qwen35_packed_linear
+
+            if qwen35_packed_linear.enabled(self._model):
+                packed = await loop.run_in_executor(
+                    get_mlx_executor(),
+                    qwen35_packed_linear.pack_model,
+                    self._model,
+                )
+                if packed:
+                    logger.info("Qwen packed 4-bit projections: %d layers", packed)
+        except Exception:
+            logger.warning("Qwen packed 4-bit projections not applied", exc_info=True)
+
+        if a8_pending:
+            try:
+                from ..patches.qwen35_oq_a8 import apply_qwen35_oq_a8_patch
+
+                # The model itself is what gets opted in: the patch tags its
+                # modules, so a model loaded with the setting off is never
+                # routed even though the class wrapper is process-wide.
+                apply_qwen35_oq_a8_patch(
+                    self._model,
+                    min_tokens=int(
+                        getattr(self._model_settings, "a8_prefill_min_tokens", 128)
+                    ),
+                )
+            except Exception:
+                logger.debug("oQ A8 prefill patch not applied", exc_info=True)
 
         # Qwen3.5/3.6 sparse MoE prefill -> native weighted-sum after sorted
         # SwitchGLU. Strictly gated; decode and unsupported MoE variants fall
