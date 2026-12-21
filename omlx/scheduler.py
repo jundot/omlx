@@ -4534,7 +4534,7 @@ class Scheduler:
                         new_caches.append(c)
                 cache_obj.caches = tuple(new_caches)
         if converted > 0:
-            self._turboquant_kv_converted_layers += converted
+            self._turboquant_kv_converted_layers = converted
             skip_msg = ", skipped last KVCache layer" if skip_last else ""
             logger.info(
                 f"{scheme}: converted {converted}/{len(prompt_cache)} "

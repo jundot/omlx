@@ -1435,17 +1435,16 @@ def test_turboquant_convert_records_converted_layers():
 
     from omlx.scheduler import Scheduler
 
-    first = KVCache()
-    first.update_and_fetch(
-        mx.random.normal((1, 2, 4, 32)),
-        mx.random.normal((1, 2, 4, 32)),
-    )
-    last = KVCache()
-    last.update_and_fetch(
-        mx.random.normal((1, 2, 4, 32)),
-        mx.random.normal((1, 2, 4, 32)),
-    )
-    mx.eval(first.state, last.state)
+    def caches():
+        first = KVCache()
+        last = KVCache()
+        for cache in (first, last):
+            cache.update_and_fetch(
+                mx.random.normal((1, 2, 4, 32)),
+                mx.random.normal((1, 2, 4, 32)),
+            )
+        mx.eval(first.state, last.state)
+        return [first, last]
 
     ns = SimpleNamespace(
         _turboquant_kv_bits=4.0,
@@ -1453,7 +1452,11 @@ def test_turboquant_convert_records_converted_layers():
         _turboquant_kv_converted_layers=0,
     )
 
-    Scheduler._apply_turboquant_kv_convert(ns, [first, last])
+    Scheduler._apply_turboquant_kv_convert(ns, caches())
+
+    assert ns._turboquant_kv_converted_layers == 1
+
+    Scheduler._apply_turboquant_kv_convert(ns, caches())
 
     assert ns._turboquant_kv_converted_layers == 1
 

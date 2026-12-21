@@ -3732,11 +3732,15 @@ def _turboquant_status(pool) -> dict:
                 bits = armed_bits
             if not requested:
                 continue
-            reason = (
-                _turboquant_ineligible_reason(scheduler)
-                if armed_bits is not None
-                else "engine did not arm TurboQuant KV for this model"
-            )
+            reason = None
+            if (
+                scheduler is not None
+                and hasattr(scheduler, "_model_uses_mla")
+                and hasattr(scheduler, "_model_uses_attention_sinks")
+            ):
+                reason = _turboquant_ineligible_reason(scheduler)
+            if reason is None and armed_bits is None:
+                reason = "engine did not arm TurboQuant KV for this model"
             bits_value = float(bits) if bits is not None else None
             converted_layers = int(
                 getattr(scheduler, "_turboquant_kv_converted_layers", 0) or 0

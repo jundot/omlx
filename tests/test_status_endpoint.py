@@ -400,11 +400,13 @@ class TestStatusTurboQuantCacheKv:
     @pytest.mark.parametrize(
         ("armed_bits", "mla", "sinks", "affine8_model", "scheme", "reason", "active"),
         [
-            (8.0, True, False, False, "turboquant", "Multi-head Latent Attention", False),
-            (8.0, False, True, False, "turboquant", "attention sinks", False),
+            # Engine arming clears the scheduled bits when eligibility rejects the model.
+            (None, True, False, False, "turboquant", "Multi-head Latent Attention", False),
+            (None, False, True, False, "turboquant", "attention sinks", False),
             (8.0, False, True, False, "affine4", None, True),
-            (8.0, False, False, True, "turboquant", "affine8", False),
+            (None, False, False, True, "turboquant", "affine8", False),
             (None, False, False, False, "turboquant", "did not arm TurboQuant", False),
+            (8.0, False, False, False, "turboquant", None, True),
         ],
     )
     def test_model_veto_is_reported(
