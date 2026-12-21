@@ -553,6 +553,18 @@ class TestInkling2StructuralTag:
         assert [answer["max_whitespace_cnt"] for answer in answers] == [32, 32]
         assert "max_whitespace_cnt" not in fmt
 
+    def test_mistral5_json_schema_keeps_the_whitespace_bound(self):
+        compiler = MagicMock()
+        fmt = {"type": "json_schema", "json_schema": {"type": "object"}}
+
+        _compile_with_structural_tag(compiler, fmt, "mistral_large5", {})
+
+        tag = compiler.compile_structural_tag.call_args[0][0]
+        thought_then_answer, direct = tag["format"]["elements"]
+        for answer in (thought_then_answer["elements"][1], direct):
+            assert answer["elements"][1]["max_whitespace_cnt"] == 32
+        assert "max_whitespace_cnt" not in fmt
+
 
 class TestCompileBareGrammar:
     """Tests for _compile_bare_grammar."""
@@ -1448,8 +1460,11 @@ _BUDGET_VOCAB = [bytes([i]) for i in range(256)] + [
     b"<|content_thinking|>",
     b"<|content_text|>",
     b"<|end_message|>",
+    b"[THINK]",
+    b"[/THINK]",
 ]
 _THINK_END, _THINK_START, _BUDGET_STOP = 256, 257, 258
+_M5_THINK_START, _M5_THINK_END = 271, 272
 _MM_THINK_START, _MM_THINK_END = 265, 266
 _INK_MODEL, _INK_THINKING, _INK_TEXT, _INK_END = 267, 268, 269, 270
 
@@ -1575,6 +1590,73 @@ class TestGrammarThinkingBudget:
         assert matcher.accept_string('\n\n{"n":791}')
         assert matcher.accept_token(_BUDGET_STOP)
         assert matcher.is_terminated()
+
+    @pytest.mark.parametrize(
+        "kwargs, thinking",
+        [
+            ({}, True),
+            ({"reasoning_effort": "max"}, True),
+            ({"reasoning_effort": "OFF"}, False),
+            ({"enable_thinking": False}, False),
+            ({"reasoning_effort": "off"}, False),
+            ({"reasoning_effort": 0}, False),
+        ],
+    )
+    def test_mistral5_reasoning_precedes_the_answer(self, compiler, kwargs, thinking):
+        from omlx.adapter.output_parser import (
+            _MISTRAL5_THINK_END,
+            _MISTRAL5_THINK_START,
+        )
+
+        assert _BUDGET_VOCAB[_M5_THINK_START].decode() == _MISTRAL5_THINK_START
+        assert _BUDGET_VOCAB[_M5_THINK_END].decode() == _MISTRAL5_THINK_END
+        engine = SimpleNamespace(model_type="mistral_large5", grammar_compiler=compiler)
+        assert _grammar_reasoning_parser(engine, None) == "mistral_large5"
+        assert _grammar_reasoning_parser(engine, "qwen3") == "qwen3"
+        compiled = _compile_grammar_for_request(
+            engine,
+            response_format={"type": "json_object"},
+            chat_template_kwargs=kwargs,
+            reasoning_parser=_grammar_reasoning_parser(engine, None),
+        )
+        assert getattr(compiled, "_omlx_has_thinking_phase", False) is thinking
+        assert getattr(compiled, "_omlx_thinking_phase_optional", False) is True
+
+        matcher = xgr.GrammarMatcher(compiled)
+        if thinking:
+            assert matcher.accept_token(_M5_THINK_START)
+            assert not matcher.accept_token(_M5_THINK_START)
+            assert matcher.accept_string("Check.")
+            assert not matcher.accept_token(_BUDGET_STOP)
+            assert matcher.accept_token(_M5_THINK_END)
+        else:
+            assert not matcher.accept_token(_M5_THINK_START)
+        assert matcher.accept_string('{"n":791}')
+        assert not matcher.accept_string("not JSON")
+        assert matcher.accept_token(_BUDGET_STOP)
+        assert matcher.is_terminated()
+
+        # The model opens the phase itself, so answering directly stays legal.
+        matcher = xgr.GrammarMatcher(compiled)
+        assert matcher.accept_string('{"n":791}')
+        assert matcher.accept_token(_BUDGET_STOP)
+        assert matcher.is_terminated()
+
+    @pytest.mark.parametrize(
+        "expected",
+        [[*b"abc"], [_M5_THINK_START, _M5_THINK_END, *b"abc"]],
+    )
+    def test_mistral5_budget_waits_for_the_opener(self, compiler, expected):
+        compiled = _compile_with_structural_tag(
+            compiler, {"type": "regex", "pattern": "abc"}, "mistral_large5", {}
+        )
+        _sample_through(
+            _budget_processors(
+                compiled, think_end=_M5_THINK_END, think_start=_M5_THINK_START
+            ),
+            [*expected, _BUDGET_STOP],
+            preferred=lambda token: ord("x") if token == _M5_THINK_END else token,
+        )
 
     @pytest.mark.parametrize("thinking", [False, True])
     def test_qwen4_budget_close_needs_no_padding(self, compiler, thinking):
