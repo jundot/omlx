@@ -91,13 +91,13 @@ class MistralLarge5DecoderLayer(nn.Module):
             self.is_linear_attention
             and not self.training
             and mask is None
-            and gdn_sink is not None
             and isinstance(cache, ArraysCache)
             and cache.lengths is None
             and cache[0] is not None
             and cache[1] is not None
             and streams.shape[0] == 1
-            and 2 <= streams.shape[1] <= 4
+            and 1 <= streams.shape[1] <= 4
+            and (gdn_sink is not None or streams.shape[1] == 1)
             and streams.dtype == mx.bfloat16
             and mx.default_device() == mx.gpu
             and is_nax_available()
@@ -112,10 +112,11 @@ class MistralLarge5DecoderLayer(nn.Module):
         )
 
     def _verify_gdp(
-        self, streams: mx.array, cache: ArraysCache, sink: list
+        self, streams: mx.array, cache: ArraysCache, sink: list | None
     ) -> mx.array:
         armed = qwen35_verify_qmm._is_armed()
-        key = f"_gdp_block_{int(armed)}_{streams.shape[1]}"
+        capture = sink is not None
+        key = f"_gdp_block_{int(armed)}_{int(capture)}_{streams.shape[1]}"
         block = getattr(self, key, None)
         if block is None:
             layer = weakref.ref(self)
@@ -123,15 +124,20 @@ class MistralLarge5DecoderLayer(nn.Module):
             def forward(x, conv, state):
                 local = ArraysCache(size=2)
                 local[0], local[1] = conv, state
-                captured = []
+                captured = [] if capture else None
                 y, _ = layer()._forward(x, None, local, None, captured)
-                return y, local[0], local[1], captured[0]
+                if capture:
+                    return y, local[0], local[1], captured[0]
+                return y, local[0], local[1]
 
             object.__setattr__(self, key, mx.compile(forward, inputs=self.children()))
             y, _ = self._forward(streams, None, cache, None, sink)
         else:
-            y, conv, state, rollback = block(streams, cache[0], cache[1])
-            sink.append(rollback)
+            if capture:
+                y, conv, state, rollback = block(streams, cache[0], cache[1])
+                sink.append(rollback)
+            else:
+                y, conv, state = block(streams, cache[0], cache[1])
             cache[0], cache[1] = conv, state
             cache.advance(streams.shape[1])
         if armed and self.layer_idx == 8:
