@@ -432,8 +432,8 @@ class RuntimePLEForkTests(unittest.TestCase):
         e._readers = {"a": self.reader, "b": reader2}
         e._tensor_readers = {"weight": self.reader, "weight2": reader2}
         e._shard_specs = {
-            0: ("weight", None, None, None, None),
-            1: ("weight2", None, None, None, None),
+            0: ("weight", None, None, None, None, None),
+            1: ("weight2", None, None, None, None, None),
         }
         e.shard_offsets = (0, 16, 32)
 
@@ -495,8 +495,8 @@ class RuntimePLEForkTests(unittest.TestCase):
     def test_batched_assemble_rearms_seen_pages_after_a_slow_warm_gather(self):
         e = self.embedding()
         e._shard_specs = {
-            0: ("weight", None, None, None, None),
-            1: ("weight", None, None, None, None),
+            0: ("weight", None, None, None, None, None),
+            1: ("weight", None, None, None, None, None),
         }
         e.shard_offsets = (0, 16, 32)
         host = np.array(list(range(10)) + list(range(16, 26)), dtype=np.int64)

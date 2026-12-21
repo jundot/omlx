@@ -36,6 +36,7 @@ _NATIVE_QSA_MAIN_DISABLED = False
 _NATIVE_QSA_MAIN_PROVEN = False
 _NAX_QSA_MAIN_DISABLED = False
 _NAX_QSA_MAIN_PROVEN = False
+_GATHER_DEQUANT_Q8_KERNEL = None
 
 # Query rows from which each native kernel engages. Measured on M5 (NAX) and
 # M3 Ultra alike; on M3 Ultra Flash-Next at 64k they took Lightning MTP from 48
@@ -1439,6 +1440,85 @@ def _validate_qsa_kv(
     return False, int(keys.shape[2])
 
 
+_GATHER_DEQUANT_Q8_SOURCE = r"""
+    const int word_idx = int(thread_position_in_grid.x);
+    const int m_idx = int(thread_position_in_grid.y);
+    const int bh = int(thread_position_in_grid.z);
+    const int kvh_count = int(w_shape[1]);
+    const int m_count = int(indices_shape[1]);
+    if (word_idx >= 64 || m_idx >= m_count) {
+        return;
+    }
+    const int b_idx = bh / kvh_count;
+    const int kvh = bh - b_idx * kvh_count;
+
+    const int64_t row = int64_t(indices[
+        int64_t(b_idx) * int64_t(indices_strides[0])
+        + int64_t(m_idx) * int64_t(indices_strides[1])
+    ]);
+    const int g = word_idx >> 4;
+
+    const uint32_t packed = w[
+        int64_t(b_idx) * int64_t(w_strides[0])
+        + int64_t(kvh) * int64_t(w_strides[1])
+        + row * int64_t(w_strides[2])
+        + int64_t(word_idx) * int64_t(w_strides[3])
+    ];
+    const float sc = float(s[
+        int64_t(b_idx) * int64_t(s_strides[0])
+        + int64_t(kvh) * int64_t(s_strides[1])
+        + row * int64_t(s_strides[2])
+        + int64_t(g) * int64_t(s_strides[3])
+    ]);
+    const float bi = float(b[
+        int64_t(b_idx) * int64_t(b_strides[0])
+        + int64_t(kvh) * int64_t(b_strides[1])
+        + row * int64_t(b_strides[2])
+        + int64_t(g) * int64_t(b_strides[3])
+    ]);
+
+    const int64_t out_base = (int64_t(bh) * int64_t(m_count) + int64_t(m_idx)) * 256 + int64_t(word_idx) * 4;
+    out[out_base + 0] = static_cast<OUT>(float(packed & 0xFFu) * sc + bi);
+    out[out_base + 1] = static_cast<OUT>(float((packed >> 8) & 0xFFu) * sc + bi);
+    out[out_base + 2] = static_cast<OUT>(float((packed >> 16) & 0xFFu) * sc + bi);
+    out[out_base + 3] = static_cast<OUT>(float((packed >> 24) & 0xFFu) * sc + bi);
+"""
+
+
+def _gather_dequant_q8_kv_rows(
+    kv: tuple[mx.array, mx.array, mx.array],
+    indices: mx.array,
+    out_dtype: mx.Dtype = mx.bfloat16,
+) -> mx.array:
+    global _GATHER_DEQUANT_Q8_KERNEL
+    w, s, b = kv
+    batch, kv_heads = int(w.shape[0]), int(w.shape[1])
+    flat = mx.contiguous(indices.astype(mx.int32).reshape(batch, -1))
+    m_count = int(flat.shape[1])
+    if _GATHER_DEQUANT_Q8_KERNEL is None:
+        _GATHER_DEQUANT_Q8_KERNEL = mx.fast.metal_kernel(
+            name="omlx_qwen4_gather_dequant_q8_kv_rows",
+            input_names=["w", "s", "b", "indices"],
+            output_names=["out"],
+            source=_GATHER_DEQUANT_Q8_SOURCE,
+            ensure_row_contiguous=False,
+        )
+    (rows,) = _GATHER_DEQUANT_Q8_KERNEL(
+        inputs=[w, s, b, flat],
+        template=[("OUT", out_dtype)],
+        grid=(64, m_count, batch * kv_heads),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(batch, kv_heads, m_count, 256)],
+        output_dtypes=[out_dtype],
+    )
+    if indices.ndim == 2:
+        return rows
+    per_query, width = int(indices.shape[1]), int(indices.shape[2])
+    return rows.reshape(batch, kv_heads, per_query, width, 256).transpose(
+        0, 2, 1, 3, 4
+    )
+
+
 def _gather_qsa_kv(
     kv,
     indices: mx.array,
@@ -1449,6 +1529,14 @@ def _gather_qsa_kv(
 ) -> mx.array:
     if not quantized_kv:
         return _gather_kv_rows(kv, indices)
+    if (
+        bits == 8
+        and group_size == 64
+        and kv[0].ndim == 4
+        and kv[0].shape[-1] == 64
+        and dtype in (mx.bfloat16, mx.float16)
+    ):
+        return _gather_dequant_q8_kv_rows(kv, indices, out_dtype=dtype)
     gathered = tuple(_gather_kv_rows(part, indices) for part in kv)
     return mx.dequantize(*gathered, group_size=group_size, bits=bits, dtype=dtype)
 
