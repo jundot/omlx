@@ -1803,6 +1803,20 @@ async def _raise_if_llm_lease_abort_requested(lease: _LLMEngineLease) -> None:
         )
 
 
+class _CleanupStreamingResponse(StreamingResponse):
+    def __init__(self, content, cleanup, **kwargs):
+        super().__init__(content, **kwargs)
+        self._cleanup = cleanup
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.body_iterator.aclose()
+                await self._cleanup()
+
+
 async def _release_after_stream(
     generator: AsyncIterator[str],
     lease: _LLMEngineLease,
@@ -1812,6 +1826,7 @@ async def _release_after_stream(
         async for chunk in generator:
             yield chunk
     finally:
+        await _aclose_async_iterator(generator)
         await lease.release()
 
 
@@ -2220,19 +2235,22 @@ def _ignore_eos_kwargs(request) -> dict[str, bool]:
     return {"ignore_eos": True} if getattr(request, "ignore_eos", False) else {}
 
 
-def _specprefill_kwargs(
+def _profile_kwargs(
     engine: BaseEngine, model_id: str, resolved_model: str
-) -> dict[str, bool | float]:
-    """Return the SpecPrefill values of the requested model or exposed profile.
-
-    The attached draft serves requests with different values, so each one carries its own.
-    """
+) -> dict[str, bool | float | str | None]:
     sm = _server_state.settings_manager
-    if sm is None or not getattr(engine, "specprefill_draft_path", None):
+    adapters = getattr(engine, "lora_adapters", None)
+    draft = getattr(engine, "specprefill_draft_path", None)
+    if sm is None or not (adapters or draft):
         return {}
     runtime = sm.get_exposed_profile_runtime_settings_for_request(model_id)
+    kwargs = {}
+    if runtime and adapters:
+        kwargs["adapter"] = runtime[1].lora_adapter or None
+    if not draft:
+        return kwargs
     settings = runtime[1] if runtime else sm.get_settings(resolved_model)
-    return {
+    return kwargs | {
         "specprefill": specprefill_draft(settings) == engine.specprefill_draft_path,
         "specprefill_keep_pct": settings.specprefill_keep_pct or DEFAULT_KEEP_RATE,
         "specprefill_threshold": settings.specprefill_threshold or DEFAULT_THRESHOLD,
@@ -3376,9 +3394,8 @@ async def _with_json_keepalive(
     task = asyncio.ensure_future(coro_or_task)
     keepalive_elapsed = 0.0
 
-    yield " "
-
     try:
+        yield " "
         while not task.done():
             done, _ = await asyncio.wait({task}, timeout=disconnect_poll)
             if done:
@@ -3468,6 +3485,14 @@ async def _json_response_or_keepalive(
     HTTP/ASGI constraint, not a choice.
     """
     task = asyncio.ensure_future(coro)
+
+    async def drain_and_release() -> None:
+        task.cancel()
+        with suppress(BaseException):
+            await task
+        if lease is not None:
+            await lease.release()
+
     try:
         done, _pending = await asyncio.wait(
             {task}, timeout=_JSON_KEEPALIVE_GRACE_S
@@ -3479,11 +3504,7 @@ async def _json_response_or_keepalive(
         # not propagate into it automatically. Drain it before releasing the
         # lease; otherwise inference can continue after ModelRegistry considers
         # the engine idle and eligible for unload.
-        task.cancel()
-        with suppress(BaseException):
-            await task
-        if lease is not None:
-            await lease.release()
+        await drain_and_release()
         raise
     if done:
         if lease is not None:
@@ -3502,7 +3523,9 @@ async def _json_response_or_keepalive(
     generator = _with_json_keepalive(http_request, task)
     if lease is not None:
         generator = _release_after_stream(generator, lease)
-    return StreamingResponse(generator, media_type=media_type, headers=headers)
+    return _CleanupStreamingResponse(
+        generator, drain_and_release, media_type=media_type, headers=headers
+    )
 
 
 @app.get("/health")
@@ -4559,7 +4582,7 @@ async def create_systemone(
                 return (
                     result["answers"],
                     result["input_tokens"],
-                    0,
+                    result.get("cached_tokens", 0),
                     time.perf_counter() - start_time,
                 )
 
@@ -4673,7 +4696,7 @@ async def create_decisions(
                 return (
                     from_systemone(request, result["answers"]),
                     result["input_tokens"],
-                    0,
+                    result.get("cached_tokens", 0),
                     time.perf_counter() - start_time,
                 )
 
@@ -4697,7 +4720,7 @@ async def _chat_model_decisions(
     multimodal = isinstance(engine, VLMBatchedEngine) or getattr(
         engine, "supports_multimodal_fallback", False
     )
-    chat_kwargs = _specprefill_kwargs(
+    chat_kwargs = _profile_kwargs(
         engine, request.model, _serving_model_id(lease, request.model)
     )
 
@@ -4843,7 +4866,7 @@ async def create_completion(
             keepalive = _resolve_keepalive("openai_completion")
             if keepalive == _KEEPALIVE_COMPLETION_CHUNK:
                 keepalive = _completion_keepalive_chunk(response_id, request.model)
-            return StreamingResponse(
+            return _CleanupStreamingResponse(
                 _release_after_stream(
                     _with_request_disconnect_abort(
                         _with_sse_keepalive(
@@ -4869,6 +4892,7 @@ async def create_completion(
                     ),
                     lease,
                 ),
+                lease.release,
                 media_type="text/event-stream",
                 headers={
                     "X-Accel-Buffering": "no",
@@ -4931,9 +4955,7 @@ async def create_completion(
                 gen_kwargs["compiled_grammar"] = compiled_grammar
             gen_kwargs.update(logit_bias_kwargs)
             gen_kwargs.update(_cache_kwargs(http_request))
-            gen_kwargs.update(
-                _specprefill_kwargs(engine, request.model, resolved_model)
-            )
+            gen_kwargs.update(_profile_kwargs(engine, request.model, resolved_model))
 
             # First prompt's first-token timestamp only: later prompts start
             # after earlier generations, so their first_token_at would count
@@ -5446,7 +5468,7 @@ async def create_chat_completion(
         chat_kwargs.update(_ignore_eos_kwargs(request))
         chat_kwargs.update(logit_bias_kwargs)
         chat_kwargs.update(_cache_kwargs(http_request))
-        chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
+        chat_kwargs.update(_profile_kwargs(engine, request.model, resolved_model))
 
         # Add seed for reproducible generation (best-effort)
         if request.seed is not None:
@@ -5540,7 +5562,7 @@ async def create_chat_completion(
                 sse_headers["x-omlx-serving-model"] = serving_attribution
             if response_format_warning:
                 sse_headers["Warning"] = response_format_warning
-            return StreamingResponse(
+            return _CleanupStreamingResponse(
                 _release_after_stream(
                     _with_request_disconnect_abort(
                         _with_sse_keepalive(
@@ -5562,6 +5584,7 @@ async def create_chat_completion(
                     ),
                     lease,
                 ),
+                lease.release,
                 media_type="text/event-stream",
                 headers=sse_headers,
             )
@@ -5619,7 +5642,7 @@ async def create_chat_completion(
             )
 
             # Separate thinking from content
-            raw_text = clean_special_tokens(output.text) if output.text else ""
+            raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
@@ -6444,7 +6467,7 @@ async def stream_completion(
         gen_kwargs["logit_bias"] = logit_bias
     gen_kwargs.update(cache_kwargs or {})
     gen_kwargs.update(
-        _specprefill_kwargs(engine, request.model, resolved_model or request.model)
+        _profile_kwargs(engine, request.model, resolved_model or request.model)
     )
     outputs = engine.stream_generate(
         prompt=prompt,
@@ -8430,7 +8453,7 @@ async def create_anthropic_message(
             chat_template_kwargs=merged_ct_kwargs,
         )
         chat_kwargs.update(_cache_kwargs(http_request))
-        chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
+        chat_kwargs.update(_profile_kwargs(engine, request.model, resolved_model))
 
         # Validate context window before sending to model
         num_prompt_tokens, prepared_prompt = await _prepare_prompt_off_loop(
@@ -8460,7 +8483,7 @@ async def create_anthropic_message(
         chat_kwargs["_request_id"] = inference_request_id
 
         if request.stream:
-            return StreamingResponse(
+            return _CleanupStreamingResponse(
                 _release_after_stream(
                     _with_request_disconnect_abort(
                         _with_sse_keepalive(
@@ -8480,6 +8503,7 @@ async def create_anthropic_message(
                     ),
                     lease,
                 ),
+                lease.release,
                 media_type="text/event-stream",
                 headers={
                     "X-Accel-Buffering": "no",
@@ -8522,7 +8546,7 @@ async def create_anthropic_message(
             )
 
             # Separate thinking from content
-            raw_text = clean_special_tokens(output.text) if output.text else ""
+            raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
@@ -9262,7 +9286,7 @@ async def create_response(
             chat_template_kwargs=merged_ct_kwargs,
         )
         chat_kwargs.update(_cache_kwargs(http_request))
-        chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
+        chat_kwargs.update(_profile_kwargs(engine, request.model, resolved_model))
 
         # Pre-flight prefill memory guard — must precede any StreamingResponse
         # return so PrefillMemoryExceededError can be mapped to HTTP 400.
@@ -9285,7 +9309,7 @@ async def create_response(
             if response_format_warning:
                 sse_headers["Warning"] = response_format_warning
             stream_state = _ResponsesStreamState()
-            return StreamingResponse(
+            return _CleanupStreamingResponse(
                 _release_after_stream(
                     _with_request_disconnect_abort(
                         _with_sse_keepalive(
@@ -9313,6 +9337,7 @@ async def create_response(
                     ),
                     lease,
                 ),
+                lease.release,
                 media_type="text/event-stream",
                 headers=sse_headers,
             )
@@ -9355,7 +9380,7 @@ async def create_response(
             )
 
             # Process output text
-            raw_text = clean_special_tokens(output.text) if output.text else ""
+            raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
@@ -9957,7 +9982,7 @@ async def stream_responses_api(
             leading_only=leading_only,
             truncated=last_output is not None and last_output.finish_reason == "length",
         )
-        cleaned_text = clean_special_tokens(regular_content) if regular_content else ""
+        cleaned_text = clean_special_tokens(regular_content, engine.tokenizer) if regular_content else ""
 
     recovered_thinking, recovered_content, tool_failure = _finalize_withheld_recovery(
         tool_filter,
@@ -9970,7 +9995,7 @@ async def stream_responses_api(
     if recovered_content:
         # The parser strips the prose before the marker, so rebuild the final
         # text from the raw answer to match the streamed deltas.
-        cleaned_text = clean_special_tokens(regular_content)
+        cleaned_text = clean_special_tokens(regular_content, engine.tokenizer)
     if not tool_calls and not tool_failure:
         for ev in _emit_reasoning_delta(recovered_thinking):
             yield ev

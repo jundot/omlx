@@ -102,7 +102,9 @@ def build_upload_context(request: Any, engine_pool: Any) -> dict:
     if sm is not None:
         try:
             ms = sm.get_settings(request.model_id)
-            lora_adapter = getattr(ms, "lora_adapter", None)
+            lora_adapter = getattr(ms, "lora_adapter", None) or getattr(
+                getattr(entry, "engine", None), "lora_adapters", None
+            )
             model_type = (
                 str(getattr(entry, "config_model_type", "") or "")
                 .replace("-", "_")

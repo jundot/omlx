@@ -60,6 +60,7 @@ from ..scheduler import _sync_and_clear_cache
 from . import qwen35_verify_qmm
 from .mistral_large5.config import MAX_VERIFY_ROWS, TextConfig
 from .mistral_large5.gdp import MistralGDPAttention
+from .mistral_large5.kernels import mxfp4_down, mxfp4_offload_relu2
 from .mistral_large5.moe import (
     SwitchClampedReLU2MLP,
     _can_fuse_relu2,
@@ -1070,7 +1071,16 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
         return super()._forward(x, indices)
 
     def _glu(self, x, slots, do_sort=False):
-        h = clamped_relu2(self.cache.qmm("w1", x, slots, do_sort), self.clamp_scale)
+        w, scales, _ = self.cache.resident["w1"]
+        if not do_sort and _can_fuse_relu2(
+            x, slots, w, scales, self.cache.qparams["w1"]
+        ):
+            h = mxfp4_offload_relu2(x, w, scales, slots, self.clamp_scale)
+            if self.cache.qparams["w2"] == (32, 4, "mxfp4"):
+                down, down_scales, _ = self.cache.resident["w2"]
+                return mxfp4_down(h, down, down_scales, slots)
+        else:
+            h = clamped_relu2(self.cache.qmm("w1", x, slots, do_sort), self.clamp_scale)
         return self.cache.qmm("w2", h, slots, do_sort)
 
     def __call__(self, x, indices, scores=None, weighted_sum=False):

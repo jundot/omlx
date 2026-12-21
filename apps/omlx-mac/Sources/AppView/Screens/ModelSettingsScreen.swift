@@ -75,6 +75,10 @@ struct ModelSettingsScreen: View {
         case .acceleration:
             EnginePage(vm: vm) {
                 VStack(alignment: .leading, spacing: 16) {
+                    if let drafterError = vm.model?.drafterError {
+                        HintLine(text: drafterError, icon: "exclamationmark.triangle")
+                            .padding(.horizontal, 28)
+                    }
                     AccelerationSection(vm: vm, client: services.client)
                     if vm.prefillHelperSupported {
                         PrefillAcceleratorGroup(vm: vm, client: services.client) {

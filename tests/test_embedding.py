@@ -51,6 +51,7 @@ from omlx.api.embedding_utils import (
     truncate_embedding,
 )
 from omlx.engine.embedding import EmbeddingEngine
+from omlx.engine.vlm import _patch_video_processor_bug
 from omlx.exceptions import InvalidRequestError
 from omlx.model_discovery import detect_model_type
 from omlx.models.embedding import EmbeddingOutput, MLXEmbeddingModel
@@ -2737,7 +2738,10 @@ class TestMlxVlmEmbeddingGemma2:
 
         assert "audio_kwargs" not in processor.apply_chat_template.call_args.kwargs
 
-    def test_checkpoint_processor_embeds_audio(self, model_dir):
+    @pytest.mark.parametrize("vlm_loaded_first", [False, True])
+    def test_checkpoint_processor_embeds_audio(self, model_dir, vlm_loaded_first):
+        if vlm_loaded_first:
+            _patch_video_processor_bug()
         special = {
             "image_token": "<|image|>",
             "boi_token": "<|image>",
@@ -2781,6 +2785,7 @@ class TestMlxVlmEmbeddingGemma2:
 
         assert output.total_tokens == 9
         assert len(output.embeddings[0]) == 24
+        assert isinstance(model._video_processor, EmbeddingGemma2VideoProcessor)
 
 
 
