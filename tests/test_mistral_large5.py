@@ -19,6 +19,7 @@ from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
 from omlx.model_discovery import estimate_model_size
 from omlx.models.vlm import VLMModelAdapter
+from omlx.patches.mistral_large5 import language as mistral5_language
 from omlx.patches.mistral_large5 import loading as mistral5_loading
 from omlx.patches.mistral_large5 import sparse_mqa as mistral5_sparse_mqa
 from omlx.patches.mistral_large5.config import (
@@ -937,11 +938,11 @@ def test_gdp_decode_compile_preserves_verify_mode_and_rollback(
     expected = {armed: replay(armed) for armed in (True, False)}
     assert not mx.array_equal(expected[True][0], expected[False][0]).item()
 
-    compile_modes = set()
+    compile_modes = []
     compile_graph = mx.compile
 
     def record_compile(fun, *args, **kwargs):
-        compile_modes.add(_is_armed())
+        compile_modes.append(_is_armed())
         return compile_graph(fun, *args, **kwargs)
 
     lm.eval()
@@ -953,7 +954,7 @@ def test_gdp_decode_compile_preserves_verify_mode_and_rollback(
         for a, b in zip(actual, reference):
             assert a.shape == b.shape and a.dtype == b.dtype
             assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
-    assert compile_modes == {True, False}
+    assert compile_modes == [True, False, False]
 
     projection.update({"weight": mx.zeros_like(projection.weight)})
     lm.train()
@@ -962,6 +963,75 @@ def test_gdp_decode_compile_preserves_verify_mode_and_rollback(
     lm.eval()
     for a, b in zip(replay(True), updated):
         assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
+
+
+@pytest.mark.skipif(
+    not mx.metal.is_available() or mx.default_device() != mx.gpu,
+    reason="requires Metal GPU",
+)
+def test_gdp_single_token_decode_compile_matches_eager(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lm = Model(_tiny_config(pattern="M-ME")).language_model
+    lm.set_dtype(mx.bfloat16)
+    projection = lm.layers[0].self_attn.wqkv_gate
+    prefix = mx.array([[3, 7, 11, 13, 17]], dtype=mx.int32)
+    tokens = [mx.array([[tok]], dtype=mx.int32) for tok in (21, 29, 37)]
+
+    def run(return_hidden: bool):
+        cache = lm.make_cache()
+        mx.eval(lm(prefix, cache=cache).logits)
+        out = []
+        for tok in tokens:
+            res = lm(tok, cache=cache, return_hidden=return_hidden)
+            out.append(res.logits)
+            if return_hidden:
+                out.append(res.hidden_states)
+                out.extend(
+                    value
+                    for _, value in tree_flatten(res.gdn_states)
+                    if isinstance(value, mx.array)
+                )
+        for layer_cache in cache:
+            out.extend(layer_cache.cache)
+        mx.eval(out)
+        return out
+
+    lm.train()
+    expected = {rh: run(rh) for rh in (False, True)}
+
+    compiled = 0
+    compile_graph = mx.compile
+
+    def record_compile(fun, *args, **kwargs):
+        nonlocal compiled
+        compiled += 1
+        return compile_graph(fun, *args, **kwargs)
+
+    monkeypatch.setattr(mistral5_language, "is_nax_available", lambda: True)
+    monkeypatch.setattr(mx, "compile", record_compile)
+    lm.eval()
+    for rh in (False, True):
+        actual, reference = run(rh), expected[rh]
+        assert len(actual) == len(reference)
+        for a, b in zip(actual, reference):
+            assert a.shape == b.shape and a.dtype == b.dtype
+            assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
+    assert compiled == 4
+
+    warm_cache = lm.make_cache()
+    mx.eval(lm(prefix, cache=warm_cache).logits)
+    mx.eval(lm(mx.array([[21, 29]], dtype=mx.int32), cache=warm_cache).logits)
+    assert compiled == 4
+
+    projection.update({"weight": mx.zeros_like(projection.weight)})
+    lm.train()
+    updated = run(False)
+    assert not mx.array_equal(updated[0], expected[False][0]).item()
+    lm.eval()
+    for a, b in zip(run(False), updated):
+        assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
+    assert compiled == 4
 
 
 @pytest.mark.parametrize(
