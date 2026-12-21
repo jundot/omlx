@@ -1213,7 +1213,7 @@ def apply_moe_expert_offload(
             continue
         checkpoint_path = (
             _qwen35_checkpoint_prefix(store, path)
-            if layout or kind in ("qwen3_5_moe", "qwen4_moe")
+            if layout or kind in ("qwen3_5_moe", "qwen4_moe", "minicpm5_moe")
             else path
         )
         if layout and checkpoint_path not in layout:
