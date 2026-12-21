@@ -11,9 +11,12 @@ import pytest
 from jinja2 import Template
 from mlx.utils import tree_flatten
 from mlx_lm.generate import BatchGenerator
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
 
 from omlx import oq
 from omlx.adapter.output_parser import detect_output_parser
+from omlx.api.thinking import prompt_opens_thinking
 from omlx.api.utils import chat_template_preserves_mid_system
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
@@ -38,7 +41,7 @@ from omlx.patches.mistral_large5.kernels import (
 )
 from omlx.patches.mistral_large5.model import Model
 from omlx.patches.mistral_large5.moe import SwitchClampedReLU2MLP, clamped_relu2
-from omlx.patches.mistral_large5.processing import CHAT_TEMPLATE
+from omlx.patches.mistral_large5.processing import CHAT_TEMPLATE, load_tokenizer
 from omlx.patches.mistral_large5.vision import MistralLarge5PatchMerger
 from omlx.patches.qwen35_verify_qmm import _is_armed, set_verify_qmm_armed
 from omlx.request import Request, SamplingParams
@@ -690,6 +693,17 @@ def test_patch_merger_matches_unfold_order() -> None:
     assert out[0, 1].item() == x[1, 0].item()
     assert out[0, 2].item() == x[4, 0].item()
     assert out[0, 3].item() == x[5, 0].item()
+
+
+def test_mistral5_prompt_uses_native_think_ids(tmp_path) -> None:
+    backend = Tokenizer(WordLevel({"<unk>": 0, "a": 1}, unk_token="<unk>"))
+    backend.add_special_tokens(["[THINK]", "[/THINK]"])
+    backend.save(str(tmp_path / "tokenizer.json"))
+    tokenizer = load_tokenizer(tmp_path)
+
+    assert prompt_opens_thinking(tokenizer, "[THINK]a") == (True, "<think>")
+    assert prompt_opens_thinking(tokenizer, "[THINK]a[/THINK]") == (False, "<think>")
+    assert prompt_opens_thinking(tokenizer, "<think>") == (False, "<think>")
 
 
 def test_output_parser_normalizes_mistral5_think_tokens() -> None:
