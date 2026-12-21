@@ -800,6 +800,17 @@ def _assert_rows_match(out, batch, queries, ks, vs, pads, tol):
         assert err < tol, f"row {b} (left padding {start}) max err {err:.4f}"
 
 
+def _ragged_rows_max_error(out, batch, queries, ks, vs, ends):
+    dk, dv = batch.dequantize(keys_state=ks, values_state=vs)
+    scale = queries.shape[-1] ** -0.5
+    errors = []
+    for b, (start, end) in enumerate(zip(batch.left_padding.tolist(), ends)):
+        row_k, row_v = dk[b : b + 1, :, start:end], dv[b : b + 1, :, start:end]
+        ref = _causal_reference(queries[b : b + 1], row_k, row_v, scale)
+        errors.append(mx.abs(out[b : b + 1].astype(mx.float32) - ref).max().item())
+    return errors
+
+
 @pytest.mark.parametrize(
     "bits,q_len,tokens",
     [
@@ -976,6 +987,71 @@ def test_left_padded_batch_attention_matches_each_row(bits, q_len):
         assert out is None
         return
     _assert_rows_match(out, batch, queries, ks, vs, pads, 5e-3)
+
+
+@pytest.mark.parametrize("q_len", [1, 2, 5])
+@pytest.mark.parametrize(
+    "n_q,n_kv,head_dim", [(24, 4, 256), (16, 1, 256), (32, 2, 128)]
+)
+def test_ragged_rollback_padded_attention_masks_stale_columns(
+    q_len, n_q, n_kv, head_dim
+):
+    """Rollback can leave rows written to different columns; padded verify
+    attention must stop each row at its own written end. Geometries are
+    Qwen3.8-27B (24, 4, 256), NemoChonk (GQA 16, D=256) and Muse Glimmer
+    (GQA 32, D=128)."""
+    from omlx.patches import turboquant_attention as tq_attention
+
+    mx.random.seed(7)
+    pads = [0, 250, 590]
+    prompt = 600
+    batch_count = len(pads)
+    batch = BatchTurboQuantKVCache(pads, bits=4.0)
+    batch.update_and_fetch(
+        mx.random.normal((batch_count, n_kv, prompt, head_dim)).astype(mx.float16),
+        mx.random.normal((batch_count, n_kv, prompt, head_dim)).astype(mx.float16),
+    )
+    batch.update_and_fetch(
+        mx.random.normal((batch_count, n_kv, 5, head_dim)).astype(mx.float16),
+        mx.random.normal((batch_count, n_kv, 5, head_dim)).astype(mx.float16),
+    )
+    batch.trim_rows([0, 300, 1])
+    mask = batch.make_mask(q_len)
+    ks, vs = batch.update_and_fetch(
+        mx.random.normal((batch_count, n_kv, q_len, head_dim)).astype(mx.float16),
+        mx.random.normal((batch_count, n_kv, q_len, head_dim)).astype(mx.float16),
+    )
+    ends = batch._row_ends
+    assert ends == [605 + q_len, 305 + q_len, 604 + q_len]
+    queries = mx.random.normal((batch_count, n_q, q_len, head_dim)).astype(mx.float16)
+    scale = head_dim**-0.5
+
+    out = tq_attention._left_padded_batch_attention(batch, queries, ks, vs, scale, mask)
+    assert out is not None
+    errors = _ragged_rows_max_error(out, batch, queries, ks, vs, ends)
+    assert max(errors) < 5e-3, f"ragged rows max err {errors}"
+
+    direct = tq_attention._mma_mse_attention(
+        batch, queries, ks, vs, scale, starts=batch.left_padding, ends=ends
+    )
+    assert direct is not None
+    direct_errors = _ragged_rows_max_error(direct, batch, queries, ks, vs, ends)
+    assert max(direct_errors) < 5e-3, f"direct ends max err {direct_errors}"
+
+    # Uniform ends read past the short rows into stale columns.
+    uniform = tq_attention._mma_mse_attention(
+        batch, queries, ks, vs, scale, starts=batch.left_padding
+    )
+    assert uniform is not None
+    uniform_errors = _ragged_rows_max_error(uniform, batch, queries, ks, vs, ends)
+    assert max(uniform_errors) > 5e-3
+
+    assert (
+        tq_attention._mma_mse_attention(
+            batch, queries, ks, vs, scale, starts=batch.left_padding, ends=ends[:-1]
+        )
+        is None
+    )
 
 
 def test_attention_patch_routes_single_token_decode_to_mma(monkeypatch):
