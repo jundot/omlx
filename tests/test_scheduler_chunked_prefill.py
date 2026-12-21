@@ -2497,10 +2497,10 @@ def test_a_companion_that_fails_to_plan_leaves_the_head_alone(monkeypatch):
     forwards = _record_packed_forwards(monkeypatch)
     reserve = Scheduler._reserve_prefill_capacity
 
-    def fail_for_b(self, cache, tokens, request_id):
-        if request_id == "b":
+    def fail_for_b(self, cache, tokens, request):
+        if request.request_id == "b":
             raise RuntimeError("cannot reserve b")
-        return reserve(self, cache, tokens, request_id)
+        return reserve(self, cache, tokens, request)
 
     monkeypatch.setattr(Scheduler, "_reserve_prefill_capacity", fail_for_b)
     _stage_prefill(scheduler, "a", 9)

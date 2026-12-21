@@ -173,34 +173,28 @@ class TestCausalLMReranker:
         }
         model.processor = mock_tokenizer
 
-        # Mock model forward pass: return logits where "yes" > "no" for doc 0,
-        # and "no" > "yes" for doc 1
-
+        vocab_size = 10000
         call_count = [0]
 
-        def mock_forward(input_ids, **_kwargs):
-            # CausalLM reranking passes a KV cache alongside the token run; the
-            # fresh logits below are keyed off the call order either way.
-            vocab_size = 10000
-            seq_len = input_ids.shape[1]
-            logits = mx.zeros((1, seq_len, vocab_size))
-            # Set logits at last position
-            last_pos = np.zeros(vocab_size)
-            if call_count[0] == 0:
-                # Doc 0: yes=5.0, no=0.0 → high relevance
-                last_pos[9693] = 5.0
-                last_pos[2152] = 0.0
-            else:
-                # Doc 1: yes=0.0, no=5.0 → low relevance
-                last_pos[9693] = 0.0
-                last_pos[2152] = 5.0
-            call_count[0] += 1
-            # Construct logits with the last position set
-            logits_np = np.zeros((1, seq_len, vocab_size), dtype=np.float32)
-            logits_np[0, -1, :] = last_pos
-            return mx.array(logits_np)
+        def mock_backbone(input_ids, cache=None):
+            return mx.zeros((1, input_ids.shape[1], 8), dtype=mx.float32)
 
-        model.model = MagicMock(side_effect=mock_forward)
+        def mock_head(hidden):
+            logits = np.zeros((1, 1, vocab_size), dtype=np.float32)
+            if call_count[0] == 0:
+                logits[0, -1, 9693] = 5.0
+                logits[0, -1, 2152] = 0.0
+            else:
+                logits[0, -1, 9693] = 0.0
+                logits[0, -1, 2152] = 5.0
+            call_count[0] += 1
+            return mx.array(logits)
+
+        mock_model = MagicMock()
+        mock_model.args.tie_word_embeddings = False
+        mock_model.model.side_effect = mock_backbone
+        mock_model.lm_head.side_effect = mock_head
+        model.model = mock_model
 
         result = model._rerank_causal_lm(
             "test query", ["relevant doc", "irrelevant doc"]
@@ -234,7 +228,15 @@ class TestCausalLMReranker:
         model._prefix_tokens = []
         model._suffix_tokens = []
         model.processor = MagicMock(return_value={"input_ids": [[10], [11]]})
-        model.model = MagicMock(return_value=mx.zeros((1, 1, 2)))
+        mock_model = MagicMock()
+        mock_model.args.tie_word_embeddings = False
+        mock_model.model.side_effect = lambda input_ids, cache=None: mx.zeros(
+            (1, input_ids.shape[1], 2), dtype=mx.float32
+        )
+        mock_model.lm_head.side_effect = lambda hidden: mx.zeros(
+            (1, 1, 2), dtype=mx.float32
+        )
+        model.model = mock_model
 
         model.rerank("q", ["d1", "d2"], instruction=instruction)
 
@@ -1330,19 +1332,33 @@ class TestCausalLMSharedPrefix:
     _SUFFIX = [3]
     _SHARED = [100, 101, 102, 103, 104]
 
+    class _RecordingBackbone:
+        def __init__(self, backbone, runs):
+            self._backbone = backbone
+            self._runs = runs
+
+        def __getattr__(self, name):
+            return getattr(self._backbone, name)
+
+        def __call__(self, input_ids, cache=None):
+            self._runs.append(input_ids.shape[1])
+            return self._backbone(input_ids, cache=cache)
+
     class _RecordingModel:
         """Forwards to a model and records the length of every token run."""
 
         def __init__(self, inner):
             self.inner = inner
             self.runs: list[int] = []
+            self.model = TestCausalLMSharedPrefix._RecordingBackbone(
+                inner.model, self.runs
+            )
 
         def __getattr__(self, name):
             # make_prompt_cache reads make_cache/layers off the model.
             return getattr(self.inner, name)
 
         def __call__(self, input_ids, cache=None):
-            self.runs.append(input_ids.shape[1])
             return self.inner(input_ids, cache=cache)
 
     class _PromptTokenizer:
@@ -1545,9 +1561,11 @@ class TestCausalLMScorePrecision:
             return getattr(self.inner, name)
 
         def __call__(self, input_ids, cache=None):
-            shape = self.inner(input_ids, cache=cache).shape
-            logits = np.zeros(shape, dtype=np.float32)
-            logits[0, -1, 1] = self.gaps.pop(0)  # token 1 is "yes", 0 is "no"
+            return self.inner(input_ids, cache=cache)
+
+        def lm_head(self, hidden):
+            logits = np.zeros((1, 1, self.inner.args.vocab_size), dtype=np.float32)
+            logits[0, -1, 1] = self.gaps.pop(0)
             return mx.array(logits).astype(mx.bfloat16)
 
     @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")

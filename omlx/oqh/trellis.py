@@ -26,6 +26,7 @@ from mlx.utils import tree_unflatten
 from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 
 from ..custom_kernels.trellis import codes, gemm, gemv, moe, nax_rows
+from ..patches import live_rows
 from ..patches.moe_slot_cache import expert_groups
 from ..patches.qwen35_moe_router import (
     router_gemv,
@@ -110,15 +111,24 @@ class TrellisLinear(_Tensors):
         rows = x.size // x.shape[-1]
         if rows == 0:
             return mx.zeros((*x.shape[:-1], decode.n), x.dtype)
-        if rows <= gemv.MAX_ROWS or (
-            rows <= QMV_MAX_ROWS
-            and (
-                _EXACT.depth
-                or is_row_exact_armed()
-                or (not prefill.nax and rows <= _SIMD_CHUNKED_ROWS)
-            )
-        ):
+        if rows < gemv.MAX_ROWS:
             return self._decoded(x, decode).astype(x.dtype)
+        if rows <= QMV_MAX_ROWS:
+            exact = _EXACT.depth or is_row_exact_armed()
+            if (
+                prefill.nax
+                and rows <= nax_rows.ROWS
+                and self._group is None
+                and not exact
+                and not live_rows.active(rows)
+            ):
+                return self.nax_rows(x)
+            if (
+                rows == gemv.MAX_ROWS
+                or exact
+                or (not prefill.nax and rows <= _SIMD_CHUNKED_ROWS)
+            ):
+                return self._decoded(x, decode).astype(x.dtype)
         flat = x.reshape(rows, -1).astype(mx.bfloat16)
         if prefill.expands(rows):
             y = flat @ prefill.weight().T
@@ -497,6 +507,10 @@ class TrellisExperts(nn.Module):
         object.__setattr__(self, "_activation", _activation(experts))
         object.__setattr__(self, "_blocks", {})
 
+    @property
+    def offloaded(self) -> bool:
+        return getattr(self, "cache", None) is not None
+
     def kernels(self, top_k: int) -> moe.MoEBlock:
         """The expert launcher for ``top_k`` routes per row, built once."""
         block = self._blocks.get(top_k)
@@ -698,6 +712,7 @@ def bank(siblings: list[TrellisLinear], path: str) -> TrellisLinear | None:
         mx.eval(m.tq_words, m.tq_rscale, m.tq_osign)
         object.__setattr__(m, "_kernels", None)
         object.__setattr__(m, "_group", None)
+        object.__setattr__(m, "_nax", None)
         start += n
     return out
 

@@ -193,7 +193,9 @@ class TestListModelsSettings:
         assert model["deepseek_v41_engram_resident_bytes"] == 1000
         assert model["deepseek_v41_engram_mmap_bytes"] == 400
 
-    def test_list_models_offers_skip_vision_encoder_for_mistral5_with_vision(self):
+    def test_list_models_offers_skip_vision_encoder_for_supported_models_with_vision(
+        self,
+    ):
         pool = MagicMock()
         pool.get_status.return_value = {
             "models": [
@@ -206,6 +208,8 @@ class TestListModelsSettings:
                 }
                 for model_id, config_model_type, text_only_size in (
                     ("ml5", "mistral_large5", 700),
+                    ("glimmer", "muse_glimmer", 700),
+                    ("glimmer-text", "muse_glimmer", 0),
                     ("ml5-text", "mistral_large5", 0),
                     ("qwen-vl", "qwen2_vl", 700),
                 )
@@ -222,9 +226,10 @@ class TestListModelsSettings:
             result = asyncio.run(admin_routes.list_models(is_admin=True))
 
         models = {m["id"]: m for m in result["models"]}
-        assert models["ml5"]["skip_vision_encoder_supported"] is True
-        assert models["ml5"]["vision_encoder_bytes"] == 300
-        for model_id in ("ml5-text", "qwen-vl"):
+        for model_id in ("ml5", "glimmer"):
+            assert models[model_id]["skip_vision_encoder_supported"] is True
+            assert models[model_id]["vision_encoder_bytes"] == 300
+        for model_id in ("ml5-text", "glimmer-text", "qwen-vl"):
             assert models[model_id]["skip_vision_encoder_supported"] is False
             assert models[model_id]["vision_encoder_bytes"] == 0
 

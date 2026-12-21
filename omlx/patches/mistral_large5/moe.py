@@ -54,6 +54,17 @@ def _combine_experts(expert_outs: mx.array, scores: mx.array) -> mx.array:
     return mx.sum(expert_outs * scores[..., None].astype(expert_outs.dtype), axis=-2)
 
 
+def _sort_experts(indices):
+    return indices.size >= 64 or indices.shape[-2] > 2
+
+
+def _can_sum_routes(y, indices):
+    return (
+        y.dtype in (mx.bfloat16, mx.float16)
+        and indices.shape[-1] in quant_fast.moe_weighted_sum_top_ks()
+    )
+
+
 class ClampedReLU2FeedForward(nn.Module):
     """Non-gated feed-forward network with tanh-clamped squared ReLU."""
 
@@ -69,8 +80,27 @@ class ClampedReLU2FeedForward(nn.Module):
         return self.w2(clamped_relu2(self.w1(x), self.clamp_scale))
 
 
+def _can_fuse_relu2(x, indices, weight, scales, qparams):
+    return (
+        x.ndim == 5
+        and 1 <= x.shape[0] * x.shape[1] <= 16
+        and x.shape[2:] == (1, 1, 768)
+        and x.dtype == mx.bfloat16
+        and indices.shape == (*x.shape[:2], 10)
+        and qparams == (32, 4, "mxfp4")
+        and weight.shape[1:] == (4096, 96)
+        and scales.shape == (weight.shape[0], 4096, 24)
+        and scales.dtype == mx.uint8
+        and weight.dtype == mx.uint32
+        and mx.default_device() == mx.gpu
+        and not qwen35_verify_qmm.is_row_exact_armed()
+    )
+
+
 class SwitchClampedReLU2MLP(nn.Module):
     """Non-gated switched expert MLP with clamped squared-ReLU activation."""
+
+    offloaded = False
 
     def __init__(
         self,
@@ -95,24 +125,13 @@ class SwitchClampedReLU2MLP(nn.Module):
         w = self.w1
         fused = (
             not self.training
-            and x.ndim == 5
-            and 1 <= x.shape[0] * x.shape[1] <= 16
-            and x.shape[2:] == (1, 1, 768)
-            and x.dtype == mx.bfloat16
-            and indices.shape == (*x.shape[:2], 10)
             and type(w) is QuantizedSwitchLinear
-            and w.mode == "mxfp4"
-            and w.bits == 4
-            and w.group_size == 32
-            and w.weight.shape[1:] == (4096, 96)
-            and w.scales.shape == (w.weight.shape[0], 4096, 24)
-            and w.scales.dtype == mx.uint8
-            and w.weight.dtype == mx.uint32
             and "bias" not in w
-            and mx.default_device() == mx.gpu
-            and not qwen35_verify_qmm.is_row_exact_armed()
+            and _can_fuse_relu2(
+                x, indices, w.weight, w.scales, (w.group_size, w.bits, w.mode)
+            )
         )
-        do_sort = not fused and (indices.size >= 64 or indices.shape[-2] > 2)
+        do_sort = not fused and _sort_experts(indices)
         idx = indices
         inv_order = None
         h = None
@@ -154,11 +173,7 @@ class SwitchClampedReLU2MLP(nn.Module):
             h = clamped_relu2(h, self.clamp_scale)
         y = self.w2(h, idx, sorted_indices=do_sort)
         if do_sort:
-            if (
-                weighted_sum
-                and y.dtype in (mx.bfloat16, mx.float16)
-                and indices.shape[-1] in quant_fast.moe_weighted_sum_top_ks()
-            ):
+            if weighted_sum and _can_sum_routes(y, indices):
                 return quant_fast.moe_weighted_sum(y, inv_order, scores)
             y = _scatter_unsort(y, inv_order, indices.shape)
         y = y.squeeze(-2)

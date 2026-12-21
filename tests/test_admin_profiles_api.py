@@ -784,6 +784,38 @@ class TestModelsResponseActiveProfile:
         assert settings["vlm_mtp_enabled"] is False
 
 
+def test_list_models_exposes_dflash_draft_flag(client, tmp_path):
+    c, _ = client
+    pool = admin_routes._get_engine_pool()
+    draft = tmp_path / "Muse-Glimmer-1.5-30B-assistant"
+    draft.mkdir()
+    (draft / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3",
+                "architectures": ["DFlash2DraftModel"],
+                "dflash_config": {"block_size": 16},
+            }
+        )
+    )
+    pool.get_status = lambda: {
+        "models": [
+            {
+                "id": draft.name,
+                "model_path": str(draft),
+                "engine_type": "batched",
+                "model_type": "llm",
+                "config_model_type": "qwen3",
+                "is_helper": True,
+            }
+        ]
+    }
+    response = c.get("/admin/api/models")
+    assert response.status_code == 200, response.text
+    entry = response.json()["models"][0]
+    assert entry["is_dflash_draft"] is True
+
+
 class TestActiveProfileDriftClearing:
     def test_active_preserved_when_no_drift(self, client):
         c, mgr = client
@@ -835,6 +867,22 @@ class TestDefaultModelPointer:
         assert r.status_code == 200, r.text
         assert admin_routes._get_server_state().default_model == "model-a"
         assert r.json()["settings"]["is_default"] is True
+
+    def test_failed_save_keeps_default_and_pin(self, client, monkeypatch):
+        c, mgr = client
+        url = "/admin/api/models/model-a/settings"
+        response = c.put(url, json={"is_default": True, "is_pinned": True})
+        assert response.status_code == 200, response.text
+
+        def fail_write(data):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(mgr, "_write_settings_file", fail_write)
+        with pytest.raises(OSError, match="disk full"):
+            c.put(url, json={"is_default": False, "is_pinned": False})
+
+        assert admin_routes._get_server_state().default_model == "model-a"
+        assert admin_routes._get_engine_pool().get_entry("model-a").is_pinned is True
 
     def test_unsetting_the_current_default_clears_the_pointer(self, client):
         c, _ = client
@@ -1958,7 +2006,7 @@ class TestSettingsSnapshotRoutes:
     def _fake_omlx_ai(self, monkeypatch, handler):
         calls = []
 
-        def fake_get(url, params=None, timeout=None):
+        def fake_get(url, params=None, headers=None, timeout=None):
             calls.append((url, params))
             status, payload = handler(url, params)
             return SimpleNamespace(status_code=status, json=lambda: payload, text="")

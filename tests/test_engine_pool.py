@@ -765,7 +765,8 @@ class TestQwenCpuShareMemoryEstimate:
 
         assert pool._entry_runtime_resident_size(entry, settings) == 2000
 
-    def test_mistral5_skipped_vision_encoder_is_not_charged(self):
+    @pytest.mark.parametrize("family", ["mistral_large5", "muse_glimmer"])
+    def test_skipped_vision_encoder_is_not_charged(self, family):
         entry = EngineEntry(
             model_id="ml5",
             model_path="/tmp/ml5",
@@ -773,7 +774,7 @@ class TestQwenCpuShareMemoryEstimate:
             engine_type="vlm",
             estimated_size=1000,
             text_only_size=700,
-            config_model_type="mistral_large5",
+            config_model_type=family,
         )
         pool = _make_pool()
         skip = ModelSettings(skip_vision_encoder=True)

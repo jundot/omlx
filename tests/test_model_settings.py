@@ -565,6 +565,26 @@ class TestModelSettingsManager:
             assert manager.get_settings("model-1").is_default is False
             assert manager.get_settings("model-2").is_default is True
 
+    def test_failed_save_preserves_settings_and_default(self, tmp_path, monkeypatch):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings("first", ModelSettings(is_default=True))
+        manager.set_settings("second", ModelSettings(temperature=0.3))
+        before = manager.get_all_settings()
+
+        def fail_write(data):
+            raise OSError("disk full")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(manager, "_write_settings_file", fail_write)
+            with pytest.raises(OSError, match="disk full"):
+                manager.set_settings("second", ModelSettings(is_default=True))
+
+        assert manager.get_all_settings() == before
+        manager.set_settings("third", ModelSettings())
+        restored = ModelSettingsManager(tmp_path)
+        assert restored.get_default_model_id() == "first"
+        assert restored.get_settings("second") == before["second"]
+
     def test_multiple_pinned(self):
         """Test multiple models can be pinned."""
         with tempfile.TemporaryDirectory() as tmpdir:
