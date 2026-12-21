@@ -3261,7 +3261,7 @@ async def update_model_settings(
                         detail=f"Alias '{alias_value}' is already used by model '{mid}'",
                     )
             for mid in engine_pool._entries:
-                if mid != model_id and mid == alias_value:
+                if mid != model_id and mid.lower() == alias_value.lower():
                     raise HTTPException(
                         status_code=400,
                         detail=f"Alias '{alias_value}' conflicts with model directory name '{mid}'",

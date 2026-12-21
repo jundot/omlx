@@ -746,6 +746,21 @@ class TestGetSamplingParams:
             )
             assert max_tokens == 8192  # model setting, not global 4096
 
+    @pytest.mark.parametrize("adapters", [None, [None, "y"]])
+    def test_profile_requests_name_their_adapter_on_a_switching_engine(
+        self, tmp_path, adapters
+    ):
+        manager = ModelSettingsManager(tmp_path)
+        manager.save_profile(
+            "model-a", "p", "p", None, {"lora_adapter": "y"}, expose_as_model=True
+        )
+        self._state.settings_manager = manager
+        engine = SimpleNamespace(lora_adapters=adapters, specprefill_draft_path=None)
+
+        profile = srv._profile_kwargs(engine, "model-a:p", "model-a")
+        assert profile == ({"adapter": "y"} if adapters else {})
+        assert srv._profile_kwargs(engine, "model-a", "model-a") == {}
+
 
 class TestExceptionHandlers:
     """Tests for global exception handlers that log API errors."""

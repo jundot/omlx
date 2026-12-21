@@ -21,7 +21,7 @@ import logging
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -89,6 +89,7 @@ from .model_settings import (
     ane_prefill_backend,
     ane_prefill_fraction,
     is_qwen4_exp_model_type,
+    lora_adapter_conflict,
     specprefill_draft,
     validate_ane_prefill,
 )
@@ -430,6 +431,7 @@ class EngineEntry:
     load_failure_message: str | None = None
     load_failure_at: float | None = None
     drafter_error: str | None = None
+    profile_load_failures: dict[tuple, str] = field(default_factory=dict)
 
 
 class EnginePool:
@@ -774,9 +776,12 @@ class EnginePool:
             and entry.config_model_type == "ernie5_5_moe"
         ):
             extra += ernie5_5_draft_head_bytes(entry.model_path)
-        lora_path = getattr(runtime_settings, "lora_adapter", None)
-        if lora_path and (info := adapter_info(lora_path)) is not None:
-            extra += info.resident_bytes
+        lora_paths = self._lora_adapter_set(entry.model_id, runtime_settings) or [
+            getattr(runtime_settings, "lora_adapter", None)
+        ]
+        for lora_path in lora_paths:
+            if lora_path and (info := adapter_info(lora_path)) is not None:
+                extra += info.resident_bytes
         return base + extra
 
     def _dflash_drafter_estimated_bytes(
@@ -1315,6 +1320,7 @@ class EnginePool:
         self,
         model_id: str,
         runtime_settings: object | None = None,
+        lora_adapters: list[str | None] | None = None,
     ) -> tuple[tuple[str, str], ...] | None:
         settings = runtime_settings
         if settings is None and self._settings_manager is not None:
@@ -1544,7 +1550,7 @@ class EnginePool:
             add("vlm_mtp_draft_model", data.get("vlm_mtp_draft_model"))
             add("vlm_mtp_draft_block_size", data.get("vlm_mtp_draft_block_size"))
 
-        add("lora_adapter", data.get("lora_adapter") or None)
+        add("lora_adapter", lora_adapters or data.get("lora_adapter") or None)
 
         loopcd_active = bool(data.get("loopcd_enabled", False))
         add("loopcd_enabled", loopcd_active)
@@ -1552,6 +1558,41 @@ class EnginePool:
             add("loopcd_skip_thinking", data.get("loopcd_skip_thinking", False))
 
         return tuple(signature)
+
+    def _lora_adapter_set(
+        self, model_id: str, runtime_settings: object | None
+    ) -> list[str | None] | None:
+        entry = self._entries.get(model_id)
+        manager = self._settings_manager
+        if (
+            entry is None
+            or manager is None
+            or entry.engine_type != "batched"
+            or entry.model_format == "gguf"
+            or self._distributed_deployment_for_entry(entry) is not None
+        ):
+            return None
+        profiles = manager.get_exposed_profile_runtime_settings(model_id)
+        if not profiles:
+            return None
+        base = manager.get_settings(model_id)
+        settings = runtime_settings or base
+        adapter = settings.lora_adapter or None
+        others = [m for m in (base, *profiles) if (m.lora_adapter or None) != adapter]
+        if not others or settings.external_engine:
+            return None
+
+        def key(member: ModelSettings) -> tuple:
+            signature = self._engine_runtime_signature(model_id, member)
+            return (
+                tuple(item for item in signature if item[0] != "lora_adapter"),
+                lora_adapter_conflict(member.to_dict()),
+            )
+
+        wanted = key(settings)
+        adapters = {adapter}
+        adapters.update(m.lora_adapter or None for m in others if key(m) == wanted)
+        return sorted(adapters, key=str) if len(adapters) > 1 else None
 
     def _wanted_specprefill_draft(
         self, entry: EngineEntry, runtime_settings: object | None
@@ -1682,6 +1723,7 @@ class EnginePool:
                 # update the pinned flag. Replacing an in-flight entry would
                 # orphan the engine the load attaches on completion (#2307).
                 existing.is_pinned = model_id in pinned_set
+                existing.profile_load_failures.clear()
             else:
                 # New or unloaded model: create fresh entry
                 self._entries[model_id] = EngineEntry(
@@ -2039,10 +2081,17 @@ class EnginePool:
         entry.load_failure_message = None
         entry.load_failure_at = None
 
-    def _mark_load_failure(self, entry: EngineEntry, exc: BaseException) -> None:
+    def _mark_load_failure(
+        self, entry: EngineEntry, exc: BaseException, profile: tuple | None
+    ) -> str:
+        message = str(exc) or type(exc).__name__
+        if profile is not None:
+            entry.profile_load_failures[profile] = message
+            return message
         entry.load_failed = True
-        entry.load_failure_message = str(exc) or type(exc).__name__
+        entry.load_failure_message = message
         entry.load_failure_at = time.time()
+        return message
 
     @staticmethod
     def _mark_drafter_failure(
@@ -2072,10 +2121,13 @@ class EnginePool:
         available = [mid for mid in self._entries if mid != model_id]
         raise ModelNotFoundError(model_id, available)
 
-    def _raise_if_load_failed(self, model_id: str, entry: EngineEntry) -> None:
-        if not entry.load_failed:
+    def _raise_if_load_failed(
+        self, model_id: str, entry: EngineEntry, profile: tuple | None = None
+    ) -> None:
+        detail = entry.profile_load_failures.get(profile)
+        if not entry.load_failed and detail is None:
             return
-        detail = entry.load_failure_message or "previous load attempt failed"
+        detail = detail or entry.load_failure_message or "previous load attempt failed"
         logger.warning(
             "Skipping load retry for '%s' after cached failure: %s",
             model_id,
@@ -2674,6 +2726,18 @@ class EnginePool:
                 f"Model '{model_id}' loaded without a usable tokenizer.",
             )
 
+    def _raise_if_lora_adapter_failed(
+        self, model_id: str, engine: BatchedEngine, runtime_settings: object | None
+    ) -> None:
+        settings = runtime_settings or self._settings_manager.get_settings(model_id)
+        reason = engine.lora_errors.get(settings.lora_adapter)
+        if reason:
+            raise ModelUnavailableError(
+                model_id,
+                f"LoRA adapter {settings.lora_adapter} could not be loaded: "
+                f"{reason}. Unload the model after fixing it.",
+            )
+
     def _mark_pending_unload_locked(
         self,
         model_id: str,
@@ -2917,7 +2981,10 @@ class EnginePool:
             or (reload_failed and self._runtime_failed_engine(entry.engine))
         ):
             return None
-        expected = self._engine_runtime_signature(model_id, runtime_settings)
+        lora_adapters = self._lora_adapter_set(model_id, runtime_settings)
+        expected = self._engine_runtime_signature(
+            model_id, runtime_settings, lora_adapters
+        )
         if (
             expected is not None
             and entry.runtime_settings_signature is not None
@@ -2930,6 +2997,8 @@ class EnginePool:
         if draft and draft != entry.engine.specprefill_draft_path:
             return None
         self._validate_llm_engine_ready(model_id, entry.engine)
+        if lora_adapters:
+            self._raise_if_lora_adapter_failed(model_id, entry.engine, runtime_settings)
         if entry.runtime_settings_signature is None:
             entry.runtime_settings_signature = expected
         entry.last_access = time.time()
@@ -2998,10 +3067,15 @@ class EnginePool:
                 raise ModelNotFoundError(model_id, list(self._entries.keys()))
             if entry.pending_unload_reason:
                 raise ModelBusyError(model_id, "start work while unload is pending")
+            lora_adapters = self._lora_adapter_set(model_id, runtime_settings)
             expected_signature = self._engine_runtime_signature(
                 model_id,
                 runtime_settings,
+                lora_adapters,
             )
+            profile = expected_signature if runtime_settings is not None else None
+            if profile in entry.profile_load_failures:
+                self._raise_if_load_failed(model_id, entry, profile)
             ngram_admission_ceiling = None
             model_type = (entry.config_model_type or "").replace("-", "_").lower()
             if is_qwen4_exp_model_type(model_type) or model_type == "deepseek_v41":
@@ -3068,6 +3142,10 @@ class EnginePool:
                     unloaded_for_admission = True
                 elif entry.engine is not None:
                     self._validate_llm_engine_ready(model_id, entry.engine)
+                    if lora_adapters:
+                        self._raise_if_lora_adapter_failed(
+                            model_id, entry.engine, runtime_settings
+                        )
                     if draft and not attached:
                         await self._attach_specprefill_draft(entry, draft)
                     if entry.runtime_settings_signature is None:
@@ -3306,6 +3384,8 @@ class EnginePool:
                 model_id,
                 force_lm=force_lm,
                 runtime_settings=runtime_load_settings,
+                lora_adapters=lora_adapters,
+                profile=profile,
             )
             self._latest_model_id = model_id
 
@@ -3316,6 +3396,10 @@ class EnginePool:
                 # does not reload the model merely because pressure recovered.
                 loaded.runtime_settings_signature = expected_signature
             self._validate_llm_engine_ready(model_id, loaded.engine)
+            if lora_adapters:
+                self._raise_if_lora_adapter_failed(
+                    model_id, loaded.engine, runtime_settings
+                )
             if _lease:
                 loaded.in_use += 1
             return loaded.engine
@@ -4374,6 +4458,8 @@ class EnginePool:
         model_id: str,
         force_lm: bool = False,
         runtime_settings: object | None = None,
+        lora_adapters: list[str | None] | None = None,
+        profile: tuple | None = None,
     ) -> None:
         """
         Load an engine for the specified model.
@@ -4623,6 +4709,13 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
+                        lora_adapters=lora_adapters,
+                        lora_default=(
+                            self._settings_manager.get_settings(model_id).lora_adapter
+                            or None
+                            if lora_adapters
+                            else None
+                        ),
                     )
 
             if isinstance(engine, SplashEngine):
@@ -4896,8 +4989,9 @@ class EnginePool:
             # makes the next identical concurrent request attempt a reload and
             # fail with ModelBusyError before it reaches the scheduler (#2406).
             entry.runtime_settings_signature = self._engine_runtime_signature(
-                model_id, model_settings
+                model_id, model_settings, lora_adapters
             )
+            entry.profile_load_failures.pop(entry.runtime_settings_signature, None)
 
             # Propagate memory limit to new engine's scheduler
             if self._process_memory_enforcer is not None:
@@ -4999,14 +5093,14 @@ class EnginePool:
                     ),
                 ) from exc
             if not entry.abort_loading and not entry_detached:
-                self._mark_load_failure(entry, exc)
+                message = self._mark_load_failure(entry, exc, profile)
                 logger.exception(
                     "Model load failed for '%s'; caching failure until next discovery refresh",
                     model_id,
                 )
                 raise ModelUnavailableError(
                     model_id,
-                    f"Model '{model_id}' failed to load: {entry.load_failure_message}. "
+                    f"Model '{model_id}' failed to load: {message}. "
                     "Reload models after fixing the files to retry.",
                 ) from exc
             raise
