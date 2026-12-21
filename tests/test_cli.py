@@ -20,9 +20,15 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import uvicorn
 
 from omlx._version import __version__
-from omlx.cli import _migrate_saved_network_auth, serve_command
+from omlx.cli import (
+    _bind_socket,
+    _is_local_address,
+    _migrate_saved_network_auth,
+    serve_command,
+)
 from omlx.settings import GlobalSettings
 from tests.test_settings import _write_tls_pair
 
@@ -1170,7 +1176,7 @@ class TestServeCommandFunctions:
         return argparse.Namespace(**defaults)
 
     @staticmethod
-    def _make_settings(tmp_path, host="127.0.0.1", port=8000):
+    def _make_settings(tmp_path, host="127.0.0.1", port=8000, save_logs=True):
         log_dir = tmp_path / "logs"
         settings = SimpleNamespace()
         settings.base_path = tmp_path
@@ -1190,6 +1196,7 @@ class TestServeCommandFunctions:
         )
         settings.logging = SimpleNamespace(
             retention_days=7,
+            save_to_disk=save_logs,
             get_log_dir=lambda base_path: log_dir,
         )
         settings.model = SimpleNamespace(
@@ -1379,6 +1386,26 @@ class TestServeCommandFunctions:
             if previous_server is not None:
                 sys.modules["omlx.server"] = previous_server
 
+    def test_serve_writes_no_log_files_when_logs_are_not_saved(
+        self, tmp_path, monkeypatch
+    ):
+        listener = self._reserve_port()
+        host, port = listener.getsockname()
+        settings = self._make_settings(tmp_path, host=host, port=port, save_logs=False)
+        args = self._make_serve_args(tmp_path, host=host, port=port)
+        file_logging = MagicMock()
+        monkeypatch.setattr("omlx.settings.init_settings", lambda **kwargs: settings)
+        monkeypatch.setattr("omlx.logging_config.configure_file_logging", file_logging)
+        monkeypatch.setattr("faulthandler.enable", lambda *args, **kwargs: None)
+        try:
+            with pytest.raises(SystemExit):
+                serve_command(args)
+        finally:
+            listener.close()
+
+        file_logging.assert_not_called()
+        assert list((tmp_path / "logs").iterdir()) == []
+
     def test_serve_logs_cli_flags_saved_to_settings(
         self, tmp_path, monkeypatch, caplog
     ):
@@ -1423,6 +1450,13 @@ class TestServeCommandFunctions:
 
         assert _is_local_address("127.0.0.1")
         assert not _is_local_address("192.0.2.1")
+
+    def test_scoped_link_local_bind_address_keeps_its_zone(self):
+        host = "fe80::1%lo0"
+        assert _is_local_address(host)
+        config = uvicorn.Config("omlx.server:app", host=host, port=0)
+        with _bind_socket(config) as sock:
+            assert sock.getsockname()[3] == socket.if_nametoindex("lo0")
 
     @pytest.mark.parametrize("headless", [False, True])
     def test_serve_hands_prebound_socket_to_uvicorn(

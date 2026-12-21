@@ -142,6 +142,7 @@ class SamplingParams:
     # Logprobs settings (memory optimization: disabled by default)
     logprobs: bool = False  # Whether to return logprobs
     top_logprobs: Optional[int] = None  # Number of top logprobs (1-20)
+    logit_bias: dict[int, float] | None = None
 
     # Thinking budget (None = unlimited thinking)
     thinking_budget: Optional[int] = None
@@ -222,6 +223,7 @@ class Request:
     shared_prefix_blocks: int = 0  # Number of shared prefix blocks
     # Ordinary prefix reuse awaiting scheduling validation; None once recorded.
     pending_prefix_cache_tokens: int | None = None
+    prefix_published_tokens: int = 0
 
     # Memory-pressure requeue. The first ``requeued_output_tokens`` outputs
     # are folded into ``prompt_token_ids`` so re-admission prefills them;
@@ -235,10 +237,6 @@ class Request:
     # then, so the resumed prefix must cover every media token.
     requeue_media_end: int = 0
 
-    # Skip the post-completion prefix/SSD cache store for this request.
-    # Set by internal probes (context benchmark) whose KV must never
-    # pollute the shared cache tiers or trigger the completion-time
-    # host memcpy + disk write.
     skip_cache_store: bool = False
     # Emit per-chunk timing diagnostics for an internal throughput benchmark.
     # This is never set by ordinary API traffic.
@@ -343,6 +341,11 @@ class Request:
 
     # Request-scoped tool schemas used by protocol output parsers.
     tools: list[dict[str, Any]] | None = None
+    bypass_prefix_cache: bool = False
+
+    def __post_init__(self) -> None:
+        if self.bypass_prefix_cache:
+            self.skip_cache_store = True
 
     @property
     def num_output_tokens(self) -> int:

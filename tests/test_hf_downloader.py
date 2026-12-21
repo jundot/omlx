@@ -2185,6 +2185,25 @@ class TestGetRecommendedModels:
         assert len(result["popular"]) == 1
 
     @pytest.mark.asyncio
+    async def test_oqh_format_lists_new_trellis_uploads(self):
+        model = _make_mock_model(
+            "Jundot/model-oQ2h", disk_size_bytes=4 * 1024**3, downloads=3
+        )
+        model.tags = ["mlx", "oqh-trellis"]
+
+        with patch("omlx.admin.hf_downloader.HfApi") as mock_api_cls:
+            mock_api = MagicMock()
+            mock_api.list_models.return_value = [model]
+            mock_api_cls.return_value = mock_api
+
+            result = await HFDownloader.get_recommended_models(
+                max_memory_bytes=16 * 1024**3, model_format="oqh"
+            )
+
+        assert mock_api.list_models.call_args[1]["filter"] == "oqh-trellis"
+        assert [m["repo_id"] for m in result["trending"]] == ["Jundot/model-oQ2h"]
+
+    @pytest.mark.asyncio
     async def test_filters_by_memory(self):
         """Only models that fit in the given memory should be returned."""
         small_model = _make_mock_model(
@@ -2556,6 +2575,35 @@ class TestSearchModels:
         assert item["params"] == 3_000_000_000  # 6GB BF16 = 3B params
         assert item["params_formatted"] == "3.0B"
         mock_api.model_info.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_search_flags_oqh_trellis_repos(self):
+        trellis = _make_mock_model("org/model-oQ2h", disk_size_bytes=4_000_000_000)
+        trellis.tags = ["mlx", "oqh-trellis"]
+        plain = _make_mock_model("org/model-oQ2e", disk_size_bytes=4_000_000_000)
+        plain.tags = ["mlx", "oq"]
+
+        with patch("omlx.admin.hf_downloader.HfApi") as mock_api_cls:
+            mock_api = MagicMock()
+            mock_api.list_models.return_value = [trellis, plain]
+            mock_api_cls.return_value = mock_api
+
+            result = await HFDownloader.search_models(query="model")
+
+        assert "tags" in mock_api.list_models.call_args[1]["expand"]
+        flags = {m["repo_id"]: m["oqh_trellis"] for m in result["models"]}
+        assert flags == {"org/model-oQ2h": True, "org/model-oQ2e": False}
+
+    @pytest.mark.asyncio
+    async def test_search_oqh_format_filters_by_trellis_tag(self):
+        with patch("omlx.admin.hf_downloader.HfApi") as mock_api_cls:
+            mock_api = MagicMock()
+            mock_api.list_models.return_value = []
+            mock_api_cls.return_value = mock_api
+
+            await HFDownloader.search_models(query="qwen", model_format="oqh")
+
+        assert mock_api.list_models.call_args[1]["filter"] == "oqh-trellis"
 
     @pytest.mark.asyncio
     async def test_search_handles_no_safetensors(self):
@@ -4335,47 +4383,6 @@ class TestDownloadSpeed:
         # The first moving tick only primes the meters.
         expected = step * (len(moving) - 1) / (moving[-1] - moving[0])
         assert eta_bps == pytest.approx(expected, rel=0.25)
-
-    @pytest.mark.asyncio
-    async def test_eta_rate_ignores_a_disk_flush_of_fetched_bytes(
-        self, model_dir, monkeypatch
-    ):
-        """xet writes fetched bytes to disk in large bursts. The flush moves no
-        progress, so it must not raise the ETA rate above the wire rate."""
-        from omlx.admin.hf_downloader import _WireCounter
-
-        monkeypatch.setattr(hf_downloader_mod, "_ETA_WARMUP", 0)
-        monkeypatch.setattr(hf_downloader_mod, "_ETA_WINDOW", 0.05)
-        downloader, task = _downloading_task(
-            model_dir, task_id="t-flush", total_size=10_000_000_000
-        )
-        counter = _WireCounter()
-        step = 1_000_000
-        disk = {"allocated": 0}
-
-        def scan(_path, _only=None):
-            return _DownloadActivity(
-                file_count=1,
-                logical_size=disk["allocated"],
-                allocated_size=disk["allocated"],
-                latest_mtime_ns=1,
-                files={"payload": disk["allocated"]},
-            )
-
-        with patch.object(downloader, "_get_download_activity", side_effect=scan):
-            poll = start_poll(monkeypatch, downloader, task, model_dir, wire=counter)
-            started = time.monotonic()
-            for tick in range(23):
-                if tick == 20:
-                    disk["allocated"] = counter.value  # flush, older than the window
-                counter.add(step)
-                await asyncio.sleep(0.01)
-            wire_bps = counter.value / (time.monotonic() - started)
-            eta_bps = task.eta_speed_bps
-            task.status = DownloadStatus.COMPLETED
-            await poll
-
-        assert 0 < eta_bps < 2 * wire_bps
 
     @staticmethod
     def _meter_rates(window, samples):

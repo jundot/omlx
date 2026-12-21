@@ -27,6 +27,7 @@ from typing import Literal
 from transformers.utils.chat_template_utils import render_jinja_template
 
 from . import gguf
+from .model_settings import QWEN4_EXP_MODEL_TYPES
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,7 @@ VLM_MODEL_TYPES = {
     "phi3_v",
     "paligemma",
     "mistral3",
+    "mistral_large5",
     "pixtral",
     "molmo",
     "molmo2",
@@ -71,6 +73,7 @@ VLM_MODEL_TYPES = {
     "unlimited_ocr",
     "dots_ocr",
     "glm_ocr",
+    "paddleocr_vl",
     "minimax_m3_vl",
     "minicpmv",
     "minicpmv4_7",
@@ -82,6 +85,7 @@ VLM_MODEL_TYPES = {
     # mlx-lm's Inkling 2 module served through the VLM engine adapter.
     "inkling2",
     "inkling2_loop",
+    "bailing_moe_v3_vl",
     "muse_glimmer",
     "muse_spark",
     "glm5_next",
@@ -94,17 +98,19 @@ VLM_MODEL_TYPES = {
 # models and adapts their language model to oMLX's scheduler.
 VLM_NATIVE_TEXT_MODEL_TYPES = {
     "cohere2_moe",
+    "minicpm5_moe",
     "flint",
     # Same mlx-vlm text tower as LFM3-VL, LFM3-Audio and LFM3-Omni.
     "lfm3",
     # mlx-lm ships its own deepseek_v41 without the oMLX cache and kernels.
     "deepseek_v41",
     "ernie5_5_moe",
+    "mistral_large5",
     "glm5_next",
     # Hy4 and Hy4-flash: text-only conversions have no mlx-lm module either.
     "hy_v4_vl",
     "hy_v4_flash",
-    "qwen4_moe",
+    *QWEN4_EXP_MODEL_TYPES,
     "minimax_m3",
     # The VLM engine's loader also reads the earlier oMLX layout of text-only
     # Muse Spark conversions.
@@ -255,6 +261,8 @@ EMBEDDING_ARCHITECTURES = {
     "SiglipVisionModel",
     "SiglipTextModel",
     "EmbeddingGemma2Model",  # via mlx-vlm; has vision_config, checked before VLM
+    "Ministral3Model",
+    "Ministral3BidirectionalModel",
 }
 
 # Supported reranker architectures
@@ -832,6 +840,9 @@ def detect_model_type(model_path: Path) -> ModelType:
                 "sidecar is present; using the LLM engine",
                 model_type,
             )
+        return "llm"
+
+    if normalized_type in QWEN4_EXP_MODEL_TYPES and not _has_vision_subconfig(config):
         return "llm"
 
     if normalized_type in VLM_NATIVE_TEXT_MODEL_TYPES:
@@ -1837,8 +1848,9 @@ def _register_model(
         except Exception:
             pass
 
-        # Keep text-only capability metadata when selecting the VLM MTP engine.
-        if model_type == "llm" and _gemma4_text_only_wants_vlm_engine(_config):
+        if model_type == "llm" and config_model_type in QWEN4_EXP_MODEL_TYPES:
+            engine_type = "vlm"
+        elif model_type == "llm" and _gemma4_text_only_wants_vlm_engine(_config):
             engine_type = "vlm"
             logger.info(
                 "%s is text-only Gemma 4 with a merged MTP head; serving it "

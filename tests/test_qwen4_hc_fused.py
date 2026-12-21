@@ -14,6 +14,9 @@ import numpy as np
 import pytest
 
 from omlx.custom_kernels.nax import is_nax_available
+from omlx.custom_kernels.trellis import codes
+from omlx.oqh.trellis import TrellisLinear
+from omlx.patches import live_rows
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
 from tests.test_mlx_vlm_qwen4_exp_compat import _tiny_config
@@ -71,6 +74,20 @@ def _module(
             ).astype(dtype)
     mx.eval(module.parameters())
     return module
+
+
+def _trellis_linear(rng, n, k, isign=None, gain=1.0):
+    def bits(*shape):
+        return rng.integers(0, 2**32, shape, dtype=np.uint64).astype(np.uint32)
+
+    rot = min(k & -k, 4096)
+    tensors = {
+        "tq_words": bits(n, k * codes.SPEC["t6"]["W"] // 256),
+        "tq_rscale": (rng.uniform(0.8, 1.2, n) * gain / (60 * k**0.5)).astype(np.float32),
+        "tq_isign": bits(k // rot, rot // 32) if isign is None else isign,
+        "tq_osign": bits(n // 128, 4),
+    }
+    return TrellisLinear("p", {f"p.{a}": mx.array(v) for a, v in tensors.items()})
 
 
 def _reference_fp32(module, x):
@@ -1914,3 +1931,30 @@ def test_verify_forward_dispatch_respects_arming_and_row_exact(monkeypatch):
         assert calls == [((6, 4, width), False), ((6, 4, width), True)]
     finally:
         set_verify_qmm_armed(False)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("live", [1, 2, 5, 8])
+@pytest.mark.parametrize("with_write", [False, True])
+def test_live_window_rows_keep_verify_bits(live, with_write):
+    mx.random.seed(20261211)
+    module = _module(4)
+    x = (mx.random.normal((1, 8, WIDTH)) * 0.5).astype(mx.bfloat16)
+    branch = (mx.random.normal((1, 8, HIDDEN)) * 0.5).astype(mx.bfloat16)
+    gate = mx.random.uniform(shape=(1, 8, HC)).astype(mx.bfloat16)
+    mx.eval(module.parameters(), x, branch, gate)
+
+    def run(rows):
+        write = (branch[:, :rows], gate[:, :rows]) if with_write else None
+        out = hc_fused.verify_forward(module, x[:, :rows], write=write)
+        assert out is not None
+        out = [a for a in out if isinstance(a, mx.array) and a.shape[1] == rows]
+        mx.eval(out)
+        return out
+
+    want = run(live)
+    with live_rows.window(mx.array([live], dtype=mx.uint32), 8):
+        got = run(8)
+    assert len(got) == len(want) > 0
+    for a, b in zip(got, want, strict=True):
+        assert mx.array_equal(a[:, :live], b).item()

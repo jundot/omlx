@@ -41,7 +41,7 @@ def _build_test_app():
     def raise_prefill_aborted():
         raise PrefillMemoryAbortedError(
             message=(
-                "Request aborted: process memory limit exceeded "
+                "Request aborted mid-prefill: process memory limit exceeded "
                 "(usage 4.4 GB, abort threshold (hard watermark) 4.1 GB, "
                 "dynamic ceiling 4.3 GB). "
                 "Raise custom_ceiling_bytes in admin Memory settings."
@@ -119,7 +119,12 @@ class TestPrefillMemoryHandler:
         with TestClient(_build_test_app()) as client:
             resp = client.get("/v1/raise-abort")
         msg = resp.json()["error"]["message"]
-        assert "aborted this request mid-prefill" in msg
+        assert msg == (
+            "oMLX memory guard: Request aborted mid-prefill: process memory "
+            "limit exceeded (usage 4.4 GB, abort threshold (hard watermark) "
+            "4.1 GB, dynamic ceiling 4.3 GB). Raise custom_ceiling_bytes in "
+            "admin Memory settings."
+        )
         assert "rejected this prompt" not in msg
         assert "Memory Guard to aggressive" not in msg
 
@@ -460,9 +465,9 @@ class TestStreamingErrorPayload:
 
         e = PrefillMemoryAbortedError(
             message=(
-                "Request aborted: process memory limit exceeded "
-                "(usage 4.4 GB, abort threshold (hard watermark) 4.1 GB, "
-                "dynamic ceiling 4.3 GB)."
+                "Request aborted during generation: process memory limit "
+                "exceeded (usage 4.4 GB, abort threshold (hard watermark) "
+                "4.1 GB, dynamic ceiling 4.3 GB)."
             ),
             request_id="req-abort-stream",
             limit_bytes=4_100_000_000,
@@ -470,7 +475,11 @@ class TestStreamingErrorPayload:
         body = srv._streaming_error_payload(e, "chat streaming")
         assert body["type"] == "error"
         assert body["error"]["omlx_code"] == "prefill_memory_aborted"
-        assert "aborted this request mid-prefill" in body["error"]["message"]
+        assert body["error"]["message"] == (
+            "oMLX memory guard: Request aborted during generation: process "
+            "memory limit exceeded (usage 4.4 GB, abort threshold (hard "
+            "watermark) 4.1 GB, dynamic ceiling 4.3 GB)."
+        )
 
     def test_generic_exception_stays_flat_server_error(self):
         import omlx.server as srv

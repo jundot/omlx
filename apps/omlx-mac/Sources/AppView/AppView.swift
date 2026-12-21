@@ -186,7 +186,7 @@ struct AppView: View {
         case .logs:         LogsScreen()
         case .models:
             if let id = services.modelDetailID {
-                ModelSettingsScreen(modelID: id)
+                ModelSettingsScreen(modelID: id, vm: services.modelSettingsVM(for: id))
             } else {
                 ModelsScreen()
             }

@@ -2546,6 +2546,24 @@ class TestPrepareSystemMessagesForTemplate:
 
         assert [m["role"] for m in result] == ["user", "system", "assistant"]
 
+    def test_preserves_system_between_assistant_and_user_turns(self):
+        messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Hi"},
+            {"role": "system", "content": "Output style changed"},
+            {"role": "user", "content": "Continue"},
+        ]
+
+        assert (
+            prepare_system_messages_for_template(messages, self.PreserveTokenizer())
+            == messages
+        )
+
+        fallback = prepare_system_messages_for_template(
+            messages, self.UserOnlyMidSystemTokenizer()
+        )
+        assert [m["role"] for m in fallback] == ["system", "user", "assistant", "user"]
+
     def test_preserves_between_system_after_tool_when_exact_probe_passes(self):
         messages = [
             {"role": "user", "content": "Use the lookup tool"},
@@ -3457,6 +3475,40 @@ class TestExtractMultimodalContent:
         assert "call_123" in result[0]["content"]
         assert "success" in result[0]["content"]
         assert isinstance(result[0]["content"], str)
+
+    def test_tool_result_images_follow_the_tool_run_as_user_message(self):
+        class NativeToolTokenizer:
+            has_tool_calling = True
+
+        ids = ("a", "b")
+        calls = [
+            {"id": tid, "function": {"name": "shot", "arguments": "{}"}} for tid in ids
+        ]
+        images = [
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{tid}"}}
+            for tid in ids
+        ]
+        messages = [
+            Message(role="assistant", content="", tool_calls=calls),
+            *(
+                Message(
+                    role="tool",
+                    tool_call_id=tid,
+                    content=[{"type": "text", "text": tid}, image],
+                )
+                for tid, image in zip(ids, images)
+            ),
+            Message(role="user", content="What changed?"),
+        ]
+
+        result = extract_multimodal_content(messages, tokenizer=NativeToolTokenizer())
+
+        assert [msg["role"] for msg in result] == ["assistant", "tool", "tool", "user"]
+        assert [msg["content"] for msg in result[1:3]] == ["a", "b"]
+        assert result[3]["content"] == [
+            *images,
+            {"type": "text", "text": "What changed?"},
+        ]
 
     def test_converts_input_text_and_input_image(self):
         """Responses-style input_text/input_image should normalize for VLM."""

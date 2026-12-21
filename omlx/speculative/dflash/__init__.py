@@ -36,14 +36,17 @@ from ...model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
 from ...patches import qwen35_packed_linear
 from .drafter import DFlashDrafter
 from .variants import apply_partial_rope, load_mask_embedding
+from .vocabulary import DraftVocabulary
 
 logger = logging.getLogger(__name__)
 
 _FP16_MAX = 65504.0
 _CAUSAL_DFLASH2_BLOCK = 4
+_READ_WIDE_BLOCK = 16
 
 
 _qwen4_target_depth = ContextVar("qwen4_dflash2_target_depth", default=None)
+_QWEN4_TEXT_MODEL_TYPES = frozenset({"qwen4_moe_text", "qwen4_exp_text"})
 _upstream_dflash2_from_dict = DFlash2Config.from_dict.__func__
 
 
@@ -96,6 +99,18 @@ def resolve_block_size(
     if trained and block > trained:
         block = trained
     return min(block, limit)
+
+
+def reports_confidence(model: nn.Module) -> bool:
+    """Whether the drafter's selection reports how sure it is of each position.
+
+    That is the fused candidate selection of a DFlash2 checkpoint.
+    """
+    selector = getattr(model, "candidate_selector", None)
+    return (
+        getattr(model, "markov_head", None) is None
+        and getattr(selector, "top_k", None) == 16
+    )
 
 
 def resolve_verify_mode(mode: str | None) -> bool:
@@ -175,7 +190,8 @@ def match_target_dtype(model: nn.Module, target_model: Any) -> int:
     narrower mantissa than the target produced them. Parameters that do not
     fit fp16 leave the drafter unchanged. Returns the number of cast arrays.
     """
-    if _target_float_dtype(target_model) != mx.float16:
+    target_dtype = _target_float_dtype(target_model)
+    if target_dtype is None or target_dtype != mx.float16:
         return 0
     params = [
         p for _, p in tree_flatten(model.parameters()) if p.dtype == mx.bfloat16
@@ -288,7 +304,7 @@ def load_dflash_drafter(
         language_model = getattr(target_model, "language_model", target_model)
         depth = (
             len(language_model.model.layers)
-            if getattr(language_model, "model_type", None) == "qwen4_moe_text"
+            if getattr(language_model, "model_type", None) in _QWEN4_TEXT_MODEL_TYPES
             else None
         )
         token = _qwen4_target_depth.set(depth)
@@ -338,11 +354,14 @@ def load_dflash_drafter(
     language_model = getattr(target_model, "language_model", target_model)
     if inkling2_target:
         model.lm_head = language_model.lm_head
-    block = resolve_block_size(
-        model,
-        block_size,
-        getattr(language_model, "_omlx_mtp_max_verify_rows", None),
-    )
+    max_rows = getattr(language_model, "_omlx_mtp_max_verify_rows", None)
+    block = resolve_block_size(model, block_size, max_rows)
+    sizes_verify = adaptive and block_size is None and reports_confidence(model)
+    sized_block = None
+    if sizes_verify and getattr(model.config, "is_causal", False):
+        sized_block = resolve_block_size(model, model.config.block_size, max_rows)
+    elif sizes_verify:
+        sized_block = min(_READ_WIDE_BLOCK, int(max_rows or _READ_WIDE_BLOCK))
     mx.eval(model.parameters())
     if qwen35_packed_linear.enabled(target_model):
         packed = qwen35_packed_linear.pack_drafter(model)
@@ -355,9 +374,16 @@ def load_dflash_drafter(
         if softcap_mode == "after_correction"
         else None
     )
+    vocabulary = None
+    if tokenizer is not None and hasattr(model, "candidate_selector"):
+        vocabulary = DraftVocabulary.build(
+            getattr(model, "lm_head", None), tokenizer, valid_vocab_size
+        )
     drafter = DFlashDrafter(
         model,
         block_size=block,
+        sized_block=sized_block,
+        sizes_verify=sizes_verify,
         source_path=path,
         adaptive=adaptive,
         window_size=window_size,
@@ -365,8 +391,9 @@ def load_dflash_drafter(
         mask_embedding=mask_embedding,
         post_softcap=post_softcap,
         valid_vocab_size=valid_vocab_size,
+        vocabulary=vocabulary,
     )
-    if getattr(language_model, "model_type", None) == "qwen4_moe_text":
+    if getattr(language_model, "model_type", None) in _QWEN4_TEXT_MODEL_TYPES:
         drafter.context_copy = True
         drafter.wide_after_one_window = True
     logger.info(
@@ -400,6 +427,9 @@ def detach_drafter(language_model: Any) -> DFlashDrafter | None:
     drafter.clear()
     language_model._omlx_drafter = None
     language_model._omlx_mtp_decode_enabled = False
+    drafter.model.embed_tokens = drafter.model.lm_head = None
+    drafter.model.argmax_from_hidden = None
+    drafter.vocabulary = None
     return drafter
 
 

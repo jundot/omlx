@@ -88,11 +88,13 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from . import live_rows
 from .module_cache import cached_per_module
 from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
 from .moe_verify_gather import _HEADER as _QMV_HEADER
 from .qwen35_moe_router import (
     TOPK_HEADER,
+    VERIFY_MAX_ROWS,
     fused_router_topk,
     router_eligible,
     router_gemv,
@@ -119,9 +121,6 @@ _PROVEN = False
 # four rows on the gate+up launch runs out of ALU headroom and the separate
 # routing launch is as fast or faster (M5 Ultra, oQ5e shapes).
 _TOPK_FOLD_MAX_ROWS = 3
-# Row-exact verify windows up to the hyper-connection and GDN verify
-# kernels' 16-row ceiling; the kernels index rows from the grid.
-WINDOW_MAX_ROWS = 16
 _WINDOW_DISABLED = False
 _WINDOW_PROVEN = False
 
@@ -745,7 +744,9 @@ def _gate_up_window_kernel(routed: _Format, shared: _Format, gate: _Format):
         + _format_header("st", shared)
         + _format_header("gt", gate)
     )
-    return mx.fast.metal_kernel(
+    return live_rows.kernel(
+        row="int(threadgroup_position_in_grid.y) % M",
+        rows=live_rows.template_rows("M"),
         name=(
             f"omlx_qwen35_moe_gate_up_window_{_name(routed)}"
             f"_shared_{_name(shared)}_gate_{_name(gate)}"
@@ -767,7 +768,9 @@ def _down_window_kernel(routed: _Format, shared: _Format):
     tail = _DOWN_TAIL.replace("SHARED_VALUE", "part[TOPK * RPS + int(simd_lid)]").replace(
         "GATE_VALUE", "x[TOPK * K + KS]"
     )
-    return mx.fast.metal_kernel(
+    return live_rows.kernel(
+        row="int(threadgroup_position_in_grid.y) % M",
+        rows=live_rows.template_rows("M"),
         name=f"omlx_qwen35_moe_down_combine_window_{_name(routed)}_shared_{_name(shared)}",
         input_names=["x", "w", "scales", "biases", "sd_w", "sd_s", "sd_b", "rhs", "scores"],
         output_names=["y"],
@@ -1225,7 +1228,7 @@ def offload_check_resolve() -> None:
 
 
 def offload_routed(block, x):
-    """An offloaded block's output for 1..``WINDOW_MAX_ROWS`` rows through the
+    """An offloaded block's output for 1..``VERIFY_MAX_ROWS`` rows through the
     fused one-token or window kernels on its slots (misses installed first)."""
     global _OFFLOAD_DISABLED
     # Whatever this call does next may evaluate the pending layer's experts.
@@ -1239,8 +1242,8 @@ def offload_routed(block, x):
         return None
     hidden = x.shape[-1]
     rows = x.size // hidden
-    if not 1 <= rows <= WINDOW_MAX_ROWS or not router_eligible(
-        x, block.num_experts, WINDOW_MAX_ROWS
+    if not 1 <= rows <= VERIFY_MAX_ROWS or not router_eligible(
+        x, block.num_experts, VERIFY_MAX_ROWS
     ):
         return None
     cache = block.switch_mlp.cache
@@ -1277,7 +1280,7 @@ def offload_routed(block, x):
     else:
         # Stock quantized_matmul changes kernels with the row count.
         logits = row_exact_linear(gate, flat)
-    routing = softmax_topk_rows(logits, plan.top_k, WINDOW_MAX_ROWS)
+    routing = softmax_topk_rows(logits, plan.top_k, VERIFY_MAX_ROWS)
     if routing is None:
         routing = fused_router_topk(mx.softmax(logits, axis=-1, precise=True), plan.top_k)
     inds, scores = routing
@@ -1420,7 +1423,7 @@ def routed_window_logits(plan: _Plan, x, logits):
 
 def routed_verify_window(block, x):
     """The block's output for a verify window ``x`` ([B, L, hidden],
-    1..``WINDOW_MAX_ROWS`` rows), each row bit-identical to the fused
+    1..``VERIFY_MAX_ROWS`` rows), each row bit-identical to the fused
     one-token call on that row, or None outside the fused layout.
 
     Router gemv, gate+up (with the softmax + top-k folded in) and
@@ -1436,8 +1439,8 @@ def routed_verify_window(block, x):
         return None
     hidden = x.shape[-1]
     rows = x.size // hidden
-    if not 1 <= rows <= WINDOW_MAX_ROWS or not router_eligible(
-        x, block.num_experts, WINDOW_MAX_ROWS
+    if not 1 <= rows <= VERIFY_MAX_ROWS or not router_eligible(
+        x, block.num_experts, VERIFY_MAX_ROWS
     ):
         return None
     plan = cached_per_module(block, "_omlx_routed_decode_plan", _build_plan, depth=2)
@@ -1456,7 +1459,7 @@ def routed_verify_window(block, x):
         logits = row_exact_linear(gate, x)
     folded = _topk_folds(plan, logits)
     if not folded:
-        routing = softmax_topk_rows(logits, plan.top_k, WINDOW_MAX_ROWS)
+        routing = softmax_topk_rows(logits, plan.top_k, VERIFY_MAX_ROWS)
         if routing is None:
             routing = fused_router_topk(mx.softmax(logits, axis=-1, precise=True), plan.top_k)
         inds, scores = routing

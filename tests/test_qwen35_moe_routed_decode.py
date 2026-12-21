@@ -10,6 +10,7 @@ import mlx.nn as nn
 import pytest
 
 import omlx.patches.qwen35_moe_routed_decode as routed
+from omlx.patches.qwen35_moe_router import router_gemv, softmax_topk_row
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
@@ -318,8 +319,6 @@ def test_tied_router_logits_route_like_the_served_block():
     """Duplicated router rows give exactly tied probabilities; ties must pick
     the same experts, in the same order, with the same scores as the served
     router launches."""
-    from omlx.patches.qwen35_moe_router import router_logits_row, softmax_topk_row
-
     block = _block(1024, 320, bits=5, experts=128)
     rows = block.gate.weight[:16]
     block.gate.weight = mx.concatenate([rows] * 8)[mx.random.permutation(128)]
@@ -327,7 +326,7 @@ def test_tied_router_logits_route_like_the_served_block():
     for step in range(8):
         x = (mx.random.normal((1, 1, 1024)) * (0.5 + step)).astype(mx.bfloat16)
         # Both router launches engage: the gemv and the softmax + top-k.
-        assert router_logits_row(x, block.gate.weight) is not None
+        assert router_gemv(block.gate.weight) is not None
         assert softmax_topk_row(block.gate(x), 10) is not None
         ref, out = _pair(block, x)
         assert _same_bits(ref, out)
@@ -704,6 +703,16 @@ def test_offloaded_decode_skips_the_readback_once_warm(tmp_path, monkeypatch):
     monkeypatch.setattr(mx.array, "tolist", lambda self: pytest.fail("read the routes back"))
     mx.eval(off(mx.random.normal((1, 1, 1024)).astype(mx.bfloat16)))
     assert cache.hits == hits
+
+
+def test_offloaded_sixteen_row_window_matches_serial_decode(tmp_path):
+    kw = dict(hidden=1024, inter=320, experts=128, top_k=8)
+    resident = _block(**kw)
+    off = _offloaded_block(tmp_path, 1.0, **kw)
+    x = mx.random.normal((1, 16, 1024)).astype(mx.bfloat16)
+    out = routed.offload_routed(off, x)
+    ref = mx.concatenate([resident(x[:, r : r + 1]) for r in range(16)], axis=1)
+    assert _same_bits(ref, out)
 
 
 def test_offloaded_window_past_capacity_leaves_the_block_body(tmp_path):
