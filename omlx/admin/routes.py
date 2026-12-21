@@ -78,6 +78,7 @@ from ..model_discovery import (
     REASONING_EFFORT_LEVELS,
     _is_hf_cache_mlx_compatible,
     _resolve_hf_cache_entry,
+    is_dflash_draft_config,
 )
 from ..model_discovery import model_display_name as _model_display_name
 from ..model_profiles import (
@@ -1148,6 +1149,18 @@ def _dflash_compat_for_model(model_info: dict) -> tuple[bool, str]:
     if is_paro and model_type not in _PAROQUANT_DFLASH_MODEL_TYPES:
         return False, paro_reason
     return dflash_compatibility(model_type, model_info.get("engine_type"))
+
+
+def _is_dflash_draft_model(model_info: dict) -> bool:
+    if not model_info.get("is_helper"):
+        return False
+    try:
+        config = json.loads(
+            (Path(model_info.get("model_path") or "") / "config.json").read_text()
+        )
+    except (OSError, ValueError):
+        return False
+    return is_dflash_draft_config(config)
 
 
 def _external_engines_for_model(engine_pool, model_info: dict, settings) -> list[dict]:
@@ -2786,6 +2799,7 @@ async def list_models(is_admin: bool = Depends(require_admin)):
                 or model_info.get("model_path") in referenced_drafts
                 or model_info.get("source_repo_id") in referenced_drafts
             ),
+            "is_dflash_draft": _is_dflash_draft_model(model_info),
             "engine_type": model_info.get("engine_type", "batched"),
             "model_type": model_info.get("model_type", "llm"),
             "config_model_type": model_info.get("config_model_type", ""),
