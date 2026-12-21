@@ -839,10 +839,14 @@ def _make_patched_muse_attention(
             batch, length, self.n_kv_heads, self.head_dim
         )
 
-        queries = self.qk_norm(queries)
-        queries = (queries.astype(mx.float32) * self.qk_scale_factor).astype(
-            queries.dtype
-        )
+        qk_scaled = getattr(muse_language, "_qk_norm_scaled", None)
+        if qk_scaled is not None:
+            queries = qk_scaled(queries, self.qk_norm.eps, self.qk_scale_factor)
+        else:
+            queries = self.qk_norm(queries)
+            queries = (queries.astype(mx.float32) * self.qk_scale_factor).astype(
+                queries.dtype
+            )
         queries = queries.transpose(0, 2, 1, 3)
         keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
         values = values.transpose(0, 2, 1, 3)
