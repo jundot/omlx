@@ -171,6 +171,7 @@ from .benchmark import (
     _UPLOADED_SETTING_FIELDS,
     OMLX_AI_API_URL,
     OMLX_AI_BEST_URL,
+    OMLX_AI_HEADERS,
     _sanitize_upload_error,
     _upload_model_name,
 )
@@ -4589,7 +4590,9 @@ async def _apply_settings_snapshot(
 async def _fetch_omlx_ai(url: str, params: dict | None = None) -> dict:
     """GET JSON from omlx.ai through the server; failures surface as 502."""
     try:
-        resp = await asyncio.to_thread(requests.get, url, params=params, timeout=10)
+        resp = await asyncio.to_thread(
+            requests.get, url, params=params, headers=OMLX_AI_HEADERS, timeout=10
+        )
     except Exception as error:
         raise HTTPException(
             status_code=502, detail=f"omlx.ai lookup failed: {error}"
@@ -4821,6 +4824,7 @@ async def refresh_presets(is_admin: bool = Depends(require_admin)):
         resp = await asyncio.to_thread(
             requests.get,
             PRESET_REMOTE_URL,
+            headers=OMLX_AI_HEADERS,
             timeout=10,
         )
     except Exception as e:
