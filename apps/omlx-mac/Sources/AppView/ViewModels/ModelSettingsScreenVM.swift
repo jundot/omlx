@@ -677,6 +677,7 @@ final class ModelSettingsScreenVM {
     }
 
     private var loadSequence = 0
+    private var appliedLoadSequence = 0
 
     func load(modelID: String, client: OMLXClient, preservingEdits: Bool = false) async {
         autoSaveClient = client
@@ -696,7 +697,8 @@ final class ModelSettingsScreenVM {
             let defaults = try await client.getGlobalSettings().sampling
             // Optional: a server without the endpoint lists no adapters.
             let adapters = (try? await client.listLoRAAdapters(id: modelID))?.adapters ?? []
-            guard sequence == loadSequence else { return }
+            guard sequence > appliedLoadSequence else { return }
+            appliedLoadSequence = sequence
             if preservingEdits && profileDirty { return }
             self.allModels = models
             if let m = models.first(where: { $0.id == modelID }) {
@@ -844,6 +846,7 @@ final class ModelSettingsScreenVM {
             resetWorkingBaseline()
             self.lastError = nil
         } catch {
+            if Task.isCancelled { return }
             self.lastError = error.omlxDescription
         }
     }
@@ -1420,7 +1423,7 @@ final class ModelSettingsScreenVM {
         // Exact matches: only these validated families have routed-expert A8.
         if isQwen4Exp || isDeepseekV41 { return true }
         let type = (model?.configModelType ?? "").lowercased().replacingOccurrences(of: "-", with: "_")
-        if type == "minimax_m3" || type == "minimax_m3_vl" { return true }
+        if type == "minimax_m3" || type == "minimax_m3_vl" || type == "muse_glimmer" { return true }
         return ["qwen3_5", "qwen3_6", "qwen3_8"].contains { type.hasPrefix($0) }
     }
 

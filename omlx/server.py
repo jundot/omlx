@@ -1803,6 +1803,20 @@ async def _raise_if_llm_lease_abort_requested(lease: _LLMEngineLease) -> None:
         )
 
 
+class _CleanupStreamingResponse(StreamingResponse):
+    def __init__(self, content, cleanup, **kwargs):
+        super().__init__(content, **kwargs)
+        self._cleanup = cleanup
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.body_iterator.aclose()
+                await self._cleanup()
+
+
 async def _release_after_stream(
     generator: AsyncIterator[str],
     lease: _LLMEngineLease,
@@ -1812,6 +1826,7 @@ async def _release_after_stream(
         async for chunk in generator:
             yield chunk
     finally:
+        await _aclose_async_iterator(generator)
         await lease.release()
 
 
@@ -2130,17 +2145,9 @@ def get_sampling_params(
 
 
 def _strip_synthetic_think_prefix(chunk_text: str, think_tag: str) -> str:
-    """Drop the scheduler's synthetic think opener from a raw completions chunk.
-
-    Raw completions are a pure continuation of the prompt. When the prompt
-    itself ends with an open think tag, the scheduler still prepends a
-    synthetic ``"<think>\\n"`` to the first streamed chunk (chat streams rely
-    on it to rebuild the reasoning block), but the opener belongs to the
-    prompt and the non-streaming completions path never returns it. Stripping
-    it keeps both completion paths returning the same continuation.
-    """
-    prefix = f"{think_tag}\n"
-    return chunk_text[len(prefix) :] if chunk_text.startswith(prefix) else chunk_text
+    return (
+        chunk_text[len(think_tag) :] if chunk_text.startswith(think_tag) else chunk_text
+    )
 
 
 def _resolve_thinking_budget(request, model_id: str | None) -> int | None:
@@ -2228,19 +2235,22 @@ def _ignore_eos_kwargs(request) -> dict[str, bool]:
     return {"ignore_eos": True} if getattr(request, "ignore_eos", False) else {}
 
 
-def _specprefill_kwargs(
+def _profile_kwargs(
     engine: BaseEngine, model_id: str, resolved_model: str
-) -> dict[str, bool | float]:
-    """Return the SpecPrefill values of the requested model or exposed profile.
-
-    The attached draft serves requests with different values, so each one carries its own.
-    """
+) -> dict[str, bool | float | str | None]:
     sm = _server_state.settings_manager
-    if sm is None or not getattr(engine, "specprefill_draft_path", None):
+    adapters = getattr(engine, "lora_adapters", None)
+    draft = getattr(engine, "specprefill_draft_path", None)
+    if sm is None or not (adapters or draft):
         return {}
     runtime = sm.get_exposed_profile_runtime_settings_for_request(model_id)
+    kwargs = {}
+    if runtime and adapters:
+        kwargs["adapter"] = runtime[1].lora_adapter or None
+    if not draft:
+        return kwargs
     settings = runtime[1] if runtime else sm.get_settings(resolved_model)
-    return {
+    return kwargs | {
         "specprefill": specprefill_draft(settings) == engine.specprefill_draft_path,
         "specprefill_keep_pct": settings.specprefill_keep_pct or DEFAULT_KEEP_RATE,
         "specprefill_threshold": settings.specprefill_threshold or DEFAULT_THRESHOLD,
@@ -3384,9 +3394,8 @@ async def _with_json_keepalive(
     task = asyncio.ensure_future(coro_or_task)
     keepalive_elapsed = 0.0
 
-    yield " "
-
     try:
+        yield " "
         while not task.done():
             done, _ = await asyncio.wait({task}, timeout=disconnect_poll)
             if done:
@@ -3476,6 +3485,14 @@ async def _json_response_or_keepalive(
     HTTP/ASGI constraint, not a choice.
     """
     task = asyncio.ensure_future(coro)
+
+    async def drain_and_release() -> None:
+        task.cancel()
+        with suppress(BaseException):
+            await task
+        if lease is not None:
+            await lease.release()
+
     try:
         done, _pending = await asyncio.wait(
             {task}, timeout=_JSON_KEEPALIVE_GRACE_S
@@ -3487,11 +3504,7 @@ async def _json_response_or_keepalive(
         # not propagate into it automatically. Drain it before releasing the
         # lease; otherwise inference can continue after ModelRegistry considers
         # the engine idle and eligible for unload.
-        task.cancel()
-        with suppress(BaseException):
-            await task
-        if lease is not None:
-            await lease.release()
+        await drain_and_release()
         raise
     if done:
         if lease is not None:
@@ -3510,7 +3523,9 @@ async def _json_response_or_keepalive(
     generator = _with_json_keepalive(http_request, task)
     if lease is not None:
         generator = _release_after_stream(generator, lease)
-    return StreamingResponse(generator, media_type=media_type, headers=headers)
+    return _CleanupStreamingResponse(
+        generator, drain_and_release, media_type=media_type, headers=headers
+    )
 
 
 @app.get("/health")
@@ -4567,7 +4582,7 @@ async def create_systemone(
                 return (
                     result["answers"],
                     result["input_tokens"],
-                    0,
+                    result.get("cached_tokens", 0),
                     time.perf_counter() - start_time,
                 )
 
@@ -4681,7 +4696,7 @@ async def create_decisions(
                 return (
                     from_systemone(request, result["answers"]),
                     result["input_tokens"],
-                    0,
+                    result.get("cached_tokens", 0),
                     time.perf_counter() - start_time,
                 )
 
@@ -4705,7 +4720,7 @@ async def _chat_model_decisions(
     multimodal = isinstance(engine, VLMBatchedEngine) or getattr(
         engine, "supports_multimodal_fallback", False
     )
-    chat_kwargs = _specprefill_kwargs(
+    chat_kwargs = _profile_kwargs(
         engine, request.model, _serving_model_id(lease, request.model)
     )
 
@@ -4851,7 +4866,7 @@ async def create_completion(
             keepalive = _resolve_keepalive("openai_completion")
             if keepalive == _KEEPALIVE_COMPLETION_CHUNK:
                 keepalive = _completion_keepalive_chunk(response_id, request.model)
-            return StreamingResponse(
+            return _CleanupStreamingResponse(
                 _release_after_stream(
                     _with_request_disconnect_abort(
                         _with_sse_keepalive(
@@ -4877,6 +4892,7 @@ async def create_completion(
                     ),
                     lease,
                 ),
+                lease.release,
                 media_type="text/event-stream",
                 headers={
                     "X-Accel-Buffering": "no",
@@ -4939,9 +4955,7 @@ async def create_completion(
                 gen_kwargs["compiled_grammar"] = compiled_grammar
             gen_kwargs.update(logit_bias_kwargs)
             gen_kwargs.update(_cache_kwargs(http_request))
-            gen_kwargs.update(
-                _specprefill_kwargs(engine, request.model, resolved_model)
-            )
+            gen_kwargs.update(_profile_kwargs(engine, request.model, resolved_model))
 
             # First prompt's first-token timestamp only: later prompts start
             # after earlier generations, so their first_token_at would count
@@ -5454,7 +5468,7 @@ async def create_chat_completion(
         chat_kwargs.update(_ignore_eos_kwargs(request))
         chat_kwargs.update(logit_bias_kwargs)
         chat_kwargs.update(_cache_kwargs(http_request))
-        chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
+        chat_kwargs.update(_profile_kwargs(engine, request.model, resolved_model))
 
         # Add seed for reproducible generation (best-effort)
         if request.seed is not None:
@@ -5548,7 +5562,7 @@ async def create_chat_completion(
                 sse_headers["x-omlx-serving-model"] = serving_attribution
             if response_format_warning:
                 sse_headers["Warning"] = response_format_warning
-            return StreamingResponse(
+            return _CleanupStreamingResponse(
                 _release_after_stream(
                     _with_request_disconnect_abort(
                         _with_sse_keepalive(
@@ -5570,6 +5584,7 @@ async def create_chat_completion(
                     ),
                     lease,
                 ),
+                lease.release,
                 media_type="text/event-stream",
                 headers=sse_headers,
             )
@@ -5627,7 +5642,7 @@ async def create_chat_completion(
             )
 
             # Separate thinking from content
-            raw_text = clean_special_tokens(output.text) if output.text else ""
+            raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
@@ -6452,7 +6467,7 @@ async def stream_completion(
         gen_kwargs["logit_bias"] = logit_bias
     gen_kwargs.update(cache_kwargs or {})
     gen_kwargs.update(
-        _specprefill_kwargs(engine, request.model, resolved_model or request.model)
+        _profile_kwargs(engine, request.model, resolved_model or request.model)
     )
     outputs = engine.stream_generate(
         prompt=prompt,
@@ -8438,7 +8453,7 @@ async def create_anthropic_message(
             chat_template_kwargs=merged_ct_kwargs,
         )
         chat_kwargs.update(_cache_kwargs(http_request))
-        chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
+        chat_kwargs.update(_profile_kwargs(engine, request.model, resolved_model))
 
         # Validate context window before sending to model
         num_prompt_tokens, prepared_prompt = await _prepare_prompt_off_loop(
@@ -8468,7 +8483,7 @@ async def create_anthropic_message(
         chat_kwargs["_request_id"] = inference_request_id
 
         if request.stream:
-            return StreamingResponse(
+            return _CleanupStreamingResponse(
                 _release_after_stream(
                     _with_request_disconnect_abort(
                         _with_sse_keepalive(
@@ -8488,6 +8503,7 @@ async def create_anthropic_message(
                     ),
                     lease,
                 ),
+                lease.release,
                 media_type="text/event-stream",
                 headers={
                     "X-Accel-Buffering": "no",
@@ -8530,7 +8546,7 @@ async def create_anthropic_message(
             )
 
             # Separate thinking from content
-            raw_text = clean_special_tokens(output.text) if output.text else ""
+            raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
@@ -9202,7 +9218,12 @@ async def create_response(
             request.model,
             req_top_k=getattr(request, "top_k", None),
             req_repetition_penalty=getattr(request, "repetition_penalty", None),
+            req_min_p=getattr(request, "min_p", None),
+            req_presence_penalty=getattr(request, "presence_penalty", None),
+            req_frequency_penalty=getattr(request, "frequency_penalty", None),
             req_max_tokens=request.max_output_tokens,
+            req_xtc_probability=getattr(request, "xtc_probability", None),
+            req_xtc_threshold=getattr(request, "xtc_threshold", None),
         )
         chat_kwargs = {
             "max_tokens": max_tokens,
@@ -9265,7 +9286,7 @@ async def create_response(
             chat_template_kwargs=merged_ct_kwargs,
         )
         chat_kwargs.update(_cache_kwargs(http_request))
-        chat_kwargs.update(_specprefill_kwargs(engine, request.model, resolved_model))
+        chat_kwargs.update(_profile_kwargs(engine, request.model, resolved_model))
 
         # Pre-flight prefill memory guard — must precede any StreamingResponse
         # return so PrefillMemoryExceededError can be mapped to HTTP 400.
@@ -9288,7 +9309,7 @@ async def create_response(
             if response_format_warning:
                 sse_headers["Warning"] = response_format_warning
             stream_state = _ResponsesStreamState()
-            return StreamingResponse(
+            return _CleanupStreamingResponse(
                 _release_after_stream(
                     _with_request_disconnect_abort(
                         _with_sse_keepalive(
@@ -9316,6 +9337,7 @@ async def create_response(
                     ),
                     lease,
                 ),
+                lease.release,
                 media_type="text/event-stream",
                 headers=sse_headers,
             )
@@ -9358,7 +9380,7 @@ async def create_response(
             )
 
             # Process output text
-            raw_text = clean_special_tokens(output.text) if output.text else ""
+            raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
@@ -9430,9 +9452,9 @@ async def create_response(
             reasoning_text = (cleaned_thinking or "").strip()
             if reasoning_text:
                 output_items.append(build_reasoning_output_item(reasoning_text))
-            output_items.append(
-                build_message_output_item(cleaned_text.strip() if cleaned_text else "")
-            )
+            message_text = cleaned_text.strip() if cleaned_text else ""
+            if message_text or not tool_calls:
+                output_items.append(build_message_output_item(message_text))
 
             if tool_calls:
                 for tc in tool_calls:
@@ -9560,6 +9582,7 @@ async def stream_responses_api(
     reasoning_opened = False
     reasoning_closed = False
     message_opened = False
+    held_whitespace = ""
     next_output_index = 0
     reasoning_output_index: Optional[int] = None  # captured when reasoning opens
     msg_output_index: Optional[int] = None  # captured when message opens
@@ -9763,6 +9786,31 @@ async def stream_responses_api(
         )
         return events
 
+    def _emit_content_delta(delta: str):
+        nonlocal seq, held_whitespace
+        if not message_opened and not delta.strip():
+            held_whitespace += delta
+            return []
+        delta = held_whitespace + delta
+        held_whitespace = ""
+        events = [*_close_reasoning(), *_open_message()]
+        message_deltas.append(delta)
+        seq = stream_state.next_sequence()
+        events.append(
+            format_sse_event(
+                "response.output_text.delta",
+                {
+                    "type": "response.output_text.delta",
+                    "item_id": msg_id,
+                    "output_index": msg_output_index,
+                    "content_index": 0,
+                    "delta": delta,
+                    "sequence_number": seq,
+                },
+            )
+        )
+        return events
+
     # -----------------------------------------------------------------
 
     # Open message/reasoning items lazily so non-native <think> blocks can still
@@ -9822,27 +9870,11 @@ async def stream_responses_api(
                         yield ev
 
                 if content_delta:
-                    if reasoning_opened and not reasoning_closed:
-                        for ev in _close_reasoning():
-                            yield ev
-                    for ev in _open_message():
-                        yield ev
                     if tool_filter:
                         content_delta = tool_filter.feed(content_delta)
                     if content_delta:
-                        message_deltas.append(content_delta)
-                        seq = stream_state.next_sequence()
-                        yield format_sse_event(
-                            "response.output_text.delta",
-                            {
-                                "type": "response.output_text.delta",
-                                "item_id": msg_id,
-                                "output_index": msg_output_index,
-                                "content_index": 0,
-                                "delta": content_delta,
-                                "sequence_number": seq,
-                            },
-                        )
+                        for ev in _emit_content_delta(content_delta):
+                            yield ev
     except Exception as e:
         if isinstance(e, PrefillMemoryExceededError):
             # Same shadowing as the chat generator (#3036): surface the
@@ -9894,48 +9926,16 @@ async def stream_responses_api(
             for ev in _emit_reasoning_delta(remaining_thinking):
                 yield ev
         if content_delta:
-            if reasoning_opened and not reasoning_closed:
-                for ev in _close_reasoning():
-                    yield ev
-            for ev in _open_message():
-                yield ev
             if tool_filter:
                 content_delta = tool_filter.feed(content_delta)
             if content_delta:
-                message_deltas.append(content_delta)
-                seq = stream_state.next_sequence()
-                yield format_sse_event(
-                    "response.output_text.delta",
-                    {
-                        "type": "response.output_text.delta",
-                        "item_id": msg_id,
-                        "output_index": msg_output_index,
-                        "content_index": 0,
-                        "delta": content_delta,
-                        "sequence_number": seq,
-                    },
-                )
+                for ev in _emit_content_delta(content_delta):
+                    yield ev
         if tool_filter:
             remaining = tool_filter.finish()
             if remaining:
-                if reasoning_opened and not reasoning_closed:
-                    for ev in _close_reasoning():
-                        yield ev
-                for ev in _open_message():
+                for ev in _emit_content_delta(remaining):
                     yield ev
-                message_deltas.append(remaining)
-                seq = stream_state.next_sequence()
-                yield format_sse_event(
-                    "response.output_text.delta",
-                    {
-                        "type": "response.output_text.delta",
-                        "item_id": msg_id,
-                        "output_index": msg_output_index,
-                        "content_index": 0,
-                        "delta": remaining,
-                        "sequence_number": seq,
-                    },
-                )
 
     # Parse tool calls from accumulated text
     tool_calls = None
@@ -9973,21 +9973,8 @@ async def stream_responses_api(
                 for ev in _close_reasoning():
                     yield ev
         if not stream_content and cleaned_text:
-            for ev in _open_message():
+            for ev in _emit_content_delta(cleaned_text):
                 yield ev
-            message_deltas.append(cleaned_text)
-            seq = stream_state.next_sequence()
-            yield format_sse_event(
-                "response.output_text.delta",
-                {
-                    "type": "response.output_text.delta",
-                    "item_id": msg_id,
-                    "output_index": msg_output_index,
-                    "content_index": 0,
-                    "delta": cleaned_text,
-                    "sequence_number": seq,
-                },
-            )
     else:
         # No tools — use raw accumulated text minus thinking.
         thinking_content, regular_content = extract_thinking(
@@ -9995,7 +9982,7 @@ async def stream_responses_api(
             leading_only=leading_only,
             truncated=last_output is not None and last_output.finish_reason == "length",
         )
-        cleaned_text = clean_special_tokens(regular_content) if regular_content else ""
+        cleaned_text = clean_special_tokens(regular_content, engine.tokenizer) if regular_content else ""
 
     recovered_thinking, recovered_content, tool_failure = _finalize_withheld_recovery(
         tool_filter,
@@ -10008,29 +9995,13 @@ async def stream_responses_api(
     if recovered_content:
         # The parser strips the prose before the marker, so rebuild the final
         # text from the raw answer to match the streamed deltas.
-        cleaned_text = clean_special_tokens(regular_content)
+        cleaned_text = clean_special_tokens(regular_content, engine.tokenizer)
     if not tool_calls and not tool_failure:
         for ev in _emit_reasoning_delta(recovered_thinking):
             yield ev
         if recovered_content:
-            if reasoning_opened and not reasoning_closed:
-                for ev in _close_reasoning():
-                    yield ev
-            for ev in _open_message():
+            for ev in _emit_content_delta(recovered_content):
                 yield ev
-            message_deltas.append(recovered_content)
-            seq = stream_state.next_sequence()
-            yield format_sse_event(
-                "response.output_text.delta",
-                {
-                    "type": "response.output_text.delta",
-                    "item_id": msg_id,
-                    "output_index": msg_output_index,
-                    "content_index": 0,
-                    "delta": recovered_content,
-                    "sequence_number": seq,
-                },
-            )
 
     # Reverse Gemma 4 parameter renaming
     if tool_calls and "gemma" in (resolved_model or request.model or "").lower():
@@ -10061,57 +10032,55 @@ async def stream_responses_api(
         for ev in _close_reasoning():
             yield ev
 
-    # Ensure message item is opened (even if no content was streamed).
-    for ev in _open_message():
-        yield ev
+    has_message = message_opened or not tool_calls
+    if has_message:
+        for ev in _open_message():
+            yield ev
 
-    # response.output_text.done
-    seq = stream_state.next_sequence()
-    yield format_sse_event(
-        "response.output_text.done",
-        {
-            "type": "response.output_text.done",
-            "item_id": msg_id,
-            "output_index": msg_output_index,
-            "content_index": 0,
-            "text": final_text,
-            "sequence_number": seq,
-        },
-    )
-
-    # response.content_part.done
-    seq = stream_state.next_sequence()
-    yield format_sse_event(
-        "response.content_part.done",
-        {
-            "type": "response.content_part.done",
-            "item_id": msg_id,
-            "output_index": msg_output_index,
-            "content_index": 0,
-            "part": {"type": "output_text", "text": final_text, "annotations": []},
-            "sequence_number": seq,
-        },
-    )
-
-    # response.output_item.done (message)
-    seq = stream_state.next_sequence()
-    yield format_sse_event(
-        "response.output_item.done",
-        {
-            "type": "response.output_item.done",
-            "output_index": msg_output_index,
-            "item": {
-                "type": "message",
-                "id": msg_id,
-                "status": "completed",
-                "role": "assistant",
-                "content": [
-                    {"type": "output_text", "text": final_text, "annotations": []}
-                ],
+        seq = stream_state.next_sequence()
+        yield format_sse_event(
+            "response.output_text.done",
+            {
+                "type": "response.output_text.done",
+                "item_id": msg_id,
+                "output_index": msg_output_index,
+                "content_index": 0,
+                "text": final_text,
+                "sequence_number": seq,
             },
-            "sequence_number": seq,
-        },
-    )
+        )
+
+        seq = stream_state.next_sequence()
+        yield format_sse_event(
+            "response.content_part.done",
+            {
+                "type": "response.content_part.done",
+                "item_id": msg_id,
+                "output_index": msg_output_index,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": final_text, "annotations": []},
+                "sequence_number": seq,
+            },
+        )
+
+        seq = stream_state.next_sequence()
+        yield format_sse_event(
+            "response.output_item.done",
+            {
+                "type": "response.output_item.done",
+                "output_index": msg_output_index,
+                "item": {
+                    "type": "message",
+                    "id": msg_id,
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [
+                        {"type": "output_text", "text": final_text, "annotations": []}
+                    ],
+                },
+                "sequence_number": seq,
+            },
+        )
 
     # Build output items for final response
     output_items = []
@@ -10125,15 +10094,18 @@ async def stream_responses_api(
                 "summary": [{"type": "summary_text", "text": reasoning_text}],
             }
         )
-    output_items.append(
-        {
-            "type": "message",
-            "id": msg_id,
-            "status": "completed",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": final_text, "annotations": []}],
-        }
-    )
+    if has_message:
+        output_items.append(
+            {
+                "type": "message",
+                "id": msg_id,
+                "status": "completed",
+                "role": "assistant",
+                "content": [
+                    {"type": "output_text", "text": final_text, "annotations": []}
+                ],
+            }
+        )
 
     # Emit function call items if present
     if tool_calls:

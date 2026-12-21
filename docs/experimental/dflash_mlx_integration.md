@@ -12,6 +12,7 @@ oMLX runs DFlash inside its standard engines. `BatchedEngine` (mlx-lm text model
 |---|---|---|
 | Qwen3.5 / Qwen3.6 / Qwen3.8 (`qwen3_5`, `qwen3_5_moe`) | VLM or text | concurrent rows |
 | Qwen4-35B-A3B (`qwen4_moe`) | VLM | concurrent rows with incoai/Qwen4-35B-A3B-DFlash2 |
+| Qwen3.8 Flash Next (`qwen4_exp`) | VLM | concurrent rows with incoai/Qwen3.8-Flash-Next-DFlash2 |
 | Qwen3, Qwen3-MoE (`qwen3`, `qwen3_moe`) | text | single row |
 | Laguna (`laguna`) | text | single row |
 | MiMo V2 (`mimo_v2`, `mimo_v2_flash`) | text | single row |

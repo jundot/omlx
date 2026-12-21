@@ -9,9 +9,9 @@ import mlx.nn as nn
 from ...custom_kernels.nax import is_nax_available
 from ...custom_kernels.sparse_index import fast as index_fast
 from ..glm_moe_dsa.indexer_nax import indexer_scores_nax, max_rows_per_call
-from . import sparse_mqa_nax
+from . import sparse_mqa_metal3, sparse_mqa_nax
 from .config import TextConfig
-from .kernels import indexer_scores_h4_d128
+from .kernels import indexer_scores_d128
 
 _NATIVE_TOPK_SIZES = (512, 2048)
 _NAX_INDEXER_MIN_ROWS = 8
@@ -34,7 +34,7 @@ def _select_topk(scores: mx.array, topk: int) -> mx.array:
 
 
 class MistralLarge5Indexer(nn.Module):
-    """NoPE DSA lightning indexer (4 heads, dim 128, topk 2048)."""
+    """NoPE DSA lightning indexer (4 or 8 heads, dim 128, topk 2048)."""
 
     def __init__(
         self,
@@ -91,9 +91,29 @@ class MistralLarge5Indexer(nn.Module):
         if (
             mx.default_device() == mx.gpu
             and mask_chunk is None
+            and lc >= _NAX_INDEXER_MIN_ROWS
+            and not is_nax_available()
+            and sparse_mqa_metal3.supports_indexer(q_chunk, k, w_chunk)
+        ):
+            use_native_topk = (
+                index_fast.is_native_available()
+                and self.index_topk in _NATIVE_TOPK_SIZES
+            )
+            return sparse_mqa_metal3.indexer_scores_tiled(
+                q_chunk,
+                k,
+                w_chunk,
+                q_offset,
+                out_dtype=q_chunk.dtype if use_native_topk else mx.float32,
+                sentinel=-1e30 if use_native_topk else -float("inf"),
+            )
+
+        if (
+            mx.default_device() == mx.gpu
+            and mask_chunk is None
             and lc < _NAX_INDEXER_MIN_ROWS
             and head_dim == 128
-            and q_chunk.shape[2] == 4
+            and q_chunk.shape[2] in (4, 8)
             and q_chunk.dtype == k.dtype
             and q_chunk.dtype in (mx.bfloat16, mx.float16)
         ):
@@ -101,7 +121,7 @@ class MistralLarge5Indexer(nn.Module):
                 index_fast.is_native_available()
                 and self.index_topk in _NATIVE_TOPK_SIZES
             )
-            return indexer_scores_h4_d128(
+            return indexer_scores_d128(
                 q_chunk,
                 k,
                 w_chunk,
@@ -263,10 +283,10 @@ class MistralSparseMQAAttention(nn.Module):
             mx.default_device() == mx.gpu
             and not isinstance(mask, mx.array)
             and q_len >= _SPARSE_MQA_BATCHED_ROWS
-            and is_nax_available()
             and sparse_mqa_nax.supports(queries, keys, values, topk_idx)
         ):
-            return sparse_mqa_nax.sparse_mqa_attention(
+            kernel = sparse_mqa_nax if is_nax_available() else sparse_mqa_metal3
+            return kernel.sparse_mqa_attention(
                 queries, keys, values, topk_idx, self.scale
             )
 
@@ -284,8 +304,8 @@ class MistralSparseMQAAttention(nn.Module):
             idx_c = topk_idx[:, start:end, :]
             val_c = valid[:, start:end, :]
             if b_idx is None:
-                k_sel = k_flat[0][idx_c]
-                v_sel = v_flat[0][idx_c]
+                k_sel = mx.take(k_flat.reshape(-1, k_flat.shape[-1]), idx_c, axis=0)
+                v_sel = mx.take(v_flat.reshape(-1, v_flat.shape[-1]), idx_c, axis=0)
             else:
                 k_sel = k_flat[b_idx, idx_c]
                 v_sel = v_flat[b_idx, idx_c]

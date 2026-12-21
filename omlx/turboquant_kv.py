@@ -855,7 +855,11 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
             value_states.append((vs, rows, p))
             rows += _state_rows(ks)
 
-        if rows:
+        if len(caches) == 1 and rows == 1:
+            source = caches[0]
+            batch.keys = _slice_state(source.keys, _state_length(source.keys))
+            batch.values = _slice_state(source.values, _state_length(source.values))
+        elif rows:
             capacity = _spare_capacity(max_length)
             batch.keys = _place_states(reference_key_state, key_states, rows, capacity)
             batch.values = _place_states(
