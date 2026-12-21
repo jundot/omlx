@@ -12,6 +12,7 @@ from omlx.cluster.planner import (
     ModelLayout,
     NodeBudget,
     PlanningError,
+    _deepseek_v41_kv_bytes_per_token_layers,
     _kv_bytes_per_token_per_layer,
     _kv_cache_replicated_across_tp,
     plan_hybrid,
@@ -320,3 +321,160 @@ def test_kv_replication_survives_the_wire():
 
     model = _model(kv_per_token_per_layer=1152, kv_replicated=True)
     assert ModelLayout.from_dict(model.to_dict()).kv_replicated_across_tp is True
+
+
+# DeepSeek V4.1 keeps a fixed sliding window on every layer and a compressed
+# latent (plus index key) only on its source layers; the rest read the shared
+# slots. The deployed REAP160 checkpoint's prompt-cache snapshots, at a
+# pipeline split between layers 19 and 20, measured 534 bytes/token over
+# 0-19 and 356 over 20-39.
+DS41_TEXT = {
+    "model_type": "deepseek_v41_text",
+    "num_hidden_layers": 40,
+    "num_attention_heads": 64,
+    "num_key_value_heads": 1,
+    "head_dim": 512,
+    "index_head_dim": 128,
+    "compress_ratios": [0, 0] + [2] * 18 + [1] * 20 + [0, 0, 0],
+    "kv_source_layer_ids": [2, 8, 14, 20],
+    "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
+}
+
+
+def _ds41_config():
+    return {"model_type": "deepseek_v41", "text_config": dict(DS41_TEXT)}
+
+
+def _ds41_model():
+    series = _deepseek_v41_kv_bytes_per_token_layers(_ds41_config())
+    return ModelLayout(
+        source="test",
+        fixed_weight_bytes=1 * GIB,
+        layer_weight_bytes=(GIB,) * 40,
+        tensor_parallel_heads=64,
+        supports_tensor_parallel=True,
+        kv_bytes_per_token_per_layer=23,
+        kv_replicated_across_tp=True,
+        kv_bytes_per_token_layer_bytes=series,
+    )
+
+
+def test_deepseek_v41_cache_is_priced_per_source_layer():
+    """A packed row of the compressed latent is 288 B, the index key 68 B.
+
+    A ratio-2 source stores one of each every other token; the ratio-1 source
+    stores them every token; the remaining 36 layers store neither.
+    """
+
+    series = _deepseek_v41_kv_bytes_per_token_layers(_ds41_config())
+
+    assert len(series) == 40
+    assert series[2] == series[8] == series[14] == (288 + 68) // 2 == 178
+    assert series[20] == 288 + 68 == 356
+    assert sum(series[:20]) == 534
+    assert sum(series[20:]) == 356
+    assert sum(series) == 890
+
+
+def test_deepseek_v41_does_not_fall_back_to_the_uniform_formula():
+    """The uniform formula charges all 40 layers 2048 B/token — 92x too much.
+
+    The average of the real series is what the per-layer figure stands for;
+    reserving by it over-counts by 30 B/token, where the uniform formula
+    over-counted by 81,030.
+    """
+
+    config = _ds41_config()
+
+    assert _kv_bytes_per_token_per_layer(config) == 23
+    assert _kv_cache_replicated_across_tp(config) is True
+
+
+def test_a_deepseek_v41_series_is_unreadable_rather_than_guessed():
+    assert _deepseek_v41_kv_bytes_per_token_layers({"model_type": "deepseek_v41"}) == ()
+    broken = _ds41_config()
+    broken["text_config"]["kv_source_layer_ids"] = [2, 8, 14, 20]
+    broken["text_config"].pop("compress_ratios")
+    assert _deepseek_v41_kv_bytes_per_token_layers(broken) == ()
+
+
+def test_each_stage_is_reserved_for_the_cache_sources_it_holds():
+    """Charging every layer the average misprices both halves of a split."""
+
+    model = _ds41_model()
+    plan = plan_unequal_pipeline(model, _nodes(2, 64), context_tokens=32768)
+    by_start = {a.start_layer: a for a in plan.assignments}
+
+    assert set(by_start) == {0, 20}
+    assert by_start[0].kv_cache_bytes == 534 * 32768
+    assert by_start[0].kv_bytes_per_token == 534
+    assert by_start[20].kv_cache_bytes == 356 * 32768
+    assert by_start[20].kv_bytes_per_token == 356
+
+
+def test_a_replicated_v41_cache_is_reserved_whole_on_every_tp_member():
+    """Under tensor parallelism both members hold all 40 layers' cache."""
+
+    model = _ds41_model()
+    plan = plan_hybrid(model, _nodes(2, 64), tensor_parallel_size=2,
+                       context_tokens=32768)
+
+    assert len(plan.assignments) == 2
+    for assignment in plan.assignments:
+        assert assignment.kv_cache_bytes == 890 * 32768
+
+
+def test_the_stage_holding_the_sources_needs_more_than_an_equal_share():
+    """The scalar average prices each half at 20 layers x 23 B/token.
+
+    That passes the source stage by 73 B/token, which is a stage planned to
+    fit and then killed by its first long prompt. Sized to the true figure it
+    plans; sized to the average it is refused.
+    """
+
+    model = _ds41_model()
+
+    def nodes(allowance):
+        capacity = model.fixed_weight_bytes + 20 * GIB + allowance
+        return [
+            NodeBudget(
+                node_id=f"n{i}", capacity_bytes=capacity, reserve_bytes=0, rank=i
+            )
+            for i in range(2)
+        ]
+
+    with pytest.raises(PlanningError):
+        plan_unequal_pipeline(model, nodes(20 * 23 * 32768), context_tokens=32768)
+
+    plan = plan_unequal_pipeline(model, nodes(534 * 32768), context_tokens=32768)
+    assert sorted(a.kv_cache_bytes for a in plan.assignments) == [
+        356 * 32768,
+        534 * 32768,
+    ]
+
+
+def test_a_series_must_name_every_layer():
+    series = _deepseek_v41_kv_bytes_per_token_layers(_ds41_config())
+
+    with pytest.raises(ValueError):
+        ModelLayout(
+            source="test",
+            fixed_weight_bytes=0,
+            layer_weight_bytes=(1,) * 40,
+            kv_bytes_per_token_layer_bytes=series[:-1],
+        )
+    with pytest.raises(ValueError):
+        ModelLayout(
+            source="test",
+            fixed_weight_bytes=0,
+            layer_weight_bytes=(1,) * 40,
+            kv_bytes_per_token_layer_bytes=series[:-1] + (-1,),
+        )
+
+
+def test_the_kv_series_survives_the_wire():
+    model = _ds41_model()
+
+    assert ModelLayout.from_dict(model.to_dict()).kv_bytes_per_token_layer_bytes == (
+        model.kv_bytes_per_token_layer_bytes
+    )
