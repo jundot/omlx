@@ -2520,6 +2520,67 @@ private struct ExperimentalSection: View {
                                   options: ModelSettingsScreenVM.aneFractionOptions(current: vm.qwen35AnePrefillSharedFraction, presets: vm.model?.anePrefillSharedFractions ?? []))
                         }
                     }
+                    if vm.isMistral5AnePrefillModel && aneAdvanced {
+                        Row {
+                            Menu(String(localized: "settings.experimental.qwen_ane.tuner.menu",
+                                        defaultValue: "Tuner overrides",
+                                        comment: "Menu label for hardware overrides in the ANE split tuner")) {
+                                Toggle(String(localized: "settings.experimental.qwen_ane.tuner.allow_ane_gdn",
+                                              defaultValue: "Allow GDN on ANE",
+                                              comment: "ANE tuner override: allow GDN layers on the ANE"),
+                                       isOn: $vm.aneTuningAllowANEGDN)
+                                Toggle(
+                                    String(localized: "settings.experimental.qwen_ane.tuner.allow_causal_pipeline",
+                                           defaultValue: "Allow causal 2-chunk pipeline",
+                                           comment: "ANE tuner override: allow causal 2-chunk ANE/GPU staggered pipelining"),
+                                    isOn: $vm.aneTuningAllowCausalPipeline
+                                )
+                                .disabled(!vm.aneTuningAllowANEGDN)
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                        }
+                        Row(label: String(localized: "settings.experimental.qwen_ane.sequence.label", defaultValue: "ANE Prompt Block")) {
+                            TextInput(text: vm.bindProfile($vm.qwen35AnePrefillSequenceLength), placeholder: "2048", mono: true,
+                                      isNumeric: true, range: 1024...262_144, step: 64, width: .controlCompact)
+                        }
+                        Row(label: String(localized: "settings.experimental.qwen_ane.gdn_fraction.label", defaultValue: "GDN on ANE")) {
+                            TextInput(text: vm.bindProfile($vm.qwen35AnePrefillGdnFraction), placeholder: "1.0", mono: true,
+                                      isNumeric: true, range: 0.0...1.0, step: 0.05, width: .controlCompact)
+                        }
+                        Row(label: String(localized: "settings.experimental.qwen_ane.mlp_fraction.label", defaultValue: "MLP on ANE")) {
+                            TextInput(text: vm.bindProfile($vm.qwen35AnePrefillFraction), placeholder: "0.55", mono: true,
+                                      isNumeric: true, range: 0.0...1.0, step: 0.05, width: .controlCompact)
+                        }
+                        Row(label: String(localized: "settings.experimental.k2_ane.shared", defaultValue: "Shared MLP on ANE")) {
+                            TextInput(text: vm.bindProfile($vm.qwen35AnePrefillSharedFraction), placeholder: "0.0", mono: true,
+                                      isNumeric: true, range: 0.0...1.0, step: 0.05, width: .controlCompact)
+                                .disabled(vm.qwen35AnePrefillCausalPipeline)
+                        }
+                        Row(label: String(localized: "settings.experimental.qwen_ane.dual.label", defaultValue: "Use Both ANEs"),
+                            sublabel: String(localized: "settings.experimental.qwen_ane.dual.sub",
+                                             defaultValue: "Pin one resident procedure bank to each physical ANE. Recommended on M3 Ultra.")) {
+                            RowSwitch(isOn: vm.bindProfile($vm.qwen35AnePrefillDualAne))
+                                .disabled(vm.qwen35AnePrefillCausalPipeline)
+                        }
+                        Row(label: String(localized: "settings.experimental.qwen_ane.causal_pipeline.label",
+                                          defaultValue: "Process two blocks together"),
+                            sublabel: String(localized: "settings.experimental.qwen_ane.causal_pipeline.sub",
+                                             defaultValue: "Uses both ANEs and GDN. CPU sharing and fused down projection are disabled.")) {
+                            RowSwitch(isOn: Binding(
+                                get: { vm.qwen35AnePrefillCausalPipeline },
+                                set: { enabled in
+                                    vm.qwen35AnePrefillCausalPipeline = enabled
+                                    if enabled {
+                                        vm.qwen35AnePrefillDualAne = true
+                                        vm.qwen35AnePrefillGdn = true
+                                        vm.qwen35AnePrefillSharedFraction = "0"
+                                    }
+                                    vm.refreshProfileDirty()
+                                }
+                            ))
+                        }
+                    }
                 }
                 if vm.isQwen35AnePrefillModel && vm.qwen35AnePrefillEnabled && aneAdvanced {
                     Row {

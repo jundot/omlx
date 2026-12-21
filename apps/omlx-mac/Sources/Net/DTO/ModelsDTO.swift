@@ -46,6 +46,8 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     var reasoningEffortCustom: Bool? = nil
     var anePrefillBackend: String? = nil
     var anePrefillDefaultFraction: Double? = nil
+    var anePrefillDefaultGdnFraction: Double? = nil
+    var anePrefillDefaultSharedFraction: Double? = nil
     var anePrefillMlpFractions: [Double]? = nil
     var anePrefillSharedFractions: [Double]? = nil
     var embeddingAudioSupported: Bool? = nil
