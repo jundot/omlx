@@ -989,7 +989,6 @@ def verify_link_reachability(
             local.host,
             ("/sbin/ping", "-n", "-c", "1", "-W", "1000", remote.address),
         )
-        # macOS Firewall stealth mode drops ICMP echo by default.
         if ping.returncode != 0 and not _tcp_probe_succeeds(run, local, remote):
             return False, (
                 f"{local.host} routes {remote.address} over {local.interface}, "
@@ -1011,8 +1010,6 @@ def _tcp_probe_succeeds(
     )
     bound = run(
         local.host,
-        # Absolute like the other remote stdlib probes: a bare
-        # python3 resolves through the login shell's PATH.
         ("/usr/bin/python3", "-c", script, local.address, remote.address),
     )
     return bound.returncode == 0
