@@ -55,10 +55,29 @@ logger = logging.getLogger(__name__)
 
 _MIN_SEQUENCE_LENGTH = 1024
 _SEQUENCE_ALIGNMENT = 64
+_DEFAULT_NEAR_FULL_TAIL_SLACK = 64
 _MAX_PROCS_PER_BANK = 256
 _MAX_BANK_BYTES = 1536 << 20
 _MIN_BANK_BYTES = 256 << 20
 _QMM_VARIANT = 8
+
+
+def _resolve_tail_padding_min_tokens(
+    sequence_length: int, tail_padding_min_tokens: int | None
+) -> int:
+    """Resolve tokenwise tail-padding threshold for ``sequence_length``."""
+    if tail_padding_min_tokens is None:
+        return max(
+            int(sequence_length * 0.95),
+            sequence_length - _DEFAULT_NEAR_FULL_TAIL_SLACK,
+        )
+    threshold = int(tail_padding_min_tokens)
+    if not 0 <= threshold < sequence_length:
+        raise ValueError(
+            "Muse Glimmer ANE tail_padding_min_tokens must be in "
+            f"[0, {sequence_length}), got {threshold}"
+        )
+    return threshold
 
 
 def _unwrap_language_model(model: Any) -> Any:
@@ -249,6 +268,7 @@ class _GlimmerCausalPipelineConfig:
     sequence_length: int
     attn_map: dict[int, _GlimmerAttnEntry]
     mlp_map: dict[int, _GlimmerMLPEntry]
+    tail_padding_min_tokens: int = 0
     causal_pipeline: bool = True
     active: bool = True
     attn_q_gate: bool = False
@@ -664,6 +684,91 @@ def run_glimmer_single_chunk(
     return model_inner.norm(h)
 
 
+def _run_glimmer_gpu_chunk(
+    model_inner: Any,
+    hidden_states: mx.array,
+    layer_caches: list[Any],
+) -> mx.array:
+    """Run one residual short tail through ``model_inner.layers`` on GPU."""
+    from mlx_lm.models.base import create_attention_mask
+    from mlx_lm.models.cache import RotatingKVCache
+
+    h = mx.contiguous(hidden_states)
+    full_mask = create_attention_mask(h, layer_caches[model_inner.full_attention_idx])
+    sliding_mask = None
+    if model_inner.sliding_attention_idx is not None:
+        sliding_cache = layer_caches[model_inner.sliding_attention_idx]
+        if not isinstance(sliding_cache, RotatingKVCache):
+            sliding_mask = create_attention_mask(
+                h, sliding_cache, window_size=model_inner.sliding_window
+            )
+    for layer, layer_cache in zip(model_inner.layers, layer_caches, strict=False):
+        mask = sliding_mask if layer.is_sliding else full_mask
+        h = layer(h, mask=mask, cache=layer_cache)
+    return model_inner.norm(h)
+
+
+def run_glimmer_ane_tiled(
+    model_inner: Any,
+    hidden_states: mx.array,
+    layer_caches: list[Any],
+    config: _GlimmerCausalPipelineConfig,
+) -> mx.array:
+    """Tile arbitrary Muse Glimmer prefill widths across causal pairs and ANE tiles."""
+    total_len = int(hidden_states.shape[1])
+    seq_len = int(config.sequence_length)
+    pair_len = 2 * seq_len
+    single_pad_min = int(config.tail_padding_min_tokens)
+    causal_tail_min = min(single_pad_min, seq_len // 4) if single_pad_min > 0 else 0
+
+    parts: list[mx.array] = []
+    offset = 0
+    while offset < total_len:
+        rem = total_len - offset
+        if config.causal_pipeline and rem >= pair_len:
+            end = offset + pair_len
+            parts.append(
+                run_glimmer_causal_pair(
+                    model_inner, hidden_states[:, offset:end], layer_caches, config
+                )
+            )
+        elif (
+            config.causal_pipeline
+            and causal_tail_min > 0
+            and rem >= seq_len + causal_tail_min
+        ):
+            end = total_len
+            parts.append(
+                run_glimmer_causal_pair(
+                    model_inner, hidden_states[:, offset:end], layer_caches, config
+                )
+            )
+        elif rem >= seq_len:
+            end = offset + seq_len
+            parts.append(
+                run_glimmer_single_chunk(
+                    model_inner, hidden_states[:, offset:end], layer_caches, config
+                )
+            )
+        elif single_pad_min > 0 and rem >= single_pad_min:
+            end = total_len
+            parts.append(
+                run_glimmer_single_chunk(
+                    model_inner, hidden_states[:, offset:end], layer_caches, config
+                )
+            )
+        else:
+            end = total_len
+            parts.append(
+                _run_glimmer_gpu_chunk(
+                    model_inner, hidden_states[:, offset:end], layer_caches
+                )
+            )
+        offset = end
+
+    return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
+
+
 def _compile_bank_spans(
     builder: Any,
     item_bytes: list[int],
@@ -716,6 +821,7 @@ def _record_status(
     dual_count: int = 0,
     resident_programs: int = 0,
     sequence_length: int = 0,
+    tail_padding_min_tokens: int = 0,
     nax_excluded: bool = False,
     causal_pipeline: _GlimmerCausalPipelineConfig | None = None,
 ) -> None:
@@ -735,6 +841,9 @@ def _record_status(
             target, "_omlx_ane_resident_program_count", resident_programs
         )
         object.__setattr__(target, "_omlx_ane_prefill_sequence_length", sequence_length)
+        object.__setattr__(
+            target, "_omlx_ane_tail_padding_min_tokens", tail_padding_min_tokens
+        )
         object.__setattr__(target, "_omlx_ane_prefill_shed", False)
         object.__setattr__(target, "_omlx_ane_nax_excluded", nax_excluded)
         object.__setattr__(target, "_omlx_ane_causal_pipeline_config", causal_pipeline)
@@ -785,6 +894,9 @@ def muse_glimmer_ane_prefill_status(model: Any) -> dict[str, Any]:
         ),
         "sequence_length": int(
             getattr(model, "_omlx_ane_prefill_sequence_length", 0) or 0
+        ),
+        "tail_padding_min_tokens": int(
+            getattr(model, "_omlx_ane_tail_padding_min_tokens", 0) or 0
         ),
         "causal_pipeline": bool(is_cfg and cfg.active and cfg.causal_pipeline),
         "causal_pairs": int(cfg.pairs if is_cfg else 0),
@@ -996,6 +1108,7 @@ def enable_muse_glimmer_ane_prefill(
     model: Any,
     *,
     sequence_length: int = 2048,
+    tail_padding_min_tokens: int | None = None,
     fraction: float = 0.65,
     max_layers: int = 64,
     gdn: bool = True,
@@ -1034,6 +1147,9 @@ def enable_muse_glimmer_ane_prefill(
             f"Muse Glimmer ANE sequence_length must be >= {_MIN_SEQUENCE_LENGTH} "
             f"and a multiple of {_SEQUENCE_ALIGNMENT}, got {sequence_length}"
         )
+    eff_tail_pad = _resolve_tail_padding_min_tokens(
+        sequence_length, tail_padding_min_tokens
+    )
 
     layers = _iter_glimmer_layers(model)
     if not layers:
@@ -1064,6 +1180,7 @@ def enable_muse_glimmer_ane_prefill(
         sequence_length=sequence_length,
         attn_map=attn_map,
         mlp_map=mlp_map,
+        tail_padding_min_tokens=eff_tail_pad,
         causal_pipeline=bool(causal_pipeline),
         active=True,
         attn_q_gate=bool(attn_map and eff_gdn_frac >= 0.75),
@@ -1078,13 +1195,15 @@ def enable_muse_glimmer_ane_prefill(
         dual_count=(attn_count + mlp_count) if effective_dual else 0,
         resident_programs=resident,
         sequence_length=sequence_length,
+        tail_padding_min_tokens=eff_tail_pad,
         causal_pipeline=cfg,
     )
     logger.info(
-        "Muse Glimmer ANE prefill enabled in %.2fs: T=%d dual_ane=%s "
+        "Muse Glimmer ANE prefill enabled in %.2fs: T=%d tail_pad_min=%d dual_ane=%s "
         "causal_pipeline=%s attn=%d(q_gate=%s) mlp=%d(frac=%.2f) banks=%d (%.2f GiB)",
         time.perf_counter() - t0,
         sequence_length,
+        eff_tail_pad,
         effective_dual,
         bool(causal_pipeline),
         attn_count,

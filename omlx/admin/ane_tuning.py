@@ -3499,6 +3499,15 @@ async def _run_glimmer_tuning(run: ANETuningRun, engine_pool: Any) -> None:
             best = baseline_result
 
         best_enabled = bool(best["enabled"])
+        tail_padding_min_tokens = (
+            _tail_padding_min_tokens(
+                run.request.sequence_length,
+                baseline_result.get("processing_tps"),
+                best.get("processing_tps"),
+            )
+            if best_enabled
+            else 0
+        )
         run.recommendation = {
             "backend": "glimmer",
             "enabled": best_enabled,
@@ -3511,7 +3520,7 @@ async def _run_glimmer_tuning(run: ANETuningRun, engine_pool: Any) -> None:
             "processing_tps": best["processing_tps"],
             "speedup_percent": best["speedup_percent"],
             "sequence_length": run.request.sequence_length,
-            "tail_padding_min_tokens": 0,
+            "tail_padding_min_tokens": tail_padding_min_tokens,
         }
         run.status = "completed"
         run.phase = "completed"

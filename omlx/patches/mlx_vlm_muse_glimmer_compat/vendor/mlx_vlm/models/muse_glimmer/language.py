@@ -458,25 +458,17 @@ class TextModel(nn.Module):
 
                 seq_len = int(ane_cfg.sequence_length)
                 cur_len = int(hidden_states.shape[1])
-                causal_hit = bool(
-                    ane_cfg.causal_pipeline
-                    and (seq_len + seq_len // 4) <= cur_len <= 2 * seq_len
-                )
-                single_hit = int(seq_len * 0.95) <= cur_len <= seq_len
-                if (causal_hit or single_hit) and not is_row_exact_armed():
+                pad_min = int(getattr(ane_cfg, "tail_padding_min_tokens", 0) or 0)
+                ane_hit = cur_len >= seq_len or (pad_min > 0 and cur_len >= pad_min)
+                if ane_hit and not is_row_exact_armed():
                     from omlx.patches.muse_glimmer_ane_prefill import (
-                        run_glimmer_causal_pair,
-                        run_glimmer_single_chunk,
+                        run_glimmer_ane_tiled,
                     )
 
                     active_cache = (
                         [None] * len(self.layers) if cache is None else cache
                     )
-                    if causal_hit:
-                        return run_glimmer_causal_pair(
-                            self, hidden_states, active_cache, ane_cfg
-                        )
-                    return run_glimmer_single_chunk(
+                    return run_glimmer_ane_tiled(
                         self, hidden_states, active_cache, ane_cfg
                     )
         return self._run_layers(hidden_states, cache, layout)

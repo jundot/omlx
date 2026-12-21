@@ -535,9 +535,9 @@ def test_glimmer_guards_row_exact_and_multimodal(monkeypatch):
     _ = model(prompt, inputs_embeds=embeds, cache=model.make_cache())
     assert counters["launch"] == 0
 
-    # 3. Non-matching length (T + 8) must bypass ANE
-    odd_prompt = mx.random.randint(0, 256, (1, seq_len + 8), dtype=mx.int32)
-    _ = model(odd_prompt, cache=model.make_cache())
+    # 3. Short prompt below tail_padding_min_tokens must bypass ANE
+    short_prompt = mx.random.randint(0, 256, (1, seq_len // 2), dtype=mx.int32)
+    _ = model(short_prompt, cache=model.make_cache())
     assert counters["launch"] == 0
 
 
@@ -687,3 +687,69 @@ def test_glimmer_tuner_settings_and_full_flow(monkeypatch):
     assert run.recommendation["dual_ane"] is True
     assert run.recommendation["processing_tps"] == 568.4
     assert run.recommendation["speedup_percent"] > 70.0
+    assert run.recommendation["tail_padding_min_tokens"] == 1190
+
+
+def test_glimmer_ane_tiles_wide_chunks_and_gpu_tails(monkeypatch):
+    """Chunks > 2*T tile across causal pairs; T + short tail runs ANE + GPU tail."""
+    from omlx.memory_monitor import _ane_prefill_transient_bytes
+
+    _install_fake_ane(monkeypatch)
+    mx.random.seed(11)
+    model = _tiny_glimmer_model(bits=8, group_size=64)
+    seq_len = 64
+
+    enable_muse_glimmer_ane_prefill(
+        model,
+        sequence_length=seq_len,
+        fraction=0.5,
+        gdn_fraction=1.0,
+        dual_ane=True,
+        causal_pipeline=True,
+    )
+    assert _ane_prefill_transient_bytes(
+        model
+    ) == muse_glimmer_ane_prefill_transient_bytes(model)
+    assert _ane_prefill_transient_bytes(model) > 0
+
+    # 1. Wide 4*T - 1 chunk -> 2 causal pairs (2*T + (T + T-1 padded))
+    wide_len = 4 * seq_len - 1
+    tokens = mx.random.randint(0, 256, (1, wide_len), dtype=mx.int32)
+    mx.eval(tokens)
+
+    cache = model.make_cache()
+    logits = model(tokens, cache=cache).logits
+    mx.eval(logits, *[c.state for c in cache])
+    assert logits.shape == (1, wide_len, 256)
+    assert muse_glimmer_ane_prefill_status(model)["causal_pairs"] == 2
+
+    # 2. T + short tail (below T + T//4) -> 1 single-chunk ANE + short GPU tail
+    short_len = seq_len + 8
+    tok_short = mx.random.randint(0, 256, (1, short_len), dtype=mx.int32)
+    mx.eval(tok_short)
+
+    disable_muse_glimmer_ane_prefill(model)
+    ref_cache = model.make_cache()
+    ref_logits = model(tok_short, cache=ref_cache).logits
+    mx.eval(ref_logits, *[c.state for c in ref_cache])
+
+    enable_muse_glimmer_ane_prefill(
+        model,
+        sequence_length=seq_len,
+        fraction=0.5,
+        gdn_fraction=1.0,
+        dual_ane=True,
+        causal_pipeline=True,
+    )
+    ane_cache = model.make_cache()
+    ane_logits = model(tok_short, cache=ane_cache).logits
+    mx.eval(ane_logits, *[c.state for c in ane_cache])
+
+    st = muse_glimmer_ane_prefill_status(model)
+    assert st["causal_pairs"] == 0
+    assert st["single_chunks"] == 1
+    diff = mx.max(
+        mx.abs(ref_logits.astype(mx.float32) - ane_logits.astype(mx.float32))
+    ).item()
+    assert diff < 0.08
+    disable_muse_glimmer_ane_prefill(model)
