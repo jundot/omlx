@@ -303,6 +303,7 @@ _A8_EXACT_MODEL_TYPES = (
     "deepseek_v41",
     "minimax_m3",
     "minimax_m3_vl",
+    "muse_glimmer",
 )
 
 
@@ -310,9 +311,10 @@ def oq_a8_model_supported(config_type: str | None) -> bool:
     """True for the model families the A8 prefill paths can route.
 
     Qwen3.5/3.6/3.8 match by prefix. Qwen3.8-Flash-Next (``qwen4_exp``),
-    ``qwen4_moe``, DeepSeek V4.1 and MiniMax M3/M3.1 match exactly: only those validated
-    checkpoint families have routed-expert A8, so a ``qwen4`` prefix would
-    admit unvalidated models.
+    ``qwen4_moe``, DeepSeek V4.1, MiniMax M3/M3.1 and dense Muse Glimmer
+    match exactly: only those validated checkpoint families have routed-expert
+    A8 or model-local dense wrappers, so a ``qwen4`` prefix would admit
+    unvalidated models.
     """
     config_type = str(config_type or "").lower().replace("-", "_")
     return config_type in _A8_EXACT_MODEL_TYPES or config_type.startswith(
@@ -453,9 +455,9 @@ class ModelSettings:
             (zero lets Accelerate choose).
         qwen35_ane_prefill_cpu_shared_resource: Use dispatch_apply's
             shared-resource scheduling attributes for manually sharded CPU work.
-        a8_prefill_enabled: Route eligible Qwen3.5/3.6/3.8, DeepSeek V4.1 and
-            MiniMax M3 prefill matmuls through the INT8-activation (QxA8)
-            tensor kernels.
+        a8_prefill_enabled: Route eligible Qwen3.5/3.6/3.8, DeepSeek V4.1,
+            MiniMax M3 and Muse Glimmer prefill matmuls through the
+            INT8-activation (QxA8) tensor kernels.
             Prefill only, and only a speed-up on hardware with native INT8
             tensor operations -- M5-series and newer. On anything older it
             applies only to a Prefill Accelerator Mac's layers. Off unless
@@ -467,7 +469,8 @@ class ModelSettings:
             GS64 routed experts, shared expert and dense projections. MiniMax
             M3/M3.1 covers its affine GS64 routed experts (NVFP4 experts stay
             on the A16 path), shared expert and dense projections except the
-            sparse-attention indexer.
+            sparse-attention indexer. Muse Glimmer covers its affine GS64
+            dense attention and MLP projections; the LM head stays on A16.
             Mutually exclusive with qwen35_ane_prefill_enabled.
         a8_prefill_min_tokens: Shortest sequence routed to the kernels.
         moe_expert_offload_enabled: Stream MoE expert weights from the
