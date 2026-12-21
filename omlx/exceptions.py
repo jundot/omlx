@@ -653,6 +653,8 @@ def is_metal_out_of_memory(exc: BaseException | None) -> bool:
         if (
             "kIOGPUCommandBufferCallbackErrorOutOfMemory" in text
             or "Insufficient Memory" in text
+            # Splash refusing to start.
+            or "not enough free memory to start" in text
         ):
             return True
         exc = exc.__cause__
