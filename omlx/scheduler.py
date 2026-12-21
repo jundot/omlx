@@ -9162,6 +9162,8 @@ class Scheduler:
                 from .api.thinking import ThinkingBudgetProcessor
 
                 think_start_id = self._get_think_token_id("think_start_id")
+                think_start_ids = [think_start_id] if think_start_id is not None else []
+                parser_factory = getattr(self, "_output_parser_factory", None)
                 # An optional reasoning phase is opened by the model with the
                 # parser's marker, which can differ from the tokenizer's.
                 optional_thinking = (
@@ -9171,16 +9173,20 @@ class Scheduler:
                         False,
                     )
                     is True
+                ) or (
+                    parser_factory is not None
+                    and parser_factory.thinking_optional
+                    and not request.needs_think_prefix
                 )
-                if optional_thinking or think_start_id is None:
+                if optional_thinking or not think_start_ids:
                     parser_start = self._get_output_parser_thinking_start_text()
                     start_ids = (
                         self._encode_thinking_marker(parser_start)
                         if parser_start
                         else None
                     )
-                    if start_ids and len(start_ids) == 1:
-                        think_start_id = start_ids[0]
+                    if start_ids and (optional_thinking or len(start_ids) == 1):
+                        think_start_ids = start_ids
                 leading_ids, trailing_ids = self._resolve_think_close_pattern(
                     self._get_output_parser_thinking_end_text()
                 )
@@ -9192,7 +9198,7 @@ class Scheduler:
                 processor = ThinkingBudgetProcessor(
                     think_end_token_ids=think_end_ids,
                     budget=sampling_params.thinking_budget,
-                    think_start_token_id=think_start_id,
+                    think_start_token_ids=think_start_ids,
                     leading_token_ids=leading_ids,
                     trailing_token_ids=trailing_ids,
                     token_to_piece=self._thinking_budget_token_to_piece,

@@ -13,7 +13,7 @@ try:
 except ImportError:
     HAS_MLX = False
 
-from omlx.adapter.output_parser import OutputParserFactory
+from omlx.adapter.output_parser import OutputParserFactory, detect_output_parser
 from omlx.api.thinking import ThinkingBudgetProcessor
 from omlx.model_settings import ModelSettings
 from omlx.request import Request, SamplingParams
@@ -53,7 +53,7 @@ class TestThinkingBudgetProcessor:
         return ThinkingBudgetProcessor(
             think_end_token_ids=end_ids or [self.THINK_END_ID],
             budget=budget,
-            think_start_token_id=self.THINK_START_ID,
+            think_start_token_ids=[self.THINK_START_ID],
             trailing_token_ids=trailing_ids,
         )
 
@@ -196,7 +196,7 @@ class TestThinkingBudgetProcessor:
         proc = ThinkingBudgetProcessor(
             think_end_token_ids=[self.THINK_END_ID],
             budget=2,
-            think_start_token_id=self.THINK_START_ID,
+            think_start_token_ids=[self.THINK_START_ID],
             token_to_piece=lambda token_id: pieces.get(token_id, "x"),
         )
 
@@ -502,6 +502,39 @@ class TestParserBackedThinkingBudgetWiring:
         assert mx.argmax(budget(tokens, zeros)).item() == 0
         tokens.append(201)
         assert mx.argmax(budget(tokens, zeros)).item() == 200
+
+    @pytest.mark.parametrize(
+        ("recipient", "forced"),
+        [(19669, [False, False, False, True]), (76976, [False] * 4)],
+    )
+    def test_muse_budget_counts_only_the_reasoning_channel(self, recipient, forced):
+        ids = {
+            "=self<|message|>": [19669, 200023],
+            "<|eom|>": [200007],
+            "<|start|>assistant to=user<|message|>": [200022, 140680, 328, 76976],
+        }
+        tokenizer = MagicMock()
+        tokenizer.encode.side_effect = lambda text, **kwargs: ids.get(text, [1])
+        factory = detect_output_parser(
+            "muse-glimmer", tokenizer, {"model_type": "muse_glimmer"}
+        )
+        scheduler = self._make_scheduler(factory, ids)
+        scheduler.tokenizer.think_start_id = None
+        request = self._make_request()
+        request.sampling_params.thinking_budget = 2
+        _, processors = scheduler._build_sampler_and_processors(
+            request.sampling_params, request
+        )
+        budget = next(p for p in processors if isinstance(p, ThinkingBudgetProcessor))
+
+        tokens = list(request.prompt_token_ids)
+        zeros = mx.zeros((1, 200100))
+        budget(tokens, zeros)
+        closes = []
+        for token in [328, recipient, 200023, 7]:
+            tokens.append(token)
+            closes.append(mx.argmax(budget(tokens, zeros)).item() == 200007)
+        assert closes == forced
 
     def test_harmony_uses_parser_thinking_close_and_final_header(self):
         final_header = "<|start|>assistant<|channel|>final<|message|>"

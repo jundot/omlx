@@ -533,16 +533,16 @@ class ThinkingBudgetProcessor:
     Args:
         think_end_token_ids: Token ID(s) for the close-think tag.
         budget: Maximum number of thinking tokens before forcing close.
-        think_start_token_id: Token ID for the open-think tag (re-entry detection).
+        think_start_token_ids: Token ID(s) for the open-think tag (re-entry detection).
         start_in_thinking: False when the model, not the prompt, opens
-            thinking. Counting then starts at ``think_start_token_id``.
+            thinking. Counting then starts after ``think_start_token_ids``.
     """
 
     def __init__(
         self,
         think_end_token_ids: List[int],
         budget: int,
-        think_start_token_id: Optional[int] = None,
+        think_start_token_ids: Optional[List[int]] = None,
         leading_token_ids: Optional[List[int]] = None,
         trailing_token_ids: Optional[List[int]] = None,
         token_to_piece: Optional[Callable[[int], str | bytes | None]] = None,
@@ -556,7 +556,7 @@ class ThinkingBudgetProcessor:
             + (trailing_token_ids or [])
         )
         self._budget = budget
-        self._think_start_id = think_start_token_id
+        self._think_start_ids = think_start_token_ids or []
         self._token_to_piece = token_to_piece
 
         # State
@@ -567,8 +567,9 @@ class ThinkingBudgetProcessor:
         self._force_idx: int = 0
         self._done: bool = False
         self._first_call: bool = True
-        # Sliding window for multi-token end detection
+        # Sliding windows for multi-token end and start detection
         self._recent_tokens: List[int] = []
+        self._recent_start_tokens: List[int] = []
         self._last_token_utf8_complete: bool = True
         self._pending_utf8: bytes = b""
 
@@ -616,7 +617,7 @@ class ThinkingBudgetProcessor:
         self._last_token_utf8_complete = self._is_utf8_complete(token_id)
 
         if self._done:
-            if self._think_start_id and token_id == self._think_start_id:
+            if self._completes_think_start(token_id):
                 self._in_thinking = True
                 self._done = False
                 self._thinking_tokens = 0
@@ -655,11 +656,19 @@ class ThinkingBudgetProcessor:
             return
 
         # Detect re-entry into thinking (rare but possible)
-        if not self._in_thinking and self._think_start_id and token_id == self._think_start_id:
+        if not self._in_thinking and self._completes_think_start(token_id):
             self._in_thinking = True
             self._done = False
             self._thinking_tokens = 0
             self._recent_tokens = []
+
+    def _completes_think_start(self, token_id: int) -> bool:
+        if not self._think_start_ids:
+            return False
+        self._recent_start_tokens.append(token_id)
+        if len(self._recent_start_tokens) > len(self._think_start_ids):
+            self._recent_start_tokens.pop(0)
+        return self._recent_start_tokens == self._think_start_ids
 
     def _is_utf8_complete(self, token_id: int) -> bool:
         """Best-effort UTF-8 boundary check for accepted token bytes."""
@@ -713,6 +722,7 @@ class ThinkingBudgetProcessor:
         "_done",
         "_first_call",
         "_recent_tokens",
+        "_recent_start_tokens",
         "_last_token_utf8_complete",
         "_pending_utf8",
         "_accepted_up_to",
