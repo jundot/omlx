@@ -6250,7 +6250,10 @@ class Qwen4ExpModel(nn.Module):
             if hasattr(layer_cache, "_qwen3_5_decode_left_padding"):
                 delattr(layer_cache, "_qwen3_5_decode_left_padding")
 
-        fa_mask = _create_qwen3_5_attention_mask(hidden_states, cache[self.fa_idx])
+        fa_cache = cache[self.fa_idx]
+        fa_masks = {
+            type(fa_cache): _create_qwen3_5_attention_mask(hidden_states, fa_cache)
+        }
         ssm_mask = q35_language._create_qwen3_5_ssm_mask(
             hidden_states, cache[self.ssm_idx]
         )
@@ -6281,7 +6284,14 @@ class Qwen4ExpModel(nn.Module):
                 )
         write = None
         for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
-            layer_mask = ssm_mask if layer.is_linear else fa_mask
+            if layer.is_linear:
+                layer_mask = ssm_mask
+            else:
+                if type(layer_cache) not in fa_masks:
+                    fa_masks[type(layer_cache)] = _create_qwen3_5_attention_mask(
+                        hidden_states, layer_cache
+                    )
+                layer_mask = fa_masks[type(layer_cache)]
             hidden_states = layer(
                 hidden_states,
                 inputs,
