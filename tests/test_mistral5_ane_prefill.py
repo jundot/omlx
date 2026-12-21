@@ -427,6 +427,12 @@ def test_dual_ane_option2_exact_parity_and_guards(monkeypatch):
     tokens = mx.random.randint(0, 256, (1, 1024))
     ref_h = model.model(tokens, cache=model.make_cache())
     mx.eval(ref_h)
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        ref_exact_h = model.model(tokens, cache=model.make_cache())
+        mx.eval(ref_exact_h)
+    finally:
+        set_verify_qmm_armed(False)
 
     count = enable_mistral5_ane_prefill(
         model,
@@ -503,7 +509,7 @@ def test_dual_ane_option2_exact_parity_and_guards(monkeypatch):
         set_verify_qmm_armed(False)
     assert len(log["launch_slots"]) == launches_before
     assert log["dual_qmm_calls"] == qmm_before
-    assert float(mx.max(mx.abs(ref_h - exact_h)).item()) == 0.0
+    assert float(mx.max(mx.abs(ref_exact_h - exact_h)).item()) == 0.0
 
     # Clean teardown removes every attached state
     disable_mistral5_ane_prefill(model)
@@ -519,6 +525,12 @@ def test_single_ane_and_dual_fallback(monkeypatch):
     tokens = mx.random.randint(0, 256, (1, 1024))
     ref_h = model.model(tokens, cache=model.make_cache())
     mx.eval(ref_h)
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        ref_exact_h = model.model(tokens, cache=model.make_cache())
+        mx.eval(ref_exact_h)
+    finally:
+        set_verify_qmm_armed(False)
 
     count = enable_mistral5_ane_prefill(
         model,
@@ -582,6 +594,12 @@ def test_causal_2chunk_pipeline_exact_causality_and_guards(monkeypatch):
     ref_h = model.model(tokens_2k, cache=ref_cache)
     ref_dec = model.model(dec_tok, cache=ref_cache)
     mx.eval(ref_h, ref_dec)
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        ref_exact_h = model.model(tokens_2k, cache=model.make_cache())
+        mx.eval(ref_exact_h)
+    finally:
+        set_verify_qmm_armed(False)
 
     count = enable_mistral5_ane_prefill(
         model,
@@ -648,7 +666,7 @@ def test_causal_2chunk_pipeline_exact_causality_and_guards(monkeypatch):
         set_verify_qmm_armed(False)
     assert len(log["launch_slots"]) == launches_before
     assert mistral5_ane_prefill_status(model)["causal_pairs"] == 1
-    assert float(mx.max(mx.abs(ref_h - exact_h)).item()) == 0.0
+    assert float(mx.max(mx.abs(ref_exact_h - exact_h)).item()) == 0.0
 
     # Clean teardown clears causal pipeline config & transient bytes
     disable_mistral5_ane_prefill(model)
