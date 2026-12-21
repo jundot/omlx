@@ -358,8 +358,8 @@ def _derive_feature_flags(model_settings: Any) -> list[dict]:
 # ModelSettings gains fields regularly, and a denylist would ship every future
 # addition to a public endpoint by default.
 #
-# Excluded on purpose: display_name / description / model_alias (user-authored
-# free text), is_pinned / is_default / is_hidden / is_favorite /
+# Excluded on purpose: display_name / description / model_alias /
+# additional_aliases (user-authored free text), is_pinned / is_default / is_hidden / is_favorite /
 # active_profile_name / ttl_seconds (local organization), the guided_grammar
 # body (unbounded; the boolean is kept), chat_template_kwargs and
 # forced_ct_kwargs (arbitrary user dicts), and trust_remote_code (security

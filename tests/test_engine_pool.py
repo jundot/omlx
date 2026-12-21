@@ -4228,6 +4228,25 @@ class TestResolveModelId:
         result = pool.resolve_model_id("gpt-4", settings_manager)
         assert result == "model-a"
 
+    def test_additional_alias_match(self, small_mock_model_dir, tmp_path):
+        """Every additional alias resolves to the same real model_id."""
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+
+        settings_manager = ModelSettingsManager(tmp_path)
+        settings_manager.set_settings(
+            "model-a",
+            ModelSettings(model_alias="gpt-4", additional_aliases=["coder", "main"]),
+        )
+        settings_manager.set_settings(
+            "model-b", ModelSettings(additional_aliases=["embed"])
+        )
+
+        assert pool.resolve_model_id("coder", settings_manager) == "model-a"
+        assert pool.resolve_model_id("main", settings_manager) == "model-a"
+        assert pool.resolve_model_id("omlx/main", settings_manager) == "model-a"
+        assert pool.resolve_model_id("embed", settings_manager) == "model-b"
+
     def test_no_match_returns_original(self, small_mock_model_dir, tmp_path):
         """Test unresolved name returns original string."""
         pool = _make_pool(ceiling=10 * 1024**3)

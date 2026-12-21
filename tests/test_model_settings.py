@@ -250,6 +250,19 @@ class TestModelSettings:
         d = settings.to_dict()
         assert "model_alias" not in d
 
+    def test_additional_aliases_excluded_when_none(self):
+        """Older settings files stay unchanged when no extra alias is set."""
+        assert "additional_aliases" not in ModelSettings().to_dict()
+
+    def test_all_aliases_order_and_dedup(self):
+        """model_alias comes first; blanks and duplicates are dropped."""
+        settings = ModelSettings(
+            model_alias="main", additional_aliases=["coder", "main", "", "coder"]
+        )
+        assert settings.all_aliases() == ["main", "coder"]
+        assert ModelSettings(additional_aliases=["x"]).all_aliases() == ["x"]
+        assert ModelSettings().all_aliases() == []
+
     def test_model_type_override_default(self):
         """Test model_type_override defaults to None."""
         settings = ModelSettings()
@@ -690,6 +703,22 @@ class TestModelSettingsManager:
             manager.set_settings("test-model", settings)
             loaded = manager.get_settings("test-model")
             assert loaded.model_alias is None
+
+    def test_additional_aliases_persist_and_resolve(self):
+        """Additional aliases survive a save/load cycle and resolve to the model."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = ModelSettingsManager(Path(tmpdir))
+            manager.set_settings(
+                "test-model",
+                ModelSettings(model_alias="main", additional_aliases=["a", "b"]),
+            )
+
+            manager2 = ModelSettingsManager(Path(tmpdir))
+            loaded = manager2.get_settings("test-model")
+            assert loaded.additional_aliases == ["a", "b"]
+            assert manager2.get_model_id_for_alias("main") == "test-model"
+            assert manager2.get_model_id_for_alias("b") == "test-model"
+            assert manager2.get_model_id_for_alias("c") is None
 
     def test_model_type_override_persist(self):
         """Test model_type_override survives save/load cycle."""

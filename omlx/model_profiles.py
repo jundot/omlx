@@ -106,6 +106,7 @@ EXCLUDED_FROM_PROFILES = frozenset(
         "display_name",
         "description",
         "model_alias",
+        "additional_aliases",
         "model_type_override",
         "active_profile_name",
         "ttl_seconds",

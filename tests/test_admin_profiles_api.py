@@ -1100,6 +1100,100 @@ class TestExposeAsModelAPI:
 
         assert r.status_code == 400
 
+    def test_additional_aliases_saved_trimmed_and_deduplicated(self, client):
+        c, mgr = client
+        r = c.put(
+            "/admin/api/models/model-a/settings",
+            json={
+                "model_alias": "main",
+                "additional_aliases": [" coder ", "", "review", "coder"],
+            },
+        )
+
+        assert r.status_code == 200
+        assert mgr.get_settings("model-a").additional_aliases == ["coder", "review"]
+
+    def test_additional_aliases_empty_list_clears(self, client):
+        c, mgr = client
+        c.put(
+            "/admin/api/models/model-a/settings",
+            json={"additional_aliases": ["coder"]},
+        )
+        r = c.put(
+            "/admin/api/models/model-a/settings", json={"additional_aliases": []}
+        )
+
+        assert r.status_code == 200
+        assert mgr.get_settings("model-a").additional_aliases is None
+
+    def test_additional_alias_rejects_alias_of_other_model(self, client):
+        c, mgr = client
+        mgr.set_settings(
+            "model-b", ModelSettings(model_alias="taken", additional_aliases=["also"])
+        )
+
+        for alias in ("taken", "also"):
+            r = c.put(
+                "/admin/api/models/model-a/settings",
+                json={"additional_aliases": [alias]},
+            )
+            assert r.status_code == 400
+            assert "model-b" in r.json()["detail"]
+
+    def test_model_alias_rejects_additional_alias_of_other_model(self, client):
+        c, mgr = client
+        mgr.set_settings("model-b", ModelSettings(additional_aliases=["coder"]))
+
+        r = c.put(
+            "/admin/api/models/model-a/settings", json={"model_alias": "coder"}
+        )
+
+        assert r.status_code == 400
+
+    def test_additional_alias_rejects_exposed_profile_id(self, client):
+        c, _ = client
+        c.post(
+            "/admin/api/models/model-a/profiles",
+            json={
+                "name": "thinking",
+                "display_name": "Thinking",
+                "api_name": "thinking",
+                "settings": {},
+                "expose_as_model": True,
+            },
+        )
+
+        r = c.put(
+            "/admin/api/models/model-a/settings",
+            json={"additional_aliases": ["model-a:thinking"]},
+        )
+
+        assert r.status_code == 400
+
+    def test_additional_alias_rejects_own_model_alias(self, client):
+        c, _ = client
+        r = c.put(
+            "/admin/api/models/model-a/settings",
+            json={"model_alias": "main", "additional_aliases": ["main"]},
+        )
+
+        assert r.status_code == 400
+
+    def test_promoting_additional_alias_moves_it(self, client):
+        c, mgr = client
+        c.put(
+            "/admin/api/models/model-a/settings",
+            json={"model_alias": "main", "additional_aliases": ["coder", "review"]},
+        )
+        r = c.put(
+            "/admin/api/models/model-a/settings", json={"model_alias": "coder"}
+        )
+
+        assert r.status_code == 200
+        settings = mgr.get_settings("model-a")
+        assert settings.model_alias == "coder"
+        assert settings.additional_aliases == ["review"]
+
     def test_settings_only_put_preserves_exposure(self, client):
         """An update that omits expose_as_model must not clear it — the Mac
         app and web both rely on this 'absent = don't touch' contract."""

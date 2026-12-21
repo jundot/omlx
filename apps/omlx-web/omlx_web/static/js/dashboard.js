@@ -309,6 +309,7 @@
             moeOffloadFitUrl: null,
             modelSettings: {
                 model_alias: '',
+                additional_aliases: [],
                 model_type_override: '',
                 max_context_window: null,
                 max_tokens: null,
@@ -2313,6 +2314,7 @@
                 const isOcr = OCR_CONFIG_MODEL_TYPES.has(model?.config_model_type || '');
                 return {
                     model_alias: s.model_alias || '',
+                    additional_aliases: [...(s.additional_aliases || [])],
                     model_type_override: s.model_type_override || '',
                     max_context_window: s.max_context_window || null,
                     max_tokens: s.max_tokens || null,
@@ -3638,6 +3640,7 @@
                 }
                 const payload = {
                     model_alias: ms.model_alias?.trim() || null,
+                    additional_aliases: ms.additional_aliases.map(alias => alias.trim()).filter(Boolean),
                     model_type_override: ms.model_type_override || null,
                     max_context_window: ms.max_context_window || null,
                     max_tokens: ms.max_tokens || null,
