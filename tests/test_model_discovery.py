@@ -2900,6 +2900,17 @@ class TestGgufDiscovery:
         # Without a folder root GGUF repos are skipped, never taken for checkpoints.
         assert discover_models(models_dir) == {}
 
+    def test_org_folder_gguf_sets_source_repo_id(self, tmp_path, write_gguf):
+        models_dir = tmp_path / "models"
+        write_gguf(models_dir / "unsloth" / "Q-GGUF" / "Q-Q8_0.gguf", QWEN_GGUF)
+
+        model = discover_models(models_dir, tmp_path / "gguf")["Q-Q8_0"]
+
+        assert (model.source_type, model.source_repo_id) == (
+            "local",
+            "unsloth/Q-GGUF",
+        )
+
     def test_hf_cache_gguf_of_any_architecture(self, tmp_path, write_gguf):
         hub = tmp_path / "hub"
         repo = hub / "models--bartowski--Llama-GGUF"

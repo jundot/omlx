@@ -2236,7 +2236,12 @@ def discover_models(
                 if _is_adapter_dir(child):
                     has_children = True
                     _register_adapter(adapters, child, child.name)
-                elif _register_gguf_folder(models, child, gguf_root):
+                elif _register_gguf_folder(
+                    models,
+                    child,
+                    gguf_root,
+                    source_repo_id=f"{subdir.name}/{child.name}",
+                ):
                     has_children = True
                 elif _skip_splash_package(child):
                     has_children = True
