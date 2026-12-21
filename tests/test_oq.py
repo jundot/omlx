@@ -6137,7 +6137,13 @@ class TestQuantizeOqStreamingPassthroughDtypes:
                 str(src), str(tmp_path / "out"), oq_level=4, text_only=True
             )
 
-    def test_unindexed_safetensors_file_is_not_read_as_a_shard(self, tmp_path):
+    @pytest.mark.parametrize(
+        "index_name",
+        ["model.safetensors.index.json", "consolidated.safetensors.index.json"],
+    )
+    def test_unindexed_safetensors_file_is_not_read_as_a_shard(
+        self, tmp_path, index_name
+    ):
         src = tmp_path / "src"
         src.mkdir()
         hidden = 64
@@ -6149,7 +6155,7 @@ class TestQuantizeOqStreamingPassthroughDtypes:
         }
         shard = "model-00001-of-00001.safetensors"
         np_save(backbone, str(src / shard))
-        (src / "model.safetensors.index.json").write_text(
+        (src / index_name).write_text(
             json.dumps({"weight_map": {k: shard for k in backbone}})
         )
         np_save(
