@@ -83,6 +83,7 @@ from .patches.mlx_lm_mtp import prompt_priming as _mtp_priming
 from .patches.mlx_lm_mtp.batch_generator import _drafter_for as _block_drafter_for
 from .patches.mlx_lm_mtp.batch_generator import interrupt_batch_timing
 from .patches.vlm_batch_kv_capacity import (
+    _EARLY_GROWTH_MIN_BYTES,
     allow_early_kv_growth,
     apply_batch_kv_capacity_patch,
     take_early_kv_growth,
@@ -1203,6 +1204,7 @@ def _patched_merge_caches(caches):
             if isinstance(c, list):
                 c[i] = None
         _eval_cache_layer(layer)
+        _clear_replaced_bank(layer)
         merged.append(layer)
     return merged
 
@@ -1229,6 +1231,26 @@ def _eval_cache_layer(layer: Any) -> None:
     BlockAwarePrefixCache._flush_restore_pool_if_over(limit)
 
 
+_REPLACED_BANK_SETTLE_S = 0.05
+
+
+def _clear_replaced_bank(layer: Any) -> None:
+    """Clear the pool once a large layer's rows changed: no later layer fits its old buffers."""
+    live_arrays = getattr(layer, "live_arrays", None)
+    try:
+        state = live_arrays() if live_arrays else layer.state
+    except (AttributeError, NotImplementedError):
+        return
+    size = sum(a.nbytes for _, a in tree_flatten(state) if isinstance(a, mx.array))
+    if size < _EARLY_GROWTH_MIN_BYTES:
+        return
+    # Metal returns the old buffers to the pool after the eval has returned, and
+    # IOKit finishes its own accounting some 10-40 ms after that (#435).
+    mx.synchronize()
+    time.sleep(_REPLACED_BANK_SETTLE_S)
+    BlockAwarePrefixCache._flush_restore_pool_if_over(size)
+
+
 def _patched_extend_cache(cache_a, cache_b):
     if not cache_a:
         return cache_b
@@ -1248,6 +1270,7 @@ def _patched_extend_cache(cache_a, cache_b):
             cache_a[i] = None
         del ca, cb
         _eval_cache_layer(layer)
+        _clear_replaced_bank(layer)
         extended.append(layer)
     return extended
 

@@ -309,6 +309,49 @@ def test_external_prefill_updates_the_last_layer_state_in_place(
     assert buffers[1:] == buffers[:1] * 2
 
 
+@pytest.mark.parametrize("large", [True, False])
+@pytest.mark.parametrize("path", ["join", "merge"])
+def test_each_large_joined_layer_flushes_its_donors(monkeypatch, path, large):
+    generate = importlib.import_module("mlx_lm.generate")
+    if large:
+        monkeypatch.setattr("omlx.scheduler._EARLY_GROWTH_MIN_BYTES", 1)
+    running = [_affine8_cache(600, 10 + i) for i in range(4)]
+    joining = [_affine8_cache(600, 20 + i) for i in range(4)]
+    expected = [
+        [[mx.contiguous(part) for part in _row_fields(c, 0, 0, 600)] for c in rows]
+        for rows in (running, joining)
+    ]
+    mx.eval(expected)
+    events = []
+
+    def donors_left():
+        return sum(c is not None for c in running), sum(c is not None for c in joining)
+
+    synchronize = mx.synchronize
+    monkeypatch.setattr(
+        mx, "synchronize", lambda *a: (events.append("synchronize"), synchronize(*a))
+    )
+    monkeypatch.setattr(
+        BlockAwarePrefixCache,
+        "_flush_restore_pool_if_over",
+        lambda limit: events.append((limit, donors_left())),
+    )
+    if path == "join":
+        batch = generate._extend_cache(running, joining)
+    else:
+        batch = generate._merge_caches([running, joining])
+
+    wanted = []
+    for i, layer in enumerate(batch):
+        left = (3 - i, 3 - i)
+        wanted.append((4 * 1024**3, left))
+        if large:
+            wanted += ["synchronize", (layer.nbytes, left)]
+        assert _fields_equal(_row_fields(layer, 0, 0, 600), expected[0][i])
+        assert _fields_equal(_row_fields(layer, 1, 0, 600), expected[1][i])
+    assert events == wanted
+
+
 @pytest.mark.parametrize(
     "scheme,bits,cache_class",
     [
@@ -678,3 +721,25 @@ def test_qwen4_qsa_quantized_ssd_prefix_cache_roundtrip_zero_shift(
         scheduler._turboquant_kv_bits = bits
         scheduler._apply_turboquant_kv_convert(restored)
         assert mx.array_equal(packed, restored[1].keys[0]).item()
+
+
+def test_large_bank_clear_waits_for_iokit(monkeypatch):
+    import omlx.scheduler as scheduler_module
+
+    events = []
+    monkeypatch.setattr(scheduler_module, "_EARLY_GROWTH_MIN_BYTES", 1)
+    monkeypatch.setattr(
+        scheduler_module.mx, "synchronize", lambda *args: events.append("sync")
+    )
+    monkeypatch.setattr(scheduler_module.time, "sleep", events.append)
+    monkeypatch.setattr(
+        scheduler_module.BlockAwarePrefixCache,
+        "_flush_restore_pool_if_over",
+        staticmethod(lambda size: events.append("flush")),
+    )
+    cache = KVCache()
+    cache.update_and_fetch(mx.ones((1, 1, 4, 8)), mx.ones((1, 1, 4, 8)))
+
+    scheduler_module._clear_replaced_bank(cache)
+
+    assert events == ["sync", scheduler_module._REPLACED_BANK_SETTLE_S, "flush"]
