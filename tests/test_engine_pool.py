@@ -2064,6 +2064,9 @@ class TestEnginePoolAsync:
         engine.start.assert_awaited_once()
         engine.set_dflash_drafter.assert_not_called()
         engine.stop.assert_not_awaited()
+        assert pool.get_status()["models"][0]["drafter_error"] == (
+            "DFlash is off because its draft model failed to load: draft load failed"
+        )
 
     @pytest.mark.asyncio
     async def test_vlm_mtp_fallback_reuses_requested_variant_while_leased(
@@ -2093,7 +2096,7 @@ class TestEnginePoolAsync:
             patch("omlx.engine_pool.BatchedEngine", return_value=fallback_engine),
             patch(
                 "omlx.speculative.vlm_mtp.load_vlm_mtp_drafter",
-                return_value=None,
+                side_effect=ValueError("not an MTP drafter"),
             ),
         ):
             first = await pool.get_engine(
@@ -2117,6 +2120,9 @@ class TestEnginePoolAsync:
         fallback_engine.start.assert_awaited_once()
         fallback_engine.stop.assert_not_awaited()
         fallback_engine.set_vlm_mtp_drafter.assert_not_called()
+        assert pool.get_status()["models"][0]["drafter_error"] == (
+            "VLM MTP is off because its draft model failed to load: not an MTP drafter"
+        )
 
     @pytest.mark.asyncio
     async def test_runtime_sampling_only_profile_reuses_loaded_engine(
