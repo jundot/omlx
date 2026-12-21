@@ -127,7 +127,13 @@ def test_clef_answer_format():
 
 def test_joint_head_parameter_names_match_checkpoint_layout():
     head = clef.JointSchemaHead(
-        hidden_size=16, width=8, routing_layers=2, layers=4, heads=2, feedforward=16
+        hidden_size=16,
+        width=8,
+        routing_layers=2,
+        layers=4,
+        heads=2,
+        feedforward=16,
+        dropout=0.1,
     )
     names = {name for name, _ in tree_flatten(head.parameters())}
     # The released joint_head.safetensors holds 122 tensors with torch names.
