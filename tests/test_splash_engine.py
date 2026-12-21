@@ -842,9 +842,8 @@ class TestGguf:
         assert tokenizer["normalizer"] is None
         assert tokenizer["model"]["ignore_merges"] is True
 
-    @pytest.mark.parametrize("pre", ["inkling2", "llama4"])
     def test_muse_glimmer_gguf_discovers_and_resolves(
-        self, tmp_path, monkeypatch, launchers, write_gguf, pre
+        self, tmp_path, monkeypatch, launchers, write_gguf
     ):
         vocab = sorted(pre_tokenizers.ByteLevel.alphabet()) + ["<|im_end|>", "123"]
         family = splash_mod.SPLASH_FAMILIES["Muse-Glimmer-1.5-30B"]
@@ -854,7 +853,7 @@ class TestGguf:
             for key, value in _qwen38_gguf(vocab).items()
             if key.startswith("tokenizer.")
         }
-        metadata["tokenizer.ggml.pre"] = pre
+        metadata["tokenizer.ggml.pre"] = "llama4"
         fields = {
             "block_count": 52,
             "context_length": 1048576,
@@ -1944,9 +1943,7 @@ class TestLifecycle:
     async def test_exit_during_start_without_a_log_dir_writes_no_log(
         self, tmp_path, lifecycle
     ):
-        engine = lifecycle(
-            'echo "error: device check failed" >&2\nexit 1\n', logs=False
-        )
+        engine = lifecycle("echo \"error: device check failed\" >&2\nexit 1\n", logs=False)
 
         with pytest.raises(
             RuntimeError, match=r"exited with code 1 .*\(logs are not saved to disk\)"

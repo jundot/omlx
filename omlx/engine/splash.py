@@ -166,10 +166,8 @@ STRICT_THINKING_VERSION = (1, 7, 8)
 NVFP4_KV_VERSION = (1, 8, 0)
 LORA_VERSION = (1, 8, 1)
 OQH_V2_VERSION = (1, 8, 2)
-MUSE_GLIMMER_VERSION = (1, 9, 0)
 CONCURRENT_64_VERSION = (1, 9, 0)
-SPLASH_MAX_CONCURRENT_REQUESTS_LEGACY = 8
-SPLASH_MAX_CONCURRENT_REQUESTS = 64
+_LEGACY_MAX_CONCURRENT_REQUESTS = 8
 _PRUNED_EXPERTS_MULTIPLE = 8
 _MODELOPT_ALGOS = frozenset({"NVFP4", "W4A16_NVFP4", "FP8"})
 _COMPRESSED_TENSORS_FORMATS = frozenset({"nvfp4-pack-quantized", "float-quantized"})
@@ -300,7 +298,7 @@ _FAMILY_VERSIONS = {
     "Flint": (1, 4, 1),
     _INKLING2_FAMILY: (1, 7, 3),
     _QWEN4_FAMILY: (1, 7, 6),
-    _MUSE_FAMILY: MUSE_GLIMMER_VERSION,
+    _MUSE_FAMILY: (1, 9, 0),
 }
 # Families Splash loads from GGUFs only, not from MLX checkpoints.
 _GGUF_ONLY_FAMILIES = frozenset({"Qwen3.8-Flash-Next", "Flint"})
@@ -310,7 +308,6 @@ _NATIVE_CONTEXT_FAMILIES = frozenset(
     {"Flint", _INKLING2_FAMILY, _QWEN4_FAMILY, _MUSE_FAMILY}
 )
 _OWN_VISION_FAMILIES = frozenset({_INKLING2_FAMILY, _MUSE_FAMILY})
-_VIDEO_MEDIA_TYPES = frozenset({"video_url", "input_video", "video"})
 _PLE_STREAM_FAMILIES = frozenset({"Qwen3.8-Flash-Next", _QWEN4_FAMILY})
 _OQH_V2_FAMILIES = frozenset({_QWEN4_FAMILY})
 _TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
@@ -340,9 +337,7 @@ _LOOKUP_INDEX_BYTES_PER_TOKEN = 89
 # Content parts Splash takes beside text: images (it also reads PDFs, which
 # oMLX's request models do not carry).
 _SPLASH_MEDIA_TYPES = frozenset({"image_url", "input_image", "image"})
-_UNSUPPORTED_MEDIA_TYPES = frozenset(
-    {"video_url", "input_video", "video", "input_audio", "audio_url"}
-)
+_UNSUPPORTED_MEDIA_TYPES = frozenset({"video_url", "input_audio", "audio_url"})
 
 
 # -- Splash binary -------------------------------------------------------------
@@ -407,10 +402,8 @@ class SplashBinary:
         return self.version_tuple >= OQH_V2_VERSION
 
     @property
-    def max_concurrent_requests(self) -> int:
-        if self.version_tuple >= CONCURRENT_64_VERSION:
-            return SPLASH_MAX_CONCURRENT_REQUESTS
-        return SPLASH_MAX_CONCURRENT_REQUESTS_LEGACY
+    def accepts_64_concurrent_requests(self) -> bool:
+        return self.version_tuple >= CONCURRENT_64_VERSION
 
 
 def _version_tuple(version: str) -> tuple[int, int, int] | None:
@@ -682,7 +675,7 @@ def _quantization_problem(config: dict, binary: SplashBinary, family: str) -> st
             isinstance(quant_config, dict)
             and quant_config.get("quant_method") == "fractional_q4"
         )
-        if family == _MUSE_FAMILY and (nvidia or fractional or not quant_config):
+        if family == _MUSE_FAMILY and (fractional or not quant_config):
             return ""
         if binary.loads_nvidia_quantization:
             if nvidia:
@@ -1148,31 +1141,25 @@ def splash_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _chat_part(part: Any) -> Any:
-    """A Responses ``input_image`` or ``input_video`` part as a chat part."""
-    if not isinstance(part, dict):
+    """A Responses ``input_image`` part as a chat ``image_url`` part."""
+    if not isinstance(part, dict) or part.get("type") != "input_image":
         return part
-    if part.get("type") == "input_image":
-        url = part.get("image_url")
-        if isinstance(url, dict):
-            url = url.get("url")
-        image_url = {"url": url}
-        if part.get("detail"):
-            image_url["detail"] = part["detail"]
-        return {"type": "image_url", "image_url": image_url}
-    if part.get("type") == "input_video":
-        url = part.get("video_url") or part.get("input_video")
-        if isinstance(url, dict):
-            url = url.get("url")
-        return {"type": "video_url", "video_url": {"url": url}}
-    return part
+    url = part.get("image_url")
+    if isinstance(url, dict):
+        url = url.get("url")
+    image_url = {"url": url}
+    if part.get("detail"):
+        image_url["detail"] = part["detail"]
+    return {"type": "image_url", "image_url": image_url}
 
 
 def _check_media(messages: list[dict[str, Any]], *, allow_video: bool = False) -> None:
     """Refuse content parts Splash cannot read before they reach it."""
     unsupported = _UNSUPPORTED_MEDIA_TYPES
+    allowed = "text and image"
     if allow_video:
-        unsupported = unsupported - _VIDEO_MEDIA_TYPES
-    allowed = "text, image and video" if allow_video else "text and image"
+        unsupported -= {"video_url"}
+        allowed = "text, image and video"
     for message in messages:
         content = message.get("content")
         if not isinstance(content, list):
@@ -1195,9 +1182,7 @@ def _text_of(content: Any) -> str:
     for part in content:
         if not isinstance(part, dict):
             texts.append(str(part))
-        elif part.get("type") not in (
-            _SPLASH_MEDIA_TYPES | _UNSUPPORTED_MEDIA_TYPES | _VIDEO_MEDIA_TYPES
-        ):
+        elif part.get("type") not in _SPLASH_MEDIA_TYPES | _UNSUPPORTED_MEDIA_TYPES:
             texts.append(str(part.get("text") or ""))
     return "\n".join(texts)
 
@@ -1616,13 +1601,9 @@ class SplashEngine(BaseEngine):
             and self._target.binary.accepts_max_concurrent_requests
         ):
             limit = options.max_concurrent_requests
-            cap = self._target.binary.max_concurrent_requests
-            if limit > cap:
-                limit = cap
-            command += [
-                "--max-concurrent-requests",
-                str(limit),
-            ]
+            if not self._target.binary.accepts_64_concurrent_requests:
+                limit = min(limit, _LEGACY_MAX_CONCURRENT_REQUESTS)
+            command += ["--max-concurrent-requests", str(limit)]
         if (
             options.sparse_kv_memory_bytes > 0
             and self._target.binary.accepts_sparse_kv_memory
@@ -1952,12 +1933,9 @@ class SplashEngine(BaseEngine):
             presence_penalty,
             kwargs,
         )
-        allow_video = (
-            self._vision
-            and self._target.family == _MUSE_FAMILY
-            and self._target.binary.version_tuple >= MUSE_GLIMMER_VERSION
+        _check_media(
+            messages, allow_video=self._vision and self._target.family == _MUSE_FAMILY
         )
-        _check_media(messages, allow_video=allow_video)
         body["messages"] = splash_messages(messages)
         if tools:
             body["tools"] = tools
