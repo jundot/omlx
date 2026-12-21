@@ -4,7 +4,9 @@
 import importlib.util
 import json
 import os
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -21,15 +23,44 @@ try:
     import mlx_lm.utils as mlx_lm_utils
     import mlx_vlm.utils as mlx_vlm_utils
     from mlx.utils import tree_flatten
+    from mlx_lm import kernels as mlx_lm_kernels
+    from mlx_lm.models.kimi_k3 import ResidualBlocks
+    from mlx_vlm.models.embedding_gemma2 import Model as EmbeddingGemma2
+    from mlx_vlm.models.embedding_gemma2 import ModelConfig as EmbeddingGemma2Config
 
+    from omlx import oq_sensitivity
+    from omlx.patches import m5_gather_qmm
+    from omlx.patches.deepseek_v4 import apply_deepseek_v4_patch
+    from omlx.patches.flint_decode import apply_flint_decode_patch
+    from omlx.oqh import loading as oqh_loading
+    from omlx.oqh.trellis import TrellisExperts
     from omlx.patches import mlx_vlm_qwen4_exp_compat
+    from omlx.patches.bailing_moe_v3_vl import model as ling_vl
     from omlx.patches.inkling2.vision import VisionArgs, VisionTower
+    from omlx.patches.mlx_lm_mtp import set_mtp_active
+    from omlx.patches.moe_expert_offload import apply_moe_expert_offload
+    from omlx.patches.moe_offload_compat import moe_offload_compatibility
+    from omlx.utils.model_loading import maybe_apply_pre_load_patches
+    from tests.test_bailing_hybrid_patch import (
+        _checkpoint_weights as _ling_checkpoint_weights,
+    )
+    from tests.test_bailing_moe_v3_vl import _config as _ling32_config
+    from tests.test_bailing_moe_v3_vl import (
+        _write_fp8_checkpoint as _ling32_write_fp8_checkpoint,
+    )
+    from omlx.patches.mlx_vlm_minimax_m3_compat import (
+        apply_mlx_vlm_minimax_m3_compat_patch,
+    )
+    from tests.test_mlx_vlm_minimax_m3_compat import _tiny_text_config
+    from tests.test_mlx_vlm_muse_glimmer_compat import _spark_oq_source
 
     HAS_MLX = True
 except ImportError:
     HAS_MLX = False
 
 import omlx.oq as oq
+from omlx.custom_kernels.oqh import fast
+from omlx.model_discovery import discover_models
 from omlx.oq import (
     _LEVEL_BITS,
     _LEVEL_EXPERT_DOWN_BOOST,
@@ -77,7 +108,6 @@ from omlx.oq import (
     _normalize_quant_path,
     _normalize_sensitivity_map_override,
     _oqe_calibration_batch_plan,
-    _perturb_bits_for,
     _prepare_layer_inputs,
     _progress_total_bytes,
     _quantize_chunked,
@@ -970,6 +1000,15 @@ class TestNormalizeMtpInConfig:
         # Non-mtp fields untouched.
         assert cfg["text_config"]["num_hidden_layers"] == 64
 
+    def test_ling_vl_without_a_nextn_count_declares_no_mtp(self):
+        from omlx.oq import _normalize_mtp_in_config
+        from omlx.utils.model_loading import _has_mtp_heads
+
+        cfg = {"model_type": "bailing_moe_v3_vl", "text_config": {}}
+        _normalize_mtp_in_config(cfg)
+        assert cfg["text_config"] == {"num_nextn_predict_layers": 0}
+        assert not _has_mtp_heads(cfg)
+
     def test_removes_dspark_discriminator_fields(self):
         from omlx.oq import _normalize_mtp_in_config
 
@@ -1404,6 +1443,42 @@ class TestStreamingHelpers:
 
         assert importance is None
         assert report["missing"] == []
+
+    def test_qwen4_cache_without_final_mixer_and_head_is_recollected(self, tmp_path):
+        from omlx.oq import OQImatrixData, _oqe_cache_matches
+
+        signature = _source_imatrix_signature(
+            tmp_path,
+            {"model_type": "qwen4_moe"},
+            num_samples=128,
+            seq_length=512,
+            calib_dataset="test",
+        )
+        cache = OQImatrixData(
+            entries={},
+            metadata={**signature, "layer_walk": "qwen4_mtp_batch_positions_v1"},
+            path="unused.npz",
+        )
+
+        assert not _oqe_cache_matches(cache, signature)
+
+    def test_ling_cache_from_the_unnormed_head_walk_is_recollected(self, tmp_path):
+        from omlx.oq import OQImatrixData, _oqe_cache_matches
+
+        signature = _source_imatrix_signature(
+            tmp_path,
+            {"model_type": "bailing_hybrid"},
+            num_samples=128,
+            seq_length=512,
+            calib_dataset="test",
+        )
+        cache = OQImatrixData(
+            entries={},
+            metadata={**signature, "layer_walk": "native_inputs_v1"},
+            path="unused.npz",
+        )
+
+        assert not _oqe_cache_matches(cache, signature)
 
     def test_token_embedding_is_exempt_from_strict_imatrix_lookup(self):
         from omlx.oq import OQImatrixData, _lookup_imatrix_importance
@@ -2341,6 +2416,50 @@ class TestGemma4StatefulLayerForward:
         )
         assert set(sensitivity) == {0, 1}
 
+    def test_imatrix_stops_when_a_round_reaches_no_new_expert(self, monkeypatch):
+        model = self._tiny_model("mlx_vlm")
+        tokens = mx.array([[1, 2, 3]] * 8)
+        monkeypatch.setattr(
+            oq, "_load_calibration_data", lambda *_args, **_kwargs: tokens
+        )
+        unseen = {0: 8, 1: 5, 2: 3}
+
+        def coverage(entries):
+            entry = entries.get("layers.0.self_attn.q_proj")
+            rows = 0 if entry is None else int(np.sum(entry.counts)) // 3
+            return {
+                "has_expert_counts": True,
+                "zero_count_experts": unseen.get(rows, 2),
+                "p05_count": 100.0,
+            }
+
+        monkeypatch.setattr(oq, "_imatrix_expert_coverage_stats", coverage)
+        config = {
+            "model_type": "gemma4",
+            "text_config": {
+                "model_type": "gemma4_text",
+                "hidden_size": 16,
+                "num_hidden_layers": 2,
+                "num_key_value_heads": 1,
+                "num_kv_shared_layers": 1,
+                "hidden_size_per_layer_input": 4,
+                "head_dim": 8,
+                "global_head_dim": 8,
+                "layer_types": ["sliding_attention", "sliding_attention"],
+            },
+        }
+        _, metadata = _collect_imatrix_from_model(
+            model,
+            tokenizer=None,
+            config=config,
+            calib_dataset="test",
+            num_samples=1,
+            seq_length=3,
+        )
+
+        assert metadata["adaptive_max_samples"] == 8
+        assert metadata["processed_samples"] == 4
+
     def test_vlm_wrapper_uses_nested_text_model_as_layer_owner(self):
         text_model = self._tiny_model("mlx_vlm")
 
@@ -2753,6 +2872,65 @@ class TestCalibrationWalkMatchesNativeForward:
             assert error <= 1e-3 * np.abs(expected).max(), name
             assert np.array_equal(walk[name].counts, native.entries[name].counts)
 
+    @pytest.mark.parametrize(
+        "family", ["deepseek_v3", "kimi_k3", "gpt_oss", "gemma3_text", "qwen3_5"]
+    )
+    def test_sensitivity_scores_every_layer(self, family, tmp_path, monkeypatch):
+        model, config, _, length = getattr(self, f"_{family}")(tmp_path)
+        tokens = (mx.arange(2 * length).reshape(2, length) * 7 % 32).astype(mx.int32)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+        moe = oq._config_expects_moe_expert_counts(config)
+        layers = range(len(_find_model_layers(model)[1]))
+
+        scores = _measure_sensitivity_from_model(
+            model, object(), config, 6, hadamard=moe
+        )
+
+        assert sorted(scores) == list(layers)
+        assert all(np.isfinite(v) and v > 0 for v in scores.values())
+        routed = config.get("_oq_routed_sensitivity_map")
+        assert (routed is not None) == moe
+        if moe:
+            assert any(v > 0 for v in routed.values())
+
+    def test_deepseek_v4_bf16_sensitivity_at_release_head_widths(self, monkeypatch):
+        apply_deepseek_v4_patch()
+        dsv4 = sys.modules["mlx_lm.models.deepseek_v4"]
+        args = dsv4.ModelArgs(
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=64,
+            moe_intermediate_size=16,
+            num_hidden_layers=2,
+            num_attention_heads=64,
+            num_key_value_heads=1,
+            n_shared_experts=1,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            num_hash_layers=0,
+            q_lora_rank=32,
+            qk_rope_head_dim=64,
+            head_dim=512,
+            o_groups=8,
+            o_lora_rank=32,
+            index_n_heads=4,
+            index_head_dim=64,
+            index_topk=4,
+            sliding_window=8,
+            compress_ratios=[4, 4],
+        )
+        mx.random.seed(0)
+        model = dsv4.Model(args)
+        model.set_dtype(mx.bfloat16)
+        tokens = (mx.arange(64).reshape(2, 32) % 60 + 1).astype(mx.int32)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+        config = {"model_type": "deepseek_v4", "n_routed_experts": 4}
+
+        scores = _measure_sensitivity_from_model(model, object(), config, 3)
+
+        assert sorted(scores) == [0, 1]
+        assert all(np.isfinite(v) and v > 0 for v in scores.values())
+
 
 # =============================================================================
 # Test _LazyTensorIndex
@@ -2834,6 +3012,26 @@ class TestEmbeddingGemma2Calibration:
         "sliding_window": 2,
         "layer_types": ["sliding_attention", "full_attention"],
     }
+
+    def test_sensitivity_scores_the_encoder_layers(self, monkeypatch):
+        mx.random.seed(0)
+        config = {
+            "model_type": "embedding_gemma2",
+            "architectures": ["EmbeddingGemma2Model"],
+            "text_config": self._TEXT,
+            "vision_config": None,
+            "audio_config": None,
+        }
+        model = EmbeddingGemma2(EmbeddingGemma2Config.from_dict(config))
+        tokens = mx.array([[3, 7, 1, 9, 4, 2, 8, 5], [5, 8, 2, 4, 9, 1, 7, 3]])
+        monkeypatch.setattr(
+            "omlx.oq._load_calibration_data", lambda *a, **k: tokens
+        )
+
+        scores = _measure_sensitivity_from_model(model, None, config, 4)
+
+        assert sorted(scores) == [0, 1]
+        assert all(v > 0 for v in scores.values())
 
     def test_layer_walk_matches_the_encoder_forward(self):
         """Calibration replays the bidirectional encoder with its PLE inputs."""
@@ -3237,6 +3435,26 @@ class TestQuantizeChunked:
     @pytest.mark.skipif(
         not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
     )
+    def test_gram_collector_keeps_large_correlated_channels_positive(self):
+        rng = np.random.default_rng(0)
+        x = rng.standard_normal((8192, 256)).astype(np.float32)
+        large = np.abs(rng.standard_normal(8192)).astype(np.float32) * 700 + 700
+        x[:, 0] = large
+        x[:, 1] = -0.97 * large + rng.standard_normal(8192).astype(np.float32)
+        module = nn.Module()
+        module.weight = mx.zeros((8, 256))
+        collector = _OQGramCollector()
+        collector.collect_dense("proj", module, mx.array(x).astype(mx.bfloat16))
+
+        rows = np.array(mx.array(x).astype(mx.bfloat16).astype(mx.float32))
+        rows = rows.astype(np.float64)
+        exact = np.linalg.eigvalsh(rows.T @ rows)[0]
+        got = np.linalg.eigvalsh(np.array(collector.grams["proj"]).astype(np.float64))
+        assert got[0] == pytest.approx(exact, rel=1e-3)
+
+    @pytest.mark.skipif(
+        not HAS_MLX or not mx.metal.is_available(), reason="Metal not available"
+    )
     def test_gram_collector_builds_per_expert_grams_in_chunks(self, monkeypatch):
         monkeypatch.setattr("omlx.oq._OQE_REFINE_EXPERT_BYTES", 3 * 20 * 16 * 4)
         module = nn.Module()
@@ -3483,6 +3701,17 @@ class TestCalibrationSampleDeterminism:
     class _ByteTokenizer:
         def encode(self, text):
             return list(text.encode("utf-8")[:64])
+
+    def test_sensitivity_calibration_is_a_quarter_mixed_language_code(self):
+        rows = _load_builtin_calibration(
+            self._ByteTokenizer(), "code_multilingual", num_samples=8, seq_length=64
+        )
+        data = json.loads(
+            (Path(oq.__file__).parent / "oqe_calibration_data.json").read_text()
+        )
+        code = {tuple(text.encode("utf-8")[:64]) for text in data["code"]}
+
+        assert [tuple(row) in code for row in rows.tolist()] == [True] * 2 + [False] * 6
 
     def test_builtin_calibration_subset_is_deterministic(self):
         tokenizer = self._ByteTokenizer()
@@ -5399,15 +5628,6 @@ class TestPreQuantizedSource:
         assert dp.source_quant_info("layer.weight") is None
 
 
-class TestPerturbBitsFor:
-    def test_snap_below(self):
-        assert _perturb_bits_for(8) == 6
-        assert _perturb_bits_for(6) == 5
-        assert _perturb_bits_for(4) == 3
-        assert _perturb_bits_for(3) == 2
-        assert _perturb_bits_for(2) is None
-
-
 class TestAffinePerturbGroupSize:
     """The perturbation re-quant is always affine, which ships only 32/64/128."""
 
@@ -5543,6 +5763,23 @@ class TestEstimateBpwHeaderOnly:
         assert (
             with_mtp["output_size_bytes"] - without["output_size_bytes"] == 64 * 64 * 2
         )
+
+    def test_preserve_ngram_table_prices_ple_shard_at_source_bytes(
+        self, tmp_path, monkeypatch
+    ):
+        config = {"model_type": "qwen4_moe", "num_hidden_layers": 2}
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        shard_bytes = 128 * 32 * 2
+        tensors = {
+            "model.language_model.layers.1.ple.ple_embedding."
+            "ngram_embedding.shard_0.weight": (bytes(shard_bytes), [128, 32], "BF16"),
+        }
+        _write_safetensors(str(tmp_path / "model.safetensors"), tensors)
+        monkeypatch.setattr("omlx.oq._build_model_sanitizer", lambda *a, **kw: None)
+        kept = estimate_bpw_and_size(str(tmp_path), 4, preserve_ngram_table=True)
+        quantized = estimate_bpw_and_size(str(tmp_path), 4)
+        assert kept["output_size_bytes"] == shard_bytes
+        assert quantized["output_size_bytes"] < shard_bytes
 
     @pytest.mark.parametrize(
         "draft",
@@ -5690,6 +5927,36 @@ class TestQuantizeOqStreamingPassthroughDtypes:
         assert set(index["weight_map"].values()) == {"model.safetensors"}
         for name in ("joint_head.safetensors", "joint_head_config.json"):
             assert (out / name).read_bytes() == (src / name).read_bytes()
+
+    def test_hy4_engram_table_keeps_bf16_scales_in_a_float16_build(
+        self, tmp_path, monkeypatch
+    ):
+        src = tmp_path / "src"
+        src.mkdir()
+        table = "model.layers.0.engram_layer.multi_head_embedding.embedding"
+        np_save(
+            {f"{table}.weight": np.ones((2, 96), dtype=np.float32)},
+            str(src / "model.safetensors"),
+        )
+        (src / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "hy_v4_flash",
+                    "num_hidden_layers": 2,
+                    "text_config": {"engram_layer_ids": [1]},
+                }
+            )
+        )
+        (src / "oq_sensitivity_map.json").write_text('{"0": 0.1}')
+        monkeypatch.setattr(oq, "_build_model_sanitizer", lambda *a, **kw: None)
+        monkeypatch.setattr(oq, "_build_non_quantizable_set", lambda config: set())
+
+        out = tmp_path / "out"
+        quantize_oq_streaming(str(src), str(out), oq_level=4, dtype="float16")
+
+        weights = mx.load(str(out / "model.safetensors"))
+        assert weights[f"{table}.scales"].dtype == mx.bfloat16
+        assert weights[f"{table}.biases"].dtype == mx.bfloat16
 
     def _d3_source(self, tmp_path):
         from safetensors.numpy import save_file as np_save
@@ -6695,6 +6962,10 @@ class TestBuildModelSanitizerQwen4Compat:
             "apply_mlx_vlm_qwen4_exp_compat_patch",
             lambda: True,
         )
+        monkeypatch.setattr(
+            "mlx_vlm.utils.get_model_and_args",
+            MagicMock(side_effect=ValueError("Model type qwen4_exp not supported")),
+        )
         oq._build_model_sanitizer(
             {
                 "model_type": "qwen4_exp",
@@ -7379,6 +7650,12 @@ def _toy_quantized_model(hidden, group_size, bits, mode, seed=11):
             super().__init__()
             self.model = _Inner(layers)
 
+        def __call__(self, inputs):
+            h = self.model.embed_tokens(inputs)
+            for layer in self.model.layers:
+                h = layer(h)
+            return self.model.embed_tokens.as_linear(h)
+
     # Explicit key rather than mx.random.seed: no global RNG state to leak
     # into whichever test runs next.
     weight = mx.random.normal((hidden, hidden), key=mx.random.key(seed)).astype(
@@ -7433,10 +7710,6 @@ class TestMeasureSensitivityQuantizedGroupSize:
 
         result = self._measure(monkeypatch, model)
 
-        # A score at all means mx.quantize accepted the perturbation *and*
-        # the perturbed forward ran: _forward_layer_result swallows ValueError,
-        # so a module left claiming group_size=16 with affine weights would
-        # drop the layer from the map instead of raising.
         assert set(result) == {0}
         assert result[0] > 0
         # Every quantization attribute is back on the source module, or the
@@ -7465,6 +7738,14 @@ class TestMeasureSensitivityQuantizedGroupSize:
         assert mx.array_equal(proj.weight, weight_before)
         assert mx.array_equal(proj.scales, scales_before)
         assert mx.array_equal(proj.biases, biases_before)
+
+    def test_planned_widths_stay_at_or_below_the_module_width(self):
+        model, proj = _toy_quantized_model(128, 64, 4, "affine")
+        targets = oq._sensitivity_targets(model, {}, 4, routed=False)
+        assert [w[1:3] for w in targets[0][1]["other"]] == [(3, 4)]
+        model, proj = _toy_quantized_model(128, 64, 8, "affine")
+        targets = oq._sensitivity_targets(model, {}, 4, routed=False)
+        assert [w[1:3] for w in targets[0][1]["other"]] == [(4, 8)]
 
     def test_row_no_affine_group_size_divides_is_skipped(self, monkeypatch):
         # 48 is a legal nvfp4 row (48 % 16 == 0) but no affine group size
@@ -8965,7 +9246,7 @@ def _flint_config(window=513):
     )
 
 
-def _flint_checkpoint(path, window=513):
+def _flint_checkpoint(path, window=513, *, args=None):
     """Save a BF16 Flint checkpoint in the original one-tensor-per-expert layout."""
     from dataclasses import asdict
 
@@ -8977,7 +9258,8 @@ def _flint_checkpoint(path, window=513):
     from transformers import PreTrainedTokenizerFast
 
     mx.random.seed(17)
-    args = _flint_config(window)
+    if args is None:
+        args = _flint_config(window)
     model = Model(args)
     model.set_dtype(mx.bfloat16)
     weights = {}
@@ -9051,10 +9333,6 @@ class TestFlintCalibration:
             num_samples=2,
             seq_length=length,
         )
-        sensitivity = oq._measure_sensitivity_from_model(
-            model, object(), config, 4, num_samples=2, seq_length=length
-        )
-
         streamed = oq._load_or_collect_imatrix(
             str(source),
             config,
@@ -9065,10 +9343,6 @@ class TestFlintCalibration:
             strict=True,
             trust_remote_code=False,
             stream_calibration=True,
-            measure_sensitivity=True,
-            sensitivity_oq_level=4,
-            sensitivity_num_samples=2,
-            sensitivity_seq_length=length,
             require_mtp_entries=False,
         )
 
@@ -9079,8 +9353,6 @@ class TestFlintCalibration:
             np.testing.assert_allclose(
                 streamed.entries[name].in_sum2, entry.in_sum2, rtol=1e-5
             )
-        measured = streamed.metadata["collection"]["sensitivity_map"]
-        assert measured == pytest.approx(sensitivity, abs=1e-6)
 
     @pytest.mark.parametrize("stream_calibration", [False, True])
     def test_oqe_output_strictly_reloads(
@@ -9090,6 +9362,7 @@ class TestFlintCalibration:
 
         import omlx.oq as oq
 
+        assert apply_flint_decode_patch()
         source = tmp_path / "source"
         _flint_checkpoint(source)
         tokens = (mx.arange(128).reshape(8, 16) % 100).astype(mx.int32)
@@ -9428,6 +9701,29 @@ _QWEN3_5_STREAM_CASES = [
 ]
 
 
+def _assert_streamed_sensitivity_matches(
+    monkeypatch, source, config, tokens, load, rtol=1e-4
+):
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: object())
+    resident, streamed = json.loads(json.dumps(config)), json.loads(json.dumps(config))
+    maps = [
+        (
+            oq._measure_sensitivity_from_model(load(), object(), resident, 2.5),
+            oq._measure_sensitivity_streaming(source, streamed, 2.5),
+        ),
+        (
+            resident["_oq_routed_sensitivity_map"],
+            streamed["_oq_routed_sensitivity_map"],
+        ),
+    ]
+    for want, got in maps:
+        assert sorted(got) == sorted(want)
+        np.testing.assert_allclose(
+            [got[k] for k in want], list(want.values()), rtol=rtol
+        )
+
+
 @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
 class TestStreamedCalibration:
     @pytest.fixture
@@ -9522,10 +9818,6 @@ class TestStreamedCalibration:
             trust_remote_code=False,
             stream_calibration=True,
             require_mtp_entries=keep_mtp,
-            measure_sensitivity=True,
-            sensitivity_oq_level=4,
-            sensitivity_num_samples=2,
-            sensitivity_seq_length=6,
         )
         first = oq._load_or_collect_imatrix(str(source), config, **kwargs)
         assert first.metadata["collection"]["processed_samples"] == 4
@@ -9540,20 +9832,13 @@ class TestStreamedCalibration:
             np.testing.assert_array_equal(
                 first.entries[key].in_sum2, entry.in_sum2, err_msg=key
             )
-        reference = oq._measure_sensitivity_from_model(
-            model, object(), config, 4, num_samples=2, seq_length=6
-        )
-        fused = first.metadata["collection"]["sensitivity_map"]
-        assert fused.keys() == reference.keys()
-        assert any(value > 0 for value in reference.values())
-        for key, value in reference.items():
-            assert fused[key] == pytest.approx(value, abs=1e-6)
         second = oq._load_or_collect_imatrix(str(source), config, **kwargs)
         assert not first.reused and second.reused
 
+    @pytest.mark.parametrize("text_only", [False, True])
     @pytest.mark.parametrize("keep_mtp", [False, True])
     def test_output_preserves_ple_scale_and_reloads(
-        self, checkpoint, tmp_path, monkeypatch, keep_mtp
+        self, checkpoint, tmp_path, monkeypatch, keep_mtp, text_only
     ):
         from mlx.utils import tree_flatten
         from mlx_vlm.utils import load_model
@@ -9565,7 +9850,9 @@ class TestStreamedCalibration:
         def unexpected_measurement(*args, **kwargs):
             raise AssertionError("explicit sensitivity override must skip measurement")
 
-        monkeypatch.setattr(oq, "_streamed_sensitivity_state", unexpected_measurement)
+        monkeypatch.setattr(
+            oq, "_measure_sensitivity_from_model", unexpected_measurement
+        )
         output = tmp_path / "output"
         oq.quantize_oq_streaming(
             str(source),
@@ -9578,10 +9865,19 @@ class TestStreamedCalibration:
             imatrix_seq_length=6,
             sensitivity_map_override={0: 1, 1: 1},
             preserve_mtp=keep_mtp,
+            text_only=text_only,
         )
         configure_qwen4_exp_runtime(output, mode="resident", mtp_enabled=keep_mtp)
+        entry = discover_models(tmp_path)["output"]
+        assert (entry.model_type, entry.engine_type) == (
+            "llm" if text_only else "vlm",
+            "vlm",
+        )
         loaded = load_model(output, lazy=True, strict=True)
         parameters = dict(tree_flatten(loaded.parameters()))
+        assert any(key.startswith("vision_tower.") for key in parameters) == (
+            not text_only
+        )
         assert parameters[scale_key].item() == 0.25
         assert any(key.startswith("mtp.") for key in parameters) == keep_mtp
         assert mx.isfinite(loaded(tokens).logits).all().item()
@@ -9642,13 +9938,6 @@ class TestStreamedCalibration:
 
     @pytest.mark.parametrize("nvfp4", [False, True])
     def test_muse_spark_collection_matches_resident(self, tmp_path, monkeypatch, nvfp4):
-        """Streamed layers of the HF checkpoint match mlx-lm's loaded model.
-
-        Both name the statistics after oQ's tensors. The NVFP4 experts stream
-        dequantized with their tensor scale folded into BF16 weights, so the
-        statistics after them agree to BF16 precision. At oQ4 both leave the
-        NVFP4 experts out of the sensitivity qdq.
-        """
         from tests.test_mlx_vlm_muse_glimmer_compat import _spark_oq_source
         import omlx.oq as oq
 
@@ -9667,17 +9956,13 @@ class TestStreamedCalibration:
             num_samples=2,
             seq_length=6,
         )
-        streamed, metadata = oq._collect_imatrix_streaming(
+        streamed, _ = oq._collect_imatrix_streaming(
             source,
             tokenizer,
             config,
             num_samples=2,
             seq_length=6,
             calib_data=tokens,
-            measure_sensitivity=True,
-            sensitivity_oq_level=4,
-            sensitivity_num_samples=2,
-            sensitivity_seq_length=6,
         )
         attn = "language_model.model.layers.1.self_attn."
         assert {attn + p for p in ("q_proj", "k_proj", "v_proj", "gate_proj")} <= set(
@@ -9690,13 +9975,6 @@ class TestStreamedCalibration:
             np.testing.assert_array_equal(streamed[key].counts, entry.counts)
             error = np.linalg.norm(streamed[key].in_sum2 - entry.in_sum2)
             assert error <= tolerance * np.linalg.norm(entry.in_sum2), key
-        reference = oq._measure_sensitivity_from_model(
-            model, tokenizer, config, 4, num_samples=2, seq_length=6
-        )
-        assert metadata["sensitivity_map"].keys() == reference.keys()
-        rel = 0.01 if nvfp4 else 1e-3
-        for key, value in reference.items():
-            assert metadata["sensitivity_map"][key] == pytest.approx(value, rel=rel)
 
     def test_streaming_embeds_one_round_at_a_time(self, tmp_path, monkeypatch):
         from tests.test_mlx_vlm_muse_glimmer_compat import _spark_oq_source
@@ -9718,23 +9996,92 @@ class TestStreamedCalibration:
         )
         assert rows and max(rows) <= 2, rows
 
-    def test_muse_spark_sensitivity_qdq_skips_passthrough_experts(self, tmp_path):
-        import omlx.oq as oq
-        from omlx.patches.muse_spark import oq_layout
-        from tests.test_mlx_vlm_muse_glimmer_compat import _spark_oq_source
+    def test_qwen3_5_sensitivity_matches_resident(self, tmp_path, monkeypatch):
+        monkeypatch.setitem(_QWEN3_5_STREAM_TEXT, "num_hidden_layers", 2)
+        source = tmp_path / "source"
+        config = _qwen3_5_stream_source(source, "qwen3_5_moe", vlm=True, mtp=True)
+        tokens = (mx.arange(16).reshape(4, 4) * 7 % 120 + 1).astype(mx.int32)
+        _assert_streamed_sensitivity_matches(
+            monkeypatch,
+            source,
+            config,
+            tokens,
+            lambda: oq._load_calibration_model(str(source), dict(config))[0],
+        )
 
-        _spark_oq_source(tmp_path, nvfp4=True)
-        config = json.loads((tmp_path / "config.json").read_text())
-        args = oq_layout.calibration_args(config)
-        # Layer 0 keeps BF16 experts, layer 1 has NVFP4 ones. oQ4 passes those
-        # through unchanged, oQ3 requantizes them.
-        for layer_idx, level, expected in ((0, 4, True), (1, 4, False), (1, 3, True)):
-            block = oq_layout.calibration_block(args, layer_idx)
-            saved = oq._temporary_quantize_block(
-                block, config, level, 64, layer_idx=layer_idx
+    def test_plain_oq_streams_sensitivity_instead_of_building_a_proxy(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setitem(_QWEN3_5_STREAM_TEXT, "num_hidden_layers", 2)
+        source = tmp_path / "source"
+        _qwen3_5_stream_source(source, "qwen3_5", vlm=False, mtp=False)
+        tokens = (mx.arange(16).reshape(4, 4) * 7 % 120 + 1).astype(mx.int32)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        budget = oq._calibration_memory_budget
+        monkeypatch.setattr(
+            oq,
+            "_calibration_memory_budget",
+            lambda *a, **kw: {**budget(*a, **kw), "requires_proxy": True},
+        )
+        monkeypatch.setattr(
+            oq,
+            "_build_proxy_for_sensitivity",
+            MagicMock(side_effect=AssertionError("proxy built")),
+        )
+
+        oq.quantize_oq_streaming(str(source), str(tmp_path / "out"), 4)
+
+        assert json.loads((tmp_path / "out" / "config.json").read_text())[
+            "quantization"
+        ]
+
+    def test_minimax_sensitivity_matches_resident(self, tmp_path, monkeypatch):
+        apply_mlx_vlm_minimax_m3_compat_patch()
+        language = importlib.import_module("mlx_vlm.models.minimax_m3_vl.language")
+        args = _tiny_text_config(pack_shared_expert=False)
+        args.vocab_size = 64
+        args.num_hidden_layers = 2
+        args.moe_layer_freq = [0, 1]
+        args.layer_types = ["full_attention", "full_attention"]
+        model = nn.Module()
+        model.language_model = language.LanguageModel(args)
+        model.eval()
+        config = {
+            "model_type": "minimax_m3_vl",
+            "text_config": vars(args),
+            "architectures": ["MiniMaxM3ForConditionalGeneration"],
+        }
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        mx.save_safetensors(
+            str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
+        )
+        tokens = (mx.arange(16).reshape(2, 8) % 63 + 1).astype(mx.int32)
+        _assert_streamed_sensitivity_matches(
+            monkeypatch, tmp_path, config, tokens, lambda: model
+        )
+
+    @pytest.mark.parametrize("nvfp4", [False, True])
+    def test_muse_spark_sensitivity_matches_resident(
+        self, tmp_path, monkeypatch, nvfp4
+    ):
+        _spark_oq_source(tmp_path, nvfp4=nvfp4)
+        for path in [] if nvfp4 else tmp_path.glob("*.safetensors"):
+            weights = mx.load(str(path))
+            mx.save_safetensors(
+                str(path),
+                {
+                    k: v.astype(mx.float32) if v.dtype == mx.bfloat16 else v
+                    for k, v in weights.items()
+                },
             )
-            assert "self_attn.qkvg_proj" in saved
-            assert any(".experts." in path for path in saved) == expected
+        _assert_streamed_sensitivity_matches(
+            monkeypatch,
+            tmp_path,
+            json.loads((tmp_path / "config.json").read_text()),
+            mx.array([[1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12]]),
+            lambda: oq._load_muse_spark_calibration_model(tmp_path)[0],
+            rtol=0.05,
+        )
 
     def test_minimax_collection_matches_resident(self, tmp_path, monkeypatch):
         from dataclasses import asdict
@@ -9793,7 +10140,6 @@ class TestStreamedCalibration:
     def test_qwen3_5_collection_matches_resident(
         self, tmp_path, monkeypatch, model_type, vlm, mtp
     ):
-        """Streamed Qwen3.5 statistics and sensitivity match resident collection."""
         import omlx.oq as oq
 
         monkeypatch.setitem(_QWEN3_5_STREAM_TEXT, "num_hidden_layers", 2)
@@ -9803,17 +10149,13 @@ class TestStreamedCalibration:
         # a padding mask.
         tokens = (mx.arange(16).reshape(4, 4) * 7 % 120 + 1).astype(mx.int32)
         monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
-        streamed, metadata = oq._collect_imatrix_streaming(
+        streamed, _ = oq._collect_imatrix_streaming(
             source,
             object(),
             json.loads(json.dumps(config)),
             num_samples=4,
             seq_length=4,
             calib_data=tokens,
-            measure_sensitivity=True,
-            sensitivity_oq_level=4,
-            sensitivity_num_samples=4,
-            sensitivity_seq_length=4,
         )
         resident, _ = oq._collect_imatrix(
             str(source), json.loads(json.dumps(config)), num_samples=4, seq_length=4
@@ -9824,16 +10166,6 @@ class TestStreamedCalibration:
         for key, entry in resident.items():
             np.testing.assert_array_equal(streamed[key].counts, entry.counts, key)
             np.testing.assert_array_equal(streamed[key].in_sum2, entry.in_sum2, key)
-        reference = oq._measure_sensitivity(
-            str(source),
-            json.loads(json.dumps(config)),
-            4,
-            num_samples=4,
-            seq_length=4,
-        )
-        assert reference and metadata["sensitivity_map"].keys() == reference.keys()
-        for key, value in reference.items():
-            assert metadata["sensitivity_map"][key] == pytest.approx(value, rel=1e-3)
 
     @pytest.mark.parametrize("model_type", ["qwen3_5_moe", "qwen3_5"])
     def test_qwen3_5_refined_output_matches_resident(
@@ -9879,6 +10211,42 @@ class TestStreamedCalibration:
             if not key.startswith("language_model.lm_head."):
                 assert mx.array_equal(streamed[key], want), key
 
+    def test_resident_refine_walk_releases_finished_layers(self, tmp_path, monkeypatch):
+        monkeypatch.setitem(_QWEN3_5_STREAM_TEXT, "num_hidden_layers", 16)
+        monkeypatch.setitem(_QWEN3_5_STREAM_TEXT, "hidden_size", 512)
+        monkeypatch.setitem(_QWEN3_5_STREAM_TEXT, "intermediate_size", 512)
+        source = tmp_path / "source"
+        config = _qwen3_5_stream_source(source, "qwen3_5", vlm=False, mtp=False)
+        tokens = (mx.arange(16).reshape(4, 4) * 7 % 120 + 1).astype(mx.int32)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        model, tokenizer = oq._load_calibration_model(str(source), config)
+        layers = model.model.layers
+        for first, second in zip(layers[::2], layers[1::2]):
+            second.mlp = first.mlp
+        layer_bytes = {
+            id(w): w.nbytes
+            for layer in layers
+            for _, w in tree_flatten(layer.parameters())
+        }
+        monkeypatch.setattr(
+            oq, "_load_calibration_model", lambda *a, **kw: (model, tokenizer)
+        )
+        stats = {"skipped_layers": 0}
+        mx.synchronize()
+        mx.clear_cache()
+        base = mx.get_active_memory()
+        mx.reset_peak_memory()
+        oq._refine_oqe_resident(
+            str(source),
+            config,
+            _OQRefineWriter(tmp_path, {}, {}),
+            stats,
+            trust_remote_code=False,
+            progress=lambda *a: None,
+        )
+        assert stats["skipped_layers"] == 0
+        assert mx.get_peak_memory() - base < sum(layer_bytes.values()) / 2
+
     @pytest.mark.parametrize("model_type", ["qwen3_5_moe", "qwen3_5"])
     def test_qwen3_5_vlm_mtp_rows_keep_their_positions(self, tmp_path, model_type):
         """Two identical rows give the MTP head twice one row's statistics."""
@@ -9912,6 +10280,298 @@ class TestStreamedCalibration:
             )
 
 
+_LING_FP8_TENSOR = re.compile(
+    r"\.(attention\.(dense|[fgkvo]_proj|q_proj|q_[ab]_proj|kv_a_proj_with_mqa"
+    r"|kv_b_proj)|mlp\.(experts\.\d+\.|shared_experts\.)?(gate|up|down)_proj)\.weight$"
+)
+
+
+def _ling_source(**overrides):
+    config = _ling32_config()
+    config["text_config"].update(num_experts=4, num_experts_per_tok=2, **overrides)
+    return config, ling_vl.Model(ling_vl.ModelArgs.from_dict(config))
+
+
+def _ling_released_weights(config, model):
+    weights = {}
+    for key, value in _ling_checkpoint_weights(model, config["text_config"]).items():
+        if key.endswith("patch_embed.proj.weight"):
+            value = value.transpose(0, 4, 1, 2, 3)
+        weights[key.replace("linear_proj.layers.", "linear_proj.")] = value
+    return weights
+
+
+def _ling_write(path, config, weights, fp8=()):
+    path.mkdir()
+    file = path / "model.safetensors"
+    mx.save_safetensors(str(file), weights)
+    if fp8:
+        raw = file.read_bytes()
+        size = struct.unpack("<Q", raw[:8])[0]
+        header = json.loads(raw[8 : 8 + size])
+        for key in fp8:
+            header[key]["dtype"] = "F8_E4M3"
+        encoded = json.dumps(header).encode()
+        encoded += b" " * (-len(encoded) % 8)
+        file.write_bytes(struct.pack("<Q", len(encoded)) + encoded + raw[8 + size :])
+    (path / "config.json").write_text(json.dumps(config))
+
+
+def _ling_tokens(rows, length):
+    rng = np.random.default_rng(7)
+    return mx.array(rng.integers(0, 100, size=(rows, length)).astype(np.int32))
+
+
+class _LingLayerRecorder:
+    def __init__(self, layer, seen):
+        self._layer, self._seen = layer, seen
+
+    def __getattr__(self, name):
+        return getattr(self._layer, name)
+
+    def __call__(self, x, *args, **kwargs):
+        out = self._layer(x, *args, **kwargs)
+        self._seen.append((x, out))
+        return out
+
+
+@pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+class TestLingStreamedCalibration:
+    def test_streamed_calibration_matches_resident(self, tmp_path, monkeypatch):
+        set_mtp_active(True)
+        try:
+            config, model = _ling_source()
+            rng = np.random.default_rng(5)
+            norm = model.model.norm
+            norm.weight = mx.array(rng.uniform(0.5, 2.0, norm.weight.shape), mx.float32)
+            source = tmp_path / "ling32"
+            _ling_write(source, config, _ling_released_weights(config, model))
+            maybe_apply_pre_load_patches(str(source))
+            set_mtp_active(True)
+            resident_model, _ = mlx_lm_utils.load_model(source, strict=True)
+        finally:
+            set_mtp_active(False)
+        tokens = _ling_tokens(4, 12)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+        resident, _ = oq._collect_imatrix_from_model(
+            resident_model,
+            object(),
+            config,
+            calib_dataset=oq._OQE_CALIB_DATASET,
+            num_samples=2,
+            seq_length=12,
+        )
+        streamed = oq._load_or_collect_imatrix(
+            str(source),
+            config,
+            cache_path=str(tmp_path / "imatrix.npz"),
+            reuse_cache=False,
+            num_samples=2,
+            seq_length=12,
+            strict=True,
+            trust_remote_code=False,
+            stream_calibration=True,
+        )
+
+        assert streamed.metadata["collection"]["load_kind"] == "streaming"
+        trunk = [name for name in resident if name.startswith("model.layers.")]
+        assert {int(name.split(".")[2]) for name in trunk} == {0, 1, 2, 3}
+        assert sorted(set(resident) - set(trunk)) == [
+            "lm_head",
+            "mtp.0.attention.dense",
+            "mtp.0.attention.kv_a_proj_with_mqa",
+            "mtp.0.attention.q_proj",
+            "mtp.0.attention.unembed_out",
+            "mtp.0.eh_proj",
+            "mtp.0.mlp.gate.gate_proj",
+            "mtp.0.mlp.switch_mlp.down_proj",
+            "mtp.0.mlp.switch_mlp.gate_proj",
+            "mtp.0.mlp.switch_mlp.up_proj",
+        ]
+        for part in (
+            "attention.kv_a_proj_with_mqa",
+            "attention.o_proj",
+            "switch_mlp.up_proj",
+        ):
+            assert any(part in name for name in resident), part
+        assert streamed.entries.keys() == resident.keys()
+        for name, entry in resident.items():
+            np.testing.assert_array_equal(streamed.entries[name].counts, entry.counts)
+            np.testing.assert_allclose(
+                streamed.entries[name].in_sum2, entry.in_sum2, rtol=1e-5
+            )
+
+    def test_streamed_blocks_match_served_prefill(self, tmp_path):
+        config, model = _ling_source()
+        source = tmp_path / "ling32"
+        _ling_write(source, config, _ling_released_weights(config, model))
+        maybe_apply_pre_load_patches(str(source))
+        served, _ = mlx_lm_utils.load_model(source, strict=True)
+        seen = []
+        layers = served.model.layers
+        for i, layer in enumerate(layers):
+            layers[i] = _LingLayerRecorder(layer, seen)
+        tokens = _ling_tokens(2, 9)
+        served(tokens, cache=served.make_cache())
+        assert len(seen) == 4
+
+        kinds = set()
+        for layer_idx, block, _ in oq._iter_streamed_layer_blocks(source, config):
+            x, expected = seen[layer_idx]
+            recurrent = oq._is_recurrent_layer(block)
+            kinds.add(recurrent)
+            mask = None if recurrent else mx.tril(mx.ones((9, 9), dtype=mx.bool_))
+            out, _ = _forward_layer_result(block, x, mask, None, layer_idx=layer_idx)
+            np.testing.assert_allclose(
+                np.array(out), np.array(expected), rtol=1e-5, atol=1e-5
+            )
+        assert kinds == {True, False}
+
+    def test_streamed_fp8_weights_equal_served_dequantization(
+        self, tmp_path, monkeypatch
+    ):
+        config, model = _ling_source(
+            hidden_size=256, intermediate_size=384, moe_intermediate_size=256
+        )
+        weights = _ling_released_weights(config, model)
+        rng = np.random.default_rng(3)
+        fp8 = []
+        for key in list(weights):
+            value = weights[key]
+            if value.ndim != 2 or not _LING_FP8_TENSOR.search(key):
+                continue
+            if "kv_b_proj" not in key and value.shape[-1] % 64:
+                continue
+            rows, cols = (-(-d // 128) for d in value.shape)
+            scale = rng.uniform(0.25, 4.0, size=(rows, cols)).astype(np.float32)
+            weights[key] = mx.to_fp8(value.astype(mx.float32))
+            weights[f"{key}_scale_inv"] = mx.array(scale)
+            fp8.append(key)
+        assert any("kv_b_proj" in k for k in fp8) and any(
+            "experts.1." in k for k in fp8
+        )
+        config["quantization_config"] = {
+            "quant_method": "fp8",
+            "fmt": "e4m3",
+            "weight_block_size": [128, 128],
+        }
+        source = tmp_path / "ling32"
+        _ling_write(source, config, weights, fp8)
+
+        dequantized = {}
+        convert = ling_vl.bailing_hybrid.Model._dequantize_fp8_block
+
+        def record(self, key, weight, scale):
+            out = convert(self, key, weight, scale)
+            dequantized[key] = out
+            return out
+
+        monkeypatch.setattr(
+            ling_vl.bailing_hybrid.Model, "_dequantize_fp8_block", record
+        )
+        maybe_apply_pre_load_patches(str(source))
+        served, _ = mlx_lm_utils.load_model(source, strict=True)
+        served_params = dict(tree_flatten(served.parameters()))
+        monkeypatch.setattr(
+            ling_vl.bailing_hybrid.Model, "_dequantize_fp8_block", convert
+        )
+
+        compared = 0
+        for layer_idx, block, _ in oq._iter_streamed_layer_blocks(source, config):
+            prefix = f"model.layers.{layer_idx}."
+            for name, value in tree_flatten(block.parameters()):
+                key = prefix + name
+                if key in dequantized:
+                    expected = dequantized[key]
+                elif ".attention.embed_q." in key or ".attention.unembed_out." in key:
+                    expected = served_params[key]
+                else:
+                    continue
+                assert value.dtype == expected.dtype == mx.bfloat16, key
+                assert mx.array_equal(value, expected).item(), key
+                compared += 1
+        split = sum(".kv_b_proj." in k for k in dequantized)
+        assert split and any(".switch_mlp." in k for k in dequantized)
+        assert compared == len(dequantized) + split
+
+    def test_fp8_ling_vl_calibrates_streamed_unless_routed_experts_are_mxfp4(self):
+        model_type = "bailing_moe_v3_vl"
+        fp8 = {
+            "model_type": model_type,
+            "quantization_config": {
+                "quant_method": "fp8",
+                "fmt": "e4m3",
+                "weight_block_size": [128, 128],
+            },
+        }
+        mixed = {
+            **fp8,
+            "quantization_config": {
+                **fp8["quantization_config"],
+                "routed_experts_quant_method": "mxfp4",
+            },
+        }
+
+        def resolve(config, requested=None):
+            return oq._resolve_stream_calibration(
+                requested,
+                model_exceeds_ram=True,
+                model_type=model_type,
+                block_fp8=oq._block_fp8_source(config),
+                mxfp4_routed=oq._ling_mxfp4_routed_source(config),
+            )
+
+        assert resolve(fp8)
+        assert not resolve(mixed)
+        with pytest.raises(ValueError, match="MXFP4 routed experts"):
+            resolve(mixed, requested=True)
+
+    def test_streamed_oq2e_build_keeps_vision_and_mtp(self, tmp_path, monkeypatch):
+        config = _ling32_config()
+        source = tmp_path / "ling32"
+        tokens = _ling_tokens(4, 16)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        monkeypatch.setattr("mlx_lm.tokenizer_utils.load", lambda *a, **kw: object())
+        monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: object())
+        streamed = []
+        walk = oq._iter_streamed_layer_blocks
+        monkeypatch.setattr(
+            oq,
+            "_iter_streamed_layer_blocks",
+            lambda *a, **kw: (streamed.append(1), walk(*a, **kw))[1],
+        )
+        output = tmp_path / "oQ2e"
+
+        set_mtp_active(True)
+        try:
+            _ling32_write_fp8_checkpoint(
+                source, ling_vl.Model(ling_vl.ModelArgs.from_dict(config)), config
+            )
+            quantize_oq_streaming(
+                str(source),
+                str(output),
+                2,
+                enhanced=True,
+                preserve_mtp=True,
+                imatrix_num_samples=2,
+                imatrix_seq_length=16,
+                sensitivity_map_override={0: 1.0, 1: 1.0},
+            )
+            maybe_apply_pre_load_patches(str(output))
+            set_mtp_active(True)
+            model, _ = mlx_lm_utils.load_model(output, strict=True)
+        finally:
+            set_mtp_active(False)
+
+        assert len(streamed) >= 2
+        assert type(model.linear_proj.layers[0]).__name__ == "Linear"
+        assert type(model.mtp[0].eh_proj).__name__ == "Linear"
+        assert (
+            type(model.model.layers[1].attention.q_proj).__name__ == "QuantizedLinear"
+        )
+
+
 # Tiny Inkling 2 source in the original layout. Layers 0-3 hold NVFP4 experts and
 # layers 4-5 MXFP8 ones; layer 5 is the only full-attention layer.
 _INK2_LAYERS = 6
@@ -9933,12 +10593,10 @@ _INK2_VISION = {
 }
 
 
-def _inkling2_source(path, *, seed=0, looped=False):
+def _inkling2_source(path, *, seed=0, looped=False, dims=_INK2_DIMS):
     path.mkdir(parents=True)
     rng = np.random.default_rng(seed)
-    h, e, inter, vocab = (
-        _INK2_DIMS[k] for k in ("hidden", "experts", "inter", "vocab")
-    )
+    h, e, inter, vocab = (dims[k] for k in ("hidden", "experts", "inter", "vocab"))
     heads, kv, hd, d_rel, window, k = (
         _INK2_ATTN[n] for n in ("heads", "kv", "head_dim", "d_rel", "window", "k")
     )
@@ -10079,12 +10737,34 @@ def inkling2_loop_source(tmp_path_factory):
     return source
 
 
+@pytest.fixture(scope="module")
+def inkling2_loop_trellis_source(tmp_path_factory):
+    source = tmp_path_factory.mktemp("inkling2_loop_trellis") / "source"
+    dims = {**_INK2_DIMS, "hidden": 128, "inter": 128, "experts": 16}
+    _inkling2_source(source, looped=True, dims=dims)
+    return source
+
+
 def _inkling2_model(path):
     from mlx_lm.utils import load_model
     from omlx.patches.inkling2 import apply_inkling2_patch
 
     apply_inkling2_patch()
     return load_model(Path(path), lazy=True)[0]
+
+
+def _calibrate_inkling2_with(monkeypatch):
+    tokens = mx.array(np.random.default_rng(1).integers(1, 120, (3, 24)), mx.int32)
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+    monkeypatch.setattr(
+        model_loading,
+        "lm_load_compat",
+        lambda path, **kw: (_inkling2_model(path), object()),
+    )
+    monkeypatch.setattr(
+        model_loading, "maybe_apply_pre_load_patches", lambda *a, **kw: None
+    )
+    return tokens
 
 
 def _quantize_inkling2(source, output, level, **kwargs):
@@ -10308,9 +10988,11 @@ class TestInkling2OQ:
         monkeypatch.setattr("omlx.oq._load_calibration_data", lambda *a, **kw: tokens)
         model = _inkling2_model(inkling2_loop_source)
         config = json.loads((inkling2_loop_source / "config.json").read_text())
+        globals_before = (mx.take, mx.gather_qmm, mx.array.__getitem__)
         sensitivity = _measure_sensitivity_from_model(model, None, config, 4)
-        # Ten layer visits score six layers; a looped layer keeps its worst pass.
         assert sorted(sensitivity) == list(range(_INK2_LAYERS))
+        assert (mx.take, mx.gather_qmm, mx.array.__getitem__) == globals_before
+        assert not model.training
 
     def test_looped_oqe_output_keeps_the_loop(
         self, inkling2_loop_source, tmp_path, monkeypatch
@@ -10349,6 +11031,82 @@ class TestInkling2OQ:
                 assert mx.array_equal(tensors[key], source[key]).item(), key
         logits = _inkling2_model(output)(mx.arange(1, 21)[None])[..., :120]
         assert mx.isfinite(logits).all().item()
+
+    def test_looped_oqh_grams_cover_every_pass(self, inkling2_loop_source, monkeypatch):
+        tokens = _calibrate_inkling2_with(monkeypatch)
+        experts = _INK2_DIMS["experts"]
+        grams, done = {}, []
+
+        class Writer:
+            def process(self, collector, modules, stats):
+                for name in modules:
+                    if name.endswith(".mlp.experts.w13"):
+                        grams[name] = collector.switch_gram(name, 0, experts)
+
+            def layer_done(self, layer_idx):
+                done.append(layer_idx)
+
+        config = json.loads((inkling2_loop_source / "config.json").read_text())
+        passthrough = "model.layers.2.mlp.experts.w13"
+        config["_oq_imatrix_capture_skip"] = frozenset({passthrough})
+        oq._refine_oqe_resident(
+            str(inkling2_loop_source),
+            config,
+            Writer(),
+            {"skipped_layers": 0},
+            trust_remote_code=False,
+            progress=lambda *a: None,
+        )
+        assert done == list(range(_INK2_LAYERS))
+        assert passthrough not in grams and len(grams) == _INK2_LAYERS - 1
+        model = _inkling2_model(inkling2_loop_source)
+        forward = _OQGramCollector()
+        forward.install(model)
+        forward.begin_forward()
+        mx.eval(model(tokens))
+        for name, gram in grams.items():
+            expected = forward.switch_gram(name, 0, experts)
+            assert mx.allclose(gram, expected, rtol=1e-3, atol=1e-3).item(), name
+
+    @pytest.mark.skipif(not fast.has_native(), reason="oQh kernels not built")
+    @pytest.mark.parametrize("level", [3, 4])
+    def test_looped_oqh_output_runs_on_trellis_experts(
+        self, inkling2_loop_trellis_source, tmp_path, monkeypatch, level
+    ):
+        _calibrate_inkling2_with(monkeypatch)
+        output = tmp_path / f"oq{level}h"
+        oq.quantize_oq_streaming(
+            str(inkling2_loop_trellis_source),
+            str(output),
+            level,
+            enhanced=True,
+            hadamard=True,
+            imatrix_cache_path=str(tmp_path / "imatrix.npz"),
+            imatrix_num_samples=3,
+            imatrix_seq_length=24,
+            sensitivity_map_override={i: 1.0 for i in range(_INK2_LAYERS)},
+        )
+        config = json.loads((output / "config.json").read_text())
+        first = _INK2_NVFP4_LAYERS if level == 4 else 0
+        assert set(config["omlx_oqh"]["tensors"]) == {
+            f"model.layers.{i}.mlp.experts.{proj}"
+            for i in range(first, _INK2_LAYERS)
+            for proj in ("gate_up_proj", "down_proj")
+        }
+        oqh_loading.install_load_hook()
+        source = _inkling2_model(inkling2_loop_trellis_source)
+        built = _inkling2_model(output)
+        assert moe_offload_compatibility(output) == (True, "")
+        streamed = _inkling2_model(output)
+        assert apply_moe_expert_offload(streamed, output, 0.5) == _INK2_LAYERS
+        ids = ((mx.arange(33) * 3 + 5) % 33)[None, :]
+        assert mx.array_equal(streamed(ids), built(ids)).item()
+        x = mx.random.normal((40, 128), key=mx.random.key(0)).astype(mx.bfloat16)
+        for want, got in zip(source.model.layers[first:], built.model.layers[first:]):
+            assert isinstance(got.mlp.experts, TrellisExperts)
+            ref = want.mlp(x)
+            err = mx.linalg.norm(got.mlp(x) - ref) / mx.linalg.norm(ref)
+            assert err.item() < 0.5
 
     def test_oqe_weights_requantized_experts_and_skips_passthrough(
         self, inkling2_source, tmp_path, monkeypatch
@@ -10877,3 +11635,112 @@ class TestLfm3OmniSanitize:
         actual = model.embedding_norm(hidden)
         expected = model(tokens)
         assert mx.allclose(actual, expected, atol=1e-5, rtol=1e-5).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="compares Metal kernels")
+class TestLayerFisherReferences:
+    def test_muse_spark_references_match_the_fused_kernels(self):
+        sens, kernels = oq_sensitivity, mlx_lm_kernels
+        mx.random.seed(0)
+        branch = 3 * mx.random.normal((2, 3, 1000))
+        stream = 2 * mx.random.normal((2, 3, 1000))
+        alpha = mx.random.uniform(0.5, 1.5, (1000,))
+        beta = mx.random.uniform(shape=(1000,))
+        norm = nn.RMSNorm(1000, eps=1e-5)
+        args = dict(alpha=alpha, beta=beta, post_weight=alpha, post_eps=1e-6)
+        for got, want in zip(
+            sens._norm_add_norm(branch, stream, **args, next_norm=norm),
+            kernels.norm_add_norm(branch, stream, **args, next_norm=norm),
+        ):
+            assert mx.allclose(got, want, atol=1e-4, rtol=1e-4)
+        qk = dict(n_heads=4, n_kv_heads=2, head_dim=80, eps=1e-5, query_scale=4.9)
+        qkvg = 2 * mx.random.normal((2, 5, 2 * 6 * 80))
+        for got, want in zip(
+            sens._qk_norm_rope(qkvg, **qk, rope_base=1e4, offset=7),
+            kernels.qk_norm_rope(qkvg, **qk, rope_base=1e4, offset=7),
+        ):
+            assert mx.allclose(got, want, atol=1e-4, rtol=1e-4)
+        logits = 2 * mx.random.normal((2, 3, 40))
+        bias = 0.1 * mx.random.normal((40,))
+        route = dict(top_k=4, multiplier=0.7, score_eps=1e-2, route_scale=2.5)
+        got_inds, got_weights = sens._expert_routing(logits, bias, **route)
+        want_inds, want_weights = kernels.expert_routing(logits, bias, **route)
+        assert mx.array_equal(got_inds, want_inds)
+        assert mx.allclose(got_weights, want_weights, atol=1e-5)
+        experts = 3 * mx.random.normal((2, 3, 4, 1000))
+        weights = mx.random.uniform(0.1, 1.0, (2, 3, 4))
+        combine = dict(norm_weight=alpha, eps=1e-6)
+        assert mx.allclose(
+            sens._post_expert_norm_combine(experts, weights, **combine),
+            kernels.post_expert_norm_combine(experts, weights, **combine),
+            atol=1e-4,
+        )
+        x = mx.random.normal((2, 5, 3, 80)).transpose(0, 2, 1, 3)
+        gate = mx.random.normal((2, 5, 3 * 80))
+        assert mx.allclose(
+            sens._rms_norm_sigmoid_gate(x, gate, eps=1e-5),
+            kernels.rms_norm_sigmoid_gate(x, gate, eps=1e-5),
+            atol=1e-5,
+        )
+
+    def test_sink_attention_matches_the_fused_forward_and_has_a_gradient(self):
+        mx.random.seed(1)
+        q = mx.random.normal((1, 4, 8, 64))
+        k, v = mx.random.normal((1, 2, 8, 64)), mx.random.normal((1, 2, 8, 64))
+        sinks = mx.random.normal((4,))
+        fused = mx.fast.scaled_dot_product_attention
+        ops = oq_sensitivity._sdpa_with_sink_grad(fused)
+        for mask in ("causal", None):
+            assert mx.allclose(
+                ops(q, k, v, scale=0.125, mask=mask, sinks=sinks),
+                fused(q, k, v, scale=0.125, mask=mask, sinks=sinks),
+                atol=1e-5,
+            )
+        grad = mx.grad(lambda q: ops(q, k, v, scale=0.125, sinks=sinks).sum())(q)
+        assert mx.abs(grad).max().item() > 0
+
+    def test_reference_paths_stay_on_the_measuring_thread(self):
+        mx.random.seed(2)
+        q = mx.random.normal((1, 4, 8, 64))
+        k, v = mx.random.normal((1, 2, 8, 64)), mx.random.normal((1, 2, 8, 64))
+        sinks = mx.random.normal((4,))
+
+        def grad():
+            def loss(q):
+                attention = mx.fast.scaled_dot_product_attention
+                return attention(q, k, v, scale=0.125, sinks=sinks).sum()
+
+            return mx.grad(loss)(q)
+
+        errors = []
+
+        def other_thread():
+            try:
+                mx.eval(grad())
+            except RuntimeError as e:
+                errors.append(e)
+
+        with oq_sensitivity._differentiable(nn.Linear(4, 4)):
+            assert mx.abs(grad()).max().item() > 0
+            worker = threading.Thread(target=other_thread)
+            worker.start()
+            worker.join()
+        assert len(errors) == 1
+
+    def test_patches_installed_during_measurement_outlive_it(self):
+        m5_gather_qmm.apply_m5_gather_qmm_workaround()
+        installed = mx.gather_qmm
+        with oq_sensitivity._differentiable(nn.Linear(4, 4)):
+            assert not m5_gather_qmm.apply_m5_gather_qmm_workaround()
+        assert mx.gather_qmm is installed
+        w, scales, biases = mx.quantize(mx.random.normal((2, 64, 64)), bits=4)
+        out = mx.gather_qmm(
+            mx.ones((1, 64)), w, scales, biases, rhs_indices=mx.array([1])
+        )
+        assert out.shape == (1, 1, 64)
+
+    def test_recorded_layer_inputs_do_not_see_later_appends(self):
+        blocks = ResidualBlocks(1e-6)
+        args, _ = oq_sensitivity._copied((blocks,), {})
+        blocks.append(mx.ones((1, 2, 4)))
+        assert args[0].raw is None

@@ -56,7 +56,6 @@ memory.
 
 from __future__ import annotations
 
-import struct
 from functools import cache
 
 import mlx.core as mx
@@ -254,10 +253,6 @@ for (int b = 0; b < 2; b++) {
 }
 """
 
-# Final rmsnorm + linear on each CFG half's last row, CFG combine, Euler step
-# (+ SDE noise when SH != 0). One simdgroup per latent channel; S is the
-# Euler step and CFG is an f32 bit pattern. SH is an input so that requests
-# with different temperatures share one pipeline.
 _SRC_FINAL = """
 const uint lane = thread_index_in_simdgroup;
 const int o = int(threadgroup_position_in_grid.x) * 4 + int(simdgroup_index_in_threadgroup);
@@ -275,7 +270,7 @@ if (lane == 0) {
     a0 *= metal::precise::rsqrt(s0 / 1024.0f + 1e-6f);
     a1 *= metal::precise::rsqrt(s1 / 1024.0f + 1e-6f);
     const float pc = rb(a0 + float(BF[o])), pu = rb(a1 + float(BF[o]));
-    const float f0 = rb(pc + rb(rb(pc - pu) * rb(as_type<float>(CFG))));
+    const float f0 = rb(pc + rb(rb(pc - pu) * rb(float(CFG))));
     float y = rb(float(Y[o]) + rb(float(DTT[S]) * f0));
     const float sh = float(SH);
     if (sh != 0.0f) y = rb(y + rb(rb(sh * float(SQ[S])) * float(SDE[S * 64 + o])));
@@ -312,14 +307,10 @@ def _kernels():
         ),
         "final": _kernel(
             "omlx_ming3_cfm_final",
-            ["X", "NW", "WF", "BF", "Y", "DTT", "SQ", "SDE", "SH"],
+            ["X", "NW", "WF", "BF", "Y", "DTT", "SQ", "SDE", "SH", "CFG"],
             _SRC_FINAL,
         ),
     }
-
-
-def _f32_bits(value: float) -> int:
-    return struct.unpack("<i", struct.pack("<f", value))[0]
 
 
 def _gemv_call(name, inputs, out_shape, n_cols, rows, seq_len):
@@ -439,7 +430,8 @@ def cfm_embed(y, x_embedder, t_emb, c_emb, x_hist) -> mx.array:
 def cfm_final(h, final_layer, y, dts, sqs, sde, shift, step, cfg) -> mx.array:
     """Euler step ``step`` from DiT output h [2, L, 1024] -> latent [1, 1, 64].
 
-    ``shift`` is the 0-d bf16 SDE scale sigma * sqrt(temperature).
+    ``shift`` is the 0-d bf16 SDE scale sigma * sqrt(temperature) and
+    ``cfg`` the 0-d float32 guidance scale.
     """
     return _kernels()["final"](
         inputs=[
@@ -452,8 +444,9 @@ def cfm_final(h, final_layer, y, dts, sqs, sde, shift, step, cfg) -> mx.array:
             sqs,
             sde,
             shift,
+            cfg,
         ],
-        template=[("L", h.shape[1]), ("S", step), ("CFG", _f32_bits(cfg))],
+        template=[("L", h.shape[1]), ("S", step)],
         grid=(64 // 4 * 128, 1, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(1, 1, 64)],

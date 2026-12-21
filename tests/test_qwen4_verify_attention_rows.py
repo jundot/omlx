@@ -18,6 +18,7 @@ import importlib
 
 import mlx.core as mx
 import mlx.nn as nn
+import mlx_vlm.models.base as mlx_vlm_base
 import pytest
 
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
@@ -42,7 +43,16 @@ q35_verifier = importlib.import_module("mlx_vlm.models.qwen3_5.speculative_verif
 
 
 def _float_cache_sdpa(queries, keys, values, cache, scale, mask, sinks=None):
-    """mlx-vlm's SDPA helper for a float KV cache."""
+    if hasattr(cache, "bits"):
+        return mlx_vlm_base.quantized_scaled_dot_product_attention(
+            queries,
+            keys,
+            values,
+            scale=scale,
+            mask=mask,
+            group_size=cache.group_size,
+            bits=cache.bits,
+        )
     return mx.fast.scaled_dot_product_attention(
         queries, keys, values, scale=scale, mask=mask, sinks=sinks
     )
@@ -400,3 +410,35 @@ def test_gathered_verify_keeps_causal_rows_after_rollback(shared_prefill, width)
             assert _bit_equal(actual, wanted)
         cache.trim(width - 1)
         reference.trim(width - 1)
+
+
+def _copy_quant_cache(cache):
+    copy = language.QSAQuantizedKVCache(group_size=cache.group_size, bits=cache.bits)
+    copy.state = tuple(
+        tuple(mx.array(p) for p in part) if isinstance(part, tuple) else mx.array(part)
+        for part in cache.state
+    )
+    return copy
+
+
+def _quant_state(cache):
+    keys, values, index_keys, positions = cache.state
+    copies = [mx.array(a) for a in (*keys, *values, index_keys, positions)]
+    mx.eval(copies)
+    return copies
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("context", [700, 2062, 32770])
+def test_quantized_verify_rows_equal_serial_decode_steps(shared_prefill, bits, context):
+    attn, bf16_cache = shared_prefill(context)
+    cache = bf16_cache.to_quantized(group_size=64, bits=bits)
+    reference = _copy_quant_cache(cache)
+    mx.random.seed(211 + bits)
+    for _ in range(2):
+        x = (mx.random.normal((1, 4, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+        assert _bit_equal(_verify(attn, cache, x), _serial(attn, reference, x))
+        for got, want in zip(_quant_state(cache), _quant_state(reference)):
+            assert _bit_equal(got, want)
+        cache.trim(2)
+        reference.trim(2)

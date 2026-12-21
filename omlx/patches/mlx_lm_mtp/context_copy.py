@@ -134,7 +134,7 @@ class ContextCopy:
             return []
         key = _key(ids[-3], ids[-2], ids[-1])
         # Newest first; the tail's own entry is skipped below.
-        candidates = list(reversed(self._recent.get(key, ())))
+        candidates = list(reversed(self._recent.get(key, ())[-_CANDIDATES:]))
         if len(candidates) < _CANDIDATES:
             lo = int(np.searchsorted(self._sorted_keys, key, "left"))
             hi = int(np.searchsorted(self._sorted_keys, key, "right"))

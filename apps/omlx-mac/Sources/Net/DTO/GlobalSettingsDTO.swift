@@ -52,6 +52,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
     let externalEngines: ExternalEnginesStatus?
     let mcp: MCPSettings?
     let usage: UsageSettings?
+    let logging: LoggingSettings?
 
     struct ServerSettings: Codable, Equatable, Sendable {
         let host: String
@@ -67,6 +68,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let modelDirs: [String]?
         let modelDir: String?
         let modelFallback: Bool?
+        let singleModelMode: Bool?
     }
 
     struct SchedulerSettings: Codable, Equatable, Sendable {
@@ -211,8 +213,10 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let splashActivations: String?
         let splashMaxMemoryGb: Double?
         let splashSsdCacheGb: Double?
+        let splashSparseKvMemoryGb: Double?
         let splashAnePrefill: Bool?
         let splashMaxConcurrentRequests: Int?
+        let splashStrictThinking: Bool?
         let transformersEngineEnabled: Bool?
         let latestTransformersEnabled: Bool?
     }
@@ -289,6 +293,12 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
     /// the existing usage.sqlite3 when it is turned off.
     struct UsageSettings: Codable, Equatable, Sendable {
         let usageHistory: Bool?
+    }
+
+    /// Mirrors `omlx.settings.LoggingSettings`. Patched via the flat
+    /// `save_logs_to_disk` key; the server reads it at start.
+    struct LoggingSettings: Codable, Equatable, Sendable {
+        let saveToDisk: Bool?
     }
 
     /// Mirrors `omlx.settings.ModelScopeSettings`. Empty string means
@@ -375,8 +385,10 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     var splashActivations: String? = nil
     var splashMaxMemoryGb: PatchOptionalInt? = nil
     var splashSsdCacheGb: PatchOptionalInt? = nil
+    var splashSparseKvMemoryGb: PatchOptionalInt? = nil
     var splashAnePrefill: Bool? = nil
     var splashMaxConcurrentRequests: PatchOptionalInt? = nil
+    var splashStrictThinking: Bool? = nil
     var transformersEngineEnabled: Bool? = nil
     var latestTransformersEnabled: Bool? = nil
 
@@ -389,6 +401,9 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     /// runtime; turning it off keeps the existing usage.sqlite3 so turning
     /// it back on resumes the same history.
     var usageHistory: Bool? = nil
+
+    /// Write server logs to disk. Takes effect after a server restart.
+    var saveLogsToDisk: Bool? = nil
 
     // Auth (PR 9)
     var skipApiKeyVerification: Bool? = nil
@@ -449,6 +464,7 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     /// When the requested model isn't loaded, fall back to any loaded
     /// model rather than 404.
     var modelFallback: Bool? = nil
+    var singleModelMode: Bool? = nil
     /// Ordered model roots. The first directory is the primary download
     /// target; all entries are scanned for local models.
     var modelDirs: [String]? = nil

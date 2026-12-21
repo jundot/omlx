@@ -35,6 +35,7 @@ import omlx.scheduler as scheduler_module
 from omlx.adapter import output_parser as output_parser_module
 from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
+from omlx.cache.paged_cache import PagedCacheManager
 from omlx.cache.stats import PrefixCacheStats
 from omlx.exceptions import InvalidRequestError
 from omlx.models.vlm import VLMModelAdapter
@@ -49,6 +50,7 @@ from omlx.scheduler import (
     SchedulerOutput,
     SchedulingPolicy,
     _BoundarySnapshotProvider,
+    _CacheKeys,
     _PrefillState,
     _PreflightRejection,
     _StoreCacheGate,
@@ -959,6 +961,12 @@ class TestSchedulerAddRequest:
             scheduler_module._InflightStoreInfo(tokens=list(range(9000)))
         )
 
+        bypass = Request("bypass", prompt, SamplingParams(), bypass_prefix_cache=True)
+        scheduler.add_request(bypass)
+        assert not scheduler._should_defer_for_cache_freshness(bypass)
+        scheduler._prepare_prefix_cache_for_request(bypass)
+        assert not scheduler._abort_keeps_cache(bypass)
+
         request = Request(
             request_id="req-next",
             prompt=prompt,
@@ -1458,10 +1466,82 @@ class TestSchedulerAddRequest:
         scheduler.block_aware_cache.fetch_cache.assert_not_called()
         scheduler._ensure_batch_generator.assert_not_called()
 
-    def test_admission_does_not_defer_for_mismatched_extra_keys(
-        self, mock_model, mock_tokenizer
+    @pytest.mark.parametrize(
+        "waiter_keys",
+        [{}, {"vlm_image_hash": "image-b", "vlm_cache_key_start": 4096}],
+        ids=["text-waiter", "image-waiter"],
+    )
+    def test_schedule_waiting_defers_prompt_sharing_a_live_prefill(
+        self, mock_model, mock_tokenizer, waiter_keys
     ):
-        """Token-only overlap must not delay VLM requests with different cache keys."""
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler.block_aware_cache.fetch_cache.return_value = (None, [])
+        scheduler.batch_generator = MagicMock()
+        scheduler.batch_generator.insert.return_value = [42]
+        scheduler._ensure_batch_generator = MagicMock()
+        shared = list(range(4096))
+        producer, waiter, other = (
+            Request(
+                request_id=rid,
+                prompt=tokens,
+                sampling_params=SamplingParams(max_tokens=16),
+                **keys,
+            )
+            for rid, tokens, keys in (
+                ("producer", shared + [1], {}),
+                ("waiter", shared + [2], waiter_keys),
+                ("other", [7], {}),
+            )
+        )
+        for request in (producer, waiter, other):
+            scheduler.add_request(request)
+        scheduler.waiting.remove(producer)
+        scheduler._prefill_states["producer"] = MagicMock(
+            request=producer, base_size=0, tokens_processed=1024
+        )
+
+        scheduled, _ = scheduler._schedule_waiting()
+
+        assert scheduled == [other]
+        assert list(scheduler.waiting) == [waiter]
+        assert [
+            call.args[0]
+            for call in scheduler.block_aware_cache.fetch_cache.call_args_list
+        ] == ["other"]
+
+    @pytest.mark.parametrize(
+        "stored_keys, request_keys, defers",
+        [
+            (
+                {"extra_keys": ("image-a",), "extra_key_token_start": 0},
+                {"vlm_image_hash": "image-b", "vlm_cache_key_start": 0},
+                False,
+            ),
+            (
+                {},
+                {
+                    "vlm_image_hash": "image-b",
+                    "vlm_cache_key_start": 9000,
+                    "vlm_cache_key_ranges": [(9000, "image-b")],
+                },
+                True,
+            ),
+            (
+                {"extra_key_ranges": [(100, ("image-a",))]},
+                {
+                    "vlm_image_hash": "image-ab",
+                    "vlm_cache_key_start": 100,
+                    "vlm_cache_key_ranges": [(100, "image-a"), (9000, "image-ab")],
+                },
+                True,
+            ),
+        ],
+        ids=["different-image", "text-then-image", "image-then-second-image"],
+    )
+    def test_admission_defers_only_for_key_compatible_inflight_store(
+        self, mock_model, mock_tokenizer, stored_keys, request_keys, defers
+    ):
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
         scheduler.block_aware_cache = MagicMock()
         prompt = list(range(9001))
@@ -1471,25 +1551,20 @@ class TestSchedulerAddRequest:
         future.done.return_value = False
         scheduler._inflight_store_futures["req-prev"] = future
         scheduler._inflight_store_info["req-prev"] = (
-            scheduler_module._InflightStoreInfo(
-                tokens=list(range(9000)),
-                extra_keys=("image-a",),
-                extra_key_token_start=0,
-            )
+            scheduler_module._InflightStoreInfo(tokens=list(range(9000)), **stored_keys)
         )
 
         request = Request(
             request_id="req-next",
             prompt=prompt,
             sampling_params=SamplingParams(max_tokens=16),
-            vlm_image_hash="image-b",
-            vlm_cache_key_start=0,
+            **request_keys,
         )
 
         scheduler.add_request(request)
 
         future.result.assert_not_called()
-        assert scheduler._should_defer_for_cache_freshness(request) is False
+        assert scheduler._should_defer_for_cache_freshness(request) is defers
         scheduler._prepare_prefix_cache_for_request(request)
         scheduler.block_aware_cache.fetch_cache.assert_called_once()
 
@@ -1501,7 +1576,7 @@ class TestSchedulerAddRequest:
         scheduler.block_aware_cache = MagicMock()
         scheduler.block_aware_cache.store_cache.return_value = None
         scheduler.paged_cache_manager = MagicMock()
-        scheduler.paged_cache_manager.get_block_table.return_value = None
+        scheduler.paged_cache_manager.detach_block_table.return_value = None
 
         with patch("omlx.scheduler._safe_sync_stream"):
             scheduler._async_store_cache_worker(
@@ -1537,7 +1612,7 @@ class TestSchedulerAddRequest:
         scheduler.block_aware_cache.store_cache.side_effect = OSError("disk full")
         scheduler.paged_cache_manager = MagicMock()
         table = SimpleNamespace(block_ids=[3, 4])
-        scheduler.paged_cache_manager.get_block_table.return_value = table
+        scheduler.paged_cache_manager.detach_block_table.return_value = table
 
         with patch("omlx.scheduler._safe_sync_stream"), pytest.raises(
             OSError, match="disk full"
@@ -1553,6 +1628,26 @@ class TestSchedulerAddRequest:
             "req-store"
         )
 
+    def test_async_store_cache_worker_drops_paged_block_table(
+        self, mock_model, mock_tokenizer
+    ):
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        paged = PagedCacheManager(
+            block_size=4, max_blocks=10, model_name="test-model", initial_blocks=10
+        )
+        scheduler.paged_cache_manager = paged
+        scheduler.block_aware_cache = MagicMock()
+        scheduler.block_aware_cache.store_cache.side_effect = (
+            lambda request_id, *args, **kwargs: paged.create_block_table(request_id)
+        )
+
+        with patch("omlx.scheduler._safe_sync_stream"):
+            scheduler._async_store_cache_worker(
+                "req-store", [1, 2], [], None, None, None, None, None
+            )
+
+        assert paged.request_tables == {}
+
     def test_async_store_cache_worker_forwards_tail_terminal_flag(
         self, mock_model, mock_tokenizer
     ):
@@ -1561,7 +1656,7 @@ class TestSchedulerAddRequest:
         scheduler.block_aware_cache = MagicMock()
         scheduler.block_aware_cache.store_cache.return_value = None
         scheduler.paged_cache_manager = MagicMock()
-        scheduler.paged_cache_manager.get_block_table.return_value = None
+        scheduler.paged_cache_manager.detach_block_table.return_value = None
         provider = scheduler_module._BoundarySnapshotProvider(
             None, "req-store", [], {}, tail_terminal_token_count=4
         )
@@ -3499,7 +3594,7 @@ class TestSchedulerBoundarySnapshots:
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
         scheduler.block_aware_cache = MagicMock()
         scheduler.paged_cache_manager = MagicMock()
-        block_table = scheduler.paged_cache_manager.get_block_table.return_value
+        block_table = scheduler.paged_cache_manager.detach_block_table.return_value
         block_table.block_ids = [7, 8]
         scheduler._boundary_snapshot_required = True
 
@@ -3593,7 +3688,7 @@ class TestSchedulerBoundarySnapshots:
         config = SchedulerConfig(paged_cache_block_size=4)
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer, config=config)
         scheduler._cache_probe_seqs.append(
-            ("stored-a", [1, 2, 3, 4, 5, 6, 7, 8])
+            ("stored-a", [1, 2, 3, 4, 5, 6, 7, 8], _CacheKeys(None, None, None))
         )
         request = Request(
             request_id="lookup-a",
@@ -7275,6 +7370,20 @@ class TestDetectNeedsThinkPrefix:
         request = self._make_request([1, 2, 3, 4, 5])
         assert scheduler._detect_needs_think_prefix(request) is False
 
+    def test_partial_reasoning_trace_in_the_final_turn_opens_thinking(
+        self, mock_model
+    ):
+        scheduler = self._make_scheduler(
+            mock_model, think_start_id=100, think_end_id=101
+        )
+        scheduler.tokenizer.convert_tokens_to_ids = lambda token: (
+            7 if token == "<|im_start|>" else None
+        )
+        trace = self._make_request([7, 5, 6, 100, 8, 9, 10])
+        assert scheduler._detect_needs_think_prefix(trace) is True
+        earlier_turn = self._make_request([7, 100, 6, 7, 8])
+        assert scheduler._detect_needs_think_prefix(earlier_turn) is False
+
     def test_no_think_start_id_on_tokenizer(self, mock_model):
         """Tokenizer without think_start_id -> False."""
         from conftest import MockTokenizer
@@ -8209,6 +8318,25 @@ class _ThinkingStopSequenceTokenizer(_StopSequenceTokenizer):
 class TestStopStringOutputBuffer:
     """Regression coverage for partially emitted multi-token stops (#2386)."""
 
+    def test_out_of_range_detokenizer_token_does_not_crash_batch(self, mock_model):
+        scheduler = self._setup(mock_model)
+
+        class _BoundedDetokenizer(_StopSequenceDetokenizer):
+            def add_token(self, token):
+                if token >= 100000:
+                    raise IndexError("list index out of range")
+                super().add_token(token)
+
+        scheduler._request_detokenizers["stop-output"] = _BoundedDetokenizer(
+            scheduler.tokenizer
+        )
+
+        out1, _ = scheduler._process_batch_responses([self._response(103400)])
+        assert len(out1) == 1
+        assert out1[0].new_text == ""
+        out2, _ = scheduler._process_batch_responses([self._response(88)])
+        assert out2[0].new_text == "x"
+
     @staticmethod
     def _response(token, finish_reason=None, match_sequence=None):
         return SimpleNamespace(
@@ -9047,7 +9175,8 @@ class TestSupportsSkipLmHead:
         assert scheduler._skip_lm_head_supported is True
 
     @pytest.mark.parametrize(
-        "model_type, expected", [("deepseek_v41", False), ("qwen4_exp", True)]
+        "model_type, expected",
+        [("deepseek_v41", True), ("qwen4_exp", True), ("qwen3_vl", False)],
     )
     def test_vlm_capability_controls_prefill_skip_and_log(
         self, model_type, expected, caplog
@@ -9541,39 +9670,23 @@ class _FilterBatch:
             c.filter(keep)
 
 
-def _filter_peak(monkeypatch, patched):
-    layers = []
-    for _ in range(8):
-        c = BatchKVCache([0] * 3)
-        k = mx.random.normal((3, 8, 4096, 128)).astype(mx.bfloat16)
+def test_batch_filter_rebuilds_one_layer_at_a_time(monkeypatch):
+    layers = [BatchKVCache([0] * 3) for _ in range(3)]
+    for c in layers:
+        k = mx.zeros((3, 1, 4, 8))
         c.update_and_fetch(k, k)
-        layers.append(c)
-    mx.eval(_cache_arrays(layers))
     batch = _FilterBatch(layers, 3)
+    seen = []
     monkeypatch.setattr(
         scheduler_module, "_original_generation_batch_filter", _FilterBatch.filter
     )
-    filter_fn = (
-        scheduler_module._patched_generation_batch_filter
-        if patched
-        else _FilterBatch.filter
+    monkeypatch.setattr(
+        scheduler_module,
+        "_eval_cache_layer",
+        lambda _: seen.append([c.keys.shape[0] for c in layers]),
     )
-    mx.synchronize()
-    start = mx.get_active_memory()
-    mx.reset_peak_memory()
-    filter_fn(batch, [1, 2])
-    mx.eval(_cache_arrays(batch.prompt_cache))
-    mx.synchronize()
-    layer = sum(x.nbytes for x in _cache_arrays(batch.prompt_cache[:1]))
-    return mx.get_peak_memory() - start, layer, batch
-
-
-@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="Metal memory accounting")
-def test_batch_filter_rebuilds_one_layer_at_a_time(monkeypatch):
-    lazy, layer, _ = _filter_peak(monkeypatch, patched=False)
-    layered, _, batch = _filter_peak(monkeypatch, patched=True)
-    assert lazy > 6 * layer
-    assert layered < 2 * layer
+    scheduler_module._patched_generation_batch_filter(batch, [1, 2])
+    assert seen[:3] == [[2, 3, 3], [2, 2, 3], [2, 2, 2]]
     assert batch.uids == [1, 2]
 
 

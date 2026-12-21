@@ -729,7 +729,11 @@ def _supports_tensor_parallel(config: dict[str, Any]) -> bool:
     if not isinstance(model_type, str):
         return False
     if oqh_format.is_oqh_config(config):
-        return model_type in oqh_format.TENSOR_PARALLEL_TYPES
+        version = (config.get(oqh_format.CONFIG_KEY) or {}).get("version")
+        return (
+            model_type in oqh_format.TENSOR_PARALLEL_TYPES
+            and version == oqh_format.FORMAT_VERSION
+        )
     if supports_model_type(model_type):
         return True
     if not model_type.replace("_", "").isalnum():

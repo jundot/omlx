@@ -29,6 +29,7 @@ except ImportError:
 from .deepseek_v41_delta import DELTA_CLASS as V41_DELTA_CLASS
 from .deepseek_v41_delta import compact_state as compact_v41_state
 from .deepseek_v41_delta import is_delta as is_v41_delta
+from .deepseek_v41_delta import prepare_replay as prepare_v41_replay
 from .deepseek_v41_delta import restore_chain as restore_v41_chain
 from .hybrid_cache import ModelCacheConfig
 from .interface import CacheManager
@@ -47,6 +48,7 @@ from .paged_ssd_cache import (
     _PACKED_CACHE_TYPES,
     _PM_BOUNDARY_SUB_CLASSES,
     _PM_SLICEABLE_SUB_CLASSES,
+    _QSA_QUANTIZED_CACHE_TYPES,
     PagedSSDCacheManager,
     _validate_affine_meta,
 )
@@ -990,6 +992,7 @@ class BlockAwarePrefixCache(CacheManager):
         _store_exact_terminal: bool = False,
         _store_tail_terminal: bool = False,
         _store_shared_tail: bool = False,
+        should_stop: Callable[[], bool] | None = None,
     ) -> BlockTable | None:
         """
         Store computed cache for future reuse.
@@ -1039,7 +1042,15 @@ class BlockAwarePrefixCache(CacheManager):
         layer_cache_types = None
         layer_meta_states = None
         if model_cache_config:
-            layer_cache_types = model_cache_config.get_type_names()
+            layer_cache_types = list(model_cache_config.get_type_names())
+            if is_tensor_data:
+                for i, layer_state in enumerate(cache_data):
+                    if (
+                        i < len(layer_cache_types)
+                        and layer_state.get("class_name", "")
+                        in _QSA_QUANTIZED_CACHE_TYPES
+                    ):
+                        layer_cache_types[i] = layer_state["class_name"]
             # Extract meta_states if available in cache_data
             layer_meta_states = [
                 cache_data[i].get("meta_state", ()) if i < len(cache_data) else ()
@@ -1055,7 +1066,7 @@ class BlockAwarePrefixCache(CacheManager):
                         "class_name", layer_state.get("cache_type", "KVCache")
                     )
                     if layer_state.get("class_name", "")
-                    in _PACKED_CACHE_TYPES
+                    in (*_PACKED_CACHE_TYPES, *_QSA_QUANTIZED_CACHE_TYPES)
                     else layer_state.get("cache_type", "KVCache")
                 )
                 for layer_state in cache_data
@@ -1072,7 +1083,8 @@ class BlockAwarePrefixCache(CacheManager):
             block_table = self.paged_cache.create_block_table(request_id)
 
         stores_affine = any(
-            name in _AFFINE_CACHE_TYPES for name in layer_cache_types or []
+            name in (*_AFFINE_CACHE_TYPES, *_QSA_QUANTIZED_CACHE_TYPES)
+            for name in layer_cache_types or []
         )
         if stores_affine and any(
             not self._block_layer_types_match(
@@ -1416,6 +1428,15 @@ class BlockAwarePrefixCache(CacheManager):
                         tail_in_table = True
                     continue
 
+            if should_stop is not None and should_stop():
+                logger.info(
+                    "Stopping prefix store for %s at %d tokens: the caller asked "
+                    "to stop",
+                    request_id,
+                    global_start,
+                )
+                break
+
             # Allocate new block
             if first_new_block_idx is None:
                 first_new_block_idx = len(block_table.block_ids)
@@ -1592,7 +1613,8 @@ class BlockAwarePrefixCache(CacheManager):
                         for lidx in range(len(layer_meta_states)):
                             if (
                                 lidx < len(snapshot_cache_data)
-                                and layer_cache_types[lidx] not in _AFFINE_CACHE_TYPES
+                                and layer_cache_types[lidx]
+                                not in (*_AFFINE_CACHE_TYPES, *_QSA_QUANTIZED_CACHE_TYPES)
                                 and isinstance(snapshot_cache_data[lidx], dict)
                                 and snapshot_cache_data[lidx].get("meta_state")
                                 and snapshot_cache_data[lidx]["meta_state"] != ()
@@ -2429,6 +2451,7 @@ class BlockAwarePrefixCache(CacheManager):
             if not data or not meta:
                 return False
             types = meta.get("layer_cache_types") or []
+            token_count = int(meta.get("token_count") or self.block_size)
             new_data: list[Any] = []
             replaced_indices: list[int] = []
             for i, layer in enumerate(data):
@@ -2479,6 +2502,21 @@ class BlockAwarePrefixCache(CacheManager):
                     if subs is None:
                         return True
                     new_data.append(("__cache_list__", subs))
+                elif type_name == "DeepseekV41Cache":
+                    state = compact_v41_state(
+                        snap_state,
+                        snap_layer.get("meta_state", ()),
+                        boundary_tc - token_count,
+                        boundary_tc,
+                    )
+                    marker_class = V41_DELTA_CLASS if is_v41_delta(state) else type_name
+                    new_data.append(
+                        (
+                            "__nstate__",
+                            marker_class,
+                            [self._clone_tensor(elem) for elem in state],
+                        )
+                    )
                 else:
                     # Other non-sliceable layouts (ArraysCache family) keep
                     # today's behavior; never persist a partially-filled
@@ -2501,7 +2539,7 @@ class BlockAwarePrefixCache(CacheManager):
             saved = self.paged_ssd_cache.save_block(
                 block_hash=block_hash,
                 cache_data=new_data,
-                token_count=int(meta.get("token_count") or self.block_size),
+                token_count=token_count,
                 model_name=meta.get("model_name", self.paged_cache.model_name),
                 layer_cache_types=types or None,
                 layer_meta_states=new_meta,
@@ -2605,7 +2643,10 @@ class BlockAwarePrefixCache(CacheManager):
                         layer_idx
                     ].class_name
 
-                if layer_state.get("class_name") in _PACKED_CACHE_TYPES:
+                if layer_state.get("class_name") in (
+                    *_PACKED_CACHE_TYPES,
+                    *_QSA_QUANTIZED_CACHE_TYPES,
+                ):
                     cache_type_name = layer_state["class_name"]
                 handler = CacheTypeRegistry.get_handler_by_class_name(cache_type_name)
 
@@ -3347,6 +3388,9 @@ class BlockAwarePrefixCache(CacheManager):
         self,
         block_table: BlockTable,
         promote_to_hot_cache: bool = True,
+        *,
+        prompt_tokens: list[int] | None = None,
+        replay_guard: Callable[[int, int], None] | None = None,
     ) -> list[Any] | None:
         """
         Reconstruct cache objects from paged SSD-stored block data.
@@ -3903,6 +3947,22 @@ class BlockAwarePrefixCache(CacheManager):
                         f"block(s) with placeholder non-sliceable state, keeping "
                         f"{new_count} block(s) ({valid_token_count} tokens)"
                     )
+
+            replay = None
+            if (
+                prompt_tokens is not None
+                and layer_cache_types
+                and layer_cache_types[0] == "DeepseekV41Cache"
+            ):
+                replay = prepare_v41_replay(
+                    all_block_data,
+                    all_block_meta_states[-1],
+                    valid_token_count,
+                    self.block_size,
+                    prompt_tokens,
+                    self.model.args,
+                    replay_guard,
+                )
 
             # Reconstruct caches for each layer
             reconstructed_caches = []
@@ -4758,8 +4818,16 @@ class BlockAwarePrefixCache(CacheManager):
                             state_dict[info.name] = elem
                         layer_states.append(state_dict)
 
+                    layer_meta_state = (
+                        first_block_meta_states[layer_idx]
+                        if first_block_meta_states
+                        and layer_idx < len(first_block_meta_states)
+                        else None
+                    )
                     concat_state = marker_handler.concatenate_states(layer_states)
-                    cache = marker_handler.reconstruct_cache(concat_state, None)
+                    cache = marker_handler.reconstruct_cache(
+                        concat_state, layer_meta_state
+                    )
                     if cache is None:
                         logger.error(
                             f"Layer {layer_idx}: failed to reconstruct {marker_class}"
@@ -4773,6 +4841,7 @@ class BlockAwarePrefixCache(CacheManager):
                         [block[layer_idx] for block in all_block_data],
                         [metas[layer_idx] for metas in all_block_meta_states],
                         valid_token_count,
+                        replay=replay if layer_idx == num_layers // 2 else None,
                     )
                     reconstructed_caches.append(restored)
                     continue

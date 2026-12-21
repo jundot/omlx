@@ -46,6 +46,7 @@ class AudioSpeechRequest(BaseModel):
     top_p: Optional[float] = Field(default=None, ge=0)
     repetition_penalty: Optional[float] = Field(default=None, ge=0)
     max_tokens: Optional[int] = Field(default=None, gt=0)
+    cfg_scale: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     stream: Optional[bool] = False
     streaming_interval: Optional[float] = None
 
