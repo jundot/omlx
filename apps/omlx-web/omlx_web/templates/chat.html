@@ -6468,7 +6468,7 @@
         window.addEventListener('beforeunload', session._beforeUnload);
 
         const renderLive = () => {
-            if (this.micSession !== session) return;
+            if (this.micSession?.ws !== session.ws) return;
             stream.streamingContent = session.committed + session.partial;
             if (!stream.finalContent && stream.streamingContent.trim()) {
                 stream.finalContent = true;
@@ -6485,7 +6485,7 @@
             }));
         };
         ws.onmessage = async (event) => {
-            if (this.micSession !== session) return;
+            if (this.micSession?.ws !== session.ws) return;
             let data;
             try { data = JSON.parse(event.data); } catch (e) { return; }
             if (data.type === 'ready') {
@@ -6523,7 +6523,7 @@
             }
         };
         ws.onclose = () => {
-            if (this.micSession !== session || session.finalized) return;
+            if (this.micSession?.ws !== session.ws || session.finalized) return;
             // Connection dropped without a done event: keep committed text
             if (session.committed) {
                 this._finalizeMicTranscription(session, stream, chatSession);
@@ -6533,7 +6533,7 @@
             }
         };
         ws.onerror = () => {
-            if (this.micSession !== session || session.finalized) return;
+            if (this.micSession?.ws !== session.ws || session.finalized) return;
             this._failMicTranscription(session, stream, chatSession,
                 window.t('chat.error.asr_not_available'));
         };
@@ -6658,7 +6658,7 @@
                 session.ws.close();
             }
         } catch (e) { }
-        if (this.micSession === session) {
+        if (this.micSession?.ws === session.ws) {
             this.micSession = null;
             this.micSeconds = 0;
         }
