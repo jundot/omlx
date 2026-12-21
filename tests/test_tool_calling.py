@@ -30,6 +30,7 @@ from omlx.api.tool_calling import (
     _json_value_end,
     _marker_payloads,
     _parse_attribute_function_tool_calls,
+    _parse_bracket_tool_calls,
     _parse_gemma4_tool_call_fallback,
     _parse_hermes_tool_calls,
     _parse_namespaced_tool_calls,
@@ -2337,20 +2338,12 @@ class TestParseBracketToolCalls:
         assert "[Tool call:" not in cleaned
 
     def test_args_string_containing_close_sequence(self):
-        """A "})]" inside a string value must not end the call early."""
-        from omlx.api.tool_calling import _parse_bracket_tool_calls
-
-        args = {"code": "xs.push([f({})])", "n": 1}
-        text = (
-            f"ok [Tool call: run({json.dumps(args)})] then "
-            '[Calling tool: get_weather({"city":"SF"})] done'
-        )
+        args = {"code": "f({})] [Tool call: g({})]", "n": 1}
+        text = f"ok [Tool call: run({json.dumps(args)})] done"
         cleaned, tool_calls = _parse_bracket_tool_calls(text)
-        assert tool_calls is not None
-        assert [tc.function.name for tc in tool_calls] == ["run", "get_weather"]
+        assert [tc.function.name for tc in tool_calls] == ["run"]
         assert json.loads(tool_calls[0].function.arguments) == args
-        assert json.loads(tool_calls[1].function.arguments) == {"city": "SF"}
-        assert cleaned == "ok  then  done"
+        assert cleaned == "ok  done"
 
     def test_tool_call_prefix_without_args(self):
         """[Tool call: name] without args should be parsed with empty arguments."""

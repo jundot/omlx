@@ -1533,8 +1533,6 @@ def _parse_bracket_tool_calls(text: str) -> Tuple[str, Optional[List[ToolCall]]]
         name = match.group(1)
         args_str = match.group(2)
         span = match.span()
-        # The lazy regex stops at the first "})]", which may sit inside a
-        # string value; prefer the end of the complete JSON object.
         json_end = _json_value_end(text, match.start(2))
         if json_end is not None and text.startswith(")]", json_end):
             args_str = text[match.start(2) : json_end]
