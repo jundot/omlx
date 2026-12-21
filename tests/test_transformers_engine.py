@@ -706,3 +706,15 @@ def test_sampling_filters_follow_the_mlx_sampler(params, history, drawn):
     generator = torch.Generator().manual_seed(0)
 
     assert {_sample(logits, params, history, generator) for _ in range(200)} == drawn
+
+
+def test_config_hidden_size_falls_back_to_text_config():
+    # Mistral3-shaped composite config: no top-level width.
+    composite = SimpleNamespace(text_config=SimpleNamespace(hidden_size=2048))
+    assert transformers_engine._config_hidden_size(composite) == 2048
+    dict_text = SimpleNamespace(text_config={"hidden_size": 1024})
+    assert transformers_engine._config_hidden_size(dict_text) == 1024
+    plain = SimpleNamespace(hidden_size=768)
+    assert transformers_engine._config_hidden_size(plain) == 768
+    with pytest.raises(AttributeError, match="text_config"):
+        transformers_engine._config_hidden_size(SimpleNamespace())
