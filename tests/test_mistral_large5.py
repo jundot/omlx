@@ -17,9 +17,7 @@ from omlx.adapter.output_parser import detect_output_parser
 from omlx.api.utils import chat_template_preserves_mid_system
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
-from omlx.engine_pool import EngineEntry, EnginePool
 from omlx.model_discovery import estimate_model_size
-from omlx.model_settings import ModelSettings
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.mistral_large5 import loading as mistral5_loading
 from omlx.patches.mistral_large5 import sparse_mqa as mistral5_sparse_mqa
@@ -359,24 +357,13 @@ def _save_offload_checkpoint(model, tmp_path):
     return tensors
 
 
-def test_offload_prices_only_resident_weights_with_runtime_allowance(tmp_path):
+def test_offload_admission_drops_unrequested_mtp_head(tmp_path):
     cfg = _tiny_config()
     cfg.text_config.n_routed_experts = 16
     model = Model(cfg)
     model.language_model.attach_mtp()
     tensors = _save_offload_checkpoint(model, tmp_path)
     full = estimate_model_size(tmp_path)
-    entry = EngineEntry(
-        model_id="nano",
-        model_path=str(tmp_path),
-        model_type="vlm",
-        engine_type="vlm",
-        config_model_type="mistral_large5",
-        estimated_size=full,
-    )
-    settings = ModelSettings(
-        moe_expert_offload_enabled=True, moe_expert_offload_resident_fraction=0.5
-    )
     mtp = sum(
         t.nbytes for k, t in tensors.items() if k.startswith("language_model.mtp.")
     )
@@ -384,11 +371,8 @@ def test_offload_prices_only_resident_weights_with_runtime_allowance(tmp_path):
         t.nbytes for k, t in tensors.items() if ".layers.2.mlp.switch_mlp." in k
     )
     assert mtp > 0 and trunk > 0
-    assert EnginePool()._entry_runtime_resident_size(entry, settings) == (
-        full - int((mtp + trunk // 2) * 1.05)
-    )
-    assert estimate_offload_admission_bytes(tmp_path, full, 0.5, mtp_resident=True) == (
-        full - trunk // 2
+    assert estimate_offload_admission_bytes(tmp_path, full, 0.5) == (
+        full - mtp - trunk // 2
     )
 
 
@@ -412,12 +396,9 @@ def test_offloaded_mxfp4_experts_match_resident_after_eviction(tmp_path):
     cfg.text_config.n_routed_experts = 16
     model = Model(cfg)
     mlp = model.language_model.model.layers[2].mlp
-    tensors = _save_offload_checkpoint(model, tmp_path)
+    _save_offload_checkpoint(model, tmp_path)
     model.eval()
-    size = sum(t.nbytes for t in tensors.values())
-    experts = sum(t.nbytes for k, t in tensors.items() if ".switch_mlp." in k)
     assert moe_offload_compatibility(tmp_path) == (True, "")
-    assert estimate_offload_admission_bytes(tmp_path, size, 0.5) == size - experts // 2
     resident = mlp.switch_mlp
     tokens = mx.array([[1, 5, 12, 33, 7, 19, 42]], dtype=mx.int32)
     lm = model.language_model

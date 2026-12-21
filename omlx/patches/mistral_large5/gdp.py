@@ -747,7 +747,5 @@ class MistralGDPAttention(nn.Module):
         out = self.o_norm(out, gate)
         out = self.o_proj(out)
         if self.offloaded_prefill and cache is not None and seq_len > 8:
-            # Expert routing evaluates the layer before the cache. A lazy
-            # three-row tail would pin the full conv_input until chunk end.
             mx.async_eval(out, cache[0])
         return out

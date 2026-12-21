@@ -992,7 +992,7 @@ class OffloadSwitchReLU2(OffloadSwitchGLU):
                 scales,
                 self.cache.qparams["w1"],
             ):
-                # Sorted resident routes accumulate in FP32. Slots already return route order.
+                # Invariant: slot outputs are already in route order.
                 return quant_fast.moe_weighted_sum(
                     out.reshape(indices.size, 1, -1),
                     mx.arange(indices.size, dtype=mx.uint32),
@@ -1175,7 +1175,7 @@ def _configure_staging(store, counts):
     sizes = [
         size for size, count in sorted(counts.items()) for _ in range(count * EXPERTS)
     ]
-    # MLX allocations round up to pages, so bound actual reserved memory.
+    # mlx: allocations round up to 16 KiB pages.
     if sum((size + 16383) // 16384 * 16384 for size in sizes) <= MAX_BYTES:
         store._staging = Staging(sizes, store.read, store.to_mx)
     else:
@@ -1399,7 +1399,6 @@ def estimate_offload_admission_bytes(
                 capacity = min(count, max(minimum, round(count * resident_fraction)))
                 saved = (count - capacity) * sum(layout.values())
                 if kind == "mistral_large5" and not mtp_resident:
-                    # The Mistral loader skips the entire unrequested draft head.
                     saved += sum(
                         store.plan_tensor(name).nbytes
                         for name in store._specs
