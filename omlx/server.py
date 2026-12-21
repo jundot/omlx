@@ -1803,6 +1803,20 @@ async def _raise_if_llm_lease_abort_requested(lease: _LLMEngineLease) -> None:
         )
 
 
+class _CleanupStreamingResponse(StreamingResponse):
+    def __init__(self, content, cleanup, **kwargs):
+        super().__init__(content, **kwargs)
+        self._cleanup = cleanup
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.body_iterator.aclose()
+                await self._cleanup()
+
+
 async def _release_after_stream(
     generator: AsyncIterator[str],
     lease: _LLMEngineLease,
@@ -1812,6 +1826,7 @@ async def _release_after_stream(
         async for chunk in generator:
             yield chunk
     finally:
+        await _aclose_async_iterator(generator)
         await lease.release()
 
 
@@ -3471,6 +3486,14 @@ async def _json_response_or_keepalive(
     HTTP/ASGI constraint, not a choice.
     """
     task = asyncio.ensure_future(coro)
+
+    async def drain_and_release() -> None:
+        task.cancel()
+        with suppress(BaseException):
+            await task
+        if lease is not None:
+            await lease.release()
+
     try:
         done, _pending = await asyncio.wait(
             {task}, timeout=_JSON_KEEPALIVE_GRACE_S
@@ -3482,11 +3505,7 @@ async def _json_response_or_keepalive(
         # not propagate into it automatically. Drain it before releasing the
         # lease; otherwise inference can continue after ModelRegistry considers
         # the engine idle and eligible for unload.
-        task.cancel()
-        with suppress(BaseException):
-            await task
-        if lease is not None:
-            await lease.release()
+        await drain_and_release()
         raise
     if done:
         if lease is not None:
@@ -3505,7 +3524,9 @@ async def _json_response_or_keepalive(
     generator = _with_json_keepalive(http_request, task)
     if lease is not None:
         generator = _release_after_stream(generator, lease)
-    return StreamingResponse(generator, media_type=media_type, headers=headers)
+    return _CleanupStreamingResponse(
+        generator, drain_and_release, media_type=media_type, headers=headers
+    )
 
 
 @app.get("/health")
@@ -4846,7 +4867,7 @@ async def create_completion(
             keepalive = _resolve_keepalive("openai_completion")
             if keepalive == _KEEPALIVE_COMPLETION_CHUNK:
                 keepalive = _completion_keepalive_chunk(response_id, request.model)
-            return StreamingResponse(
+            return _CleanupStreamingResponse(
                 _release_after_stream(
                     _with_request_disconnect_abort(
                         _with_sse_keepalive(
@@ -4872,6 +4893,7 @@ async def create_completion(
                     ),
                     lease,
                 ),
+                lease.release,
                 media_type="text/event-stream",
                 headers={
                     "X-Accel-Buffering": "no",
@@ -5541,7 +5563,7 @@ async def create_chat_completion(
                 sse_headers["x-omlx-serving-model"] = serving_attribution
             if response_format_warning:
                 sse_headers["Warning"] = response_format_warning
-            return StreamingResponse(
+            return _CleanupStreamingResponse(
                 _release_after_stream(
                     _with_request_disconnect_abort(
                         _with_sse_keepalive(
@@ -5563,6 +5585,7 @@ async def create_chat_completion(
                     ),
                     lease,
                 ),
+                lease.release,
                 media_type="text/event-stream",
                 headers=sse_headers,
             )
@@ -8461,7 +8484,7 @@ async def create_anthropic_message(
         chat_kwargs["_request_id"] = inference_request_id
 
         if request.stream:
-            return StreamingResponse(
+            return _CleanupStreamingResponse(
                 _release_after_stream(
                     _with_request_disconnect_abort(
                         _with_sse_keepalive(
@@ -8481,6 +8504,7 @@ async def create_anthropic_message(
                     ),
                     lease,
                 ),
+                lease.release,
                 media_type="text/event-stream",
                 headers={
                     "X-Accel-Buffering": "no",
@@ -9286,7 +9310,7 @@ async def create_response(
             if response_format_warning:
                 sse_headers["Warning"] = response_format_warning
             stream_state = _ResponsesStreamState()
-            return StreamingResponse(
+            return _CleanupStreamingResponse(
                 _release_after_stream(
                     _with_request_disconnect_abort(
                         _with_sse_keepalive(
@@ -9314,6 +9338,7 @@ async def create_response(
                     ),
                     lease,
                 ),
+                lease.release,
                 media_type="text/event-stream",
                 headers=sse_headers,
             )
