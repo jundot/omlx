@@ -783,9 +783,11 @@ def test_a_leave_releases_each_packed_layer_before_the_next(
 
     expected = []
     for i, layer in enumerate(layers if len(leavers) < 3 else []):
-        expected += [("gather", i), ("copy out", 2), ("flush over", 4 * 1024**3)]
+        limit = layer.nbytes if large else 4 * 1024**3
+        expected += [("gather", i), ("copy out", 2)]
         if large:
-            expected += ["synchronize", ("flush over", layer.nbytes)]
+            expected.append("synchronize")
+        expected.append(("flush over", limit))
     assert events == expected
 
 
@@ -834,23 +836,20 @@ def test_a_snapshot_taken_between_steps_is_left_alone_when_a_row_leaves():
     generator.close()
 
 
-def test_large_bank_clear_waits_for_iokit(monkeypatch):
-    import omlx.scheduler as scheduler_module
-
-    events = []
-    monkeypatch.setattr(scheduler_module, "_EARLY_GROWTH_MIN_BYTES", 1)
-    monkeypatch.setattr(
-        scheduler_module.mx, "synchronize", lambda *args: events.append("sync")
-    )
-    monkeypatch.setattr(scheduler_module.time, "sleep", events.append)
-    monkeypatch.setattr(
-        scheduler_module.BlockAwarePrefixCache,
-        "_flush_restore_pool_if_over",
-        staticmethod(lambda size: events.append("flush")),
-    )
+def test_cache_layer_flushes_at_threshold_without_sleeping(monkeypatch):
     cache = KVCache()
     cache.update_and_fetch(mx.ones((1, 1, 4, 8)), mx.ones((1, 1, 4, 8)))
+    size = sum(a.nbytes for a in cache.state if isinstance(a, mx.array))
+    events = []
+    monkeypatch.setattr(scheduler_module.time, "sleep", events.append)
+    monkeypatch.setattr(mx, "synchronize", lambda *args: events.append("sync"))
+    monkeypatch.setattr(
+        BlockAwarePrefixCache, "_flush_restore_pool_if_over", events.append
+    )
 
-    scheduler_module._clear_replaced_bank(cache)
+    monkeypatch.setattr(scheduler_module, "_EARLY_GROWTH_MIN_BYTES", size + 1)
+    scheduler_module._eval_cache_layer(cache)
+    monkeypatch.setattr(scheduler_module, "_EARLY_GROWTH_MIN_BYTES", size)
+    scheduler_module._eval_cache_layer(cache)
 
-    assert events == ["sync", scheduler_module._REPLACED_BANK_SETTLE_S, "flush"]
+    assert events == [4 * 1024**3, "sync", size]

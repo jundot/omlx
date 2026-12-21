@@ -1220,35 +1220,20 @@ def _row_local_pool_limit(layer: Any) -> int | None:
 
 
 def _eval_cache_layer(layer: Any) -> None:
-    """Materialize a merged or joined layer and flush the pool of its donors."""
     try:
         state = _live_cache_arrays(layer)
     except (AttributeError, NotImplementedError):
         state = None
+    size = 0
     if state is not None:
         mx.eval(state)
+        size = sum(a.nbytes for _, a in tree_flatten(state) if isinstance(a, mx.array))
     limit = _row_local_pool_limit(layer) or _RESTORE_POOL_FLUSH_BYTES
+    if size >= _EARLY_GROWTH_MIN_BYTES:
+        # Metal can return donor buffers to the pool after eval returns.
+        mx.synchronize()
+        limit = min(limit, size)
     BlockAwarePrefixCache._flush_restore_pool_if_over(limit)
-
-
-_REPLACED_BANK_SETTLE_S = 0.05
-
-
-def _clear_replaced_bank(layer: Any) -> None:
-    """Clear the pool once a large layer's rows changed: no later layer fits its old buffers."""
-    live_arrays = getattr(layer, "live_arrays", None)
-    try:
-        state = live_arrays() if live_arrays else layer.state
-    except (AttributeError, NotImplementedError):
-        return
-    size = sum(a.nbytes for _, a in tree_flatten(state) if isinstance(a, mx.array))
-    if size < _EARLY_GROWTH_MIN_BYTES:
-        return
-    # Metal returns the old buffers to the pool after the eval has returned, and
-    # IOKit finishes its own accounting some 10-40 ms after that (#435).
-    mx.synchronize()
-    time.sleep(_REPLACED_BANK_SETTLE_S)
-    BlockAwarePrefixCache._flush_restore_pool_if_over(size)
 
 
 def _patched_extend_cache(cache_a, cache_b):
@@ -1320,7 +1305,6 @@ class _EvalEachLayer(list):
             yield layer
             _detach_finished_row([row[i]() for row in self.extracted])
             _eval_cache_layer(layer)
-            _clear_replaced_bank(layer)
 
 
 _original_generation_batch_extract_cache = GenerationBatch.extract_cache
