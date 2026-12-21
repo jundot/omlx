@@ -8,6 +8,7 @@ import copy
 import gc
 import importlib.util
 import json
+import math
 import sys
 from types import SimpleNamespace
 
@@ -45,7 +46,7 @@ from omlx.utils.model_loading import (
     _is_mtp_compatible,
     maybe_apply_pre_load_patches,
 )
-from omlx.utils.sampling import make_sampler
+from omlx.utils.sampling import apply_min_p, make_sampler
 from test_scheduler_logits_processors import branchy_dfa, dfa_processor, forced_dfa
 
 # ---------------------------------------------------------------------------
@@ -7181,6 +7182,57 @@ def test_chain_next_drafts_uses_coarse_head_for_greedy_decode(monkeypatch):
     assert state.hist_offset == 2
 
 
+@pytest.mark.parametrize("min_p_only", [False, True])
+def test_min_p_only_marker_limits_coarse_head_to_min_p(min_p_only):
+    class Mtp(nn.Module):
+        def __call__(self, hidden_states, tokens, embed_tokens, cache):
+            return hidden_states, hidden_states
+
+    class Language(nn.Module):
+        _omlx_mtp_head_prenorm = True
+
+        def __init__(self):
+            super().__init__()
+            self.args = SimpleNamespace(tie_word_embeddings=False)
+            self.model = SimpleNamespace(embed_tokens=None)
+            self.mtp = Mtp()
+            self.lm_head = nn.Linear(256, 1 << 16, bias=False)
+
+        def mtp_forward(self, hidden, tokens, cache, return_hidden, logits_keep=None):
+            return self.lm_head(hidden[:, -1:]), hidden
+
+    Language.mtp_forward._omlx_lm_head_logits = True
+    Language.mtp_forward._omlx_coarse_min_p_only = min_p_only
+    mx.random.seed(15)
+    lang = Language()
+    lang.lm_head.weight = lang.lm_head.weight.astype(mx.bfloat16)
+    hidden = mx.random.normal((1, 2, 256)).astype(mx.bfloat16)
+    committed = mx.array([1, 2], dtype=mx.uint32)
+    mx.eval(lang.parameters(), hidden, committed)
+
+    def draft(sampler):
+        state = bg._MtpState(uid=0, mtp_cache=[], depth=1)
+        gen_batch = SimpleNamespace(
+            model=lang, samplers=[sampler], logits_processors=None
+        )
+        bg._chain_next_drafts(gen_batch, state, hidden, committed, None)
+        return state.draft_accept_lps
+
+    draft(lambda lp: mx.argmax(lp, -1))
+    assert (id(lang.lm_head) in bg._COARSE_HEADS) is not min_p_only
+
+    sampler = make_sampler(temp=0.7, top_p=1.0, min_p=0.05, min_tokens_to_keep=1)
+    assert bg._min_p_draft_eligible(sampler)
+    q = draft(sampler)
+    assert isinstance(q, bg.SparseDraftQ) is min_p_only
+    if min_p_only:
+        ids, cand_lp = bg._coarse_draft_head(lang).candidates(hidden[:, -1:])
+        expected = apply_min_p(cand_lp, 0.05, 1) / 0.7
+        expected = expected - mx.logsumexp(expected, axis=-1, keepdims=True)
+        assert q.ids.tolist() == ids.tolist()
+        assert mx.allclose(q.logq, expected, atol=1e-5).item()
+
+
 def test_batch_park_verdict_outlives_its_cohort():
     """MTP parked at k rows keeps new cohorts of k or more rows parked for what
     is left of the park, until a cohort where MTP holds up clears it."""
@@ -7392,3 +7444,69 @@ def test_a_cluster_rank_gets_no_reading_sizer(monkeypatch):
         kept = bg._make_depth_sizer(gen_batch, drafter, 4)
         assert kept is (None if sizer.reads else sizer)
     assert bg._make_depth_sizer(gen_batch, SimpleNamespace(), 4) is None
+
+
+def test_sparse_min_p_verify_matches_dense_and_falls_back_when_flat():
+    sampler = make_sampler(temp=0.7, top_p=1.0, min_p=0.05, min_tokens_to_keep=1)
+    assert bg._min_p_verify_eligible(sampler, 1024)
+    assert not bg._min_p_verify_eligible(
+        make_sampler(temp=0.7, top_p=0.95, min_p=0.05), 1024
+    )
+
+    mx.random.seed(0)
+    logits = mx.random.normal((3, 1024)).astype(mx.float32) * 1.5
+    ids, logp, exact = bg._min_p_support(sampler, logits)
+    assert bool(exact.item()) is True
+
+    sparse = mx.put_along_axis(
+        mx.full(logits.shape, -mx.inf, dtype=mx.float32), ids, logp, axis=-1
+    )
+    dense = apply_min_p(bg._logprobs(logits), 0.05, 1) / 0.7
+    dense = dense - mx.logsumexp(dense, axis=-1, keepdims=True)
+    kept = mx.isfinite(dense)
+    assert 20 < int(kept.sum(axis=-1).min().item()) < 256
+    assert mx.array_equal(mx.isfinite(sparse), kept).item()
+    assert mx.max(mx.abs(mx.where(kept, sparse - dense, 0.0))).item() < 1e-5
+
+    min_p = mx.array([0.05, 0.2, 0.05], dtype=mx.float32)[:, None, None]
+    inv_temp = mx.array([1 / 0.7, 1.0, 2.0], dtype=mx.float32)[:, None, None]
+    rows = logits[:, None, :]
+    _, batch_lp, _ = bg._min_p_support_core(rows, min_p, inv_temp)
+    for i, (p, t) in enumerate(((0.05, 1 / 0.7), (0.2, 1.0), (0.05, 2.0))):
+        _, row_lp, _ = bg._min_p_support_core(rows[i : i + 1], p, t)
+        assert mx.allclose(batch_lp[i], row_lp[0], atol=1e-6).item()
+
+    flat = mx.zeros((3, 1024), dtype=mx.float32)
+    _, _, flat_exact = bg._min_p_support(sampler, flat)
+    assert bool(flat_exact.item()) is False
+    drafts = mx.array([0, 1], dtype=mx.uint32)
+    q = bg.SparseDraftQ(
+        mx.broadcast_to(mx.arange(4, dtype=mx.int32), (2, 4)),
+        mx.full((2, 4), -math.log(4), dtype=mx.float32),
+        1024,
+    )
+    pkt = bg._verify_stochastic(sampler, bg._logprobs(flat), drafts, q, rows=flat)
+    host = pkt.tolist()
+    assert host[-1] == 0
+    settled = bg._settled_verify(host, sampler, bg._logprobs(flat), drafts, q)
+    assert len(settled) == 2 * len(drafts) + 2
+
+
+def test_batched_min_p_verify_flags_each_row_and_skips_dense_logprobs():
+    samplers = [
+        make_sampler(temp=0.7, top_p=1.0, min_p=0.05, min_tokens_to_keep=1),
+        make_sampler(temp=1.0, top_p=1.0, min_p=0.2, min_tokens_to_keep=1),
+    ]
+    mx.random.seed(1)
+    peaked = mx.random.normal((1, 3, 1024)).astype(mx.float32) * 1.5
+    logits = mx.concatenate([peaked, mx.zeros((1, 3, 1024))])
+    drafts = mx.array([[0, 1], [0, 1]], dtype=mx.uint32)
+    q = bg.SparseDraftQ(
+        mx.broadcast_to(mx.arange(4, dtype=mx.int32), (2, 4)),
+        mx.full((2, 4), -math.log(4), dtype=mx.float32),
+        1024,
+    )
+    packet, lp = bg._verify_stochastic_batch(samplers, logits, drafts, [q, q])
+    assert lp is None
+    assert packet.shape == (2, 2 * 2 + 3)
+    assert packet[:, -1].tolist() == [1, 0]

@@ -1872,6 +1872,17 @@ def _sample_draft_sparse(sampler, lp, top_k: int):
     return token, ids.reshape(-1).astype(mx.int32), logq
 
 
+def _sample_candidates_min_p(sampler, cand_lp):
+    min_p = float(sampler.min_p)
+    inv_temp = 1.0 / float(sampler.temp)
+    top = mx.max(cand_lp, axis=-1, keepdims=True)
+    filt = mx.where(cand_lp < top + math.log(min_p), -float("inf"), cand_lp)
+    scaled = filt.astype(mx.float32) * inv_temp
+    logq = scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
+    pick = mx.random.categorical(logq)
+    return pick, logq
+
+
 # Draft chains score each step's whole vocabulary with a 3-bit copy of the
 # lm_head and rescore only its best candidates with the real weights. On
 # code, the coarse top-64 holds 99.8% of the exact top-20 (Flash-Next: 91% at
@@ -1967,7 +1978,11 @@ class _CoarseDraftHead:
 
         Qwen4 heads return both; its mixer folds the hyper streams for the logits.
         """
-        out = self.mtp(hidden_states, tokens, self.lang.model.embed_tokens, cache)
+        mtp_hidden = getattr(self.lang, "mtp_hidden", None)
+        if callable(mtp_hidden):
+            out = mtp_hidden(hidden_states, tokens, cache)
+        else:
+            out = self.mtp(hidden_states, tokens, self.lang.model.embed_tokens, cache)
         return out if isinstance(out, tuple) else (out, out)
 
     def _candidate_logits(self, h):
@@ -1983,8 +1998,13 @@ class _CoarseDraftHead:
         if type(head) is nn.Linear:
             exact = _dense_rescore(h_row, head, ids, self._w_view)
         else:
+            h_q = (
+                h_row.astype(mx.float32)
+                if getattr(self.lang, "unemb_logits_in_fp32", False)
+                else h_row
+            )
             exact = mx.quantized_matmul(
-                h_row,
+                h_q,
                 *_head_rows(head, ids.reshape(-1)),
                 transpose=True,
                 group_size=head.group_size,
@@ -2173,7 +2193,7 @@ def _quantize_mtp_fc(mtp) -> None:
 
 
 def _coarse_draft_head(model) -> Optional[_CoarseDraftHead]:
-    """The coarse chain head for Qwen3.5/Qwen4 MTP.
+    """The coarse chain head for Qwen3.5/Qwen4 and Mistral 5 MTP.
 
     The first call per head builds the 3-bit coarse copy and stores the MTP
     ``fc`` at 4 bits.
@@ -3569,11 +3589,11 @@ def _chain_next_drafts(
     draft_procs = _live_processors(procs, depth)
     is_greedy_draft = _is_greedy(gen_batch) and draft_procs is None
     sparse_k = _sparse_top_k(sampler) if draft_procs is None else 0
-    coarse = (
-        _coarse_draft_head(model)
-        if (is_greedy_draft or 0 < sparse_k <= 32)
-        else None
-    )
+    forward = getattr(type(_mtp_language_model(model)), "mtp_forward", None)
+    min_p_only = getattr(forward, "_omlx_coarse_min_p_only", False)
+    min_p_sparse = min_p_only and draft_procs is None and _min_p_draft_eligible(sampler)
+    coarse_ok = (is_greedy_draft or 0 < sparse_k <= 32) and not min_p_only
+    coarse = _coarse_draft_head(model) if (coarse_ok or min_p_sparse) else None
     n = committed.shape[0]
     if coarse is None:
         logits, head_hidden = model.mtp_forward(
@@ -3610,6 +3630,11 @@ def _chain_next_drafts(
         if coarse is not None:
             if is_greedy_draft:
                 tok = coarse.greedy_token(source)
+            elif min_p_sparse:
+                cand_ids, cand_lp = coarse.candidates(source)
+                pick, accept_lp = _sample_candidates_min_p(sampler, cand_lp)
+                tok = mx.take(cand_ids.reshape(-1), pick)
+                sparse_ids.append(cand_ids.reshape(-1).astype(mx.int32))
             else:
                 # Emitted drafts then report the target's own log-probabilities.
                 cand_ids, cand_lp = coarse.candidates(source)
@@ -4696,6 +4721,41 @@ def _verify_on_support(ids, logp, drafts, draft_accept_lps, limit=None):
 
 
 _NUCLEUS_CANDIDATES = 512
+_MIN_P_CANDIDATES = 256
+
+
+def _min_p_draft_eligible(sampler) -> bool:
+    min_p = float(getattr(sampler, "min_p", 0.0) or 0.0)
+    top_p = float(getattr(sampler, "top_p", 0.0) or 0.0)
+    return (
+        float(getattr(sampler, "temp", 0.0) or 0.0) > 0.0
+        and 0.0 < min_p < 1.0
+        and (top_p <= 0.0 or top_p >= 1.0)
+        and int(getattr(sampler, "top_k", 0) or 0) == 0
+        and int(getattr(sampler, "min_tokens_to_keep", 1) or 1) == 1
+        and float(getattr(sampler, "xtc_probability", 0.0) or 0.0) <= 0.0
+        and getattr(sampler, "_mtp_sampling_logits", None) is not None
+    )
+
+
+def _min_p_verify_eligible(sampler, vocab: int) -> bool:
+    return vocab > 2 * _MIN_P_CANDIDATES and _min_p_draft_eligible(sampler)
+
+
+def _min_p_support_core(values, min_p, inv_temp):
+    ids = top_k_indices_wide(values, _MIN_P_CANDIDATES)
+    vals = mx.take_along_axis(values, ids, axis=-1).astype(mx.float32)
+    top_val = mx.max(vals, axis=-1, keepdims=True)
+    min_val = mx.min(vals, axis=-1, keepdims=True)
+    cutoff = top_val + (math.log(min_p) if isinstance(min_p, float) else mx.log(min_p))
+    exact = mx.all(min_val < cutoff, axis=(-2, -1))
+    scaled = mx.where(vals < cutoff, -float("inf"), vals) * inv_temp
+    logp = scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
+    return ids, logp, exact
+
+
+def _min_p_support(sampler, values):
+    return _min_p_support_core(values, float(sampler.min_p), 1.0 / float(sampler.temp))
 
 
 def _nucleus_verify_eligible(sampler, vocab: int) -> bool:
@@ -4768,6 +4828,22 @@ def _verify_stochastic_batch(samplers, logits, drafts, draft_accept_lps_list):
         ids, logp, exact = _nucleus_support_core(lp, top_p, inv_temp)
         packet = _verify_on_support_batch(ids, logp, drafts, draft_accept_lps_list)
         return mx.concatenate([packet, exact.astype(mx.int32)[:, None]], axis=1), lp
+    if all(_min_p_verify_eligible(s, vocab) for s in samplers):
+        min_ps = [float(s.min_p) for s in samplers]
+        temps = [float(s.temp) for s in samplers]
+        min_p = (
+            min_ps[0]
+            if len(set(min_ps)) == 1
+            else mx.array(min_ps, dtype=mx.float32)[:, None, None]
+        )
+        inv_temp = (
+            1.0 / temps[0]
+            if len(set(temps)) == 1
+            else mx.array([1.0 / t for t in temps], dtype=mx.float32)[:, None, None]
+        )
+        ids, logp, exact = _min_p_support_core(logits, min_p, inv_temp)
+        packet = _verify_on_support_batch(ids, logp, drafts, draft_accept_lps_list)
+        return mx.concatenate([packet, exact.astype(mx.int32)[:, None]], axis=1), None
     if not any(ks):
         lp = _logprobs(logits)
         host_arr = mx.stack(
@@ -4803,7 +4879,7 @@ def _verify_stochastic_batch(samplers, logits, drafts, draft_accept_lps_list):
     return mx.stack(packets), None
 
 
-def _verify_stochastic(sampler, combined_lp, drafts, draft_accept_lps):
+def _verify_stochastic(sampler, combined_lp, drafts, draft_accept_lps, *, rows=None):
     """``_stochastic_verify_tokens`` packet plus a trailing 1 when it is valid."""
     import mlx.core as mx
 
@@ -4811,6 +4887,13 @@ def _verify_stochastic(sampler, combined_lp, drafts, draft_accept_lps):
         sampler, combined_lp.shape[-1]
     ):
         ids, logp, exact = _nucleus_support(sampler, combined_lp)
+        packet = _verify_on_support(ids, logp, drafts, draft_accept_lps)
+        return mx.concatenate([packet, exact.astype(mx.int32).reshape(1)])
+    if int(drafts.shape[0]) > 0 and _min_p_verify_eligible(
+        sampler, combined_lp.shape[-1]
+    ):
+        src = combined_lp if rows is None else rows
+        ids, logp, exact = _min_p_support(sampler, src)
         packet = _verify_on_support(ids, logp, drafts, draft_accept_lps)
         return mx.concatenate([packet, exact.astype(mx.int32).reshape(1)])
     packet = _stochastic_verify_tokens(sampler, combined_lp, drafts, draft_accept_lps)
@@ -5245,6 +5328,7 @@ def _run_verify_cycle_chain(
                     combined_lp,
                     state.drafts,
                     state.draft_accept_lps,
+                    rows=rows,
                 )
             if can_predraft:
                 m_arr = result[:1]
