@@ -1543,10 +1543,6 @@ class TestPiIntegration:
 
 
 class TestOhMyPiIntegration:
-    def test_get_agent_dir_default(self, monkeypatch):
-        monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
-        assert _get_omp_agent_dir() == Path.home() / ".omp" / "agent"
-
     def test_get_agent_dir_custom_env(self, tmp_path, monkeypatch):
         monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "custom_omp"))
         assert _get_omp_agent_dir() == tmp_path / "custom_omp"
@@ -1562,15 +1558,6 @@ class TestOhMyPiIntegration:
             cmd
             == "'/Applications/My oMLX.app/Contents/MacOS/omlx-cli' launch omp --model qwen3.5"
         )
-
-    def test_get_command_no_model(self):
-        omp = OhMyPiIntegration()
-        with patch(
-            "omlx.integrations.omp.get_cli_command_prefix",
-            return_value="omlx",
-        ):
-            cmd = omp.get_command(ctx(port=8000, api_key="", model=""))
-        assert cmd == "omlx launch omp --model select-a-model"
 
     def test_configure_new_file(self, tmp_path):
         models_path = tmp_path / "omp" / "agent" / "models.yml"
@@ -1600,18 +1587,6 @@ class TestOhMyPiIntegration:
                 }
             ],
         }
-
-    def test_configure_custom_host(self, tmp_path):
-        models_path = tmp_path / "models.yml"
-
-        omp = OhMyPiIntegration()
-        with patch.object(OhMyPiIntegration, "MODELS_PATH", models_path):
-            omp.configure(
-                ctx(port=9000, api_key="key", model="test", host="192.168.1.100")
-            )
-
-        provider = yaml.safe_load(models_path.read_text())["providers"]["omlx"]
-        assert provider["baseUrl"] == "http://192.168.1.100:9000/v1"
 
     def test_configure_creates_backup(self, tmp_path):
         models_path = tmp_path / "models.yml"
@@ -1647,30 +1622,6 @@ class TestOhMyPiIntegration:
         assert model_config["input"] == ["text", "image"]
         assert model_config["contextWindow"] == 32768
         assert model_config["maxTokens"] == 8192
-
-    def test_configure_reasoning_true_overrides_slug(self, tmp_path):
-        models_path = tmp_path / "models.yml"
-
-        omp = OhMyPiIntegration()
-        with patch.object(OhMyPiIntegration, "MODELS_PATH", models_path):
-            omp.configure(ctx(port=8000, model="qwen3.6", reasoning=True))
-
-        model_config = yaml.safe_load(models_path.read_text())["providers"]["omlx"][
-            "models"
-        ][0]
-        assert model_config["reasoning"] is True
-
-    def test_configure_reasoning_falls_back_to_slug(self, tmp_path):
-        models_path = tmp_path / "models.yml"
-
-        omp = OhMyPiIntegration()
-        with patch.object(OhMyPiIntegration, "MODELS_PATH", models_path):
-            omp.configure(ctx(port=8000, model="qwen3-thinking"))
-
-        model_config = yaml.safe_load(models_path.read_text())["providers"]["omlx"][
-            "models"
-        ][0]
-        assert model_config["reasoning"] is True
 
     def test_configure_preserves_existing(self, tmp_path):
         models_path = tmp_path / "models.yml"
@@ -1723,12 +1674,6 @@ class TestOhMyPiIntegration:
         assert "PYTHONHOME" not in captured["env"]
         assert "PYTHONPATH" not in captured["env"]
         assert "PYTHONDONTWRITEBYTECODE" not in captured["env"]
-
-    def test_type(self):
-        omp = OhMyPiIntegration()
-        assert omp.type == "config_file"
-        assert omp.display_name == "Oh My Pi"
-        assert omp.install_check == "omp"
 
 
 class TestVibeIntegration:

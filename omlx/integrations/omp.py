@@ -14,7 +14,6 @@ from omlx.utils.install import get_cli_command_prefix
 
 
 def _get_agent_dir() -> Path:
-    """Get the omp agent config directory, respecting PI_CODING_AGENT_DIR."""
     env_dir = os.environ.get("PI_CODING_AGENT_DIR")
     if env_dir:
         return Path(env_dir).expanduser()
