@@ -108,6 +108,34 @@ def test_turboquant_cache_round_trip():
     assert diff < 0.5
 
 
+@pytest.mark.parametrize("bits", [2.5, 3.0, 3.5, 6.0])
+@pytest.mark.parametrize("dim,dtype", [(64, mx.float16), (128, mx.bfloat16)])
+def test_prefill_pack_matches_codec(bits, dim, dtype):
+    from omlx.turboquant_kv import _pack_rht
+
+    mx.random.seed(42)
+    cache = KVCache()
+    for _ in range(2):
+        keys = mx.random.normal((1, 3, 65, dim)).astype(dtype)
+        values = mx.random.normal(keys.shape).astype(dtype)
+        keys[:, :, 0, :] = 0
+        cache.update_and_fetch(keys, values)
+    ref = TurboQuantKVCache(bits=bits)
+    ref.update_and_fetch(*cache.keys_and_values())
+    packed = TurboQuantKVCache.from_cache(cache, bits=bits)
+    assert packed.offset == ref.offset
+    for codec, x, expected, actual in zip(
+        (ref.key_codec, ref.value_codec),
+        cache.keys_and_values(),
+        ref.state,
+        packed.state,
+    ):
+        fused = _pack_rht(codec, x)
+        for state in (fused, actual):
+            assert mx.array_equal(state.norms, expected.norms).item()
+            assert mx.array_equal(state.indices, expected.indices).item()
+
+
 # ---------------------------------------------------------------------------
 # BatchTurboQuantKVCache tests (inherits from TurboQuantKVCache)
 # ---------------------------------------------------------------------------

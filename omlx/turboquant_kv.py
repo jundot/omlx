@@ -13,6 +13,7 @@ import logging
 import math
 import threading
 import weakref
+from functools import cache
 from typing import List, Optional
 
 import mlx.core as mx
@@ -43,7 +44,76 @@ from mlx_vlm.turboquant import (
     turboquant_enabled,
 )
 
+from .patches.turboquant_attention import PACKED_DECODE_BITS, _DECODE_MULTIROW_MAX_Q_LEN
+
 logger = logging.getLogger(__name__)
+
+
+@cache
+def _pack_rht_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_tq_pack_rht",
+        input_names=["vectors", "norms", "signs", "midpoints", "scale"],
+        output_names=["packed"],
+        source="""
+        const uint lane = thread_index_in_simdgroup;
+        const uint row = thread_position_in_grid.x / 32;
+        constexpr uint E = D / 32;
+        constexpr uint W = E * Bits;
+        // Match the low-to-high butterfly order of mx.hadamard_transform.
+        float x[E];
+        for (uint i = 0; i < E; i++) {
+            uint d = lane * E + i;
+            x[i] = (float(vectors[row * D + d]) / max(norms[row], 1e-6f)) * signs[d];
+        }
+        for (uint h = 1; h < E; h *= 2) {
+            for (uint i = 0; i < E; i++) {
+                if (i & h) continue;
+                float a = x[i], b = x[i+h];
+                x[i] = a + b;
+                x[i+h] = a - b;
+            }
+        }
+        uint code = 0;
+        for (uint i = 0; i < E; i++) {
+            float v = x[i];
+            for (ushort h = 1; h < 32; h *= 2) {
+                float other = simd_shuffle_xor(v, h);
+                v = (lane & h) ? other - v : v + other;
+            }
+            v *= scale;
+            uint idx = 0;
+            for (uint step = 1u << (Bits - 1); step; step >>= 1)
+                if (v > midpoints[idx + step - 1]) idx += step;
+            code |= idx << (i * Bits);
+        }
+        // A lane can contribute to two words when its codes cross a boundary.
+        for (uint w = 0; w < W; ++w) {
+            int shift = int(lane * W) - int(w * 32);
+            uint part = shift >= 0 && shift < 32 ? code << shift :
+                        shift < 0 && shift > -int(W) ? code >> (-shift) : 0;
+            uint word = simd_or(part);
+            if (lane == w) packed[row * W + w] = word;
+        }
+        """,
+    )
+
+
+def _pack_rht(codec, vectors):
+    d = codec.dim
+    flat = vectors.reshape(-1, d)
+    norms = mx.linalg.norm(flat.astype(mx.float32), axis=-1)
+    packed = _pack_rht_kernel()(
+        inputs=[flat, norms, codec.signs, codec._midpoints, d**-0.5],
+        template=[("D", d), ("Bits", int(codec.bits))],
+        grid=(flat.shape[0] * 32, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(*vectors.shape[:-1], d * int(codec.bits) // 32)],
+        output_dtypes=[mx.uint32],
+    )[0]
+    return TurboQuantMSEState(
+        norms.astype(mx.float16).reshape(vectors.shape[:-1]), packed
+    )
 
 
 @classmethod
@@ -55,7 +125,21 @@ def _from_cache(cls, cache, bits, seed=0):
         )
     else:
         keys, values = cache.state
-    if keys is not None:
+    if keys is None:
+        return result
+    if (
+        bits in PACKED_DECODE_BITS
+        and keys.shape[2] > _DECODE_MULTIROW_MAX_Q_LEN
+        and keys.shape[-1] == values.shape[-1]
+        and keys.shape[-1] in (64, 128)
+        and mx.default_device() == mx.gpu
+    ):
+        result._ensure_codecs(keys, values)
+        result.keys = _pack_rht(result.key_codec, keys)
+        result.values = _pack_rht(result.value_codec, values)
+        result.offset = keys.shape[2]
+        mx.async_eval(result.keys, result.values)
+    else:
         result.update_and_fetch(keys, values)
     return result
 

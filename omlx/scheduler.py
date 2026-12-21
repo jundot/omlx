@@ -4731,14 +4731,20 @@ class Scheduler:
         bits = float(self._turboquant_kv_bits)
         qsa_bits = int(round(bits))
         bound_conversion = scheme == "turboquant" and bits in PACKED_DECODE_BITS
+        # A small prompt bank can finish on one fence. For large banks, limit
+        # overlapping conversions to two layers so temporary buffers stay bounded.
+        large_bank = bound_conversion and sum(
+            layer.nbytes
+            for layer in _iter_leaf_caches(prompt_cache)
+            if isinstance(layer, (KVCache, _vlm_cache.KVCache))
+        ) >= _EARLY_GROWTH_MIN_BYTES
         pending = None
 
         def pack(layer):
             nonlocal pending
             packed = cache_class.from_cache(layer, bits=bits)
             if bound_conversion and packed.keys is not None:
-                # Upstream enqueues conversion asynchronously. Overlap only two layers.
-                if pending is not None:
+                if large_bank and pending is not None:
                     mx.eval(pending.keys, pending.values)
                 pending = packed
             return packed
