@@ -1728,8 +1728,6 @@ class _ChatBenchmark:
 
 OMLX_AI_API_URL = "https://omlx.ai/api/benchmarks"
 OMLX_AI_BEST_URL = f"{OMLX_AI_API_URL}/best"
-# Cloudflare challenges the default python-requests user agent on some
-# networks; an identified client passes.
 OMLX_AI_HEADERS = {
     "User-Agent": f"oMLX/{__version__} (+https://github.com/jundot/omlx)"
 }
