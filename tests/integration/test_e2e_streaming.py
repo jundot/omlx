@@ -4727,6 +4727,7 @@ async def _recovery_stream(
     *,
     tools=None,
     qwen_parser=True,
+    structured_tool_calls=None,
 ):
     from omlx.api.anthropic_models import MessagesRequest
     from omlx.api.openai_models import ChatCompletionRequest
@@ -4747,6 +4748,12 @@ async def _recovery_stream(
 
         engine.tokenizer.tool_parser = parse_tool_call
     stream_tools = tools if tools is not None else _RECOVERY_TOOLS
+    final_output = MockGenerationOutput(
+        text=raw,
+        finished=True,
+        finish_reason=finish_reason,
+        tool_calls=structured_tool_calls,
+    )
     engine.set_stream_outputs(
         [
             MockGenerationOutput(
@@ -4754,7 +4761,7 @@ async def _recovery_stream(
             )
             for i in range(0, len(raw), chunk_size)
         ]
-        + [MockGenerationOutput(text=raw, finished=True, finish_reason=finish_reason)]
+        + [final_output]
     )
     if closed is not None:
         original_stream = engine.stream_chat
@@ -5120,6 +5127,34 @@ async def test_quoted_tag_stays_prose(api, chunk_size, call, prose):
     assert _recovery_error_codes(events, api) == []
     assert _recovery_text(events, api) == prose
     assert [c["name"] for c in _recovery_calls(events, api)] == ["write"] * bool(call)
+
+
+_STRUCTURED_QUOTED_PROSE = (
+    "In this environment, the marker <tool_call> opens the tool-invocation "
+    "block, while the literal text <function=get_weather> names the function. "
+    "Now calling the tool for Toronto:"
+)
+_STRUCTURED_WEATHER_CALL = [
+    {"id": "call_0", "name": "get_weather", "arguments": '{"city": "Toronto"}'}
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["chat", "anthropic", "responses"])
+@pytest.mark.parametrize("chunk_size", [1, 7, 4096])
+async def test_quoted_prose_survives_structured_tool_call(api, chunk_size):
+    events = await _recovery_stream(
+        _STRUCTURED_QUOTED_PROSE,
+        api,
+        chunk_size=chunk_size,
+        structured_tool_calls=_STRUCTURED_WEATHER_CALL,
+    )
+
+    assert _recovery_error_codes(events, api) == []
+    assert _recovery_text(events, api) == _STRUCTURED_QUOTED_PROSE
+    calls = _recovery_calls(events, api)
+    assert [c["name"] for c in calls] == ["get_weather"]
+    assert [json.loads(c["arguments"]) for c in calls] == [{"city": "Toronto"}]
 
 
 @pytest.mark.asyncio

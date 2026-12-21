@@ -6276,3 +6276,61 @@ def test_think_tags_in_the_answer_survive_for_leading_thinking_models(
     cleaned, calls = parse_tool_calls("Strip ``<think>...</think>`` spans.", tok, None)
     assert calls is None
     assert cleaned == expected
+
+
+_QUOTED_PROSE_WEATHER_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+    }
+]
+
+
+@pytest.mark.parametrize(
+    "parser_module,prose,call",
+    [
+        (
+            "mlx_lm.tool_parsers.mistral",
+            "Template authors: `<tool_call>` is how a Mistral tool call starts. "
+            "Now calling ",
+            '[TOOL_CALLS]get_weather[ARGS]{"city":"Toronto"}',
+        ),
+        (
+            "mlx_lm.tool_parsers.glm47",
+            "Here is the sentence for the template author: In the function-call "
+            "format, the marker <tool_call>opens the tool-invocation block, while "
+            "the literal text <function=get_weather> names and starts the specific "
+            "function being called.\n\nNow calling the tool for Toronto:",
+            "<tool_call>get_weather<arg_key>city</arg_key>"
+            "<arg_value>Toronto</arg_value></tool_call>",
+        ),
+    ],
+    ids=["mistral", "glm47"],
+)
+@pytest.mark.parametrize("chunk_size", [1, 7, 4096])
+def test_quoted_tool_call_prose_survives_other_dialect_call(
+    parser_module, prose, call, chunk_size
+):
+    tokenizer = _qwen_parser_tokenizer(parser_module)
+    raw = prose + call
+    f = ToolCallStreamFilter(tokenizer, tools=_QUOTED_PROSE_WEATHER_TOOLS)
+    streamed = (
+        "".join(
+            f.feed(raw[i : i + chunk_size])
+            for i in range(0, len(raw), chunk_size)
+        )
+        + f.finish()
+    )
+    assert streamed == prose
+    cleaned, calls = parse_tool_calls(raw, tokenizer, _QUOTED_PROSE_WEATHER_TOOLS)
+    assert cleaned == prose.strip()
+    assert [(c.function.name, json.loads(c.function.arguments)) for c in calls] == [
+        ("get_weather", {"city": "Toronto"})
+    ]

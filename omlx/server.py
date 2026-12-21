@@ -6751,6 +6751,7 @@ def _take_recoverable_withheld_text(
     parse_errors: tuple,
     streamed_tool_calls: list | None = None,
     finish_reason: str | None = None,
+    structured_tool_calls: bool = False,
 ) -> tuple[str, str, bool]:
     """Drain withheld envelope text and return (thinking, content, payload).
 
@@ -6761,17 +6762,24 @@ def _take_recoverable_withheld_text(
     (parsers other than qwen3_coder do not populate parse_errors).
     ``payload`` reports only the content channel: reasoning may quote an
     opener without making a call. A length cut keeps its own finish reason.
+    When the engine supplied structured tool calls, an undecided quoted-marker
+    stretch in the content channel is still recovered as prose.
     """
     content_payload = bool(tool_filter and tool_filter.recovery_candidate_is_payload())
     is_payload = content_payload or bool(
         thinking_filter and thinking_filter.recovery_candidate_is_payload()
     )
+    quoted_stretch = bool(
+        tool_filter and tool_filter.recovery_candidate_is_quoted_stretch()
+    )
     stopped_in_call = content_payload and finish_reason != "length"
     thinking = thinking_filter.take_recovery_candidate() if thinking_filter else ""
     content = tool_filter.take_recovery_candidate() if tool_filter else ""
     if (
-        tool_calls
-        or streamed_tool_calls
+        (
+            (tool_calls or streamed_tool_calls)
+            and not (structured_tool_calls and quoted_stretch)
+        )
         or stopped_in_call
         or any(error != "incomplete" for error in parse_errors)
         or (parse_errors and is_payload)
@@ -6789,6 +6797,7 @@ def _finalize_withheld_recovery(
     streamed_tool_calls: list | None = None,
     *,
     finish_reason: str | None,
+    structured_tool_calls: bool = False,
 ) -> tuple[str, str, dict | None]:
     """Recover quoted-marker prose, or fail a withheld truncated payload.
 
@@ -6805,6 +6814,7 @@ def _finalize_withheld_recovery(
             parse_errors,
             streamed_tool_calls,
             finish_reason,
+            structured_tool_calls,
         )
     )
     if recovered_thinking or recovered_content:
@@ -7416,8 +7426,9 @@ async def stream_chat_completion(
         tool_failure,
         streamed_tool_calls,
         finish_reason=last_output.finish_reason if last_output else "stop",
+        structured_tool_calls=terminal_tool_calls_authoritative,
     )
-    if not tool_calls and not tool_failure:
+    if not tool_failure:
         if recovered_thinking:
             accumulated_reasoning += recovered_thinking
             chunk = ChatCompletionChunk(
@@ -7988,8 +7999,9 @@ async def stream_anthropic_messages(
         parse_errors,
         tool_failure,
         finish_reason=last_output.finish_reason if last_output else "stop",
+        structured_tool_calls=bool(last_output and last_output.tool_calls),
     )
-    if not tool_calls and not tool_failure:
+    if not tool_failure:
         if recovered_thinking:
             if text_block_started:
                 yield create_content_block_stop_event(index=block_index)
@@ -9991,12 +10003,9 @@ async def stream_responses_api(
         parse_errors,
         tool_failure,
         finish_reason=last_output.finish_reason if last_output else "stop",
+        structured_tool_calls=bool(last_output and last_output.tool_calls),
     )
-    if recovered_content:
-        # The parser strips the prose before the marker, so rebuild the final
-        # text from the raw answer to match the streamed deltas.
-        cleaned_text = clean_special_tokens(regular_content, engine.tokenizer)
-    if not tool_calls and not tool_failure:
+    if not tool_failure:
         for ev in _emit_reasoning_delta(recovered_thinking):
             yield ev
         if recovered_content:
