@@ -507,6 +507,10 @@ class TrellisExperts(nn.Module):
         object.__setattr__(self, "_activation", _activation(experts))
         object.__setattr__(self, "_blocks", {})
 
+    @property
+    def offloaded(self) -> bool:
+        return getattr(self, "cache", None) is not None
+
     def kernels(self, top_k: int) -> moe.MoEBlock:
         """The expert launcher for ``top_k`` routes per row, built once."""
         block = self._blocks.get(top_k)
