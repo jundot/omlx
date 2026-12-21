@@ -1526,9 +1526,8 @@ Example directory structure:
         help="Launch an external tool with oMLX integration",
         description=(
             "Configure and launch external coding tools (Claude Code, Claude Desktop, "
-            "Copilot, Codex, Codex App, OpenCode, OpenClaw, Hermes Agent, Pi, Mistral Vibe, "
-            "DeepSeek "
-            "Harness) to use the running oMLX server."
+            "Copilot, Codex, Codex App, OpenCode, OpenClaw, Hermes Agent, Pi, Oh My Pi, "
+            "Mistral Vibe, DeepSeek Harness) to use the running oMLX server."
         ),
     )
     launch_parser.add_argument(
@@ -1536,7 +1535,7 @@ Example directory structure:
         type=str,
         help=(
             "Tool to launch: claude, claude_desktop, copilot, codex, codex_app, opencode, "
-            "openclaw, hermes, pi, vibe, dsh, or 'list' to show available"
+            "openclaw, hermes, pi, omp, vibe, dsh, or 'list' to show available"
         ),
     )
     launch_parser.add_argument(

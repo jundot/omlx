@@ -2130,17 +2130,9 @@ def get_sampling_params(
 
 
 def _strip_synthetic_think_prefix(chunk_text: str, think_tag: str) -> str:
-    """Drop the scheduler's synthetic think opener from a raw completions chunk.
-
-    Raw completions are a pure continuation of the prompt. When the prompt
-    itself ends with an open think tag, the scheduler still prepends a
-    synthetic ``"<think>\\n"`` to the first streamed chunk (chat streams rely
-    on it to rebuild the reasoning block), but the opener belongs to the
-    prompt and the non-streaming completions path never returns it. Stripping
-    it keeps both completion paths returning the same continuation.
-    """
-    prefix = f"{think_tag}\n"
-    return chunk_text[len(prefix) :] if chunk_text.startswith(prefix) else chunk_text
+    return (
+        chunk_text[len(think_tag) :] if chunk_text.startswith(think_tag) else chunk_text
+    )
 
 
 def _resolve_thinking_budget(request, model_id: str | None) -> int | None:
@@ -9202,7 +9194,12 @@ async def create_response(
             request.model,
             req_top_k=getattr(request, "top_k", None),
             req_repetition_penalty=getattr(request, "repetition_penalty", None),
+            req_min_p=getattr(request, "min_p", None),
+            req_presence_penalty=getattr(request, "presence_penalty", None),
+            req_frequency_penalty=getattr(request, "frequency_penalty", None),
             req_max_tokens=request.max_output_tokens,
+            req_xtc_probability=getattr(request, "xtc_probability", None),
+            req_xtc_threshold=getattr(request, "xtc_threshold", None),
         )
         chat_kwargs = {
             "max_tokens": max_tokens,

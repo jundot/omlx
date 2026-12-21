@@ -54,6 +54,7 @@ _MAX_NATIVE_QUERY_LENGTH = 39
 _MAX_NATIVE_QUERY_LENGTH_SMALL_DIM = 48
 # Bound each unfused float32 score matrix to 64 MiB, or one query row.
 _MAX_SCORE_ELEMENTS = 16 * 1024 * 1024
+_MAX_LAZY_UNPACKED_BYTES = 1024 * 1024
 _NATIVE_LAUNCHABLE = {}
 _FUSED_QUANTIZE_LAUNCHABLE = {}
 _DEQUANTIZE_LAUNCHABLE = {}
@@ -1402,6 +1403,7 @@ class Affine4KVCache(TurboQuantKVCache):
     bits = 4
     codec_class = Affine4Codec
     quantization_scheme = AFFINE4_SCHEME
+    final_layer = False
 
     def __init__(self, bits: float | None = None, seed: int = 0):
         bits = self.bits if bits is None else bits
@@ -1837,6 +1839,8 @@ class Affine4KVCache(TurboQuantKVCache):
             output = self.value_codec._rotate_inverse(
                 rotated_output.astype(mx.float32)
             ).astype(queries.dtype)
+            if self.final_layer:
+                return output
             # Copy evaluated output into a graph leaf so later layers do not
             # retain this layer's unpacked KV workspace.
             mx.eval(output)
@@ -1854,6 +1858,8 @@ class Affine4KVCache(TurboQuantKVCache):
             sinks,
         )
         output = self.value_codec._rotate_inverse(rotated_output).astype(queries.dtype)
+        if rotated_keys.nbytes + rotated_values.nbytes <= _MAX_LAZY_UNPACKED_BYTES:
+            return output
         # Copy evaluated output into a graph leaf so later layers do not
         # retain this layer's unpacked KV workspace.
         mx.eval(output)

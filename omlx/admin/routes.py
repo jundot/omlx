@@ -78,6 +78,7 @@ from ..model_discovery import (
     REASONING_EFFORT_LEVELS,
     _is_hf_cache_mlx_compatible,
     _resolve_hf_cache_entry,
+    is_dflash_draft_config,
 )
 from ..model_discovery import model_display_name as _model_display_name
 from ..model_profiles import (
@@ -171,6 +172,7 @@ from .benchmark import (
     _UPLOADED_SETTING_FIELDS,
     OMLX_AI_API_URL,
     OMLX_AI_BEST_URL,
+    OMLX_AI_HEADERS,
     _sanitize_upload_error,
     _upload_model_name,
 )
@@ -932,6 +934,7 @@ class GlobalSettingsRequest(BaseModel):
     integrations_openclaw_model: str | None = None
     integrations_hermes_model: str | None = None
     integrations_pi_model: str | None = None
+    integrations_omp_model: str | None = None
     integrations_vibe_model: str | None = None
     integrations_dsh_model: str | None = None
     integrations_openclaw_tools_profile: (
@@ -1147,6 +1150,18 @@ def _dflash_compat_for_model(model_info: dict) -> tuple[bool, str]:
     if is_paro and model_type not in _PAROQUANT_DFLASH_MODEL_TYPES:
         return False, paro_reason
     return dflash_compatibility(model_type, model_info.get("engine_type"))
+
+
+def _is_dflash_draft_model(model_info: dict) -> bool:
+    if not model_info.get("is_helper"):
+        return False
+    try:
+        config = json.loads(
+            (Path(model_info.get("model_path") or "") / "config.json").read_text()
+        )
+    except (OSError, ValueError):
+        return False
+    return is_dflash_draft_config(config)
 
 
 def _external_engines_for_model(engine_pool, model_info: dict, settings) -> list[dict]:
@@ -2785,6 +2800,7 @@ async def list_models(is_admin: bool = Depends(require_admin)):
                 or model_info.get("model_path") in referenced_drafts
                 or model_info.get("source_repo_id") in referenced_drafts
             ),
+            "is_dflash_draft": _is_dflash_draft_model(model_info),
             "engine_type": model_info.get("engine_type", "batched"),
             "model_type": model_info.get("model_type", "llm"),
             "config_model_type": model_info.get("config_model_type", ""),
@@ -4096,7 +4112,8 @@ def _validate_model_settings(entry, settings):
                 status_code=400,
                 detail=(
                     "A8 prefill is available only for Qwen3.5/3.6/3.8, "
-                    "Qwen3.8-Flash-Next, DeepSeek V4.1 and MiniMax M3 models."
+                    "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3 and "
+                    "Muse Glimmer models."
                 ),
             )
         if settings.get("qwen35_ane_prefill_enabled"):
@@ -4465,7 +4482,8 @@ def _feature_problem(
         if not _oq_a8_model_supported(entry.config_model_type):
             return (
                 "A8 prefill is available only for Qwen3.5/3.6/3.8, "
-                "Qwen3.8-Flash-Next, DeepSeek V4.1 and MiniMax M3 models."
+                "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3 and "
+                "Muse Glimmer models."
             )
         if not _oq_a8_kernels_available() and not snapshot.get(
             "prefill_helper_node_id"
@@ -4587,7 +4605,9 @@ async def _apply_settings_snapshot(
 async def _fetch_omlx_ai(url: str, params: dict | None = None) -> dict:
     """GET JSON from omlx.ai through the server; failures surface as 502."""
     try:
-        resp = await asyncio.to_thread(requests.get, url, params=params, timeout=10)
+        resp = await asyncio.to_thread(
+            requests.get, url, params=params, headers=OMLX_AI_HEADERS, timeout=10
+        )
     except Exception as error:
         raise HTTPException(
             status_code=502, detail=f"omlx.ai lookup failed: {error}"
@@ -4819,6 +4839,7 @@ async def refresh_presets(is_admin: bool = Depends(require_admin)):
         resp = await asyncio.to_thread(
             requests.get,
             PRESET_REMOTE_URL,
+            headers=OMLX_AI_HEADERS,
             timeout=10,
         )
     except Exception as e:
@@ -5370,6 +5391,7 @@ def _global_settings_response(global_settings):
             "openclaw_model": global_settings.integrations.openclaw_model,
             "hermes_model": global_settings.integrations.hermes_model,
             "pi_model": global_settings.integrations.pi_model,
+            "omp_model": global_settings.integrations.omp_model,
             "vibe_model": global_settings.integrations.vibe_model,
             "copilot_model": global_settings.integrations.copilot_model,
             "dsh_model": global_settings.integrations.dsh_model,
@@ -6317,6 +6339,9 @@ async def update_global_settings(
     if "integrations_pi_model" in request.model_fields_set:
         global_settings.integrations.pi_model = request.integrations_pi_model
         integrations_changed = True
+    if "integrations_omp_model" in request.model_fields_set:
+        global_settings.integrations.omp_model = request.integrations_omp_model
+        integrations_changed = True
     if "integrations_vibe_model" in request.model_fields_set:
         global_settings.integrations.vibe_model = request.integrations_vibe_model
         integrations_changed = True
@@ -6577,6 +6602,7 @@ async def update_global_settings(
             f"openclaw={global_settings.integrations.openclaw_model}, "
             f"hermes={global_settings.integrations.hermes_model}, "
             f"pi={global_settings.integrations.pi_model}, "
+            f"omp={global_settings.integrations.omp_model}, "
             f"markitdown_enabled={global_settings.integrations.markitdown_enabled}, "
             f"markitdown_expose_model={global_settings.integrations.markitdown_expose_model}, "
             f"markitdown_pdf_processing_engine={global_settings.integrations.markitdown_pdf_processing_engine}, "

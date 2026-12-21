@@ -1996,6 +1996,43 @@ def test_specprefill_values_follow_the_requested_model(
         ) == expected
 
 
+def test_responses_request_sampling_params_reach_the_engine(
+    monkeypatch, prepared_chat_engine
+):
+    engine = prepared_chat_engine
+    engine.preflight_chat = AsyncMock()
+    engine.chat = AsyncMock(return_value=GenerationOutput(text="Hi"))
+    state = ServerState()
+    state.engine_pool = _mock_pool()
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    sampling = {
+        "top_k": 7,
+        "repetition_penalty": 1.1,
+        "min_p": 0.05,
+        "presence_penalty": 0.7,
+        "frequency_penalty": 0.3,
+        "xtc_probability": 0.5,
+        "xtc_threshold": 0.2,
+    }
+
+    client = TestClient(srv.app, raise_server_exceptions=False)
+    response = client.post(
+        "/v1/responses",
+        json={"model": "test-model", "input": "Hi", "store": False, **sampling},
+    )
+
+    assert response.status_code == 200, response.text
+    sent = engine.chat.call_args.kwargs
+    assert {key: sent[key] for key in sampling} == sampling
+
+
 @pytest.mark.parametrize("subclass", [False, True])
 def test_prepare_chat_prompt_for_request_keeps_other_engine_count_path(subclass):
     class OtherBatchedEngine(BatchedEngine):
