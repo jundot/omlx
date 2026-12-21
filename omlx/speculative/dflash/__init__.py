@@ -326,7 +326,10 @@ def load_dflash_drafter(
     cast = match_target_dtype(model, target_model)
     if cast:
         logger.info("DFlash drafter cast to fp16 to match the target: %d arrays", cast)
-    if quant_enabled and not getattr(model.config, "quantization", None):
+    is_prequantized = bool(
+        getattr(model.config, "quantization", None) or config.get("quantization")
+    )
+    if quant_enabled and not is_prequantized:
         count = quantize_drafter(model, bits=quant_bits, group_size=quant_group_size)
         logger.info(
             "DFlash drafter quantized: %d linear layers at %d bits (group %d)",
