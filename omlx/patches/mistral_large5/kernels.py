@@ -928,10 +928,228 @@ _MXFP4_W2_WEIGHTED_SUM = """
 """
 
 
+_PAIR_SORT_SLOTS_SOURCE = """
+    // Sort S <= 160 route slots by expert id in 1 threadgroup and pair adjacent duplicates.
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint S = uint(indices_shape[0]);
+    threadgroup uint keys[256];
+    threadgroup uint vals[256];
+    if (tid < S) {
+        keys[tid] = uint(indices[tid]);
+        vals[tid] = tid;
+    } else {
+        keys[tid] = 0xFFFFFFFFu;
+        vals[tid] = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint k = 2u; k <= 256u; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            uint ixj = tid ^ j;
+            if (ixj > tid) {
+                bool asc = ((tid & k) == 0u);
+                uint ka = keys[tid], kb = keys[ixj];
+                if (asc ? (ka > kb) : (ka < kb)) {
+                    keys[tid] = kb;
+                    keys[ixj] = ka;
+                    uint va = vals[tid];
+                    vals[tid] = vals[ixj];
+                    vals[ixj] = va;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (tid == 0u) {
+        uint p = 0u;
+        uint i = 0u;
+        while (i < S) {
+            uint e = keys[i];
+            if (i + 1u < S && keys[i + 1u] == e) {
+                p_exp[p] = e;
+                p_s0[p] = vals[i];
+                p_s1[p] = vals[i + 1u];
+                i += 2u;
+            } else {
+                p_exp[p] = e;
+                p_s0[p] = vals[i];
+                p_s1[p] = 0xFFFFFFFFu;
+                i += 1u;
+            }
+            ++p;
+        }
+        n_pairs[0] = p;
+    }
+"""
+
+_MXFP4_RELU2_PAIRED = """
+    // Bit-exact pair-grouped MXFP4 w1 + clamped ReLU2 for 8 <= M <= 16.
+    // Loads each shared expert's w1 ONCE for two slots without register spills.
+    constexpr uint NUM_SG = 4;
+    constexpr uint R_PER_LG = 2;
+    constexpr uint TGS = NUM_SG * 32;
+    constexpr uint ROWS_PER_TG = NUM_SG * 4 * R_PER_LG;
+
+    const uint p = threadgroup_position_in_grid.y;
+    if (p >= n_pairs[0]) return;
+
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint tg_x = threadgroup_position_in_grid.x;
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31;
+    const uint lg = lane >> 3;
+    const uint rlane = lane & 7;
+
+    const uint expert = p_exp[p];
+    const uint sl0 = p_s0[p];
+    const uint sl1 = p_s1[p];
+    const bool has_two = (sl1 != 0xFFFFFFFFu);
+
+    threadgroup float4 x0_sh[24][9];
+    threadgroup float4 x1_sh[24][9];
+    const device bfloat4* ptr0 = (const device bfloat4*)(x + size_t(sl0 / 10u) * 768);
+    for (uint idx4 = tid; idx4 < 192; idx4 += TGS) {
+        x0_sh[idx4 >> 3][idx4 & 7] = float4(ptr0[idx4]);
+    }
+    if (has_two) {
+        const device bfloat4* ptr1 = (const device bfloat4*)(x + size_t(sl1 / 10u) * 768);
+        for (uint idx4 = tid; idx4 < 192; idx4 += TGS) {
+            x1_sh[idx4 >> 3][idx4 & 7] = float4(ptr1[idx4]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint row_base = tg_x * ROWS_PER_TG + (sg * 4 + lg) * R_PER_LG;
+    const size_t exp_row_base = size_t(expert) * 4096 + row_base;
+    const device uint4* w4 = (const device uint4*)weight;
+    const float lim = limit[0];
+    const float inv_lim = 1.0f / lim;
+
+    if (!has_two) {
+        float acc[R_PER_LG] = {};
+        #pragma unroll
+        for (uint gi = 0; gi < 3; ++gi) {
+            const uint g = rlane + gi * 8;
+            float4 a0 = x0_sh[g][0], a1 = x0_sh[g][1], a2 = x0_sh[g][2], a3 = x0_sh[g][3];
+            float4 a4 = x0_sh[g][4], a5 = x0_sh[g][5], a6 = x0_sh[g][6], a7 = x0_sh[g][7];
+            #pragma unroll
+            for (uint r = 0; r < R_PER_LG; ++r) {
+                const size_t idx = (exp_row_base + r) * 24 + g;
+                const uint4 w = w4[idx];
+                const float scale = e8m0_to_float(uint(scales[idx]));
+                const float dot = dot32_fp4_f4(w, a0, a1, a2, a3, a4, a5, a6, a7);
+                acc[r] = fma(dot * 16384.0f, scale, acc[r]);
+            }
+        }
+        const size_t out0 = size_t(sl0) * 4096 + row_base;
+        #pragma unroll
+        for (uint r = 0; r < R_PER_LG; ++r) {
+            float v = acc[r];
+            v += simd_shuffle_xor(v, 4);
+            v += simd_shuffle_xor(v, 2);
+            v += simd_shuffle_xor(v, 1);
+            if (rlane == 0) {
+                float z = float(bfloat(v));
+                if (z > 0.0f) {
+                    z = float(bfloat(lim * tanh(z * inv_lim)));
+                    out[out0 + r] = bfloat(z * z);
+                } else {
+                    out[out0 + r] = bfloat(0.0f);
+                }
+            }
+        }
+    } else {
+        float acc0[R_PER_LG] = {};
+        float acc1[R_PER_LG] = {};
+        #pragma unroll
+        for (uint gi = 0; gi < 3; ++gi) {
+            const uint g = rlane + gi * 8;
+            float4 a0 = x0_sh[g][0], a1 = x0_sh[g][1], a2 = x0_sh[g][2], a3 = x0_sh[g][3];
+            float4 a4 = x0_sh[g][4], a5 = x0_sh[g][5], a6 = x0_sh[g][6], a7 = x0_sh[g][7];
+            float4 b0 = x1_sh[g][0], b1 = x1_sh[g][1], b2 = x1_sh[g][2], b3 = x1_sh[g][3];
+            float4 b4 = x1_sh[g][4], b5 = x1_sh[g][5], b6 = x1_sh[g][6], b7 = x1_sh[g][7];
+            #pragma unroll
+            for (uint r = 0; r < R_PER_LG; ++r) {
+                const size_t idx = (exp_row_base + r) * 24 + g;
+                const uint4 w = w4[idx];
+                const float scale = e8m0_to_float(uint(scales[idx])) * 16384.0f;
+                acc0[r] = fma(dot32_fp4_f4(w, a0, a1, a2, a3, a4, a5, a6, a7), scale, acc0[r]);
+                acc1[r] = fma(dot32_fp4_f4(w, b0, b1, b2, b3, b4, b5, b6, b7), scale, acc1[r]);
+            }
+        }
+        const size_t out0 = size_t(sl0) * 4096 + row_base;
+        const size_t out1 = size_t(sl1) * 4096 + row_base;
+        #pragma unroll
+        for (uint r = 0; r < R_PER_LG; ++r) {
+            float v0 = acc0[r], v1 = acc1[r];
+            v0 += simd_shuffle_xor(v0, 4);
+            v0 += simd_shuffle_xor(v0, 2);
+            v0 += simd_shuffle_xor(v0, 1);
+            v1 += simd_shuffle_xor(v1, 4);
+            v1 += simd_shuffle_xor(v1, 2);
+            v1 += simd_shuffle_xor(v1, 1);
+            if (rlane == 0) {
+                float z0 = float(bfloat(v0));
+                if (z0 > 0.0f) {
+                    z0 = float(bfloat(lim * tanh(z0 * inv_lim)));
+                    out[out0 + r] = bfloat(z0 * z0);
+                } else {
+                    out[out0 + r] = bfloat(0.0f);
+                }
+                float z1 = float(bfloat(v1));
+                if (z1 > 0.0f) {
+                    z1 = float(bfloat(lim * tanh(z1 * inv_lim)));
+                    out[out1 + r] = bfloat(z1 * z1);
+                } else {
+                    out[out1 + r] = bfloat(0.0f);
+                }
+            }
+        }
+    }
+"""
+
+
 def mxfp4_relu2(
     x: mx.array, weight: mx.array, scales: mx.array, indices: mx.array, limit: float
 ) -> mx.array:
     """Project ten selected 768-wide expert inputs and apply clamped ReLU2."""
+    n_slots = int(indices.size)
+    if 80 <= n_slots <= 160:
+        sort_kernel = _get_kernel(
+            "ml5_pair_sort_slots",
+            ["indices"],
+            ["p_exp", "p_s0", "p_s1", "n_pairs"],
+            _PAIR_SORT_SLOTS_SOURCE,
+        )
+        p_exp, p_s0, p_s1, n_pairs = sort_kernel(
+            inputs=[mx.contiguous(indices.reshape(-1))],
+            grid=(256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(n_slots,), (n_slots,), (n_slots,), (1,)],
+            output_dtypes=[mx.uint32, mx.uint32, mx.uint32, mx.uint32],
+        )
+        pair_kernel = _get_kernel(
+            "ml5_mxfp4_relu2_paired",
+            ["x", "weight", "scales", "p_exp", "p_s0", "p_s1", "n_pairs", "limit"],
+            ["out"],
+            _MXFP4_RELU2_PAIRED,
+            header=_MXFP4_HEADER,
+        )
+        return pair_kernel(
+            inputs=[
+                x,
+                weight,
+                scales,
+                p_exp,
+                p_s0,
+                p_s1,
+                n_pairs,
+                mx.array([limit], dtype=mx.float32),
+            ],
+            grid=((4096 // 32) * 128, n_slots, 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(*indices.shape, 1, 4096)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
     kernel = _get_kernel(
         "ml5_mxfp4_relu2_v2",
         ["x", "weight", "scales", "indices", "limit"],
@@ -941,7 +1159,7 @@ def mxfp4_relu2(
     )
     return kernel(
         inputs=[x, weight, scales, indices, mx.array([limit], dtype=mx.float32)],
-        grid=((4096 // 32) * 128, indices.size, 1),
+        grid=((4096 // 32) * 128, n_slots, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(*indices.shape, 1, 4096)],
         output_dtypes=[mx.bfloat16],

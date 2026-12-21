@@ -2134,3 +2134,32 @@ def test_mistral_large5_configure_mtp_enables_wide_context_copy() -> None:
     model.language_model.configure_mtp(True, depth=3)
     assert _max_verify_rows(model) == 16
     assert _wide_after_one_window(model) is True
+
+
+@needs_metal
+def test_mxfp4_relu2_paired_matches_stock_exact() -> None:
+    from omlx.patches.mistral_large5.kernels import mxfp4_relu2
+
+    experts = 16
+    switch = SwitchClampedReLU2MLP(768, 4096, experts, clamp_scale=16.0)
+    switch.set_dtype(mx.bfloat16)
+    nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
+
+    for m in (8, 12, 16):
+        keys = mx.random.split(mx.random.key(500 + m), 2)
+        x = mx.random.normal((1, m, 1, 1, 768), key=keys[0]).astype(mx.bfloat16)
+        # Deliberately include many duplicate experts across tokens
+        inds = mx.random.randint(0, 8, (1, m, 10), key=keys[1]).astype(mx.uint32)
+        mx.eval(x, inds)
+        got = mxfp4_relu2(x, switch.w1.weight, switch.w1.scales, inds, 16.0)
+        # Compare against 1-token stock slices (which never trigger paired path)
+        refs = [
+            mxfp4_relu2(
+                x[:, i : i + 1], switch.w1.weight, switch.w1.scales, inds[:, i : i + 1], 16.0
+            )
+            for i in range(m)
+        ]
+        ref = mx.concatenate(refs, axis=1)
+        mx.eval(got, ref)
+        assert got.shape == ref.shape and got.dtype == ref.dtype
+        assert mx.array_equal(got, ref).item()
