@@ -2564,6 +2564,18 @@ class TestTextOnlySizeEstimation:
         _write_safetensors(tmp_path / "model.safetensors", self._TENSORS)
         assert _vision_weight_bytes(tmp_path) == 51200 + 5120
 
+    def test_glimmer_vision_bytes_include_projector_and_adapter(self, tmp_path):
+        _write_safetensors(
+            tmp_path / "model.safetensors",
+            {
+                "vision_tower.patch.w": ("F16", [10]),
+                "model.vision_adapter.fc1.weight": ("F16", [20]),
+                "vision_projection.weight": ("F16", [30]),
+                "language_model.model.embed_tokens.weight": ("F16", [100]),
+            },
+        )
+        assert _vision_weight_bytes(tmp_path) == 120
+
     def test_text_only_estimate_subtracts_vision(self, tmp_path):
         _write_safetensors(tmp_path / "model.safetensors", self._TENSORS)
         full = estimate_model_size(tmp_path)

@@ -1197,13 +1197,23 @@ def estimate_model_size(model_path: Path) -> int:
     return int(total_size * overhead_factor)
 
 
-# Weight-name prefixes that the text-only (mlx-lm) loaders drop when serving a
-# VLM-shaped checkpoint: qwen3_5(_moe) sanitize strips ``vision_tower.*`` and
-# ``model.visual.*``; the projector/vision-model spellings cover the other
-# families that ship text-only loadable checkpoints.
+SKIP_VISION_ENCODER_MODEL_TYPES = frozenset({"mistral_large5", "muse_glimmer"})
+
+# Count the same flat and nested vision keys that the Glimmer loader drops.
+GLIMMER_VISION_PREFIXES = tuple(
+    prefix + component + "."
+    for prefix in ("", "model.")
+    for component in (
+        "vision_tower",
+        "vision_adapter",
+        "vision_projection",
+        "perception_emb_norm",
+    )
+)
+
+# Other VLM families also use visual, vision_model or projector prefixes.
 _VISION_WEIGHT_PREFIXES = (
-    "vision_tower.",
-    "model.vision_tower.",
+    *GLIMMER_VISION_PREFIXES,
     "visual.",
     "model.visual.",
     "vision_model.",

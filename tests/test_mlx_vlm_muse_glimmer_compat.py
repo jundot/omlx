@@ -82,6 +82,32 @@ def _tiny_config():
     )
 
 
+@pytest.mark.parametrize("lazy", [False, True])
+def test_glimmer_text_only_load_preserves_logits(applied, tmp_path, monkeypatch, lazy):
+    import json
+    from dataclasses import asdict
+
+    from mlx.utils import tree_flatten
+    from mlx_vlm.models.muse_glimmer import Model
+
+    from omlx.patches import muse_glimmer_loading as loading
+
+    config = _tiny_config()
+    full = Model(config)
+    full.eval()
+    (tmp_path / "config.json").write_text(json.dumps(asdict(config)))
+    weights = dict(tree_flatten(full.parameters()))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    monkeypatch.setattr(loading.utils, "load_processor", lambda *a, **kw: None)
+
+    text, _ = loading.load_text_only(str(tmp_path), lazy=lazy)
+    assert set(dict(tree_flatten(text.parameters()))) == {
+        key for key in weights if key.startswith("language_model.")
+    }
+    ids = mx.array([[1, 2, 3]])
+    assert mx.array_equal(full(ids).logits, text(ids).logits).item()
+
+
 def test_vendor_module_resolves(applied):
     import importlib
 
