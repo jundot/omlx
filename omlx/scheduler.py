@@ -2306,6 +2306,7 @@ def paged_cache_block_size(
     *,
     rotating_block: int = 0,
     rotating_floor: int = 0,
+    sparse_moe: bool = False,
     arrays_floor: int = 0,
 ) -> int:
     """Return the paged-cache block size for a model whose ``make_cache()``
@@ -2343,6 +2344,9 @@ def paged_cache_block_size(
         if rotating_block
         else (Scheduler._ROTATING_BLOCK_SIZE_MIN, Scheduler._ROTATING_BLOCK_SIZE_MAX)
     )
+    if sparse_moe and not rotating_block:
+        lo = Scheduler._POOLING_ROTATING_BLOCK_SIZE
+        hi = lo + window - 1
     if rotating_floor > hi and rotating_floor % window == 0:
         lo = hi = rotating_floor
     if window >= lo:
@@ -3690,6 +3694,46 @@ class Scheduler:
                 return True
         return False
 
+    # Below this many rows per routed expert in a 512-token chunk the
+    # gather_qmm tiles of a sparse MoE mostly compute padding.
+    _SPARSE_MOE_ROWS_PER_EXPERT = 32
+
+    def _is_sparse_moe(self) -> bool:
+        """A MoE whose routing leaves few rows per expert at a 512-token chunk.
+
+        Flint (6 of 256 experts) gets ~12 rows per expert, MiMo (8 of 256)
+        ~16. Read from the model's config: num_experts / n_routed_experts /
+        num_local_experts and num_experts_per_tok.
+        """
+        def field(cfg, *names):
+            for name in names:
+                value = cfg.get(name) if isinstance(cfg, dict) else getattr(cfg, name, None)
+                if isinstance(value, int) and value > 0:
+                    return value
+            return None
+
+        roots = (
+            self.model,
+            getattr(self.model, "model", None),
+            getattr(self.model, "_language_model", None),
+            getattr(self.model, "language_model", None),
+        )
+        for root in roots:
+            if root is None:
+                continue
+            for cfg in (getattr(root, "args", None), getattr(root, "config", None)):
+                if cfg is None:
+                    continue
+                text = cfg.get("text_config") if isinstance(cfg, dict) else getattr(cfg, "text_config", None)
+                for c in (cfg, text):
+                    if c is None:
+                        continue
+                    experts = field(c, "num_experts", "n_routed_experts", "num_local_experts")
+                    top_k = field(c, "num_experts_per_tok")
+                    if experts and top_k and experts >= 64:
+                        return 512 * top_k / experts < self._SPARSE_MOE_ROWS_PER_EXPERT
+        return False
+
     def _align_paged_cache_block_size(self) -> None:
         if not self.config.paged_ssd_cache_dir or not hasattr(self.model, "make_cache"):
             return
@@ -3711,6 +3755,7 @@ class Scheduler:
                 else 0
             ),
             rotating_floor=self._qwen35_prefill_floor if wide else 0,
+            sparse_moe=self._is_sparse_moe(),
             arrays_floor=max(self._qwen35_prefill_floor, self._qwen4_wide_prefill_step),
         )
         if block_size != self.config.paged_cache_block_size:
