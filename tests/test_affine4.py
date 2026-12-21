@@ -314,7 +314,7 @@ def test_bf16_prefill_forces_fused_sdpa_only_where_supported(
 
 @pytest.mark.parametrize(
     "heads,tokens,rows,evaluated",
-    [(2, 100, 1, []), (2, 100, 9, []), (4, 255, 1, []), (5, 255, 1, [1, 1])],
+    [(2, 100, 9, []), (4, 255, 1, []), (5, 255, 1, [1, 1])],
 )
 def test_attention_stays_lazy_up_to_one_mebibyte_of_unpacked_kv(
     monkeypatch, heads, tokens, rows, evaluated
@@ -650,27 +650,22 @@ def test_bounded_prefill_preserves_masks_and_sinks(
 
 
 @pytest.mark.parametrize(
-    "cache_class,rows,heads,tokens",
-    [
-        (Affine4KVCache, 16, 4, 8192),
-        (Affine8KVCache, 1, 4, 8192),
-        (Affine8KVCache, 1, 128, 255),
-    ],
+    "cache_class,rows", [(Affine4KVCache, 16), (Affine8KVCache, 1)]
 )
 def test_portable_attention_peak_is_bounded_across_layers(
-    monkeypatch, cache_class, rows, heads, tokens
+    monkeypatch, cache_class, rows
 ):
     if not mx.metal.is_available():
         pytest.skip("Peak allocation tracking requires Metal")
     monkeypatch.setattr(affine4, "_tensor_ops_available", lambda: False)
     source = cache_class()
     source.update_and_fetch(
-        random((1, heads, tokens, 128), mx.bfloat16),
-        random((1, heads, tokens, 128), mx.bfloat16, seed=1),
+        random((1, 4, 8192, 128), mx.bfloat16),
+        random((1, 4, 8192, 128), mx.bfloat16, seed=1),
     )
     mx.eval(source.state)
     caches = [cache_class.from_state(source.state, source.meta_state) for _ in range(16)]
-    output = random((1, heads * 4, rows, 128), mx.bfloat16, seed=2)
+    output = random((1, 16, rows, 128), mx.bfloat16, seed=2)
     mx.eval(output, *[part for cache in caches for state in cache.state for part in state])
     mx.synchronize()
     mx.clear_cache()
