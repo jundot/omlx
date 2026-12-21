@@ -9,6 +9,7 @@ joiner/coordinator APIs.
 
 import base64
 import hashlib
+import http.client
 import json
 import stat
 import threading
@@ -98,6 +99,10 @@ def _test_public_key(node_id: str) -> str:
     return f"ssh-ed25519 {payload}"
 
 
+def _offline_http_get(url, timeout):
+    raise OSError("offline test")
+
+
 def _manager(
     tmp_path,
     *,
@@ -110,6 +115,7 @@ def _manager(
     revocation_calls=None,
     enrollment_driver=None,
     revocation_driver=None,
+    http_get=None,
 ):
     """A PairingManager with every side effect faked or sandboxed."""
 
@@ -140,6 +146,7 @@ def _manager(
         revocation_driver=revocation_driver or revocation,
         clock=clock or _Clock(),
         audit=audit if audit is not None else _Audit(),
+        http_get=http_get or _offline_http_get,
     )
 
 
@@ -1152,13 +1159,13 @@ def test_public_pairing_endpoints_are_rate_limited(tmp_path, monkeypatch):
     assert client.get("/api/cluster/pair/status/join-node").status_code == 429
 
 
-def test_pair_request_binds_enrollment_to_http_source(tmp_path):
-    captured: list[dict] = []
+def test_pair_request_passes_the_http_source_and_advertised_addrs(tmp_path):
+    captured: list[tuple[dict, str | None]] = []
 
     class _CaptureManager:
         @staticmethod
-        def handle_join_request(payload):
-            captured.append(payload)
+        def handle_join_request(payload, *, source=None):
+            captured.append((payload, source))
             return {"state": "awaiting_approval"}
 
     pairing_routes.set_pairing_manager_getter(lambda: _CaptureManager())
@@ -1180,7 +1187,75 @@ def test_pair_request_binds_enrollment_to_http_source(tmp_path):
     response = client.post("/api/cluster/pair/request", json=payload)
 
     assert response.status_code == 202
-    assert captured[0]["addrs"] == ["198.51.100.23"]
+    assert captured[0][1] == "198.51.100.23"
+    assert captured[0][0]["addrs"] == ["203.0.113.99"]
+
+
+def test_approve_enrolls_only_advertised_addresses_that_answer_as_the_joiner(tmp_path):
+    manager = _manager(tmp_path, node_id="coord-node", name="Coordinator")
+    pairing_routes.set_pairing_manager_getter(lambda: manager)
+    app = FastAPI()
+    app.include_router(pairing_routes.pair_router)
+    app.include_router(pairing_routes.pair_admin_router)
+    client = TestClient(app, client=("192.168.1.42", 50000))
+    joiner = _manager(tmp_path, node_id="join-node", name="Joiner")
+    code = joiner.start_join()["code"]
+    payload = joiner.build_join_request(code)
+    payload["http_port"] = 8850
+    payload["addrs"] = ["192.168.0.111", "192.168.0.112"]
+
+    def http_get(url, timeout):
+        if url == "http://192.168.0.111:8850/api/cluster/node_id":
+            return {"node_id": "join-node"}
+        if url == "http://192.168.0.112:8850/api/cluster/node_id":
+            return {"node_id": "someone-else"}
+        raise http.client.HTTPException("not an HTTP reply")
+
+    manager._http_get = http_get
+    assert client.post("/api/cluster/pair/request", json=payload).status_code == 202
+    assert manager.pending_requests()[0]["addrs"] == [
+        "192.168.1.42",
+        "192.168.0.111",
+        "192.168.0.112",
+    ]
+    assert (
+        client.post(
+            "/api/cluster/pair/approve",
+            json={"node_id": "join-node", "code": code},
+        ).status_code
+        == 200
+    )
+    assert manager.paired_devices()[0]["last_addrs"] == [
+        "192.168.0.111",
+        "192.168.1.42",
+    ]
+
+
+def test_approve_falls_back_to_the_http_source_when_no_probe_answers(tmp_path):
+    manager = _manager(tmp_path, node_id="coord-node", name="Coordinator")
+    pairing_routes.set_pairing_manager_getter(lambda: manager)
+    app = FastAPI()
+    app.include_router(pairing_routes.pair_router)
+    app.include_router(pairing_routes.pair_admin_router)
+    client = TestClient(app, client=("192.168.1.42", 50000))
+    joiner = _manager(tmp_path, node_id="join-node", name="Joiner")
+    code = joiner.start_join()["code"]
+    payload = joiner.build_join_request(code)
+    payload["addrs"] = ["192.168.0.111"]
+
+    def http_get(url, timeout):
+        raise OSError("no route to host")
+
+    manager._http_get = http_get
+    assert client.post("/api/cluster/pair/request", json=payload).status_code == 202
+    assert (
+        client.post(
+            "/api/cluster/pair/approve",
+            json={"node_id": "join-node", "code": code},
+        ).status_code
+        == 200
+    )
+    assert manager.paired_devices()[0]["last_addrs"] == ["192.168.1.42"]
 
 
 def test_endpoint_error_mapping(tmp_path):
