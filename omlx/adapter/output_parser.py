@@ -1476,7 +1476,7 @@ def detect_output_parser(
                     )
                 ),
                 thinking_start_text="<think>",
-                thinking_start_output_text="<think>\n",
+                thinking_start_output_text="<think>",
                 protocol_marker_texts=_BAILING_ROLE_MARKERS,
             )
 
@@ -1490,7 +1490,7 @@ def detect_output_parser(
                 model_path=session_model_path,
             ),
             thinking_start_text=_K2_THINK_MARKERS[0][0],
-            thinking_start_output_text="<think>\n",
+            thinking_start_output_text="<think>",
             thinking_end_text=_K2_THINK_MARKERS[0][1],
             thinking_marker_pairs=_K2_THINK_MARKERS,
             protocol_marker_texts=_K2_MARKERS,
@@ -1503,7 +1503,7 @@ def detect_output_parser(
                 session_tokenizer, model_path=session_model_path
             ),
             thinking_start_text=_ERNIE55_THINK_START,
-            thinking_start_output_text="<think>\n",
+            thinking_start_output_text="<think>",
             thinking_end_text=_ERNIE55_THINK_END,
         )
 
@@ -1517,7 +1517,7 @@ def detect_output_parser(
                 close_marker=_MISTRAL5_THINK_END,
             ),
             thinking_start_text=_MISTRAL5_THINK_START,
-            thinking_start_output_text="<think>\n",
+            thinking_start_output_text="<think>",
             thinking_end_text=_MISTRAL5_THINK_END,
         )
 
@@ -1553,7 +1553,7 @@ def detect_output_parser(
             ),
             stop_token_ids=set(),
             thinking_start_text="<|channel>thought",
-            thinking_start_output_text="<think>\n",
+            thinking_start_output_text="<think>",
             thinking_end_text="<channel|>",
             protocol_marker_texts=(
                 _OPEN_MARKER_BARE,
@@ -1623,7 +1623,7 @@ def detect_output_parser(
             ),
             stop_token_ids=inkling_stop_ids,
             thinking_start_text=_INKLING_CONTENT_THINKING,
-            thinking_start_output_text="<think>\n",
+            thinking_start_output_text="<think>",
             thinking_end_text=_INKLING_END_MESSAGE,
             thinking_end_trailing_text=(
                 _INKLING_MESSAGE_MODEL + _INKLING_CONTENT_TEXT
@@ -1662,7 +1662,7 @@ def detect_output_parser(
                 )
             ),
             stop_token_ids=muse_stop_ids,
-            thinking_start_output_text="<think>\n",
+            thinking_start_output_text="<think>",
             # A forced thinking close ends the reasoning message and opens
             # the visible-answer message.
             thinking_end_text=_MUSE_EOM,
@@ -1686,7 +1686,7 @@ def detect_output_parser(
             ),
             stop_token_ids=minimax_stop_ids,
             thinking_start_text=_MINIMAX_THINK_START,
-            thinking_start_output_text="<think>\n",
+            thinking_start_output_text="<think>",
             thinking_end_text=_MINIMAX_THINK_END,
             protocol_marker_texts=(
                 _MINIMAX_THINK_START,
