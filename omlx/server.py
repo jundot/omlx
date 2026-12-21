@@ -4567,7 +4567,7 @@ async def create_systemone(
                 return (
                     result["answers"],
                     result["input_tokens"],
-                    0,
+                    result.get("cached_tokens", 0),
                     time.perf_counter() - start_time,
                 )
 
@@ -4619,7 +4619,11 @@ async def _systemone_body(
         {
             "model": request.model,
             "answers": answers,
-            "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+            "usage": {
+                "input_tokens": input_tokens,
+                "output_tokens": 0,
+                "cached_tokens": cached_tokens,
+            },
         },
         ensure_ascii=False,
     )
@@ -4681,7 +4685,7 @@ async def create_decisions(
                 return (
                     from_systemone(request, result["answers"]),
                     result["input_tokens"],
-                    0,
+                    result.get("cached_tokens", 0),
                     time.perf_counter() - start_time,
                 )
 
@@ -4773,7 +4777,11 @@ async def _decisions_body(
             "object": "decision",
             "model": request.model,
             "answers": answers,
-            "usage": {"input_tokens": input_tokens, "output_tokens": 0},
+            "usage": {
+                "input_tokens": input_tokens,
+                "output_tokens": 0,
+                "cached_tokens": cached_tokens,
+            },
         },
         ensure_ascii=False,
     )
