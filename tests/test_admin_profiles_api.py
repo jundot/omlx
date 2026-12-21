@@ -2006,7 +2006,7 @@ class TestSettingsSnapshotRoutes:
     def _fake_omlx_ai(self, monkeypatch, handler):
         calls = []
 
-        def fake_get(url, params=None, timeout=None):
+        def fake_get(url, params=None, headers=None, timeout=None):
             calls.append((url, params))
             status, payload = handler(url, params)
             return SimpleNamespace(status_code=status, json=lambda: payload, text="")
