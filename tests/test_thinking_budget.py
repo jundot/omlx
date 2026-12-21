@@ -556,19 +556,6 @@ class TestParserBackedThinkingBudgetWiring:
         tokens.append(7)
         assert mx.argmax(budget(tokens, logits)).item() == 42
 
-    def test_explicitly_disabled_thinking_skips_budget(self):
-        scheduler = self._make_scheduler(None, {})
-        scheduler.tokenizer.think_start_id = 41
-        scheduler.tokenizer.think_end_id = 42
-        request = self._make_request()
-        request.sampling_params.enable_thinking = False
-
-        _, processors = scheduler._build_sampler_and_processors(
-            request.sampling_params, request
-        )
-
-        assert not any(isinstance(p, ThinkingBudgetProcessor) for p in processors)
-
 
 # ---------------------------------------------------------------------------
 # _resolve_thinking_budget (server.py helper)

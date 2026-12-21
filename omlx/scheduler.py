@@ -9115,7 +9115,6 @@ class Scheduler:
         if (
             grammar_allows_thinking
             and sampling_params.thinking_budget is not None
-            and sampling_params.enable_thinking is not False
             and request is not None
         ):
             request_think_end_id = getattr(request, "think_end_token_id", None)
