@@ -9000,7 +9000,6 @@ async def create_response(
             request.input,
             consolidate_system_messages=False,
             preserve_images=preserve_tool_images,
-            model_type=engine.model_type,
         )
 
         # Build previous context from previous_response_id

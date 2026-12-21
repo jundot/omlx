@@ -785,6 +785,43 @@ class TestResponsesEndpoint:
             _server_state.default_model = original_default
             _server_state.responses_store = original_store
 
+    def test_mistral5_session_format_is_not_stored(
+        self, client, mock_llm_engine, monkeypatch
+    ):
+        from omlx.server import _server_state
+
+        monkeypatch.setattr(_server_state, "responses_store", ResponseStore())
+        mock_llm_engine._model_type = "mistral_large5"
+        mock_llm_engine.chat = AsyncMock(return_value=MockGenerationOutput(text="Done."))
+        status = "<command_sessions>none</command_sessions>"
+        first = client.post(
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": [
+                    {"type": "function_call_output", "call_id": "a", "output": "ok"},
+                    {"role": "developer", "content": status},
+                ],
+            },
+        )
+        assert first.status_code == 200
+        messages = mock_llm_engine.chat.call_args.kwargs["messages"]
+        assert {"role": "system", "content": "Command sessions: none"} in messages
+        for model_type in ("mistral_large5", "llama"):
+            mock_llm_engine._model_type = model_type
+            followup = client.post(
+                "/v1/responses",
+                json={
+                    "model": "test-model",
+                    "previous_response_id": first.json()["id"],
+                    "input": "Continue",
+                    "store": False,
+                },
+            )
+            assert followup.status_code == 200
+            history = mock_llm_engine.chat.call_args.kwargs["messages"]
+            assert history[0] == {"role": "system", "content": status}
+
     def test_previous_response_id_persists_across_store_restart(self, tmp_path):
         from omlx.server import app, _server_state
 

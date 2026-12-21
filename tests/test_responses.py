@@ -155,7 +155,7 @@ class TestConvertResponsesInput:
             ("system", idle),
         ]
         original = convert_responses_input_to_messages(
-            items, consolidate_system_messages=False
+            items, consolidate_system_messages=False, model_type="llama"
         )
         assert original[2] == {"role": "system", "content": running}
         assert original[4] == {"role": "system", "content": idle}
