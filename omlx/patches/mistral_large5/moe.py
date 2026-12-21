@@ -12,6 +12,7 @@ from mlx_lm.models.switch_layers import (
 )
 
 from ...custom_kernels.quant_matmul import fast as quant_fast
+from .. import qwen35_verify_qmm
 from ..inkling2.kernels import route_topk
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
