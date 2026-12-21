@@ -2774,6 +2774,68 @@ class VLMBatchedEngine(BaseEngine):
                 )
             except Exception:
                 logger.warning("Mistral5 ANE prefill not enabled", exc_info=True)
+        elif ane_on and ane_backend == "qwen4":
+            validate_ane_prefill(self._model_settings.to_dict(), self.model_type)
+            ane_shared_fraction = ane_prefill_shared_fraction(
+                self._model_settings.qwen35_ane_prefill_shared_fraction,
+                self.model_type,
+            )
+            ane_gdn_fraction = ane_prefill_gdn_fraction(
+                self._model_settings.qwen35_ane_prefill_gdn_fraction,
+                self.model_type,
+            )
+            try:
+                from ..patches.qwen4_ane_prefill import enable_qwen4_ane_prefill
+
+                requested_ane_sequence_length = int(
+                    getattr(
+                        self._model_settings,
+                        "qwen35_ane_prefill_sequence_length",
+                        4096,
+                    )
+                )
+
+                def _enable_qwen4_ane_prefill():
+                    return enable_qwen4_ane_prefill(
+                        self._vlm_model,
+                        sequence_length=requested_ane_sequence_length,
+                        shared_fraction=ane_shared_fraction,
+                        max_layers=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_max_layers",
+                            64,
+                        ),
+                        gdn=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_gdn",
+                            True,
+                        ),
+                        gdn_fraction=ane_gdn_fraction,
+                        gdn_max_layers=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_gdn_max_layers",
+                            64,
+                        ),
+                        dual_ane=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_dual_ane",
+                            True,
+                        ),
+                        causal_pipeline=bool(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_causal_pipeline",
+                                False,
+                            )
+                        ),
+                    )
+
+                ane_count = await loop.run_in_executor(
+                    get_mlx_executor(),
+                    _enable_qwen4_ane_prefill,
+                )
+            except Exception:
+                logger.warning("Qwen4 ANE prefill not enabled", exc_info=True)
 
         # Dense Qwen3.5-family 4-bit projections -> tile-repacked layout for
         # the M5 tensor units. Replaces the layers in place, so resident
@@ -3154,6 +3216,27 @@ class VLMBatchedEngine(BaseEngine):
                     if monitor is not None:
                         monitor.set_ane_prefill_transient_bytes(
                             mistral5_ane_prefill_transient_bytes(self._vlm_model)
+                        )
+                elif ane_backend == "qwen4":
+                    from ..patches.qwen4_ane_prefill import (
+                        qwen4_ane_prefill_transient_bytes,
+                    )
+
+                    q4_cfg = getattr(
+                        self._vlm_model, "_omlx_ane_causal_pipeline_config", None
+                    )
+                    configure_qwen35_ane_prefill_scheduler(
+                        scheduler,
+                        requested_ane_sequence_length,
+                        causal_pipeline=bool(
+                            q4_cfg is not None
+                            and getattr(q4_cfg, "causal_pipeline", True)
+                        ),
+                    )
+                    monitor = getattr(scheduler, "memory_monitor", None)
+                    if monitor is not None:
+                        monitor.set_ane_prefill_transient_bytes(
+                            qwen4_ane_prefill_transient_bytes(self._vlm_model)
                         )
                 elif install_qwen35_ane_prefill_dispatch():
                     configure_qwen35_ane_prefill_scheduler(

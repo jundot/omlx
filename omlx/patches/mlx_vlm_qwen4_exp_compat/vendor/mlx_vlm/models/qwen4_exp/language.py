@@ -6398,68 +6398,129 @@ class Qwen4ExpModel(nn.Module):
             and hidden_states.shape[0] * hidden_states.shape[1]
             <= _EAGER_DISPATCH_MAX_ROWS
         )
-        if inputs is not None:
-            for index in self._ple_layer_ids:
-                self.layers[index]["ple"].ple_embedding.schedule_host_inputs(
-                    inputs, cache[index]
-                )
         write = None
-        for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
-            if layer.is_linear:
-                layer_mask = ssm_mask
-            else:
-                if type(layer_cache) not in fa_masks:
-                    fa_masks[type(layer_cache)] = _create_qwen3_5_attention_mask(
-                        hidden_states, layer_cache
-                    )
-                layer_mask = fa_masks[type(layer_cache)]
-            hidden_states = layer(
-                hidden_states,
-                inputs,
-                mask=layer_mask,
-                cache=layer_cache,
-                position_ids=position_ids,
-                gdn_sink=gdn_sink,
-                target_verify=target_verify,
-                write=write,
-                defer_write=defer_write,
-                attention_sink=(
-                    hidden_sink
-                    if draft_capture == "attention_input" and index - 1 in capture
-                    else None
-                ),
-            )
-            if defer_write:
-                hidden_states, write = hidden_states[0], hidden_states[1:]
-            if eager and (
-                index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
-            ):
-                mx.async_eval(hidden_states, *(write or ()))
-            if hidden_sink is not None and draft_capture == "stream_mean" and index in capture:
-                completed = hidden_states if write is None else _hc_write(hidden_states, *write)
-                hidden_sink.append(
-                    completed.reshape(
-                        *completed.shape[:-1], self.args.hc_count, -1
-                    ).mean(axis=-2)
-                )
-            if hidden_sink is not None and not draft_capture and index in capture:
-                if write is None:
-                    mixed = self.hyper_connection_mixer(
-                        hidden_states, target_verify=target_verify
-                    )
-                else:
-                    mixed, hidden_states = self.hyper_connection_mixer(
-                        hidden_states, target_verify=target_verify, write=write
-                    )
-                    write = None
-                hidden_sink.append(mixed)
-
         mixed = None
-        if write is not None:
-            # The final mixer applies the last write and returns the residual.
-            mixed, hidden_states = self.hyper_connection_mixer(
-                hidden_states, target_verify=target_verify, write=write
+        ane_cfg = self.__dict__.get("_omlx_ane_causal_pipeline_config")
+        if (
+            ane_cfg is not None
+            and ane_cfg.active
+            and not self.training
+            and inputs is not None
+            and inputs_embeds is None
+            and (
+                position_ids is None
+                or (
+                    isinstance(position_ids, mx.array)
+                    and position_ids.ndim in (2, 3)
+                    and position_ids.shape[-1] == hidden_states.shape[1]
+                )
             )
+            and gdn_sink is None
+            and not capture
+            and not draft_capture
+            and hidden_states.shape[0] == 1
+            and not isinstance(ssm_mask, mx.array)
+            and not any(isinstance(m, mx.array) for m in fa_masks.values())
+            and not _row_exact_verify_armed()
+            and (
+                (
+                    ane_cfg.causal_pipeline
+                    and (ane_cfg.sequence_length + ane_cfg.sequence_length // 4)
+                    <= hidden_states.shape[1]
+                    <= 2 * ane_cfg.sequence_length
+                )
+                or int(ane_cfg.sequence_length * 0.95)
+                <= hidden_states.shape[1]
+                <= ane_cfg.sequence_length
+            )
+        ):
+            from omlx.patches.qwen4_ane_prefill import (
+                run_qwen4_causal_pair,
+                run_qwen4_single_chunk,
+            )
+
+            if (
+                ane_cfg.causal_pipeline
+                and hidden_states.shape[1] > ane_cfg.sequence_length
+            ):
+                mixed, hidden_states = run_qwen4_causal_pair(
+                    self,
+                    hidden_states,
+                    inputs,
+                    cache,
+                    ane_cfg,
+                    position_ids=position_ids,
+                )
+            else:
+                mixed, hidden_states = run_qwen4_single_chunk(
+                    self,
+                    hidden_states,
+                    inputs,
+                    cache,
+                    ane_cfg,
+                    position_ids=position_ids,
+                )
+        else:
+            if inputs is not None:
+                for index in self._ple_layer_ids:
+                    self.layers[index]["ple"].ple_embedding.schedule_host_inputs(
+                        inputs, cache[index]
+                    )
+            for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
+                if layer.is_linear:
+                    layer_mask = ssm_mask
+                else:
+                    if type(layer_cache) not in fa_masks:
+                        fa_masks[type(layer_cache)] = _create_qwen3_5_attention_mask(
+                            hidden_states, layer_cache
+                        )
+                    layer_mask = fa_masks[type(layer_cache)]
+                hidden_states = layer(
+                    hidden_states,
+                    inputs,
+                    mask=layer_mask,
+                    cache=layer_cache,
+                    position_ids=position_ids,
+                    gdn_sink=gdn_sink,
+                    target_verify=target_verify,
+                    write=write,
+                    defer_write=defer_write,
+                    attention_sink=(
+                        hidden_sink
+                        if draft_capture == "attention_input" and index - 1 in capture
+                        else None
+                    ),
+                )
+                if defer_write:
+                    hidden_states, write = hidden_states[0], hidden_states[1:]
+                if eager and (
+                    index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
+                ):
+                    mx.async_eval(hidden_states, *(write or ()))
+                if hidden_sink is not None and draft_capture == "stream_mean" and index in capture:
+                    completed = hidden_states if write is None else _hc_write(hidden_states, *write)
+                    hidden_sink.append(
+                        completed.reshape(
+                            *completed.shape[:-1], self.args.hc_count, -1
+                        ).mean(axis=-2)
+                    )
+                if hidden_sink is not None and not draft_capture and index in capture:
+                    if write is None:
+                        mixed = self.hyper_connection_mixer(
+                            hidden_states, target_verify=target_verify
+                        )
+                    else:
+                        mixed, hidden_states = self.hyper_connection_mixer(
+                            hidden_states, target_verify=target_verify, write=write
+                        )
+                        write = None
+                    hidden_sink.append(mixed)
+
+            if write is not None:
+                # The final mixer applies the last write and returns the residual.
+                mixed, hidden_states = self.hyper_connection_mixer(
+                    hidden_states, target_verify=target_verify, write=write
+                )
 
         if inputs_embeds is None and gdn_sink is None and not _MTP_ONE_ROW_STEP.get():
             host_ref = getattr(self, "_omlx_mtp_prime_host", None)

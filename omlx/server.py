@@ -3696,6 +3696,10 @@ def _ane_prefill_status(pool) -> dict:
                 )
 
                 st = mistral5_ane_prefill_status(mdl)
+            elif getattr(mdl, "_omlx_ane_backend", None) == "qwen4":
+                from .patches.qwen4_ane_prefill import qwen4_ane_prefill_status
+
+                st = qwen4_ane_prefill_status(mdl)
             else:
                 st = qwen35_ane_prefill_status(mdl)
             if not st["attempted"]:

@@ -47,7 +47,7 @@ _REFINE_SLOT = 5
 
 class ANETuningRequest(BaseModel):
     model_id: str
-    backend: Literal["qwen", "k2", "mistral5"] = "qwen"
+    backend: Literal["qwen", "k2", "mistral5", "qwen4"] = "qwen"
     sequence_length: int = 2048
     repeats: int = 2
     allow_cpu: bool = True
@@ -248,12 +248,50 @@ def _planned_mistral5_rows() -> list[_Candidate]:
     ]
 
 
+def _planned_qwen4_rows() -> list[_Candidate]:
+    return [
+        _Candidate("GPU only", False, backend="qwen4"),
+        _Candidate(
+            "Single-chunk ANE",
+            True,
+            mlp_fraction=0.0,
+            gdn_enabled=True,
+            gdn_fraction=1.0,
+            shared_fraction=0.0,
+            causal_pipeline=False,
+            backend="qwen4",
+        ),
+        _Candidate(
+            "Causal 2-chunk pipeline",
+            True,
+            mlp_fraction=0.0,
+            gdn_enabled=True,
+            gdn_fraction=1.0,
+            shared_fraction=0.0,
+            causal_pipeline=True,
+            backend="qwen4",
+        ),
+        _Candidate(
+            "Causal 2-chunk + FP16 shared",
+            True,
+            mlp_fraction=0.0,
+            gdn_enabled=True,
+            gdn_fraction=1.0,
+            shared_fraction=1.0,
+            causal_pipeline=True,
+            backend="qwen4",
+        ),
+    ]
+
+
 def create_run(request: ANETuningRequest) -> ANETuningRun:
     fractions = _fraction_grid() if request.backend == "qwen" else []
     if request.backend == "qwen":
         planned = _planned_rows()
     elif request.backend == "mistral5":
         planned = _planned_mistral5_rows()
+    elif request.backend == "qwen4":
+        planned = _planned_qwen4_rows()
     else:
         planned = []
     run = ANETuningRun(
@@ -268,6 +306,10 @@ def create_run(request: ANETuningRequest) -> ANETuningRun:
     if request.backend == "mistral5":
         # GPU baseline + GDP sweep (4) + Dense/Shared sweep (6) + 2 full-model checks
         run.total = 13
+        _runs[run.tuning_id] = run
+        return run
+    if request.backend == "qwen4":
+        run.total = len(planned)
         _runs[run.tuning_id] = run
         return run
     # This is an upper bound until the loaded checkpoint tells us whether CPU
@@ -550,6 +592,39 @@ def _settings_for_candidate(base: Any, request: ANETuningRequest, candidate: _Ca
             settings.specprefill_enabled = False
         settings.__post_init__()
         return settings
+    if candidate.backend == "qwen4":
+        settings.qwen35_ane_prefill_fraction = 0.0
+        settings.qwen35_ane_prefill_gdn = bool(
+            candidate.enabled and candidate.gdn_enabled and request.allow_ane_gdn
+        )
+        settings.qwen35_ane_prefill_gdn_fraction = (
+            float(candidate.gdn_fraction)
+            if candidate.enabled
+            and candidate.gdn_fraction is not None
+            and request.allow_ane_gdn
+            else 0.0
+        )
+        settings.qwen35_ane_prefill_shared_fraction = (
+            float(candidate.shared_fraction) if candidate.enabled else 0.0
+        )
+        settings.qwen35_ane_prefill_dual_ane = bool(
+            getattr(base, "qwen35_ane_prefill_dual_ane", True)
+        )
+        settings.qwen35_ane_prefill_cpu_enabled = False
+        settings.qwen35_ane_prefill_fused_down = False
+        settings.qwen35_ane_prefill_causal_pipeline = bool(
+            candidate.enabled
+            and candidate.causal_pipeline
+            and request.allow_causal_pipeline
+            and settings.qwen35_ane_prefill_gdn
+        )
+        settings.qwen35_ane_prefill_tail_padding_min_tokens = 0
+        if hasattr(settings, "dflash_enabled"):
+            settings.dflash_enabled = False
+        if hasattr(settings, "specprefill_enabled"):
+            settings.specprefill_enabled = False
+        settings.__post_init__()
+        return settings
     settings.qwen35_ane_prefill_fused_down = bool(
         candidate.enabled and candidate.fused_down
     )
@@ -724,7 +799,11 @@ async def _measure_candidate(
     if candidate.causal_pipeline:
         model = _loaded_model(engine)
         pipeline = getattr(model, "_omlx_ane_causal_pipeline_config", None)
-        if pipeline is None or not pipeline.active:
+        if (
+            pipeline is None
+            or not pipeline.active
+            or not getattr(pipeline, "causal_pipeline", True)
+        ):
             raise RuntimeError("ANE did not process two chunks together")
         candidate = replace(candidate, attn_q_gate=pipeline.attn_q_gate)
 
@@ -802,7 +881,8 @@ async def _measure_candidate(
                             else 0
                         ),
                     }
-                    if candidate.enabled and candidate.backend in ("qwen", "mistral5")
+                    if candidate.enabled
+                    and candidate.backend in ("qwen", "mistral5", "qwen4")
                     else None
                 ),
             )
@@ -834,20 +914,19 @@ async def _measure_candidate(
         ):
             raise RuntimeError("K2 ANE candidate did not record native execution")
 
-    require_mlp = (
-        bool(
+    if candidate.backend == "mistral5":
+        require_mlp = bool(
             (candidate.mlp_fraction or 0.0) > 0.0
             or (candidate.shared_fraction or 0.0) > 0.0
             or candidate.causal_pipeline
         )
-        if candidate.backend == "mistral5"
-        else candidate.enabled
-    )
-    require_gdn = (
-        bool(candidate.gdn_enabled and (candidate.gdn_fraction or 0.0) > 0.0)
-        if candidate.backend == "mistral5"
-        else candidate.gdn_enabled
-    )
+        require_gdn = bool(candidate.gdn_enabled and (candidate.gdn_fraction or 0.0) > 0.0)
+    elif candidate.backend == "qwen4":
+        require_mlp = bool((candidate.shared_fraction or 0.0) >= 0.5)
+        require_gdn = bool(candidate.gdn_enabled and (candidate.gdn_fraction or 0.0) > 0.0)
+    else:
+        require_mlp = candidate.enabled
+        require_gdn = candidate.gdn_enabled
     observations = [
         _ane_execution_observed(
             trace,
@@ -2635,6 +2714,9 @@ async def run_tuning(run: ANETuningRun, engine_pool: Any) -> None:
     if run.request.backend == "mistral5":
         await _run_mistral5_tuning(run, engine_pool)
         return
+    if run.request.backend == "qwen4":
+        await _run_qwen4_tuning(run, engine_pool)
+        return
     # The serve path skips ANE gracefully when the private runtime is
     # missing, but the tuner used to find out only deep inside the
     # bank-split ladder — failing the run and leaving the model unloaded
@@ -3772,6 +3854,305 @@ async def _run_mistral5_tuning(run: ANETuningRun, engine_pool: Any) -> None:
         except Exception:
             logger.warning(
                 "Failed to unload model after Mistral5 ANE tuning", exc_info=True
+            )
+        finally:
+            run.status, run.phase, run.message = terminal
+
+
+_Q4_SINGLE_SLOT = 1
+_Q4_CAUSAL_SLOT = 2
+_Q4_CAUSAL_SHARED_SLOT = 3
+
+
+async def _run_qwen4_tuning(run: ANETuningRun, engine_pool: Any) -> None:
+    try:
+        from ..custom_kernels.nax import is_nax_available
+
+        nax = is_nax_available()
+    except Exception:
+        nax = False
+
+    if nax:
+        reason = "Qwen4 ANE prefill is disabled on NAX GPUs"
+        logger.info("ANE tuning for %s skipped: %s", run.request.model_id, reason)
+        for result in run.results:
+            result["state"] = "skipped"
+            result["error"] = reason
+        run.recommendation = {
+            "backend": "qwen4",
+            "enabled": False,
+            "dual_ane": False,
+            "causal_pipeline": False,
+            "mlp_fraction": 0.0,
+            "shared_fraction": 0.0,
+            "gdn_enabled": False,
+            "gdn_fraction": 0.0,
+            "processing_tps": None,
+            "speedup_percent": None,
+            "sequence_length": run.request.sequence_length,
+            "tail_padding_min_tokens": 0,
+        }
+        run.status = "completed"
+        run.phase = "completed"
+        run.current = run.total
+        run.message = f"{reason}; GPU-only recommended"
+        return
+
+    try:
+        from ..custom_kernels.quant_matmul import ane as fast
+
+        runtime_available = fast.ane_available()
+        bank_available = fast.ane_bank_compiler_available()
+        fw_events = fast.ane_fw_events_available()
+        has_dual_launch = fast.has_symbol("ane_dual_launch")
+        has_fused_shared = fast.has_symbol("AneFusedBankBuilder")
+    except Exception:
+        runtime_available = True
+        bank_available = True
+        fw_events = True
+        has_dual_launch = True
+        has_fused_shared = True
+
+    if not bank_available or not fw_events or not has_dual_launch:
+        if not runtime_available:
+            reason = "the private ANE runtime is unavailable on this machine"
+        elif not bank_available:
+            reason = "the private ANE procedure-bank compiler is missing from this build"
+        else:
+            reason = "ANE firmware shared events are unavailable on this machine"
+        logger.warning(
+            "Qwen4 ANE tuning for %s skipped: %s; recommending GPU-only",
+            run.request.model_id,
+            reason,
+        )
+        for result in run.results:
+            result["state"] = "skipped"
+            result["error"] = f"ANE unavailable: {reason}"
+        run.recommendation = {
+            "backend": "qwen4",
+            "enabled": False,
+            "dual_ane": False,
+            "causal_pipeline": False,
+            "mlp_fraction": 0.0,
+            "shared_fraction": 0.0,
+            "gdn_enabled": False,
+            "gdn_fraction": 0.0,
+            "processing_tps": None,
+            "speedup_percent": None,
+            "sequence_length": run.request.sequence_length,
+            "tail_padding_min_tokens": 0,
+        }
+        run.status = "completed"
+        run.phase = "completed"
+        run.current = run.total
+        run.message = (
+            f"ANE prefill is not usable here ({reason}); GPU-only recommended"
+        )
+        return
+
+    previous_speed_priority = _pin_speed_priority(engine_pool)
+    active_slot = _GPU_SLOT
+    try:
+        settings_manager = getattr(engine_pool, "_settings_manager", None)
+        if settings_manager is None:
+            raise RuntimeError("Model settings are unavailable")
+        base_settings = settings_manager.get_settings(run.request.model_id)
+        is_ultra = hardware.parse_chip_info(hardware.get_chip_name())[1] == "Ultra"
+        if not is_ultra:
+            base_settings = replace(base_settings, qwen35_ane_prefill_dual_ane=False)
+        effective_dual = bool(getattr(base_settings, "qwen35_ane_prefill_dual_ane", True))
+
+        run.phase = "unloading"
+        run.message = "Unloading models before tuning…"
+        for model_id in list(engine_pool.get_loaded_model_ids()):
+            await engine_pool._unload_engine(model_id)
+
+        baseline = _Candidate("GPU only", False, backend="qwen4")
+        await _measure_result_slot(
+            run, _GPU_SLOT, engine_pool, base_settings, baseline
+        )
+
+        candidates: list[tuple[int, _Candidate, str | None]] = [
+            (
+                _Q4_SINGLE_SLOT,
+                _Candidate(
+                    label="Single-chunk ANE",
+                    enabled=True,
+                    mlp_fraction=0.0,
+                    gdn_enabled=True,
+                    gdn_fraction=1.0,
+                    shared_fraction=0.0,
+                    causal_pipeline=False,
+                    backend="qwen4",
+                ),
+                None if run.request.allow_ane_gdn else "ANE attention offload disabled",
+            ),
+            (
+                _Q4_CAUSAL_SLOT,
+                _Candidate(
+                    label="Causal 2-chunk pipeline",
+                    enabled=True,
+                    mlp_fraction=0.0,
+                    gdn_enabled=True,
+                    gdn_fraction=1.0,
+                    shared_fraction=0.0,
+                    causal_pipeline=True,
+                    backend="qwen4",
+                ),
+                (
+                    None
+                    if run.request.allow_ane_gdn and run.request.allow_causal_pipeline
+                    else "Causal 2-chunk pipeline disabled"
+                ),
+            ),
+            (
+                _Q4_CAUSAL_SHARED_SLOT,
+                _Candidate(
+                    label="Causal 2-chunk + FP16 shared",
+                    enabled=True,
+                    mlp_fraction=0.0,
+                    gdn_enabled=True,
+                    gdn_fraction=1.0,
+                    shared_fraction=1.0,
+                    causal_pipeline=True,
+                    backend="qwen4",
+                ),
+                (
+                    None
+                    if (
+                        run.request.allow_ane_gdn
+                        and run.request.allow_causal_pipeline
+                        and has_fused_shared
+                    )
+                    else "Causal 2-chunk FP16 shared expert unavailable"
+                ),
+            ),
+        ]
+
+        for slot_idx, candidate, skip_reason in candidates:
+            active_slot = slot_idx
+            if skip_reason is not None:
+                run.results[slot_idx]["state"] = "skipped"
+                run.results[slot_idx]["detail"] = skip_reason
+                run.current += 1
+                continue
+            try:
+                await _measure_result_slot(
+                    run, slot_idx, engine_pool, base_settings, candidate
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Qwen4 ANE tuning skipped %s for %s",
+                    candidate.label,
+                    run.request.model_id,
+                    exc_info=True,
+                )
+                run.termination_reason = (
+                    f"Skipped {candidate.label} after it failed: "
+                    f"{_exception_reason(exc)}"
+                )
+                run.current += 1
+
+        baseline_result = run.results[_GPU_SLOT]
+        completed = [
+            run.results[idx]
+            for idx in (_Q4_SINGLE_SLOT, _Q4_CAUSAL_SLOT, _Q4_CAUSAL_SHARED_SLOT)
+            if run.results[idx]["processing_tps"] is not None
+        ]
+        best = (
+            max(completed, key=lambda r: r["processing_tps"])
+            if completed
+            else baseline_result
+        )
+        if (
+            best["processing_tps"] is None
+            or best["speedup_percent"] is None
+            or best["speedup_percent"] < 1.0
+        ):
+            best = baseline_result
+
+        best_enabled = bool(best["enabled"])
+        run.recommendation = {
+            "backend": "qwen4",
+            "enabled": best_enabled,
+            "dual_ane": effective_dual if best_enabled else False,
+            "causal_pipeline": bool(best.get("causal_pipeline", False)) if best_enabled else False,
+            "mlp_fraction": 0.0,
+            "shared_fraction": (best.get("shared_fraction") or 0.0) if best_enabled else 0.0,
+            "gdn_enabled": bool(best.get("gdn_enabled", False)) if best_enabled else False,
+            "gdn_fraction": (best.get("gdn_fraction") or 0.0) if best_enabled else 0.0,
+            "processing_tps": best["processing_tps"],
+            "speedup_percent": best["speedup_percent"],
+            "sequence_length": run.request.sequence_length,
+            "tail_padding_min_tokens": 0,
+        }
+        run.status = "completed"
+        run.phase = "completed"
+        run.current = run.total
+        run.message = "Tuning complete"
+    except (_CalibrationCancelled, asyncio.CancelledError):
+        run.status = "cancelled"
+        run.phase = "cancelled"
+        run.message = "Tuning cancelled"
+        interrupted = next(
+            (r for r in run.results if r["state"] == "running"),
+            run.results[active_slot],
+        )
+        if interrupted["state"] in ("pending", "running"):
+            interrupted["state"] = "cancelled"
+            interrupted["error"] = "Cancelled by user"
+        run.termination_reason = (
+            f"Cancelled by user after {run.current} of {run.total} tests completed."
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Qwen4 ANE tuning failed for %s", run.request.model_id)
+        run.status = "error"
+        run.phase = "error"
+        run.error_message = _exception_reason(exc)
+        interrupted = next(
+            (r for r in run.results if r["state"] == "running"),
+            run.results[active_slot],
+        )
+        if interrupted["state"] in ("pending", "running"):
+            interrupted["state"] = "failed"
+            interrupted["error"] = run.error_message
+        run.termination_reason = (
+            f"Stopped after {run.current} of {run.total} tests: {run.error_message}"
+        )
+        run.message = "Tuning stopped early"
+        baseline_result = run.results[_GPU_SLOT]
+        if (
+            run.recommendation is None
+            and baseline_result.get("processing_tps") is not None
+        ):
+            run.recommendation = {
+                "backend": "qwen4",
+                "enabled": False,
+                "dual_ane": False,
+                "causal_pipeline": False,
+                "mlp_fraction": 0.0,
+                "shared_fraction": 0.0,
+                "gdn_enabled": False,
+                "gdn_fraction": 0.0,
+                "processing_tps": baseline_result["processing_tps"],
+                "speedup_percent": baseline_result.get("speedup_percent"),
+                "sequence_length": run.request.sequence_length,
+                "tail_padding_min_tokens": 0,
+            }
+    finally:
+        _restore_speed_priority(engine_pool, previous_speed_priority)
+        terminal = run.status, run.phase, run.message
+        run.status = "running"
+        run.phase = "cleaning_up"
+        run.message = "Unloading the test model…"
+        try:
+            if run.request.model_id in engine_pool.get_loaded_model_ids():
+                await engine_pool._unload_engine(run.request.model_id)
+        except Exception:
+            logger.warning(
+                "Failed to unload model after Qwen4 ANE tuning", exc_info=True
             )
         finally:
             run.status, run.phase, run.message = terminal

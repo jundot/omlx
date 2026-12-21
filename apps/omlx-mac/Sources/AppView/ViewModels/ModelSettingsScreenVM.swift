@@ -782,7 +782,7 @@ final class ModelSettingsScreenVM {
                 self.turboquantKvBits = s?.turboquantKvBits.map { Self.formatBits($0) } ?? "4"
                 self.qwen35AnePrefillSharedFraction = s?.qwen35AnePrefillSharedFraction.map { String($0) }
                     ?? m.anePrefillDefaultSharedFraction.map { Self.formatPct($0) }
-                    ?? (m.anePrefillBackend == "mistral5" ? "0" : "1")
+                    ?? ((m.anePrefillBackend == "mistral5" || m.anePrefillBackend == "qwen4") ? "0" : "1")
                 self.a8PrefillEnabled = s?.a8PrefillEnabled ?? false
                 self.a8PrefillMinTokens = s?.a8PrefillMinTokens.map(String.init) ?? "128"
                 self.qwen35AnePrefillEnabled = s?.qwen35AnePrefillEnabled ?? false
@@ -1257,6 +1257,21 @@ final class ModelSettingsScreenVM {
             lastError = nil
             return
         }
+        if recommendation.backend == "qwen4" {
+            qwen35AnePrefillFraction = "0"
+            qwen35AnePrefillSharedFraction = Self.formatPct(recommendation.sharedFraction ?? 0)
+            qwen35AnePrefillGdn = recommendation.gdnEnabled
+            qwen35AnePrefillGdnFraction = Self.formatPct(recommendation.gdnFraction ?? 1)
+            qwen35AnePrefillCausalPipeline = recommendation.causalPipeline ?? false
+            if qwen35AnePrefillCausalPipeline {
+                qwen35AnePrefillGdn = true
+            }
+            qwen35AnePrefillCpuEnabled = false
+            qwen35AnePrefillFusedDown = false
+            refreshProfileDirty()
+            lastError = nil
+            return
+        }
         qwen35AnePrefillTailPaddingMinTokens = String(
             recommendation.tailPaddingMinTokens ?? 0
         )
@@ -1457,6 +1472,7 @@ final class ModelSettingsScreenVM {
 
     var isQwen35AnePrefillModel: Bool { model?.anePrefillBackend == "qwen" }
     var isMistral5AnePrefillModel: Bool { model?.anePrefillBackend == "mistral5" }
+    var isQwen4AnePrefillModel: Bool { model?.anePrefillBackend == "qwen4" }
 
     /// A8 here reaches only the layers on the Prefill Accelerator Mac.
     /// The INT8 kernels run only on GPUs with native INT8 tensor ops
@@ -1959,7 +1975,7 @@ final class ModelSettingsScreenVM {
                     putDouble(ProfileSettingsKey.qwen35AnePrefillSharedFraction, qwen35AnePrefillSharedFraction)
                 }
             }
-            if qwen35AnePrefillEnabled && isMistral5AnePrefillModel {
+            if qwen35AnePrefillEnabled && (isMistral5AnePrefillModel || isQwen4AnePrefillModel) {
                 putInt(ProfileSettingsKey.qwen35AnePrefillTailPaddingMinTokens, qwen35AnePrefillTailPaddingMinTokens)
                 putDouble(ProfileSettingsKey.qwen35AnePrefillSharedFraction, qwen35AnePrefillSharedFraction)
                 putBool(ProfileSettingsKey.qwen35AnePrefillDualAne, qwen35AnePrefillDualAne)
@@ -2453,6 +2469,28 @@ final class ModelSettingsScreenVM {
                     lastError = "Causal 2-chunk ANE pipeline requires ANE GDN/GDP offload."
                     return false
                 }
+            }
+            return true
+        }
+
+        if isQwen4AnePrefillModel {
+            switch QwenAneSettingsValidator.promptBlock(qwen35AnePrefillSequenceLength) {
+            case .success: break
+            case .failure(let error): lastError = error.message; return false
+            }
+            guard let shared = Double(qwen35AnePrefillSharedFraction), shared >= 0, shared <= 1 else {
+                lastError = "Shared MLP ANE fraction must be in [0, 1]."
+                return false
+            }
+            if qwen35AnePrefillGdn {
+                guard let gdn = Double(qwen35AnePrefillGdnFraction), gdn >= 0, gdn <= 1 else {
+                    lastError = "GDN/GDP ANE fraction must be in [0, 1]."
+                    return false
+                }
+            }
+            if qwen35AnePrefillCausalPipeline && !qwen35AnePrefillGdn {
+                lastError = "Causal 2-chunk ANE pipeline requires ANE attention offload."
+                return false
             }
             return true
         }

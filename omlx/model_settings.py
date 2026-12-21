@@ -146,7 +146,7 @@ def ane_prefill_backend(model_type: str | None) -> str | None:
     if model_type.startswith(("qwen3_5", "qwen3_6", "qwen3_8")):
         return "qwen"
     if is_qwen4_exp_model_type(model_type):
-        return "qwen"
+        return "qwen4"
     return None
 
 
@@ -159,6 +159,8 @@ def ane_prefill_fraction(value: float | None, model_type: str | None) -> float:
         return 1 / 3
     if backend == "mistral5":
         return 0.55
+    if backend == "qwen4":
+        return 0.0
     return 0.53
 
 
@@ -166,14 +168,14 @@ def ane_prefill_gdn_fraction(value: float | None, model_type: str | None) -> flo
     """Resolve an unset GDN/GDP ANE split for the model's backend."""
     if value is not None:
         return float(value)
-    return 1.0 if ane_prefill_backend(model_type) == "mistral5" else 0.50
+    return 1.0 if ane_prefill_backend(model_type) in ("mistral5", "qwen4") else 0.50
 
 
 def ane_prefill_shared_fraction(value: float | None, model_type: str | None) -> float:
     """Resolve an unset shared-expert ANE split for the model's backend."""
     if value is not None:
         return float(value)
-    return 0.0 if ane_prefill_backend(model_type) == "mistral5" else 1.0
+    return 0.0 if ane_prefill_backend(model_type) in ("mistral5", "qwen4") else 1.0
 
 
 def validate_ane_prefill(settings: dict, model_type: str | None) -> None:
@@ -195,7 +197,7 @@ def validate_ane_prefill(settings: dict, model_type: str | None) -> None:
     if backend == "k2":
         valid_fraction = 0 < fraction <= 1
         bounds = "in (0, 1]"
-    elif backend == "mistral5":
+    elif backend in ("mistral5", "qwen4"):
         valid_fraction = 0 <= fraction <= 1
         bounds = "in [0, 1]"
     else:
@@ -211,7 +213,7 @@ def validate_ane_prefill(settings: dict, model_type: str | None) -> None:
     )
     if not 0 <= shared <= 1:
         raise ValueError("ANE shared fraction must be in [0, 1].")
-    if backend == "mistral5":
+    if backend in ("mistral5", "qwen4"):
         gdn_frac = ane_prefill_gdn_fraction(
             settings.get("qwen35_ane_prefill_gdn_fraction"), model_type
         )

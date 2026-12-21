@@ -711,6 +711,77 @@ class BatchedEngine(BaseEngine):
                     ane_prefill_sequence_length = requested_ane_sequence_length
             except Exception:
                 logger.warning("Mistral5 ANE prefill not enabled", exc_info=True)
+        if ane_enabled and ane_backend == "qwen4":
+            try:
+                from ..patches.qwen4_ane_prefill import enable_qwen4_ane_prefill
+
+                requested_ane_sequence_length = int(
+                    getattr(
+                        self._model_settings,
+                        "qwen35_ane_prefill_sequence_length",
+                        4096,
+                    )
+                )
+
+                def _enable_qwen4_ane_prefill():
+                    return enable_qwen4_ane_prefill(
+                        self._model,
+                        sequence_length=requested_ane_sequence_length,
+                        shared_fraction=ane_prefill_shared_fraction(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_shared_fraction",
+                                None,
+                            ),
+                            self.model_type,
+                        ),
+                        max_layers=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_max_layers",
+                            64,
+                        ),
+                        gdn=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_gdn",
+                            True,
+                        ),
+                        gdn_fraction=ane_prefill_gdn_fraction(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_gdn_fraction",
+                                None,
+                            ),
+                            self.model_type,
+                        ),
+                        gdn_max_layers=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_gdn_max_layers",
+                            64,
+                        ),
+                        dual_ane=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_dual_ane",
+                            True,
+                        ),
+                        causal_pipeline=bool(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_causal_pipeline",
+                                False,
+                            )
+                        ),
+                    )
+
+                ane_count = await loop.run_in_executor(
+                    get_mlx_executor(),
+                    _enable_qwen4_ane_prefill,
+                )
+                if ane_count or getattr(
+                    self._model, "_omlx_ane_gdn_prefill_count", 0
+                ):
+                    ane_prefill_sequence_length = requested_ane_sequence_length
+            except Exception:
+                logger.warning("Qwen4 ANE prefill not enabled", exc_info=True)
         if ane_enabled and ane_backend == "qwen":
             try:
                 from ..patches.qwen35_ane_prefill import enable_qwen35_ane_prefill
@@ -922,13 +993,16 @@ class BatchedEngine(BaseEngine):
                 configure_qwen35_ane_prefill_scheduler,
             )
 
+            _ane_cfg = getattr(
+                self._model, "_omlx_ane_causal_pipeline_config", None
+            )
             configure_qwen35_ane_prefill_scheduler(
                 scheduler,
                 ane_prefill_sequence_length,
-                causal_pipeline=getattr(
-                    self._model, "_omlx_ane_causal_pipeline_config", None
-                )
-                is not None,
+                causal_pipeline=bool(
+                    _ane_cfg is not None
+                    and getattr(_ane_cfg, "causal_pipeline", True)
+                ),
             )
             monitor = getattr(scheduler, "memory_monitor", None)
             if monitor is not None and ane_backend == "mistral5":
@@ -938,6 +1012,14 @@ class BatchedEngine(BaseEngine):
 
                 monitor.set_ane_prefill_transient_bytes(
                     mistral5_ane_prefill_transient_bytes(self._model)
+                )
+            elif monitor is not None and ane_backend == "qwen4":
+                from ..patches.qwen4_ane_prefill import (
+                    qwen4_ane_prefill_transient_bytes,
+                )
+
+                monitor.set_ane_prefill_transient_bytes(
+                    qwen4_ane_prefill_transient_bytes(self._model)
                 )
         if self._model_settings is not None:
             tq_enabled = getattr(self._model_settings, "turboquant_kv_enabled", False)
