@@ -451,13 +451,12 @@ async def run_accuracy_benchmark(
                 "total": len(request.benchmarks),
             })
 
-            # A lease prevents unload, but a save can replace settings during startup.
-            manager = engine_pool._settings_manager
-            ms = manager.get_settings(request.model_id) if manager is not None else None
-
-            # Text-only accuracy benchmarks can get empty responses from VLMs.
+            # Force LM engine for accuracy benchmarks — text-only tasks
+            # don't need VLM and the VLM adapter can produce empty responses.
+            # The lease keeps settings saves and eviction from unloading the
+            # engine between eval batches.
             engine = await engine_pool.get_engine(
-                request.model_id, force_lm=True, _lease=True, runtime_settings=ms
+                request.model_id, force_lm=True, _lease=True
             )
             leased_model_id = request.model_id
 
@@ -468,7 +467,8 @@ async def run_accuracy_benchmark(
             # sampling. chat_template_kwargs is prompt construction, not
             # sampling, so it is forwarded in both profiles.
             sampling_kwargs = {}
-            if ms is not None:
+            if engine_pool._settings_manager is not None:
+                ms = engine_pool._settings_manager.get_settings(request.model_id)
                 if ms.chat_template_kwargs:
                     sampling_kwargs["chat_template_kwargs"] = ms.chat_template_kwargs
                 if request.sampling_profile == "model_settings":
@@ -489,7 +489,7 @@ async def run_accuracy_benchmark(
             # flags, submission group). A failure here only disables the
             # community upload, never the benchmark itself.
             try:
-                run.upload_ctx = build_upload_context(request, engine_pool, ms)
+                run.upload_ctx = build_upload_context(request, engine_pool)
             except Exception as e:
                 logger.warning(f"Accuracy upload context unavailable: {e}")
 

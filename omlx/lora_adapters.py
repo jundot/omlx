@@ -122,8 +122,6 @@ class InklingLoRASegment(nn.Module):
 
 
 class MultiInklingLoRASegment(nn.Module):
-    """N named deltas over one primary Inkling attention segment."""
-
     def __init__(self, adapters: dict[str, tuple[mx.array, mx.array] | None]):
         super().__init__()
         self.adapters = adapters
@@ -131,7 +129,7 @@ class MultiInklingLoRASegment(nn.Module):
         self.freeze()
 
     def __call__(self, x: mx.array, base: mx.array) -> mx.array:
-        pair = self.adapters.get(self.active) if self.active is not None else None
+        pair = self.adapters.get(self.active)
         if pair is None:
             return base
         out = mx.addmm(base, x @ pair[0].T, pair[1])
@@ -162,11 +160,10 @@ class LoRALinear(nn.Module):
 
 
 class MultiLoRALinear(nn.Module):
-    """base(x) + B(A(x)) for one of N adapters, selected by name.
+    """``LoRALinear`` for the adapter named by ``active`` out of several.
 
-    adapters maps name -> (lora_a [rank, in], lora_b [rank, out]) with the
-    LoRA scale folded into lora_b. The base weights are shared; active=None
-    runs the plain unadapted projection.
+    ``adapters`` maps each adapter path to its (lora_a, lora_b), or to None when
+    that adapter leaves this projection alone. ``active`` None runs the base.
     """
 
     def __init__(
@@ -182,7 +179,7 @@ class MultiLoRALinear(nn.Module):
         return self.add_delta(x, self.base(x))
 
     def add_delta(self, x: mx.array, y: mx.array) -> mx.array:
-        pair = self.adapters.get(self.active) if self.active is not None else None
+        pair = self.adapters.get(self.active)
         if pair is None:
             return y
         out = mx.addmm(y, x @ pair[0].T, pair[1])
@@ -193,12 +190,12 @@ _LINEAR_WRAPPERS = (LoRALinear, MultiLoRALinear)
 
 
 def lora_base(module: nn.Module) -> nn.Module:
-    """Return the underlying projection for static and named LoRA wrappers."""
+    """The projection a LoRA wrapper wraps, else ``module`` itself."""
     return module.base if isinstance(module, _LINEAR_WRAPPERS) else module
 
 
 def lora_add(module: nn.Module, x: mx.array, y: mx.array) -> mx.array:
-    """Add the active adapter's delta to a precomputed base projection."""
+    """``y = lora_base(module)(x)`` plus ``module``'s adapter term, if it has one."""
     return module.add_delta(x, y) if isinstance(module, _LINEAR_WRAPPERS) else y
 
 
@@ -312,13 +309,7 @@ def _pairs(spec: _Spec, shapes: dict[str, Any]) -> dict[str, dict[str, Any]]:
         if split is None or len(shape) != 2:
             foreign.append(key)
             continue
-        module_path, factor = split
-        pair = pairs.setdefault(module_path, {})
-        if factor in pair:
-            raise AdapterError(
-                f"{module_path} has duplicate LoRA {factor.upper()} tensors"
-            )
-        pair[factor] = (key, shape)
+        pairs.setdefault(split[0], {})[split[1]] = (key, shape)
     if foreign:
         raise AdapterError(
             "the adapter holds tensors oMLX does not apply: " + ", ".join(foreign[:3])
@@ -326,19 +317,13 @@ def _pairs(spec: _Spec, shapes: dict[str, Any]) -> dict[str, dict[str, Any]]:
     if not pairs:
         raise AdapterError("the adapter holds no LoRA tensors")
     outside = []
-    locations = set()
     for module_path, pair in pairs.items():
         if set(pair) != {"a", "b"}:
             raise AdapterError(f"{module_path} is missing its LoRA A or B tensor")
         if _a_in_rank(spec, pair["a"][1])[1] != _b_out_rank(spec, pair["b"][1])[1]:
             raise AdapterError(f"{module_path} has LoRA A and B of different ranks")
-        location = _location(module_path)
-        if location is None:
+        if _location(module_path) is None:
             outside.append(module_path)
-        elif location in locations:
-            raise AdapterError(f"duplicate adapter target {module_path}")
-        else:
-            locations.add(location)
     if outside:
         raise AdapterError(
             "only the LM head and projections inside the decoder layers can be "
@@ -397,15 +382,12 @@ def _cached_info(path: str, stamps: tuple) -> AdapterInfo | None:
 
 def adapter_info(path: str | Path) -> AdapterInfo | None:
     """read_adapter_info, cached until the adapter config or weights change."""
-    try:
-        path = Path(path).expanduser()
-    except RuntimeError:
-        return None
+    path = Path(path).expanduser()
     stamps = []
     for name in (CONFIG_FILE, PEFT_WEIGHTS, MLX_WEIGHTS):
         try:
             stat = (path / name).stat()
-        except (OSError, ValueError):
+        except OSError:
             if name == CONFIG_FILE:
                 return None
             continue
@@ -416,17 +398,6 @@ def adapter_info(path: str | Path) -> AdapterInfo | None:
 def _text_config(config: dict) -> dict:
     text = config.get("text_config")
     return text if isinstance(text, dict) else config
-
-
-def adapter_engine_problem(
-    engine_type: str, *, named: bool, distributed: bool, model_format: str | None
-) -> str | None:
-    """Return why this engine cannot apply the selected adapters."""
-    if distributed or model_format == "gguf" or engine_type not in ("batched", "vlm"):
-        return "LoRA adapters require a local MLX language or vision-language model."
-    if named and engine_type != "batched":
-        return "Named LoRA adapters require a local MLX text engine."
-    return None
 
 
 def compatibility_problem(info: AdapterInfo, model_config: dict) -> str | None:
@@ -517,7 +488,7 @@ def _target(layer: nn.Module, name: str) -> nn.Module:
     module = dict(layer.named_modules()).get(name)
     if module is None:
         raise AdapterError(f"the model has no projection {name}")
-    if isinstance(module, _LINEAR_WRAPPERS):
+    if isinstance(module, LoRALinear):
         raise AdapterError(f"{name} already has an adapter")
     if "Switch" in type(module).__name__ or name.rsplit(".", 1)[-1] in _MOE_PROJECTIONS:
         raise AdapterError(f"{name} is a MoE router or expert, which is not supported")
@@ -527,11 +498,17 @@ def _target(layer: nn.Module, name: str) -> nn.Module:
 
 
 def fingerprint(path: str | Path) -> str:
-    """Identify the adapter config and weights independently of file timestamps."""
+    """Hash of the adapter config, the weights header, size and modification time.
+
+    It keys the SSD cache, so a replaced weights file gets a new one without
+    reading every tensor a second time.
+    """
     spec = _read_spec(Path(path).expanduser())
-    with spec.weights.open("rb") as weights:
-        digest = hashlib.file_digest(weights, "sha256")
+    stat = spec.weights.stat()
+    digest = hashlib.blake2b(digest_size=8)
     digest.update(json.dumps(spec.config, sort_keys=True).encode())
+    digest.update(_header(spec.weights))
+    digest.update(f"{stat.st_size}:{stat.st_mtime_ns}".encode())
     return digest.hexdigest()
 
 
@@ -539,10 +516,14 @@ def _plan_adapter(model: nn.Module, path: Path) -> tuple[list, list]:
     if not path.is_dir():
         raise AdapterError(f"LoRA adapter folder not found: {path}")
     spec = _read_spec(path)
-    weights = mx.load(str(spec.weights))
+    # mlx: load raises RuntimeError for a truncated or corrupt safetensors file.
+    try:
+        weights = mx.load(str(spec.weights))
+    except RuntimeError as e:
+        raise AdapterError(f"Cannot read {spec.weights.name}: {e}") from e
     pairs = _pairs(spec, {key: list(value.shape) for key, value in weights.items()})
-
     layers = _decoder_layers(model)
+
     plan = []
     sidecars = []
     for module_path, pair in pairs.items():
@@ -603,10 +584,7 @@ def _plan_adapter(model: nn.Module, path: Path) -> tuple[list, list]:
             sidecars.append((parent, inkling, segment, a, b))
         else:
             plan.append((parent, target, base, a, b))
-    return plan, sidecars
 
-
-def _check_in_proj_conflicts(plan: list, sidecars: list) -> None:
     for layer, attn, *_ in sidecars:
         if attn.sliding and (
             type(attn.in_proj) not in (nn.Linear, nn.QuantizedLinear)
@@ -618,6 +596,7 @@ def _check_in_proj_conflicts(plan: list, sidecars: list) -> None:
             raise AdapterError(
                 "cannot combine an Inkling attention sidecar with a wrapped in_proj"
             )
+    return plan, sidecars
 
 
 def apply_adapter(model: nn.Module, path: str | Path) -> int:
@@ -628,15 +607,13 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
     """
     path = Path(path).expanduser()
     plan, sidecars = _plan_adapter(model, path)
-    _check_in_proj_conflicts(plan, sidecars)
-
     signature = fingerprint(path)
     for _, attn, segment, a, b in sidecars:
         setattr(attn, "lora_" + segment, InklingLoRASegment(a, b))
         object.__setattr__(attn, "_omlx_lora_signature", signature)
     for layer, name, base, a, b in plan:
         wrapped = LoRALinear(base, a, b)
-        # The output head affects logits but leaves cached decoder states intact.
+        # Plain attribute: read by the SSD cache numerics revision.
         if name != "lm_head":
             object.__setattr__(wrapped, "_omlx_lora_signature", signature)
         layer.update_modules(tree_unflatten([(name, wrapped)]))
@@ -646,78 +623,55 @@ def apply_adapter(model: nn.Module, path: str | Path) -> int:
     return len(plan) + len(sidecars)
 
 
-def apply_adapter_set(model: nn.Module, adapters: dict[str, str | Path]) -> int:
-    """Wrap each projection once, holding every adapter that targets it.
+def apply_adapter_set(
+    model: nn.Module, paths: list[str | None]
+) -> tuple[list[nn.Module], dict[str, str]]:
+    """Wrap each targeted projection once for every adapter in ``paths``.
 
-    Validate the full set before replacing any modules. Only a sole default
-    can stay permanently active. Even one non-default adapter must let bare
-    requests use the unmodified base.
+    None in ``paths`` is the base model alone. An adapter that cannot be applied
+    is left out. Returns the switchable wrappers and, by path, why each
+    left-out adapter was refused.
     """
-    if adapters.keys() == {"default"}:
-        return apply_adapter(model, adapters["default"])
-
-    name_fingerprints = {}
-    targets: dict[tuple[int, str], dict] = {}
-    segments: dict[tuple[int, str], dict] = {}
-    for name, path in adapters.items():
-        plan, sidecars = _plan_adapter(model, Path(path).expanduser())
-        _check_in_proj_conflicts(plan, sidecars)
-        name_fingerprints[name] = fingerprint(path)
-
-        for layer, target, base, a, b in plan:
-            entry = targets.setdefault(
-                (id(layer), target),
-                {"layer": layer, "target": target, "base": base, "pairs": {}},
-            )
-            entry["pairs"][name] = (a, b)
-
+    errors: dict[str, str] = {}
+    signatures: list[tuple[str, str]] = []
+    linears: dict[tuple[int, str], tuple[nn.Module, str, nn.Module, dict]] = {}
+    segments: dict[tuple[int, str], tuple[nn.Module, str, dict]] = {}
+    for path in filter(None, paths):
+        try:
+            plan, sidecars = _plan_adapter(model, Path(path).expanduser())
+            signatures.append((path, fingerprint(path)))
+        except AdapterError as e:
+            errors[path] = str(e)
+            continue
+        for layer, name, base, a, b in plan:
+            entry = linears.setdefault((id(layer), name), (layer, name, base, {}))
+            entry[3][path] = (a, b)
         for _, attn, segment, a, b in sidecars:
-            entry = segments.setdefault(
-                (id(attn), segment), {"attn": attn, "pairs": {}}
-            )
-            entry["pairs"][name] = (a, b)
+            entry = segments.setdefault((id(attn), segment), (attn, segment, {}))
+            entry[2][path] = (a, b)
 
-    wrapped = 0
-    for entry in targets.values():
-        # A missing pair leaves this projection unchanged for that adapter.
-        module = MultiLoRALinear(
-            entry["base"], {name: entry["pairs"].get(name) for name in adapters}
-        )
-        if entry["target"] != "lm_head":
-            object.__setattr__(module, "_omlx_lora_adapters", name_fingerprints)
-        entry["layer"].update_modules(tree_unflatten([(entry["target"], module)]))
-        wrapped += 1
-
-    for (_, segment), entry in segments.items():
-        segment_module = MultiInklingLoRASegment(
-            {name: entry["pairs"].get(name) for name in adapters}
-        )
-        object.__setattr__(segment_module, "_omlx_lora_adapters", name_fingerprints)
-        setattr(entry["attn"], "lora_" + segment, segment_module)
-        wrapped += 1
-
+    loaded = [path for path, _ in signatures]
+    signature = hashlib.blake2b(json.dumps(signatures).encode(), digest_size=8)
+    wrappers: list[nn.Module] = []
+    for layer, name, base, pairs in linears.values():
+        wrapper = MultiLoRALinear(base, {path: pairs.get(path) for path in loaded})
+        if name != "lm_head":
+            object.__setattr__(wrapper, "_omlx_lora_signature", signature.hexdigest())
+        layer.update_modules(tree_unflatten([(name, wrapper)]))
+        wrappers.append(wrapper)
+    for attn, segment, pairs in segments.values():
+        wrapper = MultiInklingLoRASegment({path: pairs.get(path) for path in loaded})
+        object.__setattr__(wrapper, "_omlx_lora_signature", signature.hexdigest())
+        setattr(attn, "lora_" + segment, wrapper)
+        wrappers.append(wrapper)
     oqh_runtime.release_wrapped(model)
-    mx.eval([p for entry in targets.values() for p in entry["pairs"].values()])
-    mx.eval([p for entry in segments.values() for p in entry["pairs"].values()])
-    return wrapped
+    mx.eval([p for w in wrappers for p in w.adapters.values() if p is not None])
+    return wrappers, errors
 
 
-def set_adapter(model: nn.Module, name: str | None) -> int:
-    """Point every multi-adapter wrapper in the model at one adapter name.
-
-    Return the number switched. A static default is already active.
-    A switchable set uses ``None`` for the unadapted base.
-    """
-    switched = 0
-    for _, module in model.named_modules():
-        if isinstance(module, (MultiLoRALinear, MultiInklingLoRASegment)):
-            if name is not None and name not in module.adapters:
-                raise AdapterError(f"no adapter named {name!r} in this model")
-            module.active = name
-            switched += 1
-        elif name == "default" and isinstance(module, (LoRALinear, InklingLoRASegment)):
-            return 0
-
-    if name is not None and not switched:
-        raise AdapterError(f"no adapter named {name!r} in this model")
-    return switched
+def set_adapter(wrappers: list[nn.Module], adapter: str | None) -> None:
+    """Point the wrappers from ``apply_adapter_set`` at ``adapter``; None: no adapter."""
+    if adapter is not None and (not wrappers or adapter not in wrappers[0].adapters):
+        raise AdapterError(f"LoRA adapter {adapter} is not loaded in this model")
+    for wrapper in wrappers:
+        wrapper.active = adapter

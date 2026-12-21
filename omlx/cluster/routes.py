@@ -22,7 +22,6 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..exceptions import ModelBusyError, ModelNotFoundError
-from ..model_settings import configured_lora_adapters
 from .autoconfigure import (
     STRATEGIES,
     THUNDERBOLT_BRIDGE_FIX,
@@ -162,19 +161,6 @@ def _saved_model_settings(model_path: str) -> Any:
             return None
         return manager.get_settings(item["id"])
     return None
-
-
-def _check_cluster_adapters(model_id: str) -> None:
-    manager = _get_settings_manager() if _get_settings_manager else None
-    if manager is None:
-        return
-    if error := manager.lora_settings_error(model_id):
-        raise HTTPException(status_code=409, detail=error)
-    if configured_lora_adapters(manager.get_settings(model_id)):
-        raise HTTPException(
-            status_code=409,
-            detail="Remove this model's LoRA adapters before starting a cluster.",
-        )
 
 
 def _saved_lightning_mtp(model_path: str) -> bool | None:
@@ -2443,30 +2429,6 @@ async def cluster_deployments():
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-def _resolve_deployment_model(
-    pool: Any, deployment: ClusterDeployment, weight_bytes: int = 0
-) -> str:
-    created = False
-    try:
-        model_id = pool.resolve_cluster_model_id(deployment.model)
-    except ModelNotFoundError:
-        register = getattr(pool, "register_cluster_model", None)
-        if not callable(register):
-            raise
-        estimated_size = weight_bytes or sum(
-            assignment.planned_weight_bytes for assignment in deployment.assignments
-        )
-        model_id, created = register(deployment.model, estimated_size=estimated_size)
-
-    try:
-        _check_cluster_adapters(model_id)
-    except HTTPException:
-        if created:
-            pool.unregister_cluster_model(model_id)
-        raise
-    return model_id
-
-
 async def _activate_and_report(
     request: ClusterDeploymentRequest,
 ) -> dict[str, Any]:
@@ -2596,13 +2558,27 @@ async def _activate_and_report(
                         "reason": str(exc)[:1000],
                     }
         pool = _engine_pool()
+        try:
+            model_id = pool.resolve_cluster_model_id(deployment.model)
+        except ModelNotFoundError:
+            register = getattr(pool, "register_cluster_model", None)
+            if not callable(register):
+                raise
+            estimated_size = int(
+                plan.get("model", {}).get("total_weight_bytes")
+                or sum(
+                    assignment.planned_weight_bytes
+                    for assignment in deployment.assignments
+                )
+            )
+            model_id, _ = register(
+                deployment.model,
+                estimated_size=estimated_size,
+            )
         registry = get_cluster_registry()
         previous = await asyncio.to_thread(
             registry.get_for_model,
             deployment.model,
-        )
-        model_id = _resolve_deployment_model(
-            pool, deployment, int(plan.get("model", {}).get("total_weight_bytes") or 0)
         )
         entry = pool.get_entry(model_id)
         loaded_deployment = getattr(
@@ -3105,7 +3081,20 @@ async def load_cluster_deployment(deployment_id: str):
         raise HTTPException(status_code=404, detail="cluster deployment not found")
     try:
         pool = _engine_pool()
-        model_id = _resolve_deployment_model(pool, deployment)
+        try:
+            model_id = pool.resolve_cluster_model_id(deployment.model)
+        except ModelNotFoundError:
+            register = getattr(pool, "register_cluster_model", None)
+            if not callable(register):
+                raise
+            estimated_size = sum(
+                assignment.planned_weight_bytes
+                for assignment in deployment.assignments
+            )
+            model_id, _ = register(
+                deployment.model,
+                estimated_size=estimated_size,
+            )
         entry = pool.get_entry(model_id)
         resident = getattr(entry, "engine", None) if entry is not None else None
         if resident is not None and (

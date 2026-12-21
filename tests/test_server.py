@@ -24,14 +24,14 @@ from omlx.engine.base import GenerationOutput
 from omlx.engine.batched import BatchedEngine
 from omlx.engine.decision import DecisionEngine
 from omlx.engine.vlm import VLMBatchedEngine, _VLMMediaPrompt
-from omlx.engine_pool import EngineEntry, EnginePool
+from omlx.engine_pool import EngineEntry
 from omlx.exceptions import (
     InvalidRequestError,
     ModelNotFoundError,
     ModelUnavailableError,
 )
 from omlx.model_settings import ModelSettings, ModelSettingsManager
-from omlx.request import RequestOutput, TokenLogprob
+from omlx.request import TokenLogprob
 from omlx.server import (
     EngineType,
     SamplingDefaults,
@@ -746,6 +746,21 @@ class TestGetSamplingParams:
             )
             assert max_tokens == 8192  # model setting, not global 4096
 
+    @pytest.mark.parametrize("adapters", [None, [None, "y"]])
+    def test_profile_requests_name_their_adapter_on_a_switching_engine(
+        self, tmp_path, adapters
+    ):
+        manager = ModelSettingsManager(tmp_path)
+        manager.save_profile(
+            "model-a", "p", "p", None, {"lora_adapter": "y"}, expose_as_model=True
+        )
+        self._state.settings_manager = manager
+        engine = SimpleNamespace(lora_adapters=adapters, specprefill_draft_path=None)
+
+        profile = srv._profile_kwargs(engine, "model-a:p", "model-a")
+        assert profile == ({"adapter": "y"} if adapters else {})
+        assert srv._profile_kwargs(engine, "model-a", "model-a") == {}
+
 
 class TestExceptionHandlers:
     """Tests for global exception handlers that log API errors."""
@@ -948,7 +963,7 @@ class TestModelFallback:
         pool.resolve_model_id.side_effect = lambda mid, _sm: mid
 
         if found_model:
-            mock_engine = MagicMock(spec=srv.BaseEngine)
+            mock_engine = MagicMock()
 
             async def mock_get_engine(model_id):
                 if model_id == found_model:
@@ -984,24 +999,6 @@ class TestModelFallback:
 
         engine = await get_engine("unknown-model", EngineType.LLM)
         assert engine is not None
-
-    @pytest.mark.asyncio
-    async def test_invalid_fallback_engine_releases_its_lease(self):
-        self._state.global_settings = GlobalSettings()
-        self._state.global_settings.model.model_fallback = True
-        self._state.default_model = "embed"
-        pool = self._setup_pool()
-        pool.get_engine.side_effect = [
-            ModelNotFoundError("missing", ["embed"]),
-            MagicMock(spec=srv.EmbeddingEngine),
-        ]
-        pool.release_engine = AsyncMock()
-        lease = srv._LLMEngineLease()
-        with pytest.raises(HTTPException) as exc:
-            await srv.get_engine_for_model("missing", lease=lease)
-        assert exc.value.status_code == 400
-        await lease.release()
-        pool.release_engine.assert_awaited_once_with("embed")
 
     @pytest.mark.asyncio
     async def test_fallback_enabled_no_default_returns_404(self):
@@ -1263,11 +1260,6 @@ class TestExposedProfileModels:
                     return source
             return model_id
 
-        def resolve_adapter_variant(
-            self, model_id, settings_manager, tier_aliases=None
-        ):
-            return self.resolve_model_id(model_id, settings_manager), None
-
         def get_entry(self, model_id):
             return None
 
@@ -1400,6 +1392,7 @@ class TestExposedProfileModels:
     def test_sampling_params_use_exposed_profile_settings(self, manager):
         """Runtime settings come from the requested profile model, not its source."""
         import omlx.server as server_module
+        from omlx.engine_pool import EnginePool
 
         pool = EnginePool()
         pool._entries["qwen-base"] = object()
@@ -1410,34 +1403,6 @@ class TestExposedProfileModels:
         temperature, *_ = get_sampling_params(None, None, "qwen-base:thinking")
 
         assert temperature == 0.9
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("invalid_path", [42, False])
-    async def test_invalid_saved_profile_adapter_does_not_affect_base(
-        self, manager, invalid_path
-    ):
-        routes = {"tone": "/tone", "default": "/default"}
-        manager.set_settings("qwen-base", ModelSettings(lora_adapters=routes))
-        self._save_exposed_profile(manager, {"lora_adapter": "/profile"})
-        saved = json.loads(manager.profiles_file.read_text())
-        profile = saved["profiles"]["qwen-base"]["thinking"]
-        profile["settings"]["lora_adapter"] = invalid_path
-        manager.profiles_file.write_text(json.dumps(saved))
-        manager = ModelSettingsManager(manager.base_path)
-        srv._server_state.settings_manager = manager
-        pool = self._FakePool()
-        engine = MagicMock(spec=BatchedEngine)
-        pool.get_engine = AsyncMock(return_value=engine)
-        srv._server_state.engine_pool = pool
-
-        with pytest.raises(HTTPException, match="LoRA") as exc:
-            await get_engine("qwen-base:thinking")
-        assert exc.value.status_code == 409
-        with pytest.raises(ValueError, match="LoRA"):
-            manager.apply_profile("qwen-base", "thinking")
-        assert manager.get_settings("qwen-base").lora_adapters == routes
-        assert await get_engine("qwen-base") is engine
-        pool.get_engine.assert_awaited_once_with("qwen-base")
 
     @pytest.mark.asyncio
     async def test_get_engine_passes_exposed_profile_runtime_settings(self, manager):
@@ -1473,6 +1438,7 @@ class TestExposedProfileModels:
 
     def test_thinking_budget_uses_exposed_profile_settings(self, manager):
         import omlx.server as server_module
+        from omlx.engine_pool import EnginePool
 
         pool = EnginePool()
         pool._entries["qwen-base"] = object()
@@ -1524,6 +1490,7 @@ class TestExposedProfileModels:
 
     def test_max_context_window_uses_exposed_profile_settings(self, manager):
         import omlx.server as server_module
+        from omlx.engine_pool import EnginePool
 
         pool = EnginePool()
         pool._entries["qwen-base"] = object()
@@ -1582,29 +1549,6 @@ class TestClaudeDesktopTierAliases:
     async def _listed():
         response = await srv.list_models(True)
         return {m["id"]: m for m in json.loads(bytes(response.body))["data"]}
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("target", ["opus-phys:tone", "opus-phys:absent", "gone"])
-    async def test_invalid_tier_cannot_fall_back_to_base(
-        self, state, target, monkeypatch
-    ):
-        state.global_settings.claude_code.desktop_enabled = True
-        state.global_settings.claude_code.haiku_model = target
-        state.global_settings.model.model_fallback = True
-        monkeypatch.setattr(state, "default_model", "opus-phys")
-        state.settings_manager.set_settings(
-            "opus-phys", ModelSettings(lora_adapters={"tone": "/tone"})
-        )
-        pool = EnginePool()
-        pool._entries["opus-phys"] = object()
-        pool.get_engine = AsyncMock(return_value=MagicMock(spec=BatchedEngine))
-        state.engine_pool = pool
-
-        for name in ("claude-haiku", "omlx/claude-haiku"):
-            with pytest.raises(HTTPException) as exc:
-                await get_engine(name, EngineType.LLM)
-            assert exc.value.status_code == 404
-        pool.get_engine.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_slots_follow_desktop_toggle(self, state):
@@ -1884,82 +1828,6 @@ def prepared_chat_engine():
     engine.start = AsyncMock()
     engine.supports_request_scoped_abort = False
     return engine
-
-
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize(
-    "path,body",
-    [
-        ("completions", {"prompt": "Hi"}),
-        ("chat/completions", {"messages": [{"role": "user", "content": "Hi"}]}),
-        (
-            "messages",
-            {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 8},
-        ),
-        ("responses", {"input": "Hi", "store": False}),
-    ],
-)
-@pytest.mark.parametrize("bypass", [False, True])
-def test_named_adapter_reaches_generation(
-    monkeypatch, tmp_path, prepared_chat_engine, path, body, stream, bypass
-):
-    engine = prepared_chat_engine
-    output = RequestOutput(
-        request_id="sample",
-        output_text="Hi",
-        new_text="Hi",
-        finished=True,
-        finish_reason="stop",
-    )
-
-    async def outputs(request_id):
-        yield output
-
-    engine._engine = SimpleNamespace(
-        generate=AsyncMock(return_value=output),
-        add_request=AsyncMock(return_value=output.request_id),
-        stream_outputs=outputs,
-    )
-    manager = ModelSettingsManager(tmp_path)
-    manager.set_settings(
-        "test-model",
-        ModelSettings(lora_adapters={"tone": "adapter"}, top_k=17),
-    )
-
-    async def remove_adapter(*args, **kwargs):
-        # The request can outlive the registration used to acquire its engine.
-        manager.set_settings("test-model", ModelSettings(top_k=17))
-
-    engine.preflight_chat = engine.preflight_completion = remove_adapter
-    pool = EnginePool()
-    pool._settings_manager = manager
-    pool._entries["test-model"] = EngineEntry(
-        model_id="test-model",
-        model_path=str(tmp_path / "test-model"),
-        model_type="llm",
-        engine_type="batched",
-        estimated_size=1024,
-        engine=engine,
-    )
-    state = ServerState(engine_pool=pool, settings_manager=manager)
-    monkeypatch.setattr(srv, "_server_state", state)
-    monkeypatch.setitem(
-        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
-    )
-    client = TestClient(srv.app)
-    response = client.post(
-        f"/v1/{path}",
-        json={"model": "test-model:tone", "stream": stream, **body},
-        headers={"X-oMLX-Cache": "off"} if bypass else {},
-    )
-    assert response.status_code == 200, response.text
-    generation = engine._engine.add_request if stream else engine._engine.generate
-    kwargs = generation.call_args.kwargs
-    assert kwargs["adapter"] == "tone"
-    assert kwargs["bypass_prefix_cache"] is bypass
-    assert kwargs["sampling_params"].top_k == 17
-    assert pool.get_entry("test-model").in_use == 0
-    assert '"test-model:tone"' in response.text
 
 
 @pytest.mark.parametrize("stream", [False, True])

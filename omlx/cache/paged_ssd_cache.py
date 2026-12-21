@@ -406,10 +406,8 @@ def _yarn_revision(modules: list[Any]) -> str | None:
     return None
 
 
-def numerics_revision_for_model(
-    model: Any, *, include_active_adapter: bool = True
-) -> str | None:
-    """Return the loaded model revision, optionally including the current selection."""
+def numerics_revision_for_model(model: Any) -> str | None:
+    """Return the numerics revision of a loaded model, or None."""
     modules = getattr(model, "modules", None)
     if not callable(modules):
         return None
@@ -430,15 +428,6 @@ def numerics_revision_for_model(
         for module in modules
         if (signature := getattr(module, "_omlx_lora_signature", None))
     )
-    # All switchable projections share the same map, including disjoint targets.
-    for module in modules:
-        fingerprints = getattr(module, "_omlx_lora_adapters", None)
-        if fingerprints:
-            encoded = json.dumps(fingerprints, sort_keys=True).encode()
-            revisions.add("lora-set-" + hashlib.sha256(encoded).hexdigest())
-            if include_active_adapter and module.active is not None:
-                revisions.add("lora-active-" + fingerprints[module.active])
-            break
     if any(
         type(module).__module__ == _DEEPSEEK_V41_LANGUAGE_MODULE
         and getattr(getattr(module, "_config", None), "ced_prefill", False)
@@ -4994,16 +4983,6 @@ class PagedSSDCacheManager(CacheManager):
         )
         return True
 
-    def set_expected_numerics(self, numerics: str | None) -> bool:
-        """Register the model revision even if the layer layout is unknown."""
-        with self._lock:
-            if self._expected_numerics_known and self._expected_numerics == numerics:
-                return False
-            self._expected_numerics = numerics
-            self._expected_numerics_known = True
-            self._signature_sweep_completed = False
-            return True
-
     def set_expected_layer_signature(
         self,
         layer_cache_types: list[str] | None,
@@ -5045,7 +5024,10 @@ class PagedSSDCacheManager(CacheManager):
             subtypes_changed = (
                 cachelist_subtypes != self._expected_cachelist_subtypes
             )
-            numerics_changed = self.set_expected_numerics(numerics)
+            numerics_changed = (
+                not self._expected_numerics_known
+                or numerics != self._expected_numerics
+            )
             if (
                 old_canonical == new_canonical
                 and not bits_changed
@@ -5059,6 +5041,8 @@ class PagedSSDCacheManager(CacheManager):
             self._expected_layer_cache_types = new_signature
             self._expected_turboquant_kv_bits = new_bits
             self._expected_cachelist_subtypes = cachelist_subtypes
+            self._expected_numerics = numerics
+            self._expected_numerics_known = True
             self._signature_sweep_completed = False
 
         logger.info(
@@ -5074,9 +5058,9 @@ class PagedSSDCacheManager(CacheManager):
         return True
 
     def invalidate_stale_layer_signature(self) -> int:
-        """Drop index entries that disagree with the model revision or layout.
-
-        The revision is checked even when the live layer layout is unavailable.
+        """Drop in-memory index entries whose layer_cache_types — or, when a
+        TurboQuant depth is expected, whose recorded bit depth — disagree
+        with the current expected signature.
 
         Scoped to the current ``_expected_model_name``: blocks belonging to
         other models share the SSD directory and remain valid for them, so
@@ -5089,10 +5073,7 @@ class PagedSSDCacheManager(CacheManager):
 
         Idempotent: a second call after a clean sweep returns 0.
         """
-        if (
-            self._expected_layer_cache_types is None
-            and not self._expected_numerics_known
-        ):
+        if self._expected_layer_cache_types is None:
             return 0
         if not self._expected_model_name:
             # Without an owning model_name we cannot scope safely; refuse
@@ -5108,11 +5089,6 @@ class PagedSSDCacheManager(CacheManager):
             stale: list[bytes] = []
             for h, meta in self._index._index.items():
                 if not meta.model_name or meta.model_name != self._expected_model_name:
-                    continue
-                if not self._signature_numerics_match(meta.cache_signature):
-                    stale.append(h)
-                    continue
-                if expected is None:
                     continue
                 got = _canonicalize_layer_cache_types(meta.layer_cache_types)
                 if got is None:
@@ -5139,6 +5115,9 @@ class PagedSSDCacheManager(CacheManager):
                     stale.append(h)
                     continue
                 if not self._signature_bits_match(meta.cache_signature):
+                    stale.append(h)
+                    continue
+                if not self._signature_numerics_match(meta.cache_signature):
                     stale.append(h)
                     continue
                 if self._expected_cachelist_subtypes is not None and (

@@ -82,10 +82,8 @@ class _TieredExactPrefixCache:
         self.restore_promotions.append(promote_to_hot_cache)
         if self.trace is not None:
             self.restore_in_stream.append(self.trace["stream_depth"] > 0)
-        if (
-            extra_keys != self.extra_keys
-            or tokens != self.tokens
-            or self.layer_states is None
+        if (tokens, extra_keys) != (self.tokens, self.extra_keys) or (
+            self.layer_states is None
         ):
             return None
         restored_layers = [_CacheLayer() for _ in self.layer_states]
@@ -101,7 +99,6 @@ class _TieredExactPrefixCache:
         tokens: list[int],
         cache_data: list[dict[str, Any]],
         model_cache_config: Any = None,
-        *,
         extra_keys: tuple[str, ...] | None = None,
     ) -> object:
         del request_id, model_cache_config

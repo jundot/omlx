@@ -193,8 +193,6 @@ class Request:
     sampling_params: SamplingParams
     arrival_time: float = field(default_factory=time.monotonic)
     priority: int = 0  # Lower is higher priority
-    # Named LoRA adapter from a lora_adapters set; requests with different
-    # adapters never share a batch, and the engine activates this one first.
     adapter: str | None = None
 
     # Set after tokenization
@@ -275,40 +273,34 @@ class Request:
     rope_deltas: float = 0.0  # Per-request mRoPE position delta (set after VLM prefill)
 
     @property
-    def adapter_cache_keys(self) -> tuple[str, ...] | None:
-        """Identify the selected adapter within the loaded set."""
-        if self.adapter is None:
-            return None
-        return ("lora", self.adapter)
+    def lora_cache_keys(self) -> Optional[Tuple[str, str]]:
+        """The LoRA adapter this request runs with, as prefix cache extra_keys."""
+        return None if self.adapter is None else ("lora", self.adapter)
 
     @property
-    def cache_extra_keys(self) -> tuple[str, ...] | None:
-        """Return the whole-request key for prefix matching."""
-        keys = self.adapter_cache_keys
+    def vlm_extra_keys_for_cache(self) -> Optional[Tuple[str, ...]]:
+        """Whole-request image hash or LoRA adapter wrapped as extra_keys tuple."""
         if self.vlm_image_hash:
-            return (keys or ()) + (self.vlm_image_hash,)
-        return keys
+            return (self.vlm_image_hash,)
+        return self.lora_cache_keys
 
     @property
-    def cache_extra_key_token_start(self) -> int | None:
-        """Delay image-only keys until the first image."""
-        if self.vlm_image_hash and self.adapter is None:
+    def vlm_extra_key_token_start_for_cache(self) -> Optional[int]:
+        """Token index where image-specific cache keying begins."""
+        if self.vlm_image_hash:
             return self.vlm_cache_key_start
         return None
 
     @property
-    def cache_extra_key_ranges(self) -> list[tuple[int, tuple[str, ...]]] | None:
-        """Apply adapter keys from token zero, including before the first image."""
-        keys = self.adapter_cache_keys or ()
-        images = self.vlm_cache_key_ranges
-        if not images:
-            if not keys or not self.vlm_image_hash:
-                return None
-            images = [(self.vlm_cache_key_start, self.vlm_image_hash)]
-
-        ranges = [(0, keys)] if keys else []
-        ranges.extend((start, keys + (image_hash,)) for start, image_hash in images)
-        return ranges
+    def vlm_extra_key_ranges_for_cache(
+        self,
+    ) -> Optional[List[Tuple[int, Tuple[str, ...]]]]:
+        """Segmented VLM cache key ranges for per-image-turn keying."""
+        if not self.vlm_cache_key_ranges:
+            return None
+        return [
+            (start, (image_hash,)) for start, image_hash in self.vlm_cache_key_ranges
+        ]
 
     # Metadata
     finish_reason: Optional[str] = None

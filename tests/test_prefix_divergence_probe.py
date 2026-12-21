@@ -8,8 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from omlx.request import Request, SamplingParams
-from omlx.scheduler import Scheduler, _CacheKeys, _cache_keys
+from omlx.scheduler import Scheduler, _CacheKeys
 
 _TEXT_ONLY = _CacheKeys(None, None, None)
 
@@ -33,9 +32,9 @@ def _request(prompt_ids, cached_tokens=0, request_id="req-new", keys=_TEXT_ONLY)
         request_id=request_id,
         prompt_token_ids=prompt_ids,
         cached_tokens=cached_tokens,
-        cache_extra_keys=keys.extra_keys,
-        cache_extra_key_token_start=keys.extra_key_token_start,
-        cache_extra_key_ranges=keys.extra_key_ranges,
+        vlm_extra_keys_for_cache=keys.extra_keys,
+        vlm_extra_key_token_start_for_cache=keys.extra_key_token_start,
+        vlm_extra_key_ranges_for_cache=keys.extra_key_ranges,
     )
 
 
@@ -207,21 +206,6 @@ class TestJunctionEnd:
         sched._log_prefix_divergence(request)
         sched._resolve_junction_end(request)
         return getattr(request, "junction_end", 0)
-
-    @pytest.mark.parametrize(
-        "adapter,expected", [("tone", 5000), ("other", 0), (None, 0)]
-    )
-    def test_junction_requires_matching_adapter(self, adapter, expected):
-        stored = Request("stored", "", SamplingParams(), adapter="tone")
-        incoming = Request("incoming", "", SamplingParams(), adapter=adapter)
-        junction = self._plan(
-            list(range(6000)),
-            list(range(5000)) + [-1] * 200,
-            0,
-            stored_keys=_cache_keys(stored),
-            keys=_cache_keys(incoming),
-        )
-        assert junction == expected
 
     def test_plans_the_branch_point_the_lookup_could_not_reuse(self):
         stored = list(range(6000))

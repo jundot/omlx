@@ -30,7 +30,7 @@ from omlx.engine.vlm import (
     _strip_vision_config_if_orphaned,
 )
 from omlx.exceptions import InvalidRequestError
-from omlx.lora_adapters import LoRALinear, MultiLoRALinear, set_adapter
+from omlx.lora_adapters import LoRALinear
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches import qwen35_yarn, row_exact_qmv
 from omlx.patches.ernie5_5.processing import TokenizedPrompt

@@ -2974,7 +2974,7 @@ class TestProcessMemory:
 
 
 def _bench_engine(prompt_tokens=10_000) -> MagicMock:
-    engine = MagicMock()
+    engine = MagicMock(lora_adapters=None)
     engine.benchmark_endpoint.return_value = {
         "base_url": "http://127.0.0.1:8123/v1",
         "api_key": "key",
@@ -3004,7 +3004,7 @@ class TestSplashBenchmark:
 
     @pytest.mark.parametrize(
         ("saved_window", "launch_window"),
-        [(None, None), (1024, 1024 + 128), (131072, 131072)],
+        [(None, None), (1024, 1024 + 128), (131072, None)],
     )
     async def test_run_benchmark_against_splash_endpoint(
         self, monkeypatch, saved_window, launch_window
@@ -3050,8 +3050,7 @@ class TestSplashBenchmark:
         client.aclose.assert_awaited_once()
         # Only a saved window shorter than the run grows, and only for this launch.
         runtime_settings = pool.get_engine.await_args.kwargs["runtime_settings"]
-        assert runtime_settings.max_context_window == launch_window
-        assert runtime_settings.external_engine == "splash"
+        assert getattr(runtime_settings, "max_context_window", None) == launch_window
         assert settings.max_context_window == saved_window
         results = {r["test_type"]: r for r in run.results}
         assert (results["single"]["requested_pp"], results["single"]["pp"]) == (

@@ -66,5 +66,3 @@ The general test rules are in `AGENTS.md`. In this repository:
 ## Real-model checks
 
 Unit tests do not replace a real-model check for inference or cache changes. Start the server on a free port with its own `--base-path`. Compare `main` and your branch with the same model, prompt, sampling and cache state, and say what remains untested.
-
-For named LoRA adapters, choose prompts that produce different answers on the base model and each static adapter. Alternate and overlap requests on the same server, including streaming and cancellation. Compare each route with its own control at the same cache depth. After a restart, check that unchanged weights reuse cached tokens and that replacing an adapter under the same name invalidates its prefixes.

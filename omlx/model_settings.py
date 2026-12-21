@@ -10,7 +10,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 import tempfile
 import threading
 from dataclasses import dataclass, field, fields
@@ -73,62 +72,12 @@ _LORA_CONFLICTS = (
 )
 
 
-class InvalidLoRASettingsError(ValueError):
-    """An adapter name or path cannot be used for this model or profile."""
-
-
-def validate_lora_adapters(
-    adapters: dict[str, str] | None, legacy: str | None = None
-) -> None:
-    """Validate the effective registry before it reaches model discovery or loading."""
-    if adapters is None:
-        if legacy is None or legacy == "":
-            return
-        adapters = {"default": legacy}
-    if not isinstance(adapters, dict):
-        raise InvalidLoRASettingsError("LoRA adapters must be a map of names to paths")
-    seen = set()
-    for name, path in adapters.items():
-        if (
-            not isinstance(name, str)
-            or not name
-            or not name.isprintable()
-            or (name.casefold() == "default" and name != "default")
-            or re.search(r"[\s:/\\?#]", name)
-            or name in {"__proto__", "constructor", "prototype"}
-        ):
-            raise InvalidLoRASettingsError(f"Invalid LoRA adapter name: {name!r}")
-        if name.casefold() in seen:
-            raise InvalidLoRASettingsError(f"Duplicate LoRA adapter name: {name!r}")
-        seen.add(name.casefold())
-        if not isinstance(path, str) or not path.strip() or "\x00" in path:
-            raise InvalidLoRASettingsError(f"Invalid path for LoRA adapter {name!r}")
-
-
-def merge_lora_adapters(
-    current: dict[str, str] | None, updates: dict
-) -> dict[str, str] | None:
-    """Replace an explicit map or update only its default for legacy callers."""
-    if "lora_adapters" in updates:
-        return dict(updates["lora_adapters"] or {}) or None
-
-    adapters = dict(current or {})
-    if "lora_adapter" in updates:
-        if path := updates["lora_adapter"]:
-            adapters["default"] = path
-        else:
-            adapters.pop("default", None)
-    return adapters or None
-
-
 def _lora_conflicts(settings: dict) -> list[tuple[str, str]]:
-    static_splash = settings.get("external_engine") == "splash" and not any(
-        name != "default" for name in settings.get("lora_adapters") or ()
-    )
     return [
         (key, label)
         for key, label in _LORA_CONFLICTS
-        if settings.get(key) and not (key == "external_engine" and static_splash)
+        if settings.get(key)
+        and (key, settings[key]) != ("external_engine", "splash")
     ]
 
 
@@ -144,10 +93,7 @@ def resolve_lora_conflicts(data: dict) -> tuple:
     speed or placement. Used for profile merges and persisted files so
     ``ModelSettings.__post_init__`` does not reject the whole blob.
     """
-    adapters = data.get("lora_adapters")
-    if adapters is None:
-        adapters = data.get("lora_adapter")
-    if not adapters:
+    if not data.get("lora_adapter"):
         return data, []
     names = [key for key, _ in _lora_conflicts(data)]
     if not names:
@@ -339,15 +285,6 @@ def _setting(settings: Any, name: str) -> Any:
     return getattr(settings, name, None)
 
 
-def configured_lora_adapters(settings: object | None) -> dict[str, str]:
-    """Return the named adapters, treating a legacy path as the sole default."""
-    adapters = _setting(settings, "lora_adapters")
-    if adapters is not None:
-        return dict(adapters)
-    default = _setting(settings, "lora_adapter")
-    return {"default": default} if default else {}
-
-
 def specprefill_draft(settings: Any) -> str | None:
     """Return the SpecPrefill draft path, or None while SpecPrefill is off."""
     if not _setting(settings, "specprefill_enabled"):
@@ -429,18 +366,6 @@ def _drop_dflash_ui_values(settings: dict) -> bool:
 _LEGACY_TURBOQUANT_PROFILE_FIELDS = frozenset(
     {"turboquant_kv_enabled", "turboquant_kv_bits"}
 )
-
-
-def merge_profile_overlay(base: dict, overlay: dict) -> dict:
-    """Merge filtered profile fields without replacing other named adapters."""
-    merged = {**base, **overlay}
-    if "lora_adapter" in overlay:
-        validate_lora_adapters(None, overlay["lora_adapter"])
-        merged["lora_adapters"] = merge_lora_adapters(
-            base.get("lora_adapters"), overlay
-        )
-    merged, _ = resolve_lora_conflicts(merged)
-    return merged
 
 
 def _validate_profile_kv_settings(
@@ -769,9 +694,6 @@ class ModelSettings:
     # The adapter is never served on its own; profiles can expose a variant.
     lora_adapter: Optional[str] = None
 
-    # The map takes precedence. Its "default" entry backs the legacy field.
-    lora_adapters: dict[str, str] | None = None
-
     loopcd_enabled: bool = False
     loopcd_skip_thinking: bool = False
 
@@ -808,7 +730,6 @@ class ModelSettings:
     active_profile_name: Optional[str] = None  # Name of the currently-applied profile
 
     def __post_init__(self) -> None:
-        validate_lora_adapters(self.lora_adapters, self.lora_adapter)
         # Profiles retain raw JSON types; engine signatures use repr().
         self.turboquant_kv_bits = normalize_turboquant_kv_bits(self.turboquant_kv_bits)
         # The ddtree verify mode was removed; stored settings run as adaptive.
@@ -873,13 +794,7 @@ class ModelSettings:
                     "vlm_mtp decode path does not apply"
                 )
         validate_moe_expert_offload(self.to_dict())
-        if self.lora_adapters is not None:
-            self.lora_adapters = dict(self.lora_adapters) or None
-            self.lora_adapter = (self.lora_adapters or {}).get("default")
-        elif self.lora_adapter:
-            self.lora_adapters = {"default": self.lora_adapter}
-
-        if self.lora_adapters:
+        if self.lora_adapter:
             conflict = lora_adapter_conflict(self.to_dict())
             if conflict:
                 raise ValueError(
@@ -898,8 +813,6 @@ class ModelSettings:
             value = getattr(self, f.name)
             if f.name == "turboquant_kv_bits":
                 value = normalize_turboquant_kv_bits(value)
-            elif f.name == "lora_adapters" and value is not None:
-                value = value.copy()
             if value is not None:
                 result[f.name] = value
         return result
@@ -925,23 +838,6 @@ class ModelSettings:
         return cls(**filtered_data)
 
 
-def model_id_candidates(model_id: str) -> tuple[str, ...]:
-    """Return the full request ID, then its provider-stripped fallback."""
-    if "/" in model_id:
-        return model_id, model_id.split("/", 1)[1]
-    return (model_id,)
-
-
-def adapter_route_keys(model_id: str, settings: ModelSettings) -> set[str]:
-    """Return case-folded IDs that could shadow this model's adapter routes."""
-    return {
-        candidate.casefold()
-        for base in {model_id, settings.model_alias or model_id}
-        for name in settings.lora_adapters or {}
-        for candidate in model_id_candidates(f"{base}:{name}")
-    }
-
-
 class ModelSettingsManager:
     """Manager for per-model settings with file persistence.
 
@@ -965,7 +861,6 @@ class ModelSettingsManager:
         self.templates_file = self.base_path / "global_templates.json"
         self._lock = threading.Lock()
         self._settings: Dict[str, ModelSettings] = {}
-        self._invalid_lora: dict[str, tuple[str, dict]] = {}
         self._profiles: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self._templates: Dict[str, Dict[str, Any]] = {}
 
@@ -1095,7 +990,6 @@ class ModelSettingsManager:
 
         If the file doesn't exist or is invalid, starts with empty settings.
         """
-        self._invalid_lora.clear()
         if not self.settings_file.exists():
             logger.debug(f"Settings file not found: {self.settings_file}")
             self._settings = {}
@@ -1149,22 +1043,6 @@ class ModelSettingsManager:
                         model_id,
                         ", ".join(prefill_conflicts),
                     )
-                try:
-                    validate_lora_adapters(
-                        model_data.get("lora_adapters"), model_data.get("lora_adapter")
-                    )
-                except InvalidLoRASettingsError as exc:
-                    error = (
-                        f"Invalid LoRA settings for '{model_id}': {exc}. "
-                        "Replace or clear the adapters in model settings."
-                    )
-                    logger.warning("%s", error)
-                    raw = {
-                        key: model_data.pop(key)
-                        for key in ("lora_adapters", "lora_adapter")
-                        if key in model_data
-                    }
-                    self._invalid_lora[model_id] = error, raw
                 model_data, lora_conflicts = resolve_lora_conflicts(model_data)
                 if lora_conflicts:
                     logger.warning(
@@ -1202,10 +1080,6 @@ class ModelSettingsManager:
                 model_id: value.to_dict() for model_id, value in settings.items()
             },
         }
-        # Preserve rejected fields on disk until an explicit repair or deletion.
-        for model_id, (_, raw) in self._invalid_lora.items():
-            if model_id != replace_lora_for and model_id in data["models"]:
-                data["models"][model_id].update(raw)
         self._write_settings_file(data)
         logger.debug(f"Saved settings for {len(settings)} models")
 
@@ -1304,7 +1178,10 @@ class ModelSettingsManager:
         physical model.
         """
         with self._lock:
-            for candidate in model_id_candidates(model_id):
+            candidates = [model_id]
+            if "/" in model_id:
+                candidates.append(model_id.split("/", 1)[1])
+            for candidate in candidates:
                 profile_match = self._find_exposed_profile_locked(candidate)
                 if profile_match is not None:
                     base_model_id, profile = profile_match
@@ -1312,9 +1189,7 @@ class ModelSettingsManager:
 
         return self.get_settings(resolved_model_id or model_id)
 
-    def set_settings(
-        self, model_id: str, settings: ModelSettings, *, replace_lora: bool = False
-    ) -> None:
+    def set_settings(self, model_id: str, settings: ModelSettings) -> None:
         """Set settings for a specific model.
 
         If the new settings have is_default=True, clears is_default from all
@@ -1323,7 +1198,6 @@ class ModelSettingsManager:
         Args:
             model_id: The model identifier.
             settings: The settings to apply.
-            replace_lora: An explicit adapter edit, including clearing all adapters.
         """
         with self._lock:
             updated = self._settings.copy()
@@ -1354,7 +1228,7 @@ class ModelSettingsManager:
             removed = False
             if model_id in self._settings:
                 del self._settings[model_id]
-                self._save(replace_lora_for=model_id)
+                self._save()
                 removed = True
             if model_id in self._profiles:
                 del self._profiles[model_id]
@@ -1528,12 +1402,6 @@ class ModelSettingsManager:
         validate_profile_name(api_name)
         return api_name
 
-    def _adapter_names_locked(self, model_id: str) -> set[str]:
-        settings = self._settings.get(model_id)
-        if not settings or not settings.lora_adapters:
-            return set()
-        return {name.casefold() for name in settings.lora_adapters}
-
     def _allocate_profile_api_name_locked(
         self,
         profiles: Dict[str, Dict[str, Any]],
@@ -1542,7 +1410,6 @@ class ModelSettingsManager:
         display_name: str | None,
         internal_name: str,
         exclude_name: str | None = None,
-        exposed_model_id: str | None = None,
     ) -> str:
         if value:
             validate_profile_name(value)
@@ -1557,8 +1424,6 @@ class ModelSettingsManager:
             for name, profile in profiles.items()
             if name != exclude_name
         }
-        if exposed_model_id and not value:
-            used.update(self._adapter_names_locked(exposed_model_id))
         return self._dedupe_profile_api_name(base, used)
 
     def _profile_model_id(self, model_id: str, api_name: str) -> str:
@@ -1616,16 +1481,19 @@ class ModelSettingsManager:
     ) -> ModelSettings:
         base = self._settings.get(model_id)
         merged = base.to_dict() if base is not None else {}
-        overlay = filter_profile_fields(profile.get("settings", {}) or {})
-        merged = merge_profile_overlay(merged, overlay)
+        merged.update(filter_profile_fields(profile.get("settings", {}) or {}))
         merged, _ = resolve_vlm_mtp_conflicts(merged)
         merged, _ = resolve_qwen35_prefill_conflicts(merged)
+        merged, _ = resolve_lora_conflicts(merged)
         return ModelSettings.from_dict(merged)
 
     def get_exposed_profile_source_model_id(self, model_id: str) -> Optional[str]:
         """Return the base model for an exposed profile model ID, if any."""
         with self._lock:
-            for candidate in model_id_candidates(model_id):
+            candidates = [model_id]
+            if "/" in model_id:
+                candidates.append(model_id.split("/", 1)[1])
+            for candidate in candidates:
                 match = self._find_exposed_profile_locked(candidate)
                 if match is not None:
                     return match[0]
@@ -1642,7 +1510,10 @@ class ModelSettingsManager:
         loading and never mutates the base model's persisted settings.
         """
         with self._lock:
-            for candidate in model_id_candidates(model_id):
+            candidates = [model_id]
+            if "/" in model_id:
+                candidates.append(model_id.split("/", 1)[1])
+            for candidate in candidates:
                 match = self._find_exposed_profile_locked(candidate)
                 if match is not None:
                     base_model_id, profile = match
@@ -1653,6 +1524,17 @@ class ModelSettingsManager:
                         ),
                     )
             return None
+
+    def get_exposed_profile_runtime_settings(
+        self, model_id: str
+    ) -> list[ModelSettings]:
+        """Return the runtime settings of every exposed profile of ``model_id``."""
+        with self._lock:
+            return [
+                self._runtime_settings_with_profile_locked(model_id, profile)
+                for profile in self._profiles.get(model_id, {}).values()
+                if profile.get("expose_as_model")
+            ]
 
     def get_exposed_profile_model_ids(
         self,
@@ -1703,17 +1585,6 @@ class ModelSettingsManager:
         if not profile.get("expose_as_model"):
             return
         candidate_ids = self._profile_request_ids_locked(model_id, profile)
-        api_name = self._profile_api_name(profile)
-        previous = (
-            self._profiles[model_id][exclude_profile_name]
-            if exclude_profile_name is not None
-            else None
-        )
-        same_route = (
-            previous
-            and previous.get("expose_as_model")
-            and self._profile_api_name(previous) == api_name
-        )
 
         if reserved_model_ids:
             for candidate_id in candidate_ids:
@@ -1723,16 +1594,8 @@ class ModelSettingsManager:
                         "with a model directory name"
                     )
 
-        candidate_keys = {name.casefold() for name in candidate_ids}
         for mid, settings in self._settings.items():
-            if not same_route and candidate_keys & adapter_route_keys(mid, settings):
-                raise ValueError(
-                    f"Exposed profile model ID '{model_id}:{api_name}' "
-                    f"conflicts with a LoRA adapter for '{mid}'"
-                )
-            if settings.model_alias and not candidate_ids.isdisjoint(
-                model_id_candidates(settings.model_alias)
-            ):
+            if settings.model_alias and settings.model_alias in candidate_ids:
                 raise ValueError(
                     f"Exposed profile model ID '{settings.model_alias}' "
                     f"conflicts with model alias for '{mid}'"
@@ -1831,7 +1694,6 @@ class ModelSettingsManager:
                 api_name,
                 display_name=display_name,
                 internal_name=name,
-                exposed_model_id=model_id if expose_as_model else None,
             )
             profile_record = {
                 "name": name,
@@ -1886,8 +1748,6 @@ class ModelSettingsManager:
                 rename_mode = True
             if display_name is not None:
                 profile["display_name"] = display_name
-            if expose_as_model is not None:
-                profile["expose_as_model"] = bool(expose_as_model)
             if api_name is not None:
                 profile["api_name"] = self._allocate_profile_api_name_locked(
                     per_model,
@@ -1895,9 +1755,6 @@ class ModelSettingsManager:
                     display_name=profile.get("display_name"),
                     internal_name=target_name,
                     exclude_name=name,
-                    exposed_model_id=(
-                        model_id if profile.get("expose_as_model") else None
-                    ),
                 )
             if description is not None:
                 profile["description"] = description
@@ -1908,6 +1765,8 @@ class ModelSettingsManager:
                 )
             if source_template is not None:
                 profile["source_template"] = source_template or None
+            if expose_as_model is not None:
+                profile["expose_as_model"] = bool(expose_as_model)
             profile["updated_at"] = utcnow().isoformat()
             self._validate_exposed_profile_ids_available_locked(
                 model_id,
@@ -1987,14 +1846,9 @@ class ModelSettingsManager:
             new_settings = self._applied_profile_settings_locked(
                 model_id, name, profile_settings, settings_sanitizer
             )
-            replace_default = bool(
-                profile_settings.get("lora_adapter") and new_settings.lora_adapter
-            )
-            if replace_default:
-                self._validate_lora_default_edit_locked(model_id)
             self._settings[model_id] = new_settings
             try:
-                self._save(replace_lora_for=model_id if replace_default else None)
+                self._save()
             except Exception:
                 self._settings = settings_snapshot
                 raise
@@ -2018,7 +1872,7 @@ class ModelSettingsManager:
             k: v for k, v in current.to_dict().items() if k not in UNIVERSAL_FIELDS_SET
         }
         overlay = filter_profile_fields(profile_settings)
-        merged = merge_profile_overlay(merged, overlay)
+        merged.update(overlay)
         # A profile that sets the Lightning MTP toggle also owns the depth
         # choice; a depth it leaves out is adaptive up to the model default.
         if "mtp_enabled" in overlay:

@@ -623,8 +623,7 @@ def test_split_exact_prefix_fails_closed_without_checkpoint_writer(tmp_path):
         ssd.close()
 
 
-@pytest.mark.parametrize("extra_keys", [None, ("lora", "first")])
-def test_split_exact_prefix_commits_terminal_sidecar_and_restores(tmp_path, extra_keys):
+def test_split_exact_prefix_commits_terminal_sidecar_and_restores(tmp_path):
     cache_dir = tmp_path / "cache"
     paged = PagedCacheManager(
         block_size=BLOCK_SIZE,
@@ -663,7 +662,6 @@ def test_split_exact_prefix_commits_terminal_sidecar_and_restores(tmp_path, extr
             "split-exact-prefix",
             tokens,
             _hybrid_extracted(len(tokens), float(len(tokens))),
-            extra_keys=extra_keys,
         )
 
         assert stored is not None
@@ -671,7 +669,6 @@ def test_split_exact_prefix_commits_terminal_sidecar_and_restores(tmp_path, extr
         ordinary_table, ordinary_remaining = prefix.fetch_cache(
             "ordinary-split-prefix",
             [*tokens, 99],
-            extra_keys=extra_keys,
         )
         assert ordinary_table is None
         assert ordinary_remaining == [*tokens, 99]
@@ -685,17 +682,10 @@ def test_split_exact_prefix_commits_terminal_sidecar_and_restores(tmp_path, extr
         assert not ssd.has_gdn_checkpoint(hashes[0], signature)
         assert ssd.has_gdn_checkpoint(hashes[-1], signature)
 
-        assert (
-            prefix.fetch_exact_prefix(
-                "different", tokens, extra_keys=("lora", "second")
-            )
-            is None
-        )
         restored = prefix.restore_exact_prefix(
             "restore-split-exact-prefix",
             tokens,
             promote_to_hot_cache=False,
-            extra_keys=extra_keys,
         )
         assert restored is not None
         assert restored[0].keys_and_values()[0].shape[2] == len(tokens)
@@ -744,9 +734,9 @@ def test_scheduler_exact_split_hit_reprefills_only_last_block():
     request = MagicMock(bypass_prefix_cache=False)
     request.request_id = "exact-hit"
     request.prompt_token_ids = list(range(12))
-    request.cache_extra_keys = None
-    request.cache_extra_key_token_start = None
-    request.cache_extra_key_ranges = None
+    request.vlm_extra_keys_for_cache = None
+    request.vlm_extra_key_token_start_for_cache = None
+    request.vlm_extra_key_ranges_for_cache = None
 
     scheduler._prepare_prefix_cache_for_request(request)
 
@@ -845,9 +835,9 @@ def test_scheduler_restores_system_tail_when_longer_match_has_no_sidecar(tmp_pat
         request.request_id = "new-context"
         request.prompt_token_ids = conversation + [90, 91]
         request.system_prefix_end = 13
-        request.cache_extra_keys = None
-        request.cache_extra_key_token_start = None
-        request.cache_extra_key_ranges = None
+        request.vlm_extra_keys_for_cache = None
+        request.vlm_extra_key_token_start_for_cache = None
+        request.vlm_extra_key_ranges_for_cache = None
 
         scheduler._prepare_prefix_cache_for_request(request)
 
