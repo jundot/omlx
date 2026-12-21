@@ -125,8 +125,12 @@ def _ple_reader(table: Any, language: Any) -> Callable[[np.ndarray], tuple]:
             plan = table._plan(rows)
             if plan is None:
                 raise RuntimeError("PLE shards with mixed formats are not supported")
+            _, _, _, _, families, dtypes, bits, group_size, mode = plan
+            if mode == "nvfp4":
+                raise RuntimeError(
+                    "The prefill helper does not support nvfp4 PLE tables"
+                )
             buffers = table._assemble(rows, plan)
-            _, _, _, _, families, dtypes, bits, group_size = plan
             arrays = [
                 (buffers[f], _SAFETENSORS_DTYPES.get(dtypes[f], dtypes[f].lower()))
                 for f in families
@@ -232,10 +236,22 @@ def _cache_state(i: int, item: Any, since: int | None) -> Arrays:
     if not _is_qsa(item):
         return {f"{i}.{s}": v for s, v in enumerate(item.cache) if v is not None}
     start = since or 0
+    keys, values = (
+        (
+            mx.dequantize(
+                *(p[..., start : item.offset, :] for p in kv),
+                group_size=item.group_size,
+                bits=item.bits,
+            )
+            if isinstance(kv, tuple)
+            else kv[..., start : item.offset, :]
+        )
+        for kv in (item.keys, item.values)
+    )
     positions = item.index_position_ids[..., start:]
     return {
-        f"{i}.k": item.keys[..., start : item.offset, :],
-        f"{i}.v": item.values[..., start : item.offset, :],
+        f"{i}.k": keys,
+        f"{i}.v": values,
         f"{i}.ik": item.index_keys[:, start:],
         # Decoding promotes the ids to MRoPE [3, 1, n]; text planes are equal.
         f"{i}.ip": positions[0] if positions.ndim == 3 else positions,

@@ -99,6 +99,7 @@ def _woa_mxfp8(att):
             nn.Module.__init__(mxfp8)
             mxfp8.weight, mxfp8.scales = q, s
             mxfp8.group_size, mxfp8.bits, mxfp8.mode = 32, 8, "mxfp8"
+            att._woa_saved_bytes = w.nbytes - q.nbytes - s.nbytes
             att.wo_a = mxfp8
             return q, s
     return None
@@ -202,25 +203,36 @@ def _trellis_ok(blk, c):
     )
 
 
-def _trellis_q(att, qr, cos, sin, c):
+def _trellis_proj(proj, x, exact):
+    if exact and DN.nax_enabled():
+        return proj.nax_rows(x)
+    with _rows_exact(exact):
+        return proj(x)
+
+
+def _trellis_q(att, qr, cos, sin, c, exact=False):
     r_n = qr.shape[0]
-    q = att.wq_b(qr).reshape(1, r_n, c.n_heads, c.head_dim)
+    q = _trellis_proj(att.wq_b, qr, exact).reshape(1, r_n, c.n_heads, c.head_dim)
     return rope_activation(q, cos.reshape(r_n, -1), sin.reshape(r_n, -1)).reshape(r_n, -1)
 
 
-def _trellis_out(att, oq, c):
+def _trellis_out(att, oq, c, tiles=False, exact=False):
     wq, ws = _woa_mxfp8(att)
-    rows = c.o_groups * c.o_lora_rank
-    step = DM.MMA_MIN_BATCH - 1
-    ys = [
-        DL.kernel("woa_bf16_nb")(
-            inputs=[part, wq, ws],
-            template=[("R", c.o_lora_rank), ("K", c.n_heads * c.head_dim // c.o_groups), ("G", c.o_groups), ("NB", part.shape[0])],
-            grid=(rows // 32 * 256, 1, 1), threadgroup=(256, 1, 1),
-            output_shapes=[(part.shape[0], rows)], output_dtypes=[mx.bfloat16])[0]
-        for part in (oq[i : i + step] for i in range(0, oq.shape[0], step))
-    ]
-    return att.wo_b(ys[0] if len(ys) == 1 else mx.concatenate(ys))
+    if tiles and DN.nax_enabled():
+        ys = [DN.woa_nax(oq, wq, ws, c, quantize=False)]
+    else:
+        rows = c.o_groups * c.o_lora_rank
+        step = DM.MMA_MIN_BATCH - 1
+        ys = [
+            DL.kernel("woa_bf16_nb")(
+                inputs=[part, wq, ws],
+                template=[("R", c.o_lora_rank), ("K", c.n_heads * c.head_dim // c.o_groups), ("G", c.o_groups), ("NB", part.shape[0])],
+                grid=(rows // 32 * 256, 1, 1), threadgroup=(256, 1, 1),
+                output_shapes=[(part.shape[0], rows)], output_dtypes=[mx.bfloat16])[0]
+            for part in (oq[i : i + step] for i in range(0, oq.shape[0], step))
+        ]
+    y = ys[0] if len(ys) == 1 else mx.concatenate(ys)
+    return _trellis_proj(att.wo_b, y, exact)
 
 
 def _rows_exact(exact):
@@ -237,15 +249,13 @@ def _qa_kv_nb(att, x, xq, mma, exact):
 def _q_nb(att, qr, qrq, cos, sin, c, mma, exact):
     if not isinstance(att.wq_b, TrellisLinear):
         return wqb_rope_nb(att, qrq, cos, sin, c, mma)
-    with _rows_exact(exact):
-        return _trellis_q(att, qr, cos, sin, c)
+    return _trellis_q(att, qr, cos, sin, c, exact)
 
 
 def _out_nb(att, oq, c, tiles, mma, exact):
     if not isinstance(att.wo_b, TrellisLinear):
         return gemv_fp8_nb(woa_nb(att, oq, c, tiles), att.wo_b, mma=mma)[0]
-    with _rows_exact(exact):
-        return _trellis_out(att, oq, c)
+    return _trellis_out(att, oq, c, tiles, exact)
 
 
 def _ffn_nb(blk, x, c, tiles):
@@ -703,12 +713,12 @@ def decode_attention(att, x, xq, cache, shared, start, c, tiles=False):
     cos, sin = _cos_sin(c, bool(ratio), start)
     qr, qrq, packed = attn_mid(att, qa, kv_in, cos, sin, c)
     if trellis:
-        q = _trellis_q(att, qr[None], cos, sin, c).reshape(-1)
+        q = _trellis_q(att, qr[None], cos, sin, c, tiles).reshape(-1)
     else:
         q = wqb_rope(att, qrq, cos, sin, c, tiles)
     oq = attention_core(att, x, qr, q, packed, cache, shared, start, cos, sin, c)
     if trellis:
-        return _trellis_out(att, oq[None], c).reshape(-1)
+        return _trellis_out(att, oq[None], c, tiles, tiles).reshape(-1)
     yq = woa(att, oq, c, tiles)
     return gemv_fp8(yq, att.wo_b, tiles=tiles)[0]
 
@@ -889,15 +899,15 @@ def batched_attention(att, q, packed, x, qr, caches, shareds, starts, cos, sin, 
     return window_attention_bq(att, q, win, parts, shareds[0], cos, sin, c)
 
 
-def window_attention_bq(att, q, win, parts, memo, cos, sin, c, win_offs=None):
-    """Split attention of B queries with a query grid axis: query b attends to window_size
-    rows starting at row offset win_offs[b] inside win (default b * window_size for
-    [B, window_size, row bytes], oldest first) and to its compressed rows and selected
+def window_attention_bq(att, q, win, parts, memo, cos, sin, c, win_offs=None, window=None):
+    """Split attention of B queries with a query grid axis: query b attends to `window` rows
+    (default window_size) starting at row offset win_offs[b] inside win (default b * window
+    for [B, window, row bytes], oldest first) and to its compressed rows and selected
     indices parts[b] (None for a layer without compression). Per query the keys, their order
     and the arithmetic are attention_core's. memo (a dict that lives for the forward) keeps
     the kernels' compressed rows for the layers that reuse a source layer's arrays. Returns
     act_quant(o) [B, H*D] (bf16 on NAX, fp32 otherwise)."""
-    b_n, w = q.shape[0], c.window_size
+    b_n, w = q.shape[0], window or c.window_size
     h, d = c.n_heads, c.head_dim
     if parts is not None:
         # Layers that reuse a source layer's rows get the same arrays back: build once.
@@ -1159,6 +1169,34 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
     coef_f, x2, _, h2 = mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
     fp, fo, fc = coef_f[:, :hc], coef_f[:, hc:2 * hc], coef_f[:, 2 * hc:]
     f = blk.sum_ranks(_ffn_nb(blk, x2, c, tiles))
+    h3 = hc_post_nb(f, h2, fo, fc, c)
+    return h3.reshape(b_n, r_n, hc, dim), fp.reshape(b_n, r_n, hc)
+
+
+def draft_block_nb(blk, h, pre, items, c):
+    """A DSpark stage over B requests' draft blocks (h: [B, R, hc, dim], pre: [B, R, hc]):
+    every block row attends to its request's full context ring (items) and its whole block,
+    one window of window_size + R rows."""
+    b_n, r_n = h.shape[0], h.shape[1]
+    t_n = b_n * r_n
+    hc, dim, w = c.hc_mult, c.dim, c.window_size
+    att = blk.attn
+    hf = h.reshape(t_n, hc * dim)
+    coef_a, x, xq, _ = mix_nb(blk, "attn", c, hf, pre.reshape(t_n, hc))
+    ap, ao, ac = coef_a[:, :hc], coef_a[:, hc:2 * hc], coef_a[:, 2 * hc:]
+    mma = DM.use_mma(t_n)
+    qa, kv_in = gemv_fp8_nb(xq, att.wq_a, att.wkv, mma=mma)
+    cos, sin = _cos_sin_nb(c, False, [item.offset + j for item in items for j in range(r_n)])
+    _, qrq, packed = attn_mid_nb(att, qa, kv_in, cos, sin, c)
+    q = wqb_rope_nb(att, qrq, cos, sin, c, mma)
+    block = packed.reshape(b_n, r_n, -1)
+    win = mx.concatenate([part for b, item in enumerate(items) for part in (pack_activation(item.keys[0, 0]), block[b])])
+    span = w + r_n
+    oq = window_attention_bq(att, q, win, None, {}, cos, sin, c, win_offs=[b * span for b in range(b_n) for _ in range(r_n)], window=span)
+    a = gemv_fp8_nb(woa_nb(att, oq, c, mma), att.wo_b, mma=mma)[0]
+    coef_f, x2, _, h2 = mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
+    fp, fo, fc = coef_f[:, :hc], coef_f[:, hc:2 * hc], coef_f[:, 2 * hc:]
+    f = DM.fused_decode_moe_nb(blk.ffn, x2, c, mma=mma)[0]
     h3 = hc_post_nb(f, h2, fo, fc, c)
     return h3.reshape(b_n, r_n, hc, dim), fp.reshape(b_n, r_n, hc)
 

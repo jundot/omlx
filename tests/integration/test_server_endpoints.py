@@ -19,6 +19,7 @@ import pytest
 
 from fastapi.testclient import TestClient
 from mlx_embeddings.tokenizer_utils import TokenizerWrapper
+from starlette.datastructures import Headers
 
 from omlx.api.responses_utils import ResponseStore
 from omlx.engine.base import BaseEngine
@@ -27,6 +28,7 @@ from omlx.engine.embedding import EmbeddingEngine
 from omlx.engine.reranker import RerankerEngine
 from omlx.mcp.types import MCPToolResult
 from omlx.models.decision import DecisionContextLengthError, DecisionRequestError
+from omlx.server import _cache_kwargs
 
 
 @dataclass
@@ -774,9 +776,7 @@ class TestResponsesEndpoint:
                 "Need to inspect first.Then continue."
             )
             assert "<tool_call>" not in reasoning_items[0]["summary"][0]["text"]
-            assert len(message_items) == 1
-            assert message_items[0]["content"][0]["text"] == ""
-            assert "<tool_call>" not in message_items[0]["content"][0]["text"]
+            assert message_items == []
             assert len(function_items) == 1
             assert function_items[0]["name"] == "exec_command"
             assert function_items[0]["arguments"] == '{"cmd": "ls"}'
@@ -3718,8 +3718,6 @@ def test_responses_preserve_thinking_model_follows_rendered_prompt(
 
 
 class TestCacheStoreHeader:
-    """X-oMLX-Cache-Store: off forwards skip_cache_store to the engine."""
-
     @staticmethod
     def _record(mock_llm_engine):
         recorded: list[dict[str, Any]] = []
@@ -3752,24 +3750,16 @@ class TestCacheStoreHeader:
 
     @pytest.mark.parametrize("value", ["off", "OFF", " off "])
     def test_off_skips_cache_store(self, value):
-        from starlette.datastructures import Headers
-
-        from omlx.server import _cache_store_kwargs
-
         request = SimpleNamespace(headers=Headers({"x-omlx-cache-store": value}))
-        assert _cache_store_kwargs(request) == {"skip_cache_store": True}
+        assert _cache_kwargs(request) == {"skip_cache_store": True}
 
     @pytest.mark.parametrize(
         "headers", [{}, {"x-omlx-cache-store": "on"}, {"x-omlx-cache-store": "false"}]
     )
     def test_other_values_keep_default(self, headers):
-        from starlette.datastructures import Headers
-
-        from omlx.server import _cache_store_kwargs
-
         request = SimpleNamespace(headers=Headers(headers))
-        assert _cache_store_kwargs(request) == {}
-        assert _cache_store_kwargs(None) == {}
+        assert _cache_kwargs(request) == {}
+        assert _cache_kwargs(None) == {}
 
     @pytest.mark.parametrize(
         "path,body",
@@ -3811,8 +3801,15 @@ class TestCacheStoreHeader:
         response = client.post(path, json=body, headers={"X-oMLX-Cache-Store": "off"})
         assert response.status_code == 200
         assert recorded and recorded[-1].get("skip_cache_store") is True
+        assert "bypass_prefix_cache" not in recorded[-1]
+
+        recorded.clear()
+        response = client.post(path, json=body, headers={"X-oMLX-Cache": "OFF"})
+        assert response.status_code == 200
+        assert recorded[-1].get("bypass_prefix_cache") is True
 
         recorded.clear()
         response = client.post(path, json=body)
         assert response.status_code == 200
         assert recorded and "skip_cache_store" not in recorded[-1]
+        assert "bypass_prefix_cache" not in recorded[-1]

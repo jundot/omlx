@@ -30,6 +30,7 @@ from ..oq import (
     _is_vision_tensor,
 )
 from ..oqh import format as oqh_format
+from ..patches.inkling2.dspark import bundled_inkling2_dspark_path
 from ..patches.minimax_m3_dspark import bundled_dspark_path
 
 logger = logging.getLogger(__name__)
@@ -194,13 +195,17 @@ def _card_component(key: str, shard: str, config: dict) -> str:
     return "Language model"
 
 
-def _storage_summary(model_path: Path, config: dict) -> tuple[dict, dict]:
+def _storage_summary(
+    model_path: Path, config: dict, shards: list[Path] | None = None
+) -> tuple[dict, dict]:
     """Sum logical weights and stored bytes by storage format and component.
 
     Only safetensors headers are read, so this stays cheap for any model size.
     """
     tensors = {}
-    for shard in sorted(model_path.glob("*.safetensors")):
+    if shards is None:
+        shards = sorted(model_path.glob("*.safetensors"))
+    for shard in shards:
         for key, info in _read_safetensors_header(shard).items():
             start, end = info["data_offsets"]
             tensors[key] = {**info, "bytes": end - start, "shard": shard.name}
@@ -251,17 +256,26 @@ def _generate_model_card(
     """Generate a HuggingFace model card with the oQ bit distribution."""
     from omlx._version import __version__
 
-    formats, components = _storage_summary(model_path, config)
+    draft = bundled_dspark_path(model_path)
+    root_draft = bundled_inkling2_dspark_path(model_path)
+    shards = None
+    if root_draft is not None:
+        draft = root_draft
+        shards = sorted(
+            f for f in model_path.glob("*.safetensors") if f.name != root_draft.name
+        )
+    formats, components = _storage_summary(model_path, config, shards)
     total_w = max(sum(row[0] for row in formats.values()), 1)
     total_b = sum(row[1] for row in formats.values())
     gib = 1024**3
-    # A bundled DSpark draft keeps its own config and shards in a subfolder.
-    draft = bundled_dspark_path(model_path)
     draft_w = draft_b = 0
     if draft is not None:
-        draft_formats, _ = _storage_summary(
-            draft, json.loads((draft / "config.json").read_text())
-        )
+        if root_draft is not None:
+            draft_formats, _ = _storage_summary(model_path, {}, [root_draft])
+        else:
+            draft_formats, _ = _storage_summary(
+                draft, json.loads((draft / "config.json").read_text())
+            )
         draft_w = sum(row[0] for row in draft_formats.values())
         draft_b = sum(row[1] for row in draft_formats.values())
 

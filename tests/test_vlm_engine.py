@@ -22,9 +22,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import numpy as np
 import pytest
 from PIL import Image
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from tokenizers.processors import TemplateProcessing
+from transformers import PreTrainedTokenizerFast
 from transformers.processing_utils import ProcessorMixin
 
 from omlx.exceptions import InvalidRequestError
+from omlx.patches.ernie5_5.processing import TokenizedPrompt
 from omlx.patches.gemma4_audio import apply_gemma4_audio_patch
 from omlx.patches.mlx_vlm_glm5_next_compat import (
     apply_mlx_vlm_glm5_next_compat_patch,
@@ -76,6 +82,25 @@ class MockVLMTokenizer:
         return "decoded text"
 
 
+def _bos_tokenizer():
+    markers = ["<|user|>", "<|assistant|>", "<|end|>", "<|tools|>"]
+    words = ["get_weather", "Hello", "Count", "1"]
+    vocab = {token: i for i, token in enumerate(["<unk>", "<bos>", *markers, *words])}
+    backend = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = Whitespace()
+    backend.post_processor = TemplateProcessing(
+        single="<bos> $A", special_tokens=[("<bos>", vocab["<bos>"])]
+    )
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="<unk>")
+    tokenizer.add_special_tokens({"additional_special_tokens": markers})
+    tokenizer.chat_template = (
+        "{%- for t in tools or [] %}<|tools|>{{ t.function.name }}{%- endfor %}"
+        "{%- for m in messages %}<|{{ m.role }}|>{{ m.content }}<|end|>{%- endfor %}"
+        "{%- if add_generation_prompt %}<|assistant|>{%- endif %}"
+    )
+    return tokenizer
+
+
 def _make_engine(**overrides):
     """Create a VLMBatchedEngine instance without loading a model."""
     from omlx.engine.vlm import VLMBatchedEngine
@@ -118,6 +143,7 @@ def _make_loaded_engine(model_type=None, tokenizer=None, **overrides):
 
     engine._vlm_model = mock_vlm_model
     engine._tokenizer = tokenizer or MockVLMTokenizer()
+    engine._processor = SimpleNamespace(tokenizer=engine._tokenizer)
     engine._loaded = True
     engine._engine = MagicMock()
 
@@ -1421,13 +1447,36 @@ class TestProcessChatMessages:
         assert kwargs == {"seed": 1}
 
     def test_count_chat_tokens_matches_prepared_prompt(self):
-        engine = _make_loaded_engine()
+        engine = _make_loaded_engine(model_type="test-vlm")
         messages = [{"role": "user", "content": "Hello"}]
 
         prompt, token_ids = engine.prepare_chat_prompt(messages)
 
-        assert token_ids == engine._tokenizer.encode(prompt)
+        assert token_ids == engine._tokenizer.encode(prompt, add_special_tokens=False)
         assert engine.count_chat_tokens(messages) == len(token_ids)
+
+    def test_text_only_generation_reuses_prepared_ids(self):
+        engine = _make_loaded_engine(
+            model_type="qwen2_5_vl", tokenizer=_bos_tokenizer()
+        )
+        messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Count 1"},
+        ]
+        tools = [{"type": "function", "function": {"name": "get_weather"}}]
+        expected, *_ = engine._process_chat_messages(
+            messages, tools, {"is_partial": True}
+        )
+        prepared = engine.prepare_chat_prompt(messages, tools, is_partial=True)
+        engine._prepare_vision_inputs = MagicMock(
+            side_effect=AssertionError("executor re-rendered")
+        )
+
+        token_ids, *_ = engine._process_chat_messages(
+            messages, tools, {"is_partial": True, "_prepared_prompt": prepared}
+        )
+
+        assert token_ids == expected
 
     def test_inkling_prepare_chat_prompt_encodes_literal_image_token_as_text(self):
         image_token = "<|unused_200054|>"
@@ -1450,8 +1499,13 @@ class TestProcessChatMessages:
 
         engine = _make_loaded_engine(model_type="inkling2", tokenizer=_Tokenizer())
         engine._processor = SimpleNamespace(image_token=image_token)
-        engine._apply_chat_template = MagicMock(
-            side_effect=lambda messages, *args, **kwargs: messages[0]["content"]
+        engine._render_vlm_prompt = MagicMock(
+            side_effect=lambda messages, **kwargs: (
+                messages[0]["content"],
+                None,
+                None,
+                None,
+            )
         )
 
         prompt, token_ids = engine.prepare_chat_prompt(
@@ -1460,6 +1514,19 @@ class TestProcessChatMessages:
 
         assert prompt == f"before {image_token} after"
         assert token_ids == [1, 91, 29, 2]
+
+    def test_prepare_chat_prompt_keeps_renderer_token_ids(self):
+        engine = _make_loaded_engine()
+        engine._render_vlm_prompt = MagicMock(
+            return_value=(TokenizedPrompt("Quote </think>", [7, 8, 9]), [], [], None)
+        )
+
+        prompt, token_ids = engine.prepare_chat_prompt(
+            [{"role": "user", "content": "Quote </think>"}]
+        )
+
+        assert prompt == "Quote </think>"
+        assert token_ids == [7, 8, 9]
 
     @patch("omlx.engine.vlm.extract_images_from_messages")
     def test_text_only_passes_tools_to_prepare_vision(self, mock_extract):
@@ -2891,7 +2958,7 @@ class TestCountChatTokens:
         tokenizer.apply_chat_template.return_value = "Hello World"
         tokenizer.encode.return_value = [1, 2]
 
-        engine = _make_loaded_engine(tokenizer=tokenizer)
+        engine = _make_loaded_engine(model_type="test-vlm", tokenizer=tokenizer)
 
         messages = [{"role": "user", "content": "Hello World"}]
         count = engine.count_chat_tokens(messages)
@@ -3792,13 +3859,24 @@ async def test_preflight_text_only_image_support(model_type, vision_config, with
 
 @pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
 @pytest.mark.parametrize("media", ["images", "audio"])
-def test_flint_rejects_media_input(media):
-    engine = _make_loaded_engine(model_type="flint")
+@pytest.mark.parametrize("model_type", ["flint", "minicpm5_moe"])
+def test_text_only_model_rejects_media_input(media, model_type):
+    engine = _make_loaded_engine(model_type=model_type)
 
     with pytest.raises(InvalidRequestError, match="text-only"):
         engine._prepare_vision_inputs(
             [{"role": "user", "content": "hello"}],
             **{"images": [], media: [object()]},
+        )
+
+
+@pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
+def test_mistral5_without_vision_encoder_rejects_images():
+    engine = _make_loaded_engine(model_type="mistral_large5")
+
+    with pytest.raises(InvalidRequestError, match="without a vision encoder"):
+        engine._prepare_vision_inputs(
+            [{"role": "user", "content": "hello"}], images=[object()]
         )
 
 
@@ -3954,6 +4032,27 @@ class TestNativeVideo:
         assert identity != engine._video_cache_identity(["b" * 64])
         video.fps = 1.0
         assert identity != engine._video_cache_identity(["a" * 64])
+
+    def test_glimmer_cache_tracks_frame_budget_and_normalization(self):
+        engine = _make_loaded_engine(model_type="muse_glimmer")
+        keys = set()
+        for options in ({}, {"max_video_frame_tokens": 256}, {"image_mean": [0.4] * 3}):
+            video = vlm_module.GlimmerVideoProcessor(options)
+            engine._processor = SimpleNamespace(video_processor=video)
+            keys.add(engine._video_cache_identity(["a" * 64]))
+        assert len(keys) == 3
+
+    def test_glimmer_video_in_context_budget(self):
+        tokenizer = MagicMock()
+        tokenizer.encode.return_value = [1, 2]
+        engine = _make_loaded_engine(model_type="muse_glimmer", tokenizer=tokenizer)
+        engine._native_video = True
+        engine._processor.video_processor = vlm_module.GlimmerVideoProcessor({})
+        engine._apply_chat_template = MagicMock(return_value="prompt")
+        messages = [{"role": "user", "content": [_video_part(), _video_part()]}]
+        with patch("omlx.engine.vlm.estimate_native_video_tokens", return_value=500):
+            prepared = engine.prepare_chat_prompt(messages)
+        assert len(prepared.token_ids) + prepared.image_tokens == 1002
 
     @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
     def test_video_cache_ranges_start_at_each_clip(self):

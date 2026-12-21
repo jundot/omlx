@@ -24,6 +24,7 @@ struct OQModelInfo: Codable, Equatable, Sendable, Identifiable {
     let isQuantized: Bool
     let isVlm: Bool
     let hasMtpHeads: Bool
+    let hasBundledDspark: Bool?
     let oqhSupported: Bool?
     /// oQh levels must stay below this one (DeepSeek V4.1: 4).
     let oqhMaxLevel: Double?

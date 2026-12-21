@@ -400,7 +400,13 @@ async def test_llm_restores_its_prefix_cache_with_identical_output(tmp_path):
                 sampling_params=SamplingParams(max_tokens=8, temperature=0.0),
             )
             runs.append((output.cached_tokens, output.output_token_ids))
+        bypass = await engine._engine.generate(
+            prompt=prompt,
+            sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
+            bypass_prefix_cache=True,
+        )
         await engine.stop()
+        assert bypass.cached_tokens == 0
 
     assert [cached for cached, _ in runs] == [0, 2099, 2099, 2099]
     assert [tokens for _, tokens in runs] == [runs[0][1]] * 4

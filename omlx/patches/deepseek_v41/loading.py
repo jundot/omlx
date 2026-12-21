@@ -4,6 +4,8 @@
 import fcntl
 import json
 import logging
+import re
+import struct
 from contextlib import ExitStack, closing
 from dataclasses import replace
 from pathlib import Path
@@ -25,6 +27,7 @@ from .config import ModelConfig
 from .convert import iter_source_weights, source_engram_tables
 from .dspark import make_stages
 from .model import Model
+from .moe_offload import ExpertOffloadPlan
 from .processing import Processor
 from .quantization import QuantizedProjection
 from .storage import DiskEngramEmbedding, EngramPrefetch, TensorFile, decode_array
@@ -32,14 +35,41 @@ from .storage import DiskEngramEmbedding, EngramPrefetch, TensorFile, decode_arr
 logger = logging.getLogger(__name__)
 
 
-def _load_shard(path):
+class _ShardWithoutKeys:
+    def __init__(self, reader, skip):
+        size = struct.unpack("<Q", reader.read(8))[0]
+        header = json.loads(reader.read(size))
+        kept = {k: v for k, v in header.items() if not k.startswith(skip)}
+        kept = json.dumps(kept, separators=(",", ":"), ensure_ascii=False).encode()
+        self._head = struct.pack("<Q", size) + kept.ljust(size)
+        reader.seek(0)
+        self._reader = reader
+        self.name, self.seek, self.tell = reader.name, reader.seek, reader.tell
+
+    @property
+    def closed(self):
+        return self._reader.closed
+
+    def readinto(self, buffer):
+        start = self.tell()
+        if start >= len(self._head):
+            return self._reader.readinto(buffer)
+        count = min(len(buffer), len(self._head) - start)
+        buffer[:count] = self._head[start : start + count]
+        self.seek(start + count)
+        if count < len(buffer):
+            count += self._reader.readinto(memoryview(buffer)[count:]) or 0
+        return count
+
+
+def _load_shard(path, skip=()):
     # The model retains a full Metal copy. Avoid filling the unified file cache
     # with a second copy of hundreds of GiB of ordinary checkpoint weights.
     with Path(path).open("rb") as reader:
         nocache = getattr(fcntl, "F_NOCACHE", None)
         if nocache is not None:
             fcntl.fcntl(reader.fileno(), nocache, 1)
-        values = mx.load(reader)
+        values = mx.load(_ShardWithoutKeys(reader, skip) if skip else reader)
         # File-object reads must finish before the descriptor is closed.
         mx.eval(values)
     # CPU file reads alone do not submit GPU work. Establish Metal residency
@@ -161,6 +191,14 @@ def load(
             raise ValueError("Expected a DeepSeek V4.1 checkpoint")
         format_spec = {"engram_tables": source_engram_tables(mapping, raw)}
     config = ModelConfig.from_dict(raw)
+    name = path.parent.parent.name if path.parent.name == "snapshots" else path.name
+    if (
+        re.search(r"(?<!\d)1214(?!\d)", name)
+        and config.n_layers == 40
+        and config.n_routed_experts == 384
+    ):
+        config.bos_sink_guard = True
+        logger.info("DeepSeek V4.1 1214 BOS-sink expert guard enabled")
     whole_config = None
     if stage is not None or tensor is not None:
         if source_checkpoint:
@@ -195,7 +233,9 @@ def load(
     if ced_prefill:
         if config.ced_layout_supported():
             config.ced_prefill = True
-            logger.info("DeepSeek V4.1 CED prefill enabled: decoder tail %d", config.window_size)
+            logger.info(
+                "DeepSeek V4.1 CED prefill enabled: decoder tail %d", config.ced_tail()
+            )
         else:
             config.ced_prefill = False
             logger.warning(
@@ -301,8 +341,6 @@ def load(
         }
 
         if moe_expert_offload_resident_fraction is not None:
-            from .moe_offload import ExpertOffloadPlan, OffloadedExpert
-
             offload = ExpertOffloadPlan(
                 path,
                 raw,
@@ -316,8 +354,8 @@ def load(
             model._moe_offload_slots = []
             for layer_id, layer in enumerate(model.language_model.layers):
                 prefix = f"language_model.layers.{layer_id}.ffn.experts"
-                layer.ffn.experts = OffloadedExpert(layer.ffn.experts, offload, prefix)
-                model._moe_offload_slots.append(layer.ffn.experts.slots)
+                layer.ffn.experts, slots = offload.bind(layer.ffn.experts, prefix)
+                model._moe_offload_slots.append(slots)
             logger.info(
                 "DeepSeek V4.1 MoE offload: %d/%d experts resident per layer "
                 "(%.2f GiB -> %.2f GiB expert weights)%s",
@@ -473,7 +511,7 @@ def load(
                     )
         if has_trellis:
             install_trellis(model)
-        expected = {name for name, _ in tree_flatten(model.parameters())}
+        expected = {name for name, _ in tree_flatten(model.parameters())} - offload_keys
         scope_keys = {key for key in mapping if in_scope(key)}
         if (
             seen != expected

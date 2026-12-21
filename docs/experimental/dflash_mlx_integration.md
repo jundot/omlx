@@ -12,6 +12,7 @@ oMLX runs DFlash inside its standard engines. `BatchedEngine` (mlx-lm text model
 |---|---|---|
 | Qwen3.5 / Qwen3.6 / Qwen3.8 (`qwen3_5`, `qwen3_5_moe`) | VLM or text | concurrent rows |
 | Qwen4-35B-A3B (`qwen4_moe`) | VLM | concurrent rows with incoai/Qwen4-35B-A3B-DFlash2 |
+| Qwen3.8 Flash Next (`qwen4_exp`) | VLM | concurrent rows with incoai/Qwen3.8-Flash-Next-DFlash2 |
 | Qwen3, Qwen3-MoE (`qwen3`, `qwen3_moe`) | text | single row |
 | Laguna (`laguna`) | text | single row |
 | MiMo V2 (`mimo_v2`, `mimo_v2_flash`) | text | single row |
@@ -61,4 +62,4 @@ Draft checkpoints load through mlx-vlm's drafter classes (DFlash v1, DFlash2, La
 
 ## Tests
 
-See the "Batched DFlash drafter" section of `docs/TESTING.md`.
+`tests/test_dflash_batched.py` checks the batched drafters of each family against their mlx-vlm `draft_block`, and the `block_drafter` and drafter-target cases in `tests/test_mlx_lm_mtp_patch.py` check the Lightning MTP verify path with a drafter. Real acceptance and speed need a target checkpoint with its DFlash draft.

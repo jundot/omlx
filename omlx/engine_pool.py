@@ -91,6 +91,7 @@ from .model_settings import (
     specprefill_draft,
     validate_ane_prefill,
 )
+from .oqh.format import is_oqh_checkpoint
 from .patches.ernie5_5.loading import draft_head_bytes as ernie5_5_draft_head_bytes
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.dspark import (
@@ -674,6 +675,12 @@ class EnginePool:
             # on other weights. Keep the allowance on the resident remainder.
             removed = plan_engram_ssd(entry.model_path).table_bytes
             base = min(base, max(0, entry.estimated_size - int(removed * 1.05)))
+        if (
+            entry.config_model_type == "mistral_large5"
+            and entry.text_only_size
+            and getattr(runtime_settings, "skip_vision_encoder", False)
+        ):
+            base = min(base, entry.text_only_size)
         extra = _qwen35_cpu_share_estimated_bytes(entry.model_path, runtime_settings)
         if extra is None:
             # An enabled CPU path with unreadable geometry must not silently
@@ -1341,6 +1348,7 @@ class EnginePool:
         add("trust_remote_code", bool(data.get("trust_remote_code", False)))
         add("external_engine", data.get("external_engine") or None)
         add("index_cache_freq", normalized_index_cache_freq())
+        add("skip_vision_encoder", bool(data.get("skip_vision_encoder", False)))
         # Embedding audio tower residency is decided at load. The audio length
         # only matters while the tower is loaded.
         audio_active = bool(data.get("embedding_audio_enabled", False))
@@ -1450,6 +1458,18 @@ class EnginePool:
             )
             add("qwen35_ane_prefill_max_layers", data.get("qwen35_ane_prefill_max_layers", 64))
             add("qwen35_ane_prefill_dual_ane", data.get("qwen35_ane_prefill_dual_ane", True))
+            causal_active = bool(data.get("qwen35_ane_prefill_causal_pipeline", False))
+            if causal_active:
+                add("qwen35_ane_prefill_causal_pipeline", True)
+                if data.get("qwen35_ane_prefill_attn_mlp_fraction") is not None:
+                    add(
+                        "qwen35_ane_prefill_attn_mlp_fraction",
+                        data.get("qwen35_ane_prefill_attn_mlp_fraction"),
+                    )
+                add(
+                    "qwen35_ane_prefill_attn_q_gate",
+                    bool(data.get("qwen35_ane_prefill_attn_q_gate", False)),
+                )
             add("qwen35_ane_prefill_gdn", data.get("qwen35_ane_prefill_gdn", True))
             if data.get("qwen35_ane_prefill_gdn", True):
                 add(
@@ -2501,6 +2521,11 @@ class EnginePool:
                 f"The LoRA adapter of {entry.model_id} needs Splash 1.8.1 or "
                 f"later (installed: {target.binary.version})"
             )
+        if lora_adapter and is_oqh_checkpoint(entry.model_path):
+            raise ValueError(
+                f"Splash does not support LoRA adapters on oQh weights "
+                f"({entry.model_id})"
+            )
         settings = get_global_settings()
         integrations = settings.integrations
         cfg = self._scheduler_config
@@ -2612,6 +2637,9 @@ class EnginePool:
                     int(getattr(settings, "a8_prefill_min_tokens", 128))
                     if a8_prefill_on(settings)
                     else None
+                ),
+                "activation_fp16": bool(
+                    getattr(settings, "activation_fp16_enabled", False)
                 ),
             },
         )
@@ -4009,6 +4037,10 @@ class EnginePool:
             if entry.runtime_settle_size is not None
             else resident_size
         )
+        if entry.config_model_type == "deepseek_v41" and isinstance(
+            entry.engine, VLMBatchedEngine
+        ):
+            settle_size -= entry.engine._vlm_model.language_model.repacked_bytes
         pre_unload_active = 0 if external else mx.get_active_memory()
         pre_unload_footprint = 0 if external else get_phys_footprint()
 
@@ -5080,6 +5112,7 @@ class EnginePool:
                     "loading_started_at": e.loading_started_at,
                     "estimated_size": e.estimated_size,
                     "resident_estimated_size": self._entry_resident_size(e),
+                    "text_only_size": e.text_only_size,
                     "distributed": deployment is not None,
                     "cluster": (
                         self._cluster_status_payload(deployment)

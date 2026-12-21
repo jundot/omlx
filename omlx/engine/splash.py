@@ -3,8 +3,8 @@
 
 Splash (https://github.com/incoai/splash) runs Qwen3.8-27B,
 Qwen3.6-35B-A3B, Qwen3.5-122B-A10B (Ornith-1.5-122B), Qwen3.8-Flash-Next,
-Flint, Inkling-2-Mini and Qwen4-35B-A3B on its own Metal engine with DFlash2
-speculative decoding.
+Flint, Inkling-2-Mini, Qwen4-35B-A3B and Muse-Glimmer-1.5-30B on its own
+Metal engine with DFlash2 speculative decoding.
 It is a separate program, so this engine does not load weights in-process.
 ``start()`` stages the oMLX model folder as an entry of a private Hugging Face
 cache, launches ``splash serve --offline`` for it on a loopback port and
@@ -46,7 +46,8 @@ from transformers import AutoTokenizer
 from ..api.utils import _consolidate_system_messages
 from ..exceptions import InvalidRequestError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
-from ..oqh.format import is_oqh_config
+from ..oqh.format import CONFIG_KEY as _OQH_CONFIG_KEY
+from ..oqh.format import TRELLIS_VERSION, is_oqh_config
 from ..patches.mlx_vlm_qwen4_exp_compat.residency import qwen4_exp_residency_estimate
 from ..prefill_progress import get_prefill_tracker
 from ..request import DecodeMarks, add_decode_mark, live_decode_rate
@@ -164,6 +165,9 @@ SPARSE_KV_MEMORY_VERSION = (1, 4, 0)
 STRICT_THINKING_VERSION = (1, 7, 8)
 NVFP4_KV_VERSION = (1, 8, 0)
 LORA_VERSION = (1, 8, 1)
+OQH_V2_VERSION = (1, 8, 2)
+CONCURRENT_64_VERSION = (1, 9, 0)
+_LEGACY_MAX_CONCURRENT_REQUESTS = 8
 _PRUNED_EXPERTS_MULTIPLE = 8
 _MODELOPT_ALGOS = frozenset({"NVFP4", "W4A16_NVFP4", "FP8"})
 _COMPRESSED_TENSORS_FORMATS = frozenset({"nvfp4-pack-quantized", "float-quantized"})
@@ -177,6 +181,9 @@ _INKLING2_LAYER_VISITS = 48
 _INKLING2_FULL_ATTENTION_VISITS = 8
 _QWEN4_FAMILY = "Qwen4-35B-A3B"
 _QWEN4_CONTEXT = 1048576
+_MUSE_FAMILY = "Muse-Glimmer-1.5-30B"
+_MUSE_CONTEXT = 1048576
+_MUSE_TEXT_TYPE = "muse_glimmer_text"
 SPLASH_INSTALL_HINT = (
     "Splash is not installed: brew install incoai/tap/splash (M3 or later), "
     "or splash-m1 for M1/M2 Macs (https://github.com/paperniuk/splash/releases)"
@@ -273,6 +280,16 @@ SPLASH_FAMILIES: dict[str, dict[str, Any]] = {
         "head_dim": 128,
         "num_experts_per_tok": 8,
     },
+    _MUSE_FAMILY: {
+        "model_type": _MUSE_TEXT_TYPE,
+        "max_position_embeddings": _MUSE_CONTEXT,
+        "hidden_size": 6656,
+        "num_hidden_layers": 52,
+        "vocab_size": 202048,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 2,
+        "head_dim": 128,
+    },
 }
 # The first Splash release that serves each family, where later than 1.3.0.
 _FAMILY_VERSIONS = {
@@ -281,13 +298,18 @@ _FAMILY_VERSIONS = {
     "Flint": (1, 4, 1),
     _INKLING2_FAMILY: (1, 7, 3),
     _QWEN4_FAMILY: (1, 7, 6),
+    _MUSE_FAMILY: (1, 9, 0),
 }
 # Families Splash loads from GGUFs only, not from MLX checkpoints.
 _GGUF_ONLY_FAMILIES = frozenset({"Qwen3.8-Flash-Next", "Flint"})
 _TEXT_ONLY_FAMILIES = frozenset({"Flint"})
 # Families without YaRN; a longer --max-context stops their startup.
-_NATIVE_CONTEXT_FAMILIES = frozenset({"Flint", _INKLING2_FAMILY, _QWEN4_FAMILY})
+_NATIVE_CONTEXT_FAMILIES = frozenset(
+    {"Flint", _INKLING2_FAMILY, _QWEN4_FAMILY, _MUSE_FAMILY}
+)
+_OWN_VISION_FAMILIES = frozenset({_INKLING2_FAMILY, _MUSE_FAMILY})
 _PLE_STREAM_FAMILIES = frozenset({"Qwen3.8-Flash-Next", _QWEN4_FAMILY})
+_OQH_V2_FAMILIES = frozenset({_QWEN4_FAMILY})
 _TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
 _SHARD_INDEX = "model.safetensors.index.json"
 # Splash serves vision only with one of these from the target repository.
@@ -303,6 +325,7 @@ SPLASH_DRAFT_REPOS = {
     "Flint": "incoai/Flint-DFlash2",
     _INKLING2_FAMILY: "incoai/Inkling-2-Mini-DFlash2",
     _QWEN4_FAMILY: "incoai/Qwen4-35B-A3B-DFlash2",
+    _MUSE_FAMILY: "meta-models/Muse-Glimmer-1.5-30B-assistant",
 }
 
 # Splash quantizes the BF16 DFlash2 draft to 4 bits when it loads it.
@@ -373,6 +396,14 @@ class SplashBinary:
     @property
     def accepts_lora(self) -> bool:
         return self.version_tuple >= LORA_VERSION
+
+    @property
+    def loads_oqh_v2(self) -> bool:
+        return self.version_tuple >= OQH_V2_VERSION
+
+    @property
+    def accepts_64_concurrent_requests(self) -> bool:
+        return self.version_tuple >= CONCURRENT_64_VERSION
 
 
 def _version_tuple(version: str) -> tuple[int, int, int] | None:
@@ -621,13 +652,31 @@ def _is_nvfp4_or_fp8(quant_config: dict) -> bool:
     return False
 
 
-def _quantization_problem(config: dict, binary: SplashBinary) -> str:
+def _quantization_problem(config: dict, binary: SplashBinary, family: str) -> str:
     if is_oqh_config(config):
-        return "Splash does not read oQh weights"
+        block = config[_OQH_CONFIG_KEY]
+        version = block.get("version") if isinstance(block, dict) else None
+        if version != TRELLIS_VERSION:
+            return "Splash does not read oQh v1 weights"
+        if family not in _OQH_V2_FAMILIES:
+            return f"Splash does not read oQh v2 weights for {family}"
+        if not binary.loads_oqh_v2:
+            minimum = _version_text(OQH_V2_VERSION)
+            return (
+                f"{binary.label} {binary.version} does not read oQh v2 weights; "
+                f"Splash {minimum} or later is required"
+            )
+        return ""
     quant = config.get("quantization")
     if not isinstance(quant, dict):
         quant_config = config.get("quantization_config") or {}
         nvidia = isinstance(quant_config, dict) and _is_nvfp4_or_fp8(quant_config)
+        fractional = (
+            isinstance(quant_config, dict)
+            and quant_config.get("quant_method") == "fractional_q4"
+        )
+        if family == _MUSE_FAMILY and (fractional or not quant_config):
+            return ""
         if binary.loads_nvidia_quantization:
             if nvidia:
                 return ""
@@ -688,6 +737,8 @@ class SplashTarget:
             return _INKLING2_CONTEXT
         if self.family == _QWEN4_FAMILY:
             return _QWEN4_CONTEXT
+        if self.family == _MUSE_FAMILY:
+            return _MUSE_CONTEXT
         return SPLASH_NATIVE_CONTEXT
 
     @property
@@ -755,7 +806,7 @@ def _check_model(
         ):
             return "Split GGUFs need Splash 1.4.0 or later"
     else:
-        problem = _quantization_problem(config, binary)
+        problem = _quantization_problem(config, binary, family)
         if problem:
             return problem
     tokenizer = _tokenizer_dir(path, family)
@@ -973,7 +1024,7 @@ def _snapshot_additions(model_path: Path) -> dict[str, Path | bytes]:
                 additions[name] = tokenizer / name
     if (
         splash_has_vision(config)
-        and splash_family(config) != _INKLING2_FAMILY
+        and splash_family(config) not in _OWN_VISION_FAMILIES
         and not any((model_path / name).is_file() for name in _PROCESSOR_FILES)
     ):
         vision = config["vision_config"]
@@ -1102,16 +1153,21 @@ def _chat_part(part: Any) -> Any:
     return {"type": "image_url", "image_url": image_url}
 
 
-def _check_media(messages: list[dict[str, Any]]) -> None:
+def _check_media(messages: list[dict[str, Any]], *, allow_video: bool = False) -> None:
     """Refuse content parts Splash cannot read before they reach it."""
+    unsupported = _UNSUPPORTED_MEDIA_TYPES
+    allowed = "text and image"
+    if allow_video:
+        unsupported -= {"video_url"}
+        allowed = "text, image and video"
     for message in messages:
         content = message.get("content")
         if not isinstance(content, list):
             continue
         for part in content:
-            if isinstance(part, dict) and part.get("type") in _UNSUPPORTED_MEDIA_TYPES:
+            if isinstance(part, dict) and part.get("type") in unsupported:
                 raise InvalidRequestError(
-                    "Splash models take text and image input only, "
+                    f"Splash models take {allowed} input only, "
                     f"not {part['type']!r} content"
                 )
 
@@ -1544,10 +1600,10 @@ class SplashEngine(BaseEngine):
             options.max_concurrent_requests
             and self._target.binary.accepts_max_concurrent_requests
         ):
-            command += [
-                "--max-concurrent-requests",
-                str(options.max_concurrent_requests),
-            ]
+            limit = options.max_concurrent_requests
+            if not self._target.binary.accepts_64_concurrent_requests:
+                limit = min(limit, _LEGACY_MAX_CONCURRENT_REQUESTS)
+            command += ["--max-concurrent-requests", str(limit)]
         if (
             options.sparse_kv_memory_bytes > 0
             and self._target.binary.accepts_sparse_kv_memory
@@ -1877,7 +1933,9 @@ class SplashEngine(BaseEngine):
             presence_penalty,
             kwargs,
         )
-        _check_media(messages)
+        _check_media(
+            messages, allow_video=self._vision and self._target.family == _MUSE_FAMILY
+        )
         body["messages"] = splash_messages(messages)
         if tools:
             body["tools"] = tools
