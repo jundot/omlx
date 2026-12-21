@@ -46,7 +46,6 @@ _READ_WIDE_BLOCK = 16
 
 
 _qwen4_target_depth = ContextVar("qwen4_dflash2_target_depth", default=None)
-# Native Qwen4 text models (Qwen4 MoE, Qwen3.8 Flash Next) that verify DFlash2 drafts.
 _QWEN4_TEXT_MODEL_TYPES = frozenset({"qwen4_moe_text", "qwen4_exp_text"})
 _upstream_dflash2_from_dict = DFlash2Config.from_dict.__func__
 

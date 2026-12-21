@@ -5948,10 +5948,6 @@ class Qwen4ExpDecoderLayer(nn.Module):
         return _hc_write(hyper_input, branch, injection_weights)
 
 
-# The target feature each Qwen4 text model's DFlash2 draft was trained on:
-# Qwen4 MoE reads the next layer's mixed attention input, after its optional
-# PLE; Qwen3.8 Flash Next reads the completed layer output averaged over the
-# hyper-connection streams.
 _DRAFT_FEATURES = {
     "qwen4_moe_text": "attention_input",
     "qwen4_exp_text": "stream_mean",
@@ -6013,7 +6009,6 @@ class Qwen4ExpModel(nn.Module):
             ssm_mask = mask
 
         capture = set(capture_layer_ids or [])
-        # Draft layer ids name layer outputs (see _DRAFT_FEATURES).
         draft_capture = None
         if capture and self.args.model_type in _DRAFT_FEATURES:
             owner = getattr(self, "_omlx_mtp_prime_host", None)
@@ -6061,7 +6056,6 @@ class Qwen4ExpModel(nn.Module):
             ):
                 mx.async_eval(hidden_states, *(write or ()))
             if hidden_sink is not None and draft_capture == "stream_mean" and index in capture:
-                # The pending write stays pending: the target's own path is unchanged.
                 completed = hidden_states if write is None else _hc_write(hidden_states, *write)
                 hidden_sink.append(
                     completed.reshape(
