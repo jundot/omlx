@@ -3394,9 +3394,8 @@ async def _with_json_keepalive(
     task = asyncio.ensure_future(coro_or_task)
     keepalive_elapsed = 0.0
 
-    yield " "
-
     try:
+        yield " "
         while not task.done():
             done, _ = await asyncio.wait({task}, timeout=disconnect_poll)
             if done:
