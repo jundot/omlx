@@ -104,8 +104,6 @@ class TrellisLinear(_Tensors):
                 gemm.DensePrefill(*args, prs, *signs),
             )
             object.__setattr__(self, "_kernels", kernels)
-            if kernels[1].nax and self._group is None:
-                object.__setattr__(self, "_nax", nax_rows.NaxRows(kernels[0]))
         return self._kernels
 
     def __call__(self, x: mx.array) -> mx.array:

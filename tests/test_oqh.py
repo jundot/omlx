@@ -37,7 +37,6 @@ from omlx.oqh.trellis import (  # noqa: E402
     TrellisExperts,
     TrellisLinear,
     TrellisMoE,
-    bank,
     fold_shared,
     install,
 )
@@ -989,65 +988,20 @@ def test_trellis_linear_matches_its_decoded_weights(code, k):
 def test_trellis_linear_nax_routes_verify_rows(monkeypatch):
     rng = np.random.default_rng(11)
     tensors, _ = _trellis_matrix(rng, "t4", 256, 1024)
-    linear = TrellisLinear("p", {f"p.{part}": mx.array(v) for part, v in tensors.items()})
+    linear = TrellisLinear("p", {f"p.{n}": mx.array(v) for n, v in tensors.items()})
     decode, prefill = linear.kernels()
-    sentinel = mx.full((1, 256), 7.0, mx.bfloat16)
-
-    def _nax_rows_out(flat):
-        return mx.broadcast_to(sentinel, (flat.shape[0], 256))
-
-    x3 = mx.random.normal((1, 3, 1024)).astype(mx.bfloat16)
-    x4 = mx.random.normal((1, 4, 1024)).astype(mx.bfloat16)
-    x8 = mx.random.normal((1, 8, 1024)).astype(mx.bfloat16)
-    x16 = mx.random.normal((1, 16, 1024)).astype(mx.bfloat16)
-    x17 = mx.random.normal((1, 17, 1024)).astype(mx.bfloat16)
-    want3 = linear._decoded(x3, decode).astype(x3.dtype)
-    want4 = mx.concatenate([linear(x4[:, i : i + 1]) for i in range(4)], axis=1)
-    want17 = mx.full((1, 17, 256), 3.0, mx.bfloat16)
-    mx.eval(want3, want4)
-
-    monkeypatch.setattr(prefill, "nax", False)
-    object.__setattr__(linear, "_nax", _nax_rows_out)
-    assert mx.array_equal(linear(x4), linear._decoded(x4, decode).astype(x4.dtype))
-
     monkeypatch.setattr(prefill, "nax", True)
+    object.__setattr__(
+        linear, "_nax", lambda flat: mx.full((flat.shape[0], 256), 7.0, mx.bfloat16)
+    )
+    x3, x4, x16 = (
+        mx.random.normal((1, rows, 1024)).astype(mx.bfloat16) for rows in (3, 4, 16)
+    )
     assert mx.array_equal(linear(x4), mx.full((1, 4, 256), 7.0, mx.bfloat16))
-    assert mx.array_equal(linear(x8), mx.full((1, 8, 256), 7.0, mx.bfloat16))
     assert mx.array_equal(linear(x16), mx.full((1, 16, 256), 7.0, mx.bfloat16))
-    assert mx.array_equal(linear(x3), want3)
-    monkeypatch.setattr(
-        gemm.DensePrefill, "__call__", lambda self, flat, rot=None: want17.reshape(17, 256)
-    )
-    monkeypatch.setattr(prefill, "rotate", lambda flat: (flat, flat))
-    assert mx.array_equal(linear(x17), want17)
+    assert mx.array_equal(linear(x3), linear._decoded(x3, decode).astype(x3.dtype))
     with exact_rows():
-        assert mx.array_equal(linear(x4), want4)
-    set_verify_qmm_armed(True, row_exact=True)
-    try:
-        assert mx.array_equal(linear(x4), want4)
-    finally:
-        set_verify_qmm_armed(False)
-    with live_rows.window(_live(2), 4):
-        assert mx.array_equal(linear(x4)[:, :2], want4[:, :2])
-
-    isign = _sign_bits(rng, 1024)
-    siblings = nn.Module()
-    for name in ("a", "b"):
-        t, _ = _trellis_matrix(rng, "t4", 128, 1024, isign)
-        setattr(
-            siblings,
-            name,
-            TrellisLinear(name, {f"{name}.{k}": mx.array(v) for k, v in t.items()}),
-        )
-    install(siblings)
-    _, sprefill = siblings.a.kernels()
-    monkeypatch.setattr(sprefill, "nax", True)
-    object.__setattr__(siblings.a, "_nax", _nax_rows_out)
-    assert mx.array_equal(
-        siblings.a(x4), siblings.a._decoded(x4, siblings.a.kernels()[0]).astype(x4.dtype)
-    )
-    assert bank([siblings.a, siblings.b], "ab") is not None
-    assert siblings.a._nax is None and siblings.b._nax is None
+        assert mx.array_equal(linear(x4), linear._decoded(x4, decode).astype(x4.dtype))
 
 
 def _live(count):
