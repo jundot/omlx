@@ -3925,6 +3925,15 @@ class _DiscoveredPlan:
             mx.clear_cache()
             return result
 
+        if kind == "qscale_snap":
+            weight = self._materialize_expr(expr[1])
+            scale = self._materialize_expr(expr[2])
+            result = mistral_large5_oq.snap_qscaled_bf16(weight, scale, xp=mx)
+            if len(expr) > 3 and expr[3] is not None:
+                result = result.astype(expr[3])
+            mx.eval(result)
+            return result
+
         child_kinds = {"reshape", "slice", "transpose", "expand_dims", "astype", "mul"}
         if kind in child_kinds:
             arr = self._materialize_expr(expr[2])

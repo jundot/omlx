@@ -24,6 +24,7 @@ from ... import oq
 from .config import ModelConfig, TextConfig, blocks_of_sublayers
 from .language import LanguageModel
 from .processing import tekken_tokenizer, write_processor_configs, write_tokenizer_files
+from .qscale_snap import snap_qscaled_bf16
 
 MODEL_TYPE = "mistral_large5"
 _PREFIX = "language_model."
@@ -191,6 +192,50 @@ def _vision(key, value, heads, head_dim):
     return f"vision_tower.transformer.layers.{layer}.{_VISION_BLOCK[part]}", value
 
 
+_QSCALE_SUFFIX = ".qscale_weight"
+_TRACKED_DTYPES = {"BF16": mx.bfloat16, "F16": mx.float16, "F32": mx.float32}
+
+
+def _tracked_qscale_snap(value, scale):
+    """Record a two-source qscale snap in oQ's streaming sanitize plan."""
+    if not isinstance(scale, oq._TrackedTensor):
+        return value._unreplayable()
+    weight_expr, scale_expr = value.as_expr(), scale.as_expr()
+    if weight_expr is None or scale_expr is None:
+        return value._unreplayable(extra_sources=scale.sources)
+    sources = list(value.sources)
+    sources.extend(source for source in scale.sources if source not in sources)
+    return oq._TrackedTensor(
+        value.shape,
+        value.dtype,
+        sources=sources,
+        transform="expr",
+        expr=(
+            "qscale_snap",
+            weight_expr,
+            scale_expr,
+            _TRACKED_DTYPES.get(value.dtype),
+        ),
+    )
+
+
+def _snap_qscaled_weight(key, value, qscale_keys, weights):
+    """Snap a qscaled BF16 ``key`` to its FP8 grid, if it has a qscale."""
+    scale_key = qscale_keys.get(key)
+    if scale_key is None:
+        return value
+    if isinstance(value, oq._TrackedTensor):
+        if value.dtype != "BF16":
+            return value
+        return _tracked_qscale_snap(value, weights[scale_key])
+    if value.dtype != mx.bfloat16:
+        # Packed MXFP4 experts carry `.weight_scale`, not `.qscale_weight`; never
+        # reinterpret a non-BF16 tensor through the qscale path.
+        return value
+    snapped = snap_qscaled_bf16(value, weights[scale_key], xp=mx)
+    return snapped.astype(value.dtype)
+
+
 def sanitizer(config, *, text_only):
     """oQ's replayable sanitize: release keys to the runtime model's parameters."""
     text = config["text_config"]
@@ -203,10 +248,16 @@ def sanitizer(config, *, text_only):
     vision = config.get("vision_config") or {}
 
     def sanitize(weights):
+        qscale_keys = {
+            key[: -len(_QSCALE_SUFFIX)] + ".weight": key
+            for key in weights.keys()
+            if key.endswith(_QSCALE_SUFFIX)
+        }
         out, parts, experts = {}, {}, {}
         for key, value in weights.items():
-            if key.endswith(".qscale_weight"):
+            if key.endswith(_QSCALE_SUFFIX):
                 continue
+            value = _snap_qscaled_weight(key, value, qscale_keys, weights)
             if key.startswith(_VISION_PREFIXES):
                 if not text_only:
                     name, value = _vision(
