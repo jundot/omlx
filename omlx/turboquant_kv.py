@@ -41,6 +41,12 @@ from mlx_vlm.turboquant import (
     turboquant_enabled,
 )
 
+from .patches.vlm_batch_kv_capacity import (
+    _EARLY_GROWTH_MIN_BYTES,
+    _early_growth,
+    _packed_growth,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -529,12 +535,36 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         self._cached_state = None
         self._cached_state_offset = -1
 
+    def _is_large(self) -> bool:
+        if self.keys is None:
+            return False
+        nbytes = _state_nbytes(self.keys) + _state_nbytes(self.values)
+        return nbytes >= _EARLY_GROWTH_MIN_BYTES
+
+    def _grow_early(self, count: int) -> None:
+        capacity, used = _state_length(self.keys), self._phys_end
+        step = _growth_step(capacity)
+        lead = max(step // 2, _packed_growth["lead"])
+        needed = used + count + lead
+        if capacity >= needed:
+            return
+        # One bank per step: the scheduler clears the pool before the next grows.
+        # The second lead keeps this bank from growing again before the others had their turn.
+        self.keys = _reserve_state_capacity(self.keys, used, needed + lead, step)
+        self.values = _reserve_state_capacity(self.values, used, needed + lead, step)
+        _early_growth["allowed"] = False
+        _early_growth["grown"] = True
+
     # ---- update_and_fetch override for B>1 only ----------------------------
 
     def update_and_fetch(self, keys: mx.array, values: mx.array):
         if isinstance(self.offset, int):
             # B=1: parent's method directly (zero overhead)
             return super().update_and_fetch(keys, values)
+        if keys.shape[2] < _MIN_GROWTH_STEP and self._is_large():
+            _packed_growth["tokens"] += keys.shape[2]
+            if _early_growth["allowed"]:
+                self._grow_early(keys.shape[2])
         if self._row_ends is not None:
             return self._update_rows(keys, values)
         # B>1: track per-request offset separately from state offset
@@ -730,7 +760,8 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
 
         if max_idx > 0 and ref_keys is not None:
             # Both sides go end-aligned into one buffer with room to grow.
-            capacity = _spare_capacity(max_idx)
+            lead = _packed_growth["lead"] if self._is_large() else 0
+            capacity = _spare_capacity(max_idx + lead)
             rows = s_rows + o_rows
             self.keys = _place_states(
                 ref_keys,

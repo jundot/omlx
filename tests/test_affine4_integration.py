@@ -16,7 +16,7 @@ from mlx_lm.models.cache import (
     RotatingKVCache,
     make_prompt_cache,
 )
-from mlx_vlm.turboquant import _state_length
+from mlx_vlm.turboquant import _reserve_state_capacity, _state_length
 
 from omlx.affine4 import (
     Affine4KVCache,
@@ -33,6 +33,12 @@ from omlx.engine_pool import EnginePool
 from omlx.model_settings import ModelSettings
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches.turboquant_attention import apply_turboquant_attention_patch
+from omlx.patches.vlm_batch_kv_capacity import (
+    _early_growth,
+    _packed_growth,
+    allow_early_kv_growth,
+    take_early_kv_growth,
+)
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, _is_turboquant_kv_family_cache
 from omlx.turboquant_kv import BatchTurboQuantKVCache, TurboQuantKVCache
@@ -307,6 +313,106 @@ def test_external_prefill_updates_the_last_layer_state_in_place(
     assert len(seeds) == (4 if captures_last_layer else 0)
     assert len(buffers) == 3
     assert buffers[1:] == buffers[:1] * 2
+
+
+@pytest.fixture
+def packed_growth(monkeypatch):
+    monkeypatch.setitem(_early_growth, "allowed", False)
+    monkeypatch.setitem(_early_growth, "grown", False)
+    monkeypatch.setitem(_packed_growth, "tokens", 0)
+    monkeypatch.setitem(_packed_growth, "lead", 0)
+
+
+def test_large_packed_banks_grow_early_one_layer_per_step(monkeypatch, packed_growth):
+    monkeypatch.setattr("omlx.turboquant_kv._EARLY_GROWTH_MIN_BYTES", 0)
+    token = mx.zeros((2, 2, 1, 64), mx.float16)
+
+    def banks():
+        layers = [
+            BatchAffine8KVCache.merge(
+                [_affine8_cache(4032, 30 + i), _affine8_cache(4032, 40 + i)]
+            )
+            for i in range(4)
+        ]
+        mx.eval([(layer.keys, layer.values) for layer in layers])
+        return layers
+
+    def step(layers):
+        for layer in layers:
+            layer.update_and_fetch(token, token)
+        mx.eval([(layer.keys, layer.values) for layer in layers])
+
+    # 64 spare columns: the 65th token grows every bank that has not grown.
+    expected = banks()
+    for _ in range(65):
+        step(expected)
+    layers = banks()
+    capacity = _state_length(layers[0].keys)
+    for n in range(1, 66):
+        allow_early_kv_growth(True)
+        step(layers)
+        assert take_early_kv_growth() == (n <= 4)
+        grown = min(n, 4)
+        assert [_state_length(layer.keys) for layer in layers] == [
+            capacity + 256
+        ] * grown + [capacity] * (4 - grown)
+
+    for layer, want in zip(layers, expected):
+        assert layer.offset.tolist() == want.offset.tolist() == [4097, 4097]
+        for row in range(2):
+            assert _fields_equal(
+                _row_fields(layer, row, 0, 4097), _row_fields(want, row, 0, 4097)
+            )
+
+
+def test_many_packed_layers_all_grow_early_in_turn(
+    monkeypatch, packed_growth, scheduler
+):
+    monkeypatch.setattr("omlx.turboquant_kv._EARLY_GROWTH_MIN_BYTES", 1)
+    layers = [
+        BatchAffine8KVCache.merge([_affine8_cache(600, i), _affine8_cache(600, i)])
+        for i in range(12)
+    ]
+    for layer in layers:
+        layer.keys = _reserve_state_capacity(layer.keys, 600, 1400, 256)
+        layer.values = _reserve_state_capacity(layer.values, 600, 1400, 256)
+    tokens = mx.zeros((2, 2, 4, 64), mx.float16)
+    turns = []
+    for _ in range(400):
+        before = [_state_length(layer.keys) for layer in layers]
+        for layer in layers:
+            layer.update_and_fetch(tokens, tokens)
+        after = [_state_length(layer.keys) for layer in layers]
+        turns += [[i for i in range(12) if after[i] != before[i]]]
+        scheduler._step_counter += 1
+        if scheduler._deferred_clear_at == scheduler._step_counter:
+            scheduler._deferred_clear_at = None
+        scheduler._pace_early_kv_growth()
+
+    assert max(len(turn) for turn in turns) == 1
+    assert {i for turn in turns for i in turn} == set(range(12))
+
+
+def test_small_packed_banks_grow_only_when_full(packed_growth):
+    batch = BatchAffine8KVCache.merge([_affine8_cache(448, 1), _affine8_cache(448, 2)])
+    token = mx.zeros((2, 2, 1, 64), mx.float16)
+    for _ in range(64):
+        allow_early_kv_growth(True)
+        batch.update_and_fetch(token, token)
+        assert _state_length(batch.keys) == 512
+    assert not take_early_kv_growth()
+    assert _packed_growth["tokens"] == 0
+
+
+@pytest.mark.parametrize("min_bytes,capacity", [(1, 1280), (1024**3, 768)])
+def test_join_leaves_large_banks_room_for_every_layer_to_grow(
+    monkeypatch, packed_growth, min_bytes, capacity
+):
+    monkeypatch.setattr("omlx.turboquant_kv._EARLY_GROWTH_MIN_BYTES", min_bytes)
+    _packed_growth["lead"] = 500
+    batch = BatchAffine8KVCache.merge([_affine8_cache(600, 1), _affine8_cache(600, 2)])
+    batch.extend(BatchAffine8KVCache.merge([_affine8_cache(600, 3)]))
+    assert _state_length(batch.keys) == capacity
 
 
 @pytest.mark.parametrize(
