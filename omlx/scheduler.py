@@ -4385,13 +4385,13 @@ class Scheduler:
             return False
         if (
             getattr(self, "_turboquant_kv_scheme", "turboquant")
-            not in ("affine4", "affine8")
+            not in ("affine4", "affine8", "nvfp4")
             and self._model_uses_attention_sinks()
         ):
             return False
 
         scheme = getattr(self, "_turboquant_kv_scheme", "turboquant")
-        uniform_qsa = scheme in ("affine4", "affine8")
+        uniform_qsa = scheme in ("affine4", "affine8", "nvfp4")
 
         def _ok(c: Any) -> bool:
             class_name = type(c).__name__
@@ -4473,15 +4473,20 @@ class Scheduler:
 
         converted = 0
         bits = float(self._turboquant_kv_bits)
-        qsa_bits = int(round(bits))
+        from .model_settings import qsa_quant_params
+
+        qsa_group_size, qsa_bits, qsa_mode = qsa_quant_params(scheme, bits)
         for i, cache_obj in enumerate(prompt_cache):
             if type(cache_obj).__name__ == "QSAKVCache" and scheme in (
                 "affine4",
                 "affine8",
+                "nvfp4",
             ):
                 if i == last_kv_idx:
                     continue
-                prompt_cache[i] = cache_obj.to_quantized(group_size=64, bits=qsa_bits)
+                prompt_cache[i] = cache_obj.to_quantized(
+                    group_size=qsa_group_size, bits=qsa_bits, mode=qsa_mode
+                )
                 converted += 1
             elif isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
                 if i == last_kv_idx:
@@ -4526,15 +4531,20 @@ class Scheduler:
 
         converted = 0
         bits = float(self._turboquant_kv_bits)
-        qsa_bits = int(round(bits))
+        from .model_settings import qsa_quant_params
+
+        qsa_group_size, qsa_bits, qsa_mode = qsa_quant_params(scheme, bits)
         for i, cache_obj in enumerate(prompt_cache):
             if type(cache_obj).__name__ == "QSAKVCache" and scheme in (
                 "affine4",
                 "affine8",
+                "nvfp4",
             ):
                 if i == last_kv_idx:
                     continue
-                prompt_cache[i] = cache_obj.to_quantized(group_size=64, bits=qsa_bits)
+                prompt_cache[i] = cache_obj.to_quantized(
+                    group_size=qsa_group_size, bits=qsa_bits, mode=qsa_mode
+                )
                 converted += 1
             elif isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
                 restored_prefix = getattr(cache_obj, _RESTORED_TQ_PREFIX_ATTR, None)
@@ -4689,7 +4699,7 @@ class Scheduler:
         if (
             getattr(self, "_turboquant_kv_bits", None) is not None
             and getattr(self, "_turboquant_kv_scheme", "turboquant")
-            in ("affine4", "affine8")
+            in ("affine4", "affine8", "nvfp4")
             and self._turboquant_eligible(prompt_cache)
         ):
             with mx.stream(self._stream):
@@ -17620,18 +17630,21 @@ class Scheduler:
                 if (
                     self._turboquant_kv_bits is not None
                     and getattr(self, "_turboquant_kv_scheme", "turboquant")
-                    in ("affine4", "affine8")
+                    in ("affine4", "affine8", "nvfp4")
                     and cache_list_for_tq is not None
                     and any(_is_qsa_kv_cache(c) for c in cache_list_for_tq)
                     and self._turboquant_eligible(cache_list_for_tq)
                     and isinstance(head_dim, int)
                     and head_dim > 0
                 ):
-                    qsa_bits = int(round(float(self._turboquant_kv_bits)))
-                    quant_dtype_size = (
-                        (head_dim * qsa_bits + 31) // 32 * 4
-                        + 2 * max(1, head_dim // 64) * base_dtype_size
-                    ) / head_dim
+                    if getattr(self, "_turboquant_kv_scheme", "turboquant") == "nvfp4":
+                        quant_dtype_size = ((head_dim // 8) * 4 + (head_dim // 16)) / head_dim
+                    else:
+                        qsa_bits = int(round(float(self._turboquant_kv_bits)))
+                        quant_dtype_size = (
+                            (head_dim * qsa_bits + 31) // 32 * 4
+                            + 2 * max(1, head_dim // 64) * base_dtype_size
+                        ) / head_dim
                     qsa_count = sum(1 for c in cache_list_for_tq if _is_qsa_kv_cache(c))
                     if self._turboquant_skip_last and qsa_count > 1:
                         qsa_kv_dtype_size = (

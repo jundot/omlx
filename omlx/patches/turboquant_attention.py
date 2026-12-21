@@ -1142,6 +1142,29 @@ def apply_turboquant_attention_patch() -> bool:
                 mask=mask,
             )
 
+        if (
+            isinstance(keys, tuple)
+            and len(keys) == 2
+            and getattr(real_cache, "mode", None) == "nvfp4"
+        ):
+            dk = mx.dequantize(
+                *keys,
+                group_size=real_cache.group_size,
+                bits=real_cache.bits,
+                mode="nvfp4",
+                dtype=queries.dtype,
+            )
+            dv = mx.dequantize(
+                *values,
+                group_size=real_cache.group_size,
+                bits=real_cache.bits,
+                mode="nvfp4",
+                dtype=queries.dtype,
+            )
+            return mx.fast.scaled_dot_product_attention(
+                queries, dk, dv, scale=scale, mask=mask
+            )
+
         return original_sdpa(queries, keys, values, cache, scale, mask, sinks)
 
     # Patch the module attribute

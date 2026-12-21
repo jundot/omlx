@@ -710,11 +710,11 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
             arrays.extend([self._index_keys, self._index_position_ids])
         return arrays
 
-    def to_quantized(self, group_size: int = 64, bits: int = 4):
-        cache = QSAQuantizedKVCache(group_size=group_size, bits=bits)
+    def to_quantized(self, group_size: int = 64, bits: int = 4, mode: str = "affine"):
+        cache = QSAQuantizedKVCache(group_size=group_size, bits=bits, mode=mode)
         if self.keys is None and self.index_keys is None:
             return cache
-        base = super().to_quantized(group_size=group_size, bits=bits)
+        base = super().to_quantized(group_size=group_size, bits=bits, mode=mode)
         cache.keys = None if base.keys is None else tuple(base.keys)
         cache.values = None if base.values is None else tuple(base.values)
         cache.offset = base.offset
@@ -1723,15 +1723,15 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
     step = 8192
     geometric_growth = True
 
-    def __init__(self, group_size: int = 64, bits: int = 8):
-        super().__init__(group_size=group_size, bits=bits)
+    def __init__(self, group_size: int = 64, bits: int = 8, mode: str = "affine"):
+        super().__init__(group_size=group_size, bits=bits, mode=mode)
         self._init_indexer_cache()
 
     def to_batch(self, left_padding):
         """Convert a singleton quantized QSA cache without dropping indexer state."""
 
         batch = BatchQSAQuantizedKVCache(
-            left_padding, group_size=self.group_size, bits=self.bits
+            left_padding, group_size=self.group_size, bits=self.bits, mode=self.mode
         )
         padding = mx.array(left_padding)
         if self.empty() and self.index_keys is None:
@@ -1836,7 +1836,7 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
 
     def _omlx_clone_prefix(self, length):
         keys, values, index_keys, positions = self.state
-        clone = type(self)(group_size=self.group_size, bits=self.bits)
+        clone = type(self)(group_size=self.group_size, bits=self.bits, mode=self.mode)
         clone.state = (
             None if keys is None else tuple(p[..., :length, :] + 0 for p in keys),
             None if values is None else tuple(p[..., :length, :] + 0 for p in values),
@@ -1854,7 +1854,7 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
         return clone
 
     def extract(self, idx):
-        cache = QSAQuantizedKVCache(self.group_size, self.bits)
+        cache = QSAQuantizedKVCache(self.group_size, self.bits, self.mode)
         if self.keys is not None:
             cache.keys = tuple(
                 mx.contiguous(x[idx : idx + 1, :, : self.offset, :])
@@ -1901,10 +1901,12 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
 
     _omlx_mtp_verify_attention_cache = False
 
-    def __init__(self, left_padding, group_size: int = 64, bits: int = 8):
+    def __init__(
+        self, left_padding, group_size: int = 64, bits: int = 8, mode: str = "affine"
+    ):
         self._independent = None
         self._kv = BatchQuantizedKVCache(
-            left_padding, group_size=group_size, bits=bits
+            left_padding, group_size=group_size, bits=bits, mode=mode
         )
         self.index_keys = None
         self.index_position_ids = None
@@ -1935,21 +1937,31 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
     def bits(self) -> int:
         return self.kv_cache.bits
 
+    @property
+    def mode(self) -> str:
+        return getattr(self.kv_cache, "mode", "affine")
+
     def extend(self, other):
         if not isinstance(other, BatchQSAQuantizedKVCache):
             raise TypeError(
                 f"Cannot extend BatchQSAQuantizedKVCache with {type(other)}"
             )
-        if self.group_size != other.group_size or self.bits != other.bits:
+        if (
+            self.group_size != other.group_size
+            or self.bits != other.bits
+            or self.mode != other.mode
+        ):
             raise ValueError(
                 "Cannot extend BatchQSAQuantizedKVCache with mixed quantization: "
-                f"({self.group_size}, {self.bits}) vs "
-                f"({other.group_size}, {other.bits})"
+                f"({self.group_size}, {self.bits}, {self.mode}) vs "
+                f"({other.group_size}, {other.bits}, {other.mode})"
             )
         super().extend(other)
 
     def _new_row_cache(self):
-        return QSAQuantizedKVCache(group_size=self.group_size, bits=self.bits)
+        return QSAQuantizedKVCache(
+            group_size=self.group_size, bits=self.bits, mode=self.mode
+        )
 
     def trim_right(self, right_padding) -> None:
         rows = [int(value) for value in right_padding]
@@ -1963,11 +1975,18 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
 
     @classmethod
     def _empty_row_for(cls, cache):
-        return QSAQuantizedKVCache(group_size=cache.group_size, bits=cache.bits)
+        return QSAQuantizedKVCache(
+            group_size=cache.group_size, bits=cache.bits, mode=cache.mode
+        )
 
     @classmethod
     def _build_merged_batch(cls, rows, lengths):
-        out = cls([0] * len(rows), group_size=rows[0].group_size, bits=rows[0].bits)
+        out = cls(
+            [0] * len(rows),
+            group_size=rows[0].group_size,
+            bits=rows[0].bits,
+            mode=rows[0].mode,
+        )
         out._kv = BatchQuantizedKVCache.merge(rows)
         return out
 
@@ -2726,16 +2745,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         if dense_rows:
             dense_stop = past_len + dense_rows
             if quantized_cache:
+                kv_mode = "nvfp4" if len(keys) == 2 else "affine"
                 dense_k = mx.dequantize(
                     *(p[:, :, :dense_stop] for p in keys),
                     group_size=kv_group_size,
                     bits=kv_bits,
+                    mode=kv_mode,
                     dtype=queries.dtype,
                 )
                 dense_v = mx.dequantize(
                     *(p[:, :, :dense_stop] for p in values),
                     group_size=kv_group_size,
                     bits=kv_bits,
+                    mode=kv_mode,
                     dtype=queries.dtype,
                 )
             else:
@@ -3419,16 +3441,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     values, flat_tokens, out_dtype=queries.dtype
                 )
             elif isinstance(cache, BatchQSAQuantizedKVCache):
+                kv_mode = "nvfp4" if len(keys) == 2 else "affine"
                 selected_keys = mx.dequantize(
                     *(mx.take_along_axis(p, gather, axis=2) for p in keys),
                     group_size=cache.group_size,
                     bits=cache.bits,
+                    mode=kv_mode,
                     dtype=queries.dtype,
                 )
                 selected_values = mx.dequantize(
                     *(mx.take_along_axis(p, gather, axis=2) for p in values),
                     group_size=cache.group_size,
                     bits=cache.bits,
+                    mode=kv_mode,
                     dtype=queries.dtype,
                 )
             else:
@@ -3991,16 +4016,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             position_embeddings,
             mask,
         )
+        kv_mode = "nvfp4" if len(keys) == 2 else "affine"
         dense_keys = mx.dequantize(
             *(mx.contiguous(p) for p in keys),
             group_size=cache.group_size,
             bits=cache.bits,
+            mode=kv_mode,
             dtype=queries.dtype,
         )
         dense_values = mx.dequantize(
             *(mx.contiguous(p) for p in values),
             group_size=cache.group_size,
             bits=cache.bits,
+            mode=kv_mode,
             dtype=queries.dtype,
         )
         output = mx.fast.scaled_dot_product_attention(

@@ -36,6 +36,12 @@ _NATIVE_QSA_MAIN_DISABLED = False
 _NATIVE_QSA_MAIN_PROVEN = False
 _NAX_QSA_MAIN_DISABLED = False
 _NAX_QSA_MAIN_PROVEN = False
+_NAX_QSA_MAIN_NVFP4_DISABLED = False
+_NAX_QSA_MAIN_NVFP4_PROVEN = False
+_DECODE_NVFP4_DISABLED = False
+_DECODE_NVFP4_PROVEN = False
+_GATHER_DEQUANT_NVFP4_DISABLED = False
+_GATHER_DEQUANT_NVFP4_PROVEN = False
 _GATHER_DEQUANT_Q8_KERNEL = None
 
 # Query rows from which each native kernel engages. Measured on M5 (NAX) and
@@ -1399,7 +1405,7 @@ _TOKEN_MAJOR_MAX_TOKENS = 131072
 
 
 def _is_quantized_kv(kv) -> bool:
-    return isinstance(kv, (tuple, list)) and len(kv) == 3
+    return isinstance(kv, (tuple, list)) and len(kv) in (2, 3)
 
 
 def _validate_qsa_kv(
@@ -1416,12 +1422,13 @@ def _validate_qsa_kv(
     if _is_quantized_kv(keys):
         if (
             not _is_quantized_kv(values)
+            or len(values) != len(keys)
             or kv_group_size is None
             or kv_bits is None
             or keys[0].ndim != 4
             or values[0].shape != keys[0].shape
         ):
-            raise ValueError("QSA quantized keys and values must be matching 3-tuples")
+            raise ValueError("QSA quantized keys and values must be matching tuples")
         if keys[0].shape[0] != batch or keys[0].shape[1] != num_key_value_heads:
             raise ValueError("QSA K/V do not match the configured geometry")
         return True, int(keys[0].shape[2])
@@ -1537,8 +1544,155 @@ def _gather_qsa_kv(
         and dtype in (mx.bfloat16, mx.float16)
     ):
         return _gather_dequant_q8_kv_rows(kv, indices, out_dtype=dtype)
+    if (
+        len(kv) == 2
+        and bits == 4
+        and group_size == 16
+        and kv[0].ndim == 4
+        and dtype in (mx.bfloat16, mx.float16)
+        and _is_nvfp4_gs16_kv(
+            kv,
+            batch=int(kv[0].shape[0]),
+            kv_heads=int(kv[0].shape[1]),
+            head_dim=int(kv[0].shape[-1]) * 8,
+        )
+    ):
+        return _gather_dequant_nvfp4_kv_rows(kv, indices, out_dtype=dtype)
     gathered = tuple(_gather_kv_rows(part, indices) for part in kv)
+    if len(gathered) == 2:
+        return mx.dequantize(
+            *gathered, group_size=group_size, bits=bits, mode="nvfp4", dtype=dtype
+        )
     return mx.dequantize(*gathered, group_size=group_size, bits=bits, dtype=dtype)
+
+
+def _is_nvfp4_gs16_kv(
+    kv,
+    *,
+    batch: int,
+    kv_heads: int,
+    head_dim: int,
+) -> bool:
+    if not (isinstance(kv, (tuple, list)) and len(kv) == 2) or head_dim % 16 != 0:
+        return False
+    w, s = kv
+    if (
+        not isinstance(w, mx.array)
+        or not isinstance(s, mx.array)
+        or w.ndim != 4
+        or s.ndim != 4
+        or w.dtype != mx.uint32
+        or s.dtype != mx.uint8
+    ):
+        return False
+    seq_len = int(w.shape[2])
+    return w.shape == (batch, kv_heads, seq_len, head_dim // 8) and s.shape == (
+        batch,
+        kv_heads,
+        seq_len,
+        head_dim // 16,
+    )
+
+
+
+
+def _portable_gather_dequant_nvfp4_kv_rows(
+    kv: tuple[mx.array, mx.array],
+    indices: mx.array,
+    out_dtype: mx.Dtype = mx.bfloat16,
+) -> mx.array:
+    w, s = kv
+    gathered_w = _gather_kv_rows_stored(w, indices)
+    gathered_s = _gather_kv_rows_stored(s, indices)
+    deq = mx.dequantize(
+        gathered_w,
+        gathered_s,
+        group_size=16,
+        bits=4,
+        mode="nvfp4",
+    )
+    return deq if deq.dtype == out_dtype else deq.astype(out_dtype)
+
+
+def _gather_dequant_nvfp4_kv_rows(
+    kv: tuple[mx.array, mx.array],
+    indices: mx.array,
+    out_dtype: mx.Dtype = mx.bfloat16,
+) -> mx.array:
+    """Gather and NVFP4-dequantize (group_size=16, bits=4) rows in one Metal launch."""
+
+    global _GATHER_DEQUANT_NVFP4_DISABLED, _GATHER_DEQUANT_NVFP4_KERNEL
+    w, s = kv
+    batch, kv_heads = int(w.shape[0]), int(w.shape[1])
+    if indices.ndim not in (2, 3) or int(indices.shape[0]) != batch:
+        raise ValueError(
+            "gather_dequant_nvfp4_kv_rows requires [B, M] or [B, Q, S] indices"
+        )
+    flat = indices.astype(mx.int32).reshape(batch, -1)
+    m_count = int(flat.shape[1])
+    if m_count == 0:
+        if indices.ndim == 2:
+            return mx.zeros(
+                (batch, kv_heads, 0, int(w.shape[-1]) * 8), dtype=out_dtype
+            )
+        return mx.zeros(
+            (
+                batch,
+                int(indices.shape[1]),
+                kv_heads,
+                int(indices.shape[2]),
+                int(w.shape[-1]) * 8,
+            ),
+            dtype=out_dtype,
+        )
+
+    can_metal = (
+        not _GATHER_DEQUANT_NVFP4_DISABLED
+        and mx.metal.is_available()
+        and w.ndim == 4
+        and s.ndim == 4
+        and w.shape[-1] == 32
+        and s.shape[-1] == 16
+        and w.dtype == mx.uint32
+        and s.dtype == mx.uint8
+        and out_dtype in (mx.bfloat16, mx.float16)
+    )
+    if can_metal:
+        try:
+            if _GATHER_DEQUANT_NVFP4_KERNEL is None:
+                _GATHER_DEQUANT_NVFP4_KERNEL = mx.fast.metal_kernel(
+                    name="omlx_qwen4_gather_dequant_nvfp4_kv_rows",
+                    input_names=["w", "s", "indices"],
+                    output_names=["out"],
+                    header=_GATHER_DEQUANT_NVFP4_HEADER,
+                    source=_GATHER_DEQUANT_NVFP4_SOURCE,
+                    ensure_row_contiguous=False,
+                )
+            flat_contig = mx.contiguous(flat)
+            (rows,) = _GATHER_DEQUANT_NVFP4_KERNEL(
+                inputs=[w, s, flat_contig],
+                template=[("OUT", out_dtype)],
+                grid=(32, m_count, batch * kv_heads),
+                threadgroup=(32, 1, 1),
+                output_shapes=[(batch, kv_heads, m_count, 256)],
+                output_dtypes=[out_dtype],
+            )
+            sig = (out_dtype,)
+            if sig not in _GATHER_DEQUANT_NVFP4_VALIDATED:
+                mx.eval(rows)
+                _GATHER_DEQUANT_NVFP4_VALIDATED.add(sig)
+            if indices.ndim == 2:
+                return rows
+            per_query, width = int(indices.shape[1]), int(indices.shape[2])
+            return rows.reshape(batch, kv_heads, per_query, width, 256).transpose(
+                0, 2, 1, 3, 4
+            )
+        except Exception:
+            _GATHER_DEQUANT_NVFP4_DISABLED = True
+
+    return _portable_gather_dequant_nvfp4_kv_rows(kv, indices, out_dtype=out_dtype)
+
+
 
 
 def _native_sparse_gqa_ready(queries: mx.array, kv_heads: int) -> bool:
@@ -1918,6 +2072,96 @@ def _nax_sparse_gqa_attention(
         return None
 
 
+def _nax_sparse_gqa_attention_nvfp4(
+    queries: mx.array,
+    keys: tuple[mx.array, mx.array],
+    values: tuple[mx.array, mx.array],
+    selected_blocks: mx.array,
+    *,
+    q_offset: int,
+) -> mx.array | None:
+    """Tensor-unit QSA with on-chip QAT NVFP4 (group_size=16) dequantization, or None."""
+
+    global _NAX_QSA_MAIN_NVFP4_DISABLED, _NAX_QSA_MAIN_NVFP4_PROVEN
+    if _NAX_QSA_MAIN_NVFP4_DISABLED:
+        return None
+    if (
+        queries.ndim != 4
+        or queries.shape[0] != 1
+        or queries.shape[1] not in _SPARSE_GQA_QUERY_HEADS
+        or queries.shape[-1] != 256
+        or queries.dtype != mx.bfloat16
+        or not _is_nvfp4_gs16_kv(keys, batch=1, kv_heads=2, head_dim=256)
+        or not _is_nvfp4_gs16_kv(values, batch=1, kv_heads=2, head_dim=256)
+        or keys[0].shape != values[0].shape
+        or selected_blocks.ndim != 3
+        or selected_blocks.shape != (1, queries.shape[2], 512)
+        or q_offset < 0
+        or q_offset + queries.shape[2] > keys[0].shape[2]
+    ):
+        return None
+    if queries.shape[2] < _NATIVE_MAIN_MIN_ROWS or not qsa_nax.nax_available():
+        return None
+    try:
+        output = qsa_nax.sparse_gqa_attention_nvfp4(
+            queries,
+            keys,
+            values,
+            selected_blocks,
+            q_offset=q_offset,
+        )
+        if not _NAX_QSA_MAIN_NVFP4_PROVEN:
+            mx.eval(output)
+            _NAX_QSA_MAIN_NVFP4_PROVEN = True
+        return output
+    except Exception:
+        _NAX_QSA_MAIN_NVFP4_DISABLED = True
+        return None
+
+
+def _decode_qsa_sdpa_nvfp4(
+    queries: mx.array,
+    keys: tuple[mx.array, mx.array],
+    values: tuple[mx.array, mx.array],
+    selected_tokens: mx.array,
+    scale: float,
+) -> mx.array | None:
+    """Fused 2-pass decode SDPA directly over NVFP4 K/V (no BF16 gather buffer)."""
+
+    global _DECODE_NVFP4_DISABLED, _DECODE_NVFP4_PROVEN
+    if _DECODE_NVFP4_DISABLED or not mx.metal.is_available():
+        return None
+    if (
+        queries.ndim != 4
+        or queries.shape[0] != 1
+        or queries.shape[2] != 1
+        or queries.shape[3] != 256
+        or queries.dtype not in (mx.bfloat16, mx.float16)
+        or not _is_nvfp4_gs16_kv(keys, batch=1, kv_heads=keys[0].shape[1], head_dim=256)
+        or not _is_nvfp4_gs16_kv(values, batch=1, kv_heads=values[0].shape[1], head_dim=256)
+        or keys[0].shape != values[0].shape
+        or queries.shape[1] % keys[0].shape[1] != 0
+    ):
+        return None
+    try:
+        output = qsa_nax.sparse_gqa_decode_nvfp4(
+            queries,
+            keys,
+            values,
+            selected_tokens,
+            scale=scale,
+        )
+        if not _DECODE_NVFP4_PROVEN:
+            mx.eval(output)
+            _DECODE_NVFP4_PROVEN = True
+        return output
+    except Exception:
+        _DECODE_NVFP4_DISABLED = True
+        return None
+
+
+
+
 def _decode_qsa_sdpa(
     queries: mx.array,
     keys: mx.array,
@@ -2075,18 +2319,24 @@ def contiguous_causal_gathered_qsa_decode(
             tail = mx.arange(complete_key_len, key_tokens, dtype=mx.int32)[None]
             selected_tokens = mx.concatenate((selected_tokens, tail), axis=-1)
 
-    selected_keys = _gather_qsa_kv(
-        keys, selected_tokens, quantized_kv, kv_group_size, kv_bits, queries.dtype
-    )
-    selected_values = _gather_qsa_kv(
-        values, selected_tokens, quantized_kv, kv_group_size, kv_bits, queries.dtype
-    )
-    output = _decode_qsa_sdpa(
-        queries,
-        selected_keys,
-        selected_values,
-        head_dim**-0.5,
-    )
+    output = None
+    if quantized_kv and len(keys) == 2 and kv_bits == 4 and kv_group_size == 16:
+        output = _decode_qsa_sdpa_nvfp4(
+            queries, keys, values, selected_tokens, head_dim**-0.5
+        )
+    if output is None:
+        selected_keys = _gather_qsa_kv(
+            keys, selected_tokens, quantized_kv, kv_group_size, kv_bits, queries.dtype
+        )
+        selected_values = _gather_qsa_kv(
+            values, selected_tokens, quantized_kv, kv_group_size, kv_bits, queries.dtype
+        )
+        output = _decode_qsa_sdpa(
+            queries,
+            selected_keys,
+            selected_values,
+            head_dim**-0.5,
+        )
     return output.transpose(0, 2, 1, 3)
 
 
@@ -2207,16 +2457,19 @@ def contiguous_causal_gathered_qsa(
         and min(max_blocks, block_budget) == 512
         and query_tokens >= _NATIVE_MAIN_MIN_ROWS
     ):
+        kv_mode = "nvfp4" if len(keys) == 2 else "affine"
         keys = mx.dequantize(
             *(mx.contiguous(x) for x in keys),
             group_size=kv_group_size,
             bits=kv_bits,
+            mode=kv_mode,
             dtype=queries.dtype,
         )
         values = mx.dequantize(
             *(mx.contiguous(x) for x in values),
             group_size=kv_group_size,
             bits=kv_bits,
+            mode=kv_mode,
             dtype=queries.dtype,
         )
         quantized_kv = False
@@ -2296,13 +2549,23 @@ def contiguous_causal_gathered_qsa(
 
             selected_count = mx.minimum(complete_counts, block_budget)
 
-            nax_output = _nax_sparse_gqa_attention(
-                queries[:, :, start:stop],
-                keys,
-                values,
-                selected_block_rows,
-                q_offset=query_start + start,
-            )
+            nax_output = None
+            if quantized_kv and len(keys) == 2 and kv_bits == 4 and kv_group_size == 16:
+                nax_output = _nax_sparse_gqa_attention_nvfp4(
+                    queries[:, :, start:stop],
+                    keys,
+                    values,
+                    selected_block_rows,
+                    q_offset=query_start + start,
+                )
+            else:
+                nax_output = _nax_sparse_gqa_attention(
+                    queries[:, :, start:stop],
+                    keys,
+                    values,
+                    selected_block_rows,
+                    q_offset=query_start + start,
+                )
             if nax_output is not None:
                 outputs.append(nax_output)
                 continue
