@@ -115,7 +115,6 @@ class PatchEmbedder(nn.Module):
         all_weights = [[] for _ in range(4)]
 
         for temporal, height, width in grid:
-            # Glimmer 1.0 uses xy indexing only for the learned position table.
             if not self.use_ij_pos_encoding:
                 height, width = width, height
             temporal, height, width = int(temporal), int(height), int(width)
