@@ -52,6 +52,7 @@ from ..cache.paged_ssd_cache import numerics_revision_for_model
 from ..cache.vision_feature_cache import VisionFeatureSSDCache
 from ..exceptions import InvalidRequestError
 from ..lora_adapters import apply_adapter
+from ..model_discovery import SKIP_VISION_ENCODER_MODEL_TYPES
 from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
     a8_prefill_on,
@@ -2352,6 +2353,12 @@ class VLMBatchedEngine(BaseEngine):
                         self._model_settings, "moe_expert_offload_enabled", False
                     ):
                         load_kwargs["lazy"] = True
+                    if model_type == "muse_glimmer" and getattr(
+                        self._model_settings, "skip_vision_encoder", False
+                    ):
+                        from ..patches.muse_glimmer_loading import load_text_only
+
+                        return load_text_only(self._model_name, **load_kwargs)
                     loaded = vlm_load(
                         self._model_name,
                         **load_kwargs,
@@ -4559,7 +4566,10 @@ class VLMBatchedEngine(BaseEngine):
                 field="messages",
             )
         if (
-            (is_qwen4_exp_model_type(model_type) or model_type == "mistral_large5")
+            (
+                is_qwen4_exp_model_type(model_type)
+                or model_type in SKIP_VISION_ENCODER_MODEL_TYPES
+            )
             and (num_images or num_videos)
             and "vision_tower" not in self._vlm_model
         ):

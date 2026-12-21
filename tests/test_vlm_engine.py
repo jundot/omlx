@@ -3871,12 +3871,16 @@ def test_text_only_model_rejects_media_input(media, model_type):
 
 
 @pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
-def test_mistral5_without_vision_encoder_rejects_images():
-    engine = _make_loaded_engine(model_type="mistral_large5")
+@pytest.mark.parametrize("family", ["mistral_large5", "muse_glimmer"])
+@pytest.mark.parametrize("video", [False, True])
+def test_without_vision_encoder_rejects_media(family, video):
+    engine = _make_loaded_engine(model_type=family)
 
     with pytest.raises(InvalidRequestError, match="without a vision encoder"):
         engine._prepare_vision_inputs(
-            [{"role": "user", "content": "hello"}], images=[object()]
+            [{"role": "user", "content": "hello"}],
+            images=[] if video else [object()],
+            videos=["clip.mp4"] if video else None,
         )
 
 
