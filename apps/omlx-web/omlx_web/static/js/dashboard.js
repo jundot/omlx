@@ -3035,6 +3035,9 @@
                         patch.qwen35_ane_prefill_shared_fraction = recommendation.shared_fraction;
                     } else if (recommendation.backend === 'mistral5') {
                         patch.qwen35_ane_prefill_dual_ane = recommendation.dual_ane;
+                        patch.qwen35_ane_prefill_tail_padding_min_tokens = Number(
+                            recommendation.tail_padding_min_tokens ?? 0
+                        );
                         patch.qwen35_ane_prefill_causal_pipeline = !!recommendation.causal_pipeline;
                         patch.qwen35_ane_prefill_shared_fraction = Number(
                             recommendation.shared_fraction ?? 0

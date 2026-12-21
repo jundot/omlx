@@ -84,7 +84,7 @@ class ClampedReLU2FeedForward(nn.Module):
             and not self.training
             and x.ndim == 3
             and x.shape[0] == 1
-            and x.shape[1] == ane_ffn.sequence_length
+            and ane_ffn.accepts(int(x.shape[1]))
             and not qwen35_verify_qmm.is_row_exact_armed()
         ):
             return ane_ffn.forward(x, self.clamp_scale)

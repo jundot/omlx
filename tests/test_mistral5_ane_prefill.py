@@ -211,6 +211,7 @@ def _install_fake_ane(
         m1.shared_with = m0
 
     def _dual_launch(x, m0, m1, *, slot=0, profile_category=0):
+        assert int(x.shape[1]) == m0.sequence_length == m1.sequence_length
         log["launch_slots"].append((slot, m0.ane_instance, m1.ane_instance))
         y0 = m0.eval_fake(x)
         y1 = m1.eval_fake(x)
@@ -232,12 +233,14 @@ def _install_fake_ane(
         y0, y1 = in_flight.pop((id(m0), slot))
         parts = [y0.astype(output_dtype), y1.astype(output_dtype)]
         if gpu_suffix is not None:
+            assert int(gpu_suffix.shape[1]) == m0.sequence_length
             parts.append(gpu_suffix.astype(output_dtype))
         return mx.concatenate(parts, axis=-1)
 
     def _dual_qmm(
         x, gw, gs, gb, m0, m1, *, bits=8, variant=8, group_size=64, profile_category=0
     ):
+        assert int(x.shape[1]) == m0.sequence_length == m1.sequence_length
         log["dual_qmm_calls"] += 1
         y0 = m0.eval_fake(x)
         y1 = m1.eval_fake(x)
@@ -254,6 +257,7 @@ def _install_fake_ane(
         return mx.concatenate([y0, y1, yg], axis=-1)
 
     def _dual_only(x, m0, m1, *, fuse_swiglu=False, profile_category=0):
+        assert int(x.shape[1]) == m0.sequence_length == m1.sequence_length
         log["dual_only_calls"] += 1
         y0 = m0.eval_fake(x)
         y1 = m1.eval_fake(x)
@@ -262,6 +266,7 @@ def _install_fake_ane(
     def _single_qmm(
         x, gw, gs, gb, m0, *, bits=8, variant=8, group_size=64, profile_category=0
     ):
+        assert int(x.shape[1]) == m0.sequence_length
         log["single_qmm_calls"] += 1
         y0 = m0.eval_fake(x)
         yg = mx.quantized_matmul(
@@ -817,6 +822,8 @@ def test_mistral5_tuner_full_flow_picks_fastest_verified(monkeypatch):
     assert rec["shared_fraction"] == pytest.approx(0.0)
     assert rec["processing_tps"] == pytest.approx(1820.0)
     assert rec["speedup_percent"] > 40.0
+    # _tail_padding_min_tokens(2048, 1270.0, 1820.0) = int(2048 * 1270 / 1820) + 1 = 1430
+    assert rec["tail_padding_min_tokens"] == 1430
 
 
 def test_scheduler_prefill_floor_tracks_mistral5_single_and_causal_width(monkeypatch):
@@ -857,3 +864,261 @@ def test_scheduler_prefill_floor_tracks_mistral5_single_and_causal_width(monkeyp
 
     disable_mistral5_ane_prefill(model)
     assert stub._detect_qwen35_prefill_floor() == 0
+
+
+# ---------------------------------------------------------------------------
+# 4. Internal Tiling & Tokenwise Tail Padding (N-1 Serving Chunks, Multi-Tile)
+# ---------------------------------------------------------------------------
+
+
+def test_causal_pipeline_n_minus_1_chunk_pads_ane_and_matches_gpu(monkeypatch):
+    """pp4096/pp8192 reserve the last token (2*T - 1); causal pair must run lossless."""
+    log = _install_fake_ane(monkeypatch, fw_events=True)
+    seq_len = 1024
+    prompt_len = 2 * seq_len - 1  # 2047, mirroring pp4096 (4095) / pp8192 (8191)
+
+    mx.random.seed(0)
+    model = _tiny_mistral5_model(continuous=True)
+    tokens = mx.random.randint(0, 256, (1, prompt_len))
+    dec_tok = mx.random.randint(0, 256, (1, 1))
+    mx.eval(tokens, dec_tok)
+
+    ref_cache = model.make_cache()
+    ref_logits = model(tokens, cache=ref_cache).logits
+    ref_dec = model(dec_tok, cache=ref_cache).logits
+    mx.eval(ref_logits, ref_dec, *[c.state for c in ref_cache])
+
+    # Default tail_padding_min_tokens=None auto-pads near-full tails (T - 64).
+    enable_mistral5_ane_prefill(
+        model,
+        sequence_length=seq_len,
+        fraction=0.5,
+        shared_fraction=0.0,
+        gdn=True,
+        gdn_fraction=1.0,
+        dual_ane=True,
+        causal_pipeline=True,
+    )
+    status = mistral5_ane_prefill_status(model)
+    assert status["causal_pipeline"] is True
+    assert status["tail_padding_min_tokens"] == seq_len - 64
+
+    ane_cache = model.make_cache()
+    ane_logits = model(tokens, cache=ane_cache).logits
+    ane_dec = model(dec_tok, cache=ane_cache).logits
+    mx.eval(ane_logits, ane_dec, *[c.state for c in ane_cache])
+
+    assert ane_logits.shape == ref_logits.shape == (1, prompt_len, 256)
+    assert mistral5_ane_prefill_status(model)["causal_pairs"] == 1
+    assert len(log["launch_slots"]) > 0
+    assert len(log["launch_slots"]) == len(log["consume_slots"])
+
+    # Verify KV cache offsets and GDP recurrent state stayed exact (no padding leakage).
+    for c_ref, c_ane in zip(ref_cache, ane_cache, strict=True):
+        if hasattr(c_ane, "offset"):
+            assert c_ane.offset == c_ref.offset == prompt_len + 1
+        elif hasattr(c_ane, "caches"):
+            assert c_ane.caches[0].offset == c_ref.caches[0].offset == prompt_len + 1
+        elif hasattr(c_ane, "state"):
+            for s_ref, s_ane in zip(c_ref.state, c_ane.state, strict=True):
+                if isinstance(s_ref, mx.array) and isinstance(s_ane, mx.array):
+                    assert s_ane.shape == s_ref.shape
+                    s_diff = mx.abs(s_ref.astype(mx.float32) - s_ane.astype(mx.float32))
+                    assert float(mx.mean(s_diff).item()) < 1e-2
+
+    for ref_arr, ane_arr in ((ref_logits, ane_logits), (ref_dec, ane_dec)):
+        r = ref_arr.astype(mx.float32).reshape(-1)
+        g = ane_arr.astype(mx.float32).reshape(-1)
+        cos = float(
+            (
+                mx.sum(r * g)
+                / (mx.sqrt(mx.sum(r * r)) * mx.sqrt(mx.sum(g * g)) + 1e-12)
+            ).item()
+        )
+        assert cos > 0.9998
+        assert float(mx.mean(mx.abs(r - g)).item()) < 2e-2
+    assert int(mx.argmax(ref_logits[0, -1]).item()) == int(
+        mx.argmax(ane_logits[0, -1]).item()
+    )
+    assert int(mx.argmax(ref_dec[0, -1]).item()) == int(
+        mx.argmax(ane_dec[0, -1]).item()
+    )
+    disable_mistral5_ane_prefill(model)
+
+
+def test_causal_pipeline_tiles_multi_pair_and_n_minus_1_tail(monkeypatch):
+    """A wide chunk of 4*T - 1 runs two full causal pairs cleanly."""
+    _install_fake_ane(monkeypatch, fw_events=True)
+    seq_len = 1024
+    prompt_len = 4 * seq_len - 1  # 4095 = 2048 + (1024 + 1023 padded)
+
+    model = _tiny_mistral5_model(continuous=True)
+    tokens = mx.random.randint(0, 256, (1, prompt_len))
+    mx.eval(tokens)
+
+    enable_mistral5_ane_prefill(
+        model,
+        sequence_length=seq_len,
+        fraction=0.5,
+        shared_fraction=0.0,
+        gdn=True,
+        gdn_fraction=1.0,
+        dual_ane=True,
+        causal_pipeline=True,
+    )
+    cache = model.make_cache()
+    logits = model(tokens, cache=cache).logits
+    mx.eval(logits, *[c.state for c in cache])
+
+    assert logits.shape == (1, prompt_len, 256)
+    assert mistral5_ane_prefill_status(model)["causal_pairs"] == 2
+    for c in cache:
+        if hasattr(c, "offset"):
+            assert c.offset == prompt_len
+        elif hasattr(c, "caches"):
+            assert c.caches[0].offset == prompt_len
+    disable_mistral5_ane_prefill(model)
+
+
+def test_single_chunk_tiling_and_t_minus_1_tail_padding_matches_gpu(monkeypatch):
+    """T - 1 (e.g. pp4096 with T=4096) runs padded single-chunk ANE including fused shared."""
+    log = _install_fake_ane(monkeypatch, fw_events=True)
+    seq_len = 1024
+    prompt_len = seq_len - 1  # 1023, mirroring pp4096 (4095) with T=4096
+
+    model = _tiny_mistral5_model(continuous=True)
+    tokens = mx.random.randint(0, 256, (1, prompt_len))
+    mx.eval(tokens)
+
+    ref_cache = model.make_cache()
+    ref_logits = model(tokens, cache=ref_cache).logits
+    mx.eval(ref_logits, *[c.state for c in ref_cache])
+
+    enable_mistral5_ane_prefill(
+        model,
+        sequence_length=seq_len,
+        fraction=0.5,
+        shared_fraction=0.0,
+        gdn=True,
+        gdn_fraction=1.0,
+        dual_ane=True,
+        causal_pipeline=True,
+    )
+    # Fused shared_experts states are attached for single-chunk fallback too.
+    moe_layers = [
+        layer for layer in model.layers if isinstance(layer.mlp, MistralLatentMoE)
+    ]
+    assert all(
+        "_omlx_ane_ffn_state" in layer.mlp.shared_experts.__dict__
+        for layer in moe_layers
+    )
+
+    ane_cache = model.make_cache()
+    ane_logits = model(tokens, cache=ane_cache).logits
+    mx.eval(ane_logits, *[c.state for c in ane_cache])
+
+    assert ane_logits.shape == ref_logits.shape == (1, prompt_len, 256)
+    assert mistral5_ane_prefill_status(model)["causal_pairs"] == 0
+    assert len(log["launch_slots"]) == len(moe_layers)
+    assert log["dual_only_calls"] >= len(moe_layers)
+    for c_ref, c_ane in zip(ref_cache, ane_cache, strict=True):
+        if hasattr(c_ane, "offset"):
+            assert c_ane.offset == c_ref.offset == prompt_len
+        elif hasattr(c_ane, "caches"):
+            assert c_ane.caches[0].offset == c_ref.caches[0].offset == prompt_len
+        elif hasattr(c_ane, "state"):
+            for s_ref, s_ane in zip(c_ref.state, c_ane.state, strict=True):
+                if isinstance(s_ref, mx.array) and isinstance(s_ane, mx.array):
+                    assert s_ane.shape == s_ref.shape
+                    s_diff = mx.abs(s_ref.astype(mx.float32) - s_ane.astype(mx.float32))
+                    assert float(mx.mean(s_diff).item()) < 5e-3
+
+    diff = mx.abs(ref_logits.astype(mx.float32) - ane_logits.astype(mx.float32))
+    assert float(mx.mean(diff).item()) < 5e-3
+    disable_mistral5_ane_prefill(model)
+
+
+def test_explicit_zero_tail_padding_tiles_full_block_and_leaves_tail_on_gpu(
+    monkeypatch,
+):
+    """Explicit tail_padding_min_tokens=0 disables padding while still tiling full T blocks."""
+    log = _install_fake_ane(monkeypatch, fw_events=True)
+    seq_len = 1024
+    prompt_len = 2 * seq_len - 1  # 2047 = 1024 (ANE) + 1023 (GPU)
+
+    model = _tiny_mistral5_model(continuous=True)
+    tokens = mx.random.randint(0, 256, (1, prompt_len))
+    mx.eval(tokens)
+
+    enable_mistral5_ane_prefill(
+        model,
+        sequence_length=seq_len,
+        tail_padding_min_tokens=0,
+        fraction=0.5,
+        shared_fraction=0.0,
+        gdn=True,
+        gdn_fraction=1.0,
+        dual_ane=True,
+        causal_pipeline=True,
+    )
+    assert mistral5_ane_prefill_status(model)["tail_padding_min_tokens"] == 0
+
+    moe_layers = [
+        layer for layer in model.layers if isinstance(layer.mlp, MistralLatentMoE)
+    ]
+    cache = model.make_cache()
+    logits = model(tokens, cache=cache).logits
+    mx.eval(logits, *[c.state for c in cache])
+
+    assert logits.shape == (1, prompt_len, 256)
+    assert mistral5_ane_prefill_status(model)["causal_pairs"] == 0
+    # Exactly one full 1024-token tile ran on ANE; the 1023-token tail stayed on GPU.
+    assert len(log["launch_slots"]) == len(moe_layers)
+    for c in cache:
+        if hasattr(c, "offset"):
+            assert c.offset == prompt_len
+        elif hasattr(c, "caches"):
+            assert c.caches[0].offset == prompt_len
+    disable_mistral5_ane_prefill(model)
+
+
+def test_configure_scheduler_realigns_block_size_and_monitor_transient_bytes(monkeypatch):
+    from omlx.memory_monitor import _ane_prefill_transient_bytes
+    from omlx.patches.qwen35_ane_prefill import (
+        configure_qwen35_ane_prefill_scheduler,
+    )
+    from omlx.scheduler import Scheduler, SchedulerConfig
+
+    _install_fake_ane(monkeypatch, fw_events=True)
+    model = _tiny_mistral5_model()
+    enable_mistral5_ane_prefill(
+        model,
+        sequence_length=4096,
+        fraction=0.55,
+        gdn=True,
+        gdn_fraction=1.0,
+        dual_ane=True,
+        causal_pipeline=True,
+    )
+
+    assert _ane_prefill_transient_bytes(model) == mistral5_ane_prefill_transient_bytes(
+        model
+    )
+    assert _ane_prefill_transient_bytes(model) > 0
+
+    stub = Scheduler.__new__(Scheduler)
+    stub.model = model
+    stub.config = SchedulerConfig(
+        prefill_step_size=2048,
+        paged_cache_block_size=2048,
+        paged_ssd_cache_dir="/tmp/fake-ssd",
+    )
+    stub.block_aware_cache = object()
+    stub._qwen35_prefill_floor = 0
+    stub._qwen4_wide_prefill_step = 0
+    stub._qwen35_ane_pipeline = None
+
+    configure_qwen35_ane_prefill_scheduler(stub, 4096, causal_pipeline=True)
+    assert stub._qwen35_prefill_floor == 8192
+    assert stub.config.paged_cache_block_size == 8192
+    disable_mistral5_ane_prefill(model)

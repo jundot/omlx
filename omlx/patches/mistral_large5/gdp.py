@@ -677,7 +677,7 @@ class MistralGDPAttention(nn.Module):
             and mask is None
             and x.ndim == 3
             and x.shape[0] == 1
-            and x.shape[1] == ane_wqkv.sequence_length
+            and ane_wqkv.accepts(int(x.shape[1]))
             and not qwen35_verify_qmm.is_row_exact_armed()
         ):
             qkv_gate = ane_wqkv.forward(x)

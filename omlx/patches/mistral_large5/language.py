@@ -164,7 +164,7 @@ class MistralLarge5DecoderLayer(nn.Module):
                 and mask_ok
                 and streams.ndim == 4
                 and streams.shape[0] == 1
-                and streams.shape[1] == ane_shortcut.sequence_length
+                and ane_shortcut.accepts(int(streams.shape[1]))
                 and not self.mlp.switch_mlp.offloaded
                 and not qwen35_verify_qmm.is_row_exact_armed()
             ):
@@ -271,23 +271,43 @@ class MistralLarge5Model(nn.Module):
         )
 
         causal_cfg = self.__dict__.get("_omlx_ane_causal_pipeline_config")
+        ane_seq = int(self.__dict__.get("_omlx_ane_prefill_sequence_length", 0) or 0)
+        ane_active = bool(
+            (causal_cfg is not None and causal_cfg.active)
+            or (
+                ane_seq > 0
+                and (
+                    self.__dict__.get("_omlx_ane_mlp_prefill_count", 0)
+                    or self.__dict__.get("_omlx_ane_gdn_prefill_count", 0)
+                )
+            )
+        )
         if (
-            causal_cfg is not None
-            and causal_cfg.active
+            ane_active
             and not self.training
             and gdn_sink is None
             and streams.shape[0] == 1
-            and streams.shape[1] == 2 * causal_cfg.sequence_length
             and not isinstance(fa_mask, mx.array)
             and ssm_mask is None
             and not qwen35_verify_qmm.is_row_exact_armed()
         ):
-            from .ane_prefill import run_mistral5_causal_pair
-
-            streams = run_mistral5_causal_pair(
-                self, streams, h, layer_caches, causal_cfg
+            eff_seq = (
+                causal_cfg.sequence_length
+                if causal_cfg is not None and causal_cfg.active
+                else ane_seq
             )
-            return self.wide_residual_readout.read_normed(streams, self.norm)
+            if eff_seq > 0 and int(streams.shape[1]) > eff_seq:
+                from .ane_prefill import run_mistral5_ane_tiled
+
+                streams = run_mistral5_ane_tiled(
+                    self,
+                    streams,
+                    h,
+                    layer_caches,
+                    sequence_length=eff_seq,
+                    causal_cfg=causal_cfg,
+                )
+                return self.wide_residual_readout.read_normed(streams, self.norm)
 
         shared_topk: mx.array | None = None
         for layer, layer_cache in zip(self.layers, layer_caches):

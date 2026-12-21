@@ -734,7 +734,7 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertTrue(vm.isMistral5AnePrefillModel)
         XCTAssertFalse(vm.isQwen35AnePrefillModel)
 
-        let data = Data(#"{"tuning_id":"m5","model_id":"nemochonk","status":"completed","phase":"completed","message":"Tuning complete","current":13,"total":13,"results":[],"recommendation":{"backend":"mistral5","enabled":true,"dual_ane":true,"causal_pipeline":true,"mlp_fraction":0.45,"shared_fraction":0.0,"gdn_enabled":true,"gdn_fraction":1.0,"processing_tps":1962.7,"speedup_percent":51.17,"sequence_length":4096,"tail_padding_min_tokens":0}}"#.utf8)
+        let data = Data(#"{"tuning_id":"m5","model_id":"nemochonk","status":"completed","phase":"completed","message":"Tuning complete","current":13,"total":13,"results":[],"recommendation":{"backend":"mistral5","enabled":true,"dual_ane":true,"causal_pipeline":true,"mlp_fraction":0.45,"shared_fraction":0.0,"gdn_enabled":true,"gdn_fraction":1.0,"processing_tps":1962.7,"speedup_percent":51.17,"sequence_length":4096,"tail_padding_min_tokens":2717}}"#.utf8)
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         vm.aneTuningStatus = try decoder.decode(ANETuningStatusResponse.self, from: data)
@@ -745,6 +745,7 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertTrue(vm.qwen35AnePrefillCausalPipeline)
         XCTAssertTrue(vm.qwen35AnePrefillGdn)
         XCTAssertEqual(vm.qwen35AnePrefillSequenceLength, "4096")
+        XCTAssertEqual(vm.qwen35AnePrefillTailPaddingMinTokens, "2717")
         XCTAssertEqual(vm.qwen35AnePrefillFraction, "0.45")
         XCTAssertEqual(vm.qwen35AnePrefillGdnFraction, "1")
         XCTAssertEqual(vm.qwen35AnePrefillSharedFraction, "0")
@@ -754,6 +755,7 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         let settings = vm.currentSettingsDict()
         XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillEnabled]?.value as? Bool, true)
         XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillSequenceLength]?.value as? Int, 4096)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillTailPaddingMinTokens]?.value as? Int, 2717)
         XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillFraction]?.value as? Double, 0.45)
         XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillSharedFraction]?.value as? Double, 0)
         XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillDualAne]?.value as? Bool, true)

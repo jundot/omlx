@@ -395,6 +395,9 @@ def configure_qwen35_ane_prefill_scheduler(
         try:
             scheduler._qwen35_prefill_floor = target_width
             floor = target_width
+            align_block = getattr(scheduler, "_align_paged_cache_block_size", None)
+            if callable(align_block):
+                align_block()
         except Exception:
             pass
     delivered_cap = max(step, floor)
