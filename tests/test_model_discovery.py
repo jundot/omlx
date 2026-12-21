@@ -173,11 +173,6 @@ class TestDetectModelType:
         assert detect_model_type(tmp_path) == "llm"
 
     def test_detect_nemotron_parse_vlm_without_vision_config(self, tmp_path):
-        """Nemotron 3.5 Parse carries encoder/decoder sections, no vision_config.
-
-        mlx-vlm supplies the vision defaults itself, so the model must still go
-        to the VLM engine (#5008).
-        """
         (tmp_path / "config.json").write_text(
             json.dumps(
                 {
