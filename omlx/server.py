@@ -9560,6 +9560,7 @@ async def stream_responses_api(
     reasoning_opened = False
     reasoning_closed = False
     message_opened = False
+    held_whitespace = ""
     next_output_index = 0
     reasoning_output_index: Optional[int] = None  # captured when reasoning opens
     msg_output_index: Optional[int] = None  # captured when message opens
@@ -9763,6 +9764,31 @@ async def stream_responses_api(
         )
         return events
 
+    def _emit_content_delta(delta: str):
+        nonlocal seq, held_whitespace
+        if not message_opened and not delta.strip():
+            held_whitespace += delta
+            return []
+        delta = held_whitespace + delta
+        held_whitespace = ""
+        events = [*_close_reasoning(), *_open_message()]
+        message_deltas.append(delta)
+        seq = stream_state.next_sequence()
+        events.append(
+            format_sse_event(
+                "response.output_text.delta",
+                {
+                    "type": "response.output_text.delta",
+                    "item_id": msg_id,
+                    "output_index": msg_output_index,
+                    "content_index": 0,
+                    "delta": delta,
+                    "sequence_number": seq,
+                },
+            )
+        )
+        return events
+
     # -----------------------------------------------------------------
 
     # Open message/reasoning items lazily so non-native <think> blocks can still
@@ -9825,24 +9851,8 @@ async def stream_responses_api(
                     if tool_filter:
                         content_delta = tool_filter.feed(content_delta)
                     if content_delta:
-                        if reasoning_opened and not reasoning_closed:
-                            for ev in _close_reasoning():
-                                yield ev
-                        for ev in _open_message():
+                        for ev in _emit_content_delta(content_delta):
                             yield ev
-                        message_deltas.append(content_delta)
-                        seq = stream_state.next_sequence()
-                        yield format_sse_event(
-                            "response.output_text.delta",
-                            {
-                                "type": "response.output_text.delta",
-                                "item_id": msg_id,
-                                "output_index": msg_output_index,
-                                "content_index": 0,
-                                "delta": content_delta,
-                                "sequence_number": seq,
-                            },
-                        )
     except Exception as e:
         if isinstance(e, PrefillMemoryExceededError):
             # Same shadowing as the chat generator (#3036): surface the
@@ -9897,45 +9907,13 @@ async def stream_responses_api(
             if tool_filter:
                 content_delta = tool_filter.feed(content_delta)
             if content_delta:
-                if reasoning_opened and not reasoning_closed:
-                    for ev in _close_reasoning():
-                        yield ev
-                for ev in _open_message():
+                for ev in _emit_content_delta(content_delta):
                     yield ev
-                message_deltas.append(content_delta)
-                seq = stream_state.next_sequence()
-                yield format_sse_event(
-                    "response.output_text.delta",
-                    {
-                        "type": "response.output_text.delta",
-                        "item_id": msg_id,
-                        "output_index": msg_output_index,
-                        "content_index": 0,
-                        "delta": content_delta,
-                        "sequence_number": seq,
-                    },
-                )
         if tool_filter:
             remaining = tool_filter.finish()
             if remaining:
-                if reasoning_opened and not reasoning_closed:
-                    for ev in _close_reasoning():
-                        yield ev
-                for ev in _open_message():
+                for ev in _emit_content_delta(remaining):
                     yield ev
-                message_deltas.append(remaining)
-                seq = stream_state.next_sequence()
-                yield format_sse_event(
-                    "response.output_text.delta",
-                    {
-                        "type": "response.output_text.delta",
-                        "item_id": msg_id,
-                        "output_index": msg_output_index,
-                        "content_index": 0,
-                        "delta": remaining,
-                        "sequence_number": seq,
-                    },
-                )
 
     # Parse tool calls from accumulated text
     tool_calls = None
@@ -9973,21 +9951,8 @@ async def stream_responses_api(
                 for ev in _close_reasoning():
                     yield ev
         if not stream_content and cleaned_text:
-            for ev in _open_message():
+            for ev in _emit_content_delta(cleaned_text):
                 yield ev
-            message_deltas.append(cleaned_text)
-            seq = stream_state.next_sequence()
-            yield format_sse_event(
-                "response.output_text.delta",
-                {
-                    "type": "response.output_text.delta",
-                    "item_id": msg_id,
-                    "output_index": msg_output_index,
-                    "content_index": 0,
-                    "delta": cleaned_text,
-                    "sequence_number": seq,
-                },
-            )
     else:
         # No tools — use raw accumulated text minus thinking.
         thinking_content, regular_content = extract_thinking(
@@ -10013,24 +9978,8 @@ async def stream_responses_api(
         for ev in _emit_reasoning_delta(recovered_thinking):
             yield ev
         if recovered_content:
-            if reasoning_opened and not reasoning_closed:
-                for ev in _close_reasoning():
-                    yield ev
-            for ev in _open_message():
+            for ev in _emit_content_delta(recovered_content):
                 yield ev
-            message_deltas.append(recovered_content)
-            seq = stream_state.next_sequence()
-            yield format_sse_event(
-                "response.output_text.delta",
-                {
-                    "type": "response.output_text.delta",
-                    "item_id": msg_id,
-                    "output_index": msg_output_index,
-                    "content_index": 0,
-                    "delta": recovered_content,
-                    "sequence_number": seq,
-                },
-            )
 
     # Reverse Gemma 4 parameter renaming
     if tool_calls and "gemma" in (resolved_model or request.model or "").lower():
@@ -10066,7 +10015,6 @@ async def stream_responses_api(
         for ev in _open_message():
             yield ev
 
-        # response.output_text.done
         seq = stream_state.next_sequence()
         yield format_sse_event(
             "response.output_text.done",
@@ -10080,7 +10028,6 @@ async def stream_responses_api(
             },
         )
 
-        # response.content_part.done
         seq = stream_state.next_sequence()
         yield format_sse_event(
             "response.content_part.done",
@@ -10094,7 +10041,6 @@ async def stream_responses_api(
             },
         )
 
-        # response.output_item.done (message)
         seq = stream_state.next_sequence()
         yield format_sse_event(
             "response.output_item.done",

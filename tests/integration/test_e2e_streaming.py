@@ -5683,7 +5683,7 @@ def test_responses_flat_tool_call_carries_no_namespace(monkeypatch, stream):
     """Flat function tools keep returning a bare name, on every item type."""
     client = _responses_tool_call_client(
         monkeypatch,
-        "<think>Checking.</think>"
+        "<think>Checking.</think>\n\n"
         '<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>',
     )
     response = client.post(
