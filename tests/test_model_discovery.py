@@ -653,6 +653,16 @@ class TestDetectModelType:
         assert detect_model_type(model_dir) == "decision"
         assert decision_kind(model_dir) == "d3"
 
+    def test_detect_gemma_video_classifier_by_model_type(self, tmp_path):
+        config = {"model_type": "embedding_gemma2", "vision_config": {}}
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        assert decision_kind(tmp_path) is None
+
+        config["model_type"] = "gemma_video_classifier"
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        assert detect_model_type(tmp_path) == "decision"
+        assert decision_kind(tmp_path) == "gemma_video"
+
     def test_detect_d1_by_d1model_on_lfm3_config(self, tmp_path):
         """LiquidAI d1 shares lfm3_vl / lfm3_omni configs with the LFM3 chat models."""
         vision = {"hidden_size": 1024, "num_hidden_layers": 14}
