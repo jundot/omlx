@@ -53,6 +53,10 @@ def realign(cache) -> None:
     t = cache.__dict__.pop(TAIL, None)
     if not t or not any(t):
         return
+    common = min(t)
+    if common:
+        cache._idx -= common
+        t = [x - common for x in t]
     cache._settle_extracts()
     width = cache._logical_width()
     spare = int(cache._keys.shape[0]) - len(t)
@@ -191,11 +195,13 @@ def _wrap_class(cls) -> None:
         self.offset = self.offset - self._right_padding
         self._right_padding = None
         prior = self.__dict__.get(TAIL) or [0] * len(pending)
-        self.__dict__[TAIL] = [a + b for a, b in zip(prior, pending)]
-        if (
-            max(self.__dict__[TAIL]) > _MAX_TAIL
-            and not self.__dict__.get(UNBOUNDED_TAIL)
-        ):
+        grown = [a + b for a, b in zip(prior, pending)]
+        common = min(grown)
+        if common:
+            self._idx -= common
+            grown = [g - common for g in grown]
+        self.__dict__[TAIL] = grown
+        if max(grown) > _MAX_TAIL and not self.__dict__.get(UNBOUNDED_TAIL):
             realign(self)
 
     def update_and_fetch(self, keys, values):
