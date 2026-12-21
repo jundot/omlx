@@ -58505,7 +58505,7 @@
       }
     },
     "askai.panel.drag.help" : {
-      "comment" : "Tooltip on the Ask AI panel icon that moves the panel",
+      "comment" : "Tooltip on the Ask AI panel drag area",
       "extractionState" : "manual",
       "localizations" : {
         "de" : {

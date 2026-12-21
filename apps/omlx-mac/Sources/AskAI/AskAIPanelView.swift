@@ -213,14 +213,29 @@ struct AskAIPanelView: View {
 
     private var footer: some View {
         HStack(spacing: 12) {
-            footerDragArea
-
+            if let target = controller.pendingTarget {
+                HStack(spacing: 6) {
+                    if let command = target.command {
+                        Text("/\(command)")
+                            .font(.omlxMono(DesignTokens.FontSize.subheadline, weight: .medium))
+                            .foregroundStyle(theme.accent)
+                    }
+                    Text(target.model)
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .allowsHitTesting(false)
+            }
+            Spacer(minLength: 8)
             if controller.showsCopied {
                 Label(AskAIStrings.copied, systemImage: "checkmark")
                     .foregroundStyle(theme.successText)
+                    .allowsHitTesting(false)
             }
             Text(hintText)
                 .foregroundStyle(theme.textTertiary)
+                .allowsHitTesting(false)
             Button {
                 controller.openSettings()
             } label: {
@@ -233,32 +248,9 @@ struct AskAIPanelView: View {
         .font(.omlxText(DesignTokens.FontSize.subheadline))
         .padding(.horizontal, 16)
         .padding(.vertical, 7)
-    }
-
-    @ViewBuilder
-    private var footerDragArea: some View {
-        Group {
-            if let target = controller.pendingTarget {
-                HStack(spacing: 6) {
-                    if let command = target.command {
-                        Text("/\(command)")
-                            .font(.omlxMono(DesignTokens.FontSize.subheadline, weight: .medium))
-                            .foregroundStyle(theme.accent)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    Text(target.model)
-                        .foregroundStyle(theme.textSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            } else {
-                Color.clear
-            }
+        .background {
+            AskAIPanelDragHandle(chrome: chrome)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-        .overlay { AskAIPanelDragHandle(chrome: chrome) }
     }
 
     private var hintText: String {
