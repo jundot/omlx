@@ -10,6 +10,7 @@ This module provides HTTP routes for the admin panel including:
 
 import asyncio
 import copy
+import ctypes
 import functools
 import inspect
 import json
@@ -8756,17 +8757,7 @@ async def get_recommended_models(
 
 
 def _free_disk_bytes(path: str | Path) -> int:
-    """Free bytes on the volume holding `path` (or its nearest existing parent).
-
-    On macOS, ``shutil.disk_usage().free`` maps to ``statvfs`` ``f_bavail``,
-    which excludes purgeable space: local APFS snapshots and caches that the
-    system deletes on its own as soon as a write needs the room. A nearly full
-    volume then reports far less usable space than Finder's "available"
-    number, and the downloader gate wrongly blocks downloads that fit (#5349).
-    NSURL's available capacity for important usage includes purgeable space
-    and is what a download should be measured against; statvfs stays the
-    fallback for every other platform and for query failures.
-    """
+    """Free bytes on the volume holding `path` (or its nearest existing parent)."""
     try:
         check_path = Path(path).expanduser().resolve()
         while not check_path.exists() and check_path.parent != check_path:
@@ -8780,28 +8771,40 @@ def _free_disk_bytes(path: str | Path) -> int:
         return 0
 
 
-def _important_usage_bytes(path: Path) -> Optional[int]:
-    """macOS volume capacity available for important usage, purgeable space
-    included (the number Finder shows as "available"). None when Foundation is
-    unavailable or the query fails, so the caller falls back to statvfs."""
-    try:
-        from Foundation import (
-            NSURL,
-            NSURLVolumeAvailableCapacityForImportantUsageKey,
-        )
-    except ImportError:
+def _important_usage_bytes(path: Path) -> int | None:
+    cf = ctypes.CDLL(
+        "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+    )
+    create_url = cf.CFURLCreateFromFileSystemRepresentation
+    create_url.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_long,
+        ctypes.c_bool,
+    ]
+    create_url.restype = ctypes.c_void_p
+    copy_value = cf.CFURLCopyResourcePropertyForKey
+    copy_value.argtypes = [ctypes.c_void_p] * 2 + [ctypes.POINTER(ctypes.c_void_p)] * 2
+    copy_value.restype = ctypes.c_bool
+    cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    cf.CFRelease.argtypes = [ctypes.c_void_p]
+    key = ctypes.c_void_p.in_dll(
+        cf, "kCFURLVolumeAvailableCapacityForImportantUsageKey"
+    )
+    raw = os.fsencode(path)
+    url = create_url(None, raw, len(raw), True)
+    if not url:
         return None
-    try:
-        url = NSURL.fileURLWithPath_(str(path))
-        ok, value, _error = url.getResourceValue_forKey_error_(
-            None, NSURLVolumeAvailableCapacityForImportantUsageKey, None
-        )
-    except Exception:
-        logger.debug("NSURL important-usage query failed", exc_info=True)
+    value = ctypes.c_void_p()
+    found = copy_value(url, key, ctypes.byref(value), None)
+    cf.CFRelease(url)
+    if not found or not value:
         return None
-    if not ok or value is None:
-        return None
-    return int(value)
+    size = ctypes.c_int64()
+    k_cf_number_sint64_type = 4
+    cf.CFNumberGetValue(value, k_cf_number_sint64_type, ctypes.byref(size))
+    cf.CFRelease(value)
+    return size.value
 
 
 @router.get("/api/hf/recommendations")
