@@ -2,6 +2,7 @@
 """Unit tests for accuracy evaluation modules."""
 
 import asyncio
+import os
 import subprocess
 from unittest.mock import MagicMock
 
@@ -13,9 +14,11 @@ from omlx.eval.cmmlu import CMMLUBenchmark
 from omlx.eval.datasets import deterministic_sample, stratified_sample
 from omlx.eval.gsm8k import GSM8KBenchmark, _extract_numeric_answer, _normalize_number
 from omlx.eval.hellaswag import HellaSwagBenchmark
+from omlx.eval.humaneval import _execute_with_tests as humaneval_execute
 from omlx.eval.jmmlu import JMMLUBenchmark
 from omlx.eval.kmmlu import KMMLUBenchmark
 from omlx.eval.livecodebench import LiveCodeBenchBenchmark, _extract_code
+from omlx.eval.mbpp import _execute_with_tests as mbpp_execute
 from omlx.eval.mmlu import MMLUBenchmark, _parse_choices
 from omlx.eval.sandbox import limited_python_command
 from omlx.eval.truthfulqa import TruthfulQABenchmark
@@ -344,6 +347,34 @@ class TestLiveCodeBench:
             timeout=30,
         )
         assert result.stdout.split() == ["7", "x"], result.stderr
+
+
+@pytest.fixture
+def unusable_stdin(tmp_path):
+    # Python will not start with a directory as stdin, as with a revoked tty.
+    saved = os.dup(0)
+    fd = os.open(tmp_path, os.O_RDONLY)
+    os.dup2(fd, 0)
+    os.close(fd)
+    try:
+        yield
+    finally:
+        os.dup2(saved, 0)
+        os.close(saved)
+
+
+def test_code_graders_do_not_inherit_stdin(unusable_stdin):
+    passed, error = humaneval_execute(
+        "def add(a, b):\n    return a + b",
+        "def check(candidate):\n    assert candidate(1, 2) == 3",
+        "add",
+    )
+    assert passed is True, error
+
+    passed, error = mbpp_execute(
+        "def add(a, b):\n    return a + b", ["assert add(1, 2) == 3"], ""
+    )
+    assert passed is True, error
 
 
 # --- HumanEval Tests ---

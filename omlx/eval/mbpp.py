@@ -70,6 +70,9 @@ def _execute_with_tests(code: str, test_list: list[str], setup_code: str = "") -
             limited_python_command(
                 tmp_path, EXEC_MEMORY_LIMIT_BYTES, EXEC_TIMEOUT_SECONDS + 5
             ),
+            # A server started from a since-closed terminal keeps a revoked
+            # stdin, and a child that inherits it dies before running the code.
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=EXEC_TIMEOUT_SECONDS,
