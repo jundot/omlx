@@ -17,6 +17,7 @@ import gc
 import importlib
 import inspect
 import logging
+import sys
 import threading
 import time
 import weakref
@@ -40,6 +41,9 @@ from mlx_lm.generate import (
 )
 from mlx_lm.models.cache import (
     ArraysCache as _MLXArraysCache,
+)
+from mlx_lm.models.cache import (
+    BatchKVCache as _MLXBatchKVCache,
 )
 from mlx_lm.models.cache import (
     KVCache as _MLXKVCache,
@@ -1161,19 +1165,122 @@ def _to_batched_cache_layer(cache_obj: Any) -> Any:
     return cache_obj
 
 
-def _extend_cache_layer(cache_a: Any, cache_b: Any) -> Any:
+_PLAIN_BATCH_TYPES = {
+    _MLXKVCache: _MLXBatchKVCache,
+    _vlm_cache.KVCache: _vlm_cache.BatchKVCache,
+}
+
+
+def _singleton_view(cache):
+    batch = _PLAIN_BATCH_TYPES[type(cache)]([0])
+    batch.keys, batch.values = cache.keys, cache.values
+    batch._idx = batch._width = cache.offset
+    batch.offset += cache.offset
+    return batch
+
+
+def _join_latent_rows(a, b, batch_type):
+    # BatchLatentCache inherits to_batch(), which only accepts a single request.
+    sides = []
+    for cache in (a, b):
+        if type(cache) is batch_type:
+            sides.append(cache)
+        else:
+            view = batch_type([0])
+            view.keys, view.values = cache.keys, cache.values
+            view.index_keys = cache.index_keys
+            view.advance(cache.size())
+            sides.append(view)
+
+    length = max(c.size() for c in sides)
+    batch = batch_type([])
+    batch._idx = length
+    batch._ragged = any(c._ragged for c in sides)
+    batch.offset = mx.concatenate([c.offset for c in sides])
+    batch.left_padding = mx.concatenate(
+        [c.left_padding + (length - c.size()) for c in sides]
+    )
+    if any(c._right_padding is not None for c in sides):
+        batch._right_padding = mx.concatenate(
+            [
+                c._right_padding
+                if c._right_padding is not None
+                else mx.zeros_like(c.offset)
+                for c in sides
+            ]
+        )
+    capacity = (length // batch.step + 1) * batch.step
+    for name in ("keys", "values", "index_keys"):
+        parts = [getattr(c, name) for c in sides]
+        present = [part for part in parts if part is not None]
+        if not present:
+            continue
+        sample = present[0]
+        shape = (batch.batch_size, *sample.shape[1:-2], capacity, sample.shape[-1])
+        bank = mx.zeros(shape, dtype=mx.result_type(*present))
+        start = 0
+        for part, side in zip(parts, sides):
+            end = start + side.batch_size
+            if part is not None:
+                pad = length - side.size()
+                bank[start:end, ..., pad:length, :] = part[..., : side.size(), :]
+            start = end
+        setattr(batch, name, bank)
+    return batch
+
+
+def _extend_cache_layer(cache_a, cache_b):
     sub_a = getattr(cache_a, "caches", None)
     sub_b = getattr(cache_b, "caches", None)
     if isinstance(sub_a, (list, tuple)) and isinstance(sub_b, (list, tuple)):
-        cache_a.caches = tuple(
-            _extend_cache_layer(ca, cb) for ca, cb in zip(sub_a, sub_b)
-        )
-        return cache_a
+        children = []
+        limit = _RESTORE_POOL_FLUSH_BYTES
+        for a, b in zip(sub_a, sub_b):
+            child, child_limit = _extend_cache_layer(a, b)
+            children.append(child)
+            limit = min(limit, child_limit)
+        cache_a.caches = tuple(children)
+        return cache_a, limit
 
-    cache_a = _to_batched_cache_layer(cache_a)
-    cache_b = _to_batched_cache_layer(cache_b)
+    left, right = type(cache_a), type(cache_b)
+    # Model imports can register processors, so only match loaded classes.
+    if left.__module__ == "mlx_vlm.models.mistral_large4.language":
+        latent = sys.modules[left.__module__]
+        types = (latent.LatentCache, latent.BatchLatentCache)
+        if left in types and right in types:
+            batch = _join_latent_rows(cache_a, cache_b, latent.BatchLatentCache)
+            return batch, _EARLY_GROWTH_MIN_BYTES
+    if left is right:
+        if (
+            left in _PLAIN_BATCH_TYPES
+            or left is _TQ_SINGLETON_CACHE_TYPE
+            or left is getattr(
+                sys.modules.get("mlx_vlm.models.hy_v4.cache"), "HyV4KVCache", None
+            )
+            or left is getattr(
+                sys.modules.get("mlx_vlm.models.ricursive.cache"), "KVCache", None
+            )
+            or (
+                left is _vlm_cache.AttentionSinkKVCache
+                and cache_a.max_size is None
+                and cache_b.max_size is None
+            )
+        ):
+            return cache_a.merge([cache_a, cache_b]), _EARLY_GROWTH_MIN_BYTES
+
+    limit = _RESTORE_POOL_FLUSH_BYTES
+    # The pool check is strict. A refill can release exactly one 256 MiB donor.
+    if _PLAIN_BATCH_TYPES.get(right) is left:
+        cache_b = _singleton_view(cache_b)
+        limit = _EARLY_GROWTH_MIN_BYTES - 1
+    elif _PLAIN_BATCH_TYPES.get(left) is right:
+        cache_a = _singleton_view(cache_a)
+        limit = _EARLY_GROWTH_MIN_BYTES - 1
+    else:
+        cache_a = _to_batched_cache_layer(cache_a)
+        cache_b = _to_batched_cache_layer(cache_b)
     cache_a.extend(cache_b)
-    return cache_a
+    return cache_a, limit
 
 
 def _patched_merge_caches(caches):
@@ -1249,13 +1356,7 @@ def _patched_extend_cache(cache_a, cache_b):
     # Indexed: zip/enumerate would keep the last donor tuple alive.
     for i in range(min(len(cache_a), len(cache_b))):
         ca, cb = cache_a[i], cache_b[i]
-        if type(ca) is _MLXKVCache and type(cb) is _MLXKVCache:
-            layer = ca.merge([ca, cb])
-            # The two donors together can be smaller than the padded destination.
-            large_pool_limit = _EARLY_GROWTH_MIN_BYTES
-        else:
-            layer = _extend_cache_layer(ca, cb)
-            large_pool_limit = _RESTORE_POOL_FLUSH_BYTES
+        layer, large_pool_limit = _extend_cache_layer(ca, cb)
         if isinstance(cache_b, list):
             cache_b[i] = None
         # A singleton converted to a new batch layer is a donor too.
