@@ -69,6 +69,15 @@ Send `X-oMLX-Cache: off` on the same endpoints to skip both reading and writing 
 
 `POST /v1/models/{model_id}/load` and `/unload` do the same as the admin load and unload, and accept the main key or a sub key.
 
+In `GET /admin/api/models`, a model entry's `id` is its discovery name: the model
+folder's directory name, or the Hub cache directory's `org--repo` form for a
+snapshot found in the Hugging Face cache. `display_name` is for showing the model.
+A `model_alias` changes the name `/v1/models` lists; it does not change this `id`.
+`source_repo_id` carries the Hugging Face repo ID (`org/repo`) when the model's
+location reveals it, either from the Hub cache or from an `<owner>/<repo>` folder
+under a model directory, and is `null` for a flat local folder.
+`GET /v1/models/status` includes the same `source_repo_id`.
+
 ### Downloads and uploads
 
 | Endpoint | Description |

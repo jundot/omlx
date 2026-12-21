@@ -1882,6 +1882,18 @@ class TestTwoLevelDiscovery:
             tmp_path / "mlx-community" / "llama-3b"
         )
 
+    def test_two_level_org_folder_sets_source_repo_id(self, tmp_path):
+        """An org/model folder names the Hub repo it was downloaded from."""
+        self._make_model(tmp_path / "mlx-community" / "gemma-4-31b-it-6bit")
+        self._make_model(tmp_path / "flat-model")
+
+        models = discover_models(tmp_path)
+        assert (
+            models["gemma-4-31b-it-6bit"].source_type,
+            models["gemma-4-31b-it-6bit"].source_repo_id,
+        ) == ("local", "mlx-community/gemma-4-31b-it-6bit")
+        assert models["flat-model"].source_repo_id is None
+
 
 class TestDiscoverModelsFromDirs:
     """Tests for discover_models_from_dirs function."""
