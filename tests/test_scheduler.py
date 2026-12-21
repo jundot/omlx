@@ -2260,6 +2260,41 @@ class TestSchedulerQueryMethods:
         # One-shot: no re-fire without a new enforcer request.
         assert scheduler._consume_pressure_clear() is False
 
+    @pytest.mark.parametrize("rows", [2, 3, 4])
+    def test_row_local_decode_reclaims_only_at_soft_limit(
+        self, mock_model, mock_tokenizer, monkeypatch, rows
+    ):
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler._prefill_memory_guard = True
+        scheduler._memory_limit_bytes = 36 * 1024**3
+        pool = scheduler._CHUNK_BACKPRESSURE_FLOOR_BYTES
+        active = scheduler._memory_limit_bytes - pool
+        local = SimpleNamespace(_omlx_row_local_kv=True)
+        batch = SimpleNamespace(uids=list(range(rows)), prompt_cache=[object(), local])
+        scheduler.batch_generator = SimpleNamespace(_generation_batch=batch)
+        monkeypatch.setattr(mx, "get_cache_memory", lambda: pool)
+        monkeypatch.setattr(mx, "get_active_memory", lambda: active)
+
+        assert scheduler._row_local_decode_needs_clear()
+        assert not scheduler._consume_pressure_clear()
+        scheduler._schedule_deferred_metal_clear()
+        assert not scheduler._row_local_decode_needs_clear()
+        scheduler._deferred_clear_at = None
+        active -= 1
+        assert not scheduler._row_local_decode_needs_clear()
+        active += 2
+        pool -= 1
+        assert not scheduler._row_local_decode_needs_clear()
+        pool += 1
+        local._omlx_row_local_kv = False
+        assert not scheduler._row_local_decode_needs_clear()
+        local._omlx_row_local_kv = True
+        batch.uids = [0]
+        assert not scheduler._row_local_decode_needs_clear()
+        batch.uids = [0, 1]
+        scheduler._prefill_memory_guard = False
+        assert not scheduler._row_local_decode_needs_clear()
+
     def _install_reclaim_probe(self, scheduler):
         """Stub the Metal-touching reclaim internals; return the call log."""
         calls = []
@@ -7623,9 +7658,9 @@ class TestOutputParserSmoke:
 
         assert finished_ids == {request.request_id}
         assert "".join(output.new_text for output in outputs) == (
-            "<think>\nreasoning</think>\nanswer"
+            "<think>reasoning</think>\nanswer"
         )
-        assert outputs[-1].output_text == "<think>\nreasoning</think>\nanswer"
+        assert outputs[-1].output_text == "<think>reasoning</think>\nanswer"
 
         disabled = Request(
             request_id="gemma-thinking-disabled",
@@ -8769,7 +8804,7 @@ class TestStopStringsSkipReasoning:
         output_text, streamed = self._run(scheduler, tokens)
 
         assert output_text == text
-        assert streamed == ("<think>\n" if prompt_opened else "") + text
+        assert streamed == ("<think>" if prompt_opened else "") + text
 
     @pytest.mark.parametrize(
         "prompt_opened, tokens, stops, flagged, text",

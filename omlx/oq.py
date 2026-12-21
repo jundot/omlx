@@ -2626,13 +2626,21 @@ def _mtp_declared_layers(config: dict) -> int:
     return max(top, text)
 
 
+def _find_weight_index(directory: Path) -> Path | None:
+    for name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _shard_key_map(model_dir: Path) -> dict:
     """Map tensor key -> shard filename without loading tensor data.
 
     Index-first; falls back to reading only the safetensors JSON headers.
     """
-    index_path = model_dir / "model.safetensors.index.json"
-    if index_path.exists():
+    index_path = _find_weight_index(model_dir)
+    if index_path is not None:
         with open(index_path) as f:
             return dict(json.load(f).get("weight_map") or {})
     key_map: dict = {}
@@ -4210,6 +4218,7 @@ def estimate_bpw_and_size(
     _validate_oq_dtype_for_model(config, dtype)
     ernie5_5_oq.check_level(config, oq_level)
     mistral_large5_oq.check_level(config, oq_level)
+    oq_level, keep_routed_up = mistral_large5_oq.plan_level(config, oq_level)
     if text_only and decision_kind(source, config) == "d3":
         raise ValueError("Decision 3.0 requires its vision encoder")
     if text_only and config.get("model_type") == LING_VL_MODEL_TYPE:
@@ -4407,6 +4416,10 @@ def estimate_bpw_and_size(
         config["_oq_boost_map"] = plan.boost_map
     else:
         config["_oq_boost_map"] = {}
+    if keep_routed_up:
+        config["_oq_boost_map"].update(
+            mistral_large5_oq.routed_up_formats(named_shapes)
+        )
 
     total_params = 0
     total_weighted_bits = 0
@@ -4575,8 +4588,8 @@ def source_config(model_path: str | Path) -> dict:
 
 def _source_weight_files(model_path: str | Path) -> list[Path]:
     source = Path(model_path)
-    index_path = source / "model.safetensors.index.json"
-    if index_path.exists():
+    index_path = _find_weight_index(source)
+    if index_path is not None:
         with open(index_path) as f:
             shards = {source / name for name in json.load(f)["weight_map"].values()}
     else:
@@ -7684,6 +7697,7 @@ def quantize_oq_streaming(
     _validate_oq_dtype_for_model(config, dtype)
     ernie5_5_oq.check_level(config, oq_level)
     mistral_large5_oq.check_level(config, oq_level)
+    oq_level, keep_routed_up = mistral_large5_oq.plan_level(config, oq_level)
     if decision_kind(source, config) == "d3":
         if text_only:
             raise ValueError(
@@ -8222,6 +8236,13 @@ def quantize_oq_streaming(
         )
     else:
         config["_oq_boost_map"] = {}
+    if keep_routed_up:
+        routed_up = mistral_large5_oq.routed_up_formats(named_shapes)
+        config["_oq_boost_map"].update(routed_up)
+        logger.info(
+            f"oQ3.5: {len(routed_up)} routed up projections keep the release "
+            "MXFP4 over the oQ3 plan"
+        )
 
     # oQh widths of the decoder linears, from the bytes the affine plan gives them.
     oqh_plan: dict[str, int] = {}
@@ -12085,9 +12106,12 @@ class _OQRefineWriter:
         self._read_name: str | None = None
         self._read_tensors: dict[str, mx.array] = {}
         for key, shard in weight_map.items():
-            if not key.endswith(".scales") or self.spec(key[:-7]) is None:
+            if not key.endswith(".scales"):
                 continue
-            layer = _extract_layer_index(key[:-7])
+            base = key[:-7]
+            if _is_mtp_tensor(base) or self.spec(base) is None:
+                continue
+            layer = _extract_layer_index(base)
             layer = layer if layer >= 0 else sys.maxsize
             self.last_layer[shard] = max(self.last_layer.get(shard, -1), layer)
 
@@ -12555,13 +12579,13 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
         mask = None
         position_ids = {"kind": _FLINT_LAYER_STATE_KIND}
     else:
-        _, masks, position_ids = _prepare_layer_inputs(
+        masks, position_ids = _prepare_layer_inputs(
             _StreamingNoModel(),
             [None],
             calib[:1],
             embedded[:1],
             noncausal=_noncausal_attention(config),
-        )
+        )[1:]
         mask = masks[0]
     mx.eval(embedded)
     plan = _oqe_calibration_batch_plan(
@@ -12571,6 +12595,7 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
         0, int(calib.shape[0]), max(1, int(plan["micro_batch_size"]))
     )
     working = [embedded[lo:hi] for lo, hi in ranges]
+    del embedded
     slot_states = None
     if is_qwen4_exp:
         slot_states = [
@@ -12624,7 +12649,7 @@ def _refine_oqe_streamed(source, config, writer, stats, *, trust_remote_code, pr
             writer,
             stats,
         )
-        del block
+        del block, run_slots
         progress(layer_idx + 1, total_layers)
 
     if is_qwen4_exp and stats["skipped_layers"] == 0:

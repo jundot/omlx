@@ -63,6 +63,7 @@ from .qsa_batch_rows import batched_rows_attention
 from .qsa_fast import (
     _gather_dequant_q8_kv_rows,
     _portable_indexer_head_scores,
+    _select_per_thread,
     batched_causal_block_selection,
     batched_indexer_scores_exact,
     contiguous_causal_gathered_qsa,
@@ -74,7 +75,7 @@ from .qsa_fast import (
     masked_decode_sdpa_rows,
     pool_completed_index_keys,
 )
-from . import attn_fused, hc_fused
+from . import attn_fused, hc_fused, qsa_nax, qsa_verify
 
 _ORIGINAL_DECODE_SELECT_MASK = decode_block_selection_mask
 
@@ -611,12 +612,16 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
             if pad:
                 keys = mx.pad(keys, [(0, 0), (0, 0), (pad, 0), (0, 0)])
                 values = mx.pad(values, [(0, 0), (0, 0), (pad, 0), (0, 0)])
+            elif _separate_kv_width(self.offset):
+                keys, values = self.keys[:], self.values[:]
             batch.kv_cache.state = (
                 keys,
                 values,
                 mx.array([self.offset], dtype=mx.int32),
                 padding.astype(mx.int32),
             )
+            if not pad and keys.shape[2] > self.offset:
+                batch.kv_cache._idx = batch.kv_cache._width = self.offset
         if self.index_keys is not None:
             index_keys = self.index_keys[:, : self.offset]
             positions = self.index_position_ids[..., : self.offset]
@@ -642,17 +647,38 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
     def _kv_bytes_per_token(self) -> int:
         return (self.keys.nbytes + self.values.nbytes) // max(1, self.keys.shape[2])
 
+    def prefill_decode_headroom(self, extra: int, max_tokens: int | None) -> int:
+        """Bound spare K/V by the reply plus its last verification window."""
+        spare = self.step + extra
+        if max_tokens is None:
+            return spare
+        return min(spare, max_tokens + _GATHERED_BATCH_MAX_QUERY)
+
     def _reserved_capacity(self, tokens: int) -> int:
-        # One spare step keeps a short reply from copying the K/V buffers
-        # right after prefill.
-        return (-(-int(tokens) // self.step) + 1) * self.step
+        return -(-int(tokens) // self.step) * self.step
+
+    def _restored_index_growth(self) -> int:
+        if self._index_capacity_managed or self._index_keys is None:
+            return 0
+        current = int(self._index_keys.shape[1])
+        target = self._index_reserved_tokens
+        if not current or target <= current:
+            return 0
+        return self._next_capacity(current, target, self.index_step) - current
 
     def prefill_capacity_bytes(self, tokens: int) -> int:
         """Bytes ``reserve_prefill_capacity(tokens)`` would add."""
         if self.keys is None:
             return 0
         added = self._reserved_capacity(tokens) - self.keys.shape[2]
-        return added * self._kv_bytes_per_token() if added > 0 else 0
+        if added <= 0:
+            return 0
+        size = added * self._kv_bytes_per_token()
+        growth = self._restored_index_growth()
+        if growth:
+            raw = self._index_keys.nbytes + self._index_position_ids.nbytes
+            size += growth * (raw // self._index_keys.shape[1])
+        return size
 
     def prefill_spare_bytes(self) -> int:
         """Bytes of K/V capacity beyond the tokens written so far."""
@@ -676,7 +702,13 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
             new[..., : self.offset, :] = old[..., : self.offset, :]
             setattr(self, name, new)
         self.geometric_growth = False
-        return [self.keys, self.values]
+        arrays = [self.keys, self.values]
+        if self._restored_index_growth():
+            self._ensure_indexer_capacity(
+                self._index_keys, self._index_position_ids, self._index_reserved_tokens
+            )
+            arrays.extend([self._index_keys, self._index_position_ids])
+        return arrays
 
     def to_quantized(self, group_size: int = 64, bits: int = 4):
         cache = QSAQuantizedKVCache(group_size=group_size, bits=bits)
@@ -764,6 +796,62 @@ class _BatchPooledBank:
         return joined
 
 
+def _separate_kv_width(width: int) -> bool:
+    return _select_per_thread(width // qsa_nax.COMPRESS) is None
+
+
+class _IndependentKV:
+    def __init__(self, sources, lengths, width):
+        self.rows = []
+        for source, length in zip(sources, lengths):
+            row = KVCache()
+            row.keys, row.values = source.keys[:], source.values[:]
+            row.offset = length
+            row.step = QSAKVCache.step
+            self.rows.append(row)
+        self.padding = [width - length for length in lengths]
+        self.bank = BatchKVCache(self.padding)
+        self.bank._idx = width
+        self.bank.offset = self.bank.offset + width
+
+    @property
+    def offset(self):
+        return self.bank.offset
+
+    @property
+    def _idx(self):
+        return self.bank._idx
+
+    @property
+    def left_padding(self):
+        return self.bank.left_padding
+
+    def update_and_fetch(self, keys, values):
+        tails = _deferred.tails(self.bank) or [0] * len(self.rows)
+        for i, row in enumerate(self.rows):
+            row.offset = self.bank._idx - self.padding[i] - tails[i]
+            row.update_and_fetch(keys[i : i + 1], values[i : i + 1])
+        self.bank._idx += keys.shape[2]
+        self.bank.offset = self.bank.offset + keys.shape[2]
+        return tuple(r.keys for r in self.rows), tuple(r.values for r in self.rows)
+
+    def aligned(self, name):
+        for row, pad in zip(self.rows, self.padding):
+            x = getattr(row, name)[:, :, : self.bank._idx - pad]
+            yield mx.pad(x, [(0, 0), (0, 0), (pad, 0), (0, 0)]) if pad else x
+
+    def materialize(self):
+        self.bank.keys = mx.concatenate(list(self.aligned("keys")))
+        self.bank.values = mx.concatenate(list(self.aligned("values")))
+
+    def extract(self, i):
+        length = self.bank._idx - self.padding[i]
+        row = self.rows[i]
+        out = KVCache()
+        out.state = row.keys[:, :, :length], row.values[:, :, :length]
+        return out
+
+
 class BatchQSAKVCache:
     """Batch KV cache that keeps QSA raw keys and text/MRoPE positions aligned."""
 
@@ -789,27 +877,97 @@ class BatchQSAKVCache:
     _index_capacity_managed = False
 
     def __init__(self, left_padding):
-        self.kv_cache = BatchKVCache(left_padding)
+        self._kv = BatchKVCache(left_padding)
+        self._independent = None
         self.index_keys = None
         self.index_position_ids = None
         self.index_offset = 0
 
+    @property
+    def kv_cache(self):
+        """Materialize aligned storage for callers requiring a dense bank."""
+        if self._independent is not None:
+            self.realign_tails()
+            self._materialize_kv()
+        return self._kv
+
+    def _materialize_kv(self):
+        self._independent.materialize()
+        self._independent = None
+
+    def _keep_independent(self, sources, lengths, width):
+        if (
+            not 2 <= len(sources) <= qsa_verify._MAX_SEPARATE_ROWS
+            or min(lengths) <= 0
+            or not _separate_kv_width(max(lengths))
+        ):
+            return False
+        if not all(
+            c.keys.shape[:2] == (1, 2)
+            and c.keys.shape[-1] == qsa_nax.HEAD_DIM
+            and c.keys.shape == c.values.shape
+            and c.keys.dtype == c.values.dtype == mx.bfloat16
+            for c in sources
+        ):
+            return False
+        self._independent = _IndependentKV(sources, lengths, width)
+        self._kv = self._independent.bank
+        return True
+
+    def _extend_independent(self, other, width):
+        if type(self) is not BatchQSAKVCache or not _separate_kv_width(width):
+            return False
+        sources, lengths = [], []
+        for cache in (self, other):
+            rows = cache._independent
+            if rows is not None:
+                sources.extend(rows.rows)
+                lengths.extend(cache._idx - pad for pad in rows.padding)
+            elif cache.empty():
+                return False
+            elif cache._kv._keys.shape[0] == 1 and cache.left_padding.tolist() == [0]:
+                sources.append(cache._kv)
+                lengths.append(cache._idx)
+            else:
+                # mlx: a view of one row keeps the whole donor bank alive.
+                for i in range(len(cache.offset)):
+                    row = cache._kv.extract(i)
+                    sources.append(row)
+                    lengths.append(row.offset)
+        return self._keep_independent(sources, lengths, width)
+
+    @property
+    def _omlx_row_local_kv(self):
+        return self._independent is not None
+
+    def live_arrays(self):
+        if self._independent is None:
+            return self.state
+        return (
+            [r.state for r in self._independent.rows],
+            self.offset,
+            self.left_padding,
+            self.index_keys,
+            self.index_position_ids,
+        )
+
     # Invariant: after a deferred ragged rollback row ``r`` holds its tokens in
-    # ``[left_padding[r], _idx - tail[r])`` of the K/V and raw indexer banks.
+    # ``[left_padding[r], _idx - tail[r])`` of the raw indexer bank and the K/V
+    # bank, or in ``[0, _idx - left_padding[r] - tail[r])`` of its own K/V row.
     # Only the gathered batch arm reads tails; every other reader realigns first.
 
     def ragged_tails(self) -> Optional[list[int]]:
         """Per-row tails of a deferred ragged rollback, or None."""
-        return _deferred.tails(self.kv_cache)
+        return _deferred.tails(self._kv)
 
     def trim_right(self, right_padding) -> None:
         """Drop each row's last ``right_padding[i]`` tokens without a roll."""
         rows = [int(value) for value in right_padding]
         if not any(rows):
             return
-        kv = self.kv_cache
+        kv = self._kv
         if (
-            kv.keys is None
+            (self._independent is None and kv.keys is None)
             or self.index_keys is None
             or self.index_offset != kv._idx
             or len(rows) != int(kv.offset.shape[0])
@@ -840,9 +998,15 @@ class BatchQSAKVCache:
         """Roll every row right by its tail, as the stock finalize would have."""
         tails = self.ragged_tails()
         if tails is None:
-            self.kv_cache.__dict__.pop(_deferred.TAIL, None)
+            self._kv.__dict__.pop(_deferred.TAIL, None)
             return
-        _deferred.realign(self.kv_cache)
+        if self._independent is None:
+            _deferred.realign(self._kv)
+        else:
+            self._kv.__dict__.pop(_deferred.TAIL)
+            rows = self._independent
+            rows.padding = [pad + tail for pad, tail in zip(rows.padding, tails)]
+            self._kv.left_padding = mx.array(rows.padding, dtype=self.left_padding.dtype)
         if self.index_keys is not None:
             self._roll_index_bank(mx.array(tails, dtype=mx.int32), max(tails))
 
@@ -933,24 +1097,25 @@ class BatchQSAKVCache:
 
     @property
     def offset(self):
-        return self.kv_cache.offset
+        return self._kv.offset
 
     @property
     def _idx(self):
         # Parent attention/position code needs the physical padded cache width.
-        return self.kv_cache._idx
+        return self._kv._idx
 
     @property
     def left_padding(self):
-        return self.kv_cache.left_padding
+        return self._kv.left_padding
 
     def update_and_fetch(self, keys, values):
+        kv = self.kv_cache
         tails = self.ragged_tails()
         if tails is not None:
             if len(tails) == int(keys.shape[0]):
-                return _deferred.append_with_tails(self.kv_cache, keys, values, tails)
+                return _deferred.append_with_tails(kv, keys, values, tails)
             self.realign_tails()
-        return self.kv_cache.update_and_fetch(keys, values)
+        return kv.update_and_fetch(keys, values)
 
     def update_indexer(self, keys: mx.array, position_ids: mx.array):
         tails = self.ragged_tails()
@@ -1006,11 +1171,7 @@ class BatchQSAKVCache:
         # An append keeps every row's content in place: the bank stays.
         start = int(cached_keys.shape[1])
         end = start + int(keys.shape[1])
-        if (
-            not self._index_capacity_managed
-            or cached_positions.shape[:-1] != self._index_position_ids.shape[:-1]
-            or end > int(self._index_keys.shape[1])
-        ):
+        if not self._index_capacity_managed or end > int(self._index_keys.shape[1]):
             capacity = _ladder_capacity(end, self.index_step)
             new_keys = mx.zeros(
                 (cached_keys.shape[0], capacity, cached_keys.shape[-1]),
@@ -1024,6 +1185,10 @@ class BatchQSAKVCache:
                 new_keys[:, :start] = cached_keys
                 new_positions[..., :start] = cached_positions
             self._adopt_index_capacity(new_keys, new_positions, start)
+        elif cached_positions.ndim != self._index_position_ids.ndim:
+            self._index_position_ids, _ = _promote_indexer_positions(
+                self._index_position_ids, position_ids
+            )
         self._index_keys[:, start:end] = keys
         self._index_position_ids[..., start:end] = position_ids
         self.index_offset = end
@@ -1147,21 +1312,41 @@ class BatchQSAKVCache:
         self._roll_index_bank(right_padding, max(right_padding.tolist()))
 
     def make_mask(self, *args, **kwargs):
-        return self.kv_cache.make_mask(*args, **kwargs)
+        return self._kv.make_mask(*args, **kwargs)
 
     def filter(self, batch_indices):
         self.realign_tails()
-        width_before = self.kv_cache._idx
-        self.kv_cache.filter(batch_indices)
-        # The KV bank drops the common left padding in place or by compacting.
-        min_left = width_before - self.kv_cache._idx
-        if self.index_keys is None:
-            return
+        width_before = self._idx
         kept = (
             batch_indices.tolist()
             if isinstance(batch_indices, mx.array)
             else list(batch_indices)
         )
+        rows = self._independent
+        if rows is None:
+            self._kv.filter(batch_indices)
+        elif len(kept) > 1:
+            sources = [rows.rows[i] for i in kept]
+            lengths = [width_before - rows.padding[i] for i in kept]
+            self._independent = _IndependentKV(sources, lengths, max(lengths))
+            self._kv = self._independent.bank
+            if not _separate_kv_width(self._idx):
+                self._materialize_kv()
+        else:
+            self._kv.filter(batch_indices)
+            if kept:
+                row = rows.rows[kept[0]]
+                self._kv.keys, self._kv.values = row.keys, row.values
+                self._kv._width = self._idx
+            else:
+                sample = rows.rows[0].keys
+                shape = (0, sample.shape[1], width_before, sample.shape[3])
+                self._kv.keys = mx.zeros(shape, sample.dtype)
+                self._kv.values = mx.zeros(shape, sample.dtype)
+            self._independent = None
+        min_left = width_before - self._idx
+        if self.index_keys is None:
+            return
         keys, positions = self.index_keys, self.index_position_ids
         width = self.index_offset
         length = width - min_left
@@ -1250,12 +1435,12 @@ class BatchQSAKVCache:
             if (cache.index_keys is None) != (cache.index_position_ids is None):
                 raise ValueError("QSA raw keys and positions must be extended together")
             if cache.index_keys is None:
-                if cache.kv_cache.size():
+                if cache.size():
                     raise ValueError("Cannot extend QSA KV state without indexer state")
-            elif cache.index_offset != cache.kv_cache.size():
+            elif cache.index_offset != cache.size():
                 raise ValueError(
                     "QSA extend requires aligned KV and indexer widths, got "
-                    f"kv={cache.kv_cache.size()} and indexer={cache.index_offset}"
+                    f"kv={cache.size()} and indexer={cache.index_offset}"
                 )
 
         sample_keys = (
@@ -1286,7 +1471,8 @@ class BatchQSAKVCache:
         left = self._pad_index(self, target, sample_keys, sample_positions)
         right = self._pad_index(other, target, sample_keys, sample_positions)
         position_axis = 1 if sample_positions.ndim == 3 else 0
-        self.kv_cache.extend(other.kv_cache)
+        if not self._extend_independent(other, target):
+            self.kv_cache.extend(other.kv_cache)
         if left[0].dtype == right[0].dtype and left[1].dtype == right[1].dtype:
             # Join straight onto the capacity ladder the next append would
             # regrow to, instead of an exact-width bank it copies again.
@@ -1326,7 +1512,17 @@ class BatchQSAKVCache:
     def extract(self, idx):
         self.realign_tails()
         cache = self._new_row_cache()
-        base = self.kv_cache.extract(idx)
+        if self._independent is not None:
+            cache._omlx_row_local_kv = True
+            base = self._independent.extract(idx)
+        else:
+            base = self.kv_cache.extract(idx)
+            if (
+                type(self) is BatchQSAKVCache
+                and _separate_kv_width(self.index_offset)
+                and self._kv._keys.shape[0] == 1
+            ):
+                cache._omlx_row_local_kv = True
         cache.keys, cache.values, cache.offset = base.keys, base.values, base.offset
         # Caller-sized copy, as in QSAKVCache.extract: its first append rounds
         # to one step instead of doubling the row.
@@ -1359,8 +1555,11 @@ class BatchQSAKVCache:
         return QSAKVCache()
 
     @classmethod
-    def _build_merged_batch(cls, rows):
-        return cls([0] * len(rows)), BatchKVCache.merge(rows)
+    def _build_merged_batch(cls, rows, lengths):
+        out = cls([0] * len(rows))
+        if not out._keep_independent(rows, lengths, max(lengths)):
+            out._kv = BatchKVCache.merge(rows)
+        return out
 
     @classmethod
     def merge(cls, caches):
@@ -1369,7 +1568,7 @@ class BatchQSAKVCache:
         for cache in caches:
             if isinstance(cache, cls):
                 batch_size = int(cache.offset.shape[0])
-                if cache.kv_cache.keys is None:
+                if cache.empty():
                     if cache.index_keys is not None:
                         raise ValueError(
                             "Cannot merge a QSA batch with indexer state but no KV state"
@@ -1418,7 +1617,7 @@ class BatchQSAKVCache:
                 )
             lengths.append(index_length)
 
-        out, out.kv_cache = cls._build_merged_batch(rows)
+        out = cls._build_merged_batch(rows, lengths)
         sample = next((row for row in rows if row.index_keys is not None), None)
         if sample is None:
             return out
@@ -1430,7 +1629,7 @@ class BatchQSAKVCache:
             pos = row.index_position_ids
             if pos is not None and pos.ndim > widest_positions.ndim:
                 widest_positions = pos
-        target = out.kv_cache.size()
+        target = out.size()
         if target != max(lengths):
             raise ValueError(
                 "QSA merge produced different KV and indexer widths, got "
@@ -1454,16 +1653,16 @@ class BatchQSAKVCache:
         return out
 
     def size(self):
-        return self.kv_cache.size()
+        return self._kv.size()
 
     def empty(self):
-        return self.kv_cache.empty()
+        return self._independent is None and self._kv.empty()
 
     def is_trimmable(self):
-        return self.kv_cache.is_trimmable()
+        return self._kv.is_trimmable()
 
     def trim(self, n):
-        trimmed = self.kv_cache.trim(n)
+        trimmed = self._kv.trim(n)
         if trimmed and self._pooled_bank is not None:
             for row in range(len(self._pooled_bank.blocks)):
                 self._pooled_bank.drop_tail(row, trimmed)
@@ -1500,8 +1699,9 @@ class BatchQSAKVCache:
     @state.setter
     def state(self, value):
         kv_state, self.index_keys, self.index_position_ids = value
-        self.kv_cache.__dict__.pop(_deferred.TAIL, None)
-        self.kv_cache.state = kv_state
+        self._kv.__dict__.pop(_deferred.TAIL, None)
+        self._independent = None
+        self._kv.state = kv_state
         self.index_offset = 0 if self.index_keys is None else self.index_keys.shape[1]
 
     @property
@@ -1511,6 +1711,8 @@ class BatchQSAKVCache:
             extra = self._index_keys.nbytes + self._index_position_ids.nbytes
         if self._pooled_bank is not None and self._pooled_bank.keys is not None:
             extra += self._pooled_bank.keys.nbytes
+        if self._independent is not None:
+            return sum(row.nbytes for row in self._independent.rows) + extra
         return self.kv_cache.nbytes + extra
 
 
@@ -1700,7 +1902,8 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
     _omlx_mtp_verify_attention_cache = False
 
     def __init__(self, left_padding, group_size: int = 64, bits: int = 8):
-        self.kv_cache = BatchQuantizedKVCache(
+        self._independent = None
+        self._kv = BatchQuantizedKVCache(
             left_padding, group_size=group_size, bits=bits
         )
         self.index_keys = None
@@ -1763,9 +1966,10 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
         return QSAQuantizedKVCache(group_size=cache.group_size, bits=cache.bits)
 
     @classmethod
-    def _build_merged_batch(cls, rows):
+    def _build_merged_batch(cls, rows, lengths):
         out = cls([0] * len(rows), group_size=rows[0].group_size, bits=rows[0].bits)
-        return out, BatchQuantizedKVCache.merge(rows)
+        out._kv = BatchQuantizedKVCache.merge(rows)
+        return out
 
 
 # Dispatch decoder layers' graphs to the GPU as they are built (decode and verify
@@ -3148,7 +3352,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             else (self.q_proj(x), self.k_proj(x), self.v_proj(x))
         )
         queries, keys, values, gate, _ = self._prepare_projected_qkv(
-            q_proj_output, keys, values, cache, position_ids, None, None
+            q_proj_output,
+            keys,
+            values,
+            cache._independent or cache,
+            position_ids,
+            None,
+            None,
         )
 
         tails = cache.ragged_tails() or [0] * batch
@@ -3191,11 +3401,11 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             block_topk=indexer.block_topk,
             indexer_head_dim=indexer.head_dim,
         )
-        # Row-relative tokens -> columns of the left-padded bank.
-        tokens = tokens + mx.array(paddings, dtype=mx.int32)[:, None, None]
         selected = tokens.shape[-1]
-        if isinstance(cache, BatchQSAQuantizedKVCache):
-            if (
+        if cache._independent is None:
+            tokens = tokens + mx.array(paddings, dtype=mx.int32)[:, None, None]
+            gather = tokens.reshape(batch, 1, length * selected, 1)
+            if isinstance(cache, BatchQSAQuantizedKVCache) and (
                 cache.bits == 8
                 and cache.group_size == 64
                 and keys[0].shape[-1] == 64
@@ -3208,8 +3418,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 selected_values = _gather_dequant_q8_kv_rows(
                     values, flat_tokens, out_dtype=queries.dtype
                 )
-            else:
-                gather = tokens.reshape(batch, 1, length * selected, 1)
+            elif isinstance(cache, BatchQSAQuantizedKVCache):
                 selected_keys = mx.dequantize(
                     *(mx.take_along_axis(p, gather, axis=2) for p in keys),
                     group_size=cache.group_size,
@@ -3222,10 +3431,21 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     bits=cache.bits,
                     dtype=queries.dtype,
                 )
+            else:
+                selected_keys = mx.take_along_axis(keys, gather, axis=2)
+                selected_values = mx.take_along_axis(values, gather, axis=2)
         else:
-            gather = tokens.reshape(batch, 1, length * selected, 1)
-            selected_keys = mx.take_along_axis(keys, gather, axis=2)
-            selected_values = mx.take_along_axis(values, gather, axis=2)
+
+            def gather_rows(rows):
+                return mx.concatenate(
+                    [
+                        mx.take(row, tokens[i].reshape(-1), axis=2)
+                        for i, row in enumerate(rows)
+                    ]
+                )
+
+            selected_keys = gather_rows(keys)
+            selected_values = gather_rows(values)
         kv_heads, head_dim = selected_keys.shape[1], selected_keys.shape[-1]
         if length == 1:
             output = mx.fast.scaled_dot_product_attention(
@@ -3372,6 +3592,18 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             and mask == "left_padded_decode"
         ):
             mask = cache.make_mask(x.shape[1])
+        if (
+            target_verify
+            and type(cache) is BatchQSAKVCache
+            and cache._independent is not None
+            and x.shape[1] == 1
+            and isinstance(mask, mx.array)
+            and mask.ndim == 4
+            and mask.shape[0] == x.shape[0]
+        ):
+            return self._verify_single_position(
+                x, mask, cache._independent, position_ids, position_embeddings
+            )
         if target_verify:
             return _VERIFIER._attention(
                 self, x, mask, cache, position_ids, position_embeddings
@@ -3401,6 +3633,21 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             position_ids=position_ids,
             position_embeddings=position_embeddings,
         )
+
+    def _verify_single_position(self, x, mask, rows, position_ids, position_embeddings):
+        # mlx: SDPA reduction order follows the key width; keep padded columns.
+        projections = _target_verify_linears((self.q_proj, self.k_proj, self.v_proj), x)
+        queries, _, _, gate, mask = self._prepare_projected_qkv(
+            *projections, rows, position_ids, position_embeddings, mask
+        )
+        outputs = [
+            mx.fast.scaled_dot_product_attention(
+                queries[i : i + 1], k, v, scale=self.scale, mask=mask[i : i + 1]
+            )
+            for i, (k, v) in enumerate(zip(rows.aligned("keys"), rows.aligned("values")))
+        ]
+        output = mx.concatenate(outputs).transpose(0, 2, 1, 3).reshape(x.shape[0], 1, -1)
+        return _target_verify_linear(self.o_proj, output * mx.sigmoid(gate))
 
     def _fused_rows(
         self,
@@ -4259,6 +4506,7 @@ class _SafeTensorMMap:
             "F16": (np.dtype("<f2"), 2),
             "F32": (np.dtype("<f4"), 4),
             "U32": (np.dtype("<u4"), 4),
+            "U8": (np.dtype("u1"), 1),
             "F8_E4M3": (np.dtype("u1"), 1),
         }.get(dtype)
         if dtype_info is None:
@@ -4473,7 +4721,8 @@ class DiskBackedShardedEmbedding(nn.Module):
         self._readers: dict[str, _SafeTensorMMap] = {}
         self._tensor_readers: dict[str, _SafeTensorMMap] = {}
         self._shard_specs: dict[
-            int, tuple[str, str | None, str | None, int | None, int | None]
+            int,
+            tuple[str, str | None, str | None, int | None, int | None, str | None],
         ] = {}
 
         register_ple_resource(self, priority=1)
@@ -4542,6 +4791,33 @@ class DiskBackedShardedEmbedding(nn.Module):
                     None,
                     None,
                     None,
+                    None,
+                )
+                continue
+
+            if scales_key in weight_map and biases_key not in weight_map:
+                # nvfp4: E2M1 values packed in U32, E4M3 group-16 scales as U8.
+                scales_reader = register_reader(scales_key)
+                scales_shape = scales_reader.tensor_shape(scales_key)
+                scales_dtype = scales_reader.tensor_dtype(scales_key)
+                if (
+                    weight_dtype != "U32"
+                    or scales_dtype != "U8"
+                    or weight_shape[1] * 8 != dims
+                    or tuple(scales_shape) != (shard_size, dims // 16)
+                ):
+                    raise ValueError(
+                        f"Unsupported nvfp4 PLE layout for {base}: weight "
+                        f"{weight_dtype}{tuple(weight_shape)}, scales "
+                        f"{scales_dtype}{tuple(scales_shape)}, dims={dims}"
+                    )
+                self._shard_specs[shard_index] = (
+                    weight_key,
+                    scales_key,
+                    None,
+                    4,
+                    16,
+                    "nvfp4",
                 )
                 continue
 
@@ -4598,6 +4874,7 @@ class DiskBackedShardedEmbedding(nn.Module):
                 biases_key,
                 bits,
                 group_size,
+                "affine",
             )
 
     def _plan(self, host: np.ndarray):
@@ -4607,19 +4884,24 @@ class DiskBackedShardedEmbedding(nn.Module):
         local = host - offsets[shard]
         touched = [int(index) for index in np.unique(shard)]
         specs = [self._shard_specs[index] for index in touched]
-        bits, group_size = specs[0][3], specs[0][4]
-        families = [0] if bits is None else [0, 1, 2]
+        bits, group_size, mode = specs[0][3:]
+        if bits is None:
+            families = [0]
+        elif specs[0][2] is None:
+            families = [0, 1]
+        else:
+            families = [0, 1, 2]
         dtypes = {
             family: self._tensor_readers[specs[0][family]].tensor_dtype(specs[0][family])
             for family in families
         }
-        if any(spec[3:] != (bits, group_size) for spec in specs) or any(
+        if any(spec[3:] != specs[0][3:] for spec in specs) or any(
             self._tensor_readers[spec[family]].tensor_dtype(spec[family]) != dtypes[family]
             for spec in specs
             for family in families
         ):
             return None
-        return shard, local, touched, specs, families, dtypes, bits, group_size
+        return shard, local, touched, specs, families, dtypes, bits, group_size, mode
 
     def _row_table(self, family: int):
         """Per shard: reader, absolute byte offset of row 0, and row width, for one tensor family."""
@@ -4651,8 +4933,15 @@ class DiskBackedShardedEmbedding(nn.Module):
         file instead of one call per row. Every page the rows touch is advised
         before the copy, as ``_assemble`` advises a decode token's rows, so
         evicted pages are read together rather than faulted one by one."""
-        shard, local, _, _, families, dtypes, _, _ = plan
-        np_types = {"BF16": "<u2", "F16": "<f2", "F32": "<f4", "U32": "<u4", "F8_E4M3": "u1"}
+        shard, local, _, _, families, dtypes, _, _, _ = plan
+        np_types = {
+            "BF16": "<u2",
+            "F16": "<f2",
+            "F32": "<f4",
+            "U32": "<u4",
+            "U8": "u1",
+            "F8_E4M3": "u1",
+        }
         reads = []
         for family in families:
             readers, reader_ids, bases, widths = self._row_table(family)
@@ -4699,7 +4988,7 @@ class DiskBackedShardedEmbedding(nn.Module):
 
     def _assemble(self, host: np.ndarray, plan) -> dict[int, np.ndarray]:
         """Copy every family's rows into one host buffer in index order (runs off the main thread on prefetch)."""
-        shard, local, touched, specs, families, _, _, _ = plan
+        shard, local, touched, specs, families, _, _, _, _ = plan
         slices = []
         large_shards = 0
         for shard_index, spec in zip(touched, specs):
@@ -4907,7 +5196,7 @@ class DiskBackedShardedEmbedding(nn.Module):
                 buffers = self._assemble_small(host, plan)
             if buffers is None:
                 buffers = self._assemble(host, plan)
-        _, _, touched, _, families, dtypes, bits, group_size = plan
+        _, _, touched, _, families, dtypes, bits, group_size, mode = plan
         self.last_touched_shards = tuple(touched)
         self.rows_read = int(host.size)
         arrays = [_SafeTensorMMap.to_mx(buffers[family], dtypes[family]) for family in families]
@@ -4917,10 +5206,10 @@ class DiskBackedShardedEmbedding(nn.Module):
             values = mx.dequantize(
                 values,
                 arrays[1],
-                arrays[2],
+                arrays[2] if len(arrays) > 2 else None,
                 group_size=group_size,
                 bits=bits,
-                mode="affine",
+                mode=mode,
             )
         # Decode in the checkpoint's scale dtype. bf16 rows times an fp16
         # scale promote to fp32.
@@ -4946,23 +5235,26 @@ class DiskBackedShardedEmbedding(nn.Module):
             local = [
                 host_indices[i] - self.shard_offsets[shard_index] for i in positions
             ]
-            weight_key, scales_key, biases_key, bits, group_size = self._shard_specs[
-                shard_index
-            ]
+            weight_key, scales_key, biases_key, bits, group_size, mode = (
+                self._shard_specs[shard_index]
+            )
             values = self._tensor_readers[weight_key].rows(weight_key, local)
             if bits is not None:
                 assert scales_key is not None
-                assert biases_key is not None
                 assert group_size is not None
                 scales = self._tensor_readers[scales_key].rows(scales_key, local)
-                biases = self._tensor_readers[biases_key].rows(biases_key, local)
+                biases = (
+                    self._tensor_readers[biases_key].rows(biases_key, local)
+                    if biases_key is not None
+                    else None
+                )
                 values = mx.dequantize(
                     values,
                     scales,
                     biases,
                     group_size=group_size,
                     bits=bits,
-                    mode="affine",
+                    mode=mode,
                 )
             values = values.astype(self.weight_scale.dtype) * self.weight_scale
             self.rows_read += len(local)
@@ -6021,6 +6313,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
         return _hc_write(hyper_input, branch, injection_weights)
 
 
+_DRAFT_FEATURES = {
+    "qwen4_moe_text": "attention_input",
+    "qwen4_exp_text": "stream_mean",
+}
+
+
 class Qwen4ExpModel(nn.Module):
     def __init__(self, config: TextConfig):
         super().__init__()
@@ -6068,7 +6366,10 @@ class Qwen4ExpModel(nn.Module):
             if hasattr(layer_cache, "_qwen3_5_decode_left_padding"):
                 delattr(layer_cache, "_qwen3_5_decode_left_padding")
 
-        fa_mask = _create_qwen3_5_attention_mask(hidden_states, cache[self.fa_idx])
+        fa_cache = cache[self.fa_idx]
+        fa_masks = {
+            type(fa_cache): _create_qwen3_5_attention_mask(hidden_states, fa_cache)
+        }
         ssm_mask = q35_language._create_qwen3_5_ssm_mask(
             hidden_states, cache[self.ssm_idx]
         )
@@ -6076,12 +6377,11 @@ class Qwen4ExpModel(nn.Module):
             ssm_mask = mask
 
         capture = set(capture_layer_ids or [])
-        # Draft layer ids name layer outputs. On Qwen4 MoE the trained feature
-        # is the next layer's mixed attention input, after its optional PLE.
-        draft_capture = False
-        if capture and self.args.model_type == "qwen4_moe_text":
+        draft_capture = None
+        if capture and self.args.model_type in _DRAFT_FEATURES:
             owner = getattr(self, "_omlx_mtp_prime_host", None)
-            draft_capture = owner is not None and getattr(owner(), "_omlx_drafter", None) is not None
+            if owner is not None and getattr(owner(), "_omlx_drafter", None) is not None:
+                draft_capture = _DRAFT_FEATURES[self.args.model_type]
         target_verify = gdn_sink is not None
         # Each layer's tail residual write stays pending and is applied inside
         # the next hyper-connection norm; ``hidden_states`` is the residual
@@ -6100,7 +6400,14 @@ class Qwen4ExpModel(nn.Module):
                 )
         write = None
         for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
-            layer_mask = ssm_mask if layer.is_linear else fa_mask
+            if layer.is_linear:
+                layer_mask = ssm_mask
+            else:
+                if type(layer_cache) not in fa_masks:
+                    fa_masks[type(layer_cache)] = _create_qwen3_5_attention_mask(
+                        hidden_states, layer_cache
+                    )
+                layer_mask = fa_masks[type(layer_cache)]
             hidden_states = layer(
                 hidden_states,
                 inputs,
@@ -6111,7 +6418,11 @@ class Qwen4ExpModel(nn.Module):
                 target_verify=target_verify,
                 write=write,
                 defer_write=defer_write,
-                attention_sink=hidden_sink if draft_capture and index - 1 in capture else None,
+                attention_sink=(
+                    hidden_sink
+                    if draft_capture == "attention_input" and index - 1 in capture
+                    else None
+                ),
             )
             if defer_write:
                 hidden_states, write = hidden_states[0], hidden_states[1:]
@@ -6119,6 +6430,13 @@ class Qwen4ExpModel(nn.Module):
                 index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
             ):
                 mx.async_eval(hidden_states, *(write or ()))
+            if hidden_sink is not None and draft_capture == "stream_mean" and index in capture:
+                completed = hidden_states if write is None else _hc_write(hidden_states, *write)
+                hidden_sink.append(
+                    completed.reshape(
+                        *completed.shape[:-1], self.args.hc_count, -1
+                    ).mean(axis=-2)
+                )
             if hidden_sink is not None and not draft_capture and index in capture:
                 if write is None:
                     mixed = self.hyper_connection_mixer(
@@ -6162,7 +6480,7 @@ class Qwen4ExpModel(nn.Module):
                 hidden_states, target_verify=target_verify
             )
         if (
-            draft_capture
+            draft_capture == "attention_input"
             and len(self.layers) - 1 in capture
             and hidden_sink is not None
         ):

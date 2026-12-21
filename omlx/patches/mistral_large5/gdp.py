@@ -621,6 +621,8 @@ class RMSNormGated(nn.Module):
 class MistralGDPAttention(nn.Module):
     """Mistral Large 5 Gated DeltaProduct linear-attention mixer."""
 
+    offloaded_prefill = False
+
     def __init__(self, config: TextConfig) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -697,7 +699,8 @@ class MistralGDPAttention(nn.Module):
                 positions = (ends[:, None] + mx.arange(n_keep))[..., None]
                 cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
             else:
-                cache[0] = conv_input[:, -n_keep:, :]
+                state = conv_input[:, -n_keep:, :]
+                cache[0] = mx.contiguous(state) if seq_len > 8 else state
         mixed_qkv = nn.silu(self.conv1d(conv_input))
 
         q, k, v = mx.split(
@@ -742,4 +745,7 @@ class MistralGDPAttention(nn.Module):
 
         out = out.reshape(batch, seq_len, self.output_dim)
         out = self.o_norm(out, gate)
-        return self.o_proj(out)
+        out = self.o_proj(out)
+        if self.offloaded_prefill and cache is not None and seq_len > 8:
+            mx.async_eval(out, cache[0])
+        return out

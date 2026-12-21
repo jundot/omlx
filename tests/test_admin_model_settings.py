@@ -699,6 +699,8 @@ async def test_oq_a8_for_qwen4_exp_still_conflicts_with_ane_prefill(tmp_path):
         ("minimax_m3_vl", True),
         ("MiniMax-M3", True),
         ("minimax_m2", False),
+        ("muse_glimmer", True),
+        ("muse_spark", False),
         ("llama", False),
         (None, False),
     ],

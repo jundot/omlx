@@ -726,16 +726,11 @@ class TestCompletionsThinkingBudget:
 
 
 class TestCompletionsStreamThinkPrefixParity:
-    """Raw completions are a continuation of the prompt: when the prompt
-    opens the thinking block itself, the synthetic ``<think>\\n`` opener the
-    scheduler prepends for chat streams must not leak into the completions
-    stream — the non-streaming path never returns it."""
-
     def test_synthetic_prefix_is_stripped(self):
         from omlx.server import _strip_synthetic_think_prefix
 
         assert (
-            _strip_synthetic_think_prefix("<think>\n</think>\n\nHi", "<think>")
+            _strip_synthetic_think_prefix("<think></think>\n\nHi", "<think>")
             == "</think>\n\nHi"
         )
 
@@ -744,12 +739,10 @@ class TestCompletionsStreamThinkPrefixParity:
 
         assert _strip_synthetic_think_prefix("Hello", "<think>") == "Hello"
 
-    def test_bare_tag_without_newline_is_untouched(self):
-        """Only the exact synthetic shape (tag + newline) is synthetic;
-        anything else is model output and must pass through."""
+    def test_model_newline_after_opener_is_kept(self):
         from omlx.server import _strip_synthetic_think_prefix
 
-        assert _strip_synthetic_think_prefix("<think>data", "<think>") == "<think>data"
+        assert _strip_synthetic_think_prefix("<think>\ndata", "<think>") == "\ndata"
 
     def test_prompt_detection_uses_tokenizer_over_text_suffix(self):
         """A textual ``<think>`` suffix is not enough: completions should only

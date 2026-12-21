@@ -16,7 +16,8 @@ from omlx import oq
 from omlx.adapter.output_parser import detect_output_parser
 from omlx.api.utils import chat_template_preserves_mid_system
 from omlx.custom_kernels.nax import is_nax_available
-from omlx.engine.vlm import VLMBatchedEngine
+from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
+from omlx.model_discovery import estimate_model_size
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.mistral_large5 import loading as mistral5_loading
 from omlx.patches.mistral_large5 import sparse_mqa as mistral5_sparse_mqa
@@ -30,6 +31,7 @@ from omlx.patches.mistral_large5.config import (
 from omlx.patches.mistral_large5.gdp import gdp_recurrence
 from omlx.patches.mistral_large5.kernels import (
     clamped_relu2_fast,
+    indexer_scores_d128,
     rms_norm_gated_64,
     wide_read2_rms_norm,
     wide_read_rms_norm,
@@ -39,6 +41,12 @@ from omlx.patches.mistral_large5.model import Model
 from omlx.patches.mistral_large5.moe import SwitchClampedReLU2MLP, clamped_relu2
 from omlx.patches.mistral_large5.processing import CHAT_TEMPLATE
 from omlx.patches.mistral_large5.vision import MistralLarge5PatchMerger
+from omlx.patches.moe_expert_offload import (
+    apply_moe_expert_offload,
+    estimate_offload_admission_bytes,
+    moe_offload_caches,
+)
+from omlx.patches.moe_offload_compat import moe_offload_compatibility
 from omlx.patches.qwen35_verify_qmm import _is_armed, set_verify_qmm_armed
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
@@ -175,6 +183,34 @@ def test_clamped_relu2_bounds() -> None:
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("rows", [1, 4])
+def test_indexer_scores_read_the_key_cache_in_place(rows: int) -> None:
+    mx.random.seed(11)
+    length = 100_000
+    buffer = mx.random.normal((1, 1, length + 256, 128)).astype(mx.bfloat16)
+    alone = buffer[..., :length, :] + 0
+    q = mx.random.normal((1, rows, 4, 128)).astype(mx.bfloat16)
+    w = mx.random.normal((1, rows, 4))
+    mx.eval(buffer, alone, q, w)
+
+    def scores(keys):
+        return indexer_scores_d128(
+            q, keys, w, length - rows, out_dtype=mx.bfloat16, sentinel=-1e30
+        )
+
+    expected = scores(alone)
+    mx.eval(expected)
+    mx.clear_cache()
+    mx.reset_peak_memory()
+    before = mx.get_active_memory()
+    got = scores(buffer[..., :length, :])
+    mx.eval(got)
+    grown = mx.get_peak_memory() - before
+    assert mx.array_equal(got.view(mx.uint16), expected.view(mx.uint16)).item()
+    assert grown < alone.nbytes // 2
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 def test_fused_kernels_match_pure_mlx_path() -> None:
     mx.random.seed(99)
     streams = mx.random.normal((2, 3, 3, 128)).astype(mx.bfloat16)
@@ -208,13 +244,13 @@ def test_fused_kernels_match_pure_mlx_path() -> None:
                 a.astype(mx.float32), b.astype(mx.float32), rtol=2e-2, atol=2e-2
             ).item(), fn.__name__
 
-    indexer = mistral5_sparse_mqa.MistralLarge5Indexer(
-        hidden_size=128, n_heads=4, head_dim=128, topk=512
-    )
     k_idx = mx.random.normal((1, 1, 600, 128)).astype(mx.bfloat16)
-    for rows in (64, 4):
-        q_idx = mx.random.normal((1, rows, 4, 128)).astype(mx.bfloat16)
-        w_idx = mx.random.normal((1, rows, 4))
+    for rows, heads in ((64, 4), (4, 4), (4, 8)):
+        indexer = mistral5_sparse_mqa.MistralLarge5Indexer(
+            hidden_size=128, n_heads=heads, head_dim=128, topk=512
+        )
+        q_idx = mx.random.normal((1, rows, heads, 128)).astype(mx.bfloat16)
+        w_idx = mx.random.normal((1, rows, heads))
         got = indexer._score_chunk(q_idx, k_idx, w_idx, 600 - rows, None)
         with mx.stream(mx.cpu):
             ref = indexer._score_chunk(q_idx, k_idx, w_idx, 600 - rows, None)
@@ -261,15 +297,16 @@ def test_logits_are_projected_in_float32() -> None:
 
 
 @needs_nax
+@pytest.mark.parametrize("hidden", [3072, 5632])
 def test_decode_logits_match_fp32_quantized_head(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, hidden: int
 ) -> None:
     lm = Model(_tiny_config()).language_model
-    head = nn.Linear(3072, 4096, bias=False)
+    head = nn.Linear(hidden, 4096, bias=False)
     head.set_dtype(mx.bfloat16)
     lm.lm_head = nn.QuantizedLinear.from_linear(head, group_size=64, bits=8)
     lm.eval()
-    h = mx.random.normal((1, 5, 3072), key=mx.random.key(17)).astype(mx.bfloat16)
+    h = mx.random.normal((1, 5, hidden), key=mx.random.key(17)).astype(mx.bfloat16)
     expected = [lm.lm_head(h[:, :n].astype(mx.float32)) for n in range(1, 6)]
     mx.eval(expected)
 
@@ -337,6 +374,127 @@ def test_short_row_batched_with_long_row_matches_alone(pattern: str) -> None:
     (alone,) = _greedy_logprobs(model, [short_prompt])
     _, batched = _greedy_logprobs(model, [long_prompt, short_prompt])
     assert mx.max(mx.abs(batched - alone)).item() < 1e-4
+
+
+def _save_offload_checkpoint(model, tmp_path):
+    quant = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+    nn.quantize(model.language_model.model.layers[2].mlp.switch_mlp, **quant)
+    tensors = dict(tree_flatten(model.parameters()))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)
+    (tmp_path / "config.json").write_text(
+        json.dumps({**model.config.to_dict(), "quantization": quant})
+    )
+    return tensors
+
+
+def test_offload_admission_drops_unrequested_mtp_head(tmp_path):
+    cfg = _tiny_config()
+    cfg.text_config.n_routed_experts = 16
+    model = Model(cfg)
+    model.language_model.attach_mtp()
+    tensors = _save_offload_checkpoint(model, tmp_path)
+    full = estimate_model_size(tmp_path)
+    mtp = sum(
+        t.nbytes for k, t in tensors.items() if k.startswith("language_model.mtp.")
+    )
+    trunk = sum(
+        t.nbytes for k, t in tensors.items() if ".layers.2.mlp.switch_mlp." in k
+    )
+    assert mtp > 0 and trunk > 0
+    assert estimate_offload_admission_bytes(tmp_path, full, 0.5) == (
+        full - mtp - trunk // 2
+    )
+
+
+def test_offload_requires_both_mistral_projections(tmp_path):
+    cfg = _tiny_config()
+    cfg.text_config.n_routed_experts = 16
+    tensors = _save_offload_checkpoint(Model(cfg), tmp_path)
+    name = "language_model.model.layers.2.mlp.switch_mlp.w2.scales"
+    del tensors[name]
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), tensors)
+    assert moe_offload_compatibility(tmp_path) == (
+        False,
+        f"Could not read the expert layout: Checkpoint is missing expert tensor: {name}",
+    )
+    full = estimate_model_size(tmp_path)
+    assert estimate_offload_admission_bytes(tmp_path, full, 0.5) == full
+
+
+def test_offloaded_mxfp4_experts_match_resident_after_eviction(tmp_path):
+    cfg = _tiny_config()
+    cfg.text_config.n_routed_experts = 16
+    model = Model(cfg)
+    mlp = model.language_model.model.layers[2].mlp
+    _save_offload_checkpoint(model, tmp_path)
+    model.eval()
+    assert moe_offload_compatibility(tmp_path) == (True, "")
+    resident = mlp.switch_mlp
+    tokens = mx.array([[1, 5, 12, 33, 7, 19, 42]], dtype=mx.int32)
+    lm = model.language_model
+    cache = lm.make_cache()
+    lm(tokens[:, :-1], cache=cache)
+    logits = lm(tokens[:, -1:], cache=cache).logits
+    mx.eval(logits)
+    assert apply_moe_expert_offload(model, tmp_path, 0.5) == 1
+    (cache,) = moe_offload_caches(model)
+    assert cache.capacity == 8
+    for n in (1, 40, 1):
+        x = mx.random.normal((1, n, 32))
+        ids = (mx.arange(n * 2).reshape(1, n, 2) % 16).astype(mx.uint32)
+        scores = mx.random.uniform(shape=ids.shape)
+        expected = resident(x, ids, scores, weighted_sum=True)
+        actual = mlp.switch_mlp(x, ids, scores, weighted_sum=True)
+        assert mx.array_equal(actual, expected).item()
+    assert cache.misses == 18
+    decode_cache = lm.make_cache()
+    lm(tokens[:, :-1], cache=decode_cache)
+    actual = lm(tokens[:, -1:], cache=decode_cache).logits
+    assert mx.array_equal(actual, logits).item()
+
+
+def test_offloaded_top10_prefill_matches_resident_logits(tmp_path):
+    mx.random.seed(23)
+    cfg = _tiny_config(index_topk=32)
+    cfg.text_config.n_routed_experts = 32
+    cfg.text_config.num_experts_per_tok = 10
+    model = Model(cfg)
+    model.set_dtype(mx.bfloat16)
+    model.eval()
+    _save_offload_checkpoint(model, tmp_path)
+    lm = model.language_model
+    tokens = mx.array([[118, 60, 79, 89, 52, 24, 50, 38, 100]])
+    expected = lm(tokens, cache=lm.make_cache()).logits
+    mx.eval(expected)
+    assert apply_moe_expert_offload(model, tmp_path, 0.5) == 1
+    actual = lm(tokens, cache=lm.make_cache()).logits
+    assert mx.array_equal(actual, expected).item()
+
+
+@needs_nax
+def test_offloaded_gdp_keeps_route_reads_outside_compiled_verify(tmp_path):
+    mx.random.seed(123)
+    cfg = _tiny_config(pattern="M-MME")
+    cfg.text_config.n_routed_experts = 16
+    model = Model(cfg)
+    model.set_dtype(mx.bfloat16)
+    model.eval()
+    _save_offload_checkpoint(model, tmp_path)
+    apply_moe_expert_offload(model, tmp_path, 0.5)
+    lm = model.language_model
+    cache, serial = lm.make_cache(), lm.make_cache()
+    prefix = mx.array([[10, 11, 12, 13]])
+    mx.eval(lm(prefix, cache=cache).logits, lm(prefix, cache=serial).logits)
+    for i in range(2):
+        block = mx.array([[21, 22, 23]]) + i
+        actual = lm(block, cache=cache, return_hidden=True)
+        expected = [
+            lm(block[:, j : j + 1], cache=serial, return_hidden=True).hidden_states
+            for j in range(3)
+        ]
+        assert mx.array_equal(
+            actual.hidden_states, mx.concatenate(expected, axis=1)
+        ).item()
 
 
 def test_load_reads_per_path_quantization(
@@ -626,6 +784,29 @@ def test_oq_builds_load_from_the_release_directory(
             assert report["refine"]["status"] == "done"
 
 
+def test_oq3_5_keeps_the_oq3_plan_and_the_release_routed_up(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "release"
+    _write_release(source)
+    tokens = mx.random.randint(14, _RELEASE_VOCAB, (4, 32), key=mx.random.key(1))
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
+    with pytest.raises(ValueError, match="choose oQ3 or a higher level"):
+        oq.quantize_oq_streaming(str(source), str(tmp_path / "oq2.5"), 2.5)
+    with pytest.raises(ValueError, match="below oQ3.5"):
+        oq.quantize_oq_streaming(
+            str(source), str(tmp_path / "oq3.5h"), 3.5, hadamard=True
+        )
+    plans = {}
+    for level in (3, 3.5):
+        output = tmp_path / f"oq{level}"
+        oq.quantize_oq_streaming(str(source), str(output), level)
+        plans[level] = json.loads((output / "config.json").read_text())["quantization"]
+    up = plans[3.5].pop("language_model.model.layers.1.mlp.switch_mlp.w1")
+    assert up == {"bits": 4, "group_size": 32, "mode": "mxfp4"}
+    assert plans[3.5] == plans[3]
+
+
 def test_patch_merger_matches_unfold_order() -> None:
     merger = MistralLarge5PatchMerger(_tiny_config(with_vision=True))
     x = mx.arange(16 * 32, dtype=mx.float32).reshape(16, 32)
@@ -679,6 +860,32 @@ def test_mtp_verify_and_gdp_rollback_matches_clean_decode(accepted: int) -> None
     ref_next = lm(next_tok, cache=ref_cache).logits
 
     assert mx.max(mx.abs(spec_next - ref_next)).item() < 1e-4
+
+
+@pytest.mark.parametrize("offload", [False, True])
+def test_gdp_prefill_conv_state_does_not_hold_the_chunk(tmp_path, offload) -> None:
+    model = Model(_tiny_config())
+    if offload:
+        _save_offload_checkpoint(model, tmp_path)
+        apply_moe_expert_offload(model, tmp_path, 0.5)
+    lm = model.language_model
+    attn = lm.model.layers[0].self_attn
+    cache = lm.make_cache()[0]
+    x = mx.random.normal((1, 4096, attn.hidden_size), key=mx.random.key(3))
+    mx.eval(lm.parameters(), x)
+    out = attn(x, cache=cache)
+    if offload:
+        mx.eval(out)
+    else:
+        mx.eval(out, cache[0], cache[1])
+    del out
+    del x
+    mx.synchronize()
+    state_bytes = cache[0].nbytes
+    before = mx.get_active_memory()
+    cache[0] = None
+    mx.synchronize()
+    assert before - mx.get_active_memory() < 2 * state_bytes
 
 
 @needs_nax
@@ -802,14 +1009,25 @@ def test_sparse_mqa_gathered_matches_dense_masked_sdpa(
 
 
 @pytest.mark.parametrize(
-    "kwargs",
-    [{"enable_thinking": False}, {"reasoning_effort": "none"}, {"reasoning_effort": "minimal"}],
+    ("kwargs", "effort"),
+    [
+        ({"enable_thinking": False}, "low"),
+        ({"reasoning_effort": "none"}, "low"),
+        ({"reasoning_effort": "minimal"}, "low"),
+        ({"enable_thinking": False, "reasoning_effort": "off"}, "low"),
+        ({"reasoning_effort": "medium"}, "high"),
+        ({"reasoning_effort": "xhigh"}, "max"),
+    ],
 )
-def test_thinking_off_requests_low_reasoning_effort(kwargs) -> None:
+def test_reasoning_effort_renders_a_trained_level(kwargs, effort) -> None:
+    _apply_template_thinking_mode("mistral_large5", kwargs)
     prompt = _TemplateTok().apply_chat_template(
         [{"role": "user", "content": "hi"}], **kwargs
     )
-    assert prompt == '<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]hi[/INST]'
+    assert (
+        prompt
+        == f'<s>[MODEL_SETTINGS]{{"reasoning_effort": "{effort}"}}[/MODEL_SETTINGS][INST]hi[/INST]'
+    )
 
 
 def test_chat_template_keeps_mid_system_and_history_prefix() -> None:
