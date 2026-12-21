@@ -25,7 +25,7 @@ from collections.abc import Callable, Collection, Container
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
-from functools import partial
+from functools import cached_property, partial
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
@@ -8975,6 +8975,52 @@ class Scheduler:
     # below it the re-prefill costs less than the snapshot and its two SSD files.
     _JUNCTION_MIN_TOKENS = 512
 
+    _PARAGRAPH_TAIL_WINDOW = 4096
+
+    @cached_property
+    def _paragraph_break_token_ids(self) -> frozenset[int]:
+        breaks = set()
+        try:
+            for n in range(2, 7):
+                for prefix in ("", "x:"):
+                    ids = self.tokenizer.encode(
+                        prefix + "\n" * n, add_special_tokens=False
+                    )
+                    if not ids:
+                        continue
+                    decoded = self.tokenizer.decode([ids[-1]])
+                    if len(decoded) >= 2 and not decoded.strip("\n"):
+                        breaks.add(ids[-1])
+        except (TypeError, ValueError, RuntimeError) as exc:
+            logger.debug("Cannot identify paragraph breaks: %s", exc)
+            return frozenset()
+        return frozenset(breaks)
+
+    def _resolve_paragraph_end(self, request: Request) -> None:
+        if (
+            request.junction_end
+            or request.system_prefix_end
+            or request.skip_cache_store
+        ):
+            return
+        tokens = request.prompt_token_ids
+        block_size = self.config.paged_cache_block_size
+        limit = request.generation_prompt_start or len(tokens) - 1
+        if (
+            block_size <= 0
+            or limit - request.cached_tokens <= self._JUNCTION_MIN_TOKENS
+            or not self._detect_boundary_snapshot_need()
+        ):
+            return
+        breaks = self._paragraph_break_token_ids
+        if not breaks:
+            return
+        start = max(request.cached_tokens, limit - self._PARAGRAPH_TAIL_WINDOW)
+        for index in range(limit - 2, start - 1, -1):
+            if tokens[index] in breaks:
+                request.junction_end = junction_end(request, index + 1, block_size)
+                return
+
     def _resolve_junction_end(self, request: "Request") -> None:
         """Plan a shared tail where this prompt leaves a recently stored sequence.
 
@@ -11879,7 +11925,10 @@ class Scheduler:
             minimum_prefix = 0
 
         prefix_cache = self._prefix_cache_for(request)
-        if prefix_cache is not None and not self._model_has_unreconstructible_cache():
+        cacheable = (
+            prefix_cache is not None and not self._model_has_unreconstructible_cache()
+        )
+        if cacheable:
             if request.block_table is not None:
                 prefix_cache.release_cache(request.request_id)
                 request.block_table = None
@@ -12128,6 +12177,8 @@ class Scheduler:
         if not request.bypass_prefix_cache:
             self._log_prefix_divergence(request)
             self._resolve_junction_end(request)
+            if cacheable:
+                self._resolve_paragraph_end(request)
 
         # SpecPrefill: score remaining tokens with draft model if applicable.
         # Must run AFTER prefix cache check (scoring applies only to uncached suffix).

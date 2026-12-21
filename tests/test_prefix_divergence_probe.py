@@ -281,3 +281,36 @@ class TestJunctionEnd:
             self._plan(stored, prompt, cached, gen_start=gen_start, stateful=stateful)
             == 0
         ), name
+
+
+@pytest.mark.parametrize(
+    "end,question,cached,stateful,junction,system,skip,expected",
+    [
+        (9001, 30, 8489, True, 0, 0, False, 9001),
+        (9001, 30, 8490, True, 0, 0, False, 0),
+        (9001, 4096, 0, True, 0, 0, False, 0),
+        (8192, 30, 0, True, 0, 0, False, 0),
+        (9001, 30, 0, False, 0, 0, False, 0),
+        (9001, 30, 0, True, 4321, 0, False, 4321),
+        (9001, 30, 0, True, 0, 1234, False, 0),
+        (9001, 30, 0, True, 0, 0, True, 0),
+    ],
+)
+def test_paragraph_tail(
+    end, question, cached, stateful, junction, system, skip, expected
+):
+    sched = _make_scheduler()
+    sched._boundary_snapshot_required = stateful
+    sched.tokenizer = MagicMock()
+    sched.tokenizer.encode.side_effect = lambda text, add_special_tokens: (
+        [271] if text == "\n\n" else [4969, 198]
+    )
+    sched.tokenizer.decode.side_effect = lambda ids: "\n\n" if ids == [271] else "\n"
+    prompt = [7] * (end - 1) + [271] + [198] * question + [8, 271, 9]
+    request = _request(prompt, cached_tokens=cached)
+    request.generation_prompt_start = end + question
+    request.junction_end = junction
+    request.system_prefix_end = system
+    request.skip_cache_store = skip
+    sched._resolve_paragraph_end(request)
+    assert request.junction_end == expected
