@@ -893,6 +893,17 @@ class TestInjectToolCalling:
 
         assert tokenizer.tool_parser.__module__ == "mlx_vlm.tools.parsers.qwen3_coder"
 
+    def test_mistral_tool_name_keeps_hyphens(self):
+        engine = _make_engine()
+        tokenizer = MockVLMTokenizer(
+            chat_template="[TOOL_CALLS]", vocab={"[TOOL_CALLS]": 9}
+        )
+
+        engine._inject_tool_calling(tokenizer)
+
+        call = tokenizer.tool_parser('stock-data__load_skill[ARGS]{"name": "x"}')
+        assert call == {"name": "stock-data__load_skill", "arguments": {"name": "x"}}
+
     def test_skips_when_no_chat_template(self):
         """No chat template → no injection."""
         engine = _make_engine()
@@ -3871,12 +3882,16 @@ def test_text_only_model_rejects_media_input(media, model_type):
 
 
 @pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
-def test_mistral5_without_vision_encoder_rejects_images():
-    engine = _make_loaded_engine(model_type="mistral_large5")
+@pytest.mark.parametrize("family", ["mistral_large5", "muse_glimmer"])
+@pytest.mark.parametrize("video", [False, True])
+def test_without_vision_encoder_rejects_media(family, video):
+    engine = _make_loaded_engine(model_type=family)
 
     with pytest.raises(InvalidRequestError, match="without a vision encoder"):
         engine._prepare_vision_inputs(
-            [{"role": "user", "content": "hello"}], images=[object()]
+            [{"role": "user", "content": "hello"}],
+            images=[] if video else [object()],
+            videos=["clip.mp4"] if video else None,
         )
 
 

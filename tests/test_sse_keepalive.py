@@ -948,3 +948,12 @@ async def test_no_empty_response_snapshot_after_output_starts(responses_route):
             with pytest.raises(asyncio.CancelledError):
                 await pending
         await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_json_keepalive_close_at_first_byte_cancels_generation():
+    task = asyncio.ensure_future(asyncio.sleep(10))
+    stream = _with_json_keepalive(None, task)
+    assert await anext(stream) == " "
+    await stream.aclose()
+    assert task.cancelled()

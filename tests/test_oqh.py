@@ -19,6 +19,7 @@ from mlx_lm.utils import load_model  # noqa: E402
 from mlx_vlm.utils import load_model as load_vlm_model  # noqa: E402
 
 from omlx import oq  # noqa: E402
+from omlx.custom_kernels.nax import is_nax_available  # noqa: E402
 from omlx.custom_kernels.oqh import fast  # noqa: E402
 from omlx.custom_kernels.trellis import (  # noqa: E402
     codes,
@@ -46,6 +47,7 @@ from omlx.patches.deepseek_v41.oq import quantize as quantize_v41  # noqa: E402
 from omlx.patches.deepseek_v41.sharding import ShardWriter  # noqa: E402
 from omlx.patches.flint_decode import apply_flint_decode_patch  # noqa: E402
 from omlx.patches.hy_v4 import verify_dispatch  # noqa: E402
+from omlx.patches.mistral_large5.model import Model as MistralLarge5Model  # noqa: E402
 from omlx.patches.mistral_large5.moe import SwitchClampedReLU2MLP  # noqa: E402
 from omlx.patches.mlx_lm_mtp import cache_rollback  # noqa: E402
 from omlx.patches.mlx_vlm_qwen4_exp_compat import (  # noqa: E402
@@ -78,6 +80,7 @@ from tests.test_mlx_vlm_glm5_next_compat import (  # noqa: E402
     _kda_layer,
     _tiny_config,
 )
+from tests.test_mistral_large5 import _tiny_config as _ml5_tiny_config  # noqa: E402
 from tests.test_oq import (  # noqa: E402
     _assert_streamed_sensitivity_matches,
     _flint_checkpoint,
@@ -1943,6 +1946,54 @@ def test_load_hook_swaps_non_gated_experts_for_trellis_experts():
         assert _rel(experts(x, inds), want[None]) < 0.02, rows
     with pytest.raises(ValueError, match="gate_up rows"):
         TrellisExperts(nn.Module(), path, weights).kernels(2)
+
+
+@pytest.mark.skipif(
+    not is_nax_available() or mx.default_device() != mx.gpu,
+    reason="requires a NAX GPU",
+)
+def test_mistral_large5_compiled_verify_runs_with_trellis_experts():
+    mx.random.seed(41)
+    cfg = _ml5_tiny_config(pattern="M-MME")
+    cfg.text_config.moe_latent_size = 256
+    cfg.text_config.moe_intermediate_size = 256
+    model = MistralLarge5Model(cfg)
+    model.set_dtype(mx.bfloat16)
+    model.eval()
+    lm = model.language_model
+    rng = np.random.default_rng(41)
+    swapped = 0
+    for i, layer in enumerate(lm.model.layers):
+        if not layer.spec.is_moe:
+            continue
+        path = f"layers.{i}.mlp.switch_mlp"
+        w1, _ = _trellis_experts(rng, "t4", 256, 256, _sign_bits(rng, 256))
+        w2, _ = _trellis_experts(rng, "t4", 256, 256)
+        weights = {
+            f"{path}.{proj}.{name}": mx.array(v)
+            for proj, t in (("gate_up_proj", w1), ("down_proj", w2))
+            for name, v in t.items()
+        }
+        layer.mlp.switch_mlp = TrellisExperts(layer.mlp.switch_mlp, path, weights)
+        swapped += 1
+    assert swapped == 1
+    cache, serial = lm.make_cache(), lm.make_cache()
+    prefix = mx.array([[10, 11, 12, 13]])
+    mx.eval(lm(prefix, cache=cache).logits, lm(prefix, cache=serial).logits)
+    block = mx.array([[21, 22, 23]])
+    actual = lm(block, cache=cache, return_hidden=True).hidden_states
+    expected = mx.concatenate(
+        [
+            lm(block[:, j : j + 1], cache=serial, return_hidden=True).hidden_states
+            for j in range(3)
+        ],
+        axis=1,
+    )
+    assert _rel(actual, expected) < 0.02
+    experts = next(x.mlp.switch_mlp for x in lm.model.layers if x.spec.is_moe)
+    assert not experts.offloaded
+    object.__setattr__(experts, "cache", SimpleNamespace())
+    assert experts.offloaded
 
 
 def test_non_gated_expert_units_stay_whole_at_their_rows():

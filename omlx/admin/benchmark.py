@@ -2266,6 +2266,7 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             force_lm=force_lm,
             runtime_settings=runtime_settings,
         )
+        lora_adapter = lora_adapter or getattr(engine, "lora_adapters", None)
         logger.info(f"Benchmark: loaded {request.model_id}")
         if model_settings is not None:
             helper = None

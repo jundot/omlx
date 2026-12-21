@@ -2974,7 +2974,7 @@ class TestProcessMemory:
 
 
 def _bench_engine(prompt_tokens=10_000) -> MagicMock:
-    engine = MagicMock()
+    engine = MagicMock(lora_adapters=None)
     engine.benchmark_endpoint.return_value = {
         "base_url": "http://127.0.0.1:8123/v1",
         "api_key": "key",
