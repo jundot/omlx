@@ -1323,9 +1323,15 @@ def _patched_generation_batch_filter(self, keep):
     finished = [row for idx, row in extracted.items() if idx not in keep]
     self.prompt_cache = _EvalEachLayer(layers, finished)
     try:
-        return _original_generation_batch_filter(self, keep)
+        result = _original_generation_batch_filter(self, keep)
     finally:
         self.prompt_cache = layers
+    if len(self.uids) == 1:
+        for i, layer in enumerate(self.prompt_cache):
+            if callable(getattr(layer, "to_singleton", None)):
+                self.prompt_cache[i] = layer = layer.to_singleton()
+                _eval_cache_layer(layer)
+    return result
 
 
 def _patched_batch_generator_extract_cache(self, uids):

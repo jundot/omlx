@@ -1550,6 +1550,12 @@ class BatchQSAKVCache:
                 )
         return cache
 
+    def to_singleton(self):
+        """The singleton cache of a one-row batch, else self."""
+        if self.left_padding.size != 1:
+            return self
+        return self.extract(0)
+
     @classmethod
     def _row_cache_type(cls):
         return QSAKVCache

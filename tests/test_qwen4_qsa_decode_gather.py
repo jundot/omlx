@@ -12,8 +12,9 @@ from types import SimpleNamespace
 import mlx.core as mx
 import numpy as np
 import pytest
-from mlx.utils import tree_map
+from mlx.utils import tree_flatten, tree_map
 from mlx_vlm.models.cache import ArraysCache
+from mlx_lm.generate import GenerationBatch
 from mlx_vlm.speculative import cache_state
 
 from omlx import memory_monitor, scheduler
@@ -22,6 +23,7 @@ from omlx.patches import kv_roll
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches import qwen35_deferred_realign as deferred
 from omlx.patches import vlm_batch_kv_capacity
+from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
 from omlx.patches.mlx_vlm_mtp import qwen35_verify_attention
 from omlx.scheduler import Scheduler
 from test_mlx_vlm_qwen4_exp_compat import _tiny_config
@@ -1953,6 +1955,195 @@ def test_batch_gather_rows_below_the_crossover_keep_the_dense_path(monkeypatch):
         pair.attention._gathered_batch_paddings(x, mask, pair.fast, None, None, False)
         is None
     )
+
+
+_SINGLE_ROW_ARMS = (
+    "_gathered_text_decode",
+    "_gathered_text_prefill",
+    "_row_exact_gathered_verify",
+    "_row_exact_masked_verify",
+    "_gathered_batch",
+    "_masked_decode",
+    "_fused_rows",
+)
+
+
+def _recorded(arms, name, call=None):
+    call = call or getattr(language.Qwen4ExpAttention, name)
+
+    def recorded(*args, **kwargs):
+        arms.append(name)
+        return call(*args, **kwargs)
+
+    return recorded
+
+
+class _GenerationRows:
+    model = None
+    _ROWS = (
+        "uids",
+        "tokens",
+        "samplers",
+        "logits_processors",
+        "max_tokens",
+        "stop_sequences",
+        "_next_logprobs",
+        "_token_context",
+        "_num_tokens",
+        "_matchers",
+    )
+
+    def __init__(self, layers, uid):
+        self.prompt_cache = layers
+        for name in self._ROWS:
+            setattr(self, name, [])
+        self.add(uid)
+
+    def add(self, uid):
+        for name in self._ROWS:
+            getattr(self, name).append(uid if name == "uids" else None)
+        self._next_tokens = mx.zeros((len(self.uids),), mx.uint32)
+
+
+@pytest.mark.parametrize(
+    "kv, separate, media",
+    [
+        ("bfloat16", False, False),
+        ("float16", False, False),
+        ("affine8", False, False),
+        ("affine4", False, False),
+        ("bfloat16", True, False),
+        ("float16", True, False),
+        ("bfloat16", False, True),
+    ],
+)
+def test_row_left_after_a_late_join_runs_as_a_singleton(
+    monkeypatch, kv, separate, media
+):
+    apply_mlx_lm_mtp_patch()
+    monkeypatch.setattr(memory_monitor, "_QWEN4_GATHERED_MIN_QUERY_TOKENS", 2)
+    linear_cache = importlib.import_module("mlx_vlm.models.qwen4_exp.cache").ArraysCache
+    dtype = mx.float16 if kv == "float16" else mx.bfloat16
+    bits = {"affine8": 8, "affine4": 4}.get(kv)
+    if separate:
+        config = _tiny_text_config(budget=16, ratio=4, max_positions=1024)
+        config.head_dim, config.indexer_head_dim = 256, 128
+        config.rope_parameters.update(
+            partial_rotary_factor=0.25, mrope_section=[11, 11, 10]
+        )
+        monkeypatch.setattr(language, "_select_per_thread", lambda blocks: None)
+        monkeypatch.setattr(language, "batched_rows_attention", lambda *a, **k: None)
+    else:
+        config = _tiny_text_config()
+        config.hidden_size = config.head_dim = config.ple_embed_dim = 64
+        config.indexer_head_dim = 16
+        config.rope_parameters = {
+            "rope_type": "default",
+            "mrope_section": [4, 2, 2],
+            "rope_theta": 10_000,
+            "partial_rotary_factor": 0.25,
+        }
+    mx.random.seed(23)
+    attention = language.Qwen4ExpAttention(config)
+    attention.set_dtype(dtype)
+    mx.eval(attention.parameters())
+    width = config.hidden_size
+
+    def new_row(x, positions=None):
+        if bits is None:
+            row = language.QSAKVCache()
+        else:
+            row = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+        mx.eval(attention(x, mask="causal", cache=row, position_ids=positions))
+        return row
+
+    def new_linear(state):
+        layer = linear_cache(size=2)
+        layer[0], layer[1] = (mx.array(a) for a in state)
+        return layer
+
+    arms = []
+    for name in _SINGLE_ROW_ARMS:
+        if hasattr(language.Qwen4ExpAttention, name):
+            monkeypatch.setattr(language.Qwen4ExpAttention, name, _recorded(arms, name))
+    monkeypatch.setattr(
+        language._VERIFIER,
+        "_attention",
+        _recorded(arms, "dense verify", language._VERIFIER._attention),
+    )
+
+    def run(x, cache, verify=False, positions=None):
+        arms.clear()
+        mask = language._create_qwen3_5_attention_mask(x, cache)
+        out = attention(
+            x, mask=mask, cache=cache, target_verify=verify, position_ids=positions
+        )
+        mx.eval(out)
+        return out, list(arms) or ["dense"]
+
+    def same(a, b):
+        (out_a, arms_a), (out_b, arms_b) = a, b
+        assert arms_a == arms_b
+        assert mx.allclose(out_a, out_b, rtol=1e-3, atol=1e-3).item()
+
+    prefix = mx.random.normal((1, 65, width)).astype(dtype)
+    linear_state = (mx.random.normal((1, 2, 3)), mx.random.normal((1, 4)))
+    alone = new_row(prefix)
+    batch = _GenerationRows([new_linear(linear_state), new_row(prefix)], "long")
+    for joined in (11, 7):
+        x = mx.random.normal((1, joined, width)).astype(dtype)
+        image = media and joined == 11
+        positions = None
+        if image:
+            n = mx.arange(joined)
+            positions = mx.stack([n, n // 2, n % 2])[:, None].astype(mx.int32)
+        joiner = [
+            new_linear((mx.zeros((1, 2, 3)), mx.zeros((1, 4)))),
+            new_row(x, positions),
+        ]
+        batch.prompt_cache = [
+            scheduler._extend_cache_layer(a, b)
+            for a, b in zip(batch.prompt_cache, joiner)
+        ]
+        batch.add("short")
+        del joiner
+        if separate:
+            assert (batch.prompt_cache[1]._independent is not None) == (
+                kv == "bfloat16"
+            )
+        step = mx.random.normal((2, 1, width)).astype(dtype)
+        positions = None
+        if media:
+            at = mx.array([[alone.offset], [joined]], dtype=mx.int32)
+            positions = mx.broadcast_to(at, (3, 2, 1))
+        run(step, batch.prompt_cache[1], positions=positions)
+        run(step[:1], alone)
+        GenerationBatch.filter(batch, [0])
+        assert batch.uids == ["long"]
+        linear, layer = batch.prompt_cache
+
+        x = mx.random.normal((1, 1, width)).astype(dtype)
+        same(run(x, layer), run(x, alone))
+        for row_exact in (True, False):
+            monkeypatch.setattr(
+                language, "_row_exact_verify_armed", lambda armed=row_exact: armed
+            )
+            x = mx.random.normal((1, 3, width)).astype(dtype)
+            same(run(x, layer, verify=True), run(x, alone, verify=True))
+        monkeypatch.setattr(language, "_row_exact_verify_armed", lambda: False)
+
+        assert type(layer) is type(alone)
+        assert layer.offset == alone.offset
+        if not media:
+            for (_, a), (_, b) in zip(
+                tree_flatten(layer.state), tree_flatten(alone.state), strict=True
+            ):
+                assert a.shape == b.shape
+                assert mx.allclose(a, b, rtol=1e-3, atol=1e-3).item()
+        assert type(linear) is linear_cache
+        assert all(mx.array_equal(a, b).item() for a, b in zip(linear, linear_state))
+        stored = [c.extract(0) for c in batch.prompt_cache]
+        assert type(stored[1]) is type(alone) and stored[1].offset == alone.offset
 
 
 def test_decode_block_selection_reuses_one_kernel_across_tail_lengths(monkeypatch):
