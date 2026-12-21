@@ -1624,6 +1624,94 @@ class TestArraysCacheLastBlockOnly:
         assert values.shape == (1, 32, 128, 128)
         assert bool((keys == snapshot_conv_state).all().item())
 
+    def test_extract_block_arrays_cache_uninitialized_state_is_placeholder(
+        self, prefix_cache, mx
+    ):
+        """#6687: an ArraysCache still uninitialized at the boundary holds
+        (None, None). Encoding it as (0,) tensors makes a later restore
+        hand back non-None empty state, which breaks GatedDeltaNet's conv
+        concat -- encode the structural placeholder instead."""
+        cache_data = [
+            {
+                "state": (None, None),
+                "cache_type": "ArraysCache",
+                "class_name": "ArraysCache",
+            },
+        ]
+        snapshot_cache_data = [{"state": (None, None)}]
+
+        result = prefix_cache._extract_block_tensor_slice(
+            cache_data,
+            0,
+            4,
+            model_cache_config=None,
+            is_last_block=True,
+            snapshot_cache_data=snapshot_cache_data,
+        )
+
+        assert result is not None
+        keys, values = result[0]
+        assert keys.shape == (1,)
+        assert values.shape == (1,)
+        assert prefix_cache._is_placeholder_state(result[0]) is True
+
+    def test_extract_block_arrays_cache_uninitialized_live_state_is_placeholder(
+        self, prefix_cache, mx
+    ):
+        """Same unbound state arriving via the live last-block path (no
+        boundary snapshot, live_state_at_true_end) must also encode the
+        placeholder rather than zero-length tensors."""
+        cache_data = [
+            {
+                "state": (None, None),
+                "cache_type": "ArraysCache",
+                "class_name": "ArraysCache",
+            },
+        ]
+
+        result = prefix_cache._extract_block_tensor_slice(
+            cache_data,
+            0,
+            4,
+            model_cache_config=None,
+            is_last_block=True,
+            live_state_at_true_end=True,
+        )
+
+        assert result is not None
+        keys, values = result[0]
+        assert keys.shape == (1,)
+        assert values.shape == (1,)
+
+    def test_extract_block_arrays_cache_partial_state_keeps_real_slot(
+        self, prefix_cache, mx
+    ):
+        """A partially-initialized pair keeps its real slot; the missing
+        slot stays a zero-length tensor as before."""
+        ssm_state = mx.ones((1, 32, 128, 128))
+        cache_data = [
+            {
+                "state": (None, ssm_state),
+                "cache_type": "ArraysCache",
+                "class_name": "ArraysCache",
+            },
+        ]
+        snapshot_cache_data = [{"state": (None, ssm_state)}]
+
+        result = prefix_cache._extract_block_tensor_slice(
+            cache_data,
+            0,
+            4,
+            model_cache_config=None,
+            is_last_block=True,
+            snapshot_cache_data=snapshot_cache_data,
+        )
+
+        assert result is not None
+        keys, values = result[0]
+        assert keys.shape == (0,)
+        assert values.shape == (1, 32, 128, 128)
+
     def test_extract_block_arrays_cache_non_last_block_stores_placeholder(
         self, prefix_cache, mx
     ):

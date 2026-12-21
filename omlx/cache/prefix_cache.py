@@ -3088,18 +3088,34 @@ class BlockAwarePrefixCache(CacheManager):
                             ]
                             block_slices.append(("__nstate__", marker_class, cloned))
                         elif isinstance(state, (list, tuple)) and len(state) >= 2:
-                            conv_state = (
-                                state[0] if state[0] is not None else mx.array([])
-                            )
-                            ssm_state = (
-                                state[1] if state[1] is not None else mx.array([])
-                            )
-                            block_slices.append(
-                                (
-                                    self._clone_tensor(conv_state),
-                                    self._clone_tensor(ssm_state),
+                            if state[0] is None and state[1] is None:
+                                # Uninitialized ArraysCache at this boundary
+                                # (a recurrent layer that has not consumed a
+                                # token yet). Encode the structural placeholder
+                                # like any other missing snapshot: a (0,)
+                                # tensor would round-trip on restore as real
+                                # non-None state and break GatedDeltaNet's
+                                # conv concat. See issue #6687.
+                                block_slices.append(
+                                    (mx.zeros((1,)), mx.zeros((1,)))
                                 )
-                            )
+                            else:
+                                conv_state = (
+                                    state[0]
+                                    if state[0] is not None
+                                    else mx.array([])
+                                )
+                                ssm_state = (
+                                    state[1]
+                                    if state[1] is not None
+                                    else mx.array([])
+                                )
+                                block_slices.append(
+                                    (
+                                        self._clone_tensor(conv_state),
+                                        self._clone_tensor(ssm_state),
+                                    )
+                                )
                         else:
                             logger.debug(
                                 f"Layer {layer_idx}: {cache_type_name} unexpected state format"
