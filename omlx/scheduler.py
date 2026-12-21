@@ -46,6 +46,9 @@ from mlx_lm.models.cache import (
     BatchKVCache as _MLXBatchKVCache,
 )
 from mlx_lm.models.cache import (
+    CacheList as _MLXCacheList,
+)
+from mlx_lm.models.cache import (
     KVCache as _MLXKVCache,
 )
 from mlx_lm.models.cache import (
@@ -1327,15 +1330,20 @@ def _row_local_pool_limit(layer: Any) -> int | None:
 
 
 def _eval_cache_layer(
-    layer: Any, large_pool_limit: int = _RESTORE_POOL_FLUSH_BYTES
+    layer: Any, large_pool_limit: int = _RESTORE_POOL_FLUSH_BYTES, *, finished=()
 ) -> None:
     try:
         state = _live_cache_arrays(layer)
     except (AttributeError, NotImplementedError):
         state = None
+    # Submit the outgoing copies and surviving rows together. Both must be
+    # materialized before releasing this layer's donor and checking the pool.
+    if finished:
+        mx.eval(finished, state if state is not None else ())
+    elif state is not None:
+        mx.eval(state)
     size = 0
     if state is not None:
-        mx.eval(state)
         size = sum(a.nbytes for _, a in tree_flatten(state) if isinstance(a, mx.array))
     limit = _row_local_pool_limit(layer) or _RESTORE_POOL_FLUSH_BYTES
     if size >= _EARLY_GROWTH_MIN_BYTES:
@@ -1412,8 +1420,12 @@ class _EvalEachLayer(list):
     def __iter__(self):
         for i, layer in enumerate(list.__iter__(self)):
             yield layer
-            _detach_finished_row([row[i]() for row in self.extracted])
-            _eval_cache_layer(layer)
+            if self.extracted:
+                rows = [row[i]() for row in self.extracted]
+                _detach_finished_row(rows, live_layer=layer)
+                del rows
+            else:
+                _eval_cache_layer(layer)
 
 
 _original_generation_batch_extract_cache = GenerationBatch.extract_cache
@@ -1700,6 +1712,13 @@ def _detach(value, copies: list, seen: set, depth: int):
         return value
     seen.add(id(value))
     for key, item in list(attrs.items()):
+        # extract() shares the codecs with the active batch. Their tables
+        # contain no row views and must not be rewritten during detachment.
+        if type(value) is _TQ_SINGLETON_CACHE_TYPE and key in (
+            "key_codec",
+            "value_codec",
+        ):
+            continue
         if key in ("keys", "values") and attrs.get("_omlx_row_local_kv") is True:
             copies.append(item)
             continue
@@ -1708,14 +1727,36 @@ def _detach(value, copies: list, seen: set, depth: int):
     return value
 
 
-def _detach_finished_row(caches: list[Any]) -> list[Any]:
+def _mark_settled_extracts(row, layer, seen):
+    # Capacity-managed filter() already owns and evaluates extracted K/V
+    # before moving rows. Other CacheList members can still hold batch views.
+    if type(row) in _PLAIN_BATCH_TYPES:
+        if type(layer) is _PLAIN_BATCH_TYPES[type(row)] and getattr(
+            layer, "_omlx_capacity_managed", False
+        ):
+            seen.add(id(row))
+    elif type(row) is type(layer) and type(row) in (
+        _MLXCacheList,
+        _vlm_cache.CacheList,
+    ):
+        for child, bank in zip(row.caches, layer.caches):
+            _mark_settled_extracts(child, bank, seen)
+
+
+def _detach_finished_row(caches: list[Any], *, live_layer=None) -> list[Any]:
     copies: list[mx.array] = []
     out = []
     for cache in caches:
-        out.append(_detach(cache, copies, set(), 0))
+        seen = set()
+        if live_layer is not None:
+            _mark_settled_extracts(cache, live_layer, seen)
+        out.append(_detach(cache, copies, seen, 0))
         if getattr(cache, "_omlx_row_local_kv", False) is True:
             _eval_cache_layer(cache)
-    mx.eval(copies)
+    if live_layer is None:
+        mx.eval(copies)
+    else:
+        _eval_cache_layer(live_layer, finished=copies)
     return out
 
 

@@ -682,13 +682,12 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         if self.keys is not None:
             # Cut first: MLX copies a cut gather again on the next write.
             # Keep the spare columns past the written end.
-            capacity = _state_length(self.keys)
-            self.keys = _filter_state(
-                _slice_state_range(self.keys, min_left_pad, capacity), batch_indices
-            )
-            self.values = _filter_state(
-                _slice_state_range(self.values, min_left_pad, capacity), batch_indices
-            )
+            if min_left_pad > 0:
+                capacity = _state_length(self.keys)
+                self.keys = _slice_state_range(self.keys, min_left_pad, capacity)
+                self.values = _slice_state_range(self.values, min_left_pad, capacity)
+            self.keys = _filter_state(self.keys, batch_indices)
+            self.values = _filter_state(self.values, batch_indices)
         if min_left_pad > 0:
             self._phys_end -= min_left_pad
             self.left_padding = self.left_padding - min_left_pad

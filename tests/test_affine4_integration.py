@@ -765,9 +765,9 @@ def test_a_leave_releases_each_packed_layer_before_the_next(
     def spy(owner, name, event):
         original = getattr(owner, name)
 
-        def call(*args):
+        def call(*args, **kwargs):
             events.append(event(*args))
-            return original(*args)
+            return original(*args, **kwargs)
 
         monkeypatch.setattr(owner, name, call)
 

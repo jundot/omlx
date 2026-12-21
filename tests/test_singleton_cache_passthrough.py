@@ -280,3 +280,44 @@ def test_latent_join_preserves_padding_and_reserves_the_next_token():
     for i, row in enumerate([*rows, rows[0]]):
         for got, expected in zip(joined.extract(i).state, row.state, strict=True):
             assert mx.array_equal(got, expected).item()
+
+
+def test_filter_evaluates_finished_and_live_rows_together(monkeypatch):
+    import weakref
+
+    kv = BatchKVCache.merge([_kv_cache(4), _kv_cache(4)])
+    arrays = ArraysCache(1)
+    arrays[0] = mx.ones((2, 3))
+    batch = CacheList(kv, arrays)
+    finished = batch.extract(0)
+    original = finished.caches[0].keys
+    view = finished.caches[1][0]
+    layers = omlx.scheduler._EvalEachLayer([batch], [[weakref.ref(finished)]])
+    calls = []
+    evaluate = mx.eval
+
+    def record(*args):
+        calls.append(args)
+        evaluate(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mx, "eval", record)
+        for layer in layers:
+            layer.filter([1])
+            # The capacity-managed bank already settled the KV extract.
+            calls.clear()
+    assert len(calls) == 1
+    assert finished.caches[0].keys is original
+    assert finished.caches[1][0] is not view
+    assert mx.array_equal(finished.caches[1][0], view)
+    assert kv.keys.shape[0] == 1
+
+
+def test_turboquant_filter_skips_empty_padding_slice(monkeypatch):
+    import omlx.turboquant_kv as tq
+
+    batch = BatchTurboQuantKVCache.merge([_tq_cache(4), _tq_cache(4)])
+    with monkeypatch.context() as patch:
+        patch.setattr(tq, "_slice_state_range", lambda *_: pytest.fail("zero pad"))
+        batch.filter([1])
+    assert batch.offset.tolist() == [4]
