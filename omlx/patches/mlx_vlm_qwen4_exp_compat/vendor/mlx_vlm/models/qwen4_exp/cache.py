@@ -326,6 +326,25 @@ class QuantizedKVCache(_BaseCache):
 
         self.offset += num_steps
 
+        if (
+            self.mode == "nvfp4"
+            and self.group_size == 16
+            and self.bits == 4
+            and len(self.keys) == 2
+        ):
+            from .qsa_nax import quantize_kv_nvfp4_fused
+
+            kw, ks, vw, vs = quantize_kv_nvfp4_fused(keys, values)
+            if prev == 0 and self.keys[0].shape[-2] == num_steps:
+                self.keys = (kw, ks)
+                self.values = (vw, vs)
+                return self.keys, self.values
+            self.keys[0][..., prev : self.offset, :] = kw
+            self.keys[1][..., prev : self.offset, :] = ks
+            self.values[0][..., prev : self.offset, :] = vw
+            self.values[1][..., prev : self.offset, :] = vs
+            return tree_map(lambda x: x[..., : self.offset, :], (self.keys, self.values))
+
         keys = _quantize_kv_tensor(
             keys, group_size=self.group_size, bits=self.bits, mode=self.mode
         )

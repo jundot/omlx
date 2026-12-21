@@ -566,6 +566,146 @@ def quantize_nvfp4_qat(x: mx.array) -> tuple[mx.array, mx.array]:
     return out_w.reshape(out_w_shape), out_s.reshape(out_s_shape)
 
 
+_QUANTIZE_KV_NVFP4_FUSED_SOURCE = r"""
+    const uint gid = thread_position_in_grid.x;
+    const uint is_v = thread_position_in_grid.y;
+    const uint B = uint(k_shape[0]);
+    const uint H = uint(k_shape[1]);
+    const uint S = uint(k_shape[2]);
+    const uint D = uint(k_shape[3]);
+    const uint G = D >> 4;
+    const uint total = B * H * S * G;
+    if (gid >= total) {
+        return;
+    }
+    const uint g_idx = gid % G;
+    uint tmp = gid / G;
+    const uint s_idx = tmp % S;
+    tmp /= S;
+    const uint h_idx = tmp % H;
+    const uint b_idx = tmp / H;
+
+    const device T* src;
+    device uint32_t* dst_w;
+    device uchar* dst_s;
+    if (is_v == 0u) {
+        const size_t in_off =
+            size_t(b_idx) * size_t(k_strides[0])
+            + size_t(h_idx) * size_t(k_strides[1])
+            + size_t(s_idx) * size_t(k_strides[2])
+            + size_t(g_idx) * 16;
+        src = k + in_off;
+        dst_w = kw + size_t(gid) * 2;
+        dst_s = ks + size_t(gid);
+    } else {
+        const size_t in_off =
+            size_t(b_idx) * size_t(v_strides[0])
+            + size_t(h_idx) * size_t(v_strides[1])
+            + size_t(s_idx) * size_t(v_strides[2])
+            + size_t(g_idx) * 16;
+        src = v + in_off;
+        dst_w = vw + size_t(gid) * 2;
+        dst_s = vs + size_t(gid);
+    }
+
+    float vals[16];
+    float amax = 0.0f;
+    bool bad = false;
+    UNROLL for (int i = 0; i < 16; ++i) {
+        const float val = float(src[i]);
+        vals[i] = val;
+        if (isnan(val) || isinf(val)) {
+            bad = true;
+        } else {
+            amax = max(amax, fabs(val));
+        }
+    }
+    const uchar sb = bad
+        ? uchar(0x7Fu)
+        : qsa_f32_to_e4m3_pos(clamp(amax * (1.0f / 6.0f), 0.001953125f, 448.0f));
+    const float sc = float(qsa_e4m3_pos_to_half(sb));
+    uint32_t w0 = 0u;
+    uint32_t w1 = 0u;
+    UNROLL for (int i = 0; i < 16; ++i) {
+        const float a = fabs(vals[i]);
+        const uint code =
+            uint(a > 0.25f * sc)
+            + uint(a >= 0.75f * sc)
+            + uint(a > 1.25f * sc)
+            + uint(a >= 1.75f * sc)
+            + uint(a > 2.5f * sc)
+            + uint(a >= 3.5f * sc)
+            + uint(a > 5.0f * sc);
+        const uint sign = (as_type<uint>(vals[i]) >> 31) & 1u;
+        const uint nib = code | (sign << 3);
+        if (i < 8) {
+            w0 |= nib << (4 * i);
+        } else {
+            w1 |= nib << (4 * (i - 8));
+        }
+    }
+    dst_w[0] = w0;
+    dst_w[1] = w1;
+    dst_s[0] = sb;
+"""
+
+
+@functools.cache
+def _quantize_kv_nvfp4_fused_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_qwen4_qsa_quantize_kv_nvfp4_fused",
+        input_names=["k", "v"],
+        output_names=["kw", "ks", "vw", "vs"],
+        header=_NVFP4_PLAIN_HEADER,
+        source=_QUANTIZE_KV_NVFP4_FUSED_SOURCE,
+        ensure_row_contiguous=False,
+    )
+
+
+def quantize_kv_nvfp4_fused(
+    k: mx.array, v: mx.array
+) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Quantize K and V [B, H, S, D] in one launch without transposing views.
+
+    Reads arbitrary outer strides (e.g., ``transpose(0, 2, 1, 3)`` outputs of
+    ``v_proj``) directly as long as the last dim is contiguous and divisible
+    by 16. Outputs are bit-exact with calling ``quantize_nvfp4_qat`` on K and V.
+    """
+    if (
+        k.ndim != 4
+        or v.shape != k.shape
+        or k.dtype != v.dtype
+        or int(k.shape[-1]) % 16 != 0
+        or not mx.metal.is_available()
+        or k.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+    ):
+        kw, ks = quantize_nvfp4_qat(k)
+        vw, vs = quantize_nvfp4_qat(v)
+        return kw, ks, vw, vs
+    B, H, S, D = (int(x) for x in k.shape)
+    out_w_shape = (B, H, S, D // 8)
+    out_s_shape = (B, H, S, D // 16)
+    num_groups = B * H * S * (D // 16)
+    if num_groups == 0:
+        return (
+            mx.zeros(out_w_shape, dtype=mx.uint32),
+            mx.zeros(out_s_shape, dtype=mx.uint8),
+            mx.zeros(out_w_shape, dtype=mx.uint32),
+            mx.zeros(out_s_shape, dtype=mx.uint8),
+        )
+    tg = min(256, num_groups)
+    grid_x = ((num_groups + tg - 1) // tg) * tg
+    kw, ks, vw, vs = _quantize_kv_nvfp4_fused_kernel()(
+        inputs=[k, v],
+        template=[("T", k.dtype)],
+        grid=(grid_x, 2, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[out_w_shape, out_s_shape, out_w_shape, out_s_shape],
+        output_dtypes=[mx.uint32, mx.uint8, mx.uint32, mx.uint8],
+    )
+    return kw, ks, vw, vs
+
+
 _ATTN_NVFP4_SOURCE = r"""
     // Grid: (query, KV head); 2 simdgroups: sg = which 128-dim half of D.
     // On-chip QAT NVFP4 (group_size=16, E2M1 + E4M3FN) dequantization of K/V:

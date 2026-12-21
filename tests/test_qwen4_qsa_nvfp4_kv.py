@@ -129,3 +129,23 @@ def test_qsa_quantized_cache_nvfp4_update_and_nbytes():
     q = bf16.to_quantized(group_size=16, bits=4, mode="nvfp4")
     assert isinstance(q, QSAQuantizedKVCache) and q.mode == "nvfp4"
     assert len(q.keys) == 2 and q.offset == 16
+
+
+def test_quantize_kv_nvfp4_fused_bit_exact_with_transposed_views():
+    from mlx_vlm.models.qwen4_exp import qsa_nax
+
+    mx.random.seed(23)
+    k_bshd = mx.random.normal((1, 128, 2, 256)).astype(mx.bfloat16)
+    v_bshd = mx.random.normal((1, 128, 2, 256)).astype(mx.bfloat16)
+    k = k_bshd.transpose(0, 2, 1, 3)
+    v = v_bshd.transpose(0, 2, 1, 3)
+
+    fkw, fks, fvw, fvs = qsa_nax.quantize_kv_nvfp4_fused(k, v)
+    rkw, rks = qsa_nax.quantize_nvfp4_qat(k)
+    rvw, rvs = qsa_nax.quantize_nvfp4_qat(v)
+    mx.eval(fkw, fks, fvw, fvs, rkw, rks, rvw, rvs)
+
+    assert bool(mx.array_equal(fkw, rkw))
+    assert bool(mx.array_equal(fks, rks))
+    assert bool(mx.array_equal(fvw, rvw))
+    assert bool(mx.array_equal(fvs, rvs))
