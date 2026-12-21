@@ -344,6 +344,11 @@ class Request:
     )
     prefill_offload_pauses: int = 0  # Pauses that released MoE offload slots
     packed_prefill_excluded: bool = False  # Retries alone after a failed pack
+    # Memory-guard defer state: while admitted requests may still free KV
+    # cache, a guard rejection waits until the deadline (monotonic) instead
+    # of failing, re-checking on the scheduler's retry interval.
+    prefill_memory_wait_deadline: float | None = None
+    prefill_memory_wait_not_before: float = 0.0
 
     # Request-scoped tool schemas used by protocol output parsers.
     tools: list[dict[str, Any]] | None = None
