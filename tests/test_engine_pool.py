@@ -302,6 +302,42 @@ class TestDiscoverModelsMerge:
 
         assert pool.get_entry("model-b") is entry_b
 
+    def test_rediscover_preserves_unloading_entry(self, small_mock_model_dir):
+        """Re-discovery must not replace an entry while its unload settle barrier runs."""
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+
+        entry_a = pool.get_entry("model-a")
+        entry_a.engine = None
+        entry_a.runtime_settle_size = 8 * 1024**2
+        pool._unloading_models["model-a"] = MagicMock()
+
+        pool.discover_models(str(small_mock_model_dir), pinned_models=["model-a"])
+
+        entry_a_after = pool.get_entry("model-a")
+        assert entry_a_after is entry_a
+        assert entry_a_after.runtime_settle_size == 8 * 1024**2
+        assert entry_a_after.is_pinned is True
+
+    def test_rediscover_keeps_unloading_entry_missing_from_disk(
+        self, small_mock_model_dir
+    ):
+        """The stale sweep must not drop an entry whose unload is still settling."""
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+
+        entry_b = pool.get_entry("model-b")
+        entry_b.engine = None
+        pool._unloading_models["model-b"] = MagicMock()
+
+        import shutil
+
+        shutil.rmtree(small_mock_model_dir / "model-b")
+
+        pool.discover_models(str(small_mock_model_dir))
+
+        assert pool.get_entry("model-b") is entry_b
+
 
 class TestOrphanedLoadSafetyNet:
     """Tests for the post-load registry consistency check (#2307)."""
