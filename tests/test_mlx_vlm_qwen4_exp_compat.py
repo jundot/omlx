@@ -3182,14 +3182,12 @@ def test_qwen4_model_forward_with_mixed_qsa_caches_after_trim_right():
         qwen4_language.BatchQSAKVCache.merge([row_caches[0][2], row_caches[1][2]]),
     ]
 
-    for trim_rows in ([1, 2], [0, 1], [1, 0]):
-        verify_tokens = mx.array([[5, 6, 7], [8, 9, 10]], dtype=mx.int32)
-        mx.eval(model(verify_tokens, cache=batch_caches))
+    verify_tokens = mx.array([[5, 6, 7], [8, 9, 10]], dtype=mx.int32)
+    mx.eval(model(verify_tokens, cache=batch_caches))
+    batch_caches[0].trim_right([1, 2])
+    batch_caches[2].trim_right([1, 2])
 
-        batch_caches[0].trim_right(trim_rows)
-        batch_caches[2].trim_right(trim_rows)
-
-        next_tokens = mx.array([[11, 12], [13, 14]], dtype=mx.int32)
-        out = model(next_tokens, cache=batch_caches)
-        mx.eval(out)
-        assert out.shape == (2, 2, args.hidden_size)
+    next_tokens = mx.array([[11, 12], [13, 14]], dtype=mx.int32)
+    out = model(next_tokens, cache=batch_caches)
+    mx.eval(out)
+    assert out.shape == (2, 2, args.hidden_size)

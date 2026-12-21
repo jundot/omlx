@@ -5996,8 +5996,9 @@ class Qwen4ExpModel(nn.Module):
                 delattr(layer_cache, "_qwen3_5_decode_left_padding")
 
         fa_cache = cache[self.fa_idx]
-        fa_mask = _create_qwen3_5_attention_mask(hidden_states, fa_cache)
-        fa_masks_by_type = {type(fa_cache): fa_mask} if fa_cache is not None else {}
+        fa_masks = {
+            type(fa_cache): _create_qwen3_5_attention_mask(hidden_states, fa_cache)
+        }
         ssm_mask = q35_language._create_qwen3_5_ssm_mask(
             hidden_states, cache[self.ssm_idx]
         )
@@ -6031,22 +6032,12 @@ class Qwen4ExpModel(nn.Module):
         for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             if layer.is_linear:
                 layer_mask = ssm_mask
-            elif (
-                layer_cache is not None
-                and fa_cache is not None
-                and type(layer_cache) is not type(fa_cache)
-            ):
-                # Mixed QSA cache classes diverge in _idx and left_padding
-                # after batched trim_right.
-                cache_type = type(layer_cache)
-                layer_mask = fa_masks_by_type.get(cache_type)
-                if layer_mask is None:
-                    layer_mask = _create_qwen3_5_attention_mask(
+            else:
+                if type(layer_cache) not in fa_masks:
+                    fa_masks[type(layer_cache)] = _create_qwen3_5_attention_mask(
                         hidden_states, layer_cache
                     )
-                    fa_masks_by_type[cache_type] = layer_mask
-            else:
-                layer_mask = fa_mask
+                layer_mask = fa_masks[type(layer_cache)]
             hidden_states = layer(
                 hidden_states,
                 inputs,
