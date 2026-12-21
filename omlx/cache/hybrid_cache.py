@@ -295,6 +295,35 @@ class ModelCacheConfig:
         """
         return getattr(self, "_max_window_size", 0)
 
+    def summary(self) -> dict:
+        """JSON-serializable cache-layout summary for observability.
+
+        Reports the structural layout operators need to read hybrid
+        telemetry correctly: which cache types are present, how many
+        layers use each, whether sliding-window (RotatingKVCache) layers
+        exist and their window size, and how much of the model supports
+        block slicing.
+        """
+        per_type: dict[str, int] = {}
+        for cfg in self.layer_configs:
+            per_type[cfg.cache_type.value] = per_type.get(cfg.cache_type.value, 0) + 1
+        rotating = sum(
+            1
+            for cfg in self.layer_configs
+            if cfg.cache_type == CacheType.ROTATING_KVCACHE
+        )
+        return {
+            "model_name": self.model_name,
+            "num_layers": self.num_layers,
+            "is_hybrid": self.is_hybrid,
+            "cache_types": per_type,
+            "sliceable_layer_count": self.sliceable_layer_count,
+            "non_sliceable_layer_count": self.num_layers
+            - self.sliceable_layer_count,
+            "rotating_layer_count": rotating,
+            "max_window_size": self.get_max_window_size(),
+        }
+
     def __repr__(self) -> str:
         types = [cfg.class_name for cfg in self.layer_configs[:5]]
         if len(self.layer_configs) > 5:

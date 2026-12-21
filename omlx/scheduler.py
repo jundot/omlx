@@ -3002,6 +3002,9 @@ class Scheduler:
         # SSD store for offloading boundary snapshots (initialized in _init_tiered_cache).
         self._boundary_snapshot_store: BoundarySnapshotSSDStore | None = None
         self._boundary_snapshot_diagnostics = BoundarySnapshotDiagnostics()
+        # Most recently built ModelCacheConfig (per-request extraction),
+        # kept so get_ssd_cache_stats can report the model's cache layout.
+        self._model_cache_config: Any | None = None
 
         # paged SSD cache for KV state persistence (oMLX only supports paged SSD-based caching)
         self.paged_cache_manager: PagedCacheManager | None = None
@@ -11059,6 +11062,8 @@ class Scheduler:
                     raw_cache,
                     model_name=self.model_name if hasattr(self, "model_name") else "",
                 )
+                if model_cache_config is not None:
+                    self._model_cache_config = model_cache_config
             except Exception as e:
                 logger.debug(f"Failed to build ModelCacheConfig: {e}")
 
@@ -18294,6 +18299,9 @@ class Scheduler:
     def get_ssd_cache_stats(self) -> dict[str, Any] | None:
         """Get paged SSD + prefix cache observability statistics."""
         stats = {}
+
+        if self._model_cache_config is not None:
+            stats["cache_layout"] = self._model_cache_config.summary()
 
         if self.paged_ssd_cache_manager is not None:
             stats["ssd_cache"] = self.paged_ssd_cache_manager.get_stats()

@@ -996,3 +996,81 @@ class TestModelCacheConfigCacheList:
         assert len(meta_states[0]) == 2
         class_names, sub_metas = meta_states[0]
         assert class_names == ["KVCache"]
+
+
+class TestModelCacheConfigSummary:
+    """Tests for ModelCacheConfig.summary() observability output."""
+
+    @staticmethod
+    def _mock_kv():
+        mock = MagicMock(spec=[])
+        mock.__class__ = type("KVCache", (), {})
+        mock.state = (MagicMock(), MagicMock())
+        mock.offset = 64
+        mock.keys = MagicMock()
+        mock.values = MagicMock()
+        return mock
+
+    @staticmethod
+    def _mock_rotating(max_size=1024):
+        mock = MagicMock(spec=[])
+        mock.__class__ = type("RotatingKVCache", (), {})
+        mock.state = (MagicMock(), MagicMock())
+        mock.max_size = max_size
+        mock._idx = 0
+        mock.offset = 0
+        return mock
+
+    def test_summary_hybrid_model(self):
+        cache_list = [
+            self._mock_rotating(),
+            self._mock_rotating(),
+            self._mock_rotating(),
+            self._mock_kv(),
+        ]
+        config = ModelCacheConfig.from_cache_list(cache_list, model_name="m")
+        s = config.summary()
+
+        assert s["model_name"] == "m"
+        assert s["num_layers"] == 4
+        assert s["is_hybrid"] is True
+        assert s["cache_types"]["RotatingKVCache"] == 3
+        assert s["cache_types"]["KVCache"] == 1
+        assert s["rotating_layer_count"] == 3
+        assert s["max_window_size"] == 1024
+        assert (
+            s["sliceable_layer_count"] + s["non_sliceable_layer_count"]
+            == s["num_layers"]
+        )
+
+    def test_summary_uniform_kvcache(self):
+        config = create_default_kvcache_config(6, model_name="plain")
+        s = config.summary()
+
+        assert s["is_hybrid"] is False
+        assert s["cache_types"] == {"KVCache": 6}
+        assert s["rotating_layer_count"] == 0
+        assert s["max_window_size"] == 0
+        assert s["sliceable_layer_count"] == 6
+        assert s["non_sliceable_layer_count"] == 0
+
+    def test_summary_empty_config(self):
+        s = ModelCacheConfig(model_name="empty").summary()
+
+        assert s["num_layers"] == 0
+        assert s["cache_types"] == {}
+        assert s["rotating_layer_count"] == 0
+
+    def test_summary_is_json_serializable(self):
+        import json
+
+        cache_list = [self._mock_kv(), self._mock_rotating(2048)]
+        config = ModelCacheConfig.from_cache_list(cache_list)
+        json.dumps(config.summary())
+
+    def test_summary_uses_type_names_when_class_name_missing(self):
+        config = ModelCacheConfig.from_type_list(
+            ["KVCache", "KVCache"], model_name="types"
+        )
+        s = config.summary()
+        assert s["cache_types"]["KVCache"] == 2
