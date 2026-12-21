@@ -687,11 +687,15 @@ def _quoted_tool_call_stretch(text: str, pos: int) -> tuple[int | None, int]:
             if any(t.startswith(rest) for t in _QUOTED_STRETCH_TAGS):
                 return None, pos
         if tag == "<tool_call>":
-            head = text[pos + len(tag) : pos + len(tag) + 64].lstrip()
+            head_window = text[pos + len(tag) : pos + len(tag) + 64]
+            head = head_window.lstrip()
             if head.startswith(("<", "{", "[", "function_calls>", "function=")):
                 return pos, pos
+            opens = _scan_tool_call_head(head_window, 0, "start")[0]
+            if opens is True:
+                return pos, pos
             partial = "function_calls>".startswith(head) or "function=".startswith(head)
-            if partial and len(text) < pos + len(tag) + 64:
+            if (partial or opens is None) and len(text) < pos + len(tag) + 64:
                 return None, pos
         if tag == "</tool_call>":
             after = _skip_ws(text, pos + len(tag))
@@ -699,6 +703,8 @@ def _quoted_tool_call_stretch(text: str, pos: int) -> tuple[int | None, int]:
                 return None, pos
             return -1 if text[after] == "<" else pos + len(tag), pos
         if tag is None:
+            if text[pos] == "[":
+                return pos, pos
             return -1, pos
         if tag == _XML_FUNCTION_OPEN:
             opens = _naked_function_opens_call(text, pos)
@@ -3192,6 +3198,7 @@ class ToolCallStreamFilter:
         self._pending_envelope_parts: List[str] = []
         self._pending_start_marker: Optional[str] = None
         self._recovery_candidate = ""
+        self._recovery_candidate_quoted_stretch = False
         self._saw_tool_call_envelope = False
         self._completed_envelopes: List[str] = []
         self._completed_envelope_bytes = 0
@@ -3222,7 +3229,12 @@ class ToolCallStreamFilter:
         """
         candidate = self._recovery_candidate
         self._recovery_candidate = ""
+        self._recovery_candidate_quoted_stretch = False
         return candidate
+
+    def recovery_candidate_is_quoted_stretch(self) -> bool:
+        """Whether the withheld tail is an undecided quoted-marker stretch."""
+        return self._recovery_candidate_quoted_stretch
 
     def recovery_candidate_is_payload(self) -> bool:
         """Whether the withheld tail holds a truncated call, not quoted prose.
@@ -4282,6 +4294,7 @@ class ToolCallStreamFilter:
         recovered = ""
         if self._suppressing_until is not None:
             marker = self._suppressing_until
+            quoted_stretch = self._quoted_off is not None
             self._pending_envelope_parts.append(self._buffer)
             candidate = "".join(self._pending_envelope_parts)
             start_marker = self._pending_start_marker or ""
@@ -4289,6 +4302,8 @@ class ToolCallStreamFilter:
             self._suppressing_until = None
             self._clear_pending_envelope()
             recovered = self._unwind_withheld_at_eof(candidate, marker, start_marker)
+            if quoted_stretch and self._recovery_candidate:
+                self._recovery_candidate_quoted_stretch = True
             if self._suppressing:
                 return recovered
 
