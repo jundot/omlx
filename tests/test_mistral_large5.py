@@ -321,16 +321,17 @@ def test_decode_logits_match_fp32_quantized_head(
 
 
 @needs_nax
+@pytest.mark.parametrize("latent, width", [(768, 4096), (1536, 7168)])
 def test_decode_switch_mlp_matches_stock_expert_order(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, latent: int, width: int
 ) -> None:
     experts = 12
-    switch = SwitchClampedReLU2MLP(768, 4096, experts, clamp_scale=16.0)
+    switch = SwitchClampedReLU2MLP(latent, width, experts, clamp_scale=16.0)
     switch.set_dtype(mx.bfloat16)
     nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
-    x = mx.random.normal((1, 7, 768), key=mx.random.key(23)).astype(mx.bfloat16)
+    x = mx.random.normal((1, 7, latent), key=mx.random.key(23)).astype(mx.bfloat16)
     indices = ((mx.arange(70).reshape(1, 7, 10) * 7 + 9) % experts).astype(mx.uint32)
-    widths = (1, 6)
+    widths = (1, 2, 3, 4, 6)
     expected = []
     for n in widths:
         h = switch.w1(mx.expand_dims(x[:, :n], (-2, -3)), indices[:, :n])

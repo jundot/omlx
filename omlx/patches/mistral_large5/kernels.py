@@ -402,7 +402,9 @@ _CLAMPED_RELU2_SOURCE = """
 _KERNELS: dict[str, Any] = {}
 
 
-def _get_kernel(name: str, inputs: list[str], outputs: list[str], source: str) -> Any:
+def _get_kernel(
+    name: str, inputs: list[str], outputs: list[str], source: str, header: str = ""
+) -> Any:
     k = _KERNELS.get(name)
     if k is None:
         k = mx.fast.metal_kernel(
@@ -410,6 +412,7 @@ def _get_kernel(name: str, inputs: list[str], outputs: list[str], source: str) -
             input_names=inputs,
             output_names=outputs,
             source=source,
+            header=header,
         )
         _KERNELS[name] = k
     return k
@@ -589,61 +592,117 @@ def rms_norm_gated_64(
     return out.reshape(orig_shape)
 
 
+# NS slots of different rows route to one expert: its weights are read once.
+_MXFP4_RELU2_HEADER = """
+template <int NS, int K, int N, int VPT>
+inline void ml5_mxfp4_relu2(
+    const device bfloat* x, const device ushort* quads, const device uint8_t* scales,
+    device bfloat* out, float limit, size_t row, uint base, uint lane,
+    const thread uint* dst) {
+    float acc[NS][4] = {};
+    for (uint p = lane; p < K / VPT; p += 32) {
+        float a[NS][VPT];
+        for (uint t = 0; t < NS; ++t)
+            for (uint i = 0; i < VPT; ++i)
+                a[t][i] = float(x[dst[t] / 10 * K + p * VPT + i]);
+        for (uint r = 0; r < 4; ++r) {
+            uint e = scales[(row + r) * (K / 32) + p * VPT / 32];
+            // E8M0 encodes 2^-127 at zero and NaN at 255.
+            float scale = as_type<float>(e == 0 ? 0x400000u :
+                                         (e == 255 ? 0x7fc00000u : e << 23));
+            float dot[NS] = {};
+            for (uint j = 0; j < VPT / 4; ++j) {
+                uint bits = quads[(row + r) * (K / 4) + p * (VPT / 4) + j];
+                float d[4];
+                for (uint i = 0; i < 4; ++i) {
+                    uint code = bits >> (4 * i);
+                    ushort h = ushort(((code & 7) << 9) | ((code & 8) << 12));
+                    d[i] = float(as_type<half>(h) * half(16384));
+                }
+                for (uint t = 0; t < NS; ++t)
+                    dot[t] += a[t][4*j]*d[0] + a[t][4*j+1]*d[1]
+                            + a[t][4*j+2]*d[2] + a[t][4*j+3]*d[3];
+            }
+            for (uint t = 0; t < NS; ++t)
+                acc[t][r] += scale * dot[t];
+        }
+    }
+    for (uint t = 0; t < NS; ++t) {
+        for (uint r = 0; r < 4; ++r) {
+            float value = simd_sum(acc[t][r]);
+            if (lane == 0) {
+                // Both the projection and tanh clamp round before the square.
+                float z = float(bfloat(value));
+                z = float(bfloat(limit * tanh(z / limit)));
+                z = z > 0.0f ? z : 0.0f;
+                out[dst[t] * N + base + r] = bfloat(z * z);
+            }
+        }
+    }
+}
+"""
+
 _MXFP4_RELU2 = """
     const uint lane = thread_position_in_grid.x % 32;
     const uint slot = thread_position_in_grid.y;
     const uint base = thread_position_in_grid.x / 32 * 4;
-    const uint row = uint(indices[slot]) * 4096 + base;
-    float acc[4] = {};
-    for (uint p = lane; p < 96; p += 32) {
-        float a[8];
-        for (uint i = 0; i < 8; ++i)
-            a[i] = float(x[slot / 10 * 768 + p * 8 + i]);
-        for (uint r = 0; r < 4; ++r) {
-            uint word = weight[(row + r) * 96 + p];
-            uint e = scales[(row + r) * 24 + p / 4];
-            // E8M0 encodes 2^-127 at zero and NaN at 255.
-            float scale = as_type<float>(e == 0 ? 0x400000u :
-                                         (e == 255 ? 0x7fc00000u : e << 23));
-            float d[8];
-            for (uint i = 0; i < 8; ++i) {
-                uint bits = word >> (4 * i);
-                ushort h = ushort(((bits & 7) << 9) | ((bits & 8) << 12));
-                d[i] = float(as_type<half>(h) * half(16384));
-            }
-            float dot = (a[0]*d[0] + a[1]*d[1] + a[2]*d[2] + a[3]*d[3])
-                      + (a[4]*d[4] + a[5]*d[5] + a[6]*d[6] + a[7]*d[7]);
-            acc[r] += dot * scale;
+    const uint expert = indices[slot];
+    const size_t row = size_t(expert) * N + base;
+    const device ushort* quads = (const device ushort*)weight;
+    uint dst[4];
+    uint n = 1;
+    dst[0] = slot;
+    if constexpr (ROWS > 1) {
+        // A row never repeats an expert, so each lane checks one slot of another
+        // row. The first slot of an expert in routing order writes for the others.
+        const uint own = slot / 10;
+        const uint ord = lane / 10;
+        const uint other = (ord < own ? ord : ord + 1) * 10 + lane % 10;
+        const bool hit = lane < (ROWS - 1) * 10 && indices[other] == expert;
+        for (uint o = 0; o < ROWS - 1; ++o) {
+            uint peer = simd_max((hit && ord == o) ? other + 1 : 0u);
+            if (peer == 0) continue;
+            if (o < own) return;
+            dst[n++] = peer - 1;
         }
     }
-    for (uint r = 0; r < 4; ++r) {
-        float value = simd_sum(acc[r]);
-        if (lane == 0) {
-            // Both the projection and tanh clamp round before the square.
-            float z = float(bfloat(value));
-            z = float(bfloat(limit[0] * tanh(z / limit[0])));
-            z = z > 0.0f ? z : 0.0f;
-            out[slot * 4096 + base + r] = bfloat(z * z);
-        }
-    }
+    if (n == 1)
+        ml5_mxfp4_relu2<1, K, N, VPT>(x, quads, scales, out, limit[0], row, base, lane, dst);
+    else if (n == 2)
+        ml5_mxfp4_relu2<2, K, N, VPT>(x, quads, scales, out, limit[0], row, base, lane, dst);
+    else if (n == 3)
+        ml5_mxfp4_relu2<3, K, N, VPT>(x, quads, scales, out, limit[0], row, base, lane, dst);
+    else
+        ml5_mxfp4_relu2<4, K, N, VPT>(x, quads, scales, out, limit[0], row, base, lane, dst);
 """
 
 
 def mxfp4_relu2(
     x: mx.array, weight: mx.array, scales: mx.array, indices: mx.array, limit: float
 ) -> mx.array:
-    """Project ten selected 768-wide expert inputs and apply clamped ReLU2."""
+    """Project ten selected expert inputs per row and apply clamped ReLU2."""
+    width, rows = x.shape[-1], weight.shape[1]
+    tokens = indices.shape[1]
     kernel = _get_kernel(
         "ml5_mxfp4_relu2",
         ["x", "weight", "scales", "indices", "limit"],
         ["out"],
         _MXFP4_RELU2,
+        _MXFP4_RELU2_HEADER,
     )
     return kernel(
         inputs=[x, weight, scales, indices, mx.array([limit], dtype=mx.float32)],
-        grid=(4096 // 4 * 32, indices.size, 1),
+        # mlx: fp_qmv_fast (K % 512 == 0) loads 16 values per lane, fp_qmv 8.
+        template=[
+            ("K", width),
+            ("N", rows),
+            ("VPT", 8 if width % 512 else 16),
+            # 2 to 4 rows share the weight reads of repeated experts.
+            ("ROWS", tokens if 2 <= tokens <= 4 else 1),
+        ],
+        grid=(rows // 4 * 32, indices.size, 1),
         threadgroup=(64, 1, 1),
-        output_shapes=[(*indices.shape, 1, 4096)],
+        output_shapes=[(*indices.shape, 1, rows)],
         output_dtypes=[mx.bfloat16],
     )[0]
 
