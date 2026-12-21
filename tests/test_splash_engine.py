@@ -2194,6 +2194,52 @@ class TestEnginePool:
         with pytest.raises(ValueError, match="Splash 1.8.1 or later"):
             pool._external_engine_for(entry, settings, "vlm")
 
+    def test_lora_adapter_on_oqh_checkpoint_reaches_splash(
+        self, tmp_path, launchers, global_settings
+    ):
+        # Splash applies LoRA on oQh trellis weights (incoai/splash#1323), so
+        # an oQh checkpoint may carry an adapter: the engine passes it through
+        # instead of refusing, exactly as for an ordinary checkpoint.
+        launchers("splash", version="1.8.2")
+        text = {
+            **splash_mod.SPLASH_FAMILIES["Qwen4-35B-A3B"],
+            "model_type": "qwen4_moe_text",
+        }
+        model = _write_model(tmp_path / "Qwen4-35B-A3B-oQ6h-mtp", text)
+        draft = _write_draft(tmp_path / "Qwen4-draft", text)
+        draft_cfg = json.loads((draft / "config.json").read_text())
+        (draft / "config.json").write_text(
+            json.dumps({**draft_cfg, "num_target_layers": None})
+        )
+        config = json.loads((model / "config.json").read_text())
+        config["omlx_oqh"] = {"version": 2, "tensors": {}}
+        (model / "config.json").write_text(json.dumps(config))
+
+        pool = EnginePool()
+        entry = EngineEntry(
+            model_id="Qwen4-35B-A3B-oQ6h-mtp",
+            model_path=str(model),
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=16 * GIB,
+            model_context_length=262144,
+        )
+        pool._entries[entry.model_id] = entry
+        pool._entries["Qwen4-draft"] = EngineEntry(
+            model_id="Qwen4-draft",
+            model_path=str(draft),
+            model_type="llm",
+            engine_type="batched",
+            estimated_size=GIB,
+            is_helper=True,
+        )
+        settings = ModelSettings(external_engine="splash", lora_adapter="/a")
+
+        engine = pool._external_engine_for(entry, settings, "vlm")
+
+        command = engine._serve_command(9000)
+        assert command[command.index("--lora") + 1] == "/a"
+
     def test_options_follow_omlx_settings(self, tmp_path, launchers, global_settings):
         launchers("splash")
         pool, entry = _pool(tmp_path)
