@@ -210,7 +210,7 @@ private struct ExternalEnginesSection: View {
                               defaultValue: "Concurrent Requests",
                               comment: "Row label for the Splash concurrent request limit"),
                 sublabel: String(localized: "integrations.splash.max_concurrent.sub",
-                                 defaultValue: "How many requests each Splash model serves at once. Auto uses Splash's default of 4. Applies to Splash 1.7.1 and later.",
+                                 defaultValue: "How many requests each Splash model serves at once. Auto uses Splash's default of 4. Applies to Splash 1.7.1 and later; 9 to 64 need Splash 1.9.0.",
                                  comment: "Sublabel for the Splash concurrent request limit")) {
                 Popup(selection: vm.bind($vm.splashMaxConcurrentRequests, save: {
                     Task { await vm.save(.splashMaxConcurrentRequests, client: client) }
@@ -218,7 +218,7 @@ private struct ExternalEnginesSection: View {
                       options: [("", String(localized: "integrations.splash.auto",
                                             defaultValue: "Auto",
                                             comment: "Placeholder for an automatic Splash size"))]
-                          + (1...8).map { (String($0), String($0)) })
+                          + (1...64).map { (String($0), String($0)) })
             }
 
             let running = vm.splash?.models ?? []
