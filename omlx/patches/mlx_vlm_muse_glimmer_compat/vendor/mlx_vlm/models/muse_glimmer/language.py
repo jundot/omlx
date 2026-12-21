@@ -11,6 +11,12 @@ from ..base import (
 )
 from ..cache import KVCache, RotatingKVCache
 
+# oMLX: the pinned mlx-vlm's rope_utils has no initialize_rope (only MRoPE
+# machinery); source it from mlx-lm, whose signature matches upstream usage.
+from mlx_lm.models.rope_utils import initialize_rope
+
+from .config import TextConfig
+
 
 def _attention_sdpa(
     queries: mx.array,
@@ -39,12 +45,6 @@ def _attention_sdpa(
         scale=scale,
         mask=mask,
     )
-
-# oMLX: the pinned mlx-vlm's rope_utils has no initialize_rope (only MRoPE
-# machinery); source it from mlx-lm, whose signature matches upstream usage.
-from mlx_lm.models.rope_utils import initialize_rope
-
-from .config import TextConfig
 
 
 @mx.compile
@@ -282,12 +282,12 @@ class TextModel(nn.Module):
 
         full_mask = create_attention_mask(hidden_states, cache[self.full_attention_idx])
         sliding_mask = None
-        if self.sliding_attention_idx is not None and not self.sliding_window:
-            sliding_mask = create_attention_mask(
-                hidden_states,
-                cache[self.sliding_attention_idx],
-                window_size=self.sliding_window,
-            )
+        if self.sliding_attention_idx is not None:
+            sliding_cache = cache[self.sliding_attention_idx]
+            if not isinstance(sliding_cache, RotatingKVCache):
+                sliding_mask = create_attention_mask(
+                    hidden_states, sliding_cache, window_size=self.sliding_window
+                )
 
         for layer, layer_cache in zip(self.layers, cache):
             mask = sliding_mask if layer.is_sliding else full_mask

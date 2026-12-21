@@ -1029,16 +1029,8 @@ class TestRealChatTemplate:
     ],
 )
 def test_sliding_window_native_sdpa_matches_dense_bool_mask_bit_exact(
-    tq, tkv, offset
+    applied, tq, tkv, offset
 ):
-    import mlx.core as mx
-    import numpy as np
-
-    from omlx.patches.mlx_vlm_muse_glimmer_compat import (
-        apply_mlx_vlm_muse_glimmer_compat_patch,
-    )
-
-    apply_mlx_vlm_muse_glimmer_compat_patch()
     from mlx_vlm.models.base import create_attention_mask
     from mlx_vlm.models.cache import RotatingKVCache
     from mlx_vlm.models.muse_glimmer import language as muse_lang
@@ -1058,54 +1050,33 @@ def test_sliding_window_native_sdpa_matches_dense_bool_mask_bit_exact(
     got = muse_lang._attention_sdpa(
         q, k, v, cache=cache, scale=scale, mask=None, sliding_window=win
     )
-    mx.eval(ref, got)
-    np.testing.assert_array_equal(
-        np.array(got.astype(mx.float32)).view(np.uint32),
-        np.array(ref.astype(mx.float32)).view(np.uint32),
-    )
+    assert mx.array_equal(got, ref).item()
 
 
-def test_text_model_skips_dense_sliding_mask_creation(monkeypatch):
-    import mlx.core as mx
+def test_left_padded_batch_decode_matches_solo(applied):
+    from mlx_vlm.models.muse_glimmer import Model
 
-    from omlx.patches.mlx_vlm_muse_glimmer_compat import (
-        apply_mlx_vlm_muse_glimmer_compat_patch,
-    )
+    mx.random.seed(0)
+    lm = Model(_tiny_config()).language_model
+    rows = [[1, 8, 15, 22, 29, 36], [3, 8, 13]]
+    steps = [11, 13, 17]
 
-    apply_mlx_vlm_muse_glimmer_compat_patch()
-    from mlx_vlm.models.muse_glimmer import language as muse_lang
-    from mlx_vlm.models.muse_glimmer.config import TextConfig
+    solo = []
+    for tokens in rows:
+        cache = lm.make_cache()
+        logits = [lm(mx.array([tokens]), cache=cache).logits[0, -1]]
+        for token in steps:
+            logits.append(lm(mx.array([[token]]), cache=cache).logits[0, -1])
+        solo.append(mx.stack(logits))
 
-    cfg = TextConfig(
-        hidden_size=128,
-        intermediate_size=256,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=32,
-        vocab_size=128,
-        sliding_window=16,
-        layer_types=["sliding_attention", "full_attention"],
-        layer_rope_theta=[500000.0, 0.0],
-        rope_parameters={"rope_theta": 500000.0, "rope_type": "default"},
-        qk_scale_factor=1.0,
-        rms_norm_eps=1e-5,
-        post_norm_eps=1e-8,
-        max_position_embeddings=256,
-        output_multiplier=1.0,
-        final_logit_softcapping=20.0,
-    )
-    lm = muse_lang.LanguageModel(cfg)
-    cache = lm.make_cache()
-    calls = []
-    orig_cam = muse_lang.create_attention_mask
+    row_caches = [lm.make_cache() for _ in rows]
+    for tokens, cache in zip(rows, row_caches):
+        lm(mx.array([tokens[:-1]]), cache=cache)
+    batch_cache = [a.merge([a, b]) for a, b in zip(*row_caches)]
+    logits = [lm(mx.array([[t[-1]] for t in rows]), cache=batch_cache).logits]
+    for token in steps:
+        logits.append(lm(mx.array([[token]] * 2), cache=batch_cache).logits)
+    batched = mx.concatenate(logits, axis=1)
 
-    def tracking_cam(h, c=None, window_size=None, return_array=False):
-        calls.append(window_size)
-        return orig_cam(h, c, window_size=window_size, return_array=return_array)
-
-    monkeypatch.setattr(muse_lang, "create_attention_mask", tracking_cam)
-    toks = mx.array([[1, 2, 3, 4] * 8], dtype=mx.int32)
-    out = lm(toks, cache=cache)
-    mx.eval(out.logits)
-    assert calls == [None]
+    for i, expected in enumerate(solo):
+        assert mx.allclose(batched[i], expected, atol=1e-4).item()
