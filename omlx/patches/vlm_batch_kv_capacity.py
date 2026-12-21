@@ -425,9 +425,8 @@ class _CapacityMethods:
         starts = range(0, length, chunk)
         for start in reversed(starts) if dst > src else starts:
             end = min(start + chunk, length)
-            columns = mx.arange(src + start, src + end)
             moved = [
-                mx.take(bank[rows], columns, axis=2)
+                mx.array(bank[rows, :, src + start : src + end, :])
                 for bank in (self._keys, self._values)
             ]
             mx.eval(moved)

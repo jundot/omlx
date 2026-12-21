@@ -1051,6 +1051,20 @@ def apply_turboquant_attention_patch() -> bool:
                 result = _mma_mse_attention(real_cache, queries, keys, values, scale)
                 if result is not None:
                     return result
+            if queries.shape[-2] == 1 and type(real_cache) is BatchTurboQuantKVCache:
+                # Keep the singleton reduction order across joins and leaves.
+                # Only a known padding mask can be replaced by row starts.
+                from ..turboquant_kv import _decode_padding
+
+                starts = _decode_padding(mask)
+                if mask is None and queries.shape[0] == 1:
+                    starts = mx.zeros((1,), dtype=mx.int32)
+                if starts is not None:
+                    result = _mma_mse_attention(
+                        real_cache, queries, keys, values, scale, starts=starts
+                    )
+                    if result is not None:
+                        return result
             if queries.shape[-2] == 1:
                 # Decode (B=1 and B>1). Continuous-batching decode passes a
                 # per-request left-padding array mask; the masked decode_attention

@@ -9905,3 +9905,28 @@ class TestSchedulerAdapterGrouping:
         assert producer.prefix_published_tokens == waiter.cached_tokens == 1024
         assert waiter.output_token_ids == later.output_token_ids == [12, 12]
         assert other.output_token_ids == [14, 14]
+
+
+@pytest.mark.parametrize("store", [False, True])
+def test_finished_cache_extraction_requires_store(mock_model, mock_tokenizer, store):
+    scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+    scheduler.block_aware_cache = MagicMock() if store else None
+    scheduler._schedule_waiting = MagicMock(return_value=([], []))
+    scheduler._process_batch_responses = MagicMock(return_value=([], set()))
+    scheduler._cleanup_finished = MagicMock()
+    scheduler.running = {"running": MagicMock()}
+    batch = scheduler_module.GenerationBatch.__new__(scheduler_module.GenerationBatch)
+    layer = MagicMock()
+    batch.prompt_cache = [layer]
+    scheduler.batch_generator = MagicMock()
+    scheduler.batch_generator._generation_batch = batch
+
+    def decode():
+        batch.extract_cache(0)
+        return []
+
+    scheduler.batch_generator.next_generated.side_effect = decode
+    scheduler.step()
+    assert layer.extract.call_count == int(store)
+    # A later explicit snapshot must still work.
+    assert batch.extract_cache(0) == [layer.extract.return_value]

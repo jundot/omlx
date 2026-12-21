@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
+import weakref
 from typing import List, Optional
 
 import mlx.core as mx
@@ -381,6 +383,18 @@ def _roll_state(state, shifts, axis: int = 2):
 # ---------------------------------------------------------------------------
 
 
+# Models share the first layer's mask across all attention layers. Remember
+# only that exact mask and its padding, without retaining a graph across steps.
+_decode_mask = threading.local()
+
+
+def _decode_padding(mask):
+    ref = getattr(_decode_mask, "mask", None)
+    if mask is not None and ref is not None and ref() is mask:
+        return _decode_mask.padding()
+    return None
+
+
 class BatchTurboQuantKVCache(TurboQuantKVCache):
     """TurboQuantKVCache with batch operations for continuous batching.
 
@@ -609,9 +623,13 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         # row departs, offset.max() undercounts and blinds the survivors to
         # their own tail context.
         phys = self._phys_end
-        return create_causal_mask(
+        mask = create_causal_mask(
             N, offset=phys, window_size=window_size, left_padding=self.left_padding
         )
+        if N == 1 and window_size is None:
+            _decode_mask.mask = weakref.ref(mask)
+            _decode_mask.padding = weakref.ref(self.left_padding)
+        return mask
 
     # prefill_attention and dequantize inherited from TurboQuantKVCache
 

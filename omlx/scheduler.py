@@ -995,6 +995,23 @@ def _patched_generation_batch_step(self):
     # is there to guarantee.
     _omlx_advance_grammar_rows(self)
 
+    # Batched quantized projections can round differently from one-row
+    # decode. TurboQuant then packs the difference into subsequent KV state.
+    if (
+        len(self.uids) > 1
+        and _TQ_SINGLETON_CACHE_TYPE is not None
+        and self.prompt_cache
+        and type(self.prompt_cache[0]) is _BTQCache
+    ):
+        from .patches import qwen35_verify_qmm as qmm
+
+        qmm.apply_verify_qmm_patch()
+        if not qmm._is_armed() and not qmm.is_row_exact_armed():
+            qmm.set_verify_qmm_armed(True, row_exact=True)
+            try:
+                return _original_generation_batch_step(self)
+            finally:
+                qmm.set_verify_qmm_armed(False)
     return _original_generation_batch_step(self)
 
 
@@ -1434,6 +1451,8 @@ _original_batch_generator_extract_cache = BatchGenerator.extract_cache
 
 
 def _patched_generation_batch_extract_cache(self, idx):
+    if self.__dict__.get("_omlx_discard_finished"):
+        return None
     row = _original_generation_batch_extract_cache(self, idx)
     extracted = self.__dict__.setdefault("_omlx_extracted", {})
     extracted[idx] = [weakref.ref(cache) for cache in row]
@@ -17073,7 +17092,19 @@ class Scheduler:
                     self.moe_offload_restore(lambda: Scheduler._clear_cache(self))
                 _t_decode_start = time.perf_counter()
                 if self.batch_generator is not None:
-                    responses = list(self.batch_generator.next_generated())
+                    batch = getattr(self.batch_generator, "_generation_batch", None)
+                    # Only the paged store consumes final rows. Leave explicit
+                    # snapshots and other BatchGenerator clients untouched.
+                    discard = (
+                        self.block_aware_cache is None and type(batch) is GenerationBatch
+                    )
+                    if discard:
+                        batch._omlx_discard_finished = True
+                    try:
+                        responses = list(self.batch_generator.next_generated())
+                    finally:
+                        if discard:
+                            del batch._omlx_discard_finished
                 else:
                     responses = []
                 # Drive vlm_mtp generators alongside BatchGenerator. Order

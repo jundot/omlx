@@ -2008,3 +2008,54 @@ def test_restored_tq_prefix_dense_dtype_follows_quantized_embedding(restored_pre
     )
     assert dtypes[0] == mx.float16
     assert decode_cache[0] is restored
+
+
+def test_tq_decode_matches_single_rows_and_preserves_custom_masks(monkeypatch):
+    from mlx_lm.models import base as mlx_base
+
+    from omlx.patches import turboquant_attention as attention
+
+    attention.apply_turboquant_attention_patch()
+    batch, q, ks, vs, mask = _left_padded_tq_batch([0, 7], 96, 1, D=64)
+    scale = 64**-0.5
+
+    def decode(mask):
+        return mlx_base.scaled_dot_product_attention(
+            q, ks, vs, batch, scale=scale, mask=mask
+        )
+
+    actual = decode(mask)
+    for i in range(2):
+        row = batch.extract(i)
+        expected = mlx_base.scaled_dot_product_attention(
+            q[i : i + 1], *row.state, row, scale=scale, mask=None
+        )
+        assert mx.array_equal(actual[i : i + 1], expected).item()
+
+    fallback = MagicMock(return_value=q)
+    monkeypatch.setattr(batch, "decode_attention", fallback)
+    decode(mask & (mx.arange(mask.shape[-1]) != 50))
+    decode(batch.make_mask(1, window_size=8))
+    assert fallback.call_count == 2
+
+
+def test_tq_decode_uses_single_row_projections_only_during_step(monkeypatch):
+    import omlx.scheduler as scheduler
+    from omlx.patches import qwen35_verify_qmm as qmm
+
+    batch = SimpleNamespace(
+        model=None,
+        uids=[1, 2],
+        samplers=[None, None],
+        logits_processors=[[], []],
+        prompt_cache=[BatchTurboQuantKVCache([0, 1], bits=4.0)],
+    )
+
+    def forward(_):
+        assert qmm.is_row_exact_armed()
+        raise RuntimeError("decode interrupted")
+
+    monkeypatch.setattr(scheduler, "_original_generation_batch_step", forward)
+    with pytest.raises(RuntimeError, match="decode interrupted"):
+        scheduler._patched_generation_batch_step(batch)
+    assert not qmm.is_row_exact_armed()
