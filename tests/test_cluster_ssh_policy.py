@@ -10,6 +10,7 @@ import pytest
 from omlx.cluster.ssh_policy import (
     apply_cluster_ssh_policy,
     cluster_ssh_options,
+    run_ssh_retrying,
 )
 from omlx.cluster.transport import _mlx_config_ssh_policy
 
@@ -76,3 +77,40 @@ def test_mlx_hard_coded_ssh_calls_are_wrapped_too():
     assert "CheckHostIP=no" in argv
     assert kwargs == {"capture_output": True}
     assert Config.run is run
+
+
+def test_run_ssh_retrying_stops_at_the_timeout_budget(monkeypatch):
+    from omlx.cluster import ssh_policy
+
+    now = 0.0
+    timeouts = []
+    sleeps = []
+
+    def monotonic():
+        return now
+
+    def sleep(seconds):
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    def runner(argv, *, timeout, **_kwargs):
+        nonlocal now
+        timeouts.append(timeout)
+        if len(timeouts) == 1:
+            now += 1.0
+            return subprocess.CompletedProcess(
+                argv, 255, "", "Could not resolve hostname"
+            )
+        now += timeout
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    monkeypatch.setattr(ssh_policy.time, "monotonic", monotonic)
+    monkeypatch.setattr(ssh_policy.time, "sleep", sleep)
+
+    result = run_ssh_retrying(["ssh", "peer.local", "true"], timeout=2.0, runner=runner)
+
+    assert timeouts == [2.0, 0.5]
+    assert sleeps == [0.5]
+    assert now == 2.0
+    assert result.returncode == 255
