@@ -257,7 +257,9 @@ def _wired_limit_suggestion_bytes(desired_bytes: int) -> int:
     return suggestion // mib * mib
 
 
-def _apply_metal_wired_limit(desired_bytes: int) -> tuple[int, int | None]:
+def _apply_metal_wired_limit(
+    desired_bytes: int, wired_bytes: int = 0
+) -> tuple[int, int | None]:
     """Try to raise Metal wired limit for this process to `desired_bytes`.
 
     Returns (applied_bytes, previous_bytes). `applied_bytes` is what we
@@ -325,9 +327,10 @@ def _apply_metal_wired_limit(desired_bytes: int) -> tuple[int, int | None]:
                 (_total - _reserve) // (1024**2),
             )
 
+    wired = max(desired_bytes, wired_bytes)
     effective_cap = sysctl_cap
-    capped = effective_cap > 0 and effective_cap < desired_bytes
-    applied = effective_cap if capped else desired_bytes
+    capped = effective_cap > 0 and effective_cap < wired
+    applied = effective_cap if capped else wired
     try:
         previous = mx.set_wired_limit(applied)
         if capped and effective_cap < suggestion:
@@ -618,7 +621,9 @@ class ProcessMemoryEnforcer:
 
         if self._prefill_memory_guard:
             target = self._get_wired_limit_target()
-            applied, previous = _apply_metal_wired_limit(target)
+            applied, previous = _apply_metal_wired_limit(
+                target, wired_bytes=self._get_static_ceiling()
+            )
             # Store the *recommended* limit (static ceiling clamped below
             # physical RAM, see _wired_limit_suggestion_bytes) rather than
             # the post-clamp applied value. The admin UI compares this

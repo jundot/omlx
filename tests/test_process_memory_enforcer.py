@@ -1640,24 +1640,19 @@ class TestMetalWiredLimit:
             request_after_change = enforcer._metal_wired_limit_request
         return mock_mx, request_after_change
 
-    def test_custom_tier_cap_at_custom_ceiling_not_nagged(
+    def test_custom_tier_cap_above_custom_ceiling_not_nagged(
         self, mock_engine_pool, caplog
     ):
-        mock_mx, _ = self._start_custom(mock_engine_pool, caplog, cap_gb=40)
-        mock_mx.set_wired_limit.assert_called_once_with(40 * 1024**3)
+        mock_mx, request = self._start_custom(mock_engine_pool, caplog, cap_gb=44)
+        mock_mx.set_wired_limit.assert_called_once_with(44 * 1024**3)
         assert "Raise it with" not in caplog.text
+        assert request == 30 * 1024**3
 
     def test_custom_tier_cap_below_custom_ceiling_suggests_custom_ceiling(
         self, mock_engine_pool, caplog
     ):
         self._start_custom(mock_engine_pool, caplog, cap_gb=32)
         assert "iogpu.wired_limit_mb=40960" in caplog.text
-
-    def test_custom_ceiling_change_refreshes_wired_limit_request(
-        self, mock_engine_pool, caplog
-    ):
-        _, request = self._start_custom(mock_engine_pool, caplog, cap_gb=40)
-        assert request == 30 * 1024**3
 
     def test_start_skips_when_guard_disabled(self, mock_engine_pool):
         """Guard off means we should not touch Metal limits either."""
