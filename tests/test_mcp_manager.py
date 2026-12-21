@@ -447,6 +447,47 @@ class TestMCPClientManagerExecuteTool:
         assert "not connected" in result.error_message
 
     @pytest.mark.asyncio
+    async def test_execute_tool_reconnects_an_errored_server_once(
+        self, manager_with_connected_client: MCPClientManager
+    ):
+        """A server in ERROR gets one reconnect attempt before execution."""
+        client = manager_with_connected_client._clients["test"]
+        client._state = MCPServerState.ERROR
+
+        async def fake_connect():
+            client._state = MCPServerState.CONNECTED
+            return True
+
+        client.connect = AsyncMock(side_effect=fake_connect)
+        client.call_tool = AsyncMock(
+            return_value=MCPToolResult(tool_name="my_tool", content="Recovered")
+        )
+
+        result = await manager_with_connected_client.execute_tool(
+            "test__my_tool", {}
+        )
+
+        assert result.is_error is False
+        assert result.content == "Recovered"
+        client.connect.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_execute_tool_errored_disabled_server_stays_down(
+        self, manager_with_connected_client: MCPClientManager
+    ):
+        """A disabled server in ERROR is not reconnected and does not raise."""
+        client = manager_with_connected_client._clients["test"]
+        client._state = MCPServerState.ERROR
+        client.config.enabled = False
+
+        result = await manager_with_connected_client.execute_tool(
+            "test__my_tool", {}
+        )
+
+        assert result.is_error is True
+        assert "not connected" in result.error_message
+
+    @pytest.mark.asyncio
     async def test_execute_tool_call(
         self, manager_with_connected_client: MCPClientManager
     ):

@@ -12,6 +12,7 @@ from .client import MCPClient
 from .tools import merge_tools, mcp_tools_to_openai, openai_call_to_mcp
 from .types import (
     MCPConfig,
+    MCPServerState,
     MCPServerStatus,
     MCPTool,
     MCPToolResult,
@@ -216,12 +217,18 @@ class MCPClientManager:
             )
 
         if not client.is_connected:
-            return MCPToolResult(
-                tool_name=full_name,
-                content=None,
-                is_error=True,
-                error_message=f"Server '{server_name}' is not connected",
-            )
+            # One reconnect attempt for a server in ERROR (transport death
+            # or a failed connect); call_tool applies the same rule, this
+            # keeps the manager from short-circuiting before it can run.
+            if client.state == MCPServerState.ERROR:
+                await client.connect()
+            if not client.is_connected:
+                return MCPToolResult(
+                    tool_name=full_name,
+                    content=None,
+                    is_error=True,
+                    error_message=f"Server '{server_name}' is not connected",
+                )
 
         # Execute tool
         return await client.call_tool(

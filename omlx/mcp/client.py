@@ -23,6 +23,45 @@ logger = logging.getLogger(__name__)
 _MISSING = object()
 
 
+def _streamable_http_read_timeout(config: MCPServerConfig) -> float:
+    # The SDK's own streamable-http defaults (30s, read 300s) never apply
+    # once a caller-supplied http_client is passed, and httpx's bare
+    # default read timeout is 5s. Keep the read bound at the SDK's 300s
+    # floor and never below the server's configured call budget, so the
+    # wait_for budget in call_tool expires first.
+    return max(300.0, float(config.timeout))
+
+
+def _is_transport_dead(exc: BaseException) -> bool:
+    """True when ``exc`` means the transport under the session is gone.
+
+    Tool-level failures (an ``is_error`` result, a RuntimeError from the
+    tool itself) are not transport death and must not trigger reconnect.
+    """
+    if isinstance(exc, BaseExceptionGroup):
+        return any(_is_transport_dead(inner) for inner in exc.exceptions)
+    if isinstance(exc, ConnectionError):
+        return True
+    try:
+        import httpx
+
+        if isinstance(exc, (httpx.TimeoutException, httpx.TransportError)):
+            return True
+    except ImportError:
+        pass
+    try:
+        import anyio
+
+        if isinstance(
+            exc,
+            (anyio.ClosedResourceError, anyio.BrokenResourceError, anyio.EndOfStream),
+        ):
+            return True
+    except ImportError:
+        pass
+    return "connection closed" in str(exc).lower()
+
+
 def _sdk_attr(obj: Any, *names: str, default: Any = None) -> Any:
     """Read the first present attribute among ``names``.
 
@@ -205,7 +244,12 @@ class MCPClient:
             )
 
         headers = self.config.headers or {}
-        self._http_client = httpx.AsyncClient(headers=headers)
+        self._http_client = httpx.AsyncClient(
+            headers=headers,
+            timeout=httpx.Timeout(
+                30.0, read=_streamable_http_read_timeout(self.config)
+            ),
+        )
         await self._http_client.__aenter__()
 
         try:
@@ -328,12 +372,18 @@ class MCPClient:
             MCPToolResult with the result or error
         """
         if not self.is_connected:
-            return MCPToolResult(
-                tool_name=tool_name,
-                content=None,
-                is_error=True,
-                error_message=f"Not connected to server '{self.name}'",
-            )
+            # One reconnect attempt for a server whose transport died (or
+            # whose last connect failed). A DISCONNECTED client was never
+            # started or was disconnected on purpose; leave it down.
+            if self._state == MCPServerState.ERROR and self.config.enabled:
+                await self.connect()
+            if not self.is_connected:
+                return MCPToolResult(
+                    tool_name=tool_name,
+                    content=None,
+                    is_error=True,
+                    error_message=f"Not connected to server '{self.name}'",
+                )
 
         if self._session is None:
             return MCPToolResult(
@@ -343,12 +393,13 @@ class MCPClient:
                 error_message="Session not initialized",
             )
 
+        session = self._session
         try:
             # Call with timeout
             timeout = timeout or self.config.timeout
 
             result = await asyncio.wait_for(
-                self._session.call_tool(tool_name, arguments),
+                session.call_tool(tool_name, arguments),
                 timeout=timeout,
             )
 
@@ -364,6 +415,12 @@ class MCPClient:
             )
 
         except asyncio.TimeoutError:
+            # The wait_for budget expired; the session usually survives
+            # (the SDK sends a cancellation), so only log it.
+            logger.warning(
+                f"MCP tool call timed out: server='{self.name}' "
+                f"tool='{tool_name}' after {timeout}s"
+            )
             return MCPToolResult(
                 tool_name=tool_name,
                 content=None,
@@ -371,12 +428,34 @@ class MCPClient:
                 error_message=f"Tool call timed out after {timeout}s",
             )
         except Exception as e:
+            if _is_transport_dead(e):
+                logger.error(
+                    f"MCP transport died: server='{self.name}' "
+                    f"tool='{tool_name}': {e}"
+                )
+                await self._mark_transport_dead(session, e)
             return MCPToolResult(
                 tool_name=tool_name,
                 content=None,
                 is_error=True,
                 error_message=str(e),
             )
+
+    async def _mark_transport_dead(self, session, exc: BaseException) -> None:
+        """Move a client whose transport died to ERROR so it can reconnect.
+
+        The identity guard keeps concurrent failures from cleaning up
+        twice and from tearing down a session that already reconnected.
+        The failed call itself is never retried: the tool may already
+        have run on the server.
+        """
+        async with self._lock:
+            if self._state != MCPServerState.CONNECTED or self._session is not session:
+                return
+            await self._cleanup_resources()
+            self._tools = []
+            self._state = MCPServerState.ERROR
+            self._error = str(exc)
 
     def _extract_content(self, result) -> Any:
         """Extract content from MCP tool result."""
