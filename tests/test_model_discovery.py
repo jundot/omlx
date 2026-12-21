@@ -700,6 +700,21 @@ class TestDetectModelType:
             assert detect_model_type(path) == "decision"
             assert decision_kind(path) == "d1"
 
+    def test_detect_hindsight_by_decision_json(self, tmp_path):
+        config = {"model_type": "qwen3_5_text", "architectures": ["Qwen3_5ForCausalLM"]}
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        typed = {"codes": "pairs", "plain_text": True}
+        settings = {"prompt_version": 2, "typed": typed}
+        (tmp_path / "decision.json").write_text("[]")
+        assert detect_model_type(tmp_path) == "llm"
+        for other in ({"prompt_version": 3}, {"typed": {"codes": "letters"}}):
+            (tmp_path / "decision.json").write_text(json.dumps({**settings, **other}))
+            assert decision_kind(tmp_path) is None
+
+        (tmp_path / "decision.json").write_text(json.dumps(settings))
+        assert detect_model_type(tmp_path) == "decision"
+        assert decision_kind(tmp_path) == "hindsight"
+
     def test_detect_openjev_by_helper_or_directory_name(self, tmp_path):
         config = {
             "model_type": "qwen3_5",

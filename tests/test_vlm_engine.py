@@ -4033,6 +4033,27 @@ class TestNativeVideo:
         video.fps = 1.0
         assert identity != engine._video_cache_identity(["a" * 64])
 
+    def test_glimmer_cache_tracks_frame_budget_and_normalization(self):
+        engine = _make_loaded_engine(model_type="muse_glimmer")
+        keys = set()
+        for options in ({}, {"max_video_frame_tokens": 256}, {"image_mean": [0.4] * 3}):
+            video = vlm_module.GlimmerVideoProcessor(options)
+            engine._processor = SimpleNamespace(video_processor=video)
+            keys.add(engine._video_cache_identity(["a" * 64]))
+        assert len(keys) == 3
+
+    def test_glimmer_video_in_context_budget(self):
+        tokenizer = MagicMock()
+        tokenizer.encode.return_value = [1, 2]
+        engine = _make_loaded_engine(model_type="muse_glimmer", tokenizer=tokenizer)
+        engine._native_video = True
+        engine._processor.video_processor = vlm_module.GlimmerVideoProcessor({})
+        engine._apply_chat_template = MagicMock(return_value="prompt")
+        messages = [{"role": "user", "content": [_video_part(), _video_part()]}]
+        with patch("omlx.engine.vlm.estimate_native_video_tokens", return_value=500):
+            prepared = engine.prepare_chat_prompt(messages)
+        assert len(prepared.token_ids) + prepared.image_tokens == 1002
+
     @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
     def test_video_cache_ranges_start_at_each_clip(self):
         engine = self._engine()

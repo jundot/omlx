@@ -971,7 +971,7 @@ def test_trellis_linear_matches_its_decoded_weights(code, k):
     linear = TrellisLinear("p", {f"p.{n}": mx.array(v) for n, v in tensors.items()})
     weight = mx.array(dense.astype(np.float32))
     assert _rel(linear.kernels()[1].weight(), weight) < 0.01
-    for rows in (1, 3, 40, gemm.EXPAND_ROWS):
+    for rows in (1, 3, 8, 40, gemm.EXPAND_ROWS):
         x = mx.random.normal((rows, k)).astype(mx.bfloat16)
         assert _rel(linear(x), x.astype(mx.float32) @ weight.T) < 0.02
     x = mx.random.normal((12, k)).astype(mx.bfloat16)
@@ -983,6 +983,25 @@ def test_trellis_linear_matches_its_decoded_weights(code, k):
         assert mx.array_equal(linear(x), rows)
     finally:
         set_verify_qmm_armed(False)
+
+
+def test_trellis_linear_nax_routes_verify_rows(monkeypatch):
+    rng = np.random.default_rng(11)
+    tensors, _ = _trellis_matrix(rng, "t4", 256, 1024)
+    linear = TrellisLinear("p", {f"p.{n}": mx.array(v) for n, v in tensors.items()})
+    decode, prefill = linear.kernels()
+    monkeypatch.setattr(prefill, "nax", True)
+    object.__setattr__(
+        linear, "_nax", lambda flat: mx.full((flat.shape[0], 256), 7.0, mx.bfloat16)
+    )
+    x3, x4, x16 = (
+        mx.random.normal((1, rows, 1024)).astype(mx.bfloat16) for rows in (3, 4, 16)
+    )
+    assert mx.array_equal(linear(x4), mx.full((1, 4, 256), 7.0, mx.bfloat16))
+    assert mx.array_equal(linear(x16), mx.full((1, 16, 256), 7.0, mx.bfloat16))
+    assert mx.array_equal(linear(x3), linear._decoded(x3, decode).astype(x3.dtype))
+    with exact_rows():
+        assert mx.array_equal(linear(x4), linear._decoded(x4, decode).astype(x4.dtype))
 
 
 def _live(count):
