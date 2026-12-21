@@ -508,6 +508,37 @@ def test_bf16_prefill_forces_fused_sdpa_only_where_supported(
 
 
 @pytest.mark.parametrize(
+    "heads,tokens,rows,evaluated",
+    [(2, 100, 9, []), (4, 255, 1, []), (5, 255, 1, [1, 1])],
+)
+def test_attention_stays_lazy_up_to_one_mebibyte_of_unpacked_kv(
+    monkeypatch, heads, tokens, rows, evaluated
+):
+    dim = 128
+    cache = Affine8KVCache()
+    cache.update_and_fetch(
+        random((1, heads, tokens, dim), mx.bfloat16),
+        random((1, heads, tokens, dim), mx.bfloat16, 1),
+    )
+    queries = random((1, heads * 16, rows, dim), mx.bfloat16, 2)
+    mask = "causal" if rows > 1 else None
+    expected = dense(cache, queries, mask)
+    cache.attention(queries, scale=dim**-0.5, mask=mask)
+    evaluations = []
+    original = mx.eval
+
+    def count(*args, **kwargs):
+        evaluations.append(len(args))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(mx, "eval", count)
+    output = cache.attention(queries, scale=dim**-0.5, mask=mask)
+    assert evaluations == evaluated
+    monkeypatch.undo()
+    close(output, expected, atol=8e-3, rtol=8e-3)
+
+
+@pytest.mark.parametrize(
     "dim,repeats,rows,mask,force_fused,cache_class",
     [
         (128, 8, 33, "causal", True, Affine8KVCache),
