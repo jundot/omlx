@@ -72,15 +72,11 @@ struct AskAIPanelView: View {
             RoundedRectangle(cornerRadius: AskAIPanelController.cornerRadius, style: .continuous)
                 .strokeBorder(theme.separator.opacity(0.6), lineWidth: 0.5)
         )
-        .overlay {
-            HStack(spacing: 0) {
-                AskAIPanelResizeHandle(edge: .leading, chrome: chrome)
-                    .frame(width: 6)
-                Spacer(minLength: 0)
-                    .allowsHitTesting(false)
-                AskAIPanelResizeHandle(edge: .trailing, chrome: chrome)
-                    .frame(width: 6)
-            }
+        .overlay(alignment: .leading) {
+            AskAIPanelResizeHandle(edge: .leading, chrome: chrome).frame(width: 6)
+        }
+        .overlay(alignment: .trailing) {
+            AskAIPanelResizeHandle(edge: .trailing, chrome: chrome).frame(width: 6)
         }
         .fixedSize(horizontal: false, vertical: true)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { total in

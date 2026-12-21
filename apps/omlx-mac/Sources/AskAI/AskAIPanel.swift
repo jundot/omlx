@@ -375,88 +375,33 @@ struct AskAIPanelDragHandle: NSViewRepresentable {
     }
 }
 
-/// Sets a cursor while the pointer is over the view. Subclasses describe the
-/// cursor via `hoverCursor`; this base class owns when AppKit sees it.
+/// Sets a cursor while the pointer is over the view. Uses a tracking area,
+/// not a cursor rect: cursor rects only update while the app is active, and
+/// the panel is used with oMLX inactive.
 class AskAIHoverCursorView: NSView {
     var hoverCursor: NSCursor { .arrow }
-    var isCursorInteractionActive: Bool { false }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         trackingAreas.forEach(removeTrackingArea)
         addTrackingArea(NSTrackingArea(
             rect: .zero,
-            options: [.mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect, .enabledDuringMouseDrag],
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
             owner: self
         ))
-        applyCursorForCurrentLocation()
     }
 
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        addCursorRect(bounds, cursor: hoverCursor)
-    }
-
-    override func cursorUpdate(with event: NSEvent) { applyCursor() }
-    override func mouseEntered(with event: NSEvent) { applyCursor() }
-    override func mouseExited(with event: NSEvent) {
-        guard !isCursorInteractionActive else { return }
-        NSCursor.arrow.set()
-    }
-
-    func applyCursor() {
-        hoverCursor.set()
-    }
-
-    func noteCursorInteractionStateChanged() {
-        window?.invalidateCursorRects(for: self)
-        applyCursorForCurrentLocation(fallbackToArrow: !isCursorInteractionActive)
-    }
-
-    func applyCursorForCurrentLocation(fallbackToArrow: Bool = false) {
-        guard let window else { return }
-        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-        if bounds.contains(point) {
-            applyCursor()
-        } else if fallbackToArrow {
-            NSCursor.arrow.set()
-        }
-    }
+    override func mouseEntered(with event: NSEvent) { hoverCursor.set() }
+    override func mouseExited(with event: NSEvent) { NSCursor.arrow.set() }
 }
 
 final class AskAIDragHandleView: AskAIHoverCursorView {
     var chrome: AskAIPanelChrome?
-    private var isDragging = false
 
-    override var hoverCursor: NSCursor { isDragging ? .closedHand : .openHand }
-    override var isCursorInteractionActive: Bool { isDragging }
+    override var hoverCursor: NSCursor { .openHand }
 
     override func mouseDown(with event: NSEvent) {
-        guard let window else { return }
-        isDragging = true
-        window.invalidateCursorRects(for: self)
-        applyCursor()
-        let origin = window.frame.origin
-        let start = window.convertPoint(toScreen: event.locationInWindow)
-        window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: .infinity, mode: .eventTracking) { event, stop in
-            guard let event, event.type != .leftMouseUp else {
-                stop.pointee = true
-                self.isDragging = false
-                self.noteCursorInteractionStateChanged()
-                return
-            }
-            let location = window.convertPoint(toScreen: event.locationInWindow)
-            let proposed = NSPoint(x: origin.x + location.x - start.x,
-                                   y: origin.y + location.y - start.y)
-            let screen = NSScreen.screens.first { $0.frame.contains(location) }
-                ?? window.screen
-                ?? NSScreen.main
-            let maxY = screen.map { $0.visibleFrame.maxY - window.frame.height }
-                ?? proposed.y
-            window.setFrameOrigin(NSPoint(x: proposed.x, y: min(proposed.y, maxY)))
-        }
+        window?.performDrag(with: event)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -500,26 +445,10 @@ struct AskAIPanelResizeHandle: NSViewRepresentable {
 final class AskAIResizeHandleView: AskAIHoverCursorView {
     var edge = AskAIResizeEdge.trailing
     var chrome: AskAIPanelChrome?
-    private var isResizing = false
 
     override var hoverCursor: NSCursor { .resizeLeftRight }
-    override var isCursorInteractionActive: Bool { isResizing }
 
-    override func mouseDown(with event: NSEvent) {
-        guard let window else { return }
-        isResizing = true
-        noteCursorInteractionStateChanged()
-        chrome?.beginResize()
-        window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: .infinity, mode: .eventTracking) { event, stop in
-            guard let event, event.type != .leftMouseUp else {
-                stop.pointee = true
-                self.chrome?.endResize(self.edge)
-                self.isResizing = false
-                self.noteCursorInteractionStateChanged()
-                return
-            }
-            NSCursor.resizeLeftRight.set()
-            self.chrome?.resize(self.edge)
-        }
-    }
+    override func mouseDown(with event: NSEvent) { chrome?.beginResize() }
+    override func mouseDragged(with event: NSEvent) { chrome?.resize(edge) }
+    override func mouseUp(with event: NSEvent) { chrome?.endResize(edge) }
 }
