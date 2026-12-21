@@ -719,7 +719,7 @@ class MistralGDPAttention(nn.Module):
         )
 
         state = cache[1] if cache is not None else None
-        capture_snapshot = gdn_sink is not None and 1 < seq_len <= 16
+        capture_snapshot = gdn_sink is not None and 1 < seq_len <= 8
         out, state_out = gdp_recurrence(
             q,
             k,

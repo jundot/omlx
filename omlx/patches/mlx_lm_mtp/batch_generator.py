@@ -730,7 +730,6 @@ def _model_supports_batch_mtp(model: Any) -> bool:
 
 
 def _model_mtp_max_batch(model: Any) -> int | None:
-    """Optional upper bound on multi-request Lightning MTP batch size."""
     for host in (
         model,
         getattr(model, "_language_model", None),

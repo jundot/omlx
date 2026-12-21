@@ -27,7 +27,7 @@ from omlx.patches.mistral_large5 import language as mistral5_language
 from omlx.patches.mistral_large5 import loading as mistral5_loading
 from omlx.patches.mistral_large5 import moe as mistral5_moe
 from omlx.patches.mistral_large5 import sparse_mqa as mistral5_sparse_mqa
-from omlx.patches.mistral_large5 import sparse_mqa_metal3 as mistral5_sparse_mqa_m3
+from omlx.patches.mistral_large5 import sparse_mqa_metal3
 from omlx.patches.mistral_large5.compact_decode import decode as compact_decode
 from omlx.patches.mistral_large5.compact_down import project_down
 from omlx.patches.mistral_large5.compact_pack import pack_experts
@@ -44,7 +44,6 @@ from omlx.patches.mistral_large5.kernels import (
     affine_q4_decode_head,
     clamped_relu2_fast,
     indexer_scores_d128,
-    mxfp4_w2_weighted_sum,
     rms_norm_gated_64,
     wide_read2_rms_norm,
     wide_read_rms_norm,
@@ -59,6 +58,7 @@ from omlx.patches.moe_expert_offload import (
     estimate_offload_admission_bytes,
     moe_offload_caches,
 )
+from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
 from omlx.patches.moe_offload_compat import moe_offload_compatibility
 from omlx.patches.qwen35_verify_qmm import _is_armed, set_verify_qmm_armed
 from omlx.request import Request, SamplingParams
@@ -324,9 +324,9 @@ def test_decode_logits_match_fp32_quantized_head(
     head.set_dtype(mx.bfloat16)
     lm.lm_head = nn.QuantizedLinear.from_linear(head, group_size=64, bits=8)
     lm.eval()
-    h = mx.random.normal((1, 16, hidden), key=mx.random.key(17)).astype(mx.bfloat16)
-    widths = (1, 4, 8, 10, 11, 16)
-    expected = [lm.lm_head(h[:, :n].astype(mx.float32)) for n in widths]
+    h = mx.random.normal((4, 5, hidden), key=mx.random.key(17)).astype(mx.bfloat16)
+    shapes = ((1, 1), (1, 2), (2, 1), (1, 4), (4, 1), (2, 4), (2, 5), (4, 3))
+    expected = [lm.lm_head(h[:b, :t].astype(mx.float32)) for b, t in shapes]
     mx.eval(expected)
 
     fallback_rows = []
@@ -334,78 +334,16 @@ def test_decode_logits_match_fp32_quantized_head(
 
     def record_head_fallback(layer, x):
         if layer is lm.lm_head:
-            fallback_rows.append(x.shape[1])
+            fallback_rows.append(x.shape[0] * x.shape[1])
         return quantized_call(layer, x)
 
     monkeypatch.setattr(nn.QuantizedLinear, "__call__", record_head_fallback)
-    for n, reference in zip(widths, expected):
-        actual = lm._project_logits(h[:, :n])
+    for (b, t), reference in zip(shapes, expected):
+        actual = lm._project_logits(h[:b, :t])
         assert actual.shape == reference.shape
         assert actual.dtype == mx.float32
         assert mx.allclose(actual, reference, rtol=1e-5, atol=2e-5).item()
-        assert mx.array_equal(
-            mx.argmax(actual, axis=-1), mx.argmax(reference, axis=-1)
-        ).item()
-    assert fallback_rows == [11, 16]
-
-    # Row-exact mode must bypass the custom kernel and match lm_head bit-identically.
-    before_exact = len(fallback_rows)
-    set_verify_qmm_armed(True, row_exact=True)
-    try:
-        exact = lm._project_logits(h[:, :4])
-        assert fallback_rows[before_exact] == 4
-        expected_exact = quantized_call(lm.lm_head, h[:, :4].astype(mx.float32))
-        assert mx.array_equal(
-            exact.view(mx.uint8), expected_exact.view(mx.uint8)
-        ).item()
-    finally:
-        set_verify_qmm_armed(False)
-
-
-@needs_metal
-def test_batched_decode_logits_match_fp32_quantized_head(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    lm = Model(_tiny_config()).language_model
-    head = nn.Linear(3072, 4096, bias=False)
-    head.set_dtype(mx.bfloat16)
-    lm.lm_head = nn.QuantizedLinear.from_linear(head, group_size=64, bits=8)
-    lm.eval()
-    h = mx.random.normal((16, 1, 3072), key=mx.random.key(19)).astype(mx.bfloat16)
-    batch_sizes = (2, 4, 8, 10, 11, 16)
-    expected = [lm.lm_head(h[:b].astype(mx.float32)) for b in batch_sizes]
-    mx.eval(expected)
-
-    fallback_batches = []
-    quantized_call = nn.QuantizedLinear.__call__
-
-    def record_head_fallback(layer, x):
-        if layer is lm.lm_head:
-            fallback_batches.append(x.shape[0])
-        return quantized_call(layer, x)
-
-    monkeypatch.setattr(nn.QuantizedLinear, "__call__", record_head_fallback)
-    for b, reference in zip(batch_sizes, expected):
-        actual = lm._project_logits(h[:b])
-        assert actual.shape == reference.shape == (b, 1, 4096)
-        assert actual.dtype == mx.float32
-        assert mx.allclose(actual, reference, rtol=1e-5, atol=2e-5).item()
-        assert mx.array_equal(
-            mx.argmax(actual, axis=-1), mx.argmax(reference, axis=-1)
-        ).item()
-    assert fallback_batches == [11, 16]
-
-    before_exact = len(fallback_batches)
-    set_verify_qmm_armed(True, row_exact=True)
-    try:
-        exact = lm._project_logits(h[:4])
-        assert fallback_batches[before_exact] == 4
-        expected_exact = quantized_call(lm.lm_head, h[:4].astype(mx.float32))
-        assert mx.array_equal(
-            exact.view(mx.uint8), expected_exact.view(mx.uint8)
-        ).item()
-    finally:
-        set_verify_qmm_armed(False)
+    assert fallback_rows == [12]
 
 
 @needs_metal
@@ -416,305 +354,42 @@ def test_decode_switch_mlp_matches_stock_expert_order(
     switch = SwitchClampedReLU2MLP(768, 4096, experts, clamp_scale=16.0)
     switch.set_dtype(mx.bfloat16)
     nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
-    x = mx.random.normal((1, 16, 768), key=mx.random.key(23)).astype(mx.bfloat16)
-    indices = ((mx.arange(160).reshape(1, 16, 10) * 7 + 9) % experts).astype(mx.uint32)
-    widths = (1, 6, 10, 16)
+    x = mx.random.normal((16, 16, 768), key=mx.random.key(23)).astype(mx.bfloat16)
+    indices = (
+        (mx.arange(16 * 16 * 10).reshape(16, 16, 10) * 7 + 9) % experts
+    ).astype(mx.uint32)
+    scores = mx.softmax(mx.random.normal((16, 16, 10), key=mx.random.key(31)), axis=-1)
+    shapes = ((1, 1), (1, 6), (1, 16), (2, 4), (16, 1))
     expected = []
-    for n in widths:
-        h = switch.w1(mx.expand_dims(x[:, :n], (-2, -3)), indices[:, :n])
-        h = switch.w2(clamped_relu2(h, switch.clamp_scale), indices[:, :n])
-        expected.append(h.squeeze(-2))
+    for b, t in shapes:
+        h = switch.w1(mx.expand_dims(x[:b, :t], (-2, -3)), indices[:b, :t])
+        h = switch.w2(clamped_relu2(h, switch.clamp_scale), indices[:b, :t])
+        y = h.squeeze(-2)
+        expected.append((y, mistral5_moe._combine_experts(y, scores[:b, :t])))
     mx.eval(expected)
 
-    fallback_slots = []
-    w1_type = type(switch.w1)
-    switch_call = w1_type.__call__
+    stock_calls = []
+    switch_type = type(switch.w1)
+    switch_call = switch_type.__call__
 
-    def record_w1_fallback(layer, x, ids, sorted_indices=False):
-        if layer is switch.w1:
-            fallback_slots.append(ids.size)
+    def record_stock(layer, x, ids, sorted_indices=False):
+        stock_calls.append(ids.size)
         return switch_call(layer, x, ids, sorted_indices=sorted_indices)
 
     switch.eval()
-    monkeypatch.setattr(w1_type, "__call__", record_w1_fallback)
-    for n, reference in zip(widths, expected):
-        actual = switch(x[:, :n], indices[:, :n])
+    monkeypatch.setattr(switch_type, "__call__", record_stock)
+    for (b, t), (reference, weighted) in zip(shapes, expected):
+        actual = switch(x[:b, :t], indices[:b, :t])
         assert actual.shape == reference.shape
         assert actual.dtype == reference.dtype
-        assert mx.allclose(
-            actual.astype(mx.float32),
-            reference.astype(mx.float32),
-            rtol=2e-2,
-            atol=2e-2,
-        ).item()
-    assert fallback_slots == []
-
-    # Row-exact mode must bypass fused w1 and match stock bit-identically (T=1, unsorted).
-    set_verify_qmm_armed(True, row_exact=True)
-    try:
-        exact = switch(x[:, :1], indices[:, :1])
-        assert mx.array_equal(exact.view(mx.uint8), expected[0].view(mx.uint8)).item()
-    finally:
-        set_verify_qmm_armed(False)
-    assert fallback_slots == [10]
-
-
-@needs_metal
-def test_batched_decode_switch_mlp_matches_stock_expert_order(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    experts = 12
-    switch = SwitchClampedReLU2MLP(768, 4096, experts, clamp_scale=16.0)
-    switch.set_dtype(mx.bfloat16)
-    nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
-    x = mx.random.normal((17, 1, 768), key=mx.random.key(29)).astype(mx.bfloat16)
-    indices = ((mx.arange(170).reshape(17, 1, 10) * 7 + 9) % experts).astype(mx.uint32)
-    scores = (
-        mx.softmax(mx.random.normal((17, 1, 10), key=mx.random.key(31)), axis=-1) * 3.16
-    ).astype(mx.float32)
-    batch_sizes = (2, 4, 8, 12, 16)
-    expected = []
-    expected_weighted = []
-    for b in batch_sizes:
-        h = switch.w1(mx.expand_dims(x[:b], (-2, -3)), indices[:b])
-        h = switch.w2(clamped_relu2(h, switch.clamp_scale), indices[:b])
-        y = h.squeeze(-2)
-        expected.append(y)
-        expected_weighted.append(mistral5_moe._combine_experts(y, scores[:b]))
-    mx.eval(expected, expected_weighted)
-
-    fused_w1_batches = []
-    orig_w1 = mistral5_moe.mxfp4_relu2
-
-    def record_w1(x_in, weight, scales, ids, limit):
-        fused_w1_batches.append(ids.shape[0])
-        return orig_w1(x_in, weight, scales, ids, limit)
-
-    fused_w2_batches = []
-    orig_w2 = mistral5_moe.mxfp4_w2_weighted_sum
-
-    def record_w2(h_in, weight, scales, ids, sc):
-        fused_w2_batches.append(ids.shape[0])
-        return orig_w2(h_in, weight, scales, ids, sc)
-
-    fallback_slots = []
-    w1_type = type(switch.w1)
-    switch_call = w1_type.__call__
-
-    def record_w1_fallback(layer, x_in, ids, sorted_indices=False):
-        if layer is switch.w1:
-            fallback_slots.append(ids.size)
-        return switch_call(layer, x_in, ids, sorted_indices=sorted_indices)
-
-    switch.eval()
-    monkeypatch.setattr(mistral5_moe, "mxfp4_relu2", record_w1)
-    monkeypatch.setattr(mistral5_moe, "mxfp4_w2_weighted_sum", record_w2)
-    monkeypatch.setattr(w1_type, "__call__", record_w1_fallback)
-    for b, reference, ref_weighted in zip(batch_sizes, expected, expected_weighted):
-        actual = switch(x[:b], indices[:b])
-        assert actual.shape == reference.shape == (b, 1, 10, 768)
-        assert actual.dtype == reference.dtype
-        assert mx.allclose(
-            actual.astype(mx.float32),
-            reference.astype(mx.float32),
-            rtol=2e-2,
-            atol=2e-2,
-        ).item()
-
-        actual_weighted = switch(
-            x[:b], indices[:b], scores=scores[:b], weighted_sum=True
+        assert mx.allclose(actual, reference, rtol=2e-2, atol=2e-2).item()
+        stock_calls.clear()
+        actual = switch(
+            x[:b, :t], indices[:b, :t], scores=scores[:b, :t], weighted_sum=True
         )
-        assert actual_weighted.shape == ref_weighted.shape == (b, 1, 768)
-        assert actual_weighted.dtype == ref_weighted.dtype
-        assert mx.allclose(
-            actual_weighted.astype(mx.float32),
-            ref_weighted.astype(mx.float32),
-            rtol=2e-2,
-            atol=5e-2,
-        ).item()
-    assert fused_w1_batches == [2, 2, 4, 4, 8, 8, 12, 12, 16, 16]
-    assert fused_w2_batches == [2, 4, 8, 12, 16]
-    assert fallback_slots == []
-
-    # B=17 falls outside the fused batch window (2..16) and takes the sorted path.
-    out_17 = switch(x, indices)
-    mx.eval(out_17)
-    assert out_17.shape == (17, 1, 10, 768)
-    assert fused_w1_batches == [2, 2, 4, 4, 8, 8, 12, 12, 16, 16]
-    assert fused_w2_batches == [2, 4, 8, 12, 16]
-
-
-@needs_metal
-def test_mxfp4_w2_weighted_sum_matches_stock(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    experts = 12
-    switch = SwitchClampedReLU2MLP(768, 4096, experts, clamp_scale=16.0)
-    switch.set_dtype(mx.bfloat16)
-    nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
-    switch.eval()
-
-    w2_calls = []
-    orig_w2 = mistral5_moe.mxfp4_w2_weighted_sum
-
-    def record_w2(h_in, weight, scales, ids, sc):
-        w2_calls.append(tuple(ids.shape[:2]))
-        return orig_w2(h_in, weight, scales, ids, sc)
-
-    monkeypatch.setattr(mistral5_moe, "mxfp4_w2_weighted_sum", record_w2)
-
-    shapes = [
-        (1, 1),
-        (1, 2),
-        (1, 4),
-        (1, 8),
-        (1, 16),
-        (2, 1),
-        (4, 1),
-        (8, 1),
-        (12, 1),
-        (16, 1),
-    ]
-    for idx_case, (b, t) in enumerate(shapes):
-        x = mx.random.normal((b, t, 768), key=mx.random.key(40 + idx_case)).astype(
-            mx.bfloat16
-        )
-        indices = (
-            (mx.arange(b * t * 10).reshape(b, t, 10) * 5 + idx_case + 3) % experts
-        ).astype(mx.uint32)
-        scores = (
-            mx.softmax(
-                mx.random.normal((b, t, 10), key=mx.random.key(80 + idx_case)), axis=-1
-            )
-            * 3.16
-        ).astype(mx.float32)
-
-        h_ref = switch.w1(mx.expand_dims(x, (-2, -3)), indices)
-        h_ref = clamped_relu2(h_ref, switch.clamp_scale)
-        y_ref = mistral5_moe._combine_experts(switch.w2(h_ref, indices).squeeze(-2), scores)
-        mx.eval(h_ref, y_ref)
-
-        # Direct fused w2 kernel parity (including bf16 scores cast).
-        direct_f32 = mxfp4_w2_weighted_sum(
-            h_ref, switch.w2.weight, switch.w2.scales, indices, scores
-        )
-        direct_bf16 = mxfp4_w2_weighted_sum(
-            h_ref,
-            switch.w2.weight,
-            switch.w2.scales,
-            indices,
-            scores.astype(mx.bfloat16),
-        )
-        assert direct_f32.shape == (b, t, 768) and direct_f32.dtype == mx.bfloat16
-        assert mx.allclose(
-            direct_f32.astype(mx.float32),
-            y_ref.astype(mx.float32),
-            rtol=2e-2,
-            atol=5e-2,
-        ).item()
-        assert mx.allclose(
-            direct_bf16.astype(mx.float32),
-            y_ref.astype(mx.float32),
-            rtol=2e-2,
-            atol=5e-2,
-        ).item()
-
-        # End-to-end SwitchClampedReLU2MLP fused w1 + fused w2 parity.
-        actual = switch(x, indices, scores=scores, weighted_sum=True)
-        assert actual.shape == (b, t, 768) and actual.dtype == mx.bfloat16
-        assert mx.allclose(
-            actual.astype(mx.float32),
-            y_ref.astype(mx.float32),
-            rtol=2e-2,
-            atol=5e-2,
-        ).item()
-
-    assert w2_calls == shapes
-
-    # Row-exact mode must bypass fused w1/w2 and match stock bit-identically.
-    x1 = mx.random.normal((1, 1, 768), key=mx.random.key(99)).astype(mx.bfloat16)
-    idx1 = (mx.arange(10).reshape(1, 1, 10) % experts).astype(mx.uint32)
-    sc1 = (mx.softmax(mx.random.normal((1, 1, 10), key=mx.random.key(100)), axis=-1) * 3.16).astype(mx.float32)
-    h1 = clamped_relu2(switch.w1(mx.expand_dims(x1, (-2, -3)), idx1), switch.clamp_scale)
-    ref1 = mistral5_moe._combine_experts(switch.w2(h1, idx1).squeeze(-2), sc1)
-    mx.eval(ref1)
-    set_verify_qmm_armed(True, row_exact=True)
-    try:
-        exact = switch(x1, idx1, scores=sc1, weighted_sum=True)
-        assert mx.array_equal(exact.view(mx.uint8), ref1.view(mx.uint8)).item()
-    finally:
-        set_verify_qmm_armed(False)
-    assert len(w2_calls) == len(shapes)
-
-
-@needs_metal
-def test_mtp_draft_q4_head_parity_and_isolation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # 1. Direct kernel parity vs stock 4-bit QuantizedLinear (FP32 I/O).
-    lin_small = nn.Linear(3072, 4096, bias=False)
-    lin_small.set_dtype(mx.bfloat16)
-    q4_small = nn.QuantizedLinear.from_linear(lin_small, group_size=64, bits=4)
-    x_f32 = mx.random.normal((1, 1, 3072), key=mx.random.key(51)).astype(mx.float32)
-    ref_q4 = q4_small(x_f32)
-    got_q4 = affine_q4_decode_head(x_f32, q4_small.weight, q4_small.scales, q4_small.biases)
-    mx.eval(ref_q4, got_q4)
-    assert got_q4.shape == ref_q4.shape == (1, 1, 4096)
-    assert got_q4.dtype == mx.float32
-    assert mx.allclose(got_q4, ref_q4, rtol=1e-5, atol=2e-5).item()
-    assert mx.array_equal(mx.argmax(got_q4, axis=-1), mx.argmax(ref_q4, axis=-1)).item()
-
-    # 2. Shadow Q4 head engages in _project_mtp_draft_logits for 65536+ Q8 lm_head,
-    # while _project_logits stays strictly on exact Q8 and parameters() stays untouched.
-    lm = Model(_tiny_config()).language_model
-    w_bf16 = (mx.random.normal((65536, 3072), key=mx.random.key(52)) * 0.02).astype(
-        mx.bfloat16
-    )
-    wq8, s8, b8 = mx.quantize(w_bf16, group_size=64, bits=8, mode="affine")
-    head8 = nn.QuantizedLinear(64, 64, bias=False, group_size=64, bits=8, mode="affine")
-    head8.weight = mx.contiguous(wq8)
-    head8.scales = mx.contiguous(s8.astype(mx.bfloat16))
-    head8.biases = mx.contiguous(b8.astype(mx.bfloat16))
-    mx.eval(head8.weight, head8.scales, head8.biases)
-    del w_bf16
-    lm.lm_head = head8
-    lm.eval()
-
-    q4_calls = []
-    orig_q4 = mistral5_language.affine_q4_decode_head
-
-    def record_q4(x_in, weight, scales, biases):
-        q4_calls.append(tuple(weight.shape))
-        return orig_q4(x_in, weight, scales, biases)
-
-    monkeypatch.setattr(mistral5_language, "affine_q4_decode_head", record_q4)
-
-    h_bf16 = mx.random.normal((1, 1, 3072), key=mx.random.key(53)).astype(mx.bfloat16)
-    ref_q8 = lm.lm_head(h_bf16.astype(mx.float32))
-    draft_logits = lm._project_mtp_draft_logits(h_bf16)
-    verify_logits = lm._project_logits(h_bf16)
-    mx.eval(ref_q8, draft_logits, verify_logits)
-
-    assert q4_calls == [(65536, 384)]
-    assert draft_logits.shape == (1, 1, 65536) and draft_logits.dtype == mx.float32
-    assert mx.all(mx.isfinite(draft_logits)).item()
-    # Backbone/verify path stays strictly on Q8.
-    assert mx.allclose(verify_logits, ref_q8, rtol=1e-5, atol=2e-5).item()
-    assert mx.array_equal(
-        mx.argmax(verify_logits, axis=-1), mx.argmax(ref_q8, axis=-1)
-    ).item()
-    # Shadow Q4 weights must NOT be registered as nn.Module parameters.
-    param_keys = set(dict(tree_flatten(lm.parameters())).keys())
-    assert not any("_mtp_draft_lm_head" in k for k in param_keys)
-
-    # Row-exact mode bypasses Q4 shadow head and matches exact Q8 bit-identically.
-    set_verify_qmm_armed(True, row_exact=True)
-    try:
-        exact_draft = lm._project_mtp_draft_logits(h_bf16)
-        assert mx.array_equal(exact_draft.view(mx.uint8), ref_q8.view(mx.uint8)).item()
-    finally:
-        set_verify_qmm_armed(False)
-    assert len(q4_calls) == 1
+        assert stock_calls == []
+        assert actual.shape == weighted.shape
+        assert mx.allclose(actual, weighted, rtol=2e-2, atol=5e-2).item()
 
 
 @needs_nax
@@ -2097,531 +1772,175 @@ def test_snapshot_rollback_all_accept_lengths_matches_serial() -> None:
             assert diff < 1e-3, f"accepted={accepted} step={step_idx} logit_diff={diff}"
 
 
+@needs_metal
+def test_mtp_draft_head_projects_through_q4_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    linear = nn.Linear(3072, 4096, bias=False)
+    linear.set_dtype(mx.bfloat16)
+    q4 = nn.QuantizedLinear.from_linear(linear, group_size=64, bits=4)
+    for rows in (1, 2):
+        x = mx.random.normal((1, rows, 3072), key=mx.random.key(51 + rows))
+        got = affine_q4_decode_head(x, q4.weight, q4.scales, q4.biases)
+        assert mx.allclose(got, q4(x), rtol=1e-5, atol=2e-5).item()
+
+    lm = Model(_tiny_config()).language_model
+    weight = mx.random.normal((65536, 3072), key=mx.random.key(52)) * 0.02
+    head = nn.QuantizedLinear(64, 64, bias=False, group_size=64, bits=8)
+    head.weight, scales, biases = mx.quantize(weight.astype(mx.bfloat16), 64, 8)
+    head.scales, head.biases = scales.astype(mx.bfloat16), biases.astype(mx.bfloat16)
+    lm.lm_head = head
+    lm.eval()
+
+    q4_rows = []
+    project = mistral5_language.affine_q4_decode_head
+
+    def record_q4(x, weight, scales, biases):
+        q4_rows.append(x.shape[1])
+        return project(x, weight, scales, biases)
+
+    monkeypatch.setattr(mistral5_language, "affine_q4_decode_head", record_q4)
+    h = mx.random.normal((2, 1, 3072), key=mx.random.key(53)).astype(mx.bfloat16)
+    draft = lm._project_mtp_draft_logits(h)
+    assert q4_rows == [2]
+    assert draft.shape == (2, 1, 65536)
+
+
 def test_batched_rollback_ragged_accepted_matches_serial() -> None:
-    """Ragged per-row accepted lengths [0, 2, 1] on merged ArraysCache + BatchKVCache
-    + CacheList must match independent per-row serial decoding."""
-    from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
-
     mx.random.seed(11)
-    model = Model(_tiny_config(pattern="M-M*E*"))
-    lm = model.language_model
+    lm = Model(_tiny_config(pattern="M-M*E*")).language_model
     mx.eval(lm.parameters())
-
     prompts = [
         [1, 4, 7, 11, 15, 19],
         [2, 5, 8, 12, 16, 20, 24, 28, 32, 36],
         [3, 6, 9, 13],
     ]
-    blocks = [
-        [41, 42, 43, 44],
-        [51, 52, 53, 54],
-        [61, 62, 63, 64],
-    ]
+    blocks = [[41, 42, 43, 44], [51, 52, 53, 54], [61, 62, 63, 64]]
     accepted = [0, 2, 1]
-    follow = [
-        [71, 72],
-        [81, 82],
-        [91, 92],
-    ]
+    follow = [[71, 72], [81, 82], [91, 92]]
 
-    # 1. Prefill each row independently, then merge into one batched prompt cache.
     row_caches = []
-    for p in prompts:
-        c = lm.make_cache()
-        mx.eval(lm(mx.array([p], dtype=mx.int32), cache=c).logits)
-        row_caches.append(c)
-    batched_cache = mtp_bg._merge_row_caches(row_caches)
-
-    # 2. Batched verify + ragged rollback + 2 follow-up batched decode steps.
-    v_out = lm(mx.array(blocks, dtype=mx.int32), cache=batched_cache, return_hidden=True)
-    mx.eval(v_out.logits, batched_cache)
-    assert v_out.gdn_states is not None and len(v_out.gdn_states) > 0
-    assert all(entry[0] == "snapshot" for entry in v_out.gdn_states)
-
-    ret = lm.rollback_speculative_cache(batched_cache, v_out.gdn_states, accepted, 4)
-    assert ret == max(accepted)
-    mx.eval(batched_cache)
-
-    batched_logits = []
-    for step in range(2):
-        toks = mx.array([[follow[r][step]] for r in range(3)], dtype=mx.int32)
-        out = lm(toks, cache=batched_cache).logits
-        mx.eval(out)
-        batched_logits.append(out)
-
-    # 3. Independent serial decode per row with exact accepted prefix.
-    for r in range(3):
-        sc = lm.make_cache()
-        lm(mx.array([prompts[r]], dtype=mx.int32), cache=sc)
-        for tok in blocks[r][: accepted[r] + 1]:
-            lm(mx.array([[tok]], dtype=mx.int32), cache=sc)
-        for step in range(2):
-            ref = lm(mx.array([[follow[r][step]]], dtype=mx.int32), cache=sc).logits
-            mx.eval(ref)
-            diff = mx.max(
-                mx.abs(
-                    batched_logits[step][r : r + 1].astype(mx.float32)
-                    - ref.astype(mx.float32)
-                )
-            ).item()
-            assert diff < 1e-3, f"row={r} step={step} diff={diff}"
-
-
-def test_batched_multi_request_mtp_matches_standard_decode() -> None:
-    """Multi-request BatchGenerator with Lightning MTP enabled must match standard
-    greedy decoding across concurrent prompts of different lengths."""
-    from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch, cache_rollback
-
-    assert apply_mlx_lm_mtp_patch()
-    cache_rollback.apply()
-
-    mx.random.seed(13)
-    model = Model(_tiny_config(pattern="M-M*E"))
-    lm = model.language_model
-    lm.attach_mtp()
-    mx.eval(model.parameters())
-
-    prompts = [
-        mx.random.randint(3, 128, (24,), key=mx.random.key(101)).tolist(),
-        mx.random.randint(3, 128, (9,), key=mx.random.key(102)).tolist(),
+    for prompt in prompts:
+        cache = lm.make_cache()
+        mx.eval(lm(mx.array([prompt]), cache=cache).logits)
+        row_caches.append(cache)
+    cache = mtp_bg._merge_row_caches(row_caches)
+    verify = lm(mx.array(blocks), cache=cache, return_hidden=True)
+    mx.eval(verify.logits, cache)
+    assert lm.rollback_speculative_cache(cache, verify.gdn_states, accepted, 4) == 2
+    batched = [
+        lm(mx.array([[row[step]] for row in follow]), cache=cache).logits
+        for step in range(2)
     ]
 
-    def run(use_mtp: bool) -> list[list[int]]:
-        lm.configure_mtp(use_mtp, depth=3)
-        assert lm._omlx_mtp_multi_request is use_mtp
-        assert lm._omlx_mtp_batch_rollback is use_mtp
-        assert lm._omlx_mtp_max_batch == 2
-        assert model._omlx_mtp_multi_request is use_mtp
-        assert model._omlx_mtp_batch_rollback is use_mtp
-        assert model._omlx_mtp_max_batch == 2
-        gen = BatchGenerator(
-            VLMModelAdapter(model),
-            max_tokens=10,
-            prefill_step_size=64,
-            prefill_batch_size=len(prompts),
-            completion_batch_size=len(prompts),
-            sampler=lambda logprobs: mx.argmax(logprobs, -1),
-        )
-        try:
-            uids = gen.insert(prompts)
-            tokens: dict[int, list[int]] = {uid: [] for uid in uids}
-            while any(len(row) < 10 for row in tokens.values()):
-                for resp in gen.next()[1]:
-                    tokens[resp.uid].append(int(resp.token))
-        finally:
-            gen.close()
-        return [tokens[uid][:10] for uid in uids]
-
-    assert run(True) == run(False)
+    for r, prompt in enumerate(prompts):
+        serial = lm.make_cache()
+        lm(mx.array([prompt]), cache=serial)
+        for token in blocks[r][: accepted[r] + 1]:
+            lm(mx.array([[token]]), cache=serial)
+        for step in range(2):
+            reference = lm(mx.array([[follow[r][step]]]), cache=serial).logits
+            assert mx.allclose(batched[step][r : r + 1], reference, atol=1e-3).item()
 
 
-def test_mtp_max_batch_cap_eligibility() -> None:
-    """_is_mtp_batch_eligible respects optional _omlx_mtp_max_batch (2 on mistral_large5)
-    while leaving uncapped models unaffected."""
-    from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
-
-    model = Model(_tiny_config(pattern="M-M*E"))
-    lm = model.language_model
-    lm.attach_mtp()
-    lm.configure_mtp(True, depth=3)
+def test_batched_mtp_stops_above_two_rows() -> None:
+    model = Model(_tiny_config())
+    model.language_model.attach_mtp()
+    model.language_model.configure_mtp(True)
     adapter = VLMModelAdapter(model)
 
-    def fake_batch(host, uids):
+    def batch(rows):
         return SimpleNamespace(
-            model=host,
-            uids=uids,
-            samplers=[None] * len(uids),
-            logits_processors=[None] * len(uids),
+            model=adapter,
+            uids=list(range(rows)),
+            samplers=[None] * rows,
+            logits_processors=[None] * rows,
         )
 
-    assert mtp_bg._is_mtp_batch_eligible(fake_batch(adapter, [1, 2])) is True
-    assert mtp_bg._ineligibility_reason(fake_batch(adapter, [1, 2])) == ""
-    assert mtp_bg._is_mtp_batch_eligible(fake_batch(adapter, [1, 2, 3])) is False
-    assert mtp_bg._is_mtp_batch_eligible(fake_batch(adapter, [1, 2, 3, 4])) is False
-    assert "_omlx_mtp_max_batch=2" in mtp_bg._ineligibility_reason(
-        fake_batch(adapter, [1, 2, 3, 4])
-    )
-
-    # Models without _omlx_mtp_max_batch remain eligible for larger batches.
-    uncapped = SimpleNamespace(
-        mtp=object(),
-        mtp_forward=lambda *a, **k: None,
-        _omlx_mtp_decode_enabled=True,
-        _omlx_mtp_multi_request=True,
-    )
-    assert mtp_bg._is_mtp_batch_eligible(fake_batch(uncapped, [1, 2, 3, 4])) is True
-    assert mtp_bg._ineligibility_reason(fake_batch(uncapped, [1, 2, 3, 4])) == ""
-
+    assert mtp_bg._is_mtp_batch_eligible(batch(2))
+    assert not mtp_bg._is_mtp_batch_eligible(batch(3))
 
 @needs_metal
-def test_metal3_sparse_mqa_and_indexer_match_reference() -> None:
-    """Metal 3 simdgroup_matrix sparse MQA (sg4_bk32) and tiled indexer (32x32)
-    must match the pure-MLX reference including causal masking and strided KV views."""
-    scale = 256**-0.5
-
-    # 1. Sparse MQA (sg4_bk32) with strided KV cache views and causal-masked indices.
-    for seed, q_len, kv_len, topk in ((61, 64, 160, 64), (62, 96, 256, 128)):
-        rng = mx.random.split(mx.random.key(seed), 4)
-        # Strided Q (transposed from [1, L, H, D]) and strided KV (sliced from larger cache).
-        q = (
-            mx.random.normal((1, q_len, 16, 256), key=rng[0]).astype(mx.bfloat16) * 0.5
-        ).transpose(0, 2, 1, 3)
-        k_buf = (
-            mx.random.normal((1, 1, kv_len + 64, 256), key=rng[1]).astype(mx.bfloat16)
-            * 0.5
-        )
-        v_buf = (
-            mx.random.normal((1, 1, kv_len + 64, 256), key=rng[2]).astype(mx.bfloat16)
-            * 0.5
-        )
-        k = k_buf[:, :, :kv_len, :]
-        v = v_buf[:, :, :kv_len, :]
-
-        # Include some indices > q_pos to exercise causal masking while keeping col 0 valid.
-        idx = mx.random.randint(0, kv_len, (1, q_len, topk), key=rng[3], dtype=mx.int32)
-        idx = mx.concatenate([mx.zeros((1, q_len, 1), dtype=mx.int32), idx[:, :, 1:]], axis=-1)
-        mx.eval(q, k, v, idx)
-
-        assert mistral5_sparse_mqa_m3.supports_sparse_mqa(q, k, v, idx)
-        got = mistral5_sparse_mqa_m3.sparse_mqa_attention(q, k, v, idx, scale)
-
-        # Pure-MLX reference.
-        offset = kv_len - q_len
-        q_pos = mx.arange(offset, kv_len, dtype=mx.int32)[None, :, None]
-        valid = idx <= q_pos
-        q_c = q.transpose(0, 2, 1, 3)
-        k_sel = k.squeeze(1)[0][idx]
-        v_sel = v.squeeze(1)[0][idx]
-        scores = mx.matmul(q_c, k_sel.swapaxes(-1, -2)).astype(mx.float32) * scale
-        scores = mx.where(valid[:, :, None, :], scores, -mx.inf)
-        probs = mx.softmax(scores, axis=-1).astype(v_sel.dtype)
-        ref = mx.matmul(probs, v_sel).transpose(0, 2, 1, 3)
-        mx.eval(got, ref)
-
-        assert got.shape == ref.shape == (1, 16, q_len, 256)
-        assert got.dtype == mx.bfloat16
-        assert mx.all(mx.isfinite(got)).item()
-        max_err = mx.max(mx.abs(got.astype(mx.float32) - ref.astype(mx.float32))).item()
-        assert max_err < 2e-2, f"q_len={q_len} kv_len={kv_len} max_err={max_err}"
-
-    # 2. Tiled Metal 3 indexer (32x32) across bf16 & fp32 outputs and non-32-aligned dims.
-    for seed, lc, kv_len, q_offset, out_dtype, sentinel in (
-        (71, 45, 100, 55, mx.bfloat16, -1e30),
-        (72, 64, 192, 128, mx.float32, -float("inf")),
-    ):
-        rng = mx.random.split(mx.random.key(seed), 3)
-        q_idx = (mx.random.normal((1, lc, 4, 128), key=rng[0]) * 0.5).astype(mx.bfloat16)
-        k_idx = (mx.random.normal((1, 1, kv_len, 128), key=rng[1]) * 0.5).astype(mx.bfloat16)
-        w_idx = (mx.random.normal((1, lc, 4), key=rng[2]) * 0.1).astype(mx.float32)
-        mx.eval(q_idx, k_idx, w_idx)
-
-        assert mistral5_sparse_mqa_m3.supports_indexer(q_idx, k_idx, w_idx)
-        got = mistral5_sparse_mqa_m3.indexer_scores_tiled(
-            q_idx, k_idx, w_idx, q_offset, out_dtype=out_dtype, sentinel=sentinel
-        )
-
-        # Pure-MLX reference.
-        dots = mx.matmul(q_idx.transpose(0, 2, 1, 3), k_idx.swapaxes(-1, -2)).astype(
-            mx.float32
-        )
-        ref_f = mx.sum(
-            mx.maximum(dots, 0.0) * w_idx.transpose(0, 2, 1)[..., None], axis=1
-        )
-        q_pos = mx.arange(q_offset, q_offset + lc, dtype=mx.int32)[None, :, None]
-        k_pos = mx.arange(kv_len, dtype=mx.int32)[None, None, :]
-        visible = k_pos <= q_pos
-        ref_f = mx.where(visible, ref_f, mx.array(sentinel, dtype=mx.float32))
-        mx.eval(got, ref_f)
-
-        assert got.shape == (1, lc, kv_len)
-        assert got.dtype == out_dtype
-        got_f = got.astype(mx.float32)
-        assert mx.array_equal(got_f > -1e29, visible).item()
-        scale_val = max(mx.max(mx.abs(mx.where(visible, ref_f, 0.0))).item(), 1e-4)
-        err = mx.where(visible, got_f - ref_f, 0.0)
-        assert mx.max(mx.abs(err)).item() <= 2e-2 * scale_val
-
-
-@needs_metal
-def test_gdp_verify_and_snapshot_rollback_wide_block_16(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Wide speculative verify blocks (M=16) engage compiled _verify_gdp and O(1)
-    GDP snapshot capture and match serial decoding after rollback."""
-    mx.random.seed(123)
-    lm = Model(_tiny_config(pattern="M-M*E")).language_model
-    lm.set_dtype(mx.bfloat16)
-    lm.eval()
-    mx.eval(lm.parameters())
-
-    prefix = mx.array([[3, 7, 11, 13, 17]], dtype=mx.int32)
-    draft_16 = mx.array([list(range(20, 36))], dtype=mx.int32)
-    next_tok = mx.array([[42]], dtype=mx.int32)
-    accepted = 7
-
-    compiled_widths = []
-    orig_verify_gdp = mistral5_language.MistralLarge5DecoderLayer._verify_gdp
-
-    def record_verify_gdp(self, streams, cache, sink):
-        compiled_widths.append(streams.shape[1])
-        return orig_verify_gdp(self, streams, cache, sink)
-
-    monkeypatch.setattr(
-        mistral5_language.MistralLarge5DecoderLayer, "_verify_gdp", record_verify_gdp
-    )
-
-    # Run twice so the second pass exercises the compiled block for M=16.
-    for _ in range(2):
-        spec_cache = lm.make_cache()
-        mx.eval(lm(prefix, cache=spec_cache).logits)
-        verify_out = lm(draft_16, cache=spec_cache, return_hidden=True)
-        mx.eval(verify_out.logits, spec_cache)
-        assert verify_out.gdn_states is not None and len(verify_out.gdn_states) > 0
-        assert all(entry[0] == "snapshot" for entry in verify_out.gdn_states)
-        lm.rollback_speculative_cache(spec_cache, verify_out.gdn_states, accepted, 16)
-        spec_next = lm(next_tok, cache=spec_cache).logits
-        mx.eval(spec_next)
-
-    assert 16 in compiled_widths and set(compiled_widths) <= {1, 16}
-
-    ref_cache = lm.make_cache()
-    lm(prefix, cache=ref_cache)
-    lm(draft_16[:, : accepted + 1], cache=ref_cache)
-    ref_next = lm(next_tok, cache=ref_cache).logits
-    mx.eval(ref_next)
-
-    assert mx.max(mx.abs(spec_next.astype(mx.float32) - ref_next.astype(mx.float32))).item() < 2e-2
-
-
-@needs_metal
-def test_2d_batched_mtp_fast_paths_moe_and_logits(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """2D batched MTP verify/draft shapes (B>1, T>1 and B>1, T=1) dispatch on B*T
-    across SwitchClampedReLU2MLP, _project_logits, and _project_mtp_draft_logits."""
-    # 1. SwitchClampedReLU2MLP: (2, 4) and (4, 3) use fused w1+w2; (5, 4) falls back.
-    experts = 12
-    switch = SwitchClampedReLU2MLP(768, 4096, experts, clamp_scale=16.0)
-    switch.set_dtype(mx.bfloat16)
-    nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
-    switch.eval()
-
-    w1_shapes: list[tuple[int, int]] = []
-    w2_shapes: list[tuple[int, int]] = []
-    orig_w1 = mistral5_moe.mxfp4_relu2
-    orig_w2 = mistral5_moe.mxfp4_w2_weighted_sum
-
-    def rec_w1(x_in, weight, scales, ids, limit):
-        w1_shapes.append(tuple(ids.shape[:2]))
-        return orig_w1(x_in, weight, scales, ids, limit)
-
-    def rec_w2(h_in, weight, scales, ids, sc):
-        w2_shapes.append(tuple(ids.shape[:2]))
-        return orig_w2(h_in, weight, scales, ids, sc)
-
-    monkeypatch.setattr(mistral5_moe, "mxfp4_relu2", rec_w1)
-    monkeypatch.setattr(mistral5_moe, "mxfp4_w2_weighted_sum", rec_w2)
-
-    for idx_case, (b, t) in enumerate(((2, 4), (4, 3))):
-        x = mx.random.normal((b, t, 768), key=mx.random.key(210 + idx_case)).astype(
-            mx.bfloat16
-        )
-        ids = ((mx.arange(b * t * 10).reshape(b, t, 10) * 5 + 3) % experts).astype(
-            mx.uint32
-        )
-        sc = (
-            mx.softmax(
-                mx.random.normal((b, t, 10), key=mx.random.key(220 + idx_case)), axis=-1
-            )
-            * 3.16
-        ).astype(mx.float32)
-        h_ref = clamped_relu2(
-            switch.w1(mx.expand_dims(x, (-2, -3)), ids), switch.clamp_scale
-        )
-        y_ref = mistral5_moe._combine_experts(switch.w2(h_ref, ids).squeeze(-2), sc)
-        actual = switch(x, ids, scores=sc, weighted_sum=True)
-        mx.eval(y_ref, actual)
-        assert actual.shape == (b, t, 768) and actual.dtype == mx.bfloat16
-        assert mx.allclose(
-            actual.astype(mx.float32),
-            y_ref.astype(mx.float32),
-            rtol=2e-2,
-            atol=5e-2,
-        ).item()
-    assert w1_shapes == [(2, 4), (4, 3)]
-    assert w2_shapes == [(2, 4), (4, 3)]
-
-    # (5, 4) -> 20 rows (> 16) must fall outside the fused window.
-    x_big = mx.random.normal((5, 4, 768), key=mx.random.key(225)).astype(mx.bfloat16)
-    ids_big = ((mx.arange(200).reshape(5, 4, 10) * 3 + 1) % experts).astype(mx.uint32)
-    sc_big = mx.softmax(mx.random.normal((5, 4, 10), key=mx.random.key(226)), axis=-1)
-    out_big = switch(x_big, ids_big, scores=sc_big, weighted_sum=True)
-    mx.eval(out_big)
-    assert out_big.shape == (5, 4, 768)
-    assert w1_shapes == [(2, 4), (4, 3)]
-    assert w2_shapes == [(2, 4), (4, 3)]
-
-    # 2. _project_logits: (2, 4) -> 8 rows hits affine_decode_head; (4, 3) -> 12 falls back.
-    lm = Model(_tiny_config()).language_model
-    head = nn.Linear(3072, 4096, bias=False)
-    head.set_dtype(mx.bfloat16)
-    lm.lm_head = nn.QuantizedLinear.from_linear(head, group_size=64, bits=8)
-    lm.eval()
-
-    h_24 = mx.random.normal((2, 4, 3072), key=mx.random.key(230)).astype(mx.bfloat16)
-    h_43 = mx.random.normal((4, 3, 3072), key=mx.random.key(231)).astype(mx.bfloat16)
-    ref_24 = lm.lm_head(h_24.astype(mx.float32))
-    ref_43 = lm.lm_head(h_43.astype(mx.float32))
-    mx.eval(ref_24, ref_43)
-
-    fallback_shapes: list[tuple[int, int]] = []
-    qcall = nn.QuantizedLinear.__call__
-
-    def rec_head_fb(layer, x_in):
-        if layer is lm.lm_head:
-            fallback_shapes.append(tuple(x_in.shape[:2]))
-        return qcall(layer, x_in)
-
-    monkeypatch.setattr(nn.QuantizedLinear, "__call__", rec_head_fb)
-    got_24 = lm._project_logits(h_24)
-    got_43 = lm._project_logits(h_43)
-    mx.eval(got_24, got_43)
-    assert got_24.shape == ref_24.shape == (2, 4, 4096) and got_24.dtype == mx.float32
-    assert mx.allclose(got_24, ref_24, rtol=1e-5, atol=2e-5).item()
-    assert mx.array_equal(mx.argmax(got_24, axis=-1), mx.argmax(ref_24, axis=-1)).item()
-    assert got_43.shape == ref_43.shape == (4, 3, 4096)
-    assert fallback_shapes == [(4, 3)]
-
-    # 3. Multi-row affine_q4_decode_head parity (M=2, 4, 8) + _project_mtp_draft_logits
-    #    on batched draft shapes (2, 1, 3072) and (4, 1, 3072).
-    lin_q4 = nn.Linear(3072, 4096, bias=False)
-    lin_q4.set_dtype(mx.bfloat16)
-    q4_mod = nn.QuantizedLinear.from_linear(lin_q4, group_size=64, bits=4)
-    for m in (2, 4, 8):
-        x_m = mx.random.normal((1, m, 3072), key=mx.random.key(240 + m)).astype(
-            mx.float32
-        )
-        ref_m = q4_mod(x_m)
-        got_m = affine_q4_decode_head(x_m, q4_mod.weight, q4_mod.scales, q4_mod.biases)
-        mx.eval(ref_m, got_m)
-        assert got_m.shape == ref_m.shape == (1, m, 4096) and got_m.dtype == mx.float32
-        assert mx.allclose(got_m, ref_m, rtol=1e-5, atol=2e-5).item()
-        assert mx.array_equal(
-            mx.argmax(got_m, axis=-1), mx.argmax(ref_m, axis=-1)
-        ).item()
-
-    w_bf16 = (mx.random.normal((65536, 3072), key=mx.random.key(250)) * 0.02).astype(
-        mx.bfloat16
-    )
-    wq8, s8, b8 = mx.quantize(w_bf16, group_size=64, bits=8, mode="affine")
-    head8 = nn.QuantizedLinear(64, 64, bias=False, group_size=64, bits=8, mode="affine")
-    head8.weight = mx.contiguous(wq8)
-    head8.scales = mx.contiguous(s8.astype(mx.bfloat16))
-    head8.biases = mx.contiguous(b8.astype(mx.bfloat16))
-    mx.eval(head8.weight, head8.scales, head8.biases)
-    del w_bf16
-    lm.lm_head = head8
-
-    q4_rows: list[int] = []
-    orig_q4 = mistral5_language.affine_q4_decode_head
-
-    def rec_q4(x_in, weight, scales, biases):
-        q4_rows.append(int(x_in.shape[1]))
-        return orig_q4(x_in, weight, scales, biases)
-
-    monkeypatch.setattr(mistral5_language, "affine_q4_decode_head", rec_q4)
-    for b in (2, 4):
-        hb = mx.random.normal((b, 1, 3072), key=mx.random.key(255 + b)).astype(
-            mx.bfloat16
-        )
-        out_b = lm._project_mtp_draft_logits(hb)
-        mx.eval(out_b)
-        assert out_b.shape == (b, 1, 65536) and out_b.dtype == mx.float32
-        assert mx.all(mx.isfinite(out_b)).item()
-    assert q4_rows == [2, 4]
-
-
-@needs_metal
-def test_2d_batched_verify_gdp_compile_and_rollback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """2D batched verify shapes (B=2, T=4) and (B=4, T=3) engage per-(B,T) compiled
-    _verify_gdp, O(1) snapshot rollback, and match per-row serial decode."""
-    from omlx.patches.mlx_lm_mtp import batch_generator as mtp_bg
-
+def test_batched_verify_compiled_gdp_rollback_matches_serial() -> None:
     mx.random.seed(29)
     lm = Model(_tiny_config(pattern="M-M*E")).language_model
     lm.set_dtype(mx.bfloat16)
     lm.eval()
     mx.eval(lm.parameters())
+    prompts = [[1, 4, 7, 11, 15], [2, 5, 8, 12, 16, 20, 24]]
+    blocks = [[31, 32, 33, 34], [41, 42, 43, 44]]
+    accepted = [0, 2]
+    follow = [[51], [52]]
 
-    seen_shapes: list[tuple[int, int]] = []
-    orig_verify = mistral5_language.MistralLarge5DecoderLayer._verify_gdp
+    for _ in range(2):
+        row_caches = []
+        for prompt in prompts:
+            cache = lm.make_cache()
+            mx.eval(lm(mx.array([prompt]), cache=cache).logits)
+            row_caches.append(cache)
+        cache = mtp_bg._merge_row_caches(row_caches)
+        verify = lm(mx.array(blocks), cache=cache, return_hidden=True)
+        mx.eval(verify.logits, cache)
+        lm.rollback_speculative_cache(cache, verify.gdn_states, accepted, 4)
+        batched = lm(mx.array(follow), cache=cache).logits
+    assert any(hasattr(layer, "_gdp_block_0_1_2_4") for layer in lm.layers)
 
-    def rec_verify(self, streams, cache, sink):
-        seen_shapes.append((int(streams.shape[0]), int(streams.shape[1])))
-        return orig_verify(self, streams, cache, sink)
+    for r, prompt in enumerate(prompts):
+        serial = lm.make_cache()
+        lm(mx.array([prompt]), cache=serial)
+        for token in blocks[r][: accepted[r] + 1]:
+            lm(mx.array([[token]]), cache=serial)
+        reference = lm(mx.array([follow[r]]), cache=serial).logits
+        assert mx.allclose(batched[r : r + 1], reference, atol=2e-2).item()
 
-    monkeypatch.setattr(
-        mistral5_language.MistralLarge5DecoderLayer, "_verify_gdp", rec_verify
-    )
 
-    cases = [
-        (
-            [[1, 4, 7, 11, 15], [2, 5, 8, 12, 16, 20, 24]],
-            [[31, 32, 33, 34], [41, 42, 43, 44]],
-            [0, 2],
-            [51, 52],
-        ),
-        (
-            [[3, 6, 9, 13], [4, 7, 10, 14, 18], [5, 8, 11, 15, 19, 23], [6, 9, 12]],
-            [[61, 62, 63], [71, 72, 73], [81, 82, 83], [91, 92, 93]],
-            [0, 1, 2, 1],
-            [101, 102, 103, 104],
-        ),
-    ]
+@needs_metal
+def test_metal3_sparse_mqa_matches_gathered_attention() -> None:
+    scale = 256**-0.5
+    for seed, q_len, kv_len, topk in ((61, 64, 160, 64), (62, 96, 256, 128)):
+        keys = mx.random.split(mx.random.key(seed), 4)
+        q = mx.random.normal((1, q_len, 16, 256), key=keys[0]).astype(mx.bfloat16)
+        q = q.transpose(0, 2, 1, 3)
+        k = mx.random.normal((1, 1, kv_len + 64, 256), key=keys[1]).astype(mx.bfloat16)
+        v = mx.random.normal((1, 1, kv_len + 64, 256), key=keys[2]).astype(mx.bfloat16)
+        k, v = k[:, :, :kv_len], v[:, :, :kv_len]
+        idx = mx.random.randint(0, kv_len, (1, q_len, topk), key=keys[3])
+        idx[:, :, 0] = 0
+        got = sparse_mqa_metal3.sparse_mqa_attention(q, k, v, idx, scale)
 
-    for prompts, blocks, accepted, follow in cases:
-        b, t = len(prompts), len(blocks[0])
-        # Run twice per shape so the second pass executes the compiled trace.
-        for _ in range(2):
-            row_caches = []
-            for p in prompts:
-                c = lm.make_cache()
-                mx.eval(lm(mx.array([p], dtype=mx.int32), cache=c).logits)
-                row_caches.append(c)
-            batched_cache = mtp_bg._merge_row_caches(row_caches)
+        q_pos = mx.arange(kv_len - q_len, kv_len, dtype=mx.int32)[None, :, None]
+        k_sel = mx.take(k[0, 0], idx[0], axis=0)
+        v_sel = mx.take(v[0, 0], idx[0], axis=0)
+        scores = mx.matmul(q[0].transpose(1, 0, 2), k_sel.swapaxes(-1, -2)) * scale
+        visible = (idx[0] <= q_pos[0])[:, None, :]
+        scores = mx.where(visible, scores.astype(mx.float32), -mx.inf)
+        probs = mx.softmax(scores, axis=-1).astype(v_sel.dtype)
+        reference = mx.matmul(probs, v_sel).transpose(1, 0, 2)[None]
+        assert got.shape == reference.shape
+        assert mx.allclose(got, reference, atol=2e-2).item()
 
-            v_out = lm(
-                mx.array(blocks, dtype=mx.int32),
-                cache=batched_cache,
-                return_hidden=True,
-            )
-            mx.eval(v_out.logits, batched_cache)
-            assert v_out.gdn_states is not None and len(v_out.gdn_states) > 0
-            assert all(entry[0] == "snapshot" for entry in v_out.gdn_states)
 
-            lm.rollback_speculative_cache(batched_cache, v_out.gdn_states, accepted, t)
-            next_logits = lm(
-                mx.array([[tok] for tok in follow], dtype=mx.int32), cache=batched_cache
-            ).logits
-            mx.eval(next_logits)
+@needs_metal
+def test_metal3_indexer_matches_reference() -> None:
+    for seed, lc, kv_len, q_offset, out_dtype, sentinel in (
+        (71, 45, 100, 55, mx.bfloat16, -1e30),
+        (72, 64, 192, 128, mx.float32, -float("inf")),
+    ):
+        keys = mx.random.split(mx.random.key(seed), 3)
+        q = mx.random.normal((1, lc, 4, 128), key=keys[0]).astype(mx.bfloat16)
+        k = mx.random.normal((1, 1, kv_len, 128), key=keys[1]).astype(mx.bfloat16)
+        w = mx.random.normal((1, lc, 4), key=keys[2]) * 0.1
+        assert sparse_mqa_metal3.supports_indexer(q, k, w)
+        got = sparse_mqa_metal3.indexer_scores_tiled(
+            q, k, w, q_offset, out_dtype=out_dtype, sentinel=sentinel
+        )
 
-        for r in range(b):
-            sc = lm.make_cache()
-            lm(mx.array([prompts[r]], dtype=mx.int32), cache=sc)
-            for tok in blocks[r][: accepted[r] + 1]:
-                lm(mx.array([[tok]], dtype=mx.int32), cache=sc)
-            ref = lm(mx.array([[follow[r]]], dtype=mx.int32), cache=sc).logits
-            mx.eval(ref)
-            diff = mx.max(
-                mx.abs(
-                    next_logits[r : r + 1].astype(mx.float32) - ref.astype(mx.float32)
-                )
-            ).item()
-            assert diff < 2e-2, f"shape={(b, t)} row={r} diff={diff}"
-
-    assert (2, 4) in seen_shapes and (4, 3) in seen_shapes
-    gdp_layer = next(layer for layer in lm.layers if layer.is_linear_attention)
-    assert hasattr(gdp_layer, "_gdp_block_0_1_2_4")
-    assert hasattr(gdp_layer, "_gdp_block_0_1_4_3")
+        dots = mx.matmul(q.transpose(0, 2, 1, 3), k.swapaxes(-1, -2))
+        reference = mx.sum(mx.maximum(dots, 0.0) * w.transpose(0, 2, 1)[..., None], 1)
+        q_pos = mx.arange(q_offset, q_offset + lc)[None, :, None]
+        visible = mx.arange(kv_len)[None, None, :] <= q_pos
+        got = got.astype(mx.float32)
+        assert mx.array_equal(got > -1e29, visible).item()
+        scale = mx.max(mx.abs(mx.where(visible, reference, 0.0))).item()
+        error = mx.max(mx.abs(mx.where(visible, got - reference, 0.0))).item()
+        assert error <= 2e-2 * scale

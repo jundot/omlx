@@ -283,21 +283,10 @@ class MistralSparseMQAAttention(nn.Module):
             mx.default_device() == mx.gpu
             and not isinstance(mask, mx.array)
             and q_len >= _SPARSE_MQA_BATCHED_ROWS
-            and is_nax_available()
             and sparse_mqa_nax.supports(queries, keys, values, topk_idx)
         ):
-            return sparse_mqa_nax.sparse_mqa_attention(
-                queries, keys, values, topk_idx, self.scale
-            )
-
-        if (
-            mx.default_device() == mx.gpu
-            and not isinstance(mask, mx.array)
-            and q_len >= _SPARSE_MQA_BATCHED_ROWS
-            and not is_nax_available()
-            and sparse_mqa_metal3.supports_sparse_mqa(queries, keys, values, topk_idx)
-        ):
-            return sparse_mqa_metal3.sparse_mqa_attention(
+            kernel = sparse_mqa_nax if is_nax_available() else sparse_mqa_metal3
+            return kernel.sparse_mqa_attention(
                 queries, keys, values, topk_idx, self.scale
             )
 

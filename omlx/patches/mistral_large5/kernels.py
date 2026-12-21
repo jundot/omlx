@@ -411,15 +411,13 @@ def _get_kernel(
 ) -> Any:
     k = _KERNELS.get(name)
     if k is None:
-        kwargs: dict[str, Any] = dict(
+        k = mx.fast.metal_kernel(
             name=name,
             input_names=inputs,
             output_names=outputs,
             source=source,
+            header=header,
         )
-        if header:
-            kwargs["header"] = header
-        k = mx.fast.metal_kernel(**kwargs)
         _KERNELS[name] = k
     return k
 
@@ -608,7 +606,6 @@ inline float e8m0_to_float(uint e) {
 }
 
 inline void acc8_fp4_f4(uint word, float4 lo, float4 hi, thread float4 &s) {
-    // FP4 E2M1 -> unscaled half (value * 2^-14), exact power-of-2 shift deferred to group scale.
     uint u0 = word;
     ushort4 h0 = ushort4(
         ushort(((u0 & 0x0007u) << 9) | ((u0 & 0x0008u) << 12)),
@@ -641,7 +638,6 @@ inline float dot32_fp4_f4(
 }
 
 inline void unpack_bf16x8(uint4 u, thread float4 &lo, thread float4 &hi) {
-    // Little-endian packed bfloat16 pairs -> exact IEEE 754 float32.
     lo = float4(
         as_type<float>(u.x << 16),
         as_type<float>(u.x & 0xFFFF0000u),
@@ -657,8 +653,6 @@ inline void unpack_bf16x8(uint4 u, thread float4 &lo, thread float4 &hi) {
 }
 """
 
-# 8-lane uint4 group-32 MXFP4 w1 + clamped ReLU2 with bank-conflict-free TG-cached x.
-# 4 simdgroups (128 threads), R=2 -> 32 output rows/TG, 128 TGs cover 4096 rows.
 _MXFP4_RELU2 = """
     constexpr uint NUM_SG = 4;
     constexpr uint R_PER_LG = 2;
@@ -677,7 +671,6 @@ _MXFP4_RELU2 = """
     const uint tok = slot / 10;
     const uint expert = uint(indices[slot]);
 
-    // Stage x[tok, 0..767] once per TG in padded TG memory (24 groups x 9 float4 -> 0 bank conflicts).
     threadgroup float4 x_sh[24][9];
     const device bfloat4* x4 = (const device bfloat4*)(x + size_t(tok) * 768);
     for (uint idx4 = tid; idx4 < 192; idx4 += TGS) {
@@ -695,7 +688,6 @@ _MXFP4_RELU2 = """
         acc[r] = 0.0f;
     }
 
-    // 8 lanes per row x 3 groups/lane = all 24 MXFP4 groups (128B coalesced per 8-lane group).
     #pragma unroll
     for (uint gi = 0; gi < 3; ++gi) {
         const uint g = rlane + gi * 8;
@@ -741,8 +733,6 @@ _MXFP4_RELU2 = """
     }
 """
 
-# Fused MXFP4 w2 + weighted_sum across top_k=10 experts.
-# 5 simdgroups (160 threads) split 10 experts 2/sg, 2 rows/TG -> 384 TGs per token.
 _MXFP4_W2_WEIGHTED_SUM = """
     constexpr uint K_SG = 5;
     constexpr uint K_PER_SG = 2;
@@ -911,7 +901,6 @@ def mxfp4_w2_weighted_sum(
     """Fused MXFP4 w2 down-projection + weighted sum over top_k=10 experts."""
     b, t = indices.shape[:2]
     m = b * t
-    scores_f32 = scores if scores.dtype == mx.float32 else scores.astype(mx.float32)
     kernel = _get_kernel(
         "ml5_mxfp4_w2_weighted_sum",
         ["h", "weight", "scales", "indices", "scores"],
@@ -920,7 +909,7 @@ def mxfp4_w2_weighted_sum(
         header=_MXFP4_HEADER,
     )
     return kernel(
-        inputs=[h, weight, scales, indices, scores_f32],
+        inputs=[h, weight, scales, indices, scores],
         grid=((768 // 2) * 160, m, 1),
         threadgroup=(160, 1, 1),
         output_shapes=[(b, t, 768)],
@@ -928,9 +917,6 @@ def mxfp4_w2_weighted_sum(
     )[0]
 
 
-# Vectorized 32-lane Q8 affine lm_head (K%512==0, g=64, BF16 scales/biases, FP32 I/O).
-# M==1 uses uint4 (128-bit/lane = 512 B/simdgroup); M=2..10 uses uint2 + float4 x
-# with bias * sum(x) factorization to keep register pressure low.
 _AFFINE_HEAD_M1_U4 = """
     constexpr uint R = 2;
     constexpr uint P_END = K / 16;
@@ -1049,7 +1035,6 @@ static inline void unpack_u4x8(uint w, thread float4 &lo, thread float4 &hi) {
 }
 """
 
-# Vectorized 32-lane Q4 affine M=1 lm_head (K=3072, g=64, BF16 scales/biases, FP32 I/O).
 _AFFINE_Q4_HEAD_M1_U2 = """
     constexpr uint R = 2;
     const uint tid = thread_position_in_grid.x;
@@ -1092,8 +1077,6 @@ _AFFINE_Q4_HEAD_M1_U2 = """
     }
 """
 
-
-# Vectorized 32-lane Q4 affine multi-row lm_head (K=3072, g=64, M=2..8, FP32 I/O).
 _AFFINE_Q4_HEAD_MULTI_U2 = """
     constexpr uint R = 2;
     const uint tid = thread_position_in_grid.x;
@@ -1152,12 +1135,8 @@ _AFFINE_Q4_HEAD_MULTI_U2 = """
 def affine_decode_head(
     x: mx.array, weight: mx.array, scales: mx.array, biases: mx.array
 ) -> mx.array:
-    """Project one decode/verify/batched block with BF16 metadata and FP32 accumulation."""
+    """Project one decode block with BF16 metadata and FP32 accumulation."""
     rows, hidden, vocab = x.shape[1], x.shape[2], weight.shape[0]
-    if rows < 1 or rows > 10 or hidden % 512 != 0 or vocab % 2 != 0:
-        return mx.quantized_matmul(
-            x, weight, scales, biases, transpose=True, group_size=64, bits=8, mode="affine"
-        )
     grid_x = (((vocab // 2) * 32 + 127) // 128) * 128
     if rows == 1:
         kernel = _get_kernel(
@@ -1195,17 +1174,6 @@ def affine_q4_decode_head(
 ) -> mx.array:
     """Project 1..8 MTP draft rows through a 4-bit affine head with FP32 I/O."""
     rows, vocab = x.shape[1], weight.shape[0]
-    if (
-        x.ndim != 3
-        or x.shape[0] != 1
-        or rows < 1
-        or rows > 8
-        or x.shape[2] != 3072
-        or vocab % 2 != 0
-    ):
-        return mx.quantized_matmul(
-            x, weight, scales, biases, transpose=True, group_size=64, bits=4, mode="affine"
-        )
     if rows == 1:
         grid_x = (((vocab // 2) * 32 + 63) // 64) * 64
         kernel = _get_kernel(

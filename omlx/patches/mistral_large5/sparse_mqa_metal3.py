@@ -1,14 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Metal 3 simdgroup_matrix Sparse MQA and Tiled DSA Indexer kernels.
-
-Non-NAX Apple Silicon (M1/M2/M3/M4) prefill counterparts to the M5 NAX kernels:
-- ``sparse_mqa_attention`` (``sg4_bk32``): 4 simdgroups (128 threads = 2 head-groups
-  x 2 D-halves), BK=32, overlaid KV threadgroup buffer + score exchange, gather-in-place
-  online FP32 softmax with causal masking (zero K/V gather-copy to DRAM).
-- ``indexer_scores_tiled`` (``tiled_32x32``): 4 simdgroups (128 threads, BM=32, BN=32),
-  K tile staged transposed once in bank-conflict-free threadgroup memory, fused 4-head
-  ReLU * w accumulation in FP32, causal mask, and early above-diagonal tile skip.
-"""
+"""Metal 3 simdgroup_matrix sparse MQA and indexer prefill kernels for GPUs without NAX."""
 
 from __future__ import annotations
 
@@ -27,25 +18,23 @@ _METAL3_SG_HEADER = r"""
 using namespace metal;
 """
 
-# 4 simdgroups (128 threads = 2 head-groups x 2 D-halves), BK=32,
-# overlaid KV buffer (20 KB) + score exchange (4 KB) = 24 KB.
 _SPARSE_MQA_SG4_BK32_SOURCE = r"""
     constexpr int D = 256;
     constexpr int DH = 128;
     constexpr int BK = 32;
     constexpr int NT = 128;
-    constexpr int LDK = BK + 8;   // 40 (256 * 40 * 2 = 20 KB)
-    constexpr int LDV = D + 8;    // 264 (32 * 264 * 2 = 16.5 KB <= 20 KB)
+    constexpr int LDK = BK + 8;
+    constexpr int LDV = D + 8;
     constexpr float LOG2E = 1.4426950408889634f;
 
     threadgroup T kv_s[D * LDK];
-    threadgroup float xchg[2][2][32 * 8];  // 4 KB
+    threadgroup float xchg[2][2][32 * 8];
 
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = tid >> 5;
     const uint lane = tid & 31u;
-    const uint sg_h = sg >> 1;    // 0: heads 0..7, 1: heads 8..15
-    const uint sg_d = sg & 1u;    // 0: dims 0..127, 1: dims 128..255
+    const uint sg_h = sg >> 1;
+    const uint sg_d = sg & 1u;
     const int d_off = int(sg_d) * DH;
 
     const int tq = int(threadgroup_position_in_grid.x);
@@ -68,7 +57,6 @@ _SPARSE_MQA_SG4_BK32_SOURCE = r"""
     const size_t svl = size_t(v_strides[2]);
     const device int* sel = idx + size_t(tq) * TOPK;
 
-    // Each simdgroup holds half the head dim (16 8x8 fragments).
     simdgroup_matrix<T, 8, 8> Qf[DH / 8];
     const device T* q_row = q + size_t(h) * sqh + size_t(tq) * sql + d_off;
     #pragma clang loop unroll(full)
@@ -88,7 +76,6 @@ _SPARSE_MQA_SG4_BK32_SOURCE = r"""
     float l = 0.0f;
 
     for (int s0 = 0; s0 < TOPK; s0 += BK) {
-        // 1. Coalesced gather of BK=32 K rows into kv_s transposed [D, LDK].
         for (int c = int(tid); c < BK * (D / 4); c += NT) {
             const int r = c >> 6;
             const int col = (c & 63) * 4;
@@ -102,7 +89,6 @@ _SPARSE_MQA_SG4_BK32_SOURCE = r"""
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 2. Partial S = Q_half @ K_half^T -> [8, 32] in FP32.
         simdgroup_float8x8 Sf[BK / 8];
         #pragma clang loop unroll(full)
         for (int kb = 0; kb < BK / 8; ++kb) {
@@ -125,7 +111,6 @@ _SPARSE_MQA_SG4_BK32_SOURCE = r"""
         // Barrier makes xchg visible AND guarantees all K reads from kv_s completed.
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 3. Combine peer D-half scores + gather V into kv_s + online softmax.
         #pragma clang loop unroll(full)
         for (int kb = 0; kb < BK / 8; ++kb) {
             Sf[kb].thread_elements()[0] += xchg[sg_h][1 - sg_d][lane * 8 + kb * 2 + 0];
@@ -178,7 +163,6 @@ _SPARSE_MQA_SG4_BK32_SOURCE = r"""
         // Barrier makes V visible in kv_s AND ensures xchg reads completed.
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 4. Rescale running O_half and accumulate O_half += P @ V_half.
         const bool need_rescale = simd_any(factor != 1.0f);
         #pragma clang loop unroll(full)
         for (int db = 0; db < DH / 8; ++db) {
@@ -205,9 +189,6 @@ _SPARSE_MQA_SG4_BK32_SOURCE = r"""
     }
 """
 
-# Tiled Metal 3 simdgroup_matrix indexer kernel (H=4, D=128, BM=32, BN=32).
-# K tile [D, BN] staged once in bank-conflict-free threadgroup memory (BT_STRIDE=40),
-# reused across all 4 heads and BM=32 queries, fusing ReLU * w in FP32 and causal mask.
 _INDEXER_TILED_32X32_SOURCE = r"""
     constexpr int D = 128;
     constexpr int H = 4;
@@ -221,7 +202,7 @@ _INDEXER_TILED_32X32_SOURCE = r"""
     constexpr int kTileRows = 2;
     constexpr int kTileCols = 2;
     constexpr int kSubTiles = 4;
-    constexpr int BT_STRIDE = 40;  // BN + 8 eliminates 32-bank conflicts
+    constexpr int BT_STRIDE = 40;
 
     const int M = params[0];
     const int N = params[1];
@@ -237,7 +218,6 @@ _INDEXER_TILED_32X32_SOURCE = r"""
 
     const T_OUT sent = T_OUT(sentinel[0]);
 
-    // Uniform fast-path: entire BM x BN block is strictly above the causal diagonal.
     const int max_q_pos = q_offset + min(c_row + BM - 1, M - 1);
     if (c_col > max_q_pos) {
         for (int idx = int(tid); idx < BM * BN; idx += NT) {
@@ -256,11 +236,10 @@ _INDEXER_TILED_32X32_SOURCE = r"""
     const int sm = 8 * int(sg / WN) + int(fm);
     const int sn = 8 * int(sg % WN) + int(fn);
 
-    // Stage K[c_col..c_col+BN-1, 0..127] transposed as [D, BT_STRIDE] once.
     threadgroup T buf_bt[D * BT_STRIDE];
     for (int c = int(tid); c < BN * (D / 4); c += NT) {
-        const int n = c >> 5;            // 0..BN-1 (1 simdgroup per K row)
-        const int k4 = (c & 31) * 4;     // 0, 4, ..., 124
+        const int n = c >> 5;
+        const int k4 = (c & 31) * 4;
         const int ns = min(c_col + n, N - 1);
         const vec<T, 4> kv = *(const device vec<T, 4>*)(k + size_t(ns) * D + k4);
         buf_bt[(k4 + 0) * BT_STRIDE + n] = kv[0];
@@ -278,7 +257,6 @@ _INDEXER_TILED_32X32_SOURCE = r"""
 
     simdgroup_matrix<float, 8, 8> c_tiles[kSubTiles];
 
-    // Accumulate ReLU(q_h . k) * w_h across all H=4 heads in FP32.
     #pragma clang loop unroll(full)
     for (int h = 0; h < H; ++h) {
         #pragma clang loop unroll(full)
@@ -341,7 +319,6 @@ _INDEXER_TILED_32X32_SOURCE = r"""
         }
     }
 
-    // Store with fused causal mask.
     #pragma clang loop unroll(full)
     for (int ti = 0; ti < kTileRows; ++ti) {
         const int row = c_row + sm + ti * TM_STRIDE;
@@ -386,26 +363,6 @@ def _indexer_tiled_kernel():
     )
 
 
-def supports_sparse_mqa(
-    queries: mx.array, keys: mx.array, values: mx.array, topk_idx: mx.array
-) -> bool:
-    """Whether the Metal 3 simdgroup_matrix kernel takes this sparse MQA call."""
-    return (
-        queries.shape[0] == 1
-        and keys.shape[1] == 1
-        and queries.shape[2] > 0
-        and keys.shape[2] > 0
-        and queries.shape[1] % HEADS_PER_TILE == 0
-        and queries.shape[-1] == HEAD_DIM
-        and values.shape[-1] == HEAD_DIM
-        and queries.dtype == mx.bfloat16
-        and keys.dtype == mx.bfloat16
-        and values.dtype == mx.bfloat16
-        and topk_idx.shape[-1] > 0
-        and topk_idx.shape[-1] % 32 == 0
-    )
-
-
 def sparse_mqa_attention(
     queries: mx.array,
     keys: mx.array,
@@ -413,13 +370,6 @@ def sparse_mqa_attention(
     topk_idx: mx.array,
     scale: float,
 ) -> mx.array:
-    """Attention of ``queries`` [1, H, L, 256] over their own top-k keys.
-
-    ``keys``/``values`` are [1, 1, kL, 256] (strided cache views allowed),
-    ``topk_idx`` [1, L, topk] key positions; query row ``i`` sits at absolute
-    position ``kL - L + i`` and sees a selected key only at or before it.
-    Returns [1, H, L, 256].
-    """
     n_heads, q_len = queries.shape[1], queries.shape[2]
     kv_len = keys.shape[2]
     topk = topk_idx.shape[-1]
@@ -444,7 +394,6 @@ def sparse_mqa_attention(
 
 
 def supports_indexer(q_chunk: mx.array, k: mx.array, w_chunk: mx.array) -> bool:
-    """Whether the Metal 3 tiled simdgroup_matrix kernel takes this indexer call."""
     return (
         q_chunk.ndim == 4
         and k.ndim == 4
@@ -472,7 +421,6 @@ def indexer_scores_tiled(
     out_dtype: mx.Dtype,
     sentinel: float,
 ) -> mx.array:
-    """Tiled Metal 3 simdgroup_matrix DSA indexer score kernel for H=4, D=128."""
     _, lc, _, _ = q_chunk.shape
     kv_len = k.shape[2]
     nt = 128
@@ -481,9 +429,9 @@ def indexer_scores_tiled(
     params = mx.array([lc, kv_len, q_offset], dtype=mx.int32)
     (out,) = _indexer_tiled_kernel()(
         inputs=[
-            mx.contiguous(q_chunk),
-            mx.contiguous(k.squeeze(1)),
-            mx.contiguous(w_chunk.astype(mx.float32)),
+            q_chunk,
+            k.squeeze(1),
+            w_chunk.astype(mx.float32),
             params,
             mx.array([sentinel], dtype=mx.float32),
         ],

@@ -12,7 +12,6 @@ from mlx_lm.models.switch_layers import (
 )
 
 from ...custom_kernels.quant_matmul import fast as quant_fast
-from .. import qwen35_verify_qmm
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
 from .config import TextConfig
@@ -93,7 +92,6 @@ def _can_fuse_relu2(x, indices, weight, scales, qparams):
         and scales.dtype == mx.uint8
         and weight.dtype == mx.uint32
         and mx.default_device() == mx.gpu
-        and not qwen35_verify_qmm.is_row_exact_armed()
     )
 
 
@@ -155,15 +153,11 @@ class SwitchClampedReLU2MLP(nn.Module):
             w2 = self.w2
             if (
                 weighted_sum
-                and scores is not None
                 and type(w2) is QuantizedSwitchLinear
                 and w2.mode == "mxfp4"
                 and w2.bits == 4
                 and w2.group_size == 32
                 and w2.weight.shape[1:] == (768, 512)
-                and w2.scales.shape == (w2.weight.shape[0], 768, 128)
-                and w2.weight.dtype == mx.uint32
-                and w2.scales.dtype == mx.uint8
                 and "bias" not in w2
             ):
                 return mxfp4_w2_weighted_sum(h, w2.weight, w2.scales, indices, scores)
