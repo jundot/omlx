@@ -1525,6 +1525,17 @@ class ModelSettingsManager:
                     )
             return None
 
+    def get_exposed_profile_runtime_settings(
+        self, model_id: str
+    ) -> list[ModelSettings]:
+        """Return the runtime settings of every exposed profile of ``model_id``."""
+        with self._lock:
+            return [
+                self._runtime_settings_with_profile_locked(model_id, profile)
+                for profile in self._profiles.get(model_id, {}).values()
+                if profile.get("expose_as_model")
+            ]
+
     def get_exposed_profile_model_ids(
         self,
         *,
