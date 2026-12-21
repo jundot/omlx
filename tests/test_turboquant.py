@@ -978,6 +978,22 @@ def test_left_padded_batch_attention_matches_each_row(bits, q_len):
     _assert_rows_match(out, batch, queries, ks, vs, pads, 5e-3)
 
 
+@pytest.mark.parametrize("bits", [2.5, 3.0, 3.5, 6.0])
+@pytest.mark.parametrize("tokens", [37, 1030, 2050, 8194, 32770, 65538])
+def test_packed_decode_matches_unpadded_solo(bits, tokens):
+    from omlx.patches import turboquant_attention as tq_attention
+
+    pads = [0, 4, tokens - 3]
+    batch, q, ks, vs, mask = _left_padded_tq_batch(
+        pads, tokens - 1, 1, bits=bits, n_q=2, n_kv=1, D=64
+    )
+    out = tq_attention._left_padded_batch_attention(batch, q, ks, vs, 0.125, mask)
+    for i in range(len(pads)):
+        solo = batch.extract(i)
+        ref = solo.decode_attention(q[i : i + 1], scale=0.125)
+        assert mx.array_equal(out[i : i + 1], ref).item()
+
+
 def test_attention_patch_routes_single_token_decode_to_mma(monkeypatch):
     """Unmasked one-sequence decode takes the MMA kernel; masked (batched)
     decode keeps decode_attention."""

@@ -6,6 +6,8 @@ When TurboQuantKVCache is detected, routes attention to:
     left-padded batch from mlx-vlm's qwen3_5 seam: a simdgroup-matrix
     2-pass kernel that serves every GQA repeat and verify row of a KV head
     from one unpack of each token (``_mma_mse_attention``)
+  - Packed 3- or 6-bit left-padded decode shares the multi-row kernel
+    with the same per-sequence split and dot product as solo decode.
   - Other decode (L=1): cache.decode_attention() — Metal kernel, no dequant
   - Other decode-shaped multi-row (1 < L <= 15, causal; MTP verify): a fused
     2-pass kernel that unpacks each KV token once per group of up to 4 rows
@@ -45,6 +47,10 @@ _STATS_EPS = 1e-6
 # Below the token floor the fallbacks are cheap and 2-pass blocks get too few tokens.
 _FUSED_MULTIROW_MAX_Q_ROWS = 4
 _FUSED_MULTIROW_MIN_TOKENS = 2048
+PACKED_DECODE_BITS = (2.5, 3, 3.5, 6)
+# mlx-vlm uses 32 simdgroups for single-pass decode, then these block counts.
+_DECODE_SPLITS = ((2048, 32), (8192, 64), (32768, 128), (65536, 256))
+_MAX_DECODE_BLOCKS = 512
 
 
 @cache
@@ -82,6 +88,8 @@ def _fused_mse_multirow_2pass1_kernel(key_bits: int, val_bits: int, dim: int):
         f"v_el[{i}] = {expr};" for i, expr in enumerate(v_exprs)
     )
 
+    split = "".join(f"length <= {limit} ? {n} : " for limit, n in _DECODE_SPLITS)
+    dot = " + ".join(f"q[r][{i}] * k_el[{i}]" for i in range(elems_per_lane))
     source = f"""
         constexpr int BD = 32;
         constexpr int qk_per_thread = Dim / BD;
@@ -133,8 +141,14 @@ def _fused_mse_multirow_2pass1_kernel(key_bits: int, val_bits: int, dim: int):
         {"int k_bit_off = k_bit_start & 7;" if k_misaligned else ""}
         {"int v_bit_off = v_bit_start & 7;" if v_misaligned else ""}
 
-        // KV loop: unpack each token once, score all QRows rows against it
-        for (int t = block_idx; t < visible; t += Blocks) {{
+        int start = Padded ? starts[batch_idx] : 0;
+        int length = visible - start;
+        int stride = Blocks;
+        if (Padded) {{
+            // Match the solo reduction even when rows cross a split boundary.
+            stride = {split}{_MAX_DECODE_BLOCKS};
+        }}
+        for (int t = start + block_idx; int(block_idx) < stride && t < visible; t += stride) {{
             U kn = static_cast<U>(k_nm[t]);
             auto kb = (const device uint8_t*)(k_pk + t * KPackedWidth)
                 + k_byte_base;
@@ -152,8 +166,13 @@ def _fused_mse_multirow_2pass1_kernel(key_bits: int, val_bits: int, dim: int):
             int first_row = t - visible + QRows;
             for (int r = 0; r < QRows; r++) {{
                 U dot = 0;
-                for (int i = 0; i < qk_per_thread; i++)
-                    dot += q[r][i] * k_el[i];
+                if (Padded) {{
+                    // The solo kernel sums products without a leading add of zero.
+                    dot = {dot};
+                }} else {{
+                    for (int i = 0; i < qk_per_thread; i++)
+                        dot += q[r][i] * k_el[i];
+                }}
                 U score = simd_sum(dot) * kn;
                 if (r >= first_row) {{
                     U new_max = max(max_score[r], score);
@@ -172,7 +191,9 @@ def _fused_mse_multirow_2pass1_kernel(key_bits: int, val_bits: int, dim: int):
             auto row_out = bqh * QRows + r;
             if (simd_lid == 0) {{
                 out_sums[row_out * Blocks + block_idx] = sum_exp_score[r];
-                out_maxs[row_out * Blocks + block_idx] = max_score[r];
+                // Pass two subtracts the first maximum from itself, even for empty lanes.
+                out_maxs[row_out * Blocks + block_idx] =
+                    Padded && sum_exp_score[r] == 0 ? -FLT_MAX : max_score[r];
             }}
             for (int i = 0; i < v_per_thread; i++)
                 out_acc[(row_out * Blocks + block_idx) * Dim
@@ -191,6 +212,7 @@ def _fused_mse_multirow_2pass1_kernel(key_bits: int, val_bits: int, dim: int):
             "val_packed",
             "val_codebook",
             "row_end",
+            "starts",
         ],
         output_names=["out_acc", "out_sums", "out_maxs"],
         source=source,
@@ -198,9 +220,9 @@ def _fused_mse_multirow_2pass1_kernel(key_bits: int, val_bits: int, dim: int):
 
 
 def _fused_multirow_mse_attention(
-    real_cache, queries, keys_state, values_state, scale, total
+    real_cache, queries, keys_state, values_state, scale, total, starts=None
 ):
-    """Run MTP verify attention through the fused multi-row kernel.
+    """Run MTP verify or left-padded decode through the fused multi-row kernel.
 
     Rows run in groups of ``_FUSED_MULTIROW_MAX_Q_ROWS``, each over the same
     packed buffers with its own causal end, so a wide verify window never
@@ -246,15 +268,9 @@ def _fused_multirow_mse_attention(
     grouped = (queries * scale).reshape(B, n_kv_heads, n_repeats, L, D)
     q_rot = key_codec.prepare_queries(grouped)
 
-    # Same block split table as turboquant's 2-pass decode dispatch.
-    if total <= 8192:
-        num_blocks = 64
-    elif total <= 32768:
-        num_blocks = 128
-    elif total <= 65536:
-        num_blocks = 256
-    else:
-        num_blocks = 512
+    row_starts = starts if starts is not None else mx.zeros((B,), dtype=mx.int32)
+    splits = _DECODE_SPLITS if starts is not None else _DECODE_SPLITS[1:]
+    num_blocks = next((n for limit, n in splits if total <= limit), _MAX_DECODE_BLOCKS)
 
     outs = []
     for start in range(0, L, _FUSED_MULTIROW_MAX_Q_ROWS):
@@ -271,11 +287,13 @@ def _fused_multirow_mse_attention(
                 values_full.indices,
                 value_codec.codebook,
                 mx.array([total - L + end], dtype=mx.int32),
+                row_starts,
             ],
             template=[
                 ("Dim", D),
                 ("RepeatCount", n_repeats),
                 ("QRows", rows),
+                ("Padded", starts is not None),
                 ("Blocks", num_blocks),
                 ("KPackedWidth", keys_full.indices.shape[-1]),
                 ("VPackedWidth", values_full.indices.shape[-1]),
@@ -856,6 +874,19 @@ def _patch_update_eval_policy() -> None:
     cls._omlx_multirow_eval_patched = True
 
 
+def _padded_mse_attention(real_cache, queries, keys, values, scale, starts):
+    out = _mma_mse_attention(real_cache, queries, keys, values, scale, starts=starts)
+    if out is not None or queries.shape[2] != 1:
+        return out
+    if real_cache.bits not in PACKED_DECODE_BITS:
+        return None
+    ks = real_cache._unwrap(keys)
+    vs = real_cache._unwrap(values)
+    return _fused_multirow_mse_attention(
+        real_cache, queries, ks, vs, scale, ks.norms.shape[2], starts=starts
+    )
+
+
 def _left_padded_batch_attention(real_cache, queries, keys, values, scale, mask):
     """Decode and verify attention for a left-padded B>1 TurboQuant batch.
 
@@ -869,7 +900,7 @@ def _left_padded_batch_attention(real_cache, queries, keys, values, scale, mask)
         return real_cache.attention(
             queries, keys_state=keys, values_state=values, scale=scale, mask=mask
         )
-    out = _mma_mse_attention(
+    out = _padded_mse_attention(
         real_cache, queries, keys, values, scale, starts=real_cache.left_padding
     )
     if out is None and queries.shape[2] == 1:
@@ -1060,7 +1091,7 @@ def apply_turboquant_attention_patch() -> bool:
                 if mask is None and queries.shape[0] == 1:
                     starts = mx.zeros((1,), dtype=mx.int32)
                 if starts is not None:
-                    result = _mma_mse_attention(
+                    result = _padded_mse_attention(
                         real_cache, queries, keys, values, scale, starts=starts
                     )
                     if result is not None:

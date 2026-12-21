@@ -88,6 +88,7 @@ from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
 )
 from .patches.mlx_lm_mtp import prompt_priming as _mtp_priming
+from .patches.turboquant_attention import PACKED_DECODE_BITS
 from .patches.mlx_lm_mtp.batch_generator import _drafter_for as _block_drafter_for
 from .patches.mlx_lm_mtp.batch_generator import interrupt_batch_timing
 from .patches.vlm_batch_kv_capacity import (
@@ -4729,6 +4730,19 @@ class Scheduler:
         converted = 0
         bits = float(self._turboquant_kv_bits)
         qsa_bits = int(round(bits))
+        bound_conversion = scheme == "turboquant" and bits in PACKED_DECODE_BITS
+        pending = None
+
+        def pack(layer):
+            nonlocal pending
+            packed = cache_class.from_cache(layer, bits=bits)
+            if bound_conversion and packed.keys is not None:
+                # Upstream enqueues conversion asynchronously. Overlap only two layers.
+                if pending is not None:
+                    mx.eval(pending.keys, pending.values)
+                pending = packed
+            return packed
+
         for i, cache_obj in enumerate(prompt_cache):
             if type(cache_obj).__name__ == "QSAKVCache" and scheme in (
                 "affine4",
@@ -4748,17 +4762,19 @@ class Scheduler:
                     continue
                 if i == last_kv_idx:
                     continue
-                prompt_cache[i] = cache_class.from_cache(cache_obj, bits=bits)
+                prompt_cache[i] = pack(cache_obj)
                 converted += 1
             elif isinstance(cache_obj, (CacheList, _vlm_cache.CacheList)):
                 new_caches = []
                 for c in cache_obj.caches:
                     if isinstance(c, (KVCache, _vlm_cache.KVCache)):
-                        new_caches.append(cache_class.from_cache(c, bits=bits))
+                        new_caches.append(pack(c))
                         converted += 1
                     else:
                         new_caches.append(c)
                 cache_obj.caches = tuple(new_caches)
+        if pending is not None:
+            mx.eval(pending.keys, pending.values)
         if converted > 0:
             skip_msg = ", skipped last KVCache layer" if skip_last else ""
             logger.info(
@@ -4931,6 +4947,20 @@ class Scheduler:
                 n_tokens, gathered_core=gathered_core, **guard_kwargs
             )
         return n_tokens, gathered_core
+
+    def _eval_prefill_cache(self, caches):
+        states = [c.state for c in caches]
+        if (
+            self._turboquant_kv_bits in PACKED_DECODE_BITS
+            and self._turboquant_kv_scheme == "turboquant"
+            and len(states) > 1
+        ):
+            # Split the lazy graph by layer without changing the prompt chunk shape.
+            mid = len(states) // 2
+            mx.eval(states[:mid])
+            mx.eval(states[mid:])
+        else:
+            mx.eval(states)
 
     def _do_external_prefill(
         self,
@@ -5316,7 +5346,7 @@ class Scheduler:
                         request, prefill_out, capture_from, chunk_start + capture_from
                     )
                 del prefill_out
-                mx.eval([c.state for c in prompt_cache])
+                Scheduler._eval_prefill_cache(self, prompt_cache)
                 input_arr = input_arr[:, n_to_process:]
                 if embeds_array is not None:
                     embeds_array = embeds_array[:, n_to_process:]
@@ -8211,7 +8241,7 @@ class Scheduler:
             self._dflash_seed_prefill(
                 state.request, prefill_out, capture_from, chunk_start + capture_from
             )
-        mx.eval([c.state for c in state.cache])
+        Scheduler._eval_prefill_cache(self, state.cache)
 
     def _forward_packed_prefill(self, plans: list[_PrefillChunkPlan]) -> None:
         rows = []
