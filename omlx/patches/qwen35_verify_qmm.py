@@ -1750,6 +1750,8 @@ def stock_qmv_nax(K: int, N: int, bits: int) -> bool:
 def _verify_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
     """Kernel an armed verify projection runs ("m1", "m1_mma", "sg8", "skinny",
     "mma" or "vk"), or None for the stock qmm."""
+    if 6 <= int(rows) <= 16 and stock_qmv_nax(K, N, bits):
+        return None
     m1 = _m1_route(rows, K, N, bits, group_size, dtype)
     if m1:
         return m1
@@ -1757,9 +1759,6 @@ def _verify_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
         if rows < _SG8_SINGLE_MIN_ROWS_NAX and is_nax_available():
             return None
         return "sg8"
-    # Stock qmv_nax reads 8-bit weights at 6..16 rows faster than vk, mma and skinny.
-    if int(bits) == 8 and 6 <= int(rows) <= 16 and stock_qmv_nax(K, N, bits):
-        return None
     if skinny_eligible(rows, K, N, bits, group_size, dtype):
         return "skinny"
     if mma_eligible(rows, K, N, bits, group_size, dtype):
@@ -1845,6 +1844,8 @@ def apply_verify_qmm_patch() -> bool:
         batch, length, K = x.shape
         rows = batch * length
         N = self.scales.shape[0]
+        if 6 <= rows <= 16 and stock_qmv_nax(K, N, self.bits):
+            return orig_call(self, x)
         if tensor_rows_route(self, rows, x.dtype):
             route = "skinny"
         else:
