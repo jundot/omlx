@@ -792,7 +792,7 @@ def indexer_scores_d128(
     (out,) = kernel(
         inputs=[
             mx.contiguous(q_chunk),
-            mx.contiguous(k.squeeze(1)),
+            k.squeeze(1),
             mx.contiguous(w_chunk.astype(mx.float32)),
             mx.array([q_offset], dtype=mx.int32),
             mx.array([sentinel], dtype=mx.float32),
