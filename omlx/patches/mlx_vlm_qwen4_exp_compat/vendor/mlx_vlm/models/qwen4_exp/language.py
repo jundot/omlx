@@ -77,7 +77,7 @@ from .qsa_fast import (
     masked_decode_sdpa_rows,
     pool_completed_index_keys,
 )
-from . import attn_fused, hc_fused, qsa_nax
+from . import attn_fused, hc_fused, qsa_nax, qsa_verify
 
 _ORIGINAL_DECODE_SELECT_MASK = decode_block_selection_mask
 
@@ -660,7 +660,6 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
         return -(-int(tokens) // self.step) * self.step
 
     def _restored_index_growth(self) -> int:
-        """Extra columns needed by the first append after prefix restore."""
         if self._index_capacity_managed or self._index_keys is None:
             return 0
         current = int(self._index_keys.shape[1])
@@ -707,8 +706,6 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
         self.geometric_growth = False
         arrays = [self.keys, self.values]
         if self._restored_index_growth():
-            # Settle restored indexes alongside each layer's K/V. Otherwise
-            # the first prefill holds every old index until the forward ends.
             self._ensure_indexer_capacity(
                 self._index_keys, self._index_position_ids, self._index_reserved_tokens
             )
@@ -801,15 +798,12 @@ class _BatchPooledBank:
         return joined
 
 
-# The Qwen4 indexer compresses four tokens per block. Past the selector
-# limit the attention path gathers by token id and needs no dense KV bank.
 def _separate_kv_width(width: int) -> bool:
     return _select_per_thread(width // qsa_nax.COMPRESS) is None
 
 
 class _IndependentKV:
     def __init__(self, sources, lengths, width):
-        # Slice to give each owner a distinct MLX array while sharing storage.
         self.rows = []
         for source, length in zip(sources, lengths):
             row = KVCache()
@@ -817,7 +811,6 @@ class _IndependentKV:
             row.offset = length
             row.step = QSAKVCache.step
             self.rows.append(row)
-        # Only the indexer is physically padded. Each K/V row starts at zero.
         self.padding = [width - length for length in lengths]
         self.bank = BatchKVCache(self.padding)
         self.bank._idx = width
@@ -827,8 +820,6 @@ class _IndependentKV:
     def offset(self):
         return self.bank.offset
 
-    # The parent attention uses both fields to size the mask by physical
-    # width, even when rollback has left padding on every row.
     @property
     def _idx(self):
         return self.bank._idx
@@ -907,8 +898,11 @@ class BatchQSAKVCache:
         self._independent = None
 
     def _keep_independent(self, sources, lengths, width):
-        # The longest row determines whether the fused selector can run.
-        if len(sources) < 2 or min(lengths) <= 0 or not _separate_kv_width(max(lengths)):
+        if (
+            not 2 <= len(sources) <= qsa_verify._MAX_SEPARATE_ROWS
+            or min(lengths) <= 0
+            or not _separate_kv_width(max(lengths))
+        ):
             return False
         if not all(
             c.keys.shape[:2] == (1, 2)
@@ -937,13 +931,11 @@ class BatchQSAKVCache:
                 sources.append(cache._kv)
                 lengths.append(cache._idx)
             else:
-                # Copy only the live tokens of a dense donor. A view of one
-                # row would pin all its peers after that row leaves.
+                # mlx: a view of one row keeps the whole donor bank alive.
                 for i in range(len(cache.offset)):
                     row = cache._kv.extract(i)
                     sources.append(row)
                     lengths.append(row.offset)
-        # After rollback even the longest row can have left padding.
         return self._keep_independent(sources, lengths, width)
 
     @property
@@ -960,6 +952,11 @@ class BatchQSAKVCache:
             self.index_keys,
             self.index_position_ids,
         )
+
+    # Invariant: after a deferred ragged rollback row ``r`` holds its tokens in
+    # ``[left_padding[r], _idx - tail[r])`` of the raw indexer bank and the K/V
+    # bank, or in ``[0, _idx - left_padding[r] - tail[r])`` of its own K/V row.
+    # Only the gathered batch arm reads tails; every other reader realigns first.
 
     def ragged_tails(self) -> Optional[list[int]]:
         """Per-row tails of a deferred ragged rollback, or None."""
@@ -1191,8 +1188,6 @@ class BatchQSAKVCache:
                 new_positions[..., :start] = cached_positions
             self._adopt_index_capacity(new_keys, new_positions, start)
         elif cached_positions.ndim != self._index_position_ids.ndim:
-            # The first MRoPE append after a text join only changes positions.
-            # Promote the full buffer and keep the reserved key storage.
             self._index_position_ids, _ = _promote_indexer_positions(
                 self._index_position_ids, position_ids
             )
@@ -1524,8 +1519,6 @@ class BatchQSAKVCache:
             base = self._independent.extract(idx)
         else:
             base = self.kv_cache.extract(idx)
-            # A previous row can still be storing when the last row finishes.
-            # Only a physical singleton has no peer bank to detach from.
             if (
                 type(self) is BatchQSAKVCache
                 and _separate_kv_width(self.index_offset)
@@ -3596,8 +3589,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         )
 
     def _verify_single_position(self, x, mask, rows, position_ids, position_embeddings):
-        # The first target step uses full-width masked SDPA. Preserve the
-        # key columns (including padding) for the same reduction order.
+        # mlx: SDPA reduction order follows the key width; keep padded columns.
         projections = _target_verify_linears((self.q_proj, self.k_proj, self.v_proj), x)
         queries, _, _, gate, mask = self._prepare_projected_qkv(
             *projections, rows, position_ids, position_embeddings, mask

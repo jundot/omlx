@@ -262,7 +262,6 @@ def batched_rows_attention(
     signature = (block_topk, compress_ratio, per)
     if min(blocks) <= block_topk or signature in _SELECT_FAILED:
         return None
-    # The tiled attention kernel addresses one padded bank per K/V tensor.
     if isinstance(keys, tuple):
         return None
     rows = batch * length

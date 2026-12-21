@@ -2276,8 +2276,10 @@ class TestSchedulerQueryMethods:
         monkeypatch.setattr(mx, "get_active_memory", lambda: active)
 
         assert scheduler._row_local_decode_needs_clear()
-        # External prefill only consumes explicit enforcer requests.
         assert not scheduler._consume_pressure_clear()
+        scheduler._schedule_deferred_metal_clear()
+        assert not scheduler._row_local_decode_needs_clear()
+        scheduler._deferred_clear_at = None
         active -= 1
         assert not scheduler._row_local_decode_needs_clear()
         active += 2

@@ -1206,10 +1206,8 @@ def _patched_merge_caches(caches):
 
 
 def _row_local_pool_limit(layer: Any) -> int | None:
-    """Tighten the pool only when row-local index growth has little slack."""
     if getattr(layer, "_omlx_row_local_kv", False) is not True:
         return None
-    # Leave room for the normal pool and another pool-sized allocation burst.
     limit = _RESTORE_POOL_FLUSH_BYTES
     if mx.get_active_memory() + 2 * limit <= get_max_working_set_bytes():
         return None
@@ -1558,7 +1556,6 @@ def _detach(value, copies: list, seen: set, depth: int):
         return value
     seen.add(id(value))
     for key, item in list(attrs.items()):
-        # Row-local K/V already outlive the batch without retaining its peers.
         if key in ("keys", "values") and attrs.get("_omlx_row_local_kv") is True:
             copies.append(item)
             continue
@@ -1573,7 +1570,6 @@ def _detach_finished_row(caches: list[Any]) -> list[Any]:
     for cache in caches:
         out.append(_detach(cache, copies, set(), 0))
         if getattr(cache, "_omlx_row_local_kv", False) is True:
-            # The extracted index slices still pin both rows until evaluated.
             _eval_cache_layer(cache)
     mx.eval(copies)
     return out
@@ -6172,7 +6168,7 @@ class Scheduler:
                         _kv_decode_headroom(tokens, _MLXKVCache.step) if headroom else 0
                     )
                     bound = getattr(c, "prefill_decode_headroom", None)
-                    if headroom and callable(bound):
+                    if callable(bound):
                         remaining = _insert_max_tokens(request) if request else None
                         extra = bound(extra, remaining)
                     capacity = int(tokens) + extra
@@ -13183,8 +13179,9 @@ class Scheduler:
         return len(live)
 
     def _row_local_decode_needs_clear(self) -> bool:
-        """Reclaim a large QSA decode pool before the next enforcer poll."""
         if not self._prefill_memory_guard or self._memory_limit_bytes <= 0:
+            return False
+        if self._deferred_clear_at is not None:
             return False
         batch = getattr(self.batch_generator, "_generation_batch", None)
         if batch is None or len(batch.uids) < 2:

@@ -151,7 +151,7 @@ def test_reserve_restored_index_with_kv():
     assert mx.array_equal(cache.index_keys.reshape(-1), mx.arange((_STEP + 1) * 8)).item()
 
 
-def test_aligned_qsa_prompt_drops_decode_headroom_under_pressure():
+def test_aligned_qsa_prompt_keeps_reply_room_under_pressure():
     cache = _kv_cache_after(_STEP)
     cache.step = 8192
     tokens = 311296
@@ -168,8 +168,8 @@ def test_aligned_qsa_prompt_drops_decode_headroom_under_pressure():
     request = SimpleNamespace(
         request_id="aligned", sampling_params=SimpleNamespace(max_tokens=512)
     )
-    assert Scheduler._reserve_prefill_capacity(ns, [cache], tokens, request) == 1
-    assert cache.keys.shape[2] == cache.values.shape[2] == tokens
+    assert Scheduler._reserve_prefill_capacity(ns, [cache], tokens, request) == 0
+    assert cache.keys.shape[2] < tokens
 
 
 def test_qsa_short_reply_fits_the_final_prompt_step():

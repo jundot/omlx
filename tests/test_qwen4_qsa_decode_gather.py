@@ -1720,6 +1720,19 @@ def test_long_qsa_dispatch_keeps_unpadded_rows(monkeypatch):
 
 
 @pytest.mark.parametrize("join", ["merge", "extend"])
+def test_long_qsa_rows_beyond_the_separate_gather_stay_dense(monkeypatch, join):
+    config, attention, _, reference, batch = _long_qsa_pair(
+        monkeypatch, join, (79, 71, 68, 73, 75)
+    )
+    assert batch._independent is None
+    x = mx.random.normal((5, 2, config.hidden_size), key=mx.random.key(97))
+    x = x.astype(mx.bfloat16)
+    expected = attention(x, cache=reference, target_verify=True)
+    actual = attention(x, cache=batch, target_verify=True)
+    assert mx.array_equal(actual, expected).item()
+
+
+@pytest.mark.parametrize("join", ["merge", "extend"])
 def test_long_qsa_survivors_reorder_and_rejoin(monkeypatch, join):
     config, attention, rows, reference, batch = _long_qsa_pair(
         monkeypatch, join, (79, 71, 68, 73)
@@ -1847,7 +1860,6 @@ def test_single_token_verify_after_unequal_rollback(monkeypatch):
     for cache in (batch, reference):
         cache.trim_right([3, 0])
 
-    # Neither row spans the physical width after the longer row rolls back.
     x = mx.random.normal((2, 1, config.hidden_size), key=mx.random.key(3))
     x = x.astype(mx.bfloat16)
     expected = attention(x, cache=reference, target_verify=True)
@@ -2772,7 +2784,6 @@ def test_qwen4_quantized_batch_left_padded_decode_masks_padding(bits, monkeypatc
         mx.eval(attn(prompt, mask="causal", cache=cache))
         rows.append(cache)
     solo = rows[1].extract(0)
-    # Exercise a width beyond the fused selector without a long prefill.
     monkeypatch.setattr(language, "_select_per_thread", lambda _: None)
     batch = language.QSAQuantizedKVCache.merge(rows[:1])
     batch.extend(language.QSAQuantizedKVCache.merge(rows[1:]))
@@ -2879,7 +2890,6 @@ def test_detach_releases_shared_qsa_index_banks_layer_by_layer(monkeypatch, tigh
     for i, layer in enumerate(detached):
         assert mx.all(layer.index_keys == i).item()
 
-    # Ordinary caches still use the shared restore threshold under pressure.
     layers[0]._omlx_row_local_kv = False
     scheduler._eval_cache_layer(layers[0])
     assert released[-1] == (3, normal)
