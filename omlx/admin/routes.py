@@ -81,6 +81,7 @@ from ..model_discovery import (
     _resolve_hf_cache_entry,
 )
 from ..model_discovery import model_display_name as _model_display_name
+from ..model_discovery import model_repo_id as _model_repo_id
 from ..model_profiles import (
     EXCLUDED_FROM_PROFILES,
     filter_profile_fields,
@@ -2754,6 +2755,13 @@ async def list_models(is_admin: bool = Depends(require_admin)):
 
         model_data = {
             "id": model_id,
+            "repo_id": _model_repo_id(
+                model_id,
+                model_info.get("model_path", ""),
+                model_dirs,
+                source_repo_id=model_info.get("source_repo_id"),
+                source_path=model_info.get("source_path"),
+            ),
             "model_path": model_info.get("model_path", ""),
             "display_name": _model_display_name(
                 model_id,
@@ -2856,6 +2864,7 @@ async def list_models(is_admin: bool = Depends(require_admin)):
         models.append(
             {
                 "id": MARKITDOWN_MODEL_ID,
+                "repo_id": None,
                 "model_path": "builtin://markitdown",
                 "display_name": MARKITDOWN_MODEL_ID,
                 "loaded": True,
@@ -2886,6 +2895,87 @@ async def list_models(is_admin: bool = Depends(require_admin)):
         )
 
     return {"models": models}
+
+
+@router.get("/api/models/resolve")
+async def resolve_model_identifier(
+    q: str,
+    is_admin: bool = Depends(require_admin),
+):
+    """Resolve a serving ID, display name, or repo ID to canonical model metadata."""
+    engine_pool = _get_engine_pool()
+    global_settings = _get_global_settings() if _get_global_settings else None
+    model_dirs = _model_dirs_for_display(global_settings)
+
+    if engine_pool is None:
+        raise HTTPException(status_code=503, detail="Server not initialized")
+
+    query = q.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Query parameter 'q' is required")
+
+    status = engine_pool.get_status()
+    candidates = []
+    for model_info in status.get("models", []):
+        model_id = model_info["id"]
+        repo_id = _model_repo_id(
+            model_id,
+            model_info.get("model_path", ""),
+            model_dirs,
+            source_repo_id=model_info.get("source_repo_id"),
+            source_path=model_info.get("source_path"),
+        )
+        display_name = _model_display_name(
+            model_id,
+            model_info.get("model_path", ""),
+            model_dirs,
+            source_repo_id=model_info.get("source_repo_id"),
+            source_path=model_info.get("source_path"),
+        )
+        candidates.append(
+            {
+                "id": model_id,
+                "repo_id": repo_id,
+                "display_name": display_name,
+                "source_repo_id": model_info.get("source_repo_id"),
+                "model_path": model_info.get("model_path", ""),
+                "model_context_length": model_info.get("model_context_length"),
+                "loaded": bool(model_info.get("loaded", False)),
+            }
+        )
+
+    def _keys(entry: dict[str, Any]) -> tuple[str, ...]:
+        return tuple(
+            v
+            for v in (
+                entry["id"],
+                entry["repo_id"],
+                entry["display_name"],
+                entry["source_repo_id"],
+            )
+            if isinstance(v, str) and v
+        )
+
+    exact = [c for c in candidates if query in _keys(c)]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Multiple models match '{query}'",
+        )
+
+    q_lower = query.lower()
+    folded = [c for c in candidates if any(k.lower() == q_lower for k in _keys(c))]
+    if len(folded) == 1:
+        return folded[0]
+    if len(folded) > 1:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Multiple models match '{query}' case-insensitively",
+        )
+
+    raise HTTPException(status_code=404, detail=f"Model '{query}' not found")
 
 
 @router.get("/api/models/{model_id}/lora-adapters")

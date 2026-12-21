@@ -1072,6 +1072,81 @@ def diagnose_command(args) -> int:
     return 1
 
 
+def models_command(args) -> int:
+    """List discovered local models with serving IDs and canonical repo IDs."""
+    import json
+
+    from .model_discovery import discover_models, model_display_name, model_repo_id
+    from .settings import GlobalSettings
+
+    action = getattr(args, "models_action", None)
+    if action != "list":
+        print("Usage: omlx models list [--model-dir DIR] [--json]", file=sys.stderr)
+        return 2
+
+    settings = GlobalSettings.load()
+    if getattr(args, "model_dir", None):
+        raw_dirs = [Path(p).expanduser() for p in args.model_dir]
+    else:
+        raw_dirs = list(settings.get_effective_model_dirs())
+
+    discovered: dict[str, object] = {}
+    for directory in raw_dirs:
+        if directory.is_dir():
+            for model_id, info in discover_models(directory).items():
+                discovered.setdefault(model_id, info)
+
+    entries = []
+    for model_id in sorted(discovered):
+        info = discovered[model_id]
+        source_repo_id = getattr(info, "source_repo_id", None)
+        source_path = getattr(info, "source_path", None)
+        model_path = str(getattr(info, "model_path", ""))
+        repo_id = model_repo_id(
+            model_id,
+            model_path,
+            raw_dirs,
+            source_repo_id=source_repo_id,
+            source_path=source_path,
+        )
+        display_name = model_display_name(
+            model_id,
+            model_path,
+            raw_dirs,
+            source_repo_id=source_repo_id,
+            source_path=source_path,
+        )
+        entries.append(
+            {
+                "id": model_id,
+                "repo_id": repo_id,
+                "display_name": display_name,
+                "source_type": getattr(info, "source_type", "local"),
+                "source_repo_id": source_repo_id,
+                "model_path": model_path,
+                "model_context_length": getattr(info, "model_context_length", None),
+            }
+        )
+
+    if getattr(args, "json", False):
+        print(json.dumps({"models": entries}, indent=2))
+        return 0
+
+    if not entries:
+        print("No models found.")
+        return 0
+
+    id_w = max(len("SERVING ID"), *(len(e["id"]) for e in entries))
+    repo_w = max(
+        len("REPO ID"), *(len(e["repo_id"] or "-") for e in entries)
+    )
+    print(f"{'SERVING ID':<{id_w}}  {'REPO ID':<{repo_w}}  PATH")
+    for e in entries:
+        repo_label = e["repo_id"] or "-"
+        print(f"{e['id']:<{id_w}}  {repo_label:<{repo_w}}  {e['model_path']}")
+    return 0
+
+
 def cluster_command(args) -> int:
     """Run cluster diagnostics, collective checks, and shard planning."""
     import json
@@ -1744,6 +1819,31 @@ Example directory structure:
         help="Emit machine-readable JSON",
     )
 
+    models_parser = subparsers.add_parser(
+        "models",
+        help="List local models and inspect serving/repo IDs",
+        description="List local models and inspect serving IDs and canonical HuggingFace repo IDs.",
+    )
+    models_subparsers = models_parser.add_subparsers(
+        dest="models_action", help="Models action"
+    )
+    models_list_parser = models_subparsers.add_parser(
+        "list",
+        help="List discovered models with serving ID, canonical repo ID, and path",
+        description="List discovered local models with their serving ID, canonical repo ID, and path.",
+    )
+    models_list_parser.add_argument(
+        "--model-dir",
+        action="append",
+        metavar="DIR",
+        help="Model directory to scan (repeatable; defaults to configured model dirs)",
+    )
+    models_list_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON",
+    )
+
     # Split launch's forwarding separator before argparse. parse_known_args()
     # inconsistently retains it when known options precede it, and stripping it
     # afterward cannot distinguish it from a separator intended for the tool.
@@ -1776,6 +1876,8 @@ Example directory structure:
             sys.exit(diagnose_command(args))
         elif args.command == "cluster":
             sys.exit(cluster_command(args))
+        elif args.command == "models":
+            sys.exit(models_command(args))
         else:
             parser.print_help()
             sys.exit(1)

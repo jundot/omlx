@@ -2070,6 +2070,56 @@ def _owner_folder(path: Path, model_dirs: list[Path]) -> str | None:
     return None
 
 
+def _folder_repo_id(path: Path, model_dirs: list[Path]) -> str | None:
+    """The ``<owner>/<repo>`` folder containing a source checkpoint file, if organized."""
+    try:
+        folder = path.expanduser().parent.resolve()
+    except (OSError, RuntimeError):
+        return None
+    for model_dir in model_dirs:
+        try:
+            parts = folder.relative_to(Path(model_dir).expanduser().resolve()).parts
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if len(parts) >= 2:
+            return f"{parts[0]}/{parts[1]}"
+        return None
+    return None
+
+
+def model_repo_id(
+    model_id: str,
+    model_path: str | Path | None,
+    model_dirs: list[Path],
+    *,
+    source_repo_id: str | None = None,
+    source_path: str | Path | None = None,
+) -> str | None:
+    """Return the canonical ``org/repo`` HuggingFace repository ID when known.
+
+    Unlike :func:`model_display_name` (which formats GGUF entries as
+    ``owner/file_stem`` for uniqueness in the UI), this returns the source
+    repository identifier consistently for both HF-cache models and two-level
+    ``<model dir>/<owner>/<repo>`` checkouts, or ``None`` when no org/repo
+    provenance is available.
+    """
+    repo_id = (source_repo_id or "").strip()
+    if repo_id:
+        return repo_id
+    if source_path:
+        folder_repo = _folder_repo_id(Path(source_path), model_dirs)
+        if folder_repo:
+            return folder_repo
+    display = model_display_name(
+        model_id,
+        model_path,
+        model_dirs,
+        source_repo_id=source_repo_id,
+        source_path=source_path,
+    )
+    return display if "/" in display else None
+
+
 def discover_models(
     model_dir: Path,
     gguf_root: Path | None = None,
