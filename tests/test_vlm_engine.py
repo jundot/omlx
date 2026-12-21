@@ -893,6 +893,17 @@ class TestInjectToolCalling:
 
         assert tokenizer.tool_parser.__module__ == "mlx_vlm.tools.parsers.qwen3_coder"
 
+    def test_mistral_tool_name_keeps_hyphens(self):
+        engine = _make_engine()
+        tokenizer = MockVLMTokenizer(
+            chat_template="[TOOL_CALLS]", vocab={"[TOOL_CALLS]": 9}
+        )
+
+        engine._inject_tool_calling(tokenizer)
+
+        call = tokenizer.tool_parser('stock-data__load_skill[ARGS]{"name": "x"}')
+        assert call == {"name": "stock-data__load_skill", "arguments": {"name": "x"}}
+
     def test_skips_when_no_chat_template(self):
         """No chat template → no injection."""
         engine = _make_engine()
