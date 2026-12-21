@@ -1295,6 +1295,11 @@ def _merge_row_caches(row_caches: List[List[Any]]) -> List[Any]:
     merged = []
     for layer_idx in range(len(row_caches[0])):
         per_row = [cache[layer_idx] for cache in row_caches]
+        rows = getattr(per_row[0], "_omlx_rows", None)
+        if rows is not None:
+            # Model-owned batching: each request's cache stays its own row.
+            merged.append(rows.merge_rows(per_row))
+            continue
         merge = getattr(per_row[0], "merge", None)
         if not callable(merge):
             raise _MtpStepFallback(

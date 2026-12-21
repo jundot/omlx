@@ -1160,6 +1160,10 @@ def _to_batched_cache_layer(cache_obj: Any) -> Any:
 
 
 def _extend_cache_layer(cache_a: Any, cache_b: Any) -> Any:
+    # Model-owned batching: the layer keeps each request's cache as its own row.
+    rows = getattr(cache_a, "_omlx_rows", None) or getattr(cache_b, "_omlx_rows", None)
+    if rows is not None:
+        return rows.join(cache_a, cache_b)
     sub_a = getattr(cache_a, "caches", None)
     sub_b = getattr(cache_b, "caches", None)
     if isinstance(sub_a, (list, tuple)) and isinstance(sub_b, (list, tuple)):
@@ -1198,7 +1202,9 @@ def _patched_merge_caches(caches):
             raise ValueError(
                 f"{type(caches[0][i])} does not yet support batching with history"
             )
-        layer = caches[0][i].merge([c[i] for c in caches])
+        rows = getattr(caches[0][i], "_omlx_rows", None)
+        merge = caches[0][i].merge if rows is None else rows.merge_rows
+        layer = merge([c[i] for c in caches])
         for c in caches:
             if isinstance(c, list):
                 c[i] = None

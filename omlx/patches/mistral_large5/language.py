@@ -14,6 +14,7 @@ from mlx_vlm.speculative.cache_state import _trim_append_caches
 
 from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
+from . import rows_cache
 from .config import MistralLarge5LayerSpec, TextConfig
 from .gdp import MistralGDPAttention, gdp_recurrence
 from .kernels import affine_decode_head, affine_q4_decode_head, wide_read2_rms_norm
@@ -35,6 +36,9 @@ def _is_recurrent_cache(cache: Any) -> bool:
 
 class MistralLarge5DecoderLayer(nn.Module):
     """One wide-residual hybrid block: GDP or SparseMQA mixer + optional FFN/MoE."""
+
+    # Set by configure_mtp: batches keep this layer's caches as per-request rows.
+    _omlx_rows = False
 
     def __init__(self, config: TextConfig, spec: MistralLarge5LayerSpec) -> None:
         super().__init__()
@@ -165,6 +169,9 @@ class MistralLarge5DecoderLayer(nn.Module):
             )
             next_topk = shared_topk_idx
         else:
+            if self._omlx_rows and type(cache) is CacheList:
+                # This request's cache joins a batch as a row, not as padded arrays.
+                rows_cache.mark(cache)
             mixer_out, next_topk = self.self_attn(
                 mixer_in, mask=mask, cache=cache, shared_topk_idx=shared_topk_idx
             )
@@ -301,6 +308,9 @@ class LanguageModel(nn.Module):
         self._omlx_mtp_chain = active
         self._omlx_mtp_multi_request = active
         self._omlx_mtp_batch_rollback = active
+        # Requests that draft together keep their sparse-layer caches as rows.
+        for layer in self.model.layers:
+            layer._omlx_rows = active
         self._omlx_mtp_head_hidden_normed = True
         max_depth = int((self.config.mtp_config or {}).get("depth", 3))
         self._omlx_mtp_depth = max(1, min(int(depth), max_depth))
@@ -479,6 +489,9 @@ class LanguageModel(nn.Module):
         gdn_idx = 0
         for cache in caches:
             if cache is None:
+                continue
+            if type(cache) is rows_cache.SparseRows:
+                cache.trim_rows([block_size - keep for keep in keeps])
                 continue
             if not _is_recurrent_cache(cache):
                 subs = getattr(cache, "caches", None)
