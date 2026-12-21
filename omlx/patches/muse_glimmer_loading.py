@@ -12,10 +12,7 @@ from ..model_discovery import GLIMMER_VISION_PREFIXES
 
 
 class TextOnlyGlimmer(muse_glimmer.Model):
-    """Keep Glimmer's embedding normalization, cache and DFlash interfaces."""
-
     def __init__(self, config):
-        # The upstream constructor unconditionally builds the vision stack.
         nn.Module.__init__(self)
         self.config = config
         self.model_type = config.model_type
@@ -30,7 +27,6 @@ def load_text_only(path: str, *, trust_remote_code: bool = False, lazy: bool = F
     model = TextOnlyGlimmer(args)
     weights = {}
     for shard in sorted(model_path.glob("*.safetensors")):
-        # mx.load is lazy. Discard vision arrays before quantization or evaluation.
         weights.update(
             (key, value)
             for key, value in mx.load(str(shard)).items()

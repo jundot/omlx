@@ -1199,7 +1199,6 @@ def estimate_model_size(model_path: Path) -> int:
 
 SKIP_VISION_ENCODER_MODEL_TYPES = frozenset({"mistral_large5", "muse_glimmer"})
 
-# Count the same flat and nested vision keys that the Glimmer loader drops.
 GLIMMER_VISION_PREFIXES = tuple(
     prefix + component + "."
     for prefix in ("", "model.")
