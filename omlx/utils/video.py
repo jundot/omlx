@@ -26,7 +26,7 @@ DEFAULT_MAX_VIDEO_FRAMES = 16
 # temporal patches of two frames and 3D mRoPE with a time axis. mlx-vlm's
 # torch-free Qwen3-VL video processor turns a clip into pixel_values_videos +
 # video_grid_thw and renders the per-patch timestamps into the prompt.
-NATIVE_VIDEO_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_moe"})
+NATIVE_VIDEO_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_moe", "qwen4_moe"})
 # Upper bound on sampled frames per clip (default sampling is 2 fps). Frames are
 # decoded at source resolution before resizing, so this bounds host memory
 # (~400 MB at 1080p); the prompt-token budget is set by max_pixels, not by it.
@@ -85,8 +85,8 @@ def _decode_video_data_uri(
             f"{subject} must use a base64 video data URI.", field=field
         )
 
-    estimated_size = len(encoded) * 3 // 4
-    if estimated_size > DEFAULT_MAX_VIDEO_BYTES:
+    max_encoded_size = 4 * ((DEFAULT_MAX_VIDEO_BYTES + 2) // 3)
+    if len(encoded) > max_encoded_size:
         raise InvalidRequestError(
             f"Video payload exceeds {DEFAULT_MAX_VIDEO_BYTES} bytes.",
             field=field,
@@ -97,6 +97,10 @@ def _decode_video_data_uri(
         raise InvalidRequestError(
             f"{subject} contains invalid base64 data.", field=field
         ) from exc
+    if len(payload) > DEFAULT_MAX_VIDEO_BYTES:
+        raise InvalidRequestError(
+            f"Video payload exceeds {DEFAULT_MAX_VIDEO_BYTES} bytes.", field=field
+        )
     if not payload:
         raise InvalidRequestError("Video payload is empty.", field=field)
 
@@ -116,16 +120,21 @@ def _sample_indices(frame_count: int, max_frames: int) -> list[int]:
     return [round(i * (frame_count - 1) / (count - 1)) for i in range(count)]
 
 
-def _decode_video_frames(value: str, max_frames: int) -> list[Image.Image]:
+def _decode_video_frames(
+    value: str,
+    max_frames: int,
+    field: str = "messages",
+    fps: float | None = None,
+) -> list[Image.Image]:
     try:
         import cv2
     except ImportError as exc:
         raise InvalidRequestError(
             "Video input requires OpenCV (opencv-python-headless).",
-            field="messages",
+            field=field,
         ) from exc
 
-    payload, suffix = _decode_video_data_uri(value)
+    payload, suffix = _decode_video_data_uri(value, field)
     path: Path | None = None
     capture = None
     try:
@@ -135,12 +144,16 @@ def _decode_video_frames(value: str, max_frames: int) -> list[Image.Image]:
 
         capture = cv2.VideoCapture(str(path))
         if not capture.isOpened():
-            raise InvalidRequestError("Could not decode video input.", field="messages")
+            raise InvalidRequestError("Could not decode video input.", field=field)
         frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+        source_fps = capture.get(cv2.CAP_PROP_FPS)
+        if fps and source_fps > 0:
+            seconds = frame_count / source_fps
+            max_frames = min(max_frames, max(1, int(seconds * fps)))
         indices = _sample_indices(frame_count, max_frames)
         if not indices:
             raise InvalidRequestError(
-                "Video contains no decodable frames.", field="messages"
+                "Video contains no decodable frames.", field=field
             )
 
         frames: list[Image.Image] = []
@@ -151,7 +164,7 @@ def _decode_video_frames(value: str, max_frames: int) -> list[Image.Image]:
                 frames.append(Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
         if not frames:
             raise InvalidRequestError(
-                "Video contains no decodable frames.", field="messages"
+                "Video contains no decodable frames.", field=field
             )
         return frames
     finally:

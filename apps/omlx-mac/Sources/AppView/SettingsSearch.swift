@@ -74,12 +74,16 @@ enum SettingsSearch {
         add(.server, ["server.section.startup"], [
             ("server.row.auto_start_on_launch", "startup automatic launch"),
         ])
-        add(.server, ["server.section.logging"], [("server.row.log_level", "debug trace verbosity")])
+        add(.server, ["server.section.logging"], [
+            ("server.row.log_level", "debug trace verbosity"),
+            ("server.row.save_logs", "privacy file disk"),
+        ])
         add(.server, ["server.section.usage"], [("server.row.usage_history", "statistics metrics requests")])
         add(.server, ["server.section.storage"], [
             ("server.row.base_path", "directory folder data settings logs"),
             ("server.row.models_directories", "folder storage model path"),
             ("server.row.hf_cache", "HF hub discovery"),
+            ("server.row.hf_token", "HF hub gated private download upload"),
         ])
         add(.server, ["server.section.advanced"], [
             ("server.advanced.max_audio_upload_size", "file limit MB speech"),
@@ -103,6 +107,7 @@ enum SettingsSearch {
             ("performance.memory.guard_tier", "RAM safe balanced aggressive custom"),
             ("performance.memory.custom_ceiling", "RAM limit GB"),
             ("performance.memory.idle_timeout", "unload TTL eviction seconds"),
+            ("performance.memory.single_model_mode", "unload swap switch one model at a time"),
             ("performance.memory.model_fallback", "default model missing"),
         ])
         add(.performance, ["performance.section.cache"], [
@@ -189,6 +194,7 @@ enum SettingsSearch {
             ("integrations.splash.max_memory", "RAM GB cap"),
             ("integrations.splash.ssd_cache", "disk storage size"),
             ("integrations.splash.ane_prefill", "ANE prompt processing"),
+            ("integrations.splash.strict_thinking", "strict thinking reasoning end of sequence"),
         ])
         add(.integrations, ["integrations.websearch.section_label"], [
             ("integrations.websearch.provider", "internet DDGS DuckDuckGo Brave SearXNG"),

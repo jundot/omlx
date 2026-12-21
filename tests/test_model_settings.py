@@ -7,13 +7,19 @@ from pathlib import Path
 
 import pytest
 
+from omlx.exceptions import InvalidRequestError
 from omlx.model_profiles import filter_profile_fields, rename_legacy_fields
 from omlx.model_settings import (
+    PROFILES_VERSION,
     SETTINGS_VERSION,
     ModelSettings,
     ModelSettingsManager,
     a8_prefill_on,
     ced_prefill_on,
+    dflash_draft_quant_on,
+    lora_adapter_conflict,
+    merge_chat_template_request_kwargs,
+    resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
 )
@@ -741,6 +747,12 @@ class TestModelSettingsManager:
             "enable_thinking": True
         }
 
+    def test_merge_chat_template_request_kwargs_rejects_chat_template(self):
+        with pytest.raises(InvalidRequestError):
+            merge_chat_template_request_kwargs(
+                ModelSettings(), {"chat_template": "{{ messages }}"}
+            )
+
     def test_merge_chat_template_request_kwargs_respects_forced_keys(self):
         """Forced keys block request-level chat-template overrides."""
         from omlx.model_settings import merge_chat_template_request_kwargs
@@ -955,6 +967,48 @@ def test_prefill_conflict_resolution_leaves_clean_dicts_alone():
         assert resolved is data
 
 
+def test_lora_adapter_conflicts_raise_and_profile_merges_drop_them(tmp_path):
+    """Paths that skip the wrapped projections cannot run with an adapter; a
+    profile merged over such a base keeps the adapter and drops the others."""
+    with pytest.raises(ValueError, match="DFlash"):
+        ModelSettings(lora_adapter="/a", dflash_enabled=True)
+    resolved, names = resolve_lora_conflicts(
+        {
+            "lora_adapter": "/a",
+            "dflash_enabled": True,
+            "prefill_helper_node_id": "m5",
+            "max_tokens": 4,
+        }
+    )
+    assert names == ["dflash_enabled", "prefill_helper_node_id"]
+    settings = ModelSettings.from_dict(resolved)
+    assert (settings.dflash_enabled, settings.prefill_helper_node_id) == (False, None)
+    assert (settings.lora_adapter, settings.max_tokens) == ("/a", 4)
+
+    # A hand-edited file keeps the model's other settings.
+    (tmp_path / "model_settings.json").write_text(
+        json.dumps(
+            {
+                "version": SETTINGS_VERSION,
+                "models": {"m": {"lora_adapter": "/a", "dflash_enabled": True}},
+            }
+        )
+    )
+    loaded = ModelSettingsManager(tmp_path).get_settings("m")
+    assert (loaded.lora_adapter, loaded.dflash_enabled) == ("/a", False)
+
+
+def test_lora_adapter_runs_on_splash_but_not_on_other_external_engines():
+    splash = {"lora_adapter": "/a", "external_engine": "splash"}
+    assert lora_adapter_conflict(splash) is None
+    assert resolve_lora_conflicts(splash) == (splash, [])
+
+    other = {"lora_adapter": "/a", "external_engine": "transformers"}
+    assert lora_adapter_conflict(other) == "an external engine"
+    resolved, names = resolve_lora_conflicts(other)
+    assert (resolved["external_engine"], names) == (None, ["external_engine"])
+
+
 def test_a_saved_profile_with_both_accelerators_still_loads(tmp_path):
     """The load path has to survive a settings file written by an older build
     or hand-edited: the model keeps its settings, minus the losing toggle."""
@@ -1009,6 +1063,84 @@ def test_old_a8_setting_names_still_load(tmp_path):
     # A record holding both names keeps the current one.
     both = {"qwen35_oq_a8_enabled": True, "a8_prefill_enabled": False}
     assert rename_legacy_fields(both) == {"a8_prefill_enabled": False}
+
+
+@pytest.mark.parametrize(("version", "expected"), [(2, None), (SETTINGS_VERSION, 3)])
+def test_ui_default_mtp_depth_loads_as_the_model_default(tmp_path, version, expected):
+    """UIs before settings v3 saved depth 3 for "Default"; it loads unset so the
+    model's own ceiling applies, while a 3 saved since then is a real choice."""
+    depth = {"mtp_enabled": True, "mtp_adaptive_max_depth": 3}
+    models = {"m": depth, "deep": {**depth, "mtp_adaptive_max_depth": 5}}
+    (tmp_path / "model_settings.json").write_text(
+        json.dumps({"version": version, "models": models})
+    )
+    record = {
+        "name": "p",
+        "display_name": "P",
+        "created_at": "2026-06-01T00:00:00+00:00",
+        "updated_at": "2026-06-01T00:00:00+00:00",
+        "settings": dict(depth),
+    }
+    store_version = 1 if version < SETTINGS_VERSION else 2
+    (tmp_path / "model_profiles.json").write_text(
+        json.dumps({"version": store_version, "profiles": {"m": {"p": record}}})
+    )
+    (tmp_path / "global_templates.json").write_text(
+        json.dumps({"version": store_version, "templates": {"t": record}})
+    )
+
+    manager = ModelSettingsManager(tmp_path)
+    assert manager.get_settings("m").mtp_adaptive_max_depth == expected
+    assert manager.get_settings("deep").mtp_adaptive_max_depth == 5
+    profile = manager.get_profile("m", "p")["settings"]
+    assert profile.get("mtp_adaptive_max_depth") == expected
+    template = manager.get_template("t")["settings"]
+    assert template.get("mtp_adaptive_max_depth") == expected
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"), [(3, None), (SETTINGS_VERSION, False)]
+)
+def test_older_files_lose_the_dflash_values_the_ui_wrote(tmp_path, version, expected):
+    retired = {
+        "dflash_draft_quant_weight_bits": 8,
+        "dflash_draft_quant_group_size": 32,
+        "dflash_draft_window_size": 1024,
+        "dflash_block_size": 8,
+        "dflash_verify_mode": "dflash",
+    }
+    off = {"dflash_draft_quant_enabled": False, **retired}
+    models = {"m": off, "on": {"dflash_draft_quant_enabled": True}}
+    (tmp_path / "model_settings.json").write_text(
+        json.dumps({"version": version, "models": models})
+    )
+    record = {
+        "name": "p",
+        "display_name": "P",
+        "created_at": "2026-06-01T00:00:00+00:00",
+        "updated_at": "2026-06-01T00:00:00+00:00",
+        "settings": dict(off),
+    }
+    store_version = 2 if version < SETTINGS_VERSION else PROFILES_VERSION
+    (tmp_path / "model_profiles.json").write_text(
+        json.dumps({"version": store_version, "profiles": {"m": {"p": record}}})
+    )
+    (tmp_path / "global_templates.json").write_text(
+        json.dumps({"version": store_version, "templates": {"t": record}})
+    )
+
+    manager = ModelSettingsManager(tmp_path)
+    assert manager.get_settings("m").dflash_draft_quant_enabled is expected
+    assert dflash_draft_quant_on(manager.get_settings("m")) is (expected is None)
+    assert manager.get_settings("on").dflash_draft_quant_enabled is True
+    profile = manager.get_profile("m", "p")["settings"]
+    assert profile.get("dflash_draft_quant_enabled") is expected
+    template = manager.get_template("t")["settings"]
+    assert template.get("dflash_draft_quant_enabled") is expected
+    kept = retired if version == SETTINGS_VERSION else dict.fromkeys(retired)
+    stored = vars(manager.get_settings("m"))
+    for values in (stored, profile, template):
+        assert {field: values.get(field) for field in retired} == kept
 
 
 def test_oq_a8_exposes_no_kernel_choice():

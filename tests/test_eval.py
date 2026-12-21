@@ -2,6 +2,7 @@
 """Unit tests for accuracy evaluation modules."""
 
 import asyncio
+import subprocess
 from unittest.mock import MagicMock
 
 import pytest
@@ -16,6 +17,7 @@ from omlx.eval.jmmlu import JMMLUBenchmark
 from omlx.eval.kmmlu import KMMLUBenchmark
 from omlx.eval.livecodebench import LiveCodeBenchBenchmark, _extract_code
 from omlx.eval.mmlu import MMLUBenchmark, _parse_choices
+from omlx.eval.sandbox import limited_python_command
 from omlx.eval.truthfulqa import TruthfulQABenchmark
 
 
@@ -67,6 +69,23 @@ class TestMMLU:
         """The 'answer is' cue is matched whatever casing the model used."""
         assert self.bench.extract_answer("ANSWER IS D. A is incorrect.", {}) == "D"
         assert self.bench.extract_answer("the answer is a, not b", {}) == "A"
+
+    @pytest.mark.parametrize(
+        ("response", "expected"),
+        [
+            ("**Answer:** B. Option A is a distractor.", "B"),
+            ("Answer: (D). Note that A is incorrect.", "D"),
+            (r"Thus we obtain $\boxed{C}$, not A.", "C"),
+            (r"Final: \boxed{\text{D}} (A is wrong)", "D"),
+            (r"So x = \boxed{a}. The answer is B.", "B"),
+            ("B\n\nBecause a triangle has a sum of 180 degrees.", "B"),
+            ("**C**\n\nNote that a is wrong and d is also wrong.", "C"),
+            ("B. A function that maps a set to itself.", "B"),
+            ("Since a cell divides by mitosis, option B is a standard process.", "B"),
+        ],
+    )
+    def test_extract_answer_markdown_boxed_leading_and_case(self, response, expected):
+        assert self.bench.extract_answer(response, {}) == expected
 
     def test_check_answer_correct(self):
         assert self.bench.check_answer("A", {"answer": "A"}) is True
@@ -310,6 +329,22 @@ class TestLiveCodeBench:
         assert bench.check_answer(gold, item) is True
         assert bench.check_answer(signature + "        return []\n", item) is False
 
+    def test_generated_code_sets_its_own_limits(self, tmp_path):
+        script = tmp_path / "solution.py"
+        script.write_text(
+            "import resource, sys\n"
+            "if __name__ == '__main__':\n"
+            "    print(resource.getrlimit(resource.RLIMIT_CPU)[0], sys.stdin.read())\n"
+        )
+        result = subprocess.run(
+            limited_python_command(str(script), 1 << 30, 7),
+            input="x",
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.stdout.split() == ["7", "x"], result.stderr
+
 
 # --- HumanEval Tests ---
 
@@ -430,6 +465,16 @@ class TestStripThinkTags:
         # Incomplete think tag (no closing) — should be left as-is
         assert BaseBenchmark._strip_think_tags("<think>still thinking") == "<think>still thinking"
 
+    def test_strip_hy4_close_tag_with_open_tag_in_prompt(self):
+        text = (
+            "We need code.\nFinal code.</think:opensource>"
+            "import sys\n\ndef main():\n    pass"
+        )
+        assert (
+            BaseBenchmark._strip_think_tags(text)
+            == "import sys\n\ndef main():\n    pass"
+        )
+
 
 # --- Thinking Mode Tests ---
 
@@ -531,11 +576,11 @@ class TestLocalStopReason:
         assert qr.correct is True
 
     @pytest.mark.asyncio
-    async def test_engine_error_has_no_stop_reason(self):
+    async def test_engine_error_marked_as_error(self):
         items = [{"id": "boom", "answer": "A"}]
         result = await self._Bench().run(self._Engine(), items)
         qr = result.question_results[0]
-        assert qr.finish_reason is None
+        assert qr.finish_reason == "error"
         assert qr.completion_tokens == 0
         assert qr.correct is False
 

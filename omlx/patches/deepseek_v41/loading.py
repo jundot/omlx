@@ -4,6 +4,8 @@
 import fcntl
 import json
 import logging
+import re
+import struct
 from contextlib import ExitStack, closing
 from dataclasses import replace
 from pathlib import Path
@@ -15,12 +17,17 @@ from transformers import PreTrainedTokenizerFast
 
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
 
+from ...oqh import format as oqh_format
+from ...oqh.modules import from_tensors as oqh_module
+from ...oqh.trellis import WORDS, TrellisExperts, TrellisLinear
+from ...oqh.trellis import install as install_trellis
 from ..mlx_lm_mtp import get_mtp_depth
 from .a8 import MIN_TOKENS_FLOOR, tag_dense_a8
 from .config import ModelConfig
 from .convert import iter_source_weights, source_engram_tables
 from .dspark import make_stages
 from .model import Model
+from .moe_offload import ExpertOffloadPlan
 from .processing import Processor
 from .quantization import QuantizedProjection
 from .storage import DiskEngramEmbedding, EngramPrefetch, TensorFile, decode_array
@@ -28,14 +35,41 @@ from .storage import DiskEngramEmbedding, EngramPrefetch, TensorFile, decode_arr
 logger = logging.getLogger(__name__)
 
 
-def _load_shard(path):
+class _ShardWithoutKeys:
+    def __init__(self, reader, skip):
+        size = struct.unpack("<Q", reader.read(8))[0]
+        header = json.loads(reader.read(size))
+        kept = {k: v for k, v in header.items() if not k.startswith(skip)}
+        kept = json.dumps(kept, separators=(",", ":"), ensure_ascii=False).encode()
+        self._head = struct.pack("<Q", size) + kept.ljust(size)
+        reader.seek(0)
+        self._reader = reader
+        self.name, self.seek, self.tell = reader.name, reader.seek, reader.tell
+
+    @property
+    def closed(self):
+        return self._reader.closed
+
+    def readinto(self, buffer):
+        start = self.tell()
+        if start >= len(self._head):
+            return self._reader.readinto(buffer)
+        count = min(len(buffer), len(self._head) - start)
+        buffer[:count] = self._head[start : start + count]
+        self.seek(start + count)
+        if count < len(buffer):
+            count += self._reader.readinto(memoryview(buffer)[count:]) or 0
+        return count
+
+
+def _load_shard(path, skip=()):
     # The model retains a full Metal copy. Avoid filling the unified file cache
     # with a second copy of hundreds of GiB of ordinary checkpoint weights.
     with Path(path).open("rb") as reader:
         nocache = getattr(fcntl, "F_NOCACHE", None)
         if nocache is not None:
             fcntl.fcntl(reader.fileno(), nocache, 1)
-        values = mx.load(reader)
+        values = mx.load(_ShardWithoutKeys(reader, skip) if skip else reader)
         # File-object reads must finish before the descriptor is closed.
         mx.eval(values)
     # CPU file reads alone do not submit GPU work. Establish Metal residency
@@ -55,18 +89,53 @@ _TENSOR_ROWS = ("attn.wq_b", "attn.wo_a", "experts.w1", "experts.w3")
 _TENSOR_COLUMNS = ("attn.wo_b", "experts.w2")
 
 
-def tensor_slice(key, value, rank, size):
-    """This rank's part of checkpoint tensor ``key``."""
-    module = key.rpartition(".")[0]
+_EXPERT_PROJECTIONS = ("experts.w1", "experts.w2", "experts.w3")
+
+
+def tensor_slice(key, value, rank, size, split=None):
+    """This rank's part of checkpoint tensor ``key``.
+
+    oQh experts split their row scales with the rows of w1 / w3; w2 keeps
+    every row scale, and each rank takes whole rotation blocks of its signs.
+    ``split`` (a ``TensorSplit``) gives each rank its own share of the
+    attention and expert axes instead of an equal one.
+    """
+    module, _, name = key.rpartition(".")
     if key.endswith("attn.attn_sink"):
         axis = 0
     elif module.endswith(_TENSOR_ROWS):
-        axis = -2
+        if name == "oqh_signs":
+            return value
+        axis = -1 if name == "rscale" else -2
     elif module.endswith(_TENSOR_COLUMNS):
-        axis = -1
+        if name == "rscale":
+            return value
+        axis = 0 if name == "oqh_signs" else -1
     else:
         return value
-    return mx.contiguous(mx.split(value, size, axis=axis)[rank])
+    if split is None:
+        return mx.contiguous(mx.split(value, size, axis=axis)[rank])
+    kind = "experts" if module.endswith(_EXPERT_PROJECTIONS) else "attention"
+    start, end = split.bounds(kind, rank, value.shape[axis])
+    view = [slice(None)] * value.ndim
+    view[axis] = slice(start, end)
+    return mx.contiguous(value[tuple(view)])
+
+
+def _swap_trellis(model, values) -> set[str]:
+    paths = {key[: -len(WORDS)] for key in values if key.endswith(WORDS)}
+    experts = {
+        p.removesuffix(".gate_up_proj") for p in paths if p.endswith(".gate_up_proj")
+    }
+    for name in experts:
+        module = model
+        for part in name.split("."):
+            module = module[int(part)] if isinstance(module, list) else getattr(module, part)
+        set_module(model, name, TrellisExperts(module, name, values))
+    owned = {f"{e}.{p}" for e in experts for p in ("gate_up_proj", "down_proj")}
+    for name in paths - owned:
+        set_module(model, name, TrellisLinear(name, values))
+    return paths
 
 
 def set_module(model, path, module):
@@ -94,6 +163,7 @@ def load(
     stage=None,
     tensor=None,
     mtp_head=False,
+    tensor_split=None,
 ):
     """Load a converted or source checkpoint.
 
@@ -102,7 +172,8 @@ def load(
     ``tensor`` (a distributed group) makes a tensor-parallel rank that reads
     only its slice of the split projections. ``mtp_head`` keeps the DSpark
     stages on the cluster rank that drafts; a tensor-parallel rank holds them
-    whole, since drafting runs there alone.
+    whole, since drafting runs there alone. ``tensor_split`` (a
+    ``TensorSplit``) gives the tensor-parallel ranks uneven shares.
     """
     path = Path(path)
     if (path / "conversion.inprogress.json").exists():
@@ -120,6 +191,14 @@ def load(
             raise ValueError("Expected a DeepSeek V4.1 checkpoint")
         format_spec = {"engram_tables": source_engram_tables(mapping, raw)}
     config = ModelConfig.from_dict(raw)
+    name = path.parent.parent.name if path.parent.name == "snapshots" else path.name
+    if (
+        re.search(r"(?<!\d)1214(?!\d)", name)
+        and config.n_layers == 40
+        and config.n_routed_experts == 384
+    ):
+        config.bos_sink_guard = True
+        logger.info("DeepSeek V4.1 1214 BOS-sink expert guard enabled")
     whole_config = None
     if stage is not None or tensor is not None:
         if source_checkpoint:
@@ -134,7 +213,9 @@ def load(
         config.preserve_mtp = bool(mtp_head and stage is not None)
         config.vision_n_layers = 0
     if tensor is not None:
-        config = config.tensor_shard(tensor.size())
+        config = config.tensor_shard(tensor.size(), tensor.rank(), tensor_split)
+    elif tensor_split is not None:
+        raise ValueError("A DeepSeek V4.1 tensor split needs a tensor-parallel group")
     if source_checkpoint and preserve_mtp is None:
         from ..mlx_lm_mtp import is_mtp_active
 
@@ -152,7 +233,9 @@ def load(
     if ced_prefill:
         if config.ced_layout_supported():
             config.ced_prefill = True
-            logger.info("DeepSeek V4.1 CED prefill enabled: decoder tail %d", config.window_size)
+            logger.info(
+                "DeepSeek V4.1 CED prefill enabled: decoder tail %d", config.ced_tail()
+            )
         else:
             config.ced_prefill = False
             logger.warning(
@@ -187,11 +270,20 @@ def load(
 
     def in_scope(key):
         module, _, name = key.rpartition(".")
-        # A packed projection stores scales and biases beside its weight.
+        # A packed projection stores scales and biases (oQh: row scales and
+        # signs) beside its weight.
+        siblings = ("scales", "biases", "rscale", "oqh_signs")
         return (
             held is None
             or key in held
-            or (name in ("scales", "biases") and f"{module}.weight" in held)
+            or (name in siblings and f"{module}.weight" in held)
+            or (
+                name.startswith("tq_")
+                and (
+                    f"{module}.weight" in held
+                    or f"{module.rpartition('.')[0]}.w1.weight" in held
+                )
+            )
         )
 
     if config.engram_layer_ids:
@@ -249,8 +341,6 @@ def load(
         }
 
         if moe_expert_offload_resident_fraction is not None:
-            from .moe_offload import ExpertOffloadPlan, OffloadedExpert
-
             offload = ExpertOffloadPlan(
                 path,
                 raw,
@@ -260,9 +350,12 @@ def load(
                 mtp_resident=config.preserve_mtp,
             )
             model._moe_offload_plan = offload
+            # The banks the scheduler's sized release/restore hooks act on.
+            model._moe_offload_slots = []
             for layer_id, layer in enumerate(model.language_model.layers):
                 prefix = f"language_model.layers.{layer_id}.ffn.experts"
-                layer.ffn.experts = OffloadedExpert(layer.ffn.experts, offload, prefix)
+                layer.ffn.experts, slots = offload.bind(layer.ffn.experts, prefix)
+                model._moe_offload_slots.append(slots)
             logger.info(
                 "DeepSeek V4.1 MoE offload: %d/%d experts resident per layer "
                 "(%.2f GiB -> %.2f GiB expert weights)%s",
@@ -316,7 +409,11 @@ def load(
                                 value
                                 if key.startswith("language_model.mtp.")
                                 else tensor_slice(
-                                    key, value, tensor.rank(), tensor.size()
+                                    key,
+                                    value,
+                                    tensor.rank(),
+                                    tensor.size(),
+                                    tensor_split,
                                 )
                             )
                             for key, value in values.items()
@@ -332,7 +429,9 @@ def load(
                         if name + ".weight" in values
                     }
 
+        oqh = oqh_format.oqh_paths(raw)
         seen, replaced, all_quantized = set(), set(), {}
+        has_trellis = False
         loaded_bytes = 0
         with closing(batches()) as stream:
             for number, (values, quantized) in enumerate(stream):
@@ -376,14 +475,26 @@ def load(
                             ),
                         )
                         replaced.add(name)
+                for name in oqh:
+                    if name + ".oqh_signs" in values:
+                        set_module(model, name, oqh_module(name, values))
+                trellis = _swap_trellis(model, values)
+                has_trellis = has_trellis or bool(trellis)
                 for key, value in values.items():
                     module_name = key.rsplit(".", 1)[0]
+                    if module_name in oqh or module_name in trellis:
+                        continue
                     if module_name not in quantized and (
                         key not in expected_shapes
                         or value.shape != expected_shapes[key]
                     ):
                         raise ValueError(f"Unexpected target tensor shape: {key}")
-                model.load_weights(list(values.items()), strict=False)
+                plain = [
+                    (k, v)
+                    for k, v in values.items()
+                    if k.rsplit(".", 1)[0] not in trellis
+                ]
+                model.load_weights(plain, strict=False)
                 mx.eval(values)
                 if tensor is not None:
                     # Release the whole tensors this rank sliced its part from.
@@ -398,7 +509,9 @@ def load(
                         mx.get_active_memory() / 1024**3,
                         mx.get_cache_memory() / 1024**3,
                     )
-        expected = {name for name, _ in tree_flatten(model.parameters())}
+        if has_trellis:
+            install_trellis(model)
+        expected = {name for name, _ in tree_flatten(model.parameters())} - offload_keys
         scope_keys = {key for key in mapping if in_scope(key)}
         if (
             seen != expected

@@ -38,7 +38,7 @@ from omlx.exceptions import (
     RequestAbortedError,
 )
 from omlx.output_collector import RequestOutputCollector
-from omlx.request import RequestOutput, SamplingParams
+from omlx.request import Request, RequestOutput, RequestStatus, SamplingParams
 from omlx.scheduler import SchedulerConfig, SchedulerOutput
 
 
@@ -1322,6 +1322,32 @@ class TestEngineCoreAbortAllRequests:
                 engine.close()
 
     @pytest.mark.asyncio
+    async def test_abort_all_requests_keeps_request_that_finished_generating(
+        self, mock_model, mock_tokenizer
+    ):
+        with patch("omlx.engine_core.get_registry") as mock_registry:
+            mock_registry.return_value.acquire.return_value = True
+
+            engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+
+            try:
+                await engine.start()
+                engine.scheduler.has_requests = lambda: False
+                done_id = await engine.add_request(prompt="Hello")
+                live_id = await engine.add_request(prompt="World")
+                engine.scheduler.requests[done_id].set_finished(
+                    RequestStatus.FINISHED_LENGTH_CAPPED
+                )
+
+                assert await engine.abort_all_requests() == 1
+                assert engine._output_collectors[done_id].get_nowait() is None
+                output = engine._output_collectors[live_id].get_nowait()
+                assert output.finish_reason == "error"
+            finally:
+                await engine.stop()
+                engine.close()
+
+    @pytest.mark.asyncio
     async def test_abort_all_requests_uses_explicit_unload_reason(
         self, mock_model, mock_tokenizer
     ):
@@ -1419,6 +1445,45 @@ class TestEngineCoreAbortAllRequests:
                 assert "metal_cap ceiling 30.0 GB" in output.error
                 assert "iogpu.wired_limit_mb" in output.error
                 assert "lower memory_guard_tier" not in output.error
+            finally:
+                await engine.stop()
+                engine.close()
+
+    @pytest.mark.asyncio
+    async def test_abort_all_requests_names_the_phase(
+        self, mock_model, mock_tokenizer
+    ):
+        with patch("omlx.engine_core.get_registry") as mock_registry:
+            mock_registry.return_value.acquire.return_value = True
+
+            engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+
+            try:
+                await engine.start()
+                engine.scheduler.has_requests = lambda: False
+                prefill_id = await engine.add_request(prompt="Hello")
+                decode_id = await engine.add_request(prompt="World")
+                engine.scheduler.requests[decode_id].append_output_token(1)
+                enqueue_abort = engine.scheduler.abort_request
+
+                def abort_and_drain(rid):
+                    enqueue_abort(rid)
+                    engine.scheduler._process_pending_aborts()
+
+                engine.scheduler.abort_request = abort_and_drain
+
+                assert await engine.abort_all_requests() == 2
+
+                prefill = engine._output_collectors[prefill_id].get_nowait()
+                decode = engine._output_collectors[decode_id].get_nowait()
+                assert prefill.error.startswith(
+                    "Request aborted mid-prefill: process memory limit exceeded"
+                )
+                assert decode.error.startswith(
+                    "Request aborted during generation: process memory limit "
+                    "exceeded"
+                )
+                assert decode.error_code == "prefill_memory_aborted"
             finally:
                 await engine.stop()
                 engine.close()
@@ -1970,7 +2035,10 @@ class TestStepBurst:
             RequestOutput(request_id="b", new_token_ids=[22], completion_tokens=2)
         )
         try:
-            engine.scheduler.running = {"a": object(), "b": object()}
+            engine.scheduler.running = {
+                "a": Request("a", "p", SamplingParams(), first_text_released=True),
+                "b": Request("b", "p", SamplingParams()),
+            }
             engine.scheduler.step = MagicMock(side_effect=steps + [steps[-1]])
             engine.scheduler.has_requests = MagicMock(return_value=True)
 
@@ -1978,6 +2046,52 @@ class TestStepBurst:
             assert engine.scheduler.step.call_count == 2
             engine.scheduler.has_requests.return_value = False
             assert engine._step_burst() == steps[2:]
+        finally:
+            engine.close()
+
+    @pytest.mark.parametrize(
+        ("texts", "expected_bursts"),
+        [
+            # Visible token 0: one release, then normal bursting.
+            (["Hi", " a", " b", " c", " d", " e"], [1, 4, 1]),
+            # Reasoning openers show nothing, so the burst keeps ending until
+            # the first visible text has been released too.
+            (["<think>", "\n", "The", " a", " b", " c"], [1, 1, 1, 3]),
+            (["<|channel|>", "", "ok", " a", " b", " c"], [1, 1, 1, 3]),
+            # Tags and whitespace only: the cap restores bursting.
+            (["<think>"] + ["\n"] * 23, [1] * 16 + [4, 4]),
+        ],
+        ids=["visible_first", "think_opener", "channel_opener", "blank_capped"],
+    )
+    def test_burst_ends_until_first_visible_text(
+        self, mock_model, mock_tokenizer, texts, expected_bursts
+    ):
+        """Each chunk up to a request's first visible text ends the burst."""
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=4)
+        steps = [
+            SchedulerOutput(
+                has_work=True,
+                outputs=[
+                    RequestOutput(
+                        request_id="a",
+                        new_token_ids=[index],
+                        new_text=text,
+                        completion_tokens=index + 1,
+                    )
+                ],
+            )
+            for index, text in enumerate(texts)
+        ]
+        try:
+            engine.scheduler.running = {"a": Request("a", "p", SamplingParams())}
+            engine.scheduler.step = MagicMock(side_effect=list(steps))
+            engine.scheduler.has_requests = lambda: (
+                engine.scheduler.step.call_count < len(steps)
+            )
+            bursts = []
+            while engine.scheduler.step.call_count < len(steps):
+                bursts.append(len(engine._step_burst()))
+            assert bursts == expected_bursts
         finally:
             engine.close()
 
@@ -2227,6 +2341,56 @@ class TestStepBurst:
             outs = engine._step_burst()
             assert len(outs) == 1
         finally:
+            engine.close()
+
+    @pytest.mark.asyncio
+    async def test_step_error_finishes_every_waiting_request(
+        self, mock_model, mock_tokenizer
+    ):
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=4)
+        collectors = {rid: RequestOutputCollector() for rid in ("a", "b")}
+        engine._output_collectors.update(collectors)
+        fail_started = threading.Event()
+        allow_fail_return = threading.Event()
+        loop_resumed = threading.Event()
+        failed_step_refs = []
+
+        def step():
+            if engine.scheduler.step.call_count == 1:
+                done = RequestOutput(
+                    request_id="a", finished=True, finish_reason="stop"
+                )
+                return SchedulerOutput(has_work=True, outputs=[done])
+            failed_step_local = threading.Event()
+            failed_step_refs.append(weakref.ref(failed_step_local))
+            raise ValueError("QSA boom")
+
+        def fail_all_requests():
+            fail_started.set()
+            assert allow_fail_return.wait(timeout=3.0)
+            return []
+
+        def has_requests():
+            if engine.scheduler.step.call_count == 2:
+                loop_resumed.set()
+            return engine.scheduler.step.call_count < 2
+
+        try:
+            engine.scheduler.step = MagicMock(side_effect=step)
+            engine.scheduler.has_requests = has_requests
+            engine.scheduler.fail_all_requests = fail_all_requests
+            await engine.start()
+            await asyncio.to_thread(fail_started.wait, 3.0)
+            engine._output_collectors["c"] = RequestOutputCollector()
+            allow_fail_return.set()
+            await asyncio.to_thread(loop_resumed.wait, 3.0)
+
+            assert collectors["a"].get_nowait().finish_reason == "stop"
+            assert collectors["b"].get_nowait().error == "QSA boom"
+            assert engine._output_collectors["c"].get_nowait() is None
+            assert failed_step_refs[0]() is None
+        finally:
+            await engine.stop()
             engine.close()
 
 

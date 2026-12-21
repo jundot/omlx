@@ -54,13 +54,20 @@ activations, M in 3..6, K % 64 == 0, N % 4 == 0.
 The mma path takes 2-, 3-, 4-, 5-, 6- and 8-bit affine, M in 7..24.
 It needs K % 256 == 0 and N % 16 == 0. Everything else falls back to stock.
 
+On M5 (NAX) GPUs, 4-, 5-, 6- and 8-bit group-64 weights with N >= 1024 take the
+skinny tensor-unit kernel (``omlx.custom_kernels.nax_skinny_qmm``) at ``mma``'s
+9..16-row shapes and at 17..48 rows. It reads each weight once for all rows.
+
 Blocks of four to eight rows (DFlash and Lightning MTP verifies) take
 ``sg8`` instead: bf16 or fp16 rows, 2- to 6-bit weights, N >= 1024. Each lane builds its simdgroup-matrix
 operands in registers from one packed word per 32 inputs (bf16 ``128 + q``,
 exact), so no threadgroup dequant tile is needed; the group fold removes
 ``128 * sum(x)`` and applies scale and bias. The verifier's projection tuples
 share one launch (``vk_group_sg8``, mixed 4/5-bit widths allowed) and the dense
-MLP's gate/up/SiLU is one launch (``vk_swiglu_sg8``).
+MLP's gate/up/SiLU is one launch (``vk_swiglu_sg8``). On tensor-unit GPUs a single
+projection below six rows stays on stock qmm, and the skinny kernel takes the
+wide projections of this window where one timing on the running GPU finds it
+clearly faster (``tensor_rows_route``).
 
 The armed verifier also fuses each residual add with the next RMSNorm
 (bit-exact to the separate ops) and submits the partial graph every few
@@ -71,8 +78,14 @@ from __future__ import annotations
 
 import logging
 import threading
+from functools import wraps
 
+import mlx.core as mx
+import mlx.nn as nn
+
+from omlx.custom_kernels import nax_skinny_qmm
 from omlx.custom_kernels.nax import is_nax_available
+from omlx.utils.gpu_timing import faster_on_this_gpu
 
 from . import m1_verify_mma, m1_verify_qmv
 
@@ -98,6 +111,8 @@ _NAX_MMA_MAX_ROWS = 16
 # Draft k/v and conv projections (N 1024..1280) also gain from sg8.
 _MIN_SG8_ROUTE_N = 1024
 _SG8_MIN_ROWS = 4
+# On tensor-unit GPUs stock qmm beats sg8 for a single projection below 6 rows.
+_SG8_SINGLE_MIN_ROWS_NAX = 6
 
 
 def set_verify_qmm_armed(flag: bool, *, row_exact: bool = False) -> None:
@@ -944,7 +959,159 @@ def sg8_swiglu_eligible(gate, up, x) -> bool:
     rows = x.shape[0] * x.shape[1]
     K = x.shape[2]
     N = gate.scales.shape[0]
-    return sg8_eligible(rows, K, N, gate.bits, gate.group_size, x.dtype)
+    return sg8_eligible(
+        rows, K, N, gate.bits, gate.group_size, x.dtype
+    ) and not _tensor_swiglu(gate, up, rows, x.dtype)
+
+
+_TENSOR_PROBE_LAUNCHES = 32
+_TENSOR_PROBE_ROWS = 8
+_TENSOR_PROBE_ROUNDS = 9
+_TENSOR_MARGIN = 0.9
+_TENSOR_MIN_SIDE = 4096
+_TENSOR_ROUTES: dict = {}
+
+
+def _tensor_key(layer, dtype) -> tuple:
+    return (
+        layer.weight.shape,
+        int(layer.bits),
+        int(layer.group_size),
+        getattr(layer, "mode", "affine"),
+        layer.scales.dtype,
+        layer.biases.dtype,
+        dtype,
+    )
+
+
+def _tensor_sides(layer) -> tuple:
+    bits = int(layer.bits)
+    return layer.weight.shape[-1] * 32 // bits, int(layer.scales.shape[0])
+
+
+def _tensor_capable(layer, dtype) -> bool:
+    bits = int(layer.bits)
+    width, outputs = _tensor_sides(layer)
+    return (
+        getattr(layer, "mode", "affine") == "affine"
+        and sg8_eligible(
+            _TENSOR_PROBE_ROWS, width, outputs, bits, layer.group_size, dtype
+        )
+        and bits in nax_skinny_qmm.BITS
+        and int(layer.group_size) == _SUM_GROUP
+        and layer.scales.dtype == dtype
+        and layer.biases.dtype == dtype
+        and outputs % 32 == 0
+    )
+
+
+def _tensor_linear(layer, x):
+    width, outputs = _tensor_sides(layer)
+    return nax_skinny_qmm.skinny_qmm(
+        x, layer.weight, layer.scales, layer.biases, width, outputs, bits=layer.bits
+    )
+
+
+def _tensor_wins(kind: str, layers, dtype, tensor, sg8) -> bool:
+    width = _tensor_sides(layers[0])[0]
+    x = mx.random.normal((_TENSOR_PROBE_ROWS, width), key=mx.random.key(0))
+    x = x.astype(dtype)
+
+    def chained(step):
+        def build():
+            h, outs = x, []
+            for _ in range(_TENSOR_PROBE_LAUNCHES):
+                out = step(h)
+                outs.append(out)
+                lead = out[0] if isinstance(out, list) else out
+                repeats = -(-width // lead.shape[1])
+                h = (mx.tile(lead, (1, repeats))[:, :width] * 0.01).astype(dtype)
+            return outs
+
+        return build
+
+    key = (kind, *(_tensor_key(layer, dtype) for layer in layers))
+    return faster_on_this_gpu(
+        key,
+        chained(tensor),
+        chained(sg8),
+        margin=_TENSOR_MARGIN,
+        rounds=_TENSOR_PROBE_ROUNDS,
+    )
+
+
+def _tensor_rows(rows: int) -> bool:
+    return _SG8_MIN_ROWS <= rows <= 8 and is_nax_available()
+
+
+def _tensor_route(kind: str, layers, dtype, tensor, sg8) -> bool:
+    key = (kind, *(_tensor_key(layer, dtype) for layer in layers))
+    route = _TENSOR_ROUTES.get(key)
+    if route is None:
+        width, outputs = _tensor_sides(layers[0])
+        try:
+            route = (
+                min(width, max(_tensor_sides(layer)[1] for layer in layers))
+                >= _TENSOR_MIN_SIDE
+                and all(_tensor_capable(layer, dtype) for layer in layers)
+                and _tensor_wins(kind, layers, dtype, tensor, sg8)
+            )
+        except Exception:
+            logger.warning("verify kernel timing failed, keeping sg8", exc_info=True)
+            route = False
+        _TENSOR_ROUTES[key] = route
+    return route
+
+
+def tensor_rows_route(layer, rows: int, dtype) -> bool:
+    """Whether a 4..8-row armed call of ``layer`` runs on the tensor-unit kernel.
+
+    ``sg8`` owns these row counts. On a tensor-unit GPU the skinny kernel is
+    faster for projections at least 4096 wide on both sides. Each such shape is
+    timed once at eight rows on the layer's own weights on the running GPU, as
+    a chain of dependent launches like the verify forward's, and switches only
+    where the skinny kernel is clearly faster.
+    """
+    if not _tensor_rows(rows):
+        return False
+    return _tensor_route(
+        "verify_linear",
+        [layer],
+        dtype,
+        lambda x: _tensor_linear(layer, x),
+        lambda x: vk_qmm_sg8(
+            x,
+            layer.weight,
+            layer.scales,
+            layer.biases,
+            group_size=layer.group_size,
+            bits=layer.bits,
+        ),
+    )
+
+
+def _tensor_swiglu(gate, up, rows: int, dtype) -> bool:
+    if not _tensor_rows(rows):
+        return False
+    return _tensor_route(
+        "verify_swiglu",
+        [gate, up],
+        dtype,
+        lambda x: nn.silu(_tensor_linear(gate, x)) * _tensor_linear(up, x),
+        lambda x: vk_swiglu_sg8(x, gate, up),
+    )
+
+
+def _tensor_group(linears, rows: int, dtype) -> bool:
+    if not _tensor_rows(rows):
+        return False
+    return _tensor_route(
+        "verify_group",
+        list(linears),
+        dtype,
+        lambda x: [_tensor_linear(linear, x) for linear in linears],
+        lambda x: list(vk_group_sg8(x, linears)),
+    )
 
 
 def mma_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -> bool:
@@ -1221,6 +1388,7 @@ def sg8_group_eligible(linears, x) -> bool:
         and int(first.group_size) in (32, 64, 128)
         and K % (int(first.group_size) * _SG8_GROUP_NSG) == 0
         and max(linear.scales.shape[0] for linear in linears) >= _MIN_MMA_ROUTE_N
+        and not _tensor_group(linears, rows, x.dtype)
     )
 
 
@@ -1313,6 +1481,9 @@ def _patch_verify_swiglu() -> None:
     if getattr(original, "_omlx_sg8_swiglu", False):
         return
 
+    # Keep the inner markers visible: the router patch checks the outermost
+    # function on every load and would wrap over the verify window again.
+    @wraps(original)
     def _feed_forward(self, feed_forward, x):
         gate = getattr(feed_forward, "gate_proj", None)
         up = getattr(feed_forward, "up_proj", None)
@@ -1539,14 +1710,57 @@ def _m1_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
     return None
 
 
+def skinny_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -> bool:
+    """NAX skinny kernel (``nax_skinny_qmm``) for a 9..48-row verify projection.
+
+    It rounds each dequantized weight to the row dtype like ``mma`` and stock's
+    multi-row qmm, so it replaces only those: stock from 17 rows, ``mma`` at 9..16.
+    Other 9..16-row calls keep stock's exact-code path, which rounds less. Outputs
+    under 1024 columns are not faster.
+    """
+    if not nax_skinny_qmm.MIN_ROWS <= int(M) <= nax_skinny_qmm.MAX_ROWS:
+        return False
+    import mlx.core as mx
+
+    if not (
+        int(bits) in nax_skinny_qmm.BITS
+        and int(group_size) == 64
+        and dtype in (mx.bfloat16, mx.float16)
+        and int(K) % 64 == 0
+        and int(N) % 32 == 0
+        and int(N) >= 1024
+        and is_nax_available()
+    ):
+        return False
+    return int(M) > _NAX_MMA_MAX_ROWS or mma_eligible(M, K, N, bits, group_size, dtype)
+
+
+def stock_qmv_nax(K: int, N: int, bits: int) -> bool:
+    """True for the affine shapes stock MLX serves with ``qmv_nax`` at 6 to 16 rows
+    (mlx ``use_qmv_mma``)."""
+    return (
+        is_nax_available()
+        and int(bits) != 2
+        and int(K) >= 1024
+        and int(K) % 128 == 0
+        and int(N) % 32 == 0
+    )
+
+
 def _verify_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
-    """Kernel an armed verify projection runs ("m1", "m1_mma", "sg8", "mma" or
-    "vk"), or None for the stock qmm."""
+    """Kernel an armed verify projection runs ("m1", "m1_mma", "sg8", "skinny",
+    "mma" or "vk"), or None for the stock qmm."""
+    if 6 <= int(rows) <= 16 and stock_qmv_nax(K, N, bits):
+        return None
     m1 = _m1_route(rows, K, N, bits, group_size, dtype)
     if m1:
         return m1
     if sg8_eligible(rows, K, N, bits, group_size, dtype):
+        if rows < _SG8_SINGLE_MIN_ROWS_NAX and is_nax_available():
+            return None
         return "sg8"
+    if skinny_eligible(rows, K, N, bits, group_size, dtype):
+        return "skinny"
     if mma_eligible(rows, K, N, bits, group_size, dtype):
         return "mma"
     if rows <= 6 and vk_eligible(rows, K, N, bits, group_size, dtype):
@@ -1559,7 +1773,7 @@ def run_route(layer, x2, route: str, *, sums=None):
 
     Returns None when the route cannot read the layer's scales dtype.
     """
-    if route in ("m1", "m1_mma") and layer.scales.dtype != x2.dtype:
+    if route in ("m1", "m1_mma", "skinny") and layer.scales.dtype != x2.dtype:
         return None
     args = (x2, layer.weight, layer.scales, layer.biases)
     if route == "m1":
@@ -1572,6 +1786,9 @@ def run_route(layer, x2, route: str, *, sums=None):
         return vk_qmm_sg8(
             *args, group_size=layer.group_size, bits=layer.bits, sums=sums
         )
+    if route == "skinny":
+        K, N = int(x2.shape[1]), int(layer.scales.shape[0])
+        return nax_skinny_qmm.skinny_qmm(*args, K, N, bits=layer.bits)
     if route == "mma":
         return vk_qmm_mma(*args, group_size=layer.group_size, bits=layer.bits)
     return vk_qmm(*args, bits=layer.bits, group_size=layer.group_size)
@@ -1627,7 +1844,12 @@ def apply_verify_qmm_patch() -> bool:
         batch, length, K = x.shape
         rows = batch * length
         N = self.scales.shape[0]
-        route = _verify_route(rows, K, N, self.bits, self.group_size, x.dtype)
+        if 6 <= rows <= 16 and stock_qmv_nax(K, N, self.bits):
+            return orig_call(self, x)
+        if tensor_rows_route(self, rows, x.dtype):
+            route = "skinny"
+        else:
+            route = _verify_route(rows, K, N, self.bits, self.group_size, x.dtype)
         if route is None:
             return orig_call(self, x)
         try:
@@ -1649,7 +1871,8 @@ def apply_verify_qmm_patch() -> bool:
     _patch_verify_layer_flush()
     _QL_PATCHED = True
     logger.info(
-        "MTP verify qmm patch applied (rows 2..6 split-K, 7..8 sg8, 9..24 mma%s)",
-        "; M1: qmv 2..4, mma 5..16" if m1_verify_qmv.enabled() else "",
+        "MTP verify qmm patch applied (rows 2..6 split-K, 7..8 sg8, 9..24 mma%s%s)",
+        "; NAX: skinny 9..48" if is_nax_available() else "",
+        "; M1: qmv 2..4 (6/8-bit 3..4), mma 5..16" if m1_verify_qmv.enabled() else "",
     )
     return True

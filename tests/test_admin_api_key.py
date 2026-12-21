@@ -2,6 +2,7 @@
 """Tests for admin API key management (validation, setup, login, settings update)."""
 
 import asyncio
+import importlib.metadata
 from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ class TestListModelsSettings:
             "models": [
                 {
                     "id": "test-model",
+                    "model_path": "/models/test-model",
                     "loaded": True,
                     "estimated_size": 1000,
                     "pinned": False,
@@ -191,6 +193,41 @@ class TestListModelsSettings:
         assert model["deepseek_v41_engram_resident_bytes"] == 1000
         assert model["deepseek_v41_engram_mmap_bytes"] == 400
 
+    def test_list_models_offers_skip_vision_encoder_for_mistral5_with_vision(self):
+        pool = MagicMock()
+        pool.get_status.return_value = {
+            "models": [
+                {
+                    "id": model_id,
+                    "model_path": f"/models/{model_id}",
+                    "config_model_type": config_model_type,
+                    "estimated_size": 1000,
+                    "text_only_size": text_only_size,
+                }
+                for model_id, config_model_type, text_only_size in (
+                    ("ml5", "mistral_large5", 700),
+                    ("ml5-text", "mistral_large5", 0),
+                    ("qwen-vl", "qwen2_vl", 700),
+                )
+            ]
+        }
+        manager = MagicMock()
+        manager.get_all_settings.return_value = {}
+
+        with (
+            patch.object(admin_routes, "_get_engine_pool", return_value=pool),
+            patch.object(admin_routes, "_get_settings_manager", return_value=manager),
+            patch.object(admin_routes, "_get_server_state", return_value=None),
+        ):
+            result = asyncio.run(admin_routes.list_models(is_admin=True))
+
+        models = {m["id"]: m for m in result["models"]}
+        assert models["ml5"]["skip_vision_encoder_supported"] is True
+        assert models["ml5"]["vision_encoder_bytes"] == 300
+        for model_id in ("ml5-text", "qwen-vl"):
+            assert models[model_id]["skip_vision_encoder_supported"] is False
+            assert models[model_id]["vision_encoder_bytes"] == 0
+
     def test_list_models_adds_display_name_without_changing_id(self, tmp_path):
         """Ensure nested model paths only affect UI display names."""
         model_root = tmp_path / "models"
@@ -223,7 +260,9 @@ class TestListModelsSettings:
         mock_global_settings = SimpleNamespace(
             base_path=tmp_path,
             model=SimpleNamespace(get_model_dirs=lambda base_path: [model_root]),
-            integrations=SimpleNamespace(splash_path=None),
+            integrations=SimpleNamespace(
+                splash_path=None, transformers_engine_enabled=False
+            ),
         )
 
         with (
@@ -632,7 +671,11 @@ def _mock_global_settings(api_key=None):
 
 def _loopback_http_request():
     """Create the request state accepted by the loopback-only setup endpoint."""
-    return SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
+    return SimpleNamespace(
+        client=SimpleNamespace(host="127.0.0.1"),
+        url=SimpleNamespace(hostname="127.0.0.1"),
+        headers={},
+    )
 
 
 def _patch_getter(mock_settings):
@@ -885,8 +928,7 @@ class TestLoginEndpoint:
 class TestStatsSecurity:
     """Tests for /admin/api/stats response hardening."""
 
-    def test_stats_response_includes_api_key_for_admin(self):
-        """The stats payload includes api_key for admin CLI snippet generation."""
+    def test_stats_response_reports_api_key_set_without_secret(self):
         mock_settings = MagicMock()
         mock_settings.server.host = "127.0.0.1"
         mock_settings.server.port = 9981
@@ -911,8 +953,15 @@ class TestStatsSecurity:
         ):
             result = asyncio.run(admin_routes.get_server_stats(is_admin=True))
 
-        # api_key is included for admin-only CLI snippet generation in the dashboard
-        assert result["api_key"] == "super-secret-key"
+        assert result["api_key_set"] is True
+        assert "api_key" not in result
+
+    def test_reveal_api_key_returns_stored_secret(self):
+        mock_settings = MagicMock()
+        mock_settings.auth.api_key = "super-secret-key"
+        with patch.object(admin_routes, "_get_global_settings", return_value=mock_settings):
+            result = asyncio.run(admin_routes.reveal_api_key(is_admin=True))
+        assert result == {"api_key": "super-secret-key"}
 
     def test_activity_response_does_not_build_runtime_cache_observability(self):
         active_models = {"models": [{"id": "model-a"}]}
@@ -1015,6 +1064,20 @@ class TestStatsSecurity:
         mock_resolve.assert_not_called()
         call_args = mock_metrics.get_snapshot.call_args
         assert call_args.kwargs["model_id"] == ""
+
+    def test_engine_info_reads_package_metadata_once(self):
+        admin_routes._get_engine_info.cache_clear()
+        try:
+            with patch(
+                "importlib.metadata.distribution",
+                side_effect=importlib.metadata.PackageNotFoundError,
+            ) as distribution:
+                admin_routes._get_engine_info()
+                admin_routes._get_engine_info()
+        finally:
+            admin_routes._get_engine_info.cache_clear()
+
+        assert distribution.call_count == 5
 
 
 class TestRuntimeCacheObservability:

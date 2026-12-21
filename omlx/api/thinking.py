@@ -13,6 +13,8 @@ import re
 from collections.abc import Callable, Sequence
 from typing import List, Optional, Tuple
 
+from ..utils.tokenizer import is_qwen3_model
+
 # Tags used for thinking blocks
 _OPEN_TAG = "<think>"
 _CLOSE_TAG = "</think>"
@@ -22,6 +24,16 @@ _MINIMAX_OPEN_TAG = "<mm:think>"
 _MINIMAX_CLOSE_TAG = "</mm:think>"
 _HY3_OPEN_TAG = "<think:opensource>"
 _HY3_CLOSE_TAG = "</think:opensource>"
+
+
+def normalize_think_tags(text: str) -> str:
+    return (
+        text.replace(_MINIMAX_OPEN_TAG, _OPEN_TAG)
+        .replace(_MINIMAX_CLOSE_TAG, _CLOSE_TAG)
+        .replace(_HY3_OPEN_TAG, _OPEN_TAG)
+        .replace(_HY3_CLOSE_TAG, _CLOSE_TAG)
+    )
+
 
 # Regex for non-streaming extraction (complete text)
 _THINKING_PATTERN = re.compile(r'<think>(.*?)</think>', re.DOTALL)
@@ -92,15 +104,44 @@ def _think_end_token_ids(tokenizer) -> list[int] | None:
     return None
 
 
+_TURN_START_TAGS = (
+    "<|im_start|>",
+    "<|start_header_id|>",
+    "<start_of_turn>",
+    "<｜Assistant｜>",
+)
+
+
+def final_turn_start(tokenizer, prompt_token_ids: Sequence[int]) -> int | None:
+    """Return the index of the last chat turn marker, or None."""
+    markers = {
+        token_id
+        for token_id in (
+            _convert_token_to_id(tokenizer, tag) for tag in _TURN_START_TAGS
+        )
+        if token_id is not None
+    }
+    if not markers:
+        return None
+    for index in range(len(prompt_token_ids) - 1, -1, -1):
+        if prompt_token_ids[index] in markers:
+            return index
+    return None
+
+
 def leading_thinking_only(tokenizer) -> bool:
     """Whether the model only thinks in one block at the start of its output.
 
     MiniMax M3 wraps the reasoning of a turn in one ``<mm:think>`` block
     before the response and starts a new turn to think again, so a think tag
     later in the output is text the model wrote (code that handles such tags,
-    for example), not a reasoning boundary.
+    for example), not a reasoning boundary. Qwen3 and Qwen4 chat templates
+    put the reasoning of a turn in one leading ``<think>`` block the same way.
     """
-    return _safe_tokenizer_attr(tokenizer, "think_start") == _MINIMAX_OPEN_TAG
+    if _safe_tokenizer_attr(tokenizer, "think_start") == _MINIMAX_OPEN_TAG:
+        return True
+    name = _safe_tokenizer_attr(tokenizer, "name_or_path")
+    return isinstance(name, str) and (is_qwen3_model(name) or "qwen4" in name.lower())
 
 
 def prompt_opens_thinking(
@@ -138,7 +179,12 @@ def prompt_opens_thinking(
     if not prompt_ids or not think_start_id:
         return False, think_tag
 
-    last_tokens = list(prompt_ids[-3:])
+    turn_start = final_turn_start(tokenizer, prompt_ids)
+    last_tokens = (
+        list(prompt_ids[turn_start:])
+        if turn_start is not None
+        else list(prompt_ids[-3:])
+    )
     if think_start_id not in last_tokens:
         return False, think_tag
 
@@ -206,12 +252,7 @@ def extract_thinking(
     if not text:
         return ("", "")
 
-    text = (
-        text.replace(_MINIMAX_OPEN_TAG, _OPEN_TAG)
-        .replace(_MINIMAX_CLOSE_TAG, _CLOSE_TAG)
-        .replace(_HY3_OPEN_TAG, _OPEN_TAG)
-        .replace(_HY3_CLOSE_TAG, _CLOSE_TAG)
-    )
+    text = normalize_think_tags(text)
 
     if start_in_thinking and not text.lstrip().startswith(_OPEN_TAG):
         text = _OPEN_TAG + text
@@ -700,3 +741,12 @@ class ThinkingBudgetProcessor:
                 # Lazily-created attr absent from the snapshot: drop it so
                 # the next __call__ re-baselines from the history it sees.
                 delattr(self, name)
+
+    def inert_for(self, positions: int) -> bool:
+        """Whether the next ``positions`` calls leave every logit unchanged."""
+        if self._forcing or self._waiting_utf8:
+            return False
+        if self._done:
+            # A re-entry into thinking restarts the count at zero.
+            return positions < self._budget
+        return self._thinking_tokens + positions < self._budget

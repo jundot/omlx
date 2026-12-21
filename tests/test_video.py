@@ -13,6 +13,7 @@ from omlx.utils.image import extract_images_from_messages
 from omlx.utils.video import (
     NATIVE_VIDEO_MAX_FRAMES,
     VideoInfo,
+    _decode_video_frames,
     _sample_indices,
     attach_native_video_processor,
     expand_video_parts,
@@ -20,6 +21,24 @@ from omlx.utils.video import (
     probe_video,
     write_video_data_uri,
 )
+
+
+def test_decode_video_frames_samples_at_the_given_rate_within_the_cap(tmp_path):
+    cv2 = pytest.importorskip("cv2")
+    path = tmp_path / "clip.mp4"
+    writer = cv2.VideoWriter(
+        str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10, (32, 32)
+    )
+    try:
+        for index in range(40):
+            writer.write(np.full((32, 32, 3), index * 5, dtype=np.uint8))
+    finally:
+        writer.release()
+    uri = "data:video/mp4;base64," + base64.b64encode(path.read_bytes()).decode()
+
+    assert len(_decode_video_frames(uri, 4)) == 4
+    assert len(_decode_video_frames(uri, 32, fps=1)) == 4
+    assert len(_decode_video_frames(uri, 2, fps=1)) == 2
 
 
 def test_sample_indices_are_bounded_and_chronological():
@@ -245,3 +264,14 @@ def test_native_video_token_count_rejects_degenerate_frames():
         native_video_token_count(
             VideoInfo(48, 24.0, 8000, 16), processor.video_processor
         )
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_video_size_limit_uses_decoded_bytes(monkeypatch, limit):
+    monkeypatch.setattr("omlx.utils.video.DEFAULT_MAX_VIDEO_BYTES", limit)
+    at_limit = "data:video/mp4;base64," + base64.b64encode(b"x" * limit).decode()
+    path, _ = write_video_data_uri(at_limit)
+    path.unlink()
+    over = "data:video/mp4;base64," + base64.b64encode(b"x" * (limit + 1)).decode()
+    with pytest.raises(InvalidRequestError, match="exceeds"):
+        write_video_data_uri(over)

@@ -19,11 +19,17 @@ from typing import Callable, Optional
 try:
     import mlx.core as mx
 
+    from ..oqh import targets as oqh_targets
+    from ..patches.inkling2.dspark import bundled_inkling2_dspark_path
+
     HAS_MLX = True
 except ImportError:
     HAS_MLX = False
 
 from ..model_discovery import _decode_hf_cache_model_id, _has_vision_subconfig
+from ..model_settings import is_qwen4_exp_model_type
+from ..oq import source_config
+from ..oqh import format as oqh_format
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +95,13 @@ class QuantTask:
     imatrix_seq_length: int = 512
     mtp_assistant_model_path: str = ""
     preserve_ngram_table: bool = False
+    hadamard: bool = False
+    search_helpers: tuple[str, ...] = ()
+    trust_remote_code: bool = False
+
+    @property
+    def variant(self) -> str:
+        return "h" if self.hadamard else ("e" if self.enhanced else "")
 
     def to_dict(self) -> dict:
         """Serialize task to JSON-compatible dict."""
@@ -112,6 +125,7 @@ class QuantTask:
             "output_size": self.output_size,
             "dtype": self.dtype,
             "enhanced": self.enhanced,
+            "hadamard": self.hadamard,
             "imatrix_cache_path": self.imatrix_cache_path,
         }
 
@@ -138,6 +152,10 @@ def _format_size(size_bytes: int) -> str:
 def _safetensors_size(path: Path) -> int:
     """Return the source weight size supported by the streaming quantizer."""
     return sum(file.stat().st_size for file in path.glob("*.safetensors"))
+
+
+def _has_source_config(path: Path) -> bool:
+    return (path / "config.json").exists() or (path / "params.json").exists()
 
 
 def _source_model_names(source: Path) -> tuple[str, str]:
@@ -213,7 +231,7 @@ class OQManager:
                     ) or subdir.name.startswith("."):
                         continue
                     candidates = []
-                    if (subdir / "config.json").exists():
+                    if _has_source_config(subdir):
                         candidates.append((subdir, subdir.name, None))
                     else:
                         # HF Hub cache entry: models--Org--Name/snapshots/<hash>/
@@ -230,10 +248,9 @@ class OQManager:
                             for child in _iter_readable_entries(subdir, "model group"):
                                 if child.name.startswith("."):
                                     continue
-                                if (
-                                    _is_readable_dir(child, "model group entry")
-                                    and (child / "config.json").exists()
-                                ):
+                                if _is_readable_dir(
+                                    child, "model group entry"
+                                ) and _has_source_config(child):
                                     candidates.append((child, child.name, None))
 
                     for path, display_name, source_repo_id in candidates:
@@ -241,8 +258,7 @@ class OQManager:
                             continue
                         seen.add(display_name)
                         try:
-                            with open(path / "config.json") as f:
-                                config = json.load(f)
+                            config = source_config(path)
                             size = _safetensors_size(path)
                             if size == 0:
                                 continue
@@ -274,6 +290,12 @@ class OQManager:
                                 # mm_vision_tower). Same predicate as model_discovery.
                                 "is_vlm": _has_vision_subconfig(config),
                                 "has_mtp_heads": has_mtp,
+                                "has_bundled_dspark": bundled_inkling2_dspark_path(path)
+                                is not None,
+                                "oqh_supported": oqh_targets.supports(config),
+                                "oqh_max_level": getattr(
+                                    oqh_targets.scheme_for(config), "max_level", None
+                                ),
                                 "hidden_size": tc.get("hidden_size")
                                 or config.get("hidden_size")
                                 or (tc.get("dim") if is_v41 else 0)
@@ -319,6 +341,9 @@ class OQManager:
         imatrix_seq_length: int = 512,
         mtp_assistant_model_path: str = "",
         preserve_ngram_table: bool = False,
+        hadamard: bool = False,
+        search_helpers: tuple[str, ...] = (),
+        trust_remote_code: bool = False,
     ) -> QuantTask:
         """Start a quantization job.
 
@@ -333,7 +358,10 @@ class OQManager:
                 Qwen3.5/3.6 mtp.* head (same-geometry, same-tokenizer
                 pairs only). Validated at submission.
             preserve_ngram_table: Keep DeepSeek V4.1 Engram tables in their
-                original FP8 storage instead of 4-bit affine.
+                original FP8 storage, or a Qwen4 checkpoint's n-gram PLE
+                table at checkpoint precision, instead of quantizing them.
+            search_helpers: Node ids of paired CUDA helpers that share the oQh
+                trellis search.
 
         Returns:
             The created QuantTask.
@@ -347,6 +375,7 @@ class OQManager:
             OQ_LEVELS,
             _validate_oq_dtype_for_model,
             _validate_v41_oq_settings,
+            keeps_bundled_draft,
             resolve_output_name,
             validate_gemma4_assistant_pair,
             validate_mtp_donor_pair,
@@ -361,17 +390,18 @@ class OQManager:
             raise ValueError(f"Invalid dtype {dtype!r}. Must be one of {OQ_DTYPES}")
 
         source = Path(model_path)
-        if not source.exists() or not (source / "config.json").exists():
+        if not _has_source_config(source):
             raise ValueError(f"Model not found: {model_path}")
 
-        with open(source / "config.json") as f:
-            config = json.load(f)
+        config = source_config(source)
         if config.get("model_type") == "deepseek_v41":
             _validate_v41_oq_settings(oq_level, dtype, group_size)
-        elif preserve_ngram_table:
+        elif preserve_ngram_table and not is_qwen4_exp_model_type(
+            config.get("model_type")
+        ):
             raise ValueError(
                 "Keeping the original Engram tables is only available for "
-                "DeepSeek V4.1"
+                "DeepSeek V4.1 and Qwen4 models"
             )
         _validate_oq_dtype_for_model(config, dtype)
 
@@ -414,19 +444,25 @@ class OQManager:
                         assistant.name,
                     )
 
+        # oQh builds on the oQe calibration.
+        enhanced = enhanced or hadamard
         output_name = resolve_output_name(
             output_base_name,
             oq_level,
             dtype,
-            preserve_mtp=preserve_mtp,
+            preserve_mtp=preserve_mtp
+            or keeps_bundled_draft(source, text_only=text_only),
             enhanced=enhanced,
             preserve_ngram_table=preserve_ngram_table,
+            hadamard=hadamard,
         )
         if mtp_assistant_model_path and not output_name.endswith("-mtp"):
             output_name += "-mtp"
         output_path = self._output_dir / output_name
 
-        if output_path.exists():
+        if output_path.exists() and not (
+            hadamard and oqh_format.is_unfinished_build(output_path)
+        ):
             raise ValueError(
                 f"Output directory already exists: {output_path}. "
                 "Delete it first via the Manager tab."
@@ -439,12 +475,13 @@ class OQManager:
                 and task.oq_level == oq_level
                 and task.dtype == dtype
                 and task.enhanced == enhanced
+                and task.hadamard == hadamard
                 and task.preserve_ngram_table == preserve_ngram_table
                 and task.status in _ACTIVE_STATUSES
             ):
                 raise ValueError(
                     f"Quantization for '{model_name}' at oQ{oq_level:g}"
-                    f"{'e' if enhanced else ''} "
+                    f"{'h' if hadamard else ('e' if enhanced else '')} "
                     f"({dtype}) is already in progress"
                 )
             # A failed job removes its output directory.
@@ -490,6 +527,9 @@ class OQManager:
             imatrix_seq_length=imatrix_seq_length,
             mtp_assistant_model_path=mtp_assistant_model_path,
             preserve_ngram_table=preserve_ngram_table,
+            hadamard=hadamard,
+            search_helpers=search_helpers,
+            trust_remote_code=trust_remote_code,
         )
         self._tasks[task_id] = task
 
@@ -499,7 +539,7 @@ class OQManager:
 
         logger.info(
             f"oQ quantization queued: {model_name} -> "
-            f"oQ{oq_level:g}{'e' if enhanced else ''} "
+            f"oQ{oq_level:g}{task.variant} "
             f"(task_id={task_id})"
         )
         return task
@@ -630,13 +670,13 @@ class OQManager:
                     if task_id in self._cancelled:
                         raise _QuantCancelled(f"Task {task_id} cancelled")
                     base_phase = phase.split("|", 1)[0]
-                    if base_phase.startswith("quantizing"):
+                    if base_phase.startswith("quantizing") or base_phase == "refine":
                         task.status = QuantStatus.QUANTIZING
                     elif base_phase == "saving":
                         task.status = QuantStatus.SAVING
                     else:
                         task.status = QuantStatus.LOADING
-                    task.phase = self._phase_label(phase, task.oq_level, task.enhanced)
+                    task.phase = self._phase_label(phase, task.oq_level, task.variant)
                     task.progress_detail = detail or ""
                     task.progress_meta = meta or {}
                     task.progress = pct
@@ -663,6 +703,7 @@ class OQManager:
                     task.dtype,
                     task.preserve_mtp,
                     task.auto_proxy_sensitivity,
+                    trust_remote_code=task.trust_remote_code,
                     enhanced=task.enhanced,
                     imatrix_cache_path=task.imatrix_cache_path,
                     imatrix_reuse_cache=task.imatrix_reuse_cache,
@@ -670,6 +711,8 @@ class OQManager:
                     imatrix_num_samples=task.imatrix_num_samples,
                     imatrix_seq_length=task.imatrix_seq_length,
                     preserve_ngram_table=task.preserve_ngram_table,
+                    hadamard=task.hadamard,
+                    search_helpers=task.search_helpers,
                 )
 
                 if task_id in self._cancelled:
@@ -781,15 +824,20 @@ class OQManager:
         return total_bytes > 0 and processed_bytes >= 0
 
     @staticmethod
-    def _phase_label(phase: str, oq_level: float, enhanced: bool = False) -> str:
+    def _phase_label(phase: str, oq_level: float, variant: str = "") -> str:
         """Human-readable phase label."""
-        oq_label = f"oQ{oq_level:g}{'e' if enhanced else ''}"
+        oq_label = f"oQ{oq_level:g}{variant}"
         labels = {
             "loading": "Loading model...",
             "imatrix": "Collecting oQe imatrix...",
             "quantizing": f"Quantizing to {oq_label}...",
+            "refine": "Refining oQe codes...",
+            "oqh": "Writing oQh tensors...",
             "saving": "Saving quantized model...",
         }
+        if phase.startswith("oqh|"):
+            _, pct, eta = phase.split("|")
+            return f"Writing oQh tensors: {pct}% ({eta} remaining)"
         # Handle progress: "quantizing_eta|792|879|0:02"
         if phase.startswith("quantizing_eta|"):
             parts = phase.split("|")

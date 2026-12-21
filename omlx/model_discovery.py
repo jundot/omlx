@@ -27,6 +27,8 @@ from typing import Literal
 from transformers.utils.chat_template_utils import render_jinja_template
 
 from . import gguf
+from .model_settings import QWEN4_EXP_MODEL_TYPES
+from .patches.inkling2 import INKLING2_MODEL_TYPES
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +62,7 @@ VLM_MODEL_TYPES = {
     "phi3_v",
     "paligemma",
     "mistral3",
+    "mistral_large5",
     "pixtral",
     "molmo",
     "molmo2",
@@ -70,6 +73,7 @@ VLM_MODEL_TYPES = {
     "unlimited_ocr",
     "dots_ocr",
     "glm_ocr",
+    "paddleocr_vl",
     "minimax_m3_vl",
     "minicpmv",
     "minicpmv4_7",
@@ -80,6 +84,8 @@ VLM_MODEL_TYPES = {
     "inkling_mm_model",  # config model_type of Inkling Small checkpoints
     # mlx-lm's Inkling 2 module served through the VLM engine adapter.
     "inkling2",
+    "inkling2_loop",
+    "bailing_moe_v3_vl",
     "muse_glimmer",
     "muse_spark",
     "glm5_next",
@@ -87,17 +93,24 @@ VLM_MODEL_TYPES = {
     "qwen3_omni_moe",
 }
 
-# Text-only model families that are implemented in mlx-vlm rather than
-# mlx-lm. They still use the VLM engine because that path loads mlx-vlm
+# Model families that are implemented in mlx-vlm rather than mlx-lm, mostly
+# text-only ones. They use the VLM engine because that path loads mlx-vlm
 # models and adapts their language model to oMLX's scheduler.
 VLM_NATIVE_TEXT_MODEL_TYPES = {
     "cohere2_moe",
+    "minicpm5_moe",
     "flint",
     # Same mlx-vlm text tower as LFM3-VL, LFM3-Audio and LFM3-Omni.
     "lfm3",
     # mlx-lm ships its own deepseek_v41 without the oMLX cache and kernels.
     "deepseek_v41",
+    "ernie5_5_moe",
+    "mistral_large5",
     "glm5_next",
+    # Hy4 and Hy4-flash: text-only conversions have no mlx-lm module either.
+    "hy_v4_vl",
+    "hy_v4_flash",
+    *QWEN4_EXP_MODEL_TYPES,
     "minimax_m3",
     # The VLM engine's loader also reads the earlier oMLX layout of text-only
     # Muse Spark conversions.
@@ -109,6 +122,7 @@ VLM_NATIVE_TEXT_MODEL_TYPES = {
 # deliberately failing an mlx-vlm load and relying on the engine-pool fallback.
 # Remove a family once mlx-vlm provides its multimodal implementation.
 MLX_LM_TEXT_ONLY_MODEL_TYPES = {
+    "kimi_k31",
     "mimo_v2",
     "mimo_v2_flash",
 }
@@ -247,6 +261,8 @@ EMBEDDING_ARCHITECTURES = {
     "SiglipVisionModel",
     "SiglipTextModel",
     "EmbeddingGemma2Model",  # via mlx-vlm; has vision_config, checked before VLM
+    "Ministral3Model",
+    "Ministral3BidirectionalModel",
 }
 
 # Supported reranker architectures
@@ -826,6 +842,9 @@ def detect_model_type(model_path: Path) -> ModelType:
             )
         return "llm"
 
+    if normalized_type in QWEN4_EXP_MODEL_TYPES and not _has_vision_subconfig(config):
+        return "llm"
+
     if normalized_type in VLM_NATIVE_TEXT_MODEL_TYPES:
         logger.info(
             f"{model_type} detected as mlx-vlm native text model"
@@ -1264,6 +1283,17 @@ def _is_adapter_dir(path: Path) -> bool:
     return (path / "adapter_config.json").exists()
 
 
+def _register_adapter(adapters: dict[str, str], path: Path, adapter_id: str) -> None:
+    if adapter_id in adapters:
+        logger.warning(
+            f"Duplicate LoRA adapter id '{adapter_id}' at {path}, "
+            f"keeping {adapters[adapter_id]}"
+        )
+        return
+    adapters[adapter_id] = str(path)
+    logger.info(f"Found LoRA adapter: {adapter_id}")
+
+
 def _is_model_dir(path: Path) -> bool:
     """Check if a directory contains a valid model (has config.json)."""
     return (path / "config.json").exists() and not _is_adapter_dir(path)
@@ -1638,6 +1668,29 @@ def _declared_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def is_ernie5_5_release_config(config: dict) -> bool:
+    """True for the FP4 or FP8 ERNIE 5.5 release its loader repacks."""
+    quantization = config.get("quantization_config")
+    return (
+        config.get("model_type") == "ernie5_5_moe"
+        and config.get("quantization") is None
+        and isinstance(quantization, dict)
+        and quantization.get("quant_method") == "fp8"
+        and quantization.get("weight_block_size") == [128, 128]
+    )
+
+
+def is_inkling2_release_config(config: dict) -> bool:
+    """True for the ModelOpt Inkling 2 release its loader repacks."""
+    quantization = config.get("quantization_config")
+    return (
+        config.get("model_type") in INKLING2_MODEL_TYPES
+        and not isinstance(config.get("quantization"), dict)
+        and isinstance(quantization, dict)
+        and quantization.get("quant_method") == "modelopt"
+    )
+
+
 def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
     """Heuristic for HF cache entries that can be loaded without conversion."""
     if not _is_model_dir(model_dir):
@@ -1682,6 +1735,14 @@ def _is_hf_cache_mlx_compatible(model_dir: Path, source_repo_id: str) -> bool:
         logger.info(
             f"Treating HF cache model as MLX-compatible speculative-decoding "
             f"helper: {source_repo_id}"
+        )
+        return True
+
+    if isinstance(config, dict) and (
+        is_ernie5_5_release_config(config) or is_inkling2_release_config(config)
+    ):
+        logger.info(
+            f"Treating HF cache model as repacked by an oMLX loader: {source_repo_id}"
         )
         return True
 
@@ -1787,8 +1848,9 @@ def _register_model(
         except Exception:
             pass
 
-        # Keep text-only capability metadata when selecting the VLM MTP engine.
-        if model_type == "llm" and _gemma4_text_only_wants_vlm_engine(_config):
+        if model_type == "llm" and config_model_type in QWEN4_EXP_MODEL_TYPES:
+            engine_type = "vlm"
+        elif model_type == "llm" and _gemma4_text_only_wants_vlm_engine(_config):
             engine_type = "vlm"
             logger.info(
                 "%s is text-only Gemma 4 with a merged MTP head; serving it "
@@ -2009,7 +2071,9 @@ def _owner_folder(path: Path, model_dirs: list[Path]) -> str | None:
 
 
 def discover_models(
-    model_dir: Path, gguf_root: Path | None = None
+    model_dir: Path,
+    gguf_root: Path | None = None,
+    adapters: dict[str, str] | None = None,
 ) -> dict[str, DiscoveredModel]:
     """
     Scan model directory with two-level discovery.
@@ -2039,10 +2103,14 @@ def discover_models(
     Args:
         model_dir: Path to directory containing model subdirectories
         gguf_root: Where GGUF model folders are generated; None skips GGUFs
+        adapters: Receives LoRA adapter folders as {adapter_id: path}. They are
+            never models: a model's settings apply one on top of its weights.
 
     Returns:
         Dictionary mapping model_id to DiscoveredModel
     """
+    if adapters is None:
+        adapters = {}
     access_error = model_directory_access_error(model_dir)
     if access_error is not None:
         if "not readable" in access_error:
@@ -2059,10 +2127,7 @@ def discover_models(
             continue
 
         if _is_adapter_dir(subdir):
-            logger.info(
-                f"Skipping LoRA adapter: {subdir.name} "
-                "(oMLX does not support LoRA/PEFT adapters)"
-            )
+            _register_adapter(adapters, subdir, subdir.name)
         elif _register_gguf_folder(models, subdir, gguf_root):
             pass
         elif _is_model_dir(subdir):
@@ -2072,7 +2137,11 @@ def discover_models(
             # HF Hub cache entry: models--Org--Name/snapshots/<hash>/
             hf_resolved = _resolve_hf_cache_entry(subdir)
             if hf_resolved is not None:
-                if _register_gguf_folder(
+                if _is_adapter_dir(hf_resolved.snapshot_path):
+                    _register_adapter(
+                        adapters, hf_resolved.snapshot_path, hf_resolved.model_id
+                    )
+                elif _register_gguf_folder(
                     models,
                     hf_resolved.snapshot_path,
                     gguf_root,
@@ -2105,10 +2174,8 @@ def discover_models(
                 ):
                     continue
                 if _is_adapter_dir(child):
-                    logger.info(
-                        f"Skipping LoRA adapter: {child.name} "
-                        "(oMLX does not support LoRA/PEFT adapters)"
-                    )
+                    has_children = True
+                    _register_adapter(adapters, child, child.name)
                 elif _register_gguf_folder(models, child, gguf_root):
                     has_children = True
                 elif _skip_splash_package(child):
@@ -2135,7 +2202,9 @@ def discover_models(
 
 
 def discover_models_from_dirs(
-    model_dirs: list[Path], gguf_root: Path | None = None
+    model_dirs: list[Path],
+    gguf_root: Path | None = None,
+    adapters: dict[str, str] | None = None,
 ) -> dict[str, DiscoveredModel]:
     """
     Scan multiple model directories and merge results.
@@ -2145,6 +2214,7 @@ def discover_models_from_dirs(
 
     Args:
         model_dirs: List of paths to directories containing model subdirectories
+        adapters: Receives LoRA adapter folders, earlier directory first
 
     Returns:
         Dictionary mapping model_id to DiscoveredModel
@@ -2158,7 +2228,7 @@ def discover_models_from_dirs(
             continue
 
         try:
-            discovered = discover_models(model_dir, gguf_root)
+            discovered = discover_models(model_dir, gguf_root, adapters)
         except ValueError as e:
             logger.warning(f"Skipping directory {model_dir}: {e}")
             continue

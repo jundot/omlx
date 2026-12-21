@@ -17,7 +17,7 @@ long-context replies accepted fewer tokens than the MTP chain they replace);
 only the 32 most recent occurrences are compared, which bounds the host time
 a cycle spends on repetitive text; and a copy proposes 7 tokens, or, on a
 target that verifies 16-row windows, 15 when the tail repeats the source
-verbatim for the whole 64-token match and the previous copy was accepted whole
+verbatim for the configured match length and the previous copy was accepted whole
 (text being copied out, like an edited file, rather than a repeated pattern
 whose details change every few lines).
 """
@@ -30,11 +30,12 @@ import numpy as np
 
 # One verify window carries the pending token plus the drafts. Qwen4-Exp's
 # row-exact verify kernels (MoE routed window, router, row-exact qmv, fused
-# attention, GDN verify, hyper-connections) cover 16 rows, so there a copy
-# proposes at most 15 tokens. An 8-row window costs about 55% of a 16-row one
-# (M5 Ultra), so the wide window is kept for verbatim runs, where it is
-# accepted whole. Other targets keep 8-row windows (GLM-5.3's sparse caches
-# cannot undo a longer verify block), so their copies stay at 7 tokens.
+# attention, GDN verify, hyper-connections) and Inkling 2's compiled verify
+# cover 16 rows, so there a copy proposes at most 15 tokens. An 8-row window
+# costs about 55% of a 16-row one (M5 Ultra), so the wide window is kept for
+# verbatim runs, where it is accepted whole. Other targets keep 8-row windows
+# (GLM-5.3's sparse caches cannot undo a longer verify block), so their copies
+# stay at 7 tokens.
 MAX_COPY = 15
 _NARROW_COPY = 7
 _MAX_MATCH = 64
@@ -60,9 +61,12 @@ class ContextCopy:
     contiguous ascending run. Tokens appended later go into a dict.
     """
 
-    def __init__(self, wide_window: bool = False) -> None:
+    def __init__(
+        self, wide_window: bool = False, *, wide_after_one_window: bool = False
+    ) -> None:
         """``wide_window``: the target verifies 16-row windows (MAX_COPY + 1)."""
         self._wide_window = wide_window
+        self._wide_match = MAX_COPY + 1 if wide_after_one_window else _MAX_MATCH
         self._ids: List[int] = []
         self._sorted_keys = np.zeros(0, dtype=np.int64)
         self._sorted_ends = np.zeros(0, dtype=np.int64)
@@ -70,6 +74,10 @@ class ContextCopy:
         self._misses = 0
         self._quiet = 0
         self._wide = False
+
+    @property
+    def wide_window(self) -> bool:
+        return self._wide_window
 
     def _rebuild(self, history: Sequence[int]) -> None:
         self._ids = list(history)
@@ -111,8 +119,12 @@ class ContextCopy:
                     bucket.append(end)
         return bool(rebuilt)
 
-    def propose(self, limit: int) -> List[int]:
-        """Tokens that followed the longest earlier match of the tail."""
+    def propose(self, limit: int, wide_limit: int | None = None) -> List[int]:
+        """Tokens that followed the longest earlier match of the tail.
+
+        ``wide_limit`` (default ``limit``) caps a verbatim wide copy, so a
+        block drafter's caller can let one run past its block.
+        """
         if self._quiet:
             self._quiet -= 1
             return []
@@ -122,7 +134,7 @@ class ContextCopy:
             return []
         key = _key(ids[-3], ids[-2], ids[-1])
         # Newest first; the tail's own entry is skipped below.
-        candidates = list(reversed(self._recent.get(key, ())))
+        candidates = list(reversed(self._recent.get(key, ())[-_CANDIDATES:]))
         if len(candidates) < _CANDIDATES:
             lo = int(np.searchsorted(self._sorted_keys, key, "left"))
             hi = int(np.searchsorted(self._sorted_keys, key, "right"))
@@ -143,8 +155,11 @@ class ContextCopy:
                     break
         if best_len < _ENTER_MATCH:
             return []
-        verbatim = self._wide_window and self._wide and best_len == _MAX_MATCH
-        take = min(limit, MAX_COPY if verbatim else _NARROW_COPY)
+        verbatim = self._wide_window and self._wide and best_len >= self._wide_match
+        if verbatim:
+            take = min(limit if wide_limit is None else wide_limit, MAX_COPY)
+        else:
+            take = min(limit, _NARROW_COPY)
         copied = ids[best_end + 1 : best_end + 1 + take]
         return copied if len(copied) >= _MIN_COPY else []
 

@@ -37,6 +37,10 @@ class TestCheckUpdate:
     def teardown_method(self):
         _reset_cache()
 
+    @pytest.fixture(autouse=True)
+    def _stable_install(self, monkeypatch):
+        monkeypatch.setattr(admin_routes, "_omlx_version", "0.4.0")
+
     @pytest.mark.asyncio
     async def test_update_available(self):
         """Should return update_available=True when newer version exists."""
@@ -53,6 +57,25 @@ class TestCheckUpdate:
         assert result["update_available"] is True
         assert result["latest_version"] == "99.0.0"
         assert "releases/tag" in result["release_url"]
+
+    @pytest.mark.asyncio
+    async def test_stable_update_after_full_prerelease_page(self):
+        prereleases = [{"tag_name": f"v99.1.0.dev{i}"} for i in range(20)]
+        first_page = _FakeResponse(200, prereleases)
+        second_page = _FakeResponse(200, [{"tag_name": "v99.0.0"}])
+
+        with (
+            patch.object(admin_routes, "_read_update_channel", return_value="stable"),
+            patch.object(
+                admin_routes.requests, "get", side_effect=[first_page, second_page]
+            ) as get,
+        ):
+            result = await admin_routes.check_update(is_admin=True)
+
+        assert result["update_available"] is True
+        assert result["latest_version"] == "99.0.0"
+        assert get.call_args.kwargs["params"]["page"] == 2
+        assert get.call_count == 2
 
     @pytest.mark.asyncio
     async def test_no_update(self):
@@ -195,7 +218,7 @@ class TestCheckUpdate:
         )
 
         with (
-            patch("omlx.admin.routes._omlx_version", "0.4.0rc1"),
+            patch("omlx.admin.routes._omlx_version", "0.3.12"),
             patch("omlx.admin.routes._read_update_channel", return_value="stable"),
             patch("omlx.admin.routes.asyncio") as mock_asyncio,
         ):
@@ -206,6 +229,32 @@ class TestCheckUpdate:
         assert result["update_available"] is False
         assert result["latest_version"] is None
         assert result["update_channel"] == "stable"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("installed", "tags", "latest", "channel"),
+        [
+            ("0.4.0rc1", ["v0.4.0rc2", "v0.4.1.dev1"], "0.4.0rc2", "release_candidate"),
+            ("0.4.1.dev1", ["v0.4.1", "v0.4.2.dev1"], "0.4.2.dev1", "dev"),
+        ],
+    )
+    async def test_stable_channel_follows_installed_prerelease(
+        self, installed, tags, latest, channel
+    ):
+        fake_resp = _FakeResponse(200, [{"tag_name": tag} for tag in tags])
+
+        with (
+            patch("omlx.admin.routes._omlx_version", installed),
+            patch("omlx.admin.routes._read_update_channel", return_value="stable"),
+            patch("omlx.admin.routes.asyncio") as mock_asyncio,
+        ):
+            mock_asyncio.to_thread = _make_async_return(fake_resp)
+
+            result = await admin_routes.check_update(is_admin=True)
+
+        assert result["update_available"] is True
+        assert result["latest_version"] == latest
+        assert result["update_channel"] == channel
 
     @pytest.mark.asyncio
     async def test_rc_channel_shows_final_release(self):
@@ -283,7 +332,7 @@ class TestCheckUpdate:
             return fake_resp
 
         with (
-            patch("omlx.admin.routes._omlx_version", "0.4.0rc1"),
+            patch("omlx.admin.routes._omlx_version", "0.3.12"),
             patch(
                 "omlx.admin.routes._read_update_channel",
                 side_effect=lambda: next(channels),

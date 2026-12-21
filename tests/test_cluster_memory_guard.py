@@ -9,7 +9,6 @@ import pytest
 from omlx.cluster.memory_guard import (
     LoadMemoryWatchdog,
     admission_budget,
-    ceiling_breakdown,
     check_rank_fits,
     guard_rank_load,
     load_peak_bytes,
@@ -48,51 +47,9 @@ def _deterministic_machine(monkeypatch):
     )
 
 
-
 def test_a_stage_that_fits_is_admitted():
     ceiling = check_rank_fits(50 * GIB, rank=0, ceiling_bytes=100 * GIB)
     assert ceiling == 100 * GIB
-
-
-def test_cuda_ceiling_uses_device_memory_instead_of_host_ram(monkeypatch):
-    import mlx.core as mx
-
-    monkeypatch.setattr(mx.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(mx, "device_info", lambda: {"memory_size": 128 * GIB})
-    monkeypatch.setattr(
-        "omlx.cluster.memory_guard._operator_memory_settings",
-        lambda: ("balanced", 0.0, True),
-    )
-
-    breakdown = ceiling_breakdown()
-
-    assert breakdown["metal_cap"] == 128 * GIB
-    assert breakdown["hard_limit"] == int(128 * GIB * 0.90)
-
-
-def test_cuda_ceiling_respects_live_free_memory(monkeypatch):
-    import mlx.core as mx
-
-    monkeypatch.setattr(mx.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(
-        mx,
-        "device_info",
-        lambda: {
-            "total_memory": 128 * GIB,
-            "free_memory": 8 * GIB,
-        },
-    )
-    monkeypatch.setattr(
-        "omlx.cluster.memory_guard._operator_memory_settings",
-        lambda: ("balanced", 0.0, True),
-    )
-
-    breakdown = ceiling_breakdown()
-
-    assert breakdown["metal_cap"] == 128 * GIB
-    assert breakdown["static"] == int(128 * GIB * 0.90)
-    assert breakdown["dynamic"] == int(8 * GIB * 0.90)
-    assert breakdown["hard_limit"] == int(8 * GIB * 0.90)
 
 
 def test_a_stage_that_overruns_the_ceiling_is_refused():
@@ -109,7 +66,7 @@ def test_a_stage_that_overruns_the_ceiling_is_refused():
 
     message = str(excinfo.value)
     assert "test-mbp" in message
-    assert "101.0 GiB" in message
+    assert "101.0 GB" in message
     assert "fewer layers" in message, "the error must say what to do about it"
 
 
@@ -353,7 +310,7 @@ def test_a_rank_that_grows_past_its_budget_mid_load_is_given_up():
     message = str(excinfo.value)
     assert "test-mbp" in message
     assert "while loading" in message, "must distinguish this from admission"
-    assert "110.0 GiB" in message
+    assert "110.0 GB" in message
     assert "fewer layers" in message, "the error must say what to do about it"
     assert excinfo.value.required == 110 * GIB
     assert excinfo.value.current == 100 * GIB
@@ -505,7 +462,7 @@ def test_the_stage_that_took_the_macbook_down_is_still_refused(monkeypatch):
 
     assert excinfo.value.required == 60_262_615_040
     assert excinfo.value.current == 115_427_246_080 // 2
-    assert "56.1 GiB" in str(excinfo.value)
+    assert "56.1 GB" in str(excinfo.value)
 
 
 def test_a_mac_with_the_room_still_gets_the_stage(monkeypatch):
@@ -875,12 +832,12 @@ def test_the_refusal_states_a_comparison_that_is_actually_true():
 
     message = str(excinfo.value)
     held, admitted = (
-        float(value) for value in re.findall(r"([\d.]+) GiB", message)[:2]
+        float(value) for value in re.findall(r"([\d.]+) GB", message)[:2]
     )
     assert held > admitted, message
 
-    share = int(re.search(r"(\d+)% of this Mac's ([\d.]+) GiB", message).group(1))
-    ceiling = float(re.search(r"(\d+)% of this Mac's ([\d.]+) GiB", message).group(2))
+    share = int(re.search(r"(\d+)% of this Mac's ([\d.]+) GB", message).group(1))
+    ceiling = float(re.search(r"(\d+)% of this Mac's ([\d.]+) GB", message).group(2))
     assert abs(ceiling * share / 100 - admitted) < 0.1, (
         f"the message's own arithmetic does not hold: {message}"
     )

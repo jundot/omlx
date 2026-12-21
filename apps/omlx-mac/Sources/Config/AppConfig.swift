@@ -30,8 +30,9 @@ struct AppConfig: Sendable, Equatable, Codable {
     /// The connectable host — normalises wildcard/local binds to loopback
     /// because they are bind addresses, not always connectable URL hosts.
     var host: String {
-        Self.connectableHost(for: bindAddress)
+        Self.connectableHost(for: bindAddress, tlsEnabled: tlsEnabled)
     }
+    var tlsEnabled = false
     var port: Int
     /// Whether the macOS app should start the managed server automatically
     /// when the app launches.
@@ -113,7 +114,8 @@ struct AppConfig: Sendable, Equatable, Codable {
             .path
     }
 
-    static func connectableHost(for bindAddress: String) -> String {
+    static func connectableHost(for bindAddress: String, tlsEnabled: Bool = false) -> String {
+        if tlsEnabled { return "127.0.0.1" }
         var host = primaryBindHost(for: bindAddress)
         if host.hasPrefix("[") && host.hasSuffix("]") {
             host = String(host.dropFirst().dropLast())
@@ -290,6 +292,7 @@ struct AppConfig: Sendable, Equatable, Codable {
         if let slice = try? readSettings(basePath: c.basePath) {
             if let h = slice.bindAddress { c.bindAddress = h }
             if let p = slice.port { c.port = p }
+            if let tls = slice.tlsEnabled { c.tlsEnabled = tls }
             if let autoStart = slice.autoStartOnLaunch {
                 c.autoStartOnLaunch = autoStart
             }
@@ -399,6 +402,7 @@ struct AppConfig: Sendable, Equatable, Codable {
     struct ServerSettingsSlice {
         var bindAddress: String?
         var port: Int?
+        var tlsEnabled: Bool?
         var autoStartOnLaunch: Bool?
         var apiKey: String?
         var modelDirs: [String]?
@@ -421,6 +425,7 @@ struct AppConfig: Sendable, Equatable, Codable {
         let auth   = json["auth"]   as? [String: Any]
         let model  = json["model"]  as? [String: Any]
         let hf     = json["huggingface"] as? [String: Any]
+        let tls    = json["tls"] as? [String: Any]
         // `host` remains the Python/admin settings key. `bind_address` is a
         // read-only compatibility fallback for builds that briefly wrote it.
         let bindAddr = server?["host"] as? String
@@ -428,6 +433,7 @@ struct AppConfig: Sendable, Equatable, Codable {
         return ServerSettingsSlice(
             bindAddress: bindAddr,
             port: server?["port"] as? Int,
+            tlsEnabled: tls?["enabled"] as? Bool,
             autoStartOnLaunch: server?["auto_start_on_launch"] as? Bool,
             apiKey: auth?["api_key"] as? String,
             modelDirs: model?["model_dirs"] as? [String],

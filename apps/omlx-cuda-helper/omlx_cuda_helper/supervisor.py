@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Runs the GPU stages of at most one prefill session.
+"""Runs the GPU stages of at most one prefill session, or one oQh search.
 
 MLX uses one CUDA device per process, so each GPU gets its own stage worker;
-the last stage is the endpoint the oMLX host connects to.
+the last stage is the endpoint the oMLX host connects to. An oQh search
+session runs one search worker per GPU and splits each request across them.
 """
 
 from __future__ import annotations
@@ -13,22 +14,29 @@ import logging
 import os
 import secrets
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import READY_PREFIX, families, gpus
+import numpy as np
+
+from . import READY_PREFIX, families, gpus, wire
 
 logger = logging.getLogger("omlx_cuda_helper.supervisor")
 
 # Activations of one chunk and allocator headroom on each GPU.
 RESERVE_BYTES = 6 << 30
 _READY_TIMEOUT_S = 900.0
+_SEARCH_READY_S = 60.0
+_SEARCH_FLOOR_S = 60.0
+_SEARCH_MIN_RATE = 500
 
 
 def plan_stages(
@@ -69,6 +77,18 @@ def plan_stages(
     raise RuntimeError(f"{layers} layers do not fit in the free GPU memory")
 
 
+def _fit(
+    shared: int, per_layer: list[int], layers: int, free: list[int], first_min: int
+) -> tuple[int, list[tuple[int, int, int, int]]] | None:
+    """The most layers up to ``layers`` that fit, and their stages."""
+    for count in range(layers, 0, -1):
+        try:
+            return count, plan_stages(shared, per_layer, count, free, first_min)
+        except RuntimeError:
+            continue
+    return None
+
+
 @dataclass
 class _Session:
     owner: object
@@ -79,6 +99,36 @@ class _Session:
     stages: list[tuple[int, int, int, int]]
     procs: list[subprocess.Popen] = field(default_factory=list)
     state: str = "loading"
+    packed: bool = False
+
+
+@dataclass
+class _Search:
+    owner: object
+    host: dict[str, str]
+    procs: list[subprocess.Popen] = field(default_factory=list)
+    socks: list[socket.socket] = field(default_factory=list)
+
+
+def _ask(
+    sock: socket.socket, code: str, tiles: np.ndarray
+) -> dict[str, wire.HostArray]:
+    sock.settimeout(_SEARCH_FLOOR_S + len(tiles) / _SEARCH_MIN_RATE)
+    wire.send(sock, {"code": code}, {"tiles": (tiles, "float32")})
+    reply, arrays = wire.recv(sock)
+    if reply.get("op") == "error":
+        raise RuntimeError(str(reply.get("error")))
+    return arrays
+
+
+def _reap(procs: list[subprocess.Popen]) -> None:
+    deadline = time.monotonic() + 10
+    for proc in procs:
+        try:
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
 
 class Supervisor:
@@ -89,16 +139,23 @@ class Supervisor:
         *,
         data_port: int = 0,
         worker: list[str] | None = None,
+        search_worker: list[str] | None = None,
     ):
         self.gpu_indices, self.run_dir = gpu_indices, run_dir
         self.data_port = data_port
         # The command that runs one stage; arguments are appended.
         self.worker = worker or [sys.executable, "-m", "omlx_cuda_helper.worker"]
+        self.search_worker = search_worker or [
+            sys.executable,
+            "-m",
+            "omlx_cuda_helper.trellis_search",
+        ]
         self._lock = threading.Lock()
         # Sessions load one after another: a start that takes over waits for
         # a loading session, so the host of that one hears why it ends.
         self._starting = threading.Lock()
         self._session: _Session | None = None
+        self._search: _Search | None = None
 
     def model_dir(self) -> str:
         """Real path of the running session's model folder, or ""."""
@@ -106,6 +163,14 @@ class Supervisor:
         return os.path.realpath(session.model_dir) if session else ""
 
     def status(self) -> dict[str, Any] | None:
+        search = self._search
+        if search is not None:
+            return {
+                "host": search.host.get("name"),
+                "host_node_id": search.host.get("node_id"),
+                "model": "oQh search",
+                "state": "searching",
+            }
         session = self._session
         if session is None:
             return None
@@ -146,33 +211,47 @@ class Supervisor:
         """
         with self._starting:
             with self._lock:
+                if self._search is not None:
+                    raise RuntimeError("busy: oQh search in progress")
                 self._stop(replaced=True)
                 planner = families.planner(model_type)
-                shared, per_layer = planner.plan(model_dir)
                 found = gpus.gpus(self.gpu_indices)
                 if not found:
                     raise RuntimeError("no NVIDIA GPU is available")
                 free = [gpu["free"] for gpu in found]
                 first_min = getattr(planner, "FIRST_STAGE_MIN", 1)
-                stages = None
+
+                def fits(*packed: bool) -> Any:
+                    shared, per_layer = planner.plan(model_dir, *packed)
+                    return _fit(shared, per_layer, layers, free, first_min)
+
                 # The host sizes the layers from the file sizes; what a stage
                 # really loads can be larger, so hold as many as fit.
-                for count in range(layers, 0, -1):
-                    try:
-                        stages = plan_stages(shared, per_layer, count, free, first_min)
-                    except RuntimeError:
-                        continue
-                    if count < layers:
-                        logger.warning(
-                            "%s of the %s requested layers fit in GPU memory",
-                            count,
-                            layers,
+                fit = fits()
+                packed = False
+                if (fit is None or fit[0] < layers) and getattr(
+                    planner, "PACKS_WEIGHTS", False
+                ):
+                    # Packed weights multiply slower: only to hold more layers.
+                    more = fits(True)
+                    if more is not None and (fit is None or more[0] > fit[0]):
+                        logger.info(
+                            "weights stay packed: %s layers fit, %s unpacked",
+                            more[0],
+                            fit[0] if fit else 0,
                         )
-                    layers = count
-                    break
-                if stages is None:
+                        fit, packed = more, True
+                if fit is None:
                     raise RuntimeError("not even one layer fits in the free GPU memory")
-                session = _Session(owner, host, model_dir, model_type, layers, stages)
+                count, stages = fit
+                if count < layers:
+                    logger.warning(
+                        "%s of the %s requested layers fit in GPU memory", count, layers
+                    )
+                layers = count
+                session = _Session(
+                    owner, host, model_dir, model_type, layers, stages, packed=packed
+                )
                 self._session = session
                 try:
                     readers = self._launch(session, found, warm_tokens, token, bind)
@@ -251,28 +330,13 @@ class Supervisor:
                 # Kernels read managed memory slowly there; weights go to the
                 # GPU's own memory pool.
                 command.append("--weights-on-gpu")
-            env = {
-                **os.environ,
-                # nvidia-smi numbers the GPUs by PCI bus. The default CUDA
-                # order (fastest first) differs on a machine with mixed GPUs.
-                "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
-                "CUDA_VISIBLE_DEVICES": str(gpu["index"]),
-                # MLX names a compiled kernel by its source only, so a cache
-                # shared across MLX builds hands one the kernels of another.
-                "MLX_PTX_CACHE_DIR": str(self._kernel_cache()),
-                # FP32 products pick sparse-attention blocks; TF32 would
-                # change which blocks win.
-                "MLX_ENABLE_TF32": "0",
-            }
-            if gpu.get("integrated"):
-                # Prefill kernels run slower inside CUDA graphs on an
-                # integrated GPU; the same kernels run either way.
-                env["MLX_USE_CUDA_GRAPHS"] = "0"
+            if session.packed:
+                command.append("--packed-weights")
             proc = subprocess.Popen(
                 command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                env=env,
+                env=self._env(gpu),
                 text=True,
             )
             session.procs.append(proc)
@@ -283,6 +347,86 @@ class Supervisor:
             readers.append(_ReadyLine(proc))
             previous_socket, previous_token = socket_path, own_token
         return readers
+
+    def _env(self, gpu: dict[str, Any]) -> dict[str, str]:
+        env = {
+            **os.environ,
+            # CUDA: the default device order (fastest first) is not nvidia-smi's PCI bus order on mixed GPUs.
+            "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+            "CUDA_VISIBLE_DEVICES": str(gpu["index"]),
+            # mlx: a compiled kernel is named by its source only, so each MLX build needs its own cache.
+            "MLX_PTX_CACHE_DIR": str(self._kernel_cache()),
+            # mlx: TF32 products would change which sparse-attention blocks win.
+            "MLX_ENABLE_TF32": "0",
+        }
+        if gpu.get("integrated"):
+            # CUDA: prefill kernels run slower inside CUDA graphs on an integrated GPU.
+            env["MLX_USE_CUDA_GRAPHS"] = "0"
+        return env
+
+    def open_search(self, owner: object, host: dict[str, str]) -> int:
+        """Start one oQh search worker per GPU for *owner*; returns how many."""
+        with self._lock:
+            if self._session is not None:
+                host = self._session.host.get("name") or "another host"
+                raise RuntimeError(f"busy: prefill session of {host}")
+            if self._search is not None:
+                raise RuntimeError("busy: oQh search in progress")
+            found = gpus.gpus(self.gpu_indices)
+            if not found:
+                raise RuntimeError("no NVIDIA GPU is available")
+            search = self._search = _Search(owner, host)
+            try:
+                for gpu in found:
+                    ours, theirs = socket.socketpair()
+                    search.socks.append(ours)
+                    stdin, env = theirs.fileno(), self._env(gpu)
+                    search.procs.append(
+                        subprocess.Popen(self.search_worker, stdin=stdin, env=env)
+                    )
+                    theirs.close()
+            except OSError:
+                self._stop_search(search)
+                raise
+        try:
+            for sock in search.socks:
+                sock.settimeout(_SEARCH_READY_S)
+                wire.recv(sock)
+        except (OSError, wire.ProtocolError) as error:
+            self._close_search(search)
+            raise RuntimeError(
+                "an oQh search worker did not start; see the helper log"
+            ) from error
+        return len(found)
+
+    def search(
+        self, owner: object, code: str, tiles: np.ndarray
+    ) -> dict[str, wire.HostArray]:
+        """Split *tiles* evenly across the search workers; join their results."""
+        search = self._search
+        if search is None or search.owner is not owner:
+            raise RuntimeError("no oQh search session is open on this connection")
+        parts = np.array_split(tiles, len(search.socks))
+        with ThreadPoolExecutor(len(parts)) as pool:
+            asks = [
+                pool.submit(_ask, sock, code, part)
+                for sock, part in zip(search.socks, parts)
+            ]
+        errors = [ask.exception() for ask in asks]
+        lost = next(
+            (e for e in errors if isinstance(e, (OSError, wire.ProtocolError))), None
+        )
+        if lost is not None:
+            self._close_search(search)
+            reason = "timed out" if isinstance(lost, TimeoutError) else "failed"
+            raise RuntimeError(
+                f"an oQh search worker {reason}; the search session is closed"
+            ) from lost
+        replies = [ask.result() for ask in asks]
+        return {
+            name: (np.concatenate([reply[name][0] for reply in replies]), dtype)
+            for name, (_, dtype) in replies[0].items()
+        }
 
     def _kernel_cache(self) -> Path:
         try:
@@ -307,6 +451,9 @@ class Supervisor:
             session = self._session
             if session is not None and (owner is None or session.owner is owner):
                 self._stop()
+            search = self._search
+            if search is not None and (owner is None or search.owner is owner):
+                self._stop_search(search)
 
     def _stop(self, replaced: bool = False) -> None:
         session, self._session = self._session, None
@@ -319,14 +466,22 @@ class Supervisor:
             procs = procs[:-1]
         for proc in procs:
             proc.terminate()
-        deadline = time.monotonic() + 10
-        for proc in session.procs:
-            try:
-                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+        _reap(session.procs)
         logger.info("session ended: GPU memory is free")
+
+    def _close_search(self, search: _Search) -> None:
+        with self._lock:
+            if self._search is search:
+                self._stop_search(search)
+
+    def _stop_search(self, search: _Search) -> None:
+        self._search = None
+        for sock in search.socks:
+            sock.close()
+        for proc in search.procs:
+            proc.terminate()
+        _reap(search.procs)
+        logger.info("oQh search ended: GPU memory is free")
 
 
 class _ReadyLine:
