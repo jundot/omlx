@@ -17,12 +17,18 @@ the classification logic are exercised regardless.
 from __future__ import annotations
 
 import sys
+from importlib import import_module
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 mx = pytest.importorskip("mlx.core")
+mlx_nn = import_module("mlx.nn")
+qad_dispatch = import_module("omlx.patches.qwen35_oq_a8")
+numerics_revision_for_model = import_module(
+    "omlx.cache.paged_ssd_cache"
+).numerics_revision_for_model
 
 GROUP_SIZE = 64
 
@@ -1337,6 +1343,90 @@ def _quantize_muse_linears(module, names, bits=4):
         )
 
 
+def _muse_qad_layer():
+    layer = mlx_nn.Module()
+    layer.mlp = mlx_nn.Module()
+    layer.self_attn = mlx_nn.Module()
+    for block, names in (
+        (layer.mlp, ("gate_proj", "up_proj", "down_proj")),
+        (layer.self_attn, ("q_proj", "k_proj", "v_proj", "gate_proj", "o_proj")),
+    ):
+        for name in names:
+            linear = _quantized_linear(512, 512, 4)
+            linear.set_dtype(mx.bfloat16)
+            for attr in ("scales", "biases"):
+                t = getattr(linear, attr)
+                setattr(linear, attr, mx.repeat(t[:, ::4], 4, axis=1))
+            setattr(block, name, linear)
+    return layer
+
+
+@requires_kernels
+@pytest.mark.parametrize(
+    "mismatch, faster",
+    [(None, True), (None, False), ("scales", True), ("biases", True)],
+)
+def test_muse_qad_requires_the_whole_affine_grid(monkeypatch, mismatch, faster):
+    mx.random.seed(23)
+    model = mlx_nn.Module()
+    model.layers = [_muse_qad_layer() for _ in range(4)]
+    _opt_in(model)
+    if mismatch:
+        t = getattr(model.layers[-1].self_attn.o_proj, mismatch)
+        t[-1, -1] = t[-1, -1] + 1
+
+    probes = []
+
+    def measure(key, candidate, stock, **kwargs):
+        grouped, original = candidate(), stock()
+        mx.eval(grouped, original)
+        probes.append((len(grouped), len(original)))
+        return faster
+
+    monkeypatch.setattr(qad_dispatch, "faster_on_this_gpu", measure)
+    layer = model.layers[0]
+    gate = layer.mlp.gate_proj
+    x = mx.random.normal((2, 129, 512)).astype(mx.bfloat16)
+    x[0, 0] = 127
+    x[0, 1] = -127
+    baseline = qad_dispatch.oq_a8_linear(gate, x)
+    original_revision = numerics_revision_for_model(model)
+    qad_dispatch._prepare_muse_qad(model)
+    result = qad_dispatch.oq_a8_linear(gate, x)
+    revision = numerics_revision_for_model(model)
+    if mismatch or not faster:
+        assert revision == original_revision
+        assert qad_dispatch.classify_linear(gate).group_size == 64
+        assert mx.array_equal(result, baseline).item()
+        assert probes == ([] if mismatch else [(4, 4)])
+        return
+
+    qad_dispatch._prepare_muse_qad(model)
+    assert probes == [(4, 4)]
+    assert revision == "a8-prefill-1,muse-qad-1"
+    assert result.shape == (2, 129, 512)
+    x32 = np.array(x.astype(mx.float32)).reshape(-1, 512)
+    qa, sa, ra = quantize_activations(x32, 0)
+    reference = affine_reference(
+        qa,
+        sa,
+        ra,
+        unpack_codes(np.array(gate.weight), 4, 512),
+        np.array(gate.scales.astype(mx.float32)),
+        np.array(gate.biases.astype(mx.float32)),
+        0,
+    )
+    expected = mx.array(reference.astype(np.float32)).astype(mx.bfloat16)
+    assert mx.array_equal(result.reshape(-1, 512), expected).item()
+
+    activation = qad_dispatch._swiglu()
+    u = qad_dispatch.oq_a8_linear(layer.mlp.up_proj, x)
+    down = qad_dispatch.oq_a8_linear(layer.mlp.down_proj, activation(result, u))
+    fused = qad_dispatch.oq_a8_mlp(layer.mlp, x, activation)
+    assert mx.array_equal(fused, down).item()
+    assert qad_dispatch.oq_a8_mlp(layer.mlp, x[:, :1], activation) is None
+
+
 @requires_kernels
 def test_muse_attention_wrapper_routes_prefill_and_leaves_decode_untouched(
     monkeypatch,
@@ -1410,14 +1500,27 @@ def test_muse_a8_patch_installs_both_wrappers(monkeypatch):
     from mlx_vlm.models.muse_glimmer.language import MLP, Attention
 
     monkeypatch.setattr(dispatch, "_MUSE_PATCHED", False)
+    # Earlier model loads may already have wrapped these shared classes.
+    # Restore both the callable and its markers when the test exits.
+    for cls in (MLP, Attention):
+        original = getattr(cls, "_omlx_oq_a8_original_call", cls.__call__)
+        monkeypatch.setattr(cls, "__call__", original)
+        monkeypatch.setattr(cls, "_omlx_oq_a8_patched", False, raising=False)
+        monkeypatch.setattr(cls, "_omlx_oq_a8_original_call", None, raising=False)
     mlp_before = MLP.__call__
     attn_before = Attention.__call__
 
     assert dispatch._patch_muse_glimmer_a8() is True
     assert MLP._omlx_oq_a8_original_call is mlp_before
     assert Attention._omlx_oq_a8_original_call is attn_before
+    mlp_wrapper = MLP.__call__
+    attn_wrapper = Attention.__call__
+    assert mlp_wrapper is not mlp_before
+    assert attn_wrapper is not attn_before
 
     assert dispatch._patch_muse_glimmer_a8() is True
+    assert MLP.__call__ is mlp_wrapper
+    assert Attention.__call__ is attn_wrapper
     assert MLP._omlx_oq_a8_original_call is mlp_before
     assert Attention._omlx_oq_a8_original_call is attn_before
 

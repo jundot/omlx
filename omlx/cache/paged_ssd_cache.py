@@ -454,6 +454,8 @@ def numerics_revision_for_model(model: Any) -> str | None:
         for module in modules
     ):
         revisions.add("a8-prefill-1")
+    if any(getattr(module, "_omlx_muse_qad", False) for module in modules):
+        revisions.add("muse-qad-1")
     return ",".join(sorted(revisions)) or None
 
 
