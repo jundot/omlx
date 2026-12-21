@@ -790,8 +790,6 @@ def indexer_scores_h4_d128(
     (out,) = kernel(
         inputs=[
             mx.contiguous(q_chunk),
-            # The kernel accepts the cache's prefix view as it is; mx.contiguous
-            # would copy the whole key cache on every call.
             k.squeeze(1),
             mx.contiguous(w_chunk.astype(mx.float32)),
             mx.array([q_offset], dtype=mx.int32),

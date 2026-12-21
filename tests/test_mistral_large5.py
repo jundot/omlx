@@ -178,7 +178,6 @@ def test_clamped_relu2_bounds() -> None:
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize("rows", [1, 4])
 def test_indexer_scores_read_the_key_cache_in_place(rows: int) -> None:
-    # KVCache hands the indexer a prefix view of a buffer with spare rows.
     mx.random.seed(11)
     length = 100_000
     buffer = mx.random.normal((1, 1, length + 256, 128)).astype(mx.bfloat16)
@@ -201,7 +200,6 @@ def test_indexer_scores_read_the_key_cache_in_place(rows: int) -> None:
     mx.eval(got)
     grown = mx.get_peak_memory() - before
     assert mx.array_equal(got.view(mx.uint16), expected.view(mx.uint16)).item()
-    # A copy of the keys would add their 25.6 MB; the scores are under 1 MB.
     assert grown < alone.nbytes // 2
 
 
