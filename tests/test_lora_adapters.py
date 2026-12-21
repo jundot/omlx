@@ -11,9 +11,12 @@ from omlx.cache.paged_ssd_cache import numerics_revision_for_model  # noqa: E402
 from omlx.lora_adapters import (  # noqa: E402
     AdapterError,
     LoRALinear,
+    MultiLoRALinear,
     adapter_info,
     apply_adapter,
+    apply_adapter_set,
     compatibility_problem,
+    set_adapter,
 )
 from omlx.patches.inkling2.model import Inkling2Attention, TextArgs  # noqa: E402
 
@@ -122,6 +125,36 @@ def test_adapter_adds_the_scaled_update(tmp_path, fmt):
     assert _rel(model.layers[0].mlp.down_proj(h), want_down) < 0.02
     # The SSD cache must not reuse KV computed without this adapter.
     assert numerics_revision_for_model(model).startswith("lora-")
+
+
+def test_adapter_set_switches_adapters_and_leaves_out_a_refused_one(tmp_path):
+    factors = _factors()
+    (qa, qb), (da, db) = factors.values()
+    one = str(_write(tmp_path / "one", "peft", factors))
+    q_only = {"layers.1.self_attn.q_proj": (-qa, qb)}
+    two = str(_write(tmp_path / "two", "peft", q_only))
+    bad = _write(tmp_path / "bad", "peft", factors) / "adapter_model.safetensors"
+    bad.write_bytes(bad.read_bytes()[:-8])
+    bad = str(bad.parent)
+    model = _Model()
+    x = mx.random.normal((1, 3, DIMS)).astype(mx.bfloat16)
+    h = mx.random.normal((1, 3, HIDDEN)).astype(mx.bfloat16)
+    q_plain = model.layers[1].self_attn.q_proj(x)
+    down_plain = model.layers[0].mlp.down_proj(h)
+
+    wrappers, errors = apply_adapter_set(model, [None, bad, one, two])
+    assert list(errors) == [bad] and "Cannot read" in errors[bad]
+    q, down = model.layers[1].self_attn.q_proj, model.layers[0].mlp.down_proj
+    assert isinstance(q, MultiLoRALinear) and set(q.adapters) == {one, two}
+    revision = numerics_revision_for_model(model)
+    assert revision.startswith("lora-")
+    for adapter, q_scale, down_scale in ((one, 2, 2), (two, -2, 0), (None, 0, 0)):
+        set_adapter(wrappers, adapter)
+        assert _rel(q(x), q_plain + q_scale * (x @ qa.T) @ qb.T) < 0.02
+        assert _rel(down(h), down_plain + down_scale * (h @ da.T) @ db.T) < 0.02
+        assert numerics_revision_for_model(model) == revision
+    with pytest.raises(AdapterError, match="not loaded"):
+        set_adapter(wrappers, bad)
 
 
 def test_refused_adapter_leaves_the_model_unchanged(tmp_path):
@@ -323,6 +356,30 @@ def test_inkling_adapter_on_quantized_fused_projection(tmp_path):
     for index in (0, 2, 3, 4, 5):
         assert mx.array_equal(after[index], before[index])
     assert numerics_revision_for_model(model).startswith("lora-")
+
+
+def test_inkling_sidecar_applies_beside_another_adapters_in_proj(tmp_path):
+    model = _InklingModel()
+    static = _InklingModel()
+    static.update(model.parameters())
+    attn = model.layers[0].attn
+    width = attn.in_proj.weight.shape[0]
+    fused = {
+        "language_model.layers.0.attn.in_proj": (
+            mx.ones((RANK, 32)),
+            mx.ones((width, RANK)),
+        )
+    }
+    segment = {_inkling_key(0, "k_proj"): (mx.ones((RANK, 32)), mx.ones((32, RANK)))}
+    path = str(_write(tmp_path / "segment", "peft", segment))
+    apply_adapter(static, path)
+    other = str(_write(tmp_path / "fused", "peft", fused))
+    wrappers, _ = apply_adapter_set(model, [other, path])
+    set_adapter(wrappers, path)
+
+    x = mx.ones((1, 3, 32))
+    expected = _project(static.layers[0].attn, x, 2 * x, 3 * x)[1]
+    assert mx.allclose(_project(attn, x, 2 * x, 3 * x)[1], expected, atol=1e-4)
 
 
 def test_refused_inkling_adapter_leaves_the_model_unchanged(tmp_path):

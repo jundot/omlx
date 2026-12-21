@@ -805,7 +805,6 @@ def _make_patched_muse_attention(
     q8_min_tokens: int,
 ):
     def patched(self, x, mask=None, cache=None):
-        # Decode fast path first (issue #2132: per-call gate overhead).
         if x.ndim < 3 or x.shape[-2] < min_tokens:
             return orig_call(self, x, mask=mask, cache=cache)
         if not all(
@@ -822,10 +821,6 @@ def _make_patched_muse_attention(
         ):
             return orig_call(self, x, mask=mask, cache=cache)
 
-        # Mirrors the vendored muse_glimmer Attention.__call__ body with the
-        # projections routed through the native qmm tile. The vendor file
-        # lives in this repo (patches/mlx_vlm_muse_glimmer_compat), so body
-        # drift is caught by wrapper parity and native BF16 tolerance tests.
         from mlx_vlm.models.muse_glimmer import language as muse_language
 
         batch, length, _ = x.shape
@@ -855,13 +850,14 @@ def _make_patched_muse_attention(
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
 
-        output = muse_language.scaled_dot_product_attention(
+        output = muse_language._attention_sdpa(
             queries,
             keys,
             values,
             cache=cache,
             scale=self.scale,
             mask=mask,
+            sliding_window=self.sliding_window,
         )
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
         output = output * mx.sigmoid(_linear_qmm(self.gate_proj, x, variant))
