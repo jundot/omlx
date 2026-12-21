@@ -121,6 +121,12 @@ class ModelLayout:
     # holds instead of the average above, which under-reserves whichever
     # stage carries the sources. Empty means the average is exact per layer.
     kv_bytes_per_token_layer_bytes: tuple[int, ...] = ()
+    # Per-layer cache slots that grow through two in-place buffers, each slot
+    # as (row bytes, tokens per row) — DeepSeek V4.1's compressed latent and
+    # index key. Reserved at the capacity those buffers are allocated to
+    # rather than at the rows held, since a decoding request holds both of
+    # them. Empty means the per-token series above is what the layer holds.
+    kv_growth_slot_layers: tuple[tuple[tuple[int, int], ...], ...] = ()
     supports_tensor_parallel: bool = False
     # Whether mlx-lm can split this architecture into pipeline stages. False
     # means the model runs on one node or not at all, however well it fits.
@@ -175,6 +181,16 @@ class ModelLayout:
             raise ValueError(
                 "kv_bytes_per_token_layer_bytes must give one non-negative "
                 "count per layer"
+            )
+        growth = self.kv_growth_slot_layers
+        if growth and (
+            len(growth) != len(self.layer_weight_bytes)
+            or any(tokens < 1 for layer in growth for _, tokens in layer)
+            or any(row_bytes < 0 for layer in growth for row_bytes, _ in layer)
+        ):
+            raise ValueError(
+                "kv_growth_slot_layers must give one layer per weight, with "
+                "non-negative row bytes and positive tokens per row"
             )
         if self.tensor_parallel_kv_heads == 0:
             object.__setattr__(
@@ -259,6 +275,11 @@ class ModelLayout:
             payload["kv_bytes_per_token_layer_bytes"] = list(
                 self.kv_bytes_per_token_layer_bytes
             )
+        if any(self.kv_growth_slot_layers):
+            payload["kv_growth_slot_layers"] = [
+                [list(slot) for slot in layer]
+                for layer in self.kv_growth_slot_layers
+            ]
         if self.pipeline_stage_starts:
             payload["pipeline_stage_starts"] = list(self.pipeline_stage_starts)
         if any(self.tensor_parallel_ssd_layer_bytes):
@@ -317,6 +338,10 @@ class ModelLayout:
                 kv_bytes_per_token_layer_bytes=tuple(
                     int(value)
                     for value in payload.get("kv_bytes_per_token_layer_bytes", ())
+                ),
+                kv_growth_slot_layers=tuple(
+                    tuple((int(slot[0]), int(slot[1])) for slot in layer)
+                    for layer in payload.get("kv_growth_slot_layers", ())
                 ),
                 supports_tensor_parallel=bool(
                     payload.get("supports_tensor_parallel", False)
@@ -1269,6 +1294,22 @@ def _declares_pipeline(model_type: str, *, seen: frozenset[str] = frozenset()) -
 _DS41_KV_BITS, _DS41_KV_GROUP = 4, 16
 _DS41_INDEX_BITS, _DS41_INDEX_GROUP = 4, 32
 
+# A growing cache slot keeps two buffers while a request decodes
+# (omlx/patches/deepseek_v41/growth.py): the one holding the rows, and an idle
+# one the next append extends in place. A short append therefore allocates
+# room for a sixteenth more rows than it holds — at least
+# _DS41_GROWTH_FLOOR_ROWS — rounded up to _DS41_GROWTH_ALIGN_ROWS. A prefill
+# chunk allocates its buffer exactly and is never wider than that. Reserving
+# the rows alone prices a decoding request at about half what it holds: the
+# deployed checkpoint measures 890 B/token — 0.87 GiB at a 1M-token context —
+# and the buffers holding that context total 1.85 GiB by this arithmetic.
+_DS41_GROWTH_BUFFERS = 2
+_DS41_GROWTH_SLACK_DIVISOR = 16
+_DS41_GROWTH_FLOOR_ROWS = 4096
+_DS41_GROWTH_ALIGN_ROWS = 256
+# Upper bound for the context search over a grown cache: a trillion tokens.
+_MAX_GROWTH_SEARCH_TOKENS = 1 << 40
+
 
 def _ds41_text_config(config: dict[str, Any]) -> dict[str, Any]:
     text = config.get("text_config")
@@ -1288,21 +1329,24 @@ def _packed_row_bytes(width: int, bits: int, group_size: int) -> int:
     return (width // group_size) * (group_size * bits // 8 + 1)
 
 
-def _deepseek_v41_kv_bytes_per_token_layers(
+def _deepseek_v41_kv_growth_slots(
     config: dict[str, Any],
-) -> tuple[int, ...]:
-    """Per-layer cache growth of a DeepSeek V4.1 model, or () if unreadable.
+) -> tuple[tuple[tuple[int, int], ...], ...]:
+    """Per-layer growing cache slots of a DeepSeek V4.1 model, or () if unreadable.
 
     Every layer keeps a sliding window of fixed size, which no context length
     grows. A ``kv_source_layer_id`` also keeps a compressed latent of its own —
     one packed row per ``compress_ratio`` tokens — and, where it is an index
     source too, one packed index key over the same span. Layers sharing its
     ratio read both through the shared slots and store neither, so the model's
-    average is not a per-layer figure and a pipeline stage must be reserved for
-    the sources it holds. Measured against the deployed checkpoint's
+    average is not a per-layer figure and a pipeline stage must be reserved
+    for the sources it holds. Measured against the deployed checkpoint's
     prompt-cache snapshots: 890 bytes per token in all, 534 over layers 0-19
     (three ratio-2 sources at 144 + 34 bytes) and 356 over 20-39 (one ratio-1
     source at 288 + 68), each held whole by every tensor-parallel member.
+
+    Each slot is (row bytes, tokens per row) — the units the buffers that hold
+    it are allocated in.
     """
 
     text = _ds41_text_config(config)
@@ -1345,19 +1389,94 @@ def _deepseek_v41_kv_bytes_per_token_layers(
         for layer in index_sources
         if isinstance(layer, int) and not isinstance(layer, bool) and 0 <= layer < layers
     }
-    per_layer: list[int] = []
+    slots: list[tuple[tuple[int, int], ...]] = []
     for layer in range(layers):
         if layer not in source_set:
-            per_layer.append(0)
+            slots.append(())
             continue
         ratio = ratios[layer]
         if not isinstance(ratio, int) or isinstance(ratio, bool) or ratio <= 0:
             return ()
-        row = kv_row + (index_row if layer in index_set else 0)
-        per_layer.append(-(-row // ratio))
-    if not any(per_layer):
+        slots.append(
+            ((kv_row, ratio), (index_row, ratio))
+            if layer in index_set
+            else ((kv_row, ratio),)
+        )
+    if not any(slots):
         return ()
-    return tuple(per_layer)
+    return tuple(slots)
+
+
+def _deepseek_v41_kv_bytes_per_token_layers(
+    config: dict[str, Any],
+) -> tuple[int, ...]:
+    """Per-layer cache growth per token of a DeepSeek V4.1 model, or () if unreadable.
+
+    What the rows themselves measure — the figure the prompt-cache snapshots
+    give. The buffers holding them are wider: see
+    :func:`_deepseek_v41_kv_growth_slots` and ``_DS41_GROWTH_BUFFERS``.
+    """
+
+    slots = _deepseek_v41_kv_growth_slots(config)
+    if not slots:
+        return ()
+    return tuple(
+        sum(-(-row_bytes // tokens_per_row) for row_bytes, tokens_per_row in layer)
+        for layer in slots
+    )
+
+
+def _growth_buffer_rows(rows: int) -> int:
+    """Rows a DeepSeek V4.1 growth buffer is allocated to hold for ``rows`` rows.
+
+    Mirrors ``_capacity`` in omlx/patches/deepseek_v41/growth.py for an append
+    short enough to reuse the idle buffer — a decode step: a sixteenth more
+    rows than it holds, at least _DS41_GROWTH_FLOOR_ROWS, rounded up to
+    _DS41_GROWTH_ALIGN_ROWS.
+    """
+
+    if rows <= 0:
+        return 0
+    return (
+        rows
+        + max(_DS41_GROWTH_FLOOR_ROWS, rows // _DS41_GROWTH_SLACK_DIVISOR)
+        + _DS41_GROWTH_ALIGN_ROWS
+        - 1
+    ) // _DS41_GROWTH_ALIGN_ROWS * _DS41_GROWTH_ALIGN_ROWS
+
+
+def _growth_slot_bytes(slots: tuple[tuple[int, int], ...], context_tokens: int) -> int:
+    """Bytes one layer's growth slots hold once ``context_tokens`` are cached.
+
+    Both buffers of every slot are counted: the current one, a view of the
+    rows held, and the idle one the next append extends in place. So a
+    decoding request holds up to twice its rows, rounded up to the capacity
+    the buffers were allocated to.
+    """
+
+    total = 0
+    for row_bytes, tokens_per_row in slots:
+        total += (
+            _DS41_GROWTH_BUFFERS
+            * _growth_buffer_rows(context_tokens // tokens_per_row)
+            * row_bytes
+        )
+    return total
+
+
+def _growth_slot_bytes_per_token(row_bytes: int, tokens_per_row: int) -> int:
+    """Held bytes one further token costs a slot once its buffers are growing.
+
+    The rows grow by 1/tokens_per_row a token and each is held in two buffers
+    allocated a sixteenth wider than the rows they hold.
+    """
+
+    return -(
+        -row_bytes
+        * _DS41_GROWTH_BUFFERS
+        * (_DS41_GROWTH_SLACK_DIVISOR + 1)
+        // (tokens_per_row * _DS41_GROWTH_SLACK_DIVISOR)
+    )
 
 
 def _kv_cache_replicated_across_tp(config: dict[str, Any]) -> bool:
@@ -1453,6 +1572,16 @@ def _kv_bytes_per_token_layers(config: dict[str, Any]) -> tuple[int, ...]:
 
     if _is_deepseek_v41(config):
         return _deepseek_v41_kv_bytes_per_token_layers(config)
+    return ()
+
+
+def _kv_growth_slot_layers(
+    config: dict[str, Any],
+) -> tuple[tuple[tuple[int, int], ...], ...]:
+    """Per-layer two-buffer cache slots when the architecture declares them."""
+
+    if _is_deepseek_v41(config):
+        return _deepseek_v41_kv_growth_slots(config)
     return ()
 
 
@@ -1750,6 +1879,9 @@ def inspect_safetensors_layout(model_path: str | Path) -> ModelLayout:
     kv_per_token_layers = _kv_bytes_per_token_layers(config)
     if len(kv_per_token_layers) != len(expected_indices):
         kv_per_token_layers = ()
+    kv_growth_slots = _kv_growth_slot_layers(config)
+    if len(kv_growth_slots) != len(expected_indices):
+        kv_growth_slots = ()
     return ModelLayout(
         source=str(root.resolve()),
         fixed_weight_bytes=fixed_bytes,
@@ -1766,6 +1898,7 @@ def inspect_safetensors_layout(model_path: str | Path) -> ModelLayout:
         kv_bytes_per_token_per_layer=_kv_bytes_per_token_per_layer(config),
         kv_replicated_across_tp=_kv_cache_replicated_across_tp(config),
         kv_bytes_per_token_layer_bytes=kv_per_token_layers,
+        kv_growth_slot_layers=kv_growth_slots,
         tensor_parallel_ssd_layer_bytes=(
             tuple(ssd_sizes.get(index, 0) for index in expected_indices)
             if ssd_sizes
@@ -2387,7 +2520,10 @@ def _finish_pipeline_plan(
                 ssd_weight_bytes=layer_weight_bytes - held_bytes,
                 kv_cache_bytes=kv_bytes,
                 kv_bytes_per_token=_kv_bytes_per_token_for_stage(
-                    model, end - start, start_layer=start
+                    model,
+                    end - start,
+                    start_layer=start,
+                    context_tokens=context_tokens,
                 ),
                 max_context_tokens=_max_context_for_stage(
                     model,
@@ -2572,16 +2708,36 @@ def _kv_resident_layer_bytes(
     The partitioner sizes a stage from one figure per layer, so a model whose
     layers grow the cache by different amounts supplies one figure each:
     charging every layer the average under-reserved the stage holding the
-    cache sources and over-reserved the rest. A replicated cache counts once
-    per tensor-parallel member, since each pays it whole while the stage's
-    weight bytes are divided between them.
+    cache sources and over-reserved the rest. A cache grown through buffers
+    is priced at the capacity it holds, not at its rows — see
+    :func:`_kv_layer_bytes`. A replicated cache counts once per
+    tensor-parallel member, since each pays it whole while the stage's weight
+    bytes are divided between them.
     """
 
+    scale = tensor_parallel_size if model.kv_replicated_across_tp else 1
+    return tuple(value * scale for value in _kv_layer_bytes(model, context_tokens))
+
+
+def _kv_layer_bytes(model: ModelLayout, context_tokens: int) -> tuple[int, ...]:
+    """Resident KV bytes each layer holds once ``context_tokens`` are cached.
+
+    A plain cache adds a fixed number of bytes per token, so the per-token
+    series times the context is exactly what it holds. A cache that grows
+    through buffers (DeepSeek V4.1) holds what those buffers were allocated to
+    instead — the rows at the planned context, plus the slack given them for
+    the next decode append — and that is what a decoding request carries.
+    """
+
+    if model.kv_growth_slot_layers:
+        return tuple(
+            _growth_slot_bytes(slots, context_tokens)
+            for slots in model.kv_growth_slot_layers
+        )
     series = model.kv_bytes_per_token_layer_bytes or (
         (model.kv_bytes_per_token_per_layer,) * model.layer_count
     )
-    scale = tensor_parallel_size if model.kv_replicated_across_tp else 1
-    return tuple(value * context_tokens * scale for value in series)
+    return tuple(value * context_tokens for value in series)
 
 
 def _kv_bytes_for_stage(
@@ -2601,10 +2757,10 @@ def _kv_bytes_for_stage(
 
     if context_tokens <= 0:
         return 0
-    per_token = _stage_kv_bytes_per_token(model, layer_count, start_layer)
-    if per_token <= 0:
+    layers = _kv_layer_bytes(model, context_tokens)
+    total = sum(layers[start_layer : start_layer + layer_count])
+    if total <= 0:
         return 0
-    total = per_token * context_tokens
     if model.kv_replicated_across_tp:
         return total
     return total // max(1, tensor_parallel_size)
@@ -2615,9 +2771,22 @@ def _kv_bytes_per_token_for_stage(
     layer_count: int,
     tensor_parallel_size: int = 1,
     start_layer: int = 0,
+    context_tokens: int = 0,
 ) -> int:
-    """What one more token of context costs this node."""
+    """What one more token of context costs this node.
 
+    Constant for a plain cache. A cache grown through buffers costs a step
+    whenever a buffer is reallocated, so the figure reported for it is its
+    reservation spread over the planned context.
+    """
+
+    if model.kv_growth_slot_layers and context_tokens > 0:
+        return (
+            _kv_bytes_for_stage(
+                model, layer_count, context_tokens, tensor_parallel_size, start_layer
+            )
+            // context_tokens
+        )
     per_token = _stage_kv_bytes_per_token(model, layer_count, start_layer)
     if per_token <= 0:
         return 0
@@ -2645,12 +2814,35 @@ def _max_context_for_stage(
     "not known" rather than "unlimited".
     """
 
+    spare = node.usable_bytes - weight_bytes
+    if spare <= 0:
+        return 0
+    if model.kv_growth_slot_layers:
+        # Held bytes step up as buffers are reallocated, so the answer is the
+        # last context whose held bytes still fit the spare memory.
+        def fits(context: int) -> bool:
+            return (
+                _kv_bytes_for_stage(
+                    model, layer_count, context, tensor_parallel_size, start_layer
+                )
+                <= spare
+            )
+
+        low, high = 0, 1
+        while high < _MAX_GROWTH_SEARCH_TOKENS and fits(high):
+            low, high = high, high * 2
+        while low < high:
+            middle = (low + high + 1) // 2
+            if fits(middle):
+                low = middle
+            else:
+                high = middle - 1
+        return low
     per_token = _kv_bytes_per_token_for_stage(
         model, layer_count, tensor_parallel_size, start_layer
     )
     if per_token <= 0:
         return 0
-    spare = node.usable_bytes - weight_bytes
     return max(0, spare // per_token)
 
 
@@ -2740,6 +2932,7 @@ def _tensor_stage_assignment(
     held_layer_bytes: int,
     fixed_bytes: int,
     kv_bytes: int,
+    context_tokens: int,
     workload_profile: ExecutionProfileName,
     microbatch_size: int,
     performance_aware: bool,
@@ -2771,7 +2964,11 @@ def _tensor_stage_assignment(
         tensor_parallel_size=tensor_parallel_size,
         kv_cache_bytes=kv_bytes,
         kv_bytes_per_token=_kv_bytes_per_token_for_stage(
-            model, end - start, tensor_parallel_size, start_layer=start
+            model,
+            end - start,
+            tensor_parallel_size,
+            start_layer=start,
+            context_tokens=context_tokens,
         ),
         max_context_tokens=_max_context_for_stage(
             model,
@@ -2902,6 +3099,7 @@ def _plan_uneven_tensor(
                 held_layer_bytes=held,
                 fixed_bytes=fixed[tp_rank],
                 kv_bytes=kv_bytes,
+                context_tokens=context_tokens,
                 workload_profile=workload_profile,
                 microbatch_size=microbatch_size,
                 performance_aware=performance_aware,
@@ -3166,6 +3364,7 @@ def plan_hybrid(
                     held_layer_bytes=held_layer_bytes,
                     fixed_bytes=fixed_bytes,
                     kv_bytes=kv_bytes,
+                    context_tokens=context_tokens,
                     workload_profile=workload_profile,
                     microbatch_size=microbatch_size,
                     performance_aware=performance_aware,

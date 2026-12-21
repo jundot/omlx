@@ -233,7 +233,12 @@ class TestEstimates:
 
     def test_kv_cost_prices_deepseek_v41_per_source_layer(self):
         """The uniform formula charges all 40 layers 2048 B/token; the real
-        cache grows only on the source layers, 890 B/token in all."""
+        cache grows only on the source layers.
+
+        The rows append 890 B/token. Each is held in two buffers allocated a
+        sixteenth wider for the next decode append, which is 1,894 B/token
+        over the same four sources.
+        """
 
         config = {
             "model_type": "deepseek_v41",
@@ -250,7 +255,7 @@ class TestEstimates:
             },
         }
 
-        assert rec.kv_cache_cost(config) == (890, 0)
+        assert rec.kv_cache_cost(config) == (1894, 0)
 
     def test_active_params_drop_unrouted_experts(self):
         config = {
