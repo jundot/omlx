@@ -6182,3 +6182,62 @@ async def test_broken_profile_adapter_fails_only_its_own_requests(
         assert await pool.get_engine("model-a", runtime_settings=z) is base
     assert created == [base]
     assert base.lora_adapters == [None, "y", "z"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base_broken", [False, True])
+async def test_failed_profile_load_does_not_block_base(
+    small_mock_model_dir, base_broken
+):
+    pool = _make_pool(ceiling=10 * 1024**3)
+    pool.discover_models(str(small_mock_model_dir))
+    pool._settings_manager = MagicMock()
+    pool._settings_manager.get_settings.return_value = ModelSettings()
+    profile = ModelSettings(mtp_enabled=True)
+    starts = []
+
+    def make(*args, model_settings=None, **kwargs):
+        broken = model_settings.mtp_enabled or base_broken
+        engine = MagicMock(stop=AsyncMock())
+        engine.start = AsyncMock(side_effect=RuntimeError("bad") if broken else None)
+        starts.append(engine)
+        return engine
+
+    with patch("omlx.engine_pool.BatchedEngine", side_effect=make):
+        for _ in range(3):
+            with pytest.raises(ModelUnavailableError):
+                await pool.get_engine("model-a", runtime_settings=profile)
+            if base_broken:
+                with pytest.raises(ModelUnavailableError):
+                    await pool.get_engine("model-a")
+            else:
+                assert await pool.get_engine("model-a") is starts[-1]
+        assert len(starts) == 2
+        pool.discover_models(str(small_mock_model_dir))
+        with pytest.raises(ModelUnavailableError):
+            await pool.get_engine("model-a", runtime_settings=profile)
+    assert len(starts) == 3
+
+
+@pytest.mark.asyncio
+async def test_loading_a_variant_clears_its_profile_failure(small_mock_model_dir):
+    pool = _make_pool(ceiling=10 * 1024**3)
+    pool.discover_models(str(small_mock_model_dir))
+    pool._settings_manager = MagicMock()
+    pool._settings_manager.get_settings.return_value = ModelSettings()
+    profile = ModelSettings(temperature=0.2)
+    errors = [RuntimeError("transient"), None, None]
+    engines = []
+
+    def make(*args, **kwargs):
+        engine = MagicMock(stop=AsyncMock())
+        engine.start = AsyncMock(side_effect=errors[len(engines)])
+        engines.append(engine)
+        return engine
+
+    with patch("omlx.engine_pool.BatchedEngine", side_effect=make):
+        with pytest.raises(ModelUnavailableError):
+            await pool.get_engine("model-a", runtime_settings=profile)
+        await pool.get_engine("model-a")
+        await pool._unload_engine("model-a")
+        assert await pool.get_engine("model-a", runtime_settings=profile) is engines[2]

@@ -21,7 +21,7 @@ import logging
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -431,6 +431,7 @@ class EngineEntry:
     load_failure_message: str | None = None
     load_failure_at: float | None = None
     drafter_error: str | None = None
+    profile_load_failures: dict[tuple, str] = field(default_factory=dict)
 
 
 class EnginePool:
@@ -1722,6 +1723,7 @@ class EnginePool:
                 # update the pinned flag. Replacing an in-flight entry would
                 # orphan the engine the load attaches on completion (#2307).
                 existing.is_pinned = model_id in pinned_set
+                existing.profile_load_failures.clear()
             else:
                 # New or unloaded model: create fresh entry
                 self._entries[model_id] = EngineEntry(
@@ -2079,10 +2081,17 @@ class EnginePool:
         entry.load_failure_message = None
         entry.load_failure_at = None
 
-    def _mark_load_failure(self, entry: EngineEntry, exc: BaseException) -> None:
+    def _mark_load_failure(
+        self, entry: EngineEntry, exc: BaseException, profile: tuple | None
+    ) -> str:
+        message = str(exc) or type(exc).__name__
+        if profile is not None:
+            entry.profile_load_failures[profile] = message
+            return message
         entry.load_failed = True
-        entry.load_failure_message = str(exc) or type(exc).__name__
+        entry.load_failure_message = message
         entry.load_failure_at = time.time()
+        return message
 
     @staticmethod
     def _mark_drafter_failure(
@@ -2112,10 +2121,13 @@ class EnginePool:
         available = [mid for mid in self._entries if mid != model_id]
         raise ModelNotFoundError(model_id, available)
 
-    def _raise_if_load_failed(self, model_id: str, entry: EngineEntry) -> None:
-        if not entry.load_failed:
+    def _raise_if_load_failed(
+        self, model_id: str, entry: EngineEntry, profile: tuple | None = None
+    ) -> None:
+        detail = entry.profile_load_failures.get(profile)
+        if not entry.load_failed and detail is None:
             return
-        detail = entry.load_failure_message or "previous load attempt failed"
+        detail = detail or entry.load_failure_message or "previous load attempt failed"
         logger.warning(
             "Skipping load retry for '%s' after cached failure: %s",
             model_id,
@@ -3061,6 +3073,9 @@ class EnginePool:
                 runtime_settings,
                 lora_adapters,
             )
+            profile = expected_signature if runtime_settings is not None else None
+            if profile in entry.profile_load_failures:
+                self._raise_if_load_failed(model_id, entry, profile)
             ngram_admission_ceiling = None
             model_type = (entry.config_model_type or "").replace("-", "_").lower()
             if is_qwen4_exp_model_type(model_type) or model_type == "deepseek_v41":
@@ -3370,6 +3385,7 @@ class EnginePool:
                 force_lm=force_lm,
                 runtime_settings=runtime_load_settings,
                 lora_adapters=lora_adapters,
+                profile=profile,
             )
             self._latest_model_id = model_id
 
@@ -4443,6 +4459,7 @@ class EnginePool:
         force_lm: bool = False,
         runtime_settings: object | None = None,
         lora_adapters: list[str | None] | None = None,
+        profile: tuple | None = None,
     ) -> None:
         """
         Load an engine for the specified model.
@@ -4974,6 +4991,7 @@ class EnginePool:
             entry.runtime_settings_signature = self._engine_runtime_signature(
                 model_id, model_settings, lora_adapters
             )
+            entry.profile_load_failures.pop(entry.runtime_settings_signature, None)
 
             # Propagate memory limit to new engine's scheduler
             if self._process_memory_enforcer is not None:
@@ -5075,14 +5093,14 @@ class EnginePool:
                     ),
                 ) from exc
             if not entry.abort_loading and not entry_detached:
-                self._mark_load_failure(entry, exc)
+                message = self._mark_load_failure(entry, exc, profile)
                 logger.exception(
                     "Model load failed for '%s'; caching failure until next discovery refresh",
                     model_id,
                 )
                 raise ModelUnavailableError(
                     model_id,
-                    f"Model '{model_id}' failed to load: {entry.load_failure_message}. "
+                    f"Model '{model_id}' failed to load: {message}. "
                     "Reload models after fixing the files to retry.",
                 ) from exc
             raise
