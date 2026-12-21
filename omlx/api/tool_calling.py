@@ -1527,9 +1527,17 @@ def _parse_bracket_tool_calls(text: str) -> Tuple[str, Optional[List[ToolCall]]]
         r"\[(?:Calling tool|Tool call):\s*([A-Za-z_][\w.-]*)\(({.*?})\)\]"
     )
     matched_spans: list = []
-    for match in re.finditer(pattern_with_args, text, re.DOTALL):
+    with_args = re.compile(pattern_with_args, re.DOTALL)
+    pos = 0
+    while (match := with_args.search(text, pos)) is not None:
         name = match.group(1)
         args_str = match.group(2)
+        span = match.span()
+        json_end = _json_value_end(text, match.start(2))
+        if json_end is not None and text.startswith(")]", json_end):
+            args_str = text[match.start(2) : json_end]
+            span = (match.start(), json_end + 2)
+        pos = span[1]
         try:
             arguments = json.loads(args_str)
         except _DEEP_NEST_ERRORS as exc:
@@ -1540,14 +1548,14 @@ def _parse_bracket_tool_calls(text: str) -> Tuple[str, Optional[List[ToolCall]]]
                 type(exc).__name__,
                 exc,
             )
-            matched_spans.append(match.span())
+            matched_spans.append(span)
             continue
         except (json.JSONDecodeError, ValueError):
             arguments = {"raw": args_str}
         _built = _build_tool_call(name, arguments)
         if _built is not None:
             tool_calls.append(_built)
-        matched_spans.append(match.span())
+        matched_spans.append(span)
 
     # Match without args (model-generated simplified form)
     pattern_no_args = r"\[(?:Calling tool|Tool call):\s*([A-Za-z_][\w.-]*)\]"
@@ -1573,8 +1581,10 @@ def _parse_bracket_tool_calls(text: str) -> Tuple[str, Optional[List[ToolCall]]]
         return text, None
 
     # Remove all matched spans from text
-    cleaned = re.sub(pattern_with_args, "", text, flags=re.DOTALL)
-    cleaned = re.sub(pattern_no_args, "", cleaned).strip()
+    cleaned = text
+    for start, end in sorted(matched_spans, reverse=True):
+        cleaned = cleaned[:start] + cleaned[end:]
+    cleaned = cleaned.strip()
     return cleaned, tool_calls
 
 
