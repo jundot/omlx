@@ -28,7 +28,7 @@ from omlx.engine.embedding import EmbeddingEngine
 from omlx.engine.reranker import RerankerEngine
 from omlx.mcp.types import MCPToolResult
 from omlx.models.decision import DecisionContextLengthError, DecisionRequestError
-from omlx.server import _cache_kwargs
+from omlx.server import _cache_kwargs, _server_state
 
 
 @dataclass
@@ -788,8 +788,6 @@ class TestResponsesEndpoint:
     def test_mistral5_session_format_is_not_stored(
         self, client, mock_llm_engine, monkeypatch
     ):
-        from omlx.server import _server_state
-
         monkeypatch.setattr(_server_state, "responses_store", ResponseStore())
         mock_llm_engine._model_type = "mistral_large5"
         mock_llm_engine.chat = AsyncMock(return_value=MockGenerationOutput(text="Done."))
