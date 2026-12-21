@@ -2647,6 +2647,49 @@ private struct ExperimentalSection: View {
                             ))
                         }
                     }
+                    if vm.isGlimmerAnePrefillModel && aneAdvanced {
+                        Row {
+                            Menu(String(localized: "settings.experimental.qwen_ane.tuner.menu",
+                                        defaultValue: "Tuner overrides",
+                                        comment: "Menu label for hardware overrides in the ANE split tuner")) {
+                                Toggle(String(localized: "settings.experimental.qwen_ane.tuner.allow_ane_gdn",
+                                              defaultValue: "Allow attention on ANE",
+                                              comment: "ANE tuner override: allow attention projections on the ANE"),
+                                       isOn: $vm.aneTuningAllowANEGDN)
+                                Toggle(
+                                    String(localized: "settings.experimental.qwen_ane.tuner.allow_causal_pipeline",
+                                           defaultValue: "Allow causal 2-chunk pipeline",
+                                           comment: "ANE tuner override: allow causal 2-chunk ANE/GPU staggered pipelining"),
+                                    isOn: $vm.aneTuningAllowCausalPipeline
+                                )
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                        }
+                        Row(label: String(localized: "settings.experimental.qwen_ane.sequence.label", defaultValue: "ANE Prompt Block")) {
+                            TextInput(text: vm.bindProfile($vm.qwen35AnePrefillSequenceLength), placeholder: "2048", mono: true,
+                                      isNumeric: true, range: 1024...262_144, step: 64, width: .controlCompact)
+                        }
+                        Row(label: String(localized: "settings.experimental.qwen_ane.mlp_fraction.label", defaultValue: "MLP on ANE")) {
+                            TextInput(text: vm.bindProfile($vm.qwen35AnePrefillFraction), placeholder: "0.65", mono: true,
+                                      isNumeric: true, range: 0.0...1.0, step: 0.05, width: .controlCompact)
+                        }
+                        Row(label: String(localized: "settings.experimental.qwen_ane.gdn_fraction.label", defaultValue: "Attention on ANE")) {
+                            TextInput(text: vm.bindProfile($vm.qwen35AnePrefillGdnFraction), placeholder: "1.0", mono: true,
+                                      isNumeric: true, range: 0.0...1.0, step: 0.25, width: .controlCompact)
+                        }
+                        Row(label: String(localized: "settings.experimental.qwen_ane.dual.label", defaultValue: "Use Both ANEs"),
+                            sublabel: String(localized: "settings.experimental.qwen_ane.dual.sub",
+                                             defaultValue: "Pin one resident procedure bank to each physical ANE. Recommended on M3 Ultra.")) {
+                            RowSwitch(isOn: vm.bindProfile($vm.qwen35AnePrefillDualAne))
+                        }
+                        Row(label: String(localized: "settings.experimental.qwen_ane.causal_pipeline.label",
+                                          defaultValue: "Process two blocks together"),
+                            sublabel: String(localized: "settings.experimental.qwen_ane.causal_pipeline.sub",
+                                             defaultValue: "Uses both ANEs and attention offload for causal 2-chunk overlap.")) {
+                            RowSwitch(isOn: vm.bindProfile($vm.qwen35AnePrefillCausalPipeline))
+                        }
+                    }
                 }
                 if vm.isQwen35AnePrefillModel && vm.qwen35AnePrefillEnabled && aneAdvanced {
                     Row {

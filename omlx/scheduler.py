@@ -3752,6 +3752,7 @@ class Scheduler:
                 if getattr(candidate, "_omlx_ane_backend", None) in (
                     "mistral5",
                     "qwen4",
+                    "glimmer",
                 ) and (
                     getattr(candidate, "_omlx_ane_mlp_prefill_count", 0)
                     or getattr(candidate, "_omlx_ane_gdn_prefill_count", 0)

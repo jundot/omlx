@@ -327,6 +327,8 @@ def _ane_prefill_budget_error(settings: dict, model_type: str | None) -> str | N
         if causal_pipeline and not gdn:
             return "Causal 2-chunk ANE pipeline requires ANE attention offload."
         return None
+    if backend == "glimmer":
+        return None
     if backend != "qwen":
         return None
     fraction = ane_prefill_fraction(
@@ -2589,7 +2591,7 @@ def _model_options(model_info: dict, settings) -> dict:
     ane_backend = (
         None if model_info.get("is_helper") or oqh else ane_prefill_backend(model_type)
     )
-    if ane_backend in ("mistral5", "qwen4"):
+    if ane_backend in ("mistral5", "qwen4", "glimmer"):
         try:
             from ..custom_kernels.nax import is_nax_available
 
@@ -3535,7 +3537,7 @@ async def update_model_settings(
     if "qwen35_ane_prefill_gdn_fraction" in sent:
         value = request.qwen35_ane_prefill_gdn_fraction
         gdn_backend = ane_prefill_backend(entry.config_model_type)
-        if gdn_backend in ("mistral5", "qwen4"):
+        if gdn_backend in ("mistral5", "qwen4", "glimmer"):
             if value is not None and not 0.0 <= value <= 1.0:
                 raise HTTPException(
                     status_code=400,
@@ -9862,14 +9864,16 @@ async def start_ane_tuning(
         )
 
     resolved_backend = ane_prefill_backend(entry.config_model_type)
-    if resolved_backend in ("mistral5", "qwen4"):
+    if resolved_backend in ("mistral5", "qwen4", "glimmer"):
         try:
             from ..custom_kernels.nax import is_nax_available
 
             if is_nax_available():
-                label = (
-                    "Mistral Large 5" if resolved_backend == "mistral5" else "Qwen4"
-                )
+                label = {
+                    "mistral5": "Mistral Large 5",
+                    "qwen4": "Qwen4",
+                    "glimmer": "Muse Glimmer",
+                }[resolved_backend]
                 raise HTTPException(
                     status_code=400,
                     detail=f"{label} ANE prefill is disabled on NAX GPUs.",

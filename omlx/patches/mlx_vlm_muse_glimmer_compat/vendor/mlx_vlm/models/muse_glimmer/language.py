@@ -368,6 +368,38 @@ class TextModel(nn.Module):
         if cache is None:
             cache = [None] * len(self.layers)
 
+        ane_cfg = self.__dict__.get("_omlx_ane_causal_pipeline_config")
+        if (
+            ane_cfg is not None
+            and ane_cfg.active
+            and not self.training
+            and inputs is not None
+            and inputs_embeds is None
+            and hidden_states.shape[0] == 1
+        ):
+            from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
+
+            seq_len = int(ane_cfg.sequence_length)
+            cur_len = int(hidden_states.shape[1])
+            causal_hit = bool(
+                ane_cfg.causal_pipeline
+                and (seq_len + seq_len // 4) <= cur_len <= 2 * seq_len
+            )
+            single_hit = int(seq_len * 0.95) <= cur_len <= seq_len
+            if (causal_hit or single_hit) and not is_row_exact_armed():
+                from omlx.patches.muse_glimmer_ane_prefill import (
+                    run_glimmer_causal_pair,
+                    run_glimmer_single_chunk,
+                )
+
+                if causal_hit:
+                    return run_glimmer_causal_pair(
+                        self, hidden_states, cache, ane_cfg
+                    )
+                return run_glimmer_single_chunk(
+                    self, hidden_states, cache, ane_cfg
+                )
+
         full_mask = create_attention_mask(hidden_states, cache[self.full_attention_idx])
         sliding_mask = None
         if self.sliding_attention_idx is not None:

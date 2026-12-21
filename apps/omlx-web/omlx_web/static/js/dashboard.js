@@ -3033,7 +3033,7 @@
                     patch.qwen35_ane_prefill_fraction = Number(recommendation.mlp_fraction);
                     if (recommendation.backend === 'k2') {
                         patch.qwen35_ane_prefill_shared_fraction = recommendation.shared_fraction;
-                    } else if (recommendation.backend === 'mistral5' || recommendation.backend === 'qwen4') {
+                    } else if (recommendation.backend === 'mistral5' || recommendation.backend === 'qwen4' || recommendation.backend === 'glimmer') {
                         patch.qwen35_ane_prefill_dual_ane = recommendation.dual_ane;
                         patch.qwen35_ane_prefill_tail_padding_min_tokens = Number(
                             recommendation.tail_padding_min_tokens ?? 0

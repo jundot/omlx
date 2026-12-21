@@ -147,6 +147,8 @@ def ane_prefill_backend(model_type: str | None) -> str | None:
         return "qwen"
     if is_qwen4_exp_model_type(model_type):
         return "qwen4"
+    if model_type in ("muse_glimmer", "muse_glimmer_text"):
+        return "glimmer"
     return None
 
 
@@ -161,6 +163,8 @@ def ane_prefill_fraction(value: float | None, model_type: str | None) -> float:
         return 0.55
     if backend == "qwen4":
         return 0.0
+    if backend == "glimmer":
+        return 0.65
     return 0.53
 
 
@@ -168,14 +172,22 @@ def ane_prefill_gdn_fraction(value: float | None, model_type: str | None) -> flo
     """Resolve an unset GDN/GDP ANE split for the model's backend."""
     if value is not None:
         return float(value)
-    return 1.0 if ane_prefill_backend(model_type) in ("mistral5", "qwen4") else 0.50
+    return (
+        1.0
+        if ane_prefill_backend(model_type) in ("mistral5", "qwen4", "glimmer")
+        else 0.50
+    )
 
 
 def ane_prefill_shared_fraction(value: float | None, model_type: str | None) -> float:
     """Resolve an unset shared-expert ANE split for the model's backend."""
     if value is not None:
         return float(value)
-    return 0.0 if ane_prefill_backend(model_type) in ("mistral5", "qwen4") else 1.0
+    return (
+        0.0
+        if ane_prefill_backend(model_type) in ("mistral5", "qwen4", "glimmer")
+        else 1.0
+    )
 
 
 def validate_ane_prefill(settings: dict, model_type: str | None) -> None:
@@ -197,7 +209,7 @@ def validate_ane_prefill(settings: dict, model_type: str | None) -> None:
     if backend == "k2":
         valid_fraction = 0 < fraction <= 1
         bounds = "in (0, 1]"
-    elif backend in ("mistral5", "qwen4"):
+    elif backend in ("mistral5", "qwen4", "glimmer"):
         valid_fraction = 0 <= fraction <= 1
         bounds = "in [0, 1]"
     else:
@@ -213,7 +225,7 @@ def validate_ane_prefill(settings: dict, model_type: str | None) -> None:
     )
     if not 0 <= shared <= 1:
         raise ValueError("ANE shared fraction must be in [0, 1].")
-    if backend in ("mistral5", "qwen4"):
+    if backend in ("mistral5", "qwen4", "glimmer"):
         gdn_frac = ane_prefill_gdn_fraction(
             settings.get("qwen35_ane_prefill_gdn_fraction"), model_type
         )

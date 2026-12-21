@@ -3700,6 +3700,12 @@ def _ane_prefill_status(pool) -> dict:
                 from .patches.qwen4_ane_prefill import qwen4_ane_prefill_status
 
                 st = qwen4_ane_prefill_status(mdl)
+            elif getattr(mdl, "_omlx_ane_backend", None) == "glimmer":
+                from .patches.muse_glimmer_ane_prefill import (
+                    muse_glimmer_ane_prefill_status,
+                )
+
+                st = muse_glimmer_ane_prefill_status(mdl)
             else:
                 st = qwen35_ane_prefill_status(mdl)
             if not st["attempted"]:

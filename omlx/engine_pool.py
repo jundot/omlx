@@ -1455,7 +1455,7 @@ class EnginePool:
                     model_type,
                 ),
             )
-            if backend in ("k2", "mistral5", "qwen4"):
+            if backend in ("k2", "mistral5", "qwen4", "glimmer"):
                 add(
                     "qwen35_ane_prefill_shared_fraction",
                     ane_prefill_shared_fraction(

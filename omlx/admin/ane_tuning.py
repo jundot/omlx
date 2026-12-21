@@ -47,7 +47,7 @@ _REFINE_SLOT = 5
 
 class ANETuningRequest(BaseModel):
     model_id: str
-    backend: Literal["qwen", "k2", "mistral5", "qwen4"] = "qwen"
+    backend: Literal["qwen", "k2", "mistral5", "qwen4", "glimmer"] = "qwen"
     sequence_length: int = 2048
     repeats: int = 2
     allow_cpu: bool = True
@@ -284,6 +284,20 @@ def _planned_qwen4_rows() -> list[_Candidate]:
     ]
 
 
+def _planned_glimmer_rows() -> list[_Candidate]:
+    return [
+        _Candidate("GPU only", False, backend="glimmer"),
+        _Candidate(
+            "4-layer split calibration",
+            True,
+            stage="calibration",
+            backend="glimmer",
+        ),
+        _Candidate("Predicted optimum", True, backend="glimmer"),
+        _Candidate("Full-model runner-up", True, backend="glimmer"),
+    ]
+
+
 def create_run(request: ANETuningRequest) -> ANETuningRun:
     fractions = _fraction_grid() if request.backend == "qwen" else []
     if request.backend == "qwen":
@@ -292,6 +306,8 @@ def create_run(request: ANETuningRequest) -> ANETuningRun:
         planned = _planned_mistral5_rows()
     elif request.backend == "qwen4":
         planned = _planned_qwen4_rows()
+    elif request.backend == "glimmer":
+        planned = _planned_glimmer_rows()
     else:
         planned = []
     run = ANETuningRun(
@@ -310,6 +326,11 @@ def create_run(request: ANETuningRequest) -> ANETuningRun:
         return run
     if request.backend == "qwen4":
         run.total = len(planned)
+        _runs[run.tuning_id] = run
+        return run
+    if request.backend == "glimmer":
+        # GPU baseline + 3 calibration points + 2 full-model checks
+        run.total = 6
         _runs[run.tuning_id] = run
         return run
     # This is an upper bound until the loaded checkpoint tells us whether CPU
@@ -625,6 +646,40 @@ def _settings_for_candidate(base: Any, request: ANETuningRequest, candidate: _Ca
             settings.specprefill_enabled = False
         settings.__post_init__()
         return settings
+    if candidate.backend == "glimmer":
+        settings.qwen35_ane_prefill_fraction = (
+            float(candidate.mlp_fraction)
+            if candidate.enabled and candidate.mlp_fraction is not None
+            else 0.0
+        )
+        settings.qwen35_ane_prefill_gdn = bool(
+            candidate.enabled and candidate.gdn_enabled and request.allow_ane_gdn
+        )
+        settings.qwen35_ane_prefill_gdn_fraction = (
+            float(candidate.gdn_fraction)
+            if candidate.enabled
+            and candidate.gdn_fraction is not None
+            and request.allow_ane_gdn
+            else 0.0
+        )
+        settings.qwen35_ane_prefill_shared_fraction = 0.0
+        settings.qwen35_ane_prefill_dual_ane = bool(
+            getattr(base, "qwen35_ane_prefill_dual_ane", True)
+        )
+        settings.qwen35_ane_prefill_cpu_enabled = False
+        settings.qwen35_ane_prefill_fused_down = False
+        settings.qwen35_ane_prefill_causal_pipeline = bool(
+            candidate.enabled
+            and candidate.causal_pipeline
+            and request.allow_causal_pipeline
+        )
+        settings.qwen35_ane_prefill_tail_padding_min_tokens = 0
+        if hasattr(settings, "dflash_enabled"):
+            settings.dflash_enabled = False
+        if hasattr(settings, "specprefill_enabled"):
+            settings.specprefill_enabled = False
+        settings.__post_init__()
+        return settings
     settings.qwen35_ane_prefill_fused_down = bool(
         candidate.enabled and candidate.fused_down
     )
@@ -882,7 +937,7 @@ async def _measure_candidate(
                         ),
                     }
                     if candidate.enabled
-                    and candidate.backend in ("qwen", "mistral5", "qwen4")
+                    and candidate.backend in ("qwen", "mistral5", "qwen4", "glimmer")
                     else None
                 ),
             )
@@ -923,6 +978,9 @@ async def _measure_candidate(
         require_gdn = bool(candidate.gdn_enabled and (candidate.gdn_fraction or 0.0) > 0.0)
     elif candidate.backend == "qwen4":
         require_mlp = bool((candidate.shared_fraction or 0.0) >= 0.5)
+        require_gdn = bool(candidate.gdn_enabled and (candidate.gdn_fraction or 0.0) > 0.0)
+    elif candidate.backend == "glimmer":
+        require_mlp = bool((candidate.mlp_fraction or 0.0) > 0.0)
         require_gdn = bool(candidate.gdn_enabled and (candidate.gdn_fraction or 0.0) > 0.0)
     else:
         require_mlp = candidate.enabled
@@ -2717,6 +2775,9 @@ async def run_tuning(run: ANETuningRun, engine_pool: Any) -> None:
     if run.request.backend == "qwen4":
         await _run_qwen4_tuning(run, engine_pool)
         return
+    if run.request.backend == "glimmer":
+        await _run_glimmer_tuning(run, engine_pool)
+        return
     # The serve path skips ANE gracefully when the private runtime is
     # missing, but the tuner used to find out only deep inside the
     # bank-split ladder — failing the run and leaving the model unloaded
@@ -4162,6 +4223,433 @@ async def _run_qwen4_tuning(run: ANETuningRun, engine_pool: Any) -> None:
         except Exception:
             logger.warning(
                 "Failed to unload model after Qwen4 ANE tuning", exc_info=True
+            )
+        finally:
+            run.status, run.phase, run.message = terminal
+
+
+_GL_CAL_SLOT = 1
+_GL_VERIFY_SLOT = 2
+_GL_RUNNER_UP_SLOT = 3
+
+
+@dataclass(frozen=True)
+class _GlimmerCalibrationChoice:
+    dual_ane: bool
+    mlp_fraction: float
+    gdn_enabled: bool
+    gdn_fraction: float
+    runner_up_mlp_fraction: float | None = None
+
+
+def _calibrate_glimmer_sync(
+    run: ANETuningRun,
+    engine: Any,
+    base_settings: Any,
+) -> _GlimmerCalibrationChoice:
+    """Fast 4-layer (3 sliding + 1 full) calibration for Muse Glimmer MLP split."""
+    import gc
+
+    import mlx.core as mx
+
+    from ..patches.muse_glimmer_ane_prefill import (
+        _iter_glimmer_layers,
+        _unwrap_language_model,
+        compile_glimmer_calibration_block,
+        run_glimmer_causal_pair,
+    )
+
+    model = _loaded_model(engine)
+    lang = _unwrap_language_model(model)
+    inner = getattr(lang, "model", None)
+    all_layers = _iter_glimmer_layers(model)
+    if inner is None or not all_layers:
+        raise RuntimeError("Muse Glimmer calibration could not find decoder layers")
+
+    cal_layers = all_layers[: min(4, len(all_layers))]
+    seq_len = int(run.request.sequence_length)
+    dim = int(getattr(lang.args, "hidden_size", 6656))
+    dtype = cal_layers[0].mlp.gate_proj.scales.dtype
+    effective_dual = bool(getattr(base_settings, "qwen35_ane_prefill_dual_ane", True))
+    gdn_enabled = bool(run.request.allow_ane_gdn)
+    gdn_fraction = 1.0 if gdn_enabled else 0.0
+
+    from types import SimpleNamespace
+
+    mini_inner = SimpleNamespace(
+        layers=cal_layers,
+        norm=inner.norm,
+        sliding_window=getattr(inner, "sliding_window", 2048),
+    )
+
+    def _make_caches():
+        from mlx_vlm.models.cache import KVCache, RotatingKVCache
+
+        sw = getattr(inner, "sliding_window", 2048)
+        return [
+            RotatingKVCache(max_size=sw)
+            if getattr(layer, "is_sliding", False)
+            else KVCache()
+            for layer in cal_layers
+        ]
+
+    mx.random.seed(42)
+    x_pair = (mx.random.normal((1, 2 * seq_len, dim)) * 0.5).astype(dtype)
+    mx.eval(x_pair)
+
+    _set_phase_running(run, _GL_CAL_SLOT, "Calibrating Muse Glimmer 4-layer ANE/GPU split…")
+    grid = (0.55, 0.65, 0.72) if effective_dual else (0.50, 0.60, 0.65)
+    timings: list[tuple[float, float]] = []
+
+    for frac in grid:
+        _check_calibration_cancelled(run)
+        run.message = f"Calibrating Muse Glimmer MLP split ({frac:.2f})…"
+        cfg, effective_dual = compile_glimmer_calibration_block(
+            cal_layers,
+            sequence_length=seq_len,
+            fraction=frac,
+            gdn_fraction=gdn_fraction,
+            dual_ane=effective_dual,
+        )
+        if cfg is not None:
+            # 1 warmup + 3 timed runs
+            for _ in range(1):
+                out = run_glimmer_causal_pair(mini_inner, x_pair, _make_caches(), cfg)
+                mx.eval(out)
+                mx.synchronize()
+            samples_ms: list[float] = []
+            for _ in range(3):
+                t0 = time.perf_counter()
+                out = run_glimmer_causal_pair(mini_inner, x_pair, _make_caches(), cfg)
+                mx.eval(out)
+                mx.synchronize()
+                samples_ms.append((time.perf_counter() - t0) * 1000.0)
+            med_ms = statistics.median(samples_ms)
+            timings.append((med_ms, frac))
+            best_so_far = min(timings)
+            _preview_phase(
+                run,
+                _GL_CAL_SLOT,
+                detail=f"Current best · MLP {best_so_far[1]:.0%} ANE ({best_so_far[0]:.1f} ms / 4L pair)",
+                latency_ms=best_so_far[0],
+                mlp_fraction=best_so_far[1],
+                gdn_enabled=gdn_enabled,
+                gdn_fraction=gdn_fraction,
+                causal_pipeline=run.request.allow_causal_pipeline,
+            )
+        del cfg
+        gc.collect()
+        mx.clear_cache()
+        run.current += 1
+
+    if not timings:
+        raise RuntimeError("No valid Muse Glimmer calibration splits could be compiled")
+
+    timings.sort()
+    best_ms, best_mlp = timings[0]
+    runner_up_mlp = timings[1][1] if len(timings) > 1 else None
+    _complete_phase(
+        run,
+        _GL_CAL_SLOT,
+        detail=(
+            f"MLP {best_mlp:.0%} ANE · "
+            f"{'Attn q+gate ANE' if gdn_enabled else 'Attn GPU'} "
+            f"({best_ms:.1f} ms / 4L pair)"
+        ),
+        latency_ms=best_ms,
+        mlp_fraction=best_mlp,
+        gdn_enabled=gdn_enabled,
+        gdn_fraction=gdn_fraction,
+        causal_pipeline=run.request.allow_causal_pipeline,
+    )
+    return _GlimmerCalibrationChoice(
+        dual_ane=effective_dual,
+        mlp_fraction=best_mlp,
+        gdn_enabled=gdn_enabled,
+        gdn_fraction=gdn_fraction,
+        runner_up_mlp_fraction=runner_up_mlp,
+    )
+
+
+async def _run_glimmer_tuning(run: ANETuningRun, engine_pool: Any) -> None:
+    try:
+        from ..custom_kernels.nax import is_nax_available
+
+        nax = is_nax_available()
+    except Exception:
+        nax = False
+
+    if nax:
+        reason = "Muse Glimmer ANE prefill is disabled on NAX GPUs"
+        logger.info("ANE tuning for %s skipped: %s", run.request.model_id, reason)
+        for result in run.results:
+            result["state"] = "skipped"
+            result["error"] = reason
+        run.recommendation = {
+            "backend": "glimmer",
+            "enabled": False,
+            "dual_ane": False,
+            "causal_pipeline": False,
+            "mlp_fraction": 0.0,
+            "shared_fraction": 0.0,
+            "gdn_enabled": False,
+            "gdn_fraction": 0.0,
+            "processing_tps": None,
+            "speedup_percent": None,
+            "sequence_length": run.request.sequence_length,
+            "tail_padding_min_tokens": 0,
+        }
+        run.status = "completed"
+        run.phase = "completed"
+        run.current = run.total
+        run.message = f"{reason}; GPU-only recommended"
+        return
+
+    try:
+        from ..custom_kernels.quant_matmul import ane as fast
+
+        runtime_available = fast.ane_available()
+        bank_available = fast.ane_bank_compiler_available()
+        fw_events = fast.ane_fw_events_available()
+        has_dual_launch = fast.has_symbol("ane_dual_launch")
+    except Exception:
+        runtime_available = True
+        bank_available = True
+        fw_events = True
+        has_dual_launch = True
+
+    if not bank_available or not fw_events or not has_dual_launch:
+        if not runtime_available:
+            reason = "the private ANE runtime is unavailable on this machine"
+        elif not bank_available:
+            reason = "the private ANE procedure-bank compiler is missing from this build"
+        else:
+            reason = "ANE firmware shared events are unavailable on this machine"
+        logger.warning(
+            "Muse Glimmer ANE tuning for %s skipped: %s; recommending GPU-only",
+            run.request.model_id,
+            reason,
+        )
+        for result in run.results:
+            result["state"] = "skipped"
+            result["error"] = f"ANE unavailable: {reason}"
+        run.recommendation = {
+            "backend": "glimmer",
+            "enabled": False,
+            "dual_ane": False,
+            "causal_pipeline": False,
+            "mlp_fraction": 0.0,
+            "shared_fraction": 0.0,
+            "gdn_enabled": False,
+            "gdn_fraction": 0.0,
+            "processing_tps": None,
+            "speedup_percent": None,
+            "sequence_length": run.request.sequence_length,
+            "tail_padding_min_tokens": 0,
+        }
+        run.status = "completed"
+        run.phase = "completed"
+        run.current = run.total
+        run.message = (
+            f"ANE prefill is not usable here ({reason}); GPU-only recommended"
+        )
+        return
+
+    previous_speed_priority = _pin_speed_priority(engine_pool)
+    active_slot = _GPU_SLOT
+    try:
+        settings_manager = getattr(engine_pool, "_settings_manager", None)
+        if settings_manager is None:
+            raise RuntimeError("Model settings are unavailable")
+        base_settings = settings_manager.get_settings(run.request.model_id)
+        if hardware.parse_chip_info(hardware.get_chip_name())[1] != "Ultra":
+            base_settings = replace(base_settings, qwen35_ane_prefill_dual_ane=False)
+
+        run.phase = "unloading"
+        run.message = "Unloading models before tuning…"
+        for model_id in list(engine_pool.get_loaded_model_ids()):
+            await engine_pool._unload_engine(model_id)
+
+        baseline = _Candidate("GPU only", False, backend="glimmer")
+        await _measure_result_slot(
+            run, _GPU_SLOT, engine_pool, base_settings, baseline
+        )
+
+        gpu_settings = _settings_for_candidate(base_settings, run.request, baseline)
+        engine = await engine_pool.get_engine(
+            run.request.model_id,
+            force_lm=True,
+            runtime_settings=gpu_settings,
+        )
+        active_slot = _GL_CAL_SLOT
+        from ..engine_core import get_mlx_executor
+
+        loop = asyncio.get_running_loop()
+        choice = await loop.run_in_executor(
+            get_mlx_executor(),
+            _calibrate_glimmer_sync,
+            run,
+            engine,
+            base_settings,
+        )
+        engine = None
+        base_settings = replace(
+            base_settings, qwen35_ane_prefill_dual_ane=choice.dual_ane
+        )
+
+        use_causal = bool(run.request.allow_causal_pipeline)
+        primary = _Candidate(
+            label=(
+                "Causal 2-chunk optimum"
+                if use_causal
+                else "Single-chunk ANE optimum"
+            ),
+            enabled=True,
+            mlp_fraction=choice.mlp_fraction,
+            gdn_enabled=choice.gdn_enabled,
+            gdn_fraction=choice.gdn_fraction,
+            shared_fraction=0.0,
+            causal_pipeline=use_causal,
+            backend="glimmer",
+        )
+        active_slot = _GL_VERIFY_SLOT
+        await _measure_result_slot(
+            run, _GL_VERIFY_SLOT, engine_pool, base_settings, primary
+        )
+
+        if choice.runner_up_mlp_fraction is not None:
+            runner_up = _Candidate(
+                label=f"Full-model runner-up (MLP {choice.runner_up_mlp_fraction:.0%})",
+                enabled=True,
+                mlp_fraction=choice.runner_up_mlp_fraction,
+                gdn_enabled=choice.gdn_enabled,
+                gdn_fraction=choice.gdn_fraction,
+                shared_fraction=0.0,
+                causal_pipeline=use_causal,
+                backend="glimmer",
+            )
+            active_slot = _GL_RUNNER_UP_SLOT
+            try:
+                await _measure_result_slot(
+                    run, _GL_RUNNER_UP_SLOT, engine_pool, base_settings, runner_up
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Muse Glimmer ANE tuning skipped %s for %s",
+                    runner_up.label,
+                    run.request.model_id,
+                    exc_info=True,
+                )
+                run.termination_reason = (
+                    f"Skipped {runner_up.label} after it failed: "
+                    f"{_exception_reason(exc)}"
+                )
+                run.current += 1
+        else:
+            run.results[_GL_RUNNER_UP_SLOT]["state"] = "skipped"
+            run.results[_GL_RUNNER_UP_SLOT]["detail"] = "No runner-up needed"
+            run.current += 1
+
+        baseline_result = run.results[_GPU_SLOT]
+        completed = [
+            run.results[idx]
+            for idx in (_GL_VERIFY_SLOT, _GL_RUNNER_UP_SLOT)
+            if run.results[idx]["processing_tps"] is not None
+        ]
+        best = (
+            max(completed, key=lambda r: r["processing_tps"])
+            if completed
+            else baseline_result
+        )
+        if (
+            best["processing_tps"] is None
+            or best["speedup_percent"] is None
+            or best["speedup_percent"] < 1.0
+        ):
+            best = baseline_result
+
+        best_enabled = bool(best["enabled"])
+        run.recommendation = {
+            "backend": "glimmer",
+            "enabled": best_enabled,
+            "dual_ane": choice.dual_ane if best_enabled else False,
+            "causal_pipeline": bool(best.get("causal_pipeline", False)) if best_enabled else False,
+            "mlp_fraction": (best.get("mlp_fraction") or 0.0) if best_enabled else 0.0,
+            "shared_fraction": 0.0,
+            "gdn_enabled": bool(best.get("gdn_enabled", False)) if best_enabled else False,
+            "gdn_fraction": (best.get("gdn_fraction") or 0.0) if best_enabled else 0.0,
+            "processing_tps": best["processing_tps"],
+            "speedup_percent": best["speedup_percent"],
+            "sequence_length": run.request.sequence_length,
+            "tail_padding_min_tokens": 0,
+        }
+        run.status = "completed"
+        run.phase = "completed"
+        run.current = run.total
+        run.message = "Tuning complete"
+    except (_CalibrationCancelled, asyncio.CancelledError):
+        run.status = "cancelled"
+        run.phase = "cancelled"
+        run.message = "Tuning cancelled"
+        interrupted = next(
+            (r for r in run.results if r["state"] == "running"),
+            run.results[active_slot],
+        )
+        if interrupted["state"] in ("pending", "running"):
+            interrupted["state"] = "cancelled"
+            interrupted["error"] = "Cancelled by user"
+        run.termination_reason = (
+            f"Cancelled by user after {run.current} of {run.total} tests completed."
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Muse Glimmer ANE tuning failed for %s", run.request.model_id)
+        run.status = "error"
+        run.phase = "error"
+        run.error_message = _exception_reason(exc)
+        interrupted = next(
+            (r for r in run.results if r["state"] == "running"),
+            run.results[active_slot],
+        )
+        if interrupted["state"] in ("pending", "running"):
+            interrupted["state"] = "failed"
+            interrupted["error"] = run.error_message
+        run.termination_reason = (
+            f"Stopped after {run.current} of {run.total} tests: {run.error_message}"
+        )
+        run.message = "Tuning stopped early"
+        baseline_result = run.results[_GPU_SLOT]
+        if (
+            run.recommendation is None
+            and baseline_result.get("processing_tps") is not None
+        ):
+            run.recommendation = {
+                "backend": "glimmer",
+                "enabled": False,
+                "dual_ane": False,
+                "causal_pipeline": False,
+                "mlp_fraction": 0.0,
+                "shared_fraction": 0.0,
+                "gdn_enabled": False,
+                "gdn_fraction": 0.0,
+                "processing_tps": baseline_result["processing_tps"],
+                "speedup_percent": baseline_result.get("speedup_percent"),
+                "sequence_length": run.request.sequence_length,
+                "tail_padding_min_tokens": 0,
+            }
+    finally:
+        _restore_speed_priority(engine_pool, previous_speed_priority)
+        terminal = run.status, run.phase, run.message
+        run.status = "running"
+        run.phase = "cleaning_up"
+        run.message = "Unloading the test model…"
+        try:
+            if run.request.model_id in engine_pool.get_loaded_model_ids():
+                await engine_pool._unload_engine(run.request.model_id)
+        except Exception:
+            logger.warning(
+                "Failed to unload model after Muse Glimmer ANE tuning", exc_info=True
             )
         finally:
             run.status, run.phase, run.message = terminal
