@@ -63,8 +63,12 @@ def apply() -> bool:
         logger.debug(f"mlx_vlm.qwen3_5 not importable for MTP runtime: {e}")
         return False
 
+    from mlx_vlm.models import qwen3_5 as q35_outer
+
     from . import qwen35_verify_attention, qwen35_verify_linear
 
+    q35_outer.Model._omlx_mtp_row_exact_verify = True
+    q35_outer.LanguageModel._omlx_mtp_row_exact_verify = True
     qwen35_verify_linear.apply()
     qwen35_verify_attention.apply(q35_lang)
     _patch_text_config(q35_config)
