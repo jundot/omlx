@@ -728,6 +728,45 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertNil(qwen["qwen35_ane_prefill_shared_fraction"])
     }
 
+    func testGlimmerAneRecommendationAppliesValidatesAndSerializes() throws {
+        let vm = ModelSettingsScreenVM()
+        vm.model = makeModel(id: "glimmer-30b", configModelType: "muse_glimmer")
+        vm.modelID = "glimmer-30b"
+        XCTAssertTrue(vm.isGlimmerAnePrefillModel)
+        XCTAssertFalse(vm.isQwen35AnePrefillModel)
+
+        let data = Data(#"{"tuning_id":"gl","model_id":"glimmer-30b","status":"completed","phase":"completed","message":"Tuning complete","current":6,"total":6,"results":[],"recommendation":{"backend":"glimmer","enabled":true,"dual_ane":true,"causal_pipeline":true,"mlp_fraction":0.65,"shared_fraction":0.0,"gdn_enabled":true,"gdn_fraction":1.0,"processing_tps":568.4,"speedup_percent":72.2,"sequence_length":2048,"tail_padding_min_tokens":0}}"#.utf8)
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        vm.aneTuningStatus = try decoder.decode(ANETuningStatusResponse.self, from: data)
+        vm.applyANETuningRecommendation()
+
+        XCTAssertTrue(vm.qwen35AnePrefillEnabled)
+        XCTAssertTrue(vm.qwen35AnePrefillDualAne)
+        XCTAssertTrue(vm.qwen35AnePrefillCausalPipeline)
+        XCTAssertTrue(vm.qwen35AnePrefillGdn)
+        XCTAssertEqual(vm.qwen35AnePrefillSequenceLength, "2048")
+        XCTAssertEqual(vm.qwen35AnePrefillFraction, "0.65")
+        XCTAssertEqual(vm.qwen35AnePrefillGdnFraction, "1")
+        XCTAssertEqual(vm.qwen35AnePrefillSharedFraction, "0")
+        XCTAssertFalse(vm.qwen35AnePrefillCpuEnabled)
+        XCTAssertTrue(vm.profileDirty)
+
+        let settings = vm.currentSettingsDict()
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillEnabled]?.value as? Bool, true)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillSequenceLength]?.value as? Int, 2048)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillFraction]?.value as? Double, 0.65)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillDualAne]?.value as? Bool, true)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillGdn]?.value as? Bool, true)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillGdnFraction]?.value as? Double, 1.0)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillCausalPipeline]?.value as? Bool, true)
+
+        XCTAssertTrue(vm.validateAneWorkingSettings())
+        vm.qwen35AnePrefillDualAne = false
+        XCTAssertTrue(vm.validateAneWorkingSettings())
+        vm.qwen35AnePrefillFraction = "1.5"
+        XCTAssertFalse(vm.validateAneWorkingSettings())
+    }
     func testMtplxImportIsOfferedOnlyForTheServerSideSidecarMarker() {
         let vm = ModelSettingsScreenVM()
         vm.model = makeModel(
@@ -1157,8 +1196,16 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         model.reasoningEffortOptions = model.thinkingForced == true ? ["low", "medium", "high"] : ["low", "medium", "high", "xhigh", "max"]
         model.reasoningEffortDefault = model.thinkingForced == true ? "high" : "low"
         model.reasoningEffortCustom = model.thinkingForced != true
-        model.anePrefillBackend = configModelType == "k2_horizon" ? "k2" : (configModelType?.hasPrefix("qwen3_5") == true ? "qwen" : nil)
-        model.anePrefillDefaultFraction = model.anePrefillBackend == "k2" ? 1.0 / 3.0 : 0.53
+        model.anePrefillBackend = configModelType == "k2_horizon"
+            ? "k2"
+            : (configModelType == "muse_glimmer"
+                ? "glimmer"
+                : (configModelType?.hasPrefix("qwen3_5") == true ? "qwen" : nil))
+        model.anePrefillDefaultFraction = model.anePrefillBackend == "k2"
+            ? 1.0 / 3.0
+            : (model.anePrefillBackend == "glimmer" ? 0.65 : 0.53)
+        model.anePrefillDefaultGdnFraction = model.anePrefillBackend == "glimmer" ? 1.0 : 0.5
+        model.anePrefillDefaultSharedFraction = model.anePrefillBackend == "glimmer" ? 0.0 : 1.0
         model.anePrefillMlpFractions = [1.0 / 3.0, 0.5]
         model.anePrefillSharedFractions = [0, 1.0 / 3.0, 1]
         return model
