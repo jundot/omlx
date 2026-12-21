@@ -11,6 +11,11 @@ it serves) and Inkling 2's flash decode read tails.
 The bank is realigned (the stock roll, all tails at once) when a tail exceeds
 ``_MAX_TAIL`` or before anything else touches the cache: ``filter``,
 ``extend``, ``extract`` and outside reads of ``keys`` / ``values``.
+
+A drafter target drops per row with the cache's own ``trim_rows``. Its
+attention takes the cache's mask, so ``make_mask`` hides each row's tail,
+the tails have no bound, and ``extract`` and ``filter`` leave the rows where
+they are, as the quantized batch caches do.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ from mlx_vlm.models.cache import BatchKVCache
 from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 from mlx_vlm.speculative import cache_state
 
+from ..turboquant_kv import row_end_mask
 from .kv_roll import _roll_logical_prefix
 from .vlm_batch_kv_capacity import _early_growth, apply_batch_kv_capacity_patch
 
@@ -34,6 +40,7 @@ TAIL = "_omlx_tail"  # list[int] per live row
 MARK = "_omlx_tail_ok"
 REALIGN_ALL = "_omlx_realign_all"
 UNBOUNDED_TAIL = "_omlx_unbounded_tail"
+IN_MASK = "_omlx_tail_in_mask"  # the cache's own mask hides the tails
 _PENDING = "_omlx_pending_tail"
 # Realign once a tail exceeds this, so the realignment shift stays within the
 # native in-place roll (16 columns) after one more verify block.
@@ -65,6 +72,21 @@ def realign(cache) -> None:
         cache._values, shifts, width, axis=2, max_shift=max(t)
     )
     cache.left_padding = cache.left_padding + mx.array(t, dtype=dtype)
+
+
+def _cut_shared_tail(cache, grown) -> None:
+    """Store the tails ``grown`` and end the bank at the longest row."""
+    common = min(grown)
+    cache._idx -= common
+    cache.__dict__[TAIL] = [tail - common for tail in grown]
+
+
+def trim_rows(cache, counts) -> int:
+    """Drop row ``r``'s newest ``counts[r]`` tokens and leave the bank in place."""
+    prior = cache.__dict__.get(TAIL) or [0] * len(counts)
+    cache.offset = cache.offset - mx.array(counts, dtype=cache.offset.dtype)
+    _cut_shared_tail(cache, [tail + count for tail, count in zip(prior, counts)])
+    return max(counts)
 
 
 def append_with_tails(cache, keys, values, t) -> tuple:
@@ -150,6 +172,8 @@ def _wrap_class(cls) -> None:
     keys_prop, values_prop = cls.keys, cls.values
     orig_prepare, orig_finalize = cls.prepare, cls.finalize
     orig_update = cls.update_and_fetch
+    orig_make_mask = cls.make_mask
+    orig_extract, orig_filter, orig_extend = cls.extract, cls.filter, cls.extend
 
     def _guarded_prop(prop):
         def getter(self):
@@ -207,18 +231,69 @@ def _wrap_class(cls) -> None:
             return orig_update(self, keys, values)
         return append_with_tails(self, keys, values, t)
 
+    def make_mask(self, length, return_array=False, **kwargs):
+        t = tails(self)
+        if t is None or not self.__dict__.get(IN_MASK):
+            return orig_make_mask(self, length, return_array=return_array, **kwargs)
+        return row_end_mask(
+            [self._idx - tail for tail in t],
+            self.left_padding,
+            self._idx,
+            length,
+            kwargs.get("window_size"),
+        )
+
+    def mask_trim_rows(self, counts):
+        self.__dict__[IN_MASK] = True
+        return trim_rows(self, counts)
+
+    def extract(self, idx):
+        t = tails(self)
+        if t is None or not self.__dict__.get(IN_MASK):
+            realign(self)
+            return orig_extract(self, idx)
+        end = self._idx
+        del self.__dict__[TAIL]
+        self._idx = end - t[idx]
+        try:
+            return orig_extract(self, idx)
+        finally:
+            self._idx = end
+            self.__dict__[TAIL] = t
+
+    def filter(self, batch_indices):
+        t = tails(self)
+        if t is None or not self.__dict__.get(IN_MASK):
+            realign(self)
+            return orig_filter(self, batch_indices)
+        rows = (
+            batch_indices.tolist()
+            if isinstance(batch_indices, mx.array)
+            else batch_indices
+        )
+        del self.__dict__[TAIL]
+        orig_filter(self, batch_indices)
+        if rows:
+            _cut_shared_tail(self, [t[row] for row in rows])
+
+    def extend(self, other):
+        realign(self)
+        return orig_extend(self, other)
+
+    def live_arrays(self):
+        if tails(self) is None or not self.__dict__.get(IN_MASK):
+            return self.state
+        return self._keys, self._values, self.offset, self.left_padding
+
     cls.prepare = prepare
     cls.finalize = finalize
     cls.update_and_fetch = update_and_fetch
-
-    for name in ("filter", "extend", "extract"):
-        orig = getattr(cls, name)
-
-        def foreign(self, *args, _orig=orig, **kwargs):
-            realign(self)
-            return _orig(self, *args, **kwargs)
-
-        setattr(cls, name, foreign)
+    cls.make_mask = make_mask
+    cls.trim_rows = mask_trim_rows
+    cls.extract = extract
+    cls.filter = filter
+    cls.extend = extend
+    cls.live_arrays = live_arrays
 
 
 def apply_qwen35_deferred_realign_patch() -> bool:

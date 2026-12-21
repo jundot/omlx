@@ -376,6 +376,19 @@ def _roll_state(state, shifts, axis: int = 2):
     raise TypeError(f"Unsupported TurboQuant state type: {type(state)!r}")
 
 
+def row_end_mask(ends, left_padding, width: int, length: int, window_size=None):
+    """Causal mask of a ``width``-column bank whose row ``b`` ends at ``ends[b]``.
+
+    Row ``b``'s ``length`` queries sit at its own end.
+    """
+    queries = mx.array(ends)[:, None, None] + mx.arange(length)[None, :, None]
+    columns = mx.arange(width + length)[None, None, :]
+    mask = (columns <= queries) & (columns >= left_padding[:, None, None])
+    if window_size is not None:
+        mask = mask & (columns > queries - window_size)
+    return mask[:, None]
+
+
 # ---------------------------------------------------------------------------
 # BatchTurboQuantKVCache — inherits TurboQuantKVCache
 # ---------------------------------------------------------------------------
@@ -585,14 +598,9 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         if isinstance(offset, int):
             return create_attention_mask(N, offset, return_array, window_size)
         if self._row_ends is not None:
-            # Row b's queries sit at its own end.
-            ends = mx.array(self._row_ends)[:, None, None]
-            queries = ends + mx.arange(N)[None, :, None]
-            columns = mx.arange(max(self._row_ends) + N)[None, None, :]
-            mask = (columns <= queries) & (columns >= self.left_padding[:, None, None])
-            if window_size is not None:
-                mask = mask & (columns > queries - window_size)
-            return mask[:, None]
+            return row_end_mask(
+                self._row_ends, self.left_padding, self._phys_end, N, window_size
+            )
         if (
             isinstance(offset, mx.array)
             and offset.size == 1
