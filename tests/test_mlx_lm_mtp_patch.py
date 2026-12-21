@@ -7392,3 +7392,14 @@ def test_a_cluster_rank_gets_no_reading_sizer(monkeypatch):
         kept = bg._make_depth_sizer(gen_batch, drafter, 4)
         assert kept is (None if sizer.reads else sizer)
     assert bg._make_depth_sizer(gen_batch, SimpleNamespace(), 4) is None
+
+
+def test_dense_qwen35_text_runtime_opts_into_row_exact_verify():
+    from mlx_lm.models import qwen3_5 as q35_lm
+
+    from omlx.patches.mlx_lm_mtp import qwen35_model
+
+    qwen35_model.apply()
+
+    model = q35_lm.TextModel.__new__(q35_lm.TextModel)
+    assert bg._row_exact_verify(model) is True

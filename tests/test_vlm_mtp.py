@@ -1255,9 +1255,10 @@ def test_buffered_rotating_cache_rolls_back_by_trimming(kept):
 def test_dense_qwen35_vlm_runtime_opts_into_row_exact_verify():
     from mlx_vlm.models import qwen3_5 as q35_outer
 
+    from omlx.patches.mlx_lm_mtp.batch_generator import _row_exact_verify
     from omlx.patches.mlx_vlm_mtp import qwen35_vlm_runtime
 
     qwen35_vlm_runtime.apply()
 
-    assert q35_outer.Model._omlx_mtp_row_exact_verify is True
-    assert q35_outer.LanguageModel._omlx_mtp_row_exact_verify is True
+    model = q35_outer.LanguageModel.__new__(q35_outer.LanguageModel)
+    assert _row_exact_verify(model) is True
