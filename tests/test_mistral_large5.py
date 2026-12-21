@@ -697,13 +697,16 @@ def test_patch_merger_matches_unfold_order() -> None:
 
 def test_mistral5_prompt_uses_native_think_ids(tmp_path) -> None:
     backend = Tokenizer(WordLevel({"<unk>": 0, "a": 1}, unk_token="<unk>"))
-    backend.add_special_tokens(["[THINK]", "[/THINK]"])
+    boundaries = ["[/INST]", "[/TOOL_RESULTS]", "[/SYSTEM_PROMPT]"]
+    backend.add_special_tokens(["[THINK]", "[/THINK]", *boundaries])
     backend.save(str(tmp_path / "tokenizer.json"))
     tokenizer = load_tokenizer(tmp_path)
 
     assert prompt_opens_thinking(tokenizer, "[THINK]a") == (True, "<think>")
     assert prompt_opens_thinking(tokenizer, "[THINK]a[/THINK]") == (False, "<think>")
     assert prompt_opens_thinking(tokenizer, "<think>") == (False, "<think>")
+    for boundary in boundaries:
+        assert not prompt_opens_thinking(tokenizer, "[THINK]" + boundary)[0]
 
 
 def test_output_parser_normalizes_mistral5_think_tokens() -> None:
