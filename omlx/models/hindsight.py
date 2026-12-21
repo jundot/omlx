@@ -6,7 +6,7 @@ Hindsight decision models served through ``/v1/systemone``.
 questions in a single forward pass. The checkpoint ships its own input format in
 ``decision.json`` and its own serving code, and this module reproduces both:
 
-* the request is rendered by hand into one chat-framed prompt — a user turn
+* the request is rendered by hand into one chat-framed prompt - a user turn
   holding ``State:`` and one ``[Qn] (kind)`` block per question, then an
   assistant turn holding one ``Qn:`` answer line per question;
 * each question is answered at the colon that ends its line, over the
@@ -31,6 +31,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from ..model_discovery import HINDSIGHT_DECISION_CONFIG
 from .decision import (
     ChunkSize,
     DecisionBackbone,
@@ -38,35 +39,14 @@ from .decision import (
     DecisionRequestError,
     round4,
 )
+from .openjev import choice_confidence, description_text, score_confidence
 
-SETTINGS_FILE = "decision.json"
-PROMPT_VERSION = 2
 IM_START = "<|im_start|>"
 IM_END = "<|im_end|>"
 NOUL_CODES: tuple[str, str] = ("no", "yes")
 MAX_CHOICE_OPTIONS = 255
 MIN_SCORE_LEVELS, MAX_SCORE_LEVELS = 2, 10
-MAX_SCORE_DIGITS = 10
-
-
-class HindsightFormatError(ValueError):
-    """``decision.json`` is not a format this family serves."""
-
-
-# --------------------------------------------------------------------------
-# Request text
-
-
-def content_text(value: Any) -> str:
-    """Text as is, structured content as compact JSON with non-ASCII kept."""
-    if value is None:
-        return ""
-    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-
-
-def state_text(state: Any) -> str:
-    """A text state as is, a structured one as JSON with non-ASCII kept."""
-    return state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
+MAX_REQUEST_TOKENS = 65536
 
 
 def spellings(code: str) -> tuple[str, ...]:
@@ -74,10 +54,6 @@ def spellings(code: str) -> tuple[str, ...]:
     if code in NOUL_CODES:
         return (code, code.capitalize(), " " + code, " " + code.capitalize())
     return (code, " " + code)
-
-
-# --------------------------------------------------------------------------
-# Tokenizer lookup
 
 
 class TokenTable:
@@ -121,16 +97,9 @@ def plain_ids(tokenizer: Any, text: str) -> list[int]:
     A literal ``<|im_end|>`` in a memory is then spelled out as characters
     rather than turning into a control token.
     """
-    added_vocab = getattr(tokenizer, "get_added_vocab", None)
-    vocab: dict[str, int] = added_vocab() if added_vocab is not None else {}
-    if not vocab or not any(token in text for token in vocab):
+    if not any(token in text for token in tokenizer.get_added_vocab()):
         return list(tokenizer.encode(text, add_special_tokens=False))
-    backend = getattr(tokenizer, "backend_tokenizer", None)
-    if backend is None:
-        raise DecisionRequestError(
-            "the tokenizer has added tokens but no backend tokenizer, so its text "
-            "cannot be encoded without them"
-        )
+    backend = tokenizer.backend_tokenizer
     normalized = backend.normalizer.normalize_str(text) if backend.normalizer else text
     pieces = (
         backend.pre_tokenizer.pre_tokenize_str(normalized)
@@ -138,10 +107,6 @@ def plain_ids(tokenizer: Any, text: str) -> list[int]:
         else [(normalized, (0, len(normalized)))]
     )
     return [token.id for piece, _ in pieces for token in backend.model.tokenize(piece)]
-
-
-# --------------------------------------------------------------------------
-# Questions
 
 
 @dataclass(frozen=True)
@@ -158,10 +123,8 @@ class TypedQuestion:
 class RenderedQuestion:
     id: str
     kind: str
-    # Index into the prompt of the colon that ends this question's answer line.
     slot: int
-    codes: list[str]
-    # Per option, the token ids of its code's single-token spellings.
+    keys: list[str]
     groups: list[list[int]]
 
 
@@ -170,25 +133,9 @@ class RenderedRequest:
     ids: list[int]
     questions: list[RenderedQuestion]
 
-    def tokens(self) -> int:
-        return len(self.ids)
-
-
-def option_keys(question: dict) -> list[str]:
-    """The answer's probability keys in canonical order."""
-    kind = question.get("type")
-    criteria = question.get("criteria")
-    if kind == "noul":
-        return ["false", "true"]
-    if kind == "score":
-        return [str(i) for i in range(len(criteria or []))]
-    if not isinstance(criteria, dict):
-        return []
-    return [str(key) for key in criteria]
-
 
 def codes_for(kind: str, count: int, table: TokenTable) -> list[str]:
-    """The answer codes in ``option_keys`` order."""
+    """The answer codes in option order."""
     if kind == "noul":
         return list(NOUL_CODES)
     if kind == "score":
@@ -217,7 +164,7 @@ def typed_question(name: str, question: dict, table: TokenTable) -> TypedQuestio
                 "options per choice"
             )
         keys = [str(key) for key in criteria]
-        descriptions = [content_text(value) for value in criteria.values()]
+        descriptions = [description_text(value) for value in criteria.values()]
     elif kind == "score":
         if not isinstance(criteria, list) or not (
             MIN_SCORE_LEVELS <= len(criteria) <= MAX_SCORE_LEVELS
@@ -227,20 +174,20 @@ def typed_question(name: str, question: dict, table: TokenTable) -> TypedQuestio
                 "ordered levels"
             )
         keys = [str(i) for i in range(len(criteria))]
-        descriptions = [content_text(level) for level in criteria]
+        descriptions = [description_text(level) for level in criteria]
     else:
         criteria = criteria or {}
         if not isinstance(criteria, dict):
             raise DecisionRequestError(f"{name}: noul criteria must be an object")
         keys = ["false", "true"]
         descriptions = [
-            content_text(criteria.get("false")),
-            content_text(criteria.get("true")),
+            description_text(criteria.get("false")),
+            description_text(criteria.get("true")),
         ]
     return TypedQuestion(
         id=name,
         kind=kind,
-        instructions=content_text(question.get("instructions")),
+        instructions=description_text(question.get("instructions")),
         keys=keys,
         descriptions=descriptions,
         codes=codes_for(kind, len(keys), table),
@@ -264,12 +211,14 @@ def alias_groups(question: TypedQuestion, table: TokenTable) -> list[list[int]]:
     return groups
 
 
-def render_request(tokenizer: Any, request: dict, max_tokens: int) -> RenderedRequest:
+def render_request(
+    table: TokenTable, request: dict, max_tokens: int
+) -> RenderedRequest:
     """Token ids for one request, with each question's slot and option groups.
 
     A request over the checkpoint's limit is refused, never cut.
     """
-    table = TokenTable(tokenizer)
+    tokenizer = table.tokenizer
     questions = [
         typed_question(str(name), question, table)
         for name, question in (request.get("questions") or {}).items()
@@ -284,7 +233,7 @@ def render_request(tokenizer: Any, request: dict, max_tokens: int) -> RenderedRe
         return plain_ids(tokenizer, text)
 
     ids = enc(f"{IM_START}user\n") + enc("State:\n")
-    ids += user(state_text(request.get("state")))
+    ids += user(description_text(request.get("state")))
     ids += enc("\n\n") + enc("Questions:\n")
     for index, question in enumerate(questions, start=1):
         ids += user(f"[Q{index}] ({question.kind}) ")
@@ -314,7 +263,7 @@ def render_request(tokenizer: Any, request: dict, max_tokens: int) -> RenderedRe
                 id=question.id,
                 kind=question.kind,
                 slot=len(ids) + len(line) - 1,
-                codes=question.codes,
+                keys=question.keys,
                 groups=alias_groups(question, table),
             )
         )
@@ -327,10 +276,6 @@ def render_request(tokenizer: Any, request: dict, max_tokens: int) -> RenderedRe
     return RenderedRequest(ids=ids, questions=rendered)
 
 
-# --------------------------------------------------------------------------
-# Answers
-
-
 def softmax(logits: Sequence[float]) -> list[float]:
     top = max(logits)
     weights = [float(np.exp(value - top)) for value in logits]
@@ -338,34 +283,13 @@ def softmax(logits: Sequence[float]) -> list[float]:
     return [value / total for value in weights]
 
 
-def choice_confidence(probabilities: Sequence[float]) -> float:
-    """How far the top option stands above a uniform guess."""
-    n = len(probabilities)
-    return 1.0 if n == 1 else min(1.0, max(0.0, (n * max(probabilities) - 1) / (n - 1)))
-
-
-def score_confidence(probabilities: Sequence[float]) -> float:
-    """One minus the spread around the top level, relative to a uniform distribution."""
-    n = len(probabilities)
-    if n == 1:
-        return 1.0
-    top = max(range(n), key=lambda i: probabilities[i])
-    spread = sum(p * abs(i - top) for i, p in enumerate(probabilities))
-    uniform = sum(abs(i - (n - 1) / 2) for i in range(n)) / n
-    return max(0.0, 1 - spread / uniform)
-
-
-def format_answer(question: dict, probabilities: Sequence[float]) -> dict:
-    """A System One answer from probabilities in ``option_keys`` order."""
-    keys = option_keys(question)
-    if len(probabilities) != len(keys):
-        raise ValueError(f"{len(probabilities)} probabilities for {len(keys)} options")
-    kind = question.get("type")
-    if kind == "noul":
-        # Codes are (no, yes); the answer reports the probability of yes.
+def format_answer(
+    question: RenderedQuestion, criteria: Any, probabilities: list[float]
+) -> dict:
+    """A System One answer from probabilities in option order."""
+    if question.kind == "noul":
         return {"type": "noul", "noul": round4(probabilities[1])}
-    if kind == "score":
-        criteria = question.get("criteria") or []
+    if question.kind == "score":
         return {
             "type": "score",
             "score": round4(sum(i * p for i, p in enumerate(probabilities))),
@@ -373,44 +297,20 @@ def format_answer(question: dict, probabilities: Sequence[float]) -> dict:
             "legend": {str(i): level for i, level in enumerate(criteria)},
             "probabilities": {str(i): round4(p) for i, p in enumerate(probabilities)},
         }
-    best = max(range(len(keys)), key=lambda i: probabilities[i])
+    best = int(np.argmax(probabilities))
     return {
         "type": "choice",
-        "choice": keys[best],
+        "choice": question.keys[best],
         "confidence": round4(choice_confidence(probabilities)),
         "probabilities": dict(
-            zip(keys, (round4(p) for p in probabilities), strict=True)
+            zip(question.keys, (round4(p) for p in probabilities), strict=True)
         ),
     }
 
 
-def load_settings(directory: Path) -> int:
-    """The checkpoint's request limit, refusing a format this family does not serve."""
-    path = directory / SETTINGS_FILE
-    try:
-        settings = json.loads(path.read_text())
-    except (OSError, ValueError) as error:
-        raise HindsightFormatError(f"{path} is not readable: {error}") from error
-    typed = settings.get("typed") or {}
-    if settings.get("prompt_version") != PROMPT_VERSION:
-        raise HindsightFormatError(
-            f"{path} declares prompt_version {settings.get('prompt_version')!r}; "
-            f"this family serves {PROMPT_VERSION}"
-        )
-    if typed.get("plain_text") is not True or typed.get("codes") != "pairs":
-        raise HindsightFormatError(
-            f"{path} is not a format this family serves: {typed!r}"
-        )
-    return int(typed.get("max_request_tokens") or 65536)
-
-
-# --------------------------------------------------------------------------
-# Model
-
-
 @dataclass
 class HindsightPlan:
-    request: dict
+    questions: dict
     rendered: RenderedRequest
 
 
@@ -420,21 +320,25 @@ class HindsightModel:
     def __init__(self, model_path: str, trust_remote_code: bool = False):
         self.model_path = model_path
         self.backbone = DecisionBackbone(model_path, trust_remote_code)
-        self._table: TokenTable | None = None
+        self._table: TokenTable
         self._classifier_ids: list[int] = []
         self._column: dict[int, int] = {}
-        self._max_request_tokens = 65536
+        self._max_request_tokens = MAX_REQUEST_TOKENS
 
     @property
     def has_vision(self) -> bool:
         return False
 
     def load(self) -> None:
-        self._max_request_tokens = load_settings(Path(self.model_path))
+        settings = json.loads(
+            (Path(self.model_path) / HINDSIGHT_DECISION_CONFIG).read_text()
+        )
+        self._max_request_tokens = int(
+            settings["typed"].get("max_request_tokens") or MAX_REQUEST_TOKENS
+        )
         self.backbone.load()
-        tokenizer = self.backbone.tokenizer
-        self._table = TokenTable(tokenizer)
-        codes = list(NOUL_CODES) + [str(d) for d in range(MAX_SCORE_DIGITS)]
+        self._table = TokenTable(self.backbone.tokenizer)
+        codes = list(NOUL_CODES) + [str(d) for d in range(MAX_SCORE_LEVELS)]
         codes += list(self._table.pair_codes())
         ids: list[int] = []
         for code in codes:
@@ -442,13 +346,8 @@ class HindsightModel:
                 token = self._table.single(form)
                 if token is not None and token not in ids:
                     ids.append(token)
-        if not ids:
-            raise HindsightFormatError("the tokenizer has no single-token answer codes")
         self._classifier_ids = ids
         self._column = {token: column for column, token in enumerate(ids)}
-        # Every question's slot is a colon, so it must be one token.
-        if self._table.single(":") is None:
-            raise HindsightFormatError("':' is not a single token in this tokenizer")
 
     def close(self) -> None:
         self.backbone.close()
@@ -457,10 +356,8 @@ class HindsightModel:
         """Validate and render the request; ``truncate`` is accepted for API symmetry."""
         if request.get("images") or request.get("videos"):
             raise DecisionRequestError("this model does not take images or videos")
-        rendered = render_request(
-            self.backbone.tokenizer, request, self._max_request_tokens
-        )
-        return HindsightPlan(request=request, rendered=rendered)
+        rendered = render_request(self._table, request, self._max_request_tokens)
+        return HindsightPlan(questions=request["questions"], rendered=rendered)
 
     def run(
         self, plan: HindsightPlan, chunk_size: ChunkSize
@@ -479,7 +376,6 @@ class HindsightModel:
         slot_hidden = hidden[mx.array(slots)].astype(mx.float32)
         logits = np.asarray((slot_hidden @ rows.T).tolist(), dtype=np.float64)
 
-        questions = plan.request.get("questions") or {}
         answers = {}
         for question, row in zip(plan.rendered.questions, logits, strict=True):
             scores = [
@@ -487,6 +383,8 @@ class HindsightModel:
                 for group in question.groups
             ]
             answers[question.id] = format_answer(
-                questions.get(question.id) or {}, softmax(scores)
+                question,
+                plan.questions[question.id].get("criteria"),
+                softmax(scores),
             )
         return {"answers": answers, "input_tokens": int(len(ids))}

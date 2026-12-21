@@ -36,7 +36,7 @@ ModelType = Literal[
 EngineType = Literal[
     "batched", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts", "decision"
 ]
-DecisionKind = Literal["clef", "openjev", "d3", "d1"]
+DecisionKind = Literal["clef", "openjev", "d3", "d1", "hindsight"]
 
 # Known VLM (Vision-Language Model) types from mlx-vlm
 VLM_MODEL_TYPES = {
@@ -130,10 +130,6 @@ _OPENJEV_HELPER = Path("helper/shim.py")
 D3_READOUT_WEIGHTS = "readout.safetensors"
 D3_DECISION_CONFIG = "decision_config.json"
 D3_FORMAT_ID = "d3-code-readout-v1"
-# Hindsight decision models (hindsight-ai/hs-decide-1-flash) ship an
-# unmodified Qwen3.5 backbone plus decision.json, the file that declares the
-# request format this family serves. Nothing in config.json marks them, so the
-# sidecar file is the only identification.
 HINDSIGHT_DECISION_CONFIG = "decision.json"
 HINDSIGHT_PROMPT_VERSION = 2
 # Files of a decision head, not of the backbone. Quantizers copy them as is.
@@ -523,9 +519,9 @@ def _is_hindsight_decision_config(path: Path) -> bool:
     try:
         with open(path) as f:
             settings = json.load(f)
-    except (OSError, ValueError):
+        typed = settings.get("typed")
+    except (OSError, ValueError, AttributeError):
         return False
-    typed = settings.get("typed")
     return (
         isinstance(typed, dict)
         and settings.get("prompt_version") == HINDSIGHT_PROMPT_VERSION

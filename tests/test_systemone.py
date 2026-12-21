@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for the decision models behind /v1/systemone (Clef, OpenJev, d3)."""
 
+import asyncio
 import copy
 import inspect
 import json
@@ -15,8 +16,9 @@ mx = pytest.importorskip("mlx.core")
 import mlx.nn as nn  # noqa: E402
 from mlx.utils import tree_flatten  # noqa: E402
 
+from omlx.engine.decision import DecisionEngine  # noqa: E402
 from omlx.exceptions import InvalidRequestError  # noqa: E402
-from omlx.models import clef, d1, d3, decision, openjev  # noqa: E402
+from omlx.models import clef, d1, d3, decision, hindsight, openjev  # noqa: E402
 from omlx.models.decision import (  # noqa: E402
     DecisionBackbone,
     DecisionContextLengthError,
@@ -1047,3 +1049,131 @@ def test_base_layout_weights_sanitize_once():
     twice = model.sanitize(dict(once))
     assert set(twice) == set(once)
     assert twice["language_model.model.norm.weight"].tolist() == [1.0] * 64
+
+
+_HS_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+_HS_CODES = ["no", "yes", *map(str, range(10)), *_HS_LETTERS]
+_HS_CODES += [a + b for a in _HS_LETTERS for b in _HS_LETTERS]
+_HS_CHOICE = {
+    "type": "choice",
+    "instructions": "Which document gives the date?",
+    "criteria": {"D00": None, "D01": None},
+}
+_HS_REQUEST = {
+    "state": {"query": "When is the offsite?", "documents": {"D00": "moved to 17"}},
+    "questions": {
+        "latest": _HS_CHOICE,
+        "moved": {"type": "noul", "instructions": "Did the date change?"},
+        "D00": {
+            "type": "score",
+            "instructions": "How well does D00 answer?",
+            "criteria": ["about something else", "same topic", "helps", "answers"],
+        },
+    },
+}
+
+
+class _HindsightTokenizer:
+    def __init__(self):
+        words = {":", "\n", "  ", "Q1", "Q2", "Q3", *_HS_CODES}
+        words |= {" " + code for code in _HS_CODES}
+        self.vocab = sorted(words, key=len, reverse=True)
+        self.ids = {word: 1000 + index for index, word in enumerate(self.vocab)}
+
+    def encode(self, text, add_special_tokens=False):
+        ids, index = [], 0
+        while index < len(text):
+            word = next((w for w in self.vocab if text.startswith(w, index)), None)
+            if word is None:
+                ids.append(ord(text[index]))
+                index += 1
+            else:
+                ids.append(self.ids[word])
+                index += len(word)
+        return ids
+
+    def get_added_vocab(self):
+        return {}
+
+    def text(self, ids):
+        words = {token: word for word, token in self.ids.items()}
+        return "".join(words.get(i, chr(i)) for i in ids)
+
+
+def test_hindsight_prompt_layout_and_slots():
+    tokenizer = _HindsightTokenizer()
+    table = hindsight.TokenTable(tokenizer)
+    rendered = hindsight.render_request(table, _HS_REQUEST, 65536)
+    text = tokenizer.text(rendered.ids)
+    assert text.startswith("<|im_start|>user\nState:\n")
+    assert "[Q1] (choice) Which document gives the date?\n  A: D00\n  B: D01\n" in text
+    assert "[Q2] (noul) Did the date change?\n  no\n  yes\n" in text
+    assert "[Q3] (score) How well does D00 answer?\n  0: about something else\n" in text
+    assert text.endswith("<|im_end|>\n<|im_start|>assistant\nQ1:\nQ2:\nQ3:\n")
+    assert [q.id for q in rendered.questions] == ["latest", "moved", "D00"]
+    assert all(rendered.ids[q.slot] == tokenizer.ids[":"] for q in rendered.questions)
+    codes = table.pair_codes()
+    assert codes[25:27] == ("Z", "AA")
+    assert len(codes) == hindsight.MAX_CHOICE_OPTIONS
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        {"type": "choice", "instructions": "x", "criteria": {"only": None}},
+        {"type": "score", "instructions": "x", "criteria": ["one"]},
+        {"type": "noul", "instructions": "x", "criteria": ["not", "an", "object"]},
+    ],
+)
+def test_hindsight_rejects_malformed_questions(question):
+    table = hindsight.TokenTable(_HindsightTokenizer())
+    with pytest.raises(DecisionRequestError):
+        hindsight.render_request(
+            table, {"state": "s", "questions": {"q": question}}, 65536
+        )
+
+
+def test_hindsight_refuses_a_request_over_its_limit():
+    table = hindsight.TokenTable(_HindsightTokenizer())
+    with pytest.raises(DecisionContextLengthError):
+        hindsight.render_request(table, _HS_REQUEST, 32)
+
+
+def test_hindsight_engine_answers_at_the_slot_codes(tmp_path):
+    (tmp_path / "decision.json").write_text(
+        json.dumps({"prompt_version": 2, "typed": {"max_request_tokens": 4096}})
+    )
+    tokenizer = _HindsightTokenizer()
+    logits = {"A": 1, "B": 2, "yes": 3, "3": 4}
+    weights = {tokenizer.ids[code]: value for code, value in logits.items()}
+    model = hindsight.HindsightModel(str(tmp_path))
+    model.backbone = SimpleNamespace(
+        load=lambda: None,
+        tokenizer=tokenizer,
+        embed=lambda ids: (mx.zeros((1, len(ids), 1)), None),
+        make_cache=lambda: [],
+        prefill=lambda ids, *_, **__: _hs_prefill(len(ids)),
+        output_rows=lambda ids: mx.array([[weights.get(i, 0.0)] for i in ids.tolist()]),
+    )
+    model.load()
+    engine = DecisionEngine(str(tmp_path))
+    engine._model = model
+
+    async def run():
+        return await engine.systemone(await engine.encode(_HS_REQUEST))
+
+    answers = asyncio.run(run())["answers"]
+    assert answers["latest"]["choice"] == "D01"
+    assert answers["latest"]["probabilities"] == {
+        "D00": round(1 / (1 + math.e), 4),
+        "D01": round(math.e / (1 + math.e), 4),
+    }
+    assert answers["moved"] == {"type": "noul", "noul": round(1 / (1 + math.e**-3), 4)}
+    score = answers["D00"]["probabilities"]
+    assert max(score, key=score.get) == "3"
+    assert answers["D00"]["legend"]["2"] == "helps"
+
+
+def _hs_prefill(length):
+    yield length
+    return mx.ones((length, 1))
