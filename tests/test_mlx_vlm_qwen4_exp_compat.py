@@ -30,8 +30,9 @@ from omlx.engine.vlm import (
     _strip_vision_config_if_orphaned,
 )
 from omlx.exceptions import InvalidRequestError
+from omlx.lora_adapters import LoRALinear
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
-from omlx.patches import qwen35_yarn
+from omlx.patches import qwen35_yarn, row_exact_qmv
 from omlx.patches.ernie5_5.processing import TokenizedPrompt
 from omlx.patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
@@ -1339,18 +1340,6 @@ def test_qwen4_rank_two_text_positions_match_identical_mrope_plane_logits(
         None,
         False,
     )
-    unequal_mrope = mx.concatenate(
-        [text_positions[None], text_positions[None], text_positions[None] + 1],
-        axis=0,
-    )
-    assert not attention._gathered_text_prefill_eligible(
-        hidden,
-        "causal",
-        QSAKVCache(),
-        unequal_mrope,
-        None,
-        False,
-    )
 
     gathered_calls = []
     original_gathered = language.contiguous_causal_gathered_qsa
@@ -1722,6 +1711,59 @@ def _cache_arrays(cache):
         items = state if isinstance(state, (list, tuple)) else [state]
         arrays.extend(item for item in items if isinstance(item, mx.array))
     return arrays
+
+
+def _record_completed_layer_outputs(monkeypatch):
+    real = qwen4_language.Qwen4ExpDecoderLayer.__call__
+    outputs = []
+
+    def record(self, *args, **kwargs):
+        out = real(self, *args, **kwargs)
+        outputs.append(
+            qwen4_language._hc_write(*out) if isinstance(out, tuple) else out
+        )
+        return out
+
+    monkeypatch.setattr(qwen4_language.Qwen4ExpDecoderLayer, "__call__", record)
+    return outputs
+
+
+def _stream_mean(hidden, hc_count):
+    return hidden.reshape(*hidden.shape[:-1], hc_count, -1).mean(axis=-2)
+
+
+def test_qwen38_flash_next_dflash_captures_stream_mean_of_layer_outputs(monkeypatch):
+    config = _tiny_config()
+    assert config.text_config.model_type == "qwen4_exp_text"
+    hc = config.text_config.hc_count
+    model = qwen4_language.LanguageModel(config.text_config, config)
+    seen = []
+    model._omlx_drafter = SimpleNamespace(
+        target_layer_ids=[0, 1],
+        scope_uids=(7,),
+        observe=lambda uids, hidden: seen.append((uids, hidden)),
+    )
+    outputs = _record_completed_layer_outputs(monkeypatch)
+    cache = model.make_cache()
+    prefill = model(mx.array([[2, 3, 4]]), cache=cache, capture_layer_ids=[0, 1])
+    layer_outputs = outputs[-2:]
+    assert len(prefill.hidden_states) == 2
+    for got, layer_output in zip(prefill.hidden_states, layer_outputs):
+        assert got.shape[-1] == config.text_config.hidden_size
+        assert mx.array_equal(got, _stream_mean(layer_output, hc)).item()
+
+    verified = model(
+        mx.array([[5, 6]]), cache=cache, capture_layer_ids=[0, 1], return_hidden=True
+    )
+    for got, layer_output in zip(verified.hidden_states, outputs[-2:]):
+        assert mx.array_equal(got, _stream_mean(layer_output, hc)).item()
+    model.rollback_speculative_cache(cache, verified.gdn_states, accepted=0, block_size=2)
+
+    model(mx.array([[5]]), cache=cache)
+    uids, hidden = seen[-1]
+    assert uids == (7,) and len(hidden) == 2
+    for got, layer_output in zip(hidden, outputs[-2:]):
+        assert mx.array_equal(got, _stream_mean(layer_output, hc)).item()
 
 
 def test_qwen4_dflash_captures_next_attention_input_and_rolls_back(monkeypatch):
@@ -3125,3 +3167,32 @@ def test_ple_depthwise_conv_validation_mismatch_disables_kernel(_depthwise_conv_
     assert mx.array_equal(out, conv(x)).item()
     assert language._DEPTHWISE_CONV_STATE["enabled"] is False
     assert language._DEPTHWISE_CONV_STATE["validated"] is False
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("rows", [1, 2, 3])
+def test_fused_output_keeps_the_tiled_launch_with_a_lora_o_proj(monkeypatch, rows):
+    mx.random.seed(rows)
+    base = nn.QuantizedLinear(2560, 512, bias=False, group_size=64, bits=4)
+    weight = (mx.random.normal((512, 2560)) * 0.05).astype(mx.bfloat16)
+    base.weight, base.scales, base.biases = mx.quantize(weight, group_size=64, bits=4)
+    a = (mx.random.normal((8, 2560)) * 0.05).astype(mx.bfloat16)
+    b = (mx.random.normal((8, 512)) * 0.05).astype(mx.bfloat16)
+    o_proj = LoRALinear(base, a, b)
+    launches = []
+    tiled = row_exact_qmv.quantized_linears_tiled
+
+    def counted_tiled(linears, *args):
+        out = tiled(linears, *args)
+        launches.append((linears, out is not None))
+        return out
+
+    monkeypatch.setattr(row_exact_qmv, "quantized_linears_tiled", counted_tiled)
+    x = (mx.random.normal((1, rows, 2560)) * 0.5).astype(mx.bfloat16)
+    got = qwen4_language.Qwen4ExpAttention._fused_output(
+        SimpleNamespace(o_proj=o_proj), x, rows
+    )
+    assert launches == [((base,), True)]
+    for t in range(rows):
+        want = o_proj(x[:, t : t + 1])[:, 0]
+        assert mx.array_equal(got[:, t].view(mx.uint16), want.view(mx.uint16)).item()

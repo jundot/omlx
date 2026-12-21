@@ -38,7 +38,7 @@ final class ModelSettingsScreenVM {
         case alias, modelType, contextLength, maxTokens
         case temperature, topP, topK, minP
         case repetitionPenalty, presencePenalty, ttl
-        case enableThinking, ssdNgramOffload
+        case enableThinking, ssdNgramOffload, skipVisionEncoder
         case deepseekV41CedPrefill, activationFp16
         case prefillHelper
         case thinkingBudgetEnabled, thinkingBudgetTokens
@@ -226,6 +226,7 @@ final class ModelSettingsScreenVM {
     var deepseekV41EngramSsdOffload: Bool = false
     var deepseekV41EngramSsdOffloadSupported: Bool = false
     var deepseekV41EngramSsdOffloadForced: Bool = false
+    var skipVisionEncoder: Bool = false
     var deepseekV41CedPrefillEnabled: Bool = false
     // Prefill Accelerator: per model, outside profiles, saved on change.
     var prefillHelperSupported: Bool = false
@@ -515,6 +516,8 @@ final class ModelSettingsScreenVM {
         }
     }
 
+    var skipVisionEncoderSupported: Bool { model?.skipVisionEncoderSupported == true }
+
     var moeExpertOffloadSupported: Bool { model?.moeExpertOffloadSupported == true }
 
     /// Wire fraction for the resident share, or nil when an edited value is
@@ -548,7 +551,7 @@ final class ModelSettingsScreenVM {
         switch field {
         case .topP, .topK, .minP, .repetitionPenalty, .presencePenalty:
             return true
-        case .enableThinking, .ssdNgramOffload,
+        case .enableThinking, .ssdNgramOffload, .skipVisionEncoder,
              .deepseekV41CedPrefill, .activationFp16,
              .prefillHelper,
              .thinkingBudgetEnabled, .thinkingBudgetTokens:
@@ -727,6 +730,7 @@ final class ModelSettingsScreenVM {
                     m.deepseekV41EngramSsdOffloadSupported ?? false
                 self.deepseekV41EngramSsdOffload = self.deepseekV41EngramSsdOffloadForced
                     || (s?.deepseekV41EngramSsdOffload ?? false)
+                self.skipVisionEncoder = s?.skipVisionEncoder ?? false
                 // Unset means on; only a saved false is off.
                 self.deepseekV41CedPrefillEnabled = s?.deepseekV41CedPrefillEnabled ?? true
                 self.prefillHelperSupported = m.prefillHelperSupported ?? false
@@ -901,6 +905,7 @@ final class ModelSettingsScreenVM {
             } else {
                 patch.deepseekV41EngramSsdOffload = deepseekV41EngramSsdOffload
             }
+        case .skipVisionEncoder:       patch.skipVisionEncoder = skipVisionEncoder
         case .deepseekV41CedPrefill:
             guard isDeepseekV41 else { return }
             patch.deepseekV41CedPrefillEnabled = deepseekV41CedPrefillEnabled
@@ -1140,10 +1145,19 @@ final class ModelSettingsScreenVM {
             lastError = "ANE prompt block must be a number."
             return
         }
+        let target = modelID
+        aneTuningID = nil
         aneTuningIsRunning = true
         aneTuningStatus = nil
         lastError = nil
         do {
+            await waitForAutoSave()
+            if profileDirty { await saveWorkingToModel(client: client) }
+            guard modelID == target else { return }
+            guard qwen35AnePrefillEnabled, !profileDirty, lastError == nil else {
+                aneTuningIsRunning = false
+                return
+            }
             let started = try await client.startANETuning(
                 ANETuningStartRequest(
                     modelId: modelID,
@@ -1162,27 +1176,25 @@ final class ModelSettingsScreenVM {
                         && aneTuningAllowANEGDN
                 )
             )
+            guard modelID == target else { return }
             aneTuningID = started.tuningId
-            while aneTuningIsRunning {
+            while aneTuningIsRunning && aneTuningID == started.tuningId {
                 let snapshot = try await client.getANETuningResults(
                     tuningId: started.tuningId
                 )
+                guard aneTuningID == started.tuningId else { return }
                 aneTuningStatus = snapshot
                 if snapshot.status != "running" {
                     aneTuningIsRunning = false
-                    // Benchmark termination is rendered with its partial
-                    // matrix in the tuner row. Reserve lastError for transport
-                    // and settings failures so the reason is not duplicated.
-                    lastError = nil
+                    applyANETuningRecommendation()
                     break
                 }
                 try await Task.sleep(for: .seconds(1))
             }
-        } catch is CancellationError {
-            aneTuningIsRunning = false
         } catch {
+            guard modelID == target else { return }
             aneTuningIsRunning = false
-            lastError = error.omlxDescription
+            if !(error is CancellationError) { lastError = error.omlxDescription }
         }
     }
 
@@ -1195,16 +1207,17 @@ final class ModelSettingsScreenVM {
         }
     }
 
-    /// Stage the best tuner result like any other edit, so it auto-saves.
     func applyANETuningRecommendation() {
-        guard let recommendation = aneTuningStatus?.recommendation else { return }
+        guard let status = aneTuningStatus, status.status == "completed",
+              status.modelId == modelID, let recommendation = status.recommendation,
+              let rate = recommendation.processingTps, rate > 0 else { return }
         qwen35AnePrefillEnabled = recommendation.enabled
-        if recommendation.enabled {
-            // The two prefill accelerators are mutually exclusive, and the
-            // tuner's recommendation is the more specific answer here: it was
-            // measured on this model's own layers.
-            a8PrefillEnabled = false
+        guard recommendation.enabled else {
+            refreshProfileDirty()
+            return
         }
+        a8PrefillEnabled = false
+        if let dual = recommendation.dualAne { qwen35AnePrefillDualAne = dual }
         qwen35AnePrefillSequenceLength = String(recommendation.sequenceLength)
         if let fraction = recommendation.mlpFraction { qwen35AnePrefillFraction = String(fraction) }
         if recommendation.backend == "k2" {
@@ -1681,6 +1694,11 @@ final class ModelSettingsScreenVM {
                 items.append(String(localized: "settings.memory.ssd_ngram_offload.label",
                                     defaultValue: "SSD N-gram Offload",
                                     comment: "Row label for the shared Qwen4 PLE / DeepSeek V4.1 Engram SSD offload toggle"))
+            }
+            if skipVisionEncoderSupported && skipVisionEncoder {
+                items.append(String(localized: "settings.memory.skip_vision_encoder.label",
+                                    defaultValue: "Skip Vision Encoder",
+                                    comment: "Row label for the toggle that loads a vision model without its vision encoder"))
             }
             if moeExpertOffloadSupported && moeExpertOffloadEnabled {
                 let percent = Self.formatPct((moeExpertOffloadResidentFraction ?? loadedMoeResidentFraction) * 100)

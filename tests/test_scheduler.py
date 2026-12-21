@@ -1466,10 +1466,82 @@ class TestSchedulerAddRequest:
         scheduler.block_aware_cache.fetch_cache.assert_not_called()
         scheduler._ensure_batch_generator.assert_not_called()
 
-    def test_admission_does_not_defer_for_mismatched_extra_keys(
-        self, mock_model, mock_tokenizer
+    @pytest.mark.parametrize(
+        "waiter_keys",
+        [{}, {"vlm_image_hash": "image-b", "vlm_cache_key_start": 4096}],
+        ids=["text-waiter", "image-waiter"],
+    )
+    def test_schedule_waiting_defers_prompt_sharing_a_live_prefill(
+        self, mock_model, mock_tokenizer, waiter_keys
     ):
-        """Token-only overlap must not delay VLM requests with different cache keys."""
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        scheduler.block_aware_cache = MagicMock()
+        scheduler.block_aware_cache.fetch_cache.return_value = (None, [])
+        scheduler.batch_generator = MagicMock()
+        scheduler.batch_generator.insert.return_value = [42]
+        scheduler._ensure_batch_generator = MagicMock()
+        shared = list(range(4096))
+        producer, waiter, other = (
+            Request(
+                request_id=rid,
+                prompt=tokens,
+                sampling_params=SamplingParams(max_tokens=16),
+                **keys,
+            )
+            for rid, tokens, keys in (
+                ("producer", shared + [1], {}),
+                ("waiter", shared + [2], waiter_keys),
+                ("other", [7], {}),
+            )
+        )
+        for request in (producer, waiter, other):
+            scheduler.add_request(request)
+        scheduler.waiting.remove(producer)
+        scheduler._prefill_states["producer"] = MagicMock(
+            request=producer, base_size=0, tokens_processed=1024
+        )
+
+        scheduled, _ = scheduler._schedule_waiting()
+
+        assert scheduled == [other]
+        assert list(scheduler.waiting) == [waiter]
+        assert [
+            call.args[0]
+            for call in scheduler.block_aware_cache.fetch_cache.call_args_list
+        ] == ["other"]
+
+    @pytest.mark.parametrize(
+        "stored_keys, request_keys, defers",
+        [
+            (
+                {"extra_keys": ("image-a",), "extra_key_token_start": 0},
+                {"vlm_image_hash": "image-b", "vlm_cache_key_start": 0},
+                False,
+            ),
+            (
+                {},
+                {
+                    "vlm_image_hash": "image-b",
+                    "vlm_cache_key_start": 9000,
+                    "vlm_cache_key_ranges": [(9000, "image-b")],
+                },
+                True,
+            ),
+            (
+                {"extra_key_ranges": [(100, ("image-a",))]},
+                {
+                    "vlm_image_hash": "image-ab",
+                    "vlm_cache_key_start": 100,
+                    "vlm_cache_key_ranges": [(100, "image-a"), (9000, "image-ab")],
+                },
+                True,
+            ),
+        ],
+        ids=["different-image", "text-then-image", "image-then-second-image"],
+    )
+    def test_admission_defers_only_for_key_compatible_inflight_store(
+        self, mock_model, mock_tokenizer, stored_keys, request_keys, defers
+    ):
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
         scheduler.block_aware_cache = MagicMock()
         prompt = list(range(9001))
@@ -1479,25 +1551,20 @@ class TestSchedulerAddRequest:
         future.done.return_value = False
         scheduler._inflight_store_futures["req-prev"] = future
         scheduler._inflight_store_info["req-prev"] = (
-            scheduler_module._InflightStoreInfo(
-                tokens=list(range(9000)),
-                extra_keys=("image-a",),
-                extra_key_token_start=0,
-            )
+            scheduler_module._InflightStoreInfo(tokens=list(range(9000)), **stored_keys)
         )
 
         request = Request(
             request_id="req-next",
             prompt=prompt,
             sampling_params=SamplingParams(max_tokens=16),
-            vlm_image_hash="image-b",
-            vlm_cache_key_start=0,
+            **request_keys,
         )
 
         scheduler.add_request(request)
 
         future.result.assert_not_called()
-        assert scheduler._should_defer_for_cache_freshness(request) is False
+        assert scheduler._should_defer_for_cache_freshness(request) is defers
         scheduler._prepare_prefix_cache_for_request(request)
         scheduler.block_aware_cache.fetch_cache.assert_called_once()
 
@@ -9108,7 +9175,8 @@ class TestSupportsSkipLmHead:
         assert scheduler._skip_lm_head_supported is True
 
     @pytest.mark.parametrize(
-        "model_type, expected", [("deepseek_v41", False), ("qwen4_exp", True)]
+        "model_type, expected",
+        [("deepseek_v41", True), ("qwen4_exp", True), ("qwen3_vl", False)],
     )
     def test_vlm_capability_controls_prefill_skip_and_log(
         self, model_type, expected, caplog
@@ -9602,39 +9670,23 @@ class _FilterBatch:
             c.filter(keep)
 
 
-def _filter_peak(monkeypatch, patched):
-    layers = []
-    for _ in range(8):
-        c = BatchKVCache([0] * 3)
-        k = mx.random.normal((3, 8, 4096, 128)).astype(mx.bfloat16)
+def test_batch_filter_rebuilds_one_layer_at_a_time(monkeypatch):
+    layers = [BatchKVCache([0] * 3) for _ in range(3)]
+    for c in layers:
+        k = mx.zeros((3, 1, 4, 8))
         c.update_and_fetch(k, k)
-        layers.append(c)
-    mx.eval(_cache_arrays(layers))
     batch = _FilterBatch(layers, 3)
+    seen = []
     monkeypatch.setattr(
         scheduler_module, "_original_generation_batch_filter", _FilterBatch.filter
     )
-    filter_fn = (
-        scheduler_module._patched_generation_batch_filter
-        if patched
-        else _FilterBatch.filter
+    monkeypatch.setattr(
+        scheduler_module,
+        "_eval_cache_layer",
+        lambda _: seen.append([c.keys.shape[0] for c in layers]),
     )
-    mx.synchronize()
-    start = mx.get_active_memory()
-    mx.reset_peak_memory()
-    filter_fn(batch, [1, 2])
-    mx.eval(_cache_arrays(batch.prompt_cache))
-    mx.synchronize()
-    layer = sum(x.nbytes for x in _cache_arrays(batch.prompt_cache[:1]))
-    return mx.get_peak_memory() - start, layer, batch
-
-
-@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="Metal memory accounting")
-def test_batch_filter_rebuilds_one_layer_at_a_time(monkeypatch):
-    lazy, layer, _ = _filter_peak(monkeypatch, patched=False)
-    layered, _, batch = _filter_peak(monkeypatch, patched=True)
-    assert lazy > 6 * layer
-    assert layered < 2 * layer
+    scheduler_module._patched_generation_batch_filter(batch, [1, 2])
+    assert seen[:3] == [[2, 3, 3], [2, 2, 3], [2, 2, 2]]
     assert batch.uids == [1, 2]
 
 

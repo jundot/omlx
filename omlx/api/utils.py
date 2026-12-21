@@ -9,6 +9,7 @@ import re
 from typing import Any, List
 
 from .openai_models import Message
+from .responses_utils import _flush_pending_tool_images
 from .thinking import extract_thinking
 
 # Model families whose chat templates consume message.reasoning_content directly.
@@ -35,6 +36,7 @@ _NATIVE_REASONING_MODEL_TYPES = {
     # Hy4 templates apply their own native markers and history-retention policy.
     "hy_v4_vl",
     "hy_v4_flash",
+    "mistral_large5",
 }
 
 
@@ -339,6 +341,14 @@ def _extract_multimodal_content_list(content: list) -> list:
                         }
                     )
     return parts
+
+
+def _extract_media_parts(content: list) -> list:
+    return [
+        part
+        for part in _extract_multimodal_content_list(content)
+        if part["type"] != "text"
+    ]
 
 
 # Roles eligible for merging when consecutive.
@@ -1319,10 +1329,13 @@ def extract_multimodal_content(
         List of message dicts. Messages with images have content as list.
     """
     processed_messages = []
+    tool_media: list[dict] = []
 
     for msg in messages:
         role = msg.role
         content = msg.content
+        if role != "tool":
+            _flush_pending_tool_images(processed_messages, tool_media)
 
         # Reconstruct reasoning (see extract_text_content).
         reasoning = getattr(msg, "reasoning_content", None)
@@ -1339,6 +1352,7 @@ def extract_multimodal_content(
             # Convert list content to string if needed
             if isinstance(content, list):
                 tool_content = _extract_text_from_content_list(content)
+                tool_media += _extract_media_parts(content)
             else:
                 tool_content = content if content else ""
             if max_tool_result_tokens and tokenizer and tool_content:
@@ -1466,6 +1480,7 @@ def extract_multimodal_content(
         else:
             processed_messages.append({"role": role, "content": str(content), **_extra})
 
+    _flush_pending_tool_images(processed_messages, tool_media)
     processed_messages = _drop_void_assistant_messages(processed_messages)
     if consolidate_system_messages:
         processed_messages = _consolidate_system_messages(processed_messages)

@@ -501,6 +501,26 @@ def owned_capture(host, capture):
         state.requests[state.active] = _slot(host)
 
 
+def owned_capture_for_request(host, request_id, capture):
+    """Run ``capture()`` on ``request_id``'s priming slot during packed prefill."""
+    _, state = _owned(host)
+    if state is None:
+        return
+    record = state.requests.get(request_id)
+    if record is None:
+        return
+    previous = _slot(host)
+    prev_active = state.active
+    try:
+        state.active = request_id
+        _restore_slot(host, record)
+        capture()
+        state.requests[request_id] = _slot(host)
+    finally:
+        state.active = prev_active
+        _restore_slot(host, previous)
+
+
 def bind_uid(model, request_id, uid):
     """Move a prepared request's history to its assigned generator UID."""
     host, state = _owned(model)
@@ -1272,7 +1292,11 @@ def _take_primed(
     for host in _host_candidates(model):
         hook = getattr(host, "mtp_take_primed", None)
         if callable(hook):
-            primed = hook(cache, main_tok)
+            primed = (
+                hook(cache, main_tok)
+                if cache_offset is None
+                else hook(cache, main_tok, cache_offset=cache_offset)
+            )
             if primed is not None:
                 return primed
             # None means the hook declined ownership, not "no priming": the

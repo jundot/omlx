@@ -8,6 +8,7 @@ settings.json so a restart resumes interrupted downloads.
 """
 
 import asyncio
+import ctypes
 import enum
 import errno
 import fcntl
@@ -1144,9 +1145,49 @@ def _free_disk_bytes(path: str | Path) -> int:
         check_path = Path(path).expanduser().resolve()
         while not check_path.exists() and check_path.parent != check_path:
             check_path = check_path.parent
+        if sys.platform == "darwin":
+            important = _important_usage_bytes(check_path)
+            if important is not None:
+                return important
         return shutil.disk_usage(check_path).free
     except OSError:
         return 0
+
+
+def _important_usage_bytes(path: Path) -> int | None:
+    cf = ctypes.CDLL(
+        "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+    )
+    create_url = cf.CFURLCreateFromFileSystemRepresentation
+    create_url.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_long,
+        ctypes.c_bool,
+    ]
+    create_url.restype = ctypes.c_void_p
+    copy_value = cf.CFURLCopyResourcePropertyForKey
+    copy_value.argtypes = [ctypes.c_void_p] * 2 + [ctypes.POINTER(ctypes.c_void_p)] * 2
+    copy_value.restype = ctypes.c_bool
+    cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    cf.CFRelease.argtypes = [ctypes.c_void_p]
+    key = ctypes.c_void_p.in_dll(
+        cf, "kCFURLVolumeAvailableCapacityForImportantUsageKey"
+    )
+    raw = os.fsencode(path)
+    url = create_url(None, raw, len(raw), True)
+    if not url:
+        return None
+    value = ctypes.c_void_p()
+    found = copy_value(url, key, ctypes.byref(value), None)
+    cf.CFRelease(url)
+    if not found or not value:
+        return None
+    size = ctypes.c_int64()
+    k_cf_number_sint64_type = 4
+    cf.CFNumberGetValue(value, k_cf_number_sint64_type, ctypes.byref(size))
+    cf.CFRelease(value)
+    return size.value
 
 
 def _format_model_size(size_bytes: int) -> str:

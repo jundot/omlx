@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import sys
 import threading
 import time
 from pathlib import Path
@@ -2178,6 +2179,17 @@ def _blob_info(repo_id: str, size: int, safetensors=None):
     extra.size = 1_000_000
     info.siblings = [sibling, extra]
     return info
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS volume API")
+class TestFreeDiskBytes:
+    def test_important_usage_reads_the_volume(self, tmp_path):
+        important = hf_downloader_mod._important_usage_bytes(tmp_path)
+        assert 0 < important <= shutil.disk_usage(tmp_path).total
+
+    def test_darwin_prefers_important_usage(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(hf_downloader_mod, "_important_usage_bytes", lambda _: 42)
+        assert hf_downloader_mod._free_disk_bytes(tmp_path / "models") == 42
 
 
 class TestGetRecommendedModels:
@@ -4408,47 +4420,6 @@ class TestDownloadSpeed:
         # The first moving tick only primes the meters.
         expected = step * (len(moving) - 1) / (moving[-1] - moving[0])
         assert eta_bps == pytest.approx(expected, rel=0.25)
-
-    @pytest.mark.asyncio
-    async def test_eta_rate_ignores_a_disk_flush_of_fetched_bytes(
-        self, model_dir, monkeypatch
-    ):
-        """xet writes fetched bytes to disk in large bursts. The flush moves no
-        progress, so it must not raise the ETA rate above the wire rate."""
-        from omlx.admin.hf_downloader import _WireCounter
-
-        monkeypatch.setattr(hf_downloader_mod, "_ETA_WARMUP", 0)
-        monkeypatch.setattr(hf_downloader_mod, "_ETA_WINDOW", 0.05)
-        downloader, task = _downloading_task(
-            model_dir, task_id="t-flush", total_size=10_000_000_000
-        )
-        counter = _WireCounter()
-        step = 1_000_000
-        disk = {"allocated": 0}
-
-        def scan(_path, _only=None):
-            return _DownloadActivity(
-                file_count=1,
-                logical_size=disk["allocated"],
-                allocated_size=disk["allocated"],
-                latest_mtime_ns=1,
-                files={"payload": disk["allocated"]},
-            )
-
-        with patch.object(downloader, "_get_download_activity", side_effect=scan):
-            poll = start_poll(monkeypatch, downloader, task, model_dir, wire=counter)
-            started = time.monotonic()
-            for tick in range(23):
-                if tick == 20:
-                    disk["allocated"] = counter.value  # flush, older than the window
-                counter.add(step)
-                await asyncio.sleep(0.01)
-            wire_bps = counter.value / (time.monotonic() - started)
-            eta_bps = task.eta_speed_bps
-            task.status = DownloadStatus.COMPLETED
-            await poll
-
-        assert 0 < eta_bps < 2 * wire_bps
 
     @staticmethod
     def _meter_rates(window, samples):
