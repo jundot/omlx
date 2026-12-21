@@ -738,7 +738,8 @@ def _default_http_post(url: str, payload: dict[str, Any], timeout: float) -> Any
 
 
 def _default_http_get(url: str, timeout: float) -> Any:
-    with urllib.request.urlopen(url, timeout=timeout) as response:
+    opener = urllib.request.build_opener(_NoPairingRedirects())
+    with opener.open(url, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -1376,14 +1377,14 @@ class PairingManager:
             return [self._pending[key].to_dict(now) for key in sorted(self._pending)]
 
     def _verified_join_addrs(self, pending: _PendingRequest) -> list[str]:
-        """Join addresses that answer as this joiner; the HTTP source is the fallback."""
+        """Join addresses that answer as this joiner; a valid HTTP source is the fallback."""
 
         source = pending.source_addr
         port = pending.http_port
         if not pending.addrs:
             return []
         if not port:
-            return [source] if source else list(pending.addrs)
+            return [source] if source else []
 
         def probe(address: str) -> bool:
             return self._probe_join_addr(address, port, pending.node_id)
@@ -1395,7 +1396,7 @@ class PairingManager:
                 if ok
             ]
         if not verified:
-            return [source] if source else list(pending.addrs)
+            return [source] if source else []
         if source and source not in verified:
             verified.append(source)
         return verified

@@ -175,7 +175,7 @@ def _loopback_pair(tmp_path):
         if url.endswith("/api/cluster/pair/request/cancel"):
             return coordinator.cancel_join_request(payload["node_id"], payload["token"])
         assert url.endswith("/api/cluster/pair/request")
-        return coordinator.handle_join_request(payload)
+        return coordinator.handle_join_request(payload, source="127.0.0.1")
 
     def http_get(url, timeout):
         node_id = url.rsplit("/", 1)[1]
@@ -308,7 +308,7 @@ def test_wrong_code_lockout_then_code_dies(tmp_path):
     )
     joiner = _manager(tmp_path, node_id="join-node", name="Joiner")
     code = joiner.start_join()["code"]
-    coordinator.handle_join_request(joiner.build_join_request(code))
+    coordinator.handle_join_request(joiner.build_join_request(code), source="127.0.0.1")
 
     wrong = "000000" if code != "000000" else "000001"
     for _attempt in range(1, MAX_CODE_ATTEMPTS):
@@ -344,7 +344,7 @@ def test_attempts_reset_after_lockout_within_code_validity(tmp_path):
     )
     joiner = _manager(tmp_path, node_id="join-node", name="Joiner")
     code = joiner.start_join()["code"]
-    coordinator.handle_join_request(joiner.build_join_request(code))
+    coordinator.handle_join_request(joiner.build_join_request(code), source="127.0.0.1")
 
     wrong = "000000" if code != "000000" else "000001"
     for _ in range(MAX_CODE_ATTEMPTS):
@@ -368,7 +368,7 @@ def test_expired_request_cannot_be_approved(tmp_path):
     )
     joiner = _manager(tmp_path, node_id="join-node", name="Joiner")
     code = joiner.start_join()["code"]
-    coordinator.handle_join_request(joiner.build_join_request(code))
+    coordinator.handle_join_request(joiner.build_join_request(code), source="127.0.0.1")
 
     clock.now += CODE_TTL_SECONDS + 1
     with pytest.raises(PairingExpiredError):
@@ -484,7 +484,7 @@ def test_enrollment_failure_does_not_pair(tmp_path):
     coordinator._enrollment_driver = boom
     joiner = _manager(tmp_path, node_id="join-node", name="Joiner")
     code = joiner.start_join()["code"]
-    coordinator.handle_join_request(joiner.build_join_request(code))
+    coordinator.handle_join_request(joiner.build_join_request(code), source="127.0.0.1")
 
     from omlx.cluster.pairing import EnrollmentDriveError
 
@@ -514,7 +514,7 @@ def test_approval_reservation_blocks_deny_unpair_and_duplicate_approval(tmp_path
     )
     joiner = _manager(tmp_path, node_id="join-node", name="Joiner")
     code = joiner.start_join()["code"]
-    coordinator.handle_join_request(joiner.build_join_request(code))
+    coordinator.handle_join_request(joiner.build_join_request(code), source="127.0.0.1")
     result = []
     errors = []
 
@@ -553,7 +553,7 @@ def test_persistence_failure_revokes_enrollment_and_releases_reservation(tmp_pat
     )
     joiner = _manager(tmp_path, node_id="join-node", name="Joiner")
     code = joiner.start_join()["code"]
-    coordinator.handle_join_request(joiner.build_join_request(code))
+    coordinator.handle_join_request(joiner.build_join_request(code), source="127.0.0.1")
     coordinator._key_store.set = lambda *_args, **_kwargs: (_ for _ in ()).throw(
         OSError("read-only pairing store")
     )
@@ -583,7 +583,7 @@ def test_device_persistence_failure_rolls_back_cluster_key(tmp_path):
     )
     joiner = _manager(tmp_path, node_id="join-node", name="Joiner")
     code = joiner.start_join()["code"]
-    coordinator.handle_join_request(joiner.build_join_request(code))
+    coordinator.handle_join_request(joiner.build_join_request(code), source="127.0.0.1")
     coordinator._devices.put_paired = lambda *_args, **_kwargs: (_ for _ in ()).throw(
         OSError("read-only device registry")
     )
@@ -713,7 +713,7 @@ def test_agent_controlled_peer_pairs_without_ssh_enrollment(tmp_path):
     )
     # Remote Login is off on the host: an SSH peer could not pair here.
     coordinator._ssh_host_key_provider = lambda: None
-    coordinator.handle_join_request(_agent_request())
+    coordinator.handle_join_request(_agent_request(), source="127.0.0.1")
 
     approved = coordinator.approve("helper-node", "048213")
 
@@ -884,7 +884,9 @@ def test_pending_requests_are_memory_only_and_capped(tmp_path):
     for index in range(5):
         joiner = _manager(tmp_path, node_id=f"join-{index}", name=f"J{index}")
         code = joiner.start_join()["code"]
-        coordinator.handle_join_request(joiner.build_join_request(code))
+        coordinator.handle_join_request(
+            joiner.build_join_request(code), source="127.0.0.1"
+        )
     assert len(coordinator.pending_requests()) == 5
     # Nothing pending was persisted to devices.json.
     store = JsonDeviceStore(tmp_path / "coord-node")
@@ -987,7 +989,9 @@ def test_module_a_registry_is_used_via_feature_detection(tmp_path):
     )
     joiner2 = _manager(tmp_path, node_id="join-b", name="JoinB")
     code = joiner2.start_join()["code"]
-    coordinator_with_a.handle_join_request(joiner2.build_join_request(code))
+    coordinator_with_a.handle_join_request(
+        joiner2.build_join_request(code), source="127.0.0.1"
+    )
     coordinator_with_a.approve("join-b", code)
 
     assert registry.records["join-b"]["state"] == "paired"
@@ -1258,6 +1262,172 @@ def test_approve_falls_back_to_the_http_source_when_no_probe_answers(tmp_path):
     assert manager.paired_devices()[0]["last_addrs"] == ["192.168.1.42"]
 
 
+def test_no_valid_source_never_falls_back_to_unverified_addresses(tmp_path):
+    manager = _manager(tmp_path, node_id="coord-node", name="Coordinator")
+    pairing_routes.set_pairing_manager_getter(lambda: manager)
+    app = FastAPI()
+    app.include_router(pairing_routes.pair_router)
+    app.include_router(pairing_routes.pair_admin_router)
+    client = TestClient(app)
+    payload = _agent_request(addrs=["192.168.0.111", "192.168.0.112"], http_port=8850)
+    assert client.post("/api/cluster/pair/request", json=payload).status_code == 202
+    approved = client.post(
+        "/api/cluster/pair/approve",
+        json={"node_id": "helper-node", "code": "048213"},
+    )
+    assert approved.status_code == 200
+    assert approved.json()["enrollment"] == {}
+    assert manager.paired_devices()[0]["last_addrs"] == []
+    assert manager._key_store.get("helper-node")["addrs"] == []
+
+
+def test_invalid_source_enrolls_no_unverified_address(tmp_path):
+    driver_calls: list[dict] = []
+    manager = _manager(
+        tmp_path,
+        node_id="coord-node",
+        name="Coordinator",
+        driver_calls=driver_calls,
+    )
+    pairing_routes.set_pairing_manager_getter(lambda: manager)
+    app = FastAPI()
+    app.include_router(pairing_routes.pair_router)
+    app.include_router(pairing_routes.pair_admin_router)
+    client = TestClient(app)
+    joiner = _manager(tmp_path, node_id="join-node", name="Joiner")
+    code = joiner.start_join()["code"]
+    assert (
+        client.post(
+            "/api/cluster/pair/request", json=joiner.build_join_request(code)
+        ).status_code
+        == 202
+    )
+    approved = client.post(
+        "/api/cluster/pair/approve",
+        json={"node_id": "join-node", "code": code},
+    )
+    assert approved.status_code == 200
+    assert driver_calls[0]["addrs"] == []
+    assert manager.paired_devices()[0]["last_addrs"] == []
+    assert manager._key_store.get("join-node")["addrs"] == []
+
+
+def test_wrong_code_does_not_probe_advertised_addresses(tmp_path):
+    manager = _manager(tmp_path, node_id="coord-node", name="Coordinator")
+    probes: list[str] = []
+
+    def http_get(url, timeout):
+        probes.append(url)
+        return {"node_id": "helper-node"}
+
+    manager._http_get = http_get
+    manager.handle_join_request(
+        _agent_request(addrs=["192.168.0.111"], http_port=8850),
+        source="192.168.1.42",
+    )
+    assert probes == []
+    with pytest.raises(PairingCodeError):
+        manager.approve("helper-node", "000000")
+    assert probes == []
+
+    manager.approve("helper-node", "048213")
+    assert set(probes) == {
+        "http://192.168.1.42:8850/api/cluster/node_id",
+        "http://192.168.0.111:8850/api/cluster/node_id",
+    }
+
+
+def test_an_old_helper_without_advertised_addresses_pairs_from_the_source(tmp_path):
+    manager = _manager(tmp_path, node_id="coord-node", name="Coordinator")
+    pairing_routes.set_pairing_manager_getter(lambda: manager)
+    app = FastAPI()
+    app.include_router(pairing_routes.pair_router)
+    app.include_router(pairing_routes.pair_admin_router)
+    client = TestClient(app, client=("192.168.1.42", 50000))
+    payload = _agent_request(http_port=8850)
+    payload.pop("addrs")
+    assert client.post("/api/cluster/pair/request", json=payload).status_code == 202
+    assert manager.pending_requests()[0]["addrs"] == ["192.168.1.42"]
+    approved = client.post(
+        "/api/cluster/pair/approve",
+        json={"node_id": "helper-node", "code": "048213"},
+    )
+    assert approved.status_code == 200
+    assert manager.paired_devices()[0]["last_addrs"] == ["192.168.1.42"]
+
+
+def test_a_request_without_http_port_keeps_only_the_http_source(tmp_path):
+    manager = _manager(tmp_path, node_id="coord-node", name="Coordinator")
+    pairing_routes.set_pairing_manager_getter(lambda: manager)
+    app = FastAPI()
+    app.include_router(pairing_routes.pair_router)
+    app.include_router(pairing_routes.pair_admin_router)
+    client = TestClient(app, client=("192.168.1.42", 50000))
+    probes: list[str] = []
+
+    def http_get(url, timeout):
+        probes.append(url)
+        raise OSError("offline")
+
+    manager._http_get = http_get
+    payload = _agent_request(addrs=["192.168.0.111"], http_port=None)
+    assert client.post("/api/cluster/pair/request", json=payload).status_code == 202
+    assert manager.pending_requests()[0]["addrs"] == [
+        "192.168.1.42",
+        "192.168.0.111",
+    ]
+    approved = client.post(
+        "/api/cluster/pair/approve",
+        json={"node_id": "helper-node", "code": "048213"},
+    )
+    assert approved.status_code == 200
+    assert probes == []
+    assert manager.paired_devices()[0]["last_addrs"] == ["192.168.1.42"]
+
+
+def test_default_http_get_does_not_follow_redirects():
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    from omlx.cluster.pairing import _default_http_get
+
+    hits: list[str] = []
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            if self.path == "/api/cluster/node_id":
+                self.send_response(302)
+                self.send_header("Location", "/redirected")
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"node_id": "helper-node"}')
+
+        def log_message(self, *args):
+            pass
+
+    class LoopbackServer(HTTPServer):
+        def server_bind(self):
+            super(HTTPServer, self).server_bind()
+            self.server_name, self.server_port = self.server_address[:2]
+
+    server = LoopbackServer(("127.0.0.1", 0), RedirectHandler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with pytest.raises(OSError):
+            _default_http_get(
+                f"http://127.0.0.1:{server.server_port}/api/cluster/node_id", 5.0
+            )
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+    assert hits == ["/api/cluster/node_id"]
+
+
 def test_endpoint_error_mapping(tmp_path):
     client, manager, clock = _client(tmp_path)
     joiner = _manager(tmp_path, node_id="join-node", name="Joiner")
@@ -1383,7 +1553,7 @@ def test_peer_without_advertised_ssh_user_keeps_default_login(tmp_path):
     shown = joiner.start_join()
     payload = joiner.build_join_request()
     del payload["caps"]["ssh_user"]
-    coordinator.handle_join_request(payload)
+    coordinator.handle_join_request(payload, source="127.0.0.1")
     coordinator.approve("join-node", shown["code"])
 
     assert "ssh_user" not in coordinator.paired_devices()[0]
@@ -1422,7 +1592,7 @@ def test_pairing_preserves_ports_for_both_nodes_after_restart(
     code = joiner.start_join()["code"]
     request = joiner.build_join_request(code)
     assert request["http_port"] == join_port
-    coordinator.handle_join_request(request)
+    coordinator.handle_join_request(request, source="127.0.0.1")
     coordinator.approve("join", code)
     # Reload the coordinator's key store before the joiner polls approval.
     coordinator._key_store = PairingKeyStore(tmp_path / "coord")
