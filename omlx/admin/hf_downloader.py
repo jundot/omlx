@@ -1140,7 +1140,6 @@ def _calc_safetensors_disk_size(safetensors: dict) -> int:
 
 
 def _free_disk_bytes(path: str | Path) -> int:
-    """Free bytes on the volume holding `path` (or its nearest existing parent)."""
     try:
         check_path = Path(path).expanduser().resolve()
         while not check_path.exists() and check_path.parent != check_path:

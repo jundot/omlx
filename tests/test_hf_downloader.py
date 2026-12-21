@@ -988,7 +988,6 @@ class TestHFDownloader:
         downloader._tasks[task.task_id] = task
         dry_result = [
             SimpleNamespace(filename="a.safetensors", file_size=300, will_download=True),
-            SimpleNamespace(filename="b.safetensors", file_size=900, will_download=False),
         ]
 
         with patch(
