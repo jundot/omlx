@@ -19,10 +19,13 @@ import asyncio
 import contextlib
 import errno
 import faulthandler
+import http.client
+import json
 import math
 import os
 import socket
 import sys
+import time
 from pathlib import Path
 
 from ._version import __version__
@@ -903,9 +906,6 @@ def _wait_app_control_state(states: set[str], timeout: float) -> dict:
 
 
 def _probe_omlx_health(host: str, port: int, timeout: float):
-    import http.client
-    import json
-
     conn = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
         conn.request("GET", "/health")
@@ -920,21 +920,14 @@ def _probe_omlx_health(host: str, port: int, timeout: float):
 
     try:
         payload = json.loads(body)
-    except (ValueError, UnicodeDecodeError):
+    except ValueError:
         payload = None
-    health_keys = {"status", "default_model", "engine_pool", "mcp"}
-    if (
-        isinstance(payload, dict)
-        and health_keys <= payload.keys()
-        and isinstance(payload.get("pid"), int)
-    ):
+    if isinstance(payload, dict) and isinstance(payload.get("pid"), int):
         return "running", payload
     return "unknown", f"HTTP {response.status} from a service that is not oMLX"
 
 
 def _stop_app_server(timeout: float) -> int:
-    import time
-
     from .settings import GlobalSettings
 
     settings = GlobalSettings.load()
@@ -944,7 +937,7 @@ def _stop_app_server(timeout: float) -> int:
 
     try:
         response = _send_app_control("stop", timeout=timeout)
-    except OSError:
+    except (OSError, ValueError):
         response = None
     if response is not None and not response.get("ok"):
         print(response.get("message") or "oMLX stop failed")
