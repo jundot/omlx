@@ -26,6 +26,7 @@ from mlx.utils import tree_unflatten
 from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 
 from ..custom_kernels.trellis import codes, gemm, gemv, moe, nax_rows
+from ..patches import live_rows
 from ..patches.moe_slot_cache import expert_groups
 from ..patches.qwen35_moe_router import (
     router_gemv,
@@ -103,6 +104,8 @@ class TrellisLinear(_Tensors):
                 gemm.DensePrefill(*args, prs, *signs),
             )
             object.__setattr__(self, "_kernels", kernels)
+            if kernels[1].nax and self._group is None:
+                object.__setattr__(self, "_nax", nax_rows.NaxRows(kernels[0]))
         return self._kernels
 
     def __call__(self, x: mx.array) -> mx.array:
@@ -110,15 +113,24 @@ class TrellisLinear(_Tensors):
         rows = x.size // x.shape[-1]
         if rows == 0:
             return mx.zeros((*x.shape[:-1], decode.n), x.dtype)
-        if rows <= gemv.MAX_ROWS or (
-            rows <= QMV_MAX_ROWS
-            and (
-                _EXACT.depth
-                or is_row_exact_armed()
-                or (not prefill.nax and rows <= _SIMD_CHUNKED_ROWS)
-            )
-        ):
+        if rows < gemv.MAX_ROWS:
             return self._decoded(x, decode).astype(x.dtype)
+        if rows <= QMV_MAX_ROWS:
+            exact = _EXACT.depth or is_row_exact_armed()
+            if (
+                prefill.nax
+                and rows <= nax_rows.ROWS
+                and self._group is None
+                and not exact
+                and not live_rows.active(rows)
+            ):
+                return self.nax_rows(x)
+            if (
+                rows == gemv.MAX_ROWS
+                or exact
+                or (not prefill.nax and rows <= _SIMD_CHUNKED_ROWS)
+            ):
+                return self._decoded(x, decode).astype(x.dtype)
         flat = x.reshape(rows, -1).astype(mx.bfloat16)
         if prefill.expands(rows):
             y = flat @ prefill.weight().T
@@ -698,6 +710,7 @@ def bank(siblings: list[TrellisLinear], path: str) -> TrellisLinear | None:
         mx.eval(m.tq_words, m.tq_rscale, m.tq_osign)
         object.__setattr__(m, "_kernels", None)
         object.__setattr__(m, "_group", None)
+        object.__setattr__(m, "_nax", None)
         start += n
     return out
 
