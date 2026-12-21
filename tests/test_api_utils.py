@@ -49,6 +49,7 @@ from omlx.api.utils import (
     cache_reasoning_output,
     chat_template_preserves_mid_system,
     clean_output_text,
+    clean_special_tokens,
     detect_and_strip_partial,
     extract_harmony_messages,
     extract_multimodal_content,
@@ -56,6 +57,7 @@ from omlx.api.utils import (
     find_lone_surrogate,
     merge_reasoning_effort_chat_template_kwargs,
     prepare_system_messages_for_template,
+    remove_special_tokens_preserve_whitespace,
     uses_native_reasoning_content,
 )
 from omlx.exceptions import InvalidRequestError
@@ -263,6 +265,61 @@ class TestSpecialTokensPattern:
         assert SPECIAL_TOKENS_PATTERN.search("[PAD]")
         assert SPECIAL_TOKENS_PATTERN.search("[SEP]")
         assert SPECIAL_TOKENS_PATTERN.search("[CLS]")
+
+
+class _StubAddedToken:
+    def __init__(self, content, special=True):
+        self.content = content
+        self.special = special
+
+
+class _StubTokenizer:
+    """Stands in for the loaded tokenizer: only the strings it marks special."""
+
+    def __init__(self, all_special=(), added=()):
+        self.all_special_tokens = list(all_special)
+        self.added_tokens_decoder = dict(added)
+
+
+class TestCleanPerTokenizerSpecialTokens:
+    """The strip list comes from the loaded tokenizer, not one global pattern (#6675)."""
+
+    QWEN = _StubTokenizer(
+        all_special=["<|im_end|>", "<|im_start|>", "<|endoftext|>"],
+        added={
+            151645: _StubAddedToken("<|im_end|>"),
+            151643: _StubAddedToken("<|endoftext|>"),
+            100: _StubAddedToken("<|vision|>", special=False),
+        },
+    )
+    LLAMA = _StubTokenizer(all_special=["<s>", "</s>", "<unk>"], added={})
+
+    def test_literal_token_strings_in_code_survive(self):
+        source = r're.compile(r"(?P<s>\d+)s")'
+        assert clean_output_text(source, self.QWEN) == source
+        assert clean_output_text('tokens = ["<pad>", "<eos>", "[CLS]"]', self.QWEN) == (
+            'tokens = ["<pad>", "<eos>", "[CLS]"]'
+        )
+        assert clean_output_text("<s>old price</s> new price", self.QWEN) == "<s>old price</s> new price"
+
+    def test_the_models_own_specials_still_strip(self):
+        assert clean_output_text("answer<|im_end|>", self.QWEN) == "answer"
+        assert clean_special_tokens("<s>Hello</s>", self.LLAMA) == "Hello"
+
+    def test_another_models_tokens_are_not_stripped(self):
+        assert clean_special_tokens("uses [CLS] and <pad> literally", self.LLAMA) == (
+            "uses [CLS] and <pad> literally"
+        )
+
+    def test_non_special_added_tokens_are_not_stripped(self):
+        assert clean_output_text("keep<|vision|>this", self.QWEN) == "keep<|vision|>this"
+
+    def test_whitespace_variant_uses_the_same_list(self):
+        assert remove_special_tokens_preserve_whitespace("a <|im_end|> b", self.QWEN) == "a  b"
+
+    def test_no_tokenizer_keeps_the_legacy_pattern(self):
+        assert clean_output_text("<s>Hello</s>") == "Hello"
+        assert clean_output_text("[CLS]Hello[SEP]") == "Hello"
 
 
 class TestExtractTextContent:

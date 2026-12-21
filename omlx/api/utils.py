@@ -4,6 +4,7 @@
 Utility functions for text processing.
 """
 
+import functools
 import json
 import re
 from typing import Any, List
@@ -178,41 +179,96 @@ SPECIAL_TOKENS_PATTERN = re.compile(
 )
 
 
-def clean_special_tokens(text: str) -> str:
+def _special_token_strings(tokenizer: Any) -> frozenset:
+    """The literal strings ``tokenizer`` marks as special tokens."""
+    strings = {
+        token
+        for token in getattr(tokenizer, "all_special_tokens", ()) or ()
+        if isinstance(token, str) and token
+    }
+    added = getattr(tokenizer, "added_tokens_decoder", None)
+    if added is None:
+        listing = getattr(tokenizer, "get_added_tokens_decoder", None)
+        added = listing() if callable(listing) else {}
+    strings.update(
+        token.content
+        for token in added.values()
+        if getattr(token, "special", False)
+        and isinstance(getattr(token, "content", None), str)
+        and token.content
+    )
+    return frozenset(strings)
+
+
+@functools.lru_cache(maxsize=8)
+def _special_token_pattern(strings: frozenset) -> "re.Pattern | None":
+    """A pattern matching exactly ``strings``, longest alternatives first."""
+    if not strings:
+        return None
+    return re.compile("|".join(sorted(map(re.escape, strings), key=len, reverse=True)))
+
+
+def _strip_pattern(tokenizer: Any) -> "re.Pattern | None":
+    """The strip pattern for the loaded tokenizer; the broad list when it is unknown."""
+    if tokenizer is None:
+        return SPECIAL_TOKENS_PATTERN
+    return _special_token_pattern(_special_token_strings(tokenizer))
+
+
+def clean_special_tokens(text: str, tokenizer: Any = None) -> str:
     """Clean model output by removing only special tokens.
 
     Preserves <think>...</think> blocks for downstream processing.
 
     Args:
         text: Raw model output
+        tokenizer: The loaded model's tokenizer; only strings it marks special
+            are removed, so literal text like "(?P<s>...)" or "[CLS]" survives.
+            Without it the broad legacy pattern applies.
 
     Returns:
         Text with special tokens removed but think tags preserved
     """
     if not text:
         return text
-    return SPECIAL_TOKENS_PATTERN.sub("", text).strip()
+    pattern = _strip_pattern(tokenizer)
+    if pattern is None:
+        return text.strip()
+    return pattern.sub("", text).strip()
 
 
-def remove_special_tokens_preserve_whitespace(text: str) -> str:
-    """Remove special tokens without trimming surrounding whitespace."""
+def remove_special_tokens_preserve_whitespace(text: str, tokenizer: Any = None) -> str:
+    """Remove special tokens without trimming surrounding whitespace.
+
+    Args:
+        text: Raw model output
+        tokenizer: The loaded model's tokenizer; only strings it marks special
+            are removed. Without it the broad legacy pattern applies.
+    """
     if not text:
         return text
-    return SPECIAL_TOKENS_PATTERN.sub("", text)
+    pattern = _strip_pattern(tokenizer)
+    if pattern is None:
+        return text
+    return pattern.sub("", text)
 
 
-def clean_output_text(text: str) -> str:
+def clean_output_text(text: str, tokenizer: Any = None) -> str:
     """Clean model output by removing special tokens and thinking blocks.
 
     Args:
         text: Raw model output
+        tokenizer: The loaded model's tokenizer; only strings it marks special
+            are removed. Without it the broad legacy pattern applies.
 
     Returns:
         Cleaned text with special tokens and <think> blocks removed
     """
     if not text:
         return text
-    text = SPECIAL_TOKENS_PATTERN.sub("", text)
+    pattern = _strip_pattern(tokenizer)
+    if pattern is not None:
+        text = pattern.sub("", text)
     _, content = extract_thinking(text)
     return content.strip()
 
