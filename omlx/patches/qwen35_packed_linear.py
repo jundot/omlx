@@ -39,6 +39,7 @@ import mlx.nn as nn
 
 from ..custom_kernels import nax_skinny_qmm
 from .qwen35_verify_qmm import _is_armed as _verify_armed
+from .qwen35_verify_qmm import is_row_exact_armed
 
 logger = logging.getLogger(__name__)
 
@@ -412,6 +413,8 @@ def packed_matmul(x2: mx.array, w, sc, bi, K: int, N: int) -> mx.array:
     kernels = _kernels()
     M = int(x2.shape[0])
     x2 = mx.contiguous(x2)
+    if M > 1 and is_row_exact_armed():
+        return _matvec(x2, w, sc, bi, K, N)
     if _takes_skinny(M):
         return _skinny(x2, w, sc, bi, K, N)
     if M > _SMALL_ROWS:
@@ -577,6 +580,8 @@ def project(linears, x: mx.array):
         if lin._store is not store or lin._tile0 != tile:
             return None
         tile += lin.output_dims // TILE_N
+    if is_row_exact_armed():
+        return tuple(lin(x) for lin in linears)
     first = linears[0]._tile0
     n = (tile - first) * TILE_N
     groups = store.K // 64
