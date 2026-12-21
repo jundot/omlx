@@ -957,8 +957,9 @@ def verify_link_reachability(
     Sharing a subnet is only a candidate. Macs can retain stale addresses on
     old Thunderbolt interfaces, and two unreachable interfaces can therefore
     look like a perfect point-to-point link. The route must name the selected
-    interface in both directions and one bounded ICMP probe must succeed from
-    each endpoint before the address enters a hostfile.
+    interface in both directions, and each endpoint must answer a bounded ICMP
+    probe or a source-bound TCP connection to the peer's SSH port before the
+    address enters a hostfile.
     """
 
     source, peer = link.source, link.peer
@@ -973,21 +974,8 @@ def verify_link_reachability(
             # When ``route -n get`` itself fails, binding a TCP connection to
             # the candidate source address proves both the route and that the
             # peer's SSH service answers on that exact path.
-            script = (
-                "import socket,sys\n"
-                "s=socket.create_connection((sys.argv[2],22),timeout=3,"
-                "source_address=(sys.argv[1],0))\n"
-                "s.close()"
-            )
-            if route.returncode != 0:
-                bound = run(
-                    local.host,
-                    # Absolute like the other remote stdlib probes: a bare
-                    # python3 resolves through the login shell's PATH.
-                    ("/usr/bin/python3", "-c", script, local.address, remote.address),
-                )
-                if bound.returncode == 0:
-                    continue
+            if route.returncode != 0 and _tcp_probe_succeeds(run, local, remote):
+                continue
             detail = (
                 f"route uses {selected}"
                 if selected
@@ -1001,9 +989,27 @@ def verify_link_reachability(
             local.host,
             ("/sbin/ping", "-n", "-c", "1", "-W", "1000", remote.address),
         )
-        if ping.returncode != 0:
+        if ping.returncode != 0 and not _tcp_probe_succeeds(run, local, remote):
             return False, (
                 f"{local.host} routes {remote.address} over {local.interface}, "
                 "but the peer did not answer on that address."
             )
     return True, link.reason
+
+
+def _tcp_probe_succeeds(
+    run: LinkCommandRunner,
+    local: LinkEndpoint,
+    remote: LinkEndpoint,
+) -> bool:
+    script = (
+        "import socket,sys\n"
+        "s=socket.create_connection((sys.argv[2],22),timeout=3,"
+        "source_address=(sys.argv[1],0))\n"
+        "s.close()"
+    )
+    bound = run(
+        local.host,
+        ("/usr/bin/python3", "-c", script, local.address, remote.address),
+    )
+    return bound.returncode == 0

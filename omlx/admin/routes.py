@@ -78,6 +78,7 @@ from ..model_discovery import (
     REASONING_EFFORT_LEVELS,
     _is_hf_cache_mlx_compatible,
     _resolve_hf_cache_entry,
+    is_dflash_draft_config,
 )
 from ..model_discovery import model_display_name as _model_display_name
 from ..model_profiles import (
@@ -171,12 +172,13 @@ from .benchmark import (
     _UPLOADED_SETTING_FIELDS,
     OMLX_AI_API_URL,
     OMLX_AI_BEST_URL,
+    OMLX_AI_HEADERS,
     _sanitize_upload_error,
     _upload_model_name,
 )
 from .benchmark import get_active_run as get_active_throughput_run
 from .benchmark import get_queue as get_throughput_queue
-from .hf_downloader import MODEL_FORMATS, _is_repo_id
+from .hf_downloader import MODEL_FORMATS, _free_disk_bytes, _is_repo_id
 from .recipe import (
     ALL_FIELDS,
     DEFAULTS,
@@ -565,6 +567,7 @@ class ModelSettingsRequest(BaseModel):
     is_favorite: bool | None = None
     # Security: per-model opt-in for trust_remote_code (issue #926)
     trust_remote_code: bool | None = None
+    skip_vision_encoder: bool | None = None
     embedding_audio_enabled: bool | None = None
     embedding_audio_max_seconds: float | None = Field(default=None, gt=0)
 
@@ -931,6 +934,7 @@ class GlobalSettingsRequest(BaseModel):
     integrations_openclaw_model: str | None = None
     integrations_hermes_model: str | None = None
     integrations_pi_model: str | None = None
+    integrations_omp_model: str | None = None
     integrations_vibe_model: str | None = None
     integrations_dsh_model: str | None = None
     integrations_openclaw_tools_profile: (
@@ -1146,6 +1150,18 @@ def _dflash_compat_for_model(model_info: dict) -> tuple[bool, str]:
     if is_paro and model_type not in _PAROQUANT_DFLASH_MODEL_TYPES:
         return False, paro_reason
     return dflash_compatibility(model_type, model_info.get("engine_type"))
+
+
+def _is_dflash_draft_model(model_info: dict) -> bool:
+    if not model_info.get("is_helper"):
+        return False
+    try:
+        config = json.loads(
+            (Path(model_info.get("model_path") or "") / "config.json").read_text()
+        )
+    except (OSError, ValueError):
+        return False
+    return is_dflash_draft_config(config)
 
 
 def _external_engines_for_model(engine_pool, model_info: dict, settings) -> list[dict]:
@@ -2507,6 +2523,8 @@ def reasoning_levels(model_info: dict) -> list[str]:
     model_type = (model_info.get("config_model_type") or "").lower().replace("-", "_")
     if model_type == "qwen4_moe":
         return ["off", "low", "high", "xhigh"]
+    if model_type == "mistral_large5":
+        return ["low", "high", "max"]
     # K2 Horizon always thinks, so it has no "off" stop.
     forced = model_type == "k2_horizon"
     toggle = model_info.get("thinking_default") is not None or model_type.startswith(
@@ -2743,6 +2761,10 @@ async def list_models(is_admin: bool = Depends(require_admin)):
                     model_id,
                     exc_info=True,
                 )
+        text_only_size = model_info.get("text_only_size") or 0
+        vision_encoder_bytes = 0
+        if text_only_size and model_info.get("config_model_type") == "mistral_large5":
+            vision_encoder_bytes = model_info["estimated_size"] - text_only_size
 
         model_data = {
             "id": model_id,
@@ -2778,6 +2800,7 @@ async def list_models(is_admin: bool = Depends(require_admin)):
                 or model_info.get("model_path") in referenced_drafts
                 or model_info.get("source_repo_id") in referenced_drafts
             ),
+            "is_dflash_draft": _is_dflash_draft_model(model_info),
             "engine_type": model_info.get("engine_type", "batched"),
             "model_type": model_info.get("model_type", "llm"),
             "config_model_type": model_info.get("config_model_type", ""),
@@ -2814,6 +2837,8 @@ async def list_models(is_admin: bool = Depends(require_admin)):
             "deepseek_v41_engram_resident_bytes": v41_resident_bytes,
             "deepseek_v41_engram_mmap_bytes": v41_mmap_bytes,
             "hy4_engram_ssd_offload_supported": hy4_engram_ssd_offload_supported,
+            "skip_vision_encoder_supported": vision_encoder_bytes > 0,
+            "vision_encoder_bytes": vision_encoder_bytes,
             "is_paroquant": is_paroquant,
             "paroquant_reason": paroquant_reason,
             "activation_fp16_supported": activation_fp16_supported,
@@ -3774,25 +3799,16 @@ async def update_model_settings(
     _validate_model_settings(staged, current_settings.to_dict())
     if request.is_pinned is not None:
         current_settings.is_pinned = request.is_pinned
-        # Also update the engine pool entry
-        entry.is_pinned = request.is_pinned
     if request.is_default is not None:
         current_settings.is_default = request.is_default
-        if server_state:
-            if request.is_default:
-                server_state.default_model = model_id
-            elif server_state.default_model == model_id:
-                # Unsetting the model that IS the current default must clear
-                # the pointer, not just this model's own flag -- otherwise the
-                # server keeps treating an unpinned model as default until the
-                # next restart re-derives it from persisted settings.
-                server_state.default_model = None
     if request.is_hidden is not None:
         current_settings.is_hidden = request.is_hidden
     if request.is_favorite is not None:
         current_settings.is_favorite = request.is_favorite
     if "trust_remote_code" in sent:
         current_settings.trust_remote_code = bool(request.trust_remote_code)
+    if "skip_vision_encoder" in sent:
+        current_settings.skip_vision_encoder = bool(request.skip_vision_encoder)
     if "embedding_audio_enabled" in sent:
         current_settings.embedding_audio_enabled = bool(
             request.embedding_audio_enabled
@@ -3849,8 +3865,15 @@ async def update_model_settings(
                         settings=profile_settings,
                     )
 
-    # Persist settings
     settings_manager.set_settings(model_id, current_settings)
+
+    if request.is_pinned is not None:
+        entry.is_pinned = request.is_pinned
+    if request.is_default is not None and server_state:
+        if request.is_default:
+            server_state.default_model = model_id
+        elif server_state.default_model == model_id:
+            server_state.default_model = None
     if "model_type_override" in sent:
         entry.model_type = staged.model_type
         entry.engine_type = staged.engine_type
@@ -3929,7 +3952,7 @@ async def update_model_settings(
             logger.warning(f"Auto-unload failed for {model_id}: {e}")
         if auto_unloaded and was_pinned:
             try:
-                await engine_pool._load_engine(model_id)
+                await engine_pool.get_engine(model_id)
                 auto_reloaded = True
                 logger.info(f"Auto-reloaded pinned model {model_id} with new settings.")
             except Exception as e:
@@ -4089,7 +4112,8 @@ def _validate_model_settings(entry, settings):
                 status_code=400,
                 detail=(
                     "A8 prefill is available only for Qwen3.5/3.6/3.8, "
-                    "Qwen3.8-Flash-Next, DeepSeek V4.1 and MiniMax M3 models."
+                    "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3 and "
+                    "Muse Glimmer models."
                 ),
             )
         if settings.get("qwen35_ane_prefill_enabled"):
@@ -4458,7 +4482,8 @@ def _feature_problem(
         if not _oq_a8_model_supported(entry.config_model_type):
             return (
                 "A8 prefill is available only for Qwen3.5/3.6/3.8, "
-                "Qwen3.8-Flash-Next, DeepSeek V4.1 and MiniMax M3 models."
+                "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3 and "
+                "Muse Glimmer models."
             )
         if not _oq_a8_kernels_available() and not snapshot.get(
             "prefill_helper_node_id"
@@ -4580,7 +4605,9 @@ async def _apply_settings_snapshot(
 async def _fetch_omlx_ai(url: str, params: dict | None = None) -> dict:
     """GET JSON from omlx.ai through the server; failures surface as 502."""
     try:
-        resp = await asyncio.to_thread(requests.get, url, params=params, timeout=10)
+        resp = await asyncio.to_thread(
+            requests.get, url, params=params, headers=OMLX_AI_HEADERS, timeout=10
+        )
     except Exception as error:
         raise HTTPException(
             status_code=502, detail=f"omlx.ai lookup failed: {error}"
@@ -4812,6 +4839,7 @@ async def refresh_presets(is_admin: bool = Depends(require_admin)):
         resp = await asyncio.to_thread(
             requests.get,
             PRESET_REMOTE_URL,
+            headers=OMLX_AI_HEADERS,
             timeout=10,
         )
     except Exception as e:
@@ -5363,6 +5391,7 @@ def _global_settings_response(global_settings):
             "openclaw_model": global_settings.integrations.openclaw_model,
             "hermes_model": global_settings.integrations.hermes_model,
             "pi_model": global_settings.integrations.pi_model,
+            "omp_model": global_settings.integrations.omp_model,
             "vibe_model": global_settings.integrations.vibe_model,
             "copilot_model": global_settings.integrations.copilot_model,
             "dsh_model": global_settings.integrations.dsh_model,
@@ -6310,6 +6339,9 @@ async def update_global_settings(
     if "integrations_pi_model" in request.model_fields_set:
         global_settings.integrations.pi_model = request.integrations_pi_model
         integrations_changed = True
+    if "integrations_omp_model" in request.model_fields_set:
+        global_settings.integrations.omp_model = request.integrations_omp_model
+        integrations_changed = True
     if "integrations_vibe_model" in request.model_fields_set:
         global_settings.integrations.vibe_model = request.integrations_vibe_model
         integrations_changed = True
@@ -6570,6 +6602,7 @@ async def update_global_settings(
             f"openclaw={global_settings.integrations.openclaw_model}, "
             f"hermes={global_settings.integrations.hermes_model}, "
             f"pi={global_settings.integrations.pi_model}, "
+            f"omp={global_settings.integrations.omp_model}, "
             f"markitdown_enabled={global_settings.integrations.markitdown_enabled}, "
             f"markitdown_expose_model={global_settings.integrations.markitdown_expose_model}, "
             f"markitdown_pdf_processing_engine={global_settings.integrations.markitdown_pdf_processing_engine}, "
@@ -8742,17 +8775,6 @@ async def get_recommended_models(
         )
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
-
-
-def _free_disk_bytes(path: str | Path) -> int:
-    """Free bytes on the volume holding `path` (or its nearest existing parent)."""
-    try:
-        check_path = Path(path).expanduser().resolve()
-        while not check_path.exists() and check_path.parent != check_path:
-            check_path = check_path.parent
-        return shutil.disk_usage(check_path).free
-    except OSError:
-        return 0
 
 
 @router.get("/api/hf/recommendations")

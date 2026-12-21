@@ -548,18 +548,22 @@ def test_prompt_opened_complete_text_matches_stream(text, truncated):
 
 @pytest.mark.parametrize(
     "name",
-    ["Jundot/Qwen3.8-Flash-Next-oQ4e-mtp", "mlx-community/Qwen4-35B-A3B-oQ6e-mtp"],
+    [
+        "Jundot/Qwen3.8-Flash-Next-oQ4e-mtp",
+        "mlx-community/Qwen4-35B-A3B-oQ6e-mtp",
+        "Jundot/gemma-4-26B-A4B-it-oQ6e-mtp",
+    ],
 )
-def test_qwen_keeps_quoted_think_tags_in_the_answer(name):
-    qwen = SimpleNamespace(think_start="<think>", name_or_path=name)
+def test_leading_models_keep_quoted_think_tags_in_the_answer(name):
+    model = SimpleNamespace(think_start="<think>", name_or_path=name)
     other = SimpleNamespace(
         think_start="<think>", name_or_path="mlx-community/DeepSeek-V4.1-Flash"
     )
-    assert leading_thinking_only(qwen)
+    assert leading_thinking_only(model)
     assert not leading_thinking_only(other)
     answer = "BEFORE\npattern = re.compile(r'<think>.*?</think>', re.S)\nAFTER"
     text = "<think>\nplan\n</think>\n\n" + answer
-    assert extract_thinking(text, leading_only=leading_thinking_only(qwen)) == (
+    assert extract_thinking(text, leading_only=leading_thinking_only(model)) == (
         "plan",
         answer,
     )

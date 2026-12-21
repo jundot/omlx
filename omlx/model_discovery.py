@@ -62,6 +62,7 @@ VLM_MODEL_TYPES = {
     "phi3_v",
     "paligemma",
     "mistral3",
+    "mistral_large5",
     "pixtral",
     "molmo",
     "molmo2",
@@ -73,6 +74,7 @@ VLM_MODEL_TYPES = {
     "dots_ocr",
     "glm_ocr",
     "paddleocr_vl",
+    "nemotron_parse_v3_5",
     "minimax_m3_vl",
     "minicpmv",
     "minicpmv4_7",
@@ -97,12 +99,14 @@ VLM_MODEL_TYPES = {
 # models and adapts their language model to oMLX's scheduler.
 VLM_NATIVE_TEXT_MODEL_TYPES = {
     "cohere2_moe",
+    "minicpm5_moe",
     "flint",
     # Same mlx-vlm text tower as LFM3-VL, LFM3-Audio and LFM3-Omni.
     "lfm3",
     # mlx-lm ships its own deepseek_v41 without the oMLX cache and kernels.
     "deepseek_v41",
     "ernie5_5_moe",
+    "mistral_large5",
     "glm5_next",
     # Hy4 and Hy4-flash: text-only conversions have no mlx-lm module either.
     "hy_v4_vl",
@@ -199,6 +203,20 @@ def is_helper_model_config(config: dict) -> bool:
     return False
 
 
+def is_dflash_draft_config(config: dict) -> bool:
+    """True when a config.json marks a DFlash-family draft checkpoint."""
+    if not isinstance(config, dict):
+        return False
+    if "dflash_config" in config:
+        return True
+    architectures = config.get("architectures") or []
+    if isinstance(architectures, str):
+        architectures = [architectures]
+    elif not isinstance(architectures, list | tuple | set):
+        architectures = []
+    return any("dflash" in str(arch).lower() for arch in architectures)
+
+
 # Known VLM architectures
 VLM_ARCHITECTURES = {
     "LlavaForConditionalGeneration",
@@ -258,6 +276,8 @@ EMBEDDING_ARCHITECTURES = {
     "SiglipVisionModel",
     "SiglipTextModel",
     "EmbeddingGemma2Model",  # via mlx-vlm; has vision_config, checked before VLM
+    "Ministral3Model",
+    "Ministral3BidirectionalModel",
 }
 
 # Supported reranker architectures
@@ -875,6 +895,7 @@ def detect_model_type(model_path: Path) -> ModelType:
             "diffusion_gemma",
             "lfm3_audio",
             "qwen3_omni_moe",
+            "nemotron_parse_v3_5",
         }:
             logger.info(
                 f"{model_type} detected as VLM (mlx-vlm native model)"

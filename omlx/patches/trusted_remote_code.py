@@ -54,10 +54,16 @@ _pinned_folder: ContextVar[Path | None] = ContextVar(
     "omlx_pinned_remote_code_folder", default=None
 )
 _get_cached_module_file = dynamic_module_utils.get_cached_module_file
+_get_imports = dynamic_module_utils.get_imports
 
 
 def _is_pinned(file) -> bool:
     return hashlib.sha256(Path(file).read_bytes()).hexdigest() in TRUSTED_REMOTE_CODE
+
+
+# transformers: check_imports also requires imports made inside functions.
+def _get_checked_imports(filename) -> list[str]:
+    return [] if _is_pinned(filename) else _get_imports(filename)
 
 
 def _pinned_loader(from_pretrained):
@@ -116,5 +122,6 @@ def _get_pinned_module_file(
 
 def apply_trusted_remote_code_patch() -> None:
     dynamic_module_utils.get_cached_module_file = _get_pinned_module_file
+    dynamic_module_utils.get_imports = _get_checked_imports
     for auto_class in (AutoTokenizer, AutoProcessor):
         auto_class.from_pretrained = _pinned_loader(auto_class.from_pretrained)

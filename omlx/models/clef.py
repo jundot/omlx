@@ -242,6 +242,7 @@ class JointSchemaHead(nn.Module):
         layers: int,
         heads: int,
         feedforward: int,
+        dropout: float = 0.0,
     ):
         super().__init__()
         self.hidden_norm = nn.LayerNorm(hidden_size)

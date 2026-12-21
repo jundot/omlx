@@ -303,6 +303,7 @@ _A8_EXACT_MODEL_TYPES = (
     "deepseek_v41",
     "minimax_m3",
     "minimax_m3_vl",
+    "muse_glimmer",
 )
 
 
@@ -310,9 +311,10 @@ def oq_a8_model_supported(config_type: str | None) -> bool:
     """True for the model families the A8 prefill paths can route.
 
     Qwen3.5/3.6/3.8 match by prefix. Qwen3.8-Flash-Next (``qwen4_exp``),
-    ``qwen4_moe``, DeepSeek V4.1 and MiniMax M3/M3.1 match exactly: only those validated
-    checkpoint families have routed-expert A8, so a ``qwen4`` prefix would
-    admit unvalidated models.
+    ``qwen4_moe``, DeepSeek V4.1, MiniMax M3/M3.1 and dense Muse Glimmer
+    match exactly: only those validated checkpoint families have routed-expert
+    A8 or model-local dense wrappers, so a ``qwen4`` prefix would admit
+    unvalidated models.
     """
     config_type = str(config_type or "").lower().replace("-", "_")
     return config_type in _A8_EXACT_MODEL_TYPES or config_type.startswith(
@@ -453,9 +455,9 @@ class ModelSettings:
             (zero lets Accelerate choose).
         qwen35_ane_prefill_cpu_shared_resource: Use dispatch_apply's
             shared-resource scheduling attributes for manually sharded CPU work.
-        a8_prefill_enabled: Route eligible Qwen3.5/3.6/3.8, DeepSeek V4.1 and
-            MiniMax M3 prefill matmuls through the INT8-activation (QxA8)
-            tensor kernels.
+        a8_prefill_enabled: Route eligible Qwen3.5/3.6/3.8, DeepSeek V4.1,
+            MiniMax M3 and Muse Glimmer prefill matmuls through the
+            INT8-activation (QxA8) tensor kernels.
             Prefill only, and only a speed-up on hardware with native INT8
             tensor operations -- M5-series and newer. On anything older it
             applies only to a Prefill Accelerator Mac's layers. Off unless
@@ -467,7 +469,8 @@ class ModelSettings:
             GS64 routed experts, shared expert and dense projections. MiniMax
             M3/M3.1 covers its affine GS64 routed experts (NVFP4 experts stay
             on the A16 path), shared expert and dense projections except the
-            sparse-attention indexer.
+            sparse-attention indexer. Muse Glimmer covers its affine GS64
+            dense attention and MLP projections; the LM head stays on A16.
             Mutually exclusive with qwen35_ane_prefill_enabled.
         a8_prefill_min_tokens: Shortest sequence routed to the kernels.
         moe_expert_offload_enabled: Stream MoE expert weights from the
@@ -479,8 +482,8 @@ class ModelSettings:
         specprefill_draft_model: Path to draft model for SpecPrefill.
         specprefill_keep_pct: Keep rate for SpecPrefill (0.1–0.5).
         specprefill_threshold: Min tokens to trigger SpecPrefill.
-        dflash_enabled: Enable DFlash speculative decoding. Qwen4 MoE, Qwen3.5-family,
-            Qwen3, Laguna and MiMo V2 targets, and GLM-5.3, Gemma 4 and Muse
+        dflash_enabled: Enable DFlash speculative decoding. Qwen4 MoE, Qwen3.8
+            Flash Next, Qwen3.5-family, Qwen3, Laguna and MiMo V2 targets, and GLM-5.3, Gemma 4 and Muse
             Glimmer VLM targets, draft inside the batched engine (Lightning
             MTP verify path with greedy or sampled acceptance; Qwen3, Laguna,
             MiMo V2, Gemma 4 and Muse Glimmer speculate for single requests
@@ -708,6 +711,8 @@ class ModelSettings:
     # loaders are allowed to execute custom Python from the model repository
     # (modeling_*.py, tokenization_*.py). Off by default — see issue #926.
     trust_remote_code: bool = False
+
+    skip_vision_encoder: bool = False
 
     # Embedding models with an audio tower (EmbeddingGemma 2): load it so
     # /v1/embeddings accepts items[].audio. Off by default because the tower is
@@ -1062,20 +1067,21 @@ class ModelSettingsManager:
             logger.error(f"Failed to load settings file: {e}")
             self._settings = {}
 
-    def _save(self) -> None:
+    def _save(self, settings: dict[str, ModelSettings] | None = None) -> None:
         """Save settings to the JSON file.
 
         Must be called while holding the lock.
         """
+        if settings is None:
+            settings = self._settings
         data = {
             "version": SETTINGS_VERSION,
             "models": {
-                model_id: settings.to_dict()
-                for model_id, settings in self._settings.items()
+                model_id: value.to_dict() for model_id, value in settings.items()
             },
         }
         self._write_settings_file(data)
-        logger.debug(f"Saved settings for {len(self._settings)} models")
+        logger.debug(f"Saved settings for {len(settings)} models")
 
     def _write_settings_file(self, data: dict) -> None:
         """Replace the settings file with ``data`` atomically."""
@@ -1194,21 +1200,17 @@ class ModelSettingsManager:
             settings: The settings to apply.
         """
         with self._lock:
-            # Handle exclusive default constraint
+            updated = self._settings.copy()
+            updated[model_id] = ModelSettings.from_dict(settings.to_dict())
             if settings.is_default:
-                for mid, s in self._settings.items():
-                    if mid != model_id and s.is_default:
-                        s.is_default = False
-                        logger.info(
-                            f"Cleared is_default from model '{mid}' "
-                            f"(new default: '{model_id}')"
-                        )
+                for mid, current in self._settings.items():
+                    if mid != model_id and current.is_default:
+                        updated[mid] = copy.copy(current)
+                        updated[mid].is_default = False
 
-            # Store a copy of the settings
-            self._settings[model_id] = ModelSettings.from_dict(settings.to_dict())
+            self._save(updated)
+            self._settings = updated
             logger.info(f"Updated settings for model '{model_id}'")
-
-            self._save()
 
     def delete_settings(self, model_id: str) -> bool:
         """Remove all persisted state for a model (settings + profiles).

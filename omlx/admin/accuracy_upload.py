@@ -34,6 +34,7 @@ from ..utils.hardware import (
     parse_chip_info,
 )
 from .benchmark import (
+    OMLX_AI_HEADERS,
     _derive_feature_flags,
     _detect_quantization,
     _filter_uploaded_settings,
@@ -239,6 +240,14 @@ async def upload_intelligence_result(
         return {"skipped": "min_questions"}
     if ctx.get("lora_adapter"):
         return {"skipped": "lora_adapter"}
+    errors = sum(
+        q.get("finish_reason") == "error" for q in result_data["question_results"]
+    )
+    if errors:
+        return {
+            "error": f"{errors} of {result_data['total']} questions failed "
+            "with an engine error"
+        }
     try:
         return await _do_upload(ctx, result_data)
     except Exception as e:  # noqa: BLE001
@@ -296,7 +305,11 @@ async def _do_upload(ctx: dict, result_data: dict) -> dict:
         payload["owner_hash"] = ctx["owner_hash_full"]
 
     resp = await asyncio.to_thread(
-        requests.post, OMLX_AI_INTEL_API_URL, json=payload, timeout=15
+        requests.post,
+        OMLX_AI_INTEL_API_URL,
+        json=payload,
+        headers=OMLX_AI_HEADERS,
+        timeout=15,
     )
 
     if resp.status_code == 409:
@@ -326,7 +339,7 @@ async def _do_upload(ctx: dict, result_data: dict) -> dict:
                 requests.put,
                 put_url,
                 data=raw_gzip,
-                headers={"Content-Type": "application/gzip"},
+                headers={**OMLX_AI_HEADERS, "Content-Type": "application/gzip"},
                 timeout=60,
             )
             outcome["raw_uploaded"] = resp2.status_code == 200

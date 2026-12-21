@@ -776,9 +776,7 @@ class TestResponsesEndpoint:
                 "Need to inspect first.Then continue."
             )
             assert "<tool_call>" not in reasoning_items[0]["summary"][0]["text"]
-            assert len(message_items) == 1
-            assert message_items[0]["content"][0]["text"] == ""
-            assert "<tool_call>" not in message_items[0]["content"][0]["text"]
+            assert message_items == []
             assert len(function_items) == 1
             assert function_items[0]["name"] == "exec_command"
             assert function_items[0]["arguments"] == '{"cmd": "ls"}'

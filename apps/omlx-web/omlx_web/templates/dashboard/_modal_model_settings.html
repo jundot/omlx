@@ -854,6 +854,25 @@
                                class="text-xs text-amber-700">{{ t('modal.model_settings.ssd_ngram_offload_forced') }}</p>
                         </div>
 
+                        <div class="px-4 py-3.5" x-show="selectedModel?.skip_vision_encoder_supported" x-cloak>
+                            <div class="flex items-start justify-between gap-3">
+                                <div class="min-w-0">
+                                    <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.skip_vision_encoder') }}</span>
+                                    <p class="text-xs text-neutral-500 mt-0.5"
+                                       x-text="window.t('modal.model_settings.skip_vision_encoder_hint').replace('{size}', formatByteCount(selectedModel?.vision_encoder_bytes))"></p>
+                                </div>
+                                <button type="button" role="switch"
+                                        aria-label="{{ t('modal.model_settings.skip_vision_encoder') }}"
+                                        :aria-checked="modelSettings.skip_vision_encoder ? 'true' : 'false'"
+                                        @click="modelSettings.skip_vision_encoder = !modelSettings.skip_vision_encoder"
+                                        :class="modelSettings.skip_vision_encoder ? 'bg-black' : 'bg-neutral-200'"
+                                        class="relative flex-shrink-0 w-11 h-6 mt-0.5 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
+                                    <span :class="modelSettings.skip_vision_encoder ? 'translate-x-5' : 'translate-x-0'"
+                                          class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
+                                </button>
+                            </div>
+                        </div>
+
                         <!-- MoE Expert Offload -->
                         <template x-if="selectedModel?.moe_expert_offload_supported === true">
                             <div class="px-4 py-3.5 space-y-3">

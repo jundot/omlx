@@ -38,7 +38,7 @@ final class ModelSettingsScreenVM {
         case alias, modelType, contextLength, maxTokens
         case temperature, topP, topK, minP
         case repetitionPenalty, presencePenalty, ttl
-        case enableThinking, ssdNgramOffload
+        case enableThinking, ssdNgramOffload, skipVisionEncoder
         case deepseekV41CedPrefill, activationFp16
         case prefillHelper
         case thinkingBudgetEnabled, thinkingBudgetTokens
@@ -226,6 +226,7 @@ final class ModelSettingsScreenVM {
     var deepseekV41EngramSsdOffload: Bool = false
     var deepseekV41EngramSsdOffloadSupported: Bool = false
     var deepseekV41EngramSsdOffloadForced: Bool = false
+    var skipVisionEncoder: Bool = false
     var deepseekV41CedPrefillEnabled: Bool = false
     // Prefill Accelerator: per model, outside profiles, saved on change.
     var prefillHelperSupported: Bool = false
@@ -515,6 +516,8 @@ final class ModelSettingsScreenVM {
         }
     }
 
+    var skipVisionEncoderSupported: Bool { model?.skipVisionEncoderSupported == true }
+
     var moeExpertOffloadSupported: Bool { model?.moeExpertOffloadSupported == true }
 
     /// Wire fraction for the resident share, or nil when an edited value is
@@ -548,7 +551,7 @@ final class ModelSettingsScreenVM {
         switch field {
         case .topP, .topK, .minP, .repetitionPenalty, .presencePenalty:
             return true
-        case .enableThinking, .ssdNgramOffload,
+        case .enableThinking, .ssdNgramOffload, .skipVisionEncoder,
              .deepseekV41CedPrefill, .activationFp16,
              .prefillHelper,
              .thinkingBudgetEnabled, .thinkingBudgetTokens:
@@ -727,6 +730,7 @@ final class ModelSettingsScreenVM {
                     m.deepseekV41EngramSsdOffloadSupported ?? false
                 self.deepseekV41EngramSsdOffload = self.deepseekV41EngramSsdOffloadForced
                     || (s?.deepseekV41EngramSsdOffload ?? false)
+                self.skipVisionEncoder = s?.skipVisionEncoder ?? false
                 // Unset means on; only a saved false is off.
                 self.deepseekV41CedPrefillEnabled = s?.deepseekV41CedPrefillEnabled ?? true
                 self.prefillHelperSupported = m.prefillHelperSupported ?? false
@@ -901,6 +905,7 @@ final class ModelSettingsScreenVM {
             } else {
                 patch.deepseekV41EngramSsdOffload = deepseekV41EngramSsdOffload
             }
+        case .skipVisionEncoder:       patch.skipVisionEncoder = skipVisionEncoder
         case .deepseekV41CedPrefill:
             guard isDeepseekV41 else { return }
             patch.deepseekV41CedPrefillEnabled = deepseekV41CedPrefillEnabled
@@ -1415,7 +1420,7 @@ final class ModelSettingsScreenVM {
         // Exact matches: only these validated families have routed-expert A8.
         if isQwen4Exp || isDeepseekV41 { return true }
         let type = (model?.configModelType ?? "").lowercased().replacingOccurrences(of: "-", with: "_")
-        if type == "minimax_m3" || type == "minimax_m3_vl" { return true }
+        if type == "minimax_m3" || type == "minimax_m3_vl" || type == "muse_glimmer" { return true }
         return ["qwen3_5", "qwen3_6", "qwen3_8"].contains { type.hasPrefix($0) }
     }
 
@@ -1689,6 +1694,11 @@ final class ModelSettingsScreenVM {
                 items.append(String(localized: "settings.memory.ssd_ngram_offload.label",
                                     defaultValue: "SSD N-gram Offload",
                                     comment: "Row label for the shared Qwen4 PLE / DeepSeek V4.1 Engram SSD offload toggle"))
+            }
+            if skipVisionEncoderSupported && skipVisionEncoder {
+                items.append(String(localized: "settings.memory.skip_vision_encoder.label",
+                                    defaultValue: "Skip Vision Encoder",
+                                    comment: "Row label for the toggle that loads a vision model without its vision encoder"))
             }
             if moeExpertOffloadSupported && moeExpertOffloadEnabled {
                 let percent = Self.formatPct((moeExpertOffloadResidentFraction ?? loadedMoeResidentFraction) * 100)

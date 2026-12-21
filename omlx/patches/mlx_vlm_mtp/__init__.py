@@ -116,6 +116,7 @@ _RUNTIME_PATCHES_BY_TYPE: dict[str, tuple[str, ...]] = {
     "hy_v4_vl": (),
     "hy_v4_flash": (),
     "bailing_moe_v3_vl": (),
+    "mistral_large5": (),
 }
 
 
