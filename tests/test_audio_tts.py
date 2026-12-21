@@ -345,7 +345,7 @@ class TestVoxCPM2Options:
                         ref_audio,
                         prompt_audio,
                         prompt_text,
-                        cfg_value,
+                        cfg_scale,
                         inference_timesteps,
                         max_tokens,
                         instruct,

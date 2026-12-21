@@ -192,11 +192,8 @@ def _apply_speech_options(
                 field="inference_timesteps",
             )
         gen_kwargs["inference_timesteps"] = inference_timesteps
-    if cfg_scale is not None:
-        if cloning_mode is not None and _supports_voxcpm2_options(parameters):
-            gen_kwargs["cfg_value"] = cfg_scale
-        elif "cfg_scale" in parameters:
-            gen_kwargs["cfg_scale"] = cfg_scale
+    if cfg_scale is not None and "cfg_scale" in parameters:
+        gen_kwargs["cfg_scale"] = cfg_scale
 
 
 class TTSEngine(BaseNonStreamingEngine):
@@ -439,7 +436,6 @@ class TTSEngine(BaseNonStreamingEngine):
                         "This model does not support abnormal-generation retries",
                         field="retry_badcase",
                     )
-                # VoxCPM2's text/audio patch ratio bounds runaway speech. Allow short expressive lines extra context.
                 limit = min(
                     1990,
                     max(
