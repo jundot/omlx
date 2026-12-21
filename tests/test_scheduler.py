@@ -4276,6 +4276,29 @@ class TestSchedulerBoundarySnapshots:
         assert scheduler._boundary_snapshot_required is True
         assert mock_model._omlx_mtp_commit_align == 4
 
+    def test_admission_leaves_mtp_commits_unaligned_without_prefix_cache(
+        self, mock_model, mock_tokenizer
+    ):
+        """No boundary snapshot is stored with the cache off, so nothing needs aligning."""
+        RotatingStub = type("RotatingKVCache", (), {})
+        mock_model.make_cache = lambda: [RotatingStub()]
+        scheduler = Scheduler(
+            model=mock_model,
+            tokenizer=mock_tokenizer,
+            config=SchedulerConfig(paged_cache_block_size=4),
+        )
+        request = Request(
+            request_id="req-no-cache",
+            prompt="hello",
+            sampling_params=SamplingParams(),
+        )
+
+        scheduler.add_request(request)
+        scheduler._prepare_prefix_cache_for_request(request)
+
+        assert request.remaining_tokens == request.prompt_token_ids
+        assert getattr(mock_model, "_omlx_mtp_commit_align", 0) == 0
+
     def test_prefill_boundary_snapshot_ignores_non_boundary_token_count(
         self, mock_model, mock_tokenizer
     ):
