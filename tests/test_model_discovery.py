@@ -2564,17 +2564,29 @@ class TestTextOnlySizeEstimation:
         _write_safetensors(tmp_path / "model.safetensors", self._TENSORS)
         assert _vision_weight_bytes(tmp_path) == 51200 + 5120
 
-    def test_glimmer_vision_bytes_include_projector_and_adapter(self, tmp_path):
+    @pytest.mark.parametrize(
+        "family,expected",
+        [("muse_glimmer", 120), ("muse_spark", 28), ("mistral_large5", 28)],
+    )
+    def test_glimmer_vision_prefixes_are_scoped(self, tmp_path, family, expected):
+        model = tmp_path / family
+        model.mkdir()
+        (model / "config.json").write_text(
+            json.dumps({"model_type": family, "vision_config": {"hidden_size": 64}})
+        )
         _write_safetensors(
-            tmp_path / "model.safetensors",
+            model / "model.safetensors",
             {
                 "vision_tower.patch.w": ("F16", [10]),
                 "model.vision_adapter.fc1.weight": ("F16", [20]),
                 "vision_projection.weight": ("F16", [30]),
+                "multi_modal_projector.weight": ("F16", [4]),
                 "language_model.model.embed_tokens.weight": ("F16", [100]),
             },
         )
-        assert _vision_weight_bytes(tmp_path) == 120
+        entry = discover_models(tmp_path)[family]
+        assert entry.estimated_size - entry.text_only_size == int(expected * 1.05)
+        assert _vision_weight_bytes(model) == 28
 
     def test_text_only_estimate_subtracts_vision(self, tmp_path):
         _write_safetensors(tmp_path / "model.safetensors", self._TENSORS)

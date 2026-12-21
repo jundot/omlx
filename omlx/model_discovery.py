@@ -1211,9 +1211,13 @@ GLIMMER_VISION_PREFIXES = tuple(
     )
 )
 
-# Other VLM families also use visual, vision_model or projector prefixes.
+# Weight-name prefixes that the text-only (mlx-lm) loaders drop when serving a
+# VLM-shaped checkpoint: qwen3_5(_moe) sanitize strips ``vision_tower.*`` and
+# ``model.visual.*``; the projector/vision-model spellings cover the other
+# families that ship text-only loadable checkpoints.
 _VISION_WEIGHT_PREFIXES = (
-    *GLIMMER_VISION_PREFIXES,
+    "vision_tower.",
+    "model.vision_tower.",
     "visual.",
     "model.visual.",
     "vision_model.",
@@ -1230,7 +1234,9 @@ _SAFETENSORS_DTYPE_BYTES = {
 }
 
 
-def _vision_weight_bytes(model_path: Path) -> int:
+def _vision_weight_bytes(
+    model_path: Path, prefixes: tuple[str, ...] = _VISION_WEIGHT_PREFIXES
+) -> int:
     """Sum tensor bytes under known vision prefixes from safetensors headers.
 
     Reads only each shard's JSON header (dtype x shape per tensor), never the
@@ -1249,9 +1255,7 @@ def _vision_weight_bytes(model_path: Path) -> int:
         except (OSError, ValueError, struct.error):
             continue
         for name, meta in header.items():
-            if name == "__metadata__" or not name.startswith(
-                _VISION_WEIGHT_PREFIXES
-            ):
+            if name == "__metadata__" or not name.startswith(prefixes):
                 continue
             try:
                 dtype_size = _SAFETENSORS_DTYPE_BYTES.get(meta["dtype"], 0)
@@ -1264,7 +1268,9 @@ def _vision_weight_bytes(model_path: Path) -> int:
     return total
 
 
-def estimate_text_only_model_size(model_path: Path) -> int:
+def estimate_text_only_model_size(
+    model_path: Path, config_model_type: str = ""
+) -> int:
     """
     Estimate memory usage when only the language part of a VLM-shaped
     checkpoint is loaded (force_lm / model_type_override): the text loaders
@@ -1276,7 +1282,12 @@ def estimate_text_only_model_size(model_path: Path) -> int:
     :func:`estimate_model_size`.
     """
     try:
-        vision_bytes = _vision_weight_bytes(model_path)
+        prefixes = (
+            GLIMMER_VISION_PREFIXES
+            if config_model_type == "muse_glimmer"
+            else _VISION_WEIGHT_PREFIXES
+        )
+        vision_bytes = _vision_weight_bytes(model_path, prefixes)
         if vision_bytes <= 0:
             return 0
         full = estimate_model_size(model_path)
@@ -1837,9 +1848,6 @@ def _register_model(
         else:
             engine_type = "batched"
         estimated_size = estimate_model_size(model_dir)
-        text_only_size = (
-            estimate_text_only_model_size(model_dir) if model_type == "vlm" else 0
-        )
 
         # Read raw config model_type for sub-type detection (e.g., OCR models)
         # and flag speculative-decoding drafters (dFlash/Assistant/MTP).
@@ -1857,6 +1865,12 @@ def _register_model(
             is_helper = is_helper_model_config(_config)
         except Exception:
             pass
+
+        text_only_size = (
+            estimate_text_only_model_size(model_dir, config_model_type)
+            if model_type == "vlm"
+            else 0
+        )
 
         if model_type == "llm" and config_model_type in QWEN4_EXP_MODEL_TYPES:
             engine_type = "vlm"
