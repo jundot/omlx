@@ -385,19 +385,17 @@ struct ReleaseNotesImage: Identifiable, Equatable {
 }
 
 enum ReleaseNotesHTML {
-    // GitHub release bodies place img tags on their own line.
-    private static let imageTagPattern = #"(?:\s+[A-Za-z_:][-A-Za-z0-9_:.]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))*\s*/?"#
+    private static let imageTagPattern = #"(?>(?:\s+[A-Za-z_:][-A-Za-z0-9_:.]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))*\s*/?)"#
     private static let paragraphTagPattern = #"(?:[^>"']|"[^"]*"|'[^']*')*"#
-    private static let imageBlockPattern = #"(?is)<p\b\#(paragraphTagPattern)>\s*((?:<img\b\#(imageTagPattern)>\s*)+)</p>|<p\b\#(paragraphTagPattern)>(?:(?!</p>).)*<img\b(?:(?!</p>).)*</p>|```(?:(?!```).)*<img\b(?:(?!```).)*```|<p\b\#(paragraphTagPattern)>(?:(?!</p>).)*\z|(?:^|\r?\n\r?\n)[ \t]*((?:<img\b\#(imageTagPattern)>[ \t]*)+(?:\r?\n[ \t]*(?:<img\b\#(imageTagPattern)>[ \t]*)+)*)(?=\r?\n\r?\n|\z)"#
+    private static let imageBlockPattern = #"(?is)<p\b\#(paragraphTagPattern)>\s*((?:<img\b\#(imageTagPattern)>\s*)+)</p>|(?<![^\n])<p\b\#(paragraphTagPattern)>(?:(?!</p>).)*<img\b(?:(?!</p>).)*</p>|(?<![^\n])<p\b\#(paragraphTagPattern)>(?:(?!</p>).)*\z|(?:^|\r?\n\r?\n)[ \t]*((?:<img\b\#(imageTagPattern)>[ \t]*)+(?:\r?\n[ \t]*(?:<img\b\#(imageTagPattern)>[ \t]*)+)*)(?=\r?\n\r?\n|\z)"#
     private static let imagePattern = #"(?is)<img\b(\#(imageTagPattern))>"#
     private static let attributePattern = #"([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#
 
     static func blocks(from raw: String) -> [ReleaseNotesBlock] {
         let blockRegex = try! NSRegularExpression(pattern: imageBlockPattern)
-
-        let fenceStart = unclosedFenceStart(in: raw)
-        let extractEnd = fenceStart ?? raw.endIndex
-        let matches = blockRegex.matches(in: raw, range: NSRange(raw.startIndex..<extractEnd, in: raw))
+        let matches = unfencedRanges(in: raw).flatMap {
+            blockRegex.matches(in: raw, range: NSRange($0, in: raw))
+        }
 
         var blocks: [ReleaseNotesBlock] = []
         var hasImages = false
@@ -424,39 +422,41 @@ enum ReleaseNotesHTML {
             cursor = matchRange.upperBound
         }
 
-        appendMarkdown(String(raw[cursor..<extractEnd]), to: &blocks)
-        if let fenceStart {
-            appendMarkdown(String(raw[fenceStart..<raw.endIndex]), to: &blocks)
-        }
+        appendMarkdown(String(raw[cursor..<raw.endIndex]), to: &blocks)
         return hasImages ? blocks : markdownBlocks(raw)
     }
 
-    private static func unclosedFenceStart(in raw: String) -> String.Index? {
-        var inFence = false
-        var fenceStart: String.Index?
+    private static func unfencedRanges(in raw: String) -> [Range<String.Index>] {
+        var ranges: [Range<String.Index>] = []
+        var openFence: Substring?
+        var segmentStart = raw.startIndex
         var lineStart = raw.startIndex
         while lineStart < raw.endIndex {
-            let lineEnd = raw[lineStart...].firstIndex(of: "\n") ?? raw.endIndex
-            if isFenceLine(String(raw[lineStart..<lineEnd])) {
-                if inFence {
-                    inFence = false
-                    fenceStart = nil
-                } else {
-                    inFence = true
-                    fenceStart = lineStart
+            let lineEnd = raw[lineStart...].firstIndex(where: \.isNewline) ?? raw.endIndex
+            let line = raw[lineStart..<lineEnd].trimmingCharacters(in: .whitespaces)
+            let fence = fenceMarker(line)
+            if let open = openFence {
+                if let fence, fence.first == open.first, fence.count >= open.count, fence.count == line.count {
+                    openFence = nil
+                    segmentStart = lineEnd
                 }
+            } else if let fence {
+                ranges.append(segmentStart..<lineStart)
+                openFence = fence
             }
             lineStart = lineEnd == raw.endIndex ? raw.endIndex : raw.index(after: lineEnd)
         }
-        return inFence ? fenceStart : nil
+        if openFence == nil {
+            ranges.append(segmentStart..<raw.endIndex)
+        }
+        return ranges
     }
 
-    private static func isFenceLine(_ line: String) -> Bool {
-        let content = line.trimmingCharacters(in: .whitespaces)
-        guard let marker = content.first, marker == "`" || marker == "~" else { return false }
-        let rest = content.drop(while: { $0 == marker })
-        guard content.count - rest.count >= 3 else { return false }
-        return !rest.contains(marker)
+    private static func fenceMarker(_ line: String) -> Substring? {
+        guard let marker = line.first, marker == "`" || marker == "~" else { return nil }
+        let fence = line.prefix(while: { $0 == marker })
+        guard fence.count >= 3, !line.dropFirst(fence.count).contains(marker) else { return nil }
+        return fence
     }
 
     private static func markdownBlocks(_ raw: String) -> [ReleaseNotesBlock] {
