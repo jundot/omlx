@@ -20,6 +20,7 @@ from typing import Any, Protocol
 
 from mlx_lm import tokenizer_utils
 
+from ..patches.deepseek_v4.intellect4_protocol import is_intellect4_template
 from ..patches.hy_v4.tool_parser import is_hy_v4_template
 from ..utils.tokenizer import (
     create_streaming_detokenizer,
@@ -207,6 +208,12 @@ def _is_deepseek_v4_model(
         return True
 
     return "deepseek-v4" in model_name.lower() or "deepseek_v4" in model_name.lower()
+
+
+def _is_intellect4_model(tokenizer: Any) -> bool:
+    if is_intellect4_template(getattr(tokenizer, "chat_template", None)):
+        return True
+    return getattr(tokenizer, "tool_call_start", None) == "<｜tool｜>"
 
 
 def _serialize_minimax_tool_arguments(arguments: Any) -> str:
@@ -1574,6 +1581,33 @@ def detect_output_parser(
             ),
             stop_token_ids=set(),
             protocol_marker_texts=("<｜DSML｜ calls>", "</｜DSML｜ calls>"),
+        )
+
+    if _is_intellect4_model(tokenizer):
+        from .intellect4 import Intellect4OutputParserSession
+
+        return OutputParserFactory(
+            kind="intellect4",
+            create_session=lambda session_tokenizer: Intellect4OutputParserSession(
+                session_tokenizer,
+                model_path=session_model_path,
+            ),
+            create_session_with_tools=lambda session_tokenizer, tools: (
+                Intellect4OutputParserSession(
+                    session_tokenizer,
+                    model_path=session_model_path,
+                    tools=tools,
+                )
+            ),
+            stop_token_ids=set(),
+            protocol_marker_texts=(
+                "<｜user｜>",
+                "</｜user｜>",
+                "<｜content｜>",
+                "</｜content｜>",
+                "<｜tool｜>",
+                "</｜tool｜>",
+            ),
         )
 
     if _is_deepseek_v4_model(model_name, tokenizer, model_config):

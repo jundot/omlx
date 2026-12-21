@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from jinja2 import Template
 
 
 @pytest.fixture(scope="module")
@@ -2614,3 +2615,309 @@ def test_switch_sorting_preserves_other_formats(
     expected = model(hidden, indices)
     mx.eval(expected)
     assert mx.allclose(actual, expected, rtol=1e-2, atol=1e-3).item()
+
+
+_INTELLECT4_TEMPLATE = (
+    "{% if tools %}<｜environment｜>{% for tool in tools %}<｜tool｜>"
+    "{{ tool.function.name }}</｜tool｜>{% endfor %}</｜environment｜>{% endif %}"
+    "{% for message in messages %}<｜{{ message.role }}｜>{{ message.content }}"
+    "{% endfor %}{% if add_generation_prompt %}<｜assistant｜>{% endif %}"
+)
+_DSML_V4_TEMPLATE = '<｜DSML｜tool_calls>\n<｜DSML｜invoke name="get_weather">'
+
+
+class _FakeHFTokenizer:
+    def __init__(self, chat_template, marker_tokens=None):
+        self.chat_template = chat_template
+        self.eos_token_id = None
+        self._marker_tokens = marker_tokens or {}
+        self.render_calls = []
+
+    def get_vocab(self):
+        return {}
+
+    def encode(self, text, add_special_tokens=False):
+        if text in self._marker_tokens:
+            return list(self._marker_tokens[text])
+        return [ord(char) for char in text]
+
+    def decode(self, tokens):
+        return "".join(chr(token) for token in tokens)
+
+    def apply_chat_template(self, messages, tokenize=True, **kwargs):
+        self.render_calls.append((messages, tokenize, kwargs))
+        prompt = Template(self.chat_template).render(messages=messages, **kwargs)
+        if tokenize:
+            return self.encode(prompt, add_special_tokens=False)
+        return prompt
+
+
+def _intellect4_wrapper(chat_template, marker_tokens=None):
+    from mlx_lm.tokenizer_utils import TokenizerWrapper
+
+    tokenizer = _FakeHFTokenizer(chat_template, marker_tokens)
+    return TokenizerWrapper(tokenizer), tokenizer
+
+
+class TestIntellect4Protocol:
+    """intellect4_protocol: native tool tags, argument decoding and errors."""
+
+    def test_intellect4_template_detected(self, applied_patch):
+        from omlx.patches.deepseek_v4 import intellect4_protocol as ip
+
+        assert ip.is_intellect4_template(_INTELLECT4_TEMPLATE) is True
+
+    @pytest.mark.parametrize("template", [_DSML_V4_TEMPLATE, None, 123])
+    def test_non_intellect4_templates_rejected(self, applied_patch, template):
+        from omlx.patches.deepseek_v4 import intellect4_protocol as ip
+
+        assert ip.is_intellect4_template(template) is False
+
+    def test_outer_markers_exposed(self, applied_patch):
+        from omlx.patches.deepseek_v4 import intellect4_protocol as ip
+
+        assert ip.tool_call_start == "<｜tool｜>"
+        assert ip.tool_call_end == "</｜tool｜>"
+
+    def test_wrapped_single_tool_call(self, applied_patch):
+        from omlx.patches.deepseek_v4 import intellect4_protocol as ip
+
+        text = (
+            "<｜tool｜><｜name｜>get_weather</｜name｜><｜content｜>\n"
+            "<｜arg｜><｜name｜>city</｜name｜><｜content｜>Seoul</｜content｜></｜arg｜>\n"
+            "<｜arg｜><｜name｜>days</｜name｜><｜content｜>7</｜content｜></｜arg｜>\n"
+            "</｜content｜></｜tool｜>"
+        )
+        assert ip.parse_tool_call(text) == {
+            "name": "get_weather",
+            "arguments": {"city": "Seoul", "days": 7},
+        }
+
+    def test_bare_body_after_outer_markers_stripped(self, applied_patch):
+        from omlx.patches.deepseek_v4 import intellect4_protocol as ip
+
+        body = (
+            "<｜name｜>search</｜name｜><｜content｜>\n"
+            "<｜arg｜><｜name｜>query</｜name｜><｜content｜>weather</｜content｜></｜arg｜>\n"
+            "</｜content｜>"
+        )
+        assert ip.parse_tool_call(body) == {
+            "name": "search",
+            "arguments": {"query": "weather"},
+        }
+
+    def test_multiple_blocks_return_list(self, applied_patch):
+        from omlx.patches.deepseek_v4 import intellect4_protocol as ip
+
+        text = (
+            "<｜tool｜><｜name｜>first</｜name｜><｜content｜>"
+            "<｜arg｜><｜name｜>x</｜name｜><｜content｜>1</｜content｜></｜arg｜>"
+            "</｜content｜></｜tool｜>\n"
+            "<｜tool｜><｜name｜>second</｜name｜><｜content｜>"
+            "<｜arg｜><｜name｜>y</｜name｜><｜content｜>hello</｜content｜></｜arg｜>"
+            "</｜content｜></｜tool｜>"
+        )
+        assert ip.parse_tool_call(text) == [
+            {"name": "first", "arguments": {"x": 1}},
+            {"name": "second", "arguments": {"y": "hello"}},
+        ]
+
+    def test_tool_call_without_arguments(self, applied_patch):
+        from omlx.patches.deepseek_v4 import intellect4_protocol as ip
+
+        text = (
+            "<｜tool｜><｜name｜>ping</｜name｜><｜content｜></｜content｜></｜tool｜>"
+        )
+        assert ip.parse_tool_call(text) == {"name": "ping", "arguments": {}}
+
+    def test_schema_string_arguments_kept_raw(self, applied_patch):
+        from omlx.patches.deepseek_v4 import intellect4_protocol as ip
+
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "write_note",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "body": {"type": "string"},
+                            "count": {"type": "integer"},
+                        },
+                    },
+                },
+            }
+        ]
+        text = (
+            "<｜tool｜><｜name｜>write_note</｜name｜><｜content｜>\n"
+            "<｜arg｜><｜name｜>body</｜name｜>"
+            '<｜content｜>{"looks": "like json"}</｜content｜></｜arg｜>\n'
+            "<｜arg｜><｜name｜>count</｜name｜><｜content｜>7</｜content｜></｜arg｜>\n"
+            "</｜content｜></｜tool｜>"
+        )
+        assert ip.parse_tool_call(text, tools) == {
+            "name": "write_note",
+            "arguments": {"body": '{"looks": "like json"}', "count": 7},
+        }
+
+    def test_nullable_union_string_argument_kept_raw(self, applied_patch):
+        from omlx.patches.deepseek_v4 import intellect4_protocol as ip
+
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "write_note",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "body": {"type": ["string", "null"]},
+                            "count": {"type": "integer"},
+                        },
+                    },
+                },
+            }
+        ]
+        text = (
+            "<｜tool｜><｜name｜>write_note</｜name｜><｜content｜>\n"
+            "<｜arg｜><｜name｜>body</｜name｜>"
+            '<｜content｜>{"looks": "like json"}</｜content｜></｜arg｜>\n'
+            "<｜arg｜><｜name｜>count</｜name｜><｜content｜>7</｜content｜></｜arg｜>\n"
+            "</｜content｜></｜tool｜>"
+        )
+        assert ip.parse_tool_call(text, tools) == {
+            "name": "write_note",
+            "arguments": {"body": '{"looks": "like json"}', "count": 7},
+        }
+
+    def test_non_string_arguments_decode_as_json(self, applied_patch):
+        from omlx.patches.deepseek_v4 import intellect4_protocol as ip
+
+        text = (
+            "<｜tool｜><｜name｜>configure</｜name｜><｜content｜>\n"
+            "<｜arg｜><｜name｜>enabled</｜name｜><｜content｜>true</｜content｜></｜arg｜>\n"
+            "<｜arg｜><｜name｜>items</｜name｜><｜content｜>[1, 2]</｜content｜></｜arg｜>\n"
+            '<｜arg｜><｜name｜>meta</｜name｜><｜content｜>{"a": 1}</｜content｜></｜arg｜>\n'
+            "</｜content｜></｜tool｜>"
+        )
+        assert ip.parse_tool_call(text) == {
+            "name": "configure",
+            "arguments": {"enabled": True, "items": [1, 2], "meta": {"a": 1}},
+        }
+
+    def test_argument_decoding_falls_back_to_literal_eval_then_raw(self, applied_patch):
+        from omlx.patches.deepseek_v4 import intellect4_protocol as ip
+
+        text = (
+            "<｜tool｜><｜name｜>fallback</｜name｜><｜content｜>\n"
+            "<｜arg｜><｜name｜>quoted</｜name｜><｜content｜>'Seoul'</｜content｜></｜arg｜>\n"
+            "<｜arg｜><｜name｜>raw</｜name｜><｜content｜>not valid {</｜content｜></｜arg｜>\n"
+            "</｜content｜></｜tool｜>"
+        )
+        assert ip.parse_tool_call(text) == {
+            "name": "fallback",
+            "arguments": {"quoted": "Seoul", "raw": "not valid {"},
+        }
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "plain text with no tool call",
+            "<｜tool｜><｜name｜>broken</｜name｜><｜content｜></｜content｜>",
+            "<｜tool｜><｜name｜>ok</｜name｜><｜content｜></｜content｜></｜tool｜> trailing junk",
+        ],
+    )
+    def test_invalid_input_raises_value_error(self, applied_patch, text):
+        from omlx.patches.deepseek_v4 import intellect4_protocol as ip
+
+        with pytest.raises(ValueError):
+            ip.parse_tool_call(text)
+
+
+class TestIntellect4Wrapper:
+    """configure_v4_wrapper and TokenizerWrapper delegation for Intellect-4."""
+
+    def test_intellect4_branch_installs_native_protocol(self, applied_patch):
+        from omlx.patches.deepseek_v4 import intellect4_protocol as ip
+        from omlx.patches.deepseek_v4.tokenizer_patch import configure_v4_wrapper
+
+        wrapper, _ = _intellect4_wrapper(
+            _INTELLECT4_TEMPLATE,
+            {ip.tool_call_start: [101, 102], ip.tool_call_end: [103, 104]},
+        )
+        configure_v4_wrapper(wrapper, "/models/Intellect-4")
+
+        assert wrapper._chat_template is None
+        assert wrapper._tool_parser is ip.parse_tool_call
+        assert wrapper._tool_call_start == ip.tool_call_start == "<｜tool｜>"
+        assert wrapper._tool_call_end == ip.tool_call_end == "</｜tool｜>"
+        assert wrapper._tool_call_start_tokens == (101, 102)
+        assert wrapper._tool_call_end_tokens == (103, 104)
+        assert wrapper._omlx_supports_mid_system_messages is True
+        assert wrapper.has_tool_calling is True
+
+    def test_non_intellect4_branch_installs_v4_dsml_protocol(self, applied_patch):
+        from omlx.patches.deepseek_v4 import chat_template_v4 as ct
+        from omlx.patches.deepseek_v4 import tool_parser_v4 as tp
+        from omlx.patches.deepseek_v4.tokenizer_patch import configure_v4_wrapper
+
+        wrapper, _ = _intellect4_wrapper(
+            _DSML_V4_TEMPLATE,
+            {tp.tool_call_start: [201, 202, 203], tp.tool_call_end: [204, 205]},
+        )
+        configure_v4_wrapper(wrapper, "/models/DeepSeek-V4")
+
+        assert wrapper._chat_template is ct.apply_chat_template
+        assert wrapper.has_chat_template is True
+        assert wrapper._tool_parser is tp.parse_tool_call
+        assert wrapper._tool_call_start == tp.tool_call_start == "<｜DSML｜tool_calls>"
+        assert wrapper._tool_call_end == tp.tool_call_end == "</｜DSML｜tool_calls>"
+        assert wrapper._tool_call_start_tokens == (201, 202, 203)
+        assert wrapper._tool_call_end_tokens == (204, 205)
+        assert (
+            wrapper._omlx_supports_mid_system_messages
+            is ct.supports_mid_system_messages
+            is False
+        )
+        assert (
+            wrapper._omlx_relocate_mid_system_messages
+            is ct.relocate_mid_system_messages
+        )
+
+    def test_intellect4_wrapper_delegates_to_tokenizer_jinja_renderer(
+        self, applied_patch
+    ):
+        from omlx.patches.deepseek_v4.tokenizer_patch import configure_v4_wrapper
+
+        wrapper, tokenizer = _intellect4_wrapper(_INTELLECT4_TEMPLATE)
+        configure_v4_wrapper(wrapper, "/models/Intellect-4")
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                },
+            }
+        ]
+        messages = [{"role": "user", "content": "Weather in Seoul?"}]
+
+        prompt = wrapper.apply_chat_template(
+            messages, tools=tools, tokenize=False, add_generation_prompt=True
+        )
+
+        assert wrapper._chat_template is None
+        assert len(tokenizer.render_calls) == 1
+        rendered_messages, tokenize, render_kwargs = tokenizer.render_calls[0]
+        assert rendered_messages == messages
+        assert tokenize is False
+        assert render_kwargs["tools"] == tools
+        assert render_kwargs["add_generation_prompt"] is True
+        assert prompt == (
+            "<｜environment｜><｜tool｜>get_weather</｜tool｜></｜environment｜>"
+            "<｜user｜>Weather in Seoul?<｜assistant｜>"
+        )
+        assert "DSML" not in prompt

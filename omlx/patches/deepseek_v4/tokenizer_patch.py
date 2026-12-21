@@ -179,6 +179,65 @@ def _is_deepseek_v4_model(model_path) -> bool:
         return False
 
 
+def configure_v4_wrapper(wrapper, model_path) -> None:
+    """Configure a DeepSeek V4 TokenizerWrapper for its chat template."""
+    from . import chat_template_v4 as _ct
+    from . import intellect4_protocol as _ip
+    from . import tool_parser_v4 as _tp
+
+    if _ip.is_intellect4_template(wrapper._tokenizer.chat_template):
+        wrapper._chat_template = None
+        wrapper._tool_parser = _ip.parse_tool_call
+        wrapper._tool_call_start = _ip.tool_call_start
+        wrapper._tool_call_end = _ip.tool_call_end
+        try:
+            wrapper._tool_call_start_tokens = tuple(
+                wrapper._tokenizer.encode(_ip.tool_call_start, add_special_tokens=False)
+            )
+            wrapper._tool_call_end_tokens = tuple(
+                wrapper._tokenizer.encode(_ip.tool_call_end, add_special_tokens=False)
+            )
+        except Exception as e:
+            logger.warning(
+                "Could not encode Intellect-4 tool-call markers as tokens: %s",
+                e,
+            )
+        wrapper._omlx_supports_mid_system_messages = True
+        logger.info(
+            "Preserved Intellect-4 HF chat_template and injected "
+            "Intellect-4 tool_parser into TokenizerWrapper for %s",
+            model_path,
+        )
+        return
+
+    # Skip if the published tokenizer_config already wired up V4 by
+    # itself — leave whatever the user / publisher chose alone.
+    if wrapper._chat_template is None:
+        wrapper._chat_template = _ct.apply_chat_template
+        wrapper.has_chat_template = True
+    if wrapper._chat_template is _ct.apply_chat_template:
+        wrapper._omlx_supports_mid_system_messages = _ct.supports_mid_system_messages
+        wrapper._omlx_relocate_mid_system_messages = _ct.relocate_mid_system_messages
+    if wrapper._tool_parser is None:
+        wrapper._tool_parser = _tp.parse_tool_call
+        wrapper._tool_call_start = _tp.tool_call_start
+        wrapper._tool_call_end = _tp.tool_call_end
+        try:
+            wrapper._tool_call_start_tokens = tuple(
+                wrapper._tokenizer.encode(_tp.tool_call_start, add_special_tokens=False)
+            )
+            wrapper._tool_call_end_tokens = tuple(
+                wrapper._tokenizer.encode(_tp.tool_call_end, add_special_tokens=False)
+            )
+        except Exception as e:
+            logger.warning("Could not encode DSML tool-call markers as tokens: %s", e)
+    logger.info(
+        "Injected DeepSeek V4 DSML chat_template + tool_parser into "
+        "TokenizerWrapper for %s",
+        model_path,
+    )
+
+
 def apply_load_patch() -> bool:
     """Wrap ``mlx_lm.tokenizer_utils.load`` so DeepSeek V4 models get the
     DSML chat_template + tool_parser injected even when the published
@@ -214,45 +273,7 @@ def apply_load_patch() -> bool:
         if not _is_deepseek_v4_model(model_path):
             return wrapper
 
-        from . import chat_template_v4 as _ct
-        from . import tool_parser_v4 as _tp
-
-        # Skip if the published tokenizer_config already wired up V4 by
-        # itself — leave whatever the user / publisher chose alone.
-        if wrapper._chat_template is None:
-            wrapper._chat_template = _ct.apply_chat_template
-            wrapper.has_chat_template = True
-        if wrapper._chat_template is _ct.apply_chat_template:
-            wrapper._omlx_supports_mid_system_messages = (
-                _ct.supports_mid_system_messages
-            )
-            wrapper._omlx_relocate_mid_system_messages = (
-                _ct.relocate_mid_system_messages
-            )
-        if wrapper._tool_parser is None:
-            wrapper._tool_parser = _tp.parse_tool_call
-            wrapper._tool_call_start = _tp.tool_call_start
-            wrapper._tool_call_end = _tp.tool_call_end
-            try:
-                wrapper._tool_call_start_tokens = tuple(
-                    wrapper._tokenizer.encode(
-                        _tp.tool_call_start, add_special_tokens=False
-                    )
-                )
-                wrapper._tool_call_end_tokens = tuple(
-                    wrapper._tokenizer.encode(
-                        _tp.tool_call_end, add_special_tokens=False
-                    )
-                )
-            except Exception as e:
-                logger.warning(
-                    "Could not encode DSML tool-call markers as tokens: %s", e
-                )
-        logger.info(
-            "Injected DeepSeek V4 DSML chat_template + tool_parser into "
-            "TokenizerWrapper for %s",
-            model_path,
-        )
+        configure_v4_wrapper(wrapper, model_path)
         return wrapper
 
     _tu.load = patched_load
