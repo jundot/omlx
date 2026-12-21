@@ -73,6 +73,7 @@ from .exceptions import (
 )
 from .lora_adapters import adapter_engine_problem, adapter_info
 from .model_discovery import (
+    SKIP_VISION_ENCODER_MODEL_TYPES,
     VLM_NATIVE_TEXT_MODEL_TYPES,
     detect_model_type,
     format_size,
@@ -450,6 +451,7 @@ class EngineEntry:
     load_failure_signature: tuple[tuple[str, str], ...] | None = None
     load_failure_message: str | None = None
     load_failure_at: float | None = None
+    drafter_error: str | None = None
 
 
 class EnginePool:
@@ -697,6 +699,12 @@ class EnginePool:
             # on other weights. Keep the allowance on the resident remainder.
             removed = plan_engram_ssd(entry.model_path).table_bytes
             base = min(base, max(0, entry.estimated_size - int(removed * 1.05)))
+        if (
+            entry.config_model_type in SKIP_VISION_ENCODER_MODEL_TYPES
+            and entry.text_only_size
+            and getattr(runtime_settings, "skip_vision_encoder", False)
+        ):
+            base = min(base, entry.text_only_size)
         extra = _qwen35_cpu_share_estimated_bytes(entry.model_path, runtime_settings)
         if extra is None:
             # An enabled CPU path with unreadable geometry must not silently
@@ -1369,6 +1377,7 @@ class EnginePool:
         add("trust_remote_code", bool(data.get("trust_remote_code", False)))
         add("external_engine", data.get("external_engine") or None)
         add("index_cache_freq", normalized_index_cache_freq())
+        add("skip_vision_encoder", bool(data.get("skip_vision_encoder", False)))
         # Embedding audio tower residency is decided at load. The audio length
         # only matters while the tower is loaded.
         audio_active = bool(data.get("embedding_audio_enabled", False))
@@ -2068,6 +2077,16 @@ class EnginePool:
         entry.load_failure_signature = signature
         entry.load_failure_message = str(exc) or type(exc).__name__
         entry.load_failure_at = time.time()
+
+    @staticmethod
+    def _mark_drafter_failure(
+        entry: EngineEntry, feature: str, drafter: str, exc: BaseException
+    ) -> None:
+        entry.drafter_error = (
+            f"{feature} is off because its draft model failed to load: "
+            f"{str(exc) or type(exc).__name__}"
+        )
+        logger.warning(f"{entry.model_id} (drafter={drafter}): {entry.drafter_error}")
 
     def _raise_if_model_path_missing_locked(
         self, model_id: str, entry: EngineEntry
@@ -4180,6 +4199,7 @@ class EnginePool:
         entry.engine = None
         entry.last_access = 0.0
         entry.actual_size = None
+        entry.drafter_error = None
         entry.abort_requested = False
         entry.pending_unload_reason = None
         entry.pending_unload_allow_pinned = False
@@ -4848,8 +4868,6 @@ class EnginePool:
                 self._clear_load_failure(entry)
             self._ensure_gpu_keep_warm_task()
 
-            # Batched DFlash: load the block drafter and attach it to the
-            # Lightning MTP verify path. Fail-soft like the VLM MTP drafter.
             drafter_id = dflash_draft_for(model_settings, entry.model_path)
             if (
                 drafter_id
@@ -4887,12 +4905,8 @@ class EnginePool:
                         get_mlx_executor(), _load_dflash_sync
                     )
                 except Exception as e:
-                    logger.warning(
-                        f"DFlash drafter load raised for {model_id} "
-                        f"(drafter={drafter_id}): {e} -- toggle ignored"
-                    )
-                    drafter = None
-                if drafter is not None:
+                    self._mark_drafter_failure(entry, "DFlash", drafter_id, e)
+                else:
                     engine.set_dflash_drafter(drafter)
 
             # MiniMax M3.1 bundles its DSpark draft in dspark/; Lightning MTP
@@ -4918,9 +4932,8 @@ class EnginePool:
                             bool(fixed),
                         )
                     except Exception as e:
-                        logger.warning(
-                            f"MiniMax DSpark drafter load raised for {model_id}: "
-                            f"{e} -- Lightning MTP stays off"
+                        self._mark_drafter_failure(
+                            entry, "Lightning MTP", str(dspark_path), e
                         )
                     else:
                         engine.set_dflash_drafter(drafter)
@@ -4947,15 +4960,12 @@ class EnginePool:
                             bool(fixed),
                         )
                     except Exception as e:
-                        logger.warning(
-                            f"Inkling 2 DSpark drafter load raised for {model_id}: "
-                            f"{e} -- Lightning MTP stays off"
+                        self._mark_drafter_failure(
+                            entry, "Lightning MTP", str(draft_path), e
                         )
                     else:
                         engine.set_dflash_drafter(drafter)
 
-            # VLM MTP: load MTP drafter (gemma4_assistant or qwen3_5_mtp) and attach to engine.
-            # Fail-soft -- drafter load issues never block the target engine.
             if (
                 model_settings is not None
                 and getattr(model_settings, "vlm_mtp_enabled", False)
@@ -4977,19 +4987,10 @@ class EnginePool:
                         get_mlx_executor(), _load_drafter_sync
                     )
                 except Exception as e:
-                    logger.warning(
-                        f"VLM MTP drafter load raised for {model_id} "
-                        f"(drafter={drafter_id}): {e} -- toggle ignored"
-                    )
-                    drafter = None
-                if drafter is not None:
+                    self._mark_drafter_failure(entry, "VLM MTP", drafter_id, e)
+                else:
                     engine.set_vlm_mtp_drafter(drafter)
                     logger.info(f"VLM MTP enabled for {model_id}, drafter={drafter_id}")
-                else:
-                    logger.warning(
-                        f"VLM MTP toggle on for {model_id} but drafter "
-                        f"load failed; toggle ignored"
-                    )
 
             # Keep the requested construction variant as the reuse key. DFlash
             # and VLM MTP are fail-soft: either can leave a normal engine in
@@ -5207,6 +5208,7 @@ class EnginePool:
                     "loading_started_at": e.loading_started_at,
                     "estimated_size": e.estimated_size,
                     "resident_estimated_size": self._entry_resident_size(e),
+                    "text_only_size": e.text_only_size,
                     "distributed": deployment is not None,
                     "cluster": (
                         self._cluster_status_payload(deployment)
@@ -5234,6 +5236,7 @@ class EnginePool:
                     "model_format": e.model_format,
                     "source_path": e.source_path,
                     "last_access": e.last_access if e.last_access > 0 else None,
+                    "drafter_error": e.drafter_error,
                 }
             )
         return {

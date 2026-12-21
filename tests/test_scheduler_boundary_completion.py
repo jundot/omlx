@@ -868,9 +868,9 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
     release = threading.Event()
     warm_files = PagedSSDCacheManager.warm_files
 
-    def held_warm_files(files, stop):
+    def held_warm_files(files, stop, skip_superseded_rotating):
         assert release.wait(30)
-        return warm_files(files, stop)
+        return warm_files(files, stop, skip_superseded_rotating)
 
     monkeypatch.setattr(
         PagedSSDCacheManager, "warm_files", staticmethod(held_warm_files)

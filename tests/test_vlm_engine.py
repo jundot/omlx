@@ -893,6 +893,17 @@ class TestInjectToolCalling:
 
         assert tokenizer.tool_parser.__module__ == "mlx_vlm.tools.parsers.qwen3_coder"
 
+    def test_mistral_tool_name_keeps_hyphens(self):
+        engine = _make_engine()
+        tokenizer = MockVLMTokenizer(
+            chat_template="[TOOL_CALLS]", vocab={"[TOOL_CALLS]": 9}
+        )
+
+        engine._inject_tool_calling(tokenizer)
+
+        call = tokenizer.tool_parser('stock-data__load_skill[ARGS]{"name": "x"}')
+        assert call == {"name": "stock-data__load_skill", "arguments": {"name": "x"}}
+
     def test_skips_when_no_chat_template(self):
         """No chat template → no injection."""
         engine = _make_engine()
@@ -3870,6 +3881,20 @@ def test_text_only_model_rejects_media_input(media, model_type):
         )
 
 
+@pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
+@pytest.mark.parametrize("family", ["mistral_large5", "muse_glimmer"])
+@pytest.mark.parametrize("video", [False, True])
+def test_without_vision_encoder_rejects_media(family, video):
+    engine = _make_loaded_engine(model_type=family)
+
+    with pytest.raises(InvalidRequestError, match="without a vision encoder"):
+        engine._prepare_vision_inputs(
+            [{"role": "user", "content": "hello"}],
+            images=[] if video else [object()],
+            videos=["clip.mp4"] if video else None,
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
 @pytest.mark.parametrize("side_limit, expected_tokens", [(2048, 3072), (0, 11750)])
@@ -4022,6 +4047,27 @@ class TestNativeVideo:
         assert identity != engine._video_cache_identity(["b" * 64])
         video.fps = 1.0
         assert identity != engine._video_cache_identity(["a" * 64])
+
+    def test_glimmer_cache_tracks_frame_budget_and_normalization(self):
+        engine = _make_loaded_engine(model_type="muse_glimmer")
+        keys = set()
+        for options in ({}, {"max_video_frame_tokens": 256}, {"image_mean": [0.4] * 3}):
+            video = vlm_module.GlimmerVideoProcessor(options)
+            engine._processor = SimpleNamespace(video_processor=video)
+            keys.add(engine._video_cache_identity(["a" * 64]))
+        assert len(keys) == 3
+
+    def test_glimmer_video_in_context_budget(self):
+        tokenizer = MagicMock()
+        tokenizer.encode.return_value = [1, 2]
+        engine = _make_loaded_engine(model_type="muse_glimmer", tokenizer=tokenizer)
+        engine._native_video = True
+        engine._processor.video_processor = vlm_module.GlimmerVideoProcessor({})
+        engine._apply_chat_template = MagicMock(return_value="prompt")
+        messages = [{"role": "user", "content": [_video_part(), _video_part()]}]
+        with patch("omlx.engine.vlm.estimate_native_video_tokens", return_value=500):
+            prepared = engine.prepare_chat_prompt(messages)
+        assert len(prepared.token_ids) + prepared.image_tokens == 1002
 
     @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
     def test_video_cache_ranges_start_at_each_clip(self):

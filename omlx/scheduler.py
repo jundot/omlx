@@ -54,6 +54,7 @@ from mlx_lm.sample_utils import make_logits_processors
 from mlx_lm.tokenizer_utils import _byte_decoder
 from mlx_vlm.models import cache as _vlm_cache
 
+from .affine4 import Affine4KVCache
 from .api.thinking import final_turn_start
 from .cache.deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .cache.deepseek_v41_delta import is_delta as is_deepseek_v41_delta
@@ -128,7 +129,7 @@ from .utils.fatal import (
     is_command_buffer_error,
 )
 from .utils.generation_config import load_generation_config_token_ids
-from .utils.hardware import format_bytes
+from .utils.hardware import format_bytes, get_max_working_set_bytes
 from .utils.metal_sync import (
     _default_generation_stream,
     _mx_buffer_access_lock,
@@ -451,6 +452,11 @@ def _collect_mx_arrays(value, out: list[mx.array]) -> None:
             _collect_mx_arrays(item, out)
 
 
+def _live_cache_arrays(cache):
+    live_arrays = getattr(cache, "live_arrays", None)
+    return live_arrays() if live_arrays else getattr(cache, "state", None)
+
+
 def _eval_generation_batch_cache(batch_generator) -> int:
     generation_batch = getattr(batch_generator, "_generation_batch", None)
     prompt_cache = getattr(generation_batch, "prompt_cache", None)
@@ -458,8 +464,7 @@ def _eval_generation_batch_cache(batch_generator) -> int:
         return 0
     arrays: list[mx.array] = []
     for cache in prompt_cache:
-        live_arrays = getattr(cache, "live_arrays", None)
-        state = live_arrays() if live_arrays else getattr(cache, "state", None)
+        state = _live_cache_arrays(cache)
         if state is not None:
             _collect_mx_arrays(state, arrays)
     if arrays:
@@ -535,10 +540,10 @@ try:
     from .memory_monitor import (
         MemoryMonitor,
         collect_kv_layer_specs,
+        estimate_mistral_large5_kv_bytes_per_token,
         estimate_mla_kv_bytes_per_token,
         estimate_qwen4_exp_kv_bytes_per_token,
         make_prefill_memory_profile,
-        qwen4_text_mrope_broadcast,
     )
 
     HAS_TIERED_CACHE = True
@@ -548,10 +553,10 @@ except ImportError:
     BoundarySnapshotSSDStore = None
     MemoryMonitor = None
     collect_kv_layer_specs = None
+    estimate_mistral_large5_kv_bytes_per_token = None
     estimate_mla_kv_bytes_per_token = None
     estimate_qwen4_exp_kv_bytes_per_token = None
     make_prefill_memory_profile = None
-    qwen4_text_mrope_broadcast = None
     HAS_TIERED_CACHE = False
 
 # Import cache type handlers for hybrid cache support
@@ -1203,15 +1208,26 @@ def _patched_merge_caches(caches):
     return merged
 
 
+def _row_local_pool_limit(layer: Any) -> int | None:
+    if getattr(layer, "_omlx_row_local_kv", False) is not True:
+        return None
+    limit = _RESTORE_POOL_FLUSH_BYTES
+    if mx.get_active_memory() + 2 * limit <= get_max_working_set_bytes():
+        return None
+    index = layer.index_keys
+    return min(limit, index.nbytes) if index is not None else None
+
+
 def _eval_cache_layer(layer: Any) -> None:
     """Materialize a merged or joined layer and flush the pool of its donors."""
     try:
-        state = layer.state
+        state = _live_cache_arrays(layer)
     except (AttributeError, NotImplementedError):
         state = None
     if state is not None:
         mx.eval(state)
-    BlockAwarePrefixCache._flush_restore_pool_if_over(_RESTORE_POOL_FLUSH_BYTES)
+    limit = _row_local_pool_limit(layer) or _RESTORE_POOL_FLUSH_BYTES
+    BlockAwarePrefixCache._flush_restore_pool_if_over(limit)
 
 
 def _patched_extend_cache(cache_a, cache_b):
@@ -1543,6 +1559,9 @@ def _detach(value, copies: list, seen: set, depth: int):
         return value
     seen.add(id(value))
     for key, item in list(attrs.items()):
+        if key in ("keys", "values") and attrs.get("_omlx_row_local_kv") is True:
+            copies.append(item)
+            continue
         if isinstance(item, (mx.array, list, tuple)) or hasattr(item, "__dict__"):
             attrs[key] = _detach(item, copies, seen, depth + 1)
     return value
@@ -1550,7 +1569,11 @@ def _detach(value, copies: list, seen: set, depth: int):
 
 def _detach_finished_row(caches: list[Any]) -> list[Any]:
     copies: list[mx.array] = []
-    out = [_detach(cache, copies, set(), 0) for cache in caches]
+    out = []
+    for cache in caches:
+        out.append(_detach(cache, copies, set(), 0))
+        if getattr(cache, "_omlx_row_local_kv", False) is True:
+            _eval_cache_layer(cache)
     mx.eval(copies)
     return out
 
@@ -4645,20 +4668,8 @@ class Scheduler:
         *,
         query_tokens: int,
         cache_tokens: int,
-        position_ids: Any = None,
         prompt_cache: list[Any] | None = None,
     ) -> bool:
-        """Predict the Qwen4 prefill route for one concrete chunk.
-
-        Mirrors the runtime gate ``_gathered_text_prefill_eligible``: the
-        shared query/cache budget predicate plus the mRoPE plane test.
-        Callers that know the chunk's position_ids (the external VLM prefill
-        loop slices them from ``vlm_extra_kwargs``) pass them so image-region
-        chunks stay dense-priced; callers without them (admission) assume a
-        text chunk. The mid-prefill guard re-prices every real chunk with
-        its actual position_ids, so an image-bearing tail is still caught
-        before Metal sees it.
-        """
         if prompt_cache is not None:
             qsa_caches = [
                 cache
@@ -4670,18 +4681,9 @@ class Scheduler:
                 for cache in qsa_caches
             ):
                 return False
-            all_quantized = all(
-                type(cache).__name__ == "QSAQuantizedKVCache" for cache in qsa_caches
-            )
-        else:
-            all_quantized = False
         monitor = getattr(self, "memory_monitor", None)
         checker = getattr(monitor, "qwen4_gathered_prefill_route", None)
-        if not (callable(checker) and checker(query_tokens, cache_tokens) is True):
-            return False
-        if all_quantized or position_ids is None or qwen4_text_mrope_broadcast is None:
-            return True
-        return qwen4_text_mrope_broadcast(position_ids, query_tokens) is True
+        return callable(checker) and checker(query_tokens, cache_tokens) is True
 
     def _prepare_affine_prefill_cache(self, prompt_cache: list[Any]) -> None:
         """Keep full-attention history packed throughout affine prefill."""
@@ -4693,6 +4695,8 @@ class Scheduler:
         ):
             with mx.stream(self._stream):
                 self._apply_turboquant_kv_convert(prompt_cache)
+            if prompt_cache and isinstance(prompt_cache[-1], Affine4KVCache):
+                prompt_cache[-1].final_layer = True
 
     @staticmethod
     def _qwen4_actual_gathered_pricing(
@@ -4915,16 +4919,9 @@ class Scheduler:
         Scheduler._announce_first_prefill_chunk(self, input_arr, base_size, boundary_enabled, block_size, embeds_array, prompt_cache)
 
         def _chunk_route(n_tokens: int, cache_tokens: int) -> bool:
-            # Price the exact chunk execution will run: the shared
-            # query/cache predicate plus the chunk's mRoPE plane test when
-            # the VLM pipeline supplies position_ids. Image-region chunks
-            # have differing planes and stay dense-priced; text chunks
-            # gather, with or without images elsewhere in the prompt.
-            sliced = _slice_vlm_extra(extra_kwargs, n_tokens) if extra_kwargs else {}
             return self._qwen4_text_gathered_pricing(
                 query_tokens=n_tokens,
                 cache_tokens=cache_tokens,
-                position_ids=sliced.get("position_ids"),
                 prompt_cache=prompt_cache,
             )
 
@@ -4932,9 +4929,7 @@ class Scheduler:
             _trace_chunk_start = time.perf_counter()
             _trace_processed_before = processed_tokens
             # No-op until a chunk has shaped the caches, then sizes them once.
-            Scheduler._reserve_prefill_capacity(
-                self, prompt_cache, reserve_tokens, request.request_id
-            )
+            Scheduler._reserve_prefill_capacity(self, prompt_cache, reserve_tokens, request)
             remaining = input_arr.shape[1]
             prefill_step_size = self._prefill_step_size_for_progress(
                 processed_tokens, remaining
@@ -5119,6 +5114,7 @@ class Scheduler:
                     self._dflash_seed_prefill(
                         request, prefill_out, capture_from, chunk_start + capture_from
                     )
+                del prefill_out
                 mx.eval([c.state for c in prompt_cache])
                 input_arr = input_arr[:, n_to_process:]
                 if embeds_array is not None:
@@ -6119,7 +6115,7 @@ class Scheduler:
         return bool(others_decoding()) if callable(others_decoding) else False
 
     def _reserve_prefill_capacity(
-        self, cache_list: Any, tokens: int, request_id: str | None = None
+        self, cache_list: Any, tokens: int, request: Request | None = None
     ) -> int:
         """Size growing caches for the whole prompt in one allocation.
 
@@ -6128,8 +6124,8 @@ class Scheduler:
         shapes are known once a chunk has run, so the first call after that
         grows each cache once and later chunks write in place. Caches with a
         ``reserve_prefill_capacity`` hook (DeepSeek V4 PoolingCache, the
-        affine4/affine8 and Qwen4-Exp QSA caches) are sized the same way, with
-        the same decode headroom.
+        affine4/affine8 and Qwen4-Exp QSA caches) can bound the decode
+        headroom by the remaining reply length.
 
         Skipped unless the grown caches fit under the prefill peak target.
         While other requests are in flight, one admission charge chunk must
@@ -6147,9 +6143,14 @@ class Scheduler:
                 capacity, added = _kv_capacity_plan(c, tokens, headroom=headroom)
                 hook = getattr(c, "prefill_capacity_bytes", None)
                 if not added and callable(hook):
-                    capacity = int(tokens) + (
+                    extra = (
                         _kv_decode_headroom(tokens, _MLXKVCache.step) if headroom else 0
                     )
+                    bound = getattr(c, "prefill_decode_headroom", None)
+                    if callable(bound):
+                        remaining = _insert_max_tokens(request) if request else None
+                        extra = bound(extra, remaining)
+                    capacity = int(tokens) + extra
                     added = int(hook(capacity))
                 if added > 0:
                     plans.append((c, capacity))
@@ -6176,6 +6177,7 @@ class Scheduler:
             chunk = self._admission_transient_bound(
                 Scheduler._admission_charge_tokens(self, int(tokens)), int(tokens)
             )
+            request_id = request.request_id if request else None
             floor = chunk if Scheduler._prefill_shares_memory(self, request_id) else 0
             if current + total + chunk > target:
                 exact_plans, exact_total = plan(False)
@@ -6354,9 +6356,9 @@ class Scheduler:
         hidden = getattr(output, "hidden_states", None)
         if drafter is None or not hidden:
             return
-        drafter.seed_request(
-            request.request_id, [layer[:, keep_from:] for layer in hidden], position
-        )
+        captured = [layer[:, keep_from:] for layer in hidden]
+        mx.eval(captured)
+        drafter.seed_request(request.request_id, captured, position)
 
     def _dflash_bind_uid(self, request_id: str, uid: int) -> None:
         drafter = _block_drafter_for(self.model)
@@ -7692,7 +7694,7 @@ class Scheduler:
             self,
             state.cache,
             _cache_base_sizes(state.cache) + remaining + len(state.last_token),
-            state.request.request_id,
+            state.request,
         )
         if state.helper is not None:
             plan = Scheduler._plan_helper_chunk(self, state, started, guarded)
@@ -11565,7 +11567,10 @@ class Scheduler:
             )
         self._ssd_prefetches[rid] = _SsdPrefetch(
             future=self._ssd_prefetch_executor.submit(
-                PagedSSDCacheManager.warm_files, files, self._ssd_prefetch_stop
+                PagedSSDCacheManager.warm_files,
+                files,
+                self._ssd_prefetch_stop,
+                not self.config.hot_cache_max_size,
             ),
             started_s=time.monotonic(),
             blocks=len(files),
@@ -13156,6 +13161,24 @@ class Scheduler:
             return 0
         self._pending_memory_requeue = True
         return len(live)
+
+    def _row_local_decode_needs_clear(self) -> bool:
+        if not self._prefill_memory_guard or self._memory_limit_bytes <= 0:
+            return False
+        if self._deferred_clear_at is not None:
+            return False
+        batch = getattr(self.batch_generator, "_generation_batch", None)
+        if batch is None or len(batch.uids) < 2:
+            return False
+        pool = mx.get_cache_memory()
+        if pool < self._CHUNK_BACKPRESSURE_FLOOR_BYTES:
+            return False
+        if mx.get_active_memory() + pool < self._memory_limit_bytes:
+            return False
+        return any(
+            getattr(layer, "_omlx_row_local_kv", False) is True
+            for layer in batch.prompt_cache
+        )
 
     def _consume_pressure_clear(self) -> bool:
         """Retire a pending hard-pressure clear (inference-thread side).
@@ -15210,7 +15233,7 @@ class Scheduler:
                 if not getattr(request, "think_prefix_sent", False):
                     if parser_session is None:
                         think_tag = getattr(self.tokenizer, "think_start", "<think>")
-                        prefix_text = think_tag + "\n"
+                        prefix_text = think_tag
                     else:
                         prefix_text = (
                             self._get_output_parser_thinking_start_output_text() or ""
@@ -17055,7 +17078,7 @@ class Scheduler:
         # pooled and the enforcer wedged at hard pressure.
         if self._consume_pressure_clear():
             should_clear = True
-        if should_clear:
+        if should_clear or self._row_local_decode_needs_clear():
             Scheduler._clear_cache(self)
             # Route preflight cannot call mx.get_active_memory() from the
             # event-loop thread, so publish a fresh executor-owned sample once
@@ -17594,6 +17617,7 @@ class Scheduler:
                     dtype_size = tq_dtype_size
 
             kv_bytes_per_token = None
+            qsa_kv_dtype_size = None
             if estimate_qwen4_exp_kv_bytes_per_token is not None:
                 qsa_kv_dtype_size = base_dtype_size
                 if (
@@ -17634,11 +17658,16 @@ class Scheduler:
                     base_dtype_size,
                     latent_kv_cache=Scheduler._model_stores_mla_latent(self),
                 )
+            if kv_bytes_per_token is None:
+                kv_bytes_per_token = estimate_mistral_large5_kv_bytes_per_token(
+                    config, base_dtype_size
+                )
             prefill_memory_profile = (
                 make_prefill_memory_profile(
                     config,
                     compute_dtype_size=base_dtype_size,
                     wsdpa_dtype_supported=_dtype_matches(model_dtype, mx.bfloat16),
+                    kv_dtype_size=qsa_kv_dtype_size,
                 )
                 if make_prefill_memory_profile is not None
                 else None

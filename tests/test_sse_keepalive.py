@@ -10,8 +10,9 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import anyio
 import pytest
-from fastapi import HTTPException
-from starlette.requests import ClientDisconnect
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
 
 from omlx import server
 from omlx.api.responses_models import ResponsesRequest
@@ -253,6 +254,54 @@ async def test_real_uvicorn_socket_disconnect_aborts_only_its_request():
         await asyncio.wait_for(server_task, timeout=5.0)
 
     assert aborted == ["transport-socket-owner"]
+
+
+@pytest.mark.asyncio
+async def test_real_uvicorn_client_that_stops_reading_closes_the_stream(monkeypatch):
+    monkeypatch.setattr(server, "_CLIENT_WRITE_STALL_S", 0.5, raising=False)
+    closed = asyncio.Event()
+    socket_app = FastAPI()
+    socket_app.add_middleware(ClientDisconnectTrackingMiddleware)
+
+    @socket_app.get("/stream")
+    async def stream(http_request: Request):
+        async def tokens():
+            try:
+                while True:
+                    yield "data: " + "x" * 65536 + "\n\n"
+            finally:
+                closed.set()
+
+        body = _with_sse_keepalive(
+            tokens(), http_request=http_request, disconnect_poll=0.1
+        )
+        return StreamingResponse(body, media_type="text/event-stream")
+
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    listener.setblocking(False)
+    port = listener.getsockname()[1]
+    config = uvicorn.Config(socket_app, lifespan="off", log_level="warning")
+    uvicorn_server = uvicorn.Server(config)
+    server_task = asyncio.create_task(uvicorn_server.serve(sockets=[listener]))
+    try:
+        while not uvicorn_server.started:
+            await asyncio.sleep(0.01)
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(
+            b"GET /stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        await writer.drain()
+        await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=2.0)
+        writer.transport.pause_reading()
+
+        await asyncio.wait_for(closed.wait(), timeout=5.0)
+        writer.close()
+    finally:
+        uvicorn_server.should_exit = True
+        await asyncio.wait_for(server_task, timeout=5.0)
 
 
 class TestKeepaliveChunkFormats:

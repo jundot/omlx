@@ -815,6 +815,23 @@ class TestQwenCpuShareMemoryEstimate:
 
         assert pool._entry_runtime_resident_size(entry, settings) == 2000
 
+    @pytest.mark.parametrize("family", ["mistral_large5", "muse_glimmer"])
+    def test_skipped_vision_encoder_is_not_charged(self, family):
+        entry = EngineEntry(
+            model_id="ml5",
+            model_path="/tmp/ml5",
+            model_type="vlm",
+            engine_type="vlm",
+            estimated_size=1000,
+            text_only_size=700,
+            config_model_type=family,
+        )
+        pool = _make_pool()
+        skip = ModelSettings(skip_vision_encoder=True)
+
+        assert pool._entry_runtime_resident_size(entry, ModelSettings()) == 1000
+        assert pool._entry_runtime_resident_size(entry, skip) == 700
+
     @pytest.mark.parametrize("config_model_type", ["qwen4_exp", "qwen4_moe"])
     def test_qwen4_ple_offload_reduces_resident_projection(
         self, tmp_path, config_model_type
@@ -2283,6 +2300,9 @@ class TestEnginePoolAsync:
         engine.start.assert_awaited_once()
         engine.set_dflash_drafter.assert_not_called()
         engine.stop.assert_not_awaited()
+        assert pool.get_status()["models"][0]["drafter_error"] == (
+            "DFlash is off because its draft model failed to load: draft load failed"
+        )
 
     @pytest.mark.asyncio
     async def test_vlm_mtp_fallback_reuses_requested_variant_while_leased(
@@ -2312,7 +2332,7 @@ class TestEnginePoolAsync:
             patch("omlx.engine_pool.BatchedEngine", return_value=fallback_engine),
             patch(
                 "omlx.speculative.vlm_mtp.load_vlm_mtp_drafter",
-                return_value=None,
+                side_effect=ValueError("not an MTP drafter"),
             ),
         ):
             first = await pool.get_engine(
@@ -2336,6 +2356,9 @@ class TestEnginePoolAsync:
         fallback_engine.start.assert_awaited_once()
         fallback_engine.stop.assert_not_awaited()
         fallback_engine.set_vlm_mtp_drafter.assert_not_called()
+        assert pool.get_status()["models"][0]["drafter_error"] == (
+            "VLM MTP is off because its draft model failed to load: not an MTP drafter"
+        )
 
     @pytest.mark.asyncio
     async def test_runtime_sampling_only_profile_reuses_loaded_engine(

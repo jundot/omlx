@@ -1257,7 +1257,7 @@ class BatchedEngine(BaseEngine):
             **specprefill_kwargs,
         )
 
-        text = clean_special_tokens(output.output_text)
+        text = clean_special_tokens(output.output_text, self._tokenizer)
 
         return GenerationOutput(
             text=text,
@@ -1357,7 +1357,7 @@ class BatchedEngine(BaseEngine):
         finished_normally = False
         try:
             async for output in engine.stream_outputs(request_id):
-                text = clean_special_tokens(output.output_text)
+                text = clean_special_tokens(output.output_text, self._tokenizer)
 
                 # Set finished_normally BEFORE yield, because the consumer
                 # may stop iterating after receiving the final output,

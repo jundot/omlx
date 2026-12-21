@@ -1,8 +1,8 @@
 class Omlx < Formula
   desc "LLM inference server optimized for Apple Silicon"
   homepage "https://github.com/jundot/omlx"
-  url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.6rc2.tar.gz"
-  sha256 "e43e8d92f9cef4f38b67fc36cd6753bee7aa5fe20625ed4a989dc8ec52b5d53a"
+  url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.7.tar.gz"
+  sha256 "23be6f78c997bc9cfd8135ae762c69c09d06c4b9c55077dd4a633b494df80ab4"
   license "Apache-2.0"
 
   head "https://github.com/jundot/omlx.git", branch: "main"
@@ -12,6 +12,8 @@ class Omlx < Formula
   option "with-grammar", "Install xgrammar for structured output (requires torch, ~2GB)"
 
   depends_on "rust" => :build
+  # Homebrew: builds use the CLT SDK unless Xcode is required, and mlx links Xcode SDK frameworks (#6566).
+  depends_on xcode: :build if build.with?("custom-kernel")
   depends_on arch: :arm64
   depends_on macos: :sequoia
   depends_on "python@3.11"

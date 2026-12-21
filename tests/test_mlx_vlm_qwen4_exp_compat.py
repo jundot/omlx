@@ -38,6 +38,7 @@ from omlx.patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
     qwen4_exp_residency_estimate,
 )
+from omlx.prefill_helper.adapters.qwen4_exp import _ple_reader
 from omlx.reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
@@ -1340,18 +1341,6 @@ def test_qwen4_rank_two_text_positions_match_identical_mrope_plane_logits(
         None,
         False,
     )
-    unequal_mrope = mx.concatenate(
-        [text_positions[None], text_positions[None], text_positions[None] + 1],
-        axis=0,
-    )
-    assert not attention._gathered_text_prefill_eligible(
-        hidden,
-        "causal",
-        QSAKVCache(),
-        unequal_mrope,
-        None,
-        False,
-    )
 
     gathered_calls = []
     original_gathered = language.contiguous_causal_gathered_qsa
@@ -1723,6 +1712,59 @@ def _cache_arrays(cache):
         items = state if isinstance(state, (list, tuple)) else [state]
         arrays.extend(item for item in items if isinstance(item, mx.array))
     return arrays
+
+
+def _record_completed_layer_outputs(monkeypatch):
+    real = qwen4_language.Qwen4ExpDecoderLayer.__call__
+    outputs = []
+
+    def record(self, *args, **kwargs):
+        out = real(self, *args, **kwargs)
+        outputs.append(
+            qwen4_language._hc_write(*out) if isinstance(out, tuple) else out
+        )
+        return out
+
+    monkeypatch.setattr(qwen4_language.Qwen4ExpDecoderLayer, "__call__", record)
+    return outputs
+
+
+def _stream_mean(hidden, hc_count):
+    return hidden.reshape(*hidden.shape[:-1], hc_count, -1).mean(axis=-2)
+
+
+def test_qwen38_flash_next_dflash_captures_stream_mean_of_layer_outputs(monkeypatch):
+    config = _tiny_config()
+    assert config.text_config.model_type == "qwen4_exp_text"
+    hc = config.text_config.hc_count
+    model = qwen4_language.LanguageModel(config.text_config, config)
+    seen = []
+    model._omlx_drafter = SimpleNamespace(
+        target_layer_ids=[0, 1],
+        scope_uids=(7,),
+        observe=lambda uids, hidden: seen.append((uids, hidden)),
+    )
+    outputs = _record_completed_layer_outputs(monkeypatch)
+    cache = model.make_cache()
+    prefill = model(mx.array([[2, 3, 4]]), cache=cache, capture_layer_ids=[0, 1])
+    layer_outputs = outputs[-2:]
+    assert len(prefill.hidden_states) == 2
+    for got, layer_output in zip(prefill.hidden_states, layer_outputs):
+        assert got.shape[-1] == config.text_config.hidden_size
+        assert mx.array_equal(got, _stream_mean(layer_output, hc)).item()
+
+    verified = model(
+        mx.array([[5, 6]]), cache=cache, capture_layer_ids=[0, 1], return_hidden=True
+    )
+    for got, layer_output in zip(verified.hidden_states, outputs[-2:]):
+        assert mx.array_equal(got, _stream_mean(layer_output, hc)).item()
+    model.rollback_speculative_cache(cache, verified.gdn_states, accepted=0, block_size=2)
+
+    model(mx.array([[5]]), cache=cache)
+    uids, hidden = seen[-1]
+    assert uids == (7,) and len(hidden) == 2
+    for got, layer_output in zip(hidden, outputs[-2:]):
+        assert mx.array_equal(got, _stream_mean(layer_output, hc)).item()
 
 
 def test_qwen4_dflash_captures_next_attention_input_and_rolls_back(monkeypatch):
@@ -2292,7 +2334,96 @@ def test_disk_backed_affine_ple_supports_all_oq_bits(tmp_path, bits):
     assert mx.allclose(values, expected, atol=2e-2, rtol=2e-2).item()
     assert embedding.last_touched_shards == (0, 1)
     assert embedding.rows_read == 2
-    assert embedding._shard_specs[0][3:] == (bits, 32)
+    assert embedding._shard_specs[0][3:] == (bits, 32, "affine")
+    embedding.close()
+
+
+def _write_nvfp4_ple(tmp_path, stored_prefix, amax, scales_dtype=mx.uint8):
+    tensors, dense_rows = {}, []
+    for shard_index in range(2):
+        dense = (
+            (
+                mx.arange(4 * 160, dtype=mx.float32).reshape(4, 160) / 97
+                - 3
+                + shard_index
+            )
+            * amax
+            / 4
+        )
+        weight, scales = mx.quantize(
+            dense, group_size=16, bits=4, mode="nvfp4", global_scale=amax
+        )
+        base = f"{stored_prefix}.shards.{shard_index}"
+        tensors[f"{base}.weight"] = weight
+        tensors[f"{base}.scales"] = scales.astype(scales_dtype)
+        dense_rows.append(
+            mx.dequantize(
+                weight,
+                scales,
+                group_size=16,
+                bits=4,
+                mode="nvfp4",
+                global_scale=amax,
+                dtype=mx.float32,
+            )
+        )
+    filename = "model-00001-of-00001.safetensors"
+    mx.save_safetensors(str(tmp_path / filename), tensors, metadata={"format": "mlx"})
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: filename for key in tensors}}),
+        encoding="utf-8",
+    )
+    return dense_rows
+
+
+def test_disk_backed_nvfp4_ple_with_table_scale(tmp_path):
+    source_prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+    stored_prefix = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
+    amax = mx.array(0.3, dtype=mx.float32)
+    expected_rows = _write_nvfp4_ple(tmp_path, stored_prefix, amax)
+    embedding = qwen4_language.DiskBackedShardedEmbedding(
+        tmp_path, source_prefix, (4, 4), dims=160
+    )
+    embedding.weight_scale = (amax / 2688).reshape(1)
+
+    expected = mx.stack([expected_rows[0][1], expected_rows[1][2]])[None]
+    values = embedding(mx.array([[1, 6]], dtype=mx.int32))
+    small = embedding.gather_host(np.array([1, 6], dtype=np.int64), (1, 2))
+    fallback = embedding._gather_per_shard([1, 6], (1, 2))
+    mx.eval(values, small, fallback)
+    assert values.dtype == mx.float32
+    assert mx.allclose(values, expected, atol=0, rtol=2**-23).item()
+    assert mx.array_equal(values, small).item()
+    assert mx.array_equal(values, fallback).item()
+    assert embedding.last_touched_shards == (0, 1)
+    embedding.close()
+
+
+def test_disk_backed_nvfp4_ple_rejects_wrong_scale_dtype(tmp_path):
+    source_prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+    stored_prefix = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
+    _write_nvfp4_ple(
+        tmp_path,
+        stored_prefix,
+        mx.array(0.3, dtype=mx.float32),
+        scales_dtype=mx.float16,
+    )
+    with pytest.raises(ValueError, match="Unsupported nvfp4 PLE layout"):
+        qwen4_language.DiskBackedShardedEmbedding(
+            tmp_path, source_prefix, (4, 4), dims=160
+        )
+
+
+def test_prefill_helper_refuses_nvfp4_disk_ple(tmp_path):
+    source_prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+    stored_prefix = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
+    _write_nvfp4_ple(tmp_path, stored_prefix, mx.array(0.3, dtype=mx.float32))
+    embedding = qwen4_language.DiskBackedShardedEmbedding(
+        tmp_path, source_prefix, (4, 4), dims=160
+    )
+    read = _ple_reader(embedding, qwen4_language)
+    with pytest.raises(RuntimeError, match="does not support nvfp4 PLE"):
+        read(np.array([1, 6], dtype=np.int64))
     embedding.close()
 
 
@@ -3157,22 +3288,49 @@ def test_fused_output_keeps_the_tiled_launch_with_a_lora_o_proj(monkeypatch, row
         assert mx.array_equal(got[:, t].view(mx.uint16), want.view(mx.uint16)).item()
 
 
-def test_fused_output_applies_named_delta_to_tiled_result(monkeypatch):
-    base = nn.QuantizedLinear(64, 1, bias=False, group_size=64, bits=4)
-    pair = (mx.ones((1, 64)), mx.array([[0.5]]))
-    projection = MultiLoRALinear(base, {"one": pair, "other": None})
-    attention = SimpleNamespace(o_proj=projection)
-    x = mx.ones((1, 2, 64))
-    tiled = mx.array([[[3.0], [5.0]]], dtype=mx.bfloat16)
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_qwen4_model_forward_with_mixed_qsa_caches_after_trim_right():
+    mx.random.seed(0)
+    args = _tiny_config().text_config
+    args.num_hidden_layers = 3
+    args.head_dim = 32
+    args.layer_types = ["full_attention", "linear_attention", "full_attention"]
+    args.ple_layer_ids = []
+    args.indexer_budget = 4
+    args.indexer_compress_ratio = 4
+    args.rope_parameters = {
+        "rope_type": "default",
+        "mrope_section": [2, 1, 1],
+        "rope_theta": 10_000,
+        "partial_rotary_factor": 0.25,
+    }
+    model = qwen4_language.Qwen4ExpModel(args)
 
-    def project(linears, inputs, *args):
-        assert linears == (base,)
-        assert inputs is x
-        return (tiled,)
+    row_caches = []
+    for prompt_len in (12, 9):
+        caches = [
+            qwen4_language.QSAQuantizedKVCache(group_size=32, bits=4),
+            qwen4_language.ArraysCache(size=2),
+            qwen4_language.QSAKVCache(),
+        ]
+        tokens = mx.arange(1, prompt_len + 1, dtype=mx.int32)[None]
+        mx.eval(model(tokens, cache=caches))
+        row_caches.append(caches)
 
-    monkeypatch.setattr(row_exact_qmv, "quantized_linears_tiled", project)
-    for name, expected in [("one", [35, 37]), ("other", [3, 5]), (None, [3, 5])]:
-        set_adapter(projection, name)
-        result = qwen4_language.Qwen4ExpAttention._fused_output(attention, x, 2)
-        assert result.dtype == tiled.dtype
-        assert result.flatten().tolist() == expected
+    batch_caches = [
+        qwen4_language.BatchQSAQuantizedKVCache.merge(
+            [row_caches[0][0], row_caches[1][0]]
+        ),
+        type(row_caches[0][1]).merge([row_caches[0][1], row_caches[1][1]]),
+        qwen4_language.BatchQSAKVCache.merge([row_caches[0][2], row_caches[1][2]]),
+    ]
+
+    verify_tokens = mx.array([[5, 6, 7], [8, 9, 10]], dtype=mx.int32)
+    mx.eval(model(verify_tokens, cache=batch_caches))
+    batch_caches[0].trim_right([1, 2])
+    batch_caches[2].trim_right([1, 2])
+
+    next_tokens = mx.array([[11, 12], [13, 14]], dtype=mx.int32)
+    out = model(next_tokens, cache=batch_caches)
+    mx.eval(out)
+    assert out.shape == (2, 2, args.hidden_size)

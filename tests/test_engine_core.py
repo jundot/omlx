@@ -2372,6 +2372,56 @@ class TestStepBurst:
         finally:
             engine.close()
 
+    @pytest.mark.asyncio
+    async def test_step_error_finishes_every_waiting_request(
+        self, mock_model, mock_tokenizer
+    ):
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=4)
+        collectors = {rid: RequestOutputCollector() for rid in ("a", "b")}
+        engine._output_collectors.update(collectors)
+        fail_started = threading.Event()
+        allow_fail_return = threading.Event()
+        loop_resumed = threading.Event()
+        failed_step_refs = []
+
+        def step():
+            if engine.scheduler.step.call_count == 1:
+                done = RequestOutput(
+                    request_id="a", finished=True, finish_reason="stop"
+                )
+                return SchedulerOutput(has_work=True, outputs=[done])
+            failed_step_local = threading.Event()
+            failed_step_refs.append(weakref.ref(failed_step_local))
+            raise ValueError("QSA boom")
+
+        def fail_all_requests():
+            fail_started.set()
+            assert allow_fail_return.wait(timeout=3.0)
+            return []
+
+        def has_requests():
+            if engine.scheduler.step.call_count == 2:
+                loop_resumed.set()
+            return engine.scheduler.step.call_count < 2
+
+        try:
+            engine.scheduler.step = MagicMock(side_effect=step)
+            engine.scheduler.has_requests = has_requests
+            engine.scheduler.fail_all_requests = fail_all_requests
+            await engine.start()
+            await asyncio.to_thread(fail_started.wait, 3.0)
+            engine._output_collectors["c"] = RequestOutputCollector()
+            allow_fail_return.set()
+            await asyncio.to_thread(loop_resumed.wait, 3.0)
+
+            assert collectors["a"].get_nowait().finish_reason == "stop"
+            assert collectors["b"].get_nowait().error == "QSA boom"
+            assert engine._output_collectors["c"].get_nowait() is None
+            assert failed_step_refs[0]() is None
+        finally:
+            await engine.stop()
+            engine.close()
+
 
 class TestOrphanedCollectorReaping:
     """Reaping of output collectors orphaned by a client disconnect (#1154).
