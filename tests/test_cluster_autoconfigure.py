@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from omlx.cluster.autoconfigure import (
+    build_rdma_matrix,
     candidate_tensor_parallel_sizes,
     choose_backend,
     choose_parallelism,
@@ -1421,8 +1422,6 @@ def test_a_mesh_gives_each_pair_its_own_port_not_one_per_host():
 
 
 def test_both_ends_of_a_cabled_pair_get_the_device_on_the_same_cable():
-    from omlx.cluster.autoconfigure import build_rdma_matrix
-
     matrix = build_rdma_matrix(
         [
             _interfaces(
