@@ -6516,6 +6516,7 @@ class Qwen4ExpModel(nn.Module):
                         write = None
                     hidden_sink.append(mixed)
 
+            mixed = None
             if write is not None:
                 # The final mixer applies the last write and returns the residual.
                 mixed, hidden_states = self.hyper_connection_mixer(
