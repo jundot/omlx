@@ -5619,7 +5619,7 @@ async def create_chat_completion(
             )
 
             # Separate thinking from content
-            raw_text = clean_special_tokens(output.text) if output.text else ""
+            raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
@@ -8522,7 +8522,7 @@ async def create_anthropic_message(
             )
 
             # Separate thinking from content
-            raw_text = clean_special_tokens(output.text) if output.text else ""
+            raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
@@ -9355,7 +9355,7 @@ async def create_response(
             )
 
             # Process output text
-            raw_text = clean_special_tokens(output.text) if output.text else ""
+            raw_text = clean_special_tokens(output.text, engine.tokenizer) if output.text else ""
             thinking_content, regular_content = extract_thinking(
                 raw_text,
                 leading_only=_leading_thinking_only(engine),
@@ -9957,7 +9957,7 @@ async def stream_responses_api(
             leading_only=leading_only,
             truncated=last_output is not None and last_output.finish_reason == "length",
         )
-        cleaned_text = clean_special_tokens(regular_content) if regular_content else ""
+        cleaned_text = clean_special_tokens(regular_content, engine.tokenizer) if regular_content else ""
 
     recovered_thinking, recovered_content, tool_failure = _finalize_withheld_recovery(
         tool_filter,
@@ -9970,7 +9970,7 @@ async def stream_responses_api(
     if recovered_content:
         # The parser strips the prose before the marker, so rebuild the final
         # text from the raw answer to match the streamed deltas.
-        cleaned_text = clean_special_tokens(regular_content)
+        cleaned_text = clean_special_tokens(regular_content, engine.tokenizer)
     if not tool_calls and not tool_failure:
         for ev in _emit_reasoning_delta(recovered_thinking):
             yield ev
