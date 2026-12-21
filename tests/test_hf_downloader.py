@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import sys
 import threading
 import time
 from pathlib import Path
@@ -2153,6 +2154,17 @@ def _blob_info(repo_id: str, size: int, safetensors=None):
     extra.size = 1_000_000
     info.siblings = [sibling, extra]
     return info
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS volume API")
+class TestFreeDiskBytes:
+    def test_important_usage_reads_the_volume(self, tmp_path):
+        important = admin_routes._important_usage_bytes(tmp_path)
+        assert 0 < important <= shutil.disk_usage(tmp_path).total
+
+    def test_darwin_prefers_important_usage(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(admin_routes, "_important_usage_bytes", lambda _: 42)
+        assert admin_routes._free_disk_bytes(tmp_path / "models") == 42
 
 
 class TestGetRecommendedModels:
