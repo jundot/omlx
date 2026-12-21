@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..exceptions import ModelBusyError, ModelNotFoundError
 from .autoconfigure import (
     STRATEGIES,
+    THUNDERBOLT_BRIDGE_FIX,
     build_rdma_matrix,
     choose_backend,
     choose_parallelism,
@@ -898,8 +899,14 @@ def _resolve_fabric(
     )
     if rdma["ok"] and unverified_rdma is not None:
         rdma["ok"] = False
+        bridged = unverified_rdma.ok and unverified_rdma.source.interface.startswith(
+            "bridge"
+        )
         rdma["reason"] = (
-            "not every cluster pair verified over RDMA: "
+            "the RDMA ports do not answer while the hosts reach each other "
+            f"over {unverified_rdma.source.interface}. {THUNDERBOLT_BRIDGE_FIX}."
+            if bridged
+            else "not every cluster pair verified over RDMA: "
             f"{unverified_rdma.reason}"
         )
 
