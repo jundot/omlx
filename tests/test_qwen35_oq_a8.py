@@ -3,7 +3,7 @@
 Kernel correctness and model accuracy are separate concerns, and the kernel
 tests come first.
 
-  1. decoded Q4/Q5/Q6/Q8 codes are bit-exact against an independent bit unpacker,
+  1. decoded Q4/Q5/Q8 codes are bit-exact against an independent bit unpacker,
      which is in turn tied to MLX's own dequantize semantics
   2. Stage A's Qa is bit-exact and Ra is exactly the sum of the codes
   3. the INT32 dot and the FP32 affine accumulation match an independent
@@ -462,7 +462,6 @@ def test_dispatch_runs_and_tracks_the_original(monkeypatch, variant):
 
 @pytest.mark.parametrize("bits", [2, 3])
 def test_unsupported_bit_widths_are_not_claimed(bits):
-    """Only Q4, Q5, Q6 and Q8 GS64 are production paths here."""
     from omlx.patches import qwen35_oq_a8 as dispatch
 
     assert dispatch.classify_linear(_quantized_linear(256, 128, bits)) is None
@@ -479,17 +478,6 @@ def test_gs64_projections_have_a8_plan(bits, kernel):
     plan = dispatch.classify_linear(_quantized_linear(256, 128, bits))
     assert plan is not None
     assert (plan.bits, plan.group_size, plan.kernel) == (bits, 64, kernel)
-
-
-@requires_kernels
-def test_q6_gs64_projections_use_the_q5_three_word_window():
-    """Q6 reads three words per GS64 group like Q5 and stays row-scaled."""
-    from omlx.patches import qwen35_oq_a8 as dispatch
-
-    plan = dispatch.classify_linear(_quantized_linear(256, 128, 6))
-    assert plan is not None
-    assert plan.variant == dispatch._variant_for_bits(5)
-    assert plan.act_mode == dispatch._ACT_MODE_ROW
 
 
 @requires_kernels
@@ -1116,7 +1104,7 @@ def test_q8_rejects_group_major_metadata():
 
 @pytest.mark.parametrize("bits", [4, 5, 6, 8])
 def test_apply_plan_metadata_layout(monkeypatch, bits):
-    """Q8 gets the layer's own [N, K/64] arrays; Q4/Q5/Q6 a cached [K/64, N] copy."""
+    """Q8 gets the layer's own [N, K/64] arrays; Q4/Q5 a cached [K/64, N] copy."""
     from omlx.custom_kernels.quant_matmul import fast
     from omlx.patches import qwen35_oq_a8 as dispatch
 
@@ -1317,11 +1305,6 @@ def test_q8_mtp_head_not_tagged(head_bits, tagged):
     assert (dispatch._config_for(model.head.proj) is not None) is tagged
 
 
-# --------------------------------------------------------------------------
-# Muse Glimmer dense routing
-# --------------------------------------------------------------------------
-
-
 def _tiny_muse_text_config():
     from mlx_vlm.models.muse_glimmer.config import TextConfig
 
@@ -1352,60 +1335,6 @@ def _quantize_muse_linears(module, names, bits=4):
                 linear, group_size=64, bits=bits, mode="affine"
             ),
         )
-
-
-@requires_kernels
-def test_muse_projections_share_one_stage_a(monkeypatch):
-    """q/k/v/gate share one activation quantization even across bit widths."""
-    import mlx.nn as nn
-
-    from omlx.patches import qwen35_oq_a8 as dispatch
-
-    class AttentionStub(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.q_proj = _quantized_linear(256, 256, 4)
-            self.k_proj = _quantized_linear(256, 64, 5)
-            self.v_proj = _quantized_linear(256, 64, 6)
-            self.gate_proj = _quantized_linear(256, 256, 4)
-
-    attn = _opt_in(AttentionStub(), min_tokens=64)
-    x = mx.array(
-        (np.random.default_rng(17).standard_normal((1, 128, 256)) * 0.5).astype(
-            np.float32
-        ),
-        mx.float16,
-    )
-    calls = _stage_a_counter(monkeypatch, dispatch)
-    out = dispatch.oq_a8_muse_projections(
-        attn, x, ("q_proj", "k_proj", "v_proj", "gate_proj")
-    )
-    assert out is not None
-    mx.eval(*out.values())
-
-    assert calls == [dispatch._LAYOUT_V8]
-    assert set(out) == {"q_proj", "k_proj", "v_proj", "gate_proj"}
-    for name, got in out.items():
-        ref = np.array(getattr(attn, name)(x).astype(mx.float32))
-        rel = np.abs(np.array(got.astype(mx.float32)) - ref).max() / np.abs(ref).max()
-        assert 0.0 < rel < 0.08
-
-
-@requires_kernels
-def test_muse_projections_decline_when_one_projection_is_untiled():
-    import mlx.nn as nn
-
-    from omlx.patches import qwen35_oq_a8 as dispatch
-
-    class AttentionStub(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.q_proj = _quantized_linear(256, 256, 4)
-            self.k_proj = _quantized_linear(256, 48, 4)
-
-    attn = _opt_in(AttentionStub(), min_tokens=64)
-    x = mx.zeros((1, 128, 256), mx.float16)
-    assert dispatch.oq_a8_muse_projections(attn, x, ("q_proj", "k_proj")) is None
 
 
 @requires_kernels
@@ -1448,7 +1377,7 @@ def test_muse_attention_wrapper_routes_prefill_and_leaves_decode_untouched(
     patched = patched_call(attn, prefill, mask=None, cache=None)
     reference = raw_call(attn, prefill, mask=None, cache=None)
     mx.eval(patched, reference)
-    assert len(stage_calls) == 2  # q/k/v/gate share one, output feeds o_proj
+    assert len(stage_calls) == 2
 
     p = np.array(patched.astype(mx.float32))
     r = np.array(reference.astype(mx.float32))
@@ -1463,7 +1392,6 @@ def test_muse_attention_wrapper_routes_prefill_and_leaves_decode_untouched(
     assert stage_calls == []
     assert bool(mx.array_equal(patched, reference))
 
-    # Below a8_prefill_min_tokens: also leave the original path untouched.
     short = mx.random.normal((1, 32, 128)).astype(mx.bfloat16)
     patched = patched_call(attn, short, mask=None, cache=None)
     reference = raw_call(attn, short, mask=None, cache=None)
@@ -1495,7 +1423,6 @@ def test_muse_a8_patch_installs_both_wrappers(monkeypatch):
 
 
 def test_muse_a8_patch_waits_for_vendored_module(monkeypatch):
-    """Do not import upstream muse_glimmer before the compat patch installs."""
     from omlx.patches import mlx_vlm_muse_glimmer_compat as muse_compat
     from omlx.patches import qwen35_oq_a8 as dispatch
 

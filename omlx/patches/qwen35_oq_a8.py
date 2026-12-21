@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import importlib
 import logging
-import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,20 +18,18 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from .m5_gather_qmm_a8 import _mtp_module_ids, tag_routed_a8_modules
+from .mlx_vlm_muse_glimmer_compat import is_applied as muse_compat_applied
 from .qwen35_packed_linear import PackedLinear
 
 logger = logging.getLogger(__name__)
 
-# Only Q4, Q5, Q6 and Q8 GS64 affine are routed; everything else is fallback.
-# The native Q6 path shares Q5's three-word decode window and is covered by the
-# kernel tests; oQ4e checkpoints place Q6 on individual attention projections.
 _SUPPORTED_BITS = frozenset((4, 5, 6, 8))
 _GROUP_SIZE = 64
 
 _PLAN_ATTR = "_omlx_oq_a8_plan"
 _PREPARED_ATTR = "_omlx_oq_a8_prepared"
 
-# Packed weights and Q8 metadata are reused; Q4/Q5/Q6 metadata is transposed once.
+# Packed weights and Q8 metadata are reused; Q4/Q5 metadata is transposed once.
 # Rowwise and GS64 activation scaling are supported independently per bit width.
 _ACT_MODE_ROW = 0
 _ACT_MODE_G64 = 1
@@ -122,8 +119,8 @@ def _act_mode_for_bits(bits: int) -> int:
     return _ACT_MODE_ROW
 
 
-# Q4/Q5/Q6 read Qa in Stage A v8's permuted K order. A Q8 byte is a whole code,
-# so the Q8 kernel reads Qa in checkpoint order and no permuting copy is needed.
+# Q4/Q5 read Qa in Stage A v8's permuted K order. A Q8 byte is a whole code, so
+# the Q8 kernel reads Qa in checkpoint order and no permuting copy is needed.
 _LAYOUT_V8 = 0
 _LAYOUT_NATURAL = 1
 
@@ -255,7 +252,7 @@ def _variant_bn(variant: int) -> int:
 
 
 def _prepared_weights(linear: Any):
-    """Cache transposed Q4/Q5/Q6 metadata; Q8 and PackedLinear are read as stored."""
+    """Cache transposed Q4/Q5 metadata; Q8 and PackedLinear are read as stored."""
     if not isinstance(linear, PackedLinear) and linear.bits == 8:
         return (linear.weight, linear.scales, linear.biases)
     cached = getattr(linear, _PREPARED_ATTR, None)
@@ -564,10 +561,7 @@ def oq_a8_muse_projections(
 
     plans: dict[str, OqA8Plan] = {}
     for name in names:
-        linear = getattr(module, name, None)
-        if linear is None:
-            return None
-        plan = classify_linear(linear)
+        plan = classify_linear(getattr(module, name))
         if plan is None:
             return None
         plans[name] = plan
@@ -594,8 +588,6 @@ def _make_patched_muse_attention(orig_call):
             or x.shape[-2] < config.min_tokens
         ):
             return orig_call(self, x, mask=mask, cache=cache)
-        if (self.n_heads * self.head_dim) % _GROUP_SIZE != 0:
-            return orig_call(self, x, mask=mask, cache=cache)
         o_plan = classify_linear(self.o_proj)
         if o_plan is None:
             return orig_call(self, x, mask=mask, cache=cache)
@@ -605,8 +597,6 @@ def _make_patched_muse_attention(orig_call):
         if projections is None:
             return orig_call(self, x, mask=mask, cache=cache)
 
-        # Mirrors the vendored muse_glimmer Attention.__call__ body with the
-        # projections routed through the QxA8 kernels.
         from mlx_vlm.models.muse_glimmer import language as muse_language
 
         batch, length, _ = x.shape
@@ -659,23 +649,14 @@ _MUSE_PATCHED = False
 
 
 def _patch_muse_glimmer_a8() -> bool:
-    # Waits for the compat patch (or an already-imported vendored module):
-    # importing the module first would cache upstream's copy and hide the vendored one.
     global _MUSE_PATCHED
     if _MUSE_PATCHED:
         return True
+    if not muse_compat_applied():
+        return False
 
     module_name = "mlx_vlm.models.muse_glimmer.language"
-    from .mlx_vlm_muse_glimmer_compat import is_applied as muse_compat_applied
-
-    if not muse_compat_applied() and module_name not in sys.modules:
-        return False
-    try:
-        module = importlib.import_module(module_name)
-    except Exception:
-        logger.debug("oq_a8: muse glimmer module import failed", exc_info=True)
-        return False
-
+    module = importlib.import_module(module_name)
     patched = _patch_mlp_class(module_name, "MLP")
     attn_cls = getattr(module, "Attention", None)
     if attn_cls is not None and not getattr(attn_cls, "_omlx_oq_a8_patched", False):

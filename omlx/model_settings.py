@@ -621,8 +621,7 @@ class ModelSettings:
     qwen35_ane_prefill_attn_mlp_fraction: Optional[float] = None
     qwen35_ane_prefill_attn_q_gate: bool = False
 
-    # oQ mixed-bit QxA8 prefill kernels for Qwen3.5/3.6/3.8, Qwen3.8 Flash-Next
-    # and dense Muse Glimmer.
+    # oQ mixed-bit QxA8 prefill kernels for Qwen3.5/3.6/3.8 and Qwen3.8 Flash-Next.
     #
     # Off by default because it is an accuracy decision, not just a speed one:
     # activations are quantized to INT8 per row, which the W4/W5A16 path does

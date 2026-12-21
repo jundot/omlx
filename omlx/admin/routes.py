@@ -525,8 +525,7 @@ class ModelSettingsRequest(BaseModel):
     qwen35_ane_prefill_causal_pipeline: bool | None = None
     qwen35_ane_prefill_attn_mlp_fraction: float | None = None
     qwen35_ane_prefill_attn_q_gate: bool | None = None
-    # A8 prefill (Qwen3.5/3.6/3.8, Qwen3.8 Flash-Next, DeepSeek V4.1, MiniMax M3,
-    # Muse Glimmer)
+    # A8 prefill (Qwen3.5/3.6/3.8, Qwen3.8 Flash-Next, DeepSeek V4.1, MiniMax M3)
     a8_prefill_enabled: bool | None = None
     a8_prefill_min_tokens: int | None = None
     # MoE expert offload (stream non-resident experts from the checkpoint)
