@@ -1376,3 +1376,107 @@ def test_sender_local_ipv6_scope_does_not_block_ipv4_enrollment(tmp_path, monkey
     result = default_enrollment_driver(manager.local_ssh_material())
     assert result["host_keys_pinned"] == ["192.168.1.2"]
     assert result["authorized_key_installed"]
+
+
+def test_agent_pairing_behind_nat_verifies_advertised_reachable_addr(tmp_path):
+    from omlx.cluster.registry import DeviceRegistry
+
+    probed: list[str] = []
+
+    def fake_get(url: str, timeout: float):
+        probed.append(url)
+        if url == "http://192.168.0.111:8850/api/cluster/node_id":
+            return {"node_id": "helper-node"}
+        if url == "http://203.0.113.50:8850/api/cluster/node_id":
+            return {"node_id": "wrong-node"}
+        raise OSError("unreachable")
+
+    coord_registry = DeviceRegistry(tmp_path / "coord.json")
+    coordinator = _manager(
+        tmp_path, node_id="coord-node", name="Coordinator", registry=coord_registry
+    )
+    coordinator._http_get = fake_get
+    pairing_routes.set_pairing_manager_getter(lambda: coordinator)
+    app = FastAPI()
+    app.include_router(pairing_routes.pair_router)
+    app.include_router(pairing_routes.pair_admin_router)
+    # Coordinator observes NAT/EasyTier source IP 192.168.1.42 while helper
+    # advertises its reachable LAN IP 192.168.0.111 and an unverified/mismatch IP.
+    client = TestClient(app, client=("192.168.1.42", 51000))
+
+    code = "482913"
+    salt = b"s" * 16
+    code_hash = pairing_code_hash(code, "helper-node", "", "", salt)
+    req_resp = client.post(
+        "/api/cluster/pair/request",
+        json={
+            "node_id": "helper-node",
+            "friendly_name": "ebaecc185334",
+            "caps": {"chip": "RTX 5060 Ti", "backends": ["cuda"], "control": "agent"},
+            "code_hash": code_hash,
+            "code_salt": base64.b64encode(salt).decode(),
+            "http_port": 8850,
+            "addrs": ["192.168.0.111", "203.0.113.50"],
+        },
+    )
+    assert req_resp.status_code == 202
+    assert req_resp.json()["addrs"] == ["192.168.1.42"]
+
+    approve_resp = client.post(
+        "/api/cluster/pair/approve",
+        json={"node_id": "helper-node", "code": code},
+    )
+    assert approve_resp.status_code == 200
+    assert "http://192.168.0.111:8850/api/cluster/node_id" in probed
+    paired = coord_registry.paired()
+    assert len(paired) == 1
+    assert paired[0]["last_addrs"] == ["192.168.0.111", "192.168.1.42"]
+    assert "203.0.113.50" not in paired[0]["last_addrs"]
+
+
+def test_admin_can_specify_addrs_on_approve_and_update_paired_addrs(tmp_path):
+    from omlx.admin.auth import require_admin
+    from omlx.cluster import discovery_routes
+    from omlx.cluster.registry import (
+        configure_device_registry,
+        reset_configured_device_registry,
+    )
+
+    reset_configured_device_registry()
+    coord_registry = configure_device_registry(tmp_path / "coord.json")
+    try:
+        coordinator = _manager(
+            tmp_path, node_id="coord-node", name="Coordinator", registry=coord_registry
+        )
+        joiner = _manager(tmp_path, node_id="helper-2", name="Helper2")
+        code = joiner.start_join()["code"]
+        join_req = joiner.build_join_request(code)
+        join_req["addrs"] = ["192.168.1.42"]
+        coordinator.handle_join_request(join_req)
+
+        pairing_routes.set_pairing_manager_getter(lambda: coordinator)
+        app = FastAPI()
+        app.dependency_overrides[require_admin] = lambda: True
+        app.include_router(pairing_routes.pair_admin_router)
+        app.include_router(discovery_routes.discovery_router)
+        client = TestClient(app)
+
+        approve_resp = client.post(
+            "/api/cluster/pair/approve",
+            json={"node_id": "helper-2", "code": code, "addrs": ["192.168.0.112"]},
+        )
+        assert approve_resp.status_code == 200
+        assert coord_registry.paired()[0]["last_addrs"] == [
+            "192.168.0.112",
+            "192.168.1.42",
+        ]
+
+        update_resp = client.put(
+            "/api/cluster/devices/helper-2/addrs",
+            json={"addrs": ["192.168.0.115"], "http_port": 8850},
+        )
+        assert update_resp.status_code == 200
+        assert coord_registry.paired()[0]["last_addrs"] == ["192.168.0.115"]
+        assert coord_registry.paired()[0]["http_port"] == 8850
+    finally:
+        reset_configured_device_registry()

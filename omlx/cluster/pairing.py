@@ -53,7 +53,7 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Iterable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -613,6 +613,7 @@ class _PendingRequest:
     locked_until: float | None = None
     approving: bool = False
     cancel_token_hash: str | None = None
+    advertised_addrs: list[str] = field(default_factory=list)
 
     def to_dict(self, now: float) -> dict[str, Any]:
         locked = self.locked_until is not None and self.locked_until > now
@@ -735,8 +736,32 @@ def _default_http_post(url: str, payload: dict[str, Any], timeout: float) -> Any
 
 
 def _default_http_get(url: str, timeout: float) -> Any:
-    with urllib.request.urlopen(url, timeout=timeout) as response:
+    opener = urllib.request.build_opener(_NoPairingRedirects())
+    with opener.open(url, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
+
+
+def _normalize_peer_addrs(
+    addrs: Any, *, field_name: str = "addrs"
+) -> list[str]:
+    if addrs is None:
+        return []
+    if not isinstance(addrs, list) or not all(isinstance(a, str) for a in addrs):
+        raise PairingRequestError(f"join request {field_name} must be a list of strings")
+    normalized: list[str] = []
+    for address in addrs:
+        raw = address.strip()
+        try:
+            ipaddress.ip_address(raw.split("%", 1)[0])
+        except ValueError as exc:
+            raise PairingRequestError(
+                "join request carries an invalid peer address"
+            ) from exc
+        if raw not in normalized:
+            normalized.append(raw)
+        if len(normalized) >= 8:
+            break
+    return normalized
 
 
 def _local_ssh_public_key() -> str | None:
@@ -1281,19 +1306,10 @@ class PairingManager:
             raise PairingRequestError("join request carries a malformed code_salt")
         if not isinstance(caps, dict):
             raise PairingRequestError("join request caps must be an object")
-        if not isinstance(addrs, list) or not all(isinstance(a, str) for a in addrs):
-            raise PairingRequestError("join request addrs must be a list of strings")
-        normalized_addrs: list[str] = []
-        for address in addrs:
-            raw = address.strip()
-            try:
-                ipaddress.ip_address(raw.split("%", 1)[0])
-            except ValueError as exc:
-                raise PairingRequestError(
-                    "join request carries an invalid peer address"
-                ) from exc
-            if raw not in normalized_addrs:
-                normalized_addrs.append(raw)
+        normalized_addrs = _normalize_peer_addrs(addrs, field_name="addrs")
+        normalized_advertised = _normalize_peer_addrs(
+            payload.get("advertised_addrs") or [], field_name="advertised_addrs"
+        )
         if http_port is not None and not (1 <= int(http_port) <= 65535):
             raise PairingRequestError("join request http_port is out of range")
         if _agent_controlled(caps):
@@ -1318,7 +1334,8 @@ class PairingManager:
                     and hmac.compare_digest(existing.code_salt, code_salt)
                     and existing.ssh_public_key == ssh_public_key
                     and existing.ssh_host_public_key == ssh_host_public_key
-                    and existing.addrs == normalized_addrs[:8]
+                    and existing.addrs == normalized_addrs
+                    and existing.advertised_addrs == normalized_advertised
                     and existing.cancel_token_hash == cancel_token_hash
                 )
                 if same_request:
@@ -1338,7 +1355,8 @@ class PairingManager:
                 code_hash=code_hash,
                 code_salt=code_salt,
                 cancel_token_hash=cancel_token_hash,
-                addrs=normalized_addrs[:8],
+                addrs=normalized_addrs,
+                advertised_addrs=normalized_advertised,
                 http_port=int(http_port) if http_port is not None else None,
                 ssh_public_key=ssh_public_key,
                 ssh_host_public_key=ssh_host_public_key,
@@ -1362,7 +1380,50 @@ class PairingManager:
             self._prune_pending(now)
             return [self._pending[key].to_dict(now) for key in sorted(self._pending)]
 
-    def approve(self, node_id: str, code: str) -> dict[str, Any]:
+    def _verify_advertised_addrs(
+        self,
+        node_id: str,
+        http_port: int | None,
+        candidates: list[str],
+        *,
+        skip: set[str] | None = None,
+    ) -> list[str]:
+        """Probe advertised addresses on the peer's HTTP port and keep matching node_ids."""
+        if not http_port or not candidates:
+            return []
+        already = skip or set()
+        verified: list[str] = []
+        for raw in candidates:
+            if raw in already or raw in verified:
+                continue
+            try:
+                parsed = ipaddress.ip_address(raw.split("%", 1)[0])
+            except ValueError:
+                continue
+            if (
+                parsed.is_unspecified
+                or parsed.is_multicast
+                or (parsed.version == 6 and parsed.is_link_local)
+            ):
+                continue
+            host = f"[{parsed}]" if parsed.version == 6 else str(parsed)
+            try:
+                data = self._http_get(
+                    f"http://{host}:{http_port}/api/cluster/node_id", 1.0
+                )
+            except Exception:
+                continue
+            if isinstance(data, dict) and data.get("node_id") == node_id:
+                verified.append(raw)
+        return verified
+
+    def approve(
+        self,
+        node_id: str,
+        code: str,
+        *,
+        addrs: list[str] | None = None,
+    ) -> dict[str, Any]:
         """Verify the displayed code, issue the cluster key, enroll the peer.
 
         Order is fail-closed: code verify → key wrap → SSH TOFU enrollment →
@@ -1371,6 +1432,7 @@ class PairingManager:
         """
 
         validate_pairing_code(code)
+        admin_addrs = _normalize_peer_addrs(addrs, field_name="addrs")
         with self._lock:
             now = self._clock()
             # Expire *other* pending requests, but keep this one long enough
@@ -1452,11 +1514,23 @@ class PairingManager:
             coordinator_material,
         )
 
+        verified_addrs = self._verify_advertised_addrs(
+            pending.node_id,
+            pending.http_port,
+            pending.advertised_addrs,
+            skip=set(pending.addrs) | set(admin_addrs),
+        )
+        merged_addrs: list[str] = []
+        for addr in (*admin_addrs, *verified_addrs, *pending.addrs):
+            if addr not in merged_addrs:
+                merged_addrs.append(addr)
+        merged_addrs = merged_addrs[:8]
+
         peer = {
             "node_id": pending.node_id,
             "friendly_name": pending.friendly_name,
             "caps": pending.caps,
-            "addrs": list(pending.addrs),
+            "addrs": list(merged_addrs),
             "http_port": pending.http_port,
             "ssh_public_key": pending.ssh_public_key,
             "ssh_host_public_key": pending.ssh_host_public_key,
@@ -1480,7 +1554,7 @@ class PairingManager:
             "friendly_name": pending.friendly_name,
             "caps": pending.caps,
             "paired_at": paired_at,
-            "last_addrs": list(pending.addrs),
+            "last_addrs": list(merged_addrs),
             "http_port": pending.http_port,
             "state": "paired",
             "role": "peer",
@@ -1497,7 +1571,7 @@ class PairingManager:
             "coordinator_http_port": self.http_port,
             "coordinator_identity_tag": coordinator_tag,
             "peer_public_key": pending.ssh_public_key,
-            "addrs": list(pending.addrs),
+            "addrs": list(merged_addrs),
             "paired_at": paired_at,
             "role": "peer",
         }
@@ -1528,7 +1602,7 @@ class PairingManager:
                     self._revocation_driver(
                         {
                             "peer_public_key": pending.ssh_public_key,
-                            "addrs": list(pending.addrs),
+                            "addrs": list(merged_addrs),
                         }
                     )
             except Exception as rollback_exc:

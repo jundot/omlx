@@ -85,6 +85,7 @@ class PairApproveBody(BaseModel):
 
     node_id: str = Field(min_length=1, max_length=255)
     code: str = Field(pattern=rf"^[0-9]{{{CODE_DIGITS}}}$")
+    addrs: list[str] = Field(default_factory=list, max_length=8)
 
 
 class PairDenyBody(BaseModel):
@@ -161,6 +162,9 @@ async def cluster_pair_request(body: PairRequestBody, request: Request):
     source = request.client.host if request.client is not None else ""
     if not pair_request_rate_limiter.allow(source or "unknown"):
         raise HTTPException(status_code=429, detail="pair request rate limit exceeded")
+    # Preserve joiner-advertised addresses separately so approval can verify
+    # reachable LAN endpoints when the peer connects through NAT.
+    payload["advertised_addrs"] = [a for a in body.addrs if isinstance(a, str)]
     try:
         ipaddress.ip_address(source.split("%", 1)[0])
     except ValueError:
@@ -294,7 +298,12 @@ async def cluster_pair_approve(body: PairApproveBody):
 
     manager = _manager()
     try:
-        result = await asyncio.to_thread(manager.approve, body.node_id, body.code)
+        if body.addrs:
+            result = await asyncio.to_thread(
+                manager.approve, body.node_id, body.code, addrs=body.addrs
+            )
+        else:
+            result = await asyncio.to_thread(manager.approve, body.node_id, body.code)
     except PairingError as exc:
         raise _pairing_http_error(exc) from exc
     try:

@@ -301,6 +301,51 @@ async def set_device_ssh_user(
         raise HTTPException(status_code=404, detail="paired device not found") from exc
 
 
+class DeviceAddrsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    addrs: list[str] = Field(min_length=1, max_length=16)
+    http_port: int | None = Field(default=None, ge=1, le=65535)
+
+
+@discovery_router.put("/devices/{node_id}/addrs")
+async def set_device_addrs(
+    node_id: str, body: DeviceAddrsRequest, is_admin: bool = Depends(require_admin)
+):
+    """Update a paired peer's reachable IP addresses (e.g. across NAT)."""
+    try:
+        registry = get_device_registry()
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=503, detail="cluster registry is not configured"
+        ) from exc
+    normalized: list[str] = []
+    for raw in body.addrs:
+        candidate = raw.strip()
+        try:
+            ipaddress.ip_address(candidate.split("%", 1)[0])
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail=f"invalid IP address: {raw!r}"
+            ) from exc
+        if candidate not in normalized:
+            normalized.append(candidate)
+    try:
+        updated = registry.set_last_addrs(
+            node_id, normalized, http_port=body.http_port
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="paired device not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    service = discovery_service_or_none()
+    port = updated.get("http_port")
+    if service is not None and port:
+        for ip in normalized:
+            service.add_manual(ip, int(port))
+            await asyncio.to_thread(service.probe_candidate_now, ip, int(port))
+    return updated
+
+
 @discovery_router.get("/devices")
 async def cluster_devices(is_admin: bool = Depends(require_admin)):
     """Cluster device inventory for the wizard UI.

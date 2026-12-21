@@ -557,6 +557,47 @@ class DeviceRegistry:
                 raise
             return dict(device)
 
+    def set_last_addrs(
+        self,
+        node_id: str,
+        addrs: list[str],
+        *,
+        http_port: int | None = None,
+    ) -> dict[str, Any]:
+        """Replace a paired device's stored reachable addresses (and optional port)."""
+        if not isinstance(addrs, list) or not addrs:
+            raise ValueError("last_addrs must be a non-empty list of IP strings")
+        normalized: list[str] = []
+        for raw in addrs:
+            text = str(raw).strip() if isinstance(raw, str) else ""
+            if not text:
+                raise ValueError("cluster device address must be a non-empty string")
+            if text not in normalized:
+                normalized.append(text)
+            if len(normalized) >= 16:
+                break
+        if http_port is not None and (
+            isinstance(http_port, bool)
+            or not isinstance(http_port, int)
+            or not 1 <= http_port <= 65535
+        ):
+            raise ValueError("paired device HTTP port is invalid")
+        with self._lock:
+            if node_id not in self._paired:
+                raise KeyError(node_id)
+            previous = self._paired[node_id]
+            device = dict(previous)
+            device["last_addrs"] = normalized
+            if http_port is not None:
+                device["http_port"] = int(http_port)
+            self._paired[node_id] = device
+            try:
+                self._save()
+            except Exception:
+                self._paired[node_id] = previous
+                raise
+            return dict(device)
+
     def unpair(self, node_id: str) -> bool:
         """Revoke trust. The device drops back to memory-only if re-seen."""
 
