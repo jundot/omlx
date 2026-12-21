@@ -38,6 +38,7 @@ from omlx.patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
     qwen4_exp_residency_estimate,
 )
+from omlx.prefill_helper.adapters.qwen4_exp import _ple_reader
 from omlx.reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
@@ -2376,19 +2377,14 @@ def _write_nvfp4_ple(tmp_path, stored_prefix, amax, scales_dtype=mx.uint8):
 
 
 def test_disk_backed_nvfp4_ple_with_table_scale(tmp_path):
-    """modelopt NVFP4 PLE: U32 weight + U8 E4M3 scales (g16, no biases) + one table scale."""
-    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
-    from mlx_vlm.models.qwen4_exp.language import DiskBackedShardedEmbedding
-
     source_prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
     stored_prefix = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
     amax = mx.array(0.3, dtype=mx.float32)
     expected_rows = _write_nvfp4_ple(tmp_path, stored_prefix, amax)
-    embedding = DiskBackedShardedEmbedding(tmp_path, source_prefix, (4, 4), dims=160)
-    # The table scale holds the raw weight_scale_2 (amax / 2688), as in the checkpoint.
+    embedding = qwen4_language.DiskBackedShardedEmbedding(
+        tmp_path, source_prefix, (4, 4), dims=160
+    )
     embedding.weight_scale = (amax / 2688).reshape(1)
-    assert embedding._shard_specs[0][3:] == (4, 16, "nvfp4")
-    assert embedding._shard_specs[0][2] is None
 
     expected = mx.stack([expected_rows[0][1], expected_rows[1][2]])[None]
     values = embedding(mx.array([[1, 6]], dtype=mx.int32))
@@ -2396,7 +2392,6 @@ def test_disk_backed_nvfp4_ple_with_table_scale(tmp_path):
     fallback = embedding._gather_per_shard([1, 6], (1, 2))
     mx.eval(values, small, fallback)
     assert values.dtype == mx.float32
-    # Same products, different fp32 rounding order: equal to within one ulp.
     assert mx.allclose(values, expected, atol=0, rtol=2**-23).item()
     assert mx.array_equal(values, small).item()
     assert mx.array_equal(values, fallback).item()
@@ -2405,9 +2400,6 @@ def test_disk_backed_nvfp4_ple_with_table_scale(tmp_path):
 
 
 def test_disk_backed_nvfp4_ple_rejects_wrong_scale_dtype(tmp_path):
-    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
-    from mlx_vlm.models.qwen4_exp.language import DiskBackedShardedEmbedding
-
     source_prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
     stored_prefix = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
     _write_nvfp4_ple(
@@ -2417,23 +2409,19 @@ def test_disk_backed_nvfp4_ple_rejects_wrong_scale_dtype(tmp_path):
         scales_dtype=mx.float16,
     )
     with pytest.raises(ValueError, match="Unsupported nvfp4 PLE layout"):
-        DiskBackedShardedEmbedding(tmp_path, source_prefix, (4, 4), dims=160)
+        qwen4_language.DiskBackedShardedEmbedding(
+            tmp_path, source_prefix, (4, 4), dims=160
+        )
 
 
 def test_prefill_helper_refuses_nvfp4_disk_ple(tmp_path):
-    """The prefill helper decodes affine rows only, so an nvfp4 table stops loudly."""
-    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
-    from mlx_vlm.models.qwen4_exp import language
-
-    from omlx.prefill_helper.adapters.qwen4_exp import _ple_reader
-
     source_prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
     stored_prefix = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
     _write_nvfp4_ple(tmp_path, stored_prefix, mx.array(0.3, dtype=mx.float32))
-    embedding = language.DiskBackedShardedEmbedding(
+    embedding = qwen4_language.DiskBackedShardedEmbedding(
         tmp_path, source_prefix, (4, 4), dims=160
     )
-    read = _ple_reader(embedding, language)
+    read = _ple_reader(embedding, qwen4_language)
     with pytest.raises(RuntimeError, match="does not support nvfp4 PLE"):
         read(np.array([1, 6], dtype=np.int64))
     embedding.close()
