@@ -6015,7 +6015,8 @@ class VLMBatchedEngine(BaseEngine):
         text_messages, images, audio, videos = extract_media_from_messages(
             media_messages
         )
-        # These embedding paths take the grid of one modality per call.
+        # mlx-vlm's Qwen3-VL embedding path takes the grid of one modality per
+        # call, so a request that mixes them would silently lose one.
         if videos and (images or audio):
             raise InvalidRequestError(
                 "Video input cannot be combined with image or audio input "

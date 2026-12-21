@@ -372,7 +372,6 @@ class GlimmerVideoProcessor:
                     )
                     rgb = np.asarray(image, dtype=np.float32) * self.scale
                     normalized = (rgb - self.mean) / self.std
-                    # Glimmer flattens time before channels, in raster patch order.
                     rows[group, :, :, offset] = normalized.reshape(
                         height, patch, width, patch, 3
                     ).transpose(0, 2, 4, 1, 3)
