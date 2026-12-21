@@ -490,6 +490,7 @@ apps/omlx-mac/Scripts/build.sh release --rebuild-donor
 - [QTIP](https://arxiv.org/abs/2406.11235) - oQh 基于 Albert Tseng、Qingyao Sun、David Hou 和 Christopher De Sa 提出的面向 LLM 的 QTIP trellis 量化
 - [FITQ](https://github.com/Morrowmake/fitq) - oQh 使用 FITQ 的 trellis 编码类型（Morrowmake 的规范，CC BY 4.0），其分块搜索规则与舍入改编自 FITQ 转换器（Apache-2.0），并为 Metal 重写
 - [@robrrrrt](https://github.com/robrrrrt) - 共享的 oQh v2 专家卸载器（expert offloader）改编自 [#6404 中的 Flint 专家卸载](https://github.com/jundot/omlx/pull/6404) 中的布局检查、槽位缓存与内存估算逻辑
+- [suntp/vllm-metal](https://github.com/suntp/vllm-metal) - 针对超出 Metal 选择器上限的批次，Qwen4 的打包 QSA 验证评分与基数块选择内核改编自 suntp 的 Qwen4 工作
 - [Splash](https://github.com/incoai/splash) - 验证形态的线性与注意力内核以及 GGUF 分词器加载改编自 Splash 的 Apache-2.0 开源代码，Splash 也可作为外部引擎运行模型
 - [SiliconScope](https://github.com/kennss/SiliconScope) - 菜单栏统计信息的设计和渲染方法参考了 Kennt Kim 的 SiliconScope，这也启发了高能效重渲染门禁机制
 - [m5gpu](https://github.com/beamivalice/m5gpu) - GPU 功率限制使用了 beamivalice 的 m5gpu 所记录的 AGX GPU 功率目标（`SetMaxGPUAbsolutePower` 与 `AbsoluteTarget`，以及用于解除的 `-1000`）
