@@ -409,7 +409,7 @@ def test_qwen_ane_web_defaults_match_configured_profile():
     )
     assert "qwen35_ane_prefill_gdn: s.qwen35_ane_prefill_gdn !== false" in state
     assert (
-        "qwen35_ane_prefill_gdn_fraction: s.qwen35_ane_prefill_gdn_fraction ?? 0.5"
+        "qwen35_ane_prefill_gdn_fraction: s.qwen35_ane_prefill_gdn_fraction ?? model?.ane_prefill_default_gdn_fraction ?? 0.5"
         in state
     )
     assert (
