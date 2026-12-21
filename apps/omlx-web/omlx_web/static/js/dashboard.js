@@ -9606,6 +9606,7 @@
                 this.hfModelDetail = null;
                 this.hfDetailTab = tab;
                 this.hfSelectedFiles = {};
+                this.hfIgnorePatterns = '';
                 const controller = new AbortController();
                 const timeoutId = setTimeout(() => controller.abort(), 15000);
                 // A download still starts when the file list does not load.

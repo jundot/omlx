@@ -11,7 +11,7 @@ const calls = {
     fetch: async () => { throw Error('unexpected fetch'); },
 };
 const context = {
-    localStorage: {getItem: () => null}, window: {t: key => key}, console, URL,
+    localStorage: {getItem: () => null}, window: {t: key => key}, console, URL, URLSearchParams,
     alert: message => {throw Error(message)},
     AbortController,
     setTimeout: () => 0,
@@ -19,6 +19,7 @@ const context = {
     fetch: (url, options) => calls.fetch(url, options),
 };
 const app = vm.runInNewContext(source + '\n dashboard;', context)();
+const openModelDetail = app.openModelDetail.bind(app);
 
 // A link copied from a model page reduces to the owner/repo id the downloader needs.
 [
@@ -55,6 +56,22 @@ const app = vm.runInNewContext(source + '\n dashboard;', context)();
         files: null,
         ignore_patterns: ['*.gguf', 'original/**'],
     });
+
+    // Exclude patterns are per download: opening a model detail clears the previous field.
+    app.hfIgnorePatterns = '*.gguf';
+    calls.fetch = async (url) => {
+        assert.match(url, /^\/admin\/api\/hf\/model-info\?/);
+        return {ok: true, json: async () => ({repo_id: 'next/model', files: []})};
+    };
+    await openModelDetail('next/model', 'files');
+    assert.equal(app.hfIgnorePatterns, '');
+
+    // A failed submit keeps the modal and the patterns the user typed for that model.
+    app.hfModelDetail = {repo_id: 'next/model', files: []};
+    app.hfIgnorePatterns = ' *.gguf ';
+    calls.fetch = async () => ({ok: false, status: 500, json: async () => ({detail: 'failed'})});
+    await app.submitHFDownload(null);
+    assert.equal(app.hfIgnorePatterns, ' *.gguf ');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 
 // Enter and Download use the normalized id for the model lookup and field value.
