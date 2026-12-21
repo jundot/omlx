@@ -5328,13 +5328,6 @@ class VLMBatchedEngine(BaseEngine):
 
         from ..request import SamplingParams
 
-        chat_template_kwargs = kwargs.get("chat_template_kwargs")
-        if (
-            "_enable_thinking" not in kwargs
-            and isinstance(chat_template_kwargs, dict)
-            and "enable_thinking" in chat_template_kwargs
-        ):
-            kwargs["_enable_thinking"] = chat_template_kwargs["enable_thinking"]
         sampling_params = SamplingParams(
             max_tokens=max_tokens,
             temperature=temperature,
@@ -5353,7 +5346,6 @@ class VLMBatchedEngine(BaseEngine):
             ignore_eos=bool(kwargs.get("ignore_eos", False)),
             stop_token_ids=extra_stop_ids or None,
             thinking_budget=kwargs.get("thinking_budget", None),
-            enable_thinking=kwargs.pop("_enable_thinking", self._enable_thinking),
             compiled_grammar=kwargs.get("compiled_grammar", None),
             seed=kwargs.get("seed", None),
             stop_skips_reasoning=kwargs.get("stop_skips_reasoning", False),
@@ -5462,13 +5454,6 @@ class VLMBatchedEngine(BaseEngine):
 
         from ..request import SamplingParams
 
-        chat_template_kwargs = kwargs.get("chat_template_kwargs")
-        if (
-            "_enable_thinking" not in kwargs
-            and isinstance(chat_template_kwargs, dict)
-            and "enable_thinking" in chat_template_kwargs
-        ):
-            kwargs["_enable_thinking"] = chat_template_kwargs["enable_thinking"]
         sampling_params = SamplingParams(
             max_tokens=max_tokens,
             temperature=temperature,
@@ -5487,7 +5472,6 @@ class VLMBatchedEngine(BaseEngine):
             ignore_eos=bool(kwargs.get("ignore_eos", False)),
             stop_token_ids=extra_stop_ids or None,
             thinking_budget=kwargs.get("thinking_budget", None),
-            enable_thinking=kwargs.pop("_enable_thinking", self._enable_thinking),
             compiled_grammar=kwargs.get("compiled_grammar", None),
             seed=kwargs.get("seed", None),
             stop_skips_reasoning=kwargs.get("stop_skips_reasoning", False),
@@ -5614,8 +5598,6 @@ class VLMBatchedEngine(BaseEngine):
         loop = asyncio.get_running_loop()
         # _process_chat_messages pops these; the tail marker needs them too.
         ct_kwargs = kwargs.get("chat_template_kwargs")
-        if isinstance(ct_kwargs, dict) and "enable_thinking" in ct_kwargs:
-            kwargs["_enable_thinking"] = ct_kwargs["enable_thinking"]
         partial = kwargs.get("is_partial")
         (
             prompt,
@@ -5884,8 +5866,6 @@ class VLMBatchedEngine(BaseEngine):
         loop = asyncio.get_running_loop()
         # _process_chat_messages pops these; the tail marker needs them too.
         ct_kwargs = kwargs.get("chat_template_kwargs")
-        if isinstance(ct_kwargs, dict) and "enable_thinking" in ct_kwargs:
-            kwargs["_enable_thinking"] = ct_kwargs["enable_thinking"]
         partial = kwargs.get("is_partial")
         (
             prompt,

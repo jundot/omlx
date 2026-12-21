@@ -161,9 +161,6 @@ class SamplingParams:
     # Read-only logits processor, applied after every other processor.
     logits_observer: Any = None
 
-    # Explicit chat-template thinking mode. None preserves model-native behavior.
-    enable_thinking: Optional[bool] = None
-
     def __post_init__(self):
         if self.stop is None:
             self.stop = []
