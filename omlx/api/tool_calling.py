@@ -22,6 +22,7 @@ import json
 import logging
 import math
 import re
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
@@ -886,6 +887,120 @@ _ATTR_PARAM_RE = re.compile(
 )
 
 
+_THINK_TAG = r"</?(?:mm:think|think(?::opensource)?)>"
+_XML_CLOSING_TAG_RE = re.compile(r"</[A-Za-z][\w:.-]*>")
+_XML_PARAMETER_TAG_RE = re.compile(
+    r"""<parameter(?:=[\w.-]+|\s+name\s*=\s*["'][^"'<>]*["'][^<>]*)?>|</parameter>"""
+)
+_LINE_ENDS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+_SAME_LINE_BLANK_RE = re.compile(
+    rf"(?:[^\S{_LINE_ENDS}]|{_XML_CLOSING_TAG_RE.pattern}|{_THINK_TAG})*"
+)
+_BETWEEN_ELEMENTS_RE = re.compile(rf"(?:\s|{_THINK_TAG})*")
+_BLANK_LETTERS = "\u115f\u1160\u2800\u3164\uffa0\ufffc"
+
+
+def _is_visible(ch: str) -> bool:
+    return unicodedata.category(ch)[0] in "LNPS" and ch not in _BLANK_LETTERS
+
+
+def _has_visible_text(text: str) -> bool:
+    return any(_is_visible(ch) for ch in _XML_CLOSING_TAG_RE.sub("", text))
+
+
+def _text_follows_on_line(body: str, index: int) -> tuple[int, bool]:
+    while True:
+        index = _SAME_LINE_BLANK_RE.match(body, index).end()
+        if index >= len(body) or body[index] in _LINE_ENDS:
+            return index, False
+        if _is_visible(body[index]):
+            sibling = body[index : index + 6].lower() == "<param"
+            return index, not sibling
+        index += 1
+
+
+def _own_parameter_close(body: str, start: int) -> int:
+    pending, known_until, quoted = 0, -1, False
+    for tag in _XML_PARAMETER_TAG_RE.finditer(body, start):
+        if tag.group() != _XML_PARAMETER_CLOSE:
+            pending += not tag.group().endswith("/>")
+            continue
+        if pending:
+            pending -= 1
+            continue
+        if tag.end() > known_until:
+            known_until, quoted = _text_follows_on_line(body, tag.end())
+        if not quoted:
+            return tag.start()
+    return -1
+
+
+def _first_close_parameter_names(text: str) -> list[str]:
+    names, pos = [], 0
+    while (start := text.find(_XML_PARAMETER_OPEN, pos)) >= 0:
+        name_end = text.find(">", start)
+        close = text.find(_XML_PARAMETER_CLOSE, name_end)
+        if name_end < 0 or close < 0:
+            break
+        names.append(text[start + len(_XML_PARAMETER_OPEN) : name_end])
+        pos = close + len(_XML_PARAMETER_CLOSE)
+    return names
+
+
+def _quoted_close_values(body: str) -> tuple[dict[str, str], list[str]]:
+    values, names, pos = {}, [], 0
+    while match := _XML_PARAMETER_OPEN_RE.search(body, pos):
+        end = body.find(_XML_PARAMETER_CLOSE, match.end())
+        if end < 0:
+            return {}, names
+        if body.startswith(("\n", "\r\n"), match.end()):
+            own = _own_parameter_close(body, match.end())
+            if own < 0:
+                return {}, names
+            after = _BETWEEN_ELEMENTS_RE.match(
+                body, own + len(_XML_PARAMETER_CLOSE)
+            ).end()
+            last = after >= len(body) or body.startswith(_XML_PARAMETER_OPEN, after)
+            if own != end and not last:
+                return {}, names
+            if own != end:
+                end = own
+                values[match.group(1)] = body[match.end() : own]
+        names.append(match.group(1))
+        pos = end + len(_XML_PARAMETER_CLOSE)
+    return values, names
+
+
+def _is_string_parameter(spec: object) -> bool:
+    kind = spec.get("type") if isinstance(spec, dict) else None
+    return isinstance(kind, str) and kind.strip().lower() in _SCHEMA_STRING_TYPES
+
+
+def _with_quoted_parameter_closes(payload: str, props: dict, arguments: dict) -> dict:
+    opens = len(_XML_PARAMETER_OPEN_RE.findall(payload))
+    if not props or payload.lower().count(_XML_PARAMETER_OPEN) != opens:
+        return arguments
+    body = payload[: payload.rfind(_XML_FUNCTION_CLOSE)]
+    values, names = _quoted_close_values(body)
+    if len(set(names)) < len(names) or names != _first_close_parameter_names(body):
+        return arguments
+    grown_arguments = dict(arguments)
+    for name, raw in values.items():
+        before = arguments.get(name)
+        grown = raw.removeprefix("\n").removesuffix("\n")
+        if not _is_string_parameter(props.get(name)) or not isinstance(before, str):
+            return arguments
+        tail = grown[len(before) :].removeprefix("\n")
+        if (
+            not grown.startswith(before)
+            or not tail.startswith(_XML_PARAMETER_CLOSE)
+            or not _has_visible_text(tail)
+        ):
+            return arguments
+        grown_arguments[name] = grown
+    return grown_arguments
+
+
 def _iter_attr_xml_parameters(params_text: str) -> Iterator[Tuple[str, str]]:
     """Yield ``(key, value)`` for each ``<param name="k">v</param>`` element.
 
@@ -1412,9 +1527,17 @@ def _parse_bracket_tool_calls(text: str) -> Tuple[str, Optional[List[ToolCall]]]
         r"\[(?:Calling tool|Tool call):\s*([A-Za-z_][\w.-]*)\(({.*?})\)\]"
     )
     matched_spans: list = []
-    for match in re.finditer(pattern_with_args, text, re.DOTALL):
+    with_args = re.compile(pattern_with_args, re.DOTALL)
+    pos = 0
+    while (match := with_args.search(text, pos)) is not None:
         name = match.group(1)
         args_str = match.group(2)
+        span = match.span()
+        json_end = _json_value_end(text, match.start(2))
+        if json_end is not None and text.startswith(")]", json_end):
+            args_str = text[match.start(2) : json_end]
+            span = (match.start(), json_end + 2)
+        pos = span[1]
         try:
             arguments = json.loads(args_str)
         except _DEEP_NEST_ERRORS as exc:
@@ -1425,14 +1548,14 @@ def _parse_bracket_tool_calls(text: str) -> Tuple[str, Optional[List[ToolCall]]]
                 type(exc).__name__,
                 exc,
             )
-            matched_spans.append(match.span())
+            matched_spans.append(span)
             continue
         except (json.JSONDecodeError, ValueError):
             arguments = {"raw": args_str}
         _built = _build_tool_call(name, arguments)
         if _built is not None:
             tool_calls.append(_built)
-        matched_spans.append(match.span())
+        matched_spans.append(span)
 
     # Match without args (model-generated simplified form)
     pattern_no_args = r"\[(?:Calling tool|Tool call):\s*([A-Za-z_][\w.-]*)\]"
@@ -1458,8 +1581,10 @@ def _parse_bracket_tool_calls(text: str) -> Tuple[str, Optional[List[ToolCall]]]
         return text, None
 
     # Remove all matched spans from text
-    cleaned = re.sub(pattern_with_args, "", text, flags=re.DOTALL)
-    cleaned = re.sub(pattern_no_args, "", cleaned).strip()
+    cleaned = text
+    for start, end in sorted(matched_spans, reverse=True):
+        cleaned = cleaned[:start] + cleaned[end:]
+    cleaned = cleaned.strip()
     return cleaned, tool_calls
 
 
@@ -2268,6 +2393,9 @@ def _parse_tool_calls_impl(
                             and isinstance(arguments, dict)
                         ):
                             props = _tool_param_properties(name, tools)
+                            arguments = _with_quoted_parameter_closes(
+                                match, props, arguments
+                            )
                             # Use XML values to avoid decoding parsed strings twice.
                             for key, val in _iter_xml_parameters(match):
                                 spec = props.get(key)
@@ -3044,6 +3172,9 @@ class ToolCallStreamFilter:
             r"^\[(?:Calling tool|Tool call):\s*([A-Za-z_][\w.-]*)(?:\(({.*?})\))?\]",
             re.DOTALL,
         )
+        self._bracket_args_open_re = re.compile(
+            r"^\[(?:Calling tool|Tool call):\s*[A-Za-z_][\w.-]*\(\{"
+        )
         self._after_naked_function = False
         self._buffer = ""
         # First character of every marker family, incl. custom pairs.
@@ -3723,7 +3854,9 @@ class ToolCallStreamFilter:
             bracket_candidate = text[bracket_idx:]
             # Hold unresolved bracket prefix until we can classify parseable
             # envelope vs literal prose.
-            if "]" not in bracket_candidate:
+            if "]" not in bracket_candidate or self._bracket_args_unfinished(
+                bracket_candidate
+            ):
                 keep = max(keep, len(bracket_candidate))
                 # Do not cap unresolved bracket candidates: capping can leak
                 # raw control markup once the prefix grows past the cap.
@@ -3731,6 +3864,20 @@ class ToolCallStreamFilter:
 
         # Cap retained suffix window to avoid unbounded buffering on malformed text.
         return min(keep, cap)
+
+    def _bracket_args_unfinished(self, candidate: str) -> bool:
+        args = self._bracket_args_open_re.match(candidate)
+        if args is None or len(candidate) > _TOOL_CALL_MAX_BOUNDARY_SCAN:
+            return False
+        try:
+            _, end = _TOOL_CALL_JSON_DECODER.raw_decode(candidate, args.end() - 1)
+        except json.JSONDecodeError as exc:
+            return exc.msg.startswith("Unterminated string") or bool(
+                re.fullmatch(r"[\w.+-]*", candidate[exc.pos :])
+            )
+        except (ValueError, *_DEEP_NEST_ERRORS):
+            return False
+        return ")]".startswith(candidate[end:])
 
     def _should_drop_tail_at_finish(self, tail: str) -> bool:
         """Whether unresolved tail should be suppressed under strict mode."""

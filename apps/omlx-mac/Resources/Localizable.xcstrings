@@ -4,6 +4,12 @@
     "settings.ane.title" : {
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE-Beschleunigung"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -15,12 +21,24 @@
             "state" : "translated",
             "value" : "ANE 가속"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE 加速"
+          }
         }
       }
     },
     "settings.ane.hint" : {
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lange Prompts mit der Apple Neural Engine verarbeiten."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -32,12 +50,24 @@
             "state" : "translated",
             "value" : "긴 입력을 처리할 때 Apple Neural Engine을 함께 사용합니다."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用 Apple 神经网络引擎处理长提示词。"
+          }
         }
       }
     },
     "settings.ane.advanced" : {
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erweitert"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -49,12 +79,24 @@
             "state" : "translated",
             "value" : "고급 설정"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "高级"
+          }
         }
       }
     },
     "settings.ane.tune_hint" : {
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optimieren vergleicht Einstellungen auf diesem Mac und übernimmt automatisch die schnellste."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -66,12 +108,24 @@
             "state" : "translated",
             "value" : "튜닝을 마치면 이 Mac에서 가장 빠른 설정을 자동으로 적용합니다."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "调优会在这台 Mac 上比较不同设置并自动应用最快的一组。"
+          }
         }
       }
     },
     "settings.ane.tune" : {
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optimieren"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -83,12 +137,24 @@
             "state" : "translated",
             "value" : "튜닝"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "调优"
+          }
         }
       }
     },
     "settings.ane.gain" : {
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Prompt-Durchsatz um %lld%% höher als mit GPU allein."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -100,12 +166,24 @@
             "state" : "translated",
             "value" : "GPU 단독 사용보다 입력 처리량이 %lld%% 늘었습니다."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "输入吞吐量比仅使用 GPU 提高了 %lld%%。"
+          }
         }
       }
     },
     "settings.ane.gpu" : {
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nur GPU war die beste Wahl. Die ANE-Beschleunigung ist aus."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -116,6 +194,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "GPU 단독 사용이 가장 적합해 ANE 가속을 껐습니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅使用 GPU 效果最佳，已关闭 ANE 加速。"
           }
         }
       }
@@ -128,6 +212,18 @@
             "state" : "translated",
             "value" : "두 구간 함께 처리"
           }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Process two blocks together"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "同时处理两个块"
+          }
         }
       }
     },
@@ -138,6 +234,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "두 ANE와 GDN을 사용합니다. CPU 분담과 다운 투영 결합은 꺼집니다."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Uses both ANEs and GDN. CPU sharing and fused down projection are disabled."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "同时使用两个 ANE 和 GDN。CPU 分担与融合下投影已关闭。"
           }
         }
       }
@@ -150,6 +258,18 @@
             "state" : "translated",
             "value" : "어텐션 Q 게이트를 ANE에서 처리"
           }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Run attention Q-gate on ANE"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在 ANE 上运行注意力 Q 门控"
+          }
         }
       }
     },
@@ -161,6 +281,18 @@
             "state" : "translated",
             "value" : "어텐션 게이트 계산을 ANE에 맡깁니다."
           }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Move the attention gate calculation to the ANE."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将注意力门控计算移至 ANE。"
+          }
         }
       }
     },
@@ -171,6 +303,18 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "두 구간 동시 처리 시험"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Allow causal 2-chunk pipeline"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "允许因果 2 块流水线"
           }
         }
       }
@@ -15985,7 +16129,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "int8 ermöglicht bei gleichem Speicher etwa doppelt so viel Kontext wie bf16."
+            "value" : "int8 ermöglicht bei gleichem Speicher etwa doppelt so viel Kontext wie bf16. Bei Qwen4-35B-A3B allein ermöglicht nvfp4 etwa 1,7-mal so viel Kontext wie int8. nvfp4 ist das KV-Format, mit dem dieses Modell trainiert wurde. Andere Splash-Modelle bleiben bei int8. Benötigt Splash 1.8.0 oder neuer."
           }
         },
         "en" : {
@@ -16003,7 +16147,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在相同内存下，int8 可容纳的上下文约为 bf16 的两倍。"
+            "value" : "在相同内存下，int8 可容纳的上下文约为 bf16 的两倍。nvfp4 仅在 Qwen4-35B-A3B 上可容纳约 1.7 倍于 int8 的上下文，该模型训练时使用的就是这种 KV；其他 Splash 模型仍使用 int8。需要 Splash 1.8.0 或更高版本。"
           }
         }
       }
@@ -16704,6 +16848,42 @@
         }
       }
     },
+    "integrations.tool.omp" : {
+      "comment" : "Display name for the Oh My Pi integration",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Oh My Pi"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Oh My Pi"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Oh My Pi"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Oh My Pi"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Oh My Pi"
+          }
+        }
+      }
+    },
     "integrations.tool.pi" : {
       "comment" : "Display name for the Pi integration",
       "extractionState" : "manual",
@@ -16797,6 +16977,12 @@
             "state" : "translated",
             "value" : "Scarica"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下载"
+          }
         }
       }
     },
@@ -16820,6 +17006,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Attiva il motore Transformers"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用 Transformers 引擎"
           }
         }
       }
@@ -16845,6 +17037,12 @@
             "state" : "translated",
             "value" : "Scarica prima il runtime PyTorch."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先下载 PyTorch 运行时。"
+          }
         }
       }
     },
@@ -16868,6 +17066,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "PyTorch viene caricato all'avvio del server."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器启动时加载 PyTorch。"
           }
         }
       }
@@ -16893,6 +17097,12 @@
             "state" : "translated",
             "value" : "Ultima versione di Transformers"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最新版 Transformers"
+          }
         }
       }
     },
@@ -16916,6 +17126,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Inclusa %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "内置 %@"
           }
         }
       }
@@ -16941,6 +17157,12 @@
             "state" : "translated",
             "value" : "Verifica che oMLX si avvii con questa versione…"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在检查 oMLX 能否使用该版本启动…"
+          }
         }
       }
     },
@@ -16964,6 +17186,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Scarica l'ultima versione"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下载最新版"
           }
         }
       }
@@ -16989,6 +17217,12 @@
             "state" : "translated",
             "value" : "scaricata %@"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已下载 %@"
+          }
         }
       }
     },
@@ -17012,6 +17246,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Usa l'ultima versione di Transformers"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用最新版 Transformers"
           }
         }
       }
@@ -17037,6 +17277,12 @@
             "state" : "translated",
             "value" : "Il server la sta usando. Disattivala e riavvia il server per rimuoverla."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器正在使用它。请关闭并重启服务器以移除。"
+          }
         }
       }
     },
@@ -17060,6 +17306,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Scarica prima una versione più recente di transformers."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请先下载较新的 Transformers。"
           }
         }
       }
@@ -17085,6 +17337,12 @@
             "state" : "translated",
             "value" : "con %@"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "包含 %@"
+          }
         }
       }
     },
@@ -17108,6 +17366,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "ultima su PyPI %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyPI 最新版 %@"
           }
         }
       }
@@ -17133,6 +17397,12 @@
             "state" : "translated",
             "value" : "Sperimentale. Usata anche dai modelli MLX. Riavvio necessario."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "实验性功能。MLX 模型也会使用。需要重启。"
+          }
         }
       }
     },
@@ -17156,6 +17426,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Rimuovi"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除"
           }
         }
       }
@@ -17181,6 +17457,12 @@
             "state" : "translated",
             "value" : "Il server lo sta usando. Disattiva il motore e riavvia il server per rimuoverlo."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "服务器正在使用它。请关闭引擎并重启服务器以移除。"
+          }
         }
       }
     },
@@ -17204,6 +17486,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Riavvia server"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重启服务器"
           }
         }
       }
@@ -17229,6 +17517,12 @@
             "state" : "translated",
             "value" : "Riavvia il server per applicare questa modifica."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重启服务器以应用此更改。"
+          }
         }
       }
     },
@@ -17252,6 +17546,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Runtime PyTorch"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "PyTorch 运行时"
           }
         }
       }
@@ -17277,6 +17577,12 @@
             "state" : "translated",
             "value" : "Download di %1$@ su %2$@…"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "正在下载 %1$@ / %2$@…"
+          }
         }
       }
     },
@@ -17300,6 +17606,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "PyTorch %1$@ installato, %2$@ su disco."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已安装 PyTorch %1$@，磁盘占用 %2$@。"
           }
         }
       }
@@ -17325,6 +17637,12 @@
             "state" : "translated",
             "value" : "PyTorch %1$@ non è incluso nell'app. Il download è di %2$@."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "应用未包含 PyTorch %1$@。下载大小 %2$@。"
+          }
         }
       }
     },
@@ -17349,6 +17667,12 @@
             "state" : "translated",
             "value" : "Usa PyTorch %@ di questo ambiente Python."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用此 Python 环境中的 PyTorch %@。"
+          }
         }
       }
     },
@@ -17372,6 +17696,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Sperimentale. Esegue modelli di chat (con immagini in ingresso sui modelli con visione supportati), modelli di embedding e reranker con Hugging Face Transformers su PyTorch invece che su MLX, all'interno del server oMLX. Sceglilo per ogni modello in Impostazioni modello → Avanzate."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "实验性功能。在 oMLX 服务器内使用 PyTorch 上的 Hugging Face Transformers（而非 MLX）运行聊天模型（受支持的视觉模型可输入图像）、嵌入模型和重排序模型。可在“模型设置 → 高级”中为每个模型选择。"
           }
         }
       }
@@ -23204,6 +23534,12 @@
       "comment" : "Row label for single model mode toggle",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ein Modell geladen halten"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -23215,6 +23551,12 @@
             "state" : "translated",
             "value" : "Mantieni caricato un solo modello"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅保留一个已加载模型"
+          }
         }
       }
     },
@@ -23222,6 +23564,12 @@
       "comment" : "Sublabel for single model mode toggle",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wenn ein Modell geladen wird, werden zuerst die anderen Modelle entladen. Ein Modell, das noch antwortet, beendet seine Antwort und wird anschließend entladen. Angeheftete Modelle bleiben geladen."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -23232,6 +23580,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Quando un modello viene caricato, rilascia prima gli altri. Un modello che sta ancora rispondendo termina, poi viene rilasciato. I modelli fissati restano caricati."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "加载模型时，先卸载其他模型。仍在回答的模型会先完成回答，再卸载。已固定的模型保持加载。"
           }
         }
       }
@@ -26843,7 +27197,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Geeignet für"
+            "value" : "Auswählen für"
           }
         },
         "en" : {
@@ -27560,6 +27914,12 @@
       "comment" : "Row label: the source ships a DSpark draft model that quantization keeps",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mitgeliefertes DSpark-Draft-Modell"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -27578,6 +27938,12 @@
       "comment" : "Row sublabel: the bundled DSpark draft is always kept",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bei der Quantisierung automatisch beibehalten."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -29408,6 +29774,30 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "低比特时最精确。仅在 oMLX 中运行。"
+          }
+        }
+      }
+    },
+    "quant.precision.oqh.time_warning" : {
+      "comment" : "Precision row warning when oQh is picked",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh kann Stunden bis Tage dauern, etwa 20 Stunden für Qwen3.8-Flash-Next auf einem M3 Ultra 512GB. CUDA-Helfer machen es schneller."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh can take hours to days, about 20 hours for Qwen3.8-Flash-Next on an M3 Ultra 512GB. CUDA helpers make it faster."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh 可能耗时数小时到数天，在 M3 Ultra 512GB 上处理 Qwen3.8-Flash-Next 约需 20 小时。CUDA 辅助设备可加快速度。"
           }
         }
       }
@@ -36747,6 +37137,12 @@
       "comment" : "Row label for the switch that saves server logs to disk",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Protokolle auf der Festplatte speichern"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36758,6 +37154,12 @@
             "state" : "translated",
             "value" : "Salva i log su disco"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将日志保存到磁盘"
+          }
         }
       }
     },
@@ -36765,6 +37167,12 @@
       "comment" : "Sublabel explaining the switch that saves server logs to disk",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aus: Es werden keine Protokolldateien geschrieben, und die Server-Ausgabe wird verworfen. Bestehende Protokolle bleiben erhalten. Wirkt nach einem Server-Neustart."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36775,6 +37183,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Se disattivato, non viene scritto alcun file di log e l'output del server viene scartato. I log esistenti vengono conservati. Ha effetto dopo il riavvio del server."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "关闭：不写入任何日志文件，服务器输出会被丢弃。现有日志会保留。重启服务器后生效。"
           }
         }
       }
@@ -39518,6 +39932,12 @@
             "state" : "translated",
             "value" : "Sperimentale. Esegue questo modello con Hugging Face Transformers su PyTorch invece che su MLX. Attiva prima il motore in Impostazioni → Integrazioni."
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "实验性功能。使用 PyTorch 上的 Hugging Face Transformers（而非 MLX）运行此模型。请先在“设置 → 集成”中开启该引擎。"
+          }
         }
       }
     },
@@ -39786,7 +40206,7 @@
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在独立进程中用其他推理引擎为此模型提供服务，而不是使用 oMLX 的 MLX 引擎。"
+            "value" : "改用其他推理引擎为此模型提供服务，而不使用 oMLX 的 MLX 引擎。"
           }
         }
       }
@@ -41679,6 +42099,12 @@
       "comment" : "Row label for the DFlash quantized draft model switch",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quantisiertes Draft-Modell für schnellere Dekodierung nutzen."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -41696,6 +42122,12 @@
             "state" : "translated",
             "value" : "빠른 디코딩을 위한 quantized draft model 사용"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "使用量化草稿模型加速解码"
+          }
         }
       }
     },
@@ -41703,6 +42135,12 @@
       "comment" : "Sublabel for the DFlash quantized draft model switch",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lädt das Draft-Modell als 4-Bit. Das Draft-Modell benötigt außerdem weniger Arbeitsspeicher."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -41719,6 +42157,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "드래프트 모델을 4-bit로 불러옵니다. 드래프트 메모리도 줄어듭니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "以 4 位加载草稿模型，占用内存也更少。"
           }
         }
       }
@@ -43165,6 +43609,114 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "記憶體節省"
+          }
+        }
+      }
+    },
+    "settings.memory.skip_vision_encoder.label" : {
+      "comment" : "Row label for the toggle that loads a vision model without its vision encoder",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bild-Encoder überspringen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skip Vision Encoder"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Salta l'encoder di visione"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ビジョンエンコーダーを省略"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "비전 인코더 제외"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Пропустить визуальный кодировщик"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "跳过视觉编码器"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "略過視覺編碼器"
+          }
+        }
+      }
+    },
+    "settings.memory.skip_vision_encoder.sub" : {
+      "comment" : "Sublabel for the skip vision encoder toggle; placeholder is the memory it frees",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bild- und Videoeingaben funktionieren nicht mehr. Gibt etwa %@ frei."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Image and video input stops working. Frees about %@."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L'input di immagini e video smette di funzionare. Libera circa %@."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "画像と動画の入力は使えなくなります。約 %@ を解放します。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "이미지·영상 입력을 쓸 수 없는 대신 약 %@를 더 확보합니다."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ввод изображений и видео перестаёт работать. Освобождает около %@."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "图片和视频输入将无法使用，可释放约 %@。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "圖片與影片輸入將無法使用，可釋放約 %@。"
           }
         }
       }
@@ -62957,6 +63509,996 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "复制命令"
+          }
+        }
+      }
+    },
+    "bench.throughput.progress.queued" : {
+      "comment" : "Throughput Bench queue label; placeholder is the number of runs ahead",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Queued — %lld run(s) ahead; starts automatically"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "排队中——前方还有 %lld 次运行；将自动开始"
+          }
+        }
+      }
+    },
+    "bench.throughput.row.ane_alignment.label" : {
+      "comment" : "Row label for aligned throughput benchmark prompts",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE-aligned prompts"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE 对齐提示词"
+          }
+        }
+      }
+    },
+    "bench.throughput.row.ane_alignment.sub" : {
+      "comment" : "Explanation of the ANE-aligned throughput benchmark option",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add one prompt token so PP4097 produces exactly 4,096 prefill rows. Aligned results remain local."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "增加一个提示词 Token，使 PP4097 正好产生 4,096 个预填充行。对齐结果保留在本地。"
+          }
+        }
+      }
+    },
+    "bench.throughput.row.warmup.label" : {
+      "comment" : "Row label for the throughput benchmark warm-up mode",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Warm-up"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "预热"
+          }
+        }
+      }
+    },
+    "bench.throughput.row.warmup.sub" : {
+      "comment" : "Explanation of the throughput benchmark warm-up options",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The full block compiles and exercises the 2,048-token ANE prefill path before timing starts."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在计时开始前，完整块会编译并运行 2,048 Token 的 ANE 预填充路径。"
+          }
+        }
+      }
+    },
+    "bench.throughput.warmup.ane2048" : {
+      "comment" : "Full 2048-token ANE benchmark warm-up option",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Full · 2,048"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "完整 · 2,048"
+          }
+        }
+      }
+    },
+    "bench.throughput.warmup.quick" : {
+      "comment" : "Short throughput benchmark warm-up option",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quick · 32"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "快速 · 32"
+          }
+        }
+      }
+    },
+    "menubar.alert.stop_it" : {
+      "comment" : "Port-conflict alert button that terminates the conflicting oMLX server",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stop It"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "停止服务器"
+          }
+        }
+      }
+    },
+    "menubar.alert.take_over" : {
+      "comment" : "Port-conflict alert button that adopts the already-running oMLX server instead of starting a new one",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Take Over"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "接管"
+          }
+        }
+      }
+    },
+    "models.library.favorite_off.help" : {
+      "comment" : "Tooltip on the outlined star that adds a model to favorites",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add to favorites"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "添加到收藏"
+          }
+        }
+      }
+    },
+    "models.library.favorite_on.help" : {
+      "comment" : "Tooltip on the filled star that removes a model from favorites",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Favorite — click to remove"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已收藏——点击取消"
+          }
+        }
+      }
+    },
+    "performance.memory.ceiling_preview.custom" : {
+      "comment" : "Ceiling preview for the custom memory guard tier",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Custom ceiling %1$@ GB → effective ceiling %2$@ GB"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自定义上限 %1$@ GB → 生效上限 %2$@ GB"
+          }
+        }
+      }
+    },
+    "performance.memory.ceiling_preview.custom_kernel" : {
+      "comment" : "Ceiling preview when the custom memory guard value is clamped by the kernel Metal limit",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Custom ceiling %1$@ GB → effective ceiling %2$@ GB (kernel Metal limit)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自定义上限 %1$@ GB → 生效上限 %2$@ GB（内核 Metal 限制）"
+          }
+        }
+      }
+    },
+    "performance.memory.ceiling_preview.reserve_tier" : {
+      "comment" : "Ceiling preview for the reserve memory guard tiers",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Free %1$@ GB + inactive %2$@ GB + other apps' compressible %3$@ GB − reserve %4$@ GB → ceiling %5$@ GB"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "空闲 %1$@ GB + 非活跃 %2$@ GB + 其他应用可压缩 %3$@ GB − 预留 %4$@ GB → 上限 %5$@ GB"
+          }
+        }
+      }
+    },
+    "performance.memory.ceiling_preview.reserve_tier_kernel" : {
+      "comment" : "Ceiling preview when the reserve tier ceiling is clamped by the kernel Metal limit",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Free %1$@ GB + inactive %2$@ GB + other apps' compressible %3$@ GB − reserve %4$@ GB → effective ceiling %5$@ GB (kernel Metal limit)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "空闲 %1$@ GB + 非活跃 %2$@ GB + 其他应用可压缩 %3$@ GB − 预留 %4$@ GB → 生效上限 %5$@ GB（内核 Metal 限制）"
+          }
+        }
+      }
+    },
+    "performance.memory.wired_limit_warning" : {
+      "comment" : "Warning shown when the kernel Metal wired limit is below the memory ceiling oMLX requested",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Metal caps oMLX at %@ GB (kernel iogpu.wired_limit_mb). Raise it in Terminal:"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Metal 将 oMLX 限制在 %@ GB（内核 iogpu.wired_limit_mb）。可在终端中提高该限制："
+          }
+        }
+      }
+    },
+    "settings.advanced.favorite.label" : {
+      "comment" : "Row label for the favorite toggle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Favorite"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "收藏"
+          }
+        }
+      }
+    },
+    "settings.advanced.favorite.sub" : {
+      "comment" : "Sublabel for the favorite toggle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "List this model first in model lists"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在模型列表中优先显示此模型"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu.label" : {
+      "comment" : "Row label for optional CPU participation in Qwen MLP prefill",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Share MLP Work with CPU"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "与 CPU 分担 MLP 工作"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu.sub" : {
+      "comment" : "Constraint and tuning guidance for Qwen CPU prefill sharing",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Requires a separate q4 checkpoint clone whose floating tensors are FP16. Retune the ANE MLP share when enabled."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要一个单独的 q4 检查点克隆，其中的浮点张量为 FP16。启用后请重新调优 MLP 在 ANE 上的占比。"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu_down_fraction.label" : {
+      "comment" : "Row label for the Qwen MLP down-projection CPU workload fraction",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Down Projection on CPU"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "下投影在 CPU 上的占比"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu_down_fraction.sub" : {
+      "comment" : "Sublabel explaining the Qwen down-projection CPU workload fraction",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optional second-stage split. Disabled by default; 20% was the best isolated starting point."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可选的第二阶段拆分。默认关闭；20% 是单独测试时的最佳起点。"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu_fraction.label" : {
+      "comment" : "Row label for the Qwen MLP CPU workload fraction",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MLP on CPU"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MLP 在 CPU 上的占比"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu_fraction.sub" : {
+      "comment" : "Sublabel explaining the Qwen MLP CPU workload fraction",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gate/up output channels assigned to CPU FP16 matrix multiplication."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "分配给 CPU FP16 矩阵乘法的门控/上投影输出通道。"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu_gdn_fraction.label" : {
+      "comment" : "Row label for the Qwen GDN CPU workload fraction",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GDN on CPU"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GDN 在 CPU 上的占比"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu_gdn_fraction.sub" : {
+      "comment" : "Sublabel explaining the Qwen GDN CPU workload fraction",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Residual GDN QKV channels assigned to CPU FP16 matrix multiplication alongside ANE and GPU."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "分配给 CPU FP16 矩阵乘法的残差 GDN QKV 通道，与 ANE 和 GPU 协同计算。"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu_scheduler.label" : {
+      "comment" : "Row label for the shared-resource CPU scheduler hint",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Performance-Aware Scheduling"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "性能感知调度"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu_scheduler.sub" : {
+      "comment" : "Sublabel explaining performance-aware CPU scheduling",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Distributes independent CPU shards across processor clusters and falls back automatically when unsupported."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将独立的 CPU 分片分布到各处理器簇，不受支持时自动回退。"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu_threads.label" : {
+      "comment" : "Row label for the requested Accelerate CPU worker count",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPU Workers"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CPU 工作线程"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.cpu_threads.sub" : {
+      "comment" : "Sublabel explaining the Qwen CPU worker setting",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eight is the measured starting point. Automatic delegates worker selection to Accelerate."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "8 是实测起点。“自动”模式会交由 Accelerate 选择工作线程数。"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.dual.label" : {
+      "comment" : "Row label for dual-ANE Qwen prefill",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Use Both ANEs"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "同时使用两个 ANE"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.dual.sub" : {
+      "comment" : "Sublabel describing dual-ANE Qwen prefill",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pin one resident procedure bank to each physical ANE. Recommended on M3 Ultra."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将一个常驻程序库固定到每个物理 ANE。建议在 M3 Ultra 上使用。"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.gdn.label" : {
+      "comment" : "Row label for Qwen GDN ANE acceleration",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Accelerate GDN"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "加速 GDN"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.gdn.sub" : {
+      "comment" : "Sublabel describing Qwen GDN ANE acceleration",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Also split eligible GDN z+qkv input projections across ANE and GPU."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "还将符合条件的 GDN z+qkv 输入投影分摊到 ANE 和 GPU 上。"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.gdn_fraction.label" : {
+      "comment" : "Row label for the Qwen GDN ANE workload fraction",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GDN on ANE"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GDN 在 ANE 上的占比"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.gdn_fraction.sub" : {
+      "comment" : "Sublabel explaining the Qwen GDN ANE workload fraction",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GDN projection channels assigned to both ANEs; the GPU handles the remainder."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "分配给两个 ANE 的 GDN 投影通道；其余由 GPU 处理。"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.gdn_layers.label" : {
+      "comment" : "Row label for the maximum number of Qwen GDN layers placed on ANE",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GDN Layer Limit"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "GDN 层数上限"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.gdn_layers.sub" : {
+      "comment" : "Sublabel explaining the maximum number of Qwen GDN ANE layers",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Maximum eligible GDN layers prepared eagerly. The selected default covers 48 layers."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "预先准备的最大符合条件 GDN 层数。所选默认值覆盖 48 层。"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.mlp_fraction.label" : {
+      "comment" : "Row label for the Qwen MLP ANE workload fraction",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MLP on ANE"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MLP 在 ANE 上的占比"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.mlp_fraction.sub" : {
+      "comment" : "Sublabel explaining the Qwen MLP ANE workload fraction",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Output channels assigned to both ANEs; the GPU handles the remainder."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "分配给两个 ANE 的输出通道；其余由 GPU 处理。"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.mlp_layers.label" : {
+      "comment" : "Row label for the maximum number of Qwen MLP layers placed on ANE",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MLP Layer Limit"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "MLP 层数上限"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.mlp_layers.sub" : {
+      "comment" : "Sublabel explaining the maximum number of Qwen MLP ANE layers",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Maximum eligible MLP layers prepared eagerly. The selected default covers the measured 64-layer model."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "预先准备的最大符合条件 MLP 层数。所选默认值覆盖实测的 64 层模型。"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.sequence.label" : {
+      "comment" : "Row label for the fixed Qwen ANE prompt block size",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE Prompt Block"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE 提示词块"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.sequence.sub" : {
+      "comment" : "Sublabel explaining the fixed Qwen ANE prompt block size",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Only prompt chunks exactly matching this token count use the ANE path. 2,048 is the measured default."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "只有 Token 数与此值完全相同的提示词块才会使用 ANE 路径。2,048 是实测默认值。"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.tail_padding.label" : {
+      "comment" : "Row label for the Qwen ANE intermediate tail threshold",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pad Intermediate Tails From"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "中间尾部填充阈值"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_ane.tail_padding.sub" : {
+      "comment" : "Sublabel explaining Qwen ANE intermediate tail padding",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Residual projection blocks at least this large are zero-padded to the ANE shape. Zero disables padding; Tune ANE Split calculates the crossover."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "不小于此值的残差投影块会零填充至 ANE 形状。设为 0 可关闭填充；“调优 ANE 拆分”会计算交叉点。"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_oq_a8.label" : {
+      "comment" : "Row label for the oQ INT8-activation prefill kernels",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "INT8 Activation Prefill"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "INT8 激活预填充"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_oq_a8.min_tokens.label" : {
+      "comment" : "Row label for the oQ A8 minimum prompt length",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Minimum Prompt Tokens"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "最少提示词 Token"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_oq_a8.min_tokens.sub" : {
+      "comment" : "Sublabel explaining the oQ A8 minimum prompt length",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shorter prompts stay on the existing path, where the activation-quantization pass costs more than the faster matmul saves."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更短的提示词沿用现有路径，因为激活量化的开销超过了更快矩阵乘法节省的时间。"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_oq_a8.quality_warning" : {
+      "comment" : "Warning on the INT8 prefill row: INT8 activations can lower output quality",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "May reduce quality"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "可能降低质量"
+          }
+        }
+      }
+    },
+    "settings.experimental.qwen_oq_a8.sub" : {
+      "comment" : "Sublabel describing the oQ INT8-activation prefill kernels",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Experimental GPU INT8 activation quantization for supported Q4/Q5/Q8 prefill operations on Qwen3.5/3.6/3.8, routed expert gate/up projections on Qwen3.8 Flash-Next, and the expert and attention projections of DeepSeek V4.1 and MiniMax M3. Requires M5-series or newer and the native kernels. Outputs and model quality may change; some quantization formats receive no acceleration. Cannot be combined with ANE prefill. Applies after the model reloads."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "实验性 GPU INT8 激活量化，适用于 Qwen3.5/3.6/3.8 上受支持的 Q4/Q5/Q8 预填充操作、Qwen3.8 Flash-Next 上路由专家的门控/上投影，以及 DeepSeek V4.1 和 MiniMax M3 的专家与注意力投影。需要 M5 系列或更新的芯片以及原生内核。输出和模型质量可能变化；部分量化格式不会获得加速。不能与 ANE 预填充同时使用。重新加载模型后生效。"
+          }
+        }
+      }
+    },
+    "settings.qwen_ane.conflict.oq_a8" : {
+      "comment" : "Tooltip / sublabel shown when ANE prefill can't be enabled because INT8 activation prefill is on",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disable Qwen INT8 Activation Prefill before enabling ANE prefill."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用 ANE 预填充前，请先关闭 Qwen INT8 激活预填充。"
+          }
+        }
+      }
+    },
+    "settings.qwen_oq_a8.conflict.ane" : {
+      "comment" : "Tooltip / sublabel shown when INT8 activation prefill can't be enabled because ANE prefill is on",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disable Qwen ANE Prefill before enabling INT8 activation prefill."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用 INT8 激活预填充前，请先关闭 Qwen ANE 预填充。"
+          }
+        }
+      }
+    },
+    "settings.sampling.locked.vlm_mtp" : {
+      "comment" : "Tooltip / sublabel shown when a penalty or thinking-budget row is locked because VLM MTP is on",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Disable VLM MTP to edit this setting."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请关闭 VLM MTP 后再编辑此设置。"
+          }
+        }
+      }
+    },
+    "settings.vlm_mtp.conflict.processors" : {
+      "comment" : "Tooltip / sublabel shown when VLM MTP can't be enabled because penalty or grammar settings are set",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Unset repetition / presence penalty and turn off Guided Grammar before enabling VLM MTP."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "启用 VLM MTP 前，请先清除重复惩罚/存在惩罚并关闭引导语法。"
           }
         }
       }

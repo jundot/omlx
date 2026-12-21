@@ -528,6 +528,16 @@ def _reset_batched_decode_qmm():
 
 
 @pytest.fixture(autouse=True)
+def _chunked_affine_attention(monkeypatch):
+    affine4 = sys.modules.get("omlx.affine4")
+    if affine4 is not None:
+        monkeypatch.setattr(affine4, "faster_on_this_gpu", lambda *args: False)
+    gpu_timing = sys.modules.get("omlx.utils.gpu_timing")
+    if gpu_timing is not None:
+        monkeypatch.setattr(gpu_timing, "_FASTER", {})
+
+
+@pytest.fixture(autouse=True)
 def _hermetic_discovery_links(monkeypatch):
     """Classify discovered links by RTT, not by this machine's routing table."""
     discovery = sys.modules.get("omlx.cluster.discovery")

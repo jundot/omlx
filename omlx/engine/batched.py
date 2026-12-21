@@ -17,7 +17,7 @@ from typing import Any
 from ..adapter.output_parser import repair_tool_parser
 from ..api.tool_calling import convert_tools_for_template
 from ..api.utils import clean_special_tokens, detect_and_strip_partial
-from ..lora_adapters import apply_adapter
+from ..lora_adapters import apply_adapter, apply_adapter_set
 from ..model_settings import (
     a8_prefill_on,
     ane_prefill_backend,
@@ -85,6 +85,8 @@ class BatchedEngine(BaseEngine):
         enable_thinking: bool | None = None,
         model_settings: Any | None = None,
         prefill_eviction_callback: Any | None = None,
+        lora_adapters: list[str | None] | None = None,
+        lora_default: str | None = None,
     ):
         """
         Initialize the batched engine.
@@ -104,6 +106,10 @@ class BatchedEngine(BaseEngine):
         self._enable_thinking = enable_thinking
         self._model_settings = model_settings
         self._prefill_eviction_callback = prefill_eviction_callback
+        self.lora_adapters = lora_adapters
+        self._lora_default = lora_default
+        self._lora_wrappers: list = []
+        self.lora_errors: dict[str, str] = {}
 
         self._model = None
         self._tokenizer = None
@@ -456,7 +462,18 @@ class BatchedEngine(BaseEngine):
         # After the fp16 recast so the adapter takes the activation dtype, and
         # before the fusions and packers that replace the projections.
         lora_path = getattr(self._model_settings, "lora_adapter", None)
-        if lora_path:
+        if self.lora_adapters:
+            self._lora_wrappers, self.lora_errors = await loop.run_in_executor(
+                get_mlx_executor(), apply_adapter_set, self._model, self.lora_adapters
+            )
+            logger.info(
+                "LoRA adapters %s: %d projections",
+                self.lora_adapters,
+                len(self._lora_wrappers),
+            )
+            for path, reason in self.lora_errors.items():
+                logger.warning("LoRA adapter %s could not be loaded: %s", path, reason)
+        elif lora_path:
             wrapped = await loop.run_in_executor(
                 get_mlx_executor(), apply_adapter, self._model, lora_path
             )
@@ -511,12 +528,6 @@ class BatchedEngine(BaseEngine):
                 )
 
                 apply_turboquant_attention_patch()
-                tq_bits = float(getattr(self._model_settings, "turboquant_kv_bits", 4))
-                logger.info(
-                    "KV cache compression enabled: %s, %s bits",
-                    getattr(self._model_settings, "turboquant_kv_scheme", "turboquant"),
-                    tq_bits,
-                )
 
         # Install after TurboQuant so only non-quantized, long SDPA256 prefills
         # take the bounded route used by the prefill memory estimator.
@@ -809,6 +820,7 @@ class BatchedEngine(BaseEngine):
 
         # TurboQuant KV cache: propagate bits to scheduler
         scheduler = self._engine.engine.scheduler
+        scheduler._lora_wrappers = self._lora_wrappers
         scheduler.moe_offload_stats = offload_stats
         scheduler.moe_offload_release = offload_release
         scheduler.moe_offload_restore = offload_restore
@@ -837,6 +849,21 @@ class BatchedEngine(BaseEngine):
                 scheduler._turboquant_skip_last = getattr(
                     self._model_settings, "turboquant_skip_last", True
                 )
+                inferred = scheduler._infer_live_layer_cache_types()
+                if inferred is not None and inferred[1] is None:
+                    logger.warning(
+                        "KV cache compression (%s, %s bits) is not supported "
+                        "for this model's cache layout; using the native cache layout",
+                        scheduler._turboquant_kv_scheme,
+                        tq_bits,
+                    )
+                    scheduler._turboquant_kv_bits = None
+                else:
+                    logger.info(
+                        "KV cache compression enabled: %s, %s bits",
+                        scheduler._turboquant_kv_scheme,
+                        tq_bits,
+                    )
                 scheduler._set_model_info_for_monitor()
         scheduler.refresh_ssd_layer_signature()
 
@@ -1235,13 +1262,14 @@ class BatchedEngine(BaseEngine):
             sampling_params=sampling_params,
             request_id=kwargs.pop("_request_id", None),
             tools=tools,
+            adapter=kwargs.get("adapter", self._lora_default),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
             **specprefill_kwargs,
         )
 
-        text = clean_special_tokens(output.output_text)
+        text = clean_special_tokens(output.output_text, self._tokenizer)
 
         return GenerationOutput(
             text=text,
@@ -1328,6 +1356,7 @@ class BatchedEngine(BaseEngine):
             sampling_params=sampling_params,
             request_id=kwargs.pop("_request_id", None),
             tools=tools,
+            adapter=kwargs.get("adapter", self._lora_default),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
@@ -1341,7 +1370,7 @@ class BatchedEngine(BaseEngine):
         finished_normally = False
         try:
             async for output in engine.stream_outputs(request_id):
-                text = clean_special_tokens(output.output_text)
+                text = clean_special_tokens(output.output_text, self._tokenizer)
 
                 # Set finished_normally BEFORE yield, because the consumer
                 # may stop iterating after receiving the final output,

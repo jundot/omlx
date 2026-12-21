@@ -886,7 +886,7 @@ class _ExpertSlots:
                         # A prefill read-ahead already holds these bytes.
                         for slab, future in zip(slabs, futures):
                             view = fields[slab.key.rsplit(".", 1)[1]][2][slot]
-                            reads[expert].append((slab, _copied(future, view)))
+                            reads[expert].append((slab, _Copy(future, view)))
                         continue
                     for slab in self.plan.slabs(self.prefix, proj, expert):
                         view = fields[slab.key.rsplit(".", 1)[1]][2][slot]
@@ -926,32 +926,19 @@ def _data_ptr(array):
     return np.frombuffer(memoryview(array), dtype=np.uint8).ctypes.data
 
 
-class _Done:
-    """A completed future for bytes already copied on the calling thread."""
-
-    def __init__(self, value=None, error=None):
-        self._value, self._error = value, error
+class _Copy:
+    def __init__(self, future, view):
+        self._future, self._view = future, view
 
     def result(self):
-        if self._error is not None:
-            raise self._error
-        return self._value
+        data = np.frombuffer(self._future.result(), dtype=np.uint8)
+        np.copyto(self._view.reshape(-1).view(np.uint8), data)
 
     def cancel(self):
-        return True
+        return self._future.cancel()
 
     def exception(self):
-        return self._error
-
-
-def _copied(future, view):
-    """Copy a read-ahead's bytes into ``view``; failures surface on ``result``."""
-    try:
-        data = np.frombuffer(future.result(), dtype=np.uint8)
-        np.copyto(view.reshape(-1).view(np.uint8), data)
-    except BaseException as exc:  # noqa: BLE001 - reported through result()
-        return _Done(error=exc)
-    return _Done(len(data))
+        return self._future.exception()
 
 
 class OffloadedExpert(nn.Module):

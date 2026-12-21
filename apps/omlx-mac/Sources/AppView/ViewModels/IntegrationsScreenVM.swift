@@ -6,7 +6,7 @@ import SwiftUI
 final class IntegrationsScreenVM {
     enum Field: Hashable, Sendable {
         case claudeMode, opusModel, sonnetModel, haikuModel, desktopEnabled
-        case codexModel, opencodeModel, openclawModel, piModel, openclawToolsProfile
+        case codexModel, opencodeModel, openclawModel, piModel, ompModel, openclawToolsProfile
         case hermesModel, copilotModel, dshModel, vibeModel
         case mcpConfig
         case splashPath, splashLimits, splashKvFormat, splashActivations
@@ -28,6 +28,7 @@ final class IntegrationsScreenVM {
     var opencodeModel: String = ""
     var openclawModel: String = ""
     var piModel: String = ""
+    var ompModel: String = ""
     var vibeModel: String = ""
     var openclawToolsProfile: String = "coding"
     var hermesModel: String = ""
@@ -249,6 +250,7 @@ final class IntegrationsScreenVM {
     }
     var hermesCommand: String   { "\(cliCommandPrefix) launch hermes" }
     var piCommand: String       { "\(cliCommandPrefix) launch pi" }
+    var ompCommand: String      { "\(cliCommandPrefix) launch omp" }
     var vibeCommand: String {
         let command = "\(cliCommandPrefix) launch vibe"
         return vibeModel.isEmpty ? command : "\(command) --model \(Self.shellQuote(vibeModel))"
@@ -322,6 +324,7 @@ final class IntegrationsScreenVM {
                 self.opencodeModel        = it.opencodeModel ?? ""
                 self.openclawModel        = it.openclawModel ?? ""
                 self.piModel              = it.piModel ?? ""
+                self.ompModel             = it.ompModel ?? ""
                 self.vibeModel            = it.vibeModel ?? ""
                 self.openclawToolsProfile = it.openclawToolsProfile ?? "coding"
                 self.hermesModel          = it.hermesModel ?? ""
@@ -412,6 +415,7 @@ final class IntegrationsScreenVM {
         case .opencodeModel:        patch.integrationsOpencodeModel = opencodeModel
         case .openclawModel:        patch.integrationsOpenclawModel = openclawModel
         case .piModel:              patch.integrationsPiModel = piModel
+        case .ompModel:             patch.integrationsOmpModel = ompModel
         case .vibeModel:            patch.integrationsVibeModel = vibeModel
         case .openclawToolsProfile: patch.integrationsOpenclawToolsProfile = openclawToolsProfile
         case .hermesModel:          patch.integrationsHermesModel = hermesModel

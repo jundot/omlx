@@ -46,6 +46,7 @@ _READ_WIDE_BLOCK = 16
 
 
 _qwen4_target_depth = ContextVar("qwen4_dflash2_target_depth", default=None)
+_QWEN4_TEXT_MODEL_TYPES = frozenset({"qwen4_moe_text", "qwen4_exp_text"})
 _upstream_dflash2_from_dict = DFlash2Config.from_dict.__func__
 
 
@@ -53,20 +54,17 @@ def _dflash2_from_dict(cls, params: dict) -> DFlash2Config:
     dflash = params.get("dflash_config") or {}
     ids = dflash.get("target_layer_ids") or params.get("target_layer_ids")
     depth = _qwen4_target_depth.get()
-    if depth is not None:
-        if params.get("num_target_layers") is None:
-            params = {**params, "num_target_layers": depth}
-        if params.get("is_causal"):
-            # mlx-vlm: DFlash2Config.from_dict rejects causal blocks.
-            if set(params.get("layer_types") or ()) != {"sliding_attention"}:
-                raise ValueError(
-                    "Qwen4 causal DFlash2 requires sliding attention in every layer"
-                )
-            config = _upstream_dflash2_from_dict(cls, {**params, "is_causal": False})
-            config.is_causal = True
-            return config
+    if depth is not None and params.get("num_target_layers") is None:
+        params = {**params, "num_target_layers": depth}
     if "num_target_layers" not in params and ids:
         params = {**params, "num_target_layers": max(ids) + 1}
+    if params.get("is_causal"):
+        # mlx-vlm: DFlash2Config.from_dict rejects causal blocks.
+        if set(params.get("layer_types") or ()) != {"sliding_attention"}:
+            raise ValueError("Causal DFlash2 requires sliding attention in every layer")
+        config = _upstream_dflash2_from_dict(cls, {**params, "is_causal": False})
+        config.is_causal = True
+        return config
     return _upstream_dflash2_from_dict(cls, params)
 
 
@@ -303,7 +301,7 @@ def load_dflash_drafter(
         language_model = getattr(target_model, "language_model", target_model)
         depth = (
             len(language_model.model.layers)
-            if getattr(language_model, "model_type", None) == "qwen4_moe_text"
+            if getattr(language_model, "model_type", None) in _QWEN4_TEXT_MODEL_TYPES
             else None
         )
         token = _qwen4_target_depth.set(depth)
@@ -325,7 +323,10 @@ def load_dflash_drafter(
     cast = match_target_dtype(model, target_model)
     if cast:
         logger.info("DFlash drafter cast to fp16 to match the target: %d arrays", cast)
-    if quant_enabled and not getattr(model.config, "quantization", None):
+    is_prequantized = bool(
+        getattr(model.config, "quantization", None) or config.get("quantization")
+    )
+    if quant_enabled and not is_prequantized:
         count = quantize_drafter(model, bits=quant_bits, group_size=quant_group_size)
         logger.info(
             "DFlash drafter quantized: %d linear layers at %d bits (group %d)",
@@ -392,7 +393,7 @@ def load_dflash_drafter(
         valid_vocab_size=valid_vocab_size,
         vocabulary=vocabulary,
     )
-    if getattr(language_model, "model_type", None) == "qwen4_moe_text":
+    if getattr(language_model, "model_type", None) in _QWEN4_TEXT_MODEL_TYPES:
         drafter.context_copy = True
         drafter.wide_after_one_window = True
     logger.info(

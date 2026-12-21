@@ -746,6 +746,21 @@ class TestGetSamplingParams:
             )
             assert max_tokens == 8192  # model setting, not global 4096
 
+    @pytest.mark.parametrize("adapters", [None, [None, "y"]])
+    def test_profile_requests_name_their_adapter_on_a_switching_engine(
+        self, tmp_path, adapters
+    ):
+        manager = ModelSettingsManager(tmp_path)
+        manager.save_profile(
+            "model-a", "p", "p", None, {"lora_adapter": "y"}, expose_as_model=True
+        )
+        self._state.settings_manager = manager
+        engine = SimpleNamespace(lora_adapters=adapters, specprefill_draft_path=None)
+
+        profile = srv._profile_kwargs(engine, "model-a:p", "model-a")
+        assert profile == ({"adapter": "y"} if adapters else {})
+        assert srv._profile_kwargs(engine, "model-a", "model-a") == {}
+
 
 class TestExceptionHandlers:
     """Tests for global exception handlers that log API errors."""
@@ -1336,6 +1351,7 @@ class TestExposedProfileModels:
                         {"id": "oss", "config_model_type": "gpt_oss"},
                         {"id": "k2", "config_model_type": "k2_horizon"},
                         {"id": "qwen4", "config_model_type": "qwen4_moe"},
+                        {"id": "mistral5", "config_model_type": "mistral_large5"},
                     ]
                 }
 
@@ -1348,6 +1364,7 @@ class TestExposedProfileModels:
             "oss": ["low", "medium", "high"],
             "k2": ["low", "medium", "high"],
             "qwen4": ["off", "low", "high", "xhigh"],
+            "mistral5": ["low", "high", "max"],
         }
 
     @pytest.mark.asyncio
@@ -1992,6 +2009,43 @@ def test_specprefill_values_follow_the_requested_model(
             sent["specprefill_keep_pct"],
             sent["specprefill_threshold"],
         ) == expected
+
+
+def test_responses_request_sampling_params_reach_the_engine(
+    monkeypatch, prepared_chat_engine
+):
+    engine = prepared_chat_engine
+    engine.preflight_chat = AsyncMock()
+    engine.chat = AsyncMock(return_value=GenerationOutput(text="Hi"))
+    state = ServerState()
+    state.engine_pool = _mock_pool()
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    sampling = {
+        "top_k": 7,
+        "repetition_penalty": 1.1,
+        "min_p": 0.05,
+        "presence_penalty": 0.7,
+        "frequency_penalty": 0.3,
+        "xtc_probability": 0.5,
+        "xtc_threshold": 0.2,
+    }
+
+    client = TestClient(srv.app, raise_server_exceptions=False)
+    response = client.post(
+        "/v1/responses",
+        json={"model": "test-model", "input": "Hi", "store": False, **sampling},
+    )
+
+    assert response.status_code == 200, response.text
+    sent = engine.chat.call_args.kwargs
+    assert {key: sent[key] for key in sampling} == sampling
 
 
 @pytest.mark.parametrize("subclass", [False, True])

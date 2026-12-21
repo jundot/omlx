@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..exceptions import ModelBusyError, ModelNotFoundError
 from .autoconfigure import (
     STRATEGIES,
+    THUNDERBOLT_BRIDGE_FIX,
     build_rdma_matrix,
     choose_backend,
     choose_parallelism,
@@ -898,8 +899,14 @@ def _resolve_fabric(
     )
     if rdma["ok"] and unverified_rdma is not None:
         rdma["ok"] = False
+        bridged = unverified_rdma.ok and unverified_rdma.source.interface.startswith(
+            "bridge"
+        )
         rdma["reason"] = (
-            "not every cluster pair verified over RDMA: "
+            "the RDMA ports do not answer while the hosts reach each other "
+            f"over {unverified_rdma.source.interface}. {THUNDERBOLT_BRIDGE_FIX}."
+            if bridged
+            else "not every cluster pair verified over RDMA: "
             f"{unverified_rdma.reason}"
         )
 
@@ -1069,6 +1076,16 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
                 )
             except (DistributedLaunchError, OSError, ValueError):
                 peer_statuses[host.node_id] = None
+    python_by_node = {
+        node_id: str(
+            ((status or {}).get("status") or {})
+            .get("runtime", {})
+            .get("python_executable")
+            or ""
+        )
+        for node_id, status in peer_statuses.items()
+        if status
+    }
     issues = preflight_issues(
         peer_statuses,
         model_path=request.model_path,
@@ -1084,16 +1101,7 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
                 peer_import_issues,
                 {host.node_id: host.ssh for host in request.hosts},
                 model_path=request.model_path,
-                python_by_node={
-                    node_id: str(
-                        ((status or {}).get("status") or {})
-                        .get("runtime", {})
-                        .get("python_executable")
-                        or ""
-                    )
-                    for node_id, status in peer_statuses.items()
-                    if status
-                },
+                python_by_node=python_by_node,
             )
         except (OSError, RuntimeError, ValueError) as exc:
             warnings.append(f"Peer environment check failed: {exc}")
@@ -1186,6 +1194,9 @@ async def cluster_autoconfigure(request: ClusterAutoconfigureRequest):
                 fabric_error = str(exc)
                 warnings.append(f"Address discovery failed: {fabric_error}")
     activation_hosts = [host.model_dump() for host in ordered_hosts]
+    for host in activation_hosts:
+        if not host["python_executable"]:
+            host["python_executable"] = python_by_node.get(host["node_id"]) or None
     if fabric is not None:
         backend, backend_reason = fabric["backend"], fabric["backend_reason"]
         warnings.extend(fabric.get("warnings", ()))

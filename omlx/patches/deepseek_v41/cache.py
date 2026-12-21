@@ -246,6 +246,11 @@ class DeepseekV41Cache(ArraysCache):
     def state(self):
         return self.cache, self.left_padding, self.lengths
 
+    def live_arrays(self):
+        if self._rows is None:
+            return self.state
+        return [row.cache for row in self._rows], self.left_padding, self.lengths
+
     @state.setter
     def state(self, v):
         self.cache, self.left_padding, self.lengths = v

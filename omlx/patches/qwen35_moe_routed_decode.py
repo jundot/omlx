@@ -92,6 +92,7 @@ from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
 from .moe_verify_gather import _HEADER as _QMV_HEADER
 from .qwen35_moe_router import (
     TOPK_HEADER,
+    VERIFY_MAX_ROWS,
     fused_router_topk,
     router_eligible,
     router_gemv,
@@ -118,9 +119,6 @@ _PROVEN = False
 # four rows on the gate+up launch runs out of ALU headroom and the separate
 # routing launch is as fast or faster (M5 Ultra, oQ5e shapes).
 _TOPK_FOLD_MAX_ROWS = 3
-# Row-exact verify windows up to the hyper-connection and GDN verify
-# kernels' 16-row ceiling; the kernels index rows from the grid.
-WINDOW_MAX_ROWS = 16
 _WINDOW_DISABLED = False
 _WINDOW_PROVEN = False
 
@@ -1228,7 +1226,7 @@ def routed_window_logits(plan: _Plan, x, logits):
 
 def routed_verify_window(block, x):
     """The block's output for a verify window ``x`` ([B, L, hidden],
-    1..``WINDOW_MAX_ROWS`` rows), each row bit-identical to the fused
+    1..``VERIFY_MAX_ROWS`` rows), each row bit-identical to the fused
     one-token call on that row, or None outside the fused layout.
 
     Router gemv, gate+up (with the softmax + top-k folded in) and
@@ -1244,8 +1242,8 @@ def routed_verify_window(block, x):
         return None
     hidden = x.shape[-1]
     rows = x.size // hidden
-    if not 1 <= rows <= WINDOW_MAX_ROWS or not router_eligible(
-        x, block.num_experts, WINDOW_MAX_ROWS
+    if not 1 <= rows <= VERIFY_MAX_ROWS or not router_eligible(
+        x, block.num_experts, VERIFY_MAX_ROWS
     ):
         return None
     plan = cached_per_module(block, "_omlx_routed_decode_plan", _build_plan, depth=2)
@@ -1264,7 +1262,7 @@ def routed_verify_window(block, x):
         logits = row_exact_linear(gate, x)
     folded = _topk_folds(plan, logits)
     if not folded:
-        routing = softmax_topk_rows(logits, plan.top_k, WINDOW_MAX_ROWS)
+        routing = softmax_topk_rows(logits, plan.top_k, VERIFY_MAX_ROWS)
         if routing is None:
             routing = fused_router_topk(mx.softmax(logits, axis=-1, precise=True), plan.top_k)
         inds, scores = routing

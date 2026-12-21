@@ -729,6 +729,18 @@ def _model_supports_batch_mtp(model: Any) -> bool:
     )
 
 
+def _model_mtp_max_batch(model: Any) -> int | None:
+    for host in (
+        model,
+        getattr(model, "_language_model", None),
+        getattr(model, "language_model", None),
+    ):
+        val = getattr(host, "_omlx_mtp_max_batch", None)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    return None
+
+
 def _is_mtp_batch_eligible(gen_batch: Any) -> bool:
     if not _mtp_common_eligible(gen_batch):
         return False
@@ -737,6 +749,9 @@ def _is_mtp_batch_eligible(gen_batch: Any) -> bool:
         return False
     uids = getattr(gen_batch, "uids", None)
     if uids is None or len(uids) <= 1:
+        return False
+    max_batch = _model_mtp_max_batch(model)
+    if max_batch is not None and len(uids) > max_batch:
         return False
     if _has_grammar_processors(gen_batch):
         return False
@@ -773,6 +788,11 @@ def _ineligibility_reason(gen_batch: Any) -> str:
     if len(uids) != 1:
         if not _model_supports_batch_mtp(gen_batch.model):
             return "this model supports single-request Lightning MTP only"
+        max_batch = _model_mtp_max_batch(gen_batch.model)
+        if max_batch is not None and len(uids) > max_batch:
+            return (
+                f"batch size {len(uids)} exceeds model _omlx_mtp_max_batch={max_batch}"
+            )
         if _has_grammar_processors(gen_batch):
             return "grammar-constrained decoding is single-request only"
         if not _allows_new_mtp_activation(gen_batch, "_omlx_mtp_batch_state"):

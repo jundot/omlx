@@ -190,6 +190,7 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let opencodeModel: String?
         let openclawModel: String?
         let piModel: String?
+        let ompModel: String?
         let vibeModel: String?
         let openclawToolsProfile: String?
         let hermesModel: String?
@@ -371,6 +372,7 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     var integrationsOpencodeModel: String? = nil
     var integrationsOpenclawModel: String? = nil
     var integrationsPiModel: String? = nil
+    var integrationsOmpModel: String? = nil
     var integrationsVibeModel: String? = nil
     var integrationsOpenclawToolsProfile: String? = nil
     var integrationsHermesModel: String? = nil

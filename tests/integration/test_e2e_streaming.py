@@ -5676,8 +5676,7 @@ def test_responses_namespace_tool_round_trip(monkeypatch, stream):
     assert calls[0]["name"] == "get_weather"
     assert calls[0]["namespace"] == "mcp__demo__"
     assert json.loads(calls[0]["arguments"]) == {"city": "Paris"}
-    others = [item for item in items if item["type"] != "function_call"]
-    assert others and all("namespace" not in item for item in others)
+    assert [item["type"] for item in items] == ["function_call"]
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -5685,7 +5684,7 @@ def test_responses_flat_tool_call_carries_no_namespace(monkeypatch, stream):
     """Flat function tools keep returning a bare name, on every item type."""
     client = _responses_tool_call_client(
         monkeypatch,
-        "<think>Checking.</think>"
+        "<think>Checking.</think>\n\n"
         '<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>',
     )
     response = client.post(
@@ -5712,7 +5711,7 @@ def test_responses_flat_tool_call_carries_no_namespace(monkeypatch, stream):
     calls = [item for item in items if item["type"] == "function_call"]
     assert len(calls) == 1, items
     assert calls[0]["name"] == "get_weather"
-    assert {item["type"] for item in items} >= {"message", "reasoning"}
+    assert {item["type"] for item in items} == {"reasoning", "function_call"}
     assert all("namespace" not in item for item in items)
 
 
