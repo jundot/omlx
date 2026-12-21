@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, patch
 import mlx.core as mx
 import pytest
 from mlx_lm.models import qwen3_5_moe
-from mlx_lm.models.cache import make_prompt_cache
+from mlx_lm.models.cache import KVCache, make_prompt_cache
 from mlx_vlm.models.qwen3_5 import config as qwen3_5_config
 from mlx_vlm.models.qwen3_5 import language as qwen3_5_language
 
@@ -2803,3 +2803,26 @@ def test_a_guard_pause_before_the_generation_prompt_keeps_the_pack(monkeypatch):
     assert forwards == [[("a", 5), ("b", 5)]]
     assert scheduler._packed_prefill_disabled is None
     assert [state.tokens_processed for state in states] == [5, 5]
+
+
+def test_packed_prefill_bounds_large_bank_working_set(monkeypatch):
+    # Scale the large-bank threshold down for the test. Record how much KV
+    # each graph materializes, including a final partial group.
+    layers = [KVCache() for _ in range(11)]
+    for i, cache in enumerate(layers):
+        data = mx.full((1, 1, 256, 8), i)
+        cache.update_and_fetch(data, data)
+    size = layers[0].nbytes
+    monkeypatch.setattr(scheduler_module, "_EARLY_GROWTH_MIN_BYTES", 11 * size)
+    evaluate = mx.eval
+    submitted = []
+
+    def record(states):
+        submitted.append(sum(k.nbytes + v.nbytes for k, v, *_ in states))
+        evaluate(states)
+
+    monkeypatch.setattr(mx, "eval", record)
+    engine = SimpleNamespace(_turboquant_kv_bits=3.5, _turboquant_kv_scheme="turboquant")
+    Scheduler._eval_prefill_cache(engine, layers)
+    assert sum(submitted) == 11 * size
+    assert max(submitted) == 3 * size

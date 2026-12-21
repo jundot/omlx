@@ -74,19 +74,26 @@ def _fused_mse_multirow_2pass1_kernel(key_bits: int, val_bits: int, dim: int):
     elems_per_lane = dim // 32
     k_misaligned = (elems_per_lane * key_bits) % 8 != 0
     v_misaligned = (elems_per_lane * val_bits) % 8 != 0
-    k_exprs = _tq._gen_unrolled_extract(
-        key_bits, elems_per_lane, "key_codebook", "k_bit_off" if k_misaligned else ""
-    )
-    v_exprs = _tq._gen_unrolled_extract(
-        val_bits, elems_per_lane, "val_codebook", "v_bit_off" if v_misaligned else ""
-    )
-    v_exprs = [e.replace("kb[", "vb[") for e in v_exprs]
-    k_lines = "\n            ".join(
-        f"k_el[{i}] = {expr};" for i, expr in enumerate(k_exprs)
-    )
-    v_lines = "\n            ".join(
-        f"v_el[{i}] = {expr};" for i, expr in enumerate(v_exprs)
-    )
+
+    def unpack(bits, prefix, codebook, misaligned):
+        if elems_per_lane * bits == 12:
+            # Two adjacent lanes share three bytes. Each lane needs exactly
+            # two bytes, starting at bit 0 or 4, even at the end of a head.
+            word = f"({prefix}b[0] | ({prefix}b[1] << 8))"
+            return f"uint codes_{prefix} = {word} >> {prefix}_bit_off;\n" + "\n".join(
+                f"{prefix}_el[{i}] = {codebook}[(codes_{prefix} >> {i * bits}) & {(1 << bits) - 1}u];"
+                for i in range(elems_per_lane)
+            )
+        exprs = _tq._gen_unrolled_extract(
+            bits, elems_per_lane, codebook, f"{prefix}_bit_off" if misaligned else ""
+        )
+        return "\n".join(
+            f"{prefix}_el[{i}] = {expr.replace('kb[', prefix + 'b[')};"
+            for i, expr in enumerate(exprs)
+        )
+
+    k_lines = unpack(key_bits, "k", "key_codebook", k_misaligned)
+    v_lines = unpack(val_bits, "v", "val_codebook", v_misaligned)
 
     split = "".join(f"length <= {limit} ? {n} : " for limit, n in _DECODE_SPLITS)
     dot = " + ".join(f"q[r][{i}] * k_el[{i}]" for i in range(elems_per_lane))

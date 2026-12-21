@@ -1915,6 +1915,14 @@ def _iter_leaf_caches(caches: Any):
             yield c
 
 
+def _large_kv_bank(caches) -> bool:
+    return sum(
+        layer.nbytes
+        for layer in _iter_leaf_caches(caches)
+        if isinstance(layer, _STEP_GROWN_KV_CACHE_TYPES)
+    ) >= _EARLY_GROWTH_MIN_BYTES
+
+
 def _kv_decode_headroom(tokens: int, step: int) -> int:
     return (int(tokens) >> 6) // step * step
 
@@ -4733,11 +4741,7 @@ class Scheduler:
         bound_conversion = scheme == "turboquant" and bits in PACKED_DECODE_BITS
         # A small prompt bank can finish on one fence. For large banks, limit
         # overlapping conversions to two layers so temporary buffers stay bounded.
-        large_bank = bound_conversion and sum(
-            layer.nbytes
-            for layer in _iter_leaf_caches(prompt_cache)
-            if isinstance(layer, (KVCache, _vlm_cache.KVCache))
-        ) >= _EARLY_GROWTH_MIN_BYTES
+        large_bank = bound_conversion and _large_kv_bank(prompt_cache)
         pending = None
 
         def pack(layer):
@@ -4961,10 +4965,12 @@ class Scheduler:
             and self._turboquant_kv_scheme == "turboquant"
             and len(states) > 1
         ):
-            # Split the lazy graph by layer without changing the prompt chunk shape.
-            mid = len(states) // 2
-            mx.eval(states[:mid])
-            mx.eval(states[mid:])
+            # Smaller graphs release prefill scratch before the next group.
+            # Keep two waits for small banks, where extra fences cost TTFT.
+            groups = 4 if _large_kv_bank(caches) else 2
+            step = (len(states) + groups - 1) // groups
+            for i in range(0, len(states), step):
+                mx.eval(states[i : i + step])
         else:
             mx.eval(states)
 

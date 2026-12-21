@@ -1006,19 +1006,22 @@ def test_left_padded_batch_attention_matches_each_row(bits, q_len):
     _assert_rows_match(out, batch, queries, ks, vs, pads, 5e-3)
 
 
-@pytest.mark.parametrize("bits", [2.5, 3.0, 3.5, 6.0])
+@pytest.mark.parametrize(
+    "bits,dim", [(2.5, 64), (3.0, 64), (3.5, 64), (6.0, 64), (3.0, 128)]
+)
 @pytest.mark.parametrize("tokens", [37, 1030, 2050, 8194, 32770, 65538])
-def test_packed_decode_matches_unpadded_solo(bits, tokens):
+def test_packed_decode_matches_unpadded_solo(bits, dim, tokens):
     from omlx.patches import turboquant_attention as tq_attention
 
     pads = [0, 4, tokens - 3]
     batch, q, ks, vs, mask = _left_padded_tq_batch(
-        pads, tokens - 1, 1, bits=bits, n_q=2, n_kv=1, D=64
+        pads, tokens - 1, 1, bits=bits, n_q=2, n_kv=1, D=dim
     )
-    out = tq_attention._left_padded_batch_attention(batch, q, ks, vs, 0.125, mask)
+    scale = dim**-0.5
+    out = tq_attention._left_padded_batch_attention(batch, q, ks, vs, scale, mask)
     for i in range(len(pads)):
         solo = batch.extract(i)
-        ref = solo.decode_attention(q[i : i + 1], scale=0.125)
+        ref = solo.decode_attention(q[i : i + 1], scale=scale)
         assert mx.array_equal(out[i : i + 1], ref).item()
 
 
