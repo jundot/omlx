@@ -417,7 +417,8 @@ def build_rdma_matrix(interfaces: Sequence[Any]) -> RDMAMatrix:
     hosts is also the only form that survives macOS renumbering a port.
 
     Entry ``[i][j]`` is the RDMA device rank ``i`` uses to reach rank ``j``,
-    with a null diagonal, matching MLX's own hostfile.
+    with a null diagonal, matching MLX's own hostfile. Each pair's link is
+    chosen once, so ``[i][j]`` and ``[j][i]`` are the two ends of one cable.
     """
 
     if len(interfaces) < 2:
@@ -434,13 +435,10 @@ def build_rdma_matrix(interfaces: Sequence[Any]) -> RDMAMatrix:
             )
         )
 
-    rows: list[tuple[str | None, ...]] = []
+    rows: list[list[str | None]] = [[None] * len(interfaces) for _ in interfaces]
     for index, source in enumerate(interfaces):
-        row: list[str | None] = []
-        for peer_index, peer in enumerate(interfaces):
-            if index == peer_index:
-                row.append(None)
-                continue
+        for peer_index in range(index + 1, len(interfaces)):
+            peer = interfaces[peer_index]
             link = shared_link_addresses(source, peer)
             endpoint = link.source
             if endpoint is None:
@@ -460,10 +458,10 @@ def build_rdma_matrix(interfaces: Sequence[Any]) -> RDMAMatrix:
                         f"{fix}, so the RDMA path is the one they share."
                     )
                 )
-            row.append(f"rdma_{endpoint.interface}")
-        rows.append(tuple(row))
+            rows[index][peer_index] = f"rdma_{endpoint.interface}"
+            rows[peer_index][index] = f"rdma_{link.peer.interface}"
     return RDMAMatrix(
-        rows=tuple(rows),
+        rows=tuple(tuple(row) for row in rows),
         reason=f"every pair of {len(interfaces)} hosts has an RDMA path",
     )
 
