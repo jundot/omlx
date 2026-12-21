@@ -4,6 +4,12 @@
     "settings.ane.title" : {
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ANE-Beschleunigung"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -21,6 +27,12 @@
     "settings.ane.hint" : {
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lange Prompts mit der Apple Neural Engine verarbeiten."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -38,6 +50,12 @@
     "settings.ane.advanced" : {
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erweitert"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -55,6 +73,12 @@
     "settings.ane.tune_hint" : {
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optimieren vergleicht Einstellungen auf diesem Mac und übernimmt automatisch die schnellste."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -72,6 +96,12 @@
     "settings.ane.tune" : {
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optimieren"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -89,6 +119,12 @@
     "settings.ane.gain" : {
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Prompt-Durchsatz um %lld%% höher als mit GPU allein."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -106,6 +142,12 @@
     "settings.ane.gpu" : {
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nur GPU war die beste Wahl. Die ANE-Beschleunigung ist aus."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -15985,7 +16027,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "int8 ermöglicht bei gleichem Speicher etwa doppelt so viel Kontext wie bf16."
+            "value" : "int8 ermöglicht bei gleichem Speicher etwa doppelt so viel Kontext wie bf16. Bei Qwen4-35B-A3B allein ermöglicht nvfp4 etwa 1,7-mal so viel Kontext wie int8. nvfp4 ist das KV-Format, mit dem dieses Modell trainiert wurde. Andere Splash-Modelle bleiben bei int8. Benötigt Splash 1.8.0 oder neuer."
           }
         },
         "en" : {
@@ -23132,6 +23174,12 @@
       "comment" : "Row label for single model mode toggle",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ein Modell geladen halten"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -23150,6 +23198,12 @@
       "comment" : "Sublabel for single model mode toggle",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wenn ein Modell geladen wird, werden zuerst die anderen Modelle entladen. Ein Modell, das noch antwortet, beendet seine Antwort und wird anschließend entladen. Angeheftete Modelle bleiben geladen."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -26771,7 +26825,7 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Geeignet für"
+            "value" : "Auswählen für"
           }
         },
         "en" : {
@@ -27488,6 +27542,12 @@
       "comment" : "Row label: the source ships a DSpark draft model that quantization keeps",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mitgeliefertes DSpark-Draft-Modell"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -27506,6 +27566,12 @@
       "comment" : "Row sublabel: the bundled DSpark draft is always kept",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bei der Quantisierung automatisch beibehalten."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -29344,6 +29410,12 @@
       "comment" : "Precision row warning when oQh is picked",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "oQh kann Stunden bis Tage dauern, etwa 20 Stunden für Qwen3.8-Flash-Next auf einem M3 Ultra 512GB. CUDA-Helfer machen es schneller."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36687,6 +36759,12 @@
       "comment" : "Row label for the switch that saves server logs to disk",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Protokolle auf der Festplatte speichern"
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -36705,6 +36783,12 @@
       "comment" : "Sublabel explaining the switch that saves server logs to disk",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aus: Es werden keine Protokolldateien geschrieben, und die Server-Ausgabe wird verworfen. Bestehende Protokolle bleiben erhalten. Wirkt nach einem Server-Neustart."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -41619,6 +41703,12 @@
       "comment" : "Row label for the DFlash quantized draft model switch",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quantisiertes Draft-Modell für schnellere Dekodierung nutzen."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
@@ -41643,6 +41733,12 @@
       "comment" : "Sublabel for the DFlash quantized draft model switch",
       "extractionState" : "manual",
       "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lädt das Draft-Modell als 4-Bit. Das Draft-Modell benötigt außerdem weniger Arbeitsspeicher."
+          }
+        },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
