@@ -5091,8 +5091,6 @@ class Scheduler:
                     self._dflash_seed_prefill(
                         request, prefill_out, capture_from, chunk_start + capture_from
                     )
-                # A lazy output holds the last layer's packed state. Kept past
-                # this chunk, it makes the next update copy that state.
                 del prefill_out
                 mx.eval([c.state for c in prompt_cache])
                 input_arr = input_arr[:, n_to_process:]
@@ -6330,7 +6328,6 @@ class Scheduler:
         if drafter is None or not hidden:
             return
         captured = [layer[:, keep_from:] for layer in hidden]
-        # A lazy capture of the last layer would hold that layer's packed state.
         mx.eval(captured)
         drafter.seed_request(request.request_id, captured, position)
 

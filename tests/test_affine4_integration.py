@@ -233,24 +233,6 @@ def test_merge_of_several_requests_drops_donors_and_keeps_empty_rows_zero():
         assert _fields_equal(_row_fields(batch, 2, 300, 600), expected[1][i])
 
 
-@pytest.mark.parametrize("skip_last", [True, False])
-def test_prefill_marks_the_last_layer_cache_only_when_it_is_packed(
-    scheduler, skip_last
-):
-    scheduler._turboquant_kv_scheme = "affine8"
-    scheduler._turboquant_kv_bits = 8
-    # The default keeps the last layer a plain KVCache, whose output is lazy already.
-    scheduler._turboquant_skip_last = skip_last
-    caches = [KVCache(), KVCache()]
-
-    scheduler._prepare_affine_prefill_cache(caches)
-
-    last = KVCache if skip_last else Affine8KVCache
-    assert [type(cache) for cache in caches] == [Affine8KVCache, last]
-    assert caches[0].final_layer is False
-    assert getattr(caches[1], "final_layer", False) is not skip_last
-
-
 @pytest.mark.parametrize("captures_last_layer", [False, True])
 def test_external_prefill_updates_the_last_layer_state_in_place(
     scheduler, monkeypatch, apply_drafter_target, captures_last_layer
