@@ -30,7 +30,7 @@ from omlx.patches.mistral_large5.config import (
 from omlx.patches.mistral_large5.gdp import gdp_recurrence
 from omlx.patches.mistral_large5.kernels import (
     clamped_relu2_fast,
-    indexer_scores_h4_d128,
+    indexer_scores_d128,
     rms_norm_gated_64,
     wide_read2_rms_norm,
     wide_read_rms_norm,
@@ -187,7 +187,7 @@ def test_indexer_scores_read_the_key_cache_in_place(rows: int) -> None:
     mx.eval(buffer, alone, q, w)
 
     def scores(keys):
-        return indexer_scores_h4_d128(
+        return indexer_scores_d128(
             q, keys, w, length - rows, out_dtype=mx.bfloat16, sentinel=-1e30
         )
 
@@ -237,13 +237,13 @@ def test_fused_kernels_match_pure_mlx_path() -> None:
                 a.astype(mx.float32), b.astype(mx.float32), rtol=2e-2, atol=2e-2
             ).item(), fn.__name__
 
-    indexer = mistral5_sparse_mqa.MistralLarge5Indexer(
-        hidden_size=128, n_heads=4, head_dim=128, topk=512
-    )
     k_idx = mx.random.normal((1, 1, 600, 128)).astype(mx.bfloat16)
-    for rows in (64, 4):
-        q_idx = mx.random.normal((1, rows, 4, 128)).astype(mx.bfloat16)
-        w_idx = mx.random.normal((1, rows, 4))
+    for rows, heads in ((64, 4), (4, 4), (4, 8)):
+        indexer = mistral5_sparse_mqa.MistralLarge5Indexer(
+            hidden_size=128, n_heads=heads, head_dim=128, topk=512
+        )
+        q_idx = mx.random.normal((1, rows, heads, 128)).astype(mx.bfloat16)
+        w_idx = mx.random.normal((1, rows, heads))
         got = indexer._score_chunk(q_idx, k_idx, w_idx, 600 - rows, None)
         with mx.stream(mx.cpu):
             ref = indexer._score_chunk(q_idx, k_idx, w_idx, 600 - rows, None)
@@ -290,15 +290,16 @@ def test_logits_are_projected_in_float32() -> None:
 
 
 @needs_nax
+@pytest.mark.parametrize("hidden", [3072, 5632])
 def test_decode_logits_match_fp32_quantized_head(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, hidden: int
 ) -> None:
     lm = Model(_tiny_config()).language_model
-    head = nn.Linear(3072, 4096, bias=False)
+    head = nn.Linear(hidden, 4096, bias=False)
     head.set_dtype(mx.bfloat16)
     lm.lm_head = nn.QuantizedLinear.from_linear(head, group_size=64, bits=8)
     lm.eval()
-    h = mx.random.normal((1, 5, 3072), key=mx.random.key(17)).astype(mx.bfloat16)
+    h = mx.random.normal((1, 5, hidden), key=mx.random.key(17)).astype(mx.bfloat16)
     expected = [lm.lm_head(h[:, :n].astype(mx.float32)) for n in range(1, 6)]
     mx.eval(expected)
 
