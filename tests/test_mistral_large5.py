@@ -30,6 +30,7 @@ from omlx.patches.mistral_large5.config import (
 from omlx.patches.mistral_large5.gdp import gdp_recurrence
 from omlx.patches.mistral_large5.kernels import (
     clamped_relu2_fast,
+    indexer_scores_h4_d128,
     rms_norm_gated_64,
     wide_read2_rms_norm,
     wide_read_rms_norm,
@@ -172,6 +173,36 @@ def test_clamped_relu2_bounds() -> None:
     assert vals[0] == 0.0 and vals[1] == 0.0 and vals[2] == 0.0
     assert 3.9 < vals[3] < 4.0
     assert abs(vals[4] - 256.0) < 1e-2
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("rows", [1, 4])
+def test_indexer_scores_read_the_key_cache_in_place(rows: int) -> None:
+    # KVCache hands the indexer a prefix view of a buffer with spare rows.
+    mx.random.seed(11)
+    length = 100_000
+    buffer = mx.random.normal((1, 1, length + 256, 128)).astype(mx.bfloat16)
+    alone = buffer[..., :length, :] + 0
+    q = mx.random.normal((1, rows, 4, 128)).astype(mx.bfloat16)
+    w = mx.random.normal((1, rows, 4))
+    mx.eval(buffer, alone, q, w)
+
+    def scores(keys):
+        return indexer_scores_h4_d128(
+            q, keys, w, length - rows, out_dtype=mx.bfloat16, sentinel=-1e30
+        )
+
+    expected = scores(alone)
+    mx.eval(expected)
+    mx.clear_cache()
+    mx.reset_peak_memory()
+    before = mx.get_active_memory()
+    got = scores(buffer[..., :length, :])
+    mx.eval(got)
+    grown = mx.get_peak_memory() - before
+    assert mx.array_equal(got.view(mx.uint16), expected.view(mx.uint16)).item()
+    # A copy of the keys would add their 25.6 MB; the scores are under 1 MB.
+    assert grown < alone.nbytes // 2
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
