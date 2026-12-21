@@ -154,6 +154,30 @@ class MistralLarge5DecoderLayer(nn.Module):
                 self.mlp.shortcut_norm.weight,
                 self.input_layernorm.eps,
             )
+            ane_shortcut = self.__dict__.get("_omlx_ane_shortcut_state")
+            mask_ok = mask is None if self.is_linear_attention else (
+                mask is None or mask == "causal"
+            )
+            if (
+                ane_shortcut is not None
+                and not self.training
+                and mask_ok
+                and streams.ndim == 4
+                and streams.shape[0] == 1
+                and streams.shape[1] == ane_shortcut.sequence_length
+                and not self.mlp.switch_mlp.offloaded
+                and not qwen35_verify_qmm.is_row_exact_armed()
+            ):
+                return ane_shortcut.forward_layer(
+                    self,
+                    streams,
+                    mixer_in,
+                    shortcut_in,
+                    mask=mask,
+                    cache=cache,
+                    shared_topk_idx=shared_topk_idx,
+                    gdn_sink=gdn_sink,
+                )
         else:
             mixer_in = self.attention_wide_residual.read_normed(
                 streams, self.input_layernorm
@@ -245,6 +269,25 @@ class MistralLarge5Model(nn.Module):
             mx.expand_dims(h, axis=-2),
             (h.shape[0], h.shape[1], self.num_residual_streams, h.shape[2]),
         )
+
+        causal_cfg = self.__dict__.get("_omlx_ane_causal_pipeline_config")
+        if (
+            causal_cfg is not None
+            and causal_cfg.active
+            and not self.training
+            and gdn_sink is None
+            and streams.shape[0] == 1
+            and streams.shape[1] == 2 * causal_cfg.sequence_length
+            and not isinstance(fa_mask, mx.array)
+            and ssm_mask is None
+            and not qwen35_verify_qmm.is_row_exact_armed()
+        ):
+            from .ane_prefill import run_mistral5_causal_pair
+
+            streams = run_mistral5_causal_pair(
+                self, streams, h, layer_caches, causal_cfg
+            )
+            return self.wide_residual_readout.read_normed(streams, self.norm)
 
         shared_topk: mx.array | None = None
         for layer, layer_cache in zip(self.layers, layer_caches):

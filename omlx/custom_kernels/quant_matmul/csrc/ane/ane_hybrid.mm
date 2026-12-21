@@ -613,6 +613,78 @@ NSString *fp16_swiglu_down_bank_mil(
   return mil;
 }
 
+struct ClampedReLU2Shape {
+  int input_dim;
+  int hidden_dim;
+  int output_dim;
+  float clamp_scale;
+};
+
+NSString *fp16_clamped_relu2_bank_mil(
+    const std::vector<ClampedReLU2Shape> &shapes,
+    const std::vector<std::array<uint64_t, 2>> &offsets,
+    int sequence_length) {
+  NSMutableString *mil = [NSMutableString
+      stringWithString:
+          @"program(1.3)\n"
+           "[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", "
+           "\"3520.4.1\"}, {\"coremlc-version\", \"3520.5.1\"}})]\n{\n"];
+  for (size_t index = 0; index < shapes.size(); ++index) {
+    const auto &shape = shapes[index];
+    const auto &o = offsets[index];
+    const float inv_clamp = 1.0f / std::max(shape.clamp_scale, 1e-6f);
+    [mil appendFormat:
+             @"  func procedure%03zu<ios18>(tensor<fp16, [1, %d, 1, %d]> x) "
+              "{\n"
+              "    tensor<fp16, [%d, %d, 1, 1]> w1 = const()[name=string("
+              "\"w1\"), val=tensor<fp16, [%d, %d, 1, 1]>(BLOBFILE(path=string("
+              "\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
+              "    tensor<fp16, [%d, %d, 1, 1]> w2 = const()[name=string("
+              "\"w2\"), val=tensor<fp16, [%d, %d, 1, 1]>(BLOBFILE(path=string("
+              "\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
+              "    string pt = const()[name=string(\"pt\"), "
+              "val=string(\"valid\")];\n"
+              "    tensor<int32, [2]> st = const()[name=string(\"st\"), "
+              "val=tensor<int32, [2]>([1,1])];\n"
+              "    tensor<int32, [4]> pd = const()[name=string(\"pd\"), "
+              "val=tensor<int32, [4]>([0,0,0,0])];\n"
+              "    tensor<int32, [2]> dl = const()[name=string(\"dl\"), "
+              "val=tensor<int32, [2]>([1,1])];\n"
+              "    int32 gr = const()[name=string(\"gr\"), val=int32(1)];\n"
+              "    fp16 inv_c = const()[name=string(\"inv_c\"), "
+              "val=fp16(%.8f)];\n"
+              "    tensor<fp16, [1, %d, 1, %d]> h1 = conv(dilations=dl, "
+              "groups=gr, pad=pd, pad_type=pt, strides=st, weight=w1, x=x)"
+              "[name=string(\"c1\")];\n"
+              "    tensor<fp16, [1, %d, 1, %d]> hs = mul(x=h1, y=inv_c)"
+              "[name=string(\"scale\")];\n"
+              "    tensor<fp16, [1, %d, 1, %d]> ht = tanh(x=hs)"
+              "[name=string(\"tanh\")];\n"
+              "    tensor<fp16, [1, %d, 1, %d]> hr = relu(x=ht)"
+              "[name=string(\"relu\")];\n"
+              "    tensor<fp16, [1, %d, 1, %d]> hsq = mul(x=hr, y=hr)"
+              "[name=string(\"sq\")];\n"
+              "    tensor<fp16, [1, %d, 1, %d]> y = conv(dilations=dl, "
+              "groups=gr, pad=pd, pad_type=pt, strides=st, weight=w2, x=hsq)"
+              "[name=string(\"c2\")];\n"
+              "  } -> (y);\n",
+         index, shape.input_dim, sequence_length,
+         shape.hidden_dim, shape.input_dim, shape.hidden_dim, shape.input_dim,
+         static_cast<unsigned long long>(o[0]),
+         shape.output_dim, shape.hidden_dim, shape.output_dim, shape.hidden_dim,
+         static_cast<unsigned long long>(o[1]),
+         inv_clamp,
+         shape.hidden_dim, sequence_length,
+         shape.hidden_dim, sequence_length,
+         shape.hidden_dim, sequence_length,
+         shape.hidden_dim, sequence_length,
+         shape.hidden_dim, sequence_length,
+         shape.output_dim, sequence_length];
+  }
+  [mil appendString:@"}\n"];
+  return mil;
+}
+
 std::vector<_Float16> fp16_rows(const float *weight, int output_dim,
                                 int input_dim) {
   std::vector<_Float16> result(static_cast<size_t>(output_dim) * input_dim);
@@ -627,7 +699,7 @@ struct QuantizedMatrix {
 };
 
 QuantizedMatrix quantize_rows(const float *weight, int output_dim,
-                              int input_dim) {
+                              int input_dim, float scale_multiplier = 1.0f) {
   QuantizedMatrix result{
       std::vector<int8_t>(static_cast<size_t>(output_dim) * input_dim),
       std::vector<_Float16>(output_dim)};
@@ -638,7 +710,7 @@ QuantizedMatrix quantize_rows(const float *weight, int output_dim,
       maximum = std::max(maximum, std::abs(source[col]));
     }
     const float scale = std::max(maximum / 127.0f, 1.0e-8f);
-    result.scales[row] = static_cast<_Float16>(scale);
+    result.scales[row] = static_cast<_Float16>(scale * scale_multiplier);
     int8_t *destination =
         result.data.data() + static_cast<size_t>(row) * input_dim;
     for (int col = 0; col < input_dim; ++col) {
@@ -2080,6 +2152,147 @@ std::vector<std::shared_ptr<AneLinearModel>> ane_compile_linear_bank(
     builder.add(weight);
   }
   return builder.compile(ane_instance, 0, builder.size());
+}
+
+struct AneClampedReLU2BankBuilder::Impl {
+  struct Chunk {
+    std::vector<_Float16> w1;
+    std::vector<_Float16> w2;
+    ClampedReLU2Shape shape;
+  };
+  int sequence_length = 0;
+  std::vector<Chunk> chunks;
+};
+
+AneClampedReLU2BankBuilder::AneClampedReLU2BankBuilder(int sequence_length)
+    : impl_(std::make_unique<Impl>()) {
+  if (!ane_available()) {
+    throw std::runtime_error("Private ANE runtime is unavailable.");
+  }
+  if (sequence_length <= 1) {
+    throw std::invalid_argument("Invalid ANE ClampedReLU2 bank sequence.");
+  }
+  impl_->sequence_length = sequence_length;
+}
+
+AneClampedReLU2BankBuilder::~AneClampedReLU2BankBuilder() = default;
+
+void AneClampedReLU2BankBuilder::add(const array &w1_weight,
+                                     const array &w2_weight,
+                                     float clamp_scale) {
+  for (const auto *weight : {&w1_weight, &w2_weight}) {
+    if (weight->dtype() != float32 || weight->ndim() != 2 ||
+        !row_contiguous(*weight) || weight->shape(0) <= 0 ||
+        weight->shape(1) <= 0) {
+      throw std::invalid_argument(
+          "ANE ClampedReLU2 weights must be contiguous rank-2 float32 arrays.");
+    }
+  }
+  const int input_dim = static_cast<int>(w1_weight.shape(1));
+  const int hidden_dim = static_cast<int>(w1_weight.shape(0));
+  const int output_dim = static_cast<int>(w2_weight.shape(0));
+  if (static_cast<int>(w2_weight.shape(1)) != hidden_dim ||
+      clamp_scale <= 0.0f) {
+    throw std::invalid_argument("ANE ClampedReLU2 weight shape mismatch.");
+  }
+  // Store weights in FP16 (matching AneFusedBankBuilder) to avoid compounding
+  // per-row INT8 quantization error through squared ReLU. Absorb clamp_scale^2
+  // into w2 so the intermediate squared tanh-ReLU stays bounded in [0, 1].
+  const float w2_mult = clamp_scale * clamp_scale;
+  auto w1_fp16 = fp16_rows(w1_weight.data<float>(), hidden_dim, input_dim);
+  const float *w2_src = w2_weight.data<float>();
+  const size_t w2_count = static_cast<size_t>(output_dim) * hidden_dim;
+  std::vector<_Float16> w2_fp16(w2_count);
+  for (size_t i = 0; i < w2_count; ++i) {
+    w2_fp16[i] = static_cast<_Float16>(w2_src[i] * w2_mult);
+  }
+  Impl::Chunk chunk{
+      std::move(w1_fp16),
+      std::move(w2_fp16),
+      {input_dim, hidden_dim, output_dim, clamp_scale},
+  };
+  impl_->chunks.emplace_back(std::move(chunk));
+}
+
+int AneClampedReLU2BankBuilder::size() const {
+  return static_cast<int>(impl_->chunks.size());
+}
+
+std::vector<std::shared_ptr<AneLinearModel>>
+AneClampedReLU2BankBuilder::compile(int ane_instance, int start, int stop) {
+  const int count = static_cast<int>(impl_->chunks.size());
+  if (start < 0 || stop <= start || stop > count || stop - start > 256) {
+    throw std::invalid_argument("Invalid ANE ClampedReLU2 bank span.");
+  }
+  const int sequence_length = impl_->sequence_length;
+  const int span = stop - start;
+  std::vector<ClampedReLU2Shape> shapes;
+  shapes.reserve(span);
+  for (int index = start; index < stop; ++index) {
+    shapes.push_back(impl_->chunks[index].shape);
+  }
+
+  @autoreleasepool {
+    load_ane_framework();
+    NSDictionary *execution_options = ane_execution_options(ane_instance);
+    NSMutableData *weight_blob = [NSMutableData dataWithLength:64];
+    std::vector<std::array<uint64_t, 2>> offsets;
+    offsets.reserve(span);
+    for (int index = start; index < stop; ++index) {
+      const auto &chunk = impl_->chunks[index];
+      uint64_t w1_off = append_blob_chunk(
+          weight_blob, chunk.w1.data(),
+          chunk.w1.size() * sizeof(chunk.w1.front()), 1);
+      uint64_t w2_off = append_blob_chunk(
+          weight_blob, chunk.w2.data(),
+          chunk.w2.size() * sizeof(chunk.w2.front()), 1);
+      offsets.push_back({w1_off, w2_off});
+    }
+    auto *weight_header = static_cast<uint32_t *>(weight_blob.mutableBytes);
+    weight_header[0] = static_cast<uint32_t>(span * 2);
+    weight_header[1] = 2;
+    NSData *mil =
+        [fp16_clamped_relu2_bank_mil(shapes, offsets, sequence_length)
+            dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary *weight_map = @{
+      @"@model_path/weights/weight.bin" :
+          @{ @"offset" : @0, @"data" : weight_blob },
+    };
+
+    Class descriptor_class =
+        NSClassFromString(@"_ANEInMemoryModelDescriptor");
+    Class model_class = NSClassFromString(@"_ANEInMemoryModel");
+    id descriptor = ((id (*)(Class, SEL, id, id, id))objc_msgSend)(
+        descriptor_class, @selector(modelWithMILText:weights:optionsPlist:),
+        mil, weight_map, nil);
+    id model = ((id (*)(Class, SEL, id))objc_msgSend)(
+        model_class, @selector(inMemoryModelWithDescriptor:), descriptor);
+    if (!model) {
+      throw std::runtime_error(
+          "Private ANE ClampedReLU2 bank model creation failed.");
+    }
+    id identifier = ((id (*)(id, SEL))objc_msgSend)(
+        model, @selector(hexStringIdentifier));
+    AneLoadResult load_result = load_or_compile_ane_model(
+        model, identifier, ane_instance, execution_options, mil, @{
+          @"weight.bin" : weight_blob,
+        },
+        @"ANE ClampedReLU2 bank", @"ANE ClampedReLU2 bank");
+    auto program = std::make_shared<SharedAneProgram>(model, load_result,
+                                                      execution_options);
+    std::vector<std::shared_ptr<AneLinearModel>> result;
+    result.reserve(span);
+    for (int index = 0; index < span; ++index) {
+      const auto &chunk = impl_->chunks[start + index];
+      auto impl = std::make_unique<AneLinearModel::Impl>(
+          program, chunk.shape.input_dim, chunk.shape.output_dim,
+          sequence_length, index);
+      impl->weight_bytes_ =
+          (chunk.w1.size() + chunk.w2.size()) * sizeof(_Float16);
+      result.emplace_back(new AneLinearModel(std::move(impl)));
+    }
+    return result;
+  }
 }
 
 std::shared_ptr<AneLinearModel>

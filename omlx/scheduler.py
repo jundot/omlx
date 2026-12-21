@@ -3740,6 +3740,21 @@ class Scheduler:
             causal_floor = self._detect_qwen35_ane_causal_prefill_floor()
             if causal_floor > 0:
                 return causal_floor
+            for candidate in (
+                self.model,
+                getattr(self.model, "_vlm_model", None),
+                getattr(self.model, "_language_model", None),
+                getattr(self.model, "language_model", None),
+            ):
+                if getattr(candidate, "_omlx_ane_backend", None) == "mistral5" and (
+                    getattr(candidate, "_omlx_ane_mlp_prefill_count", 0)
+                    or getattr(candidate, "_omlx_ane_gdn_prefill_count", 0)
+                ):
+                    m5_seq = int(
+                        getattr(candidate, "_omlx_ane_prefill_sequence_length", 0) or 0
+                    )
+                    if m5_seq > 0:
+                        return m5_seq
             model_type = str(getattr(self.model, "model_type", "") or "")
             if not model_type:
                 model_type = str(

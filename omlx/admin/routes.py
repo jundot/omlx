@@ -90,22 +90,24 @@ from ..model_profiles import (
 )
 from ..model_settings import (
     MAX_LIGHTNING_MTP_DRAFT_TOKENS,
+    MOE_OFFLOAD_MTP_MODEL_TYPES,
     ModelSettings,
     ModelSettingsManager,
     ane_prefill_backend,
     ane_prefill_fraction,
+    ane_prefill_gdn_fraction,
+    ane_prefill_shared_fraction,
+    is_qwen4_exp_model_type,
     lora_adapter_conflict,
+    merge_chat_template_kwargs,
+    oq_a8_model_supported,
     resolve_lora_conflicts,
     resolve_qwen35_prefill_conflicts,
     resolve_vlm_mtp_conflicts,
     specprefill_draft,
     validate_ane_prefill,
-    validate_moe_expert_offload,
-    MOE_OFFLOAD_MTP_MODEL_TYPES,
-    is_qwen4_exp_model_type,
-    merge_chat_template_kwargs,
-    oq_a8_model_supported,
     validate_kv_compression_settings,
+    validate_moe_expert_offload,
 )
 from ..oqh import remote_search
 from ..oqh.format import is_oqh_checkpoint
@@ -308,7 +310,18 @@ def _ane_prefill_budget_error(settings: dict, model_type: str | None) -> str | N
     Without this check the save succeeds and the next load silently disables
     ANE prefill. Shared by the settings PUT handler and snapshot application.
     """
-    if ane_prefill_backend(model_type) != "qwen":
+    backend = ane_prefill_backend(model_type)
+    if backend == "mistral5":
+        causal_pipeline = bool(settings.get("qwen35_ane_prefill_causal_pipeline"))
+        dual_ane = settings.get("qwen35_ane_prefill_dual_ane", True)
+        gdn = settings.get("qwen35_ane_prefill_gdn", True)
+        if causal_pipeline:
+            if not dual_ane:
+                return "Causal 2-chunk ANE pipeline requires dual ANE."
+            if not gdn:
+                return "Causal 2-chunk ANE pipeline requires ANE GDN/GDP offload."
+        return None
+    if backend != "qwen":
         return None
     fraction = ane_prefill_fraction(
         settings.get("qwen35_ane_prefill_fraction"), model_type
@@ -2570,6 +2583,14 @@ def _model_options(model_info: dict, settings) -> dict:
     ane_backend = (
         None if model_info.get("is_helper") or oqh else ane_prefill_backend(model_type)
     )
+    if ane_backend == "mistral5":
+        try:
+            from ..custom_kernels.nax import is_nax_available
+
+            if is_nax_available():
+                ane_backend = None
+        except Exception:
+            pass
     return {
         "thinking_forced": is_k2,
         "thinking_modes": thinking_modes,
@@ -2581,6 +2602,10 @@ def _model_options(model_info: dict, settings) -> dict:
         "reasoning_levels": reasoning_levels(model_info),
         "ane_prefill_backend": ane_backend,
         "ane_prefill_default_fraction": ane_prefill_fraction(None, model_type),
+        "ane_prefill_default_gdn_fraction": ane_prefill_gdn_fraction(None, model_type),
+        "ane_prefill_default_shared_fraction": ane_prefill_shared_fraction(
+            None, model_type
+        ),
         "ane_prefill_mlp_fractions": [1 / 3, 0.5] if ane_backend == "k2" else [],
         "ane_prefill_shared_fractions": [0, 1 / 3, 1] if ane_backend == "k2" else [],
         "embedding_audio_supported": model_type == "embedding_gemma2"
@@ -3486,7 +3511,7 @@ async def update_model_settings(
     if "qwen35_ane_prefill_shared_fraction" in sent:
         value = request.qwen35_ane_prefill_shared_fraction
         current_settings.qwen35_ane_prefill_shared_fraction = (
-            1.0 if value is None else value
+            None if value is None else float(value)
         )
     if "qwen35_ane_prefill_max_layers" in sent:
         value = request.qwen35_ane_prefill_max_layers
@@ -3503,12 +3528,23 @@ async def update_model_settings(
         current_settings.qwen35_ane_prefill_gdn = bool(request.qwen35_ane_prefill_gdn)
     if "qwen35_ane_prefill_gdn_fraction" in sent:
         value = request.qwen35_ane_prefill_gdn_fraction
-        if value is None or not 0.05 <= value <= 0.90:
-            raise HTTPException(
-                status_code=400,
-                detail="GDN ANE fraction must be between 0.05 and 0.90.",
+        gdn_backend = ane_prefill_backend(entry.config_model_type)
+        if gdn_backend == "mistral5":
+            if value is not None and not 0.0 <= value <= 1.0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="GDN/GDP ANE fraction must be between 0.0 and 1.0.",
+                )
+            current_settings.qwen35_ane_prefill_gdn_fraction = (
+                None if value is None else float(value)
             )
-        current_settings.qwen35_ane_prefill_gdn_fraction = float(value)
+        else:
+            if value is None or not 0.05 <= value <= 0.90:
+                raise HTTPException(
+                    status_code=400,
+                    detail="GDN ANE fraction must be between 0.05 and 0.90.",
+                )
+            current_settings.qwen35_ane_prefill_gdn_fraction = float(value)
     if "qwen35_ane_prefill_gdn_max_layers" in sent:
         value = request.qwen35_ane_prefill_gdn_max_layers
         if value is None or value < 0:
@@ -9819,7 +9855,21 @@ async def start_ane_tuning(
             detail="ANE prefill cannot run with a LoRA adapter; remove the adapter to tune.",
         )
 
-    tuning_request.backend = "k2" if entry.config_model_type == "k2_horizon" else "qwen"
+    resolved_backend = ane_prefill_backend(entry.config_model_type)
+    if resolved_backend == "mistral5":
+        try:
+            from ..custom_kernels.nax import is_nax_available
+
+            if is_nax_available():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Mistral Large 5 ANE prefill is disabled on NAX GPUs.",
+                )
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+    tuning_request.backend = resolved_backend or "qwen"
     cleanup_old_runs()
     run = create_run(tuning_request)
     _drop_idle_gpu_power_cap()

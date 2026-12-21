@@ -84,6 +84,7 @@ private:
       const std::string &, const mlx::core::array &, int, int, int);
   friend class AneLinearBankBuilder;
   friend class AneFusedBankBuilder;
+  friend class AneClampedReLU2BankBuilder;
   friend std::shared_ptr<AneLinearModel>
   ane_compile_linear(const mlx::core::array &, int, int);
   friend std::vector<std::shared_ptr<AneLinearModel>>
@@ -134,6 +135,27 @@ public:
   void add(const mlx::core::array &gate_weight,
            const mlx::core::array &up_weight,
            const mlx::core::array &down_weight);
+  int size() const;
+  std::vector<std::shared_ptr<AneLinearModel>>
+  compile(int ane_instance, int start, int stop);
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// Incremental builder for INT8 fused ClampedReLU2 FFN procedure banks
+// (w1 -> tanh-clamped ReLU^2 -> w2) executed entirely inside ANE SRAM.
+class AneClampedReLU2BankBuilder {
+public:
+  explicit AneClampedReLU2BankBuilder(int sequence_length);
+  ~AneClampedReLU2BankBuilder();
+  AneClampedReLU2BankBuilder(const AneClampedReLU2BankBuilder &) = delete;
+  AneClampedReLU2BankBuilder &
+  operator=(const AneClampedReLU2BankBuilder &) = delete;
+
+  void add(const mlx::core::array &w1_weight,
+           const mlx::core::array &w2_weight, float clamp_scale = 16.0f);
   int size() const;
   std::vector<std::shared_ptr<AneLinearModel>>
   compile(int ane_instance, int start, int stop);

@@ -8,6 +8,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ...custom_kernels.nax_skinny_qmm import gpu_cores
+from .. import qwen35_verify_qmm
 from .config import TextConfig
 from .kernels import rms_norm_gated_64
 
@@ -669,13 +670,36 @@ class MistralGDPAttention(nn.Module):
         cache: Any | None = None,
         gdn_sink: list[Any] | None = None,
     ) -> mx.array:
-        batch, seq_len, _ = x.shape
+        ane_wqkv = self.__dict__.get("_omlx_ane_wqkv_state")
+        if (
+            ane_wqkv is not None
+            and not self.training
+            and mask is None
+            and x.ndim == 3
+            and x.shape[0] == 1
+            and x.shape[1] == ane_wqkv.sequence_length
+            and not qwen35_verify_qmm.is_row_exact_armed()
+        ):
+            qkv_gate = ane_wqkv.forward(x)
+        else:
+            qkv_gate = self.wqkv_gate(x)
+        decay_beta = self.w_decay_beta(x)
+        return self._forward_from_projections(
+            qkv_gate, decay_beta, mask=mask, cache=cache, gdn_sink=gdn_sink
+        )
 
-        qkv_gate = self.wqkv_gate(x)
+    def _forward_from_projections(
+        self,
+        qkv_gate: mx.array,
+        decay_beta: mx.array,
+        mask: mx.array | None = None,
+        cache: Any | None = None,
+        gdn_sink: list[Any] | None = None,
+    ) -> mx.array:
+        batch, seq_len, _ = qkv_gate.shape
         mixed_qkv = qkv_gate[..., : self.conv_dim]
         gate = qkv_gate[..., self.conv_dim :]
 
-        decay_beta = self.w_decay_beta(x)
         decay = decay_beta[..., : self.num_v_heads]
         beta_logits = decay_beta[..., self.num_v_heads :].reshape(
             batch, seq_len, self.num_v_heads, self.num_householder
@@ -685,7 +709,7 @@ class MistralGDPAttention(nn.Module):
             conv_state = cache[0]
         else:
             conv_state = mx.zeros(
-                (batch, self.conv_kernel_size - 1, self.conv_dim), dtype=x.dtype
+                (batch, self.conv_kernel_size - 1, self.conv_dim), dtype=qkv_gate.dtype
             )
 
         if mask is not None:
