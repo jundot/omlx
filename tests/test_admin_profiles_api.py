@@ -836,6 +836,22 @@ class TestDefaultModelPointer:
         assert admin_routes._get_server_state().default_model == "model-a"
         assert r.json()["settings"]["is_default"] is True
 
+    def test_failed_save_keeps_default_and_pin(self, client, monkeypatch):
+        c, mgr = client
+        url = "/admin/api/models/model-a/settings"
+        response = c.put(url, json={"is_default": True, "is_pinned": True})
+        assert response.status_code == 200, response.text
+
+        def fail_write(data):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(mgr, "_write_settings_file", fail_write)
+        with pytest.raises(OSError, match="disk full"):
+            c.put(url, json={"is_default": False, "is_pinned": False})
+
+        assert admin_routes._get_server_state().default_model == "model-a"
+        assert admin_routes._get_engine_pool().get_entry("model-a").is_pinned is True
+
     def test_unsetting_the_current_default_clears_the_pointer(self, client):
         c, _ = client
         c.put("/admin/api/models/model-a/settings", json={"is_default": True})
