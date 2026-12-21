@@ -47,8 +47,6 @@ _MIN_NATIVE_TOKENS = 256
 # 16-row chunks were faster than 32 rows on M3 Ultra and M5 Max and 24 rows on M5 Pro.
 # 16 rows at dim 512 use 23 KiB of the 32 KiB threadgroup memory.
 _MAX_PADDED_ROWS = 16
-# Rows kernel: 320 simdgroups a launch were faster than 160, 240, 480 and 640 on
-# M5 Pro, where it beat the chunked kernel up to dim 128 and not at 256 or 512.
 _ROWS_SIMDGROUPS = 320
 _ROWS_MAX_DIM = 128
 # Longer query blocks keep the dequantized fused-SDPA route.
@@ -834,7 +832,6 @@ _MPP_ROWS_SOURCE = r"""
         if (live[i])
             unmasked_end = min(unmasked_end, row_end[i]);
     }
-    // Tiles inside [valid_start, unmasked_end) skip the per-element mask test.
     unmasked_end = HasMask ? 0 : simd_min(unmasked_end);
 
     constexpr auto qk_desc = matmul2d_descriptor(16, BK, Dim, false, true, false);
@@ -850,7 +847,6 @@ _MPP_ROWS_SOURCE = r"""
     using OTile = decltype(pv_op.template get_destination_cooperative_tensor<
         decltype(p_slice), decltype(v_first), float>());
     if (LaneLayout) {
-        // Report the destination elements this lane owns, as row * 64 + column.
         STile s_ct;
         OTile o_ct;
         #pragma clang loop unroll(full)
@@ -1112,7 +1108,6 @@ def _rows_lanes_as_assumed(dim: int, bits: int) -> bool:
         owned = []
     holds = len(owned) == 32
     for lane, elements in enumerate(owned):
-        # The rows kernel hard-codes these rows and columns of both destinations.
         fm = ((lane >> 2) & 4) | ((lane >> 1) & 3)
         fn = (((lane >> 2) & 2) | (lane & 1)) * 4
         assumed = [
@@ -1265,9 +1260,7 @@ def _native_attention(
     # signed-code bound leaves headroom below 65,504.
     max_code = -cache.value_codec.minimum_code
     accumulator = (
-        mx.float16
-        if not rows_kernel and partition_tiles * 64 * max_code <= 49_152
-        else mx.float32
+        mx.float16 if partition_tiles * 64 * max_code <= 49_152 else mx.float32
     )
     params = mx.array(
         [tokens, blocks, _float_bits(float(scale)), int(causal)], dtype=mx.uint32

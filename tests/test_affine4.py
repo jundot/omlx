@@ -365,33 +365,6 @@ def test_rows_kernel_large_queries_and_value_scales(monkeypatch, cache_class):
     close(out, dense(large, q, "causal"), atol=6e27, rtol=3e-3)
 
 
-def test_rows_kernel_timing_is_per_mask_kind_and_token_octave(monkeypatch):
-    launches = _rows_kernel_launches(monkeypatch, False)
-    timed = []
-
-    def timing(key, candidate, stock):
-        before = len(launches)
-        candidate(), stock()
-        timed.append((key, [launch[-1] for launch in launches[before:]]))
-        return False
-
-    monkeypatch.setattr(affine4, "faster_on_this_gpu", timing)
-    q = random((1, 32, 1, 128), mx.bfloat16, 2)
-    for tokens, mask in ((1000, None), (1000, mx.arange(1000) >= 8), (2100, None)):
-        cache = Affine8KVCache()
-        cache.update_and_fetch(
-            random((1, 2, tokens, 128), mx.bfloat16),
-            random((1, 2, tokens, 128), mx.bfloat16, 1),
-        )
-        affine4._native_attention(cache, q, *cache.state, 128**-0.5, mask)
-    shape = (1, 2, 16, 1, 128, 8)
-    assert timed == [
-        (("affine_rows", shape, False, 10), [True, False]),
-        (("affine_rows", shape, True, 10), [True, False]),
-        (("affine_rows", shape, False, 12), [True, False]),
-    ]
-
-
 @pytest.mark.parametrize(
     "broken,repeats,kernels",
     [

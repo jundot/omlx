@@ -529,10 +529,6 @@ def _reset_batched_decode_qmm():
 
 @pytest.fixture(autouse=True)
 def _chunked_affine_attention(monkeypatch):
-    """Keep packed attention on the chunked kernel unless a test picks the rows kernel.
-
-    Which kernel runs is otherwise a wall-clock timing, kept for the process.
-    """
     affine4 = sys.modules.get("omlx.affine4")
     if affine4 is not None:
         monkeypatch.setattr(affine4, "faster_on_this_gpu", lambda *args: False)
