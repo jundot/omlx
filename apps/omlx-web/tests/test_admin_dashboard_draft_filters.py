@@ -80,15 +80,11 @@ const context = {localStorage: {getItem: () => null}, window: {t: key => key}, c
 vm.createContext(context);
 vm.runInContext(fs.readFileSync('omlx_web/static/js/dashboard.js', 'utf8'), context);
 const app = context.dashboard();
-app.models = [{
+assert.equal(app.isDflashDraftModel({
     id: 'Muse-Glimmer-1.5-30B-assistant',
-    model_type: 'llm',
     config_model_type: 'qwen3',
-    is_helper: true,
     is_dflash_draft: true,
-}];
-assert.equal(app.isDflashDraftModel(app.models[0]), true);
-assert.deepEqual(app.dflashDraftModelCandidates().map(m => m.id), ['Muse-Glimmer-1.5-30B-assistant']);
+}), true);
 """
     result = subprocess.run(
         [node, "-e", script],

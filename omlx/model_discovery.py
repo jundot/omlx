@@ -213,9 +213,7 @@ def is_dflash_draft_config(config: dict) -> bool:
         architectures = [architectures]
     elif not isinstance(architectures, list | tuple | set):
         architectures = []
-    if any("dflash" in str(arch).lower() for arch in architectures):
-        return True
-    return str(config.get("model_type") or "").lower() == "muse_glimmer_assistant"
+    return any("dflash" in str(arch).lower() for arch in architectures)
 
 
 # Known VLM architectures
