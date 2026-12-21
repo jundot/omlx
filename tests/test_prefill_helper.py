@@ -1,6 +1,5 @@
 """Prefill Accelerator: a split prefill must match the whole-model prefill."""
 
-import collections
 import itertools
 import json
 import os
@@ -1826,7 +1825,7 @@ class _FakeSearch:
         self.node_id = self.name = node_id
         self.gpus, self.fails, self.calls, self.closed = 1, fails, [], False
         self.codes, self.peers = codes, ()
-        self.took = collections.defaultdict(threading.Event)
+        self.took = {code: threading.Event() for code in self.codes}
 
     def search_stream(self, take, code):
         while (item := take()) is not None:

@@ -291,10 +291,10 @@ _WIDE_WRITE_SOURCE = """
     }
 """
 
-_INDEXER_SCORES_H4_D128_SOURCE = """
-    // Fused NoPE DSA indexer score kernel for H=4, D=128 (decode, MTP verify & non-NAX).
+_INDEXER_SCORES_D128_SOURCE = """
+    // Fused NoPE DSA indexer score kernel for H heads of D=128 (decode, MTP verify & non-NAX).
     // Grid: (32, ceil(kv_len / 16), B * L), threadgroup: (32, 1, 1).
-    // q: [B, L, 4, 128], k: [B, kv_len, 128], w: [B, L, 4] (fp32), meta: [q_offset, sentinel_mode]
+    // q: [B, L, H, 128], k: [B, kv_len, 128], w: [B, L, H] (fp32)
     // out: [B, L, kv_len] (T_OUT)
     const uint lane = thread_position_in_threadgroup.x; // 0..31
     const uint tile = threadgroup_position_in_grid.y;
@@ -312,19 +312,16 @@ _INDEXER_SCORES_H4_D128_SOURCE = """
 
     const uint q_pos = uint(q_offset[0]) + l;
 
-    // Load all 4 heads of q[b, l, :, lane*4..lane*4+3] and w[b, l, :] into registers.
-    float q0[4], q1[4], q2[4], q3[4];
-    const uint q_base = (bl * 4) * 128 + lane * 4;
-    for (uint i = 0; i < 4; ++i) {
-        q0[i] = float(q[q_base + 0 * 128 + i]);
-        q1[i] = float(q[q_base + 1 * 128 + i]);
-        q2[i] = float(q[q_base + 2 * 128 + i]);
-        q3[i] = float(q[q_base + 3 * 128 + i]);
+    // Load every head of q[b, l, :, lane*4..lane*4+3] and w[b, l, :] into registers.
+    float qh[H][4];
+    float wh[H];
+    const uint q_base = (bl * H) * 128 + lane * 4;
+    for (uint h = 0; h < H; ++h) {
+        for (uint i = 0; i < 4; ++i) {
+            qh[h][i] = float(q[q_base + h * 128 + i]);
+        }
+        wh[h] = w[bl * H + h];
     }
-    const float w0 = w[bl * 4 + 0];
-    const float w1 = w[bl * 4 + 1];
-    const float w2 = w[bl * 4 + 2];
-    const float w3 = w[bl * 4 + 3];
 
     const uint k_end = min(k_start + 16, kv_len);
     const uint k_batch_base = b * kv_len * 128;
@@ -343,21 +340,20 @@ _INDEXER_SCORES_H4_D128_SOURCE = """
         float k2 = float(k[k_off + 2]);
         float k3 = float(k[k_off + 3]);
 
-        float d0 = fma(q0[0], k0, fma(q0[1], k1, fma(q0[2], k2, q0[3] * k3)));
-        float d1 = fma(q1[0], k0, fma(q1[1], k1, fma(q1[2], k2, q1[3] * k3)));
-        float d2 = fma(q2[0], k0, fma(q2[1], k1, fma(q2[2], k2, q2[3] * k3)));
-        float d3 = fma(q3[0], k0, fma(q3[1], k1, fma(q3[2], k2, q3[3] * k3)));
-
-        d0 = simd_sum(d0);
-        d1 = simd_sum(d1);
-        d2 = simd_sum(d2);
-        d3 = simd_sum(d3);
+        float d[H];
+        for (uint h = 0; h < H; ++h) {
+            d[h] = simd_sum(
+                fma(qh[h][0], k0, fma(qh[h][1], k1, fma(qh[h][2], k2, qh[h][3] * k3))));
+        }
 
         if (lane == 0) {
-            float sc = (d0 > 0.0f ? d0 : 0.0f) * w0
-                     + (d1 > 0.0f ? d1 : 0.0f) * w1
-                     + (d2 > 0.0f ? d2 : 0.0f) * w2
-                     + (d3 > 0.0f ? d3 : 0.0f) * w3;
+            float sc = (d[0] > 0.0f ? d[0] : 0.0f) * wh[0]
+                     + (d[1] > 0.0f ? d[1] : 0.0f) * wh[1]
+                     + (d[2] > 0.0f ? d[2] : 0.0f) * wh[2]
+                     + (d[3] > 0.0f ? d[3] : 0.0f) * wh[3];
+            for (uint h = 4; h < H; ++h) {
+                sc += (d[h] > 0.0f ? d[h] : 0.0f) * wh[h];
+            }
             out[out_base + kp] = T_OUT(sc);
         }
     }
@@ -660,14 +656,14 @@ _AFFINE_HEAD = """
         const uint lane = tid % 32;
         const uint base = tid / 32 * 2;
         float acc[2] = {};
-        for (uint p = lane; p < 384; p += 32) {
+        for (uint p = lane; p < K / 8; p += 32) {
             float a[8], sum = 0;
             for (uint j = 0; j < 8; ++j) {
                 a[j] = x[p * 8 + j];
                 sum += a[j];
             }
             for (uint r = 0; r < 2; ++r) {
-                uint offset = (base + r) * 384 + p;
+                uint offset = (base + r) * (K / 8) + p;
                 uint2 u = packed[offset];
                 float dot = 0;
                 for (uint j = 0; j < 8; ++j)
@@ -683,8 +679,8 @@ _AFFINE_HEAD = """
         const uint lane = tid % 8;
         const uint row = tid / 8;
         float acc[M] = {};
-        for (uint g = lane; g < 48; g += 8) {
-            uint offset = row * 48 + g;
+        for (uint g = lane; g < K / 64; g += 8) {
+            uint offset = row * (K / 64) + g;
             float scale = float(scales[offset]), bias = float(biases[offset]);
             for (uint p = 0; p < 8; ++p) {
                 uint2 u = packed[offset * 8 + p];
@@ -694,7 +690,7 @@ _AFFINE_HEAD = """
                 for (uint m = 0; m < M; ++m) {
                     float dot = 0;
                     for (uint j = 0; j < 8; ++j)
-                        dot += x[m * 3072 + g * 64 + p * 8 + j] * d[j];
+                        dot += x[m * K + g * 64 + p * 8 + j] * d[j];
                     acc[m] += dot;
                 }
             }
@@ -718,7 +714,7 @@ def affine_decode_head(
     )
     return kernel(
         inputs=[x, weight, scales, biases],
-        template=[("M", rows)],
+        template=[("M", rows), ("K", x.shape[2])],
         grid=(vocab * (16 if rows == 1 else 8), 1, 1),
         threadgroup=(64, 1, 1),
         output_shapes=[(1, rows, vocab)],
@@ -758,7 +754,7 @@ def clamped_relu2_fast(x: mx.array, clamp_scale: float) -> mx.array:
     return out.reshape(x.shape)
 
 
-def indexer_scores_h4_d128(
+def indexer_scores_d128(
     q_chunk: mx.array,
     k: mx.array,
     w_chunk: mx.array,
@@ -767,35 +763,35 @@ def indexer_scores_h4_d128(
     out_dtype: mx.Dtype,
     sentinel: float,
 ) -> mx.array:
-    """Fused NoPE DSA indexer score kernel for H=4, D=128.
+    """Fused NoPE DSA indexer score kernel for H=4 or H=8, D=128.
 
     Args:
-        q_chunk: [B, lc, 4, 128]
+        q_chunk: [B, lc, H, 128]
         k: [B, 1, kv_len, 128]
-        w_chunk: [B, lc, 4] (float32)
+        w_chunk: [B, lc, H] (float32)
         q_offset: causal starting position of q_chunk[:, 0]
         out_dtype: bfloat16/float16 (for native topk) or float32
         sentinel: causal mask fill value (-1e30 for bf16/fp16, -inf for fp32)
     """
     batch, lc, n_heads, head_dim = q_chunk.shape
     kv_len = k.shape[2]
-    assert n_heads == 4 and head_dim == 128
+    assert n_heads in (4, 8) and head_dim == 128
     kernel = _get_kernel(
-        "ml5_indexer_scores_h4_d128",
+        "ml5_indexer_scores_d128",
         ["q", "k", "w", "q_offset", "sentinel"],
         ["out"],
-        _INDEXER_SCORES_H4_D128_SOURCE,
+        _INDEXER_SCORES_D128_SOURCE,
     )
     n_tiles = (kv_len + 15) // 16
     (out,) = kernel(
         inputs=[
             mx.contiguous(q_chunk),
-            mx.contiguous(k.squeeze(1)),
+            k.squeeze(1),
             mx.contiguous(w_chunk.astype(mx.float32)),
             mx.array([q_offset], dtype=mx.int32),
             mx.array([sentinel], dtype=mx.float32),
         ],
-        template=[("T_IO", q_chunk.dtype), ("T_OUT", out_dtype)],
+        template=[("T_IO", q_chunk.dtype), ("T_OUT", out_dtype), ("H", n_heads)],
         grid=(32, n_tiles, batch * lc),
         threadgroup=(32, 1, 1),
         output_shapes=[(batch, lc, kv_len)],

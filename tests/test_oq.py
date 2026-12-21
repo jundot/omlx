@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for oQ (oMLX Universal Dynamic Quantization)."""
 
+import gc
 import importlib.util
 import json
 import os
@@ -10,6 +11,7 @@ import struct
 import subprocess
 import sys
 import threading
+import weakref
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -3513,6 +3515,111 @@ class TestQuantizeChunked:
         assert mx.array_equal(out["model.layers.1.mlp.down_proj.weight"], packed)
         assert mx.array_equal(out["model.norm.weight"], tensors["model.norm.weight"])
 
+    def test_refine_writer_ignores_mtp_tensors_when_scheduling_shard_flush(
+        self, tmp_path
+    ):
+        w = mx.random.normal((8, 64))
+        packed, scales, biases = mx.quantize(w, group_size=64, bits=4)
+        parts = {"weight": packed, "scales": scales, "biases": biases}
+        tensors = {}
+        for base in (
+            "model.layers.0.mlp.down_proj",
+            "mtp.fc_embedding",
+            "mtp.hyper_connection_mixer.input_mix_weight_down",
+        ):
+            for part, value in parts.items():
+                tensors[f"{base}.{part}"] = value
+        path = tmp_path / "model.safetensors"
+        mx.save_safetensors(str(path), tensors)
+        quantization = {"bits": 4, "group_size": 64, "mode": "affine"}
+        writer = _OQRefineWriter(
+            tmp_path, {k: path.name for k in tensors}, quantization
+        )
+        refined = mx.zeros_like(packed)
+
+        assert writer.last_layer[path.name] == 0
+        writer.write("model.layers.0.mlp.down_proj", refined)
+        writer.layer_done(0)
+        out = mx.load(str(path))
+
+        assert writer.pending == {}
+        assert mx.array_equal(out["model.layers.0.mlp.down_proj.weight"], refined)
+        assert mx.array_equal(out["mtp.fc_embedding.weight"], packed)
+
+    def test_streamed_refine_releases_embedded_and_previous_block_between_layers(
+        self, monkeypatch
+    ):
+        class _View:
+            def __init__(self, parent):
+                self.parent = parent
+
+        class _FakeEmbedded:
+            shape = (2, 4, 8)
+
+            def __getitem__(self, _item):
+                return _View(self)
+
+        class _DummyBlock:
+            pass
+
+        embedded_ref = None
+        block_refs = []
+        alive_before_layer_1 = []
+
+        def fake_embed(_weight, _calib, _config):
+            nonlocal embedded_ref
+            obj = _FakeEmbedded()
+            embedded_ref = weakref.ref(obj)
+            return obj
+
+        def fake_iter_blocks(_source, _config, *, trust_remote_code=False):
+            for idx in range(2):
+                if idx == 1:
+                    gc.collect()
+                    alive_before_layer_1.append(
+                        (block_refs[0]() is not None, embedded_ref() is not None)
+                    )
+                block = _DummyBlock()
+                block_refs.append(weakref.ref(block))
+                yield idx, block, False
+                del block
+
+        monkeypatch.setattr(oq, "load_mlx_lm_tokenizer", lambda *a, **kw: object())
+        monkeypatch.setattr(
+            oq, "_load_calibration_data", lambda *a, **kw: mx.zeros((2, 4), mx.int32)
+        )
+        monkeypatch.setattr(oq, "_streamed_embed_weight", lambda *a, **kw: object())
+        monkeypatch.setattr(oq, "_streamed_embed", fake_embed)
+        monkeypatch.setattr(
+            oq,
+            "_prepare_layer_inputs",
+            lambda _m, _l, _ids, inputs, **_kw: (inputs, [None], None),
+        )
+        monkeypatch.setattr(
+            oq, "_oqe_calibration_batch_plan", lambda *a, **kw: {"micro_batch_size": 1}
+        )
+        monkeypatch.setattr(oq, "_iter_streamed_layer_blocks", fake_iter_blocks)
+        monkeypatch.setattr(
+            oq, "_forward_layer_result", lambda *a, **kw: (mx.ones((1, 4, 8)), None)
+        )
+        monkeypatch.setattr(
+            oq,
+            "_refine_slots",
+            lambda _b, _p, _i, run_slots, _w, _s: run_slots(MagicMock()),
+        )
+        monkeypatch.setattr(mx, "eval", lambda *a, **kw: None)
+
+        oq._refine_oqe_streamed(
+            "/fake/source",
+            {"model_type": "llama", "num_hidden_layers": 2},
+            MagicMock(),
+            {"skipped_layers": 0},
+            trust_remote_code=False,
+            progress=lambda *a: None,
+        )
+
+        assert alive_before_layer_1 == [(False, False)]
+
     def test_weighted_3d_expert_importance_chunked(self, monkeypatch):
         monkeypatch.setattr("omlx.oq._QUANTIZE_CHUNK_BYTES", 128)
         w = mx.random.normal((4, 2, 64)).astype(mx.float16)
@@ -6030,7 +6137,13 @@ class TestQuantizeOqStreamingPassthroughDtypes:
                 str(src), str(tmp_path / "out"), oq_level=4, text_only=True
             )
 
-    def test_unindexed_safetensors_file_is_not_read_as_a_shard(self, tmp_path):
+    @pytest.mark.parametrize(
+        "index_name",
+        ["model.safetensors.index.json", "consolidated.safetensors.index.json"],
+    )
+    def test_unindexed_safetensors_file_is_not_read_as_a_shard(
+        self, tmp_path, index_name
+    ):
         src = tmp_path / "src"
         src.mkdir()
         hidden = 64
@@ -6042,7 +6155,7 @@ class TestQuantizeOqStreamingPassthroughDtypes:
         }
         shard = "model-00001-of-00001.safetensors"
         np_save(backbone, str(src / shard))
-        (src / "model.safetensors.index.json").write_text(
+        (src / index_name).write_text(
             json.dumps({"weight_map": {k: shard for k in backbone}})
         )
         np_save(
