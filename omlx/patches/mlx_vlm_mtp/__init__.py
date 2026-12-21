@@ -76,8 +76,65 @@ def apply_mlx_vlm_mtp_patch() -> bool:
         logger.debug("Qwen3.5 MoE VLM MTP sanitize patch did not apply")
     if not inkling_vlm_runtime.apply_sanitize():
         logger.debug("Inkling MTP sanitize hook did not apply")
+    _install_unbound_mtp_filter()
 
     return True
+
+
+def _has_attached_mtp(model) -> bool:
+    """True when the model holds a module under an ``mtp`` path component.
+
+    Architectures that manage their own head may nest it anywhere, so the
+    module tree is searched rather than a fixed attribute.
+    """
+    named_modules = getattr(model, "named_modules", None)
+    if callable(named_modules):
+        return any("mtp" in name.split(".") for name, _ in named_modules())
+    hosts = (model, getattr(model, "language_model", None))
+    return any(getattr(h, "mtp", None) is not None for h in hosts if h is not None)
+
+
+def drop_unbound_mtp_weights(model, weights: dict) -> dict:
+    """Drop persisted ``mtp.*`` tensors when the model has no MTP head.
+
+    The runtime patches attach the head only when MTP decode is enabled for
+    this load. A checkpoint that ships ``mtp.*`` weights would then fail
+    strict ``load_weights`` (issue #1404), so the unused tensors are left
+    unloaded instead of being bound to an idle module.
+    """
+    if _has_attached_mtp(model):
+        return weights
+    kept = {k: v for k, v in weights.items() if "mtp" not in k.split(".")}
+    dropped = len(weights) - len(kept)
+    if dropped:
+        nbytes = sum(
+            getattr(v, "nbytes", 0) for k, v in weights.items() if k not in kept
+        )
+        logger.info(
+            "MTP disabled: skipped %d unused mtp.* tensors (%.2f GB)",
+            dropped,
+            nbytes / 1e9,
+        )
+    return kept
+
+
+def _install_unbound_mtp_filter() -> None:
+    try:
+        from mlx_vlm import utils as vlm_utils
+    except Exception as e:
+        logger.debug(f"mlx_vlm.utils not importable for MTP filter: {e}")
+        return
+    original = vlm_utils.load_model_weights
+    if getattr(original, "_omlx_unbound_mtp_filter", False):
+        return
+
+    def load_model_weights(model, config, weights, *args, **kwargs):
+        return original(
+            model, config, drop_unbound_mtp_weights(model, weights), *args, **kwargs
+        )
+
+    load_model_weights._omlx_unbound_mtp_filter = True
+    vlm_utils.load_model_weights = load_model_weights
 
 
 # The unscoped sweep, in the order it has always run. Every entry in

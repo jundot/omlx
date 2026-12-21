@@ -216,7 +216,14 @@ def test_glm_sanitize_quantize_and_mtp_preserve_scales(mtp_naming, with_scale):
         linear_attn_config={"num_heads": 2, "head_dim": 32},
         num_nextn_predict_layers=1,
     )
-    model = Model(ModelConfig(text_config=config, model_type="glm5_next"))
+    from omlx.patches import mlx_lm_mtp
+
+    was_active = mlx_lm_mtp.is_mtp_active()
+    mlx_lm_mtp.set_mtp_active(True)
+    try:
+        model = Model(ModelConfig(text_config=config, model_type="glm5_next"))
+    finally:
+        mlx_lm_mtp.set_mtp_active(was_active)
     ws2 = mx.array([0.01, 0.1, 1.0, 3.0], mx.float32)
     backbone = "language_model.model.layers.0.mlp.switch_mlp.gate_proj"
     mtp = "language_model.mtp.0.block.mlp.switch_mlp.gate_proj"

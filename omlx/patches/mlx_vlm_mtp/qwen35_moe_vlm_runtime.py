@@ -264,9 +264,8 @@ def _patch_vlm_language_model(q35moe_lang: Any) -> None:
         self._omlx_mtp_decode_enabled = bool(
             n_mtp > 0 and attach_enabled and is_mtp_active()
         )
-        if n_mtp > 0 and attach_enabled:
-            self.mtp = q35moe_lang.MTPModule(args)
         if self._omlx_mtp_decode_enabled:
+            self.mtp = q35moe_lang.MTPModule(args)
             # Depth-k chained drafting works on this path: mtp_forward
             # supports return_hidden below, and rollback uses mlx-vlm's
             # stock rollback_speculative_cache (native partial accepts).

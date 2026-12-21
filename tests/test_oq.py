@@ -9171,7 +9171,15 @@ class TestGlm5NextLayerWalk:
         config = _tiny_config()
         config.text_config.index_topk = 2048
         config.text_config.num_nextn_predict_layers = 1
-        model = Model(config)
+        from omlx.patches.mlx_lm_mtp import is_mtp_active, set_mtp_active
+
+        # oQ loads MTP checkpoints with MTP active so the head attaches.
+        was_active = is_mtp_active()
+        set_mtp_active(True)
+        try:
+            model = Model(config)
+        finally:
+            set_mtp_active(was_active)
         language_model = model.language_model
         # Past 8 rows, attention reads embed_q only through q_b_proj's hook.
         tokens = mx.arange(1, 13, dtype=mx.int32)[None]
@@ -9753,6 +9761,7 @@ def _qwen3_5_stream_source(path, model_type, *, vlm, mtp):
             maybe_apply_pre_load_patches(str(path), for_vlm=True)
             apply_mlx_vlm_mtp_runtime_patch(model_type)
             set_mtp_attach_enabled(True)
+            set_mtp_active(mtp)
             cfg = json.loads(json.dumps(config))
             model_class, _ = get_model_and_args(config=cfg, model_path=path)
             model_config = update_module_configs(

@@ -709,6 +709,76 @@ def test_qwen_gdn_padded_prefill_matches_unpadded_state(chunk_size):
             ).item()
 
 
+def test_dense_vlm_runtime_attaches_head_only_when_mtp_active(monkeypatch):
+    """An MTP-off load builds no idle head (its weights are not loaded)."""
+    from omlx.patches import mlx_lm_mtp
+    from omlx.patches.mlx_vlm_mtp import qwen35_vlm_runtime
+
+    class FakeLanguageModel:
+        def __init__(self, args, config=None):
+            self.args = args
+            self.model = SimpleNamespace()
+
+        def __call__(self, *args, **kwargs):
+            return None
+
+    q35_lang = SimpleNamespace(
+        LanguageModel=FakeLanguageModel,
+        MTPModule=lambda args: "head",
+    )
+    qwen35_vlm_runtime._patch_vlm_language_model(q35_lang)
+    args = SimpleNamespace(mtp_num_hidden_layers=1, tie_word_embeddings=True)
+
+    monkeypatch.setattr(mlx_lm_mtp, "_MTP_ACTIVE", False)
+    off = FakeLanguageModel(args)
+    monkeypatch.setattr(mlx_lm_mtp, "_MTP_ACTIVE", True)
+    on = FakeLanguageModel(args)
+
+    assert getattr(off, "mtp", None) is None
+    assert on.mtp == "head"
+
+
+def test_unbound_mtp_weights_are_dropped_before_load():
+    from omlx.patches.mlx_vlm_mtp import drop_unbound_mtp_weights
+
+    weights = {
+        "language_model.model.embed_tokens.weight": mx.zeros((4,)),
+        "language_model.mtp.fc.weight": mx.zeros((8,)),
+        "mtp.norm.weight": mx.zeros((2,)),
+    }
+    no_head = SimpleNamespace(language_model=SimpleNamespace())
+
+    assert list(drop_unbound_mtp_weights(no_head, weights)) == [
+        "language_model.model.embed_tokens.weight"
+    ]
+    assert drop_unbound_mtp_weights(_qwen_vlm_with_attached_mtp(), weights) is weights
+
+
+def test_mtp_weights_kept_for_a_head_nested_anywhere():
+    """A self-managed head below language_model.model still gets its weights."""
+    import mlx.nn as nn
+
+    from omlx.patches.mlx_vlm_mtp import drop_unbound_mtp_weights
+
+    class Inner(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mtp = nn.Linear(2, 2)
+
+    class Language(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = Inner()
+
+    class Vlm(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.language_model = Language()
+
+    weights = {"language_model.model.mtp.weight": mx.zeros((2, 2))}
+    assert drop_unbound_mtp_weights(Vlm(), weights) is weights
+
+
 def test_dense_vlm_runtime_delegates_foreign_subclasses_unchanged():
     """The dense Qwen3.5 runtime patch must not wire foreign subclasses."""
     from omlx.patches.mlx_vlm_mtp import qwen35_vlm_runtime
