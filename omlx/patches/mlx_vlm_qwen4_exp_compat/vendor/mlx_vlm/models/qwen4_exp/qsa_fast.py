@@ -37,8 +37,6 @@ _NATIVE_QSA_MAIN_PROVEN = False
 _NAX_QSA_MAIN_DISABLED = False
 _NAX_QSA_MAIN_PROVEN = False
 _GATHER_DEQUANT_Q8_KERNEL = None
-_GATHER_DEQUANT_Q8_DISABLED = False
-_GATHER_DEQUANT_Q8_VALIDATED: set[tuple[mx.Dtype, mx.Dtype]] = set()
 
 # Query rows from which each native kernel engages. Measured on M5 (NAX) and
 # M3 Ultra alike; on M3 Ultra Flash-Next at 64k they took Lightning MTP from 48
@@ -1487,93 +1485,38 @@ _GATHER_DEQUANT_Q8_SOURCE = r"""
 """
 
 
-def _portable_gather_dequant_q8_kv_rows(
-    kv: tuple[mx.array, mx.array, mx.array],
-    indices: mx.array,
-    out_dtype: mx.Dtype = mx.bfloat16,
-) -> mx.array:
-    w, s, b = kv
-    gathered_w = _gather_kv_rows_stored(w, indices)
-    gathered_s = _gather_kv_rows_stored(s, indices)
-    gathered_b = _gather_kv_rows_stored(b, indices)
-    deq = mx.dequantize(
-        gathered_w,
-        gathered_s,
-        gathered_b,
-        group_size=64,
-        bits=8,
-        mode="affine",
-    )
-    return deq if deq.dtype == out_dtype else deq.astype(out_dtype)
-
-
 def _gather_dequant_q8_kv_rows(
     kv: tuple[mx.array, mx.array, mx.array],
     indices: mx.array,
     out_dtype: mx.Dtype = mx.bfloat16,
 ) -> mx.array:
-    global _GATHER_DEQUANT_Q8_DISABLED, _GATHER_DEQUANT_Q8_KERNEL
+    global _GATHER_DEQUANT_Q8_KERNEL
     w, s, b = kv
     batch, kv_heads = int(w.shape[0]), int(w.shape[1])
-    if indices.ndim not in (2, 3) or int(indices.shape[0]) != batch:
-        raise ValueError("gather_dequant_q8_kv_rows requires [B, M] or [B, Q, S] indices")
-    flat = indices.astype(mx.int32).reshape(batch, -1)
+    flat = mx.contiguous(indices.astype(mx.int32).reshape(batch, -1))
     m_count = int(flat.shape[1])
-    if m_count == 0:
-        if indices.ndim == 2:
-            return mx.zeros((batch, kv_heads, 0, int(w.shape[-1]) * 4), dtype=out_dtype)
-        return mx.zeros(
-            (batch, int(indices.shape[1]), kv_heads, int(indices.shape[2]), int(w.shape[-1]) * 4),
-            dtype=out_dtype,
+    if _GATHER_DEQUANT_Q8_KERNEL is None:
+        _GATHER_DEQUANT_Q8_KERNEL = mx.fast.metal_kernel(
+            name="omlx_qwen4_gather_dequant_q8_kv_rows",
+            input_names=["w", "s", "b", "indices"],
+            output_names=["out"],
+            source=_GATHER_DEQUANT_Q8_SOURCE,
+            ensure_row_contiguous=False,
         )
-
-    can_metal = (
-        not _GATHER_DEQUANT_Q8_DISABLED
-        and mx.metal.is_available()
-        and w.ndim == 4
-        and s.ndim == 4
-        and b.ndim == 4
-        and w.shape[-1] == 64
-        and s.shape[-1] == 4
-        and b.shape[-1] == 4
-        and w.dtype == mx.uint32
-        and s.dtype == b.dtype
-        and s.dtype in (mx.bfloat16, mx.float16)
-        and out_dtype in (mx.bfloat16, mx.float16)
+    (rows,) = _GATHER_DEQUANT_Q8_KERNEL(
+        inputs=[w, s, b, flat],
+        template=[("OUT", out_dtype)],
+        grid=(64, m_count, batch * kv_heads),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(batch, kv_heads, m_count, 256)],
+        output_dtypes=[out_dtype],
     )
-    if can_metal:
-        try:
-            if _GATHER_DEQUANT_Q8_KERNEL is None:
-                _GATHER_DEQUANT_Q8_KERNEL = mx.fast.metal_kernel(
-                    name="omlx_qwen4_gather_dequant_q8_kv_rows",
-                    input_names=["w", "s", "b", "indices"],
-                    output_names=["out"],
-                    source=_GATHER_DEQUANT_Q8_SOURCE,
-                    ensure_row_contiguous=False,
-                )
-            flat_contig = mx.contiguous(flat)
-            (rows,) = _GATHER_DEQUANT_Q8_KERNEL(
-                inputs=[w, s, b, flat_contig],
-                template=[("OUT", out_dtype)],
-                grid=(64, m_count, batch * kv_heads),
-                threadgroup=(64, 1, 1),
-                output_shapes=[(batch, kv_heads, m_count, 256)],
-                output_dtypes=[out_dtype],
-            )
-            sig = (s.dtype, out_dtype)
-            if sig not in _GATHER_DEQUANT_Q8_VALIDATED:
-                mx.eval(rows)
-                _GATHER_DEQUANT_Q8_VALIDATED.add(sig)
-            if indices.ndim == 2:
-                return rows
-            per_query, width = int(indices.shape[1]), int(indices.shape[2])
-            return rows.reshape(batch, kv_heads, per_query, width, 256).transpose(
-                0, 2, 1, 3, 4
-            )
-        except Exception:
-            _GATHER_DEQUANT_Q8_DISABLED = True
-
-    return _portable_gather_dequant_q8_kv_rows(kv, indices, out_dtype=out_dtype)
+    if indices.ndim == 2:
+        return rows
+    per_query, width = int(indices.shape[1]), int(indices.shape[2])
+    return rows.reshape(batch, kv_heads, per_query, width, 256).transpose(
+        0, 2, 1, 3, 4
+    )
 
 
 def _gather_qsa_kv(
