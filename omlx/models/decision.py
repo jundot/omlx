@@ -15,7 +15,6 @@ import json
 import logging
 import os
 import tempfile
-import threading
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
@@ -100,58 +99,31 @@ class PrefixCache:
     Requests that repeat a prompt prefix, such as the same state and images
     asked different questions, continue from a copy of the stored layer
     caches instead of prefilling it again. Entries are evicted once their
-    total size exceeds ``max_bytes``; a larger entry is not stored. Requests
-    use it on the MLX executor while stats come from the event loop, so a
-    lock guards the entries.
+    total size exceeds ``max_bytes``; a larger entry is not stored.
     """
 
     def __init__(self, max_bytes: int):
         self.max_bytes = max_bytes
         self.nbytes = 0
-        self.hits = 0
-        self.misses = 0
         self._entries: OrderedDict[str, _PrefixEntry] = OrderedDict()
-        self._lock = threading.Lock()
-
-    def __len__(self) -> int:
-        with self._lock:
-            return len(self._entries)
 
     def get(self, key: str) -> _PrefixEntry | None:
-        with self._lock:
-            entry = self._entries.get(key)
-            if entry is None:
-                self.misses += 1
-                return None
+        entry = self._entries.get(key)
+        if entry is not None:
             self._entries.move_to_end(key)
-            self.hits += 1
-            return entry
+        return entry
 
     def put(self, key: str, entry: _PrefixEntry) -> None:
-        with self._lock:
-            if entry.nbytes > self.max_bytes:
-                return
-            old = self._entries.pop(key, None)
-            if old is not None:
-                self.nbytes -= old.nbytes
-            self._entries[key] = entry
-            self.nbytes += entry.nbytes
-            self._evict()
-
-    def _evict(self) -> None:
+        if entry.nbytes > self.max_bytes:
+            return
+        old = self._entries.pop(key, None)
+        if old is not None:
+            self.nbytes -= old.nbytes
+        self._entries[key] = entry
+        self.nbytes += entry.nbytes
         while self.nbytes > self.max_bytes:
             _, evicted = self._entries.popitem(last=False)
             self.nbytes -= evicted.nbytes
-
-    def stats(self) -> dict[str, int]:
-        with self._lock:
-            return {
-                "entries": len(self._entries),
-                "bytes": self.nbytes,
-                "max_bytes": self.max_bytes,
-                "hits": self.hits,
-                "misses": self.misses,
-            }
 
 
 def prefix_key(ids: np.ndarray, images: bytes | None, keep_all: bool) -> str:
@@ -332,24 +304,21 @@ class DecisionBackbone:
         image_grid_thw: np.ndarray | None,
         chunk_size: ChunkSize,
         keep_all: bool,
-        images: bytes | None = None,
+        images: bytes | None,
     ) -> Generator[int, None, Prefix]:
         """Prefill a prompt prefix, or copy it from the prefix cache.
 
         The prefix must hold every image token of ``pixel_values``. With a
         prefix cache, a prefix with the same token ids and image pixels is
         copied from the cache, and a new one is stored after its prefill.
-        ``images`` is the :func:`image_digest` of the pixels, if already known.
+        ``images`` is the :func:`image_digest` of the pixels.
         """
         store = self.prefix_cache
         key = None
         if store is not None:
-            if images is None and pixel_values is not None:
-                images = image_digest(pixel_values, image_grid_thw)
             key = prefix_key(ids, images, keep_all)
             entry = store.get(key)
             if entry is not None:
-                # Caches update in place; the request continues from a copy.
                 return Prefix(
                     copy.deepcopy(entry.cache), entry.hidden, entry.last_position, True
                 )

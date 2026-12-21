@@ -41,9 +41,6 @@ _MODEL_CLASSES = {
 }
 DecisionModel = ClefModel | OpenJevModel | D3Model | D1Model | HindsightModel
 
-# Memory bound of each decision model's prefix cache, the same as the VLM
-# vision feature cache. A Clef-Flash prefix of about 1.2K tokens takes about
-# 100 MB, so this keeps about ten.
 DECISION_PREFIX_CACHE_BYTES = 1024**3
 
 
@@ -62,8 +59,6 @@ class DecisionEngine(BaseNonStreamingEngine):
         self._prefill_step = max(
             1, int(getattr(scheduler_config, "prefill_step_size", 0) or 2048)
         )
-        # Like the prefix cache of LLMs and VLMs, prefix reuse is on while the
-        # oMLX cache is enabled (paged_ssd_cache_dir is set).
         self._prefix_cache_enabled = bool(
             getattr(scheduler_config, "paged_ssd_cache_dir", None)
         )
@@ -103,16 +98,8 @@ class DecisionEngine(BaseNonStreamingEngine):
         )
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(get_mlx_executor(), model.load)
-        # Only models that continue requests from cached prefixes get one (Clef
-        # and OpenJev; d3 reads its prompt with non-causal attention, d1 has no
-        # DecisionBackbone).
-        backbone = getattr(model, "backbone", None)
-        if (
-            self._prefix_cache_enabled
-            and backbone is not None
-            and getattr(model, "prefix_reuse", False)
-        ):
-            backbone.prefix_cache = PrefixCache(DECISION_PREFIX_CACHE_BYTES)
+        if self._prefix_cache_enabled and isinstance(model, ClefModel | OpenJevModel):
+            model.backbone.prefix_cache = PrefixCache(DECISION_PREFIX_CACHE_BYTES)
         self._model = model
         self._kind = kind
         logger.info(f"Decision engine started: {self._model_name}")
@@ -194,16 +181,11 @@ class DecisionEngine(BaseNonStreamingEngine):
             self._fairness.settle(time.perf_counter() - start, tokens, contended)
 
     def get_stats(self) -> dict[str, Any]:
-        stats: dict[str, Any] = {
+        return {
             "model_name": self._model_name,
             "loaded": self._model is not None,
             "decision_kind": self._kind,
         }
-        backbone = None if self._model is None else getattr(self._model, "backbone", None)
-        prefix_cache = None if backbone is None else backbone.prefix_cache
-        if prefix_cache is not None:
-            stats["prefix_cache"] = prefix_cache.stats()
-        return stats
 
     def get_model_info(self) -> dict[str, Any]:
         info: dict[str, Any] = {

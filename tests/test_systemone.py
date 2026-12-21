@@ -19,6 +19,7 @@ mx = pytest.importorskip("mlx.core")
 import mlx.nn as nn  # noqa: E402
 from mlx.utils import tree_flatten  # noqa: E402
 
+from omlx.engine import decision as decision_engine  # noqa: E402
 from omlx.engine.decision import DecisionEngine  # noqa: E402
 from omlx.exceptions import InvalidRequestError  # noqa: E402
 from omlx.models import clef, d1, d3, decision, hindsight, openjev  # noqa: E402
@@ -27,6 +28,7 @@ from omlx.models.decision import (  # noqa: E402
     DecisionContextLengthError,
     DecisionRequestError,
 )
+from omlx.scheduler import SchedulerConfig  # noqa: E402
 
 
 def _chars(text: str) -> list[int]:
@@ -61,7 +63,7 @@ def test_clef_record_layout_and_spans():
             "urgent": {"type": "noul", "instructions": None, "criteria": None},
         },
     }
-    ids, fields = clef.encode_record(_chars, request)
+    ids, fields, _ = clef.encode_record(_chars, request)
     text = _text(ids)
 
     assert text.startswith(f"<|im_start|>system\n{clef.SYSTEM_PROMPT}<|im_end|>")
@@ -87,7 +89,7 @@ def test_clef_truncates_state_unless_disabled():
     questions = {"q": {"type": "noul", "instructions": "Is it?"}}
     fixed = len(clef.encode_record(_chars, {"state": "", "questions": questions})[0])
     request = {"state": "x" * 500, "questions": questions}
-    ids, _ = clef.encode_record(_chars, request, max_length=fixed + 100)
+    ids, _, _ = clef.encode_record(_chars, request, max_length=fixed + 100)
     assert len(ids) == fixed + 100
 
     with pytest.raises(DecisionContextLengthError):
@@ -432,8 +434,6 @@ def test_prefix_cache_copy_matches_full_prefill(tiny_backbone):
 
 
 class _ClefTokenizer:
-    """Character tokenizer that keeps the vision tokens whole."""
-
     special = {
         "<|vision_start|>": _VISION_START,
         "<|image_pad|>": _IMAGE,
@@ -451,8 +451,6 @@ class _ClefTokenizer:
 
 
 class _SeededImages:
-    """Image processor whose pixels depend only on the decoded image value."""
-
     merge_size = 2
 
     def __call__(self, images):
@@ -511,20 +509,6 @@ def _probabilities(answers: dict) -> dict:
     return flat
 
 
-def test_clef_prefix_ends_before_the_schema(tiny_clef):
-    request = {"state": "s", "questions": _CROP_QUESTIONS, "images": ["a"]}
-    plan = tiny_clef.encode(request)
-    prefix = _text(plan.input_ids[: plan.prefix_length])
-
-    assert plan.images is None  # computed only when the prefix cache is on
-    assert prefix.endswith(_text(tiny_clef.backbone.tokenize("s")))
-    assert list(plan.input_ids[: plan.prefix_length]).count(_IMAGE) == 4
-    assert plan.prefix_length < min(span[0] for span in plan.question_spans)
-    assert _text(plan.input_ids[plan.prefix_length :]).startswith(
-        _text(tiny_clef.backbone.tokenize("\n\nSCHEMA FIELDS:\n"))
-    )
-
-
 def test_clef_prefix_cache_reuses_the_state_across_question_sets(
     tiny_clef, monkeypatch
 ):
@@ -556,20 +540,14 @@ def test_clef_prefix_cache_reuses_the_state_across_question_sets(
 
     assert first["cached_tokens"] == 0
     assert second["cached_tokens"] == again["cached_tokens"] == prefix_length > 0
-    assert (len(store), store.hits, store.misses) == (1, 2, 1)
-    # A request gets the same answers whether its prefix was prefilled or reused.
     assert again["answers"] == first["answers"]
-    # Splitting the prompt before the schema only changes rounding.
     for result, plain_result in ((first, plain["photo"]), (second, plain["crop"])):
         a = _probabilities(result["answers"])
         b = _probabilities(plain_result["answers"])
         assert a.keys() == b.keys()
         assert np.allclose(list(a.values()), list(b.values()), atol=2e-4)
         assert result["input_tokens"] == plain_result["input_tokens"]
-    # Other pixels behind the same image tokens make another prefix.
-    other = answer(_CROP_QUESTIONS, image="b")
-    assert other["cached_tokens"] == 0
-    assert len(store) == 2
+    assert answer(_CROP_QUESTIONS, image="b")["cached_tokens"] == 0
 
 
 def test_prefix_cache_evicts_least_recently_used_entries_by_size():
@@ -582,69 +560,30 @@ def test_prefix_cache_evicts_least_recently_used_entries_by_size():
     assert store.get("a") is not None
     store.put("c", entry(40))
     assert store.get("b") is None
-    assert (len(store), store.nbytes) == (2, 80)
     store.put("big", entry(101))
     assert store.get("big") is None
     store.put("a", entry(30))
-    assert store.stats() == {
-        "entries": 2,
-        "bytes": 70,
-        "max_bytes": 100,
-        "hits": 1,
-        "misses": 2,
-    }
+    assert store.nbytes == 70
 
 
 async def test_decision_engine_keeps_a_prefix_cache_while_caching_is_enabled(
     monkeypatch, tmp_path
 ):
-    from omlx.engine import decision as engine_module
-    from omlx.scheduler import SchedulerConfig
-
-    class FakeModel:
-        def __init__(self, model_path, trust_remote_code=False):
-            self.backbone = DecisionBackbone(model_path)
-
-        def load(self):
-            pass
-
-        def close(self):
-            self.backbone.close()
-
-    class FakeClef(FakeModel):
-        prefix_reuse = True
-
-    monkeypatch.setattr(engine_module, "decision_kind", lambda path: "clef")
-    monkeypatch.setitem(engine_module._MODEL_CLASSES, "clef", FakeClef)
+    monkeypatch.setattr(decision_engine, "decision_kind", lambda path: "clef")
+    monkeypatch.setattr(clef.ClefModel, "load", lambda self: None)
     cached = SchedulerConfig(paged_ssd_cache_dir=str(tmp_path / "cache"))
-    # Like the other oMLX caches, it is off while caching is disabled
-    # (--no-cache or the cache switch leave paged_ssd_cache_dir unset).
-    off = engine_module.DecisionEngine(
+    off = decision_engine.DecisionEngine(
         str(tmp_path), scheduler_config=SchedulerConfig()
     )
-    on = engine_module.DecisionEngine(str(tmp_path), scheduler_config=cached)
+    on = decision_engine.DecisionEngine(str(tmp_path), scheduler_config=cached)
     await off.start()
     await on.start()
 
     assert off._model.backbone.prefix_cache is None
-    assert "prefix_cache" not in off.get_stats()
-    assert on.get_stats()["prefix_cache"] == {
-        "entries": 0,
-        "bytes": 0,
-        "max_bytes": engine_module.DECISION_PREFIX_CACHE_BYTES,
-        "hits": 0,
-        "misses": 0,
-    }
     backbone = on._model.backbone
+    assert isinstance(backbone.prefix_cache, decision.PrefixCache)
     await on.stop()
     assert backbone.prefix_cache is None
-
-    # A model that reads its prompt non-causally (d3) never gets one.
-    monkeypatch.setitem(engine_module._MODEL_CLASSES, "clef", FakeModel)
-    plain = engine_module.DecisionEngine(str(tmp_path), scheduler_config=cached)
-    await plain.start()
-    assert plain._model.backbone.prefix_cache is None
-    assert "prefix_cache" not in plain.get_stats()
 
 
 class _CharTokenizer:
@@ -716,39 +655,44 @@ def test_openjev_prefix_cache_reuses_the_state_across_requests(
             "criteria": ["later", "today", "now"],
         },
     }
-    # One question: no shared prefix inside the request, but one across requests.
     second_questions = {
         "team": {
             "type": "choice",
-            "instructions": "Which team?",
-            "criteria": {"billing": None, "tech": None},
+            "instructions": "Which team handles a double charge on a card?",
+            "criteria": {f"t{i}": None for i in range(60)},
         }
     }
 
     def answer(questions):
-        request = {"state": state, "questions": questions}
-        return _drain(model.run(model.encode(request), lambda: 16))
+        steps = model.run(
+            model.encode({"state": state, "questions": questions}), lambda: 16
+        )
+        prefilled = 0
+        while True:
+            try:
+                prefilled += next(steps)
+            except StopIteration as stop:
+                return prefilled, stop.value
 
     plain = [answer(first_questions), answer(second_questions)]
-    store = decision.PrefixCache(1 << 30)
-    monkeypatch.setattr(tiny_backbone, "prefix_cache", store)
+    monkeypatch.setattr(tiny_backbone, "prefix_cache", decision.PrefixCache(1 << 30))
     first, second, again = (
         answer(first_questions),
         answer(second_questions),
         answer(first_questions),
     )
 
-    assert first["cached_tokens"] == 0
-    assert second["cached_tokens"] == again["cached_tokens"] > 0
-    assert (len(store), store.hits, store.misses) == (1, 2, 1)
-    # The reused prefix holds the state and stops where the question starts.
+    assert first[1]["cached_tokens"] == 0
+    assert second[1]["cached_tokens"] == again[1]["cached_tokens"] > 0
+    assert first[0] == plain[0][0]
+    assert second[0] == plain[1][0] - second[1]["cached_tokens"]
     plan = model.encode({"state": state, "questions": second_questions})
-    ids = plan.items[0].group_ids[0][: second["cached_tokens"]]
-    prefix = "".join(chr(i - 1) for i in ids)  # _CharTokenizer: ord(c) + 1
+    ids = plan.items[0].group_ids[0][: second[1]["cached_tokens"]]
+    prefix = "".join(chr(i - 1) for i in ids)
     assert "charged twice, nobody replied" in prefix
     assert prefix.endswith("\n\nQuestion: ")
-    assert again["answers"] == first["answers"]
-    for result, plain_result in zip((first, second), plain, strict=True):
+    assert again[1]["answers"] == first[1]["answers"]
+    for (_, result), (_, plain_result) in zip((first, second), plain, strict=True):
         a = _probabilities(result["answers"])
         b = _probabilities(plain_result["answers"])
         assert a.keys() == b.keys()

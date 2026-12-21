@@ -10,8 +10,8 @@ tuned and calibrated on them.
 
 All readouts of a request share the chat header and the state, so the shared
 token prefix is prefilled once and each readout continues from a copy of
-that cache. With a prefix cache, that prefix stops where the questions start,
-so later requests about the same state and image reuse it.
+that cache. With a prefix cache, the part of that prefix before the questions
+is kept, so later requests about the same state and image reuse it.
 """
 
 import ast
@@ -254,9 +254,6 @@ class OpenJevPlan:
 class OpenJevModel:
     """OpenJev and its MLX conversions."""
 
-    # run() continues readouts from prefixes in backbone.prefix_cache.
-    prefix_reuse = True
-
     def __init__(self, model_path: str, trust_remote_code: bool = False):
         self.model_path = model_path
         self.backbone = DecisionBackbone(model_path, trust_remote_code)
@@ -386,7 +383,7 @@ class OpenJevModel:
         shared = yield from self._prefill_shared_prefix(plan, first, chunk_size)
         answers = {}
         input_tokens = 0
-        cached_tokens = len(shared[0]) if shared is not None and shared[3] else 0
+        cached_tokens = 0 if shared is None else shared[3]
         for item in plan.items:
             parts = []
             for group, ids in zip(item.groups, item.group_ids, strict=True):
@@ -418,20 +415,45 @@ class OpenJevModel:
     def _prefill_shared_prefix(
         self, plan: OpenJevPlan, readouts: list[np.ndarray], chunk_size: ChunkSize
     ) -> Generator[int, None, tuple | None]:
-        """Prefill the longest token prefix common to every first readout.
-
-        With a prefix cache, two prompts with placeholder questions join the
-        readouts, so the prefix ends where the questions start: it depends
-        only on the state and the image, and later requests reuse it.
-        """
-        if self.backbone.prefix_cache is not None:
-            readouts = [
-                *readouts,
-                self._prompt_ids(plan, "A", [("a", "a")]),
-                self._prompt_ids(plan, "B", [("b", "b")]),
-            ]
-        elif len(readouts) < 2:
+        """Prefill the longest token prefix common to every first readout."""
+        backbone = self.backbone
+        if backbone.prefix_cache is None and len(readouts) < 2:
             return None
+        length = self._common_length(plan, readouts)
+        stored = length
+        if backbone.prefix_cache is not None:
+            stored = self._common_length(
+                plan,
+                [
+                    *readouts,
+                    self._prompt_ids(plan, "A", [("a", "a")]),
+                    self._prompt_ids(plan, "B", [("b", "b")]),
+                ],
+            )
+        if stored <= 0:
+            return None
+        reference = readouts[0]
+        shared = yield from backbone.prefill_prefix(
+            reference[:stored],
+            plan.pixel_values,
+            plan.image_grid_thw,
+            chunk_size,
+            keep_all=False,
+            images=plan.images,
+        )
+        last_position = shared.last_position
+        if length > stored:
+            tail = reference[stored:length]
+            embeds, positions = backbone.embed_continuation(tail, last_position)
+            yield from backbone.prefill(
+                tail, embeds, positions, shared.cache, chunk_size, keep_all=False
+            )
+            if positions is not None:
+                last_position = positions[:, :, -1]
+        cached_tokens = stored if shared.cached else 0
+        return reference[:length], shared.cache, last_position, cached_tokens
+
+    def _common_length(self, plan: OpenJevPlan, readouts: list[np.ndarray]) -> int:
         length = min(len(ids) for ids in readouts) - 1
         reference = readouts[0]
         for ids in readouts[1:]:
@@ -442,19 +464,8 @@ class OpenJevModel:
             # The whole image must sit inside the prefix.
             ends = np.nonzero(reference[:length] == self._vision_end_id)[0]
             if not ends.size:
-                return None
-        if length <= 0:
-            return None
-        prefix = reference[:length]
-        shared = yield from self.backbone.prefill_prefix(
-            prefix,
-            plan.pixel_values,
-            plan.image_grid_thw,
-            chunk_size,
-            keep_all=False,
-            images=plan.images,
-        )
-        return prefix, shared.cache, shared.last_position, shared.cached
+                return 0
+        return length
 
     def _readout(
         self,

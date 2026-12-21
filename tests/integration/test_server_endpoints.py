@@ -2182,10 +2182,8 @@ class TestSystemOneEndpoint:
     def test_systemone_records_reused_prefix_tokens(
         self, client, mock_decision_engine, monkeypatch
     ):
-        import omlx.server as server
-
         metrics = SimpleNamespace(record_request_complete=MagicMock())
-        monkeypatch.setattr(server, "get_server_metrics", lambda: metrics)
+        monkeypatch.setattr("omlx.server.get_server_metrics", lambda: metrics)
         mock_decision_engine.systemone = AsyncMock(
             return_value={
                 "answers": {"urgent": {"type": "noul", "noul": 0.5}},
