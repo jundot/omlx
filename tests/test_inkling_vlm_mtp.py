@@ -1140,7 +1140,11 @@ def test_inkling2_tail_capture_is_the_state_a_stop_there_leaves(offsets, close):
 
     from omlx.patches.inkling2 import cache as windows
 
-    model = _inkling2_tiny(sliding_window_size=16, rel_extent=16, **_TINY_LOOP)
+    # Route to all eight experts so rounding near a top-k tie cannot swap
+    # an expert between the full and stopped prefills.
+    model = _inkling2_tiny(
+        sliding_window_size=16, rel_extent=16, num_experts_per_tok=8, **_TINY_LOOP
+    )
     ids = mx.random.randint(0, 300, (1, 70))
     captured = model.make_cache()
     model(ids[:, :20], cache=captured)
