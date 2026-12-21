@@ -1249,6 +1249,9 @@ final class ModelSettingsScreenVM {
             return
         }
         if recommendation.backend == "mistral5" {
+            qwen35AnePrefillTailPaddingMinTokens = String(
+                recommendation.tailPaddingMinTokens ?? 0
+            )
             if let fraction = recommendation.mlpFraction {
                 qwen35AnePrefillFraction = Self.formatPct(fraction)
             }
@@ -1972,6 +1975,7 @@ final class ModelSettingsScreenVM {
                 }
             }
             if qwen35AnePrefillEnabled && isMistral5AnePrefillModel {
+                putInt(ProfileSettingsKey.qwen35AnePrefillTailPaddingMinTokens, qwen35AnePrefillTailPaddingMinTokens)
                 putDouble(ProfileSettingsKey.qwen35AnePrefillSharedFraction, qwen35AnePrefillSharedFraction)
                 putBool(ProfileSettingsKey.qwen35AnePrefillDualAne, qwen35AnePrefillDualAne)
                 putBool(ProfileSettingsKey.qwen35AnePrefillGdn, qwen35AnePrefillGdn)

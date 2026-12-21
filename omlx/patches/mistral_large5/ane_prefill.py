@@ -41,10 +41,51 @@ logger = logging.getLogger(__name__)
 
 _MIN_SEQUENCE_LENGTH = 1024
 _SEQUENCE_ALIGNMENT = 64
+_DEFAULT_NEAR_FULL_TAIL_SLACK = 64
 _MAX_PROCS_PER_BANK = 256
 # Keep each per-die INT8 bank well under the ~4 GiB ANE device address window.
 _MAX_BANK_INT8_BYTES = 1536 << 20
 _MIN_BANK_INT8_BYTES = 256 << 20
+
+
+def _resolve_tail_padding_min_tokens(
+    sequence_length: int, tail_padding_min_tokens: int | None
+) -> int:
+    """Resolve the tokenwise tail-padding floor for ``sequence_length``.
+
+    When ``tail_padding_min_tokens`` is ``None`` (unset in settings), default to
+    ``sequence_length - 64`` so near-full tiles — in particular the ``N - 1``
+    prefill chunks produced when the scheduler reserves the final prompt token
+    (e.g. ``4095`` for ``pp4096``, ``8191`` for ``pp8192``) — execute on ANE
+    with <= 3.1% padding overhead rather than falling back completely to GPU.
+    An explicit ``0`` disables tail padding.
+    """
+    if tail_padding_min_tokens is None:
+        return max(1, sequence_length - _DEFAULT_NEAR_FULL_TAIL_SLACK)
+    threshold = int(tail_padding_min_tokens)
+    if not 0 <= threshold < sequence_length:
+        raise ValueError(
+            "Mistral5 ANE tail_padding_min_tokens must be in "
+            f"[0, {sequence_length}), got {threshold}"
+        )
+    return threshold
+
+
+def _pad_tokenwise(x: mx.array, sequence_length: int) -> mx.array:
+    """Zero-pad axis 1 of a ``[1, L, ...]`` tokenwise tensor to ``sequence_length``."""
+    rows = int(x.shape[1])
+    if rows >= sequence_length:
+        return x
+    pad_width = [(0, 0), (0, sequence_length - rows)] + [(0, 0)] * (x.ndim - 2)
+    return mx.pad(x, pad_width)
+
+
+def _accepts_ane_length(
+    seq_len: int, target_len: int, tail_padding_min_tokens: int
+) -> bool:
+    return seq_len == target_len or (
+        0 < tail_padding_min_tokens <= seq_len < target_len
+    )
 
 
 def _unwrap_language_model(model: Any) -> Any:
@@ -139,20 +180,32 @@ class _AneLinearSliceState:
     bits: int
     group_size: int
     profile_category: int
+    tail_padding_min_tokens: int = 0
+
+    def accepts(self, seq_len: int) -> bool:
+        return _accepts_ane_length(
+            seq_len, self.sequence_length, self.tail_padding_min_tokens
+        )
 
     def forward(self, x: mx.array) -> mx.array:
-        x_in = mx.contiguous(x)
+        orig_len = int(x.shape[1])
+        padded = orig_len < self.sequence_length
+        x_in = (
+            mx.contiguous(_pad_tokenwise(x, self.sequence_length))
+            if padded
+            else mx.contiguous(x)
+        )
         if self.gpu_weight is None:
             assert self.model1 is not None
-            return ane_fast.ane_dual_only_t(
+            out = ane_fast.ane_dual_only_t(
                 x_in,
                 self.model0,
                 self.model1,
                 fuse_swiglu=False,
                 profile_category=self.profile_category,
             )
-        if self.model1 is not None:
-            return ane_fast.ane_dual_affine_qmm_t(
+        elif self.model1 is not None:
+            out = ane_fast.ane_dual_affine_qmm_t(
                 x_in,
                 self.gpu_weight,
                 self.gpu_scales,
@@ -164,17 +217,19 @@ class _AneLinearSliceState:
                 group_size=self.group_size,
                 profile_category=self.profile_category,
             )
-        return ane_fast.ane_affine_qmm_t(
-            x_in,
-            self.gpu_weight,
-            self.gpu_scales,
-            self.gpu_biases,
-            self.model0,
-            bits=self.bits,
-            variant=8,
-            group_size=self.group_size,
-            profile_category=self.profile_category,
-        )
+        else:
+            out = ane_fast.ane_affine_qmm_t(
+                x_in,
+                self.gpu_weight,
+                self.gpu_scales,
+                self.gpu_biases,
+                self.model0,
+                bits=self.bits,
+                variant=8,
+                group_size=self.group_size,
+                profile_category=self.profile_category,
+            )
+        return out[:, :orig_len, :] if padded else out
 
 
 @dataclass(frozen=True)
@@ -184,17 +239,32 @@ class _AneClampedReLU2State:
     sequence_length: int
     w1_state: _AneLinearSliceState
     w2_state: _AneLinearSliceState
+    tail_padding_min_tokens: int = 0
+
+    def accepts(self, seq_len: int) -> bool:
+        return _accepts_ane_length(
+            seq_len, self.sequence_length, self.tail_padding_min_tokens
+        )
 
     def forward(self, x: mx.array, clamp_scale: float) -> mx.array:
-        h = self.w1_state.forward(x)
+        orig_len = int(x.shape[1])
+        padded = orig_len < self.sequence_length
+        x_in = (
+            mx.contiguous(_pad_tokenwise(x, self.sequence_length))
+            if padded
+            else x
+        )
+        h = self.w1_state.forward(x_in)
         h = clamped_relu2(h, clamp_scale)
         # Exact power-of-2 exponent scaling keeps squared activations well
         # inside ANE FP16 headroom with zero mantissa rounding error.
         exp_scale = float(2 ** max(0, round(math.log2(max(float(clamp_scale), 1.0)))))
         if exp_scale > 1.0:
             inv_scale = 1.0 / exp_scale
-            return self.w2_state.forward(h * inv_scale) * exp_scale
-        return self.w2_state.forward(h)
+            out = self.w2_state.forward(h * inv_scale) * exp_scale
+        else:
+            out = self.w2_state.forward(h)
+        return out[:, :orig_len, :] if padded else out
 
 
 @dataclass(frozen=True)
@@ -205,9 +275,21 @@ class _AneFusedClampedReLU2State:
     model0: Any
     model1: Any
     output_dim: int
+    tail_padding_min_tokens: int = 0
+
+    def accepts(self, seq_len: int) -> bool:
+        return _accepts_ane_length(
+            seq_len, self.sequence_length, self.tail_padding_min_tokens
+        )
 
     def forward(self, x: mx.array, clamp_scale: float) -> mx.array:
-        x_in = mx.contiguous(x)
+        orig_len = int(x.shape[1])
+        padded = orig_len < self.sequence_length
+        x_in = (
+            mx.contiguous(_pad_tokenwise(x, self.sequence_length))
+            if padded
+            else mx.contiguous(x)
+        )
         y = ane_fast.ane_dual_only_t(
             x_in,
             self.model0,
@@ -216,7 +298,8 @@ class _AneFusedClampedReLU2State:
             profile_category=0,
         )
         d = self.output_dim
-        return y[..., :d] + y[..., d:]
+        out = y[..., :d] + y[..., d:]
+        return out[:, :orig_len, :] if padded else out
 
 
 @dataclass
@@ -226,6 +309,7 @@ class _Mistral5CausalPipelineConfig:
     sequence_length: int
     attn_map: dict[int, tuple[Any, Any]]
     fused_shared_map: dict[int, _AneFusedClampedReLU2State]
+    tail_padding_min_tokens: int = 0
     active: bool = True
     attn_q_gate: bool = False
     pairs: int = 0
@@ -257,6 +341,12 @@ class _AneShortcutMoEState:
     use_async_overlap: bool
     slot: int = 0
     is_linear_attention: bool = True
+    tail_padding_min_tokens: int = 0
+
+    def accepts(self, seq_len: int) -> bool:
+        return _accepts_ane_length(
+            seq_len, self.sequence_length, self.tail_padding_min_tokens
+        )
 
     def forward_layer(
         self,
@@ -272,11 +362,18 @@ class _AneShortcutMoEState:
     ) -> tuple[mx.array, mx.array | None]:
         attn = layer.self_attn
         moe = layer.mlp
+        orig_len = int(mixer_in.shape[1])
+        padded = orig_len < self.sequence_length
         m_in = mx.contiguous(mixer_in)
+        m_ane = (
+            mx.contiguous(_pad_tokenwise(mixer_in, self.sequence_length))
+            if padded
+            else m_in
+        )
 
         if self.use_async_overlap and self.model1 is not None:
             tok = ane_fast.ane_dual_launch(
-                m_in,
+                m_ane,
                 self.model0,
                 self.model1,
                 slot=self.slot,
@@ -290,7 +387,7 @@ class _AneShortcutMoEState:
             decay_beta = attn.w_decay_beta(m_in) if self.is_linear_attention else None
             if self.gpu_weight is not None:
                 gpu_suffix = mx.quantized_matmul(
-                    m_in,
+                    m_ane,
                     self.gpu_weight,
                     self.gpu_scales,
                     self.gpu_biases,
@@ -323,6 +420,8 @@ class _AneShortcutMoEState:
             # Commit the ANE wait+merge buffer promptly so its slot signal is
             # strictly ordered ahead of subsequent layers' ANE submissions.
             mx.async_eval(proj)
+            if padded:
+                proj = proj[:, :orig_len, :]
             if self.is_linear_attention:
                 attn_out = attn._forward_from_projections(
                     proj, decay_beta, mask=None, cache=cache, gdn_sink=gdn_sink
@@ -356,6 +455,7 @@ class _AneShortcutMoEState:
             bits=self.bits,
             group_size=self.group_size,
             profile_category=1,
+            tail_padding_min_tokens=self.tail_padding_min_tokens,
         )
         proj = sync_state.forward(m_in)
         if self.is_linear_attention:
@@ -403,6 +503,8 @@ def run_mistral5_causal_pair(
     seq_len = config.sequence_length
     streams0 = mx.contiguous(streams[:, :seq_len])
     streams1 = mx.contiguous(streams[:, seq_len:])
+    tail_len = int(streams1.shape[1])
+    pad1 = tail_len < seq_len
     h_dummy0 = hidden_embeds[:, :seq_len]
     h_dummy1 = hidden_embeds[:, seq_len:]
     shared_topk0: mx.array | None = None
@@ -426,6 +528,8 @@ def run_mistral5_causal_pair(
             profile_category=0,
             output_dtype=prev_r1.dtype,
         )
+        if pad1:
+            y_sh1 = y_sh1[:, :tail_len, :]
         d = ffn_st.output_dim
         streams1 = prev_layer.ffn_wide_residual.write(
             prev_st1, prev_r1 + y_sh1[..., :d] + y_sh1[..., d:]
@@ -486,8 +590,11 @@ def run_mistral5_causal_pair(
                 layer.input_layernorm.eps,
             )
             m1 = mx.contiguous(m1)
+            m1_ane = (
+                mx.contiguous(_pad_tokenwise(m1, seq_len)) if pad1 else m1
+            )
             tok_a1 = ane_fast.ane_dual_launch(
-                m1, am0, am1, slot=sa1, profile_category=1
+                m1_ane, am0, am1, slot=sa1, profile_category=1
             )
             mx.async_eval(tok_a1)
 
@@ -553,6 +660,8 @@ def run_mistral5_causal_pair(
                 profile_category=1,
                 output_dtype=m1.dtype,
             )
+            if pad1:
+                proj1 = proj1[:, :tail_len, :]
             if layer.is_linear_attention:
                 ao1 = layer.self_attn._forward_from_projections(
                     proj1, db1, mask=None, cache=lcache
@@ -564,11 +673,16 @@ def run_mistral5_causal_pair(
                     proj1, m1, mask=fa_mask1, cache=lcache, shared_topk_idx=shared_topk1
                 )
             st1 = layer.attention_wide_residual.write(streams1, ao1)
-            ffn1 = mx.contiguous(
-                layer.ffn_wide_residual.read_normed(st1, layer.post_attention_layernorm)
+            ffn1 = layer.ffn_wide_residual.read_normed(
+                st1, layer.post_attention_layernorm
+            )
+            ffn1_ane = (
+                mx.contiguous(_pad_tokenwise(ffn1, seq_len))
+                if pad1
+                else mx.contiguous(ffn1)
             )
             tok_sh1 = ane_fast.ane_dual_launch(
-                ffn1, ffn_st.model0, ffn_st.model1, slot=sf1, profile_category=0
+                ffn1_ane, ffn_st.model0, ffn_st.model1, slot=sf1, profile_category=0
             )
             mx.async_eval(tok_sh1)
             pending_sh1 = (layer, st1, r1, tok_sh1, ffn_st, sf1)
@@ -602,6 +716,114 @@ def run_mistral5_causal_pair(
     _flush_pending_sh1()
     config.pairs += 1
     return mx.concatenate([streams0, streams1], axis=1)
+
+
+def _run_layer_chunk(
+    model_inner: Any,
+    streams_chunk: mx.array,
+    hidden_chunk: mx.array,
+    layer_caches: list[Any],
+) -> mx.array:
+    """Run one single-prompt tile through ``model_inner.layers`` sequentially."""
+    from mlx_lm.models.base import create_attention_mask
+    from mlx_lm.models.cache import CacheList
+
+    fa_mask: Any | None = None
+    if model_inner.fa_idx is not None:
+        fa_cache = layer_caches[model_inner.fa_idx]
+        fa_kv = fa_cache[0] if isinstance(fa_cache, CacheList) else fa_cache
+        fa_mask = create_attention_mask(hidden_chunk, fa_kv)
+
+    shared_topk: mx.array | None = None
+    out = streams_chunk
+    for layer, layer_cache in zip(model_inner.layers, layer_caches, strict=False):
+        mask = None if layer.is_linear_attention else fa_mask
+        out, shared_topk = layer(
+            out,
+            mask=mask,
+            cache=layer_cache,
+            shared_topk_idx=shared_topk,
+            gdn_sink=None,
+        )
+    return out
+
+
+def run_mistral5_ane_tiled(
+    model_inner: Any,
+    streams: mx.array,
+    hidden_embeds: mx.array,
+    layer_caches: list[Any],
+    *,
+    sequence_length: int,
+    causal_cfg: _Mistral5CausalPipelineConfig | None = None,
+) -> mx.array:
+    """Tile a single-prompt prefill across causal pairs and single-chunk ANE tiles.
+
+    Handles arbitrary prompt/chunk widths without falling back to GPU:
+    - Full ``2 * sequence_length`` blocks run via ``run_mistral5_causal_pair``
+      when causal pipelining is active.
+    - Residual ``seq_len + tail`` blocks where ``tail >= tail_padding_min_tokens``
+      also run via ``run_mistral5_causal_pair`` (padding only chunk 1's tokenwise
+      ANE inputs and slicing back before GDP/SparseMQA cache updates).
+    - Remaining ``sequence_length`` tiles and shorter tails run sequentially via
+      ``_run_layer_chunk``, using single-chunk ANE (with optional tail padding)
+      on eligible blocks and GPU on short tails.
+    """
+    total_len = int(streams.shape[1])
+    causal_active = bool(causal_cfg is not None and causal_cfg.active)
+    pair_len = 2 * sequence_length
+    pad_min = (
+        int(causal_cfg.tail_padding_min_tokens)
+        if causal_active and causal_cfg is not None
+        else 0
+    )
+
+    chunks: list[mx.array] = []
+    offset = 0
+    while offset < total_len:
+        rem = total_len - offset
+        if causal_active and causal_cfg is not None and rem >= pair_len:
+            end = offset + pair_len
+            chunks.append(
+                run_mistral5_causal_pair(
+                    model_inner,
+                    streams[:, offset:end],
+                    hidden_embeds[:, offset:end],
+                    layer_caches,
+                    causal_cfg,
+                )
+            )
+            offset = end
+        elif (
+            causal_active
+            and causal_cfg is not None
+            and pad_min > 0
+            and rem >= sequence_length + pad_min
+        ):
+            chunks.append(
+                run_mistral5_causal_pair(
+                    model_inner,
+                    streams[:, offset:total_len],
+                    hidden_embeds[:, offset:total_len],
+                    layer_caches,
+                    causal_cfg,
+                )
+            )
+            offset = total_len
+        else:
+            step = sequence_length if rem >= sequence_length else rem
+            end = offset + step
+            chunks.append(
+                _run_layer_chunk(
+                    model_inner,
+                    mx.contiguous(streams[:, offset:end]),
+                    hidden_embeds[:, offset:end],
+                    layer_caches,
+                )
+            )
+            offset = end
+
+    return chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=1)
 
 
 def _compile_bank_spans(
@@ -687,6 +909,7 @@ def _record_status(
     dense_count: int = 0,
     resident_programs: int = 0,
     sequence_length: int = 0,
+    tail_padding_min_tokens: int = 0,
     nax_excluded: bool = False,
     causal_pipeline: _Mistral5CausalPipelineConfig | None = None,
 ) -> None:
@@ -709,6 +932,9 @@ def _record_status(
             target, "_omlx_ane_resident_program_count", resident_programs
         )
         object.__setattr__(target, "_omlx_ane_prefill_sequence_length", sequence_length)
+        object.__setattr__(
+            target, "_omlx_ane_tail_padding_min_tokens", tail_padding_min_tokens
+        )
         object.__setattr__(target, "_omlx_ane_prefill_shed", False)
         object.__setattr__(target, "_omlx_ane_nax_excluded", nax_excluded)
         object.__setattr__(target, "_omlx_ane_causal_pipeline_config", causal_pipeline)
@@ -805,6 +1031,9 @@ def mistral5_ane_prefill_status(model: Any) -> dict[str, Any]:
         ),
         "sequence_length": int(
             getattr(model, "_omlx_ane_prefill_sequence_length", 0) or 0
+        ),
+        "tail_padding_min_tokens": int(
+            getattr(model, "_omlx_ane_tail_padding_min_tokens", 0) or 0
         ),
         "causal_pipeline": bool(causal_cfg is not None and causal_cfg.active),
         "causal_pairs": int(getattr(causal_cfg, "pairs", 0) or 0),
@@ -1093,6 +1322,7 @@ def _compile_fused_shared_banks(
     sequence_length: int,
     max_layers: int,
     dual_ane: bool,
+    tail_padding_min_tokens: int = 0,
 ) -> tuple[dict[int, _AneFusedClampedReLU2State], int, bool]:
     """Compile FP16-fused Dual-ANE ClampedReLU2 banks for MoE shared experts.
 
@@ -1162,16 +1392,21 @@ def _compile_fused_shared_banks(
         return {}, 0, False
 
     fused_map: dict[int, _AneFusedClampedReLU2State] = {}
-    for (layer_idx, _ffn), m0, m1, out_dim in zip(
+    for (layer_idx, ffn), m0, m1, out_dim in zip(
         eligible, m0_list, m1_list, out_dims, strict=True
     ):
         ane_fast.ane_pair_shared_inputs(m0, m1)
-        fused_map[layer_idx] = _AneFusedClampedReLU2State(
+        state = _AneFusedClampedReLU2State(
             sequence_length=sequence_length,
             model0=m0,
             model1=m1,
             output_dim=out_dim,
+            tail_padding_min_tokens=tail_padding_min_tokens,
         )
+        fused_map[layer_idx] = state
+        # Also attach onto shared_experts so single-chunk fallback tiles (e.g.
+        # pp4096 with T=4096 or trailing single tiles) execute on Dual-ANE.
+        object.__setattr__(ffn, "_omlx_ane_ffn_state", state)
     return fused_map, n0 + n1, True
 
 
@@ -1181,6 +1416,7 @@ def _attach_compiled_states(
     models1: list[Any],
     *,
     sequence_length: int,
+    tail_padding_min_tokens: int = 0,
 ) -> tuple[dict[str, int], dict[int, tuple[Any, Any]]]:
     """Attach compiled ANE states onto layers/FFNs and return counts + attn_map."""
     ffn_parts: dict[int, dict[str, Any]] = {}
@@ -1224,6 +1460,7 @@ def _attach_compiled_states(
                 use_async_overlap=use_async,
                 slot=int(spec.get("slot", 0)),
                 is_linear_attention=bool(spec.get("is_linear_attention", True)),
+                tail_padding_min_tokens=tail_padding_min_tokens,
             )
             object.__setattr__(spec["layer"], "_omlx_ane_shortcut_state", state)
             if use_async and gw is None and m1 is not None and "layer_idx" in spec:
@@ -1240,6 +1477,7 @@ def _attach_compiled_states(
                 bits=int(lin.bits),
                 group_size=int(lin.group_size),
                 profile_category=1,
+                tail_padding_min_tokens=tail_padding_min_tokens,
             )
             object.__setattr__(spec["layer"].self_attn, "_omlx_ane_wqkv_state", state)
             counts["dense_wqkv"] += 1
@@ -1256,6 +1494,7 @@ def _attach_compiled_states(
                 bits=int(lin.bits),
                 group_size=int(lin.group_size),
                 profile_category=0,
+                tail_padding_min_tokens=tail_padding_min_tokens,
             )
 
     for entry in ffn_parts.values():
@@ -1264,6 +1503,7 @@ def _attach_compiled_states(
                 sequence_length=sequence_length,
                 w1_state=entry["w1"],
                 w2_state=entry["w2"],
+                tail_padding_min_tokens=tail_padding_min_tokens,
             )
             object.__setattr__(entry["module"], "_omlx_ane_ffn_state", ffn_state)
             if entry["kind"] == "shared_ffn":
@@ -1282,6 +1522,7 @@ def _compile_and_attach_plan(
     *,
     sequence_length: int,
     dual_ane: bool,
+    tail_padding_min_tokens: int = 0,
 ) -> tuple[dict[str, int], int, bool, dict[int, tuple[Any, Any]]]:
     """Compile separate async and sync bank pairs and attach all states."""
     resident_programs = 0
@@ -1306,7 +1547,11 @@ def _compile_and_attach_plan(
         effective_dual = effective_dual and eff
         resident_programs += n_progs
         part, part_attn = _attach_compiled_states(
-            b0_specs, m0, m1, sequence_length=sequence_length
+            b0_specs,
+            m0,
+            m1,
+            sequence_length=sequence_length,
+            tail_padding_min_tokens=tail_padding_min_tokens,
         )
         attn_map.update(part_attn)
         for k, v in part.items():
@@ -1318,6 +1563,7 @@ def enable_mistral5_ane_prefill(
     model: Any,
     *,
     sequence_length: int = 2048,
+    tail_padding_min_tokens: int | None = None,
     fraction: float = 0.55,
     shared_fraction: float = 0.0,
     max_layers: int = 64,
@@ -1351,6 +1597,9 @@ def enable_mistral5_ane_prefill(
             f"Mistral5 ANE sequence_length must be >= {_MIN_SEQUENCE_LENGTH} "
             f"and a multiple of {_SEQUENCE_ALIGNMENT}, got {sequence_length}"
         )
+    eff_tail_pad = _resolve_tail_padding_min_tokens(
+        sequence_length, tail_padding_min_tokens
+    )
 
     layers = _iter_mistral5_layers(model)
     if not layers:
@@ -1393,6 +1642,7 @@ def enable_mistral5_ane_prefill(
         sync_b1,
         sequence_length=sequence_length,
         dual_ane=use_dual,
+        tail_padding_min_tokens=eff_tail_pad,
     )
 
     causal_cfg: _Mistral5CausalPipelineConfig | None = None
@@ -1402,12 +1652,14 @@ def enable_mistral5_ane_prefill(
             sequence_length=sequence_length,
             max_layers=int(max_layers),
             dual_ane=effective_dual,
+            tail_padding_min_tokens=eff_tail_pad,
         )
         if fused_ok and fused_map:
             causal_cfg = _Mistral5CausalPipelineConfig(
                 sequence_length=sequence_length,
                 attn_map=attn_map,
                 fused_shared_map=fused_map,
+                tail_padding_min_tokens=eff_tail_pad,
             )
             resident += fused_banks
             counts["shared"] = len(fused_map)
@@ -1425,14 +1677,16 @@ def enable_mistral5_ane_prefill(
         dense_count=counts["dense_ffn"],
         resident_programs=resident,
         sequence_length=sequence_length,
+        tail_padding_min_tokens=eff_tail_pad,
         causal_pipeline=causal_cfg,
     )
     logger.info(
-        "Mistral5 ANE prefill enabled in %.2fs: T=%d dual_ane=%s causal_pipeline=%s "
-        "shortcut_attn=%d dense_wqkv=%d shared_ffn=%d dense_ffn=%d "
-        "banks=%d (gdn_frac=%.2f shared_frac=%.2f dense_frac=%.2f, %.2f GiB)",
+        "Mistral5 ANE prefill enabled in %.2fs: T=%d tail_pad_min=%d dual_ane=%s "
+        "causal_pipeline=%s shortcut_attn=%d dense_wqkv=%d shared_ffn=%d "
+        "dense_ffn=%d banks=%d (gdn_frac=%.2f shared_frac=%.2f dense_frac=%.2f, %.2f GiB)",
         time.perf_counter() - t0,
         sequence_length,
+        eff_tail_pad,
         effective_dual,
         causal_cfg is not None,
         counts["shortcut"],
