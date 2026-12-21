@@ -2626,15 +2626,8 @@ def _mtp_declared_layers(config: dict) -> int:
     return max(top, text)
 
 
-_SAFETENSORS_INDEX_NAMES = (
-    "model.safetensors.index.json",
-    "consolidated.safetensors.index.json",
-)
-
-
 def _find_weight_index(directory: Path) -> Path | None:
-    """Return the first recognized safetensors index in ``directory``, if any."""
-    for name in _SAFETENSORS_INDEX_NAMES:
+    for name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
         candidate = directory / name
         if candidate.is_file():
             return candidate
