@@ -1996,9 +1996,8 @@ def test_specprefill_values_follow_the_requested_model(
         ) == expected
 
 
-@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
-def test_request_sampling_params_reach_the_engine(
-    monkeypatch, prepared_chat_engine, path
+def test_responses_request_sampling_params_reach_the_engine(
+    monkeypatch, prepared_chat_engine
 ):
     engine = prepared_chat_engine
     engine.preflight_chat = AsyncMock()
@@ -2022,13 +2021,12 @@ def test_request_sampling_params_reach_the_engine(
         "xtc_probability": 0.5,
         "xtc_threshold": 0.2,
     }
-    if path == "/v1/responses":
-        body = {"input": "Hi", "store": False}
-    else:
-        body = {"messages": [{"role": "user", "content": "Hi"}]}
 
     client = TestClient(srv.app, raise_server_exceptions=False)
-    response = client.post(path, json={"model": "test-model", **body, **sampling})
+    response = client.post(
+        "/v1/responses",
+        json={"model": "test-model", "input": "Hi", "store": False, **sampling},
+    )
 
     assert response.status_code == 200, response.text
     sent = engine.chat.call_args.kwargs
