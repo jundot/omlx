@@ -381,6 +381,47 @@ class TestBlockAwarePrefixCache:
         finally:
             manager.close()
 
+    def test_store_larger_than_the_ssd_limit_keeps_a_restorable_prefix(self, tmp_path):
+        """A session that outgrows the SSD limit keeps its head, not its tail."""
+        import mlx.core as mx
+
+        prefix_cache, _, ssd_manager = self._make_ssd_prefix_cache(tmp_path / "small")
+        tokens = list(range(32))
+        keys = mx.arange(32 * 1024, dtype=mx.float32).reshape(1, 1, 32, 1024)
+        values = keys + 10
+        block_bytes = 2 * 4 * 1024 * 4
+        # Room for three and a half of the eight blocks.
+        ssd_manager._max_size = block_bytes * 7 // 2
+
+        try:
+            prefix_cache.store_cache(
+                "req-long",
+                tokens,
+                [
+                    {
+                        "state": (keys, values),
+                        "meta_state": (32,),
+                        "class_name": "KVCache",
+                        "cache_type": "KVCache",
+                    }
+                ],
+            )
+            assert ssd_manager.wait_for_pending_writes(5)
+
+            table, remaining = prefix_cache.fetch_cache("req-next", [*tokens, 99])
+            restored = prefix_cache.reconstruct_cache(
+                table, promote_to_hot_cache=False
+            )
+
+            assert restored is not None
+            assert table.num_tokens == 12
+            assert remaining == [*tokens[12:], 99]
+            restored_keys, restored_values = restored[0].keys_and_values()
+            assert mx.array_equal(restored_keys, keys[..., :12, :]).item()
+            assert mx.array_equal(restored_values, values[..., :12, :]).item()
+        finally:
+            ssd_manager.close()
+
     def test_aligned_exact_prefix_does_not_reuse_placeholder_terminal(self, tmp_path):
         """An aligned static tip must not collide with an ordinary chain block."""
         import mlx.core as mx

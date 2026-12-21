@@ -79,6 +79,89 @@ def test_unsupported_gdn_layout_logs_embedded_fallback_once(tmp_path, caplog):
     assert caplog.text.count("falling back to embedded GDN snapshots") == 1
 
 
+def test_split_store_larger_than_the_ssd_limit_keeps_a_restorable_prefix(tmp_path):
+    """A split store never evicts its own blocks or its newest sidecar."""
+    cache_dir = tmp_path / "cache"
+    paged = PagedCacheManager(
+        block_size=BLOCK_SIZE,
+        max_blocks=100,
+        model_name="hybrid-model",
+        initial_blocks=100,
+    )
+    ssd = PagedSSDCacheManager(
+        cache_dir=cache_dir,
+        # Room for three and a half 32 KiB blocks with their 32 KiB sidecars.
+        max_size_bytes=7 * 32 * 1024,
+        expected_model_name="hybrid-model",
+        expected_num_layers=2,
+        expected_block_size=BLOCK_SIZE,
+        expected_layer_cache_types=LAYER_TYPES,
+        gdn_ssd_split_enabled=True,
+    )
+    boundary = BoundarySnapshotSSDStore(cache_dir)
+    prefix = BlockAwarePrefixCache(
+        model=_HybridModel(),
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+        gdn_ssd_split_enabled=True,
+    )
+    prefix.set_gdn_checkpoint_loader(
+        boundary.load_file,
+        dequantization_counter=lambda: boundary.gdn_state_dequantizations,
+    )
+
+    def extracted(token_count, kv_width):
+        value = float(token_count)
+        return [
+            {
+                "state": (
+                    mx.full((1, 1, token_count, kv_width), value),
+                    mx.full((1, 1, token_count, kv_width), value + 1),
+                ),
+                "class_name": "KVCache",
+                "cache_type": "KVCache",
+                "meta_state": (token_count,),
+            },
+            {
+                "state": (mx.full((1, 3, 8), value), mx.full((1, 2, 64, 64), value)),
+                "class_name": "ArraysCache",
+                "cache_type": "ArraysCache",
+                "meta_state": (),
+            },
+        ]
+
+    try:
+        boundaries = [BLOCK_SIZE * i for i in range(1, 9)]
+        for token_count in boundaries:
+            staged = extracted(token_count, kv_width=1)
+            assert boundary.save(
+                "store-request",
+                token_count,
+                [MagicMock()],
+                lambda _snapshot, staged=staged: (staged, None),
+            )
+        tokens = list(range(32))
+        stored = prefix.store_cache(
+            "store-request",
+            tokens,
+            extracted(32, kv_width=1024),
+            boundary_snapshots=_BoundarySnapshotProvider(
+                boundary, "store-request", boundaries[:-1], {}, paged_ssd_manager=ssd
+            ),
+        )
+
+        hit_table, _ = prefix.fetch_cache("next-turn", [*tokens, 99])
+        restored = prefix.reconstruct_cache(hit_table)
+
+        assert restored is not None
+        assert stored.num_tokens == hit_table.num_tokens == 16
+        assert restored[0].keys_and_values()[0].shape[2] == 16
+        assert float(restored[1].cache[0][0, 0, 0]) == pytest.approx(16.0)
+    finally:
+        boundary.shutdown()
+        ssd.close()
+
+
 def test_split_store_restores_one_sidecar_and_walks_back(tmp_path):
     cache_dir = tmp_path / "cache"
     paged = PagedCacheManager(
