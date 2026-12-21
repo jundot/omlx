@@ -311,7 +311,8 @@ _NATIVE_CONTEXT_FAMILIES = frozenset(
 )
 _OWN_VISION_FAMILIES = frozenset({_INKLING2_FAMILY, _MUSE_FAMILY})
 _PLE_STREAM_FAMILIES = frozenset({"Qwen3.8-Flash-Next", _QWEN4_FAMILY})
-_OQH_V2_FAMILIES = frozenset({_QWEN4_FAMILY})
+# Families whose oQh v2 trellis weights Splash reads.
+_OQH_V2_FAMILIES = frozenset({_QWEN4_FAMILY, "Qwen3.8-Flash-Next"})
 _TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
 _SHARD_INDEX = "model.safetensors.index.json"
 # Splash serves vision only with one of these from the target repository.
@@ -799,7 +800,9 @@ def _check_model(
     minimum = _FAMILY_VERSIONS.get(family)
     if minimum is not None and binary.version_tuple < minimum:
         return f"{family} needs Splash {_version_text(minimum)} or later"
-    if family in _GGUF_ONLY_FAMILIES and source is None:
+    # An oQh trellis checkpoint is safetensors Splash reads directly; the
+    # GGUF-only rule targets the plain MLX affine checkpoints Splash cannot.
+    if family in _GGUF_ONLY_FAMILIES and source is None and not is_oqh_config(config):
         return f"{family} needs a GGUF; Splash cannot load its MLX checkpoints"
     minimum = _MLX_FAMILY_VERSIONS.get(family) if source is None else None
     if minimum is not None and binary.version_tuple < minimum:
