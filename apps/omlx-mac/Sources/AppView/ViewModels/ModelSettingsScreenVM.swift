@@ -1276,6 +1276,9 @@ final class ModelSettingsScreenVM {
             return
         }
         if recommendation.backend == "glimmer" {
+            qwen35AnePrefillTailPaddingMinTokens = String(
+                recommendation.tailPaddingMinTokens ?? 0
+            )
             if let fraction = recommendation.mlpFraction {
                 qwen35AnePrefillFraction = Self.formatPct(fraction)
             }

@@ -2270,6 +2270,12 @@ def _ane_prefill_transient_bytes(model: Any) -> int:
             )
 
             return int(qwen4_ane_prefill_transient_bytes(model))
+        if getattr(model, "_omlx_ane_backend", None) == "glimmer":
+            from omlx.patches.muse_glimmer_ane_prefill import (
+                muse_glimmer_ane_prefill_transient_bytes,
+            )
+
+            return int(muse_glimmer_ane_prefill_transient_bytes(model))
         from omlx.patches.qwen35_ane_prefill import ane_prefill_transient_bytes
 
         return int(ane_prefill_transient_bytes(model))

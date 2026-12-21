@@ -2670,6 +2670,17 @@ private struct ExperimentalSection: View {
                             TextInput(text: vm.bindProfile($vm.qwen35AnePrefillSequenceLength), placeholder: "2048", mono: true,
                                       isNumeric: true, range: 1024...262_144, step: 64, width: .controlCompact)
                         }
+                        Row(label: String(localized: "settings.experimental.qwen_ane.tail_padding.label",
+                                          defaultValue: "Pad Intermediate Tails From",
+                                          comment: "Row label for the Qwen ANE intermediate tail threshold"),
+                            sublabel: String(localized: "settings.experimental.qwen_ane.tail_padding.sub",
+                                             defaultValue: "Residual projection blocks at least this large are zero-padded to the ANE shape. Zero disables padding; Tune ANE Split calculates the crossover.",
+                                             comment: "Sublabel explaining Qwen ANE intermediate tail padding")) {
+                            TextInput(text: vm.bindProfile($vm.qwen35AnePrefillTailPaddingMinTokens),
+                                      placeholder: "0", mono: true,
+                                      isNumeric: true, range: 0...262_143,
+                                      step: 1, width: .controlCompact)
+                        }
                         Row(label: String(localized: "settings.experimental.qwen_ane.mlp_fraction.label", defaultValue: "MLP on ANE")) {
                             TextInput(text: vm.bindProfile($vm.qwen35AnePrefillFraction), placeholder: "0.65", mono: true,
                                       isNumeric: true, range: 0.0...1.0, step: 0.05, width: .controlCompact)
