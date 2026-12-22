@@ -287,7 +287,7 @@ Drop-in replacement for OpenAI and Anthropic APIs. Supports streaming usage stat
 | `POST /v1/chat/completions` | Chat completions (streaming) |
 | `POST /v1/completions` | Text completions (streaming) |
 | `POST /v1/messages` | Anthropic Messages API |
-| `POST /v1/embeddings` | Text embeddings |
+| `POST /v1/embeddings` | Text and multimodal embeddings. For one vector per message, pass `input` as a list of objects with `content` arrays. A flat list of content parts produces one vector. |
 | `POST /v1/rerank` | Document reranking |
 | `POST /v1/systemone` | Typed decisions with decision models or chat models (TypeSafe System One) |
 | `GET /v1/models` | List available models |
