@@ -1038,16 +1038,26 @@ class BatchedEngine(BaseEngine):
         # depend on a later GC pass to reclaim the ANE allocation.
         if self._model is not None:
             try:
-                from ..patches.qwen35_ane_prefill import release_qwen35_ane_prefill
-
-                released, programs = release_qwen35_ane_prefill(self._model)
-                if released:
-                    logger.info(
-                        "Released %d ANE prefill module state(s) (%d program(s)) "
-                        "on engine stop",
-                        released,
-                        programs,
+                ane_backend = getattr(self._model, "_omlx_ane_backend", None)
+                if ane_backend == "glimmer":
+                    from ..patches.muse_glimmer_ane_prefill import (
+                        disable_muse_glimmer_ane_prefill,
                     )
+
+                    disable_muse_glimmer_ane_prefill(self._model)
+                else:
+                    from ..patches.qwen35_ane_prefill import (
+                        release_qwen35_ane_prefill,
+                    )
+
+                    released, programs = release_qwen35_ane_prefill(self._model)
+                    if released:
+                        logger.info(
+                            "Released %d ANE prefill module state(s) (%d program(s)) "
+                            "on engine stop",
+                            released,
+                            programs,
+                        )
             except Exception:
                 # ANE is optional; a release failure must not prevent the
                 # normal wrapper teardown from clearing all other references.

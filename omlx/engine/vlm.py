@@ -3438,6 +3438,21 @@ class VLMBatchedEngine(BaseEngine):
         if engram is not None:
             engram.close()
 
+        if self._vlm_model is not None:
+            ane_backend = getattr(self._vlm_model, "_omlx_ane_backend", None)
+            if ane_backend == "glimmer":
+                try:
+                    from ..patches.muse_glimmer_ane_prefill import (
+                        disable_muse_glimmer_ane_prefill,
+                    )
+
+                    disable_muse_glimmer_ane_prefill(self._vlm_model)
+                except Exception:
+                    logger.warning(
+                        "Muse Glimmer ANE prefill state release failed during stop",
+                        exc_info=True,
+                    )
+
         if self._vision_cache is not None:
             try:
                 self._vision_cache.close()
