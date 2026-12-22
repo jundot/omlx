@@ -20,6 +20,7 @@ oMLX runs DFlash inside its standard engines. `BatchedEngine` (mlx-lm text model
 | Gemma 4 (`gemma4`, `gemma4_unified`) | VLM | single row |
 | Muse Glimmer (`muse_glimmer`) | VLM | concurrent rows |
 | LFM3 (`lfm3`) | VLM | concurrent rows with LiquidAI/LFM3-1.7B-DFlash2 |
+| LFM3-VL (`lfm3_vl`) | VLM | image and text requests with LiquidAI/LFM3-VL-2B-DFlash2 |
 | MiniCPM-V 4.7 (`minicpmv4_7`) | VLM | concurrent rows |
 
 "Single row" means a request speculates while it decodes alone; a batch of two or more decodes normally, since rows that accept different counts need a per-row cache rollback that these targets do not enable. MiMo V2 checkpoints with the omnimodal vision sidecar load on the VLM engine and run without DFlash; other model types also load without DFlash and log a warning. The gate lives in `omlx/utils/model_loading.py` (`dflash_batched_supported`, `dflash_compatibility`).

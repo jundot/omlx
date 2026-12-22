@@ -210,6 +210,7 @@ class TreeSizer:
     SHORT_BLOCK = 0.93
     MEMORY = 0.9
     COST_RATE = 0.1
+    FASTER_RATE = 0.5
     OUTLIER = 3.0
     # Leaving for plain decoding costs a long cooldown, so a short dip in
     # acceptance must not trigger it.
@@ -237,10 +238,12 @@ class TreeSizer:
             self._timed.add(size)
             return
         ms, known = (now - at) * 1000, self.costs.get(size)
-        if known is None:
+        if known is None or known > self.OUTLIER * ms:
             self.costs[size] = ms
         elif ms < self.OUTLIER * known:
-            self.costs[size] = known + self.COST_RATE * (ms - known)
+            # Other work and kernel compiles only ever add time.
+            rate = self.FASTER_RATE if ms < known else self.COST_RATE
+            self.costs[size] = known + rate * (ms - known)
 
     def interrupt(self) -> None:
         self._started = None

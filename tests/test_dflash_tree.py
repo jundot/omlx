@@ -291,6 +291,15 @@ def test_sizer_takes_the_larger_tree_only_while_it_pays():
     assert fresh.nodes == 7
 
 
+def test_sizer_forgets_the_cost_of_a_kernel_compile(monkeypatch):
+    clock = iter([0.0, 1.0, 1.4, 1.42, 1.44])
+    monkeypatch.setattr(trees.time, "perf_counter", lambda: next(clock))
+    sizer = trees.TreeSizer({})
+    for _ in range(5):
+        sizer.begin(15)
+    assert sizer.costs[15] == pytest.approx(20.0)
+
+
 def test_losing_trees_hand_the_request_to_plain_decoding(
     monkeypatch, apply_drafter_target
 ):

@@ -1528,6 +1528,7 @@ _DFLASH_BATCHED_MODEL_TYPES = {
         "inkling2",
         "inkling2_loop",
         "lfm3",
+        "lfm3_vl",
     ),
     "batched": (
         "qwen3_5",

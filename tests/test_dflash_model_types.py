@@ -17,6 +17,7 @@ from omlx.utils.model_loading import dflash_batched_supported, dflash_compatibil
         ("inkling2", "vlm"),
         ("inkling2_loop", "vlm"),
         ("lfm3", "vlm"),
+        ("lfm3_vl", "vlm"),
     ],
 )
 def test_supported_targets(model_type, engine_type):
