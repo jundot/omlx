@@ -544,3 +544,11 @@ def test_live_window_rows_equal_one_token_decode(live, engaged):
         new = _verify(block, x, window=True)
     assert engaged == [True]
     assert _same_bits(new[:, :live], _serial(block, x[:, :live]))
+
+
+def test_rows_past_the_window_run_the_block_itself(monkeypatch):
+    monkeypatch.setattr(routed, "routed_nax_moe", lambda *a: None)
+    block = _block(0)
+    x = _inputs(65, 1)
+    got = _verify(block, x, window=False, row_exact=False)
+    assert _same_bits(got, block(x))
