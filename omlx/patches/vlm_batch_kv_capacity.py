@@ -34,20 +34,10 @@ _MOVE_CHUNK_BYTES = 512 * 1024**2
 _EARLY_GROWTH_MIN_BYTES = 256 * 1024**2
 _early_growth = {"allowed": False, "grown": False}
 
-# Tokens all large packed banks took in this scheduler step, and the spare columns at which one grows.
-_packed_growth = {"tokens": 0, "lead": 0}
-
 
 def allow_early_kv_growth(allowed: bool) -> None:
     """Let the next decode step grow one large bank before it runs out of columns."""
     _early_growth["allowed"] = allowed
-
-
-def plan_packed_growth(steps_per_bank: int) -> None:
-    """Set the spare columns that last until every large packed bank had its turn to grow."""
-    if _packed_growth["tokens"]:
-        _packed_growth["lead"] = _packed_growth["tokens"] * steps_per_bank
-        _packed_growth["tokens"] = 0
 
 
 def take_early_kv_growth() -> bool:
