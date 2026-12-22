@@ -2155,6 +2155,9 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
     current_test = 0
     overall_start = time.perf_counter()
     chat: _ChatBenchmark | None = None
+    engine: Any = None
+    tokenizer: Any = None
+    batch_core: Any = None
 
     # Throughput measurements must not be skewed by the memory-guard
     # throttle shrinking chunks; pin speed priority for the run.
@@ -2409,6 +2412,10 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             compiled_gdn = getattr(
                 loaded_model, "_omlx_ane_gdn_prefill_count", None
             )
+            # Release the strong reference to the model immediately so Phase 5
+            # unload's settle barrier can reclaim Metal weights instead of
+            # keeping the entire model pinned until run_benchmark returns.
+            del loaded_model
             ane_active = bool(compiled_mlp or compiled_gdn)
             ane_trace_config = {
                 "sequence_length": int(
@@ -2625,6 +2632,11 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
                 "total": total_tests,
             },
         )
+        # Drop local engine/core references before unloading so the pool's
+        # settle barrier sees zero remaining Python references to the weights.
+        engine = None
+        tokenizer = None
+        batch_core = None
         try:
             await engine_pool._unload_engine(request.model_id)
             logger.info(f"Benchmark: unloaded {request.model_id} after benchmark")
@@ -2737,6 +2749,9 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             },
         )
         # Try to unload the model on cancellation
+        engine = None
+        tokenizer = None
+        batch_core = None
         try:
             await engine_pool._unload_engine(request.model_id)
         except Exception:
@@ -2754,6 +2769,9 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             },
         )
         # Try to unload the model on error
+        engine = None
+        tokenizer = None
+        batch_core = None
         try:
             await engine_pool._unload_engine(request.model_id)
         except Exception:

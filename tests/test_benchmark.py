@@ -2482,6 +2482,56 @@ class TestAneBenchmarkTrace:
         assert "compiled_layers=unknown" in mlp_line
         assert "expected_operations=64" in mlp_line
 
+    @pytest.mark.asyncio
+    async def test_ane_benchmark_releases_loaded_model_before_unload(self):
+        import gc
+
+        class _DummyModel:
+            _omlx_ane_mlp_prefill_count = 31
+            _omlx_ane_gdn_prefill_count = 40
+
+        model = _DummyModel()
+        model_ref = weakref.ref(model)
+
+        class _AneEngine(_CapEngine):
+            def __init__(self, cap: int, vlm_model: object):
+                super().__init__(cap)
+                self._vlm_model = vlm_model
+
+        engine = _AneEngine(cap=2, vlm_model=model)
+        del model
+        model_alive_during_unload: list[bool] = []
+
+        class _AnePool(_CapPool):
+            def __init__(self, eng):
+                super().__init__(cap=2, engine=eng)
+                self._settings_manager = SimpleNamespace(
+                    get_settings=lambda _mid: SimpleNamespace(
+                        qwen35_ane_prefill_enabled=True,
+                        qwen35_ane_prefill_gdn=True,
+                        qwen35_ane_prefill_sequence_length=2048,
+                        qwen35_ane_prefill_max_layers=64,
+                        qwen35_ane_prefill_gdn_max_layers=48,
+                    )
+                )
+
+            async def _unload_engine(self, model_id):
+                if self._engine is not None:
+                    self._engine._vlm_model = None
+                    self._engine = None
+                gc.collect()
+                model_alive_during_unload.append(model_ref() is not None)
+
+        pool = _AnePool(engine)
+        del engine
+        run = _batch_run([2])
+
+        with patch("omlx.admin.benchmark._upload_to_omlx_ai", AsyncMock()):
+            await run_benchmark(run, pool)
+
+        assert run.status == "completed"
+        assert model_alive_during_unload == [False]
+
 
 # =============================================================================
 # Batch tests wider than the concurrent-request cap (#5311)
