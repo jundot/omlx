@@ -111,14 +111,15 @@ def prepare_sparse_mxfp4_w2(model: Model) -> int:
             and "bias" not in w2
         ):
             continue
-        w2_t, scales_t = repack_mxfp4_w2_for_sparse(w2.weight, w2.scales)
+        old_w, old_s = w2.weight, w2.scales
+        w2_t, scales_t = repack_mxfp4_w2_for_sparse(old_w, old_s)
         mx.eval(w2_t, scales_t)
         w2.weight = w2_t
         w2.scales = scales_t
+        del old_w, old_s, w2_t, scales_t
         object.__setattr__(switch, "_omlx_sparse_w2_inplace", True)
         prepared += 1
-        if prepared % 4 == 0:
-            mx.clear_cache()
+        mx.clear_cache()
     if prepared:
         logger.info(
             "Repacked MXFP4 w2 in-place for bit-exact ReLU2 zero-skipping in %d layers",
@@ -202,6 +203,11 @@ def load(
         switch = model.language_model.model.layers[index].mlp.switch_mlp
         switch.w1.weight, switch.w1.scales, switch.w2.weight = tensors[:3]
     model.load_weights(list(weights.items()), strict=True)
+    # Drop the temporary weights dict before repacking MXFP4 w2 in-place;
+    # keeping it alive holds ~25 GB of original w2 tensors alongside the
+    # repacked copies and blows past Apple's default 77.8 GB Metal cap on
+    # 96 GB Macs.
+    del weights
     for index, tensors in packed.items():
         mlp = model.language_model.model.layers[index].mlp
         mlp.switch_mlp = CompactSwitch(mlp.switch_mlp, *tensors[4:], checked_plans)
@@ -213,8 +219,10 @@ def load(
         )
         language._omlx_prefill_scratch_min_tokens = 1
         logger.info("Compacted exact-zero MXFP4 experts in %d layers", len(packed))
+    del packed
     if not lazy:
         mx.eval(model.parameters())
+        mx.clear_cache()
         prepare_sparse_mxfp4_w2(model)
     model.eval()
     model.language_model.configure_mtp(
