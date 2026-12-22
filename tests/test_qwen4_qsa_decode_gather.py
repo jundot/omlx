@@ -2145,6 +2145,13 @@ def test_row_left_after_a_late_join_runs_as_a_singleton(
         stored = [c.extract(0) for c in batch.prompt_cache]
         assert type(stored[1]) is type(alone) and stored[1].offset == alone.offset
 
+    monkeypatch.setattr(type(layer), "step", 32)
+    layer.state = layer.state
+    for _ in range(4):
+        run(mx.random.normal((1, 32, width)).astype(dtype), layer)
+        keys = layer.keys if bits is None else layer.keys[0]
+        assert keys.shape[2] <= layer.offset + 2 * layer.step
+
 
 def test_decode_block_selection_reuses_one_kernel_across_tail_lengths(monkeypatch):
     monkeypatch.setattr(qsa_fast, "_DECODE_SELECT_VALIDATED", set())

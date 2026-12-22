@@ -1554,7 +1554,9 @@ class BatchQSAKVCache:
         """The singleton cache of a one-row batch, else self."""
         if self.left_padding.size != 1:
             return self
-        return self.extract(0)
+        cache = self.extract(0)
+        cache.geometric_growth = False
+        return cache
 
     @classmethod
     def _row_cache_type(cls):
