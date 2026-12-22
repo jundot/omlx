@@ -6177,6 +6177,107 @@ def test_batched_head_survives_join_and_staggered_finish(monkeypatch, family):
 
 
 @pytest.mark.parametrize("family", ["qwen_vlm", "qwen4"])
+def test_batched_head_drafts_between_commit_boundaries(monkeypatch, family):
+    previous = mlx_lm_mtp.is_mtp_active()
+    previous_depth = mlx_lm_mtp.get_mtp_depth()
+    mlx_lm_mtp.set_mtp_active(True)
+    mlx_lm_mtp.set_mtp_depth(3)
+    verify, draft = bg._run_verify_cycle_chain, batched_head.draft
+    materialize, backbone = bg._materialize_mtp_boundary_emit, bg._call_backbone_captured
+    cycles, batched, materialized = {}, [], []
+
+    def record_cycle(row, state, **kwargs):
+        key = (state.uid, len(row.tokens[0]))
+        cycles[key] = (tuple(state.drafts.tolist()), state.hist_offset)
+        return verify(row, state, **kwargs)
+
+    def record_draft(batch, jobs):
+        batched.append(len(jobs))
+        return draft(batch, jobs)
+
+    def record_materialize(row, state):
+        materialized.append(state.uid)
+        return materialize(row, state)
+
+    def accept_drafts(model, inputs, *args, **kwargs):
+        logits, *rest = backbone(model, inputs, *args, **kwargs)
+        targets = mx.concatenate(
+            [inputs[:, 1:], mx.argmax(logits[:, -1:], axis=-1)], axis=1
+        )
+        hit = mx.arange(logits.shape[-1]) == targets[..., None]
+        return (mx.where(hit, 0.0, -float("inf")), *rest)
+
+    monkeypatch.setattr(bg, "_DepthController", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bg, "_batch_policy_for_next", lambda batch: None)
+    monkeypatch.setattr(bg, "_run_verify_cycle_chain", record_cycle)
+    monkeypatch.setattr(batched_head, "draft", record_draft)
+    monkeypatch.setattr(bg, "_materialize_mtp_boundary_emit", record_materialize)
+    monkeypatch.setattr(bg, "_call_backbone_captured", accept_drafts)
+    try:
+        mx.random.seed(173)
+        model = _model(family)
+        mx.eval(model.parameters())
+        model._omlx_mtp_commit_align = 13
+        prompts = [[3, 4, 5, 6, 7], [3, 6, 7, 8, 4, 5, 6], [4, 5, 6]]
+
+        def run():
+            cycles.clear(), materialized.clear()
+            output, _ = generate(model, prompts, [41, 45, 43])
+            return output, dict(cycles), list(materialized)
+
+        together = run()
+        assert batched and together[2]
+        monkeypatch.setattr(batched_head, "eligible", lambda batch, rows: False)
+        assert together == run()
+    finally:
+        mlx_lm_mtp.set_mtp_active(previous)
+        mlx_lm_mtp.set_mtp_depth(previous_depth)
+
+
+@pytest.mark.parametrize("copying", [1, 2])
+def test_batched_head_yields_when_every_row_copies(monkeypatch, copying):
+    active = mlx_lm_mtp.is_mtp_active()
+    mlx_lm_mtp.set_mtp_active(True)
+    draft, backbone, batched = batched_head.draft, bg._call_backbone_captured, []
+
+    def record_draft(batch, jobs):
+        batched.append(len(jobs))
+        return draft(batch, jobs)
+
+    def accept_drafts(model, inputs, *args, **kwargs):
+        logits, *rest = backbone(model, inputs, *args, **kwargs)
+        following = mx.concatenate([inputs[:, 1:], inputs[:, -1:]], axis=1)
+        hit = mx.arange(logits.shape[-1]) == following[..., None]
+        return (mx.where(hit, 0.0, -float("inf")), *rest)
+
+    monkeypatch.setattr(bg, "_DepthController", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bg, "_batch_policy_for_next", lambda batch: None)
+    monkeypatch.setattr(batched_head, "draft", record_draft)
+    monkeypatch.setattr(bg, "_call_backbone_captured", accept_drafts)
+    monkeypatch.setattr(
+        bg._context_copy.ContextCopy,
+        "propose",
+        lambda self, limit: [9, 9] if self._ids[0] <= copying else [],
+    )
+    try:
+        model = _model("qwen_vlm")
+        mx.eval(model.parameters())
+        generate(model, [[1, 4, 5], [2, 4, 5]], [24, 24])
+        assert bool(batched) == (copying == 1)
+    finally:
+        mlx_lm_mtp.set_mtp_active(active)
+
+
+def test_context_copy_index_catches_up_without_a_rebuild():
+    history = list(range(40)) + list(range(20))
+    behind, fresh = (bg._context_copy.ContextCopy() for _ in range(2))
+    assert behind.extend(history[:45], [])
+    assert not behind.extend(history[:-1], history[-1:])
+    fresh.extend(history, [])
+    assert behind.propose(7) == fresh.propose(7) == list(range(20, 27))
+
+
+@pytest.mark.parametrize("family", ["qwen_vlm", "qwen4"])
 def test_cancel_restores_surviving_head_cache(monkeypatch, family):
     from mlx_lm.generate import BatchGenerator
 
