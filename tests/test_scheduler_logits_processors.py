@@ -465,6 +465,7 @@ class TestRowRealignment:
 
         class FakeBatch:
             model = FakeModel()
+            prompt_cache = []
             uids = [1, 2]
             # Stale leading slot from a finished request: 3 slots, 2 uids.
             logits_processors = [[], [], [budget_processor, grammar_processor]]
@@ -558,6 +559,7 @@ class TestRowRealignment:
 
         class FakeBatch:
             model = FakeModel()
+            prompt_cache = []
             uids = [7, 8]
             # uid 7 is not registered but carries a live row: keep it.
             # uid 8 has no slot at all (shorter list): pad to [].
@@ -797,6 +799,7 @@ class TestRowRealignment:
 
         class FakeBatch:
             model = FakeModel()
+            prompt_cache = []
             uids = [1, 2]
             # Stale leading slot: uid 2's processors sit in slot 2, which the
             # two-uid loop never reads.
