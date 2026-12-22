@@ -26,6 +26,18 @@ try:
 except ImportError:
     HAS_MLX = False
 
+try:
+    from mlx_vlm.turboquant import (
+        DEFAULT_TURBOQUANT_SEED,
+        TurboQuantKVCache,
+        resolve_kv_bits,
+    )
+
+    from ..patches.turboquant_attention import PACKED_KV_LAYOUTS, PACKED_KV_REVISIONS
+    from ..turboquant_kv import _concat_state_token_axis, _rebuild_codecs, _state_length
+except ImportError:
+    TurboQuantKVCache = None
+
 from .deepseek_v41_delta import DELTA_CLASS as V41_DELTA_CLASS
 from .deepseek_v41_delta import compact_state as compact_v41_state
 from .deepseek_v41_delta import is_delta as is_v41_delta
@@ -234,6 +246,28 @@ def _contains_pooling_cache_state(cache_data: list[Any]) -> bool:
         if any(str(name) in _POOLING_CACHE_SUB_CLASSES for name in sub_class_names):
             return True
     return False
+
+
+@dataclass(frozen=True)
+class _TurboQuantLayout:
+    bits: float
+    seed: int
+    key_bits: float
+    value_bits: float
+    dims: tuple[int, int] | None = None
+
+    def restore(self, states):
+        cache = TurboQuantKVCache(
+            bits=self.bits,
+            seed=self.seed,
+            key_bits=self.key_bits,
+            value_bits=self.value_bits,
+        )
+        cache.keys = _concat_state_token_axis([k for k, _ in states])
+        cache.values = _concat_state_token_axis([v for _, v in states])
+        cache.offset = _state_length(cache.keys)
+        _rebuild_codecs(cache, cache.keys, cache.values, self.dims)
+        return cache
 
 
 @dataclass
@@ -4660,21 +4694,8 @@ class BlockAwarePrefixCache(CacheManager):
                         logger.debug(f"TQ layer {layer_idx}: no block data")
                         return None
 
-                    # Group consecutive TQ blocks that share (bits, seed) so
-                    # each run concatenates in quantized form and dequantizes
-                    # once. A homogeneous TQ chain stays a single run — one
-                    # concat + one codec rebuild, restored as a quantized
-                    # TurboQuantKVCache (upstream #1842: restored long-context
-                    # prefixes stay quantized, avoiding full-state
-                    # materialization). Mixed chains (plain dense blocks, or
-                    # runs with differing (bits, seed)) are dequantized per run
-                    # and merged into a dense KVCache, cast back to the dense
-                    # blocks' stored dtype: dequantize() emits float32, and an
-                    # uncast fp32 layer would silently promote the whole merged
-                    # batch cache (2x KV memory) on servers where the TurboQuant
-                    # requantize epilogue does not run (TQ disabled, skip_last).
-                    # The healed request trades TurboQuant's memory savings for
-                    # that one restored prefix.
+                    # Only runs with the same layout can be joined while packed.
+                    # Mixed runs must use the dense dtype to avoid promoting the batch.
                     try:
                         from mlx_lm.models.cache import KVCache
 
@@ -4692,10 +4713,8 @@ class BlockAwarePrefixCache(CacheManager):
                             if params is None:
                                 logger.warning(
                                     f"TQ layer {layer_idx}: block {block_idx} "
-                                    f"has no TurboQuant (bits, seed) metadata "
-                                    f"and no server-configured KV bit depth "
-                                    f"is available. Rejecting cache hit "
-                                    f"instead of guessing the codec width."
+                                    "has no reliable TurboQuant layout. "
+                                    "Rejecting cache hit."
                                 )
                                 return None
                             if (
@@ -4707,33 +4726,9 @@ class BlockAwarePrefixCache(CacheManager):
                             else:
                                 groups.append(("tq", [(part_k, part_v)], params))
 
-                        # Homogeneous TQ chain (single quantized run, no dense
-                        # blocks): keep it quantized end-to-end like the
-                        # pre-payload-driven path, so restored prefixes don't
-                        # materialize full state.
                         if len(groups) == 1 and groups[0][0] == "tq":
-                            from mlx_vlm.turboquant import TurboQuantKVCache
-
-                            from ..turboquant_kv import (
-                                _concat_state_token_axis,
-                                _rebuild_codecs,
-                                _state_length,
-                            )
-
-                            tq_bits, tq_seed = groups[0][2]
-                            run_states = groups[0][1]
-                            cat_ks = _concat_state_token_axis(
-                                [ks for ks, _ in run_states]
-                            )
-                            cat_vs = _concat_state_token_axis(
-                                [vs for _, vs in run_states]
-                            )
-                            tq = TurboQuantKVCache(bits=tq_bits, seed=tq_seed)
-                            tq.keys = cat_ks
-                            tq.values = cat_vs
-                            tq.offset = _state_length(cat_ks)
-                            _rebuild_codecs(tq, cat_ks, cat_vs)
-                            reconstructed_caches.append(tq)
+                            _, states, layout = groups[0]
+                            reconstructed_caches.append(layout.restore(states))
                             continue
 
                         key_parts = []
@@ -4746,10 +4741,7 @@ class BlockAwarePrefixCache(CacheManager):
                                 if dense_dtype is None:
                                     dense_dtype = group[1].dtype
                                 continue
-                            tq_bits, tq_seed = group[2]
-                            dq = self._dequantize_tq_run(
-                                group[1], tq_bits, tq_seed, layer_idx
-                            )
+                            dq = self._dequantize_tq_run(group[1], group[2], layer_idx)
                             if dq is None:
                                 return None
                             key_parts.append(dq[0])
@@ -5223,11 +5215,11 @@ class BlockAwarePrefixCache(CacheManager):
         first_block_meta_states: Any,
         block_idx: int,
         layer_idx: int,
-    ) -> tuple[float, int] | None:
-        """Resolve (bits, seed) for one block's TurboQuant payload.
+    ) -> _TurboQuantLayout | None:
+        """Resolve the bit budget, seed, K/V widths and optional head dimensions.
 
         Prefers the block's own per-block meta_state (TurboQuantKVCache
-        stores ``(offset, bits, seed)``; mixed chains can carry different
+        starts with ``(offset, bits, seed)``; mixed chains can carry different
         parameters per block), then the first block's chain-level meta, then
         the server-configured TurboQuant KV bit depth (blocks admitted for
         reconstruction already passed the bit-depth eligibility check, and
@@ -5236,6 +5228,8 @@ class BlockAwarePrefixCache(CacheManager):
         plausible-but-wrong tensors — silent output corruption after a cache
         hit — so the caller must reject the hit and re-prefill instead.
         """
+        if TurboQuantKVCache is None:
+            return None
         candidates = []
         if block_idx < len(all_block_meta_states):
             bms = all_block_meta_states[block_idx]
@@ -5248,53 +5242,44 @@ class BlockAwarePrefixCache(CacheManager):
                 if len(ms) > 3 and ms[3] in ("affine4", "affine8"):
                     return None
                 try:
-                    return float(ms[1]), int(ms[2])
-                except (TypeError, ValueError):
-                    continue
+                    if len(ms) in (4, 6):
+                        return None
+                    widths = (float(ms[3]), float(ms[4])) if len(ms) >= 5 else ()
+                    bits, kb, vb = resolve_kv_bits(float(ms[1]), *widths)
+                    if not kb.is_integer() or not vb.is_integer():
+                        return None
+                    dims = (int(ms[5]), int(ms[6])) if len(ms) >= 7 else None
+                    return _TurboQuantLayout(bits, int(ms[2]), kb, vb, dims)
+                except (TypeError, ValueError, OverflowError):
+                    return None
         expected_bits = getattr(
             self.paged_ssd_cache, "_expected_turboquant_kv_bits", None
         )
         if isinstance(expected_bits, (int, float)):
-            from mlx_vlm.turboquant import DEFAULT_TURBOQUANT_SEED
-
-            return float(expected_bits), int(DEFAULT_TURBOQUANT_SEED)
+            widths = ()
+            if expected_bits in PACKED_KV_LAYOUTS:
+                revision = self.paged_ssd_cache._expected_numerics
+                expected = PACKED_KV_REVISIONS[expected_bits]
+                if revision and revision.rpartition(":")[2] == expected:
+                    widths = PACKED_KV_LAYOUTS[expected_bits]
+            bits, kb, vb = resolve_kv_bits(expected_bits, *widths)
+            return _TurboQuantLayout(bits, DEFAULT_TURBOQUANT_SEED, kb, vb)
         return None
 
     def _dequantize_tq_run(
         self,
         run_states: list[tuple[Any, Any]],
-        bits: float,
-        seed: int,
+        params: _TurboQuantLayout,
         layer_idx: int,
     ) -> tuple[Any, Any] | None:
-        """Dequantize a run of consecutive TurboQuant block slices to dense KV.
-
-        Concatenates the quantized (ks, vs) states in block order and
-        dequantizes once, with codecs rebuilt deterministically from
-        (bits, seed). TurboQuant states are per-token (no cross-token
-        coupling), so dequantizing a run equals dequantizing its blocks
-        individually and concatenating — which makes payload-driven
-        per-block reconstruction valid.
-
-        Returns:
-            (keys, values) dense float32 arrays, or None when the run cannot
-            be decoded (caller rejects the cache hit).
-        """
-        from mlx_vlm.turboquant import TurboQuantKVCache
-
-        from ..turboquant_kv import _concat_state_token_axis, _rebuild_codecs
-
+        """Decode a homogeneous packed run before joining a mixed chain."""
         try:
-            cat_ks = _concat_state_token_axis([ks for ks, _ in run_states])
-            cat_vs = _concat_state_token_axis([vs for _, vs in run_states])
-            tq = TurboQuantKVCache(bits=bits, seed=seed)
-            _rebuild_codecs(tq, cat_ks, cat_vs)
-            return tq.dequantize(cat_ks, cat_vs)
+            return params.restore(run_states).dequantize()
         except Exception as e:
             logger.error(
                 f"TQ layer {layer_idx}: failed to dequantize "
                 f"{len(run_states)} block state(s) "
-                f"(bits={bits}, seed={seed}): {e}"
+                f"(bits={params.bits}, seed={params.seed}): {e}"
             )
             return None
 

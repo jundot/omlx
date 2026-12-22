@@ -2825,4 +2825,4 @@ def test_packed_prefill_bounds_large_bank_working_set(monkeypatch):
     engine = SimpleNamespace(_turboquant_kv_bits=3.5, _turboquant_kv_scheme="turboquant")
     Scheduler._eval_prefill_cache(engine, layers)
     assert sum(submitted) == 11 * size
-    assert max(submitted) == 3 * size
+    assert submitted == [2 * size] * 5 + [size]

@@ -88,7 +88,7 @@ from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
 )
 from .patches.mlx_lm_mtp import prompt_priming as _mtp_priming
-from .patches.turboquant_attention import PACKED_DECODE_BITS
+from .patches.turboquant_attention import PACKED_KV_LAYOUTS, PACKED_KV_REVISIONS
 from .patches.mlx_lm_mtp.batch_generator import _drafter_for as _block_drafter_for
 from .patches.mlx_lm_mtp.batch_generator import interrupt_batch_timing
 from .patches.vlm_batch_kv_capacity import (
@@ -1376,11 +1376,23 @@ def _patched_extend_cache(cache_a, cache_b):
         return cache_b
     if not cache_b:
         return cache_a
-    # Materialize one layer before joining the next; otherwise all old,
-    # padded and joined banks coexist in the lazy graph. The donor is consumed.
+    # Small packed banks can share one fence. Large joins release each
+    # donor before materializing the next layer to bound peak memory.
+    count = min(len(cache_a), len(cache_b))
+    grouped = (
+        _TQ_SINGLETON_CACHE_TYPE is not None
+        and all(
+            type(c) in (_TQ_SINGLETON_CACHE_TYPE, _BTQCache)
+            for bank in (cache_a, cache_b)
+            for c in bank
+        )
+        and sum(c.nbytes for bank in (cache_a, cache_b) for c in bank)
+        < _EARLY_GROWTH_MIN_BYTES
+    )
+    grouped_bytes = 0
     extended = []
     # Indexed: zip/enumerate would keep the last donor tuple alive.
-    for i in range(min(len(cache_a), len(cache_b))):
+    for i in range(count):
         ca, cb = cache_a[i], cache_b[i]
         layer, large_pool_limit = _extend_cache_layer(ca, cb)
         if isinstance(cache_b, list):
@@ -1389,8 +1401,17 @@ def _patched_extend_cache(cache_a, cache_b):
         if isinstance(cache_a, list) and layer is not ca:
             cache_a[i] = None
         del ca, cb
-        _eval_cache_layer(layer, large_pool_limit)
         extended.append(layer)
+        if grouped:
+            # Padding a short batch to a long donor can exceed the input size.
+            grouped_bytes += layer.nbytes
+            if grouped_bytes < _EARLY_GROWTH_MIN_BYTES and i + 1 < count:
+                continue
+            states = [(c.keys, c.values, c.offset, c.left_padding) for c in extended]
+            _eval_cache_layer(layer, large_pool_limit, finished=states)
+            grouped = False
+        else:
+            _eval_cache_layer(layer, large_pool_limit)
     return extended
 
 
@@ -1913,6 +1934,13 @@ def _iter_leaf_caches(caches: Any):
             yield from _iter_leaf_caches(sub)
         else:
             yield c
+
+
+def _packed_layout(scheme: str, bits: float) -> dict[str, int]:
+    if scheme != "turboquant" or bits not in PACKED_KV_LAYOUTS:
+        return {}
+    k, v = PACKED_KV_LAYOUTS[bits]
+    return {"key_bits": k, "value_bits": v}
 
 
 def _large_kv_bank(caches) -> bool:
@@ -3059,6 +3087,7 @@ class Scheduler:
             getattr(self.config, "adaptive_decode_share", True)
         )
         self._decode_time_owed_s: float = 0.0
+        self._buffered_first_request: str | None = None
         self._row_decode_tps: float | None = None
         self._row_decode_acc: list[float] = [0.0, 0.0]
         self._prefill_hold_until: float = 0.0
@@ -4684,6 +4713,7 @@ class Scheduler:
 
         converted = 0
         bits = float(self._turboquant_kv_bits)
+        layout = _packed_layout(scheme, bits)
         qsa_bits = int(round(bits))
         for i, cache_obj in enumerate(prompt_cache):
             if type(cache_obj).__name__ == "QSAKVCache" and scheme in (
@@ -4697,13 +4727,13 @@ class Scheduler:
             elif isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
                 if i == last_kv_idx:
                     continue
-                prompt_cache[i] = cache_class(bits=bits)
+                prompt_cache[i] = cache_class(bits=bits, **layout)
                 converted += 1
             elif isinstance(cache_obj, (CacheList, _vlm_cache.CacheList)):
                 new_caches = []
                 for c in cache_obj.caches:
                     if isinstance(c, (KVCache, _vlm_cache.KVCache)):
-                        new_caches.append(cache_class(bits=bits))
+                        new_caches.append(cache_class(bits=bits, **layout))
                         converted += 1
                     else:
                         new_caches.append(c)
@@ -4737,8 +4767,9 @@ class Scheduler:
 
         converted = 0
         bits = float(self._turboquant_kv_bits)
+        layout = _packed_layout(scheme, bits)
         qsa_bits = int(round(bits))
-        bound_conversion = scheme == "turboquant" and bits in PACKED_DECODE_BITS
+        bound_conversion = bool(layout)
         # A small prompt bank can finish on one fence. For large banks, limit
         # overlapping conversions to two layers so temporary buffers stay bounded.
         large_bank = bound_conversion and _large_kv_bank(prompt_cache)
@@ -4746,7 +4777,7 @@ class Scheduler:
 
         def pack(layer):
             nonlocal pending
-            packed = cache_class.from_cache(layer, bits=bits)
+            packed = cache_class.from_cache(layer, bits=bits, **layout)
             if bound_conversion and packed.keys is not None:
                 if large_bank and pending is not None:
                     mx.eval(pending.keys, pending.values)
@@ -4961,13 +4992,12 @@ class Scheduler:
     def _eval_prefill_cache(self, caches):
         states = [c.state for c in caches]
         if (
-            self._turboquant_kv_bits in PACKED_DECODE_BITS
+            self._turboquant_kv_bits in PACKED_KV_LAYOUTS
             and self._turboquant_kv_scheme == "turboquant"
             and len(states) > 1
         ):
             # Smaller graphs release prefill scratch before the next group.
-            # Keep two waits for small banks, where extra fences cost TTFT.
-            groups = 4 if _large_kv_bank(caches) else 2
+            groups = 6 if _large_kv_bank(caches) else 3
             step = (len(states) + groups - 1) // groups
             for i in range(0, len(states), step):
                 mx.eval(states[i : i + step])
@@ -7302,6 +7332,10 @@ class Scheduler:
         The debt resets whenever no decode is running anywhere.
         The measured row rate resets with it, since the next rows may differ.
         """
+        # A streaming detokenizer may hold a leading space or partial UTF-8.
+        # Give it one decode before a new prefill can block the first text.
+        if self._buffered_first_request in self.running:
+            return False
         if not self._decode_fairness:
             return True
         if self.running and self._decode_time_owed_s > 0.0:
@@ -11436,6 +11470,19 @@ class Scheduler:
                         state = layer_cache.state
                         meta = getattr(layer_cache, "meta_state", ())
 
+                    if (
+                        type(layer_cache) is _TQ_SINGLETON_CACHE_TYPE
+                        and layer_cache.key_codec is not None
+                    ):
+                        # A partial packed word hides the original head dimension.
+                        kd = layer_cache.key_codec.dim
+                        vd = layer_cache.value_codec.dim
+                        if (
+                            kd * layer_cache.key_bits % 32
+                            or vd * layer_cache.value_bits % 32
+                        ):
+                            meta = (*meta, str(kd), str(vd))
+
                     is_rotating_cache = class_name in (
                         "RotatingKVCache",
                         "BatchRotatingKVCache",
@@ -15326,6 +15373,7 @@ class Scheduler:
         outputs = []
         finished_ids = set()
 
+        self._buffered_first_request = None
         step_now = time.monotonic()
         generated_at = time.perf_counter()
         for response in responses:
@@ -15482,6 +15530,16 @@ class Scheduler:
                         if parser_session is not None:
                             request.output_text = prefix_text + request.output_text
                     request.think_prefix_sent = True
+
+            if (
+                not new_text
+                and not is_finished
+                and request.num_output_tokens == 1
+                and parser_session is None
+                and self._turboquant_kv_scheme == "turboquant"
+                and self._turboquant_kv_bits in PACKED_KV_LAYOUTS
+            ):
+                self._buffered_first_request = request_id
 
             # Reduce the vocab-sized row to what the request asked for, then
             # drop it so large MLX arrays do not pile up during streaming.
@@ -17095,6 +17153,7 @@ class Scheduler:
 
             if not admit_first:
                 scheduled, rejected = self._schedule_waiting()
+            self._buffered_first_request = None
             # Merge chunked-prefill completions into the scheduled list.
             if chunked_scheduled:
                 scheduled = chunked_scheduled + scheduled
@@ -18113,11 +18172,18 @@ class Scheduler:
         try:
             set_signature = getattr(manager, "set_expected_layer_signature", None)
             if callable(set_signature):
+                numerics = numerics_revision_for_model(self.model)
+                if (
+                    self._turboquant_kv_scheme == "turboquant"
+                    and turboquant_kv_bits in PACKED_KV_LAYOUTS
+                ):
+                    revision = PACKED_KV_REVISIONS[turboquant_kv_bits]
+                    numerics = f"{numerics}:{revision}" if numerics else revision
                 set_signature(
                     layer_cache_types,
                     turboquant_kv_bits=turboquant_kv_bits,
                     cachelist_subtypes=cachelist_subtypes,
-                    numerics=numerics_revision_for_model(self.model),
+                    numerics=numerics,
                 )
             else:
                 manager.adopt_layer_signature_if_unset(layer_cache_types)

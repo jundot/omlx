@@ -10,10 +10,8 @@ continuous-batching scheduler.
 from __future__ import annotations
 
 import logging
-import math
 import threading
 import weakref
-from functools import cache
 from typing import List, Optional
 
 import mlx.core as mx
@@ -31,7 +29,6 @@ from mlx_vlm.turboquant import (
     TurboQuantPolarState,
     TurboQuantProdState,
     TurboQuantSplitState,
-    _build_codec,
     _concat_state,
     _QuantizedStateProxy,
     _reserve_state_capacity,
@@ -44,81 +41,18 @@ from mlx_vlm.turboquant import (
     turboquant_enabled,
 )
 
-from .patches.turboquant_attention import PACKED_DECODE_BITS, _DECODE_MULTIROW_MAX_Q_LEN
+from .patches.turboquant_attention import (
+    PACKED_KV_LAYOUTS,
+    _DECODE_MULTIROW_MAX_Q_LEN,
+    _pack_rht,
+)
 
 logger = logging.getLogger(__name__)
 
 
-@cache
-def _pack_rht_kernel():
-    return mx.fast.metal_kernel(
-        name="omlx_tq_pack_rht",
-        input_names=["vectors", "norms", "signs", "midpoints", "scale"],
-        output_names=["packed"],
-        source="""
-        const uint lane = thread_index_in_simdgroup;
-        const uint row = thread_position_in_grid.x / 32;
-        constexpr uint E = D / 32;
-        constexpr uint W = E * Bits;
-        // Match the low-to-high butterfly order of mx.hadamard_transform.
-        float x[E];
-        for (uint i = 0; i < E; i++) {
-            uint d = lane * E + i;
-            x[i] = (float(vectors[row * D + d]) / max(norms[row], 1e-6f)) * signs[d];
-        }
-        for (uint h = 1; h < E; h *= 2) {
-            for (uint i = 0; i < E; i++) {
-                if (i & h) continue;
-                float a = x[i], b = x[i+h];
-                x[i] = a + b;
-                x[i+h] = a - b;
-            }
-        }
-        uint code = 0;
-        for (uint i = 0; i < E; i++) {
-            float v = x[i];
-            for (ushort h = 1; h < 32; h *= 2) {
-                float other = simd_shuffle_xor(v, h);
-                v = (lane & h) ? other - v : v + other;
-            }
-            v *= scale;
-            uint idx = 0;
-            for (uint step = 1u << (Bits - 1); step; step >>= 1)
-                if (v > midpoints[idx + step - 1]) idx += step;
-            code |= idx << (i * Bits);
-        }
-        // A lane can contribute to two words when its codes cross a boundary.
-        for (uint w = 0; w < W; ++w) {
-            int shift = int(lane * W) - int(w * 32);
-            uint part = shift >= 0 && shift < 32 ? code << shift :
-                        shift < 0 && shift > -int(W) ? code >> (-shift) : 0;
-            uint word = simd_or(part);
-            if (lane == w) packed[row * W + w] = word;
-        }
-        """,
-    )
-
-
-def _pack_rht(codec, vectors):
-    d = codec.dim
-    flat = vectors.reshape(-1, d)
-    norms = mx.linalg.norm(flat.astype(mx.float32), axis=-1)
-    packed = _pack_rht_kernel()(
-        inputs=[flat, norms, codec.signs, codec._midpoints, d**-0.5],
-        template=[("D", d), ("Bits", int(codec.bits))],
-        grid=(flat.shape[0] * 32, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(*vectors.shape[:-1], d * int(codec.bits) // 32)],
-        output_dtypes=[mx.uint32],
-    )[0]
-    return TurboQuantMSEState(
-        norms.astype(mx.float16).reshape(vectors.shape[:-1]), packed
-    )
-
-
 @classmethod
-def _from_cache(cls, cache, bits, seed=0):
-    result = cls(bits=bits, seed=seed)
+def _from_cache(cls, cache, bits, seed=0, key_bits=None, value_bits=None):
+    result = cls(bits=bits, seed=seed, key_bits=key_bits, value_bits=value_bits)
     if callable(getattr(cache, "keys_and_values", None)):
         keys, values = (
             cache.keys_and_values() if cache.keys is not None else (None, None)
@@ -128,7 +62,7 @@ def _from_cache(cls, cache, bits, seed=0):
     if keys is None:
         return result
     if (
-        bits in PACKED_DECODE_BITS
+        bits in PACKED_KV_LAYOUTS
         and keys.shape[2] > _DECODE_MULTIROW_MAX_Q_LEN
         and keys.shape[-1] == values.shape[-1]
         and keys.shape[-1] in (64, 128)
@@ -166,7 +100,13 @@ def quantized_cache_class(scheme: str = "turboquant"):
 
 
 def _quantization_config(cache):
-    return (getattr(cache, "quantization_scheme", "turboquant"), cache.bits, cache.seed)
+    return (
+        getattr(cache, "quantization_scheme", "turboquant"),
+        cache.bits,
+        cache.seed,
+        cache.key_bits,
+        cache.value_bits,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -192,25 +132,19 @@ def _infer_head_dim(state, bits: int) -> int:
     return packed_width * 32 // bits
 
 
-def _rebuild_codecs(tq_cache: TurboQuantKVCache, key_state, value_state) -> None:
-    """Rebuild TQ codecs deterministically from (head_dim, bits, seed).
-
-    TQ codecs (rotation matrices, codebooks) are fully determined by
-    (head_dim, bits, seed) for integer bit-widths — no data dependency.
-    This allows rebuilding codecs without the original fp16 tensors,
-    which is needed when reconstructing from SSD cache.
-    """
-    bits = tq_cache.bits
-    seed = tq_cache.seed
-    fractional = not math.isclose(bits, round(bits), abs_tol=1e-6)
-    key_bits = int(math.floor(bits) if fractional else bits)
-    val_bits = int(math.ceil(bits) if fractional else bits)
-
-    head_dim = _infer_head_dim(key_state, key_bits)
-
-    dummy = mx.zeros((1, 1, 1, head_dim))
-    tq_cache.key_codec = _build_codec(dummy, key_bits, mode="mse", seed=seed)
-    tq_cache.value_codec = _build_codec(dummy, val_bits, mode="mse", seed=seed + 1)
+def _rebuild_codecs(
+    tq_cache: TurboQuantKVCache, key_state, value_state, dims=None
+) -> None:
+    key_dim, value_dim = dims or (
+        _infer_head_dim(key_state, int(tq_cache.key_bits)),
+        _infer_head_dim(value_state, int(tq_cache.value_bits)),
+    )
+    if dims:
+        widths = (tq_cache.key_bits, tq_cache.value_bits)
+        for dim, state, bits in zip(dims, (key_state, value_state), widths):
+            if dim <= 0 or (dim * bits + 31) // 32 != state.indices.shape[-1]:
+                raise ValueError("Invalid packed TurboQuant head dimension")
+    tq_cache._ensure_codecs(mx.zeros((1, 1, 1, key_dim)), mx.zeros((1, 1, 1, value_dim)))
 
 
 def _concat_state_token_axis(states):
@@ -866,7 +800,12 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
             self.value_codec = other.value_codec
 
     def _new_single_cache(self):
-        return TurboQuantKVCache(bits=self.bits, seed=self.seed)
+        return TurboQuantKVCache(
+            bits=self.bits,
+            seed=self.seed,
+            key_bits=self.key_bits,
+            value_bits=self.value_bits,
+        )
 
     def extract(self, idx: int) -> TurboQuantKVCache:
         padding = self.left_padding[idx].item()
@@ -902,15 +841,11 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         if len(configs) > 1 or _quantization_config(caches[0])[0] != getattr(
             cls, "quantization_scheme", "turboquant"
         ):
-            # Packed state width is ceil(head_dim * bits / 32) and codecs are
-            # rebuilt from (head_dim, bits, seed), so members quantized under
-            # different configs cannot share a batch. Without this guard the
-            # mismatch surfaces as a raw mx.concatenate shape error (or, for
-            # equal widths, silent garbage decode) deep in
-            # _concat_state_batch (#2045).
+            # Equal average bit depths can have different packed row strides.
             raise ValueError(
                 "Cannot batch TurboQuant caches with mixed quantization "
-                f"configs (bits, seed): {sorted(configs)}. A request restored "
+                f"configs (scheme, bits, seed, key bits, value bits): {sorted(configs)}. "
+                "A request restored "
                 "from cache blocks written at another turboquant_kv_bits "
                 "depth cannot share a batch with fresh requests; clear the "
                 "paged SSD cache for this model if this persists."
@@ -920,6 +855,8 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         padding = [max_length - l for l in lengths]
 
         batch = cls(padding, bits=bits, seed=seed)
+        batch.key_bits = caches[0].key_bits
+        batch.value_bits = caches[0].value_bits
 
         for c in caches:
             if c.key_codec is not None:

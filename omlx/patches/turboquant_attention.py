@@ -6,7 +6,7 @@ When TurboQuantKVCache is detected, routes attention to:
     left-padded batch from mlx-vlm's qwen3_5 seam: a simdgroup-matrix
     2-pass kernel that serves every GQA repeat and verify row of a KV head
     from one unpack of each token (``_mma_mse_attention``)
-  - Packed 3- or 6-bit left-padded decode shares the multi-row kernel
+  - Asymmetric packed left-padded decode shares the multi-row kernel
     with the same per-sequence split and dot product as solo decode.
   - Other decode (L=1): cache.decode_attention() — Metal kernel, no dequant
   - Other decode-shaped multi-row (1 < L <= 15, causal; MTP verify): a fused
@@ -26,6 +26,11 @@ from typing import Optional
 
 import mlx.core as mx
 from mlx_lm.models.cache import create_causal_mask
+
+try:
+    from mlx_vlm.turboquant import TurboQuantMSEState
+except ImportError:
+    TurboQuantMSEState = None
 
 logger = logging.getLogger(__name__)
 
@@ -47,10 +52,90 @@ _STATS_EPS = 1e-6
 # Below the token floor the fallbacks are cheap and 2-pass blocks get too few tokens.
 _FUSED_MULTIROW_MAX_Q_ROWS = 4
 _FUSED_MULTIROW_MIN_TOKENS = 2048
-PACKED_DECODE_BITS = (2.5, 3, 3.5, 6)
+# Average bits per element -> (key bits, value bits).
+PACKED_KV_LAYOUTS = {2.5: (3, 2), 3: (4, 2), 3.5: (4, 3), 4: (5, 3), 6: (8, 4)}
+PACKED_KV_REVISIONS = {
+    bits: f"tq-k{k}-v{v}" for bits, (k, v) in PACKED_KV_LAYOUTS.items()
+}
 # mlx-vlm uses 32 simdgroups for single-pass decode, then these block counts.
 _DECODE_SPLITS = ((2048, 32), (8192, 64), (32768, 128), (65536, 256))
 _MAX_DECODE_BLOCKS = 512
+
+
+@cache
+def _pack_rht_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_tq_pack_rht",
+        input_names=["vectors", "norms", "signs", "midpoints", "scale"],
+        output_names=["packed"],
+        source="""
+        const uint lane = thread_index_in_simdgroup;
+        const uint row = thread_position_in_grid.x / 32;
+        constexpr uint E = D / 32;
+        constexpr uint W = E * Bits;
+        // Match the low-to-high butterfly order of mx.hadamard_transform.
+        float x[E];
+        for (uint i = 0; i < E; i++) {
+            uint d = lane * E + i;
+            x[i] = (float(vectors[row * D + d]) / max(norms[row], 1e-6f)) * signs[d];
+        }
+        for (uint h = 1; h < E; h *= 2) {
+            for (uint i = 0; i < E; i++) {
+                if (i & h) continue;
+                float a = x[i], b = x[i+h];
+                x[i] = a + b;
+                x[i+h] = a - b;
+            }
+        }
+        uint code = 0;
+        for (uint i = 0; i < E; i++) {
+            float v = x[i];
+            for (ushort h = 1; h < 32; h *= 2) {
+                float other = simd_shuffle_xor(v, h);
+                v = (lane & h) ? other - v : v + other;
+            }
+            v *= scale;
+            uint idx = 0;
+            for (uint step = 1u << (Bits - 1); step; step >>= 1)
+                if (v > midpoints[idx + step - 1]) idx += step;
+            code |= idx << (i * Bits);
+        }
+        if constexpr (32 % W == 0) {
+            // All codes for one word are in a contiguous group of lanes.
+            constexpr uint group = 32 / W;
+            uint word = code << ((lane % group) * W);
+            for (ushort h = 1; h < group; h *= 2)
+                word |= simd_shuffle_xor(word, h);
+            if (lane % group == 0) packed[row * W + lane / group] = word;
+            return;
+        }
+        // A lane can contribute to two words when its codes cross a boundary.
+        for (uint w = 0; w < W; ++w) {
+            int shift = int(lane * W) - int(w * 32);
+            uint part = shift >= 0 && shift < 32 ? code << shift :
+                        shift < 0 && shift > -int(W) ? code >> (-shift) : 0;
+            uint word = simd_or(part);
+            if (lane == w) packed[row * W + w] = word;
+        }
+        """,
+    )
+
+
+def _pack_rht(codec, vectors):
+    d = codec.dim
+    flat = vectors.reshape(-1, d)
+    norms = mx.linalg.norm(flat.astype(mx.float32), axis=-1)
+    packed = _pack_rht_kernel()(
+        inputs=[flat, norms, codec.signs, codec._midpoints, d**-0.5],
+        template=[("D", d), ("Bits", int(codec.bits))],
+        grid=(flat.shape[0] * 32, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(*vectors.shape[:-1], d * int(codec.bits) // 32)],
+        output_dtypes=[mx.uint32],
+    )[0]
+    return TurboQuantMSEState(
+        norms.astype(mx.float16).reshape(vectors.shape[:-1]), packed
+    )
 
 
 @cache
@@ -76,6 +161,20 @@ def _fused_mse_multirow_2pass1_kernel(key_bits: int, val_bits: int, dim: int):
     v_misaligned = (elems_per_lane * val_bits) % 8 != 0
 
     def unpack(bits, prefix, codebook, misaligned):
+        if elems_per_lane == 2 and key_bits in (4, 5) and bits == 3 and prefix == "v":
+            # Six bits can straddle a byte. The final lane fits in the last
+            # byte and must not fetch a byte from the next head.
+            return """
+                uint pair = (vb[0] | (vb[simd_lid == 31 ? 0 : 1] << 8)) >> v_bit_off;
+                v_el[0] = val_codebook[pair & 7u];
+                v_el[1] = val_codebook[(pair >> 3) & 7u];
+            """
+        if elems_per_lane == 2 and bits == 5 and prefix == "k":
+            return """
+                uint key_pair = (kb[0] | (kb[1] << 8)) >> k_bit_off;
+                k_el[0] = key_codebook[key_pair & 31u];
+                k_el[1] = key_codebook[(key_pair >> 5) & 31u];
+            """
         if elems_per_lane * bits == 12:
             # Two adjacent lanes share three bytes. Each lane needs exactly
             # two bytes, starting at bit 0 or 4, even at the end of a head.
@@ -641,6 +740,9 @@ def _mma_mse_attention(
         return None
     B, n_q_heads, L, D = queries.shape
     kb, vb = key_codec.bits, value_codec.bits
+    # Use the same packed reduction before, during and after a batch join.
+    if L == 1 and sinks is None and (kb, vb) in ((4, 2), (8, 4)):
+        return None
     if not (
         starts.shape == (B,)
         and keys_state.norms.shape[0] == B
@@ -839,14 +941,23 @@ def _patch_update_eval_policy() -> None:
         return
 
     def update_and_fetch(self, keys, values):
-        # Mirror of upstream TurboQuantKVCache.update_and_fetch; the only
-        # change is the eval gate (n_new > 1 -> prefill-sized appends).
         self._ensure_codecs(keys, values)
 
-        new_keys, new_values = self._try_fused_kv_quantize(keys, values)
-        if new_keys is None:
-            new_keys = self.key_codec.quantize(keys)
-            new_values = self.value_codec.quantize(values)
+        if (
+            self.bits in PACKED_KV_LAYOUTS
+            and isinstance(self.key_codec, _tq._TurboQuantMSECodec)
+            and isinstance(self.value_codec, _tq._TurboQuantMSECodec)
+            and keys.shape[-1] == values.shape[-1]
+            and keys.shape[-1] in (64, 128)
+            and mx.default_device() == mx.gpu
+        ):
+            new_keys = _pack_rht(self.key_codec, keys)
+            new_values = _pack_rht(self.value_codec, values)
+        else:
+            new_keys, new_values = self._try_fused_kv_quantize(keys, values)
+            if new_keys is None:
+                new_keys = self.key_codec.quantize(keys)
+                new_values = self.value_codec.quantize(values)
 
         new_end = self.offset + keys.shape[2]
         if self.keys is None:
@@ -885,7 +996,7 @@ def _padded_mse_attention(real_cache, queries, keys, values, scale, starts):
     out = _mma_mse_attention(real_cache, queries, keys, values, scale, starts=starts)
     if out is not None or queries.shape[2] != 1:
         return out
-    if real_cache.bits not in PACKED_DECODE_BITS:
+    if real_cache.bits not in PACKED_KV_LAYOUTS:
         return None
     ks = real_cache._unwrap(keys)
     vs = real_cache._unwrap(values)

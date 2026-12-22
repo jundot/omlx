@@ -23,6 +23,7 @@ import sys
 import threading
 import weakref
 from collections import deque
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -5549,8 +5550,22 @@ class TestSchedulerSSDLayerSignature:
                     block_size=4,
                     layer_cache_types=["TurboQuantKVCache", "KVCache"],
                     turboquant_kv_bits=4.0,
+                    numerics="tq-k5-v3",
                 ),
             )
+            legacy = replace(
+                fresh,
+                block_hash=b"legacy".ljust(32, b"\0"),
+                file_path=tmp_path / "legacy.safetensors",
+                cache_signature=_cache_compat_signature(
+                    model_name="test-model",
+                    num_layers=2,
+                    block_size=4,
+                    layer_cache_types=["TurboQuantKVCache", "KVCache"],
+                    turboquant_kv_bits=4.0,
+                ),
+            )
+            manager._index.add(legacy)
             manager._index.add(stale)
             manager._index.add(fresh)
 
@@ -5561,6 +5576,7 @@ class TestSchedulerSSDLayerSignature:
 
             assert layer_cache_types == ["TurboQuantKVCache", "KVCache"]
             assert manager._expected_layer_cache_types == layer_cache_types
+            assert manager._index.get(legacy.block_hash) is None
             assert manager._index.get(stale.block_hash) is None
             assert manager._index.get(fresh.block_hash) is not None
         finally:
@@ -5623,6 +5639,7 @@ class TestSchedulerSSDLayerSignature:
                         block_size=4,
                         layer_cache_types=turbo_types,
                         turboquant_kv_bits=bits,
+                        numerics="tq-k8-v4" if bits == 6.0 else None,
                     ),
                 )
 
@@ -8354,6 +8371,19 @@ class _ThinkingStopSequenceTokenizer(_StopSequenceTokenizer):
 
 class TestStopStringOutputBuffer:
     """Regression coverage for partially emitted multi-token stops (#2386)."""
+
+    def test_packed_prefill_waits_one_decode_for_buffered_first_token(self, mock_model):
+        scheduler = self._setup(mock_model)
+        scheduler._turboquant_kv_bits = 3.0
+        scheduler._request_detokenizers["stop-output"] = (
+            _SplitUTF8StopSequenceDetokenizer(scheduler.tokenizer)
+        )
+        first, _ = scheduler._process_batch_responses([self._response(20)])
+        assert first[0].new_text == ""
+        assert not scheduler._prefill_gate_open()
+        second, _ = scheduler._process_batch_responses([self._response(21)])
+        assert second[0].new_text == "잠"
+        assert scheduler._prefill_gate_open()
 
     def test_out_of_range_detokenizer_token_does_not_crash_batch(self, mock_model):
         scheduler = self._setup(mock_model)

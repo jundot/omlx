@@ -800,11 +800,15 @@ def _mma_reference(tq, queries, ks, vs, scale):
     return _causal_reference(queries, dk, dv, scale)
 
 
-def _left_padded_tq_batch(pads, prompt, q_len, bits=4.0, n_q=12, n_kv=2, D=128):
+def _left_padded_tq_batch(
+    pads, prompt, q_len, bits=4.0, n_q=12, n_kv=2, D=128, layout=None
+):
     """A batch whose rows end at one column. Row b's first ``pads[b]`` columns
     hold random keys and values that attention must not read."""
     mx.random.seed(6)
     batch = BatchTurboQuantKVCache(pads, bits=bits)
+    if layout:
+        batch.key_bits, batch.value_bits = layout
     batch.update_and_fetch(
         mx.random.normal((len(pads), n_kv, prompt, D)).astype(mx.float16),
         mx.random.normal((len(pads), n_kv, prompt, D)).astype(mx.float16),
@@ -1007,15 +1011,29 @@ def test_left_padded_batch_attention_matches_each_row(bits, q_len):
 
 
 @pytest.mark.parametrize(
-    "bits,dim", [(2.5, 64), (3.0, 64), (3.5, 64), (6.0, 64), (3.0, 128)]
+    "bits,dim,layout",
+    [
+        (2.5, 64, None),
+        (3.0, 64, None),
+        (3.5, 64, None),
+        (6.0, 64, None),
+        (3.0, 128, None),
+        (2.5, 64, (3, 2)),
+        (3.0, 64, (4, 2)),
+        (3.5, 64, (4, 3)),
+        (4.0, 64, (5, 3)),
+        (6.0, 64, (8, 4)),
+        (3.0, 128, (4, 2)),
+        (4.0, 128, (5, 3)),
+    ],
 )
 @pytest.mark.parametrize("tokens", [37, 1030, 2050, 8194, 32770, 65538])
-def test_packed_decode_matches_unpadded_solo(bits, dim, tokens):
+def test_packed_decode_matches_unpadded_solo(bits, dim, tokens, layout):
     from omlx.patches import turboquant_attention as tq_attention
 
     pads = [0, 4, tokens - 3]
     batch, q, ks, vs, mask = _left_padded_tq_batch(
-        pads, tokens - 1, 1, bits=bits, n_q=2, n_kv=1, D=dim
+        pads, tokens - 1, 1, bits=bits, n_q=2, n_kv=1, D=dim, layout=layout
     )
     scale = dim**-0.5
     out = tq_attention._left_padded_batch_attention(batch, q, ks, vs, scale, mask)
@@ -2106,3 +2124,39 @@ def test_tq_decode_uses_single_row_projections_only_during_step(monkeypatch):
     with pytest.raises(RuntimeError, match="decode interrupted"):
         scheduler._patched_generation_batch_step(batch)
     assert not qmm.is_row_exact_armed()
+
+
+@pytest.mark.parametrize(
+    "bits,k,v", [(2.5, 3, 2), (3, 4, 2), (3.5, 4, 3), (4, 5, 3), (6, 8, 4)]
+)
+@pytest.mark.parametrize("dim", [64, 128])
+def test_scheduler_packed_layout_survives_batch(bits, k, v, dim):
+    scheduler = SimpleNamespace(
+        _turboquant_kv_bits=bits,
+        _turboquant_kv_scheme="turboquant",
+        _turboquant_skip_last=False,
+    )
+    dense = KVCache()
+    keys = mx.random.normal((1, 2, 64, dim)).astype(mx.float16)
+    dense.update_and_fetch(keys, keys)
+    layers = [dense]
+    Scheduler._apply_turboquant_kv_convert(scheduler, layers)
+    empty = [KVCache()]
+    Scheduler._apply_turboquant_kv_empty(scheduler, empty)
+    empty[0].update_and_fetch(keys, keys)
+    packed = layers[0]
+    for codec, state in zip((packed.key_codec, packed.value_codec), packed.state):
+        ref = codec.quantize(keys)
+        assert mx.array_equal(ref.indices, state.indices).item()
+        assert mx.array_equal(ref.norms, state.norms).item()
+    batch = BatchTurboQuantKVCache.merge([layers[0], empty[0]])
+    restored = batch.extract(0)
+    for cache in (layers[0], empty[0], batch, restored):
+        assert (cache.key_bits, cache.value_bits) == (k, v)
+        assert (cache.key_codec.bits, cache.value_codec.bits) == (k, v)
+    for a, b in zip(restored.dequantize(), layers[0].dequantize()):
+        assert mx.array_equal(a, b).item()
+    legacy = TurboQuantKVCache(bits=bits)
+    legacy.update_and_fetch(keys, keys)
+    with pytest.raises(ValueError, match="mixed quantization"):
+        BatchTurboQuantKVCache.merge([legacy, restored])
