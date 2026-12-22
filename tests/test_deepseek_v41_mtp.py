@@ -429,6 +429,29 @@ def test_dspark_stages_batched_across_requests_match_each_request(prompts):
             np.testing.assert_allclose(other.keys, ring.keys, atol=2e-5, rtol=2e-4)
 
 
+
+def test_draft_keep_reads_a_sampled_draft_differently_from_a_greedy_one():
+    model = LanguageModel(mtp_config())
+    unlikely = mx.log(mx.array((0.2, 0.999, 0.999)))
+    assert model.dspark_draft_keep(mx.stack([unlikely, unlikely]), room=6, sampled=[False, True]).tolist() == [0, 3]
+    sure = mx.log(mx.array((0.97,) * 5))
+    assert model.dspark_draft_keep(mx.stack([sure, sure]), room=5, sampled=[False, True]).tolist() == [3, 2]
+
+
+def test_draft_keep_shares_the_rows_of_a_forward_among_requests():
+    model = LanguageModel(mtp_config())
+
+    def keep(room, *blocks):
+        return model.dspark_draft_keep(mx.log(mx.array(blocks)), room=room).tolist()
+
+    sure, likely, unsure = (0.999,) * 3, (0.999, 0.9, 0.9), (0.2, 0.999, 0.999)
+    assert keep(9, sure, likely, unsure) == [3, 3, 0]
+    assert keep(4, sure, likely, unsure) == [3, 1, 0]
+    assert keep(3, likely, sure) == [1, 2]
+    assert keep(0, sure, likely) == [0, 0]
+    assert sum(keep(4, sure, sure, sure)) == 4
+
+
 def test_confidence_cut_keeps_drafts_likely_to_all_be_accepted():
     cut = ConfidenceCut(0.8, 5)
     assert cut.reads
