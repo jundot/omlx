@@ -1541,6 +1541,106 @@ class TestPagedSSDCacheManagerWithMLX:
         assert scan_lines, "scan completion log not emitted"
         assert "skipped_incompatible=3 blocks" in scan_lines[-1]
 
+    def test_scan_reopens_only_changed_block_files(
+        self, tmp_path: Path, mock_mlx, monkeypatch
+    ):
+        """A reload reads headers only for files whose size or mtime changed."""
+        import omlx.cache.paged_ssd_cache as ssd
+
+        mx = mock_mlx
+        cache_dir = tmp_path / "ssd_cache"
+        ours = b"\x80" + b"\x00" * 31
+        other = b"\x81" + b"\x00" * 31
+        ours_path = self._write_versioned_fixture_block(
+            cache_dir, mx, ours, num_layers=2, model_name="ours"
+        )
+        self._write_versioned_fixture_block(
+            cache_dir, mx, other, num_layers=2, model_name="other"
+        )
+
+        reads = []
+        real_load = ssd.mx.load
+
+        def counting_load(path, *args, **kwargs):
+            if kwargs.get("return_metadata"):
+                reads.append(Path(path).name)
+            return real_load(path, *args, **kwargs)
+
+        monkeypatch.setattr(ssd.mx, "load", counting_load)
+
+        def scan():
+            reads.clear()
+            manager = PagedSSDCacheManager(
+                cache_dir=cache_dir,
+                max_size_bytes=1024**3,
+                expected_model_name="ours",
+            )
+            found = {
+                h: meta.to_dict()
+                for h in (ours, other)
+                if (meta := manager._directory_index.get(h)) is not None
+            }
+            in_index = manager.has_block(ours), manager.has_block(other)
+            manager.close()
+            return found, in_index
+
+        first, first_index = scan()
+        assert len(reads) == 2
+        assert first_index == (True, False)
+
+        second, second_index = scan()
+        assert reads == []
+        assert (second, second_index) == (first, first_index)
+
+        # A read refreshes mtime for LRU; the block itself is unchanged.
+        stat = ours_path.stat()
+        os.utime(ours_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+        touched, touched_index = scan()
+        assert reads == []
+        assert touched_index == first_index
+        assert touched[ours]["last_access"] > first[ours]["last_access"]
+
+        # A rewrite lands through an atomic rename, which is a new file.
+        rewritten = ours_path.with_name("rewrite.tmp")
+        shutil.copy2(ours_path, rewritten)
+        os.replace(rewritten, ours_path)
+        scan()
+        assert reads == [ours_path.name]
+
+        ours_path.unlink()
+        scan()
+        index = json.loads((cache_dir / ssd._HEADER_INDEX_NAME).read_text())
+        assert list(index["blocks"]) == [f"{other.hex()[0]}/{other.hex()}.safetensors"]
+
+        ours_path = self._write_versioned_fixture_block(
+            cache_dir, mx, ours, num_layers=2, model_name="ours"
+        )
+        keys = list(ssd._HEADER_INDEX_KEYS)
+        for damaged in (
+            "{not json",
+            "[]",
+            json.dumps({"version": 1, "keys": keys, "strings": [], "blocks": []}),
+            json.dumps({"version": 1, "keys": keys[:-1], "strings": [], "blocks": {}}),
+            json.dumps(
+                {
+                    "version": 1,
+                    "keys": keys,
+                    "strings": [],
+                    "blocks": {"x": [1, 2, [-2] + [-1] * (len(keys) - 1)]},
+                }
+            ),
+        ):
+            (cache_dir / ssd._HEADER_INDEX_NAME).write_text(damaged)
+            again, again_index = scan()
+            assert len(reads) == 2
+            assert again_index == first_index
+            assert again[other] == first[other]
+
+        manager = PagedSSDCacheManager(cache_dir=cache_dir, max_size_bytes=1024**3)
+        manager.clear()
+        manager.close()
+        assert not (cache_dir / ssd._HEADER_INDEX_NAME).exists()
+
     def test_model_stats_count_old_layout_blocks_and_sidecars(
         self, tmp_path: Path, mock_mlx
     ):

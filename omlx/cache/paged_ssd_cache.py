@@ -76,6 +76,25 @@ _PENDING_WRITE_SLOT_TIMEOUT_SECONDS = 30.0
 # Startup keeps unreadable tmp files newer than this; another manager may
 # still be writing them.
 _STALE_TMP_CLEANUP_SECONDS = 600.0
+# Startup reuses these header fields for block files whose size, inode and
+# creation time are unchanged, so a load does not reopen every block in a
+# large cache. Reads bump mtime, so it is not part of the key; a rewrite is
+# an atomic rename and gets a new inode.
+_HEADER_INDEX_NAME = ".header-index.json"
+_HEADER_INDEX_VERSION = 1
+_HEADER_INDEX_KEYS = (
+    "block_hash",
+    "omlx_cache_format_version",
+    "token_count",
+    "num_layers",
+    "model_name",
+    "block_size",
+    "cache_signature",
+    "layer_cache_types",
+    "layer_meta_states",
+    "parent_hash",
+    "tail_terminal",
+)
 
 # Conservative defaults for the per-block cost estimator. The actual
 # bytes-per-block depends on the model (KV-cache layers × num_kv_heads ×
@@ -2571,6 +2590,8 @@ class PagedSSDCacheManager(CacheManager):
         orphaned_tmp_cleaned = 0
         unreadable_orphans = 0
         added: list[PagedSSDBlockMetadata] = []
+        cached_headers = self._load_header_index()
+        headers: dict[str, tuple[int, int, float, dict[str, str]]] = {}
 
         for subdir in self.SUBDIR_CHARS:
             subdir_path = self._cache_dir / subdir
@@ -2580,7 +2601,9 @@ class PagedSSDCacheManager(CacheManager):
             for file_path in subdir_path.glob("*.safetensors"):
                 scanned += 1
                 try:
-                    metadata = self._read_file_metadata(file_path)
+                    metadata = self._scan_block_metadata(
+                        file_path, cached_headers, headers
+                    )
                     if metadata is None:
                         # An unreadable tmp file is a torn write. Skip recent
                         # ones, which another manager may still be writing.
@@ -2616,6 +2639,9 @@ class PagedSSDCacheManager(CacheManager):
                 except Exception as e:
                     logger.warning(f"Failed to read {file_path}: {e}")
                     errors += 1
+
+        if headers != cached_headers:
+            self._save_header_index(headers)
 
         sidecars_indexed, sidecars_skipped, sidecars_bytes = (
             self._scan_existing_gdn_sidecars()
@@ -3286,23 +3312,141 @@ class PagedSSDCacheManager(CacheManager):
             cachelist_subtypes=self._expected_cachelist_subtypes,
         )
 
-    def _read_file_metadata(self, file_path: Path) -> PagedSSDBlockMetadata | None:
-        """
-        Read metadata from an existing cache file.
+    def _scan_block_metadata(
+        self,
+        file_path: Path,
+        cached_headers: dict[str, tuple[int, int, float, dict[str, str]]],
+        headers: dict[str, tuple[int, int, float, dict[str, str]]],
+    ) -> PagedSSDBlockMetadata | None:
+        """Read one block's metadata, reusing its indexed header if unchanged.
 
-        Args:
-            file_path: Path to safetensors file.
-
-        Returns:
-            PagedSSDBlockMetadata if valid, None otherwise.
+        Readable blocks are recorded in ``headers`` under the stat taken
+        before any read, so a file replaced mid-scan is read again next time.
         """
+        name = f"{file_path.parent.name}/{file_path.name}"
+        try:
+            file_stat = file_path.stat()
+        except OSError:
+            return None
+        stamp = (
+            file_stat.st_size,
+            file_stat.st_ino,
+            getattr(file_stat, "st_birthtime", file_stat.st_mtime),
+        )
+        cached = cached_headers.get(name)
+        if cached is not None and cached[:3] == stamp:
+            header = cached[3]
+        else:
+            read = self._read_block_header(file_path)
+            if read is None:
+                return None
+            header = {
+                key: read[key]
+                for key in _HEADER_INDEX_KEYS
+                if isinstance(read.get(key), str)
+            }
+        metadata = self._metadata_from_header(file_path, header, file_stat)
+        if metadata is not None:
+            headers[name] = (*stamp, header)
+        return metadata
+
+    def _load_header_index(
+        self,
+    ) -> dict[str, tuple[int, int, float, dict[str, str]]]:
+        """Load the startup header index; any damage just means a full scan."""
+        try:
+            with open(self._cache_dir / _HEADER_INDEX_NAME, encoding="utf-8") as f:
+                data = json.load(f)
+            if data["version"] != _HEADER_INDEX_VERSION or data["keys"] != list(
+                _HEADER_INDEX_KEYS
+            ):
+                return {}
+            strings = data["strings"]
+            index = {}
+            for name, (size, inode, born, refs) in data["blocks"].items():
+                header = {}
+                for key, ref in zip(_HEADER_INDEX_KEYS, refs, strict=True):
+                    if ref == -1:
+                        continue
+                    if ref < 0 or not isinstance(strings[ref], str):
+                        raise ValueError(f"bad string reference {ref!r}")
+                    header[key] = strings[ref]
+                index[name] = (size, inode, born, header)
+            return index
+        except FileNotFoundError:
+            return {}
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            IndexError,
+            AttributeError,
+        ) as e:
+            logger.debug(f"Ignoring unreadable SSD cache header index: {e}")
+            return {}
+
+    def _save_header_index(
+        self, headers: dict[str, tuple[int, int, float, dict[str, str]]]
+    ) -> None:
+        """Write the header index; repeated values are stored once."""
+        strings: list[str] = []
+        refs: dict[str, int] = {}
+        blocks = {}
+        for name, (size, inode, born, header) in headers.items():
+            row = []
+            for key in _HEADER_INDEX_KEYS:
+                value = header.get(key)
+                if value is None:
+                    row.append(-1)
+                    continue
+                ref = refs.get(value)
+                if ref is None:
+                    ref = refs[value] = len(strings)
+                    strings.append(value)
+                row.append(ref)
+            blocks[name] = [size, inode, born, row]
+        path = self._cache_dir / _HEADER_INDEX_NAME
+        # A killed writer leaves its temp file behind; remove old ones.
+        for stale in self._cache_dir.glob(f"{_HEADER_INDEX_NAME}.*.tmp"):
+            with contextlib.suppress(OSError):
+                if time.time() - stale.stat().st_mtime > _STALE_TMP_CLEANUP_SECONDS:
+                    stale.unlink()
+        temp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            with open(temp, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "version": _HEADER_INDEX_VERSION,
+                        "keys": list(_HEADER_INDEX_KEYS),
+                        "strings": strings,
+                        "blocks": blocks,
+                    },
+                    f,
+                    separators=(",", ":"),
+                )
+            os.replace(temp, path)
+        except OSError as e:
+            logger.debug(f"Could not write SSD cache header index: {e}")
+            with contextlib.suppress(OSError):
+                temp.unlink()
+
+    def _read_block_header(self, file_path: Path) -> dict[str, str] | None:
+        """Return a block file's safetensors metadata without loading tensors."""
         if not HAS_MLX:
             return None
-
         try:
-            # Load just the metadata without loading tensors
             _, metadata = mx.load(str(file_path), return_metadata=True)
+        except Exception as e:
+            logger.debug(f"Failed to read metadata from {file_path}: {e}")
+            return None
+        return metadata
 
+    def _metadata_from_header(
+        self, file_path: Path, metadata: dict[str, str], file_stat: os.stat_result
+    ) -> PagedSSDBlockMetadata | None:
+        """Build block metadata from header fields in ``_HEADER_INDEX_KEYS``."""
+        try:
             block_hash_hex = metadata.get("block_hash", "")
             if not block_hash_hex:
                 return None
@@ -3325,8 +3469,6 @@ class PagedSSDCacheManager(CacheManager):
                     file_path,
                 )
                 return None
-
-            file_stat = file_path.stat()
 
             # Parse cache type information if present
             layer_cache_types = None
@@ -5570,6 +5712,10 @@ class PagedSSDCacheManager(CacheManager):
                         metadata.file_path,
                         e,
                     )
+
+            if self._cache_dir is not None and not self._hot_cache_only:
+                with contextlib.suppress(OSError):
+                    (self._cache_dir / _HEADER_INDEX_NAME).unlink()
 
             logger.info(f"Cleared SSD cache: deleted {count} files")
             return count
