@@ -17929,6 +17929,7 @@ class Scheduler:
                 )
             return None
         layer_cache_types, turboquant_kv_bits, cachelist_subtypes = inferred
+        numerics = numerics_revision_for_model(self.model)
 
         try:
             set_signature = getattr(manager, "set_expected_layer_signature", None)
@@ -17937,7 +17938,7 @@ class Scheduler:
                     layer_cache_types,
                     turboquant_kv_bits=turboquant_kv_bits,
                     cachelist_subtypes=cachelist_subtypes,
-                    numerics=numerics_revision_for_model(self.model),
+                    numerics=numerics,
                 )
             else:
                 manager.adopt_layer_signature_if_unset(layer_cache_types)
@@ -17946,6 +17947,8 @@ class Scheduler:
             logger.warning("Failed to refresh SSD layer cache signature: %s", e)
             return None
 
+        if self.paged_cache_manager is not None:
+            self.paged_cache_manager.cache_revision = numerics
         return layer_cache_types
 
     def _init_tiered_cache(self) -> bool:

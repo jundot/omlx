@@ -1369,6 +1369,7 @@ class BlockAwarePrefixCache(CacheManager):
                             block_tokens,
                             extra_keys=block_extra_keys,
                             model_name=self.paged_cache.model_name,
+                            cache_revision=self.paged_cache.cache_revision,
                         ),
                     )
                 if existing_block:
@@ -1479,6 +1480,7 @@ class BlockAwarePrefixCache(CacheManager):
                 block_tokens,
                 extra_keys=block_extra_keys,
                 model_name=self.paged_cache.model_name,
+                cache_revision=self.paged_cache.cache_revision,
             )
 
             # Split-GDN exact-prefix blocks use a separate hash domain and are
@@ -1924,6 +1926,7 @@ class BlockAwarePrefixCache(CacheManager):
                 block_tokens,
                 extra_keys=block_keys,
                 model_name=self.paged_cache.model_name,
+                cache_revision=self.paged_cache.cache_revision,
             )
             block_hashes_and_token_counts.append((block_hash, len(block_tokens)))
             parent_hash = block_hash
@@ -5545,6 +5548,7 @@ class BlockAwarePrefixCache(CacheManager):
                 block_tokens,
                 extra_keys=extra_keys,
                 model_name=self.paged_cache.model_name,
+                cache_revision=self.paged_cache.cache_revision,
             )
             prefix_len += len(block_tokens)
             num_blocks += 1
@@ -5590,6 +5594,7 @@ class BlockAwarePrefixCache(CacheManager):
                     block_tokens,
                     extra_keys=extra_keys,
                     model_name=self.paged_cache.model_name,
+                    cache_revision=self.paged_cache.cache_revision,
                 )
                 block.block_hash = block_hash
 
@@ -5651,6 +5656,7 @@ class BlockAwarePrefixCache(CacheManager):
                 tokens[start : min(start + self.block_size, boundary_tokens)],
                 extra_keys=extra_keys,
                 model_name=self.paged_cache.model_name,
+                cache_revision=self.paged_cache.cache_revision,
             )
         return parent_hash
 

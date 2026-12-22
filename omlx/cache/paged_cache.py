@@ -86,6 +86,7 @@ def compute_block_hash(
     token_ids: List[int],
     extra_keys: Optional[Tuple[Any, ...]] = None,
     model_name: Optional[str] = None,
+    cache_revision: Optional[str] = None,
 ) -> BlockHash:
     """
     Compute hash for a block based on its content and parent block.
@@ -98,6 +99,7 @@ def compute_block_hash(
         token_ids: Token IDs in this block
         extra_keys: Additional keys (e.g., LoRA, multimodal)
         model_name: Model name for cache isolation between different models
+        cache_revision: Numerics revision of the KV state.
 
     Returns:
         Content-based hash for this block
@@ -107,6 +109,10 @@ def compute_block_hash(
     # Include model name first to isolate caches between different models
     if model_name:
         hasher.update(model_name.encode("utf-8"))
+
+    if cache_revision:
+        hasher.update(b"\0cache-revision\0")
+        hasher.update(cache_revision.encode("utf-8"))
 
     # Include parent hash for chain
     if parent_hash:
@@ -518,6 +524,7 @@ class PagedCacheManager(CacheManager):
         self.max_blocks = max_blocks
         self.enable_caching = enable_caching
         self.model_name = model_name
+        self.cache_revision: Optional[str] = None
         self.initial_blocks = initial_blocks
 
         # Warn if model_name is not set (cache isolation may not work)
@@ -982,6 +989,7 @@ class PagedCacheManager(CacheManager):
                 block_hash = compute_block_hash(
                     parent_hash, block_tokens,
                     extra_keys=extra_keys, model_name=self.model_name,
+                    cache_revision=self.cache_revision,
                 )
                 block.block_hash = block_hash
                 block.token_count = len(block_tokens)
@@ -1033,6 +1041,7 @@ class PagedCacheManager(CacheManager):
                 block_hash = compute_block_hash(
                     parent_hash, block_tokens,
                     extra_keys=block_extra_keys, model_name=self.model_name,
+                    cache_revision=self.cache_revision,
                 )
 
                 # Look up in cache
@@ -1108,8 +1117,11 @@ class PagedCacheManager(CacheManager):
 
         with self._lock:
             block_hash = compute_block_hash(
-                parent_hash, tokens, extra_keys=extra_keys,
+                parent_hash,
+                tokens,
+                extra_keys=extra_keys,
                 model_name=self.model_name,
+                cache_revision=self.cache_revision,
             )
             block = self.cached_block_hash_to_block.get_block(block_hash)
             if block:
@@ -1141,8 +1153,11 @@ class PagedCacheManager(CacheManager):
 
         with self._lock:
             block_hash = compute_block_hash(
-                parent_hash, tokens, extra_keys=extra_keys,
+                parent_hash,
+                tokens,
+                extra_keys=extra_keys,
                 model_name=self.model_name,
+                cache_revision=self.cache_revision,
             )
             block.block_hash = block_hash
             self.cached_block_hash_to_block.insert(block_hash, block)
@@ -1228,6 +1243,7 @@ class PagedCacheManager(CacheManager):
                     extra_key_ranges=extra_key_ranges,
                 ),
                 model_name=self.model_name,
+                cache_revision=self.cache_revision,
             )
             if expected != tail_hash:
                 continue

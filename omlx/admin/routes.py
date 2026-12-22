@@ -8615,6 +8615,7 @@ async def probe_cache(
             block_tokens,
             extra_keys=None,
             model_name=model_name,
+            cache_revision=getattr(paged_cache, "cache_revision", None),
         )
         parent_hash = block_hash
 
