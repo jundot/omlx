@@ -5,6 +5,7 @@ import importlib
 import mlx.core as mx
 from mlx_lm.generate import PromptProcessingBatch, StopSequences
 from mlx_lm.models.cache import ArraysCache, BatchKVCache, CacheList, KVCache
+from mlx_vlm.models.mistral_large4.language import LatentCache
 from mlx_vlm.turboquant import TurboQuantKVCache
 
 import omlx.scheduler  # noqa: F401  (applies BatchGenerator cache patches)
@@ -175,3 +176,24 @@ def test_prompt_batch_full_split_moves_cache_without_copy():
     assert moved.uids == [42]
     assert moved.prompt_cache[0] is arrays
     assert moved.prompt_cache[1] is kv
+
+
+def test_third_request_joins_a_running_latent_batch():
+    gen = importlib.import_module("mlx_lm.generate")
+
+    def row(length, value):
+        cache = LatentCache()
+        cache.update_latent(
+            mx.full((1, 1, length, 4), value), mx.full((1, 1, length, 4), value)
+        )
+        cache.advance(length)
+        return cache
+
+    batch = gen._extend_cache([row(5, 1)], [row(3, 2)])
+    (joined,) = gen._extend_cache(batch, [row(4, 3)])
+
+    assert joined.offset.tolist() == [5, 3, 4]
+    for i, (length, value) in enumerate(((5, 1), (3, 2), (4, 3))):
+        extracted = joined.extract(i)
+        want = mx.full((1, 1, length, 4), value)
+        assert mx.array_equal(extracted.keys[..., :length, :], want).item()
