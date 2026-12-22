@@ -4769,41 +4769,6 @@ class TestTurboQuantMixedPayloadReconstruction:
     # Homogeneous chains: zero behavior change
     # ------------------------------------------------------------------
 
-    @pytest.mark.parametrize("source", ["explicit", "mixed", "configured"])
-    def test_restore_tq_layout_per_block(self, mx, tq_mod, source):
-        cache, paged, ssd = self._make_cache(num_layers=1)
-        table = self._alloc_block_table(paged, 2)
-        if source == "configured":
-            ssd._expected_turboquant_kv_bits = 3.5
-            ssd._expected_numerics = "tq-k4-v3"
-        blocks = []
-        refs = []
-        for i in range(2):
-            legacy = source == "mixed" and i == 0
-            tq = tq_mod.TurboQuantKVCache(
-                bits=3.5, key_bits=3 if legacy else 4, value_bits=4 if legacy else 3
-            )
-            x = mx.random.normal((1, self.HEADS, self.BLOCK, self.HDIM))
-            tq.update_and_fetch(x, x)
-            refs.append(tq.dequantize())
-            meta = tq.meta_state[:3] if legacy else tq.meta_state
-            metadata = None if source == "configured" else [meta]
-            blocks.append(
-                (
-                    [self._tq_block_payload(tq_mod, tq.keys, tq.values, 0)],
-                    self._metadata(["TurboQuantKVCache"], metadata, 1),
-                )
-            )
-        ssd.load_block_with_metadata.side_effect = blocks
-        restored = cache.reconstruct_cache(table)[0]
-        if source == "mixed":
-            actual = restored.keys_and_values()
-        else:
-            assert (restored.key_bits, restored.value_bits) == (4, 3)
-            actual = restored.dequantize()
-        for value, parts in zip(actual, zip(*refs)):
-            assert mx.allclose(value, mx.concatenate(parts, axis=2), atol=1e-5)
-
     def test_all_tq_chain_reconstructs_unchanged(self, mx, tq_mod):
         """Uniform TQ chain stays quantized (single-run fast path).
 

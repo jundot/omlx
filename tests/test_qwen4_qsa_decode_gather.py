@@ -3001,15 +3001,7 @@ def test_quantized_batch_join_has_capacity_for_first_append(bits):
 
     host = rows[0].to_batch([0]).kv_cache
     donor = rows[1].to_batch([0]).kv_cache
-    mx.eval(host.state, donor.state)
-    mx.synchronize()
-    active = mx.get_active_memory()
-    mx.reset_peak_memory()
     host.extend(donor)
-    mx.eval(host.state)
-    mx.synchronize()
-    peak = mx.get_peak_memory() - active
-    assert peak < host.nbytes + host.keys[0].nbytes // 2
     before = host.keys[0].shape[2]
     assert host.offset.tolist() == list(lengths)
     assert host.left_padding.tolist() == [0, lengths[0] - lengths[1]]

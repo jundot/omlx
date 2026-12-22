@@ -17,7 +17,6 @@ import gc
 import importlib
 import inspect
 import logging
-import sys
 import threading
 import time
 import weakref
@@ -41,12 +40,6 @@ from mlx_lm.generate import (
 )
 from mlx_lm.models.cache import (
     ArraysCache as _MLXArraysCache,
-)
-from mlx_lm.models.cache import (
-    BatchKVCache as _MLXBatchKVCache,
-)
-from mlx_lm.models.cache import (
-    CacheList as _MLXCacheList,
 )
 from mlx_lm.models.cache import (
     KVCache as _MLXKVCache,
@@ -88,7 +81,6 @@ from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
 )
 from .patches.mlx_lm_mtp import prompt_priming as _mtp_priming
-from .patches.turboquant_attention import PACKED_KV_LAYOUTS, PACKED_KV_REVISIONS
 from .patches.mlx_lm_mtp.batch_generator import _drafter_for as _block_drafter_for
 from .patches.mlx_lm_mtp.batch_generator import interrupt_batch_timing
 from .patches.vlm_batch_kv_capacity import (
@@ -996,23 +988,6 @@ def _patched_generation_batch_step(self):
     # is there to guarantee.
     _omlx_advance_grammar_rows(self)
 
-    # Batched quantized projections can round differently from one-row
-    # decode. TurboQuant then packs the difference into subsequent KV state.
-    if (
-        len(self.uids) > 1
-        and _TQ_SINGLETON_CACHE_TYPE is not None
-        and self.prompt_cache
-        and type(self.prompt_cache[0]) is _BTQCache
-    ):
-        from .patches import qwen35_verify_qmm as qmm
-
-        qmm.apply_verify_qmm_patch()
-        if not qmm._is_armed() and not qmm.is_row_exact_armed():
-            qmm.set_verify_qmm_armed(True, row_exact=True)
-            try:
-                return _original_generation_batch_step(self)
-            finally:
-                qmm.set_verify_qmm_armed(False)
     return _original_generation_batch_step(self)
 
 
@@ -1186,122 +1161,19 @@ def _to_batched_cache_layer(cache_obj: Any) -> Any:
     return cache_obj
 
 
-_PLAIN_BATCH_TYPES = {
-    _MLXKVCache: _MLXBatchKVCache,
-    _vlm_cache.KVCache: _vlm_cache.BatchKVCache,
-}
-
-
-def _singleton_view(cache):
-    batch = _PLAIN_BATCH_TYPES[type(cache)]([0])
-    batch.keys, batch.values = cache.keys, cache.values
-    batch._idx = batch._width = cache.offset
-    batch.offset += cache.offset
-    return batch
-
-
-def _join_latent_rows(a, b, batch_type):
-    # BatchLatentCache inherits to_batch(), which only accepts a single request.
-    sides = []
-    for cache in (a, b):
-        if type(cache) is batch_type:
-            sides.append(cache)
-        else:
-            view = batch_type([0])
-            view.keys, view.values = cache.keys, cache.values
-            view.index_keys = cache.index_keys
-            view.advance(cache.size())
-            sides.append(view)
-
-    length = max(c.size() for c in sides)
-    batch = batch_type([])
-    batch._idx = length
-    batch._ragged = any(c._ragged for c in sides)
-    batch.offset = mx.concatenate([c.offset for c in sides])
-    batch.left_padding = mx.concatenate(
-        [c.left_padding + (length - c.size()) for c in sides]
-    )
-    if any(c._right_padding is not None for c in sides):
-        batch._right_padding = mx.concatenate(
-            [
-                c._right_padding
-                if c._right_padding is not None
-                else mx.zeros_like(c.offset)
-                for c in sides
-            ]
-        )
-    capacity = (length // batch.step + 1) * batch.step
-    for name in ("keys", "values", "index_keys"):
-        parts = [getattr(c, name) for c in sides]
-        present = [part for part in parts if part is not None]
-        if not present:
-            continue
-        sample = present[0]
-        shape = (batch.batch_size, *sample.shape[1:-2], capacity, sample.shape[-1])
-        bank = mx.zeros(shape, dtype=mx.result_type(*present))
-        start = 0
-        for part, side in zip(parts, sides):
-            end = start + side.batch_size
-            if part is not None:
-                pad = length - side.size()
-                bank[start:end, ..., pad:length, :] = part[..., : side.size(), :]
-            start = end
-        setattr(batch, name, bank)
-    return batch
-
-
-def _extend_cache_layer(cache_a, cache_b):
+def _extend_cache_layer(cache_a: Any, cache_b: Any) -> Any:
     sub_a = getattr(cache_a, "caches", None)
     sub_b = getattr(cache_b, "caches", None)
     if isinstance(sub_a, (list, tuple)) and isinstance(sub_b, (list, tuple)):
-        children = []
-        limit = _RESTORE_POOL_FLUSH_BYTES
-        for a, b in zip(sub_a, sub_b):
-            child, child_limit = _extend_cache_layer(a, b)
-            children.append(child)
-            limit = min(limit, child_limit)
-        cache_a.caches = tuple(children)
-        return cache_a, limit
+        cache_a.caches = tuple(
+            _extend_cache_layer(ca, cb) for ca, cb in zip(sub_a, sub_b)
+        )
+        return cache_a
 
-    left, right = type(cache_a), type(cache_b)
-    # Model imports can register processors, so only match loaded classes.
-    if left.__module__ == "mlx_vlm.models.mistral_large4.language":
-        latent = sys.modules[left.__module__]
-        types = (latent.LatentCache, latent.BatchLatentCache)
-        if left in types and right in types:
-            batch = _join_latent_rows(cache_a, cache_b, latent.BatchLatentCache)
-            return batch, _EARLY_GROWTH_MIN_BYTES
-    if left is right:
-        if (
-            left in _PLAIN_BATCH_TYPES
-            or left is _TQ_SINGLETON_CACHE_TYPE
-            or left is getattr(
-                sys.modules.get("mlx_vlm.models.hy_v4.cache"), "HyV4KVCache", None
-            )
-            or left is getattr(
-                sys.modules.get("mlx_vlm.models.ricursive.cache"), "KVCache", None
-            )
-            or (
-                left is _vlm_cache.AttentionSinkKVCache
-                and cache_a.max_size is None
-                and cache_b.max_size is None
-            )
-        ):
-            return cache_a.merge([cache_a, cache_b]), _EARLY_GROWTH_MIN_BYTES
-
-    limit = _RESTORE_POOL_FLUSH_BYTES
-    # The pool check is strict. A refill can release exactly one 256 MiB donor.
-    if _PLAIN_BATCH_TYPES.get(right) is left:
-        cache_b = _singleton_view(cache_b)
-        limit = _EARLY_GROWTH_MIN_BYTES - 1
-    elif _PLAIN_BATCH_TYPES.get(left) is right:
-        cache_a = _singleton_view(cache_a)
-        limit = _EARLY_GROWTH_MIN_BYTES - 1
-    else:
-        cache_a = _to_batched_cache_layer(cache_a)
-        cache_b = _to_batched_cache_layer(cache_b)
+    cache_a = _to_batched_cache_layer(cache_a)
+    cache_b = _to_batched_cache_layer(cache_b)
     cache_a.extend(cache_b)
-    return cache_a, limit
+    return cache_a
 
 
 def _patched_merge_caches(caches):
@@ -1347,27 +1219,18 @@ def _row_local_pool_limit(layer: Any) -> int | None:
     return min(limit, index.nbytes) if index is not None else None
 
 
-def _eval_cache_layer(
-    layer: Any, large_pool_limit: int = _RESTORE_POOL_FLUSH_BYTES, *, finished=()
-) -> None:
+def _eval_cache_layer(layer: Any, finished: tuple | list = ()) -> None:
+    """Materialize a merged or joined layer and flush the pool of its donors."""
     try:
         state = _live_cache_arrays(layer)
     except (AttributeError, NotImplementedError):
         state = None
-    # Submit the outgoing copies and surviving rows together. Both must be
-    # materialized before releasing this layer's donor and checking the pool.
-    if finished:
-        mx.eval(finished, state if state is not None else ())
-    elif state is not None:
-        mx.eval(state)
-    size = 0
-    if state is not None:
-        size = sum(a.nbytes for _, a in tree_flatten(state) if isinstance(a, mx.array))
+    mx.eval(finished, () if state is None else state)
     limit = _row_local_pool_limit(layer) or _RESTORE_POOL_FLUSH_BYTES
-    if size >= _EARLY_GROWTH_MIN_BYTES:
-        # Metal can return donor buffers to the pool after eval returns.
+    if _is_turboquant_kv_cache(layer) and layer.nbytes >= _EARLY_GROWTH_MIN_BYTES:
+        # Metal: donor buffers can reach the pool only after the command buffer completes.
         mx.synchronize()
-        limit = min(limit, size, large_pool_limit)
+        limit = min(limit, layer.nbytes)
     BlockAwarePrefixCache._flush_restore_pool_if_over(limit)
 
 
@@ -1376,42 +1239,21 @@ def _patched_extend_cache(cache_a, cache_b):
         return cache_b
     if not cache_b:
         return cache_a
-    # Small packed banks can share one fence. Large joins release each
-    # donor before materializing the next layer to bound peak memory.
-    count = min(len(cache_a), len(cache_b))
-    grouped = (
-        _TQ_SINGLETON_CACHE_TYPE is not None
-        and all(
-            type(c) in (_TQ_SINGLETON_CACHE_TYPE, _BTQCache)
-            for bank in (cache_a, cache_b)
-            for c in bank
-        )
-        and sum(c.nbytes for bank in (cache_a, cache_b) for c in bank)
-        < _EARLY_GROWTH_MIN_BYTES
-    )
-    grouped_bytes = 0
+    # Materialize one layer before joining the next; otherwise all old,
+    # padded and joined banks coexist in the lazy graph. The donor is consumed.
     extended = []
     # Indexed: zip/enumerate would keep the last donor tuple alive.
-    for i in range(count):
+    for i in range(min(len(cache_a), len(cache_b))):
         ca, cb = cache_a[i], cache_b[i]
-        layer, large_pool_limit = _extend_cache_layer(ca, cb)
+        layer = _extend_cache_layer(ca, cb)
         if isinstance(cache_b, list):
             cache_b[i] = None
         # A singleton converted to a new batch layer is a donor too.
         if isinstance(cache_a, list) and layer is not ca:
             cache_a[i] = None
         del ca, cb
+        _eval_cache_layer(layer)
         extended.append(layer)
-        if grouped:
-            # Padding a short batch to a long donor can exceed the input size.
-            grouped_bytes += layer.nbytes
-            if grouped_bytes < _EARLY_GROWTH_MIN_BYTES and i + 1 < count:
-                continue
-            states = [(c.keys, c.values, c.offset, c.left_padding) for c in extended]
-            _eval_cache_layer(layer, large_pool_limit, finished=states)
-            grouped = False
-        else:
-            _eval_cache_layer(layer, large_pool_limit)
     return extended
 
 
@@ -1452,19 +1294,14 @@ PromptProcessingBatch.split = _patched_ppb_split
 
 class _EvalEachLayer(list):
     # mlx-lm: GenerationBatch.filter filters every layer before anything evaluates.
-    def __init__(self, layers, extracted):
+    def __init__(self, layers, finished):
         super().__init__(layers)
-        self.extracted = extracted
+        self.finished = finished
 
     def __iter__(self):
         for i, layer in enumerate(list.__iter__(self)):
             yield layer
-            if self.extracted:
-                rows = [row[i]() for row in self.extracted]
-                _detach_finished_row(rows, live_layer=layer)
-                del rows
-            else:
-                _eval_cache_layer(layer)
+            _detach_finished_row([row[i]() for row in self.finished], layer)
 
 
 _original_generation_batch_extract_cache = GenerationBatch.extract_cache
@@ -1473,8 +1310,6 @@ _original_batch_generator_extract_cache = BatchGenerator.extract_cache
 
 
 def _patched_generation_batch_extract_cache(self, idx):
-    if self.__dict__.get("_omlx_discard_finished"):
-        return None
     row = _original_generation_batch_extract_cache(self, idx)
     extracted = self.__dict__.setdefault("_omlx_extracted", {})
     extracted[idx] = [weakref.ref(cache) for cache in row]
@@ -1482,12 +1317,12 @@ def _patched_generation_batch_extract_cache(self, idx):
 
 
 def _patched_generation_batch_filter(self, keep):
-    extracted = list(self.__dict__.pop("_omlx_extracted", {}).values())
-    # With no row left, the finished rows are the only owners of the old batch.
+    extracted = self.__dict__.pop("_omlx_extracted", {})
     if not keep or len(keep) == len(self.uids):
         return _original_generation_batch_filter(self, keep)
     layers = self.prompt_cache
-    self.prompt_cache = _EvalEachLayer(layers, extracted)
+    finished = [row for idx, row in extracted.items() if idx not in keep]
+    self.prompt_cache = _EvalEachLayer(layers, finished)
     try:
         return _original_generation_batch_filter(self, keep)
     finally:
@@ -1496,7 +1331,6 @@ def _patched_generation_batch_filter(self, keep):
 
 def _patched_batch_generator_extract_cache(self, uids):
     caches = _original_batch_generator_extract_cache(self, uids)
-    # Snapshots taken between steps can be read by the store worker.
     self._generation_batch.__dict__.pop("_omlx_extracted", None)
     return caches
 
@@ -1753,13 +1587,6 @@ def _detach(value, copies: list, seen: set, depth: int):
         return value
     seen.add(id(value))
     for key, item in list(attrs.items()):
-        # extract() shares the codecs with the active batch. Their tables
-        # contain no row views and must not be rewritten during detachment.
-        if type(value) is _TQ_SINGLETON_CACHE_TYPE and key in (
-            "key_codec",
-            "value_codec",
-        ):
-            continue
         if key in ("keys", "values") and attrs.get("_omlx_row_local_kv") is True:
             copies.append(item)
             continue
@@ -1768,36 +1595,17 @@ def _detach(value, copies: list, seen: set, depth: int):
     return value
 
 
-def _mark_settled_extracts(row, layer, seen):
-    # Capacity-managed filter() already owns and evaluates extracted K/V
-    # before moving rows. Other CacheList members can still hold batch views.
-    if type(row) in _PLAIN_BATCH_TYPES:
-        if type(layer) is _PLAIN_BATCH_TYPES[type(row)] and getattr(
-            layer, "_omlx_capacity_managed", False
-        ):
-            seen.add(id(row))
-    elif type(row) is type(layer) and type(row) in (
-        _MLXCacheList,
-        _vlm_cache.CacheList,
-    ):
-        for child, bank in zip(row.caches, layer.caches):
-            _mark_settled_extracts(child, bank, seen)
-
-
-def _detach_finished_row(caches: list[Any], *, live_layer=None) -> list[Any]:
+def _detach_finished_row(caches: list[Any], live_layer: Any = None) -> list[Any]:
     copies: list[mx.array] = []
     out = []
     for cache in caches:
-        seen = set()
-        if live_layer is not None:
-            _mark_settled_extracts(cache, live_layer, seen)
-        out.append(_detach(cache, copies, seen, 0))
+        out.append(_detach(cache, copies, set(), 0))
         if getattr(cache, "_omlx_row_local_kv", False) is True:
             _eval_cache_layer(cache)
     if live_layer is None:
         mx.eval(copies)
     else:
-        _eval_cache_layer(live_layer, finished=copies)
+        _eval_cache_layer(live_layer, copies)
     return out
 
 
@@ -1934,21 +1742,6 @@ def _iter_leaf_caches(caches: Any):
             yield from _iter_leaf_caches(sub)
         else:
             yield c
-
-
-def _packed_layout(scheme: str, bits: float) -> dict[str, int]:
-    if scheme != "turboquant" or bits not in PACKED_KV_LAYOUTS:
-        return {}
-    k, v = PACKED_KV_LAYOUTS[bits]
-    return {"key_bits": k, "value_bits": v}
-
-
-def _large_kv_bank(caches) -> bool:
-    return sum(
-        layer.nbytes
-        for layer in _iter_leaf_caches(caches)
-        if isinstance(layer, _STEP_GROWN_KV_CACHE_TYPES)
-    ) >= _EARLY_GROWTH_MIN_BYTES
 
 
 def _kv_decode_headroom(tokens: int, step: int) -> int:
@@ -3087,7 +2880,6 @@ class Scheduler:
             getattr(self.config, "adaptive_decode_share", True)
         )
         self._decode_time_owed_s: float = 0.0
-        self._buffered_first_request: str | None = None
         self._row_decode_tps: float | None = None
         self._row_decode_acc: list[float] = [0.0, 0.0]
         self._prefill_hold_until: float = 0.0
@@ -4713,7 +4505,6 @@ class Scheduler:
 
         converted = 0
         bits = float(self._turboquant_kv_bits)
-        layout = _packed_layout(scheme, bits)
         qsa_bits = int(round(bits))
         for i, cache_obj in enumerate(prompt_cache):
             if type(cache_obj).__name__ == "QSAKVCache" and scheme in (
@@ -4727,13 +4518,13 @@ class Scheduler:
             elif isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
                 if i == last_kv_idx:
                     continue
-                prompt_cache[i] = cache_class(bits=bits, **layout)
+                prompt_cache[i] = cache_class(bits=bits)
                 converted += 1
             elif isinstance(cache_obj, (CacheList, _vlm_cache.CacheList)):
                 new_caches = []
                 for c in cache_obj.caches:
                     if isinstance(c, (KVCache, _vlm_cache.KVCache)):
-                        new_caches.append(cache_class(bits=bits, **layout))
+                        new_caches.append(cache_class(bits=bits))
                         converted += 1
                     else:
                         new_caches.append(c)
@@ -4767,23 +4558,7 @@ class Scheduler:
 
         converted = 0
         bits = float(self._turboquant_kv_bits)
-        layout = _packed_layout(scheme, bits)
         qsa_bits = int(round(bits))
-        bound_conversion = bool(layout)
-        # A small prompt bank can finish on one fence. For large banks, limit
-        # overlapping conversions to two layers so temporary buffers stay bounded.
-        large_bank = bound_conversion and _large_kv_bank(prompt_cache)
-        pending = None
-
-        def pack(layer):
-            nonlocal pending
-            packed = cache_class.from_cache(layer, bits=bits, **layout)
-            if bound_conversion and packed.keys is not None:
-                if large_bank and pending is not None:
-                    mx.eval(pending.keys, pending.values)
-                pending = packed
-            return packed
-
         for i, cache_obj in enumerate(prompt_cache):
             if type(cache_obj).__name__ == "QSAKVCache" and scheme in (
                 "affine4",
@@ -4803,19 +4578,17 @@ class Scheduler:
                     continue
                 if i == last_kv_idx:
                     continue
-                prompt_cache[i] = pack(cache_obj)
+                prompt_cache[i] = cache_class.from_cache(cache_obj, bits=bits)
                 converted += 1
             elif isinstance(cache_obj, (CacheList, _vlm_cache.CacheList)):
                 new_caches = []
                 for c in cache_obj.caches:
                     if isinstance(c, (KVCache, _vlm_cache.KVCache)):
-                        new_caches.append(pack(c))
+                        new_caches.append(cache_class.from_cache(c, bits=bits))
                         converted += 1
                     else:
                         new_caches.append(c)
                 cache_obj.caches = tuple(new_caches)
-        if pending is not None:
-            mx.eval(pending.keys, pending.values)
         if converted > 0:
             skip_msg = ", skipped last KVCache layer" if skip_last else ""
             logger.info(
@@ -4988,21 +4761,6 @@ class Scheduler:
                 n_tokens, gathered_core=gathered_core, **guard_kwargs
             )
         return n_tokens, gathered_core
-
-    def _eval_prefill_cache(self, caches):
-        states = [c.state for c in caches]
-        if (
-            self._turboquant_kv_bits in PACKED_KV_LAYOUTS
-            and self._turboquant_kv_scheme == "turboquant"
-            and len(states) > 1
-        ):
-            # Smaller graphs release prefill scratch before the next group.
-            groups = 6 if _large_kv_bank(caches) else 3
-            step = (len(states) + groups - 1) // groups
-            for i in range(0, len(states), step):
-                mx.eval(states[i : i + step])
-        else:
-            mx.eval(states)
 
     def _do_external_prefill(
         self,
@@ -5388,7 +5146,7 @@ class Scheduler:
                         request, prefill_out, capture_from, chunk_start + capture_from
                     )
                 del prefill_out
-                Scheduler._eval_prefill_cache(self, prompt_cache)
+                mx.eval([c.state for c in prompt_cache])
                 input_arr = input_arr[:, n_to_process:]
                 if embeds_array is not None:
                     embeds_array = embeds_array[:, n_to_process:]
@@ -7332,10 +7090,6 @@ class Scheduler:
         The debt resets whenever no decode is running anywhere.
         The measured row rate resets with it, since the next rows may differ.
         """
-        # A streaming detokenizer may hold a leading space or partial UTF-8.
-        # Give it one decode before a new prefill can block the first text.
-        if self._buffered_first_request in self.running:
-            return False
         if not self._decode_fairness:
             return True
         if self.running and self._decode_time_owed_s > 0.0:
@@ -8287,7 +8041,7 @@ class Scheduler:
             self._dflash_seed_prefill(
                 state.request, prefill_out, capture_from, chunk_start + capture_from
             )
-        Scheduler._eval_prefill_cache(self, state.cache)
+        mx.eval([c.state for c in state.cache])
 
     def _forward_packed_prefill(self, plans: list[_PrefillChunkPlan]) -> None:
         rows = []
@@ -11469,19 +11223,6 @@ class Scheduler:
                     else:
                         state = layer_cache.state
                         meta = getattr(layer_cache, "meta_state", ())
-
-                    if (
-                        type(layer_cache) is _TQ_SINGLETON_CACHE_TYPE
-                        and layer_cache.key_codec is not None
-                    ):
-                        # A partial packed word hides the original head dimension.
-                        kd = layer_cache.key_codec.dim
-                        vd = layer_cache.value_codec.dim
-                        if (
-                            kd * layer_cache.key_bits % 32
-                            or vd * layer_cache.value_bits % 32
-                        ):
-                            meta = (*meta, str(kd), str(vd))
 
                     is_rotating_cache = class_name in (
                         "RotatingKVCache",
@@ -15373,7 +15114,6 @@ class Scheduler:
         outputs = []
         finished_ids = set()
 
-        self._buffered_first_request = None
         step_now = time.monotonic()
         generated_at = time.perf_counter()
         for response in responses:
@@ -15530,16 +15270,6 @@ class Scheduler:
                         if parser_session is not None:
                             request.output_text = prefix_text + request.output_text
                     request.think_prefix_sent = True
-
-            if (
-                not new_text
-                and not is_finished
-                and request.num_output_tokens == 1
-                and parser_session is None
-                and self._turboquant_kv_scheme == "turboquant"
-                and self._turboquant_kv_bits in PACKED_KV_LAYOUTS
-            ):
-                self._buffered_first_request = request_id
 
             # Reduce the vocab-sized row to what the request asked for, then
             # drop it so large MLX arrays do not pile up during streaming.
@@ -17153,7 +16883,6 @@ class Scheduler:
 
             if not admit_first:
                 scheduled, rejected = self._schedule_waiting()
-            self._buffered_first_request = None
             # Merge chunked-prefill completions into the scheduled list.
             if chunked_scheduled:
                 scheduled = chunked_scheduled + scheduled
@@ -17193,19 +16922,7 @@ class Scheduler:
                     self.moe_offload_restore(lambda: Scheduler._clear_cache(self))
                 _t_decode_start = time.perf_counter()
                 if self.batch_generator is not None:
-                    batch = getattr(self.batch_generator, "_generation_batch", None)
-                    # Only the paged store consumes final rows. Leave explicit
-                    # snapshots and other BatchGenerator clients untouched.
-                    discard = (
-                        self.block_aware_cache is None and type(batch) is GenerationBatch
-                    )
-                    if discard:
-                        batch._omlx_discard_finished = True
-                    try:
-                        responses = list(self.batch_generator.next_generated())
-                    finally:
-                        if discard:
-                            del batch._omlx_discard_finished
+                    responses = list(self.batch_generator.next_generated())
                 else:
                     responses = []
                 # Drive vlm_mtp generators alongside BatchGenerator. Order
@@ -18172,18 +17889,11 @@ class Scheduler:
         try:
             set_signature = getattr(manager, "set_expected_layer_signature", None)
             if callable(set_signature):
-                numerics = numerics_revision_for_model(self.model)
-                if (
-                    self._turboquant_kv_scheme == "turboquant"
-                    and turboquant_kv_bits in PACKED_KV_LAYOUTS
-                ):
-                    revision = PACKED_KV_REVISIONS[turboquant_kv_bits]
-                    numerics = f"{numerics}:{revision}" if numerics else revision
                 set_signature(
                     layer_cache_types,
                     turboquant_kv_bits=turboquant_kv_bits,
                     cachelist_subtypes=cachelist_subtypes,
-                    numerics=numerics,
+                    numerics=numerics_revision_for_model(self.model),
                 )
             else:
                 manager.adopt_layer_signature_if_unset(layer_cache_types)

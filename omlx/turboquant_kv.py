@@ -10,8 +10,7 @@ continuous-batching scheduler.
 from __future__ import annotations
 
 import logging
-import threading
-import weakref
+import math
 from typing import List, Optional
 
 import mlx.core as mx
@@ -29,6 +28,7 @@ from mlx_vlm.turboquant import (
     TurboQuantPolarState,
     TurboQuantProdState,
     TurboQuantSplitState,
+    _build_codec,
     _concat_state,
     _QuantizedStateProxy,
     _reserve_state_capacity,
@@ -41,39 +41,19 @@ from mlx_vlm.turboquant import (
     turboquant_enabled,
 )
 
-from .patches.turboquant_attention import (
-    PACKED_KV_LAYOUTS,
-    _DECODE_MULTIROW_MAX_Q_LEN,
-    _pack_rht,
-)
-
 logger = logging.getLogger(__name__)
 
 
 @classmethod
-def _from_cache(cls, cache, bits, seed=0, key_bits=None, value_bits=None):
-    result = cls(bits=bits, seed=seed, key_bits=key_bits, value_bits=value_bits)
+def _from_cache(cls, cache, bits, seed=0):
+    result = cls(bits=bits, seed=seed)
     if callable(getattr(cache, "keys_and_values", None)):
         keys, values = (
             cache.keys_and_values() if cache.keys is not None else (None, None)
         )
     else:
         keys, values = cache.state
-    if keys is None:
-        return result
-    if (
-        bits in PACKED_KV_LAYOUTS
-        and keys.shape[2] > _DECODE_MULTIROW_MAX_Q_LEN
-        and keys.shape[-1] == values.shape[-1]
-        and keys.shape[-1] in (64, 128)
-        and mx.default_device() == mx.gpu
-    ):
-        result._ensure_codecs(keys, values)
-        result.keys = _pack_rht(result.key_codec, keys)
-        result.values = _pack_rht(result.value_codec, values)
-        result.offset = keys.shape[2]
-        mx.async_eval(result.keys, result.values)
-    else:
+    if keys is not None:
         result.update_and_fetch(keys, values)
     return result
 
@@ -100,13 +80,7 @@ def quantized_cache_class(scheme: str = "turboquant"):
 
 
 def _quantization_config(cache):
-    return (
-        getattr(cache, "quantization_scheme", "turboquant"),
-        cache.bits,
-        cache.seed,
-        cache.key_bits,
-        cache.value_bits,
-    )
+    return (getattr(cache, "quantization_scheme", "turboquant"), cache.bits, cache.seed)
 
 
 # ---------------------------------------------------------------------------
@@ -132,19 +106,25 @@ def _infer_head_dim(state, bits: int) -> int:
     return packed_width * 32 // bits
 
 
-def _rebuild_codecs(
-    tq_cache: TurboQuantKVCache, key_state, value_state, dims=None
-) -> None:
-    key_dim, value_dim = dims or (
-        _infer_head_dim(key_state, int(tq_cache.key_bits)),
-        _infer_head_dim(value_state, int(tq_cache.value_bits)),
-    )
-    if dims:
-        widths = (tq_cache.key_bits, tq_cache.value_bits)
-        for dim, state, bits in zip(dims, (key_state, value_state), widths):
-            if dim <= 0 or (dim * bits + 31) // 32 != state.indices.shape[-1]:
-                raise ValueError("Invalid packed TurboQuant head dimension")
-    tq_cache._ensure_codecs(mx.zeros((1, 1, 1, key_dim)), mx.zeros((1, 1, 1, value_dim)))
+def _rebuild_codecs(tq_cache: TurboQuantKVCache, key_state, value_state) -> None:
+    """Rebuild TQ codecs deterministically from (head_dim, bits, seed).
+
+    TQ codecs (rotation matrices, codebooks) are fully determined by
+    (head_dim, bits, seed) for integer bit-widths — no data dependency.
+    This allows rebuilding codecs without the original fp16 tensors,
+    which is needed when reconstructing from SSD cache.
+    """
+    bits = tq_cache.bits
+    seed = tq_cache.seed
+    fractional = not math.isclose(bits, round(bits), abs_tol=1e-6)
+    key_bits = int(math.floor(bits) if fractional else bits)
+    val_bits = int(math.ceil(bits) if fractional else bits)
+
+    head_dim = _infer_head_dim(key_state, key_bits)
+
+    dummy = mx.zeros((1, 1, 1, head_dim))
+    tq_cache.key_codec = _build_codec(dummy, key_bits, mode="mse", seed=seed)
+    tq_cache.value_codec = _build_codec(dummy, val_bits, mode="mse", seed=seed + 1)
 
 
 def _concat_state_token_axis(states):
@@ -401,18 +381,6 @@ def _roll_state(state, shifts, axis: int = 2):
 # ---------------------------------------------------------------------------
 
 
-# Models share the first layer's mask across all attention layers. Remember
-# only that exact mask and its padding, without retaining a graph across steps.
-_decode_mask = threading.local()
-
-
-def _decode_padding(mask):
-    ref = getattr(_decode_mask, "mask", None)
-    if mask is not None and ref is not None and ref() is mask:
-        return _decode_mask.padding()
-    return None
-
-
 class BatchTurboQuantKVCache(TurboQuantKVCache):
     """TurboQuantKVCache with batch operations for continuous batching.
 
@@ -641,13 +609,9 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         # row departs, offset.max() undercounts and blinds the survivors to
         # their own tail context.
         phys = self._phys_end
-        mask = create_causal_mask(
+        return create_causal_mask(
             N, offset=phys, window_size=window_size, left_padding=self.left_padding
         )
-        if N == 1 and window_size is None:
-            _decode_mask.mask = weakref.ref(mask)
-            _decode_mask.padding = weakref.ref(self.left_padding)
-        return mask
 
     # prefill_attention and dequantize inherited from TurboQuantKVCache
 
@@ -716,8 +680,6 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         # keys and crashes the next decode step (#2237).
         min_left_pad = int(self.left_padding.min().item())
         if self.keys is not None:
-            # Cut first: MLX copies a cut gather again on the next write.
-            # Keep the spare columns past the written end.
             if min_left_pad > 0:
                 capacity = _state_length(self.keys)
                 self.keys = _slice_state_range(self.keys, min_left_pad, capacity)
@@ -800,12 +762,7 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
             self.value_codec = other.value_codec
 
     def _new_single_cache(self):
-        return TurboQuantKVCache(
-            bits=self.bits,
-            seed=self.seed,
-            key_bits=self.key_bits,
-            value_bits=self.value_bits,
-        )
+        return TurboQuantKVCache(bits=self.bits, seed=self.seed)
 
     def extract(self, idx: int) -> TurboQuantKVCache:
         padding = self.left_padding[idx].item()
@@ -841,11 +798,15 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         if len(configs) > 1 or _quantization_config(caches[0])[0] != getattr(
             cls, "quantization_scheme", "turboquant"
         ):
-            # Equal average bit depths can have different packed row strides.
+            # Packed state width is ceil(head_dim * bits / 32) and codecs are
+            # rebuilt from (head_dim, bits, seed), so members quantized under
+            # different configs cannot share a batch. Without this guard the
+            # mismatch surfaces as a raw mx.concatenate shape error (or, for
+            # equal widths, silent garbage decode) deep in
+            # _concat_state_batch (#2045).
             raise ValueError(
                 "Cannot batch TurboQuant caches with mixed quantization "
-                f"configs (scheme, bits, seed, key bits, value bits): {sorted(configs)}. "
-                "A request restored "
+                f"configs (bits, seed): {sorted(configs)}. A request restored "
                 "from cache blocks written at another turboquant_kv_bits "
                 "depth cannot share a batch with fresh requests; clear the "
                 "paged SSD cache for this model if this persists."
@@ -855,8 +816,6 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         padding = [max_length - l for l in lengths]
 
         batch = cls(padding, bits=bits, seed=seed)
-        batch.key_bits = caches[0].key_bits
-        batch.value_bits = caches[0].value_bits
 
         for c in caches:
             if c.key_codec is not None:

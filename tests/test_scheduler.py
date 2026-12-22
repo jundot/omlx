@@ -23,7 +23,6 @@ import sys
 import threading
 import weakref
 from collections import deque
-from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -5550,22 +5549,8 @@ class TestSchedulerSSDLayerSignature:
                     block_size=4,
                     layer_cache_types=["TurboQuantKVCache", "KVCache"],
                     turboquant_kv_bits=4.0,
-                    numerics="tq-k5-v3",
                 ),
             )
-            legacy = replace(
-                fresh,
-                block_hash=b"legacy".ljust(32, b"\0"),
-                file_path=tmp_path / "legacy.safetensors",
-                cache_signature=_cache_compat_signature(
-                    model_name="test-model",
-                    num_layers=2,
-                    block_size=4,
-                    layer_cache_types=["TurboQuantKVCache", "KVCache"],
-                    turboquant_kv_bits=4.0,
-                ),
-            )
-            manager._index.add(legacy)
             manager._index.add(stale)
             manager._index.add(fresh)
 
@@ -5576,7 +5561,6 @@ class TestSchedulerSSDLayerSignature:
 
             assert layer_cache_types == ["TurboQuantKVCache", "KVCache"]
             assert manager._expected_layer_cache_types == layer_cache_types
-            assert manager._index.get(legacy.block_hash) is None
             assert manager._index.get(stale.block_hash) is None
             assert manager._index.get(fresh.block_hash) is not None
         finally:
@@ -5639,7 +5623,6 @@ class TestSchedulerSSDLayerSignature:
                         block_size=4,
                         layer_cache_types=turbo_types,
                         turboquant_kv_bits=bits,
-                        numerics="tq-k8-v4" if bits == 6.0 else None,
                     ),
                 )
 
@@ -8372,19 +8355,6 @@ class _ThinkingStopSequenceTokenizer(_StopSequenceTokenizer):
 class TestStopStringOutputBuffer:
     """Regression coverage for partially emitted multi-token stops (#2386)."""
 
-    def test_packed_prefill_waits_one_decode_for_buffered_first_token(self, mock_model):
-        scheduler = self._setup(mock_model)
-        scheduler._turboquant_kv_bits = 3.0
-        scheduler._request_detokenizers["stop-output"] = (
-            _SplitUTF8StopSequenceDetokenizer(scheduler.tokenizer)
-        )
-        first, _ = scheduler._process_batch_responses([self._response(20)])
-        assert first[0].new_text == ""
-        assert not scheduler._prefill_gate_open()
-        second, _ = scheduler._process_batch_responses([self._response(21)])
-        assert second[0].new_text == "잠"
-        assert scheduler._prefill_gate_open()
-
     def test_out_of_range_detokenizer_token_does_not_crash_batch(self, mock_model):
         scheduler = self._setup(mock_model)
 
@@ -9750,7 +9720,7 @@ def test_batch_filter_rebuilds_one_layer_at_a_time(monkeypatch):
     monkeypatch.setattr(
         scheduler_module,
         "_eval_cache_layer",
-        lambda _: seen.append([c.keys.shape[0] for c in layers]),
+        lambda *_: seen.append([c.keys.shape[0] for c in layers]),
     )
     scheduler_module._patched_generation_batch_filter(batch, [1, 2])
     assert seen[:3] == [[2, 3, 3], [2, 2, 3], [2, 2, 2]]
@@ -9935,28 +9905,3 @@ class TestSchedulerAdapterGrouping:
         assert producer.prefix_published_tokens == waiter.cached_tokens == 1024
         assert waiter.output_token_ids == later.output_token_ids == [12, 12]
         assert other.output_token_ids == [14, 14]
-
-
-@pytest.mark.parametrize("store", [False, True])
-def test_finished_cache_extraction_requires_store(mock_model, mock_tokenizer, store):
-    scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
-    scheduler.block_aware_cache = MagicMock() if store else None
-    scheduler._schedule_waiting = MagicMock(return_value=([], []))
-    scheduler._process_batch_responses = MagicMock(return_value=([], set()))
-    scheduler._cleanup_finished = MagicMock()
-    scheduler.running = {"running": MagicMock()}
-    batch = scheduler_module.GenerationBatch.__new__(scheduler_module.GenerationBatch)
-    layer = MagicMock()
-    batch.prompt_cache = [layer]
-    scheduler.batch_generator = MagicMock()
-    scheduler.batch_generator._generation_batch = batch
-
-    def decode():
-        batch.extract_cache(0)
-        return []
-
-    scheduler.batch_generator.next_generated.side_effect = decode
-    scheduler.step()
-    assert layer.extract.call_count == int(store)
-    # A later explicit snapshot must still work.
-    assert batch.extract_cache(0) == [layer.extract.return_value]

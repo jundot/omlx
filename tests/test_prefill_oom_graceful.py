@@ -1410,7 +1410,6 @@ def test_step_prefill_reclaims_before_first_guard(monitor, expected_gathered):
         total_length=4,
     )
     ns = SimpleNamespace(
-        _turboquant_kv_bits=None,
         config=SimpleNamespace(prefill_step_size=2, model_name="qwen4"),
         memory_monitor=monitor,
         _stream="stream",
