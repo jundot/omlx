@@ -2645,7 +2645,10 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             and (
                 _rank_two_text_position_ids(position_ids, x.shape[1])
                 or (
-                    type(cache) is QSAQuantizedKVCache
+                    (
+                        type(cache) is QSAQuantizedKVCache
+                        or x.shape[1] > attn_fused.MAX_ROWS
+                    )
                     and position_ids is not None
                     and position_ids.ndim == 3
                     and tuple(position_ids.shape) == (3, 1, x.shape[1])
@@ -6626,6 +6629,7 @@ class LanguageModel(Qwen3_5LanguageModel):
     # Lightning MTP verify rows reproduce one-row decode arithmetic, so
     # greedy MTP output equals MTP-off output (batch_generator._row_exact_verify).
     _omlx_mtp_row_exact_verify = True
+    _omlx_mtp_wide_copy_rows = 512
 
     def __init__(self, args: TextConfig, config: ModelConfig = None):
         nn.Module.__init__(self)

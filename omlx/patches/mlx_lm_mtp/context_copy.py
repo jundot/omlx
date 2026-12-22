@@ -20,7 +20,8 @@ drafter's copy as many as its block), or, on a target that verifies 16-row
 windows, 15 when the tail repeats the source verbatim for the configured match
 length and the previous copy was accepted whole (text being copied out, like an
 edited file, rather than a repeated pattern whose details change every few
-lines).
+lines). A target that verifies longer windows copies 63, 255, then 511 tokens
+on such a run.
 """
 
 from __future__ import annotations
@@ -38,9 +39,11 @@ import numpy as np
 # (GLM-5.3's sparse caches cannot undo a longer verify block), so their copies
 # stay at 7 tokens.
 MAX_COPY = 15
+_WIDE_COPIES = ((15, MAX_COPY), (30, 63), (64, 255), (64, 511))
 _NARROW_COPY = 7
 _MAX_MATCH = 64
 _ENTER_MATCH = 12
+_DRAFTER_ENTER_MATCH = 8
 _MIN_COPY = 2
 _CANDIDATES = 32
 _MISSES_BEFORE_QUIET = 4
@@ -75,14 +78,17 @@ class ContextCopy:
         """
         self._wide_window = wide_window
         self._narrow_copy = block or _NARROW_COPY
-        self._wide_match = MAX_COPY + 1 if wide_after_one_window else _MAX_MATCH
+        self._enter_match, self._wide_match = _ENTER_MATCH, _MAX_MATCH
+        if wide_after_one_window:
+            self._enter_match = _DRAFTER_ENTER_MATCH
+            self._wide_match = _DRAFTER_ENTER_MATCH + _NARROW_COPY
         self._ids: List[int] = []
         self._sorted_keys = np.zeros(0, dtype=np.int64)
         self._sorted_ends = np.zeros(0, dtype=np.int64)
         self._recent: Dict[int, List[int]] = {}
         self._misses = 0
         self._quiet = 0
-        self._wide = False
+        self._whole_copies = 0
 
     @property
     def wide_window(self) -> bool:
@@ -140,7 +146,7 @@ class ContextCopy:
             return []
         ids = self._ids
         n = len(ids)
-        if limit < _MIN_COPY or n <= _ENTER_MATCH:
+        if limit < _MIN_COPY or n <= self._enter_match:
             return []
         key = _key(ids[-3], ids[-2], ids[-1])
         # Newest first; the tail's own entry is skipped below.
@@ -163,11 +169,18 @@ class ContextCopy:
                 best_end, best_len = end, length
                 if length == _MAX_MATCH:
                     break
-        if best_len < _ENTER_MATCH:
+        if best_len < self._enter_match:
             return []
-        verbatim = self._wide_window and self._wide and best_len >= self._wide_match
+        verbatim = (
+            self._wide_window and self._whole_copies and best_len >= self._wide_match
+        )
         if verbatim:
-            take = min(limit if wide_limit is None else wide_limit, MAX_COPY)
+            widest = max(
+                width
+                for matched, width in _WIDE_COPIES[: self._whole_copies]
+                if best_len >= matched
+            )
+            take = min(limit if wide_limit is None else wide_limit, widest)
         else:
             take = min(limit, self._narrow_copy)
         copied = ids[best_end + 1 : best_end + 1 + take]
@@ -176,7 +189,7 @@ class ContextCopy:
     def observe(self, accepted: int, drafted: int) -> None:
         """Allow a wide copy after one accepted whole; pause copies after
         several rounds whose first token missed."""
-        self._wide = accepted == drafted
+        self._whole_copies = self._whole_copies + 1 if accepted == drafted else 0
         if accepted:
             self._misses = 0
             return

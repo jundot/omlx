@@ -936,6 +936,7 @@ class _MtpState:
     depth_sizer: Any = None
     live_depth: Any = None
     verifies_alone: bool = True
+    batch_rows: int = 1
     earlier_conf: Any = None
     copy_untimed: bool = False
     draft_untimed: bool = False
@@ -2419,7 +2420,9 @@ def _call_backbone_impl(
     # one-row baseline, so B > 1 verify keeps the multi-row kernels.
     _set_verify_qmm_armed(
         not exact_verify,
-        row_exact=inputs.shape[0] == 1 and _row_exact_verify(model),
+        row_exact=inputs.shape[0] == 1
+        and inputs.shape[1] <= _context_copy.MAX_COPY + 1
+        and _row_exact_verify(model),
     )
     _set_dspark_target_verify(model, exact_verify)
     try:
@@ -3945,14 +3948,16 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
             state.depth = requested
     for state in states:
         state.verifies_alone = len(states) == 1
+        state.batch_rows = len(states)
     drafter = _drafter_for(gen_batch.model)
     if drafter is not None or _shared_verify_width(gen_batch.model):
         # Clip before grouping so rows that share a window verify together. A shared
         # verify host also drops drafts made deeper than the policy's (capped) depth.
+        wide_copies = _wide_copy_rows(gen_batch.model) is not None
         for state in states:
             if state.verifies_alone and state.depth_sizer is not None:
                 continue
-            if state.chain:
+            if state.chain and not (wide_copies and state.copy_drafts):
                 _clip_block_drafts(
                     state,
                     (
@@ -4949,14 +4954,19 @@ def _predraft(gen_batch, state, drafter, captured, host_arr, m_arr, anchor) -> b
     return bool(predraft(gen_batch, state, captured, m_arr + 1, anchor))
 
 
-def _max_verify_rows(model: Any) -> Optional[int]:
+_SHARED_COPY_ROWS = 32
+
+
+def _max_verify_rows(
+    model: Any, attribute: str = "_omlx_mtp_max_verify_rows"
+) -> Optional[int]:
     """The target's ``_omlx_mtp_max_verify_rows`` cap, or None without one."""
     for candidate in (
         model,
         getattr(model, "_language_model", None),
         getattr(model, "language_model", None),
     ):
-        rows = getattr(candidate, "_omlx_mtp_max_verify_rows", None)
+        rows = getattr(candidate, attribute, None)
         if rows is not None:
             return int(rows)
     return None
@@ -4965,6 +4975,23 @@ def _max_verify_rows(model: Any) -> Optional[int]:
 def _tokens_to_commit_boundary(gen_batch):
     align = int(getattr(gen_batch.model, "_omlx_mtp_commit_align", 0) or 0)
     return align - len(gen_batch.tokens[0]) % align if align > 0 else 0
+
+
+def _wide_copy_rows(model):
+    return _max_verify_rows(model, "_omlx_mtp_wide_copy_rows")
+
+
+def _widest_copy(gen_batch, state, committed_ids):
+    rows = _wide_copy_rows(gen_batch.model)
+    if rows is None or (state.batch_rows == 1 and _is_greedy(gen_batch)):
+        return _context_copy.MAX_COPY
+    if state.batch_rows > 1:
+        rows = min(_SHARED_COPY_ROWS, rows // state.batch_rows)
+    align = int(getattr(gen_batch.model, "_omlx_mtp_commit_align", 0) or 0)
+    if align > 0:
+        committed = len(gen_batch.tokens[0]) + len(committed_ids)
+        rows = min(rows, align - committed % align)
+    return max(_context_copy.MAX_COPY, rows - 1)
 
 
 def _context_copy_drafts(
@@ -5006,19 +5033,30 @@ def _context_copy_drafts(
     room = (
         gen_batch.max_tokens[0] - gen_batch._num_tokens[0] - len(committed_ids) - 1
     )
+    wide_room = min(room, _widest_copy(gen_batch, state, committed_ids))
     if block is None and _dspark_host(gen_batch.model) is not None:
         # Copies verify in DSpark's window sizes, and only a copy that fills
         # the block replaces it: DSpark already drafts repeated text accurately.
         block = state.depth
     if block is None:
-        return copier.propose(room)
+        return copier.propose(wide_room)
     if copier.wide_window:
-        copied = copier.propose(min(room, block), wide_limit=room)
+        copied = copier.propose(min(room, block), wide_limit=wide_room)
         if len(copied) > block:
             return copied
     else:
         copied = copier.propose(min(room, block))
     return copied if len(copied) == block else []
+
+
+def _draft_from_copy(gen_batch, state, copied, vocab):
+    state.drafts = mx.array(copied, dtype=mx.uint32)
+    state.draft_lps = []
+    # Invariant: q puts all its mass on the copied token.
+    state.draft_accept_lps = (
+        [] if _is_greedy(gen_batch) else _copy_draft_q(copied, vocab)
+    )
+    state.copy_drafts = True
 
 
 def _copy_draft_q(copied: List[int], vocab: int) -> SparseDraftQ:
@@ -5431,7 +5469,7 @@ def _run_verify_cycle_chain(
         state.stats.copy_cycles += 1
         state.stats.copy_drafted += k
         state.stats.copy_accepted += m
-        state.context_copy.observe(m, k)
+        state.context_copy.observe(m_gpu, k)
     else:
         # A batch policy can lower state.depth below the drafts a row holds.
         depth = max(state.depth, k)
@@ -5507,15 +5545,7 @@ def _run_verify_cycle_chain(
         else:
             draft_jobs.append((gen_batch, state, hidden_rows, committed, prev_buf))
         if copied:
-            state.drafts = mx.array(copied, dtype=mx.uint32)
-            state.draft_lps = []
-            # A copy is a deterministic proposer: q puts all its mass on
-            # the copied token, so acceptance is p(token) and the
-            # residual on rejection is p without it.
-            state.draft_accept_lps = (
-                [] if is_greedy else _copy_draft_q(copied, combined_lp.shape[-1])
-            )
-            state.copy_drafts = True
+            _draft_from_copy(gen_batch, state, copied, combined_lp.shape[-1])
         state.next_main = next_main
         state.stats.mtp_head_ms += (time.perf_counter() - t0) * 1000
 

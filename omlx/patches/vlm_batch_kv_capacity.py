@@ -525,8 +525,8 @@ class _CapacityMethods:
 
         return cache
 
-    def extract(self, idx):
-        padding = self.left_padding.tolist()[idx]
+    def extract(self, idx, start=0):
+        padding = self.left_padding.tolist()[idx] + start
         length = self._idx - padding
         row_keys = self.keys[idx : idx + 1, :, padding : self._idx, :]
         row_values = self.values[idx : idx + 1, :, padding : self._idx, :]
