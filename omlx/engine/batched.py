@@ -1228,6 +1228,12 @@ class BatchedEngine(BaseEngine):
                     )
 
                     disable_qwen4_ane_prefill(self._model)
+                elif ane_backend == "glimmer":
+                    from ..patches.muse_glimmer_ane_prefill import (
+                        disable_muse_glimmer_ane_prefill,
+                    )
+
+                    disable_muse_glimmer_ane_prefill(self._model)
                 else:
                     from ..patches.qwen35_ane_prefill import (
                         release_qwen35_ane_prefill,

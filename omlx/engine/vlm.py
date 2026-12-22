@@ -3559,6 +3559,18 @@ class VLMBatchedEngine(BaseEngine):
                         "Qwen4 ANE prefill state release failed during stop",
                         exc_info=True,
                     )
+            elif ane_backend == "glimmer":
+                try:
+                    from ..patches.muse_glimmer_ane_prefill import (
+                        disable_muse_glimmer_ane_prefill,
+                    )
+
+                    disable_muse_glimmer_ane_prefill(self._vlm_model)
+                except Exception:
+                    logger.warning(
+                        "Muse Glimmer ANE prefill state release failed during stop",
+                        exc_info=True,
+                    )
 
         if self._vision_cache is not None:
             try:
