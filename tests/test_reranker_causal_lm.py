@@ -318,6 +318,52 @@ class TestCausalLMReranker:
             args, _ = mock_method.call_args
             assert args[2] == 512
 
+    @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+    def test_causal_lm_scores_releases_the_buffer_pool(self, tmp_path):
+        """Documents of varying length leave the Metal pool empty afterwards.
+
+        Every document forwards a different sequence length, so each one parks
+        a differently sized block in the pool. Scoring returns those blocks
+        instead of leaving them pooled for whatever request runs next.
+        """
+        model = MLXRerankerModel(str(self._make_model_dir(tmp_path)))
+        model._is_causal_lm = True
+        model._loaded = True
+        model._token_true_id = 9693
+        model._token_false_id = 2152
+        model._prefix_tokens = [1, 2, 3]
+        model._suffix_tokens = [4, 5]
+        model.processor = MagicMock(
+            return_value={
+                "input_ids": [[10, 11, 12], [20, 21, 22], [30, 31, 32], [40, 41, 42]]
+            }
+        )
+
+        forwarded = [0]
+
+        def mock_backbone(input_ids, cache=None):
+            forwarded[0] += 1
+            hidden = mx.zeros((1, input_ids.shape[1], 8), dtype=mx.float32)
+            # A transient per document, each a different size, as varying
+            # document lengths produce inside one request.
+            transient = mx.ones((forwarded[0] * 512, 2048), dtype=mx.float32)
+            mx.eval(transient)
+            del transient
+            return hidden
+
+        mock_model = MagicMock()
+        mock_model.args.tie_word_embeddings = False
+        mock_model.model.side_effect = mock_backbone
+        mock_model.lm_head.side_effect = lambda hidden: mx.zeros(
+            (1, 1, 10000), dtype=mx.float32
+        )
+        model.model = mock_model
+
+        mx.clear_cache()
+        model._causal_lm_scores([[1, 2, 3, 4], [5, 6, 7], [8, 9, 10], [11, 12, 13]], 3)
+
+        assert mx.get_cache_memory() < 1024 * 1024
+
 
 class TestCausalLMPromptAffixes:
     """Tests for prefix/suffix extraction across chat template shapes."""

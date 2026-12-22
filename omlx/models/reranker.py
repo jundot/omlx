@@ -1130,21 +1130,28 @@ class MLXRerankerModel:
     ) -> list[float]:
         scores = []
         cache = make_prompt_cache(self.model)
-        for index, ids in enumerate(all_input_ids):
-            tail = ids if index == 0 else ids[shared_len:]
-            hidden = self.model.model(mx.array([tail]), cache=cache)
-            trim_prompt_cache(cache, len(ids) - shared_len)
-            last_hidden = hidden[:, -1:, :]
-            if self.model.args.tie_word_embeddings:
-                last_logits = self.model.model.embed_tokens.as_linear(last_hidden)
-            else:
-                last_logits = self.model.lm_head(last_hidden)
-            scores.append(
-                self._yes_probability(
-                    last_logits[0, -1, self._token_true_id].item(),
-                    last_logits[0, -1, self._token_false_id].item(),
+        try:
+            for index, ids in enumerate(all_input_ids):
+                tail = ids if index == 0 else ids[shared_len:]
+                hidden = self.model.model(mx.array([tail]), cache=cache)
+                trim_prompt_cache(cache, len(ids) - shared_len)
+                last_hidden = hidden[:, -1:, :]
+                if self.model.args.tie_word_embeddings:
+                    last_logits = self.model.model.embed_tokens.as_linear(last_hidden)
+                else:
+                    last_logits = self.model.lm_head(last_hidden)
+                scores.append(
+                    self._yes_probability(
+                        last_logits[0, -1, self._token_true_id].item(),
+                        last_logits[0, -1, self._token_false_id].item(),
+                    )
                 )
-            )
+        finally:
+            # Clear the MLX cache exactly once, after the whole request, not
+            # between documents: buffered cache memory is released when the
+            # batch is done instead of growing across it.
+            mx.synchronize()
+            mx.clear_cache()
         return scores
 
     @staticmethod
