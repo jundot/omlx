@@ -2005,6 +2005,7 @@ class _GenerationRows:
         self._next_tokens = mx.zeros((len(self.uids),), mx.uint32)
 
 
+@pytest.mark.parametrize("keep", [0, 1], ids=["first", "joined"])
 @pytest.mark.parametrize(
     "kv, separate, media",
     [
@@ -2018,7 +2019,7 @@ class _GenerationRows:
     ],
 )
 def test_row_left_after_a_late_join_runs_as_a_singleton(
-    monkeypatch, kv, separate, media
+    monkeypatch, kv, separate, media, keep
 ):
     apply_mlx_lm_mtp_patch()
     monkeypatch.setattr(memory_monitor, "_QWEN4_GATHERED_MIN_QUERY_TOKENS", 2)
@@ -2090,17 +2091,19 @@ def test_row_left_after_a_late_join_runs_as_a_singleton(
     linear_state = (mx.random.normal((1, 2, 3)), mx.random.normal((1, 4)))
     alone = new_row(prefix)
     batch = _GenerationRows([new_linear(linear_state), new_row(prefix)], "long")
-    for joined in (11, 7):
+    batch._omlx_row_store_start = lambda uid, banks: 0
+    for joined in (43, 37) if keep else (11, 7):
         x = mx.random.normal((1, joined, width)).astype(dtype)
-        image = media and joined == 11
+        image = media and joined in (43, 11)
         positions = None
         if image:
             n = mx.arange(joined)
             positions = mx.stack([n, n // 2, n % 2])[:, None].astype(mx.int32)
-        joiner = [
-            new_linear((mx.zeros((1, 2, 3)), mx.zeros((1, 4)))),
-            new_row(x, positions),
-        ]
+        joiner_state = (mx.zeros((1, 2, 3)), mx.zeros((1, 4)))
+        joiner = [new_linear(joiner_state), new_row(x, positions)]
+        offsets = [alone.offset, joined]
+        if keep:
+            alone, linear_state = new_row(x, positions), joiner_state
         batch.prompt_cache = [
             scheduler._extend_cache_layer(a, b)
             for a, b in zip(batch.prompt_cache, joiner)
@@ -2114,12 +2117,18 @@ def test_row_left_after_a_late_join_runs_as_a_singleton(
         step = mx.random.normal((2, 1, width)).astype(dtype)
         positions = None
         if media:
-            at = mx.array([[alone.offset], [joined]], dtype=mx.int32)
+            at = mx.array(offsets, dtype=mx.int32)[:, None]
             positions = mx.broadcast_to(at, (3, 2, 1))
         run(step, batch.prompt_cache[1], positions=positions)
-        run(step[:1], alone)
-        GenerationBatch.filter(batch, [0])
-        assert batch.uids == ["long"]
+        run(step[keep : keep + 1], alone)
+        survivor = batch.uids[keep]
+        finished = GenerationBatch.extract_cache(batch, 1 - keep)
+        before = [
+            np.array(a.astype(mx.float32))
+            for _, a in tree_flatten(finished[1].state)
+        ]
+        GenerationBatch.filter(batch, [keep])
+        assert batch.uids == [survivor]
         linear, layer = batch.prompt_cache
 
         x = mx.random.normal((1, 1, width)).astype(dtype)
@@ -2144,6 +2153,9 @@ def test_row_left_after_a_late_join_runs_as_a_singleton(
         assert all(mx.array_equal(a, b).item() for a, b in zip(linear, linear_state))
         stored = [c.extract(0) for c in batch.prompt_cache]
         assert type(stored[1]) is type(alone) and stored[1].offset == alone.offset
+        after = [a for _, a in tree_flatten(finished[1].state)]
+        for a, b in zip(after, before, strict=True):
+            assert np.array_equal(np.array(a.astype(mx.float32)), b)
 
     monkeypatch.setattr(type(layer), "step", 32)
     layer.state = layer.state
