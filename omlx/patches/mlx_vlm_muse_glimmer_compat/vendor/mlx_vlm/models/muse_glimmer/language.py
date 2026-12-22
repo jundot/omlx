@@ -15,6 +15,7 @@ from ..cache import KVCache, RotatingKVCache
 # machinery); source it from mlx-lm, whose signature matches upstream usage.
 from mlx_lm.models.rope_utils import initialize_rope
 
+from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels
 from omlx.patches.qwen35_verify_sdpa_split import _chunked_causal_sdpa
 
 from .config import TextConfig
@@ -105,6 +106,11 @@ def _finish_mlp(
     )
 
 
+@mx.compile
+def _rescale(x: mx.array, factor: float) -> mx.array:
+    return (x.astype(mx.float32) * factor).astype(x.dtype)
+
+
 class RMSNormNoScale(nn.Module):
     def __init__(self, eps: float):
         super().__init__()
@@ -125,6 +131,8 @@ class CenteredRMSNorm(nn.Module):
     def __call__(self, x: mx.array) -> mx.array:
         # Transformers applies the centered scale in FP32 before casting back
         # to the activation dtype. Casting earlier changes BF16 decode choices.
+        if norm_kernels.fits(x):
+            return norm_kernels.norm_add_norm(None, x, self)
         return _centered_rms_norm(x, self.weight, self.eps)
 
 
@@ -191,10 +199,7 @@ class Attention(nn.Module):
         keys = self.k_proj(x).reshape(batch, length, self.n_kv_heads, self.head_dim)
         values = self.v_proj(x).reshape(batch, length, self.n_kv_heads, self.head_dim)
 
-        queries = self.qk_norm(queries)
-        queries = (queries.astype(mx.float32) * self.qk_scale_factor).astype(
-            queries.dtype
-        )
+        queries = _rescale(self.qk_norm(queries), self.qk_scale_factor)
         queries = queries.transpose(0, 2, 1, 3)
         keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
         values = values.transpose(0, 2, 1, 3)
@@ -246,6 +251,16 @@ class DecoderLayer(nn.Module):
     ) -> mx.array:
         residual = x
         x = self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
+        if norm_kernels.fits(x):
+            residual, mlp_input = norm_kernels.norm_add_norm(
+                residual,
+                x,
+                self.post_attention_layernorm,
+                self.pre_feedforward_layernorm,
+            )
+            return norm_kernels.norm_add_norm(
+                residual, self.mlp(mlp_input), self.post_feedforward_layernorm
+            )
         residual, mlp_input = _prepare_mlp_input(
             residual,
             x,

@@ -18,6 +18,8 @@ import pytest
 try:
     import mlx.core as mx
 
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels
+
     HAS_MLX = True
 except ImportError:
     HAS_MLX = False
@@ -1078,6 +1080,31 @@ def test_sliding_window_native_sdpa_matches_dense_bool_mask_bit_exact(
         q, k, v, cache=cache, scale=scale, mask=None, sliding_window=win
     )
     assert mx.array_equal(got, ref).item()
+
+
+def test_fused_norms_match_the_separate_norms(applied):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("needs Metal")
+    muse_lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    mx.random.seed(3)
+    first, second = (muse_lang.CenteredRMSNorm(6656, eps) for eps in (1e-8, 1e-5))
+    for norm in (first, second):
+        norm.weight = (mx.random.normal((6656,)) * 0.3).astype(mx.bfloat16)
+    residual, y = (
+        (mx.random.normal((2, 9, 6656)) * size).astype(mx.bfloat16) for size in (20, 3)
+    )
+    fuse = norm_kernels.norm_add_norm
+    got = [*fuse(residual, y, first, second), fuse(residual, y, first), first(y)]
+    want = [
+        *muse_lang._prepare_mlp_input(
+            residual, y, first.weight, second.weight, first.eps, second.eps
+        ),
+        muse_lang._finish_mlp(residual, y, first.weight, first.eps),
+        muse_lang._centered_rms_norm(y, first.weight, first.eps),
+    ]
+    for one, separate in zip(got, want):
+        assert (one == separate).mean().item() > 0.999
+        assert mx.allclose(one, separate, rtol=2**-7, atol=0).item()
 
 
 def test_wide_verify_rows_equal_their_vector_kernel_blocks(applied):
