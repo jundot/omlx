@@ -783,6 +783,91 @@ test('Template matching ignores nested dictionary ordering', () => {
     copy.settings.chat_template_kwargs.custom = 2;
     assert.equal(state.matchingProfileTemplate(copy), null);
 });
+
+const settingsHtml = fs.readFileSync('omlx_web/templates/dashboard/_modal_model_settings.html', 'utf8');
+function pillClick(scope) {
+    const section = settingsHtml.split(scope, 2)[1];
+    return section.match(/@click="([^"]+)"/)[1];
+}
+function clickPill(state, handler, bindings) {
+    const names = Object.keys(bindings);
+    for (const name of ['loadProfileToForm', 'applyProfileToForm', 'loadTemplateToForm', 'applyTemplateToForm']) {
+        if (typeof state[name] === 'function') bindings[name] = state[name].bind(state);
+    }
+    names.push(...Object.keys(bindings).filter(name => !names.includes(name)));
+    const call = new Function(...names, 'return (' + handler + ')');
+    return call(...names.map(name => bindings[name]));
+}
+function draftState(fetch) {
+    const state = setup(fetch);
+    state.profileFields = {
+        universal: ['max_context_window', 'max_tokens', 'temperature', 'top_p'],
+        model_specific: ['dflash_enabled'],
+    };
+    state.selectedModel = {
+        id: 'model-a',
+        settings: {temperature: 0.3, max_tokens: 1000, dflash_enabled: true, model_alias: 'keep' },
+    };
+    state.models = [state.selectedModel];
+    state.modelSettings = state.buildModelSettingsState(state.selectedModel, state.selectedModel.settings);
+    state._modelSettingsBaseline = JSON.stringify(state.modelSettings);
+    state.showModelSettingsModal = true;
+    state.loadModels = async () => {};
+    state.loadTemplates = async () => {};
+    return state;
+}
+
+test('Profile and template pills load drafts and only Save persists', async () => {
+    for (const kind of ['profile', 'template']) {
+        const requests = [];
+        const state = draftState(async (url, options = {}) => {
+            requests.push([url, options.method || 'GET', options.body]);
+            if (url.endsWith('/profiles/hot/apply')) {
+                return {ok: true, json: async () => ({settings: {temperature: 0.9, active_profile_name: 'hot'}})};
+            }
+            if (url.endsWith('/profile-templates/coding/apply')) {
+                return {ok: true, json: async () => ({settings: {temperature: 0.9, active_profile_name: 'copy-1'}})};
+            }
+            return {ok: true, json: async () => ({})};
+        });
+        const profile = {name: 'hot', display_name: 'Hot', settings: {temperature: 0.9}, expose_as_model: true};
+        const template = {name: 'coding', display_name: 'Coding', settings: {temperature: 0.9}};
+        state.profiles = kind === 'profile' ? [profile] : [];
+        state.templates = kind === 'template' ? [template] : [];
+        const handler = pillClick(kind === 'profile' ? 'x-for="p in visibleModelProfiles"' : 'x-for="tmpl in templates"');
+        const bindings = kind === 'profile' ? {p: profile} : {tmpl: template};
+        await clickPill(state, handler, bindings);
+        await clickPill(state, handler, bindings);
+        assert.deepEqual(requests, []);
+        assert.equal(state.modelSettings.temperature, 0.9);
+        assert.equal(state.modelSettings.max_tokens, null);
+        assert.equal(state.selectedModel.settings.temperature, 0.3);
+        assert.equal(state.selectedModel.settings.max_tokens, 1000);
+        await state.saveModelSettings();
+        assert.equal(requests.length, 1);
+        assert.equal(requests[0][1], 'POST');
+        assert.ok(requests[0][0].endsWith(kind === 'profile' ? '/profiles/hot/apply' : '/profile-templates/coding/apply'));
+        assert.equal(state.selectedModel.settings.temperature, 0.9);
+        assert.equal(state.showModelSettingsModal, false);
+    }
+});
+
+test('Saving an edited profile draft writes the edited settings', async () => {
+    const requests = [];
+    const state = draftState(async (url, options = {}) => {
+        requests.push([url, options.method || 'GET', options.body]);
+        return {ok: true, json: async () => ({})};
+    });
+    const profile = {name: 'hot', display_name: 'Hot', settings: {temperature: 0.9}};
+    state.profiles = [profile];
+    await clickPill(state, pillClick('x-for="p in visibleModelProfiles"'), {p: profile});
+    state.modelSettings.temperature = 0.5;
+    await state.saveModelSettings();
+    assert.equal(requests.length, 1);
+    assert.deepEqual(requests[0].slice(0, 2), ['/admin/api/models/model-a/settings', 'PUT']);
+    assert.deepEqual(JSON.parse(requests[0][2]), {max_tokens: null, mtp_fixed_depth: null, temperature: 0.5});
+    assert.equal(state.showModelSettingsModal, false);
+});
 """
     result = subprocess.run(
         [node, "-e", script],

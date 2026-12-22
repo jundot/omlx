@@ -396,6 +396,8 @@
             refreshingPresets: false,
             activeProfileName: null,     // currently-active profile for the form
             profilesDrift: false,        // true if form values differ from active profile
+            draftProfileKind: null,      // 'profile' | 'template' loaded as an unsaved draft
+            draftProfileName: null,
             _applySeq: 0,               // monotonic counter for apply race guard
             profileError: '',
             showNewProfileForm: false,
@@ -2574,6 +2576,7 @@
                 }
                 this.activeProfileName = null;
                 this.profilesDrift = false;
+                this.clearProfileDraft();
             },
 
             setScope(scope) {
@@ -2649,6 +2652,36 @@
                     this.profileError = String(e);
                 }
             },
+            clearProfileDraft() {
+                this.draftProfileKind = null;
+                this.draftProfileName = null;
+                this._draftSettingsBaseline = null;
+            },
+            loadDraftToForm(profile, kind) {
+                const base = this.selectedModel?.settings || {};
+                const merged = { ...base };
+                for (const key of this.profileFields.universal) delete merged[key];
+                const settings = profile.settings || {};
+                Object.assign(merged, settings);
+                if ('mtp_enabled' in settings) {
+                    for (const key of ['mtp_adaptive_max_depth', 'mtp_fixed_depth']) {
+                        if (!(key in settings)) delete merged[key];
+                    }
+                }
+                this.modelSettings = this.buildModelSettingsState(this.selectedModel, merged);
+                this.activeProfileName = kind === 'profile' ? profile.name : null;
+                this.profilesDrift = false;
+                this.profileError = '';
+                this.draftProfileKind = kind;
+                this.draftProfileName = profile.name;
+                this._draftSettingsBaseline = JSON.stringify(this.modelSettings);
+            },
+            loadProfileToForm(profile) {
+                this.loadDraftToForm(profile, 'profile');
+            },
+            loadTemplateToForm(template) {
+                this.loadDraftToForm(template, 'template');
+            },
             async applyProfileToForm(profile, fromTemplate = false) {
                 const modelId = this.selectedModel?.id;
                 if (!modelId) return;
@@ -2682,15 +2715,20 @@
                         const m = this.models.find(m => m.id === modelId);
                         if (m) m.settings = { ...settings };
                         await this.loadProfilesForModel(modelId);
+                        this.clearProfileDraft();
+                        return true;
                     } else if (r.status === 401) {
                         window.location.href = '/admin';
+                        return false;
                     } else {
                         const data = await r.json().catch(() => ({}));
                         this.profileError = data.detail || window.t('js.error.apply_profile_failed');
+                        return false;
                     }
                 } catch (e) {
                     this.profileError = String(e);
                     console.error('Failed to apply profile:', e);
+                    return false;
                 }
             },
             async applyTemplateToForm(template) {
@@ -2705,6 +2743,7 @@
                     );
                     if (r.ok) {
                         if (this.activeProfileName === name) this.activeProfileName = null;
+                        if (this.draftProfileName === name) this.clearProfileDraft();
                         await this.loadProfilesForModel(this.selectedModel.id);
                     } else if (r.status === 401) {
                         window.location.href = '/admin';
@@ -2744,7 +2783,11 @@
                     settings: this.formValuesForProfile(),
                 });
                 if (updated && this.activeProfileName === p.name) {
-                    await this.applyProfileToForm(updated);
+                    if (this.draftProfileKind === 'profile' && this.draftProfileName === p.name) {
+                        this.loadProfileToForm(updated);
+                    } else {
+                        await this.applyProfileToForm(updated);
+                    }
                 }
             },
             async updateProfile(name, patch) {
@@ -2761,6 +2804,9 @@
                         const data = await r.json();
                         if (this.activeProfileName === name && patch.new_name) {
                             this.activeProfileName = patch.new_name;
+                        }
+                        if (this.draftProfileName === name && patch.new_name) {
+                            this.draftProfileName = patch.new_name;
                         }
                         await this.loadProfilesForModel(this.selectedModel.id);
                         if (patch.also_save_as_template) await this.loadTemplates();
@@ -3113,6 +3159,7 @@
 
             async refreshOpenModelSettings() {
                 if (!this.showModelSettingsModal || !this.selectedModel) return;
+                if (this.draftProfileKind) return;
                 const modelId = this.selectedModel.id;
                 const baseline = this._modelSettingsBaseline;
                 if (JSON.stringify(this.modelSettings) !== baseline) return;
@@ -3133,6 +3180,7 @@
                 this.editingTemplate = null;
                 this.profileDeleteConfirm = null;
                 this.templateDeleteConfirm = null;
+                this.clearProfileDraft();
                 const isDiffusion = this.isDiffusionModel(model);
                 this.activeProfileName = isDiffusion
                     ? null
@@ -3364,6 +3412,7 @@
             // Cancel undoes an applied helper choice; Save keeps it.
             closeModelSettings() {
                 this.showModelSettingsModal = false;
+                this.clearProfileDraft();
                 const model = this.selectedModel;
                 const body = this.prefillHelper.original;
                 if (!this.prefillHelper.applied || !model || !body) return;
@@ -3892,6 +3941,19 @@
 
                 this.savingModelSettings = true;
                 try {
+                    if (this.draftProfileKind && this._draftSettingsBaseline
+                        && JSON.stringify(this.modelSettings) === this._draftSettingsBaseline) {
+                        const fromTemplate = this.draftProfileKind === 'template';
+                        const draft = fromTemplate
+                            ? this.templates.find(t => t.name === this.draftProfileName)
+                            : this.profiles.find(p => p.name === this.draftProfileName);
+                        if (draft) {
+                            if (await this.applyProfileToForm(draft, fromTemplate)) {
+                                this.showModelSettingsModal = false;
+                            }
+                            return;
+                        }
+                    }
                     const payload = this.buildModelSettingsPayload(this.modelSettings);
                     if (this._modelSettingsBaseline) {
                         // Send only edited fields so a stale form does not overwrite other changes.
@@ -3913,6 +3975,7 @@
                     });
 
                     if (response.ok) {
+                        this.clearProfileDraft();
                         // Refresh the model list to update badges
                         await this.loadModels();
                         const data = await response.json();
@@ -4079,6 +4142,7 @@
 
             async _applySettingsResponse(data) {
                 if (data.settings && this.selectedModel) {
+                    this.clearProfileDraft();
                     this.modelSettings = this.buildModelSettingsState(this.selectedModel, data.settings);
                     this.activeProfileName = data.settings.active_profile_name || null;
                     if (!this.modelSettings.is_diffusion_model) this.computeDrift();
@@ -4185,6 +4249,7 @@
                 }
                 this.activeProfileName = null;
                 this.profilesDrift = false;
+                this.clearProfileDraft();
             },
 
             // Status tab functions

@@ -133,8 +133,8 @@
                         <div class="flex flex-wrap items-center gap-2">
                             <template x-for="tmpl in templates" :key="tmpl.name">
                                 <div class="inline-flex items-center gap-1">
-                                    <button type="button" @click="applyTemplateToForm(tmpl)"
-                                            :class="activeTemplateName === tmpl.name ? 'bg-neutral-900 text-white border-neutral-900' : 'border-neutral-200 bg-neutral-50 text-neutral-700 hover:bg-neutral-100'"
+                                    <button type="button" @click="loadTemplateToForm(tmpl)"
+                                            :class="(activeTemplateName === tmpl.name || (draftProfileKind === 'template' && draftProfileName === tmpl.name)) ? 'bg-neutral-900 text-white border-neutral-900' : 'border-neutral-200 bg-neutral-50 text-neutral-700 hover:bg-neutral-100'"
                                             class="px-2.5 py-1 text-xs rounded-lg border transition-all"
                                             x-text="tmpl.display_name || tmpl.name"></button>
                                     <button type="button" @click="editingTemplate = tmpl.name"
@@ -202,7 +202,7 @@
                         <div class="flex flex-wrap items-center gap-2">
                             <template x-for="p in visibleModelProfiles" :key="p.name">
                                 <div class="inline-flex items-center gap-1">
-                                    <button type="button" @click="applyProfileToForm(p)"
+                                    <button type="button" @click="loadProfileToForm(p)"
                                             @mouseenter="showTip($event.currentTarget, profileTooltip(p))"
                                             @mouseleave="hideTip()"
                                             :class="activeProfileName === p.name
