@@ -5759,6 +5759,97 @@ def test_batch_policy_skips_copied_windows(monkeypatch):
         mlx_lm_mtp.set_mtp_active(previous)
 
 
+def test_structured_copy_respects_terminal_anchors():
+    anchor = list(range(10))
+    for tail in ([], [10], [10, 11]):
+        tokens = anchor + [10, 11, 12, 13] + anchor + tail
+        index = bg.StructuredCopy([99], tokens)
+        assert index.propose([99], anchor, 0, 15, []) == []
+
+
+def test_structured_copy_extends_only_agreeing_drafts():
+    index = bg.StructuredCopy([99], [1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 8])
+    assert index.propose([99, 1], [2, 3], 1, 15, [4, 5]) == [4, 5, 6]
+    assert index.propose([99, 1], [2, 3], 1, 15, [4, 9]) == [4, 9]
+    assert index.propose([98, 1], [2, 3], 1, 15, []) == []
+    assert index.propose([99, 1], [2, 3], 1, 2, []) == []
+
+
+def test_structured_copy_renders_one_json_target():
+    path = 'src/"café".rs'
+    source = 'fn old() {\n    println!("a\\\\b");\n}'
+    header = (
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+        "<|im_start|>user\nFile: other.rs\n```rust\nfn other() {}\n```\n"
+        f"File: {path}\n```rust\n{source}\n```\n"
+    )
+    task = (
+        "Rename `old` to `new` everywhere. "
+        'Return JSON with "path", "old_string", "new_string".'
+        "<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    )
+    expected = json.dumps(
+        {
+            "path": path,
+            "old_string": source,
+            "new_string": source.replace("old", "new"),
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+    def encode(candidate, add_special_tokens):
+        assert candidate == expected and not add_special_tokens
+        return SimpleNamespace(ids=list(map(ord, candidate)))
+
+    def decode(tokens, skip_special_tokens):
+        assert not skip_special_tokens
+        return header + (f"Target: {path}\n" if tokens == [1] else "") + task
+
+    tokenizer = SimpleNamespace(encode=encode, decode=decode)
+    assert bg.StructuredCopy.prepare(tokenizer, [2], 1) is None
+    index = bg.StructuredCopy.prepare(tokenizer, [1], 1)
+    prefix = list(map(ord, expected[:10]))
+    assert index.propose([1], prefix, 0, 15, []) == list(map(ord, expected[10:25]))
+
+
+def test_structured_copy_uses_committed_output_only():
+    text = (
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+        "<|im_start|>user\nFile: x.rs\n```rust\nlet n = 123;\n```\n"
+        "Rename `n` to `count` everywhere. Return the file."
+        "<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    )
+
+    def decode(tokens, skip_special_tokens):
+        assert tokens == [99] and not skip_special_tokens
+        return text
+
+    def encode(candidate, add_special_tokens):
+        assert candidate == "let count = 123;" and not add_special_tokens
+        return SimpleNamespace(ids=list(map(ord, candidate)))
+
+    model = SimpleNamespace(_omlx_mtp_row_exact_verify=True)
+    batch = SimpleNamespace(
+        model=model,
+        uids=[1],
+        samplers=[SimpleNamespace(temp=0)],
+        tokens=[[99, ord("l"), ord("e")]],
+        _num_tokens=[2],
+        max_tokens=[9],
+        logits_processors=[],
+    )
+    committed = [ord("t")]
+    assert bg._context_copy_drafts(batch, bg._MtpState(uid=1), committed) == []
+    model._omlx_structured_copy_tokenizer = SimpleNamespace(
+        decode=decode, encode=encode
+    )
+    state = bg._MtpState(uid=1)
+    assert bg._context_copy_drafts(batch, state, committed) == list(map(ord, " coun"))
+    batch.samplers[0].temp = 0.5
+    assert bg._context_copy_drafts(batch, state, committed) == []
+
+
 @pytest.mark.parametrize("family, width", [("qwen4", 15), ("glm5", 7)])
 def test_context_copy_width_follows_the_targets_verify_window(family, width):
     """A verbatim run after a whole accept copies 15 tokens only for a target
