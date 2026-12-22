@@ -40,7 +40,7 @@ TAIL = "_omlx_tail"  # list[int] per live row
 MARK = "_omlx_tail_ok"
 REALIGN_ALL = "_omlx_realign_all"
 UNBOUNDED_TAIL = "_omlx_unbounded_tail"
-IN_MASK = "_omlx_tail_in_mask"  # the cache's own mask hides the tails
+IN_MASK = "_omlx_tail_in_mask"
 _PENDING = "_omlx_pending_tail"
 # Realign once a tail exceeds this, so the realignment shift stays within the
 # native in-place roll (16 columns) after one more verify block.
@@ -75,7 +75,6 @@ def realign(cache) -> None:
 
 
 def _cut_shared_tail(cache, grown) -> None:
-    """Store the tails ``grown`` and end the bank at the longest row."""
     common = min(grown)
     cache._idx -= common
     cache.__dict__[TAIL] = [tail - common for tail in grown]

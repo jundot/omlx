@@ -201,10 +201,6 @@ def _wrap_rotating(cls, fields, grow_in_place=False, per_row=False) -> None:
         return n
 
     def trim_rows(self, counts):
-        """Drop the newest ``counts[b]`` tokens of row ``b`` of the verify block.
-
-        Every row keeps at least one token of the block.
-        """
         counts = [int(n) for n in counts]
         if len(set(counts)) == 1:
             return self.trim(counts[0])
@@ -218,8 +214,7 @@ def _wrap_rotating(cls, fields, grow_in_place=False, per_row=False) -> None:
         for f, v in snap.items():
             setattr(self, f, v)
         orig_update(self, keys[..., :longest, :], values[..., :longest, :])
-        # finalize() rolls a shorter row's rejected tail to the front, where
-        # left_padding masks it or the next update trims it before any read.
+        # Invariant: left_padding masks a rolled tail, or the next update trims it.
         self._lengths = self.offset - mx.array([longest - k for k in keep])
         self.finalize()
         return max(counts)
@@ -240,8 +235,7 @@ def _fix_wrapped_mask(cls) -> None:
     original = cls.make_mask
 
     def make_mask(self, length, window_size=None, return_array=False):
-        # The stock mask (mlx-lm and mlx-vlm) reads _idx as the window length.
-        # In a wrapped window _idx is the ring cursor.
+        # mlx-lm: make_mask reads _idx as the window length, not as a ring cursor.
         cursor = self._idx
         if length > 1 and self.rotated:
             self._idx = self.keys.shape[2]

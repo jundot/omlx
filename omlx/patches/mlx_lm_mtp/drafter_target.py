@@ -113,8 +113,6 @@ def _patch_model(model_cls: Any) -> None:
             return SimpleNamespace(
                 logits=logits,
                 hidden_states=captures + [sink.outputs[last]],
-                # Not None for a shared verify: the batch then commits each
-                # row through rollback_speculative_cache.
                 gdn_states=None if inputs.shape[0] == 1 else [],
             )
         return SimpleNamespace(logits=logits, hidden_states=captures)
@@ -126,7 +124,6 @@ def _patch_model(model_cls: Any) -> None:
         return all(c.trim(rejected) == rejected for c in cache if c is not None)
 
     def rollback_speculative_cache(self, caches, gdn_states, accepted, block_size):
-        # mlx-vlm's drafter bind checks for this hook; one count trims.
         if isinstance(accepted, int):
             if not self.mtp_partial_rollback(caches, accepted, int(block_size) - 1):
                 raise RuntimeError(_CANNOT_TRIM)
@@ -135,7 +132,6 @@ def _patch_model(model_cls: Any) -> None:
         if not any(drops):
             return max(accepted)
         for cache in caches:
-            # The engine has already trimmed a cache that reads as speculating.
             if getattr(cache, "is_speculating", False):
                 continue
             if cache.trim_rows(drops) != max(drops):

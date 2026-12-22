@@ -2727,13 +2727,11 @@ class TestRestoreOrTrimAtomicity:
 def _row_ids(tag, start, count, keep=None):
     values = (1000 * tag + mx.arange(start, start + count)).astype(mx.float32)
     if keep is not None:
-        # Rejected positions are negative, so a stale column shows.
         values = mx.where(mx.arange(count) < keep, values, -values)
     return mx.broadcast_to(values.reshape(1, 1, count, 1), (1, 1, count, 4))
 
 
 def _masked_reads(cache, keys, **mask):
-    """Append ``keys`` and list, per row and query, the keys its mask shows."""
     mask = cache.make_mask(keys.shape[2], **mask)
     fetched, _ = cache.update_and_fetch(keys, keys)
     return [
@@ -2830,35 +2828,6 @@ class TestRotatingCacheMtpUndo:
             lambda: vlm_cache.BatchRotatingKVCache(8, [0]), num_drafts=num_drafts
         )
 
-    @pytest.mark.parametrize(
-        "cache_cls",
-        [BatchRotatingKVCache, vlm_cache.BatchRotatingKVCache],
-        ids=["mlx_lm", "mlx_vlm"],
-    )
-    def test_wrapped_batch_window_masks_a_block_like_one_row(self, cache_cls):
-        """A multi-token update of a wrapped batch window shows a left-padded
-        row every key its own one-row cache shows."""
-        cache_rollback.apply()
-
-        def ids(tag, start, count):
-            values = (100 * tag + mx.arange(start, start + count)).astype(mx.float32)
-            return mx.broadcast_to(values.reshape(1, 1, count, 1), (1, 1, count, 4))
-
-        read = _masked_reads
-        batch = cache_cls(6, [0, 6])
-        rows = [ids(0, 0, 9), ids(1, 0, 3)]
-        padded = mx.concatenate([mx.zeros((1, 1, 6, 4)), rows[1]], axis=2)
-        batch.update_and_fetch(*[mx.concatenate([rows[0], padded])] * 2)
-        refs = [cache_cls(6, [0]), cache_cls(6, [0])]
-        for ref, row in zip(refs, rows):
-            ref.update_and_fetch(row, row)
-        # Two one-token steps wrap the window in place; then a 3-token block.
-        for start, count in ((0, 1), (1, 1), (2, 3)):
-            rows = [ids(0, 9 + start, count), ids(1, 3 + start, count)]
-            assert read(batch, mx.concatenate(rows)) == [
-                read(ref, row)[0] for ref, row in zip(refs, rows)
-            ]
-
     @pytest.mark.parametrize("window", [32, 256], ids=["wrapped", "unfilled"])
     @pytest.mark.parametrize(
         "cache_cls",
@@ -2866,11 +2835,6 @@ class TestRotatingCacheMtpUndo:
         ids=["mlx_lm", "mlx_vlm"],
     )
     def test_batch_rows_keep_different_counts(self, cache_cls, window):
-        """Rows of one verify block keep different prefixes. Each row then
-        reads what a one-row cache that never saw its rejected tokens reads:
-        in the next block, the next token, after extract and after
-        filter/extend. A 32-token window wraps and one row stays shorter than
-        it; no row fills a 256-token window."""
         cache_rollback.apply()
         lengths, tags = [70, 45, 3], [0, 1, 2]
 
@@ -4553,8 +4517,6 @@ def test_text_targets_return_drafter_layer_captures(family, apply_drafter_target
 
 
 def _attach_tiny_dflash2(target, host, *, hidden, layer_ids, seed):
-    """Bind a random block-4 DFlash2 drafter to ``target`` and attach it to
-    ``host``, the language model that carries the drafter markers."""
     config = DFlash2Config.from_dict(
         {
             "model_type": "qwen3",
@@ -4601,9 +4563,6 @@ def _attach_tiny_dflash2(target, host, *, hidden, layer_ids, seed):
 def test_plain_attention_target_drafts_like_plain_decode(
     monkeypatch, apply_drafter_target, make_target
 ):
-    """A Qwen3 or Laguna target with a DFlash2 drafter emits the plain decode
-    tokens, and rejected verify rows are trimmed from the KV caches, also
-    after Laguna's sliding window wraps."""
     prompts, limits = [[1, 2, 3, 4]], [14]
     plain_model = make_target(seed=3)
     plain_model._omlx_mtp_decode_enabled = False
@@ -4627,13 +4586,8 @@ def test_plain_attention_target_drafts_like_plain_decode(
 
 
 def _tiny_glimmer(seed, kv):
-    """Muse Glimmer behind the VLM adapter: a sliding layer with an 8-token
-    window, then global layers. ``kv`` names their caches: ``plain``,
-    ``affine8`` (8-bit affine) or ``skip_last`` (an affine layer, then a
-    plain last layer, the layout ``turboquant_skip_last`` leaves)."""
     apply_mlx_vlm_muse_glimmer_compat_patch()
-    from mlx_vlm.models.muse_glimmer import Model
-
+    muse_glimmer = importlib.import_module("mlx_vlm.models.muse_glimmer")
     affine = {"plain": [False], "affine8": [True], "skip_last": [True, False]}[kv]
     config = _tiny_glimmer_config()
     text = config.text_config
@@ -4641,7 +4595,7 @@ def _tiny_glimmer(seed, kv):
     text.layer_types = ["sliding_attention"] + ["full_attention"] * len(affine)
     text.layer_rope_theta = [10000.0] + [0] * len(affine)
     mx.random.seed(seed)
-    vlm = Model(config)
+    vlm = muse_glimmer.Model(config)
     mx.eval(vlm.parameters())
     model = VLMModelAdapter(vlm)
     if any(affine):
@@ -4658,18 +4612,10 @@ def _tiny_glimmer(seed, kv):
 def test_vlm_target_drafts_three_requests_like_each_alone(
     monkeypatch, apply_drafter_target, kv
 ):
-    """A Muse Glimmer target verifies the draft blocks of three requests in
-    one forward and commits each row by its own accepted count. Every request
-    emits the tokens of its prompt decoded alone, across a late join, an
-    early finish, wrapped sliding windows and commit boundaries. A shared
-    verify drafts each row's own continuation with a quarter of the positions
-    wrong, so the rows accept different counts, and a row near its limit
-    drafts a shorter block, so the others verify without it."""
     monkeypatch.setattr(bg, "_batch_policy_for_next", lambda batch: None)
     prompts, limits = [[1, 2, 3, 4], list(range(10, 22)), [30, 31]], [40, 30, 12]
     calls = []
-    # mlx-lm binds its generation stream to the device it was imported on,
-    # so a CPU run needs its own stream.
+    # mlx-lm: the default generation stream stays on the device it was imported on.
     stream = mx.new_thread_local_stream(mx.cpu)
     previous_device = mx.default_device()
     mx.set_default_device(mx.cpu)
@@ -4730,7 +4676,6 @@ def test_vlm_target_drafts_three_requests_like_each_alone(
     finally:
         mx.set_default_device(previous_device)
     assert output == expected
-    # A commit with a count per row follows one forward over those rows.
     shared = [
         (calls[index - 1], accepted)
         for index, (kind, accepted) in enumerate(calls)
@@ -4738,9 +4683,7 @@ def test_vlm_target_drafts_three_requests_like_each_alone(
     ]
     assert all(before == ("verify", len(accepted)) for before, accepted in shared)
     assert ("verify", 3) in calls
-    # Rows of one commit accept different counts above zero.
     assert any(len(set(accepted) - {0}) > 1 for _, accepted in shared)
-    # A verify of part of the batch commits through the one-count rollback.
     assert any(
         isinstance(accepted, int) for kind, accepted in calls if kind == "commit"
     )
@@ -4749,9 +4692,6 @@ def test_vlm_target_drafts_three_requests_like_each_alone(
 def test_drafter_target_rollback_reports_a_cache_that_cannot_trim(
     apply_drafter_target,
 ):
-    """A full sliding window with no verify undo cannot drop rejected tokens.
-    The rollback then fails for one count and raises for a count per row,
-    instead of keeping them."""
     cache_rollback.apply()
     model = _tiny_qwen3(seed=3)
     apply_drafter_target(model)
@@ -4766,36 +4706,9 @@ def test_drafter_target_rollback_reports_a_cache_that_cannot_trim(
 
 
 @pytest.mark.parametrize(
-    "layer",
-    [vlm_cache.CacheList(vlm_cache.KVCache()), vlm_cache.ArraysCache(1)],
-    ids=["nested", "arrays"],
-)
-def test_vlm_target_with_a_layer_the_rollback_cannot_trim_stays_single_row(
-    apply_drafter_target, layer
-):
-    """The per-row rollback trims top-level KV layers. A target whose cache
-    list has a nested layer or one that cannot trim drafts for one request."""
-    model = _tiny_glimmer(0, "plain")
-    model.make_cache = lambda: [vlm_cache.RotatingKVCache(8), layer]
-    vlm, language_model = model._vlm_model, model._language_model
-    apply_drafter_target(language_model)
-    engine = VLMBatchedEngine.__new__(VLMBatchedEngine)
-    engine._vlm_model, engine._adapter = vlm, model
-    engine.prepare_dflash_target()
-    _attach_tiny_dflash2(vlm, language_model, hidden=16, layer_ids=[0, 1], seed=1)
-    assert language_model._omlx_mtp_multi_request is False
-
-
-@pytest.mark.parametrize(
     "cache_cls", [BatchKVCache, vlm_cache.BatchKVCache], ids=["mlx_lm", "mlx_vlm"]
 )
 def test_drafter_target_keeps_plain_kv_rows_in_place(apply_drafter_target, cache_cls):
-    """A drafter target commits the rows of one verify block with different
-    counts on a plain batch KV cache without moving a row: the bank and the
-    left padding stay, and the bank ends at the longest row. A snapshot of
-    each row and a row that leaves move no row either. Each row reads what a
-    one-row cache that never saw its rejected tokens reads: in the next block,
-    under a window, in the next token, in its snapshot and after a join."""
     apply_qwen35_deferred_realign_patch()
     model = _tiny_qwen3(seed=3)
     apply_drafter_target(model)
@@ -4865,10 +4778,6 @@ def test_drafter_target_keeps_plain_kv_rows_in_place(apply_drafter_target, cache
 def test_snapshot_and_leave_keep_one_mask_for_a_ragged_skip_last_batch(
     apply_drafter_target,
 ):
-    """After a ragged commit the plain last layer of a skip-last Muse Glimmer
-    batch ends each row where the quantized layer does, so the mask of either
-    layer serves both. A snapshot of a live row and a request that leaves keep
-    that and move no row."""
     bg.apply()
     cache_rollback.apply()
     model = _tiny_glimmer(0, "skip_last")

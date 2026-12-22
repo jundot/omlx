@@ -3161,18 +3161,14 @@ class VLMBatchedEngine(BaseEngine):
 
         Language models without speculative rollback (Muse Glimmer) gain
         layer captures and rollback here, before the drafter binds. Their
-        batch caches roll back per row, so several requests draft together,
-        unless a layer's cache is nested or cannot trim.
+        batch caches roll back per row, so several requests draft together.
         """
         language_model = self._vlm_model.language_model
         if not hasattr(language_model, "rollback_speculative_cache"):
             drafter_target.apply(language_model)
         if getattr(language_model, "_omlx_drafter_target", False):
             apply_qwen35_deferred_realign_patch()
-            language_model._omlx_drafter_single_row = not all(
-                hasattr(layer, "trim") and not hasattr(layer, "caches")
-                for layer in self._adapter.make_cache()
-            )
+            language_model._omlx_drafter_single_row = False
         return self._vlm_model
 
     def set_dflash_drafter(self, drafter: Any) -> None:
