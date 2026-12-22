@@ -246,8 +246,15 @@ VLM_ARCHITECTURES = {
     "Moondream",  # vikhyatk/moondream2 (2024 revisions)
 }
 
+JINA_OMNI_MODEL_TYPES = {
+    "qwen3_vl_audio",
+    "llava_eurobert_audio",
+    "jina_omni_small_mlx",
+    "jina_omni_nano_mlx",
+}
+
 # Known embedding model types from mlx-embeddings
-EMBEDDING_MODEL_TYPES = {
+EMBEDDING_MODEL_TYPES = JINA_OMNI_MODEL_TYPES | {
     "bert",
     "xlm-roberta",
     "xlm_roberta",
