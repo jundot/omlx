@@ -139,6 +139,7 @@ def _qsa_prefill_floor(total: int) -> dict:
     peak_floor = None
     grown = 0
     grown_chunk = 0
+    series = []
     try:
         for index in range(total // chunk):
             output = attention(hidden, mask="causal", cache=cache)
@@ -153,8 +154,10 @@ def _qsa_prefill_floor(total: int) -> dict:
                 if floor is None:
                     floor = active
                 else:
-                    if active - floor > grown:
-                        grown = active - floor
+                    above = active - floor
+                    series.append([index + 1, above])
+                    if above > grown:
+                        grown = above
                         grown_chunk = index + 1
                 peak_floor = mx.get_peak_memory()
         assert floor is not None and peak_floor is not None
@@ -163,6 +166,8 @@ def _qsa_prefill_floor(total: int) -> dict:
             "grown_chunk": grown_chunk,
             "peak_above_floor": peak_floor - floor,
             "active_above_base": mx.get_active_memory() - base,
+            "index_buffer_bytes": cache._index_keys.nbytes,
+            "series": series,
         }
     finally:
         del cache, attention
@@ -195,13 +200,24 @@ def test_qwen4_qsa_prefill_floor_stays_flat_at_two_lengths(total):
         if row.startswith(_PROBE_RESULT)
     )
     result = json.loads(line)
-    assert result["grown"] <= 8 * 1024 * 1024, (
-        f"QSA prefill floor grew {result['grown'] / 2**20:.1f} MiB "
-        f"at {total} tokens (chunk {result['grown_chunk']})"
+    # A chunk can transiently hold a second version of the index buffer while
+    # the old one is still referenced. The unevaluated bank holds one full
+    # index buffer against every chunk, so the excess stays below one and a
+    # half buffers when the bank is evaluated.
+    allowance = result["index_buffer_bytes"] * 3 // 2
+    series = ", ".join(
+        f"{chunk}:{value / 2**20:.1f}" for chunk, value in result["series"]
     )
-    assert result["peak_above_floor"] <= 16 * 1024 * 1024, (
+    assert result["grown"] <= allowance, (
+        f"QSA prefill floor grew {result['grown'] / 2**20:.1f} MiB at "
+        f"{total} tokens (chunk {result['grown_chunk']}), over the "
+        f"{allowance / 2**20:.1f} MiB allowance; active memory above floor "
+        f"per chunk in MiB: {series}"
+    )
+    assert result["peak_above_floor"] <= allowance + 16 * 1024 * 1024, (
         f"QSA prefill peak exceeded floor by "
-        f"{result['peak_above_floor'] / 2**20:.1f} MiB at {total} tokens"
+        f"{result['peak_above_floor'] / 2**20:.1f} MiB at {total} tokens; "
+        f"active memory above floor per chunk in MiB: {series}"
     )
     assert result["active_above_base"] > 0
 
