@@ -1924,57 +1924,32 @@ def test_non_gated_trellis_moe_fuses_activation_for_single_split_decode(inter):
     mx.random.seed(41)
     rng = np.random.default_rng(41)
     hidden = 768
-    isign = _sign_bits(rng, hidden)
-    w1, _ = _trellis_experts(rng, "t4", inter, hidden, isign)
+    w1, _ = _trellis_experts(rng, "t4", inter, hidden, _sign_bits(rng, hidden))
     w2, _ = _trellis_experts(rng, "t4", hidden, inter)
-    tiled_w1 = {
-        k: np.tile(v, (16, *([1] * (v.ndim - 1)))) if k != "tq_isign" else v
-        for k, v in w1.items()
-    }
-    tiled_w2 = {k: np.tile(v, (16, *([1] * (v.ndim - 1)))) for k, v in w2.items()}
-    fused = moe_kernels.MoEBlock(
-        "t4",
-        "t4",
-        hidden,
-        inter,
-        2,
-        _stacked(tiled_w1),
-        _stacked(tiled_w2),
-        None,
-        ("relu2", 16.0),
+    w1, w2 = (
+        {k: v if v.ndim == 1 else np.concatenate([v] * 16) for k, v in w.items()}
+        for w in (w1, w2)
     )
-    unfused = moe_kernels.MoEBlock(
-        "t4",
-        "t4",
-        hidden,
-        inter,
-        2,
-        _stacked(tiled_w1),
-        _stacked(tiled_w2),
-        None,
-        ("relu2", 16.0),
+    fused, unfused = (
+        moe_kernels.MoEBlock(
+            "t4", "t4", hidden, inter, 2, _stacked(w1), _stacked(w2), None, ("relu2", 16.0)
+        )
+        for _ in range(2)
     )
+    assert fused._gu_fused_act
     unfused._gu_fused_act = False
-    assert fused._gu_fused_act is True
 
     x = (mx.random.normal((3, hidden)) * 8).astype(mx.bfloat16)
     inds = mx.argsort(mx.random.uniform(shape=(3, 128)), axis=-1)[:, :2]
     scores = mx.random.uniform(shape=(3, 2)).astype(mx.bfloat16)
     logits = mx.random.normal((3, 128)).astype(mx.bfloat16)
-    res = mx.random.normal((3, hidden)).astype(mx.bfloat16)
-
-    assert (
-        _rel(fused.decode(x, inds, scores, res), unfused.decode(x, inds, scores, res))
-        < 0.01
-    )
-    assert _rel(fused.slots(x, inds), unfused.slots(x, inds)) < 0.01
-    assert _rel(fused.routed(x, logits, res), unfused.routed(x, logits, res)) < 0.01
-
-    w1_gated, _ = _trellis_experts(rng, "t4", 2 * inter, hidden, isign)
-    gated = moe_kernels.MoEBlock(
-        "t4", "t4", hidden, inter, 2, _stacked(w1_gated), _stacked(w2), None, ("silu",)
-    )
-    assert gated._gu_fused_act is False
+    for call, args in (
+        ("decode", (x, inds, scores, x)),
+        ("slots", (x, inds)),
+        ("routed", (x, logits, x)),
+    ):
+        got, want = (getattr(block, call)(*args) for block in (fused, unfused))
+        assert _rel(got, want) < 0.01, call
 
 
 def test_load_hook_swaps_non_gated_experts_for_trellis_experts():

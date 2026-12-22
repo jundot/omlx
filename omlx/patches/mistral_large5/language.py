@@ -427,18 +427,6 @@ class LanguageModel(nn.Module):
                 return affine_q4_decode_head(x, *draft_head).reshape(*h.shape[:2], -1)
         return self._project_logits(h)
 
-    def mtp_hidden(
-        self,
-        h: mx.array,
-        input_ids: mx.array,
-        cache: list[Any] | None = None,
-    ) -> mx.array:
-        """Run one sequential MTP draft step and return its hidden states."""
-        if "mtp" not in self:
-            raise RuntimeError("mtp_hidden called without attached MTP module")
-        inputs_embeds = self.model.embed_tokens(input_ids)
-        return self.mtp(inputs_embeds, h, cache=cache)
-
     def mtp_forward(
         self,
         h: mx.array,
@@ -448,7 +436,10 @@ class LanguageModel(nn.Module):
         logits_keep: int = 0,
     ) -> Any:
         """Run one sequential MTP draft step and project logits via shared lm_head."""
-        out_h = self.mtp_hidden(h, input_ids, cache=cache)
+        if "mtp" not in self:
+            raise RuntimeError("mtp_forward called without attached MTP module")
+        inputs_embeds = self.model.embed_tokens(input_ids)
+        out_h = self.mtp(inputs_embeds, h, cache=cache)
         logits_src = (
             out_h[:, -logits_keep:, :]
             if logits_keep and out_h.shape[1] > logits_keep
@@ -456,9 +447,6 @@ class LanguageModel(nn.Module):
         )
         logits = self._project_mtp_draft_logits(logits_src)
         return (logits, out_h) if return_hidden else logits
-
-    mtp_forward._omlx_lm_head_logits = True
-    mtp_forward._omlx_coarse_min_p_only = True
 
     def rollback_speculative_cache(
         self,
