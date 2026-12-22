@@ -1,3 +1,4 @@
+import itertools
 import logging
 from functools import partial
 from typing import Any, Optional
@@ -36,6 +37,7 @@ from omlx.patches import row_exact_qmv
 from omlx.patches.qwen35_verify_qmm import _is_armed as _verify_qmm_armed
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed as _row_exact_armed
 from omlx.patches.qwen35_verify_qmm import takes_verify_route as _takes_verify_route
+from omlx.oqh import trellis
 from omlx.patches.glm_moe_dsa.indexer_nax import (
     indexer_scores_nax,
     max_rows_per_call,
@@ -560,6 +562,31 @@ class Glm5NextLinearAttention(nn.Module):
         self._split_pts = pts
         return (groups, runs)
 
+    def _build_trellis_in(self):
+        mods = [
+            self.q_proj,
+            self.k_proj,
+            self.v_proj,
+            self.forget_gate.f_a_proj,
+            self.g_a_proj,
+        ]
+        if not all(isinstance(m, trellis.TrellisLinear) for m in mods):
+            return None
+        runs = []
+        for m in mods:
+            if runs and runs[-1][0].code == m.code:
+                runs[-1].append(m)
+            else:
+                runs.append([m])
+        parts = tuple(
+            run[0] if len(run) == 1 else trellis.bank(run, f"kda_in.{i}")
+            for i, run in enumerate(runs)
+        )
+        if any(p is None for p in parts):
+            return None
+        self._split_pts = list(itertools.accumulate(m.tq_words.shape[0] for m in mods))
+        return parts
+
     def _grouped_in_proj(self, inputs):
         """``[linear_forward(m, inputs) for m in q..b]`` concatenated, with one
         matmul per quantization (each row is its own layer's matmul row)."""
@@ -642,7 +669,15 @@ class Glm5NextLinearAttention(nn.Module):
             self._fused_in_proj(inputs)
             if not self._fused_ready:
                 self._decode_groups = self._build_decode_groups()
-        if S > 1 and _row_exact_armed():
+                object.__setattr__(self, "_trellis_in", self._build_trellis_in())
+        trellis_in = getattr(self, "_trellis_in", None)
+        if trellis_in is not None:
+            proj = mx.concatenate(
+                [part(inputs) for part in trellis_in]
+                + [linear_forward(self.b_proj, inputs)],
+                axis=-1,
+            )
+        elif S > 1 and _row_exact_armed():
             proj = self._row_exact_in_proj(inputs)
             if proj is None:
                 return None
@@ -2298,6 +2333,9 @@ class Glm5NextMoE(nn.Module):
         y = self._decode_experts(x, indices, scores)
         if y is not None:
             return y
+        y = self._trellis_experts(x, indices, scores)
+        if y is not None:
+            return y
         # A row-exact verify block combines its tokens' routes as their decode
         # steps do (below), not with the sorted routes' weighted-sum kernel.
         y = self.switch_mlp(
@@ -2308,6 +2346,22 @@ class Glm5NextMoE(nn.Module):
         if self.shared_experts is not None:
             y = y + self.shared_experts(x)
         return y
+
+    def _trellis_experts(self, x, indices, scores):
+        block = getattr(self, "_trellis_block", None)
+        if block is None:
+            sw, shared = self.switch_mlp, self.shared_experts
+            block = (
+                isinstance(sw, trellis.TrellisExperts)
+                and shared is not None
+                and trellis.fold_shared(
+                    sw,
+                    (shared.gate_proj, shared.up_proj, shared.down_proj),
+                    indices.shape[-1],
+                )
+            ) or False
+            object.__setattr__(self, "_trellis_block", block)
+        return block(x, indices, scores) if block else None
 
     def _decode_select(self, x):
         """One token: router logits, then the gate/up kernel replaying the

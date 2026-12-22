@@ -14,11 +14,16 @@ import numpy as np
 import pytest
 
 from omlx.custom_kernels.nax import is_nax_available
+from omlx.custom_kernels.trellis import codes
+from omlx.oqh.trellis import TrellisLinear
+from omlx.patches import live_rows
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
 from tests.test_mlx_vlm_qwen4_exp_compat import _tiny_config
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 hc_fused = importlib.import_module("mlx_vlm.models.qwen4_exp.hc_fused")
+language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
 
 
 @pytest.fixture(autouse=True)
@@ -69,6 +74,20 @@ def _module(
             ).astype(dtype)
     mx.eval(module.parameters())
     return module
+
+
+def _trellis_linear(rng, n, k, isign=None, gain=1.0):
+    def bits(*shape):
+        return rng.integers(0, 2**32, shape, dtype=np.uint64).astype(np.uint32)
+
+    rot = min(k & -k, 4096)
+    tensors = {
+        "tq_words": bits(n, k * codes.SPEC["t6"]["W"] // 256),
+        "tq_rscale": (rng.uniform(0.8, 1.2, n) * gain / (60 * k**0.5)).astype(np.float32),
+        "tq_isign": bits(k // rot, rot // 32) if isign is None else isign,
+        "tq_osign": bits(n // 128, 4),
+    }
+    return TrellisLinear("p", {f"p.{a}": mx.array(v) for a, v in tensors.items()})
 
 
 def _reference_fp32(module, x):
@@ -1037,6 +1056,7 @@ def test_prefill_is_bit_identical_to_mlx_path(monkeypatch, bits, rows, write):
     mx.eval(out)
     assert spies["up_tail"].call_count == 1
     assert spies["down_silu"].call_count == (1 if rows >= 3265 else 0)
+    assert spies["norm_inject"].call_args.kwargs.get("inv", False) == (rows >= 3265)
     mixed, passthrough, injection = out
     assert mixed.shape == (1, rows, HIDDEN) and injection.shape == (1, rows, HC)
     if not write:
@@ -1833,3 +1853,108 @@ def test_prefill_chunks_match_eager_writes(monkeypatch):
         return [first, second, model(ids(1, 1), cache=cache).logits]
 
     _assert_identical(monkeypatch, 40 + chunk, prefill)
+
+
+@needs_metal
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("shape", [(5, 4), (8, 6)])
+@pytest.mark.parametrize("with_write", [False, True])
+def test_verify_forward_matches_reference_across_batched_shapes(
+    bits, shape, with_write
+):
+    mx.random.seed(20261205 + bits * 100 + shape[0] * shape[1] + int(with_write))
+    module = _module(bits, use_combine=True, hidden=2048, group_size=64)
+    width = HC * 2048
+    x = (mx.random.normal((*shape, width)) * 0.5).astype(mx.bfloat16)
+    write = None
+    expected_x = x
+    if with_write:
+        branch = (mx.random.normal((*shape, 2048)) * 0.2).astype(mx.bfloat16)
+        gate = mx.random.uniform(0.0, 2.0, (*shape, HC)).astype(mx.bfloat16)
+        write = (branch, gate)
+        expected_x = language._hc_write(x, branch, gate)
+    mx.eval(x, expected_x)
+
+    out = hc_fused.verify_forward(module, x, write)
+    assert out is not None
+    assert not hc_fused._NAX_BROKEN
+    mixed, passthrough, inj = out
+    canon_mixed, _, canon_inj = module._forward(expected_x, target_verify=True)
+    ref_mixed, ref_inj = _reference_fp32(module, expected_x)
+    mx.eval(mixed, passthrough, inj, canon_mixed, canon_inj, ref_mixed, ref_inj)
+
+    if with_write:
+        assert mx.array_equal(
+            passthrough.view(mx.uint16), expected_x.view(mx.uint16)
+        ).item()
+    else:
+        assert passthrough is x
+    assert mixed.shape == (*shape, 2048) and mixed.dtype == mx.bfloat16
+    assert inj.shape == (*shape, HC) and inj.dtype == mx.bfloat16
+    assert _ulps(inj, canon_inj)[0] <= 8
+    assert _ulps(inj, ref_inj)[0] <= max(2 * _ulps(canon_inj, ref_inj)[0], 6)
+    max_vs_canon, mean_vs_canon = _ulps(mixed, canon_mixed)
+    assert max_vs_canon <= 16 and mean_vs_canon <= 0.5
+
+
+@needs_metal
+def test_verify_forward_dispatch_respects_arming_and_row_exact(monkeypatch):
+    module = _module(8, use_combine=True, hidden=2048, group_size=64)
+    width = HC * 2048
+    x = mx.zeros((6, 4, width), dtype=mx.bfloat16)
+    branch = mx.zeros((6, 4, 2048), dtype=mx.bfloat16)
+    gate = mx.ones((6, 4, HC), dtype=mx.bfloat16)
+    calls = []
+
+    def spy_verify(mod, h, w=None):
+        calls.append((h.shape, w is not None))
+        return "verify"
+
+    monkeypatch.setattr(hc_fused, "verify_forward", spy_verify)
+
+    set_verify_qmm_armed(False)
+    assert module(x, target_verify=True) != "verify"
+    assert not calls
+
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        assert module(x, target_verify=True) != "verify"
+        assert module(x, target_verify=True, write=(branch, gate)) != "verify"
+        assert not calls
+    finally:
+        set_verify_qmm_armed(False)
+
+    set_verify_qmm_armed(True, row_exact=False)
+    try:
+        assert module(x, target_verify=True) == "verify"
+        assert module(x, target_verify=True, write=(branch, gate)) == "verify"
+        assert calls == [((6, 4, width), False), ((6, 4, width), True)]
+    finally:
+        set_verify_qmm_armed(False)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("live", [1, 2, 5, 8])
+@pytest.mark.parametrize("with_write", [False, True])
+def test_live_window_rows_keep_verify_bits(live, with_write):
+    mx.random.seed(20261211)
+    module = _module(4)
+    x = (mx.random.normal((1, 8, WIDTH)) * 0.5).astype(mx.bfloat16)
+    branch = (mx.random.normal((1, 8, HIDDEN)) * 0.5).astype(mx.bfloat16)
+    gate = mx.random.uniform(shape=(1, 8, HC)).astype(mx.bfloat16)
+    mx.eval(module.parameters(), x, branch, gate)
+
+    def run(rows):
+        write = (branch[:, :rows], gate[:, :rows]) if with_write else None
+        out = hc_fused.verify_forward(module, x[:, :rows], write=write)
+        assert out is not None
+        out = [a for a in out if isinstance(a, mx.array) and a.shape[1] == rows]
+        mx.eval(out)
+        return out
+
+    want = run(live)
+    with live_rows.window(mx.array([live], dtype=mx.uint32), 8):
+        got = run(8)
+    assert len(got) == len(want) > 0
+    for a, b in zip(got, want, strict=True):
+        assert mx.array_equal(a[:, :live], b).item()

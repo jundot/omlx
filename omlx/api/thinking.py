@@ -13,7 +13,7 @@ import re
 from collections.abc import Callable, Sequence
 from typing import List, Optional, Tuple
 
-from ..utils.tokenizer import is_qwen3_model
+from ..utils.tokenizer import is_gemma4_model, is_qwen3_model
 
 # Tags used for thinking blocks
 _OPEN_TAG = "<think>"
@@ -38,7 +38,6 @@ def normalize_think_tags(text: str) -> str:
 # Regex for non-streaming extraction (complete text)
 _THINKING_PATTERN = re.compile(r'<think>(.*?)</think>', re.DOTALL)
 # Handle case where <think> is missing but </think> is present
-# (scheduler prepends <think>\n but the tag may be split)
 _THINKING_TAIL_PATTERN = re.compile(r'^(.*?)</think>', re.DOTALL)
 
 
@@ -104,19 +103,46 @@ def _think_end_token_ids(tokenizer) -> list[int] | None:
     return None
 
 
+_TURN_START_TAGS = (
+    "<|im_start|>",
+    "<|start_header_id|>",
+    "<start_of_turn>",
+    "<｜Assistant｜>",
+)
+
+
+def final_turn_start(tokenizer, prompt_token_ids: Sequence[int]) -> int | None:
+    """Return the index of the last chat turn marker, or None."""
+    markers = {
+        token_id
+        for token_id in (
+            _convert_token_to_id(tokenizer, tag) for tag in _TURN_START_TAGS
+        )
+        if token_id is not None
+    }
+    if not markers:
+        return None
+    for index in range(len(prompt_token_ids) - 1, -1, -1):
+        if prompt_token_ids[index] in markers:
+            return index
+    return None
+
+
 def leading_thinking_only(tokenizer) -> bool:
     """Whether the model only thinks in one block at the start of its output.
 
     MiniMax M3 wraps the reasoning of a turn in one ``<mm:think>`` block
     before the response and starts a new turn to think again, so a think tag
     later in the output is text the model wrote (code that handles such tags,
-    for example), not a reasoning boundary. Qwen3 chat templates put the
-    reasoning of a turn in one leading ``<think>`` block the same way.
+    for example), not a reasoning boundary. Qwen3, Qwen4, and Gemma 4 chat
+    templates put the reasoning of a turn in one leading block the same way.
     """
     if _safe_tokenizer_attr(tokenizer, "think_start") == _MINIMAX_OPEN_TAG:
         return True
     name = _safe_tokenizer_attr(tokenizer, "name_or_path")
-    return isinstance(name, str) and is_qwen3_model(name)
+    return isinstance(name, str) and (
+        is_qwen3_model(name) or "qwen4" in name.lower() or is_gemma4_model(name)
+    )
 
 
 def prompt_opens_thinking(
@@ -154,7 +180,12 @@ def prompt_opens_thinking(
     if not prompt_ids or not think_start_id:
         return False, think_tag
 
-    last_tokens = list(prompt_ids[-3:])
+    turn_start = final_turn_start(tokenizer, prompt_ids)
+    last_tokens = (
+        list(prompt_ids[turn_start:])
+        if turn_start is not None
+        else list(prompt_ids[-3:])
+    )
     if think_start_id not in last_tokens:
         return False, think_tag
 

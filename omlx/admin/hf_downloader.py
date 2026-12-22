@@ -8,6 +8,7 @@ settings.json so a restart resumes interrupted downloads.
 """
 
 import asyncio
+import ctypes
 import enum
 import errno
 import fcntl
@@ -17,6 +18,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import sys
 import threading
@@ -44,6 +46,7 @@ from huggingface_hub.utils import tqdm as _hf_tqdm
 from huggingface_hub.utils._xet import abort_xet_session
 
 from .. import gguf
+from ..oqh import format as oqh_format
 
 logger = logging.getLogger(__name__)
 
@@ -675,7 +678,8 @@ def _file_patterns(files: list[str]) -> list[str]:
     return [glob.escape(name) for name in files]
 
 
-MODEL_FORMATS = ("mlx", "gguf", "all")
+MODEL_FORMATS = ("mlx", "gguf", "oqh", "all")
+_FORMAT_FILTERS = {"mlx": "mlx", "gguf": "gguf", "oqh": oqh_format.TRELLIS_HUB_TAG}
 
 # PyTorch copies a whole-repo download skips when safetensors exist.
 _SAFETENSORS_REPO_IGNORE = ["*.bin", "original/**", "consolidated.*.pth"]
@@ -975,6 +979,10 @@ def _gguf_architecture(model) -> str | None:
     return architecture if isinstance(architecture, str) else None
 
 
+def _is_oqh_trellis(model) -> bool:
+    return oqh_format.TRELLIS_HUB_TAG in (getattr(model, "tags", None) or [])
+
+
 def _fetch_safetensors_blob_bytes(api: HfApi, repo_id: str) -> int:
     """Look up *.safetensors blob bytes for one repo. 0 on failure."""
     try:
@@ -1129,6 +1137,56 @@ def _calc_safetensors_disk_size(safetensors: dict) -> int:
         )
     except (TypeError, ValueError):
         return 0
+
+
+def _free_disk_bytes(path: str | Path) -> int:
+    try:
+        check_path = Path(path).expanduser().resolve()
+        while not check_path.exists() and check_path.parent != check_path:
+            check_path = check_path.parent
+        if sys.platform == "darwin":
+            important = _important_usage_bytes(check_path)
+            if important is not None:
+                return important
+        return shutil.disk_usage(check_path).free
+    except OSError:
+        return 0
+
+
+def _important_usage_bytes(path: Path) -> int | None:
+    cf = ctypes.CDLL(
+        "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+    )
+    create_url = cf.CFURLCreateFromFileSystemRepresentation
+    create_url.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_long,
+        ctypes.c_bool,
+    ]
+    create_url.restype = ctypes.c_void_p
+    copy_value = cf.CFURLCopyResourcePropertyForKey
+    copy_value.argtypes = [ctypes.c_void_p] * 2 + [ctypes.POINTER(ctypes.c_void_p)] * 2
+    copy_value.restype = ctypes.c_bool
+    cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    cf.CFRelease.argtypes = [ctypes.c_void_p]
+    key = ctypes.c_void_p.in_dll(
+        cf, "kCFURLVolumeAvailableCapacityForImportantUsageKey"
+    )
+    raw = os.fsencode(path)
+    url = create_url(None, raw, len(raw), True)
+    if not url:
+        return None
+    value = ctypes.c_void_p()
+    found = copy_value(url, key, ctypes.byref(value), None)
+    cf.CFRelease(url)
+    if not found or not value:
+        return None
+    size = ctypes.c_int64()
+    k_cf_number_sint64_type = 4
+    cf.CFNumberGetValue(value, k_cf_number_sint64_type, ctypes.byref(size))
+    cf.CFRelease(value)
+    return size.value
 
 
 def _format_model_size(size_bytes: int) -> str:
@@ -1378,12 +1436,13 @@ class HFDownloader(_QueuePersistenceMixin):
                     "downloads",
                     "likes",
                     "trendingScore",
+                    "tags",
                 ],
             }
             if model_format == "mlx":
                 kwargs["author"] = "mlx-community"
-            elif model_format == "gguf":
-                kwargs["filter"] = "gguf"
+            elif model_format in _FORMAT_FILTERS:
+                kwargs["filter"] = _FORMAT_FILTERS[model_format]
             # list_models returns a lazy generator; drain it inside the worker
             # thread so the paginated HTTP calls never block the event loop.
             return await asyncio.wait_for(
@@ -1398,14 +1457,16 @@ class HFDownloader(_QueuePersistenceMixin):
             )
         )
 
+        tag_curated = model_format == "oqh"
+
         def _eligible(model) -> bool:
-            if (model.downloads or 0) < _MIN_DOWNLOADS:
+            if not tag_curated and (model.downloads or 0) < _MIN_DOWNLOADS:
                 return False
             has_safetensors = bool(
                 _safetensors_parameters(getattr(model, "safetensors", None))
             )
             has_gguf = _gguf_params(model) is not None
-            if model_format == "mlx":
+            if model_format in ("mlx", "oqh"):
                 return has_safetensors
             if model_format == "gguf":
                 return has_gguf
@@ -1438,6 +1499,7 @@ class HFDownloader(_QueuePersistenceMixin):
                         "repo_id": model.id,
                         "name": model.id.split("/")[-1],
                         "architecture": _gguf_architecture(model),
+                        "oqh_trellis": _is_oqh_trellis(model),
                         "downloads": model.downloads or 0,
                         "likes": model.likes or 0,
                         "trending_score": model.trending_score or 0,
@@ -1509,10 +1571,17 @@ class HFDownloader(_QueuePersistenceMixin):
             "search": query,
             "sort": base_sort,
             "limit": limit,
-            "expand": ["safetensors", "gguf", "downloads", "likes", "trendingScore"],
+            "expand": [
+                "safetensors",
+                "gguf",
+                "downloads",
+                "likes",
+                "trendingScore",
+                "tags",
+            ],
         }
-        if model_format in ("mlx", "gguf"):
-            kwargs["filter"] = model_format
+        if model_format in _FORMAT_FILTERS:
+            kwargs["filter"] = _FORMAT_FILTERS[model_format]
 
         # list_models returns a lazy generator; drain it inside the worker
         # thread so the paginated HTTP calls never block the event loop.
@@ -1557,6 +1626,7 @@ class HFDownloader(_QueuePersistenceMixin):
                     "repo_id": m.id,
                     "name": m.id,
                     "architecture": _gguf_architecture(m),
+                    "oqh_trellis": _is_oqh_trellis(m),
                     "downloads": m.downloads or 0,
                     "likes": m.likes or 0,
                     "trending_score": m.trending_score or 0,
@@ -2108,6 +2178,7 @@ class HFDownloader(_QueuePersistenceMixin):
                 # Get accurate total size via dry run so the progress
                 # denominator matches what will actually be downloaded.
                 size_estimated = False
+                needed = 0
                 stale: dict[str, tuple[int, int]] = {}
                 try:
                     dry_result = await asyncio.wait_for(
@@ -2119,6 +2190,7 @@ class HFDownloader(_QueuePersistenceMixin):
                         timeout=30,
                     )
                     task.total_size = sum(f.file_size for f in dry_result)
+                    needed = sum(f.file_size for f in dry_result if f.will_download)
                     try:
                         stale = await asyncio.to_thread(
                             _stale_local_files, target_dir, dry_result
@@ -2138,6 +2210,14 @@ class HFDownloader(_QueuePersistenceMixin):
                         detail = "Progress estimation will be unavailable."
                     logger.warning(
                         f"Dry run failed for {task.repo_id}: {e}. {detail}"
+                    )
+
+                free = await asyncio.to_thread(_free_disk_bytes, self._model_dir)
+                if free and needed > free:
+                    raise RuntimeError(
+                        f"Not enough free space in {self._model_dir}: the download "
+                        f"needs {_format_model_size(needed)}, "
+                        f"{_format_model_size(free)} free."
                     )
 
                 wire_counter = _WireCounter()

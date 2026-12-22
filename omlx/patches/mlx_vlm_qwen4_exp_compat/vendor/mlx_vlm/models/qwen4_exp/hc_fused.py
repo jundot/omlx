@@ -34,6 +34,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx_vlm.speculative.ops.linear import _target_verify_linear
 
+from omlx.patches import live_rows
 from omlx.patches.module_cache import cached_per_module, stacked_weights
 
 from . import hc_prefill_nax
@@ -628,6 +629,7 @@ inline float hc_load_vector_tg(const threadgroup T* x, thread float* xt) {
 """
 
 _V2_HEADER = _HEADER + _TG_HEADER
+_GRID_ROW = "int(threadgroup_position_in_grid.z)"
 
 
 def _kernel(
@@ -636,10 +638,11 @@ def _kernel(
     output_names: list[str],
     source: str,
     header: str = "",
+    row: str | None = None,
 ):
     kernel = _KERNELS.get(name)
     if kernel is None:
-        kernel = mx.fast.metal_kernel(
+        options = dict(
             name=name,
             input_names=input_names,
             output_names=output_names,
@@ -647,6 +650,10 @@ def _kernel(
             source=source,
             ensure_row_contiguous=True,
         )
+        if row is None:
+            kernel = mx.fast.metal_kernel(**options)
+        else:
+            kernel = live_rows.kernel(row=row, rows=live_rows.grid_rows(2), **options)
         _KERNELS[name] = kernel
     return kernel
 
@@ -963,7 +970,7 @@ def _decode_v2(rows: int, hc: int, hidden: int, lowrank: int, up_bits: int, inje
     chunks = _up_chunks(up_bits, lowrank)
     return (
         _DECODE_V2
-        and rows <= _V2_MAX_ROWS
+        and (rows <= _V2_MAX_ROWS or live_rows.active(rows))
         and hc == 4
         and lowrank % (8 * rps) == 0
         and -(-hidden // 256) <= _down_row_groups(lowrank, inject, rps)
@@ -1016,6 +1023,7 @@ def _kernel_norm_down(module, flat, operands, rows, hc, hidden, lowrank, dtype, 
             ["xn", "parts"],
             _NDN_SOURCE,
             header=_V2_HEADER,
+            row=_GRID_ROW,
         )(inputs=[flat, *inputs], output_shapes=shapes, output_dtypes=types, **launch)
         return None, normed, parts
     written, normed, parts = _kernel(
@@ -1024,6 +1032,7 @@ def _kernel_norm_down(module, flat, operands, rows, hc, hidden, lowrank, dtype, 
         ["y_out", "xn", "parts"],
         _NDNW_SOURCE,
         header=_V2_HEADER,
+        row=_GRID_ROW,
     )(
         inputs=[flat, *operands, *inputs],
         output_shapes=[(rows, width), *shapes],
@@ -1044,6 +1053,7 @@ def _kernel_up_mix(normed, parts, rows, hc, hidden, lowrank, dtype, up, inject: 
         ["mixed", "inj"],
         _U2_SOURCE,
         header=_V2_HEADER,
+        row=_GRID_ROW,
     )(
         inputs=[normed, parts, up["weight"], up["scales"], up["biases"]],
         template=[
@@ -1118,14 +1128,8 @@ def _nax_available() -> bool:
     return _NAX_AVAILABLE
 
 
-def _nax_prefill_ok(module, rows: int, width: int, inject) -> bool:
-    """Whether the tensor-unit kernels reproduce this call bit for bit.
-
-    They repeat MLX's unsplit NAX quantized matmul, so the up projection must
-    take that kernel in MLX too, every projection must use the tile loop's
-    group size, and the inject partials need the tail kernel's whole-pack
-    thread slices.
-    """
+def _nax_layout_ok(module, width: int, inject) -> bool:
+    """Whether the tensor-unit HC kernels support this module's layout."""
     return (
         not _NAX_DISABLED
         and not _NAX_BROKEN
@@ -1140,13 +1144,37 @@ def _nax_prefill_ok(module, rows: int, width: int, inject) -> bool:
             )
         )
         and module.hidden_size % hc_prefill_nax.UP_COLS == 0
-        and hc_prefill_nax.plain_qmm_nax(rows, width)
         and _nax_available()
     )
 
 
-def _nax_prefill(module, hyper_input, flat, write, rows, hc, hidden, dtype, inject):
-    """Three-dispatch prefill on the tensor units; None to use the MLX path."""
+def _nax_prefill_ok(module, rows: int, width: int, inject) -> bool:
+    """Whether the tensor-unit kernels reproduce this prefill call bit for bit.
+
+    They repeat MLX's unsplit NAX quantized matmul, so the up projection must
+    take that kernel in MLX too, every projection must use the tile loop's
+    group size, and the inject partials need the tail kernel's whole-pack
+    thread slices.
+    """
+    return _nax_layout_ok(module, width, inject) and hc_prefill_nax.plain_qmm_nax(
+        rows, width
+    )
+
+
+def _nax_prefill(
+    module,
+    hyper_input,
+    flat,
+    write,
+    rows,
+    hc,
+    hidden,
+    dtype,
+    inject,
+    *,
+    bitwise_validate: bool = True,
+):
+    """Three-dispatch HC forward on the tensor units; None to use the MLX path."""
     global _NAX_BROKEN
     lead = hyper_input.shape[:-1]
     pending = None
@@ -1156,18 +1184,33 @@ def _nax_prefill(module, hyper_input, flat, write, rows, hc, hidden, dtype, inje
             return None
     down, up = module.input_mix_weight_down, module.input_mix_weight_up
     try:
-        written, normed, inj_part = hc_prefill_nax.norm_inject(
-            module, flat, pending, rows, hc, hidden, dtype, _eps_array(module), inject
-        )
         fused_down = hc_prefill_nax.plain_qmm_nax(rows, module.hc_lowrank)
         if fused_down:
-            act = hc_prefill_nax.down_silu(normed, down, rows, hc)
+            written, inv, inj_part = hc_prefill_nax.norm_inject(
+                module, flat, pending, rows, hc, hidden, dtype, _eps_array(module),
+                inject, inv=True,
+            )
+            residual = flat if written is None else written
+            norm_w = module.hc_norm.weight
+            act = hc_prefill_nax.down_silu(residual, down, rows, hc, inv, norm_w)
+            mixed, injection = hc_prefill_nax.up_tail(
+                act, up, residual, inj_part, rows, hc, hidden, inv, norm_w
+            )
         else:
-            # MLX splits K for this few row tiles: keep its kernel.
-            act = nn.silu(down(normed) / hc)
-        mixed, injection = hc_prefill_nax.up_tail(
-            act, up, normed, inj_part, rows, hc, hidden
-        )
+            written, normed, inj_part = hc_prefill_nax.norm_inject(
+                module, flat, pending, rows, hc, hidden, dtype, _eps_array(module), inject
+            )
+            if bitwise_validate:
+                # MLX splits K for this few row tiles: keep its kernel.
+                act = nn.silu(down(normed) / hc)
+            else:
+                down_out = down(normed.reshape(*lead, hc * hidden)).reshape(
+                    rows, module.hc_lowrank
+                )
+                act = _act(hc)(down_out)
+            mixed, injection = hc_prefill_nax.up_tail(
+                act, up, normed, inj_part, rows, hc, hidden
+            )
         passthrough = (
             hyper_input if written is None else written.reshape(hyper_input.shape)
         )
@@ -1177,7 +1220,7 @@ def _nax_prefill(module, hyper_input, flat, write, rows, hc, hidden, dtype, inje
             injection.reshape(*lead, hc),
         )
         signature = (
-            "prefill_nax",
+            "prefill_nax" if bitwise_validate else "verify_nax",
             dtype,
             hc,
             hidden,
@@ -1189,22 +1232,25 @@ def _nax_prefill(module, hyper_input, flat, write, rows, hc, hidden, dtype, inje
             fused_down,
         )
         if signature not in _VALIDATED:
-            # The kernels repeat MLX's quantized matmul arithmetic: check the
-            # first call of each specialization against the MLX path bit for
-            # bit (an MLX with a different qmm would fail here) and keep the
-            # MLX path for good if they differ.
-            reference = prefill_forward(module, hyper_input, write, nax=False)
-            mx.eval(out, reference)
-            if not all(
-                mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item()
-                for a, b in zip(out, reference)
-            ):
-                _NAX_BROKEN = True
-                logger.warning(
-                    "Qwen4 tensor-unit hyper-connection prefill kernels differ "
-                    "from this MLX's quantized matmul; using the MLX matmul path"
-                )
-                return reference
+            if bitwise_validate:
+                # The kernels repeat MLX's quantized matmul arithmetic: check
+                # the first call of each specialization against the MLX path
+                # bit for bit (an MLX with a different qmm would fail here)
+                # and keep the MLX path for good if they differ.
+                reference = prefill_forward(module, hyper_input, write, nax=False)
+                mx.eval(out, reference)
+                if not all(
+                    mx.array_equal(a.view(mx.uint16), b.view(mx.uint16)).item()
+                    for a, b in zip(out, reference)
+                ):
+                    _NAX_BROKEN = True
+                    logger.warning(
+                        "Qwen4 tensor-unit hyper-connection prefill kernels differ "
+                        "from this MLX's quantized matmul; using the MLX matmul path"
+                    )
+                    return reference
+            else:
+                mx.eval(out)
             _VALIDATED.add(signature)
     except Exception as exc:  # noqa: BLE001 - optional native path
         _NAX_BROKEN = True
@@ -1215,6 +1261,37 @@ def _nax_prefill(module, hyper_input, flat, write, rows, hc, hidden, dtype, inje
         )
         return None
     return out
+
+
+def verify_forward(module, hyper_input, write=None):
+    """Fused hyper-connection forward for armed non-row-exact verify (> MAX_ROWS).
+
+    On M5 NAX hosts, runs norm_inject, the split-K/verify down projection, and
+    NAX up_tail (128+ column tiles saturating the GPU, avoiding the 4-tile
+    down_silu occupancy cliff at <= 64 rows). Elsewhere falls back to the
+    4-dispatch MLX prefill path (fused write-norm and tail+inject).
+    """
+    hc, hidden = module.hc_count, module.hidden_size
+    width = hc * hidden
+    rows = _rows_of(hyper_input)
+    inject = module.block_inject_weight if "block_inject_weight" in module else None
+    if _nax_layout_ok(module, width, inject):
+        flat = hyper_input.reshape(rows, width)
+        fused = _nax_prefill(
+            module,
+            hyper_input,
+            flat,
+            write,
+            rows,
+            hc,
+            hidden,
+            hyper_input.dtype,
+            inject,
+            bitwise_validate=False,
+        )
+        if fused is not None:
+            return fused
+    return prefill_forward(module, hyper_input, write, nax=False)
 
 
 def prefill_forward(module, hyper_input, write=None, nax=True):
@@ -1861,5 +1938,6 @@ __all__ = [
     "fused_forward",
     "prefill_compatible",
     "prefill_forward",
+    "verify_forward",
     "write_enabled",
 ]

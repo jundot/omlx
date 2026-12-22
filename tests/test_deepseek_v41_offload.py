@@ -132,7 +132,7 @@ def test_prefetch_drains_before_unmap(tmp_path, monkeypatch):
     disk.close()
 
 
-@pytest.mark.parametrize("tokens,admitted", [(8192, True), (16645, False)])
+@pytest.mark.parametrize("tokens,admitted", [(16645, True), (33289, False)])
 def test_wide_affine_prefetch_keeps_rows_and_enforces_bound(
     tmp_path, monkeypatch, tokens, admitted
 ):
@@ -352,6 +352,47 @@ def test_engram_next_chunk_carry_activates_across_chunks(converted, monkeypatch)
         assert len(table_reads) == 3
         assert language._engram_prefetch._pending is None
         assert not language._engram_next_prefetch.has_pending()
+    finally:
+        disk.close()
+
+
+def test_engram_carry_waits_for_active_chunk_last_table(converted, monkeypatch):
+    disk, _ = load(converted, engram_ssd_offload=True)
+    language = disk.language_model
+    cache = language.make_cache()
+    first_embed = language.layers[1].engram.embed
+    second_embed = language.layers[3].engram.embed
+    events = []
+    orig_first = first_embed._read_rows
+    orig_second = second_embed._read_rows
+
+    def read_first(rows):
+        events.append(("table0", int(rows.size)))
+        return orig_first(rows)
+
+    def read_second(rows):
+        events.append(("table1", int(rows.size)))
+        return orig_second(rows)
+
+    monkeypatch.setattr(first_embed, "_read_rows", read_first)
+    monkeypatch.setattr(second_embed, "_read_rows", read_second)
+    empty = mx.zeros((1, 0), dtype=mx.int32)
+    chunk1 = mx.array([[3, 4, 5]], dtype=mx.int32)
+    chunk2 = mx.array([[6, 7]], dtype=mx.int32)
+    try:
+        language.prefetch_engram(chunk1, empty, cache=cache)
+        language.prefetch_engram(chunk2, chunk1, cache=cache)
+        assert language._engram_next_prefetch.has_pending()
+        assert language._engram_next_prefetch._deferred is not None
+        assert language._engram_next_prefetch._pending is None
+        out = disk(chunk1, cache=cache)
+        mx.eval(out)
+        assert language._engram_next_prefetch._deferred is None
+        assert language._engram_next_prefetch._pending is not None
+        language.prefetch_engram(empty, chunk2, cache=cache)
+        out2 = disk(chunk2, cache=cache)
+        mx.eval(out2)
+        assert [tag for tag, _ in events] == ["table0", "table1", "table0", "table1"]
     finally:
         disk.close()
 

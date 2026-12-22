@@ -19,19 +19,7 @@ from mlx_lm.models.cache import BatchKVCache as LMBatchKVCache
 from mlx_lm.models.cache import KVCache as LMKVCache
 from mlx_vlm.models.cache import BatchKVCache, KVCache
 
-from .kv_roll import _roll_logical_prefix
-
-
-def _ladder_capacity(needed: int, step: int, fraction: int = 16) -> int:
-    """Capacity for ``needed`` columns with spare in ``[g, 2g)``.
-
-    ``g`` is ``1/fraction`` of the largest power of two <= ``needed``, at least one ``step``.
-    Sizes are piecewise constant, so MLX's pool can reuse a released bank.
-    """
-    needed = max(int(needed), 1)
-    grain = max(step, (1 << (needed.bit_length() - 1)) // fraction)
-    grain = ((grain + step - 1) // step) * step
-    return ((needed + 2 * grain - 1) // grain) * grain
+from .kv_roll import _ladder_capacity, _roll_logical_prefix
 
 
 # A batch bank regrow copies every row, so batch banks keep twice the spare.
@@ -542,8 +530,9 @@ class _CapacityMethods:
         length = self._idx - padding
         row_keys = self.keys[idx : idx + 1, :, padding : self._idx, :]
         row_values = self.values[idx : idx + 1, :, padding : self._idx, :]
-        if isinstance(self, LMBatchKVCache):
-            cache = LMKVCache()
+        lm_batch = isinstance(self, LMBatchKVCache)
+        if lm_batch or self._keys.shape[0] == 1:
+            cache = LMKVCache() if lm_batch else KVCache()
             cache.keys = row_keys
             cache.values = row_values
             views = self.__dict__.setdefault("_views", [])

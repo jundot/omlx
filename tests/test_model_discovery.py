@@ -165,6 +165,27 @@ class TestDetectModelType:
 
         assert detect_model_type(tmp_path) == "llm"
 
+    def test_detect_kimi_k31_with_a_vision_tower_as_llm(self, tmp_path):
+        (tmp_path / "config.json").write_text(
+            json.dumps({"model_type": "kimi_k31", "vision_config": {"depth": 28}})
+        )
+
+        assert detect_model_type(tmp_path) == "llm"
+
+    def test_detect_nemotron_parse_vlm_without_vision_config(self, tmp_path):
+        (tmp_path / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "nemotron_parse_v3_5",
+                    "architectures": ["RadioMBartPrefixForCausalLM"],
+                    "encoder": {"hidden_size": 1152},
+                    "decoder": {"hidden_size": 1024},
+                }
+            )
+        )
+
+        assert detect_model_type(tmp_path) == "vlm"
+
     def test_detect_embedding_model_by_type(self, tmp_path):
         """Test detection of embedding model by model_type."""
         config = {
@@ -381,6 +402,7 @@ class TestDetectModelType:
         "model_type,architecture",
         [
             ("cohere2_moe", "Cohere2MoeForCausalLM"),
+            ("minicpm5_moe", "MiniCPM5MoEForCausalLM"),
             ("flint", "FlintForCausalLM"),
             ("ernie5_5_moe", "Ernie5_5_MoeForCausalLM"),
         ],
@@ -677,6 +699,21 @@ class TestDetectModelType:
         for path in (d1_vl, d1_omni):
             assert detect_model_type(path) == "decision"
             assert decision_kind(path) == "d1"
+
+    def test_detect_hindsight_by_decision_json(self, tmp_path):
+        config = {"model_type": "qwen3_5_text", "architectures": ["Qwen3_5ForCausalLM"]}
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        typed = {"codes": "pairs", "plain_text": True}
+        settings = {"prompt_version": 2, "typed": typed}
+        (tmp_path / "decision.json").write_text("[]")
+        assert detect_model_type(tmp_path) == "llm"
+        for other in ({"prompt_version": 3}, {"typed": {"codes": "letters"}}):
+            (tmp_path / "decision.json").write_text(json.dumps({**settings, **other}))
+            assert decision_kind(tmp_path) is None
+
+        (tmp_path / "decision.json").write_text(json.dumps(settings))
+        assert detect_model_type(tmp_path) == "decision"
+        assert decision_kind(tmp_path) == "hindsight"
 
     def test_detect_openjev_by_helper_or_directory_name(self, tmp_path):
         config = {
@@ -2556,6 +2593,30 @@ class TestTextOnlySizeEstimation:
         _write_safetensors(tmp_path / "model.safetensors", self._TENSORS)
         assert _vision_weight_bytes(tmp_path) == 51200 + 5120
 
+    @pytest.mark.parametrize(
+        "family,expected",
+        [("muse_glimmer", 120), ("muse_spark", 28), ("mistral_large5", 28)],
+    )
+    def test_glimmer_vision_prefixes_are_scoped(self, tmp_path, family, expected):
+        model = tmp_path / family
+        model.mkdir()
+        (model / "config.json").write_text(
+            json.dumps({"model_type": family, "vision_config": {"hidden_size": 64}})
+        )
+        _write_safetensors(
+            model / "model.safetensors",
+            {
+                "vision_tower.patch.w": ("F16", [10]),
+                "model.vision_adapter.fc1.weight": ("F16", [20]),
+                "vision_projection.weight": ("F16", [30]),
+                "multi_modal_projector.weight": ("F16", [4]),
+                "language_model.model.embed_tokens.weight": ("F16", [100]),
+            },
+        )
+        entry = discover_models(tmp_path)[family]
+        assert entry.estimated_size - entry.text_only_size == int(expected * 1.05)
+        assert _vision_weight_bytes(model) == 28
+
     def test_text_only_estimate_subtracts_vision(self, tmp_path):
         _write_safetensors(tmp_path / "model.safetensors", self._TENSORS)
         full = estimate_model_size(tmp_path)
@@ -2753,6 +2814,30 @@ class TestGgufDiscovery:
         models = discover_models(tmp_path / "models", tmp_path / "gguf")
 
         assert sorted(models) == ["Q-UD-Q4_K_XL", "Tiny-4bit"]
+
+    def test_split_variant_projector_inside_the_variant_folder(
+        self, tmp_path, write_gguf
+    ):
+        org = tmp_path / "models" / "unsloth"
+        for variant in ("Q8_0", "UD-Q4_K_XL"):
+            for part in (1, 2):
+                write_gguf(
+                    org / variant / f"Q-{variant}-{part:05d}-of-00002.gguf",
+                    QWEN_GGUF,
+                )
+            write_gguf(org / variant / "mmproj-BF16.gguf", PROJECTOR_GGUF)
+        write_gguf(org / "Text-Q4_K_M.gguf", QWEN_GGUF)
+
+        models = discover_models(tmp_path / "models", tmp_path / "gguf")
+
+        assert {
+            model_id: [path.resolve() for path in Path(info.model_path).glob("mmproj*")]
+            for model_id, info in models.items()
+        } == {
+            "Q-Q8_0": [(org / "Q8_0" / "mmproj-BF16.gguf").resolve()],
+            "Q-UD-Q4_K_XL": [(org / "UD-Q4_K_XL" / "mmproj-BF16.gguf").resolve()],
+            "Text-Q4_K_M": [],
+        }
 
     def test_gguf_folder_lists_one_model_per_gguf(self, tmp_path, write_gguf):
         models_dir = tmp_path / "models"

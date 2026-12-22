@@ -6,9 +6,10 @@ generated folder under ``<base path>/gguf`` with a config.json derived from
 the file's header and links to the file and its vision projectors, so
 discovery, settings and the engines handle it like any other model folder.
 
-A GGUF of the qwen35, qwen4, flint or inkling2 tokenizer profile also gets a tokenizer.json
-derived from its header, as Splash (https://github.com/incoai/splash,
-Apache-2.0) derives it in install/gguf.py.
+A GGUF of the qwen35, qwen4, flint, inkling2 or llama4 tokenizer profile also
+gets a tokenizer.json derived from its header, as Splash
+(https://github.com/incoai/splash, Apache-2.0) derives it in install/gguf.py.
+llama4 is taken only from Muse Glimmer GGUFs.
 """
 
 from __future__ import annotations
@@ -76,13 +77,14 @@ _HF_MODEL_TYPES = {
     "qwen4exp": "qwen4_exp",
     "inkling2": "inkling2_loop",
     "inkling2_loop": "inkling2_loop",
+    "muse-glimmer": "muse_glimmer",
 }
 
 # The generated folder's files besides the links to the source files.
 CONFIG_FILE = "config.json"
 _CHAT_TEMPLATE_FILE = "chat_template.jinja"
 _GENERATION_CONFIG_FILE = "generation_config.json"
-_FOLDER_LAYOUT = 7
+_FOLDER_LAYOUT = 9
 
 # The qwen35 pre-tokenizer: Qwen2's letter class extended to combining
 # marks, then byte-level BPE.
@@ -114,6 +116,7 @@ _TOKENIZER_PROFILES: dict[str, tuple[tuple[str, ...], bool, bool]] = {
     "qwen4": ((_QWEN35_PATTERN,), False, True),
     "flint": (_FLINT_PATTERNS, False, False),
     "inkling2": ((_INKLING2_PATTERN,), False, True),
+    "llama4": ((_INKLING2_PATTERN,), False, False),
 }
 # GGUF token types: control tokens are special added tokens, user-defined
 # ones added tokens that are not special.
@@ -129,6 +132,7 @@ _LAYER_ARRAYS = frozenset(
         "inkling2.attention.head_count_kv",
         "inkling2_loop.attention.head_count",
         "inkling2_loop.attention.head_count_kv",
+        "muse-glimmer.attention.sliding_window_pattern",
     }
 )
 
@@ -165,6 +169,8 @@ def file_kind(name: str) -> str:
         return "mmproj"
     if "imatrix" in base:
         return "imatrix"
+    if base.startswith(("dflash-", "mtp-")):
+        return "draft"
     return "gguf"
 
 
@@ -269,6 +275,15 @@ def _variant_ggufs(folder: Path) -> list[Path]:
     ]
 
 
+def _projectors(folder: Path) -> tuple[Path, ...]:
+    return tuple(
+        sorted(
+            (path for path in _root_ggufs(folder) if file_kind(path.name) == "mmproj"),
+            key=lambda path: projector_rank(path.name),
+        )
+    )
+
+
 def _model_ggufs(folder: Path) -> list[Path]:
     return _root_ggufs(folder) + _variant_ggufs(folder)
 
@@ -293,12 +308,7 @@ def find_models(folder: Path) -> list[GgufModel]:
     """
     files = _model_ggufs(folder)
     groups = split_file_groups([path.relative_to(folder).as_posix() for path in files])
-    projectors = tuple(
-        sorted(
-            (path for path in files if file_kind(path.name) == "mmproj"),
-            key=lambda path: projector_rank(path.name),
-        )
-    )
+    projectors = _projectors(folder)
     split_parts: dict[str, list[Path]] = {}
     models: list[GgufModel] = []
     for path in files:
@@ -328,7 +338,8 @@ def find_models(folder: Path) -> list[GgufModel]:
                 count,
             )
             continue
-        models.append(GgufModel(prefix, tuple(parts), projectors, folder))
+        paired = _projectors(parts[0].parent) or projectors
+        models.append(GgufModel(prefix, tuple(parts), paired, folder))
     return sorted(models, key=lambda model: model.model_id)
 
 
@@ -478,6 +489,7 @@ def derive_config(
         layers -= field("nextn_predict_layers") or 0
     hf_type = _HF_MODEL_TYPES.get(arch)
     inkling = hf_type == "inkling2_loop"
+    muse = hf_type == "muse_glimmer"
     if arch == "inkling2" and layers is not None:
         start = field("loop.core_start")
         end = field("loop.core_end")
@@ -512,6 +524,8 @@ def derive_config(
     }
     if inkling:
         sizes["n_routed_experts"] = sizes.pop("num_experts")
+    if muse:
+        sizes["intermediate_size"] = field("feed_forward_length")
     text: dict[str, Any] = {
         key: value for key, value in sizes.items() if value is not None
     }
@@ -533,9 +547,14 @@ def derive_config(
     text["model_type"] = f"{hf_type}_text" if hf_type else arch
     config: dict[str, Any] = {"model_type": hf_type or arch, "text_config": text}
     if projector is not None:
-        vision = {"model_type": projector.get("general.architecture") or "clip"}
-        if isinstance(projector.get("clip.projector_type"), str):
-            vision["projector_type"] = projector["clip.projector_type"]
+        if inkling:
+            vision = {"model_type": "inkling2_vision"}
+            if text.get("hidden_size") is not None:
+                vision["text_hidden_size"] = text["hidden_size"]
+        else:
+            vision = {"model_type": projector.get("general.architecture") or "clip"}
+            if isinstance(projector.get("clip.projector_type"), str):
+                vision["projector_type"] = projector["clip.projector_type"]
         config["vision_config"] = vision
     return config
 
@@ -546,7 +565,10 @@ def _tokenizer_profile(
     """The tokenizer profile oMLX derives a tokenizer for, or None."""
     if metadata.get("tokenizer.ggml.model") != "gpt2":
         return None
-    return _TOKENIZER_PROFILES.get(str(metadata.get("tokenizer.ggml.pre")))
+    pre = str(metadata.get("tokenizer.ggml.pre"))
+    if pre == "llama4" and metadata.get("general.architecture") != "muse-glimmer":
+        return None
+    return _TOKENIZER_PROFILES.get(pre)
 
 
 def tokenizer_files(metadata: dict[str, Any]) -> dict[str, str]:

@@ -40,6 +40,7 @@ from transformers import (
 from transformers.models.auto.processing_auto import PROCESSOR_MAPPING
 
 from ..adapter.output_parser import detect_output_parser, repair_tool_parser
+from ..api.thinking import final_turn_start
 from ..api.tool_calling import convert_tools_for_template
 from ..cache.boundary_snapshot_store import BoundarySnapshotSSDStore
 from ..cache.paged_cache import PagedCacheManager
@@ -545,7 +546,7 @@ class _TorchRunner:
         self._think_prefix = (
             parser.thinking_start_output_text or ""
             if parser is not None
-            else (self._tokenizer.think_start or "") + "\n"
+            else self._tokenizer.think_start or ""
         )
         self._think_pairs = {
             self._tokenizer.convert_tokens_to_ids(start): (
@@ -572,6 +573,7 @@ class _TorchRunner:
                 ("thinking_budget", params.thinking_budget is not None),
                 ("xtc_probability", params.xtc_probability > 0),
                 ("no_repeat_ngram_size", params.no_repeat_ngram_size > 0),
+                ("logit_bias", bool(params.logit_bias)),
                 ("logits_observer", params.logits_observer is not None),
             )
             if used
@@ -599,7 +601,11 @@ class _TorchRunner:
                 request, self.prefix_cache.block_size
             )
         think_end = opened_think_end(
-            tokens, self._think_start, self._think_end, self._think_pairs
+            tokens,
+            self._think_start,
+            self._think_end,
+            self._think_pairs,
+            turn_start=final_turn_start(self._tokenizer, tokens),
         )
         request.needs_think_prefix = think_end is not None
         seq = _Sequence(
@@ -714,10 +720,11 @@ class _TorchRunner:
         request = seq.request
         tokens = request.prompt_token_ids
         restored, cached = None, 0
-        if self.prefix_cache is not None:
+        prefix_cache = None if request.bypass_prefix_cache else self.prefix_cache
+        if prefix_cache is not None:
             restored, cached = _on_mlx_thread(
                 functools.partial(
-                    self.prefix_cache.lookup,
+                    prefix_cache.lookup,
                     request.request_id,
                     tokens,
                     seq.vision.cache_key_ranges if seq.vision else None,
@@ -731,7 +738,7 @@ class _TorchRunner:
         request.cached_tokens = cached
         seq.position = cached
         seq.prefill_end = len(tokens) - 1
-        if self.prefix_cache is None or not self.prefix_cache.snapshots_needed:
+        if prefix_cache is None or not prefix_cache.snapshots_needed:
             return
         seq.snapshots = {}
         branch = max(
@@ -742,7 +749,7 @@ class _TorchRunner:
             default=0,
         )
         request.junction_end = junction_end(
-            request, branch, self.prefix_cache.block_size
+            request, branch, prefix_cache.block_size
         )
         gen_start = request.generation_prompt_start
         if gen_start <= 0 or gen_start == seq.prefill_end:
@@ -1205,6 +1212,7 @@ class TransformersEngineCore(EngineCore):
         *,
         tools: list[dict[str, Any]] | None = None,
         skip_cache_store: bool = False,
+        bypass_prefix_cache: bool = False,
         preserve_reasoning: bool = False,
         generation_prompt_text: str | None = None,
         generation_prompt_persists: bool = False,
@@ -1219,6 +1227,7 @@ class TransformersEngineCore(EngineCore):
             sampling_params=sampling_params or SamplingParams(),
             tools=tools,
             skip_cache_store=skip_cache_store,
+            bypass_prefix_cache=bypass_prefix_cache,
             preserve_reasoning=preserve_reasoning,
             generation_prompt_text=generation_prompt_text,
             generation_prompt_persists=bool(generation_prompt_persists),

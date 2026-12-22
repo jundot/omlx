@@ -19,7 +19,9 @@ Two pieces:
    the update's inputs gives an exact undo. ``trim(rejected)`` then restores
    the snapshot and replays the confirmed/accepted prefix. Stashing is armed
    only around MTP-managed backbone forwards (``batch_generator._call_backbone``)
-   so non-MTP flows keep stock trim semantics.
+   so non-MTP flows keep stock trim semantics. The batch classes also take
+   one count per row (``trim_rows``), for rows that accept different prefixes
+   of one shared verify block.
 """
 
 from __future__ import annotations
@@ -90,7 +92,7 @@ def stage_functional_rotating_update(
     self._mtp_undo = (snap, keys, values, decode_consistent)
 
 
-def _wrap_rotating(cls, fields) -> None:
+def _wrap_rotating(cls, fields, grow_in_place=False, per_row=False) -> None:
     """Wrap update_and_fetch / is_trimmable / trim with the MTP undo log."""
     if getattr(cls, "_omlx_mtp_undo_attached", False):
         return
@@ -100,6 +102,26 @@ def _wrap_rotating(cls, fields) -> None:
     orig_update = cls.update_and_fetch
     orig_is_trimmable = cls.is_trimmable
     orig_trim = cls.trim
+
+    def write_block_in_place(self, keys, values):
+        self._mtp_undo = None
+        need = self.offset + keys.shape[2]
+        have = self.keys.shape[2]
+        if need > have:
+            rows = min(self.max_size, -(-need // self.step) * self.step) - have
+            batch, heads = keys.shape[:2]
+            self.keys = mx.concatenate(
+                [self.keys, mx.zeros((batch, heads, rows, keys.shape[3]), keys.dtype)],
+                axis=2,
+            )
+            self.values = mx.concatenate(
+                [
+                    self.values,
+                    mx.zeros((batch, heads, rows, values.shape[3]), values.dtype),
+                ],
+                axis=2,
+            )
+        return self._update_in_place(keys, values)
 
     def update_and_fetch(self, keys, values):
         # DSpark's decode-consistent verify advances the cache with several
@@ -113,6 +135,14 @@ def _wrap_rotating(cls, fields) -> None:
         armed = _is_undo_armed()
         existing = getattr(self, "_mtp_undo", None)
         decode_consistent = steps == 1 or _is_decode_consistent_armed()
+        if (
+            grow_in_place
+            and armed
+            and not decode_consistent
+            and self.keys is not None
+            and self.offset + steps < self.max_size
+        ):
+            return write_block_in_place(self, keys, values)
         chained = decode_consistent and armed and existing is not None and existing[3]
         if chained:
             snap, old_keys, old_values, _ = existing
@@ -170,11 +200,52 @@ def _wrap_rotating(cls, fields) -> None:
             self._mtp_undo = None
         return n
 
+    def trim_rows(self, counts):
+        counts = [int(n) for n in counts]
+        if len(set(counts)) == 1:
+            return self.trim(counts[0])
+        undo = self._mtp_undo
+        if undo is None or undo[3]:
+            return 0
+        self._mtp_undo = None
+        snap, keys, values, _ = undo
+        keep = [keys.shape[2] - n for n in counts]
+        longest = max(keep)
+        for f, v in snap.items():
+            setattr(self, f, v)
+        orig_update(self, keys[..., :longest, :], values[..., :longest, :])
+        # Invariant: left_padding masks a rolled tail, or the next update trims it.
+        self._lengths = self.offset - mx.array([longest - k for k in keep])
+        self.finalize()
+        return max(counts)
+
     cls.update_and_fetch = update_and_fetch
     cls.is_trimmable = is_trimmable
     cls.trim = trim
+    if per_row:
+        cls.trim_rows = trim_rows
+        cls._omlx_mtp_batch_rollback_cache = True
     cls._mtp_undo = None
     cls._omlx_mtp_undo_attached = True
+
+
+def _fix_wrapped_mask(cls) -> None:
+    if getattr(cls, "_omlx_wrapped_mask_fixed", False):
+        return
+    original = cls.make_mask
+
+    def make_mask(self, length, window_size=None, return_array=False):
+        # mlx-lm: make_mask reads _idx as the window length, not as a ring cursor.
+        cursor = self._idx
+        if length > 1 and self.rotated:
+            self._idx = self.keys.shape[2]
+        try:
+            return original(self, length, window_size, return_array)
+        finally:
+            self._idx = cursor
+
+    cls.make_mask = make_mask
+    cls._omlx_wrapped_mask_fixed = True
 
 
 def _attach_rotating_undo() -> bool:
@@ -184,20 +255,30 @@ def _attach_rotating_undo() -> bool:
         logger.debug("mlx_lm.models.cache not importable; skipping rotating undo")
         return False
 
-    _wrap_rotating(RotatingKVCache, ("keys", "values", "offset", "_idx"))
+    _wrap_rotating(
+        RotatingKVCache, ("keys", "values", "offset", "_idx"), grow_in_place=True
+    )
     _wrap_rotating(
         BatchRotatingKVCache,
         ("keys", "values", "offset", "_offset", "_idx", "rotated", "left_padding"),
+        per_row=True,
     )
+    _fix_wrapped_mask(BatchRotatingKVCache)
     if vlm_cache is None:
         return True
     # mlx-vlm's own rotating caches (Gemma 4 sliding layers) share the
     # layout; their stock trim leaves rejected rows in a full window.
-    _wrap_rotating(vlm_cache.RotatingKVCache, ("keys", "values", "offset", "_idx"))
+    _wrap_rotating(
+        vlm_cache.RotatingKVCache,
+        ("keys", "values", "offset", "_idx"),
+        grow_in_place=True,
+    )
     _wrap_rotating(
         vlm_cache.BatchRotatingKVCache,
         ("keys", "values", "offset", "_offset", "_idx", "rotated", "left_padding"),
+        per_row=True,
     )
+    _fix_wrapped_mask(vlm_cache.BatchRotatingKVCache)
     return True
 
 

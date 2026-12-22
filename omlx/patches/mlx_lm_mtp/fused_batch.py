@@ -20,6 +20,7 @@ except ImportError:
     vlm_cache = None
     SpeculativeCacheTransaction = ()
 
+from ..kv_roll import reserve_append_room
 from . import batch_generator as bg
 from . import batched_head
 
@@ -58,6 +59,12 @@ def _cache_leaves(caches):
     return leaves
 
 
+def _is_plain_batch_kv(leaf) -> bool:
+    return type(leaf) is BatchKVCache or (
+        vlm_cache is not None and type(leaf) is vlm_cache.BatchKVCache
+    )
+
+
 def _ragged_mixed_with_plain_kv(caches):
     """Whether ragged-trim caches sit next to a plain batch KV cache.
 
@@ -66,11 +73,7 @@ def _ragged_mixed_with_plain_kv(caches):
     """
     leaves = _cache_leaves(caches)
     ragged = any(getattr(type(c), "_omlx_ragged_trim", False) for c in leaves)
-    plain_kv = any(
-        type(c) is BatchKVCache
-        or (vlm_cache is not None and type(c) is vlm_cache.BatchKVCache)
-        for c in leaves
-    )
+    plain_kv = any(_is_plain_batch_kv(c) for c in leaves)
     return ragged and plain_kv
 
 
@@ -81,9 +84,7 @@ def _mixed_row_ends(leaf):
     """
     if getattr(type(leaf), "_omlx_ragged_trim", False):
         return tuple(leaf._ends())
-    if type(leaf) is BatchKVCache or (
-        vlm_cache is not None and type(leaf) is vlm_cache.BatchKVCache
-    ):
+    if _is_plain_batch_kv(leaf):
         end = int(leaf._idx)
         tail = getattr(leaf, "__dict__", {}).get("_omlx_tail")
         if tail and any(tail):
@@ -159,21 +160,29 @@ def _ragged_trim_rows(cache, accepted, depth):
 
     They read as speculating meanwhile, so the model's own rollback skips them.
     """
+    all_leaves = _cache_leaves(cache)
     leaves = [
         entry
-        for entry in _cache_leaves(cache)
+        for entry in all_leaves
         if getattr(type(entry), "_omlx_ragged_trim", False)
         and not getattr(entry, "is_speculating", False)
     ]
+    plain = (
+        [entry for entry in all_leaves if _is_plain_batch_kv(entry)] if leaves else []
+    )
     drops = [max(0, int(depth) - int(a)) for a in accepted]
     for entry in leaves:
         entry.trim_rows(drops)
         entry.is_speculating = True
+    for entry in plain:
+        entry.__dict__["_omlx_unbounded_tail"] = True
     try:
         yield
     finally:
         for entry in leaves:
             entry.__dict__.pop("is_speculating", None)
+        for entry in plain:
+            entry.__dict__.pop("_omlx_unbounded_tail", None)
 
 
 def _independent_verify(model):
@@ -264,6 +273,7 @@ def advance(batch, batch_state):
             continue
         row = bg._make_row_batch(batch, index, state=state)
         if not state.chain or _independent_verify(batch.model):
+            reserve_append_room(row.prompt_cache)
             bg._set_singleton_mrope_delta(row)
             bg._run_verify_cycle(row, state)
             replacements[index] = row.prompt_cache
@@ -345,7 +355,10 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
     batch_state = getattr(batch, "_omlx_mtp_batch_state", None)
     drafter = bg._drafter_for(batch.model)
     use_head_batch = (
-        drafter is None and cache is not None and batched_head.eligible(batch, rows)
+        drafter is None
+        and cache is not None
+        and batched_head.eligible(batch, rows)
+        and not all(bg._context_copy_drafts(row, state, []) for _, row, state in rows)
     )
     if not use_head_batch:
         batched_head.flush(batch_state)
@@ -387,7 +400,13 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         drafter is not None
         and captured is not None
         and callable(getattr(drafter, "predraft_batch", None))
-        and not getattr(drafter, "context_copy", False)
+        and (
+            not getattr(drafter, "context_copy", False)
+            or not any(
+                state.copy_drafts or 0 < bg._tokens_to_commit_boundary(row) <= depth + 1
+                for _, row, state in rows
+            )
+        )
     )
     if depth > 0 and all(
         bg._is_greedy(row) and bg._proc_list(row) is None for _, row, _ in rows
@@ -413,18 +432,10 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         not bg._is_greedy(row) and bg._proc_list(row) is None for _, row, _ in rows
     ):
         samplers = [bg._resolve_sampler(row) for _, row, _ in rows]
-        lps = [bg._logprobs(logits[index]) for index in range(len(rows))]
-        host_arr = mx.stack(
-            [
-                bg._verify_stochastic(
-                    samplers[index],
-                    lps[index],
-                    state.drafts,
-                    state.draft_accept_lps,
-                    allow_nucleus=not can_batch_predraft,
-                )
-                for index, (_, _, state) in enumerate(rows)
-            ]
+        drafts = inputs[:, 1:]
+        draft_qs = [state.draft_accept_lps for _, _, state in rows]
+        host_arr, lp_all = bg._verify_stochastic_batch(
+            samplers, logits, drafts, draft_qs
         )
         if can_batch_predraft:
             m_arr = host_arr[:, :1]
@@ -441,9 +452,18 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
                 drafter, rows, captured, host_arr, m_arr + 1, anchors
             )
         stochastic_results = host_arr.tolist()
+        if batch_predrafted and not all(host[-1] for host in stochastic_results):
+            drafter.discard_predraft()
+            batch_predrafted = False
         stochastic_results = [
-            bg._settled_verify(
-                host, samplers[index], lps[index], state.drafts, state.draft_accept_lps
+            host[:-1]
+            if host[-1]
+            else bg._settled_verify(
+                host,
+                samplers[index],
+                bg._logprobs(logits[index]) if lp_all is None else lp_all[index],
+                state.drafts,
+                state.draft_accept_lps,
             )
             for index, (host, (_, _, state)) in enumerate(zip(stochastic_results, rows))
         ]
@@ -530,7 +550,7 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
                 batch._token_context[index] = row._token_context[0]
         if whole_batch:
             batch.prompt_cache = cache
-    if draft_jobs is not None:
+    if draft_jobs:
         if drafter is not None:
             results = greedy_results if greedy_results is not None else stochastic_results
             counts = [int(job[2][0].shape[1]) if job[2] else 0 for job in draft_jobs]

@@ -134,6 +134,8 @@ def test_supports_gating():
     assert nax.supports(x, w4, s16u8, None, idx, 16, 4, "nvfp4")
     w5 = mx.zeros((E, N, K * 5 // 32), dtype=mx.uint32)
     assert nax.supports(x, w5, s64, s64, idx, 64, 5, "affine")
+    w6 = mx.zeros((E, N, K * 6 // 32), dtype=mx.uint32)
+    assert nax.supports(x, w6, s64, s64, idx, 64, 6, "affine")
     w8 = mx.zeros((E, N, K // 4), dtype=mx.uint32)
     assert nax.supports(x, w8, s64, s64, idx, 64, 8, "affine")
 
@@ -176,6 +178,7 @@ _ALIGNED = [
     ("affine", 4, 32, mx.bfloat16),
     ("affine", 4, 128, mx.bfloat16),
     ("affine", 5, 64, mx.bfloat16),
+    ("affine", 6, 64, mx.bfloat16),
     ("affine", 8, 64, mx.bfloat16),
     ("affine", 8, 32, mx.float16),
     ("affine", 4, 64, mx.float16),
@@ -273,6 +276,7 @@ def test_routed_rows_match_stock(mode, gs, skew):
     "mode,bits,dtype",
     [
         ("affine", 4, mx.bfloat16),
+        ("affine", 6, mx.bfloat16),
         ("affine", 8, mx.float16),
         ("mxfp4", 4, mx.bfloat16),
         ("mxfp8", 8, mx.bfloat16),
@@ -544,6 +548,7 @@ _EPI_FORMATS = [
     ("mxfp4", 4, 32, mx.bfloat16),  # MiMo-V2.6
     ("mxfp8", 8, 32, mx.bfloat16),  # Qwen4-35B-A3B-FP8
     ("affine", 4, 32, mx.bfloat16),
+    ("affine", 6, 64, mx.bfloat16),
     ("affine", 8, 64, mx.float16),
     ("nvfp4", 4, 16, mx.bfloat16),
 ]
@@ -613,15 +618,21 @@ def epilogue_calls(monkeypatch):
 
 @pytest.fixture
 def launches(monkeypatch):
-    """Records, per epilogue launch, whether it read rows through a map."""
     calls = []
-    real = nax._launch
+    real_launch = nax._launch
+    real_checked = nax._checked
+
+    def check_without_recording(key, test):
+        with monkeypatch.context() as patch:
+            patch.setattr(nax, "_launch", real_launch)
+            return real_checked(key, test)
 
     def spy(*args, **kwargs):
         if kwargs.get("epi"):
             calls.append(kwargs.get("row_map") is not None)
-        return real(*args, **kwargs)
+        return real_launch(*args, **kwargs)
 
+    monkeypatch.setattr(nax, "_checked", check_without_recording)
     monkeypatch.setattr(nax, "_launch", spy)
     return calls
 
@@ -1029,9 +1040,7 @@ def test_failed_row_map_self_test_falls_back(monkeypatch, installed, launches):
     got = patch_mod.fused_gate_up_activation(
         proj, x, idx, SwiGLU(), token_rows=(x_tok, row_map)
     )
-    # declined map -> the copy (earlier launches: the unmapped canaries,
-    # re-run after the verdict cache reset)
-    assert launches[-1] is False and True not in launches
+    assert launches == [False]
     _assert_bitwise(got, ref)
 
 
@@ -1039,6 +1048,7 @@ def test_failed_row_map_self_test_falls_back(monkeypatch, installed, launches):
 def test_fused_gate_up_activation_reads_token_rows(installed, launches, monkeypatch):
     from omlx.patches.glm_moe_dsa.switch_layers import SwiGLU
 
+    monkeypatch.setattr(nax, "_verified", {})
     proj, h, inds = _dsa_problem()
     x_tok, row_map, idx, _ = sort_routes(mx.expand_dims(h, (-2, -3)), inds)
     x = x_tok[row_map]
