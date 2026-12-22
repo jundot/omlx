@@ -138,6 +138,28 @@ def merge_reasoning_effort_chat_template_kwargs(
 # =============================================================================
 
 
+def append_assistant_prefill(messages: list[dict], prefill: str | None) -> bool:
+    """Append a partial assistant message that holds ``prefill``.
+
+    The model then continues the prefill instead of starting a new turn, so
+    the response holds only the continuation. Nothing is appended when the
+    prefill is empty or the client already ended on an assistant message.
+
+    Returns:
+        True if a prefill message was appended.
+    """
+    if not prefill:
+        return False
+    if (
+        messages
+        and isinstance(messages[-1], dict)
+        and messages[-1].get("role") == "assistant"
+    ):
+        return False
+    messages.append({"role": "assistant", "content": prefill, "partial": True})
+    return True
+
+
 def detect_and_strip_partial(messages: list[dict]) -> bool:
     """Check if the final assistant message has partial=True; strip the field from all messages.
 

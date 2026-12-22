@@ -217,6 +217,7 @@ from .api.tool_calling import (
     sanitize_tool_call_markup,
 )
 from .api.utils import (
+    append_assistant_prefill,
     clean_special_tokens,
     detect_and_strip_partial,
     extract_multimodal_content,
@@ -5185,6 +5186,7 @@ def _extract_chat_messages(
     engine: BaseEngine,
     resolved_model: str | None,
     max_tool_result_tokens: int | None,
+    assistant_prefill: str | None = None,
 ) -> _ChatTemplateMessages:
     """Convert request messages into the dicts the engine chat template takes."""
     # Extract messages - different engines need different content handling.
@@ -5237,6 +5239,7 @@ def _extract_chat_messages(
             consolidate_system_messages=False,
         )
 
+    append_assistant_prefill(messages, assistant_prefill)
     # Detect and strip partial mode at the API boundary — exactly once,
     # before any chat template application.  The boolean result is forwarded
     # as an explicit parameter so the engine never has to re-derive it.
@@ -5407,7 +5410,11 @@ async def create_chat_completion(
         merged_ct_kwargs, thinking_budget = _merge_chat_template_kwargs(request, ms)
 
         chat_messages = _extract_chat_messages(
-            request, engine, resolved_model, max_tool_result_tokens
+            request,
+            engine,
+            resolved_model,
+            max_tool_result_tokens,
+            assistant_prefill=ms.assistant_prefill if ms else None,
         )
         messages = chat_messages.messages
         is_partial = chat_messages.is_partial
@@ -8343,6 +8350,7 @@ async def _prepare_anthropic_prompt(
             **extractor_kwargs,
         )
 
+    append_assistant_prefill(messages, ms.assistant_prefill if ms else None)
     # Detect and strip partial mode at the API boundary — exactly once.
     is_partial = detect_and_strip_partial(messages)
 
@@ -8889,7 +8897,11 @@ async def _tokenize_chat_messages(
     max_tool_result_tokens = ms.max_tool_result_tokens if ms else None
     merged_ct_kwargs, _ = _merge_chat_template_kwargs(chat_request, ms)
     chat_messages = _extract_chat_messages(
-        chat_request, engine, resolved_model, max_tool_result_tokens
+        chat_request,
+        engine,
+        resolved_model,
+        max_tool_result_tokens,
+        assistant_prefill=ms.assistant_prefill if ms else None,
     )
     is_partial = chat_messages.is_partial or request.continue_final_message
     tools_for_template = _resolve_template_tools(chat_request, engine, resolved_model)

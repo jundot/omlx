@@ -565,6 +565,7 @@ class ModelSettingsRequest(BaseModel):
     reasoning_parser: str | None = None
     guided_grammar_enabled: bool | None = None
     guided_grammar: str | None = None
+    assistant_prefill: str | None = None
     is_pinned: bool | None = None
     is_default: bool | None = None
     is_hidden: bool | None = None
@@ -3836,6 +3837,9 @@ async def update_model_settings(
     if "guided_grammar" in sent:
         grammar = request.guided_grammar.strip() if request.guided_grammar else None
         current_settings.guided_grammar = grammar or None
+    if "assistant_prefill" in sent:
+        # Keep whitespace: a trailing newline is part of the prefill.
+        current_settings.assistant_prefill = request.assistant_prefill or None
     _validate_model_settings(staged, current_settings.to_dict())
     if request.is_pinned is not None:
         current_settings.is_pinned = request.is_pinned

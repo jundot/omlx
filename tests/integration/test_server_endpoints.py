@@ -3813,3 +3813,107 @@ class TestCacheStoreHeader:
         assert response.status_code == 200
         assert recorded and "skip_cache_store" not in recorded[-1]
         assert "bypass_prefix_cache" not in recorded[-1]
+
+
+class TestAssistantPrefill:
+    """A model's assistant_prefill starts every chat reply."""
+
+    SEED = "[THINK]Plan first.\n\nNew facts:\n"
+
+    def _run(self, client, mock_llm_engine, tmp_path, path, body, stream=False):
+        from omlx.model_settings import ModelSettings, ModelSettingsManager
+        from omlx.server import _server_state
+
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings("test-model", ModelSettings(assistant_prefill=self.SEED))
+        calls = []
+
+        async def chat(messages, **kwargs):
+            calls.append((messages, kwargs))
+            return MockGenerationOutput(text="answer = 1", finish_reason="stop")
+
+        async def stream_chat(messages, **kwargs):
+            calls.append((messages, kwargs))
+            yield MockGenerationOutput(text="answer", new_text="answer", finished=False)
+            yield MockGenerationOutput(
+                text="answer = 1",
+                new_text=" = 1",
+                finished=True,
+                finish_reason="stop",
+            )
+
+        mock_llm_engine.chat = chat
+        mock_llm_engine.stream_chat = stream_chat
+        original = _server_state.settings_manager
+        _server_state.settings_manager = manager
+        try:
+            response = client.post(path, json={**body, "stream": stream})
+        finally:
+            _server_state.settings_manager = original
+        assert response.status_code == 200, response.text
+        return response, calls
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_chat_completion_continues_the_prefill(
+        self, client, mock_llm_engine, tmp_path, stream
+    ):
+        response, calls = self._run(
+            client,
+            mock_llm_engine,
+            tmp_path,
+            "/v1/chat/completions",
+            {
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "Hello"}],
+            },
+            stream=stream,
+        )
+        messages, kwargs = calls[0]
+        assert messages[-1] == {"role": "assistant", "content": self.SEED}
+        assert [m["role"] for m in messages].count("assistant") == 1
+        assert kwargs["is_partial"] is True
+        assert self.SEED not in response.text
+        assert "Plan first" not in response.text
+        if not stream:
+            message = response.json()["choices"][0]["message"]
+            assert message["content"] == "answer = 1"
+
+    def test_client_final_assistant_message_wins(
+        self, client, mock_llm_engine, tmp_path
+    ):
+        _, calls = self._run(
+            client,
+            mock_llm_engine,
+            tmp_path,
+            "/v1/chat/completions",
+            {
+                "model": "test-model",
+                "messages": [
+                    {"role": "user", "content": "Hello"},
+                    {"role": "assistant", "content": "Sure,", "partial": True},
+                ],
+            },
+        )
+        messages, kwargs = calls[0]
+        assert messages[-1]["content"] == "Sure,"
+        assert self.SEED not in [m.get("content") for m in messages]
+        assert kwargs["is_partial"] is True
+
+    def test_anthropic_messages_continue_the_prefill(
+        self, client, mock_llm_engine, tmp_path
+    ):
+        response, calls = self._run(
+            client,
+            mock_llm_engine,
+            tmp_path,
+            "/v1/messages",
+            {
+                "model": "test-model",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "Hello"}],
+            },
+        )
+        messages, kwargs = calls[0]
+        assert messages[-1] == {"role": "assistant", "content": self.SEED}
+        assert kwargs["is_partial"] is True
+        assert "Plan first" not in response.text

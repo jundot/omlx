@@ -37,6 +37,7 @@ UNIVERSAL_PROFILE_FIELDS = (
     "reasoning_parser",
     "guided_grammar_enabled",
     "guided_grammar",
+    "assistant_prefill",
     "max_tool_result_tokens",
     "chat_template_kwargs",
     "forced_ct_kwargs",

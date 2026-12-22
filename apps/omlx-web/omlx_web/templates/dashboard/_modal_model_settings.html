@@ -1243,6 +1243,19 @@
                             </div>
                         </div>
 
+                        <!-- Assistant Prefill -->
+                        <div class="px-4 py-3.5 space-y-3"
+                             x-show="!modelSettings.is_diffusion_model" x-cloak>
+                            <div class="min-w-0">
+                                <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.assistant_prefill') }}</span>
+                                <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.assistant_prefill_hint') }}</p>
+                            </div>
+                            <textarea x-model="modelSettings.assistant_prefill"
+                                      rows="4"
+                                      placeholder="{{ t('modal.model_settings.assistant_prefill_placeholder') }}"
+                                      class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm font-mono focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all"></textarea>
+                        </div>
+
                         <!-- Reasoning Parser -->
                         <div class="px-4 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-6"
                              x-show="reasoningParsers.length > 0 && !modelSettings.is_diffusion_model" x-cloak>

@@ -47,6 +47,7 @@ from omlx.api.utils import (
     _drop_void_assistant_messages,
     _extract_multimodal_content_list,
     _merge_consecutive_roles,
+    append_assistant_prefill,
     cache_reasoning_output,
     chat_template_preserves_mid_system,
     clean_output_text,
@@ -3722,6 +3723,36 @@ class TestExtractMultimodalContent:
 # =============================================================================
 # Partial Mode & Name Preservation
 # =============================================================================
+
+
+class TestAppendAssistantPrefill:
+    """Tests for append_assistant_prefill() helper."""
+
+    def test_appends_partial_assistant_once(self):
+        messages = [{"role": "user", "content": "Hello"}]
+        assert append_assistant_prefill(messages, "[THINK]Plan") is True
+        assert messages[-1] == {
+            "role": "assistant",
+            "content": "[THINK]Plan",
+            "partial": True,
+        }
+        assert append_assistant_prefill(messages, "[THINK]Plan") is False
+        assert len(messages) == 2
+        assert detect_and_strip_partial(messages) is True
+
+    def test_skips_when_client_ends_on_assistant(self):
+        messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Sure,"},
+        ]
+        assert append_assistant_prefill(messages, "[THINK]Plan") is False
+        assert messages[-1] == {"role": "assistant", "content": "Sure,"}
+
+    def test_empty_prefill_is_off(self):
+        messages = [{"role": "user", "content": "Hello"}]
+        assert append_assistant_prefill(messages, "") is False
+        assert append_assistant_prefill(messages, None) is False
+        assert messages == [{"role": "user", "content": "Hello"}]
 
 
 class TestDetectAndStripPartial:
