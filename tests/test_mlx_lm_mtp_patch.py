@@ -19,7 +19,7 @@ import pytest
 from mlx.utils import tree_flatten
 from omlx.cache.type_registry import CacheTypeRegistry
 from mlx_lm.generate_utils import BatchCounters
-from mlx_lm.generate import BatchGenerator, GenerationBatch
+from mlx_lm.generate import BatchGenerator, GenerationBatch, StopSequences
 from mlx_lm.models import qwen3, qwen3_5
 from mlx_lm.models.cache import (
     BatchKVCache,
@@ -48,6 +48,7 @@ from omlx.patches.mlx_lm_mtp import (
     qwen35_model,
 )
 from omlx.patches.mlx_lm_mtp.batch_policy import BatchPolicy
+from omlx.patches.mlx_lm_mtp.edit_copy import EditContextCopy
 from omlx.patches.mlx_vlm_mtp import qwen35_verify_linear
 from omlx.patches.mlx_vlm_muse_glimmer_compat import (
     apply_mlx_vlm_muse_glimmer_compat_patch,
@@ -6179,6 +6180,28 @@ def test_block_drafter_copy_runs_past_the_block_only_verbatim(cap, width):
     assert bg._context_copy_drafts(gen_batch, state, [], block=7) == []
 
 
+def test_bulk_copy_ends_before_target_predicts_stop():
+    source = list(range(100, 180))
+    history = source + source[:16]
+    matcher = StopSequences([source[26:28]]).matcher()
+    batch = SimpleNamespace(
+        model=_model("qwen4"),
+        tokens=[history],
+        max_tokens=[128],
+        _num_tokens=[0],
+        _matchers=[matcher],
+        samplers=[None],
+        fallback_sampler=None,
+    )
+    batch.model._omlx_drafter = SimpleNamespace(wide_after_one_window=True, bulk_copy=True)
+    state = SimpleNamespace(context_copy=None, batch_rows=1)
+    assert bg._context_copy_drafts(batch, state, [], block=2) == source[16:18]
+    state.context_copy.observe(2, 2)
+    batch.tokens = [history + source[16:18]]
+    assert bg._context_copy_drafts(batch, state, [], block=2) == source[18:27]
+    assert not matcher.advance(source[27])
+
+
 @pytest.mark.parametrize("short_match, width", [(True, 15), (False, 2)])
 def test_block_drafter_widens_after_one_matched_window(short_match, width):
     source = list(range(100, 180))
@@ -6213,17 +6236,21 @@ def test_block_drafter_widens_after_one_matched_window(short_match, width):
         (0.7, 32, 0, [15] * 5),
     ],
 )
-def test_whole_copies_widen_unless_a_lone_greedy_request(temp, rows, align, widths):
+@pytest.mark.parametrize("bulk_copy", [False, True])
+def test_whole_copies_widen_unless_a_lone_greedy_request(temp, rows, align, widths, bulk_copy):
     source = list(range(1000, 4000))
     history = source + source[:16]
     model = _model("qwen4")
-    model._omlx_drafter = SimpleNamespace(wide_after_one_window=True)
+    model._omlx_drafter = SimpleNamespace(wide_after_one_window=True, bulk_copy=bulk_copy)
+    if bulk_copy and rows == 1 and temp == 0.0:
+        widths = [255] * 5
     model._omlx_mtp_commit_align = align
     batch = SimpleNamespace(
         model=model,
         tokens=[history],
         max_tokens=[9000],
         _num_tokens=[0],
+        _matchers=[StopSequences([[9999]]).matcher()],
         samplers=[make_sampler(temp=temp)],
         fallback_sampler=None,
     )
@@ -6250,6 +6277,28 @@ def test_a_copy_grows_no_longer_than_its_match_supports():
         history += copied
     copier.extend(history, [1, 2, *source[200:216]])
     assert len(copier.propose(7, wide_limit=511)) == 15
+
+
+@pytest.mark.parametrize("periodic", [False, True])
+def test_bulk_copy_predicts_edits_from_committed_tokens(periodic):
+    rng = random.Random(817)
+    prompt = [rng.randrange(100, 999) for _ in range(300)]
+    if periodic:
+        edited = [77 if i % 11 == 0 else token for i, token in enumerate(prompt)]
+        observed = 28
+    else:
+        for i in range(17, len(prompt), 11):
+            prompt[i] = 35
+        edited = [77 if token == 35 else token for token in prompt]
+        observed = 34
+    copier = EditContextCopy(True, wide_after_one_window=True, max_copy=255)
+    history = prompt.copy()
+    for i in range(0, observed, 2):
+        committed = edited[i : i + 2]
+        copier.extend(history, committed)
+        history.extend(committed)
+        proposal = copier.propose(2, wide_limit=65)
+    assert proposal == edited[observed : observed + 65]
 
 
 def test_block_drafter_verifies_a_copy_past_its_block(monkeypatch):
