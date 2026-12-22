@@ -3333,6 +3333,22 @@ class VLMBatchedEngine(BaseEngine):
         if engram is not None:
             engram.close()
 
+        if (
+            self._vlm_model is not None
+            and getattr(self._vlm_model, "_omlx_ane_backend", None) == "mistral5"
+        ):
+            try:
+                from ..patches.mistral_large5.ane_prefill import (
+                    disable_mistral5_ane_prefill,
+                )
+
+                disable_mistral5_ane_prefill(self._vlm_model)
+            except Exception:
+                logger.warning(
+                    "Mistral5 ANE prefill state release failed during stop",
+                    exc_info=True,
+                )
+
         if self._vision_cache is not None:
             try:
                 self._vision_cache.close()
