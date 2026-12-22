@@ -423,14 +423,21 @@ class _QSAIndexerCache:
         if self._index_keys is None or self._index_position_ids is None:
             raise ValueError("QSA pooled keys require raw indexer state")
         complete_blocks = self._index_offset // compress_ratio
+        tag = self._pooled_index_tag
+        if cache_tag is None:
+            same_tag = tag is None
+        else:
+            same_tag = tag is not None and tag() is cache_tag
         if (
             self._pooled_index_ratio != compress_ratio
-            or self._pooled_index_tag is not cache_tag
+            or not same_tag
             or self._pooled_index_offset > complete_blocks
         ):
             self._invalidate_pooled_indexer()
             self._pooled_index_ratio = compress_ratio
-            self._pooled_index_tag = cache_tag
+            self._pooled_index_tag = (
+                None if cache_tag is None else weakref.ref(cache_tag)
+            )
 
         start_block = self._pooled_index_offset
         if start_block < complete_blocks:
