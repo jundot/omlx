@@ -63,6 +63,7 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     /// True when the model is structurally compatible with native MTP.
     let mtpCompatible: Bool?
     let mtpCompatibilityReason: String?
+    var drafterError: String? = nil
     /// Qwen4-Exp PLE mmap capability and server-side forced residency decision.
     let qwen4PleSsdOffloadSupported: Bool?
     let qwen4PleSsdOffloadForced: Bool?

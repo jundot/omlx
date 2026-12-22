@@ -75,7 +75,9 @@ from ..exceptions import (
 from ..logging_config import console_log_level, is_console_handler
 from ..lora_adapters import adapter_info, compatibility_problem, is_adapter_dir
 from ..model_discovery import (
+    JINA_OMNI_MODEL_TYPES,
     REASONING_EFFORT_LEVELS,
+    SKIP_VISION_ENCODER_MODEL_TYPES,
     _is_hf_cache_mlx_compatible,
     _resolve_hf_cache_entry,
     is_dflash_draft_config,
@@ -2581,7 +2583,8 @@ def _model_options(model_info: dict, settings) -> dict:
         "ane_prefill_default_fraction": ane_prefill_fraction(None, model_type),
         "ane_prefill_mlp_fractions": [1 / 3, 0.5] if ane_backend == "k2" else [],
         "ane_prefill_shared_fractions": [0, 1 / 3, 1] if ane_backend == "k2" else [],
-        "embedding_audio_supported": model_type == "embedding_gemma2",
+        "embedding_audio_supported": model_type == "embedding_gemma2"
+        or model_type in JINA_OMNI_MODEL_TYPES,
         # Lets the settings UIs hide the toggle the save would reject.
         "a8_prefill_supported": (
             not oqh
@@ -2763,7 +2766,10 @@ async def list_models(is_admin: bool = Depends(require_admin)):
                 )
         text_only_size = model_info.get("text_only_size") or 0
         vision_encoder_bytes = 0
-        if text_only_size and model_info.get("config_model_type") == "mistral_large5":
+        if (
+            text_only_size
+            and model_info.get("config_model_type") in SKIP_VISION_ENCODER_MODEL_TYPES
+        ):
             vision_encoder_bytes = model_info["estimated_size"] - text_only_size
 
         model_data = {
@@ -2823,6 +2829,7 @@ async def list_models(is_admin: bool = Depends(require_admin)):
             "dflash_compatibility_reason": compat_reason,
             "mtp_compatible": mtp_compat_ok,
             "mtp_compatibility_reason": mtp_compat_reason,
+            "drafter_error": model_info.get("drafter_error"),
             "moe_expert_offload_supported": moe_offload_supported,
             "moe_offload_allows_mtp": (
                 (model_info.get("config_model_type") or "").replace("-", "_").lower()
@@ -3256,7 +3263,7 @@ async def update_model_settings(
                         detail=f"Alias '{alias_value}' is already used by model '{mid}'",
                     )
             for mid in engine_pool._entries:
-                if mid != model_id and mid == alias_value:
+                if mid != model_id and mid.lower() == alias_value.lower():
                     raise HTTPException(
                         status_code=400,
                         detail=f"Alias '{alias_value}' conflicts with model directory name '{mid}'",

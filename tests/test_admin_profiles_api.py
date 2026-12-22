@@ -2172,3 +2172,13 @@ def test_apply_rejects_profile_draft_that_cannot_load(client, tmp_path):
     assert stored.temperature == 0.5
     assert stored.active_profile_name is None
     assert stored.specprefill_draft_model != missing
+
+
+def test_model_alias_rejects_directory_name_in_other_case(client):
+    c, _ = client
+    admin_routes._get_engine_pool()._entries["model-b"] = _FakeEntry("model-b")
+
+    r = c.put("/admin/api/models/model-b/settings", json={"model_alias": "Model-A"})
+
+    assert r.status_code == 400
+    assert "conflicts with model directory name 'model-a'" in r.json()["detail"]
