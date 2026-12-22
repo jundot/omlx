@@ -3925,6 +3925,12 @@ class _DiscoveredPlan:
             mx.clear_cache()
             return result
 
+        if kind == "snap_to_fp8":
+            weight, scale = (self._materialize_expr(child) for child in expr[1:])
+            result = mistral_large5_oq.snap_to_fp8(weight, scale)
+            mx.eval(result)
+            return result
+
         child_kinds = {"reshape", "slice", "transpose", "expand_dims", "astype", "mul"}
         if kind in child_kinds:
             arr = self._materialize_expr(expr[2])

@@ -8,6 +8,7 @@ import copy
 import gc
 import importlib.util
 import json
+import math
 import random
 import sys
 from types import SimpleNamespace
@@ -60,7 +61,7 @@ from omlx.utils.model_loading import (
     _is_mtp_compatible,
     maybe_apply_pre_load_patches,
 )
-from omlx.utils.sampling import make_sampler
+from omlx.utils.sampling import apply_min_p, make_sampler
 from test_mlx_vlm_muse_glimmer_compat import _tiny_config as _tiny_glimmer_config
 from test_scheduler_logits_processors import branchy_dfa, dfa_processor, forced_dfa
 
@@ -6636,6 +6637,107 @@ def test_batched_head_survives_join_and_staggered_finish(monkeypatch, family):
 
 
 @pytest.mark.parametrize("family", ["qwen_vlm", "qwen4"])
+def test_batched_head_drafts_between_commit_boundaries(monkeypatch, family):
+    previous = mlx_lm_mtp.is_mtp_active()
+    previous_depth = mlx_lm_mtp.get_mtp_depth()
+    mlx_lm_mtp.set_mtp_active(True)
+    mlx_lm_mtp.set_mtp_depth(3)
+    verify, draft = bg._run_verify_cycle_chain, batched_head.draft
+    materialize, backbone = bg._materialize_mtp_boundary_emit, bg._call_backbone_captured
+    cycles, batched, materialized = {}, [], []
+
+    def record_cycle(row, state, **kwargs):
+        key = (state.uid, len(row.tokens[0]))
+        cycles[key] = (tuple(state.drafts.tolist()), state.hist_offset)
+        return verify(row, state, **kwargs)
+
+    def record_draft(batch, jobs):
+        batched.append(len(jobs))
+        return draft(batch, jobs)
+
+    def record_materialize(row, state):
+        materialized.append(state.uid)
+        return materialize(row, state)
+
+    def accept_drafts(model, inputs, *args, **kwargs):
+        logits, *rest = backbone(model, inputs, *args, **kwargs)
+        targets = mx.concatenate(
+            [inputs[:, 1:], mx.argmax(logits[:, -1:], axis=-1)], axis=1
+        )
+        hit = mx.arange(logits.shape[-1]) == targets[..., None]
+        return (mx.where(hit, 0.0, -float("inf")), *rest)
+
+    monkeypatch.setattr(bg, "_DepthController", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bg, "_batch_policy_for_next", lambda batch: None)
+    monkeypatch.setattr(bg, "_run_verify_cycle_chain", record_cycle)
+    monkeypatch.setattr(batched_head, "draft", record_draft)
+    monkeypatch.setattr(bg, "_materialize_mtp_boundary_emit", record_materialize)
+    monkeypatch.setattr(bg, "_call_backbone_captured", accept_drafts)
+    try:
+        mx.random.seed(173)
+        model = _model(family)
+        mx.eval(model.parameters())
+        model._omlx_mtp_commit_align = 13
+        prompts = [[3, 4, 5, 6, 7], [3, 6, 7, 8, 4, 5, 6], [4, 5, 6]]
+
+        def run():
+            cycles.clear(), materialized.clear()
+            output, _ = generate(model, prompts, [41, 45, 43])
+            return output, dict(cycles), list(materialized)
+
+        together = run()
+        assert batched and together[2]
+        monkeypatch.setattr(batched_head, "eligible", lambda batch, rows: False)
+        assert together == run()
+    finally:
+        mlx_lm_mtp.set_mtp_active(previous)
+        mlx_lm_mtp.set_mtp_depth(previous_depth)
+
+
+@pytest.mark.parametrize("copying", [1, 2])
+def test_batched_head_yields_when_every_row_copies(monkeypatch, copying):
+    active = mlx_lm_mtp.is_mtp_active()
+    mlx_lm_mtp.set_mtp_active(True)
+    draft, backbone, batched = batched_head.draft, bg._call_backbone_captured, []
+
+    def record_draft(batch, jobs):
+        batched.append(len(jobs))
+        return draft(batch, jobs)
+
+    def accept_drafts(model, inputs, *args, **kwargs):
+        logits, *rest = backbone(model, inputs, *args, **kwargs)
+        following = mx.concatenate([inputs[:, 1:], inputs[:, -1:]], axis=1)
+        hit = mx.arange(logits.shape[-1]) == following[..., None]
+        return (mx.where(hit, 0.0, -float("inf")), *rest)
+
+    monkeypatch.setattr(bg, "_DepthController", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bg, "_batch_policy_for_next", lambda batch: None)
+    monkeypatch.setattr(batched_head, "draft", record_draft)
+    monkeypatch.setattr(bg, "_call_backbone_captured", accept_drafts)
+    monkeypatch.setattr(
+        bg._context_copy.ContextCopy,
+        "propose",
+        lambda self, limit: [9, 9] if self._ids[0] <= copying else [],
+    )
+    try:
+        model = _model("qwen_vlm")
+        mx.eval(model.parameters())
+        generate(model, [[1, 4, 5], [2, 4, 5]], [24, 24])
+        assert bool(batched) == (copying == 1)
+    finally:
+        mlx_lm_mtp.set_mtp_active(active)
+
+
+def test_context_copy_index_catches_up_without_a_rebuild():
+    history = list(range(40)) + list(range(20))
+    behind, fresh = (bg._context_copy.ContextCopy() for _ in range(2))
+    assert behind.extend(history[:45], [])
+    assert not behind.extend(history[:-1], history[-1:])
+    fresh.extend(history, [])
+    assert behind.propose(7) == fresh.propose(7) == list(range(20, 27))
+
+
+@pytest.mark.parametrize("family", ["qwen_vlm", "qwen4"])
 def test_cancel_restores_surviving_head_cache(monkeypatch, family):
     from mlx_lm.generate import BatchGenerator
 
@@ -7851,3 +7953,48 @@ def test_a_cluster_rank_gets_no_reading_sizer(monkeypatch):
         kept = bg._make_depth_sizer(gen_batch, drafter, 4)
         assert kept is (None if sizer.reads else sizer)
     assert bg._make_depth_sizer(gen_batch, SimpleNamespace(), 4) is None
+
+
+def test_min_p_verify_keeps_the_dense_support_of_each_row():
+    params = [(0.05, 0.7), (0.2, 1.0), (0.05, 0.5)]
+    samplers = [make_sampler(temp=t, top_p=1.0, min_p=p) for p, t in params]
+    assert not bg._min_p_eligible(make_sampler(temp=0.7, top_p=0.95, min_p=0.05), 1024)
+    mx.random.seed(0)
+    logits = mx.random.normal((3, 2, 1024)) * 1.5
+    ids, logp, exact = bg._min_p_support(samplers, logits)
+    assert exact.tolist() == [True] * 3
+    for row, (min_p, temp) in enumerate(params):
+        dense = apply_min_p(bg._logprobs(logits[row]), min_p) / temp
+        dense = dense - mx.logsumexp(dense, axis=-1, keepdims=True)
+        sparse = mx.put_along_axis(
+            mx.full((2, 1024), -mx.inf), ids[row], logp[row], axis=-1
+        )
+        assert mx.allclose(mx.exp(sparse), mx.exp(dense), atol=1e-6).item()
+        assert mx.array_equal(mx.isfinite(sparse), mx.isfinite(dense)).item()
+
+
+def test_min_p_verify_redraws_only_rows_wider_than_the_candidates():
+    samplers = [make_sampler(temp=1.0, top_p=1.0, min_p=p) for p in (0.05, 0.2)]
+    mx.random.seed(1)
+    logits = mx.stack([mx.random.normal((3, 1024)) * 1.5, mx.zeros((3, 1024))])
+    drafts = mx.array([[0, 1], [0, 1]], dtype=mx.uint32)
+    q = bg.SparseDraftQ(
+        mx.broadcast_to(mx.arange(4, dtype=mx.int32), (2, 4)),
+        mx.full((2, 4), -math.log(4), dtype=mx.float32),
+        1024,
+    )
+    packet, _ = bg._verify_stochastic_batch(samplers, logits, drafts, [q, q])
+    assert packet[:, -1].tolist() == [1, 0]
+    host, lp = packet[1].tolist(), bg._logprobs(logits[1])
+    assert len(bg._settled_verify(host, samplers[1], lp, drafts[1], q)) == 6
+
+
+def test_min_p_draft_reports_the_cut_distribution_it_drew_from():
+    sampler = make_sampler(temp=0.7, top_p=1.0, min_p=0.05)
+    mx.random.seed(2)
+    lp = bg._logprobs(mx.random.normal((1, 1024)) * 4)
+    token, ids, logq = bg._sample_draft_sparse(sampler, lp, 64)
+    want = apply_min_p(lp, 0.05) / 0.7
+    want = want - mx.logsumexp(want, axis=-1, keepdims=True)
+    assert mx.allclose(mx.exp(logq), mx.exp(want[:, ids]), atol=1e-6).item()
+    assert mx.isfinite(want[0, token]).all().item()

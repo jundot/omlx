@@ -888,7 +888,12 @@ def _launch_rows(launch) -> int:
 
 @cache
 def _decode_kernel(
-    mode: str, code: str, shared_code: str, activation=("silu",), small=False
+    mode: str,
+    code: str,
+    shared_code: str,
+    activation=("silu",),
+    small=False,
+    fused_act=False,
 ):
     mixed = shared_code != code
     body = (
@@ -896,6 +901,29 @@ def _decode_kernel(
         .replace("CENTRE_S", codes.centre_literal(shared_code))
         .replace("CENTRE", codes.centre_literal(code))
     )
+    if fused_act:
+        if mode.startswith("gu"):
+            body = gemv.replace_once(
+                body,
+                "y[size_t(M) * NSEL * NSPLIT * N + tg] = t;",
+                "y[size_t(M) * NSEL * NSPLIT * N + tg] = bfloat(t);",
+            )
+            body = gemv.replace_once(
+                body,
+                "*((device float4*)(y + ((size_t(row) * NSEL + s) * NSPLIT + split) * N + row0)) = float4(z[0], z[1], z[2], z[3]);",
+                "#pragma unroll\n    for (int q = 0; q < 4; ++q) z[q] = act(z[q]);\n    *((device bfloat4*)(y + ((size_t(row) * NSEL + s) * NSPLIT + split) * N + row0)) = bfloat4(float4(z[0], z[1], z[2], z[3]));",
+            )
+        else:
+            body = gemv.replace_once(
+                body,
+                "const device float* hp = h + (size_t(row) * NSEL + s) * NSPG * K;",
+                "const device bfloat* hp = h + (size_t(row) * NSEL + s) * K;",
+            )
+            body = gemv.replace_once(
+                body,
+                "float g = 0.0f;\n                for (int sp = 0; sp < NSPG; ++sp) g += hp[sp * K + j0 + r];\n                const float hv = act(g);",
+                "const float hv = float(hp[j0 + r]);",
+            )
     header = codes.HELPERS + _activation(activation) + codes.group_fma(code, 1)
     if mixed:
         header += _renamed(codes.group_fma(shared_code, 1), "group_fma")
@@ -913,7 +941,7 @@ def _decode_kernel(
     return live_rows.kernel(
         row=_LIVE_ROW.get(mode, _LIVE_ROW["dn"]),
         rows=_launch_rows,
-        name=f"omlx_trellis_moe_{mode}_{code}_{shared_code}_{tag}{'_s' if small else ''}",
+        name=f"omlx_trellis_moe_{mode}_{code}_{shared_code}_{tag}{'_s' if small else ''}{'_fa' if fused_act else ''}",
         input_names=inputs,
         output_names=outputs,
         header=header,
@@ -1071,6 +1099,9 @@ class MoEBlock:
         self._tmpl_dn = self._tmpl(inter, self.kr_dn, self.rot_dn, hidden) + [
             ("NSPG", hidden // self.kr)
         ]
+        self._gu_fused_act = (
+            not _gated(self.activation) and self.hidden == self.kr and not self.has_sh
+        )
         names = (
             "os_gu",
             "os_dn",
@@ -1122,10 +1153,16 @@ class MoEBlock:
         h, n, kr = self.hidden, self.n_gu, self.kr
         rows, nsel, sh = x.size // h, self.nsel, int(self.has_sh)
         routed = mode == "gu_route"
+        fused = self._gu_fused_act
         lead = rows * int(self.has_sh or routed)
         picks = [(rows, self.top_k)] * 2 if routed else []
         return _decode_kernel(
-            mode, self.code, self.shared_code, small=self.rot_gu < 512
+            mode,
+            self.code,
+            self.shared_code,
+            self.activation if fused else ("silu",),
+            small=self.rot_gu < 512,
+            fused_act=fused,
         )(
             inputs=[
                 self.v_gu,
@@ -1142,13 +1179,19 @@ class MoEBlock:
             grid=((lead + rows * nsel * (n // 128) * (h // kr)) * 256, 1, 1),
             threadgroup=(256, 1, 1),
             output_shapes=[(rows * nsel * (h // kr) * n + rows * sh,)] + picks,
-            output_dtypes=[mx.float32] + ([mx.uint32, route.dtype] if routed else []),
+            output_dtypes=[mx.bfloat16 if fused else mx.float32]
+            + ([mx.uint32, route.dtype] if routed else []),
         )
 
     def _down(self, mode, parts, inds, scores, rows, extra=(), **launch):
         nsplit = self.inter // self.kr_dn
         return _decode_kernel(
-            mode, self.code, self.shared_code, self.activation, self.rot_dn < 512
+            mode,
+            self.code,
+            self.shared_code,
+            self.activation,
+            self.rot_dn < 512,
+            fused_act=self._gu_fused_act,
         )(
             inputs=[
                 self.v_dn,
