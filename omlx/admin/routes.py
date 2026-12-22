@@ -915,7 +915,7 @@ class GlobalSettingsRequest(BaseModel):
     sampling_temperature: float | None = None
     sampling_top_p: float | None = None
     sampling_top_k: int | None = None
-    sampling_repetition_penalty: float | None = None
+    sampling_repetition_penalty: float | None = Field(default=None, ge=0.0)
 
     # Claude Code settings
     claude_code_mode: str | None = None

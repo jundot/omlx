@@ -2247,6 +2247,9 @@ _SAMPLING_NUMBER_RANGES = (
 # every in-flight request, so reject them before the request is scheduled.
 def _validate_sampling_params(request, engine: BaseEngine) -> None:
     for name, low, high in _SAMPLING_NUMBER_RANGES:
+        if name == "xtc_threshold" and not getattr(request, "xtc_probability", None):
+            # The sampler only builds the XTC filter when probability is above 0.
+            continue
         value = getattr(request, name, None)
         if value is None:
             continue
@@ -2269,7 +2272,9 @@ def _validate_sampling_params(request, engine: BaseEngine) -> None:
 
     top_k = getattr(request, "top_k", None)
     if top_k is None:
-        return
+        # The sampler uses the resolved value, and model or global settings can
+        # raise it past the vocabulary even when the request omits top_k.
+        top_k = get_sampling_params(None, None, getattr(request, "model", None))[2]
     if isinstance(top_k, bool) or not isinstance(top_k, int):
         raise InvalidRequestError(
             f"top_k must be an integer, but is {top_k!r}.",
@@ -4917,6 +4922,10 @@ async def create_completion(
             structured_outputs=_normalize_structured_outputs(None, request.grammar),
         )
 
+        # Must precede the streaming return below: an invalid value has to fail
+        # with a 400 instead of a 200 followed by an SSE error event.
+        _validate_sampling_params(request, engine)
+
         if request.stream:
             response_id = f"cmpl-{uuid.uuid4().hex[:8]}"
             keepalive = _resolve_keepalive("openai_completion")
@@ -4966,7 +4975,6 @@ async def create_completion(
             total_prompt_tokens = 0
             total_cached_tokens = 0
 
-            _validate_sampling_params(request, engine)
             (
                 temperature,
                 top_p,
@@ -6476,7 +6484,6 @@ async def stream_completion(
         getattr(engine, "tokenizer", None), prompt, prompt_token_ids=prompt_token_ids
     )
 
-    _validate_sampling_params(request, engine)
     (
         temperature,
         top_p,
