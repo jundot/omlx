@@ -15358,7 +15358,7 @@ class Scheduler:
                             )
                     if final_result.tool_calls:
                         output.tool_calls = final_result.tool_calls
-                    if final_result.finish_reason:
+                    if final_result.finish_reason and output.finish_reason != "length":
                         output.finish_reason = final_result.finish_reason
                     elif (
                         final_result.tool_call_failed

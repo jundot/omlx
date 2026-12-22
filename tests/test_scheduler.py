@@ -33,6 +33,7 @@ from mlx_lm.models.cache import BatchKVCache, CacheList, KVCache
 from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, SPMStreamingDetokenizer
 
 import omlx.scheduler as scheduler_module
+from omlx.adapter import muse_glimmer
 from omlx.adapter import output_parser as output_parser_module
 from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
@@ -8628,6 +8629,36 @@ class TestStopStringOutputBuffer:
 
         assert outputs[-1].finish_reason == "tool_calls"
         assert outputs[-1].tool_calls is None
+
+    def test_muse_glimmer_cut_call_keeps_length_finish(self, mock_model, monkeypatch):
+        scheduler = self._setup(mock_model)
+        request = scheduler.running["stop-output"]
+        request.sampling_params.stop = []
+        tokenizer = scheduler.tokenizer
+        tokenizer.pieces = {
+            **tokenizer.pieces,
+            100: ' to=write<|message|><atem:invoke name="write">\n',
+            101: '<atem:parameter name="path">a.py</atem:parameter>\n',
+            102: '<atem:parameter name="content">x = 1\ny =',
+        }
+        scheduler._build_state_machine(request)
+        monkeypatch.setattr(
+            muse_glimmer,
+            "create_streaming_detokenizer",
+            lambda tokenizer, model_path: _StopSequenceDetokenizer(tokenizer),
+        )
+        session = muse_glimmer.MuseGlimmerOutputParserSession(tokenizer)
+        scheduler._get_output_parser_session = lambda request_id: session
+
+        outputs, _ = scheduler._process_batch_responses(
+            [
+                self._response(100),
+                self._response(101),
+                self._response(102, finish_reason="length"),
+            ]
+        )
+
+        assert outputs[-1].finish_reason == "length"
 
     def test_partial_stop_prefix_is_flushed_on_eos(self, mock_model):
         scheduler = self._setup(mock_model)
