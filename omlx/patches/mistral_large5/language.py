@@ -16,7 +16,12 @@ from .. import qwen35_verify_qmm
 from ..mlx_lm_mtp import prompt_priming
 from .config import MistralLarge5LayerSpec, TextConfig
 from .gdp import MistralGDPAttention, gdp_recurrence
-from .kernels import affine_decode_head, affine_q4_decode_head, wide_read2_rms_norm
+from .kernels import (
+    affine_decode_head,
+    affine_q4_decode_head,
+    wide_read2_rms_norm,
+    wide_write_read_rms_norm,
+)
 from .moe import (
     ClampedReLU2FeedForward,
     MistralLatentMoE,
@@ -154,6 +159,30 @@ class MistralLarge5DecoderLayer(nn.Module):
                 self.mlp.shortcut_norm.weight,
                 self.input_layernorm.eps,
             )
+            ane_shortcut = self.__dict__.get("_omlx_ane_shortcut_state")
+            mask_ok = mask is None if self.is_linear_attention else (
+                mask is None or mask == "causal"
+            )
+            if (
+                ane_shortcut is not None
+                and not self.training
+                and mask_ok
+                and streams.ndim == 4
+                and streams.shape[0] == 1
+                and ane_shortcut.accepts(int(streams.shape[1]))
+                and not self.mlp.switch_mlp.offloaded
+                and not qwen35_verify_qmm.is_row_exact_armed()
+            ):
+                return ane_shortcut.forward_layer(
+                    self,
+                    streams,
+                    mixer_in,
+                    shortcut_in,
+                    mask=mask,
+                    cache=cache,
+                    shared_topk_idx=shared_topk_idx,
+                    gdn_sink=gdn_sink,
+                )
         else:
             mixer_in = self.attention_wide_residual.read_normed(
                 streams, self.input_layernorm
@@ -169,13 +198,18 @@ class MistralLarge5DecoderLayer(nn.Module):
                 mixer_in, mask=mask, cache=cache, shared_topk_idx=shared_topk_idx
             )
 
-        streams = self.attention_wide_residual.write(streams, mixer_out)
-
         if self.mlp is not None:
             assert self.ffn_wide_residual is not None
             assert self.post_attention_layernorm is not None
-            ffn_in = self.ffn_wide_residual.read_normed(
-                streams, self.post_attention_layernorm
+            streams, ffn_in = wide_write_read_rms_norm(
+                streams,
+                mixer_out,
+                self.attention_wide_residual.write_logit,
+                self.attention_wide_residual.retention_logit,
+                self.attention_wide_residual.max_forget,
+                self.ffn_wide_residual.read_logit,
+                self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.eps,
             )
             if isinstance(self.mlp, MistralLatentMoE):
                 assert shortcut_in is not None
@@ -183,6 +217,8 @@ class MistralLarge5DecoderLayer(nn.Module):
             else:
                 ffn_out = self.mlp(ffn_in)
             streams = self.ffn_wide_residual.write(streams, ffn_out)
+        else:
+            streams = self.attention_wide_residual.write(streams, mixer_out)
 
         return streams, next_topk
 
@@ -246,6 +282,45 @@ class MistralLarge5Model(nn.Module):
             (h.shape[0], h.shape[1], self.num_residual_streams, h.shape[2]),
         )
 
+        causal_cfg = self.__dict__.get("_omlx_ane_causal_pipeline_config")
+        ane_seq = int(self.__dict__.get("_omlx_ane_prefill_sequence_length", 0) or 0)
+        ane_active = bool(
+            (causal_cfg is not None and causal_cfg.active)
+            or (
+                ane_seq > 0
+                and (
+                    self.__dict__.get("_omlx_ane_mlp_prefill_count", 0)
+                    or self.__dict__.get("_omlx_ane_gdn_prefill_count", 0)
+                )
+            )
+        )
+        if (
+            ane_active
+            and not self.training
+            and gdn_sink is None
+            and streams.shape[0] == 1
+            and not isinstance(fa_mask, mx.array)
+            and ssm_mask is None
+            and not qwen35_verify_qmm.is_row_exact_armed()
+        ):
+            eff_seq = (
+                causal_cfg.sequence_length
+                if causal_cfg is not None and causal_cfg.active
+                else ane_seq
+            )
+            if eff_seq > 0 and int(streams.shape[1]) > eff_seq:
+                from .ane_prefill import run_mistral5_ane_tiled
+
+                streams = run_mistral5_ane_tiled(
+                    self,
+                    streams,
+                    h,
+                    layer_caches,
+                    sequence_length=eff_seq,
+                    causal_cfg=causal_cfg,
+                )
+                return self.wide_residual_readout.read_normed(streams, self.norm)
+
         shared_topk: mx.array | None = None
         for layer, layer_cache in zip(self.layers, layer_caches):
             mask = ssm_mask if layer.is_linear_attention else fa_mask
@@ -302,6 +377,8 @@ class LanguageModel(nn.Module):
         self._omlx_mtp_multi_request = active
         self._omlx_mtp_batch_rollback = active
         self._omlx_mtp_head_hidden_normed = True
+        self._omlx_mtp_max_verify_rows = 16
+        self._omlx_mtp_wide_after_one_window = True
         max_depth = int((self.config.mtp_config or {}).get("depth", 3))
         self._omlx_mtp_depth = max(1, min(int(depth), max_depth))
         self._omlx_mtp_depth_fixed = bool(depth_fixed)

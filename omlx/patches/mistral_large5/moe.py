@@ -12,6 +12,7 @@ from mlx_lm.models.switch_layers import (
 )
 
 from ...custom_kernels.quant_matmul import fast as quant_fast
+from .. import qwen35_verify_qmm
 from ..inkling2.kernels import route_topk
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
@@ -19,6 +20,8 @@ from .config import TextConfig
 from .kernels import (
     clamped_relu2_fast,
     mxfp4_relu2,
+    mxfp4_w2_sparse_slots,
+    mxfp4_w2_sparse_weighted_sum,
     mxfp4_w2_weighted_sum,
     wide_read_rms_norm,
     wide_write,
@@ -77,6 +80,16 @@ class ClampedReLU2FeedForward(nn.Module):
         self.w2 = nn.Linear(intermediate_size, hidden_size, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
+        ane_ffn = self.__dict__.get("_omlx_ane_ffn_state")
+        if (
+            ane_ffn is not None
+            and not self.training
+            and x.ndim == 3
+            and x.shape[0] == 1
+            and ane_ffn.accepts(int(x.shape[1]))
+            and not qwen35_verify_qmm.is_row_exact_armed()
+        ):
+            return ane_ffn.forward(x, self.clamp_scale)
         return self.w2(clamped_relu2(self.w1(x), self.clamp_scale))
 
 
@@ -149,6 +162,7 @@ class SwitchClampedReLU2MLP(nn.Module):
                     mode=w.mode,
                 )
             x = x_tok[row_map]
+        sparse_inplace = bool(self.__dict__.get("_omlx_sparse_w2_inplace", False))
         if fused:
             h = mxfp4_relu2(x, w.weight, w.scales, indices, self.clamp_scale)
             w2 = self.w2
@@ -158,15 +172,24 @@ class SwitchClampedReLU2MLP(nn.Module):
                 and w2.mode == "mxfp4"
                 and w2.bits == 4
                 and w2.group_size == 32
-                and w2.weight.shape[1:] == (768, 512)
                 and "bias" not in w2
             ):
-                return mxfp4_w2_weighted_sum(h, w2.weight, w2.scales, indices, scores)
+                if sparse_inplace:
+                    return mxfp4_w2_sparse_weighted_sum(
+                        h, w2.weight, w2.scales, indices, scores
+                    )
+                if w2.weight.shape[1:] == (768, 512):
+                    return mxfp4_w2_weighted_sum(
+                        h, w2.weight, w2.scales, indices, scores
+                    )
         else:
             if h is None:
                 h = w(x, idx, sorted_indices=do_sort)
             h = clamped_relu2(h, self.clamp_scale)
-        y = self.w2(h, idx, sorted_indices=do_sort)
+        if sparse_inplace:
+            y = mxfp4_w2_sparse_slots(h, self.w2.weight, self.w2.scales, idx)
+        else:
+            y = self.w2(h, idx, sorted_indices=do_sort)
         if do_sort:
             if weighted_sum and _can_sum_routes(y, indices):
                 return quant_fast.moe_weighted_sum(y, inv_order, scores)
@@ -299,12 +322,15 @@ class MistralLatentMoE(nn.Module):
         )
         return inds, weights
 
-    def __call__(self, ffn_input: mx.array, shortcut_input: mx.array) -> mx.array:
+    def _forward_routed(self, shortcut_input: mx.array) -> mx.array:
         inds, weights = self._route(shortcut_input)
         routed_in = self.routed_expert_down_proj(shortcut_input)
         routed_out = self.switch_mlp(
             routed_in, inds, scores=weights, weighted_sum=True
         )
-        routed_out = self.routed_expert_up_proj(self.routed_expert_norm(routed_out))
+        return self.routed_expert_up_proj(self.routed_expert_norm(routed_out))
+
+    def __call__(self, ffn_input: mx.array, shortcut_input: mx.array) -> mx.array:
+        routed_out = self._forward_routed(shortcut_input)
         shared_out = self.shared_experts(ffn_input)
         return routed_out + shared_out
