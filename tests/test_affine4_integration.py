@@ -32,6 +32,8 @@ from omlx.cache.type_registry import CacheTypeRegistry
 from omlx.engine_pool import EnginePool
 from omlx.model_settings import ModelSettings
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
+from omlx.patches.mlx_lm_mtp import batch_generator as mtp_batch
 from omlx.patches.turboquant_attention import apply_turboquant_attention_patch
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, _is_turboquant_kv_family_cache
@@ -678,3 +680,41 @@ def test_qwen4_qsa_quantized_ssd_prefix_cache_roundtrip_zero_shift(
         scheduler._turboquant_kv_bits = bits
         scheduler._apply_turboquant_kv_convert(restored)
         assert mx.array_equal(packed, restored[1].keys[0]).item()
+
+
+def _cache_batch(layers):
+    batch = SimpleNamespace(prompt_cache=layers, uids=[0, 1, 2])
+    batch.extract_cache = lambda i: [c.extract(i) for c in batch.prompt_cache]
+    return batch
+
+
+def test_replacing_a_row_holds_one_layer_of_the_batch_at_a_time():
+    kv = mx.zeros((1, 2, 2048, 64), dtype=mx.bfloat16)
+
+    def row():
+        cache = Affine8KVCache()
+        cache.update_and_fetch(kv, kv)
+        return cache
+
+    batch = _cache_batch(
+        [BatchAffine8KVCache.merge([row() for _ in range(3)]) for _ in range(4)]
+    )
+    replacement = [row() for _ in range(4)]
+    mx.eval([c.state for c in [*batch.prompt_cache, *replacement]])
+    bank = sum(c.nbytes for c in batch.prompt_cache)
+    mx.synchronize()
+    active = mx.get_active_memory()
+    mx.reset_peak_memory()
+    mtp_batch._replace_cache_rows(batch, {1: replacement})
+    assert mx.get_peak_memory() - active < bank // 2
+
+
+def test_replacing_a_row_leaves_row_backed_caches_undensified():
+    def row():
+        cache = DeepseekV41Cache()
+        cache[1] = mx.zeros((1, 8, 4))
+        return cache
+
+    batch = _cache_batch([DeepseekV41Cache.merge([row() for _ in range(3)])])
+    mtp_batch._replace_cache_rows(batch, {1: [row()]})
+    assert batch.prompt_cache[0]._dense is None

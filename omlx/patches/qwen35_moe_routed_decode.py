@@ -92,7 +92,6 @@ from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
 from .moe_verify_gather import _HEADER as _QMV_HEADER
 from .qwen35_moe_router import (
     TOPK_HEADER,
-    VERIFY_MAX_ROWS,
     fused_router_topk,
     router_eligible,
     router_gemv,
@@ -100,8 +99,10 @@ from .qwen35_moe_router import (
     softmax_topk_row,
     softmax_topk_rows,
 )
+from .qwen35_moe_weighted_sum import routed_nax_moe
 from .qwen35_verify_qmm import _is_armed as is_verify_armed
 from .qwen35_verify_qmm import is_row_exact_armed
+from .row_exact_qmv import MAX_ROWS as _ROW_EXACT_MAX_ROWS
 from .row_exact_qmv import quantized_linear as row_exact_linear
 
 logger = logging.getLogger(__name__)
@@ -119,6 +120,7 @@ _PROVEN = False
 # four rows on the gate+up launch runs out of ALU headroom and the separate
 # routing launch is as fast or faster (M5 Ultra, oQ5e shapes).
 _TOPK_FOLD_MAX_ROWS = 3
+WINDOW_MAX_ROWS = 64
 _WINDOW_DISABLED = False
 _WINDOW_PROVEN = False
 
@@ -1226,7 +1228,7 @@ def routed_window_logits(plan: _Plan, x, logits):
 
 def routed_verify_window(block, x):
     """The block's output for a verify window ``x`` ([B, L, hidden],
-    1..``VERIFY_MAX_ROWS`` rows), each row bit-identical to the fused
+    1..``WINDOW_MAX_ROWS`` rows), each row bit-identical to the fused
     one-token call on that row, or None outside the fused layout.
 
     Router gemv, gate+up (with the softmax + top-k folded in) and
@@ -1242,15 +1244,17 @@ def routed_verify_window(block, x):
         return None
     hidden = x.shape[-1]
     rows = x.size // hidden
-    if not 1 <= rows <= VERIFY_MAX_ROWS or not router_eligible(
-        x, block.num_experts, VERIFY_MAX_ROWS
+    if not 1 <= rows <= WINDOW_MAX_ROWS or not router_eligible(
+        x, block.num_experts, WINDOW_MAX_ROWS
     ):
         return None
     plan = cached_per_module(block, "_omlx_routed_decode_plan", _build_plan, depth=2)
     if plan is None or plan.hidden != hidden or plan.dtype != x.dtype or not plan.fold:
         return None
     gate = block.get("gate")
-    if plan.router_logits is None and not _quantized_ok(gate, nn.QuantizedLinear):
+    if plan.router_logits is None and (
+        rows > _ROW_EXACT_MAX_ROWS or not _quantized_ok(gate, nn.QuantizedLinear)
+    ):
         return None
     x = x.reshape(rows, hidden)
     if plan.router_logits is not None:
@@ -1262,7 +1266,7 @@ def routed_verify_window(block, x):
         logits = row_exact_linear(gate, x)
     folded = _topk_folds(plan, logits)
     if not folded:
-        routing = softmax_topk_rows(logits, plan.top_k, VERIFY_MAX_ROWS)
+        routing = softmax_topk_rows(logits, plan.top_k, WINDOW_MAX_ROWS)
         if routing is None:
             routing = fused_router_topk(mx.softmax(logits, axis=-1, precise=True), plan.top_k)
         inds, scores = routing
@@ -1298,9 +1302,11 @@ def _ensure_verify_window_patch(cls) -> None:
 
     @wraps(original)
     def verify_window(self, feed_forward, x):
-        armed = is_row_exact_armed() or is_verify_armed()
-        if armed and isinstance(feed_forward, cls):
-            y = routed_verify_window(feed_forward, x)
+        row_exact = is_row_exact_armed()
+        if (row_exact or is_verify_armed()) and isinstance(feed_forward, cls):
+            y = None if row_exact else routed_nax_moe(feed_forward, x)
+            if y is None:
+                y = routed_verify_window(feed_forward, x)
             if y is not None:
                 return y.reshape(x.shape)
         return original(self, feed_forward, x)
