@@ -85,6 +85,13 @@ def test_main_reaches_uvicorn_with_model_dir(module_entry):
     uvicorn_run.assert_called_once()
 
 
+def test_main_serves_the_model_dir_argument(module_entry, tmp_path):
+    server, _ = module_entry
+    model_dir = (tmp_path / "models").resolve()
+    assert server._server_state.global_settings.model.model_dirs == [str(model_dir)]
+    assert server._server_state.hf_downloader.model_dir == model_dir
+
+
 def test_main_defaults_to_loopback(module_entry):
     _, uvicorn_run = module_entry
     assert uvicorn_run.call_args.kwargs["host"] == "127.0.0.1"

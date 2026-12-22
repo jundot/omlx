@@ -10424,6 +10424,7 @@ model and sampling defaults are managed via the admin page.
     from .settings import GRACEFUL_SHUTDOWN_TIMEOUT_S, init_settings
 
     settings = init_settings()
+    settings.model.model_dirs = [args.model_dir]
     if args.host is not None:
         settings.server.host = args.host
     if args.api_key is not None:
