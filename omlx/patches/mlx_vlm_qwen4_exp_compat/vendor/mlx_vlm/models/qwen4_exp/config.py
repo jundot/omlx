@@ -66,6 +66,10 @@ class TextConfig(BaseModelConfig):
     mtp_num_experts_per_tok: Optional[int] = None
     mtp_use_dedicated_embeddings: bool = False
     mtp: Optional[Dict] = None
+    # Looped recurrent-depth config (Looped-Qwen4-35B-A3B sidecar). When set, the
+    # core layers [core_start, core_end) run ``num_passes`` times per token with
+    # cross-pass bridges. ``None`` (default) keeps stock single-pass behaviour.
+    loop_config: Optional[Dict] = None
     eos_token_id: Optional[Union[int, List[int]]] = None
     tie_word_embeddings: bool = False
     attention_bias: bool = False
@@ -149,6 +153,35 @@ class TextConfig(BaseModelConfig):
             )
         if self.ple_layer_ids and self.eos_token_id is None:
             raise ValueError("eos_token_id is required when PLE is enabled")
+
+        # Looped recurrent-depth validation.
+        if self.loop_config is not None:
+            core_start = self.loop_config.get("core_start")
+            core_end = self.loop_config.get("core_end")
+            num_passes = self.loop_config.get("num_passes", 1)
+            if core_start is None or core_end is None:
+                raise ValueError("loop_config requires core_start and core_end")
+            if not (0 <= core_start < core_end <= self.num_hidden_layers):
+                raise ValueError(
+                    f"loop_config core [{core_start}, {core_end}) outside "
+                    f"[0, {self.num_hidden_layers})"
+                )
+            if num_passes < 1:
+                raise ValueError(f"loop_config num_passes must be >= 1, got {num_passes}")
+            # Core boundaries must land on attention-residual block boundaries
+            # (each macro-block is full_attention_interval layers: [3 GDN + 1 QSA]).
+            block = self.full_attention_interval
+            if core_start % block or core_end % block:
+                raise ValueError(
+                    f"loop_config core [{core_start}, {core_end}) must align to "
+                    f"block boundaries (every {block} layers)"
+                )
+            self.loop_config = {
+                **self.loop_config,
+                "num_passes": int(num_passes),
+                "core_start": int(core_start),
+                "core_end": int(core_end),
+            }
 
         if self.rope_parameters:
             if (
