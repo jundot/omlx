@@ -69,7 +69,7 @@ class TestLoginPage:
     def test_skip_auth_on_loopback_redirects_to_dashboard(self, web):
         client, settings = web
         settings.auth.skip_api_key_verification = True
-        resp = client.get("/admin", headers=HTML)
+        resp = client.get("http://127.0.0.1:8000/admin", headers=HTML)
         assert resp.status_code == 302
         assert resp.headers["location"] == "/admin/dashboard"
 

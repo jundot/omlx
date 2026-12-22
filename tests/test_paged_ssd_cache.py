@@ -717,6 +717,29 @@ class TestPagedSSDCacheManager:
             1024,
         )
 
+    def test_warm_files_reads_only_the_terminal_rotating_snapshot(self, tmp_path):
+        files = []
+        for i in range(3):
+            path = tmp_path / f"{i}.safetensors"
+            size = _write_safetensors_no_mx(
+                str(path),
+                {
+                    "layer_0_state_0": (bytes(8192), "U8", [8192]),
+                    "layer_1_tq_k_indices": (bytes(4100), "U8", [4100]),
+                    "layer_2_state_0": (bytes(2048), "U8", [2048]),
+                    "layer_3_state_0": (bytes(512), "U8", [512]),
+                },
+                {
+                    "layer_cache_types": json.dumps(
+                        ["RotatingKVCache", "Affine8KVCache", "RotatingKVCache", "KVCache"]
+                    )
+                },
+            )
+            files.append((path, size))
+        assert PagedSSDCacheManager.warm_files(
+            files, threading.Event(), True, chunk_bytes=1024
+        ) == (3, 3 * size - 2 * (8192 + 2048))
+
     def test_enforce_size_limit(self, tmp_path: Path):
         """Test enforcing size limit."""
         manager = PagedSSDCacheManager(
@@ -5112,7 +5135,6 @@ class TestManagersShareOneDirectory:
         a = self._open(tmp_path, "a", 1 << 30)
         warm_path = self._save(a, warm)
         cold_path = self._save(a, cold)
-        # File times do not record reads, so only the live LRU protects it.
         assert a.load_block(warm) is not None
         size = warm_path.stat().st_size
 
@@ -5130,6 +5152,25 @@ class TestManagersShareOneDirectory:
         finally:
             a.close()
             b.close()
+
+    @pytest.mark.parametrize("load", ["load_block", "load_block_with_metadata"])
+    def test_read_order_survives_a_restart(self, tmp_path: Path, load: str):
+        warm, cold = b"\x11" * 32, b"\x12" * 32
+        a = self._open(tmp_path, "a", 1 << 30)
+        warm_path = self._save(a, warm)
+        cold_path = self._save(a, cold)
+        os.utime(warm_path, (100, 100))
+        os.utime(cold_path, (101, 101))
+        getattr(a, load)(warm)
+        size = warm_path.stat().st_size
+        a.close()
+
+        reopened = self._open(tmp_path, "a", size * 3 // 2)
+        try:
+            assert warm_path.exists() and reopened.has_block(warm)
+            assert not cold_path.exists() and not reopened.has_block(cold)
+        finally:
+            reopened.close()
 
     def test_auto_limit_includes_blocks_of_other_managers(self, tmp_path: Path):
         free = 1 << 30

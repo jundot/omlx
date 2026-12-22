@@ -76,6 +76,23 @@ class TestExtractGemma4Messages:
             {"name": "get_weather", "response": "sunny"}
         ]
 
+    def test_tool_result_image_follows_model_turn_as_user_message(self):
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}}
+        messages = [
+            Message(role="user", content="What is on screen?"),
+            _assistant_with_calls(_tool_call_dict("c1", "screenshot")),
+            Message(
+                role="tool",
+                tool_call_id="c1",
+                content=[{"type": "text", "text": "captured"}, image],
+            ),
+        ]
+        result = extract_gemma4_messages(messages)
+        assert result[1]["tool_responses"] == [
+            {"name": "screenshot", "response": "captured"}
+        ]
+        assert result[2] == {"role": "user", "content": [image]}
+
     def test_function_name_resolved_from_tool_call_id(self):
         messages = [
             _assistant_with_calls(

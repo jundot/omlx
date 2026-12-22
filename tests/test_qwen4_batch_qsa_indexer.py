@@ -18,6 +18,7 @@ from mlx_vlm.models.qwen4_exp.cache import dynamic_roll  # noqa: E402
 from mlx_vlm.models.qwen4_exp.language import (  # noqa: E402
     BatchQSAKVCache,
     QSAKVCache,
+    QSAQuantizedKVCache,
     _append_indexer_positions,
 )
 
@@ -224,3 +225,46 @@ def test_qsa_filter_lands_indexer_on_ladder(mrope):
     for step in range(6):
         append(2, 600 + 4 * step)
         assert int(batch._index_keys.shape[1]) == width
+
+
+def _quantized_row(length, seed):
+    cache = QSAQuantizedKVCache(group_size=64, bits=8)
+    cache.update_and_fetch(
+        _rnd((1, H, length, 64), seed), _rnd((1, H, length, 64), seed + 1)
+    )
+    cache.update_indexer(
+        _rnd((1, length, 64), seed + 2), mx.arange(length, dtype=mx.int32)[None]
+    )
+    return cache
+
+
+def _settled_bytes(*caches):
+    mx.eval([c.state for c in caches])
+    mx.synchronize()
+    return mx.get_active_memory()
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: _row(3000, 1),
+        lambda: _quantized_row(3000, 1),
+        lambda: BatchQSAKVCache.merge([_row(3000, 1)]),
+    ],
+)
+def test_extracting_the_only_row_of_a_bank_allocates_nothing(build):
+    bank = build()
+    before = _settled_bytes(bank)
+    row = bank.extract(0)
+    assert _settled_bytes(bank, row) - before < row.keys[0].nbytes // 4
+
+
+def test_the_last_row_of_a_larger_bank_releases_the_other_rows():
+    before = mx.get_active_memory()
+    bank = BatchQSAKVCache.merge([_row(3000, seed) for seed in (1, 11, 21, 31)])
+    bank.filter(mx.array([0]))
+    row = bank.extract(0)
+    _settled_bytes(row)
+    del bank
+    held = _settled_bytes(row) - before
+    assert held < 2 * (row.keys.nbytes + row.values.nbytes)

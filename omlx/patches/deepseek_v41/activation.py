@@ -217,20 +217,93 @@ _ROPE_SOURCE = r"""
 """
 
 
+_ROPE_GROUPED_SOURCE = r"""
+    const uint i = thread_position_in_grid.x * 8;
+    if (i >= uint(N)) return;
+    const uint d = i % D;
+    const uint g_row = (H / G) * D;
+    const uint hg = (i / D) % (H / G);
+    const uint l = (i / g_row) % L;
+    const uint g = (i / (g_row * L)) % G;
+    const uint b = i / (g_row * L * G);
+    const uint h = g * (H / G) + hg;
+    const uint src = HEADS_MAJOR ? (((b * H + h) * L + l) * D + d)
+                                 : (((b * L + l) * H + h) * D + d);
+    float v[8];
+    for (int j = 0; j < 8; ++j) v[j] = float(x[src + j]);
+    if (d >= uint(D - RD)) {
+        const uint p = l * (RD / 2) + (d - (D - RD)) / 2;
+        for (int j = 0; j < 8; j += 2) {
+            const float cs = cosv[p + j / 2], sn = INVERSE ? -sinv[p + j / 2] : sinv[p + j / 2];
+            const float a = v[j], b2 = v[j + 1];
+            v[j] = float(T(a * cs - b2 * sn));
+            v[j + 1] = float(T(a * sn + b2 * cs));
+        }
+    }
+    if (!QUANT) {
+        for (int j = 0; j < 8; ++j) y[i + j] = T(v[j]);
+        return;
+    }
+    float amax = 0.0f;
+    for (int j = 0; j < 8; ++j) amax = max(amax, abs(v[j]));
+    amax = max(amax, simd_shuffle_xor(amax, 1u));
+    amax = max(max(amax, simd_shuffle_xor(amax, 2u)), 1e-4f);
+    const uint scale_bits = as_type<uint>(amax * (1.0f / 448.0f));
+    const int scale_exponent = int((scale_bits >> 23) & 0xFFu) - 127 + int((scale_bits & 0x7FFFFFu) != 0u);
+    const float scale = as_type<float>(uint(scale_exponent + 127) << 23);
+    for (int j = 0; j < 8; ++j) {
+        const float scaled = clamp(v[j] / scale, -448.0f, 448.0f);
+        const float a = abs(scaled);
+        const int step_exponent = max(int((as_type<uint>(a) >> 23) & 0xFFu) - 127 - 3, -9);
+        const float step = as_type<float>(uint(step_exponent + 127) << 23);
+        y[i + j] = T(sign(scaled) * min(rint(a / step) * step, 448.0f) * scale);
+    }
+"""
+
+
 @cache
-def _rope_kernel():
+def _rope_kernel(grouped=False):
     return mx.fast.metal_kernel(
-        name="v41_rope_activation",
+        name="v41_rope_grouped_activation" if grouped else "v41_rope_activation",
         input_names=["x", "cosv", "sinv"],
         output_names=["y"],
-        source=_ROPE_SOURCE,
+        source=_ROPE_GROUPED_SOURCE if grouped else _ROPE_SOURCE,
     )
 
 
-def rope_activation(x, cos, sin, inverse=False, quantize=False, heads_major=False):
-    """_ROPE_SOURCE for cos / sin [L, RD / 2] (fp32); see language.rope for the arguments."""
+def rope_activation(
+    x, cos, sin, inverse=False, quantize=False, heads_major=False, groups=0
+):
+    """_ROPE_SOURCE for cos / sin [L, RD / 2] (fp32); see language.rope for the arguments.
+
+    When ``groups > 0``, ``x`` is 4D ([B, H, L, D] if ``heads_major`` else [B, L, H, D])
+    and the output is emitted directly in grouped [B, groups, L, (H / groups) * D] order
+    so wo_a consumes a contiguous batched tensor without a transposing copy.
+    """
     rd = cos.shape[-1] * 2
     length = x.shape[2] if heads_major else x.shape[1]
+    if groups > 0:
+        heads = x.shape[1] if heads_major else x.shape[2]
+        dim = x.shape[3]
+        return _rope_kernel(grouped=True)(
+            inputs=[x, cos, sin],
+            template=[
+                ("T", x.dtype),
+                ("N", x.size),
+                ("D", dim),
+                ("RD", rd),
+                ("L", length),
+                ("H", heads),
+                ("G", groups),
+                ("INVERSE", bool(inverse)),
+                ("QUANT", bool(quantize)),
+                ("HEADS_MAJOR", bool(heads_major)),
+            ],
+            grid=(x.size // 8, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(x.shape[0], groups, length, (heads // groups) * dim)],
+            output_dtypes=[x.dtype],
+        )[0]
     shape = (x.shape[0], length, x.shape[1], x.shape[3]) if heads_major else x.shape
     return _rope_kernel()(
         inputs=[x, cos, sin],

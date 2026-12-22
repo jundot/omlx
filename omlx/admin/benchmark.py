@@ -21,12 +21,14 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, field_validator
 
+from .._version import __version__
 from ..custom_kernels.quant_matmul import fast as quant_fast
 from ..model_discovery import model_display_name
 from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
     a8_prefill_on,
     ced_prefill_on,
+    dflash_draft_quant_on,
     oq_a8_model_supported,
 )
 from ..prefill_helper.manager import PrefillHelperManager
@@ -431,6 +433,9 @@ _UPLOADED_SETTING_FIELDS = (
     "qwen35_ane_prefill_cpu_gdn_fraction",
     "qwen35_ane_prefill_cpu_threads",
     "qwen35_ane_prefill_cpu_shared_resource",
+    "qwen35_ane_prefill_causal_pipeline",
+    "qwen35_ane_prefill_attn_mlp_fraction",
+    "qwen35_ane_prefill_attn_q_gate",
 )
 
 _PATH_VALUED_SETTING_FIELDS = frozenset(
@@ -491,6 +496,10 @@ def _filter_uploaded_settings(
             filtered.pop("a8_prefill_min_tokens", None)
         if model_type == "deepseek_v41":
             filtered["deepseek_v41_ced_prefill_enabled"] = ced_prefill_on(
+                model_settings
+            )
+        if filtered.get("dflash_enabled"):
+            filtered["dflash_draft_quant_enabled"] = dflash_draft_quant_on(
                 model_settings
             )
 
@@ -1719,6 +1728,9 @@ class _ChatBenchmark:
 
 OMLX_AI_API_URL = "https://omlx.ai/api/benchmarks"
 OMLX_AI_BEST_URL = f"{OMLX_AI_API_URL}/best"
+OMLX_AI_HEADERS = {
+    "User-Agent": f"oMLX/{__version__} (+https://github.com/jundot/omlx)"
+}
 
 # The leaderboard accepts model_name up to 150 characters.
 _MAX_MODEL_NAME_LEN = 150
@@ -1821,10 +1833,12 @@ def _sanitize_upload_error(resp: Any) -> str:
         or "just a moment" in body_head
         or "cf-chl" in body_head
     ):
+        ray = headers.get("cf-ray")
+        ray_note = f", Ray ID {ray}" if ray else ""
         return (
-            f"Upload blocked by Cloudflare (HTTP {status}). "
-            f"This is a server-side issue with omlx.ai — retry later or "
-            f"report it to the maintainer."
+            f"Cloudflare challenged this request to omlx.ai "
+            f"(HTTP {status}{ray_note}). The block applies to your network, "
+            f"so retrying will not help. Report it to the maintainer."
         )
 
     try:
@@ -1850,7 +1864,6 @@ async def _upload_to_omlx_ai(run: BenchmarkRun, engine_pool: Any) -> None:
     """
     import requests
 
-    from .._version import __version__
     from ..utils.hardware import (
         compute_owner_hash,
         get_chip_name,
@@ -2013,6 +2026,7 @@ async def _upload_to_omlx_ai(run: BenchmarkRun, engine_pool: Any) -> None:
                 requests.post,
                 OMLX_AI_API_URL,
                 json=payload,
+                headers=OMLX_AI_HEADERS,
                 timeout=15,
             )
 
@@ -2252,6 +2266,7 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             force_lm=force_lm,
             runtime_settings=runtime_settings,
         )
+        lora_adapter = lora_adapter or getattr(engine, "lora_adapters", None)
         logger.info(f"Benchmark: loaded {request.model_id}")
         if model_settings is not None:
             helper = None
@@ -2273,15 +2288,19 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             )
 
         chat = _ChatBenchmark.for_engine(engine, request.context_profile)
-        drafter = None
+        draft_path = None
         unattached = []
         if chat is None:
-            drafters = {
-                "dflash": getattr(engine, "dflash_drafter", None),
-                "vlm_mtp": getattr(engine, "vlm_mtp_drafter", None),
+            draft_paths = {
+                key: drafter.source_path
+                for key, drafter in (
+                    ("dflash", getattr(engine, "dflash_drafter", None)),
+                    ("vlm_mtp", getattr(engine, "vlm_mtp_drafter", None)),
+                )
+                if drafter is not None
             }
-            drafter = drafters["dflash"] or drafters["vlm_mtp"]
-            detached = {key for key, value in drafters.items() if value is None}
+            draft_path = draft_paths.get("dflash", draft_paths.get("vlm_mtp"))
+            detached = {"dflash", "vlm_mtp"} - draft_paths.keys()
             unattached = [flag for flag in run.feature_flags if flag["key"] in detached]
             run.feature_flags = [
                 flag for flag in run.feature_flags if flag["key"] not in detached
@@ -2380,7 +2399,9 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             # what it actually compiled on the model, so the trace and the
             # uploaded metadata reflect the runtime state (the patch can find
             # no eligible layers or drop layers at the program budget).
-            loaded_model = getattr(engine, "_model", None)
+            loaded_model = getattr(engine, "_model", None) or getattr(
+                engine, "_vlm_model", None
+            )
             compiled_mlp = getattr(
                 loaded_model, "_omlx_ane_mlp_prefill_count", None
             )
@@ -2470,8 +2491,8 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
                 "type": "features",
                 "features": run.feature_flags,
                 "drafter": (
-                    os.path.basename(drafter.source_path.rstrip("/"))
-                    if drafter is not None
+                    os.path.basename(draft_path.rstrip("/"))
+                    if draft_path is not None
                     else None
                 ),
                 "unattached": [flag["label"] for flag in unattached],

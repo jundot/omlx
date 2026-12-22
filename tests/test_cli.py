@@ -16,14 +16,23 @@ import sys
 import threading
 import time
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import uvicorn
 
+from omlx import cli
 from omlx._version import __version__
-from omlx.cli import _migrate_saved_network_auth, serve_command
+from omlx.cli import (
+    _bind_socket,
+    _is_local_address,
+    _migrate_saved_network_auth,
+    serve_command,
+)
 from omlx.settings import GlobalSettings
+from omlx.utils import install
 from tests.test_settings import _write_tls_pair
 
 
@@ -139,6 +148,53 @@ class TestLifecycleCommand:
         values = {"command": command, "timeout": 1.0, "no_wait": False}
         values.update(overrides)
         return SimpleNamespace(**values)
+
+    @pytest.fixture(autouse=True)
+    def lifecycle_settings(self, tmp_path, monkeypatch):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        settings = tmp_path / "settings.json"
+        settings.write_text(json.dumps({"server": {"port": port}}))
+        monkeypatch.setenv("OMLX_BASE_PATH", str(tmp_path))
+        monkeypatch.delenv("OMLX_PORT", raising=False)
+        monkeypatch.delenv("OMLX_HOST", raising=False)
+        return tmp_path
+
+    @pytest.fixture
+    def omlx_health_port(self, lifecycle_settings):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps({"status": "healthy", "pid": 4242}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_port
+        (lifecycle_settings / "settings.json").write_text(
+            json.dumps({"server": {"port": port}})
+        )
+        yield port
+        server.shutdown()
+        server.server_close()
+
+    @pytest.mark.parametrize(
+        "control",
+        [{"ok": True, "state": "stopped"}, OSError(), json.JSONDecodeError("", "", 0)],
+    )
+    def test_app_bundle_stop_fails_while_omlx_still_answers(
+        self, monkeypatch, capsys, omlx_health_port, control
+    ):
+        monkeypatch.setattr(install, "is_app_bundle", lambda: True)
+        monkeypatch.setattr(install, "is_homebrew", lambda: False)
+        monkeypatch.setattr(cli, "_send_app_control", MagicMock(side_effect=[control]))
+
+        assert cli.lifecycle_command(self._args("stop", timeout=0.2)) == 1
+        out = capsys.readouterr().out
+        assert f"still running on port {omlx_health_port} (PID 4242)" in out
 
     def test_app_bundle_stop_without_running_app_is_success(self, monkeypatch, capsys):
         """`omlx stop` must not launch the macOS app just to stop it."""
@@ -1170,7 +1226,7 @@ class TestServeCommandFunctions:
         return argparse.Namespace(**defaults)
 
     @staticmethod
-    def _make_settings(tmp_path, host="127.0.0.1", port=8000):
+    def _make_settings(tmp_path, host="127.0.0.1", port=8000, save_logs=True):
         log_dir = tmp_path / "logs"
         settings = SimpleNamespace()
         settings.base_path = tmp_path
@@ -1190,6 +1246,7 @@ class TestServeCommandFunctions:
         )
         settings.logging = SimpleNamespace(
             retention_days=7,
+            save_to_disk=save_logs,
             get_log_dir=lambda base_path: log_dir,
         )
         settings.model = SimpleNamespace(
@@ -1379,6 +1436,26 @@ class TestServeCommandFunctions:
             if previous_server is not None:
                 sys.modules["omlx.server"] = previous_server
 
+    def test_serve_writes_no_log_files_when_logs_are_not_saved(
+        self, tmp_path, monkeypatch
+    ):
+        listener = self._reserve_port()
+        host, port = listener.getsockname()
+        settings = self._make_settings(tmp_path, host=host, port=port, save_logs=False)
+        args = self._make_serve_args(tmp_path, host=host, port=port)
+        file_logging = MagicMock()
+        monkeypatch.setattr("omlx.settings.init_settings", lambda **kwargs: settings)
+        monkeypatch.setattr("omlx.logging_config.configure_file_logging", file_logging)
+        monkeypatch.setattr("faulthandler.enable", lambda *args, **kwargs: None)
+        try:
+            with pytest.raises(SystemExit):
+                serve_command(args)
+        finally:
+            listener.close()
+
+        file_logging.assert_not_called()
+        assert list((tmp_path / "logs").iterdir()) == []
+
     def test_serve_logs_cli_flags_saved_to_settings(
         self, tmp_path, monkeypatch, caplog
     ):
@@ -1423,6 +1500,13 @@ class TestServeCommandFunctions:
 
         assert _is_local_address("127.0.0.1")
         assert not _is_local_address("192.0.2.1")
+
+    def test_scoped_link_local_bind_address_keeps_its_zone(self):
+        host = "fe80::1%lo0"
+        assert _is_local_address(host)
+        config = uvicorn.Config("omlx.server:app", host=host, port=0)
+        with _bind_socket(config) as sock:
+            assert sock.getsockname()[3] == socket.if_nametoindex("lo0")
 
     @pytest.mark.parametrize("headless", [False, True])
     def test_serve_hands_prebound_socket_to_uvicorn(
