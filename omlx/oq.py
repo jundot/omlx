@@ -3925,12 +3925,9 @@ class _DiscoveredPlan:
             mx.clear_cache()
             return result
 
-        if kind == "qscale_snap":
-            weight = self._materialize_expr(expr[1])
-            scale = self._materialize_expr(expr[2])
-            result = mistral_large5_oq.snap_qscaled_bf16(weight, scale, xp=mx)
-            if len(expr) > 3 and expr[3] is not None:
-                result = result.astype(expr[3])
+        if kind == "snap_to_fp8":
+            weight, scale = (self._materialize_expr(child) for child in expr[1:])
+            result = mistral_large5_oq.snap_to_fp8(weight, scale)
             mx.eval(result)
             return result
 
