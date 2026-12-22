@@ -244,6 +244,14 @@ def apply_qwen35_padded_row_attention_patch() -> bool:
         if (
             1 < length <= _MAX_VERIFY_WIDTH
             and _plain_padded_cache(cache)
+            and t
+            and mask == "causal"
+        ):
+            setattr(cache, _ROWS_ATTR, ((0,) * h.shape[0], cache._idx, length, None))
+            return mask
+        if (
+            1 < length <= _MAX_VERIFY_WIDTH
+            and _plain_padded_cache(cache)
             and (t or cache._idx + length > _VERIFY_KERNEL_MAX_KEYS)
             and _padded_causal_mask_shape(mask, h.shape[0], length, cache._idx + length)
         ):
