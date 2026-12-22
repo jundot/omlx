@@ -566,6 +566,33 @@ def test_v41_trellis_packed_adapter_validates_and_broadcasts(tmp_path):
     assert mx.array_equal(up, expected)
 
 
+def test_v41_expert_adapter_refused_for_per_request_switching(tmp_path):
+    """Expert deltas are baked into the trellis kernel blocks, so there is
+    nothing to flip per request; apply_adapter_set refuses such an adapter
+    instead of silently ignoring its experts."""
+    from omlx.lora_deltas import expert_delta
+    from tests.test_deepseek_v41 import LanguageModel, tiny
+
+    model = LanguageModel(tiny(moe_inter_dim=64))
+    path = _write(
+        tmp_path / "adapter",
+        "peft",
+        {
+            "layers.0.ffn.experts.w1": (mx.ones((1, 1, 32)), mx.ones((1, 64, 1))),
+            "layers.0.ffn.experts.w3": (mx.ones((1, 1, 32)), mx.ones((1, 64, 1))),
+        },
+        r=1,
+        lora_alpha=1,
+    )
+    wrappers, errors = apply_adapter_set(model, [path])
+    assert wrappers == []
+    assert errors[path] == (
+        "an adapter on routed experts cannot be switched per request; "
+        "set it as the model's own lora_adapter"
+    )
+    assert expert_delta(model.layers[0].ffn.experts) is None
+
+
 def test_v41_packed_expert_adapter_attaches_a_delta(tmp_path):
     """Packed expert tensors parse, and nothing is wrapped."""
     from omlx.lora_deltas import expert_delta

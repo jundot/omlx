@@ -24,6 +24,7 @@ from mlx_lm.generate import BatchGenerator
 
 from omlx.custom_kernels.oqh import fast as oqh_fast
 from omlx.lora_adapters import apply_adapter
+from omlx.lora_deltas import ProjDelta, set_proj_delta
 from omlx.oqh import format as oqh_format
 from omlx.oqh.modules import OqhSwitchLinear
 from omlx.oqh.trellis import TrellisExperts, TrellisLinear, install
@@ -1612,6 +1613,27 @@ def test_trellis_projection_rows_match_one_token_decode(code, k):
     assert _rel(rows, x.astype(mx.float32) @ mx.array(dense.astype(np.float32)).T) < 0.01
     for m in (*range(2, 17), 20):
         assert mx.array_equal(decode_fused._trellis_proj(proj, x[:m], True), rows[:m]).item(), m
+
+
+def test_trellis_proj_adds_bound_delta_on_every_path():
+    """A bound delta is added after either branch of _trellis_proj. The nax
+    short-circuit never goes through the projection call, so a delta hooked
+    only into the call path gives wrong numbers on exact rows, not slow ones."""
+    if not decode_nax.nax_enabled():
+        pytest.skip("NAX GPU required")
+    tensors, _ = _trellis_matrix(np.random.default_rng(11), "t6", 256, 1280)
+    proj = TrellisLinear("p", {f"p.{n}": mx.array(v) for n, v in tensors.items()})
+    x = mx.random.normal((4, 1280)).astype(mx.bfloat16)
+    base = decode_fused._trellis_proj(proj, x, True)
+    plain = decode_fused._trellis_proj(proj, x, False)
+    delta = ProjDelta(
+        0.5,
+        mx.random.normal((8, 1280)).astype(mx.bfloat16),
+        mx.random.normal((256, 8)).astype(mx.bfloat16),
+    )
+    set_proj_delta(proj, delta, "sig")
+    assert mx.array_equal(decode_fused._trellis_proj(proj, x, True), base + delta(x))
+    assert mx.array_equal(decode_fused._trellis_proj(proj, x, False), plain + delta(x))
 
 
 def test_trellis_nax_verify_exact_and_woa_bf16():
