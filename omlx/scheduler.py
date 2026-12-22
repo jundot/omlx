@@ -1152,7 +1152,8 @@ def _to_batched_cache_layer(cache_obj: Any) -> Any:
         return cache_obj.merge([cache_obj])
     # Model-owned conversion preserves extra state when a singleton joins a batch.
     to_batch = getattr(cache_obj, "to_batch", None)
-    if callable(to_batch):
+    is_batch = isinstance(getattr(cache_obj, "offset", None), mx.array)
+    if callable(to_batch) and not is_batch:
         return to_batch([0])
     return cache_obj
 
