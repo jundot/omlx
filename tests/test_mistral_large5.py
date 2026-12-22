@@ -538,6 +538,39 @@ def test_offloaded_mxfp4_experts_match_resident_after_eviction(tmp_path):
     assert mx.array_equal(actual, logits).item()
 
 
+@needs_metal
+def test_sigmoid_router_kernel_matches_reference_routing():
+    cfg = _tiny_config()
+    cfg.text_config.n_routed_experts = 512
+    cfg.text_config.num_experts_per_tok = 10
+    moe = mistral5_moe.MistralLatentMoE(cfg.text_config)
+    moe.router_biases = mx.random.normal((512,), key=mx.random.key(5)) * 0.05
+    moe.set_dtype(mx.bfloat16)
+    x = mx.random.normal((1, 4, 64), key=mx.random.key(7)).astype(mx.bfloat16)
+
+    inds, weights = moe._route(x)
+    scores, neg_keys = mistral5_moe._route_scores(
+        moe.gate(x), moe.router_biases, True, False
+    )
+    want_inds = mx.argpartition(neg_keys, kth=9, axis=-1)[..., :10]
+    want = mistral5_moe._scale_route_weights(
+        mx.take_along_axis(scores, want_inds, axis=-1), 3.16, True
+    )
+
+    assert inds.shape == weights.shape == (1, 4, 10)
+    order, want_order = mx.argsort(inds, axis=-1), mx.argsort(want_inds, axis=-1)
+    assert mx.array_equal(
+        mx.take_along_axis(inds, order, axis=-1),
+        mx.take_along_axis(want_inds, want_order, axis=-1),
+    ).item()
+    assert mx.allclose(
+        mx.take_along_axis(weights, order, axis=-1),
+        mx.take_along_axis(want, want_order, axis=-1),
+        rtol=1e-5,
+        atol=1e-6,
+    ).item()
+
+
 def test_offloaded_top10_prefill_matches_resident_logits(tmp_path):
     mx.random.seed(23)
     cfg = _tiny_config(index_topk=32)

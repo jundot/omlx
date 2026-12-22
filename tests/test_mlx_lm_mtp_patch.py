@@ -8,6 +8,7 @@ import copy
 import gc
 import importlib.util
 import json
+import math
 import sys
 from types import SimpleNamespace
 
@@ -45,7 +46,7 @@ from omlx.utils.model_loading import (
     _is_mtp_compatible,
     maybe_apply_pre_load_patches,
 )
-from omlx.utils.sampling import make_sampler
+from omlx.utils.sampling import apply_min_p, make_sampler
 from test_scheduler_logits_processors import branchy_dfa, dfa_processor, forced_dfa
 
 # ---------------------------------------------------------------------------
@@ -7493,3 +7494,48 @@ def test_a_cluster_rank_gets_no_reading_sizer(monkeypatch):
         kept = bg._make_depth_sizer(gen_batch, drafter, 4)
         assert kept is (None if sizer.reads else sizer)
     assert bg._make_depth_sizer(gen_batch, SimpleNamespace(), 4) is None
+
+
+def test_min_p_verify_keeps_the_dense_support_of_each_row():
+    params = [(0.05, 0.7), (0.2, 1.0), (0.05, 0.5)]
+    samplers = [make_sampler(temp=t, top_p=1.0, min_p=p) for p, t in params]
+    assert not bg._min_p_eligible(make_sampler(temp=0.7, top_p=0.95, min_p=0.05), 1024)
+    mx.random.seed(0)
+    logits = mx.random.normal((3, 2, 1024)) * 1.5
+    ids, logp, exact = bg._min_p_support(samplers, logits)
+    assert exact.tolist() == [True] * 3
+    for row, (min_p, temp) in enumerate(params):
+        dense = apply_min_p(bg._logprobs(logits[row]), min_p) / temp
+        dense = dense - mx.logsumexp(dense, axis=-1, keepdims=True)
+        sparse = mx.put_along_axis(
+            mx.full((2, 1024), -mx.inf), ids[row], logp[row], axis=-1
+        )
+        assert mx.allclose(mx.exp(sparse), mx.exp(dense), atol=1e-6).item()
+        assert mx.array_equal(mx.isfinite(sparse), mx.isfinite(dense)).item()
+
+
+def test_min_p_verify_redraws_only_rows_wider_than_the_candidates():
+    samplers = [make_sampler(temp=1.0, top_p=1.0, min_p=p) for p in (0.05, 0.2)]
+    mx.random.seed(1)
+    logits = mx.stack([mx.random.normal((3, 1024)) * 1.5, mx.zeros((3, 1024))])
+    drafts = mx.array([[0, 1], [0, 1]], dtype=mx.uint32)
+    q = bg.SparseDraftQ(
+        mx.broadcast_to(mx.arange(4, dtype=mx.int32), (2, 4)),
+        mx.full((2, 4), -math.log(4), dtype=mx.float32),
+        1024,
+    )
+    packet, _ = bg._verify_stochastic_batch(samplers, logits, drafts, [q, q])
+    assert packet[:, -1].tolist() == [1, 0]
+    host, lp = packet[1].tolist(), bg._logprobs(logits[1])
+    assert len(bg._settled_verify(host, samplers[1], lp, drafts[1], q)) == 6
+
+
+def test_min_p_draft_reports_the_cut_distribution_it_drew_from():
+    sampler = make_sampler(temp=0.7, top_p=1.0, min_p=0.05)
+    mx.random.seed(2)
+    lp = bg._logprobs(mx.random.normal((1, 1024)) * 4)
+    token, ids, logq = bg._sample_draft_sparse(sampler, lp, 64)
+    want = apply_min_p(lp, 0.05) / 0.7
+    want = want - mx.logsumexp(want, axis=-1, keepdims=True)
+    assert mx.allclose(mx.exp(logq), mx.exp(want[:, ids]), atol=1e-6).item()
+    assert mx.isfinite(want[0, token]).all().item()
