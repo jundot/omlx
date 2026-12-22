@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Affine4 routing through model attention, batching, and scheduler admission."""
 
+import gc
 import importlib
 import shutil
 import sys
@@ -39,6 +40,7 @@ from omlx.patches.turboquant_attention import apply_turboquant_attention_patch
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, _is_turboquant_kv_family_cache
 from omlx.turboquant_kv import BatchTurboQuantKVCache, TurboQuantKVCache
+from omlx.utils.metal_sync import _sync_and_clear_cache
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 qsa = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
@@ -148,10 +150,20 @@ def test_growing_packed_layers_leave_one_old_bank_in_the_pool(monkeypatch):
     ]
     bank = layers[0].nbytes
     capacity = layers[0].keys.norms.shape[2]
-    while layers[0].keys.norms.shape[2] == capacity:
-        mx.clear_cache()
-        mx.eval(_append_zeros(mx.zeros((2, 1)), layers))
+    # Fill the spare columns before measuring the single decode step that
+    # grows all four banks. Retire setup buffers and cycles from earlier tests.
+    padding = mx.zeros((2, 2, capacity - layers[0]._phys_end, 64), mx.float16)
+    for layer in layers:
+        layer.update_and_fetch(padding, padding)
+        mx.eval(layer.keys, layer.values)
+        assert layer._phys_end == layer.keys.norms.shape[2] == capacity
+    del padding
+    gc.collect()
+    _sync_and_clear_cache()
+
+    mx.eval(_append_zeros(mx.zeros((2, 1)), layers))
     mx.synchronize()
+    assert all(layer.keys.norms.shape[2] > capacity for layer in layers)
     assert mx.get_cache_memory() < 1.5 * bank
 
 

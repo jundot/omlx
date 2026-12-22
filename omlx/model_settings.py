@@ -499,7 +499,7 @@ class ModelSettings:
             (None = the draft checkpoint's sliding_window, else 2048).
         dflash_block_size: Draft/verify tokens per cycle (None = checkpoint default,
             at most 4 for a causal DFlash2 checkpoint).
-        dflash_verify_mode: "adaptive", "dflash" or "off" (None = "adaptive").
+        dflash_verify_mode: "adaptive", "dflash", "bulk_copy" or "off" (None = "adaptive").
             "adaptive" verifies the number of drafts per cycle that the
             Lightning MTP depth controllers pick from measured cost and
             acceptance; "dflash" and "off" verify the whole block. A stored
@@ -658,7 +658,7 @@ class ModelSettings:
     # None uses the draft checkpoint's sliding_window.
     dflash_draft_window_size: Optional[int] = None
     dflash_block_size: Optional[int] = None
-    dflash_verify_mode: Optional[str] = None  # "adaptive" | "dflash" | "off"
+    dflash_verify_mode: Optional[str] = None
 
     # Lightning MTP uses the embedded head for single and concurrent requests.
     # Equal-depth rows share target verification when supported by the backbone;

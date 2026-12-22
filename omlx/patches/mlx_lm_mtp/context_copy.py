@@ -65,9 +65,14 @@ class ContextCopy:
     """
 
     def __init__(
-        self, wide_window: bool = False, *, wide_after_one_window: bool = False
+        self,
+        wide_window: bool = False,
+        *,
+        wide_after_one_window: bool = False,
+        max_copy: int | None = None,
     ) -> None:
         """``wide_window``: the target verifies 16-row windows (MAX_COPY + 1)."""
+        self._max_copy = max_copy
         self._wide_window = wide_window
         self._enter_match, self._wide_match = _ENTER_MATCH, _MAX_MATCH
         if wide_after_one_window:
@@ -166,7 +171,7 @@ class ContextCopy:
             self._wide_window and self._whole_copies and best_len >= self._wide_match
         )
         if verbatim:
-            widest = max(
+            widest = self._max_copy or max(
                 width
                 for matched, width in _WIDE_COPIES[: self._whole_copies]
                 if best_len >= matched

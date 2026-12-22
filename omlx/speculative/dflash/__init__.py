@@ -114,7 +114,7 @@ def resolve_verify_mode(mode: str | None) -> bool:
     """Whether ``dflash_verify_mode`` lets the verified part of a block adapt."""
     if mode in (None, "adaptive"):
         return True
-    if mode in ("dflash", "off"):
+    if mode in ("dflash", "off", "bulk_copy"):
         return False
     raise ValueError(f"unknown dflash_verify_mode {mode!r}")
 
@@ -285,6 +285,10 @@ def load_dflash_drafter(
     checkpoint's context window.
     """
     adaptive = resolve_verify_mode(verify_mode)
+    language_model = getattr(target_model, "language_model", target_model)
+    bulk_copy = verify_mode == "bulk_copy"
+    if bulk_copy and getattr(language_model, "model_type", None) != "qwen4_moe_text":
+        raise ValueError("bulk_copy verification requires a Qwen4 MoE target")
     inkling2_target = False
     local = None
     config: dict[str, Any] | None = None
@@ -298,7 +302,6 @@ def load_dflash_drafter(
         assert local is not None and config is not None
         model, valid_vocab_size = _load_inkling2_dflash2(local, config, target_model)
     else:
-        language_model = getattr(target_model, "language_model", target_model)
         depth = (
             len(language_model.model.layers)
             if getattr(language_model, "model_type", None) in _QWEN4_TEXT_MODEL_TYPES
@@ -351,7 +354,6 @@ def load_dflash_drafter(
             model.bind(target_model, tokenizer=tokenizer)
         else:
             model.bind(target_model)
-    language_model = getattr(target_model, "language_model", target_model)
     if inkling2_target:
         model.lm_head = language_model.lm_head
     max_rows = getattr(language_model, "_omlx_mtp_max_verify_rows", None)
@@ -396,6 +398,7 @@ def load_dflash_drafter(
     if getattr(language_model, "model_type", None) in _QWEN4_TEXT_MODEL_TYPES:
         drafter.context_copy = True
         drafter.wide_after_one_window = True
+        drafter.bulk_copy = bulk_copy
     logger.info(
         "DFlash drafter loaded: path=%s kind=%s block=%d adaptive=%s target_layers=%s",
         path,

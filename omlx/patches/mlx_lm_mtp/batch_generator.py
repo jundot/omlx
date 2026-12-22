@@ -19,6 +19,7 @@ import math
 import time
 import weakref
 from collections import deque
+from copy import copy
 from dataclasses import dataclass, field
 from statistics import median
 from types import SimpleNamespace
@@ -34,6 +35,7 @@ from .. import live_rows
 from . import cache_rollback as _rollback_mod
 from . import context_copy as _context_copy
 from . import prompt_priming as _prompt_priming
+from .edit_copy import EditContextCopy
 
 logger = logging.getLogger(__name__)
 
@@ -5011,20 +5013,24 @@ def _context_copy_drafts(
     of exactly that many tokens replaces the drafter's block, except a
     verbatim copy on a target with 16-row windows, which may run past it.
     """
-    if state.context_copy is None:
-        # A wide copy verifies MAX_COPY + 1 rows. A declared verify cap decides
-        # (GLM-5.3's indexer pool rolls back at most 8 rows, Inkling 2 verifies
-        # 16); without one only row-exact targets cover 16-row windows.
+    drafter = _drafter_for(gen_batch.model)
+    bulk_copy = (
+        getattr(drafter, "bulk_copy", False)
+        and state.batch_rows == 1
+        and _cluster_mtp(gen_batch.model) is None
+        and _is_greedy(gen_batch)
+    )
+    if state.context_copy is None or isinstance(state.context_copy, EditContextCopy) != bulk_copy:
         cap = _max_verify_rows(gen_batch.model)
-        state.context_copy = _context_copy.ContextCopy(
+        copier_type = EditContextCopy if bulk_copy else _context_copy.ContextCopy
+        state.context_copy = copier_type(
+            max_copy=255 if bulk_copy else None,
             wide_window=(
                 cap > _context_copy.MAX_COPY
                 if cap is not None
                 else _row_exact_verify(gen_batch.model)
             ),
-            wide_after_one_window=getattr(
-                _drafter_for(gen_batch.model), "wide_after_one_window", False
-            ),
+            wide_after_one_window=getattr(drafter, "wide_after_one_window", False),
         )
     copier = state.context_copy
     state.copy_untimed = copier.extend(gen_batch.tokens[0], committed_ids)
@@ -5032,7 +5038,9 @@ def _context_copy_drafts(
     room = (
         gen_batch.max_tokens[0] - gen_batch._num_tokens[0] - len(committed_ids) - 1
     )
-    wide_room = min(room, _widest_copy(gen_batch, state, committed_ids))
+    wide_room = room
+    if not bulk_copy:
+        wide_room = min(room, _widest_copy(gen_batch, state, committed_ids))
     if block is None and _dspark_host(gen_batch.model) is not None:
         # Copies verify in DSpark's window sizes, and only a copy that fills
         # the block replaces it: DSpark already drafts repeated text accurately.
@@ -5041,6 +5049,14 @@ def _context_copy_drafts(
         return copier.propose(wide_room)
     if copier.wide_window:
         copied = copier.propose(min(room, block), wide_limit=wide_room)
+        if bulk_copy and len(copied) > _context_copy.MAX_COPY:
+            matcher = copy(gen_batch._matchers[0])
+            for token in committed_ids:
+                matcher.advance(token)
+            for index, token in enumerate(copied):
+                if matcher.advance(token):
+                    # The target's bonus row predicts the stop or its correction.
+                    return copied[: max(1, index)]
         if len(copied) > block:
             return copied
     else:
@@ -5166,6 +5182,17 @@ def _run_verify_cycle_chain(
     elif not clipped and sizer is not None:
         sizer.interrupt()
         state.earlier_conf = None
+    bulk_verify = False
+    if (
+        state.copy_drafts
+        and verify_result is None
+        and isinstance(state.context_copy, EditContextCopy)
+        and state.drafts.size > _context_copy.MAX_COPY
+    ):
+        bulk_verify = True
+        boundary = _tokens_to_commit_boundary(gen_batch)
+        if boundary:
+            _clip_block_drafts(state, boundary)
     # Adaptive depth: the chain may have drafted fewer than state.depth
     # tokens this cycle — the verify window follows the actual drafts.
     k = int(state.drafts.shape[0])
@@ -5190,7 +5217,14 @@ def _run_verify_cycle_chain(
 
     # --- backbone verify forward + single host sync ---
     t0 = time.perf_counter()
-    if verify_result is None:
+    if bulk_verify and k > _context_copy.MAX_COPY:
+        verify_result, commit_cache = gen_batch.model(
+            inputs[None, :],
+            cache=gen_batch.prompt_cache,
+            capture_layer_ids=_drafter_capture_ids(gen_batch.model),
+            bulk_prompt_copy=True,
+        )
+    elif verify_result is None:
         with _verify_window(state.live_depth, k + 1):
             verify_result = _call_backbone_captured(
                 gen_batch.model,
@@ -5422,8 +5456,6 @@ def _run_verify_cycle_chain(
 
     remaining = gen_batch.max_tokens[0] - gen_batch._num_tokens[0]
     limit = max(0, remaining - 1)
-    from copy import copy
-
     matcher = copy(gen_batch._matchers[0])
     for j, token in enumerate(draft_ids[:m] + [emit_last_id]):
         if matcher.advance(token):
