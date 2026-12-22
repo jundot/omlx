@@ -500,6 +500,7 @@ def _recorded(targets, calls, eps) -> Iterator[dict]:
     for cls in {type(block) for block, _ in targets.values()}:
         originals[cls] = cls.__call__
 
+        @functools.wraps(originals[cls])
         def hooked(self, *args, _call=originals[cls], **kwargs):
             layer = blocks.get(id(self))
             if layer is None:

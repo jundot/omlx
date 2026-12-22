@@ -9335,6 +9335,28 @@ class TestQwen35TextCheckpoint:
         loaded, _ = load_model(output, strict=True)
         assert mx.isfinite(loaded(mx.array([[1, 2, 3]]))).all().item()
 
+    def test_sensitivity_survives_mtp_patch_reapplied_in_flight(self, checkpoint):
+        from omlx import oq
+        from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
+
+        _, model, config = checkpoint
+        tokens = (mx.arange(32).reshape(2, 16) % 63 + 1).astype(mx.int32)
+        applied = []
+
+        def forward(ids):
+            out = model(ids)
+            if not applied:
+                applied.append(apply_mlx_lm_mtp_patch())
+            return out
+
+        targets = oq._sensitivity_targets(model, config, 4, routed=False)
+        scores = oq_sensitivity.layer_fisher(model, forward, tokens, targets)
+
+        assert applied == [True]
+        layers = len(model.language_model.model.layers)
+        assert sorted(scores["other"]) == list(range(layers))
+        assert all(value > 0 for value in scores["other"].values())
+
 
 def _flint_config(window=513):
     from mlx_vlm.models.flint.config import ModelConfig
