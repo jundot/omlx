@@ -979,7 +979,9 @@ def detect_model_type(model_path: Path) -> ModelType:
     # string yet. Liquid LFM *text* checkpoints share that prefix — disambiguate
     # with CausalLM architecture names (LFM2 / LFM2.5 MoE, future lfm* LMs).
     if normalized_type.startswith("lfm") and normalized_type not in EMBEDDING_MODEL_TYPES:
-        if _architecture_indicates_causal_lm(architectures):
+        if _architecture_indicates_causal_lm(architectures) or is_helper_model_config(
+            config
+        ):
             return "llm"
         return "audio_sts"
 

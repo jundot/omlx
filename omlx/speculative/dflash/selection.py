@@ -11,6 +11,7 @@ from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.mlx_lm_mtp import batched_head
 from ...utils.sampling import top_k_indices
 from .kernels import select_kernel
+from .tree import DraftTree
 
 
 def greedy_proposals(logits: mx.array) -> mx.array:
@@ -221,6 +222,8 @@ def _sparse_q(candidates, logq, vocab, conf):
 
 
 def q_arrays(accept_lps) -> list:
+    if isinstance(accept_lps, DraftTree):
+        return accept_lps.arrays()
     conf = getattr(accept_lps, "conf", None)
     extra = [] if conf is None else [conf]
     if isinstance(accept_lps, bg.SparseDraftQ):

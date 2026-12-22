@@ -933,6 +933,15 @@ class TestDetectModelType:
         (tmp_path / "config.json").write_text(json.dumps(config))
         assert detect_model_type(tmp_path) == "vlm"
 
+    def test_detect_lfm3_dflash2_draft_as_llm_not_audio_sts(self, tmp_path):
+        """LiquidAI's DFlash2 drafts are helpers, not mlx-audio STS models."""
+        config = {
+            "model_type": "lfm3_dflash2_draft",
+            "architectures": ["DFlash2DraftLfm3"],
+        }
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        assert detect_model_type(tmp_path) == "llm"
+
     def test_detect_lfm3_audio_as_vlm_not_audio_sts(self, tmp_path):
         """LFM3-Audio has no vision config and is served by mlx-vlm, not mlx-audio STS."""
         config = {

@@ -939,6 +939,10 @@ class _MtpState:
     earlier_conf: Any = None
     copy_untimed: bool = False
     draft_untimed: bool = False
+    # A block drafter's pending drafts as a tree (``drafts`` holds its nodes),
+    # and what sizes this request's trees; without a sizer it drafts chains.
+    tree: Any = None
+    tree_sizer: Any = None
 
     # Accept-rate / throughput counters. Surfaced via logger.info on finish.
     stats: _MtpStats = field(default_factory=_MtpStats)
@@ -1020,9 +1024,13 @@ def _maybe_finish_mtp_reentry_probe(
 ) -> bool:
     """Clear the cooldown once the existing controller measures a win."""
     controller = state.controller
-    if (
-        not state.reentry_probe
-        or controller is None
+    if not state.reentry_probe:
+        return False
+    if state.tree_sizer is not None:
+        if not state.tree_sizer.settled or state.tree_sizer.losing():
+            return False
+    elif (
+        controller is None
         or was_warmup
         or controller._warmup
         or controller.exit_streak != 0
@@ -3278,6 +3286,116 @@ def _make_depth_sizer(gen_batch, drafter, depth: int):
     return sizer if _live_window_ready(gen_batch) else None
 
 
+def _penalty_window(procs) -> Optional[int]:
+    """Tokens that ``procs`` read when all are mlx-lm penalties, else None.
+
+    Those are pure functions of the last ``context_size`` tokens, so each node
+    of a draft tree can be penalized for its own path.
+    """
+    width = 0
+    for proc in procs or ():
+        code = getattr(proc, "__code__", None)
+        if (
+            getattr(proc, "__module__", None) != "mlx_lm.sample_utils"
+            or "context_size" not in getattr(code, "co_freevars", ())
+        ):
+            return None
+        cell = proc.__closure__[code.co_freevars.index("context_size")]
+        width = max(width, int(cell.cell_contents))
+    return width
+
+
+def _make_tree_sizer(gen_batch, drafter):
+    maker = getattr(drafter, "tree_sizer", None)
+    if (
+        maker is None
+        or _cluster_mtp(gen_batch.model) is not None
+        or _penalty_window(_proc_list(gen_batch)) is None
+        or _has_xtc_sampler(gen_batch)
+    ):
+        return None
+    return maker()
+
+
+def _trees_lose_to_plain(gen_batch, state) -> bool:
+    """Whether this request's trees run slower than plain decoding would now."""
+    import mlx.core as mx
+
+    sizer, tree = state.tree_sizer, state.tree
+    if sizer is None or tree is None or not sizer.losing():
+        return False
+    model = _mtp_language_model(gen_batch.model)
+    root, times = tree.best(0), []
+    mx.eval(state.next_main, *tree.arrays())
+    for _ in range(3):
+        mx.synchronize()
+        started = time.perf_counter()
+        # A tree verify leaves the caches as they were.
+        logits, _, _ = model.verify_draft_tree(
+            state.next_main, gen_batch.prompt_cache, root, []
+        )
+        mx.eval(logits.argmax(-1))
+        times.append((time.perf_counter() - started) * 1000)
+    sizer.costs[0] = min(times)
+    sizer.interrupt()
+    return sizer.losing()
+
+
+def _use_chain_drafts(state) -> None:
+    """Swap a pending tree for its block's chain, which any verify can take."""
+    tree, state.tree = state.tree, None
+    if tree is None:
+        return
+    tokens, state.draft_accept_lps = tree.chain()
+    state.drafts = _ensure_uint32(tokens.reshape(-1))
+    state.block_drafts = state.drafts
+    _clip_block_drafts(state, state.depth)
+    state.tree_sizer.interrupt()
+
+
+def _verify_tree(gen_batch, state, tree, sampler, procs):
+    """Verify ``[next_main, *nodes]`` and lay the accepted path out as a chain.
+
+    Returns the forward's ``_call_backbone_captured`` tuple with its rows in
+    path order, the processed logits, the target token of each row and how many
+    accepted nodes the smaller tree also holds. Rows past the path hold draft
+    -1, which matches no target.
+    """
+    import mlx.core as mx
+
+    from omlx.speculative.dflash.tree import TREE_SIZES
+
+    logits, captured, rows = _mtp_language_model(gen_batch.model).verify_draft_tree(
+        mx.concatenate([state.next_main, state.drafts]),
+        gen_batch.prompt_cache,
+        tree,
+        _drafter_capture_ids(gen_batch.model),
+    )
+    scores = logits[0]
+    if procs is not None:
+        width = _penalty_window(procs)
+        windows = tree.windows(gen_batch._token_context[0].tokens, width)
+        scores = mx.concatenate(
+            [
+                _apply_processors(procs, windows[j], scores[j : j + 1])
+                for j in range(tree.rows)
+            ]
+        )
+    lp = _logprobs(scores)
+    greedy = _is_greedy(gen_batch)
+    # Each row draws its own token and the path follows the draws, so a
+    # sampled request keeps the target's distribution.
+    targets = _greedy_targets(lp) if greedy else sampler(lp).astype(mx.int32)
+    path = tree.walk(targets)
+    rows.path = mx.maximum(path, 0)
+    drafts = mx.concatenate([mx.zeros((1,), dtype=mx.int32), tree.tokens])
+    state.drafts = mx.where(path[1:] < 0, -1, mx.take(drafts, rows.path[1:]))
+    within = ((path[1:] > 0) & (path[1:] <= TREE_SIZES[0])).sum().reshape(1)
+    captured = [mx.take(c, rows.path, axis=1) for c in captured]
+    result = (None, captured[-1], rows, captured)
+    return result, mx.take(lp, rows.path, axis=0), mx.take(targets, rows.path), within
+
+
 def _next_draft_depth(state) -> int:
     sizer = state.depth_sizer
     if sizer is not None and sizer.reads and state.verifies_alone:
@@ -3817,6 +3935,9 @@ def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -
             # verified part. The captured hidden of main_tok is the newest
             # context entry; next_main is the anchor.
             state.mtp_cache = []
+            state.tree_sizer = _make_tree_sizer(gen_batch, drafter)
+            if state.tree_sizer is not None:
+                state.controller = state.depth_sizer = None
             state.next_main = _ensure_uint32(next_main_tok)
             state.queue.append((int(main_tok.tolist()[0]), main_lp, "init"))
             state.queue.append(
@@ -3945,6 +4066,7 @@ def _run_verify_cycle_batched(gen_batch: Any, batch_state: _MtpBatchState) -> An
             state.depth = requested
     for state in states:
         state.verifies_alone = len(states) == 1
+        _use_chain_drafts(state)
     drafter = _drafter_for(gen_batch.model)
     if drafter is not None or _shared_verify_width(gen_batch.model):
         # Clip before grouping so rows that share a window verify together. A shared
@@ -4329,11 +4451,14 @@ def _mtp_next(gen_batch: Any, state: _MtpState) -> Any:
     result = _emit_response(gen_batch, token_id, logprobs_1d, state.stats)
     if (
         state.chain
-        and state.controller is not None
-        and _cluster_mtp(gen_batch.model) is None
-        and state.controller.should_exit()
         and not state.queue
         and result[0].finish_reason is None
+        and _cluster_mtp(gen_batch.model) is None
+        and (
+            state.controller.should_exit()
+            if state.controller is not None
+            else _trees_lose_to_plain(gen_batch, state)
+        )
     ):
         # Record the emitted token before a handoff can rebuild its history.
         _park_mtp_to_standard(gen_batch, state)
@@ -5089,6 +5214,20 @@ def _run_verify_cycle_chain(
     is_greedy = _is_greedy(gen_batch)
     drafter = _drafter_for(gen_batch.model)
     state.live_depth = None
+    tree = state.tree
+    if tree is not None and not (
+        verify_result is None
+        and _mtp_language_model(gen_batch.model).takes_draft_tree(gen_batch.prompt_cache)
+        and (
+            procs is None
+            or gen_batch._token_context[0]._size + 1 >= _penalty_window(procs)
+        )
+    ):
+        _use_chain_drafts(state)
+        tree = None
+    state.tree = None
+    if tree is not None:
+        state.tree_sizer.begin(tree.rows - 1)
     sizer = state.depth_sizer
     reads = sizer is not None and sizer.reads
     clipped = (
@@ -5096,6 +5235,7 @@ def _run_verify_cycle_chain(
     )
     if (
         not clipped
+        and tree is None
         and drafter is not None
         and verify_result is None
         and not (state.copy_drafts and int(state.drafts.shape[0]) > drafter.depth)
@@ -5144,15 +5284,24 @@ def _run_verify_cycle_chain(
         buf = gen_batch._token_context[0]
         rows_from = buf._size
         prev_rows[0] = buf.update_and_fetch(state.next_main)
-        for j in range(k):
+        for j in range(k if tree is None else 0):
             prev_rows[j + 1] = buf.update_and_fetch(state.drafts[j : j + 1])
     # Inert processors skip the rows and advance over the emitted tokens below.
-    verify_procs = _live_processors(procs, k + 1)
-    deferred_procs = [p for p in procs or [] if p not in (verify_procs or [])]
+    verify_procs = _live_processors(procs, k + 1) if tree is None else None
+    deferred_procs = []
+    if tree is None:
+        deferred_procs = [p for p in procs or [] if p not in (verify_procs or [])]
 
     # --- backbone verify forward + single host sync ---
     t0 = time.perf_counter()
-    if verify_result is None:
+    tree_targets = None
+    if tree is not None:
+        verify_result, combined_lp, tree_targets, within = _verify_tree(
+            gen_batch, state, tree, sampler, procs
+        )
+        if procs is not None:
+            buf.update_and_fetch(_ensure_uint32(state.drafts))
+    elif verify_result is None:
         with _verify_window(state.live_depth, k + 1):
             verify_result = _call_backbone_captured(
                 gen_batch.model,
@@ -5171,7 +5320,7 @@ def _run_verify_cycle_chain(
     if drafter is not None and captured is None:
         raise _MtpStepFallback("block drafter verify returned no layer captures")
     state.stats.backbone_ms += verify_ms
-    rows = logits[0]  # (k+1, vocab)
+    rows = None if tree is not None else logits[0]  # (k+1, vocab)
     row_snaps: List[Optional[Any]] = [None] * (k + 1)
     if verify_procs is not None:
         applied = []
@@ -5187,13 +5336,14 @@ def _run_verify_cycle_chain(
             # predict rejected drafts and are re-verified next cycle.
             row_snaps[j] = _snap_snapshotable(verify_procs)
         rows = mx.stack(applied)
-    combined_lp = rows - mx.logsumexp(rows, axis=-1, keepdims=True)  # (k+1, V)
+    if tree is None:
+        combined_lp = rows - mx.logsumexp(rows, axis=-1, keepdims=True)  # (k+1, V)
     # A block drafter can start the next block on the GPU while the host
     # settles this cycle; plain single-row cycles only.
     can_predraft = (
         drafter is not None
         and not copy_cycle
-        and procs is None
+        and (procs is None or tree is not None)
         and draft_jobs is None
         and commit_cache is None
         and not defer_commit
@@ -5227,16 +5377,20 @@ def _run_verify_cycle_chain(
         state.stats.backbone_ms += (time.perf_counter() - t0) * 1000
         t0 = time.perf_counter()
         state.stats.zero_cycles += 1
-    elif is_greedy or follower:
+    elif is_greedy or follower or tree is not None:
         # A follower has no draft distribution; this sync only completes its
         # forward before rank zero's result replaces the outcome.
         if greedy_result is None:
-            targets = _greedy_targets(combined_lp)  # (k+1,)
+            targets = tree_targets
+            if targets is None:
+                targets = _greedy_targets(combined_lp)  # (k+1,)
             matches = (targets[:k] == state.drafts.astype(mx.int32)).astype(mx.int32)
             tail = []
             if state.live_depth is not None:
                 matches = matches * (mx.arange(k) < state.live_depth).astype(mx.int32)
                 tail = [state.live_depth]
+            elif tree is not None:
+                tail = [within.astype(mx.int32)]
             m_arr = mx.cumprod(matches).sum().reshape(1)
             host_arr = mx.concatenate(
                 [m_arr, targets, state.drafts.astype(mx.int32), *tail]
@@ -5265,6 +5419,8 @@ def _run_verify_cycle_chain(
             host = host_arr.tolist()
             if state.live_depth is not None:
                 verified = int(host.pop())
+            elif tree is not None:
+                state.tree_sizer.note(k, int(host[0]), int(host.pop()))
         else:
             host = greedy_result
         m = int(host[0])
@@ -5576,6 +5732,8 @@ def _run_verify_cycle_chain(
             state.boundary_emit_pending = False
         untimed = state.copy_untimed or state.draft_untimed
         state.copy_untimed = state.draft_untimed = False
+        if state.tree_sizer is not None:
+            _maybe_finish_mtp_reentry_probe(gen_batch, state, was_warmup=False)
         if state.controller is not None and not copy_cycle:
             was_warmup = bool(state.controller._warmup)
             keepalive = bool(getattr(state.mtp_cache, "fold_keepalive", False))
