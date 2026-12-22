@@ -640,11 +640,10 @@ def _normalize_profile_settings(
 ) -> dict[str, Any] | None:
     if value is None:
         return None
-    filtered = (filter_universal_fields if universal else filter_profile_fields)(value)
+    filter_fields = filter_universal_fields if universal else filter_profile_fields
     # Reuse the settings API's types and validators, preserving absent fields.
-    return ModelSettingsRequest.model_validate(filtered).model_dump(
-        exclude_unset=True, exclude_none=True
-    )
+    request = ModelSettingsRequest.model_validate(filter_fields(value))
+    return filter_fields(request.model_dump(exclude_unset=True))
 
 
 class ApplyRecipeRequest(BaseModel):
@@ -3843,16 +3842,8 @@ async def update_model_settings(
             profile_settings = profile.get("settings", {}) or {}
             candidate = current_settings.to_dict()
             diverged = False
-            for key, expected in profile_settings.items():
-                # Profile None means "unconstrained" — candidate.to_dict()
-                # drops None, so treat profile None as no constraint to
-                # keep the comparison symmetric.
-                if expected is None:
-                    continue
-                if key not in candidate:
-                    diverged = True
-                    break
-                if candidate[key] != expected:
+            for key, expected in filter_profile_fields(profile_settings).items():
+                if candidate.get(key) != expected:
                     diverged = True
                     break
             if diverged:
