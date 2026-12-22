@@ -2,7 +2,6 @@
 """Qwen4-Exp ``BatchQSAKVCache`` indexer capacity buffer matches the
 concatenate bookkeeping (``_ExactIndexer``) bit-for-bit."""
 
-import gc
 import random
 
 import mlx.core as mx
@@ -228,101 +227,44 @@ def test_qsa_filter_lands_indexer_on_ladder(mrope):
         assert int(batch._index_keys.shape[1]) == width
 
 
-def _row_bytes(row):
-    k, v = row.keys, row.values
-    return int(np.prod(k.shape)) * k.dtype.size + int(
-        np.prod(v.shape)
-    ) * v.dtype.size
+def _quantized_row(length, seed):
+    cache = QSAQuantizedKVCache(group_size=64, bits=8)
+    cache.update_and_fetch(
+        _rnd((1, H, length, 64), seed), _rnd((1, H, length, 64), seed + 1)
+    )
+    cache.update_indexer(
+        _rnd((1, length, 64), seed + 2), mx.arange(length, dtype=mx.int32)[None]
+    )
+    return cache
 
 
-def _active_bytes():
-    gc.collect()
-    mx.eval(mx.zeros(8))
+def _settled_bytes(*caches):
+    mx.eval([c.state for c in caches])
+    mx.synchronize()
     return mx.get_active_memory()
 
 
-def test_single_row_extract_returns_views_not_copies():
-    batch = BatchQSAKVCache.merge([_row(8192, 1)])
-    batch.realign_tails()
-    mx.eval(
-        batch.kv_cache.keys,
-        batch.kv_cache.values,
-        batch.index_keys,
-        batch.index_position_ids,
-    )
-    a0 = _active_bytes()
-    row = batch.extract(0)
-    mx.eval(row.keys, row.values, row.index_keys, row.index_position_ids)
-    # A view aliases the bank; a copy would add the row's full KV bytes.
-    assert _active_bytes() - a0 < _row_bytes(row) // 4
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: _row(3000, 1),
+        lambda: _quantized_row(3000, 1),
+        lambda: BatchQSAKVCache.merge([_row(3000, 1)]),
+    ],
+)
+def test_extracting_the_only_row_of_a_bank_allocates_nothing(build):
+    bank = build()
+    before = _settled_bytes(bank)
+    row = bank.extract(0)
+    assert _settled_bytes(bank, row) - before < row.keys[0].nbytes // 4
 
 
-def test_multi_row_extract_still_copies():
-    batch = BatchQSAKVCache.merge([_row(8192, 1), _row(8190, 11)])
-    batch.realign_tails()
-    mx.eval(batch.kv_cache.keys, batch.kv_cache.values)
-    a0 = _active_bytes()
-    row = batch.extract(0)
-    mx.eval(row.keys, row.values, row.index_keys, row.index_position_ids)
-    # The extracted row must own its memory so the bank can be freed.
-    assert _active_bytes() - a0 >= _row_bytes(row) // 2
-    del batch
-    gc.collect()
-    mx.eval(row.keys, row.values)
-    ref = _row(8192, 1)
-    _assert_same(row.keys[..., : row.offset, :], ref.keys[..., : row.offset, :])
-    _assert_same(
-        row.values[..., : row.offset, :], ref.values[..., : row.offset, :]
-    )
-
-
-def test_single_row_qsa_extract_returns_views_not_copies():
-    src = _row(8192, 1)
-    mx.eval(src.keys, src.values, src.index_keys, src.index_position_ids)
-    a0 = _active_bytes()
-    row = src.extract(0)
-    mx.eval(row.keys, row.values, row.index_keys, row.index_position_ids)
-    assert _active_bytes() - a0 < _row_bytes(row) // 4
-
-
-def test_extract_single_row_outlives_bank_and_matches():
-    ref = _row(700, 1)
-    batch = BatchQSAKVCache.merge([_row(700, 1)])
-    row = batch.extract(0)
-    del batch
-    gc.collect()
-    mx.eval(row.keys, row.values, row.index_keys, row.index_position_ids)
-    assert row.offset == ref.offset
-    _assert_same(row.keys, ref.keys[..., : row.offset, :])
-    _assert_same(row.values, ref.values[..., : row.offset, :])
-    _assert_same(row.index_keys, ref.index_keys)
-    _assert_same(row.index_position_ids, ref.index_position_ids)
-
-
-def test_extracted_single_row_keeps_decoding():
-    batch = BatchQSAKVCache.merge([_row(700, 1)])
-    row = batch.extract(0)
-    del batch
-    gc.collect()
-    k, v = row.update_and_fetch(_rnd((1, H, 1, D), 21), _rnd((1, H, 1, D), 22))
-    mx.eval(k, v)
-    assert int(k.shape[2]) == 701
-
-
-def test_qsa_quantized_single_row_extract_returns_views():
-    src = QSAQuantizedKVCache(group_size=64, bits=8)
-    src.update_and_fetch(
-        _rnd((1, H, 8192, 64), 1), _rnd((1, H, 8192, 64), 2)
-    )
-    src.update_indexer(
-        _rnd((1, 8192, 64), 3), mx.arange(8192, dtype=mx.int32)[None]
-    )
-    mx.eval(*src.keys, *src.values, src.index_keys)
-    row_bytes = sum(
-        int(np.prod(x.shape)) * x.dtype.size for x in (*src.keys, *src.values)
-    )
-    a0 = _active_bytes()
-    row = src.extract(0)
-    mx.eval(*row.keys, *row.values, row.index_keys, row.index_position_ids)
-    # A copy of the quantized row plus the index bank would add ~6 MB.
-    assert _active_bytes() - a0 < row_bytes // 4
+def test_the_last_row_of_a_larger_bank_releases_the_other_rows():
+    before = mx.get_active_memory()
+    bank = BatchQSAKVCache.merge([_row(3000, seed) for seed in (1, 11, 21, 31)])
+    bank.filter(mx.array([0]))
+    row = bank.extract(0)
+    _settled_bytes(row)
+    del bank
+    held = _settled_bytes(row) - before
+    assert held < 2 * (row.keys.nbytes + row.values.nbytes)

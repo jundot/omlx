@@ -442,13 +442,8 @@ class KVCache(_BaseCache):
                 f"KVCache row index {idx} out of range for batch size {batch_size}"
             )
 
-        cache.keys = self.keys[idx : idx + 1, :, : self.offset, :]
-        cache.values = self.values[idx : idx + 1, :, : self.offset, :]
-        if batch_size > 1:
-            # A multi-row bank keeps the copy so the row does not pin its
-            # siblings' memory; a single-row bank has nothing to free.
-            cache.keys = mx.contiguous(cache.keys)
-            cache.values = mx.contiguous(cache.values)
+        cache.keys = mx.contiguous(self.keys[idx : idx + 1, :, : self.offset, :])
+        cache.values = mx.contiguous(self.values[idx : idx + 1, :, : self.offset, :])
         cache.offset = self.offset
         return cache
 
@@ -1031,6 +1026,10 @@ def dynamic_roll(x, shifts, axis):
     return rolled
 
 
+def own_row(row, bank_rows):
+    return row if bank_rows == 1 else mx.contiguous(row)
+
+
 class BatchKVCache(_BaseCache):
     step = 256
 
@@ -1565,13 +1564,8 @@ class BatchRotatingKVCache(_BaseCache):
             cache.keys = mx.roll(cache.keys, -self._idx, axis=2)
             cache.values = mx.roll(cache.values, -self._idx, axis=2)
             cache._idx = self.max_size
-        cache.keys = cache.keys[:, :, padding : cache._idx]
-        cache.values = cache.values[:, :, padding : cache._idx]
-        if self.keys.shape[0] > 1:
-            # A multi-row bank keeps the copy so the row does not pin its
-            # siblings' memory; a single-row bank has nothing to free.
-            cache.keys = mx.contiguous(cache.keys)
-            cache.values = mx.contiguous(cache.values)
+        cache.keys = mx.contiguous(cache.keys[:, :, padding : cache._idx])
+        cache.values = mx.contiguous(cache.values[:, :, padding : cache._idx])
         cache.offset = offset
         cache._idx = cache.keys.shape[2]
         return cache
@@ -1943,15 +1937,13 @@ class BatchQuantizedKVCache(_BaseCache):
         end = self._idx
         if padding >= end:
             return cache
-        cache.keys = tuple(k[idx : idx + 1, :, padding:end, :] for k in self.keys)
-        cache.values = tuple(
-            v[idx : idx + 1, :, padding:end, :] for v in self.values
+        rows = self.keys[0].shape[0]
+        cache.keys = tuple(
+            own_row(k[idx : idx + 1, :, padding:end, :], rows) for k in self.keys
         )
-        if self.keys[0].shape[0] > 1:
-            # A multi-row bank keeps the copy so the row does not pin its
-            # siblings' memory; a single-row bank has nothing to free.
-            cache.keys = tuple(mx.contiguous(k) for k in cache.keys)
-            cache.values = tuple(mx.contiguous(v) for v in cache.values)
+        cache.values = tuple(
+            own_row(v[idx : idx + 1, :, padding:end, :], rows) for v in self.values
+        )
         cache.offset = int(cache.keys[0].shape[2])
         return cache
 
@@ -2686,25 +2678,13 @@ class BatchPoolingCache(_BaseCache):
         pl = self._pool_lengths[idx]
         r = self.remainder[idx]
 
-        bank_rows = 1
         if self.pooled is not None and pl > 0:
-            bank_rows = int(self.pooled.shape[0])
-            cache.pooled = self.pooled[idx : idx + 1, :pl]
+            cache.pooled = mx.contiguous(self.pooled[idx : idx + 1, :pl])
 
         if self.buf_kv is not None and r > 0:
-            bank_rows = int(self.buf_kv.shape[0])
-            cache.buf_kv = self.buf_kv[idx : idx + 1]
-            cache.buf_gate = self.buf_gate[idx : idx + 1]
+            cache.buf_kv = mx.contiguous(self.buf_kv[idx : idx + 1])
+            cache.buf_gate = mx.contiguous(self.buf_gate[idx : idx + 1])
             cache.remainder = r
-
-        if bank_rows > 1:
-            # A multi-row bank keeps the copy so the row does not pin its
-            # siblings' memory; a single-row bank has nothing to free.
-            if cache.pooled is not None:
-                cache.pooled = mx.contiguous(cache.pooled)
-            if cache.buf_kv is not None:
-                cache.buf_kv = mx.contiguous(cache.buf_kv)
-                cache.buf_gate = mx.contiguous(cache.buf_gate)
 
         return cache
 
