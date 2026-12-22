@@ -29,6 +29,7 @@ from omlx.patches.mistral_large5 import compact as mistral5_compact
 from omlx.patches.mistral_large5 import language as mistral5_language
 from omlx.patches.mistral_large5 import loading as mistral5_loading
 from omlx.patches.mistral_large5 import moe as mistral5_moe
+from omlx.patches.mistral_large5 import oq as mistral5_oq
 from omlx.patches.mistral_large5 import sparse_mqa as mistral5_sparse_mqa
 from omlx.patches.mistral_large5 import sparse_mqa_metal3
 from omlx.patches.mistral_large5.compact_decode import decode as compact_decode
@@ -650,6 +651,39 @@ def test_offloaded_mxfp4_experts_match_resident_after_eviction(tmp_path):
     lm(tokens[:, :-1], cache=decode_cache)
     actual = lm(tokens[:, -1:], cache=decode_cache).logits
     assert mx.array_equal(actual, logits).item()
+
+
+@needs_metal
+def test_sigmoid_router_kernel_matches_reference_routing():
+    cfg = _tiny_config()
+    cfg.text_config.n_routed_experts = 512
+    cfg.text_config.num_experts_per_tok = 10
+    moe = mistral5_moe.MistralLatentMoE(cfg.text_config)
+    moe.router_biases = mx.random.normal((512,), key=mx.random.key(5)) * 0.05
+    moe.set_dtype(mx.bfloat16)
+    x = mx.random.normal((1, 4, 64), key=mx.random.key(7)).astype(mx.bfloat16)
+
+    inds, weights = moe._route(x)
+    scores, neg_keys = mistral5_moe._route_scores(
+        moe.gate(x), moe.router_biases, True, False
+    )
+    want_inds = mx.argpartition(neg_keys, kth=9, axis=-1)[..., :10]
+    want = mistral5_moe._scale_route_weights(
+        mx.take_along_axis(scores, want_inds, axis=-1), 3.16, True
+    )
+
+    assert inds.shape == weights.shape == (1, 4, 10)
+    order, want_order = mx.argsort(inds, axis=-1), mx.argsort(want_inds, axis=-1)
+    assert mx.array_equal(
+        mx.take_along_axis(inds, order, axis=-1),
+        mx.take_along_axis(want_inds, want_order, axis=-1),
+    ).item()
+    assert mx.allclose(
+        mx.take_along_axis(weights, order, axis=-1),
+        mx.take_along_axis(want, want_order, axis=-1),
+        rtol=1e-5,
+        atol=1e-6,
+    ).item()
 
 
 @pytest.mark.parametrize(
@@ -1518,7 +1552,11 @@ def _write_release(path):
         name: (0.1 * mx.random.normal(shape, key=next(keys))).astype(mx.bfloat16)
         for name, shape in _release_shapes().items()
     }
-    for name in [n for n, t in tensors.items() if t.ndim == 2 and t.shape[1] % 32 == 0]:
+    for name in [
+        n
+        for n, t in tensors.items()
+        if t.ndim == 2 and t.shape[1] % 32 == 0 and not n.startswith("vision_encoder.")
+    ]:
         rows, cols = tensors[name].shape
         tensors[name.removesuffix("weight") + "qscale_weight"] = mx.ones(
             (rows, cols // 32)
@@ -1616,6 +1654,32 @@ def test_oq3_5_keeps_the_oq3_plan_and_the_release_routed_up(
     up = plans[3.5].pop("language_model.model.layers.1.mlp.switch_mlp.w1")
     assert up == {"bits": 4, "group_size": 32, "mode": "mxfp4"}
     assert plans[3.5] == plans[3]
+
+
+def test_snap_to_fp8_rounds_to_nearest_even_e4m3() -> None:
+    row = [1.0625, 1.1875, -0.0, 500.0, 0.0029296875, 0.0107421875] + [0.0] * 26
+    expected = [1.0, 1.25, -0.0, 448.0, 0.00390625, 0.01171875] + [0.0] * 26
+    weight = mx.array([row, [2 * v for v in row]], dtype=mx.bfloat16)
+    want = mx.array([expected, [2 * v for v in expected]], dtype=mx.bfloat16)
+    for scale in (mx.array([[1.0], [2.0]]), mx.array([[127], [128]], dtype=mx.uint8)):
+        got = mistral5_oq.snap_to_fp8(weight, scale)
+        assert mx.array_equal(got.view(mx.uint16), want.view(mx.uint16)).item()
+
+
+def test_oq_replay_snaps_qscaled_weights_like_eager_sanitize(tmp_path) -> None:
+    source = tmp_path / "release"
+    released = _write_release(source)
+    config = mistral5_oq.release_config(source)
+    sanitize = mistral5_oq.sanitizer(config, text_only=False)
+    index = oq._LazyTensorIndex(oq._source_weight_files(source), config=config)
+    plan = oq._DiscoveredPlan(oq._discover_sanitize_plan(sanitize, index), index)
+    raw = {k: v for k, v in released.items() if ".experts." not in k}
+    unsnapped = sanitize({k: v for k, v in raw.items() if "qscale" not in k})
+    changed = 0
+    for key, value in sanitize(raw).items():
+        assert mx.array_equal(plan.pop(key), value).item(), key
+        changed += not mx.array_equal(value, unsnapped[key]).item()
+    assert changed
 
 
 def test_patch_merger_matches_unfold_order() -> None:
