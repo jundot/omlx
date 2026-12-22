@@ -32,13 +32,16 @@ import uuid
 import weakref
 from collections import Counter, OrderedDict
 from dataclasses import dataclass, replace
+from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import numpy as np
 
 from omlx.utils.formatting import format_bytes
 
+from ..config import auto_ssd_budget, validate_ssd_auto_policy
+from ..ssd_volumes import Volume, VolumeIndex, read_only, validate_volumes
 from ..utils.fatal import fatal_exit
 from .interface import CacheManager
 from .pooling_delta import (
@@ -1077,7 +1080,7 @@ def _unique_tmp_path(file_path: Path) -> Path:
 
 
 def _write_safetensors_no_mx(
-    path: str,
+    path: str | BinaryIO,
     tensors_raw: dict[str, tuple[bytes, str, list[int]]],
     metadata: dict[str, str] | None = None,
 ) -> int:
@@ -1121,7 +1124,7 @@ def _write_safetensors_no_mx(
     pad = (8 - len(header_json) % 8) % 8
     header_json += b" " * pad
 
-    with open(path, "wb") as f:
+    with (open(path, "wb") if isinstance(path, (str, Path)) else contextlib.nullcontext(path)) as f:
         f.write(struct.pack("<Q", len(header_json)))
         f.write(header_json)
         for d in all_data:
@@ -1395,7 +1398,7 @@ class PagedSSDCacheIndex:
         """
         with self._lock:
             result = []
-            for block_hash in list(self._lru.keys())[:count]:
+            for block_hash in islice(self._lru, count):
                 if block_hash in self._index:
                     result.append(self._index[block_hash])
             return result
@@ -1598,7 +1601,7 @@ class GDNCheckpointIndex:
     def get_lru_entries(self, count: int) -> list[GDNCheckpointMetadata]:
         with self._lock:
             result = []
-            for key in list(self._lru)[:count]:
+            for key in islice(self._lru, count):
                 metadata = self._index.get(key)
                 if metadata is not None:
                     result.append(metadata)
@@ -1839,6 +1842,8 @@ class _SSDDirectory:
     def __init__(self, max_size_bytes: int):
         self.blocks = PagedSSDCacheIndex(max_size_bytes)
         self.gdn_sidecars = GDNCheckpointIndex(max_size_bytes)
+        self.pending: dict[bytes, int] = {}
+        self.read_only = False
 
 
 _SSD_DIRECTORIES: weakref.WeakValueDictionary[Path, _SSDDirectory] = (
@@ -1890,6 +1895,9 @@ class PagedSSDCacheManager(CacheManager):
         gdn_ssd_split_enabled: bool = False,
         gdn_sidecar_state_dtype: str = "fp32",
         auto_size: bool = False,
+        ssd_cache_auto_ratio: float = 0.5,
+        ssd_cache_min_free_bytes: int = 0,
+        ssd_cache_volumes: list[dict] | None = None,
     ):
         """
         Initialize the SSD cache manager.
@@ -1897,7 +1905,10 @@ class PagedSSDCacheManager(CacheManager):
         Args:
             cache_dir: Directory for SSD cache files.
             max_size_bytes: Maximum total size of SSD cache.
-            auto_size: Use 50% of the sum of free space and existing SSD cache.
+            auto_size: Apply the automatic ratio and free space reserve.
+            ssd_cache_volumes: Additional provisioned roots, pinned by volume UUID.
+            ssd_cache_auto_ratio: Fraction of free plus tracked storage in (0, 1].
+            ssd_cache_min_free_bytes: Minimum free space targeted in auto mode.
             hot_cache_max_bytes: Maximum in-memory hot cache size in bytes.
                 0 means disabled (default).
             hot_cache_only: When True, skip directory init and writer thread.
@@ -1945,6 +1956,10 @@ class PagedSSDCacheManager(CacheManager):
                 mode; split blocks use format version 5.
         """
         self._cache_dir = cache_dir
+        self._volumes: dict[Path, Volume] = {}
+        validate_ssd_auto_policy(ssd_cache_auto_ratio, ssd_cache_min_free_bytes)
+        self._ssd_cache_auto_ratio = ssd_cache_auto_ratio
+        self._ssd_cache_min_free_bytes = ssd_cache_min_free_bytes
         self._auto_size = auto_size
         self._max_size = max_size_bytes
         # Released in close(), so a directory with no open manager is rescanned.
@@ -2066,7 +2081,11 @@ class PagedSSDCacheManager(CacheManager):
         # Initialize directory structure and scan existing files
         # Skip in hot_cache_only mode: no SSD I/O, so no directories needed.
         if self._cache_dir and not self._hot_cache_only:
-            self._init_directories()
+            immutable = self._cache_dir.is_dir() and read_only(self._cache_dir)
+            if not immutable:
+                self._init_directories()
+            if ssd_cache_volumes or immutable:
+                self._init_volumes(ssd_cache_volumes or [])
             self._scan_existing_files()
 
         # --- Background writer for non-blocking saves ---
@@ -2260,7 +2279,11 @@ class PagedSSDCacheManager(CacheManager):
             self._pending_write_hashes.add(block_hash)
 
         # 2. Index second — makes the block discoverable in has_block/contains.
-        if not self._index.contains(block_hash):
+        if self._volumes:
+            if not self._reserve_block(blk_meta):
+                self._finish_write(block_hash, entry, False)
+                return False
+        elif not self._index.contains(block_hash):
             self._enforce_size_limit_for_new_block(blk_meta.file_size)
             self._index.add(blk_meta)
 
@@ -2401,6 +2424,232 @@ class PagedSSDCacheManager(CacheManager):
             self._stats["hot_cache_promotion_failures"],
         )
 
+    def _init_volumes(self, specs):
+        primary = Volume(self._cache_dir, self._ssd_directory, self._index)
+        primary.attach(self._cache_dir)
+        self._volumes[self._cache_dir] = primary
+        for spec in validate_volumes(specs):
+            root = Path(spec["path"]).expanduser()
+            if root in self._volumes:
+                raise ValueError("Duplicate SSD root")
+            with _SSD_DIRECTORIES_LOCK:
+                directory = _SSD_DIRECTORIES.setdefault(root, _SSDDirectory(0))
+            view = PagedSSDCacheIndex(0, directory.blocks)
+            self._volumes[root] = Volume(root, directory, view, spec)
+        lock = primary.directory.blocks._lock
+        self._index = VolumeIndex(self._volumes, "view", lock)
+        self._directory_index = VolumeIndex(self._volumes, "blocks", lock)
+        self._gdn_sidecar_index = VolumeIndex(self._volumes, "gdn_sidecars", lock)
+
+    def _volume_limit(self, volume):
+        if not volume.writable():
+            return 0
+        try:
+            free = shutil.disk_usage(volume.path).free
+        except OSError as exc:
+            volume.failed(exc)
+            volume.close()
+            return 0
+        with self._index._lock:
+            available = free + volume.used - sum(volume.directory.pending.values())
+        if volume.spec:
+            return auto_ssd_budget(max(0, available), volume.spec["auto_ratio"],
+                                   parse_size(volume.spec["min_free_size"]))
+        if self._auto_size:
+            return auto_ssd_budget(max(0, available), self._ssd_cache_auto_ratio,
+                                   self._ssd_cache_min_free_bytes)
+        return max(0, min(self._max_size, int(available * self._DISK_SAFE_RATIO)))
+
+    def volume_stats(self):
+        """Return physical budgets, not per-model slices of a shared directory."""
+        rows = []
+        for volume in self._volumes.values():
+            limit = self._volume_limit(volume)
+            online = volume.online()
+            rows.append({
+                "path": str(volume.path), "primary": volume.spec is None,
+                "online": online, "read_only": online and not volume.writable(),
+                "max_size_bytes": limit,
+                "total_size_bytes": volume.used if online else 0,
+                "num_files": volume.directory.blocks.count if online else 0,
+                "gdn_sidecar_count": volume.directory.gdn_sidecars.count if online else 0,
+                "gdn_sidecar_size_bytes": volume.directory.gdn_sidecars.total_size if online else 0,
+            })
+        return rows
+
+    def _trim_volume(self, volume, target, *, protect=None, bounded=True):
+        directory = volume.directory
+        freed = directory.blocks.total_size + directory.gdn_sidecars.total_size
+        if freed <= target or not volume.writable():
+            return 0
+        limit = _MAX_INLINE_UNLINKS_PER_SAVE + len(directory.pending) + 1
+        candidates = [
+            *directory.blocks.get_lru_entries(limit if bounded else directory.blocks.count),
+            *directory.gdn_sidecars.get_lru_entries(limit if bounded else directory.gdn_sidecars.count),
+        ]
+        count = 0
+        for entry in sorted(candidates, key=lambda item: item.last_access):
+            if volume.used <= target or not volume.writable():
+                break
+            if bounded and count >= _MAX_INLINE_UNLINKS_PER_SAVE:
+                break
+            if isinstance(entry, GDNCheckpointMetadata):
+                if entry.source_block_hash == protect:
+                    continue
+                index = directory.gdn_sidecars
+                victim = index.remove_key(entry.key)
+            else:
+                if entry.block_hash == protect or entry.block_hash in directory.pending:
+                    continue
+                index = directory.blocks.view_of(entry.block_hash)
+                victim = index.remove(entry.block_hash)
+            if victim is not None:
+                self._unlink_evicted(victim, index)
+                count += 1
+        return freed - volume.used
+
+    def _choose_volume(self, size, key, *, sidecar=False):
+        existing = self._directory_index.get(key)
+        if existing and not self._volumes[existing.file_path.parents[1]].writable():
+            existing = None
+        candidates = []
+        for volume in self._volumes.values():
+            if existing and existing.file_path.parents[1] != volume.path:
+                continue
+            if not sidecar and volume.online() and key in volume.directory.pending:
+                return None
+            limit = self._volume_limit(volume)
+            if limit >= size and volume.writable():
+                candidates.append((limit - volume.used, limit, volume))
+        for _, limit, volume in sorted(candidates, key=lambda row: row[0], reverse=True):
+            self._trim_volume(volume, limit - size, protect=key)
+            if volume.writable() and volume.used + size <= self._volume_limit(volume):
+                return volume
+        return None
+
+    def _reserve_block(self, meta):
+        with self._index._lock:
+            volume = self._choose_volume(meta.file_size, meta.block_hash)
+            if volume is None:
+                self._stats["ssd_write_drops"] += 1
+                return False
+            meta.file_path = volume.path / meta.block_hash.hex()[0] / (meta.block_hash.hex() + ".safetensors")
+            volume.view.add(meta)
+            volume.directory.pending[meta.block_hash] = meta.file_size
+            return True
+
+    def _publish_block(self, key, entry):
+        meta = entry["block_metadata"]
+        path = meta.file_path
+        volume = self._volumes[path.parents[1]]
+        try:
+            with self._persistence_io(), volume.publish(path) as output:
+                actual = _write_safetensors_no_mx(output, entry["tensors_raw"], entry["file_metadata"])
+                if actual > meta.file_size or self._pending_write_buffer_get(key) is not entry:
+                    raise OSError(errno.ECANCELED, "Superseded or oversized block")
+            with self._index._lock:
+                if volume.view.get(key) is not meta:
+                    self._unlink_main(path)
+                    return False
+                volume.view.update_file_size(key, actual)
+            self._stats["saves_persisted"] += 1
+            with self._persistence_progress_lock:
+                self._persistence_last_success = time.monotonic()
+                self._persistence_failed = False
+            return True
+        except Exception as exc:
+            with self._persistence_progress_lock:
+                self._persistence_failed = True
+            if isinstance(exc, OSError):
+                volume.failed(exc)
+            else:
+                logger.exception("SSD block serialization failed")
+            self._stats["errors"] += 1
+            with self._index._lock:
+                if volume.view.get(key) is meta:
+                    volume.view.remove(key)
+            return False
+        finally:
+            with self._index._lock:
+                volume.directory.pending.pop(key, None)
+
+    def _unlink_main(self, path):
+        if not self._volumes:
+            path.unlink(missing_ok=True)
+            return
+        volume = self._volumes[path.parents[1]]
+        try:
+            with volume.folder(path.parent) as parent, contextlib.suppress(FileNotFoundError):
+                volume.require_write()
+                os.unlink(path.name, dir_fd=parent)
+        except OSError as exc:
+            volume.failed(exc)
+            raise
+
+    def load_sidecar_tensors(self, path):
+        """Only load indexed sidecars through their verified root descriptor."""
+        key = bytes.fromhex(path.stem)
+        item = self._gdn_sidecar_index.get(key, path.parent.name)
+        if item is None or item.file_path != path or not self._is_safe_gdn_sidecar_file(path):
+            return None
+        return self._load_file(path, sidecar=True)
+
+    def _load_file(self, path, *, sidecar=False):
+        if not self._volumes:
+            return mx.load(str(path), return_metadata=True)
+        volume = self._volumes[path.parents[2 if sidecar else 1]]
+        try:
+            with volume.folder(path.parent) as parent:
+                fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
+                with os.fdopen(fd, "rb") as stream:
+                    result = mx.load(stream, format="safetensors", return_metadata=True)
+                    if not volume.online():
+                        raise OSError("SSD detached during read")
+                    return result
+        except OSError as exc:
+            volume.failed(exc)
+            if not sidecar and exc.errno == errno.ENOENT:
+                volume.view.remove(bytes.fromhex(path.stem))
+            raise
+        except (ValueError, RuntimeError) as exc:
+            # Native MLX sometimes reports a failed read without a POSIX errno.
+            if not sidecar:
+                volume.view.remove(bytes.fromhex(path.stem))
+            logger.warning("Unreadable SSD block %s: %s", path, exc)
+            raise
+
+    def _commit_volume_sidecar(self, key, staged, size, signature, tokens, model, block_size):
+        with self._index._lock:
+            volume = self._choose_volume(size, key, sidecar=True)
+            if volume is None:
+                return None
+            digest = self._gdn_signature_digest(signature)
+            path = volume.path / self._GDN_SIDECAR_DIRNAME / digest / (key.hex() + ".safetensors")
+            try:
+                with staged.open("rb") as source, volume.publish(path) as output:
+                    shutil.copyfileobj(source, output)
+                    if output.tell() != size:
+                        raise OSError("Changed sidecar")
+                now = time.time()
+                volume.directory.gdn_sidecars.add(GDNCheckpointMetadata(
+                    source_block_hash=key, cache_signature_digest=digest,
+                    file_path=path, file_size=size, token_count=tokens,
+                    model_name=model, block_size=block_size, created_at=now, last_access=now,
+                ))
+                with contextlib.suppress(OSError):
+                    for owner in self._volumes.values():
+                        if staged.is_relative_to(owner.path):
+                            if owner.writable() and staged != path:
+                                with owner.folder(staged.parent) as parent:
+                                    os.unlink(staged.name, dir_fd=parent)
+                            break
+                    else:
+                        staged.unlink()
+                return path
+            except OSError as exc:
+                volume.failed(exc)
+                return None
+
     def _init_directories(self) -> None:
         """Create cache directory structure."""
         self._cache_dir.mkdir(parents=True, exist_ok=True)
@@ -2422,6 +2671,11 @@ class PagedSSDCacheManager(CacheManager):
         Returns:
             Path to the safetensors file.
         """
+        if self._volumes:
+            current = self._directory_index.get(block_hash)
+            if current is not None:
+                root = current.file_path.parents[1]
+                return root / block_hash.hex()[0] / (block_hash.hex() + ".safetensors")
         hash_hex = block_hash.hex()
         subdir = hash_hex[0]  # First character
         filename = f"{hash_hex}.safetensors"
@@ -2448,7 +2702,12 @@ class PagedSSDCacheManager(CacheManager):
         """Reject sidecars that escape the cache root through symlinks."""
         if self._cache_dir is None:
             return False
-        sidecar_root = self._cache_dir / self._GDN_SIDECAR_DIRNAME
+        root = self._cache_dir
+        if self._volumes:
+            root = file_path.parents[2]
+            if root not in self._volumes or not self._volumes[root].online():
+                return False
+        sidecar_root = root / self._GDN_SIDECAR_DIRNAME
         if (
             sidecar_root.is_symlink()
             or file_path.parent.is_symlink()
@@ -2456,9 +2715,7 @@ class PagedSSDCacheManager(CacheManager):
         ):
             return False
         try:
-            file_path.resolve(strict=True).relative_to(
-                self._cache_dir.resolve(strict=True)
-            )
+            file_path.resolve(strict=True).relative_to(root.resolve(strict=True))
         except (OSError, ValueError):
             return False
         return file_path.is_file()
@@ -2488,6 +2745,22 @@ class PagedSSDCacheManager(CacheManager):
         except ValueError:
             return False
 
+        if self._volumes:
+            volume = self._volumes.get(metadata.file_path.parents[2])
+            if volume is None:
+                return False
+            parent = volume.path / self._GDN_SIDECAR_DIRNAME / digest
+            name = metadata.source_block_hash.hex() + ".safetensors"
+            if metadata.file_path != parent / name:
+                return False
+            try:
+                with volume.folder(parent) as fd, contextlib.suppress(FileNotFoundError):
+                    volume.require_write()
+                    os.unlink(name, dir_fd=fd)
+            except OSError as exc:
+                volume.failed(exc)
+                raise
+            return True
         sidecar_root = self._cache_dir / self._GDN_SIDECAR_DIRNAME
         file_name = f"{metadata.source_block_hash.hex()}.safetensors"
         expected_path = sidecar_root / digest / file_name
@@ -2561,7 +2834,28 @@ class PagedSSDCacheManager(CacheManager):
         directory can safely serve multiple loaded models without one model's
         startup scan deleting another model's cache.
         """
-        logger.info(f"Scanning SSD cache directory: {self._cache_dir}")
+        if not self._volumes:
+            self._scan_root(self._cache_dir, self._directory_index, self._index, self._gdn_sidecar_index)
+            return
+        with self._index._lock:
+            for volume in self._volumes.values():
+                try:
+                    volume.attach(self._cache_dir)
+                    directory = volume.directory
+                    for item in directory.blocks.get_all_metadata():
+                        if item.block_hash not in directory.pending and not item.file_path.is_file():
+                            directory.blocks.remove(item.block_hash)
+                    for item in directory.gdn_sidecars.get_all_metadata():
+                        if not item.file_path.is_file():
+                            directory.gdn_sidecars.remove_key(item.key)
+                    self._scan_root(volume.path, directory.blocks, volume.view, directory.gdn_sidecars)
+                except OSError as exc:
+                    volume.close()
+                    logger.warning("Skipping SSD root %s: %s", volume.path, exc)
+            self.enforce_size_limit()
+
+    def _scan_root(self, root, blocks, view, sidecars):
+        logger.info(f"Scanning SSD cache directory: {root}")
 
         scanned = 0
         indexed = 0
@@ -2573,11 +2867,13 @@ class PagedSSDCacheManager(CacheManager):
         added: list[PagedSSDBlockMetadata] = []
 
         for subdir in self.SUBDIR_CHARS:
-            subdir_path = self._cache_dir / subdir
-            if not subdir_path.exists():
+            subdir_path = root / subdir
+            if not subdir_path.exists() or subdir_path.is_symlink():
                 continue
 
             for file_path in subdir_path.glob("*.safetensors"):
+                if file_path.is_symlink():
+                    continue
                 scanned += 1
                 try:
                     metadata = self._read_file_metadata(file_path)
@@ -2592,14 +2888,21 @@ class PagedSSDCacheManager(CacheManager):
                             )
                         except OSError:
                             tmp_is_stale = False
-                        if ("_tmp_" in stem or stem.endswith("_tmp")) and tmp_is_stale:
+                        if (("_tmp_" in stem or stem.endswith("_tmp")) and tmp_is_stale
+                                and (not self._volumes or self._volumes[root].writable())):
                             with contextlib.suppress(OSError):
-                                file_path.unlink()
+                                self._unlink_main(file_path)
                             orphaned_tmp_cleaned += 1
                         else:
                             unreadable_orphans += 1
                         continue
-                    known = self._directory_index.get(metadata.block_hash)
+                    if self._volumes and (
+                        metadata.block_hash in self._volumes[root].directory.pending
+                        or metadata.block_hash.hex() != file_path.stem
+                        or file_path.stem[0] != subdir
+                    ):
+                        continue
+                    known = blocks.get(metadata.block_hash)
                     if known is not None:
                         # Another manager's reads are newer than the file mtime.
                         metadata.last_access = known.last_access
@@ -2607,10 +2910,10 @@ class PagedSSDCacheManager(CacheManager):
                         skipped_incompatible += 1
                         skipped_incompatible_bytes += metadata.file_size
                         if known is None:
-                            self._directory_index.add(metadata)
+                            blocks.add(metadata)
                             added.append(metadata)
                         continue
-                    self._index.add(metadata)
+                    view.add(metadata)
                     added.append(metadata)
                     indexed += 1
                 except Exception as e:
@@ -2618,16 +2921,16 @@ class PagedSSDCacheManager(CacheManager):
                     errors += 1
 
         sidecars_indexed, sidecars_skipped, sidecars_bytes = (
-            self._scan_existing_gdn_sidecars()
+            self._scan_existing_gdn_sidecars(root, sidecars)
         )
 
         # Another manager can evict a file after this scan read its header.
         for metadata in added:
             if not metadata.file_path.exists():
-                self._directory_index.remove(metadata.block_hash)
+                blocks.remove(metadata.block_hash)
 
-        self._directory_index.sort_lru_by_last_access()
-        self._gdn_sidecar_index.sort_lru_by_last_access()
+        blocks.sort_lru_by_last_access()
+        sidecars.sort_lru_by_last_access()
 
         log_msg = (
             f"SSD cache scan complete: scanned={scanned}, indexed={indexed}, "
@@ -2654,6 +2957,8 @@ class PagedSSDCacheManager(CacheManager):
 
         # Startup can find a cache directory that already exceeds the shared
         # SSD budget. Converge immediately before serving requests.
+        if self._volumes:
+            return
         tracked_size = self._tracked_ssd_size()
         if tracked_size > 0 and tracked_size > self._get_effective_max_size():
             tracked_count = self._tracked_ssd_count()
@@ -2667,7 +2972,7 @@ class PagedSSDCacheManager(CacheManager):
                 format_bytes(self._get_effective_max_size()),
             )
 
-    def _scan_existing_gdn_sidecars(self) -> tuple[int, int, int]:
+    def _scan_existing_gdn_sidecars(self, cache_dir, sidecars) -> tuple[int, int, int]:
         """Index existing sidecars using only path and stat metadata.
 
         The sidecar is an opaque safetensors file.  Startup must not load or
@@ -2675,9 +2980,9 @@ class PagedSSDCacheManager(CacheManager):
         source hash are recovered from the namespace path and timestamps/sizes
         are recovered from ``stat``.
         """
-        if self._cache_dir is None:
+        if cache_dir is None:
             return 0, 0, 0
-        root = self._cache_dir / self._GDN_SIDECAR_DIRNAME
+        root = cache_dir / self._GDN_SIDECAR_DIRNAME
         if root.is_symlink() or not root.is_dir():
             return 0, 0, 0
 
@@ -2717,8 +3022,8 @@ class PagedSSDCacheManager(CacheManager):
                         created_at=stat_result.st_ctime,
                         last_access=stat_result.st_mtime,
                     )
-                    if not self._gdn_sidecar_index.contains(source_hash, digest):
-                        self._gdn_sidecar_index.add(metadata)
+                    if not sidecars.contains(source_hash, digest):
+                        sidecars.add(metadata)
                     indexed += 1
                     total_bytes += stat_result.st_size
                 except (OSError, ValueError) as e:
@@ -2749,6 +3054,9 @@ class PagedSSDCacheManager(CacheManager):
         except OSError:
             return None
 
+        if self._volumes:
+            return self._commit_volume_sidecar(source_block_hash, staged_path, staged_stat.st_size,
+                                               cache_signature, token_count, model_name, block_size)
         signature_digest = self._gdn_signature_digest(cache_signature)
         final_path = self._get_gdn_sidecar_path(source_block_hash, cache_signature)
         with self._lock:
@@ -2880,7 +3188,8 @@ class PagedSSDCacheManager(CacheManager):
             try:
                 # Persist the LRU touch across manager restarts without
                 # touching the opaque safetensors payload itself.
-                os.utime(metadata.file_path, None)
+                if not self._volumes:
+                    os.utime(metadata.file_path, None)
             except OSError as e:
                 logger.debug("Failed to persist GDN sidecar LRU touch: %s", e)
             return GDNCheckpointLookup(
@@ -3413,6 +3722,8 @@ class PagedSSDCacheManager(CacheManager):
 
         A write that a newer save or a removal superseded leaves no file.
         """
+        if self._volumes:
+            return self._publish_block(block_hash, entry)
         file_path = entry["block_metadata"].file_path
         with self._persistence_io():
             temp_path = None
@@ -4046,10 +4357,12 @@ class PagedSSDCacheManager(CacheManager):
             # Evict LRU blocks to make room for the new block. Done here
             # (post-tensor-build) so the actual block size is known and the
             # cache doesn't oscillate around the configured limit.
-            self._enforce_size_limit_for_new_block(estimated_size)
-
-            # SSD path: add to index for SSD file tracking
-            self._index.add(block_metadata)
+            if self._volumes:
+                if not self._reserve_block(block_metadata):
+                    return False
+            else:
+                self._enforce_size_limit_for_new_block(estimated_size)
+                self._index.add(block_metadata)
 
             # Hot cache disabled: use temporary buffer + immediate SSD write
             cache_entry["staging"] = True
@@ -4401,7 +4714,7 @@ class PagedSSDCacheManager(CacheManager):
 
         file_path = metadata.file_path
 
-        if not file_path.exists():
+        if not self._volumes and not file_path.exists():
             logger.warning(f"SSD cache file missing: {file_path}")
             self._index.remove(block_hash)
             self._stats["misses"] += 1
@@ -4414,12 +4727,13 @@ class PagedSSDCacheManager(CacheManager):
             # mx.load() in a worker thread contested Metal GPU resources
             # with the main inference thread.
             try:
-                arrays, file_metadata = mx.load(str(file_path), return_metadata=True)
+                arrays, file_metadata = self._load_file(file_path)
             except FileNotFoundError:
                 # Concurrent evictor unlinked the file between the
                 # exists() check above and this load. Treat as a miss
                 # and prune the stale index entry.
-                self._index.remove(block_hash)
+                if not self._volumes:
+                    self._index.remove(block_hash)
                 self._stats["misses"] += 1
                 return None
 
@@ -4460,7 +4774,8 @@ class PagedSSDCacheManager(CacheManager):
             # Update access time
             self._index.touch(block_hash)
             with contextlib.suppress(OSError):
-                os.utime(file_path, None)
+                if not self._volumes:
+                    os.utime(file_path, None)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
 
@@ -4475,6 +4790,9 @@ class PagedSSDCacheManager(CacheManager):
             logger.error(f"Failed to load block from SSD cache: {e}")
             self._stats["errors"] += 1
             # Remove corrupted entry
+            if self._volumes:
+                self._stats["misses"] += 1
+                return None
             self._index.remove(block_hash)
             try:
                 file_path.unlink()
@@ -4603,7 +4921,7 @@ class PagedSSDCacheManager(CacheManager):
 
         file_path = block_metadata.file_path
 
-        if not file_path.exists():
+        if not self._volumes and not file_path.exists():
             logger.warning(f"SSD cache file missing: {file_path}")
             self._index.remove(block_hash)
             self._stats["misses"] += 1
@@ -4612,7 +4930,7 @@ class PagedSSDCacheManager(CacheManager):
         try:
             # Load directly on the inference thread (Metal-safe).
             # See load_block() for rationale on removing the executor.
-            arrays, file_metadata = mx.load(str(file_path), return_metadata=True)
+            arrays, file_metadata = self._load_file(file_path)
 
             # Defensive version check, mirrors load_block().
             if (
@@ -4670,7 +4988,8 @@ class PagedSSDCacheManager(CacheManager):
             # Update access time
             self._index.touch(block_hash)
             with contextlib.suppress(OSError):
-                os.utime(file_path, None)
+                if not self._volumes:
+                    os.utime(file_path, None)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
 
@@ -4689,6 +5008,9 @@ class PagedSSDCacheManager(CacheManager):
             logger.error(f"Failed to load block from SSD cache: {e}")
             self._stats["errors"] += 1
             # Remove corrupted entry
+            if self._volumes:
+                self._stats["misses"] += 1
+                return None, None
             self._index.remove(block_hash)
             try:
                 file_path.unlink()
@@ -4911,10 +5233,10 @@ class PagedSSDCacheManager(CacheManager):
 
         def _load_one(block_hash: bytes, metadata: PagedSSDBlockMetadata) -> bool:
             file_path = metadata.file_path
-            if not file_path.exists():
+            if not self._volumes and not file_path.exists():
                 return False
             try:
-                arrays, file_metadata = mx.load(str(file_path), return_metadata=True)
+                arrays, file_metadata = self._load_file(file_path)
                 if (
                     file_metadata
                     and file_metadata.get("omlx_cache_format_version")
@@ -5087,7 +5409,8 @@ class PagedSSDCacheManager(CacheManager):
 
         with self._index._lock:
             stale: list[bytes] = []
-            for h, meta in self._index._index.items():
+            for meta in self._index.get_all_metadata():
+                h = meta.block_hash
                 if not meta.model_name or meta.model_name != self._expected_model_name:
                     continue
                 got = _canonicalize_layer_cache_types(meta.layer_cache_types)
@@ -5137,7 +5460,7 @@ class PagedSSDCacheManager(CacheManager):
                 "cache signature for model %r (kept %d)",
                 len(stale),
                 self._expected_model_name,
-                len(self._index._index),
+                self._index.count,
             )
         return len(stale)
 
@@ -5196,10 +5519,16 @@ class PagedSSDCacheManager(CacheManager):
 
             try:
                 if metadata.file_path.exists():
-                    metadata.file_path.unlink()
+                    self._unlink_main(metadata.file_path)
                     logger.debug(f"Deleted SSD cache file: {metadata.file_path}")
                 return True
             except Exception as e:
+                if self._volumes:
+                    volume = self._volumes[metadata.file_path.parents[1]]
+                    if self._is_compatible_block(metadata):
+                        volume.view.add(metadata)
+                    else:
+                        volume.directory.blocks.add(metadata)
                 logger.error(f"Failed to delete SSD cache file: {e}")
                 return False
 
@@ -5209,7 +5538,7 @@ class PagedSSDCacheManager(CacheManager):
     def _get_effective_max_size(self) -> int:
         """Get effective max size considering actual disk free space.
 
-        Auto mode uses 50% of the sum of free space and existing cache.
+        Auto mode applies the ratio and reserve to free plus tracked space.
         Explicit limits retain the 99% disk-space guard.
         Sampling both sizes together keeps writes from increasing the cached budget.
 
@@ -5218,6 +5547,8 @@ class PagedSSDCacheManager(CacheManager):
         # Hot-cache-only mode never touches the SSD directory (init skips
         # creating it), so disk headroom is irrelevant here; querying it
         # would fail with ENOENT on every poll and spam this warning.
+        if self._volumes:
+            return sum(self._volume_limit(volume) for volume in self._volumes.values())
         if self._cache_dir is None or self._hot_cache_only:
             return self._max_size
 
@@ -5258,7 +5589,11 @@ class PagedSSDCacheManager(CacheManager):
                 self._disk_cache_size_at_check + self._disk_usage_cache.free
             )
             if self._auto_size:
-                return disk_available // 2
+                return auto_ssd_budget(
+                    disk_available,
+                    self._ssd_cache_auto_ratio,
+                    self._ssd_cache_min_free_bytes,
+                )
             disk_limit = int(disk_available * self._DISK_SAFE_RATIO)
             return min(self._max_size, disk_limit)
 
@@ -5378,6 +5713,10 @@ class PagedSSDCacheManager(CacheManager):
         # _get_effective_max_size() / writer-thread cache-invalidation
         # contends on self._lock. The index has its own internal lock
         # protecting the LRU/size accounting.
+        if self._volumes:
+            with self._index._lock:
+                return sum(self._trim_volume(v, self._volume_limit(v), bounded=False)
+                           for v in self._volumes.values() if v.online())
         with self._lock:
             initial_size = self._tracked_ssd_size()
             effective_max = self._get_effective_max_size()
@@ -5420,7 +5759,7 @@ class PagedSSDCacheManager(CacheManager):
                     self._stats["evict_unlink_failures"] += 1
                     return
             else:
-                metadata.file_path.unlink(missing_ok=True)
+                self._unlink_main(metadata.file_path)
             self._stats["evictions"] += 1
         except OSError as e:
             restore_index = source_index or self._directory_index
@@ -5597,6 +5936,9 @@ class PagedSSDCacheManager(CacheManager):
                 total_size_bytes=self._tracked_ssd_size(),
                 max_size_bytes=self._get_effective_max_size(),
                 configured_max_size_bytes=self._max_size,
+                ssd_cache_auto_size=self._auto_size,
+                ssd_cache_auto_ratio=self._ssd_cache_auto_ratio,
+                ssd_cache_min_free_bytes=self._ssd_cache_min_free_bytes,
                 num_files=self._tracked_ssd_count(),
                 hot_cache_entries=hot_entries,
                 hot_cache_size_bytes=hot_size,
@@ -5697,6 +6039,9 @@ class PagedSSDCacheManager(CacheManager):
                 total_size_bytes=tracked_size,
                 max_size_bytes=self._get_effective_max_size(),
                 configured_max_size_bytes=self._max_size,
+                ssd_cache_auto_size=self._auto_size,
+                ssd_cache_auto_ratio=self._ssd_cache_auto_ratio,
+                ssd_cache_min_free_bytes=self._ssd_cache_min_free_bytes,
                 num_files=len(tracked_entries),
                 hot_cache_entries=len(hot_entries),
                 hot_cache_size_bytes=hot_size,
@@ -5727,9 +6072,13 @@ class PagedSSDCacheManager(CacheManager):
             effective_max = self._get_effective_max_size()
             return {
                 "cache_dir": str(self._cache_dir) if self._cache_dir else "None",
+                "volumes": self.volume_stats(),
                 "max_size": effective_max,
                 "max_size_formatted": format_bytes(effective_max),
                 "configured_max_size": self._max_size,
+                "ssd_cache_auto_size": self._auto_size,
+                "ssd_cache_auto_ratio": self._ssd_cache_auto_ratio,
+                "ssd_cache_min_free_bytes": self._ssd_cache_min_free_bytes,
                 "configured_max_size_formatted": format_bytes(self._max_size),
                 "total_size": self._tracked_ssd_size(),
                 "total_size_formatted": format_bytes(self._tracked_ssd_size()),
@@ -5815,6 +6164,9 @@ class PagedSSDCacheManager(CacheManager):
         self._ssd_directory = None
         # A writer that outlived the join still has to commit its queue.
         if not (self._writer_thread and self._writer_thread.is_alive()):
+            for volume in self._volumes.values():
+                volume.close()
+            self._volumes.clear()
             with self._pending_write_hashes_lock:
                 self._pending_write_buffers.clear()
                 self._pending_write_hashes.clear()

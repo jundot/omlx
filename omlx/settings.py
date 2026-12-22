@@ -31,7 +31,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
-from .config import parse_size
+from .config import (
+    auto_ssd_budget,
+    parse_size,
+    parse_ssd_min_free_size,
+    validate_ssd_auto_ratio,
+)
+from .ssd_volumes import validate_volumes
 from .utils.tls import normalize_tls_path, tls_config_error
 
 if TYPE_CHECKING:
@@ -136,7 +142,9 @@ def get_ssd_capacity(path: str | Path) -> int:
         return 500 * 1024**3
 
 
-def get_auto_ssd_cache_size(cache_dir: Path) -> int:
+def get_auto_ssd_cache_size(
+    cache_dir: Path, ratio: float = 0.5, min_free_bytes: int = 0
+) -> int:
     """Estimate the automatic budget before the runtime cache index is loaded."""
     check_path = cache_dir
     while not check_path.exists() and check_path.parent != check_path:
@@ -157,7 +165,7 @@ def get_auto_ssd_cache_size(cache_dir: Path) -> int:
                     cache_bytes += path.stat().st_size
                 except FileNotFoundError:
                     pass  # A runtime writer can evict files during the scan.
-    return (free_bytes + cache_bytes) // 2
+    return auto_ssd_budget(free_bytes + cache_bytes, ratio, min_free_bytes)
 
 
 # Burst Decode UI modes -> (decode_burst_max_steps, decode_burst_budget_single_s).
@@ -418,7 +426,7 @@ class CacheSettings:
     enabled: bool = True
     hot_cache_only: bool = False
     ssd_cache_dir: str | None = None  # None means ~/.omlx/cache
-    ssd_cache_max_size: str = "auto"  # "auto" reserves half of available cache space
+    ssd_cache_max_size: str = "auto"
     hot_cache_max_size: str = "0"  # "0" = disabled, e.g. "8GB"
     # When True (and the hot cache is enabled), every saved block is kept in
     # RAM AND persisted to SSD immediately — RAM-speed resume for recent
@@ -435,6 +443,9 @@ class CacheSettings:
     gdn_ssd_split_enabled: bool | None = None
     gdn_ssd_pending_max_size: str = "512MB"
     gdn_sidecar_state_dtype: str = "fp32"
+    ssd_cache_auto_ratio: float = 0.5
+    ssd_cache_min_free_size: str = "0"
+    ssd_cache_volumes: list[dict] = field(default_factory=list)
     # Runtime-only: the configured dir that GlobalSettings.ensure_directories()
     # could not create, e.g. on a disconnected external drive.
     unavailable_ssd_cache_dir: Path | None = field(
@@ -505,12 +516,17 @@ class CacheSettings:
             base_path: Base oMLX directory.
 
         Returns:
-            Max SSD cache size in bytes (half of free space plus existing cache for "auto").
+            Max SSD cache size in bytes.
         """
         if self.ssd_cache_max_size.lower() == "auto":
             cache_dir = self.get_ssd_cache_dir(base_path)
-            return get_auto_ssd_cache_size(cache_dir)
+            return get_auto_ssd_cache_size(
+                cache_dir, self.ssd_cache_auto_ratio, self.get_ssd_cache_min_free_bytes()
+            )
         return parse_size(self.ssd_cache_max_size)
+
+    def get_ssd_cache_min_free_bytes(self) -> int:
+        return parse_ssd_min_free_size(self.ssd_cache_min_free_size)
 
     def get_hot_cache_max_size_bytes(self) -> int:
         """Get hot cache max size in bytes. 0 means disabled."""
@@ -534,6 +550,9 @@ class CacheSettings:
             "gdn_sidecar_precision": self.gdn_sidecar_state_dtype,
             "ssd_cache_dir": self.ssd_cache_dir,
             "ssd_cache_max_size": self.ssd_cache_max_size,
+            "ssd_cache_auto_ratio": self.ssd_cache_auto_ratio,
+            "ssd_cache_min_free_size": self.ssd_cache_min_free_size,
+            "ssd_cache_volumes": self.ssd_cache_volumes,
             "hot_cache_max_size": self.hot_cache_max_size,
             "hot_cache_write_through": self.hot_cache_write_through,
             "ane_compile_cache": self.ane_compile_cache,
@@ -582,6 +601,9 @@ class CacheSettings:
             ).lower(),
             ssd_cache_dir=data.get("ssd_cache_dir"),
             ssd_cache_max_size=data.get("ssd_cache_max_size", "auto"),
+            ssd_cache_auto_ratio=data.get("ssd_cache_auto_ratio", 0.5),
+            ssd_cache_min_free_size=data.get("ssd_cache_min_free_size", "0"),
+            ssd_cache_volumes=validate_volumes(data.get("ssd_cache_volumes", [])),
             hot_cache_max_size=hot_cache_max_size,
             hot_cache_write_through=bool(
                 data.get("hot_cache_write_through", False)
@@ -1409,6 +1431,10 @@ class GlobalSettings:
             self.cache.ssd_cache_dir = ssd_cache_dir
         if ssd_cache_max := os.getenv("OMLX_SSD_CACHE_MAX_SIZE"):
             self.cache.ssd_cache_max_size = ssd_cache_max
+        if ratio := os.getenv("OMLX_SSD_CACHE_AUTO_RATIO"):
+            self.cache.ssd_cache_auto_ratio = float(ratio)
+        if reserve := os.getenv("OMLX_SSD_CACHE_MIN_FREE_SIZE"):
+            self.cache.ssd_cache_min_free_size = reserve
         if hot_cache_only := os.getenv("OMLX_HOT_CACHE_ONLY"):
             self.cache.hot_cache_only = hot_cache_only.lower() in ("true", "1", "yes")
         if hot_cache_wt := os.getenv("OMLX_HOT_CACHE_WRITE_THROUGH"):
@@ -1591,6 +1617,12 @@ class GlobalSettings:
             cache_max_size = getattr(args, "ssd_cache_max_size", None)
         if cache_max_size is not None:
             self.cache.ssd_cache_max_size = cache_max_size
+        ratio = getattr(args, "paged_ssd_cache_auto_ratio", None)
+        if ratio is not None:
+            self.cache.ssd_cache_auto_ratio = ratio
+        reserve = getattr(args, "paged_ssd_cache_min_free_size", None)
+        if reserve is not None:
+            self.cache.ssd_cache_min_free_size = reserve
 
         if hasattr(args, "hot_cache_max_size") and args.hot_cache_max_size is not None:
             self.cache.hot_cache_max_size = args.hot_cache_max_size
@@ -1792,7 +1824,8 @@ class GlobalSettings:
         # dir is unavailable. Writing to another disk could fill it unnoticed.
         cache_dir = self.cache.get_ssd_cache_dir(self.base_path)
         try:
-            cache_dir.mkdir(parents=True, exist_ok=True)
+            if not cache_dir.is_dir():
+                cache_dir.mkdir(parents=True, exist_ok=True)
         except OSError as e:
             if cache_dir == self.base_path / "cache":
                 logger.error(f"Failed to create directory {cache_dir}: {e}")
@@ -2007,6 +2040,15 @@ class GlobalSettings:
                 errors.append(f"Invalid ssd_cache_max_size: {e}")
 
         try:
+            validate_ssd_auto_ratio(self.cache.ssd_cache_auto_ratio)
+        except ValueError as e:
+            errors.append(str(e))
+        try:
+            self.cache.get_ssd_cache_min_free_bytes()
+        except ValueError as e:
+            errors.append(f"Invalid ssd_cache_min_free_size: {e}")
+
+        try:
             hot_cache_size = parse_size(self.cache.hot_cache_max_size)
             if hot_cache_size < 0:
                 errors.append("hot_cache_max_size must be non-negative")
@@ -2162,6 +2204,9 @@ class GlobalSettings:
                 self.base_path
             ),
             paged_ssd_cache_auto_size=self.cache.ssd_cache_max_size.lower() == "auto",
+            paged_ssd_cache_auto_ratio=self.cache.ssd_cache_auto_ratio,
+            paged_ssd_cache_min_free_bytes=self.cache.get_ssd_cache_min_free_bytes(),
+            paged_ssd_cache_volumes=self.cache.ssd_cache_volumes,
             hot_cache_max_size=self.cache.get_hot_cache_max_size_bytes(),
             hot_cache_write_through=self.cache.hot_cache_write_through,
             gdn_ssd_split_enabled=self.cache.get_gdn_ssd_split_enabled(),

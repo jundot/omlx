@@ -367,6 +367,8 @@ class TestServeCommandOptions:
         )
         assert "--paged-ssd-cache-dir" in result.stdout
         assert "--paged-ssd-cache-max-size" in result.stdout
+        assert "--paged-ssd-cache-auto-ratio" in result.stdout
+        assert "--paged-ssd-cache-min-free-size" in result.stdout
         assert "--no-cache" in result.stdout
 
     def test_serve_has_mcp_option(self):
@@ -1773,6 +1775,8 @@ class TestHasCliOverrides:
             ("max_concurrent_requests", 2),
             ("paged_ssd_cache_dir", "/tmp/cache"),
             ("paged_ssd_cache_max_size", "2GB"),
+            ("paged_ssd_cache_auto_ratio", 0.75),
+            ("paged_ssd_cache_min_free_size", "2GB"),
             ("hot_cache_max_size", "1GB"),
             ("no_cache", True),
             ("initial_cache_blocks", 64),

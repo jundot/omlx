@@ -875,6 +875,9 @@ class GlobalSettingsRequest(BaseModel):
     cache_enabled: bool | None = None
     ssd_cache_dir: str | None = None
     ssd_cache_max_size: str | None = None
+    ssd_cache_auto_ratio: float | None = Field(default=None, strict=True, gt=0, le=1)
+    ssd_cache_min_free_size: str | None = None
+    ssd_cache_volumes: list[dict] | None = None
     hot_cache_only: bool | None = None
     hot_cache_write_through: bool | None = None
     ane_compile_cache: bool | None = None
@@ -982,6 +985,22 @@ class GlobalSettingsRequest(BaseModel):
     api_key: str | None = None
     skip_api_key_verification: bool | None = None
     allow_unauthenticated_inference: bool | None = None
+
+    @field_validator("ssd_cache_volumes")
+    @classmethod
+    def validate_cache_volumes(cls, value):
+        from ..ssd_volumes import validate_volumes
+
+        return None if value is None else validate_volumes(value)
+
+    @field_validator("ssd_cache_min_free_size")
+    @classmethod
+    def validate_ssd_reserve(cls, value: str | None) -> str | None:
+        from ..config import parse_ssd_min_free_size
+
+        if value is not None:
+            parse_ssd_min_free_size(value)
+        return value
 
     @field_validator("idle_timeout_seconds", mode="before")
     @classmethod
@@ -1721,6 +1740,14 @@ async def _apply_cache_settings_runtime(
     )
     pool._scheduler_config.initial_cache_blocks = (
         global_settings.cache.initial_cache_blocks
+    )
+
+    pool._scheduler_config.paged_ssd_cache_volumes = global_settings.cache.ssd_cache_volumes
+    pool._scheduler_config.paged_ssd_cache_auto_ratio = (
+        global_settings.cache.ssd_cache_auto_ratio
+    )
+    pool._scheduler_config.paged_ssd_cache_min_free_bytes = (
+        global_settings.cache.get_ssd_cache_min_free_bytes()
     )
 
     # Update scheduler config based on cache settings
@@ -5315,7 +5342,14 @@ def _global_settings_response(global_settings):
                 global_settings.cache.is_ssd_cache_dir_unavailable()
             ),
             "ssd_cache_max_size": global_settings.cache.ssd_cache_max_size,
-            "ssd_cache_auto_size_bytes": get_auto_ssd_cache_size(Path(cache_dir)),
+            "ssd_cache_auto_ratio": global_settings.cache.ssd_cache_auto_ratio,
+            "ssd_cache_min_free_size": global_settings.cache.ssd_cache_min_free_size,
+            "ssd_cache_volumes": global_settings.cache.ssd_cache_volumes,
+            "ssd_cache_auto_size_bytes": get_auto_ssd_cache_size(
+                global_settings.cache.get_ssd_cache_dir(global_settings.base_path),
+                global_settings.cache.ssd_cache_auto_ratio,
+                global_settings.cache.get_ssd_cache_min_free_bytes(),
+            ),
             "hot_cache_only": global_settings.cache.hot_cache_only,
             "hot_cache_write_through": global_settings.cache.hot_cache_write_through,
             "ane_compile_cache": global_settings.cache.ane_compile_cache,
@@ -6032,6 +6066,16 @@ async def update_global_settings(
         if request.ssd_cache_max_size != global_settings.cache.ssd_cache_max_size:
             global_settings.cache.ssd_cache_max_size = request.ssd_cache_max_size
             cache_changed = True
+    if (request.ssd_cache_volumes is not None
+            and request.ssd_cache_volumes != global_settings.cache.ssd_cache_volumes):
+        global_settings.cache.ssd_cache_volumes = request.ssd_cache_volumes
+        cache_changed = True
+    for key in ("ssd_cache_auto_ratio", "ssd_cache_min_free_size"):
+        value = getattr(request, key)
+        if value is not None and value != getattr(global_settings.cache, key):
+            setattr(global_settings.cache, key, value)
+            if global_settings.cache.ssd_cache_max_size.lower() == "auto":
+                cache_changed = True
     if request.hot_cache_only is not None:
         if request.hot_cache_only != global_settings.cache.hot_cache_only:
             global_settings.cache.hot_cache_only = request.hot_cache_only
@@ -7305,6 +7349,9 @@ def _build_runtime_cache_observability(
         "total_size_bytes": 0,
         "effective_block_sizes": [],
         "disk_max_bytes": cfg_disk_max,
+        "ssd_cache_auto_size": auto_size,
+        "ssd_cache_auto_ratio": getattr(cache_cfg, "ssd_cache_auto_ratio", 0.5),
+        "ssd_cache_min_free_size": getattr(cache_cfg, "ssd_cache_min_free_size", "0"),
         "hot_cache_max_bytes": 0,
         "hot_cache_size_bytes": 0,
         "hot_cache_entries": 0,
@@ -7385,6 +7432,8 @@ def _build_runtime_cache_observability(
             getattr(scheduler, "config", None), "model_name", ""
         )
         if ssd_manager is not None and hasattr(ssd_manager, "get_stats_for_model"):
+            if getattr(cache_cfg, "ssd_cache_volumes", None) and "volumes" not in payload:
+                payload["volumes"] = ssd_manager.volume_stats()
             try:
                 scoped_ssd_stats = ssd_manager.get_stats_for_model(
                     scheduler_model_name or model_id
@@ -7502,6 +7551,9 @@ def _build_runtime_cache_observability(
             "num_files": int(ssd_stats.get("num_files", 0) or 0),
             "total_size_bytes": int(ssd_stats.get("total_size_bytes", 0) or 0),
             "max_size_bytes": int(ssd_stats.get("max_size_bytes", 0) or 0),
+            "ssd_cache_auto_size": ssd_stats.get("ssd_cache_auto_size"),
+            "ssd_cache_auto_ratio": ssd_stats.get("ssd_cache_auto_ratio"),
+            "ssd_cache_min_free_bytes": ssd_stats.get("ssd_cache_min_free_bytes"),
             "hot_cache_max_bytes": int(ssd_stats.get("hot_cache_max_bytes", 0) or 0),
             "hot_cache_size_bytes": int(ssd_stats.get("hot_cache_size_bytes", 0) or 0),
             "hot_cache_entries": int(ssd_stats.get("hot_cache_entries", 0) or 0),
@@ -7588,6 +7640,10 @@ def _build_runtime_cache_observability(
             disk_max = cache_cfg.get_ssd_cache_max_size_bytes(global_settings.base_path)
         except (ValueError, OSError, TypeError) as exc:
             logger.warning("Could not read automatic SSD cache limit: %s", exc)
+    if payload.get("volumes"):
+        # Keep the primary directory limit distinct from aggregate capacity.
+        payload["aggregate_disk_max_bytes"] = sum(v["max_size_bytes"] for v in payload["volumes"])
+        disk_max = payload["volumes"][0]["max_size_bytes"]
     payload["disk_max_bytes"] = disk_max
 
     # Fallback: if no loaded models contributed stats, scan the cache
@@ -8212,7 +8268,9 @@ async def clear_ssd_cache(is_admin: bool = Depends(require_admin)):
         cache_dir = global_settings.cache.get_ssd_cache_dir(
             global_settings.base_path,
         )
-        if cache_dir.exists():
+        from ..ssd_volumes import read_only
+
+        if cache_dir.exists() and not read_only(cache_dir):
             try:
                 for subdir in "0123456789abcdef":
                     subdir_path = cache_dir / subdir
