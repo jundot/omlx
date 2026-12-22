@@ -351,11 +351,31 @@ def _predraft_rows(drafter, rows, captured, host_arr, counts, anchors) -> bool:
     return bool(drafter.predraft_batch(items))
 
 
+def _copies_if_every_row_copies(drafter, jobs):
+    copies = []
+    for row, state, _, committed, _ in jobs:
+        if (
+            not getattr(drafter, "context_copy", False)
+            or bg._wide_copy_rows(row.model) is None
+        ):
+            return []
+        copied = bg._context_copy_drafts(
+            row, state, committed.tolist(), block=drafter.depth
+        )
+        if not copied:
+            return []
+        copies.append(copied)
+    return copies
+
+
 def _advance_group(batch, depth, rows, replacements, *, cache=None):
     batch_state = getattr(batch, "_omlx_mtp_batch_state", None)
     drafter = bg._drafter_for(batch.model)
     use_head_batch = (
-        drafter is None and cache is not None and batched_head.eligible(batch, rows)
+        drafter is None
+        and cache is not None
+        and batched_head.eligible(batch, rows)
+        and not all(bg._context_copy_drafts(row, state, []) for _, row, state in rows)
     )
     if not use_head_batch:
         batched_head.flush(batch_state)
@@ -548,7 +568,14 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         if whole_batch:
             batch.prompt_cache = cache
     if draft_jobs:
-        if drafter is not None:
+        copies = _copies_if_every_row_copies(drafter, draft_jobs)
+        if copies:
+            if batch_predrafted:
+                drafter.discard_predraft()
+            for (row, state, captured_rows, _, _), copied in zip(draft_jobs, copies):
+                drafter.extend_context(state, captured_rows)
+                bg._draft_from_copy(row, state, copied, logits.shape[-1])
+        elif drafter is not None:
             results = greedy_results if greedy_results is not None else stochastic_results
             counts = [int(job[2][0].shape[1]) if job[2] else 0 for job in draft_jobs]
             if (

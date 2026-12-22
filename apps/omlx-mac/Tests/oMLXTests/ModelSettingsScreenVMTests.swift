@@ -528,11 +528,12 @@ final class ModelSettingsScreenVMTests: XCTestCase {
     func testA8PrefillModelGateCoversExactFamilies() {
         let vm = ModelSettingsScreenVM()
         for type in ["qwen3_5", "qwen3_5_moe", "qwen3_6", "qwen3_8", "qwen4_exp", "Qwen4-Exp", "qwen4_moe",
-                     "deepseek_v41", "minimax_m3", "minimax_m3_vl"] {
+                     "deepseek_v41", "minimax_m3", "minimax_m3_vl", "muse_glimmer", "Muse-Glimmer"] {
             vm.model = makeModel(id: "m", configModelType: type)
             XCTAssertTrue(vm.isA8PrefillModel, type)
         }
-        for type in ["qwen4", "qwen4_exp_x", "qwen3", "llama", "k2_horizon", "deepseek_v4", "minimax_m2"] {
+        for type in ["qwen4", "qwen4_exp_x", "qwen3", "llama", "k2_horizon", "deepseek_v4", "minimax_m2",
+                     "muse_spark"] {
             vm.model = makeModel(id: "m", configModelType: type)
             XCTAssertFalse(vm.isA8PrefillModel, type)
         }
@@ -838,6 +839,30 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertTrue(vm.lastError?.contains("cannot both be enabled") == true)
     }
 
+    func testCancelledLaterLoadKeepsTheEarlierLoad() async {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RejectingSettingsURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = OMLXClient(host: "127.0.0.1", port: 18160, session: session)
+        let vm = ModelSettingsScreenVM()
+
+        let shown = Task { await vm.load(modelID: "m", client: client) }
+        await Task.yield()
+        let dismissed = Task { await vm.load(modelID: "m", client: client) }
+        dismissed.cancel()
+        await dismissed.value
+        await shown.value
+
+        XCTAssertEqual(vm.model?.id, "m")
+        XCTAssertNil(vm.lastError)
+
+        let late = Task { await vm.load(modelID: "m", client: client) }
+        late.cancel()
+        await late.value
+        XCTAssertNil(vm.lastError)
+    }
+
     func testLightningMtpAndDflashLockEachOther() {
         let vm = ModelSettingsScreenVM()
         vm.model = makeModel(id: "qwen", configModelType: "qwen3_5")
@@ -994,6 +1019,17 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertEqual(
             vm.workingSettingsBody()[ProfileSettingsKey.loraAdapter]?.value as? String,
             "/elsewhere/adapter"
+        )
+    }
+
+    func testClearedLoRAAdapterIsSerializedAsNullInProfiles() {
+        let vm = ModelSettingsScreenVM()
+        vm.model = makeModel(id: "m", configModelType: "qwen3_5")
+        XCTAssertTrue(vm.currentSettingsDict()[ProfileSettingsKey.loraAdapter]?.value is NSNull)
+        vm.loraAdapter = "/models/fits"
+        XCTAssertEqual(
+            vm.currentSettingsDict()[ProfileSettingsKey.loraAdapter]?.value as? String,
+            "/models/fits"
         )
     }
 

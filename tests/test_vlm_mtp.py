@@ -99,13 +99,12 @@ def test_load_vlm_mtp_drafter_accepts_unified_assistant():
 
 
 def test_load_vlm_mtp_drafter_rejects_dflash_kind():
-    """A drafter that resolves to non-mtp kind is rejected (None + warn)."""
     fake_model = _fake_drafter_model("qwen3_dflash")
-    with patch.object(
-        vlm_mtp, "_vlm_load_drafter", return_value=(fake_model, "dflash")
+    with (
+        patch.object(vlm_mtp, "_vlm_load_drafter", return_value=(fake_model, "dflash")),
+        pytest.raises(ValueError, match="is a dflash drafter"),
     ):
-        result = vlm_mtp.load_vlm_mtp_drafter("/path/to/drafter")
-    assert result is None
+        vlm_mtp.load_vlm_mtp_drafter("/path/to/drafter")
 
 
 def test_load_vlm_mtp_drafter_accepts_qwen3_5_mtp():
@@ -116,17 +115,6 @@ def test_load_vlm_mtp_drafter_accepts_qwen3_5_mtp():
     assert isinstance(drafter, vlm_mtp.VLMMTPDrafter)
     assert drafter.draft_kind == "mtp"
     assert drafter.model is fake_model
-
-
-def test_load_vlm_mtp_drafter_swallows_load_exception():
-    """Load failures are logged and converted to None — never raised."""
-    with patch.object(
-        vlm_mtp,
-        "_vlm_load_drafter",
-        side_effect=RuntimeError("HF repo not found"),
-    ):
-        result = vlm_mtp.load_vlm_mtp_drafter("not-a-real-drafter")
-    assert result is None
 
 
 def test_run_vlm_mtp_decode_single_request_dispatches_to_mtp_rounds():

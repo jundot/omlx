@@ -828,6 +828,7 @@ class EngineCore:
         benchmark_ane_sequence_length: int = 0,
         tools: list[dict[str, Any]] | None = None,
         bypass_prefix_cache: bool = False,
+        adapter: str | None = None,
     ) -> str:
         """
         Add a request for processing.
@@ -859,6 +860,7 @@ class EngineCore:
             prompt=prompt,
             sampling_params=sampling_params,
             tools=tools,
+            adapter=adapter,
             images=images,
             videos=videos,
             vlm_inputs_embeds=vlm_inputs_embeds,

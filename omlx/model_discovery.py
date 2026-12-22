@@ -12,7 +12,7 @@ Supports:
 - Reranker models: Use RerankerEngine for document reranking
 - Audio STT models: Use STTEngine for speech-to-text (Whisper, Qwen3-ASR, ...)
 - Audio TTS models: Use TTSEngine for text-to-speech (Qwen3-TTS, Kokoro, ...)
-- Decision models: Use DecisionEngine for /v1/systemone (Clef, OpenJev, d3, d1)
+- Decision models: Use DecisionEngine for /v1/systemone (Clef, OpenJev, d3, d1, Hindsight)
 """
 
 import contextlib
@@ -38,7 +38,7 @@ ModelType = Literal[
 EngineType = Literal[
     "batched", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts", "decision"
 ]
-DecisionKind = Literal["clef", "openjev", "d3", "d1"]
+DecisionKind = Literal["clef", "openjev", "d3", "d1", "hindsight"]
 
 # Known VLM (Vision-Language Model) types from mlx-vlm
 VLM_MODEL_TYPES = {
@@ -74,6 +74,7 @@ VLM_MODEL_TYPES = {
     "dots_ocr",
     "glm_ocr",
     "paddleocr_vl",
+    "nemotron_parse_v3_5",
     "minimax_m3_vl",
     "minicpmv",
     "minicpmv4_7",
@@ -140,12 +141,15 @@ _OPENJEV_HELPER = Path("helper/shim.py")
 D3_READOUT_WEIGHTS = "readout.safetensors"
 D3_DECISION_CONFIG = "decision_config.json"
 D3_FORMAT_ID = "d3-code-readout-v1"
+HINDSIGHT_DECISION_CONFIG = "decision.json"
+HINDSIGHT_PROMPT_VERSION = 2
 # Files of a decision head, not of the backbone. Quantizers copy them as is.
 DECISION_SIDECAR_WEIGHTS = (CLEF_HEAD_WEIGHTS, D3_READOUT_WEIGHTS)
 DECISION_SIDECAR_FILES = (
     *DECISION_SIDECAR_WEIGHTS,
     CLEF_HEAD_CONFIG,
     D3_DECISION_CONFIG,
+    HINDSIGHT_DECISION_CONFIG,
 )
 
 # Speculative-decoding "helper" checkpoints (dFlash / MTP / assistant drafters)
@@ -202,6 +206,20 @@ def is_helper_model_config(config: dict) -> bool:
     return False
 
 
+def is_dflash_draft_config(config: dict) -> bool:
+    """True when a config.json marks a DFlash-family draft checkpoint."""
+    if not isinstance(config, dict):
+        return False
+    if "dflash_config" in config:
+        return True
+    architectures = config.get("architectures") or []
+    if isinstance(architectures, str):
+        architectures = [architectures]
+    elif not isinstance(architectures, list | tuple | set):
+        architectures = []
+    return any("dflash" in str(arch).lower() for arch in architectures)
+
+
 # Known VLM architectures
 VLM_ARCHITECTURES = {
     "LlavaForConditionalGeneration",
@@ -228,8 +246,15 @@ VLM_ARCHITECTURES = {
     "Moondream",  # vikhyatk/moondream2 (2024 revisions)
 }
 
+JINA_OMNI_MODEL_TYPES = {
+    "qwen3_vl_audio",
+    "llava_eurobert_audio",
+    "jina_omni_small_mlx",
+    "jina_omni_nano_mlx",
+}
+
 # Known embedding model types from mlx-embeddings
-EMBEDDING_MODEL_TYPES = {
+EMBEDDING_MODEL_TYPES = JINA_OMNI_MODEL_TYPES | {
     "bert",
     "xlm-roberta",
     "xlm_roberta",
@@ -524,6 +549,21 @@ def _is_d3_decision_config(path: Path) -> bool:
         return False
 
 
+def _is_hindsight_decision_config(path: Path) -> bool:
+    try:
+        with open(path) as f:
+            settings = json.load(f)
+        typed = settings.get("typed")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return (
+        isinstance(typed, dict)
+        and settings.get("prompt_version") == HINDSIGHT_PROMPT_VERSION
+        and typed.get("codes") == "pairs"
+        and typed.get("plain_text") is True
+    )
+
+
 def decision_kind(model_path: Path, config: dict | None = None) -> DecisionKind | None:
     """Return the decision-model family of a checkpoint, or None.
 
@@ -531,7 +571,8 @@ def decision_kind(model_path: Path, config: dict | None = None) -> DecisionKind 
     readout and decision config. LiquidAI d1 declares ``D1Model`` on an
     LFM3-VL or LFM3-Omni config. OpenJev is a plain Qwen3.5 checkpoint, so it
     is identified by its helper directory or, for MLX conversions without the
-    helper, by the directory name.
+    helper, by the directory name. Hindsight is identified by the
+    ``decision.json`` beside its weights.
     """
     if (model_path / CLEF_HEAD_WEIGHTS).is_file() and (
         model_path / CLEF_HEAD_CONFIG
@@ -541,6 +582,8 @@ def decision_kind(model_path: Path, config: dict | None = None) -> DecisionKind 
         model_path / D3_DECISION_CONFIG
     ):
         return "d3"
+    if _is_hindsight_decision_config(model_path / HINDSIGHT_DECISION_CONFIG):
+        return "hindsight"
     if config is None:
         try:
             with open(model_path / "config.json") as f:
@@ -880,6 +923,7 @@ def detect_model_type(model_path: Path) -> ModelType:
             "diffusion_gemma",
             "lfm3_audio",
             "qwen3_omni_moe",
+            "nemotron_parse_v3_5",
         }:
             logger.info(
                 f"{model_type} detected as VLM (mlx-vlm native model)"
@@ -1197,6 +1241,19 @@ def estimate_model_size(model_path: Path) -> int:
     return int(total_size * overhead_factor)
 
 
+SKIP_VISION_ENCODER_MODEL_TYPES = frozenset({"mistral_large5", "muse_glimmer"})
+
+GLIMMER_VISION_PREFIXES = tuple(
+    prefix + component + "."
+    for prefix in ("", "model.")
+    for component in (
+        "vision_tower",
+        "vision_adapter",
+        "vision_projection",
+        "perception_emb_norm",
+    )
+)
+
 # Weight-name prefixes that the text-only (mlx-lm) loaders drop when serving a
 # VLM-shaped checkpoint: qwen3_5(_moe) sanitize strips ``vision_tower.*`` and
 # ``model.visual.*``; the projector/vision-model spellings cover the other
@@ -1220,7 +1277,9 @@ _SAFETENSORS_DTYPE_BYTES = {
 }
 
 
-def _vision_weight_bytes(model_path: Path) -> int:
+def _vision_weight_bytes(
+    model_path: Path, prefixes: tuple[str, ...] = _VISION_WEIGHT_PREFIXES
+) -> int:
     """Sum tensor bytes under known vision prefixes from safetensors headers.
 
     Reads only each shard's JSON header (dtype x shape per tensor), never the
@@ -1239,9 +1298,7 @@ def _vision_weight_bytes(model_path: Path) -> int:
         except (OSError, ValueError, struct.error):
             continue
         for name, meta in header.items():
-            if name == "__metadata__" or not name.startswith(
-                _VISION_WEIGHT_PREFIXES
-            ):
+            if name == "__metadata__" or not name.startswith(prefixes):
                 continue
             try:
                 dtype_size = _SAFETENSORS_DTYPE_BYTES.get(meta["dtype"], 0)
@@ -1254,7 +1311,9 @@ def _vision_weight_bytes(model_path: Path) -> int:
     return total
 
 
-def estimate_text_only_model_size(model_path: Path) -> int:
+def estimate_text_only_model_size(
+    model_path: Path, config_model_type: str = ""
+) -> int:
     """
     Estimate memory usage when only the language part of a VLM-shaped
     checkpoint is loaded (force_lm / model_type_override): the text loaders
@@ -1266,7 +1325,12 @@ def estimate_text_only_model_size(model_path: Path) -> int:
     :func:`estimate_model_size`.
     """
     try:
-        vision_bytes = _vision_weight_bytes(model_path)
+        prefixes = (
+            GLIMMER_VISION_PREFIXES
+            if config_model_type == "muse_glimmer"
+            else _VISION_WEIGHT_PREFIXES
+        )
+        vision_bytes = _vision_weight_bytes(model_path, prefixes)
         if vision_bytes <= 0:
             return 0
         full = estimate_model_size(model_path)
@@ -1827,9 +1891,6 @@ def _register_model(
         else:
             engine_type = "batched"
         estimated_size = estimate_model_size(model_dir)
-        text_only_size = (
-            estimate_text_only_model_size(model_dir) if model_type == "vlm" else 0
-        )
 
         # Read raw config model_type for sub-type detection (e.g., OCR models)
         # and flag speculative-decoding drafters (dFlash/Assistant/MTP).
@@ -1847,6 +1908,12 @@ def _register_model(
             is_helper = is_helper_model_config(_config)
         except Exception:
             pass
+
+        text_only_size = (
+            estimate_text_only_model_size(model_dir, config_model_type)
+            if model_type == "vlm"
+            else 0
+        )
 
         if model_type == "llm" and config_model_type in QWEN4_EXP_MODEL_TYPES:
             engine_type = "vlm"

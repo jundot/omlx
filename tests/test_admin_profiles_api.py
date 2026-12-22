@@ -278,6 +278,37 @@ class TestProfileRoutes:
         assert r.json()["profile"]["api_name"] == "coding"
         assert r.json()["profile"]["settings"]["temperature"] == 0.2
 
+    @pytest.mark.parametrize("cleared", [None, ""])
+    def test_profile_explicit_lora_clear_round_trips(self, client, cleared):
+        c, mgr = client
+        mgr.set_settings("model-a", ModelSettings(lora_adapter="/base"))
+        mgr.save_profile(
+            "model-a",
+            "plain",
+            "Plain",
+            None,
+            {"temperature": 0.5, "lora_adapter": "/base"},
+            expose_as_model=True,
+        )
+        r = c.put(
+            "/admin/api/models/model-a/profiles/plain",
+            json={"settings": {"temperature": 0.5, "lora_adapter": cleared}},
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["profile"]["settings"] == {
+            "temperature": 0.5,
+            "lora_adapter": None,
+        }
+        _, runtime = mgr.get_exposed_profile_runtime_settings_for_request(
+            "model-a:plain"
+        )
+        assert runtime.lora_adapter is None
+        assert mgr.get_settings("model-a").lora_adapter == "/base"
+
+        r = c.post("/admin/api/models/model-a/profiles/plain/apply")
+        assert r.status_code == 200, r.text
+        assert mgr.get_settings("model-a").lora_adapter is None
+
     def test_update_profile_api_name(self, client):
         c, _ = client
         c.post(
@@ -784,6 +815,38 @@ class TestModelsResponseActiveProfile:
         assert settings["vlm_mtp_enabled"] is False
 
 
+def test_list_models_exposes_dflash_draft_flag(client, tmp_path):
+    c, _ = client
+    pool = admin_routes._get_engine_pool()
+    draft = tmp_path / "Muse-Glimmer-1.5-30B-assistant"
+    draft.mkdir()
+    (draft / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3",
+                "architectures": ["DFlash2DraftModel"],
+                "dflash_config": {"block_size": 16},
+            }
+        )
+    )
+    pool.get_status = lambda: {
+        "models": [
+            {
+                "id": draft.name,
+                "model_path": str(draft),
+                "engine_type": "batched",
+                "model_type": "llm",
+                "config_model_type": "qwen3",
+                "is_helper": True,
+            }
+        ]
+    }
+    response = c.get("/admin/api/models")
+    assert response.status_code == 200, response.text
+    entry = response.json()["models"][0]
+    assert entry["is_dflash_draft"] is True
+
+
 class TestActiveProfileDriftClearing:
     def test_active_preserved_when_no_drift(self, client):
         c, mgr = client
@@ -817,6 +880,19 @@ class TestActiveProfileDriftClearing:
         assert r.status_code == 200
         assert r.json()["settings"].get("active_profile_name") is None
 
+    def test_active_cleared_when_explicit_lora_none_differs(self, client, monkeypatch):
+        c, mgr = client
+        mgr.set_settings("model-a", ModelSettings(lora_adapter="/base"))
+        mgr.save_profile("model-a", "plain", "Plain", None, {"lora_adapter": None})
+        mgr.apply_profile("model-a", "plain")
+        assert mgr.get_settings("model-a").active_profile_name == "plain"
+        monkeypatch.setattr(
+            admin_routes, "_draft_usability_problem", lambda *a, **k: None
+        )
+        r = c.put("/admin/api/models/model-a/settings", json={"lora_adapter": "/base"})
+        assert r.status_code == 200, r.text
+        assert r.json()["settings"].get("active_profile_name") is None
+
 
 class TestDefaultModelPointer:
     """``server_state.default_model`` must track is_default in both directions.
@@ -835,6 +911,22 @@ class TestDefaultModelPointer:
         assert r.status_code == 200, r.text
         assert admin_routes._get_server_state().default_model == "model-a"
         assert r.json()["settings"]["is_default"] is True
+
+    def test_failed_save_keeps_default_and_pin(self, client, monkeypatch):
+        c, mgr = client
+        url = "/admin/api/models/model-a/settings"
+        response = c.put(url, json={"is_default": True, "is_pinned": True})
+        assert response.status_code == 200, response.text
+
+        def fail_write(data):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(mgr, "_write_settings_file", fail_write)
+        with pytest.raises(OSError, match="disk full"):
+            c.put(url, json={"is_default": False, "is_pinned": False})
+
+        assert admin_routes._get_server_state().default_model == "model-a"
+        assert admin_routes._get_engine_pool().get_entry("model-a").is_pinned is True
 
     def test_unsetting_the_current_default_clears_the_pointer(self, client):
         c, _ = client
@@ -1958,7 +2050,7 @@ class TestSettingsSnapshotRoutes:
     def _fake_omlx_ai(self, monkeypatch, handler):
         calls = []
 
-        def fake_get(url, params=None, timeout=None):
+        def fake_get(url, params=None, headers=None, timeout=None):
             calls.append((url, params))
             status, payload = handler(url, params)
             return SimpleNamespace(status_code=status, json=lambda: payload, text="")
@@ -2124,3 +2216,13 @@ def test_apply_rejects_profile_draft_that_cannot_load(client, tmp_path):
     assert stored.temperature == 0.5
     assert stored.active_profile_name is None
     assert stored.specprefill_draft_model != missing
+
+
+def test_model_alias_rejects_directory_name_in_other_case(client):
+    c, _ = client
+    admin_routes._get_engine_pool()._entries["model-b"] = _FakeEntry("model-b")
+
+    r = c.put("/admin/api/models/model-b/settings", json={"model_alias": "Model-A"})
+
+    assert r.status_code == 400
+    assert "conflicts with model directory name 'model-a'" in r.json()["detail"]
