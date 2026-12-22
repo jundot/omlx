@@ -454,6 +454,23 @@ def _collect_mx_arrays(value, out: list[mx.array]) -> None:
             _collect_mx_arrays(item, out)
 
 
+def _prefill_eval_arrays(caches):
+    """Cache arrays a prefill chunk must materialize before the next chunk.
+
+    QSA caches keep their completed-block bank in a lazily slice-assigned
+    ``_pooled_index_keys`` buffer. The last QSA layer's output is never
+    evaluated during prefill, so evaluating only ``state`` leaves that bank a
+    lazy chain that pins one raw index buffer per chunk until prefill ends
+    (#6659). Append the bank so each chunk collapses the chain in place.
+    """
+    arrays = [c.state for c in caches]
+    for c in caches:
+        bank = getattr(c, "_pooled_index_keys", None)
+        if bank is not None:
+            arrays.append(bank)
+    return arrays
+
+
 def _eval_generation_batch_cache(batch_generator) -> int:
     generation_batch = getattr(batch_generator, "_generation_batch", None)
     prompt_cache = getattr(generation_batch, "prompt_cache", None)
@@ -5112,7 +5129,7 @@ class Scheduler:
                         request, prefill_out, capture_from, chunk_start + capture_from
                     )
                 del prefill_out
-                mx.eval([c.state for c in prompt_cache])
+                mx.eval(_prefill_eval_arrays(prompt_cache))
                 input_arr = input_arr[:, n_to_process:]
                 if embeds_array is not None:
                     embeds_array = embeds_array[:, n_to_process:]
@@ -7583,7 +7600,7 @@ class Scheduler:
         )
         # Timed apart: the estimate for this Mac alone counts only its layers.
         mx.eval(
-            [c.state for c in state.cache[helper.layers :]],
+            _prefill_eval_arrays(state.cache[helper.layers :]),
             [v for _, v in tree_flatten(output) if isinstance(v, mx.array)],
         )
         layers_done = time.perf_counter()
@@ -7598,7 +7615,7 @@ class Scheduler:
                 ],
                 Scheduler._prefill_start(state) + part.start + capture.start,
             )
-        mx.eval([c.state for c in state.cache])
+        mx.eval(_prefill_eval_arrays(state.cache))
         session.observe(
             helper.layers,
             part.size,
@@ -8007,7 +8024,7 @@ class Scheduler:
             self._dflash_seed_prefill(
                 state.request, prefill_out, capture_from, chunk_start + capture_from
             )
-        mx.eval([c.state for c in state.cache])
+        mx.eval(_prefill_eval_arrays(state.cache))
 
     def _forward_packed_prefill(self, plans: list[_PrefillChunkPlan]) -> None:
         rows = []
@@ -8032,7 +8049,9 @@ class Scheduler:
                 )
             )
         run_packed_prefill(self.model, rows)
-        mx.eval([c.state for plan in plans for c in plan.state.cache])
+        mx.eval(
+            _prefill_eval_arrays([c for plan in plans for c in plan.state.cache])
+        )
 
     def _finish_prefill_row(self, plan: _PrefillChunkPlan) -> None:
         """Advance one row's progress and emit its due boundary snapshot."""
@@ -12558,7 +12577,7 @@ class Scheduler:
                     return_hidden=True,
                     return_shared_kv=True,
                 )
-                mx.eval([c.state for c in prefilled_cache])
+                mx.eval(_prefill_eval_arrays(prefilled_cache))
         except Exception as e:
             logger.warning(
                 "vlm_mtp final-prefill forward failed (%s); falling back "
