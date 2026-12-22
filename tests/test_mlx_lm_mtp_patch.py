@@ -4516,35 +4516,37 @@ def test_text_targets_return_drafter_layer_captures(family, apply_drafter_target
     assert uids == (3,) and caps[0].shape[:2] == (1, 1)
 
 
+def _tiny_dflash2_params(hidden, layer_ids, block_size=4):
+    return {
+        "model_type": "qwen3",
+        "hidden_size": hidden,
+        "intermediate_size": hidden * 3 // 2,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": hidden // 4,
+        "vocab_size": 64,
+        "rms_norm_eps": 1e-6,
+        "max_position_embeddings": 512,
+        "num_target_layers": layer_ids[-1] + 1,
+        "sliding_window": 16,
+        "layer_types": ["sliding_attention"],
+        "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+        "tie_word_embeddings": False,
+        "dflash_config": {
+            "block_size": block_size,
+            "conv_group_size": 8,
+            "conv_kernel_size": 2,
+            "mask_token_id": 63,
+            "selector_rank": 8,
+            "selector_top_k": 4,
+            "target_layer_ids": layer_ids,
+        },
+    }
+
+
 def _attach_tiny_dflash2(target, host, *, hidden, layer_ids, seed):
-    config = DFlash2Config.from_dict(
-        {
-            "model_type": "qwen3",
-            "hidden_size": hidden,
-            "intermediate_size": hidden * 3 // 2,
-            "num_hidden_layers": 1,
-            "num_attention_heads": 4,
-            "num_key_value_heads": 2,
-            "head_dim": hidden // 4,
-            "vocab_size": 64,
-            "rms_norm_eps": 1e-6,
-            "max_position_embeddings": 512,
-            "num_target_layers": layer_ids[-1] + 1,
-            "sliding_window": 16,
-            "layer_types": ["sliding_attention"],
-            "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
-            "tie_word_embeddings": False,
-            "dflash_config": {
-                "block_size": 4,
-                "conv_group_size": 8,
-                "conv_kernel_size": 2,
-                "mask_token_id": 63,
-                "selector_rank": 8,
-                "selector_top_k": 4,
-                "target_layer_ids": layer_ids,
-            },
-        }
-    )
+    config = DFlash2Config.from_dict(_tiny_dflash2_params(hidden, layer_ids))
     mx.random.seed(seed)
     draft = DFlash2DraftModel(config)
     draft.load_weights(
@@ -4773,6 +4775,48 @@ def test_drafter_target_keeps_plain_kv_rows_in_place(apply_drafter_target, cache
     step(1)
     step(9, [1, 7, 0])
     step(1)
+
+
+def test_muse_drafter_verifies_context_copies(
+    tmp_path, monkeypatch, apply_drafter_target
+):
+    params = _tiny_dflash2_params(16, [0, 1], block_size=16)
+    draft = DFlash2DraftModel(DFlash2Config.from_dict(params))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), dict(tree_flatten(draft.parameters()))
+    )
+    params["architectures"] = ["DFlash2DraftModel"]
+    (tmp_path / "config.json").write_text(json.dumps(params))
+
+    prompt, limit = [1, 2, 3, 4], 60
+    expected, _ = generate(_tiny_glimmer(0, "plain"), [prompt], [limit])
+    model = _tiny_glimmer(0, "plain")
+    language_model = model._language_model
+    apply_drafter_target(language_model)
+    drafter = dd.load_dflash_drafter(
+        str(tmp_path), model._vlm_model, quant_enabled=False
+    )
+    dd.attach_drafter(language_model, drafter)
+    flips, accepted, widths = [15, 0, 7, 14], [], []  # 15 flips nothing
+
+    def propose(self, limit, wide_limit=None):
+        done = len(self._ids) - len(prompt)
+        copied = expected[0][done : done + min(wide_limit or limit, 15)]
+        wrong = flips[len(accepted) % len(flips)]
+        if wrong < len(copied):
+            copied[wrong] = (copied[wrong] + 7) % 64
+        return copied
+
+    def observe(self, count, drafted):
+        accepted.append(count)
+        widths.append(drafted + 1)
+
+    monkeypatch.setattr(bg._context_copy.ContextCopy, "propose", propose)
+    monkeypatch.setattr(bg._context_copy.ContextCopy, "observe", observe)
+    output, _ = generate(model, [prompt], [limit])
+    assert output == expected
+    assert accepted[:4] == flips
+    assert max(widths) == 16
 
 
 def test_snapshot_and_leave_keep_one_mask_for_a_ragged_skip_last_batch(
@@ -6146,8 +6190,10 @@ def test_context_copy_width_follows_the_targets_verify_window(family, width):
     assert copied == source[107 : 107 + width]
 
 
-@pytest.mark.parametrize("cap, width", [(16, 15), (None, 7)])
-def test_block_drafter_copy_runs_past_the_block_only_verbatim(cap, width):
+@pytest.mark.parametrize(
+    "cap, block, width", [(16, 7, 15), (None, 7, 7), (16, 8, 15), (None, 8, 8)]
+)
+def test_block_drafter_copy_runs_past_the_block_only_verbatim(cap, block, width):
     """A block drafter's copy must fill its block, except a verbatim run on a
     target that declares 16-row windows (Inkling 2), which copies 15 tokens."""
     source = list(range(1000, 1200))
@@ -6159,14 +6205,15 @@ def test_block_drafter_copy_runs_past_the_block_only_verbatim(cap, width):
         _num_tokens=[0],
     )
     state = SimpleNamespace(context_copy=None)
-    assert bg._context_copy_drafts(gen_batch, state, [], block=7) == source[100:107]
-    state.context_copy.observe(7, 7)
-    gen_batch.tokens = [history + source[100:107]]
-    copied = bg._context_copy_drafts(gen_batch, state, [], block=7)
-    assert copied == source[107 : 107 + width]
+    end = 100 + block
+    assert bg._context_copy_drafts(gen_batch, state, [], block=block) == source[100:end]
+    state.context_copy.observe(block, block)
+    gen_batch.tokens = [history + source[100:end]]
+    copied = bg._context_copy_drafts(gen_batch, state, [], block=block)
+    assert copied == source[end : end + width]
     # Four tokens of room left: a copy that cannot fill the block is dropped.
     gen_batch.max_tokens = [5]
-    assert bg._context_copy_drafts(gen_batch, state, [], block=7) == []
+    assert bg._context_copy_drafts(gen_batch, state, [], block=block) == []
 
 
 @pytest.mark.parametrize("short_match, width", [(True, 15), (False, 2)])

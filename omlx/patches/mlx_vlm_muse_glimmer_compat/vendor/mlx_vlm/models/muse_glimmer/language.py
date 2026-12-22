@@ -393,6 +393,8 @@ class TextModel(nn.Module):
 
 
 class LanguageModel(nn.Module):
+    _omlx_mtp_max_verify_rows = _MAX_VERIFY_ROWS
+
     def __init__(self, args: TextConfig):
         super().__init__()
         self.args = args
