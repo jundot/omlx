@@ -1239,6 +1239,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         config.validate()
         self.embed = nn.Embedding(config.vocab_size, config.dim)
         self.layers = [Block(config, i) for i in range(config.n_layers)]
+        # Generator uid -> steering pack of the steered requests (omlx.steering.rows).
+        self._omlx_steering_packs = {}
         self.norm = RMSNorm(config.dim, config.norm_eps)
         self.head = nn.Linear(config.dim, config.vocab_size, bias=False)
         if config.preserve_mtp:
@@ -1500,11 +1502,10 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         b_n = input_ids.shape[0]
         if b_n > decode_fused.MAX_BATCH:
             results, hiddens, rows = [], [], [[] for _ in cache]
-            steered = steering_rows.active()
+            packs = steering_rows.active()
             for start in range(0, b_n, decode_fused.MAX_BATCH):
                 end = min(start + decode_fused.MAX_BATCH, b_n)
-                if steered is not None:
-                    steering_rows.set_active(steered[start:end])
+                steering_rows.narrow(packs, start, end)
                 chunk = [
                     DeepseekV41Cache.merge([item.extract(r) for r in range(start, end)])
                     for item in cache
@@ -2082,11 +2083,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
     def _forward(
         self, input_ids, cache=None, inputs_embeds=None, token_types=None, **kwargs
     ):
-        # A nested forward (a CED replay inside a row) keeps the row of the outer one.
-        packs = None
-        if steering_rows.active() is None:
-            packs = steering_rows.resolve(input_ids.shape[0])
-        with steering_rows.forward(packs):
+        with steering_rows.forward(self, input_ids.shape[0]):
             return self._forward_rows(
                 input_ids, cache, inputs_embeds, token_types, **kwargs
             )
@@ -2137,10 +2134,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         captured, replayed, skip_decoder = {}, None, False
         engram_ids = list(c.engram_layer_ids)
         results, rows = [], [[] for _ in stage]
-        steered = steering_rows.active()
+        packs = steering_rows.active()
         for row in range(input_ids.shape[0]):
-            if steered is not None:
-                steering_rows.set_active(steered[row : row + 1])
+            steering_rows.narrow(packs, row, row + 1)
             valid = (
                 np.ones(input_ids.shape[1], bool)
                 if masks is None

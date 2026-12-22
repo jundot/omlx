@@ -3672,10 +3672,12 @@ class TestVLMEngineFrequencyPenalty:
             generate=AsyncMock(return_value=self._fake_output())
         )
 
-        await engine.generate("a prompt", frequency_penalty=0.7)
+        pack = object()
+        await engine.generate("a prompt", frequency_penalty=0.7, steering_pack=pack)
 
         call_kwargs = engine._engine.generate.call_args.kwargs
         assert call_kwargs["sampling_params"].frequency_penalty == 0.7
+        assert call_kwargs["sampling_params"].steering_pack is pack
 
     @pytest.mark.asyncio
     @pytest.mark.skipif(
@@ -3740,11 +3742,15 @@ class TestVLMEngineFrequencyPenalty:
 
         engine._engine.stream_outputs = _one_output_stream
 
-        async for _ in engine.stream_generate("hello", frequency_penalty=0.9):
+        pack = object()
+        async for _ in engine.stream_generate(
+            "hello", frequency_penalty=0.9, steering_pack=pack
+        ):
             pass
 
         call_kwargs = engine._engine.add_request.call_args.kwargs
         assert call_kwargs["sampling_params"].frequency_penalty == 0.9
+        assert call_kwargs["sampling_params"].steering_pack is pack
 
     @pytest.mark.asyncio
     @pytest.mark.skipif(

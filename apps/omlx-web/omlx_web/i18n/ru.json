@@ -1537,7 +1537,7 @@
   "modal.model_settings.steering": "Activation Steering",
   "modal.model_settings.steering_hint": "Project a steering pack's directions out of the model's residual writers on every request. Applies without a reload.",
   "modal.model_settings.steering_pack_none": "Off",
-  "modal.model_settings.steering_pack_unsupported": "Does not fit this model",
+  "modal.model_settings.steering_pack_unusable": "Not usable with this model",
   "modal.model_settings.steering_pack_missing": "the pack folder was not found",
   "modal.model_settings.steering_pack_empty": "No steering packs found. Put a pack folder (pack.json and directions.safetensors) in {folder}.",
   "modal.model_settings.steering_profile_hint": "To keep this model unchanged and serve the steered variant under its own name, save these settings as a profile and expose it as a model.",

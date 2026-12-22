@@ -2184,56 +2184,64 @@ def test_model_alias_rejects_directory_name_in_other_case(client):
     assert "conflicts with model directory name 'model-a'" in r.json()["detail"]
 
 
-def _steering_model(c, mgr, tmp_path, hidden=8, layers=2):
-    """model-a as a DeepSeek-V4.1 checkpoint, and ``unlock``, a pack for 8 wide 2 layers."""
-    import mlx.core as mx
-    import numpy as np
+@pytest.fixture
+def steering_client(client, tmp_path):
+    """model-a is a DeepSeek-V4.1 checkpoint; a pack that fits and one that is broken."""
+    from tests.test_steering import DIRS, write_model, write_pack
 
-    model = tmp_path / "model-a"
-    model.mkdir()
-    (model / "config.json").write_text(
-        json.dumps({"model_type": "deepseek_v41", "hidden_size": hidden,
-                    "num_hidden_layers": layers}),
-        encoding="utf-8",
-    )
-    admin_routes._get_engine_pool().get_entry("model-a").model_path = str(model)
-    folder = mgr.base_path / "steering" / "unlock"
-    folder.mkdir(parents=True)
-    dirs = np.zeros((2, 1, 8), np.float32)
-    dirs[:, 0, 0] = 1
-    mx.save_safetensors(str(folder / "directions.safetensors"), {"directions": mx.array(dirs)})
-    (folder / "pack.json").write_text(json.dumps({
-        "name": "Unlock", "model_type": "deepseek_v41", "hidden_size": 8,
-        "num_layers": 2, "layers": ["0-1"], "alpha": 1.0,
-    }))
-
-
-def test_steering_packs_are_listed_and_checked_against_the_model(client, tmp_path):
     c, mgr = client
-    _steering_model(c, mgr, tmp_path)
+    entry = admin_routes._get_engine_pool().get_entry("model-a")
+    entry.model_path = str(write_model(tmp_path / "checkpoint"))
+    entry.engine_type = "vlm"
+    packs = mgr.base_path / "steering"
+    write_pack(packs, "fits", dirs=DIRS, description="No refusals")
+    write_pack(packs, "wide", dirs=DIRS, alpha=9)
+    return c, mgr, entry
+
+
+def test_steering_packs_are_listed_with_why_they_do_not_fit(steering_client):
+    from omlx.steering import model_fingerprint
+
+    c, mgr, entry = steering_client
     listed = c.get("/admin/api/models/model-a/steering-packs").json()
     assert listed["supported"] is True
-    assert [(p["id"], p["error"]) for p in listed["packs"]] == [("unlock", None)]
+    assert listed["folder"] == str(mgr.base_path / "steering")
+    assert listed["fingerprint"] == model_fingerprint(entry.model_path)
+    fits, wide = listed["packs"]
+    assert fits == {
+        "id": "fits",
+        "name": "Pack fits",
+        "description": "No refusals",
+        "error": None,
+    }
+    assert "alpha" in wide["error"]
 
-    r = c.put("/admin/api/models/model-a/settings", json={"steering_pack": "unlock"})
-    assert r.status_code == 200, r.text
-    assert mgr.get_settings("model-a").steering_pack == "unlock"
-
-    r = c.post(
-        "/admin/api/models/model-a/profiles",
-        json={"name": "gone", "display_name": "Gone", "expose_as_model": True,
-              "settings": {"steering_pack": "missing"}},
-    )
-    assert r.status_code == 422
-    assert "'missing' not found" in r.text
-
-
-def test_steering_pack_for_another_model_is_refused(client, tmp_path):
-    c, mgr = client
-    _steering_model(c, mgr, tmp_path, hidden=16)
+    entry.engine_type = "batched"
     listed = c.get("/admin/api/models/model-a/steering-packs").json()
-    assert "hidden size 8" in listed["packs"][0]["error"]
-    r = c.put("/admin/api/models/model-a/settings", json={"steering_pack": "unlock"})
-    assert r.status_code == 422
-    assert "hidden size 8" in r.text
+    assert (listed["supported"], listed["packs"]) == (False, [])
+
+
+def test_only_a_usable_steering_pack_can_be_saved(steering_client):
+    c, mgr, _ = steering_client
+    settings = "/admin/api/models/model-a/settings"
+    r = c.put(settings, json={"steering_pack": "fits"})
+    assert r.status_code == 200, r.text
+    for pack, problem in (("wide", "alpha"), ("gone", "cannot read"), ("../x", "invalid")):
+        r = c.put(settings, json={"steering_pack": pack})
+        assert r.status_code == 422
+        assert problem in r.text
+        r = c.post(
+            "/admin/api/models/model-a/profiles",
+            json={
+                "name": "p",
+                "display_name": "P",
+                "expose_as_model": True,
+                "settings": {"steering_pack": pack},
+            },
+        )
+        assert r.status_code == 422
+        assert problem in r.text
+    assert mgr.get_settings("model-a").steering_pack == "fits"
+    r = c.put(settings, json={"steering_pack": None})
+    assert r.status_code == 200, r.text
     assert mgr.get_settings("model-a").steering_pack is None

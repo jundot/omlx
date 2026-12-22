@@ -2,7 +2,7 @@
 """Row-masked projection ``y_i <- y_i - alpha_i * R_i^T (R_i y_i)``.
 
 ``y`` is ``[n, ..., D]``: ``n`` batch rows, each with its own directions and
-alpha. A row with alpha 0 is copied unchanged, so a stock row of a mixed
+alpha. A row without directions is copied unchanged, so a stock row of a mixed
 batch keeps its exact values. One threadgroup projects one token.
 """
 
@@ -13,24 +13,24 @@ from functools import cache
 import mlx.core as mx
 
 _SOURCE = r"""
-    const uint row = threadgroup_position_in_grid.x;
+    const uint token = threadgroup_position_in_grid.x;
     const uint tid = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
-    const uint g = row / M;
-    const float a = alpha[g];
-    const device T* yr = y + (size_t)row * D;
-    device T* outr = out + (size_t)row * D;
+    const uint row = token / tokens_per_row[0];
+    const float a = alpha[row];
+    const device T* in = y + (size_t)token * D;
+    device T* res = out + (size_t)token * D;
     if (a == 0.0f) {
-        for (uint d = tid; d < D; d += TPG) outr[d] = yr[d];
+        for (uint d = tid; d < D; d += TPG) res[d] = in[d];
         return;
     }
-    const device float* rg = r + (size_t)g * K * D;
+    const device float* r = directions + (size_t)row * K * D;
     float part[K];
     for (int k = 0; k < K; ++k) part[k] = 0.0f;
     for (uint d = tid; d < D; d += TPG) {
-        const float v = float(yr[d]);
-        for (int k = 0; k < K; ++k) part[k] = fma(v, rg[k * D + d], part[k]);
+        const float v = float(in[d]);
+        for (int k = 0; k < K; ++k) part[k] = fma(v, r[k * D + d], part[k]);
     }
     threadgroup float sums[TPG / 32][K];
     threadgroup float coef[K];
@@ -46,9 +46,9 @@ _SOURCE = r"""
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint d = tid; d < D; d += TPG) {
-        float v = float(yr[d]);
-        for (int k = 0; k < K; ++k) v = fma(-coef[k], rg[k * D + d], v);
-        outr[d] = T(v);
+        float v = float(in[d]);
+        for (int k = 0; k < K; ++k) v = fma(-coef[k], r[k * D + d], v);
+        res[d] = T(v);
     }
 """
 
@@ -59,59 +59,45 @@ _TPG = 256
 def _kernel():
     return mx.fast.metal_kernel(
         name="omlx_steering_project",
-        input_names=["y", "r", "alpha"],
+        input_names=["y", "directions", "alpha", "tokens_per_row"],
         output_names=["out"],
         source=_SOURCE,
     )
 
 
-def _stack(dirs, width):
-    k = max(d.shape[0] for d in dirs if d is not None)
-    parts = []
-    for d in dirs:
-        if d is None:
-            d = mx.zeros((k, width), mx.float32)
-        elif d.shape[0] < k:
-            d = mx.concatenate([d, mx.zeros((k - d.shape[0], width), mx.float32)])
-        parts.append(d)
-    return mx.stack(parts)
+def _stack(steps, width):
+    """``[n, K, D]`` directions; missing ones are zero, which projects nothing."""
+    k = max(step[0].shape[0] for step in steps if step)
+    rows = [step[0] if step else mx.zeros((k, width)) for step in steps]
+    return mx.stack([mx.pad(r, [(0, k - r.shape[0]), (0, 0)]) for r in rows])
 
 
-def project(y, dirs, alphas):
-    """Project the rows of ``y``; ``dirs[i]`` (``[k, D]`` or None) and ``alphas[i]`` per row."""
-    if all(d is None for d in dirs):
+def project(y, steps):
+    """Project the rows of ``y``; ``steps[i]`` is row i's ``([k, D], alpha)`` or None."""
+    if not any(steps):
         return y
-    shape, width = y.shape, y.shape[-1]
-    rows = y.size // width
-    r = _stack(dirs, width)
-    alpha = mx.array(
-        [0.0 if d is None else a for d, a in zip(dirs, alphas)], mx.float32
-    )
+    width = y.shape[-1]
+    tokens = y.size // width
+    if tokens % len(steps):
+        raise ValueError(f"{tokens} tokens do not split into {len(steps)} rows")
+    directions = _stack(steps, width)
+    # The row length is an input: as a template argument every new prompt length
+    # would compile another kernel.
     return _kernel()(
-        inputs=[mx.contiguous(y.reshape(rows, width)), r, alpha],
+        inputs=[
+            mx.contiguous(y.reshape(tokens, width)),
+            directions,
+            mx.array([step[1] if step else 0.0 for step in steps], mx.float32),
+            mx.array([tokens // len(steps)], mx.uint32),
+        ],
         template=[
             ("T", y.dtype),
             ("D", width),
-            ("K", r.shape[1]),
-            ("M", rows // len(dirs)),
+            ("K", directions.shape[1]),
             ("TPG", _TPG),
         ],
-        grid=(rows * _TPG, 1, 1),
+        grid=(tokens * _TPG, 1, 1),
         threadgroup=(_TPG, 1, 1),
-        output_shapes=[(rows, width)],
+        output_shapes=[(tokens, width)],
         output_dtypes=[y.dtype],
-    )[0].reshape(shape)
-
-
-def project_reference(y, dirs, alphas):
-    """The same projection in MLX ops, for tests."""
-    width = y.shape[-1]
-    rows = y.reshape(len(dirs), -1, width)
-    out = []
-    for row, d, a in zip(rows, dirs, alphas):
-        if d is None or a == 0.0:
-            out.append(row)
-            continue
-        f = row.astype(mx.float32)
-        out.append((f - a * ((f @ d.T) @ d)).astype(y.dtype))
-    return mx.stack(out).reshape(y.shape)
+    )[0].reshape(y.shape)

@@ -30,9 +30,9 @@ from .kernels import (
 )
 from ...oqh.modules import exact_rows
 from ...oqh.trellis import TrellisExperts, TrellisLinear
+from ...steering import rows as steering_rows
 from .activation import rope_activation
 from .quantization import QuantizedProjection, pack_activation, quantize_activation
-from ...steering import rows as steering_rows
 
 
 def _cos_sin(c, compressed, start):

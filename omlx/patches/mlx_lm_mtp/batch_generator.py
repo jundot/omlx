@@ -1260,17 +1260,15 @@ def _row_value(values: Optional[List[Any]], idx: int, default: Any = None) -> An
 
 
 def _row_steering(fn):
-    """Run ``fn(gen_batch, ...)`` with the steering packs of ``gen_batch``'s rows.
+    """Run ``fn(gen_batch, ...)``, which runs a forward, in the steering scope of its rows.
 
-    MTP steps run some forwards on a subset of the batch (a row batch from
-    ``_make_row_batch``); the subset's own uids say which pack each row uses.
+    ``gen_batch`` can be a part of the generator's batch (``_make_row_batch``)
+    or run between two ``next`` calls, when no other scope is open.
     """
 
     @functools.wraps(fn)
     def scoped(gen_batch, *args, **kwargs):
-        if not steering_rows.steered(gen_batch.model):
-            return fn(gen_batch, *args, **kwargs)
-        with steering_rows.uid_scope(gen_batch.model, gen_batch.uids):
+        with steering_rows.batch_scope(gen_batch):
             return fn(gen_batch, *args, **kwargs)
 
     return scoped
@@ -3334,7 +3332,6 @@ def _queue_dspark_block(host, prepare, gen_batch, state, hidden, packet, k, *, g
     return depth, block
 
 
-@_row_steering
 def _dspark_next_drafts(
     gen_batch: Any,
     state: _MtpState,
@@ -3461,7 +3458,7 @@ def _dspark_draft_jobs(jobs: List[tuple]) -> None:
         depths.setdefault(depth, []).append(job)
     for depth, group in depths.items():
         anchors = [committed[-1:].reshape(1, 1) for _, _, _, committed, _ in group]
-        uids = (uid for job in group for uid in job[0].uids)
+        uids = [state.uid for _, state, _, _, _ in group]
         with steering_rows.uid_scope(group[0][0].model, uids):
             hidden = host.dspark_hidden_rows(
                 [hidden_rows for _, _, hidden_rows, _, _ in group],
@@ -3529,7 +3526,6 @@ def _dspark_draft_jobs(jobs: List[tuple]) -> None:
             mx.async_eval(state.drafts)
 
 
-@_row_steering
 def _chain_next_drafts(
     gen_batch: Any,
     state: _MtpState,
@@ -4128,6 +4124,7 @@ def _emit_ragged_responses(
     return responses
 
 
+@_row_steering
 def _feed_batch_mains_to_standard(gen_batch: Any, batch_state: _MtpBatchState) -> bool:
     """Restore the ordinary batched step at drained chain frontiers.
 
@@ -4440,7 +4437,6 @@ def _bump_emit_stat(state: _MtpState, source: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-@_row_steering
 def _run_verify_cycle(gen_batch: Any, state: _MtpState) -> None:
     """Dispatch to the depth-k chain cycle or the PR-990 depth-1 legacy cycle."""
     if state.chain:
@@ -4959,7 +4955,6 @@ def _stochastic_verify_tokens(sampler, combined_lp, drafts, draft_accept_lps):
     )
 
 
-@_row_steering
 def _predraft(gen_batch, state, drafter, captured, host_arr, m_arr, anchor) -> bool:
     """Queue the next block draft behind this cycle's acceptance, pre-sync."""
     import mlx.core as mx
@@ -5735,7 +5730,6 @@ def _chain_rollback(
     return False
 
 
-@_row_steering
 def _run_verify_cycle_legacy(gen_batch: Any, state: _MtpState) -> None:
     """Run one verify cycle. Populates ``state.queue`` with 1 (reject) or 2
     (accept) tokens for upcoming emit calls. Updates ``state.next_main`` and

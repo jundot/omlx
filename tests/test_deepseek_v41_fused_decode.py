@@ -969,7 +969,7 @@ def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, 
         assert result[uid][:8] == want
 
 
-def _dspark_build(fmt="affine"):
+def _dspark_build(fmt="affine", **overrides):
     return build(
         fmt=fmt,
         vocab_size=4096,
@@ -979,6 +979,7 @@ def _dspark_build(fmt="affine"):
         dspark_noise_token_id=2,
         dspark_target_layer_ids=(2, 3, 4),
         dspark_markov_rank=32,
+        **overrides,
     )
 
 

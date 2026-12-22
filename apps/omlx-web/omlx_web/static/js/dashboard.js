@@ -2034,10 +2034,7 @@
                 return !!p.error && p.id !== this.modelSettings.steering_pack;
             },
             steeringPackLabel(p) {
-                if (this.steeringPackDisabled(p)) {
-                    return [p.name, window.t('modal.model_settings.steering_pack_unsupported')].join(' · ');
-                }
-                return p.name;
+                return p.error ? [p.name, window.t('modal.model_settings.steering_pack_unusable')].join(' · ') : p.name;
             },
             selectedSteeringPack() {
                 const current = this.modelSettings.steering_pack;

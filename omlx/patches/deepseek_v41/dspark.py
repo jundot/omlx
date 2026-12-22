@@ -158,7 +158,7 @@ class DSparkBlock(Block):
 
     def __call__(self, h, pre, cache):
         c = self._config
-        packs = steering_rows.resolve(h.shape[0], draft=True)
+        packs = steering_rows.scoped_packs(h.shape[0])
         stage = self.attn._layer - c.n_layers
         items = cache if isinstance(cache, list) else [cache]
         if (

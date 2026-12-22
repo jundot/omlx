@@ -224,7 +224,6 @@ from .api.utils import (
 )
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, VLMBatchedEngine
 from .engine.distributed import DistributedInferenceError
-from .steering import SteeringPackError, pack_for_model, steering_root
 from .engine.vlm import MINIMAX_M3_MODEL_TYPES, _apply_qwen4_moe_reasoning_mode
 from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
@@ -262,6 +261,12 @@ from .prefill_helper.routes import router as prefill_helper_router
 from .prefill_helper.routes import set_engine_pool_getter as set_prefill_helper_pool
 from .prefill_progress import get_prefill_tracker
 from .server_metrics import get_server_metrics, reset_server_metrics
+from .steering import (
+    SteeringPack,
+    SteeringPackError,
+    pack_for_model,
+    steering_root,
+)
 from .utils import gpu_power, macos_say
 from .utils.network import is_loopback_bind
 from .utils.tokenizer import resolve_vocab_size
@@ -2166,31 +2171,6 @@ def _resolve_thinking_budget(request, model_id: str | None) -> int | None:
     return None
 
 
-def _steering_kwargs(model_id: str | None, engine: BaseEngine) -> dict:
-    """The steering pack the requested model's settings name, as engine kwargs."""
-    ms = get_model_settings_for_request(model_id)
-    pack_id = ms.steering_pack if ms else None
-    if not pack_id:
-        return {}
-    # Cluster ranks and the VLM engine do not run the steering hooks.
-    if type(engine) is not BatchedEngine:
-        raise InvalidRequestError(
-            f"{model_id} uses steering pack {pack_id!r}, but activation steering "
-            "runs only on a single-machine text engine.",
-            field="model",
-        )
-    entry = _server_state.engine_pool.get_entry(resolve_model_id(model_id))
-    try:
-        pack = pack_for_model(
-            steering_root(_server_state.settings_manager.base_path),
-            pack_id,
-            entry.model_path,
-        )
-    except SteeringPackError as exc:
-        raise InvalidRequestError(str(exc), field="model") from None
-    return {"steering_pack": pack}
-
-
 def _resolve_gpu_power_limit(request, model_id: str | None) -> int | None:
     """Return the lower of the request and model-settings GPU power caps."""
     limits = [getattr(request, "gpu_power_limit_w", None)]
@@ -2261,16 +2241,34 @@ def _ignore_eos_kwargs(request) -> dict[str, bool]:
     return {"ignore_eos": True} if getattr(request, "ignore_eos", False) else {}
 
 
+def _steering_kwargs(engine: BaseEngine, model_id: str) -> dict[str, SteeringPack]:
+    settings = get_model_settings_for_request(model_id)
+    pack_id = settings.steering_pack if settings else None
+    if not pack_id:
+        return {}
+    if not isinstance(engine, VLMBatchedEngine):
+        raise InvalidRequestError(
+            f"{model_id} uses the steering pack {pack_id!r}, but activation steering "
+            "does not run on a cluster or on this model",
+            field="model",
+        )
+    root = steering_root(_server_state.settings_manager.base_path)
+    try:
+        return {"steering_pack": pack_for_model(root, pack_id, engine.model_name)}
+    except SteeringPackError as exc:
+        raise InvalidRequestError(str(exc), field="model") from None
+
+
 def _profile_kwargs(
     engine: BaseEngine, model_id: str, resolved_model: str
-) -> dict[str, bool | float | str | None]:
+) -> dict[str, bool | float | str | SteeringPack | None]:
     sm = _server_state.settings_manager
+    kwargs = _steering_kwargs(engine, model_id)
     adapters = getattr(engine, "lora_adapters", None)
     draft = getattr(engine, "specprefill_draft_path", None)
     if sm is None or not (adapters or draft):
-        return {}
+        return kwargs
     runtime = sm.get_exposed_profile_runtime_settings_for_request(model_id)
-    kwargs = {}
     if runtime and adapters:
         kwargs["adapter"] = runtime[1].lora_adapter or None
     if not draft:
@@ -4886,6 +4884,7 @@ async def create_completion(
             engine,
             structured_outputs=_normalize_structured_outputs(None, request.grammar),
         )
+        profile_kwargs = _profile_kwargs(engine, request.model, resolved_model)
 
         if request.stream:
             response_id = f"cmpl-{uuid.uuid4().hex[:8]}"
@@ -4908,6 +4907,7 @@ async def create_completion(
                                 cache_kwargs=_cache_kwargs(http_request),
                                 compiled_grammar=compiled_grammar,
                                 logit_bias=logit_bias_kwargs.get("logit_bias"),
+                                profile_kwargs=profile_kwargs,
                             ),
                             http_request=http_request,
                             keepalive_chunk=keepalive,
@@ -4961,7 +4961,7 @@ async def create_completion(
                 req_xtc_threshold=getattr(request, "xtc_threshold", None),
             )
 
-            gen_kwargs = _steering_kwargs(request.model, engine)
+            gen_kwargs = {}
             thinking_budget = _resolve_thinking_budget(request, request.model)
             if thinking_budget is not None:
                 gen_kwargs["thinking_budget"] = thinking_budget
@@ -4981,7 +4981,7 @@ async def create_completion(
                 gen_kwargs["compiled_grammar"] = compiled_grammar
             gen_kwargs.update(logit_bias_kwargs)
             gen_kwargs.update(_cache_kwargs(http_request))
-            gen_kwargs.update(_profile_kwargs(engine, request.model, resolved_model))
+            gen_kwargs.update(profile_kwargs)
 
             # First prompt's first-token timestamp only: later prompts start
             # after earlier generations, so their first_token_at would count
@@ -5507,7 +5507,6 @@ async def create_chat_completion(
         # Add thinking budget if applicable
         if thinking_budget is not None:
             chat_kwargs["thinking_budget"] = thinking_budget
-        chat_kwargs.update(_steering_kwargs(request.model, engine))
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt
@@ -6432,6 +6431,7 @@ async def stream_completion(
     cache_kwargs: dict[str, bool] | None = None,
     compiled_grammar=None,
     logit_bias: dict[int, float] | None = None,
+    profile_kwargs: dict[str, object] | None = None,
 ) -> AsyncIterator[str]:
     """Stream completion response."""
     response_id = response_id or f"cmpl-{uuid.uuid4().hex[:8]}"
@@ -6469,7 +6469,7 @@ async def stream_completion(
         req_xtc_probability=getattr(request, "xtc_probability", None),
         req_xtc_threshold=getattr(request, "xtc_threshold", None),
     )
-    gen_kwargs = _steering_kwargs(request.model, engine)
+    gen_kwargs = {}
     thinking_budget = _resolve_thinking_budget(request, request.model)
     if thinking_budget is not None:
         gen_kwargs["thinking_budget"] = thinking_budget
@@ -6493,9 +6493,7 @@ async def stream_completion(
     if logit_bias:
         gen_kwargs["logit_bias"] = logit_bias
     gen_kwargs.update(cache_kwargs or {})
-    gen_kwargs.update(
-        _profile_kwargs(engine, request.model, resolved_model or request.model)
-    )
+    gen_kwargs.update(profile_kwargs or {})
     outputs = engine.stream_generate(
         prompt=prompt,
         max_tokens=max_tokens,
@@ -8459,7 +8457,6 @@ async def create_anthropic_message(
         # Add thinking budget if applicable
         if prompt.thinking_budget is not None:
             chat_kwargs["thinking_budget"] = prompt.thinking_budget
-        chat_kwargs.update(_steering_kwargs(request.model, engine))
 
         if is_auto_mode_classifier_request(request):
             # Claude Code sends no thinking field here for non-Claude model
@@ -9281,7 +9278,6 @@ async def create_response(
         # Add thinking budget if applicable
         if thinking_budget is not None:
             chat_kwargs["thinking_budget"] = thinking_budget
-        chat_kwargs.update(_steering_kwargs(request.model, engine))
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt

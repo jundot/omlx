@@ -2,21 +2,21 @@
 """Activation steering: behaviour variants of one loaded model, chosen per request."""
 
 from .packs import (
-    STEERABLE_MODEL_TYPES,
     SteeringPack,
     SteeringPackError,
     list_packs,
-    load_pack,
+    model_fingerprint,
     pack_for_model,
     steering_root,
+    supports_steering,
 )
 
 __all__ = [
-    "STEERABLE_MODEL_TYPES",
     "SteeringPack",
     "SteeringPackError",
     "list_packs",
-    "load_pack",
+    "model_fingerprint",
     "pack_for_model",
     "steering_root",
+    "supports_steering",
 ]

@@ -1,166 +1,131 @@
 # SPDX-License-Identifier: Apache-2.0
 """Which steering pack each row of a forward runs with.
 
-The scheduler records a pack per generator uid when it inserts a request
-(``bind``). Code that runs a forward over known rows opens a scope that lists
-them: a prefill chunk its request, decode and MTP steps their uids. A model
-with writer hooks resolves the scope once per forward (``resolve``) and opens
-a ``forward`` that its hooks read (``project``). Without a steered row no
-forward is opened and every hook returns its input.
+A model with writer hooks keeps ``_omlx_steering_packs``, the pack of every steered
+generator uid; the scheduler fills it when it inserts a request (``bind``).
+Code that runs a forward opens a scope that lists the packs of its rows: a
+prefill chunk its request (``scope``), decode and MTP steps their uids
+(``uid_scope``). The model opens a ``forward`` over that scope, and its writer
+hooks read it (``project``). Without a steered row every hook returns its input.
 """
 
 from __future__ import annotations
 
-import threading
-from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 
 from .kernel import project as _project
 
-_REGISTRY_MAX = 4096
-# id(model) -> uid -> pack, oldest first; a model without steered rows has no entry.
-_registry: dict[int, OrderedDict[int, object]] = {}
-_registry_lock = threading.Lock()
-_rows: ContextVar = ContextVar("omlx_steering_rows", default=None)
-_forward: ContextVar = ContextVar("omlx_steering_forward", default=None)
+# Packs of the rows the caller runs; None outside of any scope.
+_scope: ContextVar[tuple | None] = ContextVar("omlx_steering_scope", default=None)
+# Packs of the rows the open forward works on; None while no row is steered.
+_active: ContextVar[tuple | None] = ContextVar("omlx_steering_active", default=None)
 
 
-class AmbiguousRowsError(RuntimeError):
-    """A forward mixes packs but its rows cannot be matched to requests."""
+class SteeringScopeError(RuntimeError):
+    """The packs of a forward's rows are unknown, so it could run a request unsteered."""
+
+
+def _bound(model) -> dict | None:
+    """uid -> pack of the text model behind ``model``, or None for a model without hooks."""
+    text = getattr(model, "_language_model", None) or model
+    return getattr(text, "_omlx_steering_packs", None)
 
 
 def bind(model, uid, pack) -> None:
-    if pack is None:
-        release(model, uid)
-        return
-    with _registry_lock:
-        rows = _registry.setdefault(id(model), OrderedDict())
-        rows[int(uid)] = pack
-        while len(rows) > _REGISTRY_MAX:
-            rows.popitem(last=False)
+    """Record the pack that generator row ``uid`` of ``model`` runs with."""
+    bound = _bound(model)
+    if pack is not None:
+        bound[uid] = pack
+    elif bound:
+        bound.pop(uid, None)
 
 
 def release(model, uid) -> None:
-    with _registry_lock:
-        rows = _registry.get(id(model))
-        if rows is not None:
-            rows.pop(int(uid), None)
-            if not rows:
-                del _registry[id(model)]
+    bind(model, uid, None)
 
 
 def release_model(model) -> None:
-    with _registry_lock:
-        _registry.pop(id(model), None)
-
-
-def steered(model) -> bool:
-    """Whether any request on ``model`` runs with a pack."""
-    return id(model) in _registry
-
-
-def packs_for(model, uids) -> tuple:
-    with _registry_lock:
-        rows = _registry.get(id(model)) or {}
-        return tuple(rows.get(int(uid)) for uid in uids)
+    bound = _bound(model)
+    if bound:
+        bound.clear()
 
 
 @contextmanager
 def scope(packs):
     """Rows of the forwards run inside: one pack (or None) per row, in order."""
-    token = _rows.set(tuple(packs))
+    token = _scope.set(tuple(packs))
     try:
         yield
     finally:
-        _rows.reset(token)
+        _scope.reset(token)
 
 
-@contextmanager
 def uid_scope(model, uids):
-    """Scope of the generator rows ``uids``; opens nothing while no row of ``model`` is steered."""
-    if not steered(model):
-        yield
-        return
-    with scope(packs_for(model, uids)):
-        yield
+    """``scope`` of the generator rows ``uids``."""
+    bound = _bound(model)
+    return scope([bound.get(uid) for uid in uids] if bound else ())
 
 
-def resolve(n: int, *, draft: bool = False):
-    """Packs of the ``n`` rows of a forward, or None when no row is steered.
+def batch_scope(batch):
+    """``scope`` of every row of a generation batch."""
+    return uid_scope(batch.model, batch.uids) if _bound(batch.model) else scope(())
 
-    One pack for every listed row applies to any row count. A mixed scope must
-    list exactly ``n`` rows: the main model raises, a draft runs unsteered
-    (drafts only change which tokens are proposed, never what is accepted).
+
+def scoped_packs(n: int):
+    """Packs of the ``n`` rows of a forward in the open scope, or None if none is steered.
+
+    One pack for every row of the scope applies to any number of rows.
     """
-    rows = _rows.get()
-    if not rows or all(p is None for p in rows):
+    packs = _scope.get()
+    if not packs or not any(packs):
         return None
-    first = rows[0]
-    if all(p is first for p in rows):
-        return (first,) * n
-    if len(rows) == n:
-        return rows
-    if draft:
-        return None
-    raise AmbiguousRowsError(
-        f"a forward of {n} rows runs in a scope of {len(rows)} mixed rows"
-    )
-
-
-class _Forward:
-    __slots__ = ("active",)
-
-    def __init__(self, packs):
-        self.active = packs
+    if len(packs) == n:
+        return packs
+    if all(pack is packs[0] for pack in packs):
+        return (packs[0],) * n
+    raise SteeringScopeError(f"a forward of {n} rows in a scope of {len(packs)}")
 
 
 @contextmanager
-def forward(packs):
-    """Open the steered forward of ``packs`` (from ``resolve``); None opens nothing."""
+def forward(model, n: int):
+    """Steer the forward of ``n`` rows run inside; a nested one keeps the outer rows."""
+    if _scope.get() is None and model._omlx_steering_packs:
+        raise SteeringScopeError(
+            "a forward outside of any scope while requests are steered"
+        )
+    packs = scoped_packs(n) if _active.get() is None else None
     if packs is None:
-        yield None
+        yield
         return
-    state = _Forward(tuple(packs))
-    token = _forward.set(state)
+    token = _active.set(packs)
     try:
-        yield state
+        yield
     finally:
-        _forward.reset(token)
-
-
-def set_active(packs) -> None:
-    """Narrow the open forward to the rows a nested call runs."""
-    _forward.get().active = tuple(packs)
+        _active.reset(token)
 
 
 def active():
-    state = _forward.get()
-    return None if state is None else state.active
+    """Packs of the rows the open forward works on, or None."""
+    return _active.get()
+
+
+def narrow(packs, start: int, end: int) -> None:
+    """Work on rows ``start`` to ``end`` of ``packs`` (from ``active``) from here on."""
+    if packs is not None:
+        _active.set(packs[start:end])
 
 
 def project(y, layer: int, writer: str):
-    """A writer output ``y`` (``[rows, ..., D]``) of ``layer`` as the active rows write it."""
-    state = _forward.get()
-    if state is None:
+    """The output ``y`` (``[rows, ..., D]``) of a writer of ``layer`` as the active rows write it."""
+    packs = _active.get()
+    if packs is None:
         return y
-    packs = state.active
-    dirs = [None if p is None else p.direction(layer, writer) for p in packs]
-    if all(d is None for d in dirs):
-        return y
-    alphas = [0.0 if d is None else p.alpha_for(layer) for p, d in zip(packs, dirs)]
-    return _project(y, dirs, alphas)
+    return _project(y, [pack and pack.step(layer, writer) for pack in packs])
 
 
 def project_draft(y, packs, stage: int, writer: str):
-    """A draft stage writer output for ``packs`` (from ``resolve(..., draft=True)``)."""
+    """The output ``y`` of a writer of draft stage ``stage`` for ``packs`` (from ``scoped_packs``)."""
     if packs is None:
         return y
-    dirs = [None if p is None else p.draft_direction(stage, writer) for p in packs]
-    if all(d is None for d in dirs):
-        return y
-    alphas = [
-        0.0 if d is None else p.alpha_for(p.num_layers + stage)
-        for p, d in zip(packs, dirs)
-    ]
-    return _project(y, dirs, alphas)
+    return _project(y, [pack and pack.draft_step(stage, writer) for pack in packs])

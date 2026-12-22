@@ -1448,10 +1448,7 @@ def _prepare_mrope_prompt(self):
 def _patched_ppb_prompt(self, tokens):
     _prepare_mrope_prompt(self)
     # Late-bound so model patches can swap the loop under this wrapper.
-    with (
-        _mtp_priming.prefill_scope(self.model, self.uids, tokens, self.prompt_cache),
-        steering_rows.uid_scope(self.model, self.uids),
-    ):
+    with _mtp_priming.prefill_scope(self.model, self.uids, tokens, self.prompt_cache):
         return PromptProcessingBatch._omlx_base_prompt(self, tokens)
 
 
@@ -5110,12 +5107,11 @@ class Scheduler:
                     first_chunk=processed_tokens == 0,
                 )
                 _bind_prefill_prompt_ids(self.model, request)
-                with steering_rows.scope((request.sampling_params.steering_pack,)):
-                    prefill_out = prefill_model(
-                        input_arr[:, :n_to_process],
-                        cache=prompt_cache,
-                        **model_kwargs,
-                    )
+                prefill_out = prefill_model(
+                    input_arr[:, :n_to_process],
+                    cache=prompt_cache,
+                    **model_kwargs,
+                )
                 if capture_from is not None:
                     self._dflash_seed_prefill(
                         request, prefill_out, capture_from, chunk_start + capture_from
@@ -7810,7 +7806,12 @@ class Scheduler:
         # The chunk views stay inside it for the same reason (single-stream
         # chunk eval graph, #2197/#2183).
         _trace_model_start = time.perf_counter()
-        with Scheduler._chunk_backpressure(self), mx.stream(self._stream):
+        packs = [plan.state.request.sampling_params.steering_pack for plan in plans]
+        with (
+            Scheduler._chunk_backpressure(self),
+            mx.stream(self._stream),
+            steering_rows.scope(packs),
+        ):
             if len(plans) == 1:
                 Scheduler._forward_prefill_chunk(self, head)
             else:
@@ -8013,8 +8014,7 @@ class Scheduler:
             first_chunk=state.tokens_processed == 0,
         )
         _bind_prefill_prompt_ids(self.model, state.request)
-        with steering_rows.scope((state.request.sampling_params.steering_pack,)):
-            prefill_out = prefill_model(chunk, cache=state.cache, **chunk_kwargs)
+        prefill_out = prefill_model(chunk, cache=state.cache, **chunk_kwargs)
         if capture_from is not None:
             self._dflash_seed_prefill(
                 state.request, prefill_out, capture_from, chunk_start + capture_from
@@ -12237,7 +12237,7 @@ class Scheduler:
             )
         self._resolve_generation_prompt_start(request)
         self._resolve_system_prefix_end(request)
-        # A packed prefill runs its rows through writers the steering hooks do not see.
+        # A packed prefill does not run the writers the steering hooks wrap.
         if request.sampling_params.steering_pack is not None:
             request.packed_prefill_excluded = True
         if self.moe_offload_stats is not None:
@@ -14893,12 +14893,13 @@ class Scheduler:
                 self.uid_to_request_id[temp_uid] = request.request_id
 
                 try:
-                    prefilled_cache, last_token = self._do_external_prefill(
-                        request,
-                        tokens_to_process,
-                        cache_to_use,
-                        vlm_embeds=vlm_embeds,
-                    )
+                    with steering_rows.scope([request.sampling_params.steering_pack]):
+                        prefilled_cache, last_token = self._do_external_prefill(
+                            request,
+                            tokens_to_process,
+                            cache_to_use,
+                            vlm_embeds=vlm_embeds,
+                        )
                 except _PrefillAbortedError:
                     self._cleanup_prefill_abort_request(request, temp_uid=temp_uid)
                     continue

@@ -322,7 +322,7 @@ def _verify_rows_together(batch, batch_state, host, indices, replacements):
         [mx.concatenate([state.next_main, state.drafts]) for state in states]
     )
     started = time.perf_counter()
-    with steering_rows.uid_scope(batch.model, (batch.uids[index] for index in indices)):
+    with steering_rows.uid_scope(batch.model, [batch.uids[index] for index in indices]):
         logits, hidden, caches = host.mtp_verify_rows(inputs, caches)
     verify_ms = (time.perf_counter() - started) * 1000 / len(rows)
     jobs = [] if bg._dspark_host(batch.model) is not None else None
@@ -388,14 +388,13 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
     )
     logger.debug("Lightning MTP shared verify: rows=%d depth=%d", len(rows), depth)
     started = time.perf_counter()
-    with steering_rows.uid_scope(batch.model, uids):
-        logits, hidden, gdn, captured = bg._call_backbone_captured(
-            batch.model,
-            inputs,
-            cache,
-            n_confirmed=1,
-            capture_layer_ids=bg._drafter_capture_ids(batch.model),
-        )
+    logits, hidden, gdn, captured = bg._call_backbone_captured(
+        batch.model,
+        inputs,
+        cache,
+        n_confirmed=1,
+        capture_layer_ids=bg._drafter_capture_ids(batch.model),
+    )
     greedy_results = None
     stochastic_results = None
     batch_predrafted = False

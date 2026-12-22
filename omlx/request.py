@@ -282,12 +282,12 @@ class Request:
 
     @property
     def vlm_extra_keys_for_cache(self) -> Optional[Tuple[str, ...]]:
-        """Steering pack, then the image hash or LoRA adapter, as extra_keys tuple."""
+        """Steering pack and whole-request image hash, or LoRA adapter, as extra_keys tuple."""
         pack = self.sampling_params.steering_pack
         keys = (pack.cache_key,) if pack else ()
         if self.vlm_image_hash:
-            return keys + (self.vlm_image_hash,)
-        return keys + (self.lora_cache_keys or ()) or None
+            keys += (self.vlm_image_hash,)
+        return keys or self.lora_cache_keys
 
     @property
     def vlm_extra_key_token_start_for_cache(self) -> Optional[int]:
@@ -302,20 +302,16 @@ class Request:
     ) -> Optional[List[Tuple[int, Tuple[str, ...]]]]:
         """Segmented VLM cache key ranges for per-image-turn keying.
 
-        A steered request salts every block from token 0, so its cache never
-        mixes with stock requests or requests on another pack.
+        A steering pack changes the KV from token 0 on, so it keys every block.
         """
-        ranges = list(self.vlm_cache_key_ranges or ())
+        ranges = self.vlm_cache_key_ranges
         pack = self.sampling_params.steering_pack
         if pack is None:
-            return [(start, (image_hash,)) for start, image_hash in ranges] or None
+            return [(start, (key,)) for start, key in ranges] if ranges else None
         if not ranges and self.vlm_image_hash:
             ranges = [(self.vlm_cache_key_start, self.vlm_image_hash)]
-        if not ranges:
-            return [(0, self.vlm_extra_keys_for_cache)]
-        return [(0, (pack.cache_key,))] + [
-            (start, (pack.cache_key, image_hash)) for start, image_hash in ranges
-        ]
+        steered = [(start, (pack.cache_key, key)) for start, key in ranges or ()]
+        return [(0, (pack.cache_key,)), *steered]
 
     # Metadata
     finish_reason: Optional[str] = None

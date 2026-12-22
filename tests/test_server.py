@@ -2011,6 +2011,117 @@ def test_specprefill_values_follow_the_requested_model(
         ) == expected
 
 
+STEERED_REQUESTS = [
+    ("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hi"}]}),
+    ("/v1/completions", {"prompt": "Hi"}),
+    (
+        "/v1/messages",
+        {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 16},
+    ),
+    ("/v1/responses", {"input": "Hi", "store": False}),
+]
+
+
+@pytest.fixture
+def steered_engine(monkeypatch, tmp_path, prepared_chat_engine):
+    """An engine whose model has a profile ``test-model:steered`` with a steering pack."""
+    from tests.test_steering import DIRS, write_model, write_pack
+
+    engine = prepared_chat_engine
+    monkeypatch.setattr(
+        type(engine), "model_name", str(write_model(tmp_path / "m")), raising=False
+    )
+    write_pack(tmp_path / "steering", dirs=DIRS)
+    output = GenerationOutput(text="Hi", finished=True, finish_reason="stop")
+    engine.preflight_chat = engine.preflight_completion = AsyncMock()
+    engine.sent = []
+
+    async def generate(**kwargs):
+        engine.sent.append(kwargs)
+        return output
+
+    async def stream(**kwargs):
+        engine.sent.append(kwargs)
+        yield output
+
+    engine.chat = engine.generate = generate
+    engine.stream_chat = engine.stream_generate = stream
+    manager = ModelSettingsManager(tmp_path)
+    manager.save_profile(
+        "test-model",
+        name="steered",
+        display_name="Steered",
+        description=None,
+        settings={"steering_pack": "steer"},
+        expose_as_model=True,
+    )
+    state = ServerState()
+    state.engine_pool = _mock_pool()
+    state.settings_manager = manager
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "VLMBatchedEngine", type(engine))
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: "test-model")
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    return engine
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("path", "body"), STEERED_REQUESTS)
+def test_steering_pack_reaches_the_engine_for_its_profile_only(
+    steered_engine, path, body, stream
+):
+    client = TestClient(srv.app, raise_server_exceptions=False)
+    for model in ("test-model:steered", "test-model"):
+        response = client.post(path, json={"model": model, "stream": stream, **body})
+        assert response.status_code == 200, response.text
+    steered, stock = steered_engine.sent
+    assert steered["steering_pack"].pack_id == "steer"
+    assert "steering_pack" not in stock
+
+
+@pytest.mark.parametrize("problem", ["broken pack", "engine without hooks"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("path", "body"), STEERED_REQUESTS)
+def test_request_that_cannot_be_steered_fails(
+    monkeypatch, tmp_path, steered_engine, path, body, stream, problem
+):
+    if problem == "broken pack":
+        (tmp_path / "steering" / "steer" / "pack.json").write_text("{")
+    else:
+        monkeypatch.setattr(srv, "VLMBatchedEngine", type("Other", (), {}))
+    client = TestClient(srv.app, raise_server_exceptions=False)
+    response = client.post(
+        path, json={"model": "test-model:steered", "stream": stream, **body}
+    )
+    assert response.status_code == 400, response.text
+    assert "steer" in response.json()["error"]["message"]
+    assert steered_engine.sent == []
+
+
+@pytest.mark.asyncio
+async def test_decisions_run_on_the_steering_pack(monkeypatch, steered_engine):
+    monkeypatch.setattr(
+        srv, "_prepare_chat_prompt_for_request", lambda *a, **k: (1, None)
+    )
+    lease = MagicMock(abort_requested=False)
+
+    async def decide(engine, request, multimodal, prepare, require_answer):
+        return {"answers": prepare([]), "input_tokens": 0, "cached_tokens": 0}
+
+    monkeypatch.setattr(srv, "decide", decide)
+    monkeypatch.setattr(srv, "_raise_if_llm_lease_abort_requested", AsyncMock())
+    question = {"type": "predicate", "name": "down", "instructions": "It is down."}
+    request = srv.DecisionRequest(
+        model="test-model:steered", input="Hi", questions=[question]
+    )
+    run = await srv._chat_model_decisions(request, lease)
+    assert (await run())[0]["steering_pack"].pack_id == "steer"
+
+
 def test_responses_request_sampling_params_reach_the_engine(
     monkeypatch, prepared_chat_engine
 ):

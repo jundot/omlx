@@ -484,7 +484,7 @@ class ModelSettings:
         specprefill_draft_model: Path to draft model for SpecPrefill.
         specprefill_keep_pct: Keep rate for SpecPrefill (0.1–0.5).
         specprefill_threshold: Min tokens to trigger SpecPrefill.
-        steering_pack: Activation steering pack applied to each request
+        steering_pack: Activation steering pack each request runs with
             (experimental). Read per request, no reload.
         dflash_enabled: Enable DFlash speculative decoding. Qwen4 MoE, Qwen3.8
             Flash Next, Qwen3.5-family, Qwen3, Laguna and MiMo V2 targets, and GLM-5.3, Gemma 4 and Muse

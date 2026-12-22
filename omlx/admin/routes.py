@@ -74,14 +74,6 @@ from ..exceptions import (
 )
 from ..logging_config import console_log_level, is_console_handler
 from ..lora_adapters import adapter_info, compatibility_problem, is_adapter_dir
-from ..steering import (
-    STEERABLE_MODEL_TYPES,
-    SteeringPackError,
-    list_packs,
-    load_pack,
-    pack_for_model,
-    steering_root,
-)
 from ..model_discovery import (
     JINA_OMNI_MODEL_TYPES,
     REASONING_EFFORT_LEVELS,
@@ -127,6 +119,14 @@ from ..prefill_helper.routes import helper_status as prefill_helper_status
 from ..prefill_helper.manager import release_helper as release_prefill_helper
 from ..prefill_helper.routes import prepare_unloaded as prepare_prefill_helper
 from ..request import live_decode_rate
+from ..steering import (
+    SteeringPackError,
+    list_packs,
+    model_fingerprint,
+    pack_for_model,
+    steering_root,
+    supports_steering,
+)
 from ..torch_runtime import latest_transformers, torch_runtime
 from ..settings import (
     BURST_DECODE_MODES,
@@ -2933,22 +2933,16 @@ async def list_models(is_admin: bool = Depends(require_admin)):
 async def list_steering_packs(model_id: str, is_admin: bool = Depends(require_admin)):
     """Steering packs in the settings folder, each with why it does not fit this model."""
     entry = _require_model(model_id)
-    config = _model_config(entry)
     root = steering_root(_require_settings_manager().base_path)
-
-    def _rows() -> list[dict[str, Any]]:
-        rows = list_packs(root)
-        for row in rows:
-            if row["error"] is None:
-                row["error"] = load_pack(root, row["id"]).config_error(config)
-        return rows
-
-    return {
-        "supported": entry.engine_type == "batched"
-        and config.get("model_type") in STEERABLE_MODEL_TYPES,
-        "folder": str(root),
-        "packs": await asyncio.to_thread(_rows),
-    }
+    result = {"supported": False, "folder": str(root), "fingerprint": None, "packs": []}
+    if not supports_steering(entry.engine_type, _model_config(entry)):
+        return result
+    try:
+        fingerprint = await asyncio.to_thread(model_fingerprint, entry.model_path)
+    except SteeringPackError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    packs = await asyncio.to_thread(list_packs, root, entry.model_path)
+    return result | {"supported": True, "fingerprint": fingerprint, "packs": packs}
 
 
 @router.get("/api/models/{model_id}/lora-adapters")
