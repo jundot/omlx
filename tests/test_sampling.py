@@ -23,6 +23,7 @@ from omlx.utils.sampling import (
     apply_min_p,
     apply_top_k,
     apply_top_p,
+    apply_top_p_top_k,
     apply_xtc,
     categorical_sampling,
     fused_topk_logprobs,
@@ -303,8 +304,6 @@ def test_shared_verify_filter_preserves_packet_and_rng(dtype, depth, temp):
 @pytest.mark.parametrize("scale", [1.0, 3.0, 8.0])
 @pytest.mark.parametrize("top_p, top_k", [(0.9, 20), (0.5, 50), (0.99, 5)])
 def test_top_p_top_k_matches_sequential_filters(scale, top_p, top_k):
-    from omlx.utils.sampling import apply_top_p_top_k
-
     mx.random.seed(11)
     logits = mx.random.normal((6, 512)) * scale
     lp = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
@@ -313,6 +312,30 @@ def test_top_p_top_k_matches_sequential_filters(scale, top_p, top_k):
     kept = ~mx.isinf(expected)
     assert mx.array_equal(kept, ~mx.isinf(actual)).item()
     assert mx.array_equal(mx.where(kept, expected, 0), mx.where(kept, actual, 0)).item()
+
+
+@pytest.mark.parametrize("top_k", [3, 40, 80])
+def test_top_p_cutoff_ties_match_sequential_filters(top_k):
+    lp = mx.full((2, 512), -mx.inf)
+    lp[0, :4] = mx.log(mx.array([0.5, 0.2, 0.2, 0.1]))
+    lp[1, :48] = -mx.log(mx.array(48.0))
+    sampler = make_sampler(temp=1.0, top_p=0.6, top_k=top_k)
+    expected = apply_top_k(apply_top_p(lp, 0.6), top_k)
+    actual = apply_top_p_top_k(lp, 0.6, top_k)
+    assert mx.array_equal(actual, expected).item()
+    _, density = sampler.sample_with_logprobs(lp)
+    assert mx.allclose(mx.exp(density), mx.softmax(expected, axis=-1)).item()
+
+
+def test_sparse_mtp_keeps_both_tokens_tied_at_top_p():
+    lp = mx.log(mx.array([[0.5, 0.2, 0.2, 0.1]]))
+    sampler = make_sampler(temp=1.0, top_p=0.6, top_k=3)
+    expected = mx.array([[5 / 9, 2 / 9, 2 / 9, 0.0]])
+    for sample in (bg._sample_draft_sparse, bg._sample_candidates_fused):
+        _, ids, logq = sample(sampler, lp, 3)
+        assert mx.allclose(mx.exp(logq), expected[:, ids]).item()
+    ids, logp = bg._sparse_support(lp, [3], [sampler], normalize=False)
+    assert mx.allclose(mx.exp(logp), mx.take_along_axis(expected, ids, axis=-1)).item()
 
 
 @pytest.mark.parametrize("vocab, top_k", [(16384, 20), (16384, 64), (1000, 20)])
