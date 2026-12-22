@@ -127,14 +127,6 @@ def count_tokens(processor: Any, texts: List[str]) -> int:
     return total
 
 
-def _is_message(item: object) -> bool:
-    return (
-        isinstance(item, dict)
-        and item.get("type", "message") == "message"
-        and isinstance(item.get("content"), list)
-    )
-
-
 def normalize_input(
     input_data: Union[str, List[Any]],
 ) -> List[Union[str, Dict[str, str]]]:
@@ -147,9 +139,9 @@ def normalize_input(
     - OpenAI-style multimodal content parts, e.g.
       ``[{"type": "text", "text": "..."},
         {"type": "image_url", "image_url": {"url": "data:..."}}]``
-      A flat list of parts describes one input. Plain strings cannot be mixed in.
-    - A list of messages with ``content`` arrays -> one input per message.
-      A message nested among parts contributes to the same input.
+      A flat list of parts describes one input.
+    - An OpenRouter-style batch of objects with a ``content`` array each
+      produces one structured input per object, in order.
 
     Args:
         input_data: Single string, list of strings, or list of content parts
@@ -166,18 +158,23 @@ def normalize_input(
     items = list(input_data)
     if all(isinstance(item, str) for item in items):
         return items
-    if all(_is_message(item) for item in items):
+    if all(
+        isinstance(item, dict) and isinstance(item.get("content"), list)
+        for item in items
+    ):
         return [_item_from_content_parts(item["content"]) for item in items]
     return [_item_from_content_parts(items)]
 
 
 def _content_part_url(part: Dict[str, Any], field: str) -> str:
-    """Extract a media reference from a part whose value is a str or {"url": str}."""
+    """Read a media reference, including OpenRouter's inline input_video.data."""
     payload = part.get(field)
     if isinstance(payload, str) and payload:
         return payload
     if isinstance(payload, dict):
         url = payload.get("url")
+        if field == "input_video" and "data" in payload:
+            url = payload["data"]
         if isinstance(url, str) and url:
             return url
     raise InvalidRequestError(f"Embedding content part '{field}' requires a non-empty url")
@@ -205,22 +202,14 @@ def _item_from_content_parts(parts: List[Any]) -> Dict[str, str]:
     audio: Optional[str] = None
     video: str | None = None
 
-    # Expand nested messages in order, sharing the media limits of this item.
-    pending = list(reversed(parts))
-    while pending:
-        part = pending.pop()
+    for part in parts:
         # A string here would be a batch entry; fusing it would return one vector.
         if not isinstance(part, dict):
             raise InvalidRequestError(
                 "Embedding input cannot mix plain strings with content parts"
             )
-        if _is_message(part):
-            if not part["content"]:
-                raise InvalidRequestError("Embedding message content cannot be empty")
-            pending.extend(reversed(part["content"]))
-            continue
         part_type = part.get("type")
-        if part_type in ("text", "input_text"):
+        if part_type == "text":
             text = part.get("text")
             if not isinstance(text, str):
                 raise InvalidRequestError(

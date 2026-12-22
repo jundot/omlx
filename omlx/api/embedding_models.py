@@ -52,9 +52,8 @@ class EmbeddingRequest(BaseModel):
     Accepts a single string, a list of strings, or OpenAI-style multimodal
     content parts (a list containing ``{"type": "text"|"image_url"|
     "input_audio", ...}`` dicts), which describe one multimodal input and
-    are folded into the same internal shape as ``items``. A list of messages
-    with ``content`` arrays produces one embedding per message. Text parts
-    accept both ``text`` and ``input_text``.
+    are folded into the same internal shape as ``items``. In an OpenRouter-style
+    batch, each object with a ``content`` array produces one embedding.
     """
 
     items: Optional[List[EmbeddingInputItem]] = None

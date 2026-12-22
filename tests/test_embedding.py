@@ -296,30 +296,23 @@ class TestEmbeddingUtils:
         result = normalize_input(["Hello", "World"])
         assert result == ["Hello", "World"]
 
-    def test_normalize_input_message_batch(self):
+    def test_openrouter_multimodal_batch(self):
+        image = {"type": "image_url", "image_url": {"url": IMAGE_DATA_URI}}
+        video = {
+            "type": "input_video",
+            "input_video": {"data": VIDEO_DATA_URI, "format": "mp4"},
+        }
         request = EmbeddingRequest(
             model="test-model",
             input=[
-                {
-                    "type": "message",
-                    "role": "user",
-                    "content": [
-                        {"type": "input_text", "text": "a diagram"},
-                        {"type": "input_image", "image_url": IMAGE_DATA_URI},
-                    ],
-                },
-                {"content": [{"type": "video_url", "video_url": VIDEO_DATA_URI}]},
+                {"content": [{"type": "text", "text": "a diagram"}, image]},
+                {"content": [video]},
             ],
         )
         assert normalize_input(request.input) == [
             {"text": "a diagram", "image": IMAGE_DATA_URI},
             {"video": VIDEO_DATA_URI},
         ]
-
-    def test_normalize_input_nested_parts_share_media_limit(self):
-        image = {"type": "image_url", "image_url": IMAGE_DATA_URI}
-        with pytest.raises(InvalidRequestError, match="at most one image"):
-            normalize_input([image, {"content": [image]}])
 
     def test_normalize_input_image_content_parts(self):
         """OpenAI image_url content parts fold into one structured item."""
