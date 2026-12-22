@@ -763,16 +763,53 @@ class Expert(nn.Module):
         return project(self.w2, y.astype(dtype))
 
 
+BOS_SINK_EXPERTS = {
+    15: (355,),
+    16: (3,),
+    18: (147,),
+    20: (180,),
+    21: (320,),
+    22: (121,),
+    23: (268,),
+    24: (339,),
+    25: (244,),
+    26: (170,),
+    27: (223,),
+    28: (7,),
+    29: (18, 243),
+    30: (50,),
+    31: (370,),
+    33: (332,),
+    34: (344,),
+    35: (282, 316, 364),
+    37: (290,),
+}
+
+
 class Gate(nn.Module):
-    def __init__(self, c):
+    def __init__(self, c, layer):
         super().__init__()
         self.weight = mx.zeros((c.n_routed_experts, c.dim))
         self.bias = mx.zeros((c.n_routed_experts,))
         if c.vision_enabled:
             self.bias_vl = mx.zeros((c.n_routed_experts,))
         self._config = c
+        sinks = BOS_SINK_EXPERTS.get(layer) if c.bos_sink_guard else None
+        if sinks:
+            self._sink_penalty = (
+                mx.zeros((c.n_routed_experts,)).at[mx.array(sinks)].add(-1e4)
+            )
 
-    def __call__(self, x, image_mask):
+    def routing_bias(self):
+        if "_sink_penalty" not in self:
+            return self.bias
+        bias = getattr(self, "_routing_bias", None)
+        if bias is None:
+            bias = self.bias + self._sink_penalty
+            object.__setattr__(self, "_routing_bias", bias)
+        return bias
+
+    def __call__(self, x, image_mask, sequence_start=False):
         c = self._config
         raw = (x.astype(mx.float32) @ self.weight.astype(mx.float32).T) / c.gate_temp
         scores = (
@@ -787,6 +824,11 @@ class Gate(nn.Module):
         bias = self.bias
         if image_mask is not None and "bias_vl" in self:
             bias = mx.where(image_mask[..., None], self.bias_vl, bias)
+        if "_sink_penalty" in self:
+            penalty = self._sink_penalty
+            if sequence_start:
+                penalty = mx.where(mx.arange(x.shape[-2])[:, None] > 0, penalty, 0.0)
+            bias = bias + penalty
         idx = mx.argsort(-(scores + bias), axis=-1)[..., : c.n_activated_experts]
         weights = mx.take_along_axis(scores, idx, -1)
         if c.norm_topk_prob and c.n_activated_experts > 1:
@@ -795,10 +837,10 @@ class Gate(nn.Module):
 
 
 class MoE(nn.Module):
-    def __init__(self, c):
+    def __init__(self, c, layer=None):
         super().__init__()
         self.gate, self.experts, self.shared_experts = (
-            Gate(c),
+            Gate(c, layer),
             Expert(c, True),
             Expert(c),
         )
@@ -820,8 +862,10 @@ class MoE(nn.Module):
             object.__setattr__(self, "_trellis_block", block)
         return block or None
 
-    def __call__(self, x, image_mask, *, routing=None):
-        idx, weights = self.gate(x, image_mask) if routing is None else routing
+    def __call__(self, x, image_mask, sequence_start=False, *, routing=None):
+        idx, weights = (
+            self.gate(x, image_mask, sequence_start) if routing is None else routing
+        )
         if isinstance(self.experts, TrellisExperts):
             block = self.trellis_block()
             if block is not None:
@@ -1044,7 +1088,7 @@ class Block(nn.Module):
     def __init__(self, c, layer):
         super().__init__()
         self._config = c
-        self.attn, self.ffn = Attention(c, layer), MoE(c)
+        self.attn, self.ffn = Attention(c, layer), MoE(c, layer)
         self.attn_norm, self.ffn_norm = (
             RMSNorm(c.dim, c.norm_eps),
             RMSNorm(c.dim, c.norm_eps),
@@ -1068,6 +1112,7 @@ class Block(nn.Module):
             and h.shape[0] == 1
             and h.shape[1] == 1
             and getattr(cache, "_mtp_verify_state", None) is None
+            and ("_sink_penalty" not in self.ffn.gate or start > 0)
             and decode_fused.supported(self, self._config)
         ):
             return decode_fused.decode_block(self, h, pre, cache, shared, start, self._config)
@@ -1139,6 +1184,7 @@ class Block(nn.Module):
                 self.ffn(
                     hc_pre_norm(h, ap, self.ffn_norm.weight, self.ffn_norm.eps),
                     image_mask,
+                    start == 0,
                 )
             ),
             h,
@@ -1324,25 +1370,36 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             x = _gather_stage(x)
         return x if skip_logits else project_logits(x, self.head.weight)
 
-    def _batched_decode_ok(self, input_ids, cache, masks, inputs_embeds, capture, kwargs):
+    def _batched_decode_ok(self, shape, cache, masks, inputs_embeds, capture, kwargs):
         """One token per request at a valid position, through supported fused layers.
 
         Batches wider than the fused kernels are split into MAX_BATCH-row chunks.
         """
-        b_n = input_ids.shape[0]
+        b_n, width = shape
         if not (
-            input_ids.shape[1] == 1
+            width == 1
             and b_n >= 2
             and inputs_embeds is None
-            and not capture
             and kwargs.get("mtp_verify_states") is None
             and not kwargs.get("_ced_prefill", False)
         ):
             return False
+        if capture:
+            targets = set(self._config.dspark_target_layer_ids)
+            if (
+                not targets
+                or self.pipeline_size > 1
+                or not targets <= {i for i, _ in self._stage()}
+            ):
+                return False
         if masks is not None and not bool(np.all(np.asarray(masks))):
             return False
         # A pending decoder replay runs on its row in the per-row path.
         if any(item.has_pending() for item in cache):
+            return False
+        if self._config.bos_sink_guard and any(
+            cache[0].extract(row).empty() for row in range(b_n)
+        ):
             return False
         return all(not item.empty() for item in cache) and self._stages_decode_fused()
 
@@ -1423,7 +1480,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             self._fused_stages = agreed
         return agreed
 
-    def _forward_decode_batched(self, input_ids, cache, skip_logits=False):
+    def _forward_decode_batched(self, input_ids, cache, skip_logits=False, capture=False):
         """_forward for B single-token requests with weights shared within each chunk.
 
         Same per-request semantics as the row loop below (positions, caches, Engram history,
@@ -1435,20 +1492,25 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         c = self._config
         b_n = input_ids.shape[0]
         if b_n > decode_fused.MAX_BATCH:
-            results, rows = [], [[] for _ in cache]
+            results, hiddens, rows = [], [], [[] for _ in cache]
             for start in range(0, b_n, decode_fused.MAX_BATCH):
                 end = min(start + decode_fused.MAX_BATCH, b_n)
                 chunk = [
                     DeepseekV41Cache.merge([item.extract(r) for r in range(start, end)])
                     for item in cache
                 ]
-                results.append(self._forward_decode_batched(input_ids[start:end], chunk, skip_logits))
+                out = self._forward_decode_batched(input_ids[start:end], chunk, skip_logits, capture)
+                if capture:
+                    out, hidden = out
+                    hiddens.append(hidden)
+                results.append(out)
                 for i, item in enumerate(chunk):
                     rows[i].extend(item.extract(r) for r in range(end - start))
             for item, updated in zip(cache, rows):
                 item.adopt_rows(updated)
                 item.advance(1)
-            return mx.concatenate(results, axis=0)
+            logits = mx.concatenate(results, axis=0)
+            return (logits, mx.concatenate(hiddens, axis=0)) if capture else logits
         rcs = [[item.extract(row) for item in cache] for row in range(b_n)]
         starts = []
         for rc in rcs:
@@ -1467,6 +1529,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         if self.pipeline_rank < self.pipeline_size - 1:
             h, pre = _receive_stage(h, pre, self.pipeline_rank + 1)
         shareds = [{} for _ in range(b_n)]
+        captured = {}
         engram_ids = list(c.engram_layer_ids)
         stage = self._stage()
         shared_rows = getattr(self, "mtp_shared_verify_rows", None)
@@ -1490,6 +1553,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             self.layers[following].engram.embed,
                             hashes[:, :, engram_ids.index(following)],
                         )
+                if capture and i in c.dspark_target_layer_ids:
+                    captured[i] = mx.mean(h, axis=2)
                 h, pre = decode_fused.decode_block_nb(
                     layer, h, pre, [rcs[r][j] for r in range(b_n)], shareds, starts, c, together
                 )
@@ -1515,6 +1580,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         for i, item in enumerate(cache):
             item.adopt_rows([rcs[r][i] for r in range(b_n)])
             item.advance(1)
+        if capture:
+            return logits, mx.concatenate([captured[i] for i in c.dspark_target_layer_ids], axis=-1)
         return logits
 
     def _batched_verify_ok(self, input_ids, cache, masks, inputs_embeds, kwargs):
@@ -1740,15 +1807,17 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         )
         fx = hc_pre_norm(h, ap, layer.ffn_norm.weight, layer.ffn_norm.eps)
         if len(active) == 1:
-            ffn_out = layer.ffn(fx, None)
+            ffn_out = layer.ffn(fx, None, active[0][3] == 0)
         elif all(e - b >= exact_min for _, b, e, _, _ in active):
-            gates = [layer.ffn.gate(fx[:, b:e], None) for _, b, e, _, _ in active]
+            gates = [
+                layer.ffn.gate(fx[:, b:e], None, st == 0) for _, b, e, st, _ in active
+            ]
             idx = mx.concatenate([g[0] for g in gates], axis=1)
             weights = mx.concatenate([g[1] for g in gates], axis=1)
             ffn_out = layer.ffn(fx, None, routing=(idx, weights))
         else:
             ffn_out = mx.concatenate(
-                [layer.ffn(fx[:, b:e], None) for _, b, e, _, _ in active],
+                [layer.ffn(fx[:, b:e], None, st == 0) for _, b, e, st, _ in active],
                 axis=1,
             )
         h = hc_post(ffn_out, h, fo, fc)
@@ -2032,8 +2101,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             )
         masks = cache[0].make_mask(input_ids.shape[1])
         capture = bool(kwargs.get("return_dspark_hidden", False))
-        if self._batched_decode_ok(input_ids, cache, masks, inputs_embeds, capture, kwargs):
-            return self._forward_decode_batched(input_ids, cache, skip_logits)
+        if self._batched_decode_ok(input_ids.shape, cache, masks, inputs_embeds, capture, kwargs):
+            return self._forward_decode_batched(input_ids, cache, skip_logits, capture)
         verify_rows = kwargs.get("mtp_verify_states")
         if verify_rows is not None and input_ids.shape[0] > 1:
             if not self._batched_verify_ok(input_ids, cache, masks, inputs_embeds, kwargs):

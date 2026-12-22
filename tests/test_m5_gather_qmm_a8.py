@@ -849,4 +849,3 @@ def test_q8_fused_gate_up_quant_and_down_pair_matches_a16(dtype, bm):
     )
     mx.eval(out, ref)
     assert _relative_error(out, ref) < 0.05
-

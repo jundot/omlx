@@ -53,11 +53,6 @@ struct OMLXApp: App {
         .handlesExternalEvents(matching: ["main"])
         // Follows AppView's frame: fixed width, height from 600 up.
         .windowResizability(.contentSize)
-        // Replace the system "Quit oMLX" command (Cmd-Q from the in-app
-        // menu). Cmd-Q hides every visible window AND drops the Dock icon
-        // — same path as Dock → Quit (`applicationShouldTerminate`). The
-        // menubar status item's "Quit oMLX" remains the only in-app path to fully
-        // terminate.
         .commands {
             CommandGroup(replacing: .appTermination) {
                 Button(String(localized: "app.command.close_window",
@@ -66,6 +61,12 @@ struct OMLXApp: App {
                     appDelegate.hideWindowsAndDropDockIcon()
                 }
                 .keyboardShortcut("q", modifiers: .command)
+                Button(String(localized: "menubar.item.quit",
+                              defaultValue: "Quit oMLX",
+                              comment: "Menubar item that terminates the app (Cmd-Q)")) {
+                    NSApp.terminate(nil)
+                }
+                .keyboardShortcut("q", modifiers: [.command, .option])
             }
         }
     }

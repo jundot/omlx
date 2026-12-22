@@ -11,6 +11,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ..mlx_lm_mtp.deepseek_v4_dspark import DSparkContextCache
+from . import decode_fused
 from .head import project_logits
 from .language import Attention, Block, RMSNorm, hc_mixes, hc_post, hc_pre, rope
 from .quantization import quantize_activation
@@ -90,7 +91,18 @@ class DSparkAttention(Attention):
         )
         # 1017 reference DSparkAttention: act_quant(o) before the wo_a einsum.
         grouped = quantize_activation(out.reshape(batch, length, c.o_groups, -1))
-        weight = self.wo_a.weight.reshape(c.o_groups, c.o_lora_rank, -1)
+        weight = self.wo_a.weight
+        if isinstance(self.wo_a, nn.QuantizedLinear):
+            weight = mx.dequantize(
+                weight,
+                self.wo_a.scales,
+                self.wo_a.get("biases"),
+                group_size=self.wo_a.group_size,
+                bits=self.wo_a.bits,
+                mode=self.wo_a.mode,
+                dtype=mx.bfloat16,
+            )
+        weight = weight.reshape(c.o_groups, c.o_lora_rank, -1)
         return self.wo_b(mx.einsum("bsgd,grd->bsgr", grouped, weight).flatten(-2))
 
 
@@ -143,6 +155,14 @@ class DSparkBlock(Block):
             self.confidence_head = ConfidenceHead(c)
 
     def __call__(self, h, pre, cache):
+        c = self._config
+        items = cache if isinstance(cache, list) else [cache]
+        if (
+            h.shape[0] * h.shape[1] <= decode_fused.MAX_BATCH
+            and all(item.keys is not None and item.keys.shape[2] == c.window_size for item in items)
+            and decode_fused.supported(self, c)
+        ):
+            return decode_fused.draft_block_nb(self, h, pre, items, c)
         ap, ao, ac = hc_mixes(
             h, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self._config
         )

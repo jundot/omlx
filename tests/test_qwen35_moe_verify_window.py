@@ -61,14 +61,14 @@ def _patched(monkeypatch):
 _BLOCKS: dict = {}
 
 
-def _quantized_experts(experts, out_dims, in_dims, bits, dtype, chunk=32):
-    """Stacked gs64 expert weights, quantized a few experts at a time so the
-    FP32 draws never exceed one chunk."""
+def _quantized_experts(
+    experts, out_dims, in_dims, bits, dtype, chunk=32, group_size=64, mode="affine"
+):
     scale = in_dims**-0.5
     parts = []
     for _ in range(0, experts, chunk):
         w = mx.random.uniform(-scale, scale, (chunk, out_dims, in_dims)).astype(dtype)
-        parts.append(mx.quantize(w, 64, bits))
+        parts.append(mx.quantize(w, group_size, bits, mode=mode))
         mx.eval(parts[-1])
     return tuple(mx.concatenate(p) for p in zip(*parts, strict=True))
 
@@ -234,7 +234,7 @@ def test_window_rows_equal_one_token_decode(topk_fold, engaged):
     _check(block, _inputs(4, 1, batch=2), engaged)
 
 
-@pytest.mark.parametrize("rows", [3, 8])
+@pytest.mark.parametrize("rows", [3, 32])
 def test_batched_decode_rows_equal_one_token_decode(rows, engaged):
     """Several requests' one-token decode ([B, 1, hidden], not a verify
     window) runs the window launches: every row equals its own fused
@@ -473,6 +473,21 @@ def test_fp32_window_router_equals_one_row_router():
         assert mx.array_equal(scores[r].view(mx.uint32), scores_r.view(mx.uint32)).item()
 
 
+def test_wide_row_exact_window_rows_equal_one_token_decode(engaged, monkeypatch):
+    sorted_calls = []
+    monkeypatch.setattr(routed, "routed_nax_moe", lambda *a: sorted_calls.append(a))
+    block = _block(0)
+    _check(block, _inputs(4, 1, batch=8), engaged)
+    assert not sorted_calls
+
+
+def test_quantized_router_window_stops_at_the_row_exact_cap():
+    layout = dict(bits=4, hidden=2048, inter=512, top_k=8, shared_bits=4)
+    block = _block(6, **layout, shared_group=64, router_bits=8)
+    x = _inputs(17, 1, hidden=2048)
+    assert routed.routed_verify_window(block, x) is None
+
+
 def test_mxfp8_dense_shared_verify_window_is_bit_identical(engaged):
     from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 
@@ -492,7 +507,17 @@ def test_mxfp8_dense_shared_verify_window_is_bit_identical(engaged):
     block.set_dtype(mx.bfloat16)
     sm = block.switch_mlp
     for name in ("gate_proj", "up_proj", "down_proj"):
-        setattr(sm, name, getattr(sm, name).to_quantized(32, 8, mode="mxfp8"))
+        layer = getattr(sm, name).to_quantized(32, 8, mode="mxfp8")
+        layer.weight, layer.scales = _quantized_experts(
+            experts,
+            layer.output_dims,
+            layer.input_dims,
+            8,
+            mx.bfloat16,
+            group_size=32,
+            mode="mxfp8",
+        )
+        setattr(sm, name, layer)
     block.eval()
     model = _FakeQwen4Model()
     model.named_modules = lambda: [("mlp.switch_mlp", sm)]

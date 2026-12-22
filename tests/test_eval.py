@@ -576,11 +576,11 @@ class TestLocalStopReason:
         assert qr.correct is True
 
     @pytest.mark.asyncio
-    async def test_engine_error_has_no_stop_reason(self):
+    async def test_engine_error_marked_as_error(self):
         items = [{"id": "boom", "answer": "A"}]
         result = await self._Bench().run(self._Engine(), items)
         qr = result.question_results[0]
-        assert qr.finish_reason is None
+        assert qr.finish_reason == "error"
         assert qr.completion_tokens == 0
         assert qr.correct is False
 

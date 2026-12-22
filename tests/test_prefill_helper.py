@@ -1,6 +1,5 @@
 """Prefill Accelerator: a split prefill must match the whole-model prefill."""
 
-import collections
 import itertools
 import json
 import os
@@ -36,6 +35,7 @@ from test_scheduler_chunked_prefill import (
 )
 
 from omlx.cluster.transport import HostInterfaces, InterfaceAddress
+from omlx.engine.vlm import VLMBatchedEngine
 from omlx.oqh import remote_search
 from omlx.patches.deepseek_v41.language import LanguageModel
 from omlx.patches.deepseek_v41.storage import DiskEngramEmbedding
@@ -654,11 +654,6 @@ def test_job_uses_fewer_layers_than_the_helper_holds():
     _assert_same_cache(reference, cache)
 
 
-# ---------------------------------------------------------------------------
-# Launcher: the file probe runs on the helper with stdlib Python only.
-# ---------------------------------------------------------------------------
-
-
 _REMOTE = HelperTarget("node", "M5max", "me@10.0.0.2", "10.0.0.2", "thunderbolt")
 
 
@@ -673,7 +668,11 @@ def _remote(home):
         command = argv[-1]
         return subprocess.run(
             ["/bin/sh", "-c", command],
-            env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+            env={
+                "HOME": str(home),
+                "PATH": "/usr/bin:/bin",
+                "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+            },
             **kwargs,
         )
 
@@ -704,6 +703,26 @@ def test_probe_finds_an_existing_copy_or_lists_missing_files(tmp_path):
     assert result["copy"] == str(tmp_path / ".omlx/prefill-helper/models/Model-oQ3e")
     assert sorted(result["missing"]) == sorted(files)
     assert result["free"] > 0
+
+
+def test_probe_finds_the_hf_cache_copy_not_another_model_of_the_same_size(tmp_path):
+    hub = tmp_path / ".cache" / "huggingface" / "hub"
+    snapshot = hub / "models--Jundot--Model-oQ3e" / "snapshots" / "a673593"
+    other = tmp_path / "Models" / "Another-4bit"
+    for folder in (snapshot, other):
+        folder.mkdir(parents=True)
+        (folder / "config.json").write_text(json.dumps({"model_type": "llama"}))
+        mx.save_safetensors(
+            str(folder / "model-00001.safetensors"),
+            {"w": mx.ones((2, 2))},
+            metadata={"format": "mlx"},
+        )
+    files = {path.name: path.stat().st_size for path in snapshot.iterdir()}
+    (tmp_path / ".omlx").mkdir()
+    (tmp_path / ".omlx" / "settings.json").write_text(
+        json.dumps({"model": {"model_dirs": [str(tmp_path / "Models")]}})
+    )
+    assert _probe(tmp_path, files)["found"] == str(snapshot)
 
 
 def test_other_copies_are_listed_and_deleted_but_never_the_running_one(tmp_path):
@@ -877,6 +896,7 @@ class _FakeLauncher:
         host_name,
         warm_tokens,
         a8_min_tokens=None,
+        activation_fp16=False,
     ):
         self.launched.append(layers)
         if self.fits is not None and layers > self.fits:
@@ -887,7 +907,11 @@ class _FakeLauncher:
             )
         listener, thread = _serve(_helper_model(tiny(), layers), layers)
         server = SimpleNamespace(
-            listener=listener, thread=thread, layers=layers, a8=a8_min_tokens
+            listener=listener,
+            thread=thread,
+            layers=layers,
+            a8=a8_min_tokens,
+            fp16=activation_fp16,
         )
         self.servers.append(server)
         return SimpleNamespace(
@@ -1007,7 +1031,12 @@ def test_a_helper_started_during_the_load_is_taken_over_not_started_twice(
     tmp_path,
 ):
     fake = _FakeLauncher(None)
-    launch = {"model_type": "deepseek_v41", "warm_tokens": 8, "a8_min_tokens": None}
+    launch = {
+        "model_type": "deepseek_v41",
+        "warm_tokens": 8,
+        "a8_min_tokens": None,
+        "activation_fp16": False,
+    }
     adapter = _PlanAdapter()
     manager_module.prepare(
         "/models/z", adapter, "node-1", None, launch=launch, launcher=fake
@@ -1276,6 +1305,36 @@ def test_manager_starts_a_new_helper_from_the_saved_speeds(tmp_path):
     assert fake.servers[-1].a8 == 256
     assert (attached[-1].unit_helper, attached[-1].unit_host) != measured
     a8.close()
+
+
+def test_helper_follows_the_hosts_float16_activations_choice(tmp_path):
+    attached = []
+    fake = _FakeLauncher(None)
+    manager = _manager(fake, attached, tmp_path / "speeds.json")
+    manager.configure("node-1", None, None, True)
+    _wait_state(manager, "ready")
+    assert fake.servers[-1].fp16 is True
+    manager.configure("node-1", None, None, False)
+    _wait_until(lambda: len(fake.servers) == 2, "the helper did not restart")
+    assert fake.servers[-1].fp16 is False
+    _wait_state(manager, "ready")
+    manager.close()
+
+
+def test_helper_follows_the_hosts_recast_not_its_setting():
+    configured = []
+    engine = VLMBatchedEngine.__new__(VLMBatchedEngine)
+    engine._prefill_helper = SimpleNamespace(configure=lambda *a: configured.append(a))
+    engine._vlm_model = SimpleNamespace()
+    settings = SimpleNamespace(
+        prefill_helper_node_id="node-1",
+        prefill_helper_layers=None,
+        activation_fp16_enabled=True,
+    )
+    engine.configure_prefill_helper(settings)
+    engine._vlm_model._omlx_fp16_recast = True
+    engine.configure_prefill_helper(settings)
+    assert [call[3] for call in configured] == [False, True]
 
 
 # ---------------------------------------------------------------------------
@@ -1766,7 +1825,7 @@ class _FakeSearch:
         self.node_id = self.name = node_id
         self.gpus, self.fails, self.calls, self.closed = 1, fails, [], False
         self.codes, self.peers = codes, ()
-        self.took = collections.defaultdict(threading.Event)
+        self.took = {code: threading.Event() for code in self.codes}
 
     def search_stream(self, take, code):
         while (item := take()) is not None:
@@ -2205,6 +2264,22 @@ def test_qwen4_prefix_of_a_decoded_cache_sends_text_positions():
     cache[2].index_position_ids = mx.broadcast_to(text[None], (3, *text.shape))
     sent = QWEN4.prefix_state(cache, 3)["2.ip"]
     np.testing.assert_array_equal(np.asarray(sent), np.asarray(text))
+
+
+def test_qwen4_prefix_of_a_quantized_cache_sends_dequantized_rows():
+    cache = type(_qwen4(4).make_cache()[2])()
+    cache.update_and_fetch(
+        mx.random.normal((1, 2, 9, 64)).astype(mx.bfloat16),
+        mx.random.normal((1, 2, 9, 64)).astype(mx.bfloat16),
+    )
+    cache.update_indexer(
+        mx.random.normal((1, 9, 8)).astype(mx.bfloat16),
+        mx.arange(9, dtype=mx.int32)[None],
+    )
+    cache = cache.to_quantized(group_size=64, bits=4)
+    sent = QWEN4.prefix_state([cache], 1)
+    keys = mx.dequantize(*(p[..., :9, :] for p in cache.keys), group_size=64, bits=4)
+    assert mx.array_equal(sent["0.k"], keys).item()
 
 
 # ---------------------------------------------------------------------------

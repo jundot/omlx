@@ -568,5 +568,3 @@ def test_pipelined_defaults_to_fp32_exact_and_only_uses_nax_in_a8_scope(monkeypa
     assert seen_min_t == [None, None, None, None, None, None, 256]
     assert wrapped._omlx_mtp_call_marker is True
     assert gdn._NAX_A8_MIN_T.get() is None
-
-

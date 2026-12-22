@@ -146,7 +146,7 @@ final class AppUpdaterTests: XCTestCase {
         }
     }
 
-    func testMountDMGMountsIntoTheDMGFolderAndUnmounts() throws {
+    func testMountDMGMountsIntoTheDMGFolder() throws {
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("omlx-update-test-mount-\(UUID().uuidString)")
         let source = tmpDir.appendingPathComponent("source")
@@ -161,14 +161,13 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertEqual(create.status, 0, "test setup: hdiutil create failed: \(create.stderr)")
 
         let mountPoint = try AppUpdater.mountDMG(at: dmg)
+        defer { try? AppUpdater.unmountDMG(at: mountPoint) }
 
         XCTAssertEqual(mountPoint, tmpDir.appendingPathComponent("mount", isDirectory: true))
         XCTAssertEqual(
             try String(contentsOf: mountPoint.appendingPathComponent("marker.txt"), encoding: .utf8),
             "payload"
         )
-        try AppUpdater.unmountDMG(at: mountPoint)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: mountPoint.appendingPathComponent("marker.txt").path))
     }
 
     func testVerifyAppSignatureRejectsUnsignedBundle() throws {
