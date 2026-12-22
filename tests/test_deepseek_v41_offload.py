@@ -680,6 +680,38 @@ def test_direct_quantized_experts_and_dense_projection_match_export(converted, b
         exported.close()
 
 
+def test_load_converts_wo_a_to_mxfp8_before_the_first_prefill(tmp_path):
+    """wo_a is converted at load, not at the first decode: the first prefill
+    already runs the quantized wo_a path and the block's memory drops."""
+    source, _ = write_checkpoint(tmp_path, vision=False)
+    path = source / "model.safetensors"
+    weights = mx.load(str(path))
+    for key, value in list(weights.items()):
+        if key.endswith(".attn.wo_a.weight"):
+            weight = value.astype(mx.bfloat16)
+            quantized = mx.quantize(weight, group_size=32, bits=8, mode="mxfp8")
+            packed, scales = quantized[:2]
+            weights[key] = mx.dequantize(
+                packed,
+                scales,
+                None,
+                group_size=32,
+                bits=8,
+                mode="mxfp8",
+                dtype=mx.bfloat16,
+            )
+    mx.save_safetensors(str(path), weights)
+    model, _ = load(source)
+    try:
+        assert all(
+            getattr(layer.attn.wo_a, "mode", None) == "mxfp8"
+            for layer in model.language_model.layers
+        )
+        assert model.language_model.repacked_bytes > 0
+    finally:
+        model.close()
+
+
 def test_source_iterator_releases_mappings_before_yield(converted, monkeypatch):
     from omlx.patches.deepseek_v41 import convert as converter
 
