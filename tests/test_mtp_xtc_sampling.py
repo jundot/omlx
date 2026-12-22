@@ -33,6 +33,7 @@ def scheduler_probe(monkeypatch):
     model.mtp_forward = lambda *args, **kwargs: None
     model._omlx_mtp_decode_enabled = True
     scheduler = Scheduler.__new__(Scheduler)
+    scheduler.block_aware_cache = None
     scheduler.model = model
     scheduler.config = SimpleNamespace(completion_batch_size=8, prefill_step_size=32)
     scheduler._xtc_special_tokens = []
