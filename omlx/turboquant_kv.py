@@ -382,6 +382,19 @@ def _roll_state(state, shifts, axis: int = 2):
     raise TypeError(f"Unsupported TurboQuant state type: {type(state)!r}")
 
 
+def row_end_mask(ends, left_padding, width: int, length: int, window_size=None):
+    """Causal mask of a ``width``-column bank whose row ``b`` ends at ``ends[b]``.
+
+    Row ``b``'s ``length`` queries sit at its own end.
+    """
+    queries = mx.array(ends)[:, None, None] + mx.arange(length)[None, :, None]
+    columns = mx.arange(width + length)[None, None, :]
+    mask = (columns <= queries) & (columns >= left_padding[:, None, None])
+    if window_size is not None:
+        mask = mask & (columns > queries - window_size)
+    return mask[:, None]
+
+
 # ---------------------------------------------------------------------------
 # BatchTurboQuantKVCache — inherits TurboQuantKVCache
 # ---------------------------------------------------------------------------
@@ -615,14 +628,9 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         if isinstance(offset, int):
             return create_attention_mask(N, offset, return_array, window_size)
         if self._row_ends is not None:
-            # Row b's queries sit at its own end.
-            ends = mx.array(self._row_ends)[:, None, None]
-            queries = ends + mx.arange(N)[None, :, None]
-            columns = mx.arange(max(self._row_ends) + N)[None, None, :]
-            mask = (columns <= queries) & (columns >= self.left_padding[:, None, None])
-            if window_size is not None:
-                mask = mask & (columns > queries - window_size)
-            return mask[:, None]
+            return row_end_mask(
+                self._row_ends, self.left_padding, self._phys_end, N, window_size
+            )
         if (
             isinstance(offset, mx.array)
             and offset.size == 1
@@ -700,9 +708,6 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         ends = None
         if self._row_ends is not None:
             ends = mx.array(self._row_ends)[batch_indices].reshape(-1).tolist()
-        if self.keys is not None:
-            self.keys = _filter_state(self.keys, batch_indices)
-            self.values = _filter_state(self.values, batch_indices)
         self.offset = self.offset[batch_indices]
         self.left_padding = self.left_padding[batch_indices]
         # Shift left to drop shared padding, mirroring BatchKVCache.filter().
@@ -712,12 +717,14 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         # leaves that mask min_left_pad columns wider than the dense layer's
         # keys and crashes the next decode step (#2237).
         min_left_pad = int(self.left_padding.min().item())
-        if min_left_pad > 0:
-            if self.keys is not None:
-                # Keep the spare columns past the written end.
+        if self.keys is not None:
+            if min_left_pad > 0:
                 capacity = _state_length(self.keys)
                 self.keys = _slice_state_range(self.keys, min_left_pad, capacity)
                 self.values = _slice_state_range(self.values, min_left_pad, capacity)
+            self.keys = _filter_state(self.keys, batch_indices)
+            self.values = _filter_state(self.values, batch_indices)
+        if min_left_pad > 0:
             self._phys_end -= min_left_pad
             self.left_padding = self.left_padding - min_left_pad
         if ends is not None:

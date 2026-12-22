@@ -1064,7 +1064,7 @@ class DFlashDrafter:
                 row.fed = b + n
                 self._remember(row, h_ctx[index : index + 1, :n])
 
-        draft_hidden = model.norm(h) if anchor_slot else model.norm(h)[:, 1:]
+        draft_hidden = model.norm(h) if anchor_slot else model.norm(h[:, 1:])
         if wide:
             draft_hidden = draft_hidden.astype(dtype)
         selector = getattr(model, "candidate_selector", None)

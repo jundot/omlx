@@ -1026,6 +1026,10 @@ def dynamic_roll(x, shifts, axis):
     return rolled
 
 
+def own_row(row, bank_rows):
+    return row if bank_rows == 1 else mx.contiguous(row)
+
+
 class BatchKVCache(_BaseCache):
     step = 256
 
@@ -1933,11 +1937,12 @@ class BatchQuantizedKVCache(_BaseCache):
         end = self._idx
         if padding >= end:
             return cache
+        rows = self.keys[0].shape[0]
         cache.keys = tuple(
-            mx.contiguous(k[idx : idx + 1, :, padding:end, :]) for k in self.keys
+            own_row(k[idx : idx + 1, :, padding:end, :], rows) for k in self.keys
         )
         cache.values = tuple(
-            mx.contiguous(v[idx : idx + 1, :, padding:end, :]) for v in self.values
+            own_row(v[idx : idx + 1, :, padding:end, :], rows) for v in self.values
         )
         cache.offset = int(cache.keys[0].shape[2])
         return cache

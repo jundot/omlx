@@ -1919,6 +1919,39 @@ def test_non_gated_trellis_moe_matches_its_decoded_experts(hidden, inter, shared
         assert _rel(block(x, inds, scores), want) < 0.02, rows
 
 
+@pytest.mark.parametrize("inter", [256, 512])
+def test_non_gated_trellis_moe_fuses_activation_for_single_split_decode(inter):
+    mx.random.seed(41)
+    rng = np.random.default_rng(41)
+    hidden = 768
+    w1, _ = _trellis_experts(rng, "t4", inter, hidden, _sign_bits(rng, hidden))
+    w2, _ = _trellis_experts(rng, "t4", hidden, inter)
+    w1, w2 = (
+        {k: v if v.ndim == 1 else np.concatenate([v] * 16) for k, v in w.items()}
+        for w in (w1, w2)
+    )
+    fused, unfused = (
+        moe_kernels.MoEBlock(
+            "t4", "t4", hidden, inter, 2, _stacked(w1), _stacked(w2), None, ("relu2", 16.0)
+        )
+        for _ in range(2)
+    )
+    assert fused._gu_fused_act
+    unfused._gu_fused_act = False
+
+    x = (mx.random.normal((3, hidden)) * 8).astype(mx.bfloat16)
+    inds = mx.argsort(mx.random.uniform(shape=(3, 128)), axis=-1)[:, :2]
+    scores = mx.random.uniform(shape=(3, 2)).astype(mx.bfloat16)
+    logits = mx.random.normal((3, 128)).astype(mx.bfloat16)
+    for call, args in (
+        ("decode", (x, inds, scores, x)),
+        ("slots", (x, inds)),
+        ("routed", (x, logits, x)),
+    ):
+        got, want = (getattr(block, call)(*args) for block in (fused, unfused))
+        assert _rel(got, want) < 0.01, call
+
+
 def test_load_hook_swaps_non_gated_experts_for_trellis_experts():
     rng = np.random.default_rng(37)
     isign = _sign_bits(rng, 512)
