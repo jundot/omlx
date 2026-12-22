@@ -2975,6 +2975,12 @@ class Scheduler:
             False: [0.0, 0.0],
             True: [0.0, 0.0],
         }
+        # Wall-clock decode totals include prefill holds between decode steps.
+        self._decode_wall_acc: dict[bool, list[float]] = {
+            False: [0.0, 0.0],
+            True: [0.0, 0.0],
+        }
+        self._decode_wall_last: float | None = None
         self._fairness_contended_samples: int = 0
         _model_label = ""
         if config is not None and config.model_name:
@@ -7146,16 +7152,31 @@ class Scheduler:
             return 0
         return Scheduler._contended_chunk_size(self)
 
+    def _streams_experts(self) -> bool:
+        """Whether this engine reads MoE experts from SSD while it runs.
+
+        DeepSeek V4.1 wraps its experts in the loader, so the generic wrapper
+        count leaves ``moe_offload_active`` false while the slot hooks still
+        install ``moe_offload_stats``.
+        """
+        return bool(
+            getattr(self.config, "moe_offload_active", False)
+            or getattr(self, "moe_offload_stats", None) is not None
+        )
+
     def _contended_chunk_size(self) -> int:
         """Chunk size used while a decode contends with this prefill."""
+        step = self.config.prefill_step_size
         tps = self._prefill_tps_best
         if tps and tps > 0.0:
             cap = int(_DECODE_STALL_TARGET_MS / 1000.0 * tps)
             cap = (cap // _CONTENDED_CHUNK_GRID) * _CONTENDED_CHUNK_GRID
-            return max(
-                _CONTENDED_CHUNK_FLOOR,
-                min(cap, self.config.prefill_step_size),
-            )
+            floor = _CONTENDED_CHUNK_FLOOR
+            if self._streams_experts():
+                # The measured rate includes the chunk's expert read, so the cap
+                # shrinks; narrower chunks re-read experts instead of stalling less.
+                floor = max(floor, _CONTENDED_PREFILL_CHUNK)
+            return max(min(floor, step), min(cap, step))
         return _CONTENDED_PREFILL_CHUNK
 
     def _prefill_hold_deadline(self) -> float:
@@ -7241,22 +7262,36 @@ class Scheduler:
     def _sample_decode_rate(self, tokens: int, decode_dt: float) -> None:
         """Track solo vs contended decode rate (observability only).
 
-        Quiet samples (no prefill active anywhere in the process) feed the
-        solo baseline; the rest feed the contended EMA. Neither steers anything.
-        With the fixed share, contended should hover around share/(1+share) of solo.
-        The adaptive share can sit lower, down to the decode rate floor.
+        Quiet samples (no prefill in flight) feed the solo baseline; the rest
+        feed the contended EMA. Neither steers anything. With the fixed share,
+        contended should hover around share/(1+share) of solo. The adaptive
+        share can sit lower, down to the decode rate floor.
 
         Per-step rates are useless here: an MTP queue pop emits a token in
         microseconds, so single steps read as tens of thousands of tok/s.
         Samples accumulate into a per-regime bucket and only a bucket with
         >=100ms of decode wall time updates the EMA.
+
+        The wall figures divide the same tokens by the full wall window between
+        decode steps, so prefill chunks and holds stay in the denominator: they
+        are the rate a streaming client observes.
         """
         if tokens <= 0 or decode_dt <= 0.0:
             return
+        now = time.perf_counter()
+        wall_dt = 0.0
+        if self._decode_wall_last is not None:
+            wall_dt = max(0.0, now - self._decode_wall_last)
+        self._decode_wall_last = now
         try:
-            prefill_busy = get_prefill_tracker().recently_active(0.5)
+            tracker_busy = get_prefill_tracker().recently_active(0.5)
+            prefill_busy = bool(self.prefilling) or tracker_busy
         except Exception:
-            prefill_busy = False
+            prefill_busy = bool(self.prefilling)
+        if wall_dt > 0.0:
+            wall = self._decode_wall_acc[prefill_busy]
+            wall[0] += tokens
+            wall[1] += wall_dt
         acc = self._decode_rate_acc[prefill_busy]
         acc[0] += tokens
         acc[1] += decode_dt
@@ -7279,15 +7314,27 @@ class Scheduler:
         if self._fairness_contended_samples % 16 == 0:
             solo = self._solo_decode_tps_ema
             contended = self._contended_decode_tps_ema
+            wall_contended = self._decode_wall_acc[True]
+            wall_solo = self._decode_wall_acc[False]
+            wall_note = ""
+            if wall_contended[1] > 0.0:
+                wall_rate = wall_contended[0] / wall_contended[1]
+                wall_note = f", wall {wall_rate:.1f} tok/s"
+                if wall_solo[1] > 0.0:
+                    wall_solo_rate = wall_solo[0] / wall_solo[1]
+                    wall_pct = wall_rate / wall_solo_rate
+                    wall_note += f" ({wall_pct:.0%} of solo {wall_solo_rate:.1f})"
             logger.debug(
-                "[fairness] contended decode %.1f tok/s%s",
+                "[fairness] contended decode %.1f tok/s%s%s",
                 contended,
                 (
                     f" ({contended / solo:.0%} of solo {solo:.1f})"
                     if solo
                     else " (no solo baseline yet)"
                 ),
+                wall_note,
             )
+            self._decode_wall_acc = {False: [0.0, 0.0], True: [0.0, 0.0]}
 
     def _should_clear_after_chunk(self) -> bool:
         """Whether the end-of-chunk Metal pool flush should run.
@@ -16903,6 +16950,8 @@ class Scheduler:
             get_decode_activity().publish(
                 self._decode_activity_key, len(self.running)
             )
+        if not self.running:
+            self._decode_wall_last = None
 
         # Process pending aborts FIRST (thread-safe with hybrid executor)
         self._process_pending_aborts()

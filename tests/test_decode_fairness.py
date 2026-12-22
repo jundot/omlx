@@ -219,6 +219,26 @@ class TestAdaptiveChunkCap:
         s._prefill_tps_best = 100.0
         assert s._contended_prefill_cap() == 256
 
+    def test_offloaded_prefill_keeps_cold_start_floor(self):
+        s = _make_scheduler(moe_offload_active=True)
+        s.running = {"r1": MagicMock()}
+        s._prefill_tps_best = 100.0
+        assert s._contended_prefill_cap() == _CONTENDED_PREFILL_CHUNK
+
+    def test_offload_slot_stats_keep_cold_start_floor(self):
+        s = _make_scheduler()
+        s.moe_offload_stats = lambda: {}
+        s.running = {"r1": MagicMock()}
+        s._prefill_tps_best = 100.0
+        assert s._contended_prefill_cap() == _CONTENDED_PREFILL_CHUNK
+
+    def test_offloaded_cap_clamped_to_step_size(self):
+        s = _make_scheduler(prefill_step_size=256)
+        s.config.moe_offload_active = True
+        s.running = {"r1": MagicMock()}
+        s._prefill_tps_best = 100.0
+        assert s._contended_prefill_cap() == 256
+
     def test_cap_ceils_at_step_size_for_fast_prefill(self):
         s = _make_scheduler()
         s.running = {"r1": MagicMock()}
@@ -246,6 +266,33 @@ class TestAdaptiveChunkCap:
         assert s._solo_decode_tps_ema is None
         s._sample_decode_rate(4, 0.1)  # bucket now 7 tok / 0.10015s
         assert s._solo_decode_tps_ema == pytest.approx(7 / 0.10015, rel=0.01)
+
+    def test_wall_clock_decode_rate_counts_prefill_holds(self):
+        from omlx.prefill_progress import get_prefill_tracker
+
+        s = _make_scheduler()
+        now = [100.0]
+        with patch("omlx.scheduler.time.perf_counter", lambda: now[0]):
+            s._sample_decode_rate(10, 0.1)  # first call has no wall window
+            assert s._decode_wall_acc[False] == [0.0, 0.0]
+            now[0] += 1.0
+            get_prefill_tracker().update("r", 10, 100, "m")
+            # 10 tokens over a 1.0s wall window that includes the prefill hold.
+            s._sample_decode_rate(10, 0.1)
+        assert s._contended_decode_tps_ema == pytest.approx(100.0)
+        assert s._decode_wall_acc[True] == pytest.approx([10.0, 1.0])
+        assert s._decode_wall_acc[False] == [0.0, 0.0]
+
+    def test_prefilling_queue_keeps_decode_in_the_contended_regime(self):
+        s = _make_scheduler()
+        s.prefilling.append(MagicMock())
+        now = [100.0]
+        with patch("omlx.scheduler.time.perf_counter", lambda: now[0]):
+            s._sample_decode_rate(10, 0.1)
+            now[0] += 1.0
+            s._sample_decode_rate(10, 0.1)
+        assert s._contended_decode_tps_ema == pytest.approx(100.0)
+        assert s._decode_wall_acc[True] == pytest.approx([10.0, 1.0])
 
     def test_prefill_tps_best_only_ratchets_up(self):
         s = _make_scheduler()
