@@ -6164,6 +6164,28 @@ async def test_profiles_share_an_engine_that_differs_only_by_adapter(
 
 
 @pytest.mark.asyncio
+async def test_explicit_none_profile_shares_adapter_engine_with_base(
+    small_mock_model_dir, tmp_path
+):
+    pool, manager = _profile_pool(
+        small_mock_model_dir,
+        tmp_path,
+        {"lora_adapter": "x"},
+        plain={"lora_adapter": None},
+    )
+    _, settings = manager.get_exposed_profile_runtime_settings_for_request(
+        "model-a:plain"
+    )
+    assert settings.lora_adapter is None
+    created, make = _fake_engines({})
+    with patch("omlx.engine_pool.BatchedEngine", side_effect=make):
+        base_engine = await pool.get_engine("model-a")
+        profile_engine = await pool.get_engine("model-a", runtime_settings=settings)
+    assert profile_engine is base_engine
+    assert created[0].lora_adapters == [None, "x"]
+
+
+@pytest.mark.asyncio
 async def test_broken_profile_adapter_fails_only_its_own_requests(
     small_mock_model_dir, tmp_path
 ):

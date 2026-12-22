@@ -164,12 +164,20 @@ def _filter_and_sanitize(
 
     None and "" are "unset" markers (older clients stored them for cleared
     inputs); under snapshot apply an unset field must be absent, so both are
-    dropped on save and when overlaying stored (possibly legacy) records.
+    dropped on save and when overlaying stored (possibly legacy) records. An
+    explicit null lora_adapter is kept so a profile can clear the base adapter.
     """
     data = rename_legacy_fields(data)
-    return {
+    filtered = {
         k: v for k, v in data.items() if k in allowed and v is not None and v != ""
     }
+    if (
+        "lora_adapter" in data
+        and "lora_adapter" in allowed
+        and data["lora_adapter"] in (None, "")
+    ):
+        filtered["lora_adapter"] = None
+    return filtered
 
 
 def filter_universal_fields(data: dict[str, Any]) -> dict[str, Any]:

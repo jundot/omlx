@@ -642,9 +642,12 @@ def _normalize_profile_settings(
         return None
     filtered = (filter_universal_fields if universal else filter_profile_fields)(value)
     # Reuse the settings API's types and validators, preserving absent fields.
-    return ModelSettingsRequest.model_validate(filtered).model_dump(
+    normalized = ModelSettingsRequest.model_validate(filtered).model_dump(
         exclude_unset=True, exclude_none=True
     )
+    if "lora_adapter" in filtered and filtered["lora_adapter"] is None:
+        normalized["lora_adapter"] = None
+    return normalized
 
 
 class ApplyRecipeRequest(BaseModel):
@@ -3844,15 +3847,11 @@ async def update_model_settings(
             candidate = current_settings.to_dict()
             diverged = False
             for key, expected in profile_settings.items():
-                # Profile None means "unconstrained" — candidate.to_dict()
-                # drops None, so treat profile None as no constraint to
-                # keep the comparison symmetric.
-                if expected is None:
+                # Legacy profile None means "unconstrained"; an explicit
+                # lora_adapter None still clears the inherited adapter.
+                if expected is None and key != "lora_adapter":
                     continue
-                if key not in candidate:
-                    diverged = True
-                    break
-                if candidate[key] != expected:
+                if candidate.get(key) != expected:
                     diverged = True
                     break
             if diverged:

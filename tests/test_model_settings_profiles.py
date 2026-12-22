@@ -849,6 +849,23 @@ class TestExposedProfileRequestSettings:
         assert settings.temperature == 0.6
         assert settings.enable_thinking is True
 
+    def test_profile_explicit_none_clears_inherited_lora_adapter(self, tmp_path):
+        mgr = ModelSettingsManager(tmp_path)
+        mgr.set_settings("m", ModelSettings(lora_adapter="/base"))
+        mgr.save_profile(
+            "m", "plain", "Plain", None, {"lora_adapter": None}, expose_as_model=True
+        )
+
+        restored = ModelSettingsManager(tmp_path)
+        assert restored.get_profile("m", "plain")["settings"] == {"lora_adapter": None}
+        _, runtime = restored.get_exposed_profile_runtime_settings_for_request(
+            "m:plain"
+        )
+        assert runtime.lora_adapter is None
+        assert restored.get_settings("m").lora_adapter == "/base"
+        assert restored.apply_profile("m", "plain").lora_adapter is None
+        assert restored.get_settings("m").lora_adapter is None
+
 
 class TestTemplateApplication:
     def test_latest_template_reuses_copy_and_preserves_engine_settings(self, mgr):
