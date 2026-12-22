@@ -693,6 +693,55 @@ def test_memory_requeue_resumes_decode_from_stored_prefix(
 
 
 @pytest.mark.parametrize("kind", ["gdn", "rotating"])
+def test_memory_requeue_stops_the_store_of_an_aborted_request(
+    mock_tokenizer, tmp_path, kind, monkeypatch
+):
+    model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind)
+    requests = {
+        rid: Request(
+            request_id=rid,
+            prompt=list(range(start, start + 20)),
+            sampling_params=SamplingParams(max_tokens=12, temperature=0),
+        )
+        for rid, start in (("a", 3), ("b", 4))
+    }
+    real_store = BlockAwarePrefixCache.store_cache
+    checks = []
+
+    def store(self, store_id, *args, should_stop=None, **kwargs):
+        if should_stop is None:
+            return real_store(self, store_id, *args, **kwargs)
+
+        def stop():
+            if store_id.startswith("a#"):
+                checks.append(store_id)
+                if len(checks) == 3:
+                    scheduler.abort_request("a")
+            return should_stop()
+
+        return real_store(self, store_id, *args, should_stop=stop, **kwargs)
+
+    monkeypatch.setattr(BlockAwarePrefixCache, "store_cache", store)
+    try:
+        for request in requests.values():
+            scheduler.add_request(request)
+        for _ in range(100):
+            scheduler.step()
+            if all(len(r.output_token_ids) >= 5 for r in requests.values()):
+                break
+        assert scheduler.request_memory_requeue() == 2
+        scheduler.step()
+        a = requests["a"].prompt_token_ids
+        b = requests["b"].prompt_token_ids
+        _assert_restored_matches_cold(model, scheduler, prefix, a, 8)
+        _assert_restored_matches_cold(
+            model, scheduler, prefix, b, (len(b) - 1) // 4 * 4
+        )
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("kind", ["gdn", "rotating"])
 def test_client_cancel_keeps_computed_prefix(mock_tokenizer, tmp_path, kind):
     """A client cancel stores a decoding row's prompt and a chunked prefill's
     progress for a resend; a cancel under memory pressure stores nothing."""
@@ -819,9 +868,9 @@ def test_cold_ssd_prefix_is_read_before_its_request_is_admitted(
     release = threading.Event()
     warm_files = PagedSSDCacheManager.warm_files
 
-    def held_warm_files(files, stop):
+    def held_warm_files(files, stop, skip_superseded_rotating):
         assert release.wait(30)
-        return warm_files(files, stop)
+        return warm_files(files, stop, skip_superseded_rotating)
 
     monkeypatch.setattr(
         PagedSSDCacheManager, "warm_files", staticmethod(held_warm_files)

@@ -546,7 +546,7 @@ class _TorchRunner:
         self._think_prefix = (
             parser.thinking_start_output_text or ""
             if parser is not None
-            else (self._tokenizer.think_start or "") + "\n"
+            else self._tokenizer.think_start or ""
         )
         self._think_pairs = {
             self._tokenizer.convert_tokens_to_ids(start): (

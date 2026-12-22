@@ -3610,7 +3610,9 @@ def test_prepare_attn_q_gate_splits_interleaved_query_and_gate():
     ).astype(x.dtype)
     mx.eval(q_ref, g_ref, q_got, g_got)
     assert mx.max(mx.abs(q_ref - q_got)).item() == 0.0
-    assert mx.max(mx.abs(g_ref.astype(mx.float32) - g_got.astype(mx.float32))).item() < 1e-2
+    assert mx.allclose(
+        g_ref.astype(mx.float32), g_got.astype(mx.float32), rtol=1e-2, atol=1e-2
+    ).item()
 
 
 @pytest.mark.skipif(

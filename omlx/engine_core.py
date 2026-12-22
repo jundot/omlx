@@ -205,6 +205,11 @@ def _raise_request_output_error(output: RequestOutput) -> None:
     raise RuntimeError(output.error)
 
 
+class _StepBurstError(Exception):
+    def __init__(self, outputs: list) -> None:
+        self.outputs = outputs
+
+
 _global_mlx_executor: concurrent.futures.ThreadPoolExecutor | None = None
 _global_torch_executor: concurrent.futures.ThreadPoolExecutor | None = None
 _engines_on_own_queues: "weakref.WeakSet[EngineCore]" = weakref.WeakSet()
@@ -613,7 +618,10 @@ class EngineCore:
                 or time.monotonic() >= deadline
             ):
                 break
-            outputs.append(self.scheduler.step())
+            try:
+                outputs.append(self.scheduler.step())
+            except Exception as e:
+                raise _StepBurstError(outputs) from e
         return outputs
 
     async def _engine_loop(self) -> None:
@@ -639,9 +647,13 @@ class EngineCore:
                     self._reap_orphaned_collectors(now)
 
                 if self.scheduler.has_requests():
-                    step_outputs = await loop.run_in_executor(
-                        self._mlx_executor, self._step_burst
-                    )
+                    burst_error = None
+                    try:
+                        step_outputs = await loop.run_in_executor(
+                            self._mlx_executor, self._step_burst
+                        )
+                    except _StepBurstError as e:
+                        step_outputs, burst_error = e.outputs, e.__cause__
                     self._steps_executed += len(step_outputs)
 
                     # Distribute every step's outputs to collectors (one or
@@ -688,6 +700,9 @@ class EngineCore:
                                 # (stream_outputs()/generate()); collectors left
                                 # behind by a disconnected client are swept by
                                 # _reap_orphaned_collectors() via _finished_at.
+
+                    if burst_error is not None:
+                        raise burst_error
 
                     if distributed:
                         # Always yield to prevent event loop starvation.
@@ -761,6 +776,7 @@ class EngineCore:
             except asyncio.CancelledError:
                 break
             except Exception as e:
+                burst_error = None
                 exit_if_gpu_submissions_ignored(e)
                 import traceback
 
@@ -769,10 +785,11 @@ class EngineCore:
                 # infinite loop (has_requests() must go False; a pending
                 # idle reclaim may hold it True for one extra step, which
                 # drains and clears it).
+                pending_ids = self._output_collectors.keys() - self._finished_at.keys()
                 failed_ids = await loop.run_in_executor(
                     self._mlx_executor, self.scheduler.fail_all_requests
                 )
-                for rid in failed_ids:
+                for rid in pending_ids.union(failed_ids):
                     collector = self._output_collectors.get(rid)
                     if collector is not None:
                         collector.put(
@@ -811,6 +828,7 @@ class EngineCore:
         benchmark_ane_sequence_length: int = 0,
         tools: list[dict[str, Any]] | None = None,
         bypass_prefix_cache: bool = False,
+        adapter: str | None = None,
     ) -> str:
         """
         Add a request for processing.
@@ -842,6 +860,7 @@ class EngineCore:
             prompt=prompt,
             sampling_params=sampling_params,
             tools=tools,
+            adapter=adapter,
             images=images,
             videos=videos,
             vlm_inputs_embeds=vlm_inputs_embeds,
@@ -1046,16 +1065,22 @@ class EngineCore:
             advice = f"{advice}."
         ceiling_label = f"{binding} ceiling" if binding != "effective" else "ceiling"
         for rid in request_ids:
+            request = requests.get(rid)
             self.scheduler.abort_request(rid)
             collector = self._output_collectors.get(rid)
             if collector is not None:
+                phase = (
+                    "during generation"
+                    if request is not None and request.num_output_tokens
+                    else "mid-prefill"
+                )
                 # Name the watermark that actually tripped; printing only the
                 # ceiling reads as "usage below limit yet aborted" (#2321).
                 if reason is not None:
                     error_msg = reason
                 elif watermark > 0 and ceiling > 0:
                     error_msg = (
-                        f"Request aborted: process memory limit exceeded "
+                        f"Request aborted {phase}: process memory limit exceeded "
                         f"(usage {usage_gb:.1f} GB, abort threshold "
                         f"(hard watermark) {watermark_gb:.1f} GB, "
                         f"{ceiling_label} {ceiling_gb:.1f} GB). "
@@ -1063,14 +1088,14 @@ class EngineCore:
                     )
                 elif ceiling > 0:
                     error_msg = (
-                        f"Request aborted: process memory limit exceeded "
+                        f"Request aborted {phase}: process memory limit exceeded "
                         f"(usage {usage_gb:.1f} GB, "
                         f"{ceiling_label} {ceiling_gb:.1f} GB). "
                         f"{advice}"
                     )
                 else:
                     error_msg = (
-                        f"Request aborted: process memory limit exceeded "
+                        f"Request aborted {phase}: process memory limit exceeded "
                         f"(usage {usage_gb:.1f} GB). "
                         f"{advice}"
                     )
