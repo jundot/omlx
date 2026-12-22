@@ -75,6 +75,7 @@ from ..exceptions import (
 from ..logging_config import console_log_level, is_console_handler
 from ..lora_adapters import adapter_info, compatibility_problem, is_adapter_dir
 from ..model_discovery import (
+    JINA_OMNI_MODEL_TYPES,
     REASONING_EFFORT_LEVELS,
     SKIP_VISION_ENCODER_MODEL_TYPES,
     _is_hf_cache_mlx_compatible,
@@ -2582,7 +2583,8 @@ def _model_options(model_info: dict, settings) -> dict:
         "ane_prefill_default_fraction": ane_prefill_fraction(None, model_type),
         "ane_prefill_mlp_fractions": [1 / 3, 0.5] if ane_backend == "k2" else [],
         "ane_prefill_shared_fractions": [0, 1 / 3, 1] if ane_backend == "k2" else [],
-        "embedding_audio_supported": model_type == "embedding_gemma2",
+        "embedding_audio_supported": model_type == "embedding_gemma2"
+        or model_type in JINA_OMNI_MODEL_TYPES,
         # Lets the settings UIs hide the toggle the save would reject.
         "a8_prefill_supported": (
             not oqh
