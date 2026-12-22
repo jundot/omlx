@@ -2732,7 +2732,7 @@ def _row_ids(tag, start, count, keep=None):
 
 
 def _masked_reads(cache, keys, **mask):
-    mask = cache.make_mask(keys.shape[2], **mask)
+    mask = cache.make_mask(keys.shape[2], return_array=True, **mask)
     fetched, _ = cache.update_and_fetch(keys, keys)
     return [
         [sorted(v for v, on in zip(row, query) if on) for query in queries]

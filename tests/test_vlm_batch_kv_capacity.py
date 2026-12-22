@@ -17,6 +17,7 @@ from omlx.patches import vlm_batch_kv_capacity as capacity
 from omlx.patches.mlx_vlm_qwen4_exp_compat import (
     apply_mlx_vlm_qwen4_exp_compat_patch,
 )
+from omlx.patches.qwen35_deferred_realign import apply_qwen35_deferred_realign_patch
 from omlx.patches.vlm_batch_kv_capacity import _refill_order
 
 apply_mlx_vlm_qwen4_exp_compat_patch()
@@ -470,3 +471,130 @@ def test_qwen4_qsa_batch_decode_appends_in_place():
         keys, _ = batch.update_and_fetch(x, x / 4)
         assert keys.shape[2] == 600 + 4 * (step + 1)
         assert batch.keys.shape[2] == capacity
+
+
+@pytest.mark.parametrize("lengths", [[64], [64, 64]])
+def test_unpadded_batch_make_mask_skips_dense_array_and_matches_sdpa(backend, lengths):
+    stock, patched = backend
+    a, b = make(stock, lengths), make(patched, lengths)
+    assert b.make_mask(1) is None
+    assert b.make_mask(1, window_size=None) is None
+    assert b.make_mask(4) == "causal"
+    assert b.make_mask(4, window_size=None) == "causal"
+
+    for n in (1, 4):
+        arr_a = a.make_mask(n, return_array=True)
+        arr_b = b.make_mask(n, return_array=True)
+        assert isinstance(arr_b, mx.array)
+        assert mx.array_equal(arr_a, arr_b).item()
+
+        win_a = a.make_mask(n, window_size=16)
+        win_b = b.make_mask(n, window_size=16)
+        assert isinstance(win_b, mx.array)
+        assert mx.array_equal(win_a, win_b).item()
+
+    for n in (1, 4, 8):
+        stock_cache, patched_cache = make(stock, lengths), make(patched, lengths)
+        mask_a = stock_cache.make_mask(n)
+        mask_b = patched_cache.make_mask(n)
+        assert mask_b == (None if n == 1 else "causal")
+        k_new = mx.random.normal(
+            (len(lengths), 2, n, 8), key=mx.random.key(100 + n)
+        ).astype(mx.bfloat16)
+        v_new = mx.random.normal(
+            (len(lengths), 2, n, 8), key=mx.random.key(200 + n)
+        ).astype(mx.bfloat16)
+        q = mx.random.normal(
+            (len(lengths), 4, n, 8), key=mx.random.key(300 + n)
+        ).astype(mx.bfloat16)
+        ka, va = stock_cache.update_and_fetch(k_new, v_new)
+        kb, vb = patched_cache.update_and_fetch(k_new, v_new)
+        out_a = mx.fast.scaled_dot_product_attention(q, ka, va, scale=0.25, mask=mask_a)
+        out_b = mx.fast.scaled_dot_product_attention(q, kb, vb, scale=0.25, mask=mask_b)
+        assert mx.allclose(out_a, out_b, atol=2e-3, rtol=2e-3).item()
+
+
+def test_make_mask_tracks_left_padding_transitions_through_lifecycle(backend):
+    stock, patched = backend
+    empty_a, empty_b = stock.BatchKVCache([0, 0]), patched.BatchKVCache([0, 0])
+    assert empty_b.make_mask(1) is None
+    assert empty_b.make_mask(3) == "causal"
+    empty_a.prepare(left_padding=[0, 4])
+    empty_b.prepare(left_padding=[0, 4])
+    assert isinstance(empty_b.make_mask(3), mx.array)
+    assert mx.array_equal(empty_a.make_mask(3), empty_b.make_mask(3)).item()
+
+    a, b = make(stock, [32]), make(patched, [32])
+    assert b.make_mask(1) is None
+    a.extend(make(stock, [32]))
+    b.extend(make(patched, [32]))
+    assert b.make_mask(1) is None
+    assert b.make_mask(4) == "causal"
+
+    a.extend(make(stock, [20]))
+    b.extend(make(patched, [20]))
+    assert isinstance(b.make_mask(1), mx.array)
+    assert mx.array_equal(a.make_mask(1), b.make_mask(1)).item()
+    assert isinstance(b.make_mask(4), mx.array)
+    assert mx.array_equal(a.make_mask(4), b.make_mask(4)).item()
+
+    a.filter([0, 1])
+    b.filter([0, 1])
+    assert b.make_mask(1) is None
+    assert b.make_mask(4) == "causal"
+
+    x = mx.ones((2, 2, 6, 8), mx.bfloat16)
+    for c in (a, b):
+        c.update_and_fetch(x, x)
+        c.prepare(right_padding=[0, 3])
+    assert isinstance(b.make_mask(2), mx.array)
+    assert mx.array_equal(a.make_mask(2), b.make_mask(2)).item()
+    for c in (a, b):
+        c.finalize()
+    assert isinstance(b.make_mask(1), mx.array)
+    assert mx.array_equal(a.make_mask(1), b.make_mask(1)).item()
+
+    a.filter([1])
+    b.filter([1])
+    assert b.make_mask(1) is None
+    assert b.make_mask(4) == "causal"
+
+    padded = make(patched, [32, 20])
+    unpadded = make(patched, [32, 32])
+    restored = patched.BatchKVCache([0, 0])
+    assert restored.make_mask(1) is None
+    restored.state = tuple(
+        mx.array(v) if isinstance(v, mx.array) else v for v in padded.state
+    )
+    assert isinstance(restored.make_mask(1), mx.array)
+    assert mx.array_equal(padded.make_mask(1), restored.make_mask(1)).item()
+    restored.state = tuple(
+        mx.array(v) if isinstance(v, mx.array) else v for v in unpadded.state
+    )
+    assert restored.make_mask(1) is None
+    assert restored.make_mask(4) == "causal"
+
+    empty_zero_a = stock.BatchKVCache([])
+    empty_zero_b = patched.BatchKVCache([])
+    assert mx.array_equal(empty_zero_a.make_mask(1), empty_zero_b.make_mask(1)).item()
+    b.filter(mx.array([], dtype=mx.int32))
+    assert b.left_padding.size == 0
+    assert isinstance(b.make_mask(1), mx.array)
+    assert b.make_mask(1).shape[0] == 0
+
+    class SubclassBatchKVCache(patched.BatchKVCache):
+        pass
+
+    sub = SubclassBatchKVCache([0, 0])
+    assert isinstance(sub.make_mask(1), mx.array)
+    assert isinstance(sub.make_mask(4), mx.array)
+
+
+def test_make_mask_fast_path_respects_deferred_realign_tails():
+    apply_qwen35_deferred_realign_patch()
+    cache = make(vlm_cache, [32, 32])
+    assert cache.make_mask(4) == "causal"
+    cache.trim_rows([0, 3])
+    mask = cache.make_mask(4)
+    assert isinstance(mask, mx.array)
+    assert mask.shape == (2, 1, 4, 36)
