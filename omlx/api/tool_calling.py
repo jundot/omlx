@@ -4393,6 +4393,9 @@ def enrich_tool_params_for_gemma4(tools: list[dict]) -> list[dict]:
        confuse them with schema-level fields.
     2. Adds explicit descriptions to required parameters that lack them.
 
+    Boolean ``true`` schemas (any value) are treated like ``{}`` before
+    describing them; ``false`` schemas (no valid value) are left unchanged.
+
     Use :func:`restore_gemma4_param_names` on tool call arguments to
     reverse the renaming before returning them to the caller.
     """
@@ -4408,18 +4411,23 @@ def enrich_tool_params_for_gemma4(tools: list[dict]) -> list[dict]:
             new_props = {}
             new_required = []
             for pname, pdef in old_props.items():
-                pdef = dict(pdef)
                 if pname in _GEMMA4_COLLIDING_PARAMS:
                     new_name = _GEMMA4_RENAME_PREFIX + pname
                 else:
                     new_name = pname
-                if not pdef.get("description"):
-                    label = "REQUIRED. " if pname in required else ""
-                    pdef["description"] = (
-                        f"{label}The '{pname}' value"
-                        f" (type: {pdef.get('type', 'string')})"
-                    )
-                new_props[new_name] = pdef
+                if pdef is True:
+                    pdef = {}
+                if isinstance(pdef, bool):
+                    new_props[new_name] = pdef
+                else:
+                    pdef = dict(pdef)
+                    if not pdef.get("description"):
+                        label = "REQUIRED. " if pname in required else ""
+                        pdef["description"] = (
+                            f"{label}The '{pname}' value"
+                            f" (type: {pdef.get('type', 'string')})"
+                        )
+                    new_props[new_name] = pdef
                 new_required.append(new_name if pname in required else None)
             params["properties"] = new_props
             params["required"] = [r for r in new_required if r]

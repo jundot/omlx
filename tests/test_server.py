@@ -1908,6 +1908,61 @@ def test_chat_completion_returns_token_logprobs(
 
 
 @pytest.mark.parametrize(
+    "path", ["/v1/chat/completions", "/v1/messages", "/v1/responses"]
+)
+def test_gemma4_boolean_parameter_schema_reaches_the_engine(
+    monkeypatch, prepared_chat_engine, path
+):
+    engine = prepared_chat_engine
+    engine.preflight_chat = AsyncMock()
+    engine.chat = AsyncMock(return_value=GenerationOutput(text="Hi"))
+    pool = _mock_pool()
+    pool.preload_pinned_models = AsyncMock()
+    pool.check_ttl_expirations = AsyncMock()
+    pool.shutdown = AsyncMock()
+    pool.get_entry.return_value = None
+    state = ServerState()
+    state.engine_pool = pool
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    params = {
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "value": True},
+    }
+    if path == "/v1/messages":
+        tool = {"name": "set_setting", "input_schema": params}
+        body = {
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 16,
+        }
+    elif path == "/v1/responses":
+        tool = {"type": "function", "name": "set_setting", "parameters": params}
+        body = {"input": "hi", "store": False}
+    else:
+        tool = {
+            "type": "function",
+            "function": {"name": "set_setting", "parameters": params},
+        }
+        body = {"messages": [{"role": "user", "content": "hi"}]}
+    client = TestClient(srv.app, raise_server_exceptions=False)
+    response = client.post(
+        path,
+        json={"model": "gemma-4-e2b-it-4bit", "tools": [tool], **body},
+    )
+    assert response.status_code == 200, response.text
+    tools = engine.chat.call_args.kwargs["tools"]
+    assert tools[0]["function"]["parameters"]["properties"]["value"] == {
+        "description": "The 'value' value (type: string)"
+    }
+
+
+@pytest.mark.parametrize(
     ("path", "payload"),
     [
         ("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hi"}]}),
