@@ -626,13 +626,14 @@ def _make_patched_muse_attention(orig_call):
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
 
-        output = muse_language.scaled_dot_product_attention(
+        output = muse_language._attention_sdpa(
             queries,
             keys,
             values,
             cache=cache,
             scale=self.scale,
             mask=mask,
+            sliding_window=self.sliding_window,
         )
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
         output = output * mx.sigmoid(projections["gate_proj"])

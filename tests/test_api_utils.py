@@ -7,6 +7,7 @@ text processing, content extraction, and format conversion.
 """
 
 import logging
+from types import SimpleNamespace
 
 import pytest
 
@@ -49,6 +50,7 @@ from omlx.api.utils import (
     cache_reasoning_output,
     chat_template_preserves_mid_system,
     clean_output_text,
+    clean_special_tokens,
     detect_and_strip_partial,
     extract_harmony_messages,
     extract_multimodal_content,
@@ -263,6 +265,23 @@ class TestSpecialTokensPattern:
         assert SPECIAL_TOKENS_PATTERN.search("[PAD]")
         assert SPECIAL_TOKENS_PATTERN.search("[SEP]")
         assert SPECIAL_TOKENS_PATTERN.search("[CLS]")
+
+    def test_tokenizer_limits_removal_to_its_own_special_tokens(self):
+        qwen = SimpleNamespace(
+            all_special_tokens=["<|im_end|>", "<think>", "</think>"],
+            added_tokens_decoder={
+                1: SimpleNamespace(content="<|im_start|>", special=True),
+                2: SimpleNamespace(content="<tool_call>", special=True),
+            },
+        )
+        text = r"<|im_start|><think>r</think><tool_call>(?P<s>\d+) [CLS]<|im_end|>"
+        assert clean_special_tokens(text, qwen) == (
+            r"<think>r</think><tool_call>(?P<s>\d+) [CLS]"
+        )
+        mistral = SimpleNamespace(
+            all_special_tokens=["<s>", "</s>"], added_tokens_decoder=lambda: {}
+        )
+        assert clean_special_tokens("<s>hi <pad></s>", mistral) == "hi <pad>"
 
 
 class TestExtractTextContent:

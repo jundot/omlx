@@ -15,7 +15,48 @@ from ..cache import KVCache, RotatingKVCache
 # machinery); source it from mlx-lm, whose signature matches upstream usage.
 from mlx_lm.models.rope_utils import initialize_rope
 
+from omlx.patches.qwen35_verify_sdpa_split import _chunked_causal_sdpa
+
 from .config import TextConfig
+
+# mlx: the split SDPA kernel takes at most 8 query rows and no mask or window.
+_SPLIT_ROWS = 8
+_MAX_VERIFY_ROWS = 16
+
+
+def _attention_sdpa(
+    queries: mx.array,
+    keys: mx.array,
+    values: mx.array,
+    *,
+    cache: Optional[Any],
+    scale: float,
+    mask: Optional[mx.array],
+    sliding_window: Optional[int],
+) -> mx.array:
+    if sliding_window and mask is None and not isinstance(keys, tuple):
+        return mx.fast.scaled_dot_product_attention(
+            queries,
+            keys,
+            values,
+            scale=scale,
+            mask="causal",
+            window_size=sliding_window,
+        )
+    if (
+        _SPLIT_ROWS < queries.shape[2] <= _MAX_VERIFY_ROWS
+        and isinstance(mask, str)
+        and isinstance(keys, mx.array)
+    ):
+        return _chunked_causal_sdpa(queries, keys, values, scale, _SPLIT_ROWS)
+    return scaled_dot_product_attention(
+        queries,
+        keys,
+        values,
+        cache=cache,
+        scale=scale,
+        mask=mask,
+    )
 
 
 @mx.compile
@@ -108,6 +149,7 @@ class Attention(nn.Module):
         self.qk_scale_factor = args.qk_scale_factor
         self.use_rope = bool(args.layer_rope_theta[layer_idx])
         self.is_sliding = args.layer_types[layer_idx] == "sliding_attention"
+        self.sliding_window = args.sliding_window if self.is_sliding else None
 
         dim = args.hidden_size
         self.q_proj = nn.Linear(
@@ -165,13 +207,14 @@ class Attention(nn.Module):
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
 
-        output = scaled_dot_product_attention(
+        output = _attention_sdpa(
             queries,
             keys,
             values,
             cache=cache,
             scale=self.scale,
             mask=mask,
+            sliding_window=self.sliding_window,
         )
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
         output = output * mx.sigmoid(self.gate_proj(x))
@@ -252,11 +295,11 @@ class TextModel(nn.Module):
         full_mask = create_attention_mask(hidden_states, cache[self.full_attention_idx])
         sliding_mask = None
         if self.sliding_attention_idx is not None:
-            sliding_mask = create_attention_mask(
-                hidden_states,
-                cache[self.sliding_attention_idx],
-                window_size=self.sliding_window,
-            )
+            sliding_cache = cache[self.sliding_attention_idx]
+            if not isinstance(sliding_cache, RotatingKVCache):
+                sliding_mask = create_attention_mask(
+                    hidden_states, sliding_cache, window_size=self.sliding_window
+                )
 
         for layer, layer_cache in zip(self.layers, cache):
             mask = sliding_mask if layer.is_sliding else full_mask

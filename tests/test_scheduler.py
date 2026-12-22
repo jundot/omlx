@@ -27,6 +27,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import mlx.core as mx
+import mlx.nn as nn
 import pytest
 from mlx_lm.models.cache import BatchKVCache, CacheList, KVCache
 from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, SPMStreamingDetokenizer
@@ -38,6 +39,7 @@ from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
 from omlx.cache.paged_cache import PagedCacheManager
 from omlx.cache.stats import PrefixCacheStats
 from omlx.exceptions import InvalidRequestError
+from omlx.lora_adapters import MultiLoRALinear
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches.deepseek_v41 import output_parser as dsv41_output_parser
 from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
@@ -9774,3 +9776,132 @@ def test_finished_quantized_row_copy_can_still_be_stored(mock_model, mock_tokeni
     scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
     extracted, _ = scheduler._extract_cache_states(detached)
     assert len(extracted) == 1
+
+
+class _AdapterMarkerModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        one = mx.ones((1, 1))
+        self.projection = MultiLoRALinear(
+            nn.Identity(), {"tone": (one, one), "style": (one, 3 * one)}
+        )
+
+    def make_cache(self):
+        return [KVCache()]
+
+    def __call__(self, inputs, cache, **kwargs):
+        rows, length = inputs.shape
+        marker = self.projection(mx.ones((rows, length, 1)))
+        kv = mx.broadcast_to(marker[:, None, :, :], (rows, 1, length, 4))
+        keys, _ = cache[0].update_and_fetch(kv, kv)
+        markers = keys[:, 0, :, 0]
+        current = markers[:, -1:]
+        matches = markers == current
+        if isinstance(cache[0], BatchKVCache):
+            padding = mx.arange(markers.shape[1]) < cache[0].left_padding[:, None]
+            matches = matches | padding
+        token = mx.where(mx.all(matches, axis=1, keepdims=True), current + 10, 13)
+        logits = mx.where(mx.arange(64) == token[:, :, None], 100.0, -100.0)
+        return mx.broadcast_to(logits, (rows, length, 64))
+
+
+class TestSchedulerAdapterGrouping:
+    @pytest.fixture
+    def make_scheduler(self, mock_tokenizer):
+        schedulers = []
+
+        def make(**config):
+            model = _AdapterMarkerModel()
+            scheduler = Scheduler(model, mock_tokenizer, SchedulerConfig(**config))
+            scheduler._lora_wrappers = [model.projection]
+            schedulers.append(scheduler)
+            return scheduler
+
+        yield make
+        for scheduler in schedulers:
+            scheduler.shutdown()
+
+    @staticmethod
+    def _enqueue(scheduler, request_id, adapter, prompt=(4,) * 19, max_tokens=2):
+        request = Request(
+            request_id,
+            list(prompt),
+            SamplingParams(max_tokens=max_tokens, temperature=0),
+            adapter=adapter,
+        )
+        scheduler.add_request(request)
+        return request
+
+    @staticmethod
+    def _drain(scheduler):
+        for _ in range(32):
+            assert not any(output.error for output in scheduler.step().outputs)
+            for future in list(scheduler._inflight_store_futures.values()):
+                future.result(timeout=5)
+            if not scheduler.has_requests():
+                return
+        pytest.fail("scheduler did not drain")
+
+    def test_waiting_queue_never_mixes_adapters(self, make_scheduler):
+        scheduler = make_scheduler()
+        for rid, adapter in [("a", "tone"), ("b", "tone"), ("c", None), ("d", "tone")]:
+            self._enqueue(scheduler, rid, adapter)
+        scheduled, _ = scheduler._schedule_waiting()
+        assert [r.request_id for r in scheduled] == ["a", "b"]
+        assert [r.request_id for r in scheduler.waiting] == ["c", "d"]
+        assert scheduler.model.projection.active == "tone"
+
+    def test_unloaded_adapter_only_rejects_its_own_request(self, make_scheduler):
+        scheduler = make_scheduler()
+        self._enqueue(scheduler, "stale", "removed")
+        valid = self._enqueue(scheduler, "valid", "tone")
+        errors = [out for out in scheduler.step().outputs if out.error]
+        assert [(out.request_id, out.finished) for out in errors] == [("stale", True)]
+        self._drain(scheduler)
+        assert valid.output_token_ids == [12, 12]
+
+    def test_adapter_request_cannot_restore_a_base_prefix(
+        self, make_scheduler, tmp_path
+    ):
+        scheduler = make_scheduler(
+            model_name="marker",
+            paged_ssd_cache_dir=str(tmp_path),
+            paged_cache_block_size=8,
+            paged_ssd_cache_max_size=16 << 20,
+        )
+        scheduler.refresh_ssd_layer_signature()
+        for round_ in range(2):
+            base = self._enqueue(scheduler, f"base{round_}", None)
+            adapted = self._enqueue(scheduler, f"adapted{round_}", "tone")
+            self._drain(scheduler)
+            assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(5)
+            assert base.output_token_ids == [11, 11]
+            assert adapted.output_token_ids == [12, 12]
+            assert (base.cached_tokens, adapted.cached_tokens) == (16 * round_,) * 2
+
+    def test_deferred_prefix_keeps_its_place_across_adapters(
+        self, make_scheduler, tmp_path
+    ):
+        scheduler = make_scheduler(
+            model_name="marker",
+            chunked_prefill=True,
+            prefill_step_size=256,
+            paged_ssd_cache_dir=str(tmp_path),
+            paged_cache_block_size=256,
+            hot_cache_only=True,
+            hot_cache_max_size=8 << 20,
+        )
+        scheduler.refresh_ssd_layer_signature()
+        shared = [4] * 1024
+        producer = self._enqueue(scheduler, "producer", "tone", shared + [5], 12)
+        scheduler.step()
+        waiter = self._enqueue(scheduler, "waiter", "tone", shared + [6])
+        other = self._enqueue(scheduler, "other", "style")
+        later = self._enqueue(scheduler, "later", "tone")
+        scheduler.step()
+        assert list(scheduler.waiting) == [waiter, other, later]
+
+        self._drain(scheduler)
+        assert producer.prefix_published_tokens == waiter.cached_tokens == 1024
+        assert waiter.output_token_ids == later.output_token_ids == [12, 12]
+        assert other.output_token_ids == [14, 14]

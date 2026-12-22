@@ -30,6 +30,7 @@ from omlx.api.tool_calling import (
     _json_value_end,
     _marker_payloads,
     _parse_attribute_function_tool_calls,
+    _parse_bracket_tool_calls,
     _parse_gemma4_tool_call_fallback,
     _parse_hermes_tool_calls,
     _parse_namespaced_tool_calls,
@@ -1432,6 +1433,19 @@ class TestToolCallStreamFilterBracketPartialPrefix:
         result = r1 + r2 + f.finish()
         assert result == "Result "
 
+    def test_bracket_args_with_closing_bracket_split_across_chunks(self):
+        f = ToolCallStreamFilter(_make_tokenizer())
+        chunks = ['Hello [Tool call: search({"q": ["a[0]', '"]', "}", ")] done"]
+        result = "".join(f.feed(c) for c in chunks) + f.finish()
+        assert result == "Hello  done"
+
+    @pytest.mark.parametrize("args", ['{"k": [1]}', "{...}"])
+    def test_bracket_args_closed_without_call_end_is_released(self, args):
+        text = f"x = [Tool call: g({args}) ];\nDone."
+        f = ToolCallStreamFilter(_make_tokenizer())
+        result = "".join(f.feed(c) for c in text) + f.finish()
+        assert result == text
+
     def test_bracket_partial_prefix_false_alarm(self):
         """'[' followed by non-tool text should be released."""
         f = ToolCallStreamFilter(_make_tokenizer())
@@ -2335,6 +2349,14 @@ class TestParseBracketToolCalls:
         assert json.loads(tool_calls[0].function.arguments) == {"city": "Tokyo"}
         assert "done" in cleaned
         assert "[Tool call:" not in cleaned
+
+    def test_args_string_containing_close_sequence(self):
+        args = {"code": "f({})] [Tool call: g({})]", "n": 1}
+        text = f"ok [Tool call: run({json.dumps(args)})] done"
+        cleaned, tool_calls = _parse_bracket_tool_calls(text)
+        assert [tc.function.name for tc in tool_calls] == ["run"]
+        assert json.loads(tool_calls[0].function.arguments) == args
+        assert cleaned == "ok  done"
 
     def test_tool_call_prefix_without_args(self):
         """[Tool call: name] without args should be parsed with empty arguments."""

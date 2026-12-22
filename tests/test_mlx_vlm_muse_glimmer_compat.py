@@ -10,6 +10,7 @@ contract (dict tool arguments, to=self reasoning, reasoning_strength).
 
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
 
 import pytest
@@ -79,6 +80,32 @@ def _tiny_config():
         out_hidden_size=32,
         projector_hidden_size=16,
     )
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_glimmer_text_only_load_preserves_logits(applied, tmp_path, monkeypatch, lazy):
+    import json
+    from dataclasses import asdict
+
+    from mlx.utils import tree_flatten
+    from mlx_vlm.models.muse_glimmer import Model
+
+    from omlx.patches import muse_glimmer_loading as loading
+
+    config = _tiny_config()
+    full = Model(config)
+    full.eval()
+    (tmp_path / "config.json").write_text(json.dumps(asdict(config)))
+    weights = dict(tree_flatten(full.parameters()))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    monkeypatch.setattr(loading.utils, "load_processor", lambda *a, **kw: None)
+
+    text, _ = loading.load_text_only(str(tmp_path), lazy=lazy)
+    assert set(dict(tree_flatten(text.parameters()))) == {
+        key for key in weights if key.startswith("language_model.")
+    }
+    ids = mx.array([[1, 2, 3]])
+    assert mx.array_equal(full(ids).logits, text(ids).logits).item()
 
 
 def test_vendor_module_resolves(applied):
@@ -1017,3 +1044,88 @@ class TestRealChatTemplate:
         )
         assert "Reasoning strength: low." in rendered
         assert rendered.endswith("<|start|>assistant")
+
+
+@pytest.mark.parametrize(
+    "tq, tkv, offset",
+    [
+        (2048, 2048, 0),
+        (2048, 4095, 2047),
+        (512, 2559, 2047),
+        (1, 2048, 2047),
+    ],
+)
+def test_sliding_window_native_sdpa_matches_dense_bool_mask_bit_exact(
+    applied, tq, tkv, offset
+):
+    from mlx_vlm.models.base import create_attention_mask
+    from mlx_vlm.models.cache import RotatingKVCache
+    from mlx_vlm.models.muse_glimmer import language as muse_lang
+
+    win = 2048
+    scale = 128**-0.5
+    rng = mx.random.key(42 + tq)
+    q = mx.random.normal((1, 4, tq, 128), dtype=mx.bfloat16, key=rng)
+    k = mx.random.normal((1, 2, tkv, 128), dtype=mx.bfloat16, key=rng)
+    v = mx.random.normal((1, 2, tkv, 128), dtype=mx.bfloat16, key=rng)
+    cache = RotatingKVCache(max_size=win)
+    cache.offset = offset
+    mask = create_attention_mask(
+        mx.zeros((1, tq, 128), dtype=mx.bfloat16), cache, window_size=win
+    )
+    ref = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+    got = muse_lang._attention_sdpa(
+        q, k, v, cache=cache, scale=scale, mask=None, sliding_window=win
+    )
+    assert mx.array_equal(got, ref).item()
+
+
+def test_wide_verify_rows_equal_their_vector_kernel_blocks(applied):
+    muse_lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    rng = mx.random.key(7)
+    q = mx.random.normal((1, 32, 13, 128), dtype=mx.bfloat16, key=rng)
+    k = mx.random.normal((1, 2, 600, 128), dtype=mx.bfloat16, key=rng)
+    v = mx.random.normal((1, 2, 600, 128), dtype=mx.bfloat16, key=rng)
+
+    def attend(rows, end):
+        return muse_lang._attention_sdpa(
+            q[:, :, rows],
+            k[:, :, :end],
+            v[:, :, :end],
+            cache=None,
+            scale=128**-0.5,
+            mask="causal",
+            sliding_window=None,
+        )
+
+    blocks = [attend(slice(8), 595), attend(slice(8, 13), 600)]
+    assert mx.array_equal(attend(slice(13), 600), mx.concatenate(blocks, axis=2)).item()
+
+
+def test_left_padded_batch_decode_matches_solo(applied):
+    from mlx_vlm.models.muse_glimmer import Model
+
+    mx.random.seed(0)
+    lm = Model(_tiny_config()).language_model
+    rows = [[1, 8, 15, 22, 29, 36], [3, 8, 13]]
+    steps = [11, 13, 17]
+
+    solo = []
+    for tokens in rows:
+        cache = lm.make_cache()
+        logits = [lm(mx.array([tokens]), cache=cache).logits[0, -1]]
+        for token in steps:
+            logits.append(lm(mx.array([[token]]), cache=cache).logits[0, -1])
+        solo.append(mx.stack(logits))
+
+    row_caches = [lm.make_cache() for _ in rows]
+    for tokens, cache in zip(rows, row_caches):
+        lm(mx.array([tokens[:-1]]), cache=cache)
+    batch_cache = [a.merge([a, b]) for a, b in zip(*row_caches)]
+    logits = [lm(mx.array([[t[-1]] for t in rows]), cache=batch_cache).logits]
+    for token in steps:
+        logits.append(lm(mx.array([[token]] * 2), cache=batch_cache).logits)
+    batched = mx.concatenate(logits, axis=1)
+
+    for i, expected in enumerate(solo):
+        assert mx.allclose(batched[i], expected, atol=1e-4).item()

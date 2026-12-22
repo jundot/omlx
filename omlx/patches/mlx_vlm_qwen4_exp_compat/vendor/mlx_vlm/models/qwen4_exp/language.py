@@ -61,6 +61,7 @@ from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from .config import ModelConfig, TextConfig
 from .qsa_batch_rows import batched_rows_attention
 from .qsa_fast import (
+    _gather_dequant_q8_kv_rows,
     _portable_indexer_head_scores,
     _select_per_thread,
     batched_causal_block_selection,
@@ -1909,6 +1910,23 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
         self.index_position_ids = None
         self.index_offset = 0
 
+    def is_compact_singleton(self) -> bool:
+        """Return True when a single row's logical positions match stored positions."""
+        return (
+            self.left_padding.shape == (1,)
+            and self.kv_cache._right_padding is None
+            and self.left_padding.item() == 0
+        )
+
+    def make_mask(self, length: int, return_array: bool = False, **kwargs):
+        if (
+            not return_array
+            and all(value is None for value in kwargs.values())
+            and self.is_compact_singleton()
+        ):
+            return None if length == 1 else "causal"
+        return super().make_mask(length, return_array=return_array, **kwargs)
+
     @property
     def group_size(self) -> int:
         return self.kv_cache.group_size
@@ -2516,6 +2534,30 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             )
         )
 
+    def _singleton_text_cache_width(self, cache: object) -> int | None:
+        if type(cache) in (QSAKVCache, QSAQuantizedKVCache) and isinstance(
+            cache.offset, int
+        ):
+            return cache.offset
+        if type(cache) is BatchQSAQuantizedKVCache and cache.is_compact_singleton():
+            return cache._idx
+        return None
+
+    def _singleton_pooled_keys(self, cache, ratio: int) -> mx.array:
+        indexer = self.indexer
+        if isinstance(cache, BatchQSAQuantizedKVCache):
+            return cache.row_pooled_indexer_keys(
+                0,
+                [0],
+                ratio,
+                indexer.k_layernorm,
+                indexer._apply_rope,
+                cache_tag=indexer,
+            )
+        return cache.pooled_indexer_keys(
+            ratio, indexer.k_layernorm, indexer._apply_rope, cache_tag=indexer
+        )
+
     def _gathered_text_decode_eligible(
         self,
         x: mx.array,
@@ -2525,26 +2567,34 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         position_embeddings: Optional[tuple[mx.array, mx.array]],
         target_verify: bool,
     ) -> bool:
-        causal_mask = mask is None or (isinstance(mask, str) and mask == "causal")
+        causal_mask = mask is None or (
+            isinstance(mask, str)
+            and (
+                mask == "causal"
+                or (
+                    mask == "left_padded_decode"
+                    and type(cache) is BatchQSAQuantizedKVCache
+                )
+            )
+        )
         if not (
             x.ndim == 3
             and x.shape[:2] == (1, 1)
             and causal_mask
-            and type(cache) in (QSAKVCache, QSAQuantizedKVCache)
-            and isinstance(cache.offset, int)
             and position_embeddings is None
             and not target_verify
-            and (
-                position_ids is None
-                or (
-                    position_ids.ndim == 2
-                    and tuple(position_ids.shape) == (1, 1)
-                )
-                or (
-                    type(cache) is QSAQuantizedKVCache
-                    and position_ids.ndim == 3
-                    and tuple(position_ids.shape) == (3, 1, 1)
-                )
+        ):
+            return False
+        width = self._singleton_text_cache_width(cache)
+        if width is None:
+            return False
+        if not (
+            position_ids is None
+            or (position_ids.ndim == 2 and tuple(position_ids.shape) == (1, 1))
+            or (
+                type(cache) in (QSAQuantizedKVCache, BatchQSAQuantizedKVCache)
+                and position_ids.ndim == 3
+                and tuple(position_ids.shape) == (3, 1, 1)
             )
         ):
             return False
@@ -2552,16 +2602,16 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         # A restored/foreign cache without aligned auxiliary indexer state must
         # stay on the official path.  The gathered arm cannot safely discover
         # that mismatch after it has appended the new main K/V row.
-        if cache.offset:
+        if width:
             if cache.index_keys is None or cache.index_position_ids is None:
                 return False
             if (
-                cache.index_keys.shape[1] != cache.offset
-                or cache.index_position_ids.shape[-1] != cache.offset
+                cache.index_keys.shape[1] != width
+                or cache.index_position_ids.shape[-1] != width
             ):
                 return False
 
-        prospective_blocks = (cache.offset + 1) // self.indexer.compress_ratio
+        prospective_blocks = (width + 1) // self.indexer.compress_ratio
         return prospective_blocks > self.indexer.block_topk
 
     def _gathered_text_verify_eligible(
@@ -2733,7 +2783,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
     def _gathered_text_decode(
         self,
         x: mx.array,
-        cache: QSAKVCache,
+        cache: QSAKVCache | QSAQuantizedKVCache | BatchQSAQuantizedKVCache,
         position_ids: Optional[mx.array] = None,
     ) -> mx.array:
         """Append one token and attend only to QSA-selected cached K/V rows."""
@@ -2744,7 +2794,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             self.k_proj(x),
             self.v_proj(x),
         )
-        past_len = cache.offset
+        past_len = (
+            cache._idx if isinstance(cache, BatchQSAQuantizedKVCache) else cache.offset
+        )
         text_position_ids, rotary_position_ids = _split_text_mrope_positions(
             position_ids, batch, length, past_len
         )
@@ -2763,18 +2815,17 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         ).transpose(0, 2, 1, 3)
         raw_index_keys = projected[:, :, self.indexer.n_heads :].squeeze(2)
         cache.update_indexer(raw_index_keys, text_position_ids)
-        pooled_index_keys = cache.pooled_indexer_keys(
-            self.indexer.compress_ratio,
-            self.indexer.k_layernorm,
-            self.indexer._apply_rope,
-            cache_tag=self.indexer,
+        pooled_index_keys = self._singleton_pooled_keys(
+            cache, self.indexer.compress_ratio
         )
         index_queries = self.indexer._apply_rope(
             index_queries,
             text_position_ids,
         ).transpose(0, 2, 1, 3)
 
-        quantized_cache = isinstance(cache, QSAQuantizedKVCache)
+        quantized_cache = isinstance(
+            cache, (QSAQuantizedKVCache, BatchQSAQuantizedKVCache)
+        )
         output = contiguous_causal_gathered_qsa_decode(
             queries,
             keys,
@@ -2813,38 +2864,41 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             x.ndim == 3
             and x.shape[0] == 1
             and causal_mask
-            and type(cache) in (QSAKVCache, QSAQuantizedKVCache)
-            and isinstance(cache.offset, int)
             and position_embeddings is None
-            and (
-                _rank_two_text_position_ids(position_ids, x.shape[1])
-                or (
-                    type(cache) is QSAQuantizedKVCache
-                    and position_ids is not None
-                    and position_ids.ndim == 3
-                    and tuple(position_ids.shape) == (3, 1, x.shape[1])
-                )
+        ):
+            return False
+        width = self._singleton_text_cache_width(cache)
+        if width is None:
+            return False
+        length = x.shape[1]
+        if not (
+            _rank_two_text_position_ids(position_ids, length)
+            or (
+                type(cache) in (QSAQuantizedKVCache, BatchQSAQuantizedKVCache)
+                and position_ids is not None
+                and position_ids.ndim == 3
+                and tuple(position_ids.shape) == (3, 1, length)
             )
         ):
             return False
-        if cache.offset:
+        if width:
             if cache.index_keys is None or cache.index_position_ids is None:
                 return False
             if (
-                cache.index_keys.shape[1] != cache.offset
-                or cache.index_position_ids.shape[-1] != cache.offset
+                cache.index_keys.shape[1] != width
+                or cache.index_position_ids.shape[-1] != width
             ):
                 return False
-        return (
-            True
-            if type(cache) is QSAQuantizedKVCache
-            else cache.offset + x.shape[1] > self.indexer.token_budget
-        )
+        if type(cache) is QSAQuantizedKVCache:
+            return True
+        if type(cache) is BatchQSAQuantizedKVCache:
+            return (width + 1) // self.indexer.compress_ratio > self.indexer.block_topk
+        return width + length > self.indexer.token_budget
 
     def _row_exact_gathered_verify(
         self,
         x: mx.array,
-        cache: QSAKVCache | QSAQuantizedKVCache,
+        cache: QSAKVCache | QSAQuantizedKVCache | BatchQSAQuantizedKVCache,
         position_ids: Optional[mx.array] = None,
     ) -> mx.array:
         """Attend every verify row exactly as its serial decode step would.
@@ -2857,7 +2911,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         q_proj_output, new_keys, new_values = _target_verify_linears(
             (self.q_proj, self.k_proj, self.v_proj), x
         )
-        past_len = cache.offset
+        past_len = (
+            cache._idx if isinstance(cache, BatchQSAQuantizedKVCache) else cache.offset
+        )
         text_position_ids, rotary_position_ids = _split_text_mrope_positions(
             position_ids, batch, length, past_len
         )
@@ -2881,18 +2937,15 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         ).transpose(0, 2, 1, 3)
 
         ratio = self.indexer.compress_ratio
-        quantized_cache = isinstance(cache, QSAQuantizedKVCache)
+        quantized_cache = isinstance(
+            cache, (QSAQuantizedKVCache, BatchQSAQuantizedKVCache)
+        )
         kv_group_size = cache.group_size if quantized_cache else None
         kv_bits = cache.bits if quantized_cache else None
         grouped_scores = None
         if 2 <= length <= 4 and (past_len + 1) // ratio > self.indexer.block_topk:
             cache.update_indexer(raw_index_keys, text_position_ids)
-            bank = cache.pooled_indexer_keys(
-                ratio,
-                self.indexer.k_layernorm,
-                self.indexer._apply_rope,
-                cache_tag=self.indexer,
-            )
+            bank = self._singleton_pooled_keys(cache, ratio)
             grouped_scores = _portable_indexer_head_scores(
                 index_queries, bank, self.indexer.head_dim
             )
@@ -2917,12 +2970,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             if key_tokens // self.indexer.compress_ratio > self.indexer.block_topk:
                 row_scores = None
                 if grouped_scores is None:
-                    pooled_index_keys = cache.pooled_indexer_keys(
-                        ratio,
-                        self.indexer.k_layernorm,
-                        self.indexer._apply_rope,
-                        cache_tag=self.indexer,
-                    )
+                    pooled_index_keys = self._singleton_pooled_keys(cache, ratio)
                 else:
                     complete = key_tokens // ratio
                     pooled_index_keys = bank[:, :complete]
@@ -3192,8 +3240,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             return None
         if not 1 <= length <= _GATHERED_BATCH_MAX_QUERY:
             return None
-        if target_verify:
-            if length < 2 or _row_exact_verify_armed():
+        if target_verify and length > 1:
+            if _row_exact_verify_armed():
                 return None
             if not (
                 mask is None
@@ -3205,8 +3253,18 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 )
             ):
                 return None
-        elif length != 1 or not (
-            mask is None or (isinstance(mask, str) and mask == "left_padded_decode")
+        elif (
+            length != 1
+            or (
+                target_verify
+                and (
+                    not isinstance(cache, BatchQSAQuantizedKVCache)
+                    or _row_exact_verify_armed()
+                )
+            )
+            or not (
+                mask is None or (isinstance(mask, str) and mask == "left_padded_decode")
+            )
         ):
             return None
         if position_ids is not None and not (
@@ -3347,7 +3405,20 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         if cache._independent is None:
             tokens = tokens + mx.array(paddings, dtype=mx.int32)[:, None, None]
             gather = tokens.reshape(batch, 1, length * selected, 1)
-            if isinstance(cache, BatchQSAQuantizedKVCache):
+            if isinstance(cache, BatchQSAQuantizedKVCache) and (
+                cache.bits == 8
+                and cache.group_size == 64
+                and keys[0].shape[-1] == 64
+                and queries.dtype in (mx.bfloat16, mx.float16)
+            ):
+                flat_tokens = tokens.reshape(batch, length * selected)
+                selected_keys = _gather_dequant_q8_kv_rows(
+                    keys, flat_tokens, out_dtype=queries.dtype
+                )
+                selected_values = _gather_dequant_q8_kv_rows(
+                    values, flat_tokens, out_dtype=queries.dtype
+                )
+            elif isinstance(cache, BatchQSAQuantizedKVCache):
                 selected_keys = mx.dequantize(
                     *(mx.take_along_axis(p, gather, axis=2) for p in keys),
                     group_size=cache.group_size,
@@ -4435,6 +4506,7 @@ class _SafeTensorMMap:
             "F16": (np.dtype("<f2"), 2),
             "F32": (np.dtype("<f4"), 4),
             "U32": (np.dtype("<u4"), 4),
+            "U8": (np.dtype("u1"), 1),
             "F8_E4M3": (np.dtype("u1"), 1),
         }.get(dtype)
         if dtype_info is None:
@@ -4649,7 +4721,8 @@ class DiskBackedShardedEmbedding(nn.Module):
         self._readers: dict[str, _SafeTensorMMap] = {}
         self._tensor_readers: dict[str, _SafeTensorMMap] = {}
         self._shard_specs: dict[
-            int, tuple[str, str | None, str | None, int | None, int | None]
+            int,
+            tuple[str, str | None, str | None, int | None, int | None, str | None],
         ] = {}
 
         register_ple_resource(self, priority=1)
@@ -4718,6 +4791,33 @@ class DiskBackedShardedEmbedding(nn.Module):
                     None,
                     None,
                     None,
+                    None,
+                )
+                continue
+
+            if scales_key in weight_map and biases_key not in weight_map:
+                # nvfp4: E2M1 values packed in U32, E4M3 group-16 scales as U8.
+                scales_reader = register_reader(scales_key)
+                scales_shape = scales_reader.tensor_shape(scales_key)
+                scales_dtype = scales_reader.tensor_dtype(scales_key)
+                if (
+                    weight_dtype != "U32"
+                    or scales_dtype != "U8"
+                    or weight_shape[1] * 8 != dims
+                    or tuple(scales_shape) != (shard_size, dims // 16)
+                ):
+                    raise ValueError(
+                        f"Unsupported nvfp4 PLE layout for {base}: weight "
+                        f"{weight_dtype}{tuple(weight_shape)}, scales "
+                        f"{scales_dtype}{tuple(scales_shape)}, dims={dims}"
+                    )
+                self._shard_specs[shard_index] = (
+                    weight_key,
+                    scales_key,
+                    None,
+                    4,
+                    16,
+                    "nvfp4",
                 )
                 continue
 
@@ -4774,6 +4874,7 @@ class DiskBackedShardedEmbedding(nn.Module):
                 biases_key,
                 bits,
                 group_size,
+                "affine",
             )
 
     def _plan(self, host: np.ndarray):
@@ -4783,19 +4884,24 @@ class DiskBackedShardedEmbedding(nn.Module):
         local = host - offsets[shard]
         touched = [int(index) for index in np.unique(shard)]
         specs = [self._shard_specs[index] for index in touched]
-        bits, group_size = specs[0][3], specs[0][4]
-        families = [0] if bits is None else [0, 1, 2]
+        bits, group_size, mode = specs[0][3:]
+        if bits is None:
+            families = [0]
+        elif specs[0][2] is None:
+            families = [0, 1]
+        else:
+            families = [0, 1, 2]
         dtypes = {
             family: self._tensor_readers[specs[0][family]].tensor_dtype(specs[0][family])
             for family in families
         }
-        if any(spec[3:] != (bits, group_size) for spec in specs) or any(
+        if any(spec[3:] != specs[0][3:] for spec in specs) or any(
             self._tensor_readers[spec[family]].tensor_dtype(spec[family]) != dtypes[family]
             for spec in specs
             for family in families
         ):
             return None
-        return shard, local, touched, specs, families, dtypes, bits, group_size
+        return shard, local, touched, specs, families, dtypes, bits, group_size, mode
 
     def _row_table(self, family: int):
         """Per shard: reader, absolute byte offset of row 0, and row width, for one tensor family."""
@@ -4827,8 +4933,15 @@ class DiskBackedShardedEmbedding(nn.Module):
         file instead of one call per row. Every page the rows touch is advised
         before the copy, as ``_assemble`` advises a decode token's rows, so
         evicted pages are read together rather than faulted one by one."""
-        shard, local, _, _, families, dtypes, _, _ = plan
-        np_types = {"BF16": "<u2", "F16": "<f2", "F32": "<f4", "U32": "<u4", "F8_E4M3": "u1"}
+        shard, local, _, _, families, dtypes, _, _, _ = plan
+        np_types = {
+            "BF16": "<u2",
+            "F16": "<f2",
+            "F32": "<f4",
+            "U32": "<u4",
+            "U8": "u1",
+            "F8_E4M3": "u1",
+        }
         reads = []
         for family in families:
             readers, reader_ids, bases, widths = self._row_table(family)
@@ -4875,7 +4988,7 @@ class DiskBackedShardedEmbedding(nn.Module):
 
     def _assemble(self, host: np.ndarray, plan) -> dict[int, np.ndarray]:
         """Copy every family's rows into one host buffer in index order (runs off the main thread on prefetch)."""
-        shard, local, touched, specs, families, _, _, _ = plan
+        shard, local, touched, specs, families, _, _, _, _ = plan
         slices = []
         large_shards = 0
         for shard_index, spec in zip(touched, specs):
@@ -5083,7 +5196,7 @@ class DiskBackedShardedEmbedding(nn.Module):
                 buffers = self._assemble_small(host, plan)
             if buffers is None:
                 buffers = self._assemble(host, plan)
-        _, _, touched, _, families, dtypes, bits, group_size = plan
+        _, _, touched, _, families, dtypes, bits, group_size, mode = plan
         self.last_touched_shards = tuple(touched)
         self.rows_read = int(host.size)
         arrays = [_SafeTensorMMap.to_mx(buffers[family], dtypes[family]) for family in families]
@@ -5093,10 +5206,10 @@ class DiskBackedShardedEmbedding(nn.Module):
             values = mx.dequantize(
                 values,
                 arrays[1],
-                arrays[2],
+                arrays[2] if len(arrays) > 2 else None,
                 group_size=group_size,
                 bits=bits,
-                mode="affine",
+                mode=mode,
             )
         # Decode in the checkpoint's scale dtype. bf16 rows times an fp16
         # scale promote to fp32.
@@ -5122,23 +5235,26 @@ class DiskBackedShardedEmbedding(nn.Module):
             local = [
                 host_indices[i] - self.shard_offsets[shard_index] for i in positions
             ]
-            weight_key, scales_key, biases_key, bits, group_size = self._shard_specs[
-                shard_index
-            ]
+            weight_key, scales_key, biases_key, bits, group_size, mode = (
+                self._shard_specs[shard_index]
+            )
             values = self._tensor_readers[weight_key].rows(weight_key, local)
             if bits is not None:
                 assert scales_key is not None
-                assert biases_key is not None
                 assert group_size is not None
                 scales = self._tensor_readers[scales_key].rows(scales_key, local)
-                biases = self._tensor_readers[biases_key].rows(biases_key, local)
+                biases = (
+                    self._tensor_readers[biases_key].rows(biases_key, local)
+                    if biases_key is not None
+                    else None
+                )
                 values = mx.dequantize(
                     values,
                     scales,
                     biases,
                     group_size=group_size,
                     bits=bits,
-                    mode="affine",
+                    mode=mode,
                 )
             values = values.astype(self.weight_scale.dtype) * self.weight_scale
             self.rows_read += len(local)
