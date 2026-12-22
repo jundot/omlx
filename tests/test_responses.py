@@ -28,6 +28,7 @@ from omlx.api.responses_utils import (
     convert_stored_response_to_messages,
     format_sse_event,
     normalize_response_output_to_messages,
+    resolve_additional_tools,
     split_namespace_tool_name,
 )
 from omlx.api.shared_models import IDPrefix, generate_id
@@ -834,6 +835,78 @@ class TestConvertResponsesTools:
 # =============================================================================
 # InputItem Validation Tests
 # =============================================================================
+
+
+class TestResolveAdditionalTools:
+    WEATHER = {"type": "function", "name": "weather"}
+    TICKETS = {
+        "type": "namespace",
+        "name": "mcp__jira",
+        "tools": [{"type": "function", "name": "search"}],
+    }
+
+    def _resolve(self, items, to_template=list, previous=None):
+        aliases = {}
+        messages = convert_responses_input_to_messages(
+            [InputItem(**item) for item in items],
+            previous_messages=previous,
+            consolidate_system_messages=False,
+        )
+        return *resolve_additional_tools(messages, None, aliases, to_template), aliases
+
+    def _item(self, *tools):
+        return {"type": "additional_tools", "role": "developer", "tools": list(tools)}
+
+    def test_engine_without_in_place_support_gets_one_list(self):
+        user = {"role": "user", "content": "Hi"}
+        messages, header, available, _ = self._resolve(
+            [self._item(self.WEATHER), user, self._item(self.TICKETS)],
+            to_template=None,
+        )
+
+        assert messages == [user]
+        assert [tool["function"]["name"] for tool in header] == [
+            "weather",
+            "mcp__jira__search",
+        ]
+        assert available is None
+
+    def test_redeclared_namespace_tool_keeps_its_wire_name(self):
+        user = {"role": "user", "content": "Hi"}
+        _, _, available, aliases = self._resolve(
+            [self._item(self.TICKETS), user, self._item(self.TICKETS)]
+        )
+
+        assert [tool["function"]["name"] for tool in available] == ["mcp__jira__search"]
+        assert aliases == {"mcp__jira__search": ("mcp__jira", "search")}
+
+    def test_stored_response_chain_keeps_its_tools(self):
+        store = ResponseStore()
+        first_input = convert_responses_input_to_messages(
+            [
+                InputItem(**self._item(self.WEATHER)),
+                InputItem(role="user", content="Hi"),
+            ],
+            consolidate_system_messages=False,
+        )
+        store.put(
+            "resp_1",
+            build_response_store_record(
+                {"id": "resp_1"}, first_input, [{"role": "assistant", "content": "Hey"}]
+            ),
+        )
+
+        messages, header, _, _ = self._resolve(
+            [{"role": "user", "content": "Weather?"}],
+            previous=store.resolve_chain_messages("resp_1"),
+        )
+
+        assert [message["role"] for message in messages] == [
+            "user",
+            "assistant",
+            "user",
+        ]
+        assert [tool["function"]["name"] for tool in header] == ["weather"]
 
 
 class TestInputItemOutputSerialization:

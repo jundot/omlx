@@ -6,6 +6,7 @@ import json
 import logging
 import uuid
 from collections import OrderedDict
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -20,6 +21,8 @@ from .responses_models import (
 from .shared_models import IDPrefix, generate_id
 
 logger = logging.getLogger(__name__)
+
+_ADDITIONAL_TOOLS_ROLE = "additional_tools"
 
 
 class ResponseStateError(RuntimeError):
@@ -374,6 +377,22 @@ def convert_responses_input_to_messages(
                 }
             )
 
+        elif item.type == "additional_tools":
+            pending_reasoning = _flush_pending_tool_calls(
+                messages,
+                pending_tool_calls,
+                min_merge_index=current_message_start,
+                pending_reasoning=pending_reasoning,
+            )
+            messages.append(
+                {
+                    "role": _ADDITIONAL_TOOLS_ROLE,
+                    "tools": [
+                        tool.model_dump(exclude_unset=True) for tool in item.tools or []
+                    ],
+                }
+            )
+
     # Flush images from a trailing tool-output run, then any remaining
     # pending tool calls. If reasoning survived without a trailing
     # message, attach it to the synthesized tool_calls message.
@@ -434,6 +453,7 @@ def _convert_function_tool(
 def convert_responses_tools(
     tools: Optional[List[ResponsesTool]],
     aliases: Optional[Dict[str, Tuple[str, str]]] = None,
+    declared: Iterable[str] = (),
 ) -> Optional[List[Dict[str, Any]]]:
     """Convert Responses API flat tool format to Chat Completions nested format.
 
@@ -445,6 +465,8 @@ def convert_responses_tools(
     expanded under a joined wire name instead of being skipped. When
     ``aliases`` is given it is filled with ``wire_name -> (namespace, name)``
     so a resulting call can be returned with its namespace intact (#3371).
+    A member already in ``aliases`` keeps its wire name, and new wire names
+    avoid the ones in ``declared``.
 
     Non-function tool types (local_shell, mcp, web_search, etc.) are skipped
     since they are not supported by local model chat templates.
@@ -453,7 +475,9 @@ def convert_responses_tools(
         return None
 
     result = []
+    known = {identity: wire for wire, identity in (aliases or {}).items()}
     taken = {tool.name for tool in tools if tool.type == "function" and tool.name}
+    taken.update(declared)
     for tool in tools:
         if tool.type == "namespace" and tool.name:
             for member in getattr(tool, "tools", None) or []:
@@ -461,7 +485,9 @@ def convert_responses_tools(
                     member = ResponsesTool(**member)
                 if not isinstance(member, ResponsesTool) or not member.name:
                     continue
-                wire = _namespace_wire_name(tool.name, member.name, taken)
+                wire = known.get((tool.name, member.name)) or _namespace_wire_name(
+                    tool.name, member.name, taken
+                )
                 converted = _convert_function_tool(member, name=wire)
                 if converted:
                     taken.add(wire)
@@ -475,6 +501,84 @@ def convert_responses_tools(
         # Non-function tools (local_shell, mcp, web_search, etc.) are
         # silently skipped — local models can't execute them.
     return result if result else None
+
+
+def resolve_additional_tools(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    aliases: dict[str, tuple[str, str]],
+    to_template: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
+) -> tuple[
+    list[dict[str, Any]], list[dict[str, Any]] | None, list[dict[str, Any]] | None
+]:
+    """Place the tools that ``additional_tools`` items declare in the history.
+
+    Items before the first turn join the request's own tools. Later items become
+    system messages at their own position, so the prompt before them does not
+    change. A later definition replaces an earlier item's tool of the same name,
+    but not one of the request's own tools.
+
+    Args:
+        messages: Output of ``convert_responses_input_to_messages``.
+        tools: The request's converted top-level tools.
+        aliases: Namespace aliases, extended with the added tools.
+        to_template: Converts tools to the form the prompt shows. Without it,
+            every added tool joins the request's own tools.
+
+    Returns:
+        The messages, the tools for the prompt header, and, when some tools were
+        placed in the messages, every tool the model may call.
+    """
+    if not any(message["role"] == _ADDITIONAL_TOOLS_ROLE for message in messages):
+        return messages, tools, None
+
+    header = {tool["function"]["name"]: tool for tool in tools or []}
+    own_names = set(header)
+    available = dict(header)
+    resolved: list[dict[str, Any]] = []
+    started = placed = False
+    for message in messages:
+        if message["role"] != _ADDITIONAL_TOOLS_ROLE:
+            started = started or message["role"] != "system"
+            resolved.append(message)
+            continue
+
+        converted = convert_responses_tools(
+            [ResponsesTool(**tool) for tool in message["tools"]], aliases, available
+        )
+        added = {
+            tool["function"]["name"]: tool
+            for tool in converted or []
+            if tool["function"]["name"] not in own_names
+        }
+        available.update(added)
+        # Templates explain the call syntax only next to a tool list, so the
+        # first tools of a conversation go there even when they arrive late.
+        if to_template is None or not started or not header:
+            header.update(added)
+        elif added:
+            definitions = to_template(list(added.values()))
+            resolved.append(
+                {"role": "system", "content": _format_added_tools(definitions)}
+            )
+            placed = True
+    return (
+        resolved,
+        list(header.values()) or None,
+        list(available.values()) if placed else None,
+    )
+
+
+def _format_added_tools(tools: list[dict[str, Any]]) -> str:
+    lines = [json.dumps(tool, ensure_ascii=False) for tool in tools]
+    return "\n".join(
+        [
+            "These tools are now available in addition to the ones declared "
+            "earlier. Call them directly by name, in the same format. A definition "
+            "here replaces an earlier one with the same name.",
+            *lines,
+        ]
+    )
 
 
 def split_namespace_tool_name(

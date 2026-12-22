@@ -2048,6 +2048,208 @@ def test_responses_request_sampling_params_reach_the_engine(
     assert {key: sent[key] for key in sampling} == sampling
 
 
+def _lookup_tool(name, zip_type="string"):
+    return {
+        "type": "function",
+        "name": name,
+        "description": f"Look up {name}.",
+        "parameters": {
+            "type": "object",
+            "properties": {"zip": {"type": zip_type}},
+            "required": ["zip"],
+        },
+    }
+
+
+def _additional_tools(*tools):
+    return {"type": "additional_tools", "role": "developer", "tools": list(tools)}
+
+
+_ADDITIONAL_TOOLS_TURN = [
+    {"role": "user", "content": "Load the lookup tool"},
+    {"type": "function_call", "call_id": "c1", "name": "load", "arguments": "{}"},
+    {"type": "function_call_output", "call_id": "c1", "output": "loaded"},
+]
+
+
+class _ToolListTokenizer:
+    """ChatML-like template that renders the tool list before the messages."""
+
+    has_tool_calling = False
+
+    def __init__(self, rejects_mid_system):
+        self.chat_template = f"tool list, rejects_mid_system={rejects_mid_system}"
+        self._rejects_mid_system = rejects_mid_system
+
+    def apply_chat_template(
+        self, messages, tools=None, add_generation_prompt=True, **kwargs
+    ):
+        if self._rejects_mid_system and any(
+            message["role"] == "system" for message in messages[1:]
+        ):
+            raise ValueError("System message must be at the beginning.")
+        parts = [f"tools={json.dumps(tools)}\n"] if tools else []
+        for message in messages:
+            calls = message.get("tool_calls") or ""
+            parts.append(f"<{message['role']}>{message.get('content') or calls}\n")
+        if add_generation_prompt:
+            parts.append("<assistant>")
+        return "".join(parts)
+
+    def encode(self, text, **kwargs):
+        return [ord(char) for char in text]
+
+
+@pytest.fixture
+def responses_prompt(monkeypatch):
+    """Post to /v1/responses and return the prompt, parser tools and response."""
+
+    def send(items, *, rejects_mid_system=False, stream=False, text="Done.", **body):
+        engine = BatchedEngine(model_name="test-model")
+        engine._loaded = True
+        engine._model = SimpleNamespace(config=SimpleNamespace(model_type="qwen3_5"))
+        engine._tokenizer = _ToolListTokenizer(rejects_mid_system)
+        engine.start = AsyncMock()
+        engine.preflight_chat = AsyncMock()
+        output = GenerationOutput(text=text, new_text=text, finish_reason="stop")
+        generated = []
+
+        async def generate(**kwargs):
+            generated.append(kwargs)
+            return output
+
+        async def stream_generate(**kwargs):
+            generated.append(kwargs)
+            yield output
+
+        engine.generate = generate
+        engine.stream_generate = stream_generate
+        state = ServerState()
+        state.engine_pool = _mock_pool()
+        monkeypatch.setattr(srv, "_server_state", state)
+        monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+        monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+        monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+        monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+        monkeypatch.setitem(
+            srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+        )
+        response = TestClient(srv.app).post(
+            "/v1/responses",
+            json={
+                "model": "test-model",
+                "input": items,
+                "stream": stream,
+                "store": False,
+                **body,
+            },
+        )
+        assert response.status_code == 200, response.text
+        prompt = "".join(map(chr, generated[0]["prompt"]))
+        return prompt, generated[0]["tools"], response
+
+    return send
+
+
+def test_leading_additional_tools_render_like_top_level_tools(responses_prompt):
+    user = {"role": "user", "content": "Hi"}
+    first, second = _lookup_tool("first"), _lookup_tool("second")
+
+    top_level = responses_prompt([user], tools=[first, second])
+    leading = responses_prompt(
+        [_additional_tools(first), _additional_tools(second), user]
+    )
+
+    assert leading[:2] == top_level[:2]
+
+
+@pytest.mark.parametrize("rejects_mid_system", [False, True])
+def test_later_additional_tools_keep_the_rendered_prefix(
+    responses_prompt, rejects_mid_system
+):
+    history = [_additional_tools(_lookup_tool("load")), *_ADDITIONAL_TOOLS_TURN]
+    before, _, _ = responses_prompt(history, rejects_mid_system=rejects_mid_system)
+    loaded = [*history, _additional_tools(_lookup_tool("weather"))]
+    after, tools, _ = responses_prompt(loaded, rejects_mid_system=rejects_mid_system)
+    next_turn, _, _ = responses_prompt(
+        [
+            *loaded,
+            {"role": "assistant", "content": "Ready"},
+            {"role": "user", "content": "Go"},
+        ],
+        rejects_mid_system=rejects_mid_system,
+    )
+
+    assert after.startswith(before.removesuffix("<assistant>"))
+    assert next_turn.startswith(after.removesuffix("<assistant>"))
+    assert "Look up weather." in after
+    assert [tool["function"]["name"] for tool in tools] == ["load", "weather"]
+
+
+def test_first_tools_arriving_late_join_the_tool_list(responses_prompt):
+    prompt, _, _ = responses_prompt(
+        [
+            {"role": "user", "content": "Hi"},
+            _additional_tools(_lookup_tool("weather")),
+        ]
+    )
+
+    assert prompt.startswith("tools=")
+    assert "<system>" not in prompt
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_replaced_additional_tool_types_the_call(responses_prompt, stream):
+    history = [
+        _additional_tools(_lookup_tool("load"), _lookup_tool("weather", "integer")),
+        *_ADDITIONAL_TOOLS_TURN,
+    ]
+    before, _, _ = responses_prompt(history)
+    after, tools, response = responses_prompt(
+        [*history, _additional_tools(_lookup_tool("weather", "string"))],
+        stream=stream,
+        text=(
+            "<tool_call>\n<function=weather>\n<parameter=zip>\n10115\n</parameter>\n"
+            "</function>\n</tool_call>"
+        ),
+    )
+    if stream:
+        completed = response.text.split("event: response.completed\ndata: ")[1]
+        output = json.loads(completed.splitlines()[0])["response"]["output"]
+    else:
+        output = response.json()["output"]
+
+    assert after.startswith(before.removesuffix("<assistant>"))
+    assert [tool["function"]["name"] for tool in tools] == ["load", "weather"]
+    calls = [item for item in output if item["type"] == "function_call"]
+    assert [(call["name"], json.loads(call["arguments"])) for call in calls] == [
+        ("weather", {"zip": "10115"})
+    ]
+
+
+def test_additional_tools_do_not_replace_top_level_tools(responses_prompt):
+    items = [{"role": "user", "content": "Hi"}]
+    weather = _lookup_tool("weather")
+
+    plain = responses_prompt(items, tools=[weather])
+    redefined = responses_prompt(
+        [*items, _additional_tools(_lookup_tool("weather", "integer"))],
+        tools=[weather],
+    )
+
+    assert redefined[:2] == plain[:2]
+
+
+def test_tool_choice_none_hides_additional_tools(responses_prompt):
+    history = [_additional_tools(_lookup_tool("load")), *_ADDITIONAL_TOOLS_TURN]
+    prompt, tools, _ = responses_prompt(
+        [*history, _additional_tools(_lookup_tool("weather"))], tool_choice="none"
+    )
+
+    assert "Look up" not in prompt
+    assert tools is None
+
+
 @pytest.mark.parametrize("subclass", [False, True])
 def test_prepare_chat_prompt_for_request_keeps_other_engine_count_path(subclass):
     class OtherBatchedEngine(BatchedEngine):
