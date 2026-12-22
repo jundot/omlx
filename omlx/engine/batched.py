@@ -1116,12 +1116,19 @@ class BatchedEngine(BaseEngine):
         # depend on a later GC pass to reclaim the ANE allocation.
         if self._model is not None:
             try:
-                if getattr(self._model, "_omlx_ane_backend", None) == "mistral5":
+                ane_backend = getattr(self._model, "_omlx_ane_backend", None)
+                if ane_backend == "mistral5":
                     from ..patches.mistral_large5.ane_prefill import (
                         disable_mistral5_ane_prefill,
                     )
 
                     disable_mistral5_ane_prefill(self._model)
+                elif ane_backend == "qwen4":
+                    from ..patches.qwen4_ane_prefill import (
+                        disable_qwen4_ane_prefill,
+                    )
+
+                    disable_qwen4_ane_prefill(self._model)
                 else:
                     from ..patches.qwen35_ane_prefill import (
                         release_qwen35_ane_prefill,
