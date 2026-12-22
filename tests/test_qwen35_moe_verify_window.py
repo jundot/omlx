@@ -234,7 +234,7 @@ def test_window_rows_equal_one_token_decode(topk_fold, engaged):
     _check(block, _inputs(4, 1, batch=2), engaged)
 
 
-@pytest.mark.parametrize("rows", [3, 8])
+@pytest.mark.parametrize("rows", [3, 32])
 def test_batched_decode_rows_equal_one_token_decode(rows, engaged):
     """Several requests' one-token decode ([B, 1, hidden], not a verify
     window) runs the window launches: every row equals its own fused
@@ -471,6 +471,21 @@ def test_fp32_window_router_equals_one_row_router():
         assert mx.array_equal(logits[r].view(mx.uint32), logits_r.view(mx.uint32)).item()
         assert mx.array_equal(inds[r], inds_r).item()
         assert mx.array_equal(scores[r].view(mx.uint32), scores_r.view(mx.uint32)).item()
+
+
+def test_wide_row_exact_window_rows_equal_one_token_decode(engaged, monkeypatch):
+    sorted_calls = []
+    monkeypatch.setattr(routed, "routed_nax_moe", lambda *a: sorted_calls.append(a))
+    block = _block(0)
+    _check(block, _inputs(4, 1, batch=8), engaged)
+    assert not sorted_calls
+
+
+def test_quantized_router_window_stops_at_the_row_exact_cap():
+    layout = dict(bits=4, hidden=2048, inter=512, top_k=8, shared_bits=4)
+    block = _block(6, **layout, shared_group=64, router_bits=8)
+    x = _inputs(17, 1, hidden=2048)
+    assert routed.routed_verify_window(block, x) is None
 
 
 def test_mxfp8_dense_shared_verify_window_is_bit_identical(engaged):
