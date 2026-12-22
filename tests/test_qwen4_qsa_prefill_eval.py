@@ -8,6 +8,10 @@ slice-assign chain pins one raw index buffer per chunk until prefill ends.
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -109,8 +113,20 @@ def test_prefill_eval_arrays_appends_the_pooled_index_bank():
     assert _prefill_eval_arrays([plain]) == [plain.state]
 
 
-@pytest.mark.parametrize("total", [65536, 131072])
-def test_qwen4_qsa_prefill_floor_stays_flat_at_two_lengths(total):
+_PROBE_RESULT = "QSA_PREFILL_PROBE "
+_PROBE_RUNNER = """\
+import importlib.util
+import json
+import sys
+
+spec = importlib.util.spec_from_file_location("_qsa_prefill_probe", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+print(sys.argv[3] + json.dumps(module._qsa_prefill_floor(int(sys.argv[2]))))
+"""
+
+
+def _qsa_prefill_floor(total: int) -> dict:
     chunk = 2048
     attention, config = _qwen4_attention(total)
     cache = _real_qsa_cache()
@@ -121,6 +137,8 @@ def test_qwen4_qsa_prefill_floor_stays_flat_at_two_lengths(total):
     mx.reset_peak_memory()
     floor = None
     peak_floor = None
+    grown = 0
+    grown_chunk = 0
     try:
         for index in range(total // chunk):
             output = attention(hidden, mask="causal", cache=cache)
@@ -135,21 +153,57 @@ def test_qwen4_qsa_prefill_floor_stays_flat_at_two_lengths(total):
                 if floor is None:
                     floor = active
                 else:
-                    grown = active - floor
-                    assert grown <= 8 * 1024 * 1024, (
-                        f"QSA prefill floor grew {grown / 2**20:.1f} MiB "
-                        f"at {total} tokens (chunk {index + 1})"
-                    )
+                    if active - floor > grown:
+                        grown = active - floor
+                        grown_chunk = index + 1
                 peak_floor = mx.get_peak_memory()
-        assert floor is not None
-        assert peak_floor - floor <= 16 * 1024 * 1024, (
-            f"QSA prefill peak exceeded floor by "
-            f"{(peak_floor - floor) / 2**20:.1f} MiB at {total} tokens"
-        )
-        assert mx.get_active_memory() - base > 0
+        assert floor is not None and peak_floor is not None
+        return {
+            "grown": grown,
+            "grown_chunk": grown_chunk,
+            "peak_above_floor": peak_floor - floor,
+            "active_above_base": mx.get_active_memory() - base,
+        }
     finally:
         del cache, attention
         mx.clear_cache()
+
+
+@pytest.mark.parametrize("total", [65536, 131072])
+def test_qwen4_qsa_prefill_floor_stays_flat_at_two_lengths(total):
+    # mx.get_active_memory() counts the whole process, so the probe runs in a
+    # fresh interpreter where earlier tests and their threads cannot add to it.
+    root = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _PROBE_RUNNER,
+            str(Path(__file__).resolve()),
+            str(total),
+            _PROBE_RESULT,
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=300,
+    )
+    line = next(
+        row[len(_PROBE_RESULT) :]
+        for row in reversed(proc.stdout.splitlines())
+        if row.startswith(_PROBE_RESULT)
+    )
+    result = json.loads(line)
+    assert result["grown"] <= 8 * 1024 * 1024, (
+        f"QSA prefill floor grew {result['grown'] / 2**20:.1f} MiB "
+        f"at {total} tokens (chunk {result['grown_chunk']})"
+    )
+    assert result["peak_above_floor"] <= 16 * 1024 * 1024, (
+        f"QSA prefill peak exceeded floor by "
+        f"{result['peak_above_floor'] / 2**20:.1f} MiB at {total} tokens"
+    )
+    assert result["active_above_base"] > 0
 
 
 def test_qwen4_qsa_prefill_eval_preserves_chunk_outputs_exactly():
