@@ -478,11 +478,18 @@ def serve(scheduler, jobs, join_every=0, abort=None, **params):
     ids=["plain", "chunked", "mtp", "mtp-chunked", "mtp-processor", "mtp-cache"],
 )
 def test_requests_keep_their_own_pack_through_the_scheduler(
-    tmp_path, steerable, mock_tokenizer, mtp, config, params, join_every
+    tmp_path, monkeypatch, steerable, mock_tokenizer, mtp, config, params, join_every
 ):
     """Stock and steered requests share batches, prompts and the prefix cache, join
     and leave running batches; each gives the tokens it gives alone."""
-    batch_generator.apply()
+    if mtp:  # oMLX applies this patch only for a checkpoint with draft heads
+        batch_generator.apply()
+    unscoped, real = [], rows.scoped_packs
+    monkeypatch.setattr(
+        rows,
+        "scoped_packs",
+        lambda n: unscoped.append(n) if rows._scope.get() is None else real(n),
+    )
     steerable.configure_mtp(mtp, 3)
     verify_exact(steerable)
     steerable._omlx_mtp_depth_fixed = True
@@ -500,6 +507,7 @@ def test_requests_keep_their_own_pack_through_the_scheduler(
     got = serve(scheduler, jobs, join_every, abort=4, **params)
     assert got[4] == want[4][: len(got[4])]
     assert got[:4] + got[5:] == want[:4] + want[5:]
+    assert unscoped == []  # drafts included: they would run stock without an error
     assert steerable._omlx_steering_packs == {}
 
 

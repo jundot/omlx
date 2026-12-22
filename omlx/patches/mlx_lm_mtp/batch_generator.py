@@ -142,11 +142,7 @@ def apply() -> bool:
         original_extend = GenerationBatch.extend
 
         def patched_init(self, model, uids, *args, **kwargs):
-            with (
-                _prompt_priming.decode_scope(model, uids),
-                _drafter_scope(model, uids),
-                steering_rows.uid_scope(model, uids),
-            ):
+            with _prompt_priming.decode_scope(model, uids), _drafter_scope(model, uids):
                 original_init(self, model, uids, *args, **kwargs)
             # Do not activate MTP here. Fresh singleton batches created by
             # PromptProcessingBatch.generate() may still be merged into a larger
@@ -326,11 +322,7 @@ def apply() -> bool:
             _maybe_clear_multirow_marker(self)
             model = getattr(self, "model", None)
             uids = getattr(self, "uids", ())
-            with (
-                _prompt_priming.decode_scope(model, uids),
-                _drafter_scope(model, uids),
-                steering_rows.uid_scope(model, uids),
-            ):
+            with _prompt_priming.decode_scope(model, uids), _drafter_scope(model, uids):
                 return patched_next(self, *args, **kwargs)
 
         GenerationBatch.__init__ = patched_init
@@ -1260,11 +1252,7 @@ def _row_value(values: Optional[List[Any]], idx: int, default: Any = None) -> An
 
 
 def _row_steering(fn):
-    """Run ``fn(gen_batch, ...)``, which runs a forward, in the steering scope of its rows.
-
-    ``gen_batch`` can be a part of the generator's batch (``_make_row_batch``)
-    or run between two ``next`` calls, when no other scope is open.
-    """
+    """Run ``fn(gen_batch, ...)``, which runs a forward, in the steering scope of its rows."""
 
     @functools.wraps(fn)
     def scoped(gen_batch, *args, **kwargs):
@@ -1354,6 +1342,7 @@ def _replace_cache_rows(
             row[layer_idx] = None
 
 
+@_row_steering
 def _initial_batch_forward(gen_batch):
     from .fused_batch import _supports_batch_rollback
 

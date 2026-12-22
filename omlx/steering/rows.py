@@ -3,10 +3,11 @@
 
 A model with writer hooks keeps ``_omlx_steering_packs``, the pack of every steered
 generator uid; the scheduler fills it when it inserts a request (``bind``).
-Code that runs a forward opens a scope that lists the packs of its rows: a
-prefill chunk its request (``scope``), decode and MTP steps their uids
-(``uid_scope``). The model opens a ``forward`` over that scope, and its writer
-hooks read it (``project``). Without a steered row every hook returns its input.
+Every function that runs a forward opens a scope that lists the packs of its
+rows: a prefill chunk its request (``scope``), decode and MTP steps their uids
+(``uid_scope``, ``batch_scope``). The model opens a ``forward`` over that scope,
+and its writer hooks read it (``project``). Without a steered row every hook
+returns its input.
 """
 
 from __future__ import annotations
