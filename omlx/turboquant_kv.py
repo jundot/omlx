@@ -678,9 +678,6 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         ends = None
         if self._row_ends is not None:
             ends = mx.array(self._row_ends)[batch_indices].reshape(-1).tolist()
-        if self.keys is not None:
-            self.keys = _filter_state(self.keys, batch_indices)
-            self.values = _filter_state(self.values, batch_indices)
         self.offset = self.offset[batch_indices]
         self.left_padding = self.left_padding[batch_indices]
         # Shift left to drop shared padding, mirroring BatchKVCache.filter().
@@ -690,12 +687,14 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         # leaves that mask min_left_pad columns wider than the dense layer's
         # keys and crashes the next decode step (#2237).
         min_left_pad = int(self.left_padding.min().item())
-        if min_left_pad > 0:
-            if self.keys is not None:
-                # Keep the spare columns past the written end.
+        if self.keys is not None:
+            if min_left_pad > 0:
                 capacity = _state_length(self.keys)
                 self.keys = _slice_state_range(self.keys, min_left_pad, capacity)
                 self.values = _slice_state_range(self.values, min_left_pad, capacity)
+            self.keys = _filter_state(self.keys, batch_indices)
+            self.values = _filter_state(self.values, batch_indices)
+        if min_left_pad > 0:
             self._phys_end -= min_left_pad
             self.left_padding = self.left_padding - min_left_pad
         if ends is not None:
