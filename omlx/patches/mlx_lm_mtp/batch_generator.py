@@ -1289,6 +1289,11 @@ def _make_row_batch(
     return row
 
 
+def _live_cache_arrays(cache):
+    live_arrays = getattr(cache, "live_arrays", None)
+    return live_arrays() if live_arrays else getattr(cache, "state", None)
+
+
 def _merge_row_caches(row_caches: List[List[Any]]) -> List[Any]:
     if not row_caches:
         return []
@@ -1310,19 +1315,16 @@ def _replace_cache_rows(
 ) -> None:
     if not replacements:
         return
-    import mlx.core as mx
-
     row_caches = [
         list(replacements.get(idx) or gen_batch.extract_cache(idx))
         for idx in range(len(gen_batch.uids))
     ]
-    # One layer at a time, dropping the old layer before the next is merged,
-    # so the batch never holds two copies of its whole cache.
-    cache = gen_batch.prompt_cache
+    keeps_old_rows = len(replacements) < len(row_caches)
     for layer_idx in range(len(row_caches[0])):
         (merged,) = _merge_row_caches([[row[layer_idx]] for row in row_caches])
-        mx.eval(merged.state)
-        cache[layer_idx] = merged
+        if keeps_old_rows:
+            mx.eval(_live_cache_arrays(merged))
+        gen_batch.prompt_cache[layer_idx] = merged
         for row in row_caches:
             row[layer_idx] = None
 

@@ -81,7 +81,10 @@ from .patches.inkling2.kernels import (
 )
 from .patches.mlx_lm_mtp import prompt_priming as _mtp_priming
 from .patches.mlx_lm_mtp.batch_generator import _drafter_for as _block_drafter_for
-from .patches.mlx_lm_mtp.batch_generator import interrupt_batch_timing
+from .patches.mlx_lm_mtp.batch_generator import (
+    _live_cache_arrays,
+    interrupt_batch_timing,
+)
 from .patches.vlm_batch_kv_capacity import (
     allow_early_kv_growth,
     apply_batch_kv_capacity_patch,
@@ -449,11 +452,6 @@ def _collect_mx_arrays(value, out: list[mx.array]) -> None:
     elif isinstance(value, (list, tuple)):
         for item in value:
             _collect_mx_arrays(item, out)
-
-
-def _live_cache_arrays(cache):
-    live_arrays = getattr(cache, "live_arrays", None)
-    return live_arrays() if live_arrays else getattr(cache, "state", None)
 
 
 def _eval_generation_batch_cache(batch_generator) -> int:
