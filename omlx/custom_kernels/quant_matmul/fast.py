@@ -156,6 +156,17 @@ def _stock_mlx_has_nax(lib_path: Path | None = None) -> bool:
     return found
 
 
+def _has_nax_hardware() -> bool:
+    if _EXT_HAS_NAX:
+        return bool(_ext.is_nax_available())
+    return _nax_available_fallback()
+
+
+def mlx_lacks_nax_kernels() -> bool:
+    """True when this Mac supports NAX but mlx.metallib has no NAX kernels."""
+    return _has_nax_hardware() and not _stock_mlx_has_nax()
+
+
 def is_nax_available() -> bool:
     """True when stock MLX will dispatch to the M5 tensor-unit (NAX) kernels.
 
@@ -164,11 +175,7 @@ def is_nax_available() -> bool:
     """
     global _nax_available_cache
     if _nax_available_cache is None:
-        if _EXT_HAS_NAX:
-            hardware = bool(_ext.is_nax_available())
-        else:
-            hardware = _nax_available_fallback()
-        _nax_available_cache = hardware and _stock_mlx_has_nax()
+        _nax_available_cache = _has_nax_hardware() and _stock_mlx_has_nax()
     return _nax_available_cache
 
 
