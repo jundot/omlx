@@ -1603,6 +1603,7 @@ class TestSchedulerAddRequest:
             extra_key_token_start=None,
             extra_key_ranges=None,
             hot_cache_write_back=False,
+            cache_token_start=None,
             _store_tail_terminal=False,
         )
 

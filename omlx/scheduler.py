@@ -42,6 +42,9 @@ from mlx_lm.models.cache import (
     ArraysCache as _MLXArraysCache,
 )
 from mlx_lm.models.cache import (
+    BatchKVCache as _MLXBatchKVCache,
+)
+from mlx_lm.models.cache import (
     KVCache as _MLXKVCache,
 )
 from mlx_lm.models.cache import (
@@ -1300,7 +1303,11 @@ class _EvalEachLayer(list):
     def __iter__(self):
         for i, layer in enumerate(list.__iter__(self)):
             yield layer
-            _detach_finished_row([row[i]() for row in self.finished], layer)
+            _detach_finished_row([row[i] for row in self.finished], layer)
+
+
+class _ExtractedRow(list):
+    token_start = None
 
 
 _original_generation_batch_extract_cache = GenerationBatch.extract_cache
@@ -1309,18 +1316,32 @@ _original_batch_generator_extract_cache = BatchGenerator.extract_cache
 
 
 def _patched_generation_batch_extract_cache(self, idx):
-    row = _original_generation_batch_extract_cache(self, idx)
-    extracted = self.__dict__.setdefault("_omlx_extracted", {})
-    extracted[idx] = [weakref.ref(cache) for cache in row]
+    row = _ExtractedRow(_original_generation_batch_extract_cache(self, idx))
+    self.__dict__.setdefault("_omlx_extracted", {})[idx] = weakref.ref(row)
     return row
 
 
 def _patched_generation_batch_filter(self, keep):
     extracted = self.__dict__.pop("_omlx_extracted", {})
+    store_start = getattr(self, "_omlx_row_store_start", None)
+    finished = []
+    for idx, ref in extracted.items():
+        row = None if idx in keep else ref()
+        if row is None:
+            continue
+        start = 0
+        if store_start is not None:
+            start = store_start(self.uids[idx], self.prompt_cache)
+        if start is None:
+            row.clear()
+            continue
+        if start:
+            row[:] = [bank.extract(idx, start) for bank in self.prompt_cache]
+            row.token_start = start
+        finished.append(row)
     if not keep or len(keep) == len(self.uids):
         return _original_generation_batch_filter(self, keep)
     layers = self.prompt_cache
-    finished = [row for idx, row in extracted.items() if idx not in keep]
     self.prompt_cache = _EvalEachLayer(layers, finished)
     try:
         return _original_generation_batch_filter(self, keep)
@@ -3358,6 +3379,7 @@ class Scheduler:
         extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None,
         hot_cache_write_back: bool = True,
         system_store: tuple[list[int], list[Any], Any, Any] | None = None,
+        cache_token_start: int | None = None,
     ) -> None:
         """Run store_cache + paged_cache cleanup off the inference thread.
 
@@ -3417,6 +3439,7 @@ class Scheduler:
                     extra_key_token_start=extra_key_token_start,
                     extra_key_ranges=extra_key_ranges,
                     hot_cache_write_back=hot_cache_write_back,
+                    cache_token_start=cache_token_start,
                     _store_tail_terminal=store_tail_terminal,
                 )
                 if system_store is not None:
@@ -4202,8 +4225,25 @@ class Scheduler:
         # The wired limit is process-wide. Restoring this generator's snapshot
         # on close would unwire models that other generators still serve.
         bg._old_wired_limit = None
+        bg._generation_batch._omlx_row_store_start = self._finished_row_store_start
 
         return bg
+
+    def _finished_row_store_start(self, uid: int, banks: list[Any]) -> int | None:
+        if self.block_aware_cache is None:
+            return None
+        if self._detect_boundary_snapshot_need() or any(
+            type(bank) not in (_MLXBatchKVCache, _vlm_cache.BatchKVCache)
+            for bank in banks
+        ):
+            return 0
+        table = self.paged_cache_manager.get_block_table(
+            self.uid_to_request_id.get(uid)
+        )
+        if table is None:
+            return 0
+        block_size = self.block_aware_cache.block_size
+        return table.num_tokens // block_size * block_size
 
     def _on_prompt_progress(self, updates: list[tuple[int, int, int]]) -> None:
         """Callback from BatchGenerator's prefill loop.
@@ -15462,6 +15502,9 @@ class Scheduler:
                             )
                             if extracted_cache:
                                 request._extracted_cache = extracted_cache
+                                request._extracted_cache_start = getattr(
+                                    raw_cache, "token_start", None
+                                )
                                 request._model_cache_config = model_cache_config
                                 self._capture_finished_boundary_snapshot(
                                     request, raw_cache
@@ -15470,10 +15513,6 @@ class Scheduler:
                                     f"Extracted {len(extracted_cache)} layer states "
                                     f"for request {request_id}"
                                 )
-                        else:
-                            # Standard cache stores object references
-                            request._extracted_cache = raw_cache
-                            request._model_cache_config = None
                     except Exception as e:
                         logger.debug(f"Failed to extract cache for {request_id}: {e}")
 
@@ -15618,6 +15657,7 @@ class Scheduler:
                                 request.output_token_ids[folded:]
                             )
 
+                            cache_token_start = None
                             if prompt_boundary_store is not None:
                                 (
                                     token_sequence_to_store,
@@ -15639,6 +15679,9 @@ class Scheduler:
                                     )
                                 token_sequence_to_store = cacheable_sequence
                                 cache_to_store = request._extracted_cache
+                                cache_token_start = getattr(
+                                    request, "_extracted_cache_start", None
+                                )
                                 model_cache_config = getattr(
                                     request, "_model_cache_config", None
                                 )
@@ -15813,6 +15856,7 @@ class Scheduler:
                                         request.vlm_extra_key_ranges_for_cache,
                                         hot_cache_write_back,
                                         system_store,
+                                        cache_token_start,
                                     )
                                 except BaseException:
                                     if gate is not None:
@@ -15847,6 +15891,7 @@ class Scheduler:
                                     request.vlm_extra_key_ranges_for_cache,
                                     hot_cache_write_back,
                                     system_store,
+                                    cache_token_start,
                                 )
                             logger.debug(
                                 f"Submitted async store_cache for {request_id} "
