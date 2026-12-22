@@ -2668,7 +2668,8 @@ def test_oqh_resume_stops_on_a_unit_the_plan_dropped(tmp_path):
         writer.OqhWriter(refine, {"tensors": {}}, {}, None, 1, None, resume=True)
 
 
-def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):
+def _v41_trellis_checkpoint(tmp_path, monkeypatch):
+    """A tiny oq3h checkpoint whose routed experts are trellis coded."""
     source, _ = write_checkpoint(
         tmp_path,
         vision=False,
@@ -2700,6 +2701,11 @@ def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):
         imatrix_seq_length=8,
         sensitivity_map_override={i: 1.0 for i in range(5)},
     )
+    return out, adds, tokens
+
+
+def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):
+    out, adds, tokens = _v41_trellis_checkpoint(tmp_path, monkeypatch)
     config = json.loads((out / "config.json").read_text())
     entries = config[fmt.CONFIG_KEY]["tensors"]
     assert config[fmt.CONFIG_KEY]["version"] == fmt.TRELLIS_VERSION
@@ -2713,7 +2719,7 @@ def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):
         assert gate_up == {e for e, proj, _ in split if proj == "down_proj"}
     install_load_hook()
     built, _ = load_v41(out)
-    reference, _ = load_v41(source)
+    reference, _ = load_v41(tmp_path / "source")
     try:
         experts = built.language_model.layers[0].ffn.experts
         assert type(experts).__name__ == "TrellisExperts"
@@ -2759,3 +2765,195 @@ def test_deepseek_v41_oqh_build_serves_trellis_experts(tmp_path, monkeypatch):
     finally:
         built.close()
         reference.close()
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["routed", "shared"])
+def test_trellis_moe_block_patch_slot_matches_a_rebuild(shared):
+    """An in-place install patched into a cached MoEBlock leaves every derived
+    scale and sign array equal to a block built from the current bank."""
+    rng = np.random.default_rng(43)
+    hidden, inter, experts, slot = 256, 256, 8, 3
+    isign = _sign_bits(rng, hidden)
+    w1, _ = _trellis_experts(rng, "t2", 2 * inter, hidden, isign)
+    w2, _ = _trellis_experts(rng, "t2", hidden, inter)
+    gate_up, down = _stacked(w1), _stacked(w2)
+    sh = None
+    if shared:
+        s1, _ = _trellis_matrix(rng, "t2", 2 * inter, hidden, isign)
+        s2, _ = _trellis_matrix(rng, "t2", hidden, inter)
+        sh = moe_kernels.Shared(
+            *(
+                mx.array(s1[n].reshape(-1))
+                for n in ("tq_words", "tq_rscale", "tq_osign")
+            ),
+            *(
+                mx.array(s2[n].reshape(-1))
+                for n in ("tq_words", "tq_rscale", "tq_osign", "tq_isign")
+            ),
+            mx.array(rng.normal(0, 0.05, (1, hidden)), mx.bfloat16),
+        )
+    block = moe_kernels.MoEBlock("t2", "t2", hidden, inter, 2, gate_up, down, sh)
+    new1, _ = _trellis_experts(rng, "t2", 2 * inter, hidden, isign)
+    new2, _ = _trellis_experts(rng, "t2", hidden, inter)
+    for array, rows in (
+        (gate_up.words, new1["tq_words"].reshape(experts, -1)),
+        (gate_up.rscale, new1["tq_rscale"]),
+        (gate_up.osign, new1["tq_osign"].reshape(experts, -1)),
+        (down.words, new2["tq_words"].reshape(experts, -1)),
+        (down.rscale, new2["tq_rscale"]),
+        (down.osign, new2["tq_osign"].reshape(experts, -1)),
+        (down.isign, new2["tq_isign"].reshape(experts, -1)),
+    ):
+        np.asarray(memoryview(array))[slot] = rows[slot]
+    block.patch_slot(slot)
+    rebuilt = moe_kernels.MoEBlock("t2", "t2", hidden, inter, 2, gate_up, down, sh)
+    for name in ("prs_gu", "rs_gu", "osd_gu", "prs_dn", "rs_dn", "osd_dn", "isd_dn"):
+        assert mx.array_equal(getattr(block, name), getattr(rebuilt, name)).item(), name
+    x = mx.random.normal((2, hidden)).astype(mx.bfloat16)
+    inds = mx.array([[slot, 0], [slot, slot]], mx.int32)
+    scores = mx.random.uniform(shape=(2, 2)).astype(mx.bfloat16)
+    want, got = rebuilt(x, inds, scores), block(x, inds, scores)
+    mx.eval(want, got)
+    assert mx.array_equal(got, want).item()
+    rows = mx.random.normal((80, hidden)).astype(mx.bfloat16)
+    big_inds = mx.array(np.tile([[slot, 0]], (80, 1)), mx.int32)
+    big_scores = mx.ones((80, 2), mx.bfloat16)
+    want, got = rebuilt(rows, big_inds, big_scores), block(rows, big_inds, big_scores)
+    mx.eval(want, got)
+    assert mx.array_equal(got, want).item()
+
+
+def test_deepseek_v41_trellis_paged_block_reuses_its_block_between_misses(
+    tmp_path, monkeypatch
+):
+    """A hit-only call reuses the MoEBlock, a slot install patches it in place,
+    and a bank resize rebuilds it from the current arrays."""
+    out, _, _ = _v41_trellis_checkpoint(tmp_path, monkeypatch)
+    install_load_hook()
+    built, _ = load_v41(out)
+    streamed, _ = load_v41(out, moe_expert_offload_resident_fraction=0.75)
+    try:
+        layer = streamed.language_model.layers[0]
+        block = layer.ffn.experts.kernels(2)
+        builds = []
+        build = block.build
+        monkeypatch.setattr(block, "build", lambda *a: builds.append(a) or build(*a))
+        x = mx.random.normal((65, 256)).astype(mx.bfloat16)
+        ids = (mx.arange(65 * 2, dtype=mx.uint32).reshape(65, 2)) % 4
+        want = built.language_model.layers[0].ffn.experts(x, ids)
+        got = block.slots(x, ids)
+        mx.eval(want, got)
+        assert mx.array_equal(got, want).item()
+        assert len(builds) == 1  # the second prefill block's install patches it
+        slots = streamed._moe_offload_slots[0]
+        row = mx.random.normal((1, 256)).astype(mx.bfloat16)
+        resident = sorted(slots.slot_of)[:2]
+        mx.eval(block.slots(row, mx.array([resident], mx.uint32)))
+        assert len(builds) == 2  # the decode block, built once
+        mx.eval(block.slots(row, mx.array([resident], mx.uint32)))
+        assert len(builds) == 2  # hit-only: the cached block is reused
+        missing = next(e for e in range(4) if e not in slots.slot_of)
+        miss_ids = mx.array([[missing, resident[0]]], mx.uint32)
+        want_miss = built.language_model.layers[0].ffn.experts(row, miss_ids)
+        got_miss = block.slots(row, miss_ids)
+        mx.eval(want_miss, got_miss)
+        assert mx.array_equal(got_miss, want_miss).item()
+        assert len(builds) == 2  # an install patches the cached block
+        assert missing in slots.slot_of
+        slots.release_slots(slots.floor)
+        mx.eval(block.slots(row, mx.array([resident], mx.uint32)))
+        assert len(builds) == 3  # a resized bank rebuilds
+    finally:
+        streamed.close()
+        built.close()
+
+
+def test_deepseek_v41_trellis_resize_frees_the_bank_a_cached_block_views(
+    tmp_path, monkeypatch
+):
+    """A bank resize drops the cached MoEBlock before allocating the new bank:
+    the block's views would otherwise keep the old bank arrays alive."""
+    out, _, _ = _v41_trellis_checkpoint(tmp_path, monkeypatch)
+    install_load_hook()
+    streamed, _ = load_v41(out, moe_expert_offload_resident_fraction=0.75)
+    try:
+        layer = streamed.language_model.layers[0]
+        block = layer.ffn.experts.kernels(2)
+        slots = streamed._moe_offload_slots[0]
+        x = mx.random.normal((65, 256)).astype(mx.bfloat16)
+        ids = (mx.arange(65 * 2, dtype=mx.uint32).reshape(65, 2)) % 4
+        mx.eval(block.slots(x, ids))
+        assert block._blocks
+        gc.collect()
+        mx.clear_cache()
+        before = mx.get_active_memory()
+        slots.release_slots(slots.floor)
+        gc.collect()
+        mx.clear_cache()
+        assert not block._blocks
+        assert mx.get_active_memory() < before
+    finally:
+        streamed.close()
+
+
+def test_trellis_paged_block_reuses_its_block_across_slot_cache_installs(
+    tmp_path, monkeypatch
+):
+    """Prefill builds one routed block and one shared block across many expert
+    groups; decode hits reuse their block and a slot install rebuilds it."""
+    model = nn.Module()
+    model.model = nn.Module()
+    model.model.layers = [nn.Module()]
+    moe, _, hidden = _routed_trellis_moe(np.random.default_rng(31))
+    model.model.layers[0].mlp = moe
+    base = "model.layers.0.mlp.switch_mlp"
+    weights = {f"{base}.{k}": v for k, v in tree_flatten(moe.switch_mlp.parameters())}
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    config = {
+        "model_type": "qwen4_moe",
+        "num_experts": 128,
+        "num_experts_per_tok": 8,
+        "num_hidden_layers": 1,
+        "quantization": {"bits": 8, "group_size": 64, "mode": "affine"},
+        "hidden_size": hidden,
+        "moe_intermediate_size": 128,
+        fmt.CONFIG_KEY: {
+            "version": 2,
+            "tensors": {f"{base}.{p}": {"code": "t3"} for p in moe.switch_mlp},
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    install(model)
+    assert apply_moe_expert_offload(model, tmp_path, 0.125) == 1
+    ref, _, _ = _routed_trellis_moe(np.random.default_rng(31))
+    block = moe.kernels()
+    builds = []
+    build = block.build
+    monkeypatch.setattr(block, "build", lambda *a: builds.append(a) or build(*a))
+    x = mx.random.normal((65, hidden)).astype(mx.bfloat16)
+    ids = (mx.arange(65 * 8, dtype=mx.uint32).reshape(65, 8)) % 4
+    scores = mx.full(ids.shape, 0.125, mx.bfloat16)
+    want = ref.kernels()(x, ids, scores)
+    got = block(x, ids, scores)
+    mx.eval(want, got)
+    assert mx.array_equal(got, want).item()
+    assert [a[0] for a in builds] == [1, 0]  # one routed and one shared block
+    mx.eval(block(x, ids, scores))
+    assert [a[0] for a in builds] == [1, 0]  # both stay cached across prefill calls
+    row = mx.random.normal((1, hidden)).astype(mx.bfloat16)
+    hit_ids = mx.array([[0, 1, 2, 3, 0, 1, 2, 3]], mx.uint32)
+    hit_scores = mx.full(hit_ids.shape, 0.125, mx.bfloat16)
+    want = ref.kernels()(row, hit_ids, hit_scores)
+    got = block(row, hit_ids, hit_scores)
+    mx.eval(want, got)
+    assert mx.array_equal(got, want).item()
+    assert len(builds) == 3  # the decode block, built once
+    mx.eval(block(row, hit_ids, hit_scores))
+    assert len(builds) == 3  # hit-only: the cached block is reused
+    miss_ids = mx.array([[0, 1, 2, 3, 4, 5, 6, 7]], mx.uint32)
+    miss_scores = mx.full(miss_ids.shape, 0.125, mx.bfloat16)
+    want = ref.kernels()(row, miss_ids, miss_scores)
+    got = block(row, miss_ids, miss_scores)
+    mx.eval(want, got)
+    assert mx.array_equal(got, want).item()
+    assert len(builds) == 4  # a slot install replaces the bank arrays

@@ -238,6 +238,30 @@ class _PagedBlock:
         self.top_k = top_k
         self.cache = cache
         self.build = build
+        self._blocks = {}
+        register = getattr(cache, "register_block_cache", None)
+        if register is not None:
+            register(self)
+
+    def drop_blocks(self):
+        self._blocks.clear()
+
+    def patch_slot(self, slot):
+        for _, block in self._blocks.values():
+            block.patch_slot(slot)
+
+    def _block(self, top_k, shared):
+        key = (top_k, shared is not None)
+        generation = getattr(self.cache, "bank_generation", 0)
+        if any(entry[0] != generation for entry in self._blocks.values()):
+            # A built block holds views of the bank arrays; drop it before the
+            # replacement is built so the old arrays can be freed.
+            self._blocks.clear()
+        entry = self._blocks.get(key)
+        if entry is None:
+            entry = (generation, self.build(top_k, shared))
+            self._blocks[key] = entry
+        return entry[1]
 
     def routed(self, x, logits, residual):
         indices, scores = softmax_topk_rows(logits, self.top_k, QMV_MAX_ROWS)
@@ -264,7 +288,7 @@ class _PagedBlock:
                 slots = cache.route(mx.array(sorted_ids[a:b, None]))
                 if i + 2 < len(cuts):
                     cache.read_ahead(sorted_ids[cuts[i + 1] : cuts[i + 2]].tolist())
-                block = self.build(1, None)
+                block = self._block(1, None)
                 part, inv = block._prefill_contributions(
                     rows[pos // k], slots, weights[pos]
                 )
@@ -276,7 +300,7 @@ class _PagedBlock:
         if scores is None:
             return mx.concatenate(parts)[inverse].astype(x.dtype)
         if self.shared is not None:
-            block = self.build(0)
+            block = self._block(0, self.shared)
             shared, inv = block._prefill_contributions(rows, indices[:, :0], weights)
             parts.append(shared)
             inverse = mx.concatenate(
@@ -306,7 +330,7 @@ class _PagedBlock:
         for start in range(0, len(rows), step):
             part = slice(start, start + step)
             slots = self.cache.route(ids[part])
-            block = self.build()
+            block = self._block(self.top_k, self.shared)
             if weights is None:
                 y = block.slots(rows[part], slots)
             else:
