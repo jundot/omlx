@@ -405,13 +405,10 @@ def fused_topk_logprobs(
         )
         return out_ids.reshape(*lead, k), out_vals.reshape(*lead, k)
 
-    source = (
-        values.astype(mx.float32) - mx.logsumexp(values.astype(mx.float32), axis=-1, keepdims=True)
-        if normalize
-        else values
-    )
-    idx = top_k_indices(source, k).astype(mx.int32)
-    vals = mx.take_along_axis(source, idx, axis=-1).astype(mx.float32)
+    idx = top_k_indices(values, k).astype(mx.int32)
+    vals = mx.take_along_axis(values, idx, axis=-1).astype(mx.float32)
+    if normalize:
+        vals = vals - mx.logsumexp(values.astype(mx.float32), axis=-1, keepdims=True)
     order = mx.argsort(-vals, axis=-1)
     return (
         mx.take_along_axis(idx, order, axis=-1),
@@ -463,8 +460,9 @@ def apply_top_p_top_k(logprobs: mx.array, top_p: float, top_k: int) -> mx.array:
     vocab_size = logprobs.shape[-1]
     if top_k >= vocab_size:
         return apply_top_p(logprobs, top_p)
-    idx, vals = fused_topk_logprobs(logprobs, top_k, normalize=False)
+    idx, vals = fused_topk_logprobs(logprobs, top_k, normalize=True)
     probs = mx.exp(vals)
+    vals = mx.take_along_axis(logprobs, idx, axis=-1)
     mass_above = mx.cumsum(probs, axis=-1) - probs
     vals = mx.where(mass_above < top_p, vals, -float("inf"))
     out = mx.full(logprobs.shape, -float("inf"), dtype=logprobs.dtype)
@@ -668,10 +666,13 @@ def _get_fused_topk_kernel():
 
 
 def _fused_topk(
-    logprobs: mx.array, top_k: int, params: mx.array, uniforms: mx.array
+    logprobs: mx.array, top_k: int, top_p: float, params: mx.array, uniforms: mx.array
 ) -> tuple[mx.array, mx.array]:
-    idx = top_k_indices(logprobs, top_k).astype(mx.int32)
-    vals = mx.take_along_axis(logprobs, idx, axis=-1)
+    if 0 < top_p < 1:
+        idx, vals = fused_topk_logprobs(logprobs, top_k, normalize=True)
+    else:
+        idx = top_k_indices(logprobs, top_k).astype(mx.int32)
+        vals = mx.take_along_axis(logprobs, idx, axis=-1)
     lead = vals.shape[:-1]
     rows = int(uniforms.size)
     out, density_k = _get_fused_topk_kernel()(
@@ -747,7 +748,7 @@ def make_sampler(
             if use_fused_topk and top_k < logprobs.shape[-1]:
                 rows = logprobs.size // logprobs.shape[-1]
                 uniforms = mx.random.uniform(shape=(rows,))
-                return _fused_topk(logprobs, top_k, fused_params, uniforms)[0]
+                return _fused_topk(logprobs, top_k, top_p, fused_params, uniforms)[0]
             for method in sampling_methods:
                 logprobs = method(logprobs)
             return categorical_sampling(logprobs, temp)
@@ -758,7 +759,7 @@ def make_sampler(
             if use_fused_topk and top_k < logprobs.shape[-1]:
                 rows = logprobs.size // logprobs.shape[-1]
                 uniforms = mx.zeros((rows,), dtype=mx.float32)
-                return _fused_topk(logprobs, top_k, fused_params, uniforms)[1]
+                return _fused_topk(logprobs, top_k, top_p, fused_params, uniforms)[1]
             for method in sampling_methods:
                 logprobs = method(logprobs)
             return logprobs * (1 / temp)
@@ -773,7 +774,7 @@ def make_sampler(
                     )
                 else:
                     uniforms = mx.random.uniform(shape=(rows,))
-                return _fused_topk(logprobs, top_k, fused_params, uniforms)
+                return _fused_topk(logprobs, top_k, top_p, fused_params, uniforms)
             scaled = sampling_logits(logprobs)
             if rowwise:
                 token = mx.concatenate(
