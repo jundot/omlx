@@ -11,8 +11,9 @@ import pytest
 from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 
 from omlx.custom_kernels.nax import is_nax_available
-from omlx.patches import m5_gather_qmm
+from omlx.patches import m2_gather_qmm, m5_gather_qmm
 from omlx.patches import qwen35_moe_weighted_sum as weighted_sum
+from omlx.patches.moe_routes import sort_routes
 from omlx.patches.qwen35_moe_gate_up import apply_qwen35_moe_gate_up_fusion
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
@@ -238,3 +239,46 @@ def test_sorted_verify_block_matches_the_composed_block(bits):
     got = weighted_sum.routed_nax_moe(block, x)
     assert got.shape == ref.shape and got.dtype == ref.dtype
     assert mx.allclose(got.astype(mx.float32), ref.astype(mx.float32), atol=2e-2)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is required")
+@pytest.mark.parametrize("bits,group_size", [(4, 64), (8, 32), (4, 128)])
+def test_m2_sorted_switch_matches_the_gathered_projections(
+    monkeypatch, bits, group_size
+):
+    monkeypatch.setattr(m2_gather_qmm, "get_apple_gpu_generation", lambda: 14)
+    mx.random.seed(43)
+    counts = (70, 0, 5, 33, 64, 17, 140, 11)
+    block = Qwen3_5MoeSparseMoeBlock(
+        types.SimpleNamespace(
+            hidden_size=256,
+            moe_intermediate_size=128,
+            shared_expert_intermediate_size=128,
+            num_experts=len(counts),
+            num_experts_per_tok=1,
+            norm_topk_prob=True,
+        )
+    )
+    switch = block.switch_mlp
+    switch.set_dtype(mx.float16)
+    for name in ("gate_proj", "up_proj", "down_proj"):
+        setattr(switch, name, getattr(switch, name).to_quantized(group_size, bits))
+    switch.eval()
+    routes = mx.array([e for e, n in enumerate(counts) for _ in range(n)], mx.uint32)
+    routes = mx.random.permutation(routes)[None, :, None]
+    x = mx.random.normal((1, routes.size, 256)).astype(mx.float16)
+    x_tok, row_map, idx, inverse = sort_routes(mx.expand_dims(x, (-2, -3)), routes)
+    ref = switch(x, routes).reshape(-1, 256)
+
+    model_type = type("Model", (), {"__module__": "mlx_vlm.models.qwen4_exp"})
+    model = model_type()
+    model.named_modules = lambda: [("mlp.switch_mlp", switch)]
+    assert apply_qwen35_moe_gate_up_fusion(model) == 1
+
+    got = m2_gather_qmm.sorted_switch(switch, x_tok, row_map, idx)[inverse, 0]
+    assert got.dtype == mx.float16
+    assert mx.allclose(
+        got.astype(mx.float32), ref.astype(mx.float32), rtol=0, atol=5e-4
+    )
+    monkeypatch.setattr(m2_gather_qmm, "get_apple_gpu_generation", lambda: 16)
+    assert m2_gather_qmm.sorted_switch(switch, x_tok, row_map, idx) is None
