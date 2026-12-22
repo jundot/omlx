@@ -1014,9 +1014,9 @@ def test_batched_decode_returns_each_requests_draft_inputs(fmt, batch):
         assert batched[0].extract(r).size() == cache[0].size()
 
 
-def test_dspark_stages_run_on_the_decode_kernels(monkeypatch):
+def _dspark_fused_build():
+    """A DSpark model whose stages take the fused draft kernels."""
     model = _dspark_build("mxfp")
-    c = model._config
     for stage in model.mtp:
         att, ffn = stage.attn, stage.ffn
         packed, scales = mx.quantize(att.wo_a.weight, group_size=32, bits=8, mode="mxfp8")[:2]
@@ -1030,14 +1030,26 @@ def test_dspark_stages_run_on_the_decode_kernels(monkeypatch):
                 packed, scales = mx.quantize(getattr(owner, name).weight, group_size=32, bits=bits, mode=mode)[:2]
                 setattr(owner, name, QuantizedProjection(packed, scales, bits, mode))
     mx.eval(model.parameters())
+    return model
+
+
+def _full_draft_contexts(model, n):
+    """n DSpark context caches with full rings, so drafts take the fused path."""
+    c = model._config
     rng = np.random.default_rng(11)
     taps = len(c.dspark_target_layer_ids) * c.dim
     caches = []
-    for _ in range(2):
+    for _ in range(n):
         cache = model.make_mtp_cache()
         rows = rng.normal(0, 0.5, (1, c.window_size + 3, taps)).astype(np.float32)
         model.dspark_append_context(mx.array(rows).astype(mx.bfloat16), cache)
         caches.append(cache)
+    return caches
+
+
+def test_dspark_stages_run_on_the_decode_kernels(monkeypatch):
+    model = _dspark_fused_build()
+    caches = _full_draft_contexts(model, 2)
     anchors = mx.array([[5], [9]])
     calls = {"fused": 0}
     real = decode_fused.draft_block_nb

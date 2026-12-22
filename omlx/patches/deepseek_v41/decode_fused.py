@@ -32,6 +32,7 @@ from ...oqh.modules import exact_rows
 from ...oqh.trellis import TrellisExperts, TrellisLinear
 from .activation import rope_activation
 from .quantization import QuantizedProjection, pack_activation, quantize_activation
+from ...steering import rows as steering_rows
 
 
 def _cos_sin(c, compressed, start):
@@ -1010,10 +1011,10 @@ def decode_block_nb(blk, h, pre, caches, shareds, starts, c, together=True):
         oq = mx.concatenate([attention_core(att, xs[r].reshape(-1), qrs[r].reshape(-1), qs[r].reshape(-1), ps[r].reshape(-1),
                                             caches[r], shareds[r], starts[r], cs[r].reshape(-1), ss[r].reshape(-1), c)[None]
                              for r in range(b_n)])
-    a = blk.sum_ranks(_out_nb(att, oq, c, tiles, mx_tiles, exact))
+    a = blk.write(_out_nb(att, oq, c, tiles, mx_tiles, exact), "attn")
     coef_f, x2, _, h2 = mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
     fp, fo, fc = coef_f[:, :hc], coef_f[:, hc:2 * hc], coef_f[:, 2 * hc:]
-    f = blk.sum_ranks(_ffn_nb(blk, x2, c, tiles))
+    f = blk.write(_ffn_nb(blk, x2, c, tiles), "ffn")
     h3 = hc_post_nb(f, h2, fo, fc, c)
     return h3.reshape(b_n, 1, hc, dim), fp.reshape(b_n, 1, hc)
 
@@ -1165,18 +1166,18 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
                     )
                     for p, sl in zip(prepared, rows)
                 ], 0)
-    a = blk.sum_ranks(_out_nb(att, oq, c, tiles, mx_tiles, True))
+    a = blk.write(_out_nb(att, oq, c, tiles, mx_tiles, True), "attn")
     coef_f, x2, _, h2 = mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
     fp, fo, fc = coef_f[:, :hc], coef_f[:, hc:2 * hc], coef_f[:, 2 * hc:]
-    f = blk.sum_ranks(_ffn_nb(blk, x2, c, tiles))
+    f = blk.write(_ffn_nb(blk, x2, c, tiles), "ffn")
     h3 = hc_post_nb(f, h2, fo, fc, c)
     return h3.reshape(b_n, r_n, hc, dim), fp.reshape(b_n, r_n, hc)
 
 
-def draft_block_nb(blk, h, pre, items, c):
+def draft_block_nb(blk, h, pre, items, c, packs, stage):
     """A DSpark stage over B requests' draft blocks (h: [B, R, hc, dim], pre: [B, R, hc]):
     every block row attends to its request's full context ring (items) and its whole block,
-    one window of window_size + R rows."""
+    one window of window_size + R rows. packs steer the stage's writers per request."""
     b_n, r_n = h.shape[0], h.shape[1]
     t_n = b_n * r_n
     hc, dim, w = c.hc_mult, c.dim, c.window_size
@@ -1194,9 +1195,11 @@ def draft_block_nb(blk, h, pre, items, c):
     span = w + r_n
     oq = window_attention_bq(att, q, win, None, {}, cos, sin, c, win_offs=[b * span for b in range(b_n) for _ in range(r_n)], window=span)
     a = gemv_fp8_nb(woa_nb(att, oq, c, mma), att.wo_b, mma=mma)[0]
+    a = steering_rows.project_draft(a.reshape(b_n, r_n, dim), packs, stage, "attn").reshape(t_n, dim)
     coef_f, x2, _, h2 = mix_nb(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
     fp, fo, fc = coef_f[:, :hc], coef_f[:, hc:2 * hc], coef_f[:, 2 * hc:]
     f = DM.fused_decode_moe_nb(blk.ffn, x2, c, mma=mma)[0]
+    f = steering_rows.project_draft(f.reshape(b_n, r_n, dim), packs, stage, "ffn").reshape(t_n, dim)
     h3 = hc_post_nb(f, h2, fo, fc, c)
     return h3.reshape(b_n, r_n, hc, dim), fp.reshape(b_n, r_n, hc)
 
@@ -1235,13 +1238,13 @@ def decode_block(blk, h, pre, cache, shared, start, c):
     coef_a, x, xq, _ = mix(blk, "attn", c, hf, pre.reshape(-1))
     ap, ao, ac = coef_a[:hc], coef_a[hc:2 * hc], coef_a[2 * hc:]
     tiles = getattr(blk, "_omlx_verify_exact", False)
-    a = blk.sum_ranks(decode_attention(blk.attn, x, xq, cache, shared, start, c, tiles))
+    a = blk.write(decode_attention(blk.attn, x, xq, cache, shared, start, c, tiles), "attn")
     coef_f, x2, _, h2 = mix(blk, "ffn", c, hf, ap, sub=a, post=ao, comb=ac)
     fp, fo, fc = coef_f[:hc], coef_f[hc:2 * hc], coef_f[2 * hc:]
     if tiles or isinstance(blk.ffn.experts, TrellisExperts):
         f = _ffn_nb(blk, x2.reshape(1, -1), c, True).reshape(-1)
     else:
         f = DM.fused_decode_moe(blk.ffn, x2.reshape(1, 1, -1), c)[0].reshape(-1)
-    f = blk.sum_ranks(f)
+    f = blk.write(f, "ffn")
     h3 = hc_post(f, h2, fo, fc, c)
     return h3.reshape(1, 1, hc, dim), fp.reshape(1, 1, hc)

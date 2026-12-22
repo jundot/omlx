@@ -122,6 +122,7 @@ from .speculative.vlm_mtp import (
     run_vlm_mtp_decode,
     vlm_mtp_positioned_sampling_available,
 )
+from .steering import rows as steering_rows
 from .utils.fatal import (
     FATAL_TEARDOWN_TIMEOUT_S,
     fatal_exit,
@@ -817,6 +818,7 @@ def _register_uid_rows(model, uids, samplers, lps_rows) -> None:
 def _unregister_uid_row(model, uid) -> None:
     """Drop a finished request's row so heavy processors are not pinned
     until FIFO eviction; the bounded size stays as the backstop."""
+    steering_rows.release(model, uid)
     with _uid_row_registry_lock:
         _uid_row_registry.pop((id(model), uid), None)
 
@@ -829,6 +831,7 @@ def _unregister_uid_rows_for_model(model) -> None:
     nothing behind that a later engine load could match if ``id(model)`` were
     recycled.
     """
+    steering_rows.release_model(model)
     model_id = id(model)
     with _uid_row_registry_lock:
         for key in [key for key in _uid_row_registry if key[0] == model_id]:
@@ -1445,7 +1448,10 @@ def _prepare_mrope_prompt(self):
 def _patched_ppb_prompt(self, tokens):
     _prepare_mrope_prompt(self)
     # Late-bound so model patches can swap the loop under this wrapper.
-    with _mtp_priming.prefill_scope(self.model, self.uids, tokens, self.prompt_cache):
+    with (
+        _mtp_priming.prefill_scope(self.model, self.uids, tokens, self.prompt_cache),
+        steering_rows.uid_scope(self.model, self.uids),
+    ):
         return PromptProcessingBatch._omlx_base_prompt(self, tokens)
 
 
@@ -5104,11 +5110,12 @@ class Scheduler:
                     first_chunk=processed_tokens == 0,
                 )
                 _bind_prefill_prompt_ids(self.model, request)
-                prefill_out = prefill_model(
-                    input_arr[:, :n_to_process],
-                    cache=prompt_cache,
-                    **model_kwargs,
-                )
+                with steering_rows.scope((request.sampling_params.steering_pack,)):
+                    prefill_out = prefill_model(
+                        input_arr[:, :n_to_process],
+                        cache=prompt_cache,
+                        **model_kwargs,
+                    )
                 if capture_from is not None:
                     self._dflash_seed_prefill(
                         request, prefill_out, capture_from, chunk_start + capture_from
@@ -7376,6 +7383,8 @@ class Scheduler:
         if (
             session is None
             or (drafter is not None and not session.adapter.captures_layers)
+            # The helper Mac runs stock layers.
+            or request.sampling_params.steering_pack is not None
             or not session.accepts(len(tokens) - 1)
         ):
             return False
@@ -8004,7 +8013,8 @@ class Scheduler:
             first_chunk=state.tokens_processed == 0,
         )
         _bind_prefill_prompt_ids(self.model, state.request)
-        prefill_out = prefill_model(chunk, cache=state.cache, **chunk_kwargs)
+        with steering_rows.scope((state.request.sampling_params.steering_pack,)):
+            prefill_out = prefill_model(chunk, cache=state.cache, **chunk_kwargs)
         if capture_from is not None:
             self._dflash_seed_prefill(
                 state.request, prefill_out, capture_from, chunk_start + capture_from
@@ -8197,6 +8207,7 @@ class Scheduler:
             uid = uids[0]
             try:
                 _register_uid_rows(self.model, uids, [state.sampler], [per_row_lps])
+                steering_rows.bind(self.model, uid, request.sampling_params.steering_pack)
                 _mtp_priming.bind_uid(self.model, request.request_id, uid)
                 self._dflash_bind_uid(request.request_id, uid)
                 if hasattr(self.model, "register_rope_delta"):
@@ -12226,6 +12237,9 @@ class Scheduler:
             )
         self._resolve_generation_prompt_start(request)
         self._resolve_system_prefix_end(request)
+        # A packed prefill runs its rows through writers the steering hooks do not see.
+        if request.sampling_params.steering_pack is not None:
+            request.packed_prefill_excluded = True
         if self.moe_offload_stats is not None:
             request.moe_offload_start = self.moe_offload_stats()
 
@@ -15035,6 +15049,7 @@ class Scheduler:
                 request.prompt_cache = None
                 _register_uid_rows(self.model, uids, [sampler], [per_row_lps])
                 uid = uids[0]
+                steering_rows.bind(self.model, uid, request.sampling_params.steering_pack)
                 _mtp_priming.bind_uid(self.model, request.request_id, uid)
                 self._dflash_bind_uid(request.request_id, uid)
                 self.request_id_to_uid[request.request_id] = uid

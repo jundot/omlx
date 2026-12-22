@@ -224,6 +224,7 @@ from .api.utils import (
 )
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, VLMBatchedEngine
 from .engine.distributed import DistributedInferenceError
+from .steering import SteeringPackError, pack_for_model, steering_root
 from .engine.vlm import MINIMAX_M3_MODEL_TYPES, _apply_qwen4_moe_reasoning_mode
 from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
@@ -2163,6 +2164,31 @@ def _resolve_thinking_budget(request, model_id: str | None) -> int | None:
     if ms and ms.thinking_budget_enabled and ms.thinking_budget_tokens:
         return ms.thinking_budget_tokens
     return None
+
+
+def _steering_kwargs(model_id: str | None, engine: BaseEngine) -> dict:
+    """The steering pack the requested model's settings name, as engine kwargs."""
+    ms = get_model_settings_for_request(model_id)
+    pack_id = ms.steering_pack if ms else None
+    if not pack_id:
+        return {}
+    # Cluster ranks and the VLM engine do not run the steering hooks.
+    if type(engine) is not BatchedEngine:
+        raise InvalidRequestError(
+            f"{model_id} uses steering pack {pack_id!r}, but activation steering "
+            "runs only on a single-machine text engine.",
+            field="model",
+        )
+    entry = _server_state.engine_pool.get_entry(resolve_model_id(model_id))
+    try:
+        pack = pack_for_model(
+            steering_root(_server_state.settings_manager.base_path),
+            pack_id,
+            entry.model_path,
+        )
+    except SteeringPackError as exc:
+        raise InvalidRequestError(str(exc), field="model") from None
+    return {"steering_pack": pack}
 
 
 def _resolve_gpu_power_limit(request, model_id: str | None) -> int | None:
@@ -4935,7 +4961,7 @@ async def create_completion(
                 req_xtc_threshold=getattr(request, "xtc_threshold", None),
             )
 
-            gen_kwargs = {}
+            gen_kwargs = _steering_kwargs(request.model, engine)
             thinking_budget = _resolve_thinking_budget(request, request.model)
             if thinking_budget is not None:
                 gen_kwargs["thinking_budget"] = thinking_budget
@@ -5481,6 +5507,7 @@ async def create_chat_completion(
         # Add thinking budget if applicable
         if thinking_budget is not None:
             chat_kwargs["thinking_budget"] = thinking_budget
+        chat_kwargs.update(_steering_kwargs(request.model, engine))
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt
@@ -6442,7 +6469,7 @@ async def stream_completion(
         req_xtc_probability=getattr(request, "xtc_probability", None),
         req_xtc_threshold=getattr(request, "xtc_threshold", None),
     )
-    gen_kwargs = {}
+    gen_kwargs = _steering_kwargs(request.model, engine)
     thinking_budget = _resolve_thinking_budget(request, request.model)
     if thinking_budget is not None:
         gen_kwargs["thinking_budget"] = thinking_budget
@@ -8432,6 +8459,7 @@ async def create_anthropic_message(
         # Add thinking budget if applicable
         if prompt.thinking_budget is not None:
             chat_kwargs["thinking_budget"] = prompt.thinking_budget
+        chat_kwargs.update(_steering_kwargs(request.model, engine))
 
         if is_auto_mode_classifier_request(request):
             # Claude Code sends no thinking field here for non-Claude model
@@ -9253,6 +9281,7 @@ async def create_response(
         # Add thinking budget if applicable
         if thinking_budget is not None:
             chat_kwargs["thinking_budget"] = thinking_budget
+        chat_kwargs.update(_steering_kwargs(request.model, engine))
 
         if prepared_prompt is not None:
             chat_kwargs["_prepared_prompt"] = prepared_prompt

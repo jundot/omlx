@@ -19,9 +19,11 @@ from typing import Any, Callable, Dict, Optional
 from .exceptions import InvalidRequestError
 from .model_profiles import (
     MODEL_SPECIFIC_PROFILE_FIELDS,
+    MODEL_SPECIFIC_REQUEST_FIELDS,
     RENAMED_FIELDS,
     UNIVERSAL_FIELDS_SET,
     filter_profile_fields,
+    filter_request_fields,
     filter_universal_fields,
     normalize_turboquant_kv_bits,
     rename_legacy_fields,
@@ -482,6 +484,8 @@ class ModelSettings:
         specprefill_draft_model: Path to draft model for SpecPrefill.
         specprefill_keep_pct: Keep rate for SpecPrefill (0.1–0.5).
         specprefill_threshold: Min tokens to trigger SpecPrefill.
+        steering_pack: Activation steering pack applied to each request
+            (experimental). Read per request, no reload.
         dflash_enabled: Enable DFlash speculative decoding. Qwen4 MoE, Qwen3.8
             Flash Next, Qwen3.5-family, Qwen3, Laguna and MiMo V2 targets, and GLM-5.3, Gemma 4 and Muse
             Glimmer VLM targets, draft inside the batched engine (Lightning
@@ -648,6 +652,9 @@ class ModelSettings:
     )
     specprefill_keep_pct: Optional[float] = None  # Keep rate (0.1-0.5, default 0.2)
     specprefill_threshold: Optional[int] = None  # Min tokens to trigger (default 8192)
+
+    # Activation steering (experimental): id of a pack in <base_path>/steering
+    steering_pack: str | None = None
 
     # DFlash (block diffusion speculative decoding)
     dflash_enabled: bool = False
@@ -1464,11 +1471,11 @@ class ModelSettingsManager:
     ) -> ModelSettings:
         base = self._settings.get(model_id)
         merged = base.to_dict() if base is not None else {}
-        # Request-time settings still use only universal fields. Engine-
+        # Request-time settings use universal and per-request fields. Engine-
         # construction fields are handled separately by
         # get_exposed_profile_runtime_settings_for_request(), which can
         # trigger an engine variant reload without persisting base settings.
-        merged.update(filter_universal_fields(profile.get("settings", {}) or {}))
+        merged.update(filter_request_fields(profile.get("settings", {}) or {}))
         # A profile overriding penalties / grammar / thinking budget on a
         # vlm_mtp base model would make __post_init__ raise on this
         # request-time merge; drop vlm_mtp for the merged view instead.
@@ -1645,7 +1652,9 @@ class ModelSettingsManager:
         """
         settings = profile.get("settings", {}) or {}
         return any(
-            k in MODEL_SPECIFIC_PROFILE_FIELDS and v is not None
+            k in MODEL_SPECIFIC_PROFILE_FIELDS
+            and k not in MODEL_SPECIFIC_REQUEST_FIELDS
+            and v is not None
             for k, v in settings.items()
         )
 

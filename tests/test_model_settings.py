@@ -1214,3 +1214,16 @@ def test_oq_a8_is_a_model_specific_profile_field():
     for name in ("a8_prefill_enabled", "a8_prefill_min_tokens"):
         assert name in MODEL_SPECIFIC_PROFILE_FIELDS
         assert name not in UNIVERSAL_FIELDS_SET
+
+
+def test_steering_pack_profile_applies_per_request_without_reload(tmp_path):
+    mgr = ModelSettingsManager(tmp_path)
+    mgr.set_settings("ds", ModelSettings(temperature=0.5))
+    mgr.save_profile(
+        "ds", "unlocked", "Unlocked", None, {"steering_pack": "unlock"},
+        expose_as_model=True,
+    )
+    assert mgr.get_settings_for_request("ds:unlocked").steering_pack == "unlock"
+    assert mgr.get_settings_for_request("ds:unlocked").temperature == 0.5
+    assert mgr.get_settings_for_request("ds", resolved_model_id="ds").steering_pack is None
+    assert not mgr._has_engine_fields(mgr.get_profile("ds", "unlocked"))

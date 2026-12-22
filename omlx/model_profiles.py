@@ -94,7 +94,11 @@ MODEL_SPECIFIC_PROFILE_FIELDS = (
     "lora_adapter",
     "loopcd_enabled",
     "loopcd_skip_thinking",
+    "steering_pack",
 )
+
+# Model-specific fields read per request: a profile carrying one needs no engine reload.
+MODEL_SPECIFIC_REQUEST_FIELDS = frozenset({"steering_pack"})
 
 # Excluded — never stored in a profile or template.
 EXCLUDED_FROM_PROFILES = frozenset(
@@ -175,6 +179,11 @@ def _filter_and_sanitize(
 def filter_universal_fields(data: dict[str, Any]) -> dict[str, Any]:
     """Return a new dict of UNIVERSAL_PROFILE_FIELDS keys with real values."""
     return _filter_and_sanitize(data, UNIVERSAL_FIELDS_SET)
+
+
+def filter_request_fields(data: dict[str, Any]) -> dict[str, Any]:
+    """Return a new dict of the fields a profile applies per request, with real values."""
+    return _filter_and_sanitize(data, UNIVERSAL_FIELDS_SET | MODEL_SPECIFIC_REQUEST_FIELDS)
 
 
 def normalize_turboquant_kv_bits(value: Any) -> Any:

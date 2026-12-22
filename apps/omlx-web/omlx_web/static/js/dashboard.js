@@ -74,6 +74,7 @@
         'vlm_mtp_draft_model',
         'vlm_mtp_draft_block_size',
         'lora_adapter',
+        'steering_pack',
     ]);
     const DIFFUSION_UNSUPPORTED_CT_KWARGS = new Set([
         'enable_thinking',
@@ -359,6 +360,7 @@
             loadingGenDefaults: false,
             reasoningParsers: [],
             loraAdapters: [],
+            steeringPacks: { supported: false, folder: '', packs: [] },
             aneTuning: {
                 tuningId: null,
                 modelId: null,
@@ -2011,6 +2013,36 @@
             loraAdapterProblem() {
                 return this.selectedLoraAdapter()?.problem || '';
             },
+            async loadSteeringPacks(modelId) {
+                this.steeringPacks = { supported: false, folder: '', packs: [] };
+                try {
+                    const r = await fetch(`/admin/api/models/${encodeURIComponent(modelId)}/steering-packs`);
+                    if (r.ok) this.steeringPacks = await r.json();
+                    else if (r.status === 401) window.location.href = '/admin';
+                } catch (_) { /* network error */ }
+            },
+            steeringPackOptions() {
+                const current = this.modelSettings.steering_pack;
+                // A saved pack whose folder is gone still shows as selected.
+                if (current && !this.steeringPacks.packs.some(p => p.id === current)) {
+                    const missing = window.t('modal.model_settings.steering_pack_missing');
+                    return [{ id: current, name: current, error: missing }, ...this.steeringPacks.packs];
+                }
+                return this.steeringPacks.packs;
+            },
+            steeringPackDisabled(p) {
+                return !!p.error && p.id !== this.modelSettings.steering_pack;
+            },
+            steeringPackLabel(p) {
+                if (this.steeringPackDisabled(p)) {
+                    return [p.name, window.t('modal.model_settings.steering_pack_unsupported')].join(' · ');
+                }
+                return p.name;
+            },
+            selectedSteeringPack() {
+                const current = this.modelSettings.steering_pack;
+                return current ? this.steeringPackOptions().find(p => p.id === current) || null : null;
+            },
             async loadProfilesForModel(modelId) {
                 const seq = this._applySeq;
                 this.profiles = [];
@@ -2426,6 +2458,7 @@
                     vlm_mtp_draft_model: s.vlm_mtp_draft_model || '',
                     vlm_mtp_draft_block_size: s.vlm_mtp_draft_block_size ?? null,
                     lora_adapter: isDiffusion ? '' : (s.lora_adapter || ''),
+                    steering_pack: isDiffusion ? '' : (s.steering_pack || ''),
                     loopcd_enabled: s.loopcd_enabled === true,
                     loopcd_skip_thinking: s.loopcd_skip_thinking === true,
                     ctKwargEntries,
@@ -3152,6 +3185,7 @@
                         this.loadProfilesForModel(model.id),
                         this.loadTemplates(),
                         this.loadLoraAdapters(model.id),
+                        this.loadSteeringPacks(model.id),
                     ]);
                     if (this.reasoningParsers.length === 0) {
                         try {
@@ -3780,6 +3814,7 @@
                         ? parseInt(ms.vlm_mtp_draft_block_size)
                         : null,
                     lora_adapter: ms.lora_adapter || null,
+                    steering_pack: ms.steering_pack || null,
                     loopcd_enabled: !!ms.loopcd_enabled,
                     loopcd_skip_thinking: !!ms.loopcd_skip_thinking,
                     trust_remote_code: ms.trust_remote_code,
@@ -3854,6 +3889,7 @@
                         vlm_mtp_draft_model: null,
                         vlm_mtp_draft_block_size: null,
                         lora_adapter: null,
+                        steering_pack: null,
                     });
                 }
                 if (this.selectedModel?.embedding_audio_supported) {

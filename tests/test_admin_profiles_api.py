@@ -2182,3 +2182,58 @@ def test_model_alias_rejects_directory_name_in_other_case(client):
 
     assert r.status_code == 400
     assert "conflicts with model directory name 'model-a'" in r.json()["detail"]
+
+
+def _steering_model(c, mgr, tmp_path, hidden=8, layers=2):
+    """model-a as a DeepSeek-V4.1 checkpoint, and ``unlock``, a pack for 8 wide 2 layers."""
+    import mlx.core as mx
+    import numpy as np
+
+    model = tmp_path / "model-a"
+    model.mkdir()
+    (model / "config.json").write_text(
+        json.dumps({"model_type": "deepseek_v41", "hidden_size": hidden,
+                    "num_hidden_layers": layers}),
+        encoding="utf-8",
+    )
+    admin_routes._get_engine_pool().get_entry("model-a").model_path = str(model)
+    folder = mgr.base_path / "steering" / "unlock"
+    folder.mkdir(parents=True)
+    dirs = np.zeros((2, 1, 8), np.float32)
+    dirs[:, 0, 0] = 1
+    mx.save_safetensors(str(folder / "directions.safetensors"), {"directions": mx.array(dirs)})
+    (folder / "pack.json").write_text(json.dumps({
+        "name": "Unlock", "model_type": "deepseek_v41", "hidden_size": 8,
+        "num_layers": 2, "layers": ["0-1"], "alpha": 1.0,
+    }))
+
+
+def test_steering_packs_are_listed_and_checked_against_the_model(client, tmp_path):
+    c, mgr = client
+    _steering_model(c, mgr, tmp_path)
+    listed = c.get("/admin/api/models/model-a/steering-packs").json()
+    assert listed["supported"] is True
+    assert [(p["id"], p["error"]) for p in listed["packs"]] == [("unlock", None)]
+
+    r = c.put("/admin/api/models/model-a/settings", json={"steering_pack": "unlock"})
+    assert r.status_code == 200, r.text
+    assert mgr.get_settings("model-a").steering_pack == "unlock"
+
+    r = c.post(
+        "/admin/api/models/model-a/profiles",
+        json={"name": "gone", "display_name": "Gone", "expose_as_model": True,
+              "settings": {"steering_pack": "missing"}},
+    )
+    assert r.status_code == 422
+    assert "'missing' not found" in r.text
+
+
+def test_steering_pack_for_another_model_is_refused(client, tmp_path):
+    c, mgr = client
+    _steering_model(c, mgr, tmp_path, hidden=16)
+    listed = c.get("/admin/api/models/model-a/steering-packs").json()
+    assert "hidden size 8" in listed["packs"][0]["error"]
+    r = c.put("/admin/api/models/model-a/settings", json={"steering_pack": "unlock"})
+    assert r.status_code == 422
+    assert "hidden size 8" in r.text
+    assert mgr.get_settings("model-a").steering_pack is None

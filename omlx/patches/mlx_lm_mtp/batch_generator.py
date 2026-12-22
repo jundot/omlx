@@ -13,6 +13,7 @@ Auto depth and parking use the measured cost of the whole active batch.
 from __future__ import annotations
 
 import contextlib
+import functools
 import inspect
 import logging
 import math
@@ -28,6 +29,7 @@ import mlx.core as mx
 import numpy as np
 
 from omlx.prefill_progress import get_prefill_tracker
+from omlx.steering import rows as steering_rows
 from omlx.utils.sampling import fused_topk_logprobs, top_k_indices_wide
 
 from .. import live_rows
@@ -140,7 +142,11 @@ def apply() -> bool:
         original_extend = GenerationBatch.extend
 
         def patched_init(self, model, uids, *args, **kwargs):
-            with _prompt_priming.decode_scope(model, uids), _drafter_scope(model, uids):
+            with (
+                _prompt_priming.decode_scope(model, uids),
+                _drafter_scope(model, uids),
+                steering_rows.uid_scope(model, uids),
+            ):
                 original_init(self, model, uids, *args, **kwargs)
             # Do not activate MTP here. Fresh singleton batches created by
             # PromptProcessingBatch.generate() may still be merged into a larger
@@ -320,7 +326,11 @@ def apply() -> bool:
             _maybe_clear_multirow_marker(self)
             model = getattr(self, "model", None)
             uids = getattr(self, "uids", ())
-            with _prompt_priming.decode_scope(model, uids), _drafter_scope(model, uids):
+            with (
+                _prompt_priming.decode_scope(model, uids),
+                _drafter_scope(model, uids),
+                steering_rows.uid_scope(model, uids),
+            ):
                 return patched_next(self, *args, **kwargs)
 
         GenerationBatch.__init__ = patched_init
@@ -1249,6 +1259,23 @@ def _row_value(values: Optional[List[Any]], idx: int, default: Any = None) -> An
         return default
 
 
+def _row_steering(fn):
+    """Run ``fn(gen_batch, ...)`` with the steering packs of ``gen_batch``'s rows.
+
+    MTP steps run some forwards on a subset of the batch (a row batch from
+    ``_make_row_batch``); the subset's own uids say which pack each row uses.
+    """
+
+    @functools.wraps(fn)
+    def scoped(gen_batch, *args, **kwargs):
+        if not steering_rows.steered(gen_batch.model):
+            return fn(gen_batch, *args, **kwargs)
+        with steering_rows.uid_scope(gen_batch.model, gen_batch.uids):
+            return fn(gen_batch, *args, **kwargs)
+
+    return scoped
+
+
 def _make_row_batch(
     gen_batch: Any,
     idx: int,
@@ -1616,6 +1643,7 @@ def _rebuild_singleton_cache(model: Any) -> Optional[List[Any]]:
         return None
 
 
+@_row_steering
 def _reconcile_mtp_to_standard(gen_batch: Any, state: _MtpState) -> bool:
     """Rewind a to-be-dropped MTP singleton into a standard-resumable state.
 
@@ -3306,6 +3334,7 @@ def _queue_dspark_block(host, prepare, gen_batch, state, hidden, packet, k, *, g
     return depth, block
 
 
+@_row_steering
 def _dspark_next_drafts(
     gen_batch: Any,
     state: _MtpState,
@@ -3432,12 +3461,14 @@ def _dspark_draft_jobs(jobs: List[tuple]) -> None:
         depths.setdefault(depth, []).append(job)
     for depth, group in depths.items():
         anchors = [committed[-1:].reshape(1, 1) for _, _, _, committed, _ in group]
-        hidden = host.dspark_hidden_rows(
-            [hidden_rows for _, _, hidden_rows, _, _ in group],
-            anchors,
-            [state.mtp_cache for _, state, _, _, _ in group],
-            draft_length=depth,
-        )
+        uids = (uid for job in group for uid in job[0].uids)
+        with steering_rows.uid_scope(group[0][0].model, uids):
+            hidden = host.dspark_hidden_rows(
+                [hidden_rows for _, _, hidden_rows, _, _ in group],
+                anchors,
+                [state.mtp_cache for _, state, _, _, _ in group],
+                draft_length=depth,
+            )
         for _, state, _, committed, _ in group:
             state.hist_offset += int(committed.shape[0])
         logits = host.dspark_logits(hidden)
@@ -3498,6 +3529,7 @@ def _dspark_draft_jobs(jobs: List[tuple]) -> None:
             mx.async_eval(state.drafts)
 
 
+@_row_steering
 def _chain_next_drafts(
     gen_batch: Any,
     state: _MtpState,
@@ -3689,6 +3721,7 @@ def _chain_next_drafts(
 # ---------------------------------------------------------------------------
 
 
+@_row_steering
 def _post_init_mtp(gen_batch: Any, *, verify_result=None, priming_offset=None) -> None:
     """Bridge from standard ``__init__``'s ``_step()`` into PR 990's cycle 1.
 
@@ -4157,6 +4190,7 @@ def _feed_batch_mains_to_standard(gen_batch: Any, batch_state: _MtpBatchState) -
     return True
 
 
+@_row_steering
 def _feed_next_main_to_standard(
     gen_batch: Any, state: _MtpState, retain_head: bool = False
 ) -> bool:
@@ -4406,6 +4440,7 @@ def _bump_emit_stat(state: _MtpState, source: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+@_row_steering
 def _run_verify_cycle(gen_batch: Any, state: _MtpState) -> None:
     """Dispatch to the depth-k chain cycle or the PR-990 depth-1 legacy cycle."""
     if state.chain:
@@ -4924,6 +4959,7 @@ def _stochastic_verify_tokens(sampler, combined_lp, drafts, draft_accept_lps):
     )
 
 
+@_row_steering
 def _predraft(gen_batch, state, drafter, captured, host_arr, m_arr, anchor) -> bool:
     """Queue the next block draft behind this cycle's acceptance, pre-sync."""
     import mlx.core as mx
@@ -5038,6 +5074,7 @@ def _share_cycle_inputs(sync: Any, state: _MtpState) -> None:
         state.drafts = mx.array(shared_drafts, dtype=mx.uint32)
 
 
+@_row_steering
 def _run_verify_cycle_chain(
     gen_batch: Any,
     state: _MtpState,
@@ -5698,6 +5735,7 @@ def _chain_rollback(
     return False
 
 
+@_row_steering
 def _run_verify_cycle_legacy(gen_batch: Any, state: _MtpState) -> None:
     """Run one verify cycle. Populates ``state.queue`` with 1 (reject) or 2
     (accept) tokens for upcoming emit calls. Updates ``state.next_main`` and

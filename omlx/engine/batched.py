@@ -1248,6 +1248,7 @@ class BatchedEngine(BaseEngine):
             logprobs=bool(kwargs.get("logprobs", False)),
             top_logprobs=kwargs.get("top_logprobs"),
             logit_bias=kwargs.get("logit_bias"),
+            steering_pack=kwargs.get("steering_pack"),
         )
 
         # SpecPrefill: forward per-request overrides to the engine, mirroring
@@ -1341,6 +1342,7 @@ class BatchedEngine(BaseEngine):
             logprobs=bool(kwargs.get("logprobs", False)),
             top_logprobs=kwargs.get("top_logprobs"),
             logit_bias=kwargs.get("logit_bias"),
+            steering_pack=kwargs.get("steering_pack"),
         )
 
         # SpecPrefill: pass per-request overrides to engine

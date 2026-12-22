@@ -430,7 +430,9 @@ class TestChunkedPrefillMRoPE:
                 paged_cache_block_size=0,
             ),
         )
-        request = SimpleNamespace(request_id="mock-without-rope-delta")
+        request = SimpleNamespace(
+            request_id="mock-without-rope-delta", sampling_params=SamplingParams()
+        )
         state = _PrefillState(
             request=request,
             cache=[],

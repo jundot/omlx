@@ -2,6 +2,7 @@
 """Tests for omlx.request module."""
 
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -494,3 +495,19 @@ class TestRequestOutput:
         )
         assert output.tool_calls == tool_calls
         assert len(output.tool_calls) == 2
+
+
+def test_steering_pack_salts_the_cache_key_from_token_zero():
+    pack = SimpleNamespace(cache_key="steering:abc")
+    stock = Request(request_id="a", prompt=[1, 2], sampling_params=SamplingParams())
+    steered = Request(
+        request_id="b", prompt=[1, 2], sampling_params=SamplingParams(steering_pack=pack)
+    )
+    assert stock.vlm_extra_key_ranges_for_cache is None
+    assert steered.vlm_extra_keys_for_cache == ("steering:abc",)
+    assert steered.vlm_extra_key_ranges_for_cache == [(0, ("steering:abc",))]
+    steered.vlm_image_hash, steered.vlm_cache_key_start = "img", 5
+    assert steered.vlm_extra_key_ranges_for_cache == [
+        (0, ("steering:abc",)),
+        (5, ("steering:abc", "img")),
+    ]
