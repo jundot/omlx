@@ -164,20 +164,12 @@ def _filter_and_sanitize(
 
     None and "" are "unset" markers (older clients stored them for cleared
     inputs); under snapshot apply an unset field must be absent, so both are
-    dropped on save and when overlaying stored (possibly legacy) records. An
-    explicit null lora_adapter is kept so a profile can clear the base adapter.
+    dropped on save and when overlaying stored (possibly legacy) records.
     """
     data = rename_legacy_fields(data)
-    filtered = {
+    return {
         k: v for k, v in data.items() if k in allowed and v is not None and v != ""
     }
-    if (
-        "lora_adapter" in data
-        and "lora_adapter" in allowed
-        and data["lora_adapter"] in (None, "")
-    ):
-        filtered["lora_adapter"] = None
-    return filtered
 
 
 def filter_universal_fields(data: dict[str, Any]) -> dict[str, Any]:
@@ -196,8 +188,13 @@ def normalize_turboquant_kv_bits(value: Any) -> Any:
 
 
 def filter_profile_fields(data: dict[str, Any]) -> dict[str, Any]:
-    """Return a new dict of UNIVERSAL + MODEL_SPECIFIC keys with real values."""
+    """Return a new dict of UNIVERSAL + MODEL_SPECIFIC keys with real values.
+
+    A cleared lora_adapter stays as None, so a profile can turn off the base adapter.
+    """
     filtered = _filter_and_sanitize(data, PROFILE_FIELDS_SET)
+    if "lora_adapter" in data and not data["lora_adapter"]:
+        filtered["lora_adapter"] = None
     if "turboquant_kv_bits" in filtered:
         filtered["turboquant_kv_bits"] = normalize_turboquant_kv_bits(
             filtered["turboquant_kv_bits"]
