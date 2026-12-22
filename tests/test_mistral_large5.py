@@ -2008,3 +2008,67 @@ def test_metal3_indexer_matches_reference() -> None:
         scale = mx.max(mx.abs(mx.where(visible, reference, 0.0))).item()
         error = mx.max(mx.abs(mx.where(visible, got - reference, 0.0))).item()
         assert error <= 2e-2 * scale
+
+
+def test_multimodal_batched_pixel_values_encodes_per_image() -> None:
+    mx.random.seed(0)
+    model = Model(_tiny_config(with_vision=True))
+    mx.eval(model.parameters())
+
+    pixel_values = mx.random.normal((3, 3, 56, 56))
+    image_sizes = mx.array([[56, 56], [28, 56], [56, 28]])
+    img = model.config.image_token_index
+    input_ids = mx.array(
+        [[1, img, img, img, img, 2, img, img, 3, img, img, 4]],
+        dtype=mx.int32,
+    )
+
+    expected = model.language_model.model.embed_tokens(input_ids)
+    slices = [
+        (0, 56, 56, [1, 2, 3, 4]),
+        (1, 28, 56, [6, 7]),
+        (2, 56, 28, [9, 10]),
+    ]
+    for idx, h_i, w_i, positions in slices:
+        single_ids = mx.array([[img] * len(positions)], dtype=mx.int32)
+        single = model.get_input_embeddings(
+            single_ids,
+            pixel_values=pixel_values[idx : idx + 1, :, :h_i, :w_i],
+            image_sizes=image_sizes[idx : idx + 1],
+        ).inputs_embeds[0]
+        pos_arr = mx.array(positions, dtype=mx.int32)
+        expected = expected.at[0, pos_arr].add(single - expected[0, pos_arr])
+
+    original_tower = model.vision_tower
+    seen_shapes: list[tuple[int, ...]] = []
+
+    def tracking_tower(x, *args, **kwargs):
+        seen_shapes.append(tuple(x.shape))
+        return original_tower(x, *args, **kwargs)
+
+    model.vision_tower = tracking_tower
+    got = model.get_input_embeddings(
+        input_ids, pixel_values=pixel_values, image_sizes=image_sizes
+    )
+    assert seen_shapes == [(1, 56, 56, 3), (1, 28, 56, 3), (1, 56, 28, 3)]
+    assert mx.array_equal(got.inputs_embeds, expected).item()
+
+    seen_shapes.clear()
+    got_list = model.get_input_embeddings(
+        input_ids,
+        pixel_values=[
+            pixel_values[0],
+            pixel_values[1, :, :28, :56],
+            pixel_values[2, :, :56, :28],
+        ],
+        image_sizes=image_sizes,
+    )
+    assert seen_shapes == [(1, 56, 56, 3), (1, 28, 56, 3), (1, 56, 28, 3)]
+    assert mx.array_equal(got_list.inputs_embeds, expected).item()
+
+    seen_shapes.clear()
+    with pytest.raises(ValueError, match="image_sizes length"):
+        model.get_input_embeddings(
+            input_ids, pixel_values=pixel_values, image_sizes=image_sizes[:2]
+        )
+    assert seen_shapes == []

@@ -76,36 +76,54 @@ class Model(nn.Module):
         image_sizes = kwargs.get("image_sizes")
         cached = kwargs.get("cached_image_features")
         if cached is not None:
-            image_features = cached
-        elif isinstance(pixel_values, list):
-            feats_list: list[mx.array] = []
-            for idx_img, pv in enumerate(pixel_values):
-                pv_arr = mx.array(pv)
-                if pv_arr.ndim == 3:
-                    pv_arr = pv_arr[None, ...]
-                sz = [image_sizes[idx_img]] if image_sizes is not None else None
-                *_, hidden_states = self.vision_tower(
-                    pv_arr.transpose(0, 2, 3, 1),
-                    output_hidden_states=True,
-                    image_sizes=sz,
-                )
-                selected = hidden_states[-1]
-                if selected.ndim == 3 and selected.shape[0] == 1:
-                    selected = selected.squeeze(0)
-                feats_list.append(self.multi_modal_projector(selected, sz))
-            image_features = mx.concatenate(feats_list, axis=0)
-        else:
-            if pixel_values.ndim == 3:
-                pixel_values = pixel_values[None, ...]
-            *_, hidden_states = self.vision_tower(
-                pixel_values.transpose(0, 2, 3, 1),
-                output_hidden_states=True,
-                image_sizes=image_sizes,
+            merged = self._merge_image_features(
+                self.config.image_token_index,
+                cached,
+                inputs_embeds,
+                input_ids,
             )
-            selected = hidden_states[-1]
+            return InputEmbeddingsFeatures(inputs_embeds=merged)
+
+        if isinstance(pixel_values, list):
+            images = pixel_values
+        elif pixel_values.ndim == 3:
+            images = [pixel_values]
+        else:
+            images = [pixel_values[i : i + 1] for i in range(pixel_values.shape[0])]
+
+        if image_sizes is None or len(image_sizes) != len(images):
+            got_len = 0 if image_sizes is None else len(image_sizes)
+            raise ValueError(
+                f"image_sizes length ({got_len}) must match batch size ({len(images)})"
+            )
+
+        # PixtralVisionModel builds a dense (total_patches)^2 block mask
+        # across batched images; encode one image at a time.
+        feats_list: list[mx.array] = []
+        for idx_img, pv in enumerate(images):
+            pv_arr = pv if isinstance(pv, mx.array) else mx.array(pv)
+            if pv_arr.ndim == 3:
+                pv_arr = pv_arr[None, ...]
+            raw_size = image_sizes[idx_img]
+            h_i, w_i = int(raw_size[0]), int(raw_size[1])
+            single_size = [[h_i, w_i]]
+            pv_arr = pv_arr[:, :, :h_i, :w_i]
+            selected, _ = self.vision_tower(
+                pv_arr.transpose(0, 2, 3, 1),
+                output_hidden_states=False,
+                image_sizes=single_size,
+            )
             if selected.ndim == 3 and selected.shape[0] == 1:
                 selected = selected.squeeze(0)
-            image_features = self.multi_modal_projector(selected, image_sizes)
+            feat = self.multi_modal_projector(selected, single_size)
+            if len(images) > 1:
+                mx.eval(feat)
+            feats_list.append(feat)
+        image_features = (
+            feats_list[0]
+            if len(feats_list) == 1
+            else mx.concatenate(feats_list, axis=0)
+        )
 
         merged = self._merge_image_features(
             self.config.image_token_index,
