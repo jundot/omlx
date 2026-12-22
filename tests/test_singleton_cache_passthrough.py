@@ -197,3 +197,37 @@ def test_third_request_joins_a_running_latent_batch():
         extracted = joined.extract(i)
         want = mx.full((1, 1, length, 4), value)
         assert mx.array_equal(extracted.keys[..., :length, :], want).item()
+
+
+def test_ppb_filter_unwraps_singleton_model_cache():
+    class _Singleton:
+        pass
+
+    class _Batched:
+        def __init__(self):
+            self.filtered = None
+
+        def filter(self, keep):
+            self.filtered = list(keep)
+
+        def to_singleton(self):
+            return _Singleton() if self.filtered == [0] else None
+
+    nested = CacheList(CacheList(_Batched()))
+    batch = PromptProcessingBatch(
+        model=object(),
+        uids=[10, 20],
+        caches=[],
+        tokens=[[1], [2]],
+        prefill_step_size=4,
+        samplers=[None, None],
+        fallback_sampler=lambda logits: logits,
+        logits_processors=[[], []],
+        stop_sequences=[StopSequences(), StopSequences()],
+        max_tokens=[8, 8],
+    )
+    batch.prompt_cache = [nested]
+
+    batch.filter([0])
+
+    assert isinstance(batch.prompt_cache[0].caches[0].caches[0], _Singleton)
