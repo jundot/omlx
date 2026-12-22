@@ -282,6 +282,8 @@ SSH options. The registry is written atomically with mode `0600`.
 - Nemotron-H receives a worker-local compatibility hook for its hybrid
   Mamba/attention cache layout and is covered by the real two-rank pipeline
   smoke test.
+- Qwen4 MoE (`qwen4_moe`) runs as a text-only pipeline. Turn on SSD
+  N-gram Offload to keep its n-gram table out of the memory plan.
 - DFlash, SpecPrefill, MTP, VLM MTP, TurboQuant KV, thinking budgets, guided
   grammar, and `logit_bias` are rejected for a distributed deployment rather
   than ignored.

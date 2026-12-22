@@ -945,6 +945,13 @@ def maybe_apply_pre_load_patches(
         if apply_glm5_next_mlx_lm_patch():
             logger.info("GLM-5.3 mlx-lm registration applied for %s", model_name)
 
+    if not for_vlm and model_type == "qwen4_moe":
+        # Same reason as MiniMax-M3: cluster ranks are mlx-lm servers.
+        from ..patches.qwen4_moe_mlx_lm import apply_qwen4_moe_mlx_lm_patch
+
+        if apply_qwen4_moe_mlx_lm_patch():
+            logger.info("Qwen4 MoE mlx-lm registration applied for %s", model_name)
+
     if model_type == "kimi_k31":
         if apply_kimi_k31_patch():
             logger.info("Kimi K3.1 mlx-lm registration applied for %s", model_name)
