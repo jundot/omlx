@@ -63,6 +63,7 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     /// True when the model is structurally compatible with native MTP.
     let mtpCompatible: Bool?
     let mtpCompatibilityReason: String?
+    var drafterError: String? = nil
     /// Qwen4-Exp PLE mmap capability and server-side forced residency decision.
     let qwen4PleSsdOffloadSupported: Bool?
     let qwen4PleSsdOffloadForced: Bool?
@@ -73,6 +74,8 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     var deepseekV41EngramSsdOffloadForced: Bool? = nil
     var deepseekV41EngramResidentBytes: Int64? = nil
     var deepseekV41EngramMmapBytes: Int64? = nil
+    var skipVisionEncoderSupported: Bool? = nil
+    var visionEncoderBytes: Int64? = nil
     var moeExpertOffloadSupported: Bool? = nil
     /// True on M1/M2 for checkpoints that still carry bfloat16 leaves.
     var activationFp16Supported: Bool? = nil
@@ -140,6 +143,7 @@ struct ModelSettingsDTO: Codable, Equatable, Sendable {
     var activationFp16Enabled: Bool? = nil
     var deepseekV41EngramSsdOffload: Bool? = nil
     var deepseekV41CedPrefillEnabled: Bool? = nil
+    var skipVisionEncoder: Bool? = nil
     var prefillHelperNodeId: String? = nil
     var prefillHelperLayers: Int? = nil
     let thinkingBudgetEnabled: Bool?
@@ -244,6 +248,7 @@ struct ModelSettingsPatch: Encodable, Equatable, Sendable {
     var activationFp16Enabled: Bool? = nil
     var deepseekV41EngramSsdOffload: Bool? = nil
     var deepseekV41CedPrefillEnabled: Bool? = nil
+    var skipVisionEncoder: Bool? = nil
     var prefillHelperNodeId: String?? = nil // .some(nil) sends JSON null (off).
     var prefillHelperLayers: Int?? = nil // .some(nil) sends JSON null (auto).
     var thinkingBudgetEnabled: Bool? = nil

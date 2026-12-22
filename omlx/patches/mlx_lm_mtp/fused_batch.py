@@ -355,7 +355,10 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
     batch_state = getattr(batch, "_omlx_mtp_batch_state", None)
     drafter = bg._drafter_for(batch.model)
     use_head_batch = (
-        drafter is None and cache is not None and batched_head.eligible(batch, rows)
+        drafter is None
+        and cache is not None
+        and batched_head.eligible(batch, rows)
+        and not all(bg._context_copy_drafts(row, state, []) for _, row, state in rows)
     )
     if not use_head_batch:
         batched_head.flush(batch_state)

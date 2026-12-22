@@ -1379,15 +1379,24 @@ def _k2_horizon_marker_ids(tokenizer: Any) -> dict[str, int]:
 
 _ERNIE55_THINK_START = "<ernie:think>"
 _ERNIE55_THINK_END = "</ernie:think>"
+_MISTRAL5_THINK_START = "[THINK]"
+_MISTRAL5_THINK_END = "[/THINK]"
 
 
 class Ernie55OutputParserSession:
-    """Normalize ERNIE 5.5 think markers; leave tool parsing to the shared API path."""
+    """Normalize token-based think markers; leave tool parsing to the shared API path."""
 
-    def __init__(self, tokenizer: Any, model_path: str | None = None):
+    def __init__(
+        self,
+        tokenizer: Any,
+        model_path: str | None = None,
+        *,
+        open_marker: str = _ERNIE55_THINK_START,
+        close_marker: str = _ERNIE55_THINK_END,
+    ):
         self._tokenizer = tokenizer
-        self._open_id = _token_id_for_text(tokenizer, _ERNIE55_THINK_START)
-        self._close_id = _token_id_for_text(tokenizer, _ERNIE55_THINK_END)
+        self._open_id = _token_id_for_text(tokenizer, open_marker)
+        self._close_id = _token_id_for_text(tokenizer, close_marker)
         self._in_reasoning = False
         self._detokenizer = create_streaming_detokenizer(tokenizer, model_path)
         if self._detokenizer is not None:
@@ -1467,7 +1476,7 @@ def detect_output_parser(
                     )
                 ),
                 thinking_start_text="<think>",
-                thinking_start_output_text="<think>\n",
+                thinking_start_output_text="<think>",
                 protocol_marker_texts=_BAILING_ROLE_MARKERS,
             )
 
@@ -1481,7 +1490,7 @@ def detect_output_parser(
                 model_path=session_model_path,
             ),
             thinking_start_text=_K2_THINK_MARKERS[0][0],
-            thinking_start_output_text="<think>\n",
+            thinking_start_output_text="<think>",
             thinking_end_text=_K2_THINK_MARKERS[0][1],
             thinking_marker_pairs=_K2_THINK_MARKERS,
             protocol_marker_texts=_K2_MARKERS,
@@ -1494,8 +1503,22 @@ def detect_output_parser(
                 session_tokenizer, model_path=session_model_path
             ),
             thinking_start_text=_ERNIE55_THINK_START,
-            thinking_start_output_text="<think>\n",
+            thinking_start_output_text="<think>",
             thinking_end_text=_ERNIE55_THINK_END,
+        )
+
+    if model_type == "mistral_large5":
+        return OutputParserFactory(
+            kind="mistral_large5",
+            create_session=lambda session_tokenizer: Ernie55OutputParserSession(
+                session_tokenizer,
+                model_path=session_model_path,
+                open_marker=_MISTRAL5_THINK_START,
+                close_marker=_MISTRAL5_THINK_END,
+            ),
+            thinking_start_text=_MISTRAL5_THINK_START,
+            thinking_start_output_text="<think>",
+            thinking_end_text=_MISTRAL5_THINK_END,
         )
 
     if is_harmony_model(model_name, model_config):
@@ -1530,7 +1553,7 @@ def detect_output_parser(
             ),
             stop_token_ids=set(),
             thinking_start_text="<|channel>thought",
-            thinking_start_output_text="<think>\n",
+            thinking_start_output_text="<think>",
             thinking_end_text="<channel|>",
             protocol_marker_texts=(
                 _OPEN_MARKER_BARE,
@@ -1600,7 +1623,7 @@ def detect_output_parser(
             ),
             stop_token_ids=inkling_stop_ids,
             thinking_start_text=_INKLING_CONTENT_THINKING,
-            thinking_start_output_text="<think>\n",
+            thinking_start_output_text="<think>",
             thinking_end_text=_INKLING_END_MESSAGE,
             thinking_end_trailing_text=(
                 _INKLING_MESSAGE_MODEL + _INKLING_CONTENT_TEXT
@@ -1639,7 +1662,7 @@ def detect_output_parser(
                 )
             ),
             stop_token_ids=muse_stop_ids,
-            thinking_start_output_text="<think>\n",
+            thinking_start_output_text="<think>",
             # A forced thinking close ends the reasoning message and opens
             # the visible-answer message.
             thinking_end_text=_MUSE_EOM,
@@ -1663,7 +1686,7 @@ def detect_output_parser(
             ),
             stop_token_ids=minimax_stop_ids,
             thinking_start_text=_MINIMAX_THINK_START,
-            thinking_start_output_text="<think>\n",
+            thinking_start_output_text="<think>",
             thinking_end_text=_MINIMAX_THINK_END,
             protocol_marker_texts=(
                 _MINIMAX_THINK_START,

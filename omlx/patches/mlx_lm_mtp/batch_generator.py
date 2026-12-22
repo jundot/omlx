@@ -741,6 +741,18 @@ def _model_supports_batch_mtp(model: Any) -> bool:
     )
 
 
+def _model_mtp_max_batch(model: Any) -> int | None:
+    for host in (
+        model,
+        getattr(model, "_language_model", None),
+        getattr(model, "language_model", None),
+    ):
+        val = getattr(host, "_omlx_mtp_max_batch", None)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    return None
+
+
 def _is_mtp_batch_eligible(gen_batch: Any) -> bool:
     if not _mtp_common_eligible(gen_batch):
         return False
@@ -749,6 +761,9 @@ def _is_mtp_batch_eligible(gen_batch: Any) -> bool:
         return False
     uids = getattr(gen_batch, "uids", None)
     if uids is None or len(uids) <= 1:
+        return False
+    max_batch = _model_mtp_max_batch(model)
+    if max_batch is not None and len(uids) > max_batch:
         return False
     if _has_grammar_processors(gen_batch):
         return False
@@ -785,6 +800,11 @@ def _ineligibility_reason(gen_batch: Any) -> str:
     if len(uids) != 1:
         if not _model_supports_batch_mtp(gen_batch.model):
             return "this model supports single-request Lightning MTP only"
+        max_batch = _model_mtp_max_batch(gen_batch.model)
+        if max_batch is not None and len(uids) > max_batch:
+            return (
+                f"batch size {len(uids)} exceeds model _omlx_mtp_max_batch={max_batch}"
+            )
         if _has_grammar_processors(gen_batch):
             return "grammar-constrained decoding is single-request only"
         if not _allows_new_mtp_activation(gen_batch, "_omlx_mtp_batch_state"):
@@ -1281,6 +1301,11 @@ def _make_row_batch(
     return row
 
 
+def _live_cache_arrays(cache):
+    live_arrays = getattr(cache, "live_arrays", None)
+    return live_arrays() if live_arrays else getattr(cache, "state", None)
+
+
 def _merge_row_caches(row_caches: List[List[Any]]) -> List[Any]:
     if not row_caches:
         return []
@@ -1303,10 +1328,17 @@ def _replace_cache_rows(
     if not replacements:
         return
     row_caches = [
-        replacements.get(idx) or gen_batch.extract_cache(idx)
+        list(replacements.get(idx) or gen_batch.extract_cache(idx))
         for idx in range(len(gen_batch.uids))
     ]
-    gen_batch.prompt_cache = _merge_row_caches(row_caches)
+    keeps_old_rows = len(replacements) < len(row_caches)
+    for layer_idx in range(len(row_caches[0])):
+        (merged,) = _merge_row_caches([[row[layer_idx]] for row in row_caches])
+        if keeps_old_rows:
+            mx.eval(_live_cache_arrays(merged))
+        gen_batch.prompt_cache[layer_idx] = merged
+        for row in row_caches:
+            row[layer_idx] = None
 
 
 def _initial_batch_forward(gen_batch):
@@ -1845,7 +1877,7 @@ def _sample_draft_with_logprobs(sampler, lp):
     return sampler(lp), _accept_lp_for(sampler, lp)
 
 
-def _sample_draft_sparse(sampler, lp, top_k: int):
+def _sample_draft_sparse(sampler, logits, top_k: int):
     """``sample_with_logprobs`` on the ``top_k`` support only.
 
     Returns the token, the candidate ids and their draft log-densities. The
@@ -1856,10 +1888,12 @@ def _sample_draft_sparse(sampler, lp, top_k: int):
 
     top_p = float(getattr(sampler, "top_p", 0.0) or 0.0)
     temp = float(sampler.temp)
-    ids, vals = fused_topk_logprobs(lp, top_k, normalize=False)
+    ids, vals = fused_topk_logprobs(logits, top_k)
     if 0.0 < top_p < 1.0:
         probs = mx.exp(vals)
         vals = mx.where(mx.cumsum(probs, axis=-1) - probs < top_p, vals, -float("inf"))
+    if sampler.min_p > 0.0:
+        vals = mx.where(vals < vals[:, :1] + math.log(sampler.min_p), -mx.inf, vals)
     scaled = vals * (1.0 / temp)
     pick = mx.random.categorical(scaled)
     token = mx.take_along_axis(ids, pick[:, None], axis=-1).reshape(-1)
@@ -3624,8 +3658,10 @@ def _chain_next_drafts(
                 )
                 logits_2d = _apply_processors(draft_procs, prev, logits_2d)
             lp_2d = _logprobs(logits_2d)
+            if draft_procs is None and _min_p_eligible(sampler, lp_2d.shape[-1]):
+                sparse_k = _MIN_P_DRAFT_CANDIDATES
             if sparse_k:
-                tok, ids, accept_lp = _sample_draft_sparse(sampler, lp_2d, sparse_k)
+                tok, ids, accept_lp = _sample_draft_sparse(sampler, logits_2d, sparse_k)
                 sparse_ids.append(ids)
             else:
                 tok, accept_lp = _sample_draft_with_logprobs(sampler, lp_2d)
@@ -4699,6 +4735,38 @@ def _verify_on_support(ids, logp, drafts, draft_accept_lps, limit=None):
 
 
 _NUCLEUS_CANDIDATES = 512
+_MIN_P_CANDIDATES = 256
+_MIN_P_DRAFT_CANDIDATES = 64
+
+
+def _min_p_eligible(sampler, vocab: int) -> bool:
+    return (
+        vocab > 2 * _MIN_P_CANDIDATES
+        and float(getattr(sampler, "temp", 0.0) or 0.0) > 0.0
+        and 0.0 < float(getattr(sampler, "min_p", 0.0) or 0.0) < 1.0
+        and not 0.0 < float(getattr(sampler, "top_p", 0.0) or 0.0) < 1.0
+        and int(getattr(sampler, "top_k", 0) or 0) == 0
+        and int(getattr(sampler, "min_tokens_to_keep", 1) or 1) == 1
+        and float(getattr(sampler, "xtc_probability", 0.0) or 0.0) <= 0.0
+        and getattr(sampler, "_mtp_sampling_logits", None) is not None
+    )
+
+
+def _min_p_support(samplers, logits):
+    log_min_p, inv_temp = (
+        mx.array(row, dtype=mx.float32)[:, None, None]
+        for row in (
+            [math.log(s.min_p) for s in samplers],
+            [1.0 / s.temp for s in samplers],
+        )
+    )
+    ids = top_k_indices_wide(logits, _MIN_P_CANDIDATES)
+    vals = mx.take_along_axis(logits, ids, axis=-1).astype(mx.float32)
+    cutoff = vals.max(axis=-1, keepdims=True) + log_min_p
+    exact = mx.all(vals.min(axis=-1, keepdims=True) < cutoff, axis=(-2, -1))
+    scaled = mx.where(vals < cutoff, -float("inf"), vals) * inv_temp
+    logp = scaled - mx.logsumexp(scaled, axis=-1, keepdims=True)
+    return ids, logp, exact
 
 
 def _nucleus_verify_eligible(sampler, vocab: int) -> bool:
@@ -4771,6 +4839,10 @@ def _verify_stochastic_batch(samplers, logits, drafts, draft_accept_lps_list):
         ids, logp, exact = _nucleus_support_core(lp, top_p, inv_temp)
         packet = _verify_on_support_batch(ids, logp, drafts, draft_accept_lps_list)
         return mx.concatenate([packet, exact.astype(mx.int32)[:, None]], axis=1), lp
+    if all(_min_p_eligible(s, vocab) for s in samplers):
+        ids, logp, exact = _min_p_support(samplers, logits)
+        packet = _verify_on_support_batch(ids, logp, drafts, draft_accept_lps_list)
+        return mx.concatenate([packet, exact.astype(mx.int32)[:, None]], axis=1), None
     if not any(ks):
         lp = _logprobs(logits)
         host_arr = mx.stack(
@@ -4806,7 +4878,7 @@ def _verify_stochastic_batch(samplers, logits, drafts, draft_accept_lps_list):
     return mx.stack(packets), None
 
 
-def _verify_stochastic(sampler, combined_lp, drafts, draft_accept_lps):
+def _verify_stochastic(sampler, combined_lp, drafts, draft_accept_lps, *, rows=None):
     """``_stochastic_verify_tokens`` packet plus a trailing 1 when it is valid."""
     import mlx.core as mx
 
@@ -4816,6 +4888,11 @@ def _verify_stochastic(sampler, combined_lp, drafts, draft_accept_lps):
         ids, logp, exact = _nucleus_support(sampler, combined_lp)
         packet = _verify_on_support(ids, logp, drafts, draft_accept_lps)
         return mx.concatenate([packet, exact.astype(mx.int32).reshape(1)])
+    if int(drafts.shape[0]) > 0 and _min_p_eligible(sampler, combined_lp.shape[-1]):
+        logits = combined_lp if rows is None else rows
+        return _verify_stochastic_batch(
+            [sampler], logits[None], drafts[None], [draft_accept_lps]
+        )[0][0]
     packet = _stochastic_verify_tokens(sampler, combined_lp, drafts, draft_accept_lps)
     return mx.concatenate([packet, mx.ones((1,), dtype=mx.int32)])
 
@@ -5305,6 +5382,7 @@ def _run_verify_cycle_chain(
                     combined_lp,
                     state.drafts,
                     state.draft_accept_lps,
+                    rows=rows,
                 )
             if can_predraft:
                 m_arr = result[:1]

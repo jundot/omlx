@@ -23,6 +23,7 @@ from mlx.utils import tree_flatten, tree_map
 from mlx_vlm.embedding_loader import load_embedding_model
 from mlx_vlm.utils import load_audio, load_config, load_processor
 
+from ..model_discovery import JINA_OMNI_MODEL_TYPES
 from ..patches.mlx_vlm_embedding_gemma2_compat import (
     apply_mlx_vlm_embedding_gemma2_compat_patch,
 )
@@ -31,11 +32,13 @@ from ..utils.image import _decode_input_audio_data, load_image, validate_image_d
 from ..utils.video import _decode_video_frames
 from .base_model import (
     ENCODER_BATCH_TOKEN_BUDGET,
+    check_media_input_length,
     last_token_pool,
     mean_pooling,
     normalize_embeddings,
     token_budget_batches,
 )
+from .jina_omni_embedding import JinaOmniInputs, JinaOmniModel
 from .mlx_embeddings_compat import (
     patch_qwen3_vl_position_ids_recompute,
     patch_qwen3_vl_processor_for_torch_free_image_loading,
@@ -84,6 +87,8 @@ class _ChatTemplateEmbeddingInputs:
         self, processor, max_length: int, audio_max_seconds: Optional[float] = None
     ):
         self._processor = processor
+        self.tokenizer = processor.tokenizer
+        self.video_processor = processor.video_processor
         self._max_length = max_length
         feature_extractor = getattr(processor, "feature_extractor", None)
         self._sampling_rate = getattr(feature_extractor, "sampling_rate", 16000)
@@ -125,13 +130,7 @@ class _ChatTemplateEmbeddingInputs:
             ),
             **({"videos_kwargs": {"do_sample_frames": False}} if has_video else {}),
         )
-        # Truncation can cut media placeholders, so reject long inputs instead.
-        length = batch["input_ids"].shape[1]
-        if length > self._max_length:
-            raise ValueError(
-                f"Embedding input is {length} tokens, which exceeds the "
-                f"{self._max_length}-token limit for media inputs"
-            )
+        check_media_input_length(batch["input_ids"], self._max_length)
         return batch
 
 
@@ -214,7 +213,8 @@ class MLXEmbeddingModel:
     - Native BERT embedding (no mlx-embeddings dependency)
     - Native Qwen2-decoder embedding (last-token + L2; jina-code, gte-Qwen2)
       — mlx-embeddings has no qwen2 module
-    - mlx-vlm for EmbeddingGemma 2 (text, image, and audio inputs)
+    - mlx-vlm for EmbeddingGemma 2 and Jina Embeddings v5 omni (text, image,
+      audio, and video inputs)
     - mlx-embeddings fallback for other architectures
 
     Example:
@@ -543,8 +543,8 @@ class MLXEmbeddingModel:
                 model_type = json.load(fh).get("model_type")
         except (OSError, ValueError):
             return False
-        context_length = _MLX_VLM_EMBEDDING_CONTEXT.get(model_type)
-        if context_length is None:
+        is_jina_omni = model_type in JINA_OMNI_MODEL_TYPES
+        if not is_jina_omni and model_type not in _MLX_VLM_EMBEDDING_CONTEXT:
             return False
 
         logger.info(f"Loading embedding model via mlx-vlm: {self.model_name}")
@@ -553,21 +553,30 @@ class MLXEmbeddingModel:
         # only when the model's embedding_audio_enabled setting asks for it.
         if not self.audio_enabled:
             config["audio_config"] = None
-        model = load_embedding_model(model_path, config=config)
-        apply_mlx_vlm_embedding_gemma2_compat_patch()
-        processor = load_processor(model_path, add_detokenizer=False)
-        model.max_input_length = context_length
+        if is_jina_omni:
+            model = JinaOmniModel.from_pretrained(model_path, config)
+            model.max_input_length = model.config.max_position_embeddings
+            media = JinaOmniInputs(
+                model_path, config, model.max_input_length, self.audio_max_seconds
+            )
+            self._hidden_size = model.config.hidden_size
+        else:
+            model = load_embedding_model(model_path, config=config)
+            apply_mlx_vlm_embedding_gemma2_compat_patch()
+            processor = load_processor(model_path, add_detokenizer=False)
+            model.max_input_length = _MLX_VLM_EMBEDDING_CONTEXT[model_type]
+            media = _ChatTemplateEmbeddingInputs(
+                processor, model.max_input_length, self.audio_max_seconds
+            )
+            self._hidden_size = model.config.text_config.embedding_dim
 
         self.model = model
         # Text requests use the tokenizer path. The processor's own __call__
         # takes images as its first positional argument.
-        self.processor = processor.tokenizer
-        self._media_processor = _ChatTemplateEmbeddingInputs(
-            processor, context_length, self.audio_max_seconds
-        )
-        self._video_processor = processor.video_processor
+        self.processor = media.tokenizer
+        self._media_processor = media
+        self._video_processor = media.video_processor
         self._supports_audio = getattr(model, "audio_tower", None) is not None
-        self._hidden_size = model.config.text_config.embedding_dim
         self._using_native = False
         self._detect_input_key_remapping()
         self._is_compiled = self._try_compile()
@@ -1066,6 +1075,17 @@ class MLXEmbeddingModel:
 
         max_length = self.effective_max_length(max_length)
         normalized_inputs = self._normalize_embedding_inputs(inputs)
+        media_rows = [
+            row for row, item in enumerate(normalized_inputs) if item.keys() - {"text"}
+        ]
+        if (
+            isinstance(self._media_processor, JinaOmniInputs)
+            and media_rows
+            and len(normalized_inputs) > 1
+        ):
+            return self._embed_media_separately(
+                normalized_inputs, media_rows, max_length, padding, truncation
+            )
         for item in normalized_inputs:
             image_ref = item.get("image")
             if isinstance(image_ref, str):
@@ -1169,6 +1189,33 @@ class MLXEmbeddingModel:
             embeddings=embeddings,
             total_tokens=total_tokens,
             dimensions=dimensions,
+        )
+
+    def _embed_media_separately(
+        self,
+        items: list[dict[str, Any]],
+        media_rows: list[int],
+        max_length: int,
+        padding: bool,
+        truncation: bool,
+    ) -> EmbeddingOutput:
+        groups = [[row] for row in media_rows]
+        text_rows = [row for row in range(len(items)) if row not in media_rows]
+        if text_rows:
+            groups.append(text_rows)
+        outputs = [
+            self.embed([items[row] for row in rows], max_length, padding, truncation)
+            for rows in groups
+        ]
+        vectors = {
+            row: vector
+            for rows, output in zip(groups, outputs)
+            for row, vector in zip(rows, output.embeddings)
+        }
+        return EmbeddingOutput(
+            embeddings=[vectors[row] for row in range(len(items))],
+            total_tokens=sum(output.total_tokens for output in outputs),
+            dimensions=outputs[0].dimensions,
         )
 
     def _text_token_lengths(

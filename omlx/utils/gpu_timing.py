@@ -20,12 +20,17 @@ def faster_on_this_gpu(
     Both are lazy arrays of the same shape. Timed once per ``key``, on the
     caller's own inputs, as the fastest of ``rounds`` runs each, taken in
     turns so both see the same GPU state; later calls return the verdict.
+    A side that builds ``None`` cannot run here and loses without a timing.
     """
     verdict = _FASTER.get(key)
     if verdict is None:
         builds = (candidate, stock)
         fastest = [float("inf"), float("inf")]
-        mx.eval(candidate(), stock())
+        first = candidate(), stock()
+        if first[0] is None or first[1] is None:
+            verdict = _FASTER[key] = first[0] is not None
+            return verdict
+        mx.eval(*first)
         for _ in range(rounds):
             for index, build in enumerate(builds):
                 array = build()

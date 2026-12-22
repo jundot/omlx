@@ -92,6 +92,27 @@ for (const [scheme, bits] of [['affine8', 8], ['affine4', 4], ['turboquant', 4]]
     assert result.returncode == 0, result.stderr
 
 
+def test_skip_vision_encoder_is_sent_only_where_the_toggle_shows():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise dashboard state")
+    script = """
+const assert = require('node:assert/strict');
+globalThis.localStorage = {getItem: () => null};
+globalThis.window = {t: key => key};
+""" + _dashboard_script() + """
+const app = dashboard();
+for (const supported of [true, false]) {
+    app.selectedModel = {skip_vision_encoder_supported: supported};
+    app.modelSettings = app.buildModelSettingsState(app.selectedModel, {skip_vision_encoder: true});
+    const payload = app.buildModelSettingsPayload(app.modelSettings);
+    assert.equal(payload.skip_vision_encoder, supported ? true : undefined);
+}
+"""
+    result = subprocess.run([node], input=script, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
 def test_reasoning_effort_has_presets_and_custom_input():
     """Common strings stay convenient while model-specific values remain usable."""
     html = _model_settings_template()
@@ -222,6 +243,8 @@ def test_model_settings_feature_i18n_keys_exist_in_every_locale():
         "modal.model_settings.qwen_ane_tune_test",
         "modal.model_settings.qwen_ane_tune_throughput",
         "modal.model_settings.qwen_ane_tail_padding",
+        "modal.model_settings.skip_vision_encoder",
+        "modal.model_settings.skip_vision_encoder_hint",
     }
 
     for locale_path in sorted(i18n_dir.glob("*.json")):

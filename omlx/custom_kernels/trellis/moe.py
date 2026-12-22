@@ -3,7 +3,7 @@
 
 Decode (up to ``DECODE_ROWS`` rows) runs two dependent launches: ``gate_up``
 writes each row's output-rotated gate+up partial sums per expert slot and K
-split (plus the shared-gate logit), and ``down`` sums them, applies SwiGLU and
+split (plus the shared-gate logit), and ``down`` sums them, applies the activation and
 the expert's input rotation in every threadgroup and stores the slot's weighted
 contribution; the last threadgroup of each row block to finish (counted in the
 zero-filled tail of the ``down`` output) adds the residual and the
@@ -198,6 +198,13 @@ GU_ROT_HEAD = r"""
         if (tid == 0) xsum_t = float(KR) * u[0];
 """
 
+DN_ACT = """float g = 0.0f, uu = 0.0f;
+                for (int sp = 0; sp < NSPG; ++sp) {
+                    g += hp[sp * (2 * K) + j0 + r];
+                    uu += hp[sp * (2 * K) + K + j0 + r];
+                }
+                const float hv = act(g, uu);"""
+
 DN_ROT_HEAD = r"""
     {
         float u[PPT];
@@ -212,17 +219,12 @@ DN_ROT_HEAD = r"""
             const uint nb = popcount(uint(kh & sb)) & 1u;
             #pragma unroll
             for (int r = 0; r < PPT; ++r) {
-                float g = 0.0f, uu = 0.0f;
-                for (int sp = 0; sp < NSPG; ++sp) {
-                    g += hp[sp * (2 * K) + j0 + r];
-                    uu += hp[sp * (2 * K) + K + j0 + r];
-                }
-                const float hv = act(g, uu);
+                VALUE
                 u[r] += (((sbits >> r) & 1u) ^ nb) ? -hv : hv;
             }
         }
         if (tid == 0) xsum_t = float(KR) * u[0];
-"""
+""".replace("VALUE", DN_ACT)
 
 ROT_SMALL = r"""
     {
@@ -276,15 +278,7 @@ GU_ROT_SMALL = ROT_SMALL.replace("VALUE", "const float hv = float(xp0[j0 + r]);"
 
 DN_ROT_SMALL = r"""
     const device float* hp = h + (size_t(row) * NSEL + s) * NSPG * (2 * K);
-""" + ROT_SMALL.replace(
-    "VALUE",
-    """float g = 0.0f, uu = 0.0f;
-                for (int sp = 0; sp < NSPG; ++sp) {
-                    g += hp[sp * (2 * K) + j0 + r];
-                    uu += hp[sp * (2 * K) + K + j0 + r];
-                }
-                const float hv = act(g, uu);""",
-)
+""" + ROT_SMALL.replace("VALUE", DN_ACT)
 
 PRE_Z = r"""
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -738,9 +732,39 @@ def _shared_constants(source: str) -> str:
     return re.sub(r"\bNB\b", "NBS", re.sub(r"\bW4\b", "W4S", source))
 
 
+_UNGATED_READS = (
+    (
+        DN_ACT,
+        """float g = 0.0f;
+                for (int sp = 0; sp < NSPG; ++sp) g += hp[sp * K + j0 + r];
+                const float hv = act(g);""",
+    ),
+    (", u = float(gp[K + j]);", ";"),
+    ("act(g, u)", "act(g)"),
+    ("act(float(gp[j]), float(gp[K + j]))", "act(float(gp[j]))"),
+    ("(2 * K)", "K"),
+)
+
+
+def _gated(activation: tuple) -> bool:
+    return activation[0] != "relu2"
+
+
+def _gate_up_reads(source: str, activation: tuple) -> str:
+    if _gated(activation):
+        return source
+    for gated, ungated in _UNGATED_READS:
+        source = source.replace(gated, ungated)
+    return source
+
+
 def _activation(activation: tuple) -> str:
     kind, *params = activation
     literals = [f"{float(v)!r}f" for v in params]
+    if kind == "relu2":
+        (scale,) = literals
+        c = f"metal::max({scale} * metal::precise::tanh(g / {scale}), 0.0f)"
+        return f"inline float act(float g) {{ const float c = {c}; return c * c; }}\n"
     if kind == "silu" and not literals:
         body = "return g / (1.0f + metal::precise::exp(-g)) * u;"
     elif kind == "silu":
@@ -864,14 +888,42 @@ def _launch_rows(launch) -> int:
 
 @cache
 def _decode_kernel(
-    mode: str, code: str, shared_code: str, activation=("silu",), small=False
+    mode: str,
+    code: str,
+    shared_code: str,
+    activation=("silu",),
+    small=False,
+    fused_act=False,
 ):
     mixed = shared_code != code
     body = (
-        _decode_body(mode, mixed, small)
+        _gate_up_reads(_decode_body(mode, mixed, small), activation)
         .replace("CENTRE_S", codes.centre_literal(shared_code))
         .replace("CENTRE", codes.centre_literal(code))
     )
+    if fused_act:
+        if mode.startswith("gu"):
+            body = gemv.replace_once(
+                body,
+                "y[size_t(M) * NSEL * NSPLIT * N + tg] = t;",
+                "y[size_t(M) * NSEL * NSPLIT * N + tg] = bfloat(t);",
+            )
+            body = gemv.replace_once(
+                body,
+                "*((device float4*)(y + ((size_t(row) * NSEL + s) * NSPLIT + split) * N + row0)) = float4(z[0], z[1], z[2], z[3]);",
+                "#pragma unroll\n    for (int q = 0; q < 4; ++q) z[q] = act(z[q]);\n    *((device bfloat4*)(y + ((size_t(row) * NSEL + s) * NSPLIT + split) * N + row0)) = bfloat4(float4(z[0], z[1], z[2], z[3]));",
+            )
+        else:
+            body = gemv.replace_once(
+                body,
+                "const device float* hp = h + (size_t(row) * NSEL + s) * NSPG * K;",
+                "const device bfloat* hp = h + (size_t(row) * NSEL + s) * K;",
+            )
+            body = gemv.replace_once(
+                body,
+                "float g = 0.0f;\n                for (int sp = 0; sp < NSPG; ++sp) g += hp[sp * K + j0 + r];\n                const float hv = act(g);",
+                "const float hv = float(hp[j0 + r]);",
+            )
     header = codes.HELPERS + _activation(activation) + codes.group_fma(code, 1)
     if mixed:
         header += _renamed(codes.group_fma(shared_code, 1), "group_fma")
@@ -889,7 +941,7 @@ def _decode_kernel(
     return live_rows.kernel(
         row=_LIVE_ROW.get(mode, _LIVE_ROW["dn"]),
         rows=_launch_rows,
-        name=f"omlx_trellis_moe_{mode}_{code}_{shared_code}_{tag}{'_s' if small else ''}",
+        name=f"omlx_trellis_moe_{mode}_{code}_{shared_code}_{tag}{'_s' if small else ''}{'_fa' if fused_act else ''}",
         input_names=inputs,
         output_names=outputs,
         header=header,
@@ -907,7 +959,7 @@ def _act_rotate_kernel(activation: tuple, kind: str):
         input_names=names,
         output_names=["y", "xsumo"],
         header=codes.HELPERS + _activation(activation),
-        source=source[kind],
+        source=_gate_up_reads(source[kind], activation),
     )
 
 
@@ -934,7 +986,8 @@ class Experts:
 
 @dataclass
 class Shared:
-    """The shared expert's stacked gate+up [2I, H] and down [H, I] matrices."""
+    """The shared expert's stacked gate+up [2I, H] (its one input projection
+    [I, H] under a non-gated activation) and down [H, I] matrices."""
 
     gate_up_words: mx.array
     gate_up_rscale: mx.array
@@ -952,9 +1005,10 @@ class MoEBlock:
     Row scales carry the code unit. ``shared`` is a gated shared expert, or None
     for a block without one in the launches; it may use another code than the
     routed experts. ``activation`` is ``("silu",)``, ``("silu", limit)`` (gate
-    at most ``limit``, up within ``[-limit, limit]``) or ``("situ", beta,
-    linear_beta)``. ``slots`` returns each selected expert's output instead of
-    the weighted sum."""
+    at most ``limit``, up within ``[-limit, limit]``), ``("situ", beta,
+    linear_beta)`` or the non-gated ``("relu2", scale)``,
+    ``max(scale * tanh(g / scale), 0) ** 2`` of ``inter`` gate_up rows per expert.
+    ``slots`` returns each selected expert's output instead of the weighted sum."""
 
     def __init__(
         self,
@@ -978,6 +1032,12 @@ class MoEBlock:
             raise ValueError(
                 f"trellis MoE needs fewer than 1024 experts with one input sign vector each for down, got "
                 f"{n_experts} experts and down signs {tuple(down.isign.shape)}"
+            )
+        self.n_gu = inter * (2 if _gated(activation) else 1)
+        if gate_up.rscale.shape[-1] != self.n_gu:
+            raise ValueError(
+                f"trellis MoE with the {activation[0]} activation reads {self.n_gu} "
+                f"gate_up rows per expert, got {gate_up.rscale.shape[-1]}"
             )
         self.has_sh = shared is not None
         self.code = code
@@ -1035,10 +1095,13 @@ class MoEBlock:
             for c in (code, self.shared_code)
         ]
         self.cf_prefill = mx.array(centres, dtype=mx.float32)
-        self._tmpl_gu = self._tmpl(hidden, self.kr, self.rot_gu, 2 * inter)
+        self._tmpl_gu = self._tmpl(hidden, self.kr, self.rot_gu, self.n_gu)
         self._tmpl_dn = self._tmpl(inter, self.kr_dn, self.rot_dn, hidden) + [
             ("NSPG", hidden // self.kr)
         ]
+        self._gu_fused_act = (
+            not _gated(self.activation) and self.hidden == self.kr and not self.has_sh
+        )
         names = (
             "os_gu",
             "os_dn",
@@ -1087,13 +1150,19 @@ class MoEBlock:
         ]
 
     def _gate_up(self, x, route, mode="gu") -> list[mx.array]:
-        h, i, kr = self.hidden, self.inter, self.kr
+        h, n, kr = self.hidden, self.n_gu, self.kr
         rows, nsel, sh = x.size // h, self.nsel, int(self.has_sh)
         routed = mode == "gu_route"
+        fused = self._gu_fused_act
         lead = rows * int(self.has_sh or routed)
         picks = [(rows, self.top_k)] * 2 if routed else []
         return _decode_kernel(
-            mode, self.code, self.shared_code, small=self.rot_gu < 512
+            mode,
+            self.code,
+            self.shared_code,
+            self.activation if fused else ("silu",),
+            small=self.rot_gu < 512,
+            fused_act=fused,
         )(
             inputs=[
                 self.v_gu,
@@ -1107,16 +1176,22 @@ class MoEBlock:
                 gemv.int_input(rows),
             ],
             template=self._tmpl_gu + ([("LT", route.dtype)] if routed else []),
-            grid=((lead + rows * nsel * (2 * i // 128) * (h // kr)) * 256, 1, 1),
+            grid=((lead + rows * nsel * (n // 128) * (h // kr)) * 256, 1, 1),
             threadgroup=(256, 1, 1),
-            output_shapes=[(rows * nsel * (h // kr) * 2 * i + rows * sh,)] + picks,
-            output_dtypes=[mx.float32] + ([mx.uint32, route.dtype] if routed else []),
+            output_shapes=[(rows * nsel * (h // kr) * n + rows * sh,)] + picks,
+            output_dtypes=[mx.bfloat16 if fused else mx.float32]
+            + ([mx.uint32, route.dtype] if routed else []),
         )
 
     def _down(self, mode, parts, inds, scores, rows, extra=(), **launch):
         nsplit = self.inter // self.kr_dn
         return _decode_kernel(
-            mode, self.code, self.shared_code, self.activation, self.rot_dn < 512
+            mode,
+            self.code,
+            self.shared_code,
+            self.activation,
+            self.rot_dn < 512,
+            fused_act=self._gu_fused_act,
         )(
             inputs=[
                 self.v_dn,
@@ -1254,12 +1329,12 @@ class MoEBlock:
                 scores,
                 sgl,
             ],
-            template=[("N", 2 * i), ("K", h), ("DN", 0)]
+            template=[("N", self.n_gu), ("K", h), ("DN", 0)]
             + [("REM", h // 16 % 32), ("XG", min(ro, 512))]
             + common,
-            grid=(2 * i // 128 * 128, tmax, 1),
+            grid=(self.n_gu // 128 * 128, tmax, 1),
             threadgroup=(128, 1, 1),
-            output_shapes=[(p, 2 * i)],
+            output_shapes=[(p, self.n_gu)],
             output_dtypes=[mx.uint16],
         )
         rd = self.rot_dn

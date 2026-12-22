@@ -1988,6 +1988,8 @@ def test_qwen4_batch_verify_routes_in_projection_on_ultra_without_nax(
     outputs = []
     for ultra in (False, True):
         monkeypatch.setattr(prework_mod, "_ultra_without_nax", lambda v=ultra: v)
+        if ultra:
+            monkeypatch.setattr(qwen35_verify_qmm, "is_nax_available", lambda: False)
         routed.clear()
         out, _, tx = _verify_block(
             module, inputs, conv_state, recurrent_state, row_exact=False

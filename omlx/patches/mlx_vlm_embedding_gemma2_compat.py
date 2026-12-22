@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Adapt mlx-vlm's torch-free EmbeddingGemma 2 processor to transformers 5.25."""
 
+import inspect
+
 from mlx_vlm.models.embedding_gemma2.processing_embedding_gemma2 import (
     EmbeddingGemma2Processor,
 )
@@ -17,7 +19,8 @@ def _resolve_subprocessors(
     subprocessors = cls._get_arguments_from_pretrained(
         pretrained_model_name_or_path, processor_dict, **kwargs
     )
-    processor_dict.update(zip(cls.get_attributes(), subprocessors))
+    names = list(inspect.signature(cls.__init__).parameters)[1:]
+    processor_dict.update(zip(names, subprocessors))
     return processor_dict, kwargs
 
 

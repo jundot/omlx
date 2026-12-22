@@ -160,12 +160,14 @@ def _on_nax_host() -> bool:
     return _nax_host
 
 
-def _nax_rows_ok(rows: int, w) -> bool:
+def _nax_rows_ok(rows: int, w, min_rows_per_expert: int = 4) -> bool:
     if rows < 16 or w.ndim != 3:
         return False
     experts = max(int(w.shape[0]), 1)
     # Prefill and row-exact verify must keep MLX's qmv reduction order.
-    return rows >= 4 * experts or (rows >= experts and is_verify_armed())
+    return rows >= min_rows_per_expert * experts or (
+        rows >= experts and is_verify_armed()
+    )
 
 
 def _nax_sorted_gather_qmm(x, w, args, kwargs):
@@ -270,7 +272,9 @@ def _swiglu_limit(activation):
     return _UNSUPPORTED
 
 
-def fused_gate_up_activation(proj, x, indices, activation, token_rows=None):
+def fused_gate_up_activation(
+    proj, x, indices, activation, token_rows=None, min_rows_per_expert: int = 4
+):
     """``activation(x_up, x_gate)`` of a fused ``[gate; up]`` projection in
     one kernel, or None.
 
@@ -278,10 +282,10 @@ def fused_gate_up_activation(proj, x, indices, activation, token_rows=None):
     rows followed by the up rows, ``x`` / ``indices`` the sorted routed rows
     (``[M, 1, K]`` / ``[M]``) of what would be a ``sorted_indices=True``
     call. Where that call would run on the NAX sorted gather kernel (this
-    wrapper installed on an M5 host, enough rows per expert for the current mode, a
-    layout ``m5_gather_qmm_nax`` supports, no per-expert bias) and the
-    activation is a SwiGLU this module knows, the activation runs in the
-    kernel's epilogue (``m5_gather_qmm_nax.sorted_gather_qmm_swiglu``,
+    wrapper installed on an M5 host, >= 16 rows and >= ``min_rows_per_expert``
+    rows per expert, a layout ``m5_gather_qmm_nax`` supports, no per-expert
+    bias) and the activation is a SwiGLU this module knows, the activation
+    runs in the kernel's epilogue (``m5_gather_qmm_nax.sorted_gather_qmm_swiglu``,
     self-tested bit-identical to the unfused path) and only the ``[M, 1,
     N / 2]`` result is written. None otherwise: the caller runs the
     projection, the split and the activation itself.
@@ -309,7 +313,7 @@ def fused_gate_up_activation(proj, x, indices, activation, token_rows=None):
         return None
     if not isinstance(x, mx.array) or not isinstance(indices, mx.array):
         return None
-    if not _nax_rows_ok(x.shape[0] if x.ndim == 3 else 0, w):
+    if not _nax_rows_ok(x.shape[0] if x.ndim == 3 else 0, w, min_rows_per_expert):
         return None
     kw = dict(
         group_size=int(proj.group_size),
@@ -327,6 +331,35 @@ def fused_gate_up_activation(proj, x, indices, activation, token_rows=None):
                 return out
     return _nax.sorted_gather_qmm_swiglu(
         x, w, scales, proj.get("biases"), indices, **kw
+    )
+
+
+def nax_sorted_switch(switch_mlp, x_tok, row_map, indices):
+    """Sorted expert rows of a gate+up fused ``SwitchGLU`` on the tensor units
+    from one row per expert, or None where those kernels do not apply."""
+    gate_up = switch_mlp.get("gate_up_proj")
+    down = switch_mlp.get("down_proj")
+    if gate_up is None or "scales" not in down or "bias" in down or "global_scale" in down:
+        return None
+    x_act = fused_gate_up_activation(
+        gate_up,
+        x_tok[row_map],
+        indices,
+        switch_mlp.activation,
+        token_rows=(x_tok, row_map),
+        min_rows_per_expert=1,
+    )
+    if x_act is None:
+        return None
+    return _nax.sorted_gather_qmm(
+        x_act,
+        down["weight"],
+        down["scales"],
+        down.get("biases"),
+        indices,
+        group_size=down.group_size,
+        bits=down.bits,
+        mode=down.mode,
     )
 
 

@@ -153,6 +153,7 @@ class ModelConfig:
     # Draft weights and standalone forward are separate from server verification.
     preserve_mtp: bool = False
     ced_prefill: bool = False
+    bos_sink_guard: bool = False
     # Prefill chunks of at least a8_prefill_min_tokens tokens with INT8
     # activations on GPUs with INT8 tensor units.
     a8_prefill: bool = False

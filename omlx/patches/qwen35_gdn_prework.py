@@ -43,7 +43,7 @@ import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
-from ..lora_adapters import LoRALinear, lora_base
+from ..lora_adapters import lora_base
 from ..oqh.trellis import TrellisLinear
 from . import live_rows, qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
 from .module_cache import cached_per_module, stacked_weights
@@ -1729,7 +1729,7 @@ def _quantized_launch(linear):
 
 
 def _with_adapter(kernel, module):
-    if kernel is None or not isinstance(module, LoRALinear):
+    if kernel is None or lora_base(module) is module:
         return kernel
     return lambda x: module.add_delta(x, kernel(x))
 

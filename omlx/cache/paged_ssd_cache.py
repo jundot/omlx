@@ -375,7 +375,7 @@ _NUMERICS_REVISIONS = {
     "mlx_vlm.models.phi4mm.vision": "mlx-vlm-36494b4",
     "mlx_vlm.models.mage_vl.vision": "mlx-vlm-36494b4",
     # oMLX's Muse Glimmer swaps the position grid axes of non-square images.
-    "mlx_vlm.models.muse_glimmer.vision": "glimmer-position-xy-1",
+    "mlx_vlm.models.muse_glimmer.vision": "glimmer-position-ij-1",
     # Hy4 Flash blocks stored after a restore before #5534 hold wrong ranges.
     "omlx.patches.hy_v4.flash": "hy4-flash-ranges-1",
     "mlx_lm.models.llama4": "chunked-kv-blocks-1",
@@ -434,6 +434,12 @@ def numerics_revision_for_model(model: Any) -> str | None:
         for module in modules
     ):
         revisions.add("ced-prefill-2")
+    if any(
+        type(module).__module__ == _DEEPSEEK_V41_LANGUAGE_MODULE
+        and getattr(getattr(module, "_config", None), "bos_sink_guard", False)
+        for module in modules
+    ):
+        revisions.add("bos-sink-guard-1")
     # A8 prefill computes KV from INT8 activations. apply_qwen35_oq_a8_patch
     # tags the modules of a model; DeepSeek V4.1 keeps the flag in its config.
     # MiniMax M3 tags its projections and expert banks (minimax_m3_compat.a8).
@@ -4718,12 +4724,42 @@ class PagedSSDCacheManager(CacheManager):
         return files
 
     @staticmethod
+    def _rotating_snapshots(f, size: int) -> list[tuple[int, int]]:
+        length = int.from_bytes(f.read(8), "little")
+        if not 0 < length <= min(size - 8, 8 * 1024**2):
+            return []
+        try:
+            header = json.loads(f.read(length))
+            types = json.loads(header["__metadata__"]["layer_cache_types"])
+            prefixes = tuple(
+                f"layer_{i}_state_"
+                for i, kind in enumerate(types)
+                if kind in _ROTATING_CACHE_TYPES
+            )
+            if not prefixes:
+                return []
+            base = 8 + length
+            skips = []
+            for name, tensor in header.items():
+                if name.startswith(prefixes):
+                    start, end = tensor["data_offsets"]
+                    if type(start) is not int or type(end) is not int:
+                        return []
+                    if not 0 <= start <= end <= size - base:
+                        return []
+                    skips.append((base + start, base + end))
+            return sorted(skips)
+        except (KeyError, ValueError, TypeError, RecursionError):
+            return []
+
+    @staticmethod
     def warm_files(
         files: list[tuple[Path, int]],
         stop: threading.Event,
+        skip_superseded_rotating: bool = False,
         chunk_bytes: int = 8 * 1024**2,
     ) -> tuple[int, int]:
-        """Read ``files`` once so that the OS page cache holds them.
+        """Warm the pages consumed by a prefix restore.
 
         Plain file I/O without MLX, so it can run beside inference. Returns
         the number of files and bytes read. Stops early once ``stop`` is set.
@@ -4731,13 +4767,28 @@ class PagedSSDCacheManager(CacheManager):
         view = memoryview(bytearray(chunk_bytes))
         n_files = 0
         n_bytes = 0
-        for path, _size in files:
+        for i, (path, _size) in enumerate(files):
             try:
                 with open(path, "rb", buffering=0) as f:
-                    while got := f.readinto(view):
-                        n_bytes += got
+                    size = os.fstat(f.fileno()).st_size
+                    skips = []
+                    if skip_superseded_rotating and i + 1 < len(files):
+                        skips = PagedSSDCacheManager._rotating_snapshots(f, size)
+                        n_bytes += f.tell()
                         if stop.is_set():
                             return n_files, n_bytes
+                    for start, end in [*skips, (size, size)]:
+                        left = start - f.tell()
+                        while left > 0:
+                            got = f.readinto(view[:left])
+                            if not got:
+                                break
+                            n_bytes += got
+                            left -= got
+                            if stop.is_set():
+                                return n_files, n_bytes
+                        if end > f.tell():
+                            f.seek(end)
             except OSError as exc:
                 logger.debug("SSD prefetch skipped %s: %s", path, exc)
                 continue

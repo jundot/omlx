@@ -115,12 +115,13 @@ class ContextCopy:
         ``history`` (about 3 ms per 44K prompt tokens on M5 Ultra).
         """
         ids = self._ids
-        rebuilt = len(ids) != len(history) or (ids and ids[-1] != history[-1])
+        known = len(ids)
+        rebuilt = not 0 < known <= len(history) or ids[-1] != history[known - 1]
         if rebuilt:
             self._rebuild(history)
             ids = self._ids
         recent = self._recent
-        for token in committed:
+        for token in [*history[len(ids) :], *committed]:
             ids.append(token)
             end = len(ids) - 1
             if end >= 2:
