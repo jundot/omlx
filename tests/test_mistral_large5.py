@@ -360,7 +360,7 @@ def test_decode_switch_mlp_matches_stock_expert_order(
         (mx.arange(16 * 16 * 10).reshape(16, 16, 10) * 7 + 9) % experts
     ).astype(mx.uint32)
     scores = mx.softmax(mx.random.normal((16, 16, 10), key=mx.random.key(31)), axis=-1)
-    shapes = ((1, 1), (1, 6), (1, 16), (2, 4), (16, 1))
+    shapes = ((1, 1), (1, 3), (1, 6), (1, 16), (2, 4), (16, 1))
     expected = []
     for b, t in shapes:
         h = switch.w1(mx.expand_dims(x[:b, :t], (-2, -3)), indices[:b, :t])
@@ -391,6 +391,17 @@ def test_decode_switch_mlp_matches_stock_expert_order(
         assert stock_calls == []
         assert actual.shape == weighted.shape
         assert mx.allclose(actual, weighted, rtol=2e-2, atol=5e-2).item()
+        if (b, t) == (1, 3):
+            serial = [
+                switch(
+                    x[:1, i : i + 1],
+                    indices[:1, i : i + 1],
+                    scores=scores[:1, i : i + 1],
+                    weighted_sum=True,
+                )
+                for i in range(t)
+            ]
+            assert mx.array_equal(actual, mx.concatenate(serial, axis=1)).item()
 
 
 @needs_nax
