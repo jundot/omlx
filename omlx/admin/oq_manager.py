@@ -7,6 +7,7 @@ as hf_downloader.py (DownloadTask / HFDownloader).
 
 import asyncio
 import enum
+import gc
 import hashlib
 import json
 import logging
@@ -30,6 +31,7 @@ from ..model_discovery import _decode_hf_cache_model_id, _has_vision_subconfig
 from ..model_settings import is_qwen4_exp_model_type
 from ..oq import source_config
 from ..oqh import format as oqh_format
+from ..utils.proc_memory import release_free_malloc_memory
 
 logger = logging.getLogger(__name__)
 
@@ -689,44 +691,56 @@ class OQManager:
 
                 from ..oq import quantize_oq_streaming
 
-                await asyncio.to_thread(
-                    quantize_oq_streaming,
-                    task.model_path,
-                    task.output_path,
-                    task.oq_level,
-                    task.group_size,
-                    _progress_cb,
-                    task.text_only,
-                    None,  # target_bpw
-                    None,  # hard_cap_bpw
-                    task.sensitivity_model_path,
-                    task.dtype,
-                    task.preserve_mtp,
-                    task.auto_proxy_sensitivity,
-                    trust_remote_code=task.trust_remote_code,
-                    enhanced=task.enhanced,
-                    imatrix_cache_path=task.imatrix_cache_path,
-                    imatrix_reuse_cache=task.imatrix_reuse_cache,
-                    imatrix_strict=task.imatrix_strict,
-                    imatrix_num_samples=task.imatrix_num_samples,
-                    imatrix_seq_length=task.imatrix_seq_length,
-                    preserve_ngram_table=task.preserve_ngram_table,
-                    hadamard=task.hadamard,
-                    search_helpers=task.search_helpers,
-                )
-
-                if task_id in self._cancelled:
-                    return
-
-                if task.mtp_assistant_model_path:
-                    from ..oq import combine_mtp_into_output
-
-                    _progress_cb("saving", 97.0, "Merging MTP head...")
+                try:
                     await asyncio.to_thread(
-                        combine_mtp_into_output,
+                        quantize_oq_streaming,
+                        task.model_path,
                         task.output_path,
-                        task.mtp_assistant_model_path,
+                        task.oq_level,
+                        task.group_size,
+                        _progress_cb,
+                        task.text_only,
+                        None,  # target_bpw
+                        None,  # hard_cap_bpw
+                        task.sensitivity_model_path,
+                        task.dtype,
+                        task.preserve_mtp,
+                        task.auto_proxy_sensitivity,
+                        trust_remote_code=task.trust_remote_code,
+                        enhanced=task.enhanced,
+                        imatrix_cache_path=task.imatrix_cache_path,
+                        imatrix_reuse_cache=task.imatrix_reuse_cache,
+                        imatrix_strict=task.imatrix_strict,
+                        imatrix_num_samples=task.imatrix_num_samples,
+                        imatrix_seq_length=task.imatrix_seq_length,
+                        preserve_ngram_table=task.preserve_ngram_table,
+                        hadamard=task.hadamard,
+                        search_helpers=task.search_helpers,
                     )
+
+                    if task_id in self._cancelled:
+                        return
+
+                    if task.mtp_assistant_model_path:
+                        from ..oq import combine_mtp_into_output
+
+                        _progress_cb("saving", 97.0, "Merging MTP head...")
+                        await asyncio.to_thread(
+                            combine_mtp_into_output,
+                            task.output_path,
+                            task.mtp_assistant_model_path,
+                        )
+                finally:
+                    gc.collect()
+                    if HAS_MLX:
+                        try:
+                            mx.synchronize()
+                            mx.clear_cache()
+                        except Exception:
+                            logger.warning(
+                                "oQ quantization memory cleanup failed", exc_info=True
+                            )
+                    release_free_malloc_memory()
 
                 if task_id in self._cancelled:
                     return

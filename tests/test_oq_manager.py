@@ -479,6 +479,42 @@ class TestOQManagerAssistantCombine:
         assert combine_calls == [(task.output_path, str(assistant))]
 
     @pytest.mark.asyncio
+    async def test_completed_task_releases_mlx_buffers(self, fp_model_dir, monkeypatch):
+        from omlx.admin import oq_manager as manager_module
+
+        source = fp_model_dir / "Llama-3B"
+        events = []
+
+        def _fake_quantize(model_path, output_path, *args, **kwargs):
+            events.clear()
+            events.append("quantize")
+            Path(output_path).mkdir(parents=True)
+
+        monkeypatch.setattr("omlx.oq.quantize_oq_streaming", _fake_quantize)
+        monkeypatch.setattr(manager_module, "HAS_MLX", True)
+        monkeypatch.setattr(
+            manager_module, "gc", SimpleNamespace(collect=lambda: events.append("gc"))
+        )
+        monkeypatch.setattr(
+            manager_module.mx, "synchronize", lambda: events.append("sync")
+        )
+        monkeypatch.setattr(
+            manager_module.mx, "clear_cache", lambda: events.append("clear_cache")
+        )
+        monkeypatch.setattr(
+            manager_module,
+            "release_free_malloc_memory",
+            lambda: events.append("release"),
+        )
+
+        manager = OQManager(model_dirs=[str(fp_model_dir)])
+        task = await manager.start_quantization(str(source), 4)
+        await manager._active_tasks[task.task_id]
+
+        assert task.status is QuantStatus.COMPLETED
+        assert events == ["quantize", "gc", "sync", "clear_cache", "release"]
+
+    @pytest.mark.asyncio
     async def test_run_dispatches_gemma4_assistant_to_legacy_combine(
         self, tmp_path, monkeypatch
     ):
