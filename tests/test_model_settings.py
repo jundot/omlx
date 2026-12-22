@@ -434,7 +434,11 @@ class TestModelSettingsManager:
             settings_file.write_text("{not json")
             manager = ModelSettingsManager(Path(tmpdir))
 
-            assert manager.add_initial_settings({"new": {"top_k": 20}}) == []
+            result = manager.add_initial_settings({"new": {"top_k": 20}})
+
+            assert result.added == []
+            assert result.pending == ["new"]
+            assert result.error
             assert settings_file.read_text() == "{not json"
 
     def test_initial_settings_keep_records_on_disk(self):
@@ -447,15 +451,32 @@ class TestModelSettingsManager:
             )
             manager = ModelSettingsManager(Path(tmpdir))
 
-            added = manager.add_initial_settings(
+            result = manager.add_initial_settings(
                 {"old": {"top_k": 1}, "broken": {"top_k": 1}, "new": {"top_k": 20}}
             )
 
-            assert added == ["new"]
+            assert result.added == ["new"]
+            assert result.pending == []
+            assert result.error is None
             models = json.loads(settings_file.read_text())["models"]
             assert models["old"] == old
             assert models["broken"] == broken
             assert models["new"]["top_k"] == 20
+
+    def test_initial_settings_write_failure_reports_pending(self, tmp_path, monkeypatch):
+        manager = ModelSettingsManager(tmp_path)
+
+        def fail_write(data):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(manager, "_write_settings_file", fail_write)
+
+        result = manager.add_initial_settings({"new": {"top_k": 20}})
+
+        assert result.added == []
+        assert result.pending == ["new"]
+        assert "disk full" in result.error
+        assert not manager.has_settings("new")
 
     def test_set_settings(self):
         """Test setting and saving settings."""

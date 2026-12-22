@@ -89,6 +89,7 @@ from ..model_profiles import (
     filter_universal_fields,
 )
 from ..model_settings import (
+    InitialSettingsResult,
     MAX_LIGHTNING_MTP_DRAFT_TOKENS,
     ModelSettings,
     ModelSettingsManager,
@@ -1503,7 +1504,7 @@ def _apply_log_level_runtime(level: str) -> None:
 
 async def _apply_model_dirs_runtime(
     model_dirs: list[str], *, writable: bool = True
-) -> tuple[bool, str]:
+) -> tuple[bool, str, InitialSettingsResult]:
     """
     Apply model directories change at runtime by re-scanning models.
 
@@ -1514,7 +1515,7 @@ async def _apply_model_dirs_runtime(
     4. Re-discover models from the new directories
 
     Returns:
-        Tuple of (success, message)
+        Tuple of (success, message, initial settings result)
     """
     from pathlib import Path
 
@@ -1525,10 +1526,14 @@ async def _apply_model_dirs_runtime(
     from ..server import _server_state
 
     if _server_state.engine_pool is None:
-        return False, "Engine pool not initialized"
+        return False, "Engine pool not initialized", InitialSettingsResult([], [])
 
     if not model_dirs:
-        return False, "At least one model directory is required"
+        return (
+            False,
+            "At least one model directory is required",
+            InitialSettingsResult([], []),
+        )
 
     primary_path = Path(model_dirs[0]).expanduser().resolve()
     dir_error = (
@@ -1537,7 +1542,7 @@ async def _apply_model_dirs_runtime(
         else model_directory_access_error(primary_path)
     )
     if dir_error is not None:
-        return False, dir_error
+        return False, dir_error, InitialSettingsResult([], [])
 
     active_model_dirs = [str(primary_path)]
     for model_dir in model_dirs[1:]:
@@ -1585,21 +1590,26 @@ async def _apply_model_dirs_runtime(
         _hf_uploader.update_model_dirs(active_model_dirs)
 
     # Re-discover models from new directories
+    settings_result = InitialSettingsResult([], [])
     try:
         pool.discover_models(active_model_dirs, pinned_models)
         if _server_state.settings_manager is not None:
-            pool.apply_settings_overrides(_server_state.settings_manager)
+            settings_result = pool.apply_settings_overrides(
+                _server_state.settings_manager
+            )
     except Exception as e:
-        return False, f"Failed to discover models: {e}"
+        return False, f"Failed to discover models: {e}", settings_result
 
     dir_count = len(active_model_dirs)
-    return True, (
+    return (
+        True,
         f"Re-discovered {pool.model_count} models "
-        f"from {dir_count} director{'ies' if dir_count > 1 else 'y'}"
+        f"from {dir_count} director{'ies' if dir_count > 1 else 'y'}",
+        settings_result,
     )
 
 
-async def _reload_models() -> tuple[bool, str]:
+async def _reload_models() -> tuple[bool, str, InitialSettingsResult]:
     """
     Reload models: re-read model_settings.json, re-scan dirs, re-apply overrides,
     and preload pinned models.
@@ -1608,16 +1618,16 @@ async def _reload_models() -> tuple[bool, str]:
     the model inventory and per-model settings.
 
     Returns:
-        Tuple of (success, message)
+        Tuple of (success, message, initial settings result)
     """
     from ..server import _server_state
 
     if _server_state.engine_pool is None:
-        return False, "Engine pool not initialized"
+        return False, "Engine pool not initialized", InitialSettingsResult([], [])
 
     global_settings = _get_global_settings()
     if global_settings is None:
-        return False, "Global settings not initialized"
+        return False, "Global settings not initialized", InitialSettingsResult([], [])
 
     # Re-read model_settings.json from disk
     settings_manager = _get_settings_manager()
@@ -1628,16 +1638,18 @@ async def _reload_models() -> tuple[bool, str]:
     model_dirs = [str(d) for d in global_settings.get_effective_model_dirs()]
 
     # Unload all, re-discover, re-apply overrides
-    success, msg = await _apply_model_dirs_runtime(model_dirs, writable=False)
+    success, msg, settings_result = await _apply_model_dirs_runtime(
+        model_dirs, writable=False
+    )
     if not success:
-        return False, msg
+        return False, msg, settings_result
 
     # Preload pinned models
     pool = _server_state.engine_pool
     if pool is not None:
         await pool.preload_pinned_models()
 
-    return True, msg
+    return True, msg, settings_result
 
 
 async def _apply_memory_guard_tier_runtime(
@@ -3158,9 +3170,14 @@ async def import_mtplx(
 @router.post("/api/reload")
 async def reload_models(is_admin: bool = Depends(require_admin)):
     """Reload models: re-read model settings, re-discover models, preload pinned."""
-    success, message = await _reload_models()
+    success, message, settings_result = await _reload_models()
     if success:
-        return {"status": "ok", "message": message}
+        return {
+            "status": "ok",
+            "message": message,
+            "settings_pending": settings_result.pending,
+            "settings_error": settings_result.error,
+        }
     raise HTTPException(status_code=500, detail=message)
 
 
@@ -5541,6 +5558,7 @@ async def update_global_settings(
 
     # Track which settings were applied at runtime
     runtime_applied: list[str] = []
+    settings_result = InitialSettingsResult([], [])
     pending_embedding_batch_size: int | None = None
     previous_embedding_batch_size: int | None = None
     pending_max_concurrent_requests: int | None = None
@@ -5691,7 +5709,9 @@ async def update_global_settings(
             effective_dirs = [
                 str(d) for d in global_settings.get_effective_model_dirs(new_dirs)
             ]
-            success, msg = await _apply_model_dirs_runtime(effective_dirs)
+            success, msg, settings_result = await _apply_model_dirs_runtime(
+                effective_dirs
+            )
             if success:
                 global_settings.model.model_dirs = new_dirs
                 global_settings.model.model_dir = new_dirs[0] if new_dirs else None
@@ -6159,7 +6179,7 @@ async def update_global_settings(
             effective_dirs = [
                 str(d) for d in global_settings.get_effective_model_dirs()
             ]
-            success, msg = await _apply_model_dirs_runtime(
+            success, msg, settings_result = await _apply_model_dirs_runtime(
                 effective_dirs, writable=False
             )
             if not success:
@@ -6775,6 +6795,8 @@ async def update_global_settings(
         "message": message,
         "runtime_applied": runtime_applied,
         "claude_desktop": claude_desktop_result,
+        "settings_pending": settings_result.pending,
+        "settings_error": settings_result.error,
     }
 
 
