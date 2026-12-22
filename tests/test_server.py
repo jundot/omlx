@@ -2048,6 +2048,50 @@ def test_responses_request_sampling_params_reach_the_engine(
     assert {key: sent[key] for key in sampling} == sampling
 
 
+@pytest.mark.parametrize(
+    ("path", "field", "value"),
+    [
+        ("/v1/chat/completions", "min_p", 99),
+        ("/v1/completions", "min_p", 99),
+        ("/v1/completions", "repetition_penalty", -1),
+        ("/v1/chat/completions", "top_k", 1000000),
+        ("/v1/messages", "top_k", 1000000),
+        ("/v1/responses", "min_p", 99),
+        ("/v1/responses", "xtc_probability", 1.5),
+        ("/v1/responses", "presence_penalty", "abc"),
+    ],
+)
+def test_invalid_sampling_value_rejected_before_scheduling(
+    monkeypatch, prepared_chat_engine, path, field, value
+):
+    engine = prepared_chat_engine
+    engine._model = SimpleNamespace(config=SimpleNamespace(vocab_size=100))
+    engine.preflight_chat = engine.preflight_completion = AsyncMock()
+    engine.chat = engine.generate = AsyncMock(return_value=GenerationOutput(text="Hi"))
+    state = ServerState()
+    state.engine_pool = _mock_pool()
+    monkeypatch.setattr(srv, "_server_state", state)
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
+    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
+    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
+    monkeypatch.setitem(
+        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
+    )
+    body = {
+        "/v1/responses": {"input": "Hi", "store": False},
+        "/v1/completions": {"prompt": "Hi"},
+    }.get(path, {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 16})
+
+    client = TestClient(srv.app, raise_server_exceptions=False)
+    response = client.post(path, json={"model": "test-model", **body, field: value})
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == field
+    engine.chat.assert_not_awaited()
+    engine.generate.assert_not_awaited()
+
+
 @pytest.mark.parametrize("subclass", [False, True])
 def test_prepare_chat_prompt_for_request_keeps_other_engine_count_path(subclass):
     class OtherBatchedEngine(BatchedEngine):
