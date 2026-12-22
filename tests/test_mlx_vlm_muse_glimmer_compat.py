@@ -10,6 +10,7 @@ contract (dict tool arguments, to=self reasoning, reasoning_strength).
 
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
 
 import pytest
@@ -1077,6 +1078,28 @@ def test_sliding_window_native_sdpa_matches_dense_bool_mask_bit_exact(
         q, k, v, cache=cache, scale=scale, mask=None, sliding_window=win
     )
     assert mx.array_equal(got, ref).item()
+
+
+def test_wide_verify_rows_equal_their_vector_kernel_blocks(applied):
+    muse_lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    rng = mx.random.key(7)
+    q = mx.random.normal((1, 32, 13, 128), dtype=mx.bfloat16, key=rng)
+    k = mx.random.normal((1, 2, 600, 128), dtype=mx.bfloat16, key=rng)
+    v = mx.random.normal((1, 2, 600, 128), dtype=mx.bfloat16, key=rng)
+
+    def attend(rows, end):
+        return muse_lang._attention_sdpa(
+            q[:, :, rows],
+            k[:, :, :end],
+            v[:, :, :end],
+            cache=None,
+            scale=128**-0.5,
+            mask="causal",
+            sliding_window=None,
+        )
+
+    blocks = [attend(slice(8), 595), attend(slice(8, 13), 600)]
+    assert mx.array_equal(attend(slice(13), 600), mx.concatenate(blocks, axis=2)).item()
 
 
 def test_left_padded_batch_decode_matches_solo(applied):

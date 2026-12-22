@@ -12,6 +12,7 @@ from mlx_lm.models.switch_layers import (
 )
 
 from ...custom_kernels.quant_matmul import fast as quant_fast
+from ..inkling2.kernels import route_topk
 from ..m5_gather_qmm import sorted_gather_qmm_rows
 from ..moe_routes import sort_routes
 from .config import TextConfig
@@ -269,8 +270,25 @@ class MistralLatentMoE(nn.Module):
         )
 
     def _route(self, router_input: mx.array) -> tuple[mx.array, mx.array]:
+        logits = decode_exact_linear(self.gate, router_input)
+        if (
+            self.scoring_func == "sigmoid"
+            and self.norm_topk_prob
+            and self.router_biases is not None
+            and self.router_bias_space != "logit"
+            and self.num_experts % 32 == 0
+            and mx.default_device() == mx.gpu
+        ):
+            inds, weights = route_topk(
+                logits.reshape(-1, self.num_experts),
+                self.router_biases,
+                self.top_k,
+                self.routed_scaling_factor,
+            )
+            shape = (*logits.shape[:-1], self.top_k)
+            return inds.reshape(shape), weights.reshape(shape)
         scores, neg_keys = _route_scores(
-            decode_exact_linear(self.gate, router_input),
+            logits,
             self.router_biases,
             self.scoring_func == "sigmoid",
             self.router_bias_space == "logit",

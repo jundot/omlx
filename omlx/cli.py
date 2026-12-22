@@ -19,10 +19,13 @@ import asyncio
 import contextlib
 import errno
 import faulthandler
+import http.client
+import json
 import math
 import os
 import socket
 import sys
+import time
 from pathlib import Path
 
 from ._version import __version__
@@ -194,6 +197,13 @@ def _is_local_address(host: str) -> bool:
         except OSError as exc:
             return exc.errno != errno.EADDRNOTAVAIL
     return True
+
+
+def _connect_host(host: str, tls_enabled: bool) -> str:
+    first_bind = [h.strip() for h in host.split(",") if h.strip()][0] if host else ""
+    if tls_enabled or first_bind in ("", "0.0.0.0", "::"):
+        return "127.0.0.1"
+    return first_bind
 
 
 def _bind_socket(config) -> socket.socket:
@@ -623,11 +633,7 @@ def launch_command(args, extra_args: list[str] | None = None):
     # host may be a comma-separated list of bind addresses; pick the first one
     # for connecting. Wildcard addresses (0.0.0.0, ::) are valid bind targets
     # but not connectable — fall back to localhost in that case.
-    first_bind = [h.strip() for h in host.split(",") if h.strip()][0] if host else ""
-    if settings.tls.enabled or first_bind in ("", "0.0.0.0", "::"):
-        connect_host = "127.0.0.1"
-    else:
-        connect_host = first_bind
+    connect_host = _connect_host(host, settings.tls.enabled)
     base_url = f"http://{bracket_host(connect_host)}:{port}"
 
     # Claude Desktop resolves tier aliases server-side, so it needs no
@@ -899,6 +905,64 @@ def _wait_app_control_state(states: set[str], timeout: float) -> dict:
     return last
 
 
+def _probe_omlx_health(host: str, port: int, timeout: float):
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", "/health")
+        response = conn.getresponse()
+        body = response.read()
+    except ConnectionRefusedError:
+        return "stopped", None
+    except OSError as exc:
+        return "unknown", str(exc)
+    finally:
+        conn.close()
+
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict) and isinstance(payload.get("pid"), int):
+        return "running", payload
+    return "unknown", f"HTTP {response.status} from a service that is not oMLX"
+
+
+def _stop_app_server(timeout: float) -> int:
+    from .settings import GlobalSettings
+
+    settings = GlobalSettings.load()
+    host = _connect_host(settings.server.host, settings.tls.enabled)
+    port = settings.server.port
+    deadline = time.monotonic() + timeout
+
+    try:
+        response = _send_app_control("stop", timeout=timeout)
+    except (OSError, ValueError):
+        response = None
+    if response is not None and not response.get("ok"):
+        print(response.get("message") or "oMLX stop failed")
+        return 1
+
+    while True:
+        state, detail = _probe_omlx_health(
+            host, port, max(0.05, min(1.0, deadline - time.monotonic()))
+        )
+        if state == "stopped":
+            print("oMLX stopped")
+            return 0
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+
+    if state == "running":
+        print(f"oMLX server is still running on port {port} (PID {detail['pid']}).")
+    else:
+        print(f"Could not verify that oMLX stopped on port {port}: {detail}")
+    if response is not None:
+        print(f"oMLX.app reported state: {response.get('state', 'unknown')}.")
+    return 1
+
+
 def _run_brew_services(command: str) -> int:
     import shutil
     import subprocess
@@ -922,18 +986,13 @@ def lifecycle_command(args) -> int:
     if is_app_bundle():
         try:
             if command == "stop":
-                try:
-                    response = _send_app_control(command)
-                except OSError:
-                    print("oMLX stopped")
-                    return 0
-            else:
-                response = _send_app_control_with_launch(command, timeout=timeout)
+                return _stop_app_server(timeout)
+            response = _send_app_control_with_launch(command, timeout=timeout)
             if not response.get("ok"):
                 print(response.get("message") or f"oMLX {command} failed")
                 return 1
 
-            if command in {"start", "restart"} and not no_wait:
+            if not no_wait:
                 response = _wait_app_control_state({"running", "unresponsive"}, timeout)
                 if response.get("state") not in {"running", "unresponsive"}:
                     print(
@@ -942,13 +1001,11 @@ def lifecycle_command(args) -> int:
                     )
                     return 1
 
-            if command == "stop":
-                print("oMLX stopped")
-            elif command == "start":
+            if command == "start":
                 print(
                     f"oMLX server {response.get('state')} on port {response.get('port')}"
                 )
-            elif command == "restart":
+            else:
                 print(f"oMLX server restarted on port {response.get('port')}")
             return 0
         except Exception as exc:

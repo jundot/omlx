@@ -191,6 +191,32 @@ def _vision(key, value, heads, head_dim):
     return f"vision_tower.transformer.layers.{layer}.{_VISION_BLOCK[part]}", value
 
 
+def snap_to_fp8(weight, scale):
+    """The FP8 E4M3 values a BF16 ``weight`` is served as under its block ``scale``."""
+    rows, cols = weight.shape
+    m, n = scale.shape
+    if scale.dtype == mx.uint8:
+        scale = (scale.astype(mx.uint32) << 23).view(mx.float32)
+    scale = scale.reshape(m, 1, n, 1)
+    scaled = weight.astype(mx.float32).reshape(m, rows // m, n, cols // n) / scale
+    exponent = mx.maximum((scaled.view(mx.uint32) >> 23) & 0xFF, 121)
+    step = ((exponent - 3) << 23).view(mx.float32)
+    snapped = mx.clip(mx.round(scaled / step) * step, -448, 448) * scale
+    return snapped.reshape(rows, cols).astype(mx.bfloat16)
+
+
+def _snap(weight, scale):
+    if isinstance(weight, oq._TrackedTensor):
+        return oq._TrackedTensor(
+            weight.shape,
+            weight.dtype,
+            sources=[*weight.sources, *scale.sources],
+            transform="expr",
+            expr=("snap_to_fp8", weight.as_expr(), scale.as_expr()),
+        )
+    return snap_to_fp8(weight, scale)
+
+
 def sanitizer(config, *, text_only):
     """oQ's replayable sanitize: release keys to the runtime model's parameters."""
     text = config["text_config"]
@@ -207,6 +233,9 @@ def sanitizer(config, *, text_only):
         for key, value in weights.items():
             if key.endswith(".qscale_weight"):
                 continue
+            scale = weights.get(key.removesuffix("weight") + "qscale_weight")
+            if scale is not None:
+                value = _snap(value, scale)
             if key.startswith(_VISION_PREFIXES):
                 if not text_only:
                     name, value = _vision(
