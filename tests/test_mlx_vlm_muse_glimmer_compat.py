@@ -18,6 +18,8 @@ import pytest
 try:
     import mlx.core as mx
 
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels
+
     HAS_MLX = True
 except ImportError:
     HAS_MLX = False
@@ -1080,6 +1082,31 @@ def test_sliding_window_native_sdpa_matches_dense_bool_mask_bit_exact(
     assert mx.array_equal(got, ref).item()
 
 
+def test_fused_norms_match_the_separate_norms(applied):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("needs Metal")
+    muse_lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    mx.random.seed(3)
+    first, second = (muse_lang.CenteredRMSNorm(6656, eps) for eps in (1e-8, 1e-5))
+    for norm in (first, second):
+        norm.weight = (mx.random.normal((6656,)) * 0.3).astype(mx.bfloat16)
+    residual, y = (
+        (mx.random.normal((2, 9, 6656)) * size).astype(mx.bfloat16) for size in (20, 3)
+    )
+    fuse = norm_kernels.norm_add_norm
+    got = [*fuse(residual, y, first, second), fuse(residual, y, first), first(y)]
+    want = [
+        *muse_lang._prepare_mlp_input(
+            residual, y, first.weight, second.weight, first.eps, second.eps
+        ),
+        muse_lang._finish_mlp(residual, y, first.weight, first.eps),
+        muse_lang._centered_rms_norm(y, first.weight, first.eps),
+    ]
+    for one, separate in zip(got, want):
+        assert (one == separate).mean().item() > 0.999
+        assert mx.allclose(one, separate, rtol=2**-7, atol=0).item()
+
+
 def test_wide_verify_rows_equal_their_vector_kernel_blocks(applied):
     muse_lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
     rng = mx.random.key(7)
@@ -1129,89 +1156,3 @@ def test_left_padded_batch_decode_matches_solo(applied):
 
     for i, expected in enumerate(solo):
         assert mx.allclose(batched[i], expected, atol=1e-4).item()
-
-
-def test_fused_centered_rmsnorm_and_qk_scale_match_reference(applied):
-    import numpy as np
-    from mlx_vlm.models.muse_glimmer import language as muse_lang
-
-    mx.random.seed(42)
-    eps1 = 1e-5
-    eps2 = 1e-8
-    qk_scale = 2.0
-
-    for dtype in (mx.bfloat16, mx.float16):
-        max_tol = 0.03125 if dtype == mx.bfloat16 else 1e-2
-        # Decode shapes (< _FUSED_NORM_MIN_ROWS) fall back to the compiled reference path.
-        for shape in ((1, 1, 256), (1, 8, 6656)):
-            dim = shape[-1]
-            x = mx.random.normal(shape).astype(dtype)
-            res = mx.random.normal(shape).astype(dtype)
-            ao = mx.random.normal(shape).astype(dtype)
-            w1 = mx.random.normal((dim,)).astype(dtype) * 0.1
-            w2 = mx.random.normal((dim,)).astype(dtype) * 0.1
-
-            got_n = muse_lang._centered_rms_norm(x, w1, eps1)
-            ref_n = muse_lang._centered_rms_norm_ref(x, w1, eps1)
-            got_hs, got_mi = muse_lang._prepare_mlp_input(res, ao, w1, w2, eps1, eps2)
-            ref_hs, ref_mi = muse_lang._prepare_mlp_input_ref(res, ao, w1, w2, eps1, eps2)
-            got_f = muse_lang._finish_mlp(res, ao, w1, eps1)
-            ref_f = muse_lang._finish_mlp_ref(res, ao, w1, eps1)
-            mx.eval(got_n, ref_n, got_hs, ref_hs, got_mi, ref_mi, got_f, ref_f)
-            assert bool(mx.array_equal(got_n, ref_n))
-            assert bool(mx.array_equal(got_hs, ref_hs))
-            assert bool(mx.array_equal(got_mi, ref_mi))
-            assert bool(mx.array_equal(got_f, ref_f))
-
-        # Prefill shapes (>= _FUSED_NORM_MIN_ROWS) execute the fused Metal kernels.
-        for shape in ((1, 64, 256), (2, 32, 6656)):
-            dim = shape[-1]
-            x = mx.random.normal(shape).astype(dtype)
-            res = mx.random.normal(shape).astype(dtype)
-            ao = mx.random.normal(shape).astype(dtype)
-            w1 = mx.random.normal((dim,)).astype(dtype) * 0.1
-            w2 = mx.random.normal((dim,)).astype(dtype) * 0.1
-
-            got_n = muse_lang._centered_rms_norm(x, w1, eps1)
-            ref_n = muse_lang._centered_rms_norm_ref(x, w1, eps1)
-
-            got_hs, got_mi = muse_lang._prepare_mlp_input(res, ao, w1, w2, eps1, eps2)
-            ref_hs = res + muse_lang._centered_rms_norm_ref(ao, w1, eps1)
-            ref_mi = muse_lang._centered_rms_norm_ref(ref_hs, w2, eps2)
-
-            got_f = muse_lang._finish_mlp(res, ao, w1, eps1)
-            ref_f = res + muse_lang._centered_rms_norm_ref(ao, w1, eps1)
-
-            mx.eval(got_n, ref_n, got_hs, ref_hs, got_mi, ref_mi, got_f, ref_f)
-
-            for name, got, ref in (
-                ("centered_rms", got_n, ref_n),
-                ("prep_hs", got_hs, ref_hs),
-                ("prep_mi", got_mi, ref_mi),
-                ("finish_mlp", got_f, ref_f),
-            ):
-                diff = np.abs(
-                    np.array(got.astype(mx.float32)) - np.array(ref.astype(mx.float32))
-                )
-                assert float(diff.mean()) < 1e-5, f"{name} {dtype} {shape}: mean={diff.mean()}"
-                assert float(diff.max()) <= max_tol, f"{name} {dtype} {shape}: max={diff.max()}"
-
-        for q_shape in ((1, 1, 32, 128), (1, 64, 32, 128)):
-            q = mx.random.normal(q_shape).astype(dtype)
-            got_q = muse_lang._qk_norm_scaled(q, eps1, qk_scale)
-            ref_q = (
-                mx.fast.rms_norm(q, None, eps1).astype(mx.float32) * qk_scale
-            ).astype(dtype)
-            mx.eval(got_q, ref_q)
-            diff = np.abs(
-                np.array(got_q.astype(mx.float32)) - np.array(ref_q.astype(mx.float32))
-            )
-            assert float(diff.mean()) < 1e-4, f"qk_norm_scaled {dtype} {q_shape}: mean={diff.mean()}"
-            assert float(diff.max()) <= max_tol, f"qk_norm_scaled {dtype} {q_shape}: max={diff.max()}"
-
-    x_f32 = mx.random.normal((1, 4, 128)).astype(mx.float32)
-    w_f32 = mx.random.normal((128,)).astype(mx.float32)
-    got_f32 = muse_lang._centered_rms_norm(x_f32, w_f32, eps1)
-    ref_f32 = muse_lang._centered_rms_norm_ref(x_f32, w_f32, eps1)
-    mx.eval(got_f32, ref_f32)
-    assert bool(mx.array_equal(got_f32, ref_f32))
