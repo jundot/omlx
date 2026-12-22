@@ -1245,6 +1245,7 @@ class TestPagedSSDCacheManagerWithMLX:
         model_name: str,
         block_size: int = 256,
         layer_cache_types: list[str] | None = None,
+        numerics: str | None = None,
     ) -> Path:
         """Drop a minimally-valid versioned block on disk so we can exercise
         the startup scan without relying on the background writer."""
@@ -1279,6 +1280,7 @@ class TestPagedSSDCacheManagerWithMLX:
                     num_layers=num_layers,
                     block_size=block_size,
                     layer_cache_types=layer_cache_types,
+                    numerics=numerics,
                 ),
                 "layer_cache_types": json.dumps(layer_cache_types),
                 "created_at": "0",
@@ -1678,6 +1680,60 @@ class TestPagedSSDCacheManagerWithMLX:
             assert paths[1].exists()
             assert paths[2].exists()
             assert manager._tracked_ssd_size() <= max_size
+        finally:
+            manager.close()
+
+    def test_eviction_frees_incompatible_blocks_before_compatible_ones(
+        self, tmp_path: Path, mock_mlx
+    ):
+        mx = mock_mlx
+        cache_dir = tmp_path / "ssd_cache"
+
+        old_hashes = [bytes([0x10 + i]) + b"\x00" * 31 for i in range(2)]
+        new_hashes = [bytes([0x20 + i]) + b"\x00" * 31 for i in range(2)]
+        old_paths = []
+        for i, block_hash in enumerate(old_hashes):
+            path = self._write_versioned_fixture_block(
+                cache_dir,
+                mx,
+                block_hash,
+                num_layers=1,
+                model_name="test-model",
+                numerics="old",
+            )
+            os.utime(path, (200 + i, 200 + i))
+            old_paths.append(path)
+        new_paths = []
+        for i, block_hash in enumerate(new_hashes):
+            path = self._write_versioned_fixture_block(
+                cache_dir,
+                mx,
+                block_hash,
+                num_layers=1,
+                model_name="test-model",
+                numerics="new",
+            )
+            os.utime(path, (100 + i, 100 + i))
+            new_paths.append(path)
+
+        manager = PagedSSDCacheManager(
+            cache_dir=cache_dir,
+            max_size_bytes=1024**3,
+            expected_model_name="test-model",
+            expected_num_layers=1,
+            expected_block_size=256,
+        )
+        try:
+            manager.set_expected_layer_signature(["KVCache"], numerics="new")
+            assert manager.invalidate_stale_layer_signature() == 2
+            manager._max_size = manager._tracked_ssd_size() - 1
+            manager.enforce_size_limit()
+
+            assert not old_paths[0].exists()
+            assert old_paths[1].exists()
+            assert all(path.exists() for path in new_paths)
+            assert manager.has_block(new_hashes[0])
+            assert manager.has_block(new_hashes[1])
         finally:
             manager.close()
 

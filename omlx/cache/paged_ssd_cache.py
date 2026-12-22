@@ -1383,6 +1383,27 @@ class PagedSSDCacheIndex:
                 if self._directory is not None:
                     self._directory.touch(block_hash)
 
+    def forget(self, block_hash: bytes) -> PagedSSDBlockMetadata | None:
+        """Remove a block from this index without changing its directory."""
+        with self._lock:
+            if block_hash not in self._index:
+                return None
+            metadata = self._index.pop(block_hash)
+            del self._lru[block_hash]
+            self._total_size -= metadata.file_size
+            return metadata
+
+    def get_unviewed_lru_entry(self) -> PagedSSDBlockMetadata | None:
+        """Return the least recently used entry that no view can serve."""
+        with self._lock:
+            views = list(self._views)
+            if len(views) == 1 and views[0].count == self.count:
+                return None
+            for block_hash in self._lru:
+                if not any(view.contains(block_hash) for view in views):
+                    return self._index[block_hash]
+            return None
+
     def get_lru_entries(self, count: int) -> list[PagedSSDBlockMetadata]:
         """
         Get least recently used entries.
@@ -5157,17 +5178,17 @@ class PagedSSDCacheManager(CacheManager):
                 pending = self._pending_write_buffers.pop(block_hash, None)
                 self._pending_write_hashes.discard(block_hash)
 
-            metadata = self._index.remove(block_hash)
+            metadata = self._index.forget(block_hash)
             if pending is not None or metadata is not None:
                 removed = True
             if pending is not None and metadata is not None:
                 # The cancelled write leaves only an older file, if any.
                 try:
-                    metadata.file_size = metadata.file_path.stat().st_size
+                    actual_size = metadata.file_path.stat().st_size
                 except OSError:
-                    metadata = None
-            if metadata is not None:
-                self._directory_index.add(metadata)
+                    self._directory_index.remove(block_hash)
+                else:
+                    self._directory_index.update_file_size(block_hash, actual_size)
 
             return removed
 
@@ -5267,13 +5288,14 @@ class PagedSSDCacheManager(CacheManager):
         target_size: int,
         max_count: int | None = None,
     ) -> list[tuple[Any, Any]]:
-        """Remove globally oldest tracked main or sidecar files.
+        """Remove tracked main or sidecar files until the size target is met.
 
-        Main blocks of every model and GDN sidecars share a single
-        deterministic LRU walk.  Equal timestamps are resolved in the fixed
-        order block, sidecar, then by the index's stable key ordering.  This
-        keeps the configured SSD limit safe while avoiding a second, competing
-        budget for GDN history.
+        Blocks that no open manager can serve are evicted before blocks a
+        manager can read.  Otherwise main blocks of every model and GDN
+        sidecars share a single deterministic LRU walk.  Equal timestamps
+        are resolved in the fixed order block, sidecar, then by the index's
+        stable key ordering.  This keeps the configured SSD limit safe while
+        avoiding a second, competing budget for GDN history.
         """
         evicted: list[tuple[Any, Any]] = []
 
@@ -5281,21 +5303,26 @@ class PagedSSDCacheManager(CacheManager):
             if max_count is not None and len(evicted) >= max_count:
                 break
 
-            blocks = self._directory_index.get_lru_entries(1)
-            sidecars = self._gdn_sidecar_index.get_lru_entries(1)
-            if not blocks and not sidecars:
+            block = self._directory_index.get_unviewed_lru_entry()
+            if block is not None:
+                sidecars = []
+            else:
+                entries = self._directory_index.get_lru_entries(1)
+                block = entries[0] if entries else None
+                sidecars = self._gdn_sidecar_index.get_lru_entries(1)
+            if block is None and not sidecars:
                 break
 
-            if sidecars and (
-                not blocks or sidecars[0].last_access < blocks[0].last_access
+            if block is None or (
+                sidecars and sidecars[0].last_access < block.last_access
             ):
                 source_index = self._gdn_sidecar_index
                 metadata = source_index.remove_key(sidecars[0].key)
             else:
                 # Only the owner's view can serve the block again if its
                 # unlink fails, so restore through that view.
-                source_index = self._directory_index.view_of(blocks[0].block_hash)
-                metadata = source_index.remove(blocks[0].block_hash)
+                source_index = self._directory_index.view_of(block.block_hash)
+                metadata = source_index.remove(block.block_hash)
             if metadata is not None:
                 evicted.append((source_index, metadata))
 
