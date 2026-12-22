@@ -140,6 +140,21 @@ def test_a_leave_peaks_at_one_packed_layer(monkeypatch, leavers):
     assert append_peak < 0.25 * bank
 
 
+def test_growing_packed_layers_leave_one_old_bank_in_the_pool(monkeypatch):
+    monkeypatch.setattr("omlx.turboquant_kv._EARLY_GROWTH_MIN_BYTES", 1)
+    layers = [
+        BatchAffine8KVCache.merge([_affine8_cache(4096, row) for row in range(2)])
+        for _ in range(4)
+    ]
+    bank = layers[0].nbytes
+    capacity = layers[0].keys.norms.shape[2]
+    while layers[0].keys.norms.shape[2] == capacity:
+        mx.clear_cache()
+        mx.eval(_append_zeros(mx.zeros((2, 1)), layers))
+    mx.synchronize()
+    assert mx.get_cache_memory() < 1.5 * bank
+
+
 @pytest.mark.parametrize("leaver", [0, 1, 2])
 def test_a_row_leaving_a_packed_batch_changes_no_row(scheduler, leaver):
     def decode(steps):

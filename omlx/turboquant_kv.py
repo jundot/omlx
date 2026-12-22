@@ -41,6 +41,9 @@ from mlx_vlm.turboquant import (
     turboquant_enabled,
 )
 
+from .patches.vlm_batch_kv_capacity import _EARLY_GROWTH_MIN_BYTES
+from .utils.metal_sync import _sync_and_clear_cache
+
 logger = logging.getLogger(__name__)
 
 
@@ -542,12 +545,25 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         self._cached_state = None
         self._cached_state_offset = -1
 
+    def _reserve_columns(self, needed: int) -> None:
+        if self.keys is None or _state_length(self.keys) >= needed:
+            return
+        used, step = self._phys_end, self.cache_step
+        self.keys = _reserve_state_capacity(self.keys, used, needed, step)
+        self.values = _reserve_state_capacity(self.values, used, needed, step)
+        self._cached_state = None
+        self._cached_state_offset = -1
+        mx.eval(self.keys, self.values)
+        if mx.get_cache_memory() >= _EARLY_GROWTH_MIN_BYTES:
+            _sync_and_clear_cache()
+
     # ---- update_and_fetch override for B>1 only ----------------------------
 
     def update_and_fetch(self, keys: mx.array, values: mx.array):
         if isinstance(self.offset, int):
             # B=1: parent's method directly (zero overhead)
             return super().update_and_fetch(keys, values)
+        self._reserve_columns(self._phys_end + keys.shape[2])
         if self._row_ends is not None:
             return self._update_rows(keys, values)
         # B>1: track per-request offset separately from state offset
