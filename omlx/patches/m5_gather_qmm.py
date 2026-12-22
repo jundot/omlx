@@ -26,8 +26,7 @@ retires itself once mlx ships a kernel fix.
 
 On NAX hosts every supported sorted call (``transpose=True`` rhs gather
 of ``[M, 1, K]`` rows, bf16/fp16 activations, affine 4/8-bit, MXFP4 or
-NVFP4 weights, at least 4 rows per expert or 1 during non-exact verify)
-goes to the runtime-compiled kernel
+NVFP4 weights, at least 4 rows per expert) goes to the runtime-compiled kernel
 in ``m5_gather_qmm_nax`` before any of the above: segmented tile
 scheduling (one expert per 64- to 128-row tile) on the tensor units,
 correct for any K and row count in one dispatch, bit-identical to mlx's
@@ -54,7 +53,6 @@ from omlx.custom_kernels.nax import is_nax_available
 
 from . import m5_gather_qmm_nax as _nax
 from .moe_routes import sort_routes
-from .qwen35_verify_qmm import _is_armed as is_verify_armed
 
 logger = logging.getLogger(__name__)
 
@@ -161,12 +159,13 @@ def _on_nax_host() -> bool:
 
 
 def _nax_rows_ok(rows: int, w, min_rows_per_expert: int = 4) -> bool:
-    if rows < 16 or w.ndim != 3:
-        return False
-    experts = max(int(w.shape[0]), 1)
-    # Prefill and row-exact verify must keep MLX's qmv reduction order.
-    return rows >= min_rows_per_expert * experts or (
-        rows >= experts and is_verify_armed()
+    """Same gate as mlx's own choice of the sorted rhs kernel (GatherQMM:
+    B >= 16 rows and B / E >= 4); fewer rows per expert run the per-row
+    qmv kernel, which is correct and cheaper there."""
+    return (
+        rows >= 16
+        and w.ndim == 3
+        and rows // max(int(w.shape[0]), 1) >= min_rows_per_expert
     )
 
 

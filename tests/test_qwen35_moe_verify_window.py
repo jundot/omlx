@@ -220,20 +220,6 @@ def topk_fold(request, monkeypatch):
     return request.param
 
 
-def test_non_exact_verify_above_window_uses_moe_block(engaged, monkeypatch):
-    monkeypatch.setattr(routed, "routed_nax_moe", lambda block, x: None)
-    block = _block(0)
-    x = _inputs(routed.WINDOW_MAX_ROWS + 1, 0)
-    got = _verify(block, x, window=True, row_exact=False)
-    qwen35_verify_qmm.set_verify_qmm_armed(True)
-    try:
-        reference = block(x)
-    finally:
-        qwen35_verify_qmm.set_verify_qmm_armed(False)
-    assert engaged == [False]
-    assert _same_bits(got, reference)
-
-
 def test_window_rows_equal_one_token_decode(topk_fold, engaged):
     block = _block(0)
     plan = routed.routed_decode_plan(block, mx.zeros((1, 1, HIDDEN), mx.bfloat16))
@@ -558,3 +544,11 @@ def test_live_window_rows_equal_one_token_decode(live, engaged):
         new = _verify(block, x, window=True)
     assert engaged == [True]
     assert _same_bits(new[:, :live], _serial(block, x[:, :live]))
+
+
+def test_rows_past_the_window_run_the_block_itself(monkeypatch):
+    monkeypatch.setattr(routed, "routed_nax_moe", lambda *a: None)
+    block = _block(0)
+    x = _inputs(65, 1)
+    got = _verify(block, x, window=False, row_exact=False)
+    assert _same_bits(got, block(x))

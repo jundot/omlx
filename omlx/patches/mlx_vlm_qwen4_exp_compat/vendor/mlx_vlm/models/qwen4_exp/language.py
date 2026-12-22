@@ -2628,12 +2628,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         position_embeddings: Optional[tuple[mx.array, mx.array]],
         target_verify: bool,
     ) -> bool:
-        """Lightning MTP verify rows (batch-one text, aligned indexer) attend
-        only the selected blocks; rollback is unaffected.
-
-        Quantized caches support three mRoPE planes. For unquantized
-        caches only non-row-exact verify accepts identical text planes.
-        """
+        """Lightning MTP verify rows (batch-one text, rank-two positions, aligned
+        indexer) attend only the selected blocks; rollback is unaffected."""
 
         if not target_verify:
             return False
@@ -2646,6 +2642,18 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             and type(cache) in (QSAKVCache, QSAQuantizedKVCache)
             and isinstance(cache.offset, int)
             and position_embeddings is None
+            and (
+                _rank_two_text_position_ids(position_ids, x.shape[1])
+                or (
+                    (
+                        type(cache) is QSAQuantizedKVCache
+                        or x.shape[1] > attn_fused.MAX_ROWS
+                    )
+                    and position_ids is not None
+                    and position_ids.ndim == 3
+                    and tuple(position_ids.shape) == (3, 1, x.shape[1])
+                )
+            )
         ):
             return False
         if cache.offset:
@@ -2656,17 +2664,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 or cache.index_position_ids.shape[-1] != cache.offset
             ):
                 return False
-        if cache.offset + x.shape[1] <= self.indexer.token_budget:
-            return False
-        if _rank_two_text_position_ids(position_ids, x.shape[1]):
-            return True
-        if not isinstance(position_ids, mx.array) or tuple(position_ids.shape) != (
-            3, 1, x.shape[1]
-        ):
-            return False
-        if type(cache) is QSAQuantizedKVCache:
-            return True
-        return is_verify_armed() and mx.all(position_ids == position_ids[:1]).item()
+        return cache.offset + x.shape[1] > self.indexer.token_budget
 
     def _gathered_text_prefill(
         self,
@@ -6631,6 +6629,7 @@ class LanguageModel(Qwen3_5LanguageModel):
     # Lightning MTP verify rows reproduce one-row decode arithmetic, so
     # greedy MTP output equals MTP-off output (batch_generator._row_exact_verify).
     _omlx_mtp_row_exact_verify = True
+    _omlx_mtp_wide_copy_rows = 512
 
     def __init__(self, args: TextConfig, config: ModelConfig = None):
         nn.Module.__init__(self)

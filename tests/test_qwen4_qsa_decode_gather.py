@@ -669,7 +669,7 @@ def test_qwen4_verify_rows_survive_rollback_like_official(monkeypatch):
         assert mx.array_equal(fast_value, reference_value).item()
 
 
-def test_qwen4_verify_gather_accepts_text_planes_only_for_non_exact_verify():
+def test_qwen4_verify_gather_requires_rank_two_positions():
     config, attention, fast_cache, _ = _layer_and_prefix()
     rows = 4
     verify = mx.random.normal((1, rows, config.hidden_size))
@@ -685,24 +685,6 @@ def test_qwen4_verify_gather_accepts_text_planes_only_for_non_exact_verify():
     assert eligible(text) is True
     assert eligible(None) is True
     assert eligible(planes) is False
-
-    from omlx.patches import qwen35_verify_qmm
-
-    qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=True)
-    try:
-        assert eligible(planes) is False
-    finally:
-        qwen35_verify_qmm.set_verify_qmm_armed(False)
-
-    image_planes = mx.stack([text, text + 1, text + 2], axis=0)
-    qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=False)
-    try:
-        assert eligible(planes) is True
-        assert eligible(image_planes) is False
-        assert eligible(planes[:2]) is False
-        assert eligible(planes[:, :, :-1]) is False
-    finally:
-        qwen35_verify_qmm.set_verify_qmm_armed(False)
 
 
 def test_qwen4_gathered_prefill_requires_minimum_query_width(monkeypatch):
@@ -2819,10 +2801,6 @@ def test_qwen4_mrope_prefill_uses_gathered_path_and_matches_reference(bits):
         ]
     )[:, None]
     img_x = mx.random.normal((1, query_len, hidden)).astype(mx.bfloat16)
-    verify_eligible = attn._gathered_text_verify_eligible(
-        img_x, "causal", q_cache, img_pos, None, True
-    )
-    assert verify_eligible is (bits is not None)
     pricing = SimpleNamespace(
         memory_monitor=SimpleNamespace(qwen4_gathered_prefill_route=lambda q, c: True)
     )

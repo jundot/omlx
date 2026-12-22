@@ -26,7 +26,6 @@ from omlx.patches import mlx_vlm_minimax_m3_compat as minimax_compat
 from omlx.patches import moe_gate_up_fusion as fusion
 from omlx.patches.m5_gather_qmm import apply_m5_gather_qmm_workaround
 from omlx.patches.moe_routes import sort_routes
-from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
 
 
 def _on_nax() -> bool:
@@ -503,36 +502,6 @@ def test_wrapper_routes_sorted_calls_to_nax(installed, monkeypatch):
         rhs_indices=idx, sorted_indices=True,
     )
     assert calls == [True, True]
-
-
-@needs_nax
-def test_sparse_expert_route_only_during_non_exact_verify(installed, monkeypatch):
-    wq, scales, biases, wd = _quantized(32, 128, 128, "affine", 4, 64, mx.bfloat16)
-    x, idx = _rows((1,) * 32, 128, mx.bfloat16)
-    calls = []
-    real = nax.sorted_gather_qmm
-
-    def spy(*args, **kwargs):
-        calls.append(args[0].shape[0])
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(nax, "sorted_gather_qmm", spy)
-    try:
-        set_verify_qmm_armed(True, row_exact=True)
-        exact = mx.gather_qmm(
-            x, wq, scales, biases, rhs_indices=idx, sorted_indices=True
-        )
-        set_verify_qmm_armed(True)
-        out = mx.gather_qmm(x, wq, scales, biases, rhs_indices=idx, sorted_indices=True)
-        mx.gather_qmm(
-            x[:31], wq, scales, biases, rhs_indices=idx[:31], sorted_indices=True
-        )
-    finally:
-        set_verify_qmm_armed(False)
-    assert calls == [32]
-    ref = _stock_sorted(x, wq, scales, biases, idx, "affine", 4, 64)
-    assert mx.array_equal(exact, ref).item()
-    assert mx.abs(out.astype(mx.float32) - _fp32_ref(x, wd, idx)).max().item() < 0.05
 
 
 @needs_nax

@@ -45,41 +45,6 @@ class BatchPolicy:
         self.last_mode = None
         self._timing_interrupted = False
 
-    def inherit_shrunk(self, parent: "BatchPolicy") -> bool:
-        """Carry over warm calibration when a cohort shrinks (e.g. B=4->3->2).
-
-        Avoids re-running standard-decode warmup and a full depth sweep every
-        time a request finishes, while keeping baseline timings unscaled so
-        transient GPU jitter does not trigger a false park.
-        """
-        if (
-            self.fixed
-            or parent.fixed
-            or self.remaining > 0
-            or parent.remaining > 0
-            or self.max_depth != parent.max_depth
-            or not (set(self.uids) < set(parent.uids))
-            or len(parent.standard) < 3
-        ):
-            return False
-        self.depth_limit = min(self.max_depth, parent.depth_limit)
-        self.standard_warmup = 0
-        self.standard = deque(parent.standard, maxlen=self.standard.maxlen)
-        self.acceptance = list(parent.acceptance)
-        self.reached = list(parent.reached)
-        for depth, costs in parent.costs.items():
-            if 1 <= depth <= self.depth_limit and costs:
-                self.costs[depth] = deque(costs, maxlen=costs.maxlen)
-                self.last_seen[depth] = 0.0
-        if parent.cur in self.costs:
-            self.cur = parent.cur
-        else:
-            self.cur = min(self.cur, self.depth_limit)
-        self.losing = 0
-        self.clear_losing = 0
-        self.decisions = 0
-        return True
-
     def interrupt_timing(self):
         self._timing_interrupted = True
 
@@ -133,36 +98,6 @@ class BatchPolicy:
         self.depth_limit = min(self.max_depth, limit)
         self.cur = min(self.cur, self.depth_limit)
 
-    def _plausible_unmeasured(self, depth):
-        """Whether an unmeasured depth could still beat the best measured one."""
-        if not self.standard or not self.costs:
-            return True
-        measured = [
-            d
-            for d, c in self.costs.items()
-            if 1 <= d <= self.depth_limit and len(c) >= 3
-        ]
-        if not measured:
-            return True
-        best_score = max(self.score(d) for d in measured)
-        # Verify latency is concave in depth (fixed draft + launch overhead
-        # above ordinary decode), so any depth below ``ref`` costs at least the
-        # chord between ordinary decode (depth 0) and the shallowest deeper
-        # measured depth, with a 10% safety slack for timing jitter.
-        std = median(self.standard)
-        deeper = [d for d in measured if d > depth]
-        if deeper:
-            ref = min(deeper)
-            ref_cost = median(self.costs[ref])
-            floor = max(std, 0.90 * (std + max(0.0, ref_cost - std) * (depth / ref)))
-        else:
-            floor = std
-        expected = reach = 1.0
-        for probability in self.acceptance[:depth]:
-            reach *= probability
-            expected += reach
-        return len(self.uids) * expected / max(1e-6, floor) > best_score
-
     def observe_mtp(self, depth, accepted, milliseconds, *, stable):
         for position in range(depth):
             reached = sum(count >= position for count in accepted)
@@ -183,7 +118,7 @@ class BatchPolicy:
         self.last_seen[depth] = self.elapsed_ms
         depths = range(1, self.depth_limit + 1)
         for d in reversed(depths):
-            if len(self.costs.get(d, ())) < 3 and self._plausible_unmeasured(d):
+            if len(self.costs.get(d, ())) < 3:
                 self.cur = d
                 return
         self.decisions += 1
@@ -197,15 +132,13 @@ class BatchPolicy:
         self.clear_losing = self.clear_losing + 1 if clear else 0
         # Refresh stale alternatives without probing on every decision.
         if self.elapsed_ms - self.last_probe_ms >= 1000:
-            measured = [d for d in depths if d in self.last_seen]
-            if measured:
-                rival = min(measured, key=self.last_seen.__getitem__)
-                stale = self.elapsed_ms - self.last_seen[rival]
-                if rival != self.cur and (
-                    self.score(rival) * 1.15 >= self.score(best) or stale >= 5000
-                ):
-                    self.cur = rival
-                    self.last_probe_ms = self.elapsed_ms
+            rival = min(depths, key=self.last_seen.get)
+            stale = self.elapsed_ms - self.last_seen[rival]
+            if rival != self.cur and (
+                self.score(rival) * 1.15 >= self.score(best) or stale >= 5000
+            ):
+                self.cur = rival
+                self.last_probe_ms = self.elapsed_ms
 
     def should_park(self):
         return not self.fixed and (self.losing >= 16 or self.clear_losing >= 4)
