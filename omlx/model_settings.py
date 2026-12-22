@@ -486,8 +486,8 @@ class ModelSettings:
             Flash Next, Qwen3.5-family, Qwen3, Laguna and MiMo V2 targets, and GLM-5.3, Gemma 4 and Muse
             Glimmer VLM targets, draft inside the batched engine (Lightning
             MTP verify path with greedy or sampled acceptance; Qwen3, Laguna,
-            MiMo V2, Gemma 4 and Muse Glimmer speculate for single requests
-            only). Other model types load without DFlash.
+            MiMo V2 and Gemma 4 speculate for single requests only). Other
+            model types load without DFlash.
         dflash_draft_model: Path/repo for DFlash draft checkpoint (None = the
             draft bundled in the target's ``dflash/`` directory, as MiMo V2
             ships it).
@@ -1524,6 +1524,17 @@ class ModelSettingsManager:
                         ),
                     )
             return None
+
+    def get_exposed_profile_runtime_settings(
+        self, model_id: str
+    ) -> list[ModelSettings]:
+        """Return the runtime settings of every exposed profile of ``model_id``."""
+        with self._lock:
+            return [
+                self._runtime_settings_with_profile_locked(model_id, profile)
+                for profile in self._profiles.get(model_id, {}).values()
+                if profile.get("expose_as_model")
+            ]
 
     def get_exposed_profile_model_ids(
         self,

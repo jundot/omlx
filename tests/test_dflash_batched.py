@@ -294,6 +294,10 @@ def test_qwen4_causal_dflash2_reads_only_its_sliding_window(tmp_path, monkeypatc
         DFlash2Config.from_dict(config)
 
 
+def test_causal_dflash2_config_loads_for_any_target():
+    assert DFlash2Config.from_dict(_tiny_params(is_causal=True)).is_causal
+
+
 def _captured(n, seed):
     mx.random.seed(seed)
     return [mx.random.normal((1, n, HIDDEN)) for _ in TARGET_LAYER_IDS]

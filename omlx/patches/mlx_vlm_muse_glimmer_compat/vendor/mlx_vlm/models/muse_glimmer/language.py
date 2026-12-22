@@ -15,7 +15,13 @@ from ..cache import KVCache, RotatingKVCache
 # machinery); source it from mlx-lm, whose signature matches upstream usage.
 from mlx_lm.models.rope_utils import initialize_rope
 
+from omlx.patches.qwen35_verify_sdpa_split import _chunked_causal_sdpa
+
 from .config import TextConfig
+
+# mlx: the split SDPA kernel takes at most 8 query rows and no mask or window.
+_SPLIT_ROWS = 8
+_MAX_VERIFY_ROWS = 16
 
 
 def _attention_sdpa(
@@ -37,6 +43,12 @@ def _attention_sdpa(
             mask="causal",
             window_size=sliding_window,
         )
+    if (
+        _SPLIT_ROWS < queries.shape[2] <= _MAX_VERIFY_ROWS
+        and isinstance(mask, str)
+        and isinstance(keys, mx.array)
+    ):
+        return _chunked_causal_sdpa(queries, keys, values, scale, _SPLIT_ROWS)
     return scaled_dot_product_attention(
         queries,
         keys,

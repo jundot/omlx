@@ -55,6 +55,7 @@ from omlx.engine.vlm import _patch_video_processor_bug
 from omlx.exceptions import InvalidRequestError
 from omlx.model_discovery import detect_model_type
 from omlx.models.embedding import EmbeddingOutput, MLXEmbeddingModel
+from omlx.models.jina_omni_embedding import JinaOmniModel
 from omlx.models.ministral3_embedding import Model as Ministral3Embedding
 from omlx.models.ministral3_embedding import ModelArgs as Ministral3EmbeddingArgs
 
@@ -2787,6 +2788,141 @@ class TestMlxVlmEmbeddingGemma2:
         assert len(output.embeddings[0]) == 24
         assert isinstance(model._video_processor, EmbeddingGemma2VideoProcessor)
 
+
+
+class TestJinaOmniEmbedding:
+    _VOCAB = [
+        *("[UNK]", "[PAD]", "<image>", "<|image_pad|>", "<|video_pad|>"),
+        *("<|vision_start|>", "<|vision_end|>"),
+        *("<|audio_start|>", "<|audio_pad|>", "<|audio_end|>", "Query", "red"),
+    ]
+
+    def _config(self, size: str) -> dict:
+        tokens = {
+            "small": {
+                "image_token_id": "<|image_pad|>",
+                "video_token_id": "<|video_pad|>",
+                "vision_start_token_id": "<|vision_start|>",
+                "vision_end_token_id": "<|vision_end|>",
+            },
+            "nano": {"image_token_index": "<image>"},
+        }[size]
+        tokens |= {
+            "audio_start_token_id": "<|audio_start|>",
+            "audio_token_id": "<|audio_pad|>",
+            "audio_end_token_id": "<|audio_end|>",
+        }
+        return {
+            **{key: self._VOCAB.index(token) for key, token in tokens.items()},
+            "text_config": {
+                "model_type": "",
+                "is_causal": size == "small",
+                "hidden_size": 32,
+                "num_hidden_layers": 2,
+                "intermediate_size": 64,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 8,
+                "rms_norm_eps": 1e-6,
+                "vocab_size": len(self._VOCAB),
+                "max_position_embeddings": 4096,
+                "rope_parameters": {"rope_theta": 10000.0},
+                "tie_word_embeddings": True,
+            },
+            "vision_config": {
+                "model_type": "",
+                "depth": 1,
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_heads": 2,
+                "patch_size": 16,
+                "num_position_embeddings": 16,
+            },
+            "audio_config": {
+                "d_model": 32,
+                "encoder_layers": 1,
+                "encoder_attention_heads": 2,
+                "encoder_ffn_dim": 64,
+                "num_mel_bins": 128,
+                "n_window": 100,
+            },
+        }
+
+    def _write_checkpoints(self, root: Path, size: str) -> tuple[Path, Path]:
+        config = self._config(size)
+        mlx_weights = {
+            name.replace("vision_tower.merger.", "merger.").replace(
+                "audio_tower.layer_norm.", "audio_tower.ln_post."
+            ): np.array(value)
+            for name, value in tree_flatten(JinaOmniModel(config).parameters())
+        }
+        torch_weights = {"audio_tower.audio_bos_eos_token.weight": np.zeros((2, 4), "f4")}
+        for name, value in mlx_weights.items():
+            if name.endswith("patch_embed.proj.weight"):
+                value = np.ascontiguousarray(value.transpose(0, 4, 1, 2, 3))
+            elif ".conv" in name and value.ndim == 3:
+                value = np.ascontiguousarray(value.transpose(0, 2, 1))
+            if size == "small":
+                name = name.replace("vision_tower.", "visual.")
+                name = name.replace("merger.", "visual.merger.")
+            torch_weights[name] = value
+
+        tokenizer = Tokenizer(
+            WordLevel({t: i for i, t in enumerate(self._VOCAB)}, "[UNK]")
+        )
+        tokenizer.pre_tokenizer = Whitespace()
+        tokenizer.add_special_tokens(self._VOCAB[1:-2])
+        torch_type = {"small": "qwen3_vl_audio", "nano": "llava_eurobert_audio"}[size]
+        paths = []
+        for model_type, weights in (
+            (torch_type, torch_weights),
+            (f"jina_omni_{size}_mlx", mlx_weights),
+        ):
+            path = root / model_type
+            path.mkdir()
+            (path / "config.json").write_text(
+                json.dumps({**config, "model_type": model_type})
+            )
+            (path / "chat_template.jinja").write_text("{{ messages[0]['content'] }}")
+            (path / "tokenizer_config.json").write_text(
+                json.dumps({"pad_token": "[PAD]", "padding_side": "left"})
+            )
+            tokenizer.save(str(path / "tokenizer.json"))
+            save_file(weights, path / "model.safetensors")
+            paths.append(path)
+        return tuple(paths)
+
+    @pytest.mark.parametrize("size", ["small", "nano"])
+    def test_layouts_and_mixed_media_batches_match(self, tmp_path, size):
+        frames = [Image.new("RGB", (64, 64), (40 * i, 20, 90)) for i in range(3)]
+        buffer = io.BytesIO()
+        Image.new("RGB", (64, 32), "red").save(buffer, "PNG")
+        red = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+        items = [
+            {"text": "Query red"},
+            {"text": "Query <image> <|image_pad|> red"},
+            {"text": "red <image> <|image_pad|>", "image": red, "video": frames},
+            {"text": "Query <|audio_pad|>", "audio": _wav_data_uri(seconds=2.5)},
+            {"image": IMAGE_DATA_URI},
+        ]
+        vectors = []
+        for path in self._write_checkpoints(tmp_path, size):
+            assert detect_model_type(path) == "embedding"
+            model = MLXEmbeddingModel(str(path), audio_enabled=True)
+            batch = np.array(model.embed(items, max_length=3).embeddings)
+            single = [
+                model.embed([item], max_length=3).embeddings[0] for item in items
+            ]
+            np.testing.assert_allclose(batch, single, atol=2e-3)
+            no_audio = MLXEmbeddingModel(str(path))
+            text_only = no_audio.embed(items[:2], max_length=3).embeddings
+            np.testing.assert_allclose(batch[:2], text_only, atol=2e-3)
+            with pytest.raises(ValueError):
+                model.embed([{"text": "Query red", "audio": ""}])
+            vectors.append(batch)
+
+        np.testing.assert_array_equal(vectors[0], vectors[1])
+        assert np.abs(vectors[0][2] - vectors[0][4]).max() > 0.01
 
 
 class TestSiglipEmbedding:
