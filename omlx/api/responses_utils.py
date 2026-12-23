@@ -4,6 +4,7 @@
 import copy
 import json
 import logging
+import re
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
@@ -182,6 +183,7 @@ def convert_responses_input_to_messages(
     previous_messages: Optional[List[Dict[str, Any]]] = None,
     consolidate_system_messages: bool = True,
     preserve_images: bool = False,
+    model_type: str | None = None,
 ) -> List[Dict[str, Any]]:
     """Convert Responses API input to internal messages format.
 
@@ -197,6 +199,7 @@ def convert_responses_input_to_messages(
             preserved as a user message following the tool run so VLM engines
             can extract them. If False, they become a text placeholder, and
             message image parts are dropped so the content stays a string.
+        model_type: Engine model type for template-specific input formatting.
 
     Returns:
         List of message dicts compatible with chat template.
@@ -306,6 +309,21 @@ def convert_responses_input_to_messages(
                     content = converted_parts
                 else:
                     content = "\n".join(text_parts) if text_parts else ""
+
+            # Mistral 5 can omit [TOOL_CALLS] after a tagged Codex session status.
+            if (
+                model_type == "mistral_large5"
+                and item.role == "developer"
+                and messages
+                and messages[-1]["role"] == "tool"
+                and isinstance(content, str)
+            ):
+                status = re.fullmatch(
+                    r"<command_sessions>(none|running [0-9]+)</command_sessions>",
+                    content,
+                )
+                if status:
+                    content = f"Command sessions: {status[1]}"
 
             # Merge system/developer messages into the single system block unless
             # the server is deferring placement until the template is known.

@@ -9140,6 +9140,7 @@ async def create_response(
             previous_messages,
             consolidate_system_messages=False,
             preserve_images=preserve_tool_images,
+            model_type=engine.model_type,
         )
         if engine.model_type == "gpt_oss":
             # Same history shape as extract_harmony_messages. The Harmony template
