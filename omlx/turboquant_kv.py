@@ -554,6 +554,7 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         self._cached_state = None
         self._cached_state_offset = -1
         mx.eval(self.keys, self.values)
+        mx.synchronize()
         if mx.get_cache_memory() >= _EARLY_GROWTH_MIN_BYTES:
             _sync_and_clear_cache()
 

@@ -413,6 +413,9 @@ class ModelSettings:
         model_type_override: "llm", "vlm", "embedding", "reranker", "decision",
             or None (auto-detect).
         model_alias: API-visible alternative to the directory name.
+        additional_aliases: Further API-visible names for the same loaded
+            model. They resolve like model_alias but are not used for display
+            or exposed profile IDs.
         index_cache_freq: IndexCache: every Nth layer keeps indexer (DeepSeek DSA
             only; GLM-5.2 uses its native checkpoint schedule).
         enable_thinking: Explicit toggle for thinking/reasoning mode (None = auto).
@@ -547,6 +550,7 @@ class ModelSettings:
     model_alias: Optional[str] = (
         None  # API-visible name (alternative to directory name)
     )
+    additional_aliases: Optional[list[str]] = None
     index_cache_freq: Optional[int] = (
         None  # IndexCache: every Nth layer keeps indexer (DeepSeek DSA only)
     )
@@ -801,6 +805,14 @@ class ModelSettings:
                     f"A LoRA adapter cannot be combined with {conflict}; "
                     "turn it off or remove the adapter"
                 )
+
+    def all_aliases(self) -> list[str]:
+        """Return model_alias followed by additional_aliases, without duplicates."""
+        aliases = [self.model_alias] if self.model_alias else []
+        for alias in self.additional_aliases or []:
+            if alias and alias not in aliases:
+                aliases.append(alias)
+        return aliases
 
     def to_dict(self) -> dict:
         """Convert to dictionary, excluding None values.
@@ -1289,10 +1301,10 @@ class ModelSettingsManager:
             }
 
     def get_model_id_for_alias(self, alias: str) -> Optional[str]:
-        """Return the model ID whose ``model_alias`` is ``alias``, if any."""
+        """Return the model ID that has ``alias`` as model or additional alias."""
         with self._lock:
             for model_id, settings in self._settings.items():
-                if settings.model_alias and settings.model_alias == alias:
+                if alias in settings.all_aliases():
                     return model_id
             return None
 
@@ -1608,11 +1620,12 @@ class ModelSettingsManager:
                     )
 
         for mid, settings in self._settings.items():
-            if settings.model_alias and settings.model_alias in candidate_ids:
-                raise ValueError(
-                    f"Exposed profile model ID '{settings.model_alias}' "
-                    f"conflicts with model alias for '{mid}'"
-                )
+            for alias in settings.all_aliases():
+                if alias in candidate_ids:
+                    raise ValueError(
+                        f"Exposed profile model ID '{alias}' "
+                        f"conflicts with model alias for '{mid}'"
+                    )
 
         existing_ids: set[str] = set()
         for base_model_id, profiles in self._profiles.items():

@@ -84,7 +84,7 @@ DeepSeek V4.1 **CED prefill** is on unless turned off in the model's settings. *
 Setup:
 
 1. On the machine with the NVIDIA GPU, start the helper with Docker. The Cluster tab shows the commands for Linux, Windows and DGX Spark under **Add a PC with an NVIDIA GPU**; building from source is described in the helper's README.
-2. In the Cluster tab, press **Pair** on the helper and type the code from its log (`docker logs omlx-helper`). On Windows the helper asks this Mac to pair instead, because Docker Desktop does not pass discovery through.
+2. In the Cluster tab, press **Pair** on the helper and type the code from its log (`docker logs omlx-helper`). On Windows the helper asks this Mac to pair instead, because Docker Desktop does not pass discovery through. If this Mac cannot reach the helper at the address it sees, start the helper with `--advertise-address <address this Mac can reach>`; the Mac keeps it when it answers as the helper.
 3. Run the Prefill Accelerator checks (control channel, link, model families, GPU memory, free disk).
 4. Choose the helper in the model's settings. Missing model files are copied over the control channel to the helper's models folder.
 

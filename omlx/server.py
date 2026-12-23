@@ -111,7 +111,11 @@ from .api.embedding_utils import (
     normalize_input,
     truncate_embedding,
 )
-from .api.grammar import compile_qwen4_grammar, with_tool_call_alternative
+from .api.grammar import (
+    compile_mistral5_grammar,
+    compile_qwen4_grammar,
+    with_tool_call_alternative,
+)
 from .api.markitdown import (
     MARKITDOWN_MODEL_ID,
     MarkItDownRequestError,
@@ -222,6 +226,7 @@ from .api.utils import (
     cache_reasoning_output,
     uses_native_reasoning_content,
 )
+from .custom_kernels.quant_matmul.fast import mlx_lacks_nax_kernels
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, VLMBatchedEngine
 from .engine.distributed import DistributedInferenceError
 from .engine.vlm import MINIMAX_M3_MODEL_TYPES, _apply_qwen4_moe_reasoning_mode
@@ -2674,6 +2679,12 @@ def init_server(
             "on non-loopback binds.",
             _server_state.bind_host,
         )
+    if mlx_lacks_nax_kernels():
+        logger.warning(
+            "This Mac supports NAX, but the installed mlx.metallib has no NAX "
+            "kernels, so models run slower. Install the macos26-27 DMG or an "
+            "mlx-metal wheel for macOS 26 or newer."
+        )
     from .cluster.exposure import distributed_inference_enabled as is_enabled
 
     _server_state.distributed_inference_enabled = is_enabled(global_settings)
@@ -4018,6 +4029,20 @@ async def _list_visible_models() -> list[ModelInfo]:
                     max_model_len=get_max_context_window(model_id),
                 )
             )
+            extra_ids = (
+                [a for a in ms.all_aliases() if a != display_id] if ms else []
+            )
+            for extra_id in extra_ids:
+                if ms.is_favorite:
+                    favorite_ids.add(extra_id)
+                models.append(
+                    ModelInfo(
+                        id=extra_id,
+                        owned_by="omlx",
+                        model_type=m.get("model_type"),
+                        max_model_len=get_max_context_window(model_id),
+                    )
+                )
         # Both sets are needed by the exposed-profile and Claude tier-alias
         # blocks below, and the latter runs with or without a settings manager,
         # so they are built here rather than inside the settings guard.
@@ -4055,8 +4080,7 @@ async def _list_visible_models() -> list[ModelInfo]:
             custom_aliases = set()
             if settings_manager:
                 for _ms in settings_manager.get_all_settings().values():
-                    if _ms.model_alias:
-                        custom_aliases.add(_ms.model_alias)
+                    custom_aliases.update(_ms.all_aliases())
             created_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             for slot_id, tier_model in tier_aliases.items():
                 if (
@@ -4175,6 +4199,12 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
             base_ms = sm.get_settings(source_model_id)
             if base_ms and base_ms.model_alias and source_model_id == model_id:
                 m["model_alias"] = base_ms.model_alias
+            if (
+                base_ms
+                and base_ms.additional_aliases
+                and source_model_id == model_id
+            ):
+                m["additional_aliases"] = list(base_ms.additional_aliases)
             m["is_favorite"] = base_ms is not None and base_ms.is_favorite
             m["is_hidden"] = base_ms is not None and base_ms.is_hidden
         else:
@@ -5179,6 +5209,10 @@ def _engine_accepts_images(engine: BaseEngine) -> bool:
     )
 
 
+def _keeps_uncallable_tools(engine: BaseEngine, tools: list | None) -> bool:
+    return bool(tools) and getattr(engine, "handles_tool_choice", False)
+
+
 def _resolve_template_tools(
     request: ChatCompletionRequest,
     engine: BaseEngine,
@@ -5187,7 +5221,9 @@ def _resolve_template_tools(
     """Return the request tools, plus exposed MCP tools, in template form."""
     # Merge MCP tools with user-provided tools unless the request explicitly
     # disables tool use.
-    tools_disabled = request.tool_choice == "none"
+    tools_disabled = request.tool_choice == "none" and not _keeps_uncallable_tools(
+        engine, request.tools
+    )
     if getattr(engine, "is_diffusion_model", False) and not getattr(
         engine, "supports_tool_calling", False
     ):
@@ -5502,7 +5538,10 @@ async def create_chat_completion(
             chat_kwargs["response_format"] = native_response_format
 
         # Add tools if provided (includes MCP tools)
-        if tools_for_template:
+        if tools_for_template and request.tool_choice == "none":
+            chat_kwargs["uncallable_tools"] = tools_for_template
+            tools_for_template = None
+        elif tools_for_template:
             chat_kwargs["tools"] = tools_for_template
 
         # Add chat template kwargs
@@ -6087,6 +6126,8 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "inkling2"
     if reasoning_parser is None and engine.model_type == "qwen4_moe":
         return "qwen4"
+    if reasoning_parser is None and engine.model_type == "mistral_large5":
+        return "mistral_large5"
     return reasoning_parser
 
 
@@ -6133,6 +6174,10 @@ def _compile_with_structural_tag(
     if reasoning_parser == "inkling2":
         return compile_answer_grammar(
             compiler, fmt, ct_kwargs, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
+        )
+    if reasoning_parser == "mistral_large5":
+        return compile_mistral5_grammar(
+            compiler, fmt, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
         )
     if reasoning_parser == "minimax_m3":
         reasoning = _minimax_m3_reasoning_mode(ct_kwargs)
@@ -7763,8 +7808,8 @@ async def stream_anthropic_messages(
         elif hasattr(engine, "tokenizer") and engine.tokenizer is not None:
             # Build the prompt using chat template
             template_kwargs = {"tokenize": False, "add_generation_prompt": True}
-            if kwargs.get("tools"):
-                template_kwargs["tools"] = kwargs["tools"]
+            if tools := kwargs.get("tools") or kwargs.get("uncallable_tools"):
+                template_kwargs["tools"] = tools
             if kwargs.get("chat_template_kwargs"):
                 template_kwargs.update(kwargs["chat_template_kwargs"])
             prompt = engine.tokenizer.apply_chat_template(messages, **template_kwargs)
@@ -8260,7 +8305,9 @@ async def _prepare_anthropic_prompt(
 
     # Merge MCP tools with user-provided Anthropic tools unless
     # tool_choice is {"type": "none"}, same as /v1/chat/completions.
-    tools_disabled = getattr(request.tool_choice, "type", None) == "none"
+    tools_disabled = getattr(
+        request.tool_choice, "type", None
+    ) == "none" and not _keeps_uncallable_tools(engine, request.tools)
     user_internal = (
         None if tools_disabled else convert_anthropic_tools_to_internal(request.tools)
     )
@@ -8438,7 +8485,10 @@ async def create_anthropic_message(
             # names. Bound reasoning to its deadline, but do not turn it on.
             chat_kwargs["thinking_budget"] = _AUTO_MODE_CLASSIFIER_THINKING_BUDGET
 
-        if internal_tools:
+        if internal_tools and getattr(request.tool_choice, "type", None) == "none":
+            chat_kwargs["uncallable_tools"] = internal_tools
+            internal_tools = None
+        elif internal_tools:
             chat_kwargs["tools"] = internal_tools
 
         # Add chat template kwargs
@@ -9089,7 +9139,10 @@ async def create_response(
         # returns plain dicts in {"role": str, "content": str} format.
         # Those extract functions expect Pydantic Message objects from OpenAI/Anthropic requests.
 
-        tools_disabled = request.tool_choice == "none" or (
+        tools_disabled = (
+            request.tool_choice == "none"
+            and not _keeps_uncallable_tools(engine, openai_tools)
+        ) or (
             getattr(engine, "is_diffusion_model", False)
             and not getattr(engine, "supports_tool_calling", False)
         )
@@ -9268,7 +9321,10 @@ async def create_response(
                     default_budget,
                 )
 
-        if tools_for_template:
+        if tools_for_template and request.tool_choice == "none":
+            chat_kwargs["uncallable_tools"] = tools_for_template
+            tools_for_template = None
+        elif tools_for_template:
             chat_kwargs["tools"] = tools_for_template
         if merged_ct_kwargs:
             chat_kwargs["chat_template_kwargs"] = merged_ct_kwargs
@@ -10424,6 +10480,7 @@ model and sampling defaults are managed via the admin page.
     from .settings import GRACEFUL_SHUTDOWN_TIMEOUT_S, init_settings
 
     settings = init_settings()
+    settings.model.model_dirs = [args.model_dir]
     if args.host is not None:
         settings.server.host = args.host
     if args.api_key is not None:

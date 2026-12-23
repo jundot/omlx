@@ -15,6 +15,7 @@ from mlx.utils import tree_flatten
 from mlx_lm.generate import wired_limit
 from transformers import PreTrainedTokenizerFast
 
+from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
 
 from ...oqh import format as oqh_format
@@ -22,6 +23,7 @@ from ...oqh.modules import from_tensors as oqh_module
 from ...oqh.trellis import WORDS, TrellisExperts, TrellisLinear
 from ...oqh.trellis import install as install_trellis
 from ..mlx_lm_mtp import get_mtp_depth
+from . import decode_fused
 from .a8 import MIN_TOKENS_FLOOR, tag_dense_a8
 from .config import ModelConfig
 from .convert import iter_source_weights, source_engram_tables
@@ -554,6 +556,9 @@ def load(
         if config.a8_prefill:
             tagged = tag_dense_a8(model.language_model, config.a8_prefill_min_tokens)
             logger.info("DeepSeek V4.1 dense A8 prefill on %d projections", tagged)
+        if is_nax_available():
+            for layer in model.language_model.pipeline_layers:
+                decode_fused._woa_mxfp8(layer.attn)
         model.eval()
         return model, processor
     except BaseException:

@@ -309,6 +309,7 @@
             moeOffloadFitUrl: null,
             modelSettings: {
                 model_alias: '',
+                additional_aliases: [],
                 model_type_override: '',
                 max_context_window: null,
                 max_tokens: null,
@@ -2319,6 +2320,7 @@
                 const isOcr = OCR_CONFIG_MODEL_TYPES.has(model?.config_model_type || '');
                 return {
                     model_alias: s.model_alias || '',
+                    additional_aliases: [...(s.additional_aliases || [])],
                     model_type_override: s.model_type_override || '',
                     max_context_window: s.max_context_window || null,
                     max_tokens: s.max_tokens || null,
@@ -3664,6 +3666,7 @@
                 }
                 const payload = {
                     model_alias: ms.model_alias?.trim() || null,
+                    additional_aliases: ms.additional_aliases.map(alias => alias.trim()).filter(Boolean),
                     model_type_override: ms.model_type_override || null,
                     max_context_window: ms.max_context_window || null,
                     max_tokens: ms.max_tokens || null,
@@ -9706,11 +9709,21 @@
             },
 
             isHfFileLocked(file) {
-                return file.required || file.local;
+                return file.local || (file.required && file.kind !== 'weights');
             },
 
             isHfFileSelected(file) {
-                return !file.local && (file.required || !!this.hfSelectedFiles[file.name]);
+                return !file.local && (this.isHfFileLocked(file) || !!this.hfSelectedFiles[file.name]);
+            },
+
+            hfSkipsRequired() {
+                return (this.hfModelDetail?.files || [])
+                    .some(file => file.required && !file.local && !this.isHfFileSelected(file));
+            },
+
+            hfLacksWeights() {
+                return (this.hfModelDetail?.files || [])
+                    .some(file => file.required && file.kind === 'weights' && !file.local && !file.outdated);
             },
 
             // A split GGUF's parts toggle together; a GGUF brings its vision projector.
@@ -9741,8 +9754,13 @@
                     && detail.update_files?.length && this.isModelDownloaded(detail.repo_id));
             },
 
-            hfUpdateSize() {
+            hfUpdateNames() {
                 const names = new Set(this.hfModelDetail?.update_files || []);
+                return this.hfSelectedNames().filter(name => names.has(name));
+            },
+
+            hfUpdateSize() {
+                const names = new Set(this.hfUpdateNames());
                 return (this.hfModelDetail?.files || [])
                     .filter(file => names.has(file.name))
                     .reduce((total, file) => total + (file.size || 0), 0);

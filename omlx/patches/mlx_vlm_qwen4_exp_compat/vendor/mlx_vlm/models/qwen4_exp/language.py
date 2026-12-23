@@ -24,15 +24,20 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from omlx.custom_kernels.nax import is_nax_available
 from omlx.lora_adapters import lora_add, lora_base
 from omlx.memory_monitor import qwen4_gathered_prefill_route
+from omlx.utils.hardware import get_apple_gpu_generation
 
 from omlx.oqh.trellis import TrellisLinear
 from omlx.patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import register_ple_resource
 from omlx.patches.kv_roll import _roll_logical_prefix
+from omlx.patches import half_products
 from omlx.patches import qwen35_deferred_realign as _deferred
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
 from omlx.patches import live_rows, row_exact_gemv, row_exact_qmv
+from omlx.patches.mlx_lm_mtp import packed_rows
+from omlx.patches.mlx_vlm_mtp.qwen35_verify_attention import verify_attention_fits
 from omlx.patches.module_cache import stacked_weights
 from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
@@ -62,7 +67,7 @@ from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from .config import ModelConfig, TextConfig
 from .qsa_batch_rows import batched_rows_attention
 from .qsa_fast import (
-    _gather_dequant_q8_kv_rows,
+    _gather_dequant_affine_kv_rows,
     _portable_indexer_head_scores,
     _select_per_thread,
     batched_causal_block_selection,
@@ -291,6 +296,13 @@ class _QSAIndexerCache:
         self._index_position_ids = value
         self._invalidate_pooled_indexer()
 
+    @property
+    def _indexer_state(self):
+        keys = self.index_keys
+        if self._pooled_index_keys is not None:
+            keys = mx.depends(keys, self._pooled_index_keys)
+        return keys, self.index_position_ids
+
     def _restore_indexer_state(self, keys, position_ids):
         if (keys is None) != (position_ids is None):
             raise ValueError("QSA raw keys and positions must be restored together")
@@ -423,14 +435,21 @@ class _QSAIndexerCache:
         if self._index_keys is None or self._index_position_ids is None:
             raise ValueError("QSA pooled keys require raw indexer state")
         complete_blocks = self._index_offset // compress_ratio
+        tag = self._pooled_index_tag
+        if cache_tag is None:
+            same_tag = tag is None
+        else:
+            same_tag = tag is not None and tag() is cache_tag
         if (
             self._pooled_index_ratio != compress_ratio
-            or self._pooled_index_tag is not cache_tag
+            or not same_tag
             or self._pooled_index_offset > complete_blocks
         ):
             self._invalidate_pooled_indexer()
             self._pooled_index_ratio = compress_ratio
-            self._pooled_index_tag = cache_tag
+            self._pooled_index_tag = (
+                None if cache_tag is None else weakref.ref(cache_tag)
+            )
 
         start_block = self._pooled_index_offset
         if start_block < complete_blocks:
@@ -520,12 +539,11 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
     @property
     def state(self):
         if self.keys is None:
-            return None, None, self.index_keys, self.index_position_ids
+            return None, None, *self._indexer_state
         return (
             self.keys[..., : self.offset, :],
             self.values[..., : self.offset, :],
-            self.index_keys,
-            self.index_position_ids,
+            *self._indexer_state,
         )
 
     @state.setter
@@ -853,6 +871,9 @@ class _IndependentKV:
         return out
 
 
+_MAX_ROW_TAIL = 64
+
+
 class BatchQSAKVCache:
     """Batch KV cache that keeps QSA raw keys and text/MRoPE positions aligned."""
 
@@ -955,7 +976,8 @@ class BatchQSAKVCache:
     # Invariant: after a deferred ragged rollback row ``r`` holds its tokens in
     # ``[left_padding[r], _idx - tail[r])`` of the raw indexer bank and the K/V
     # bank, or in ``[0, _idx - left_padding[r] - tail[r])`` of its own K/V row.
-    # Only the gathered batch arm reads tails; every other reader realigns first.
+    # - The gathered batch arm and a dense verify read tails.
+    # - Every other reader realigns first.
 
     def ragged_tails(self) -> Optional[list[int]]:
         """Per-row tails of a deferred ragged rollback, or None."""
@@ -992,7 +1014,7 @@ class BatchQSAKVCache:
             kv.__dict__[_deferred.TAIL] = tails
         else:
             kv.__dict__.pop(_deferred.TAIL, None)
-        if max(tails) > _deferred._MAX_TAIL:
+        if max(tails) > _MAX_ROW_TAIL:
             self.realign_tails()
 
     def realign_tails(self) -> None:
@@ -1001,13 +1023,13 @@ class BatchQSAKVCache:
         if tails is None:
             self._kv.__dict__.pop(_deferred.TAIL, None)
             return
+        padding = [pad + tail for pad, tail in zip(self.left_padding.tolist(), tails)]
         if self._independent is None:
             _deferred.realign(self._kv)
         else:
             self._kv.__dict__.pop(_deferred.TAIL)
-            rows = self._independent
-            rows.padding = [pad + tail for pad, tail in zip(rows.padding, tails)]
-            self._kv.left_padding = mx.array(rows.padding, dtype=self.left_padding.dtype)
+            self._independent.padding = padding
+        self._kv.left_padding = mx.array(padding, dtype=self.left_padding.dtype)
         if self.index_keys is not None:
             self._roll_index_bank(mx.array(tails, dtype=mx.int32), max(tails))
 
@@ -1550,6 +1572,26 @@ class BatchQSAKVCache:
                 )
         return cache
 
+    def to_singleton(self):
+        kv = self._kv
+        cache = self._new_row_cache()
+        cache.keys, cache.values, cache.offset = kv.keys, kv.values, self._idx
+        if type(self) is BatchQSAKVCache and kv._rows is not None:
+            cache.keys, cache.values = cache.state[:2]
+            cache.reserve_prefill_capacity(self._idx + 1)
+        cache.geometric_growth = False
+        cache._index_keys = self._index_keys
+        cache._index_position_ids = self._index_position_ids
+        cache._index_offset = self.index_offset
+        cache._index_capacity_managed = False
+        bank = self._pooled_bank
+        if bank is not None:
+            cache._pooled_index_keys = bank.keys
+            cache._pooled_index_offset = bank.blocks[0]
+            cache._pooled_index_ratio = bank.ratio
+            cache._pooled_index_tag = bank.tag()
+        return cache
+
     @classmethod
     def _row_cache_type(cls):
         return QSAKVCache
@@ -1823,7 +1865,7 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
             keys, values = None, None
         else:
             keys, values = super().state
-        return keys, values, self.index_keys, self.index_position_ids
+        return keys, values, *self._indexer_state
 
     @state.setter
     def state(self, value):
@@ -2087,6 +2129,10 @@ class _Qwen4Verifier(Qwen3_5BatchInvariantForward):
     @staticmethod
     def _normalize_gated_delta_qk(layer, q, k):
         return layer._normalize_qk(q, k)
+
+    def _linears(self, linears, x):
+        project = partial(super()._linears, linears)
+        return packed_rows.project(project, x)
 
 
 _VERIFIER = _Qwen4Verifier()
@@ -3307,6 +3353,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             return None
         return paddings
 
+    def _dense_tails_ready(self, x, cache, position_embeddings, target_verify) -> bool:
+        width = cache._idx + x.shape[1]
+        return (
+            target_verify
+            and x.shape[1] > 1
+            and getattr(q35_language, "_omlx_verify_attention", False)
+            and position_embeddings is None
+            and cache._independent is None
+            and cache.index_offset == cache._idx
+            and width // self.indexer.compress_ratio <= self.indexer.block_topk
+            and verify_attention_fits(x.shape[0], width, self.head_dim, x.dtype)
+        )
+
     def _gathered_batch(
         self,
         x: mx.array,
@@ -3414,16 +3473,16 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             tokens = tokens + mx.array(paddings, dtype=mx.int32)[:, None, None]
             gather = tokens.reshape(batch, 1, length * selected, 1)
             if isinstance(cache, BatchQSAQuantizedKVCache) and (
-                cache.bits == 8
+                cache.bits in (4, 8)
                 and cache.group_size == 64
-                and keys[0].shape[-1] == 64
+                and keys[0].shape[-1] == 8 * cache.bits
                 and queries.dtype in (mx.bfloat16, mx.float16)
             ):
                 flat_tokens = tokens.reshape(batch, length * selected)
-                selected_keys = _gather_dequant_q8_kv_rows(
+                selected_keys = _gather_dequant_affine_kv_rows(
                     keys, flat_tokens, out_dtype=queries.dtype
                 )
-                selected_values = _gather_dequant_q8_kv_rows(
+                selected_values = _gather_dequant_affine_kv_rows(
                     values, flat_tokens, out_dtype=queries.dtype
                 )
             elif isinstance(cache, BatchQSAQuantizedKVCache):
@@ -3505,6 +3564,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 return self._gathered_batch(
                     x, cache, position_ids, target_verify, paddings
                 )
+            if self._dense_tails_ready(x, cache, position_embeddings, target_verify):
+                self.indexer(x, cache, position_ids, target_verify=True)
+                return _VERIFIER._attention(self, x, None, cache, position_ids, None)
             cache.realign_tails()
             mask = _realigned_mask(x, cache, mask)
         if self._gathered_text_decode_eligible(
@@ -6279,7 +6341,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 # The PLE block reads the full residual.
                 hidden_states = _hc_write(hidden_states, *write)
                 write = None
-            hidden_states = hidden_states + self["ple"](
+            hidden_states = hidden_states + packed_rows.by_request(
+                self["ple"],
                 hidden_states,
                 input_ids,
                 cache,
@@ -6296,13 +6359,15 @@ class Qwen4ExpDecoderLayer(nn.Module):
             attention_sink.append(mixed)
         if self.is_linear:
             linear_attn = self["linear_attn"]
+            verify = partial(_VERIFIER._gated_delta, linear_attn)
             branch = (
-                _VERIFIER._gated_delta(linear_attn, mixed, mask, cache)
+                packed_rows.by_request(verify, mixed, mask, cache)
                 if target_verify
                 else linear_attn(mixed, mask=mask, cache=cache)
             )
         else:
-            branch = self["self_attn"](
+            branch = packed_rows.by_request(
+                self["self_attn"],
                 mixed,
                 mask=mask,
                 cache=cache,
@@ -6407,13 +6472,17 @@ class Qwen4ExpModel(nn.Module):
                     inputs, cache[index]
                 )
         write = None
+        block = hidden_states
+        layout = packed_rows.current()
+        if layout is not None:
+            hidden_states = layout.pack(hidden_states)[None]
         for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             if layer.is_linear:
                 layer_mask = ssm_mask
             else:
                 if type(layer_cache) not in fa_masks:
                     fa_masks[type(layer_cache)] = _create_qwen3_5_attention_mask(
-                        hidden_states, layer_cache
+                        block, layer_cache
                     )
                 layer_mask = fa_masks[type(layer_cache)]
             hidden_states = layer(
@@ -6623,6 +6692,11 @@ class Qwen4ExpMTPModule(nn.Module):
         return self.hyper_connection_mixer(hidden_states), hidden_states
 
 
+_SAMPLED_MULTI_ROW_FROM = (
+    6 if is_nax_available() or 0 < get_apple_gpu_generation() < 15 else math.inf
+)
+
+
 class LanguageModel(Qwen3_5LanguageModel):
     _omlx_mtp_multi_request = True
     _omlx_mtp_batch_rollback = True
@@ -6718,7 +6792,8 @@ class LanguageModel(Qwen3_5LanguageModel):
         )
         step = _MTP_ONE_ROW_STEP.set(True) if one_row_step else None
         try:
-            output = super().__call__(inputs, inputs_embeds, mask, cache, **kwargs)
+            with half_products.scope(0 if inputs is None else inputs.shape[-1]):
+                output = super().__call__(inputs, inputs_embeds, mask, cache, **kwargs)
             if observe:
                 drafter.observe(scope, output.hidden_states)
             if mtp_capture and output.hidden_states:
@@ -6801,6 +6876,13 @@ class LanguageModel(Qwen3_5LanguageModel):
         mtp = self.get_mtp_module()
         return [QSAKVCache() for _ in mtp.layers] if mtp is not None else []
 
+    def _omlx_mtp_sampled_multi_row(self, rows: int, cache) -> bool:
+        if rows < _SAMPLED_MULTI_ROW_FROM:
+            return False
+        # Invariant: only the one-row kernels skip the rows past a live window.
+        end = cache[self.model.fa_idx].offset + rows
+        return not live_rows.active(rows) or end <= self.args.indexer_budget
+
     def make_cache(self):
         caches = []
         for layer in self.layers:
@@ -6867,6 +6949,11 @@ class LanguageModel(Qwen3_5LanguageModel):
             cache[2] = mx.contiguous(
                 mx.take_along_axis(conv_input, conv_positions, axis=1)
             )
+
+    @staticmethod
+    def packs_rows(cache) -> bool:
+        """Whether a verify may give each request its own number of rows."""
+        return all(isinstance(c, (ArraysCache, BatchQSAKVCache)) for c in cache)
 
     def rollback_speculative_cache(self, caches, gdn_states, accepted, block_size):
         """Restore PLE state to the accepted prefix after inherited rollback."""

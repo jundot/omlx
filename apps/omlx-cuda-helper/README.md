@@ -34,6 +34,8 @@ docker run -d --name omlx-helper --restart unless-stopped --gpus all `
 
 Docker Desktop does not pass discovery through to the container, so the helper asks the Mac to pair (`MAC_ADDRESS` is the Mac's address, with `:PORT` when oMLX does not listen on 8000). Type the code from `docker logs omlx-helper` in the Cluster tab. The Mac then reaches the helper at the Windows machine's address on the published ports, which the Windows firewall must let in.
 
+When that address is not the one the Mac can connect to (another subnet, NAT), add `--advertise-address IPV4` with the address that answers from the Mac. The helper sends it with its pairing request, and the Mac keeps it only when that address answers as the helper.
+
 The volume holds the helper's identity, its pairings, the model files oMLX copies to it and the compiled kernels. To use model folders already on the machine, mount them at `/data/models`. Other commands run in the container, for example `docker exec omlx-helper omlx-cuda-helper --state-dir /data status`.
 
 To update, run `docker pull jundot/omlx-cuda-helper`, then `docker rm -f omlx-helper` and the same `docker run` command. The volume keeps the pairing and the model files. The Prefill Accelerator checks warn when the helper is older than the one the Mac's oMLX comes with.
@@ -89,6 +91,7 @@ omlx-cuda-helper serve --name gpu-box --models-dir /data/omlx-models
 | `--data-port` | 8852 | Prefill data while a model is in use |
 | `--no-mdns` | off | Do not announce on the network |
 | `--pair HOST[:PORT]` | none | Ask this oMLX to pair at start, for networks without mDNS |
+| `--advertise-address IPV4` | this machine's LAN IPv4 addresses | Address the Mac uses to reach this helper; repeatable. Set it when the helper is behind NAT or in Docker Desktop. |
 
 A model folder you put in the models folder yourself is used in place. oMLX lists and deletes only the copies it made there.
 

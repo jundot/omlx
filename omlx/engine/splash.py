@@ -1438,6 +1438,7 @@ class SplashEngine(BaseEngine):
     _prefill_memory_guard_managed_externally = True
     # Splash validates and enforces response_format in its own engine.
     supports_native_response_format = True
+    handles_tool_choice = True
 
     def __init__(
         self,
@@ -1939,6 +1940,9 @@ class SplashEngine(BaseEngine):
         body["messages"] = splash_messages(messages)
         if tools:
             body["tools"] = tools
+        elif uncallable_tools := kwargs.get("uncallable_tools"):
+            body["tools"] = uncallable_tools
+            body["tool_choice"] = "none"
         template_kwargs = kwargs.get("chat_template_kwargs") or {}
         effort = splash_effort(template_kwargs)
         if effort:

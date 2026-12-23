@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import platform
 import re
@@ -9,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 import mlx.core as mx
+
+from omlx.utils.hardware import get_apple_gpu_generation
 
 from .._loader import load_extension
 from .._loader import native_stream_kwargs as _native_stream_kwargs
@@ -156,6 +159,17 @@ def _stock_mlx_has_nax(lib_path: Path | None = None) -> bool:
     return found
 
 
+def _has_nax_hardware() -> bool:
+    if _EXT_HAS_NAX:
+        return bool(_ext.is_nax_available())
+    return _nax_available_fallback()
+
+
+def mlx_lacks_nax_kernels() -> bool:
+    """True when this Mac supports NAX but mlx.metallib has no NAX kernels."""
+    return _has_nax_hardware() and not _stock_mlx_has_nax()
+
+
 def is_nax_available() -> bool:
     """True when stock MLX will dispatch to the M5 tensor-unit (NAX) kernels.
 
@@ -164,11 +178,7 @@ def is_nax_available() -> bool:
     """
     global _nax_available_cache
     if _nax_available_cache is None:
-        if _EXT_HAS_NAX:
-            hardware = bool(_ext.is_nax_available())
-        else:
-            hardware = _nax_available_fallback()
-        _nax_available_cache = hardware and _stock_mlx_has_nax()
+        _nax_available_cache = _has_nax_hardware() and _stock_mlx_has_nax()
     return _nax_available_cache
 
 
@@ -229,6 +239,10 @@ def affine_q2_qmm_t(
     raise RuntimeError("affine_q2_qmm_t native kernel is unavailable")
 
 
+_HALF_TILE_VARIANT = 8
+_HALF_TILE_SCALE = 16
+_NATIVE_BF16_GENERATION = 15
+
 # mlx: with more 64x64 output tiles than this, the NAX qmm does not split K.
 _NAX_UNSPLIT_TILES = 128
 
@@ -240,6 +254,37 @@ def _stock_nax_qmm_matches(x: mx.array, weight: mx.array) -> bool:
         and (out // 64) * ((rows + 63) // 64) > _NAX_UNSPLIT_TILES
         and is_nax_available()
     )
+
+
+@functools.cache
+def _ext_has_half_tiles() -> bool:
+    if not has_symbol("affine_q4_qmm_t"):
+        return False
+    scales = mx.zeros((64, 1), dtype=mx.bfloat16)
+    try:
+        _ext.affine_q4_qmm_t(
+            mx.zeros((64, 64), dtype=mx.float16),
+            mx.zeros((64, 8), dtype=mx.uint32),
+            scales,
+            scales,
+            _HALF_TILE_VARIANT,
+        )
+    except ValueError:
+        return False
+    return True
+
+
+def multiplies_half_tiles() -> bool:
+    """Whether bf16 rows run on fp16 tiles, as on GPUs that emulate bf16."""
+    emulated = 0 < get_apple_gpu_generation() < _NATIVE_BF16_GENERATION
+    return emulated and _ext_has_half_tiles()
+
+
+def _half_tile_rows(x: mx.array, variant: int) -> mx.array:
+    half = variant == _HALF_TILE_VARIANT and multiplies_half_tiles()
+    if not half or x.dtype != mx.bfloat16:
+        return x
+    return (x * (1 / _HALF_TILE_SCALE)).astype(mx.float16)
 
 
 def _affine_qmm_t(
@@ -266,7 +311,7 @@ def _affine_qmm_t(
             **_native_stream_kwargs(stream),
         )
     return getattr(_ext, name)(
-        x,
+        _half_tile_rows(x, variant),
         weight,
         scales,
         biases,

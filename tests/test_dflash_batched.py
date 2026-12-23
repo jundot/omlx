@@ -1292,7 +1292,16 @@ def test_faster_on_this_gpu_times_each_key_once(monkeypatch):
     assert len(calls) == timed
 
 
-def test_resolve_block_size_clamps_to_trained_block_and_mtp_limit():
+def test_default_block_fills_one_matrix_tile_without_tensor_units(monkeypatch):
+    model = SimpleNamespace(config=SimpleNamespace(block_size=16))
+    monkeypatch.setattr(dd, "is_nax_available", lambda: False)
+    assert dd.resolve_block_size(model, None) == 8
+    assert dd.resolve_block_size(model, 9) == 9
+    assert dd.resolve_block_size(model, None, max_rows=6) == 6
+
+
+def test_resolve_block_size_clamps_to_trained_block_and_mtp_limit(monkeypatch):
+    monkeypatch.setattr(dd, "is_nax_available", lambda: True)
     model = SimpleNamespace(config=SimpleNamespace(block_size=8))
     assert dd.resolve_block_size(model, None) == 8
     assert dd.resolve_block_size(model, 5) == 5
@@ -1850,3 +1859,31 @@ def test_load_dflash_drafter_skips_requantizing_prequantized_config(
     dd.load_dflash_drafter(str(tmp_path), _tiny_target(), quant_enabled=quant_enabled)
     assert bool(calls) is expect_quantize
 
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_quantized_drafter_load_never_holds_the_full_drafter(tmp_path, dtype):
+    config = _tiny_params(
+        architectures=["DFlash2DraftModel"], intermediate_size=8192, num_hidden_layers=8
+    )
+    config["layer_types"] = ["sliding_attention"] * 8
+    model = DFlash2DraftModel(DFlash2Config.from_dict(config))
+    weights = {
+        key: mx.random.normal(value.shape).astype(dtype)
+        for key, value in nn.utils.tree_flatten(model.parameters())
+    }
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    full = sum(value.nbytes for value in weights.values())
+    del model, weights
+    target = _tiny_target()
+    target.language_model.model.embed_tokens.set_dtype(mx.float16)
+    mx.eval(target.language_model.model.embed_tokens.parameters())
+
+    gc.collect()
+    before = mx.get_active_memory()
+    mx.reset_peak_memory()
+    draft = dd.load_dflash_drafter(
+        str(tmp_path), target, quant_enabled=True, quant_group_size=32
+    )
+    assert draft.model.layers[0].mlp.up_proj.scales.dtype == mx.float16
+    assert mx.get_peak_memory() - before < 0.75 * full

@@ -12118,7 +12118,8 @@ class _OQRefineWriter:
             if _is_mtp_tensor(base) or self.spec(base) is None:
                 continue
             layer = _extract_layer_index(base)
-            layer = layer if layer >= 0 else sys.maxsize
+            if layer < 0:
+                continue
             self.last_layer[shard] = max(self.last_layer.get(shard, -1), layer)
 
     def spec(self, base: str) -> tuple[int, int] | None:
@@ -12152,7 +12153,7 @@ class _OQRefineWriter:
                 self._flush(shard)
 
     def finish(self) -> None:
-        for shard in list(self.last_layer):
+        for shard in list(self.pending):
             self._flush(shard)
 
     def _flush(self, shard: str) -> None:

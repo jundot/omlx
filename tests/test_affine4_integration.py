@@ -119,6 +119,7 @@ def _three_row_batch(model, length, leavers, steps):
 @pytest.mark.parametrize("leavers", [(0,), (1,), (2,), (0, 2)])
 def test_a_leave_peaks_at_one_packed_layer(monkeypatch, leavers):
     monkeypatch.setattr("omlx.scheduler._EARLY_GROWTH_MIN_BYTES", 1)
+    monkeypatch.setattr("omlx.scheduler._JOINT_EVAL_BYTES", 0)
     batch = _three_row_batch(_append_zeros, 4096, leavers, steps=2)
     batch.next()
     mx.synchronize()

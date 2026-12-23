@@ -1,8 +1,11 @@
-from unittest.mock import patch
+import asyncio
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from omlx.engine.base import BaseNonStreamingEngine
+from omlx.engine.reranker import RerankerEngine
+from omlx.models.reranker import RerankOutput
 
 
 class DummyNonStreamingEngine(BaseNonStreamingEngine):
@@ -71,3 +74,21 @@ async def test_finish_activity_clears_mlx_cache_unconditionally():
         assert mock_mx.synchronize.call_count == 2
         assert mock_mx.clear_cache.call_count == 2
         assert engine._active_count == 0
+
+
+@pytest.mark.asyncio
+async def test_rerank_clears_the_pool_before_the_next_queued_request():
+    events = []
+
+    def rerank(**_kwargs):
+        events.append("rerank")
+        return RerankOutput(scores=[1.0], indices=[0], total_tokens=1)
+
+    engine = RerankerEngine("test-model")
+    engine._model = MagicMock(rerank=rerank)
+
+    with patch("omlx.engine.reranker.mx") as mock_mx:
+        mock_mx.clear_cache.side_effect = lambda: events.append("clear")
+        await asyncio.gather(engine.rerank("q", ["a"]), engine.rerank("q", ["b"]))
+
+    assert events == ["rerank", "clear", "rerank", "clear"]
