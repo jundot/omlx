@@ -302,9 +302,11 @@ class TestSchedulerStepOutputs:
 
         scheduler.running = {"running": MagicMock()}
         scheduler.batch_generator = MagicMock()
-        scheduler.batch_generator.next_generated.return_value = iter([MagicMock()])
+        scheduler.batch_generator.next_generated.side_effect = lambda: iter(
+            [MagicMock(uid=uid) for uid in (1, 1, 2, 2)]
+        )
         scheduler._decode_eval_kv_cache_interval = 256
-        scheduler._tokens_since_kv_cache_eval = 255
+        scheduler._row_steps_since_kv_cache_eval = 252
 
         with patch.object(
             scheduler_module,
@@ -312,9 +314,11 @@ class TestSchedulerStepOutputs:
             return_value=1,
         ) as eval_cache:
             scheduler.step()
+            eval_cache.assert_not_called()
+            scheduler.step()
 
         eval_cache.assert_called_once_with(scheduler.batch_generator)
-        assert scheduler._tokens_since_kv_cache_eval == 0
+        assert scheduler._row_steps_since_kv_cache_eval == 0
 
 
 class TestSchedulerInitialization:
@@ -9749,6 +9753,7 @@ class _FilterBatch:
 
 
 def test_batch_filter_rebuilds_one_layer_at_a_time(monkeypatch):
+    monkeypatch.setattr(scheduler_module, "_JOINT_EVAL_BYTES", 0)
     layers = [BatchKVCache([0] * 3) for _ in range(3)]
     for c in layers:
         k = mx.zeros((3, 1, 4, 8))
@@ -9766,6 +9771,21 @@ def test_batch_filter_rebuilds_one_layer_at_a_time(monkeypatch):
     scheduler_module._patched_generation_batch_filter(batch, [1, 2])
     assert seen[:3] == [[2, 3, 3], [2, 2, 3], [2, 2, 2]]
     assert batch.uids == [1, 2]
+
+
+def test_joining_small_layers_does_not_wait_for_them(monkeypatch):
+    def layers(rows):
+        caches = [BatchKVCache([0] * rows) for _ in range(6)]
+        for c in caches:
+            k = mx.ones((rows, 1, 4, 8))
+            c.update_and_fetch(k, k)
+        return caches
+
+    evaluate, calls = mx.eval, []
+    monkeypatch.setattr(mx, "eval", lambda *a: calls.append(a) or evaluate(*a))
+    joined = scheduler_module._patched_extend_cache(layers(2), layers(1))
+    assert not calls
+    assert [c.keys.shape[0] for c in joined] == [3] * 6
 
 
 def test_finished_row_copy_lets_the_old_batch_free():

@@ -1292,7 +1292,16 @@ def test_faster_on_this_gpu_times_each_key_once(monkeypatch):
     assert len(calls) == timed
 
 
-def test_resolve_block_size_clamps_to_trained_block_and_mtp_limit():
+def test_default_block_fills_one_matrix_tile_without_tensor_units(monkeypatch):
+    model = SimpleNamespace(config=SimpleNamespace(block_size=16))
+    monkeypatch.setattr(dd, "is_nax_available", lambda: False)
+    assert dd.resolve_block_size(model, None) == 8
+    assert dd.resolve_block_size(model, 9) == 9
+    assert dd.resolve_block_size(model, None, max_rows=6) == 6
+
+
+def test_resolve_block_size_clamps_to_trained_block_and_mtp_limit(monkeypatch):
+    monkeypatch.setattr(dd, "is_nax_available", lambda: True)
     model = SimpleNamespace(config=SimpleNamespace(block_size=8))
     assert dd.resolve_block_size(model, None) == 8
     assert dd.resolve_block_size(model, 5) == 5

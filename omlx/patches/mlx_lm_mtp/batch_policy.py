@@ -2,6 +2,8 @@
 """Choose draft depth from whole-batch work and measured ordinary decode."""
 
 from collections import deque
+from itertools import accumulate
+from operator import mul
 from statistics import median
 
 # Four decisions in a row with MTP below this fraction of ordinary decode
@@ -166,6 +168,138 @@ class BatchPolicy:
         return not self.fixed and self.decisions >= 32
 
 
+class StepCosts:
+    """Step times of a model whose requests share the rows of one verify.
+
+    A step costs what its rows cost, whichever requests they belong to, so every
+    cohort of the same request count reads and extends the same table. A cohort
+    whose steps no longer cost that, as at another context length, starts it anew.
+    """
+
+    TRUSTED_SAMPLES = 3
+    DRIFT = 1.25
+    LEAD_ROWS = 24
+    TILE_ROWS = 8
+
+    def __init__(self):
+        self.standard = {}
+        self._cycles = {}
+        self._started = set()
+
+    def observe(self, requests, rows, milliseconds):
+        if (requests, rows) not in self._started:
+            # mlx: the first step of a shape compiles its kernels.
+            self._started.add((requests, rows))
+            return
+        samples = self._cycles.setdefault(requests, {}).setdefault(
+            rows, deque(maxlen=8)
+        )
+        # Invariant: every cost is compared with the ordinary steps timed next to it.
+        if len(samples) < samples.maxlen:
+            samples.append(max(1e-6, milliseconds))
+
+    def drifted(self, requests, rows, milliseconds):
+        ratio = milliseconds / self.cycle_ms(requests, rows)
+        return not 1 / self.DRIFT <= ratio <= self.DRIFT
+
+    def forget(self, requests):
+        self._cycles.pop(requests, None)
+        self.standard[requests].clear()
+
+    def trusted(self, requests, rows):
+        samples = self._cycles.get(requests, {}).get(rows, ())
+        return len(samples) >= self.TRUSTED_SAMPLES
+
+    def _weight(self, rows):
+        return self.LEAD_ROWS + -(-rows // self.TILE_ROWS) * self.TILE_ROWS
+
+    def cycle_ms(self, requests, rows):
+        """Median time of a step, scaled from the nearest row count until trusted."""
+        table = self._cycles.get(requests, {})
+        known = [r for r in table if self.trusted(requests, r)]
+        if not known:
+            return float(self._weight(rows))
+        near = min(known, key=lambda r: abs(r - rows))
+        return median(table[near]) * self._weight(rows) / self._weight(near)
+
+
+class StepPolicy(BatchPolicy):
+    """``BatchPolicy`` that sizes one verify for all requests of the cohort."""
+
+    HOPE = 1.25
+
+    def __init__(self, uids, max_depth, costs, *, fixed=False):
+        super().__init__(uids, max_depth, fixed=fixed)
+        self.shared = costs
+        self.confidences = None
+        self.drifting = 0
+        self.standard = costs.standard.setdefault(len(self.uids), self.standard)
+        self.inherited = bool(self.standard)
+        if self.inherited:
+            self.standard_warmup = 0
+
+    def _rows_score(self, total, drafts):
+        requests = len(self.uids)
+        prior = [_PRIOR ** (depth + 1) for depth in range(drafts)]
+        chances = self.confidences or [prior] * requests
+        rest = sorted((p for reach in chances for p in reach[1:]), reverse=True)
+        expected = requests + sum(reach[0] for reach in chances)
+        expected += sum(rest[: total - 2 * requests])
+        return expected / self.shared.cycle_ms(requests, total)
+
+    def plan_rows(self, drafts):
+        """Rows of the next shared step, from the chances the last one reported.
+
+        Earlier confidences stand in for the block about to be verified, so the
+        step can be queued before its drafts are read.
+        """
+        requests, tile = len(self.uids), self.shared.TILE_ROWS
+        most = requests * (drafts + 1)
+        totals = [t for t in range(tile, most + 1, tile) if t >= 2 * requests]
+        if self.decisions < self.shared.TRUSTED_SAMPLES:
+            known = [t for t in totals if self.shared.trusted(requests, t)]
+            totals = known or totals
+
+        def hope(total):
+            known = self.shared.trusted(requests, total)
+            return self._rows_score(total, drafts) * (1.0 if known else self.HOPE)
+
+        return max(totals or [most], key=hope)
+
+    def observe_rows(self, total, confidences, milliseconds):
+        """Learn from one shared step of ``total`` rows."""
+        self.confidences = [
+            list(accumulate((min(1.0, max(0.0, p)) for p in conf), mul))
+            for conf in confidences
+        ]
+        if milliseconds is None:
+            return
+        requests = len(self.uids)
+        if self.shared.trusted(requests, total):
+            drifted = self.shared.drifted(requests, total, milliseconds)
+            self.drifting = self.drifting + 1 if drifted else 0
+            if self.drifting >= self.shared.TRUSTED_SAMPLES:
+                self.shared.forget(requests)
+                self._time_standard_again()
+                return
+        self.shared.observe(requests, total, milliseconds)
+        if not self.shared.trusted(requests, total):
+            return
+        self.decisions += 1
+        score, plain = self._rows_score(total, len(confidences[0])), self.score(0)
+        self.losing = self.losing + 1 if score <= plain * 1.03 else 0
+        clear = score < plain * _CLEAR_LOSS
+        self.clear_losing = self.clear_losing + 1 if clear else 0
+        if self.inherited and self.should_park():
+            self._time_standard_again()
+
+    def _time_standard_again(self):
+        self.inherited = False
+        self.standard.clear()
+        self.standard_warmup = 2
+        self.drifting = self.losing = self.clear_losing = 0
+
+
 class ParkMemory:
     """Parking verdicts of one model that outlive a cohort.
 
@@ -186,6 +320,7 @@ class ParkMemory:
         self.clock = 0
         # rows -> (clock value the park ends at, cooldown of the next park)
         self._verdicts = {}
+        self.costs = StepCosts()
 
     def tick(self):
         """Count one batched decode step (ordinary or MTP) of this model."""
