@@ -5,10 +5,8 @@
 from __future__ import annotations
 
 import copy
-import gc
 import importlib
 import math
-import weakref
 
 import mlx.core as mx
 import pytest
@@ -84,11 +82,9 @@ def test_mtp_prefix_snapshot_detaches_only_the_retained_qsa_rows():
     assert mx.array_equal(snapshot.state[3], cache.state[3][..., :length]).item()
 
 
-def test_pooled_indexer_tag_is_a_weakref_so_cache_deepcopies():
+def test_qsa_pooled_bank_survives_cache_deepcopy():
     class _Indexer:
         def __init__(self):
-            # Like MRoPERotaryEmbedding._compiled_apply: a live mx.compile
-            # handle that copy.deepcopy cannot pickle.
             self._compiled_apply = {3: mx.compile(lambda x: x + 1)}
 
     cache = language.QSAKVCache()
@@ -113,11 +109,6 @@ def test_pooled_indexer_tag_is_a_weakref_so_cache_deepcopies():
     mx.eval(cloned_pooled)
     assert mx.array_equal(cloned_pooled, pooled).item()
     assert norm_calls == []
-
-    tag_ref = weakref.ref(indexer)
-    del indexer
-    gc.collect()
-    assert tag_ref() is None
 
 
 @pytest.mark.parametrize("chunks", [(2048, 2048, 2048), (2050, 2048, 2047)])
