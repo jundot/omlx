@@ -10002,6 +10002,39 @@ class TestSchedulerAdapterGrouping:
             assert adapted.output_token_ids == [12, 12]
             assert (base.cached_tokens, adapted.cached_tokens) == (16 * round_,) * 2
 
+    def test_numerics_variant_blocks_survive_engine_reload(
+        self, make_scheduler, tmp_path
+    ):
+        config = dict(
+            model_name="marker",
+            paged_ssd_cache_dir=str(tmp_path),
+            paged_cache_block_size=8,
+            paged_ssd_cache_max_size=16 << 20,
+        )
+
+        def reload(revision):
+            scheduler = make_scheduler(**config)
+            object.__setattr__(
+                scheduler.model.projection, "_omlx_lora_signature", revision
+            )
+            scheduler.refresh_ssd_layer_signature()
+            return scheduler
+
+        for index, revision in enumerate(("first", "second")):
+            scheduler = reload(revision)
+            request = self._enqueue(scheduler, f"fill-{index}", None)
+            self._drain(scheduler)
+            assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(5)
+            assert request.cached_tokens == 0
+            scheduler.shutdown()
+
+        for revision in ("first", "second"):
+            scheduler = reload(revision)
+            request = self._enqueue(scheduler, f"reuse-{revision}", None)
+            self._drain(scheduler)
+            assert request.cached_tokens == 16
+            scheduler.shutdown()
+
     def test_deferred_prefix_keeps_its_place_across_adapters(
         self, make_scheduler, tmp_path
     ):

@@ -111,7 +111,11 @@ from .api.embedding_utils import (
     normalize_input,
     truncate_embedding,
 )
-from .api.grammar import compile_qwen4_grammar, with_tool_call_alternative
+from .api.grammar import (
+    compile_mistral5_grammar,
+    compile_qwen4_grammar,
+    with_tool_call_alternative,
+)
 from .api.markitdown import (
     MARKITDOWN_MODEL_ID,
     MarkItDownRequestError,
@@ -2190,6 +2194,14 @@ def _no_repeat_ngram_kwargs(request) -> dict[str, int]:
     return {"no_repeat_ngram_size": size, "ngram_window": window}
 
 
+def _reject_unsupported_fields(request, engine: BaseEngine) -> None:
+    for name in engine.unsupported_request_fields:
+        if getattr(request, name, None):
+            raise InvalidRequestError(
+                f"{name} is not supported for this model.", field=name
+            )
+
+
 _MAX_LOGIT_BIAS_ENTRIES = 300
 
 
@@ -4025,6 +4037,20 @@ async def _list_visible_models() -> list[ModelInfo]:
                     max_model_len=get_max_context_window(model_id),
                 )
             )
+            extra_ids = (
+                [a for a in ms.all_aliases() if a != display_id] if ms else []
+            )
+            for extra_id in extra_ids:
+                if ms.is_favorite:
+                    favorite_ids.add(extra_id)
+                models.append(
+                    ModelInfo(
+                        id=extra_id,
+                        owned_by="omlx",
+                        model_type=m.get("model_type"),
+                        max_model_len=get_max_context_window(model_id),
+                    )
+                )
         # Both sets are needed by the exposed-profile and Claude tier-alias
         # blocks below, and the latter runs with or without a settings manager,
         # so they are built here rather than inside the settings guard.
@@ -4062,8 +4088,7 @@ async def _list_visible_models() -> list[ModelInfo]:
             custom_aliases = set()
             if settings_manager:
                 for _ms in settings_manager.get_all_settings().values():
-                    if _ms.model_alias:
-                        custom_aliases.add(_ms.model_alias)
+                    custom_aliases.update(_ms.all_aliases())
             created_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             for slot_id, tier_model in tier_aliases.items():
                 if (
@@ -4182,6 +4207,12 @@ async def list_models_status(_: bool = Depends(verify_api_key)):
             base_ms = sm.get_settings(source_model_id)
             if base_ms and base_ms.model_alias and source_model_id == model_id:
                 m["model_alias"] = base_ms.model_alias
+            if (
+                base_ms
+                and base_ms.additional_aliases
+                and source_model_id == model_id
+            ):
+                m["additional_aliases"] = list(base_ms.additional_aliases)
             m["is_favorite"] = base_ms is not None and base_ms.is_favorite
             m["is_hidden"] = base_ms is not None and base_ms.is_hidden
         else:
@@ -4835,6 +4866,7 @@ async def create_completion(
         load_start = time.perf_counter()
         engine = await get_engine_for_model(request.model, lease=lease)
         model_load_duration = time.perf_counter() - load_start
+        _reject_unsupported_fields(request, engine)
         logit_bias_kwargs = _parse_logit_bias(request, engine)
         lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
         resolved_model = _serving_model_id(lease, request.model)
@@ -5359,6 +5391,7 @@ async def create_chat_completion(
             raise InvalidRequestError(
                 "logprobs is not supported for this model.", field="logprobs"
             )
+        _reject_unsupported_fields(request, engine)
         logit_bias_kwargs = _parse_logit_bias(request, engine)
         native_response_format = _native_response_format(
             engine, response_format, structured_outputs
@@ -6103,6 +6136,8 @@ def _grammar_reasoning_parser(engine, reasoning_parser: str | None) -> str | Non
         return "inkling2"
     if reasoning_parser is None and engine.model_type == "qwen4_moe":
         return "qwen4"
+    if reasoning_parser is None and engine.model_type == "mistral_large5":
+        return "mistral_large5"
     return reasoning_parser
 
 
@@ -6149,6 +6184,10 @@ def _compile_with_structural_tag(
     if reasoning_parser == "inkling2":
         return compile_answer_grammar(
             compiler, fmt, ct_kwargs, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
+        )
+    if reasoning_parser == "mistral_large5":
+        return compile_mistral5_grammar(
+            compiler, fmt, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
         )
     if reasoning_parser == "minimax_m3":
         reasoning = _minimax_m3_reasoning_mode(ct_kwargs)
@@ -9024,6 +9063,7 @@ async def create_response(
     try:
         engine = await get_engine_for_model(request.model, lease=lease)
         model_load_duration = time.perf_counter() - load_start
+        _reject_unsupported_fields(request, engine)
         lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
 
         resolved_model = _serving_model_id(lease, request.model)

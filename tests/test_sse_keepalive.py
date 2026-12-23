@@ -719,6 +719,7 @@ def responses_route(monkeypatch):
     engine = SimpleNamespace(
         tokenizer=None,
         model_type="llama",
+        unsupported_request_fields=(),
         start=AsyncMock(),
         count_chat_tokens=lambda *args, **kwargs: 10,
         preflight_chat=AsyncMock(),

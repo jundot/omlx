@@ -505,7 +505,7 @@ class Attention(nn.Module):
         # each group's values. At df42c109 it fed bf16 o to wo_a directly, as upstream oMLX did.
         # The 32-groups of a head's o equal those of o.reshape(1, length, o_groups, -1).
         if (
-            isinstance(self.wo_a, nn.QuantizedLinear)
+            "scales" in self.wo_a
             and mx.default_device() == mx.gpu
             and is_nax_available()
         ):
@@ -534,7 +534,7 @@ class Attention(nn.Module):
             out, rope_positions, c, bool(ratio), inverse=True, quantize=True, heads_major=heads_major
         ).reshape(1, length, c.o_groups, -1)
         weight = self.wo_a.weight
-        if isinstance(self.wo_a, nn.QuantizedLinear):
+        if "scales" in self.wo_a:
             weight = mx.dequantize(
                 weight,
                 self.wo_a.scales,
