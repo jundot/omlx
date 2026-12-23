@@ -8630,7 +8630,16 @@ class TestStopStringOutputBuffer:
         assert outputs[-1].finish_reason == "tool_calls"
         assert outputs[-1].tool_calls is None
 
-    def test_muse_glimmer_cut_call_keeps_length_finish(self, mock_model, monkeypatch):
+    @pytest.mark.parametrize(
+        ("last_piece", "finish_reason"),
+        [
+            ('<atem:parameter name="content">x = 1\ny =', "length"),
+            ("</atem:invoke><|eot|>", "tool_calls"),
+        ],
+    )
+    def test_muse_glimmer_call_finish_at_max_tokens(
+        self, mock_model, monkeypatch, last_piece, finish_reason
+    ):
         scheduler = self._setup(mock_model)
         request = scheduler.running["stop-output"]
         request.sampling_params.stop = []
@@ -8639,7 +8648,7 @@ class TestStopStringOutputBuffer:
             **tokenizer.pieces,
             100: ' to=write<|message|><atem:invoke name="write">\n',
             101: '<atem:parameter name="path">a.py</atem:parameter>\n',
-            102: '<atem:parameter name="content">x = 1\ny =',
+            102: last_piece,
         }
         scheduler._build_state_machine(request)
         monkeypatch.setattr(
@@ -8658,7 +8667,7 @@ class TestStopStringOutputBuffer:
             ]
         )
 
-        assert outputs[-1].finish_reason == "length"
+        assert outputs[-1].finish_reason == finish_reason
 
     def test_partial_stop_prefix_is_flushed_on_eos(self, mock_model):
         scheduler = self._setup(mock_model)
