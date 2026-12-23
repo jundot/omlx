@@ -27,7 +27,11 @@ import mlx.nn as nn
 import numpy as np
 from mlx_vlm.utils import load as vlm_load
 
-from ..model_discovery import DECISION_SIDECAR_WEIGHTS, _vision_weight_bytes
+from ..model_discovery import (
+    CLEF_HEAD_WEIGHTS,
+    DECISION_SIDECAR_WEIGHTS,
+    _vision_weight_bytes,
+)
 from ..utils.image import load_image
 from ..utils.model_loading import (
     lm_load_compat,
@@ -135,19 +139,43 @@ def prefix_key(ids: np.ndarray, images: bytes | None, keep_all: bool) -> str:
 
 
 @contextmanager
-def _backbone_files(path: Path) -> Iterator[Path]:
+def _backbone_files(path: Path, model_type: str | None = None) -> Iterator[Path]:
     """Yield ``path``, or a symlinked view of it without decision head weights.
 
     Without an index mlx-vlm loads every ``*.safetensors`` file, so a head next
     to a single backbone shard would be loaded into the backbone (d3-nano).
     """
     heads = {name for name in DECISION_SIDECAR_WEIGHTS if (path / name).is_file()}
-    if not heads or (path / "model.safetensors.index.json").is_file():
+    # Clef-2 ships Qwen4Processor metadata. The pinned Transformers cannot
+    # resolve it without custom Python. Use the local Qwen3-VL image processor
+    # and the checkpoint's own tiktoken vocabulary, never edit the snapshot.
+    overrides = {}
+    if (
+        model_type == "qwen4_moe"
+        and CLEF_HEAD_WEIGHTS in heads
+        and (path / "tiktoken.model").is_file()
+        and (path / "tokenizer_config.json").is_file()
+    ):
+        tokenizer = json.loads((path / "tokenizer_config.json").read_text())
+        if tokenizer.get("tokenizer_class") == "Qwen4Tokenizer":
+            tokenizer["tokenizer_class"] = "TokenizersBackend"
+            overrides["tokenizer_config.json"] = tokenizer
+            for name in ("processor_config.json", "preprocessor_config.json"):
+                if (path / name).is_file():
+                    overrides[name] = json.loads((path / name).read_text())
+            for metadata in overrides.values():
+                metadata.pop("auto_map", None)
+                metadata["processor_class"] = "Qwen3VLProcessor"
+    if not overrides and (
+        not heads or (path / "model.safetensors.index.json").is_file()
+    ):
         yield path
         return
     with tempfile.TemporaryDirectory(prefix="omlx-decision-") as view:
         for entry in path.iterdir():
-            if entry.name not in heads:
+            if entry.name in overrides:
+                (Path(view) / entry.name).write_text(json.dumps(overrides[entry.name]))
+            elif entry.name not in heads:
                 os.symlink(entry.absolute(), Path(view) / entry.name)
         yield Path(view)
 
@@ -183,7 +211,7 @@ class DecisionBackbone:
             # Also installs the Qwen3.5 GatedDeltaNet q/k norm fix for mlx-vlm.
             maybe_apply_pre_load_patches(self.model_path, for_vlm=True)
             # load() evaluates the weights, so the view can go away after it.
-            with _backbone_files(path) as files:
+            with _backbone_files(path, self.config.get("model_type")) as files:
                 model, processor = vlm_load(
                     str(files), trust_remote_code=self.trust_remote_code
                 )
