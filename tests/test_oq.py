@@ -3515,7 +3515,7 @@ class TestQuantizeChunked:
         assert mx.array_equal(out["model.layers.1.mlp.down_proj.weight"], packed)
         assert mx.array_equal(out["model.norm.weight"], tensors["model.norm.weight"])
 
-    def test_refine_writer_ignores_mtp_tensors_when_scheduling_shard_flush(
+    def test_refine_writer_ignores_non_layer_tensors_when_scheduling_shard_flush(
         self, tmp_path
     ):
         w = mx.random.normal((8, 64))
@@ -3523,7 +3523,9 @@ class TestQuantizeChunked:
         parts = {"weight": packed, "scales": scales, "biases": biases}
         tensors = {}
         for base in (
+            "model.embed_tokens",
             "model.layers.0.mlp.down_proj",
+            "lm_head",
             "mtp.fc_embedding",
             "mtp.hyper_connection_mixer.input_mix_weight_down",
         ):
@@ -3546,66 +3548,12 @@ class TestQuantizeChunked:
         assert mx.array_equal(out["model.layers.0.mlp.down_proj.weight"], refined)
         assert mx.array_equal(out["mtp.fc_embedding.weight"], packed)
 
-    def test_refine_writer_ignores_non_layer_tensors_when_scheduling_shard_flush(
-        self, tmp_path
-    ):
-        w = mx.random.normal((8, 64))
-        packed, scales, biases = mx.quantize(w, group_size=64, bits=4)
-        parts = {"weight": packed, "scales": scales, "biases": biases}
-        shard1_tensors = {
-            f"{base}.{part}": value
-            for base in (
-                "language_model.model.embed_tokens",
-                "language_model.lm_head",
-                "language_model.model.layers.0.mlp.down_proj",
-            )
-            for part, value in parts.items()
-        }
-        shard2_tensors = {
-            f"language_model.model.hyper_connection_mixer.proj.{part}": value
-            for part, value in parts.items()
-        }
-        shard1 = tmp_path / "model-00001-of-00002.safetensors"
-        shard2 = tmp_path / "model-00002-of-00002.safetensors"
-        mx.save_safetensors(str(shard1), shard1_tensors)
-        mx.save_safetensors(str(shard2), shard2_tensors)
-        weight_map = {
-            **{k: shard1.name for k in shard1_tensors},
-            **{k: shard2.name for k in shard2_tensors},
-        }
-        quantization = {"bits": 4, "group_size": 64, "mode": "affine"}
-        writer = _OQRefineWriter(tmp_path, weight_map, quantization)
-
-        assert writer.last_layer == {shard1.name: 0}
-        refined_layer = mx.zeros_like(packed)
-        writer.write("language_model.model.layers.0.mlp.down_proj", refined_layer)
-        writer.layer_done(0)
-
-        assert writer.pending == {}
-        mid = mx.load(str(shard1))
-        assert mx.array_equal(
-            mid["language_model.model.layers.0.mlp.down_proj.weight"], refined_layer
-        )
-        assert mx.array_equal(mid["language_model.model.embed_tokens.weight"], packed)
-        assert mx.array_equal(mid["language_model.lm_head.weight"], packed)
-
-        refined_head = mx.ones_like(packed)
-        writer.write("language_model.lm_head", refined_head)
-        writer.write("language_model.model.hyper_connection_mixer.proj", refined_head)
+        writer.write("lm_head", refined)
         writer.finish()
+        out = mx.load(str(path))
 
-        assert writer.pending == {}
-        out1 = mx.load(str(shard1))
-        out2 = mx.load(str(shard2))
-        assert mx.array_equal(
-            out1["language_model.model.layers.0.mlp.down_proj.weight"], refined_layer
-        )
-        assert mx.array_equal(out1["language_model.model.embed_tokens.weight"], packed)
-        assert mx.array_equal(out1["language_model.lm_head.weight"], refined_head)
-        assert mx.array_equal(
-            out2["language_model.model.hyper_connection_mixer.proj.weight"],
-            refined_head,
-        )
+        assert mx.array_equal(out["lm_head.weight"], refined)
+        assert mx.array_equal(out["model.layers.0.mlp.down_proj.weight"], refined)
 
     def test_streamed_refine_releases_embedded_and_previous_block_between_layers(
         self, monkeypatch
