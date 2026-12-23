@@ -556,6 +556,8 @@
   "settings.integrations.splash.ane_prefill_hint": "Splash darf Teile langer Prompts auf der Neural Engine verarbeiten, wenn dies schneller ist.",
   "settings.integrations.splash.strict_thinking": "Denken abschließen",
   "settings.integrations.splash.strict_thinking_hint": "Verhindert, dass eine Antwort endet, während das Modell noch denkt. Manche Reasoning-Modelle brechen mitten im Gedanken ab, sodass ein Coding-Agent eine Antwort erhält, die nur aus Denken besteht. Benötigt Splash 1.7.8 oder neuer und wirkt nach dem nächsten Laden des Modells.",
+  "settings.integrations.splash.exact_cached_states": "Exakte gecachte Zustände",
+  "settings.integrations.splash.exact_cached_states_hint": "Stellt gecachte Unterhaltungen Bit für Bit wieder her statt aus 8-Bit-Codes, die knappe Token-Entscheidungen verändern können. Jeder gecachte Zustand braucht etwa viermal so viel Arbeitsspeicher und SSD-Platz, und vor der Umstellung gecachte Prompts werden neu gelesen. Benötigt Splash 1.7.0 oder neuer und wirkt nach dem nächsten Laden des Modells.",
   "settings.integrations.splash.running": "Läuft",
   "settings.integrations.transformers.experimental": "Experimental",
   "settings.integrations.transformers.description": "Runs chat models (with image input on supported vision models), embedding models and rerankers with Hugging Face Transformers on PyTorch instead of MLX, inside the oMLX server. Choose it per model in Model Settings → Advanced.",

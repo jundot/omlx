@@ -232,6 +232,7 @@
                     splash_ane_prefill: true,
                     splash_max_concurrent_requests: null,
                     splash_strict_thinking: false,
+                    splash_exact_cached_states: false,
                     transformers_engine_enabled: false,
                     latest_transformers_enabled: false,
                 },
@@ -4957,6 +4958,7 @@
                             splash_ane_prefill: this.globalSettings.integrations.splash_ane_prefill,
                             splash_max_concurrent_requests: this.globalSettings.integrations.splash_max_concurrent_requests,
                             splash_strict_thinking: this.globalSettings.integrations.splash_strict_thinking,
+                            splash_exact_cached_states: this.globalSettings.integrations.splash_exact_cached_states,
                         }),
                     });
                     if (!response.ok) {

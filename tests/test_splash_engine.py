@@ -1452,6 +1452,18 @@ class TestRequestTranslation:
 
         assert ("--strict-thinking" in engine._serve_command(9000)) == sent
 
+    @pytest.mark.parametrize(
+        ("version", "exact", "sent"),
+        [("1.7.0", True, "exact"), ("1.6.1", True, None), ("1.7.0", False, None)],
+    )
+    def test_serve_command_cached_states(self, tmp_path, version, exact, sent):
+        engine = _engine(tmp_path, version=version, exact_cached_states=exact)
+
+        command = engine._serve_command(9000)
+
+        flag = "--cached-states"
+        assert (command[command.index(flag) + 1] if flag in command else None) == sent
+
     def test_serve_command_leaves_unset_limits_to_splash(self, tmp_path):
         command = _engine(tmp_path)._serve_command(9000)
 
@@ -2523,6 +2535,7 @@ class TestAdminAPI:
             splash_max_concurrent_requests=6,
             splash_sparse_kv_memory_gb=4,
             splash_strict_thinking=True,
+            splash_exact_cached_states=True,
         )
 
         assert "integrations" in result["runtime_applied"]
@@ -2536,6 +2549,7 @@ class TestAdminAPI:
         assert restored.splash_max_concurrent_requests == 6
         assert restored.splash_sparse_kv_memory_gb == 4
         assert restored.splash_strict_thinking is True
+        assert restored.splash_exact_cached_states is True
         for fields in (
             {"splash_kv_format": "fp8"},
             {"splash_activations": "fp8"},
