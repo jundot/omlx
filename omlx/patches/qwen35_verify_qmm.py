@@ -77,13 +77,15 @@ layers, so the GPU starts while the host still builds the verify.
 from __future__ import annotations
 
 import logging
+import sys
 import threading
+import time
 from functools import wraps
 
 import mlx.core as mx
 import mlx.nn as nn
 
-from omlx.custom_kernels import nax_skinny_qmm
+from omlx.custom_kernels import nax_skinny_qmm, row_table_qmm
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.utils.gpu_timing import faster_on_this_gpu
 
@@ -969,6 +971,14 @@ _TENSOR_PROBE_ROWS = 8
 _TENSOR_PROBE_ROUNDS = 9
 _TENSOR_MARGIN = 0.9
 _TENSOR_MIN_SIDE = 4096
+_STOCK_PROBE_SIZE = 1 << 29
+_STOCK_PROBE_ROUNDS = 5
+_TABLE_MARGIN = 0.95
+_ROUTE_ROWS = (8, 16)
+_ATTENTION_INPUTS = ("q_proj", "k_proj", "v_proj", "gate_proj")
+_OTHER_LAUNCHES = (("o_proj",), ("gate_proj", "up_proj"), ("down_proj",))
+_TIMED_ROUTES: dict = {}
+_TABLE_ROUTES: dict = {}
 _TENSOR_ROUTES: dict = {}
 
 
@@ -1012,29 +1022,35 @@ def _tensor_linear(layer, x):
     )
 
 
+def _launch_chain(step, rows: int, width: int, dtype, launches: int):
+    x = mx.random.normal((rows, width), key=mx.random.key(0)).astype(dtype)
+
+    def build():
+        h, outs = x, []
+        for _ in range(launches):
+            out = step(h)
+            outs.append(out)
+            lead = out[0] if isinstance(out, list) else out
+            repeats = -(-width // lead.shape[1])
+            h = (mx.tile(lead, (1, repeats))[:, :width] * 0.01).astype(dtype)
+        return outs
+
+    return build
+
+
+def _probe_launches(width: int, outputs: int) -> int:
+    launches = max(1, _STOCK_PROBE_SIZE // (width * outputs))
+    return min(launches, _TENSOR_PROBE_LAUNCHES)
+
+
 def _tensor_wins(kind: str, layers, dtype, tensor, sg8) -> bool:
     width = _tensor_sides(layers[0])[0]
-    x = mx.random.normal((_TENSOR_PROBE_ROWS, width), key=mx.random.key(0))
-    x = x.astype(dtype)
-
-    def chained(step):
-        def build():
-            h, outs = x, []
-            for _ in range(_TENSOR_PROBE_LAUNCHES):
-                out = step(h)
-                outs.append(out)
-                lead = out[0] if isinstance(out, list) else out
-                repeats = -(-width // lead.shape[1])
-                h = (mx.tile(lead, (1, repeats))[:, :width] * 0.01).astype(dtype)
-            return outs
-
-        return build
-
+    shape = (_TENSOR_PROBE_ROWS, width, dtype, _TENSOR_PROBE_LAUNCHES)
     key = (kind, *(_tensor_key(layer, dtype) for layer in layers))
     return faster_on_this_gpu(
         key,
-        chained(tensor),
-        chained(sg8),
+        _launch_chain(tensor, *shape),
+        _launch_chain(sg8, *shape),
         margin=_TENSOR_MARGIN,
         rounds=_TENSOR_PROBE_ROUNDS,
     )
@@ -1768,6 +1784,154 @@ def _verify_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
     return None
 
 
+def _beats_stock(layer, key: tuple) -> bool:
+    route, tiles, width, outputs, _bits, _group_size, dtype = key
+    shape = (8 * tiles, width, dtype, _probe_launches(width, outputs))
+    return faster_on_this_gpu(
+        ("verify_stock", *key),
+        _launch_chain(lambda x: run_route(layer, x, route), *shape),
+        _launch_chain(lambda x: _stock_linear(layer, x), *shape),
+        rounds=_STOCK_PROBE_ROUNDS,
+    )
+
+
+def _route_key(layer, rows: int, width: int, outputs: int, dtype) -> tuple:
+    bits, group_size = layer.bits, layer.group_size
+    route = _verify_route(rows, width, outputs, bits, group_size, dtype)
+    return route, (rows + 7) // 8, width, outputs, bits, group_size, dtype
+
+
+def _layer_route(layer, rows: int, width: int, outputs: int, dtype):
+    key = _route_key(layer, rows, width, outputs, dtype)
+    return key[0] if _TIMED_ROUTES.get(key, True) else None
+
+
+def choose_routes(target, drafter) -> None:
+    """Time the verify kernels against stock MLX for every projection of both models.
+
+    Runs once at load. Requests only read the verdicts, and a shape that was never
+    timed keeps its own kernel.
+    """
+    if is_nax_available() or mx.default_device() != mx.gpu:
+        return
+    started = time.perf_counter()
+    set_verify_qmm_armed(True)
+    try:
+        language = getattr(target, "language_model", target)
+        verified = [module for _, module in language.named_modules()]
+        drafting = [module for _, module in drafter.named_modules()]
+        _time_routes(verified + drafting)
+        for module in filter(_calls_project, verified):
+            _time_shared_launches(module)
+        for module in drafting:
+            _time_shared_launches(module)
+    except Exception:
+        logger.warning("Verify kernel timing failed", exc_info=True)
+    finally:
+        set_verify_qmm_armed(False)
+    logger.info("Verify kernels timed in %.1fs", time.perf_counter() - started)
+
+
+def _time_routes(modules) -> None:
+    untimed = {}
+    for layer in modules:
+        if not isinstance(layer, nn.QuantizedLinear) or layer.mode != "affine":
+            continue
+        for rows in _ROUTE_ROWS:
+            key = _route_key(layer, rows, *_tensor_sides(layer), layer.scales.dtype)
+            if key[0] in ("sg8", "mma") and key not in _TIMED_ROUTES:
+                untimed[key] = layer
+    for (route, tiles, width, *_, dtype), layer in untimed.items():
+        x = mx.zeros((8 * tiles, width), dtype=dtype)
+        mx.eval(run_route(layer, x, route), _stock_linear(layer, x))
+    for key, layer in untimed.items():
+        _TIMED_ROUTES[key] = _beats_stock(layer, key)
+
+
+def _calls_project(module) -> bool:
+    source = sys.modules.get(type(module).__module__)
+    return getattr(source, "project", None) is project
+
+
+def _time_shared_launches(module) -> None:
+    groups = [names for names in _OTHER_LAUNCHES if all(n in module for n in names)]
+    if "q_proj" in module:
+        groups.append([name for name in _ATTENTION_INPUTS if name in module])
+    for names in groups:
+        linears = [module[name] for name in names]
+        if all(isinstance(linear, nn.QuantizedLinear) for linear in linears):
+            dtype = linears[0].scales.dtype
+            key = _table_key(linears, dtype)
+            if key not in _TABLE_ROUTES:
+                _TABLE_ROUTES[key] = _time_row_table(linears, key)
+
+
+def _stock_linear(layer, x):
+    return mx.quantized_matmul(
+        x,
+        layer.weight,
+        layer.scales,
+        layer.biases,
+        transpose=True,
+        group_size=layer.group_size,
+        bits=layer.bits,
+    )
+
+
+def shares_launch(x, *linears) -> bool:
+    """Whether ``project`` runs ``linears`` in one launch for the rows of ``x``."""
+    return _row_table_wins(linears, x.shape[0] * x.shape[1], x.dtype)
+
+
+def _table_key(linears, dtype) -> tuple:
+    return dtype, *(
+        (one.weight.shape, one.scales.shape, one.bits, one.scales.dtype, "bias" in one)
+        for one in linears
+    )
+
+
+def _row_table_wins(linears, rows: int, dtype) -> bool:
+    return (
+        row_table_qmm.MIN_ROWS <= rows <= row_table_qmm.MAX_ROWS
+        and _is_armed()
+        and not is_nax_available()
+        and all(isinstance(linear, nn.QuantizedLinear) for linear in linears)
+        and _TABLE_ROUTES.get(_table_key(linears, dtype), False)
+    )
+
+
+def _time_row_table(linears, key: tuple) -> bool:
+    dtype = linears[0].scales.dtype
+    if not (
+        row_table_qmm.eligible(linears, row_table_qmm.MAX_ROWS, dtype)
+        and row_table_qmm.runs(linears, dtype)
+    ):
+        return False
+    width = _tensor_sides(linears[0])[0]
+    launches = _probe_launches(width, sum(_tensor_sides(one)[1] for one in linears))
+    shape = (row_table_qmm.MAX_ROWS, width, dtype, launches)
+    return faster_on_this_gpu(
+        ("row_table", *key),
+        _launch_chain(lambda x: row_table_qmm.multiply(x, linears), *shape),
+        _launch_chain(lambda x: [linear(x[None])[0] for linear in linears], *shape),
+        margin=_TABLE_MARGIN,
+        rounds=_STOCK_PROBE_ROUNDS,
+    )
+
+
+def project(x, *linears) -> list:
+    """``x`` through every linear, side by side or, where faster, in one launch."""
+    if not shares_launch(x, *linears):
+        outs = [linear(x) for linear in linears]
+        if len(outs) == 1 or is_nax_available():
+            return outs
+        # mlx: ops are encoded by distance from the output, which parts these launches.
+        return mx.depends(outs, outs)
+    batch, length, width = x.shape
+    outs = row_table_qmm.multiply(x.reshape(batch * length, width), linears)
+    return [out.reshape(batch, length, -1) for out in outs]
+
+
 def run_route(layer, x2, route: str, *, sums=None):
     """``layer`` applied to the (rows, K) input ``x2`` through the ``route`` kernel.
 
@@ -1803,9 +1967,7 @@ def takes_verify_route(layer, rows: int, dtype) -> bool:
         return True
     if not _is_armed() or getattr(layer, "mode", "affine") != "affine":
         return False
-    K = layer.weight.shape[-1] * 32 // layer.bits
-    N = layer.scales.shape[0]
-    return _verify_route(rows, K, N, layer.bits, layer.group_size, dtype) is not None
+    return _layer_route(layer, rows, *_tensor_sides(layer), dtype) is not None
 
 
 def apply_verify_qmm_patch() -> bool:
@@ -1849,7 +2011,7 @@ def apply_verify_qmm_patch() -> bool:
         if tensor_rows_route(self, rows, x.dtype):
             route = "skinny"
         else:
-            route = _verify_route(rows, K, N, self.bits, self.group_size, x.dtype)
+            route = _layer_route(self, rows, K, N, x.dtype)
         if route is None:
             return orig_call(self, x)
         try:

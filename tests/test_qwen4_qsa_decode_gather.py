@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import importlib
+import io
 import math
 import random
 from types import SimpleNamespace
@@ -22,6 +23,7 @@ from omlx.patches import kv_roll
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches import qwen35_deferred_realign as deferred
 from omlx.patches import vlm_batch_kv_capacity
+from omlx.patches.mlx_lm_mtp import packed_rows
 from omlx.patches.mlx_vlm_mtp import qwen35_verify_attention
 from omlx.scheduler import Scheduler
 from test_mlx_vlm_qwen4_exp_compat import _tiny_config
@@ -2391,7 +2393,7 @@ def test_deferred_rollbacks_match_the_stock_roll_through_a_running_batch(
             cycles += 1
             deferred_cycles += not pair.moved[-1]
         tails = pair.fast.ragged_tails()
-        assert tails is None or (min(tails) == 0 and max(tails) <= deferred._MAX_TAIL)
+        assert tails is None or (min(tails) == 0 and max(tails) <= language._MAX_ROW_TAIL)
         pair.step()
     assert cycles and deferred_cycles > cycles // 2
     assert not any(pair.step_moved)
@@ -2407,6 +2409,17 @@ def test_rollback_right_after_a_merge_keeps_the_exact_width_bank(monkeypatch):
     assert pair.fast.index_keys.shape[1] == pair.fast.index_offset == pair.fast._idx
     pair.step()
     pair.step(length=3)
+    pair.assert_same_rows()
+
+
+def test_realigned_padding_is_known_without_a_gpu_read(monkeypatch):
+    pair = _Pair(monkeypatch, prefixes=(24, 37))
+    pair.step(length=8)
+    pair.rollback([1, 8], 8)
+    pair.fast.realign_tails()
+    graph = io.StringIO()
+    mx.export_to_dot(graph, pair.fast.left_padding)
+    assert "Add" not in graph.getvalue()
     pair.assert_same_rows()
 
 
@@ -2471,9 +2484,10 @@ def test_rows_below_the_crossover_realign(monkeypatch):
 
 
 def test_tails_past_the_limit_realign_in_one_roll(monkeypatch, rolled):
+    monkeypatch.setattr(language, "_MAX_ROW_TAIL", 8)
     pair = _Pair(monkeypatch, prefixes=(24, 37), rolled=rolled)
     rolls = 0
-    for _ in range(deferred._MAX_TAIL + 1):
+    for _ in range(language._MAX_ROW_TAIL + 1):
         pair.step(length=2)
         pair.rollback([1, 2], 2)
         rolls += bool(pair.moved[-1])
@@ -2561,6 +2575,64 @@ def test_model_rollback_cycles_match_the_stock_roll(monkeypatch, rolled, gathere
         assert mx.array_equal(a.logits, b.logits).item()
     if gathered:
         assert deferred_rollbacks == 4
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_packed_rows_verify_like_the_rectangular_block_as_requests_come_and_go(sparse):
+    config = _tiny_config("qwen_sparse_attention")
+    text = config.text_config
+    text.num_hidden_layers = 3
+    text.layer_types = ["linear_attention"] + ["qwen_sparse_attention"] * 2
+    if not sparse:
+        text.indexer_budget = 4096
+    mx.random.seed(0)
+    model = _language().LanguageModel(text, config)
+    mx.eval(model.parameters())
+    rng = random.Random(7)
+
+    def tokens(*lengths):
+        return [[rng.randrange(2, 64) for _ in range(n)] for n in lengths]
+
+    prefixes, joining = tokens(21, 14, 17), tokens(9)
+    batches = [_model_batch(model, prefixes) for _ in range(2)]
+    packed, block = batches
+    assert model.packs_rows(packed)
+
+    def verify(counts, accepted):
+        inputs = mx.array(tokens(*[4] * len(counts)))
+        layout = packed_rows.RowLayout(
+            mx.array([row for row, n in enumerate(counts) for _ in range(n)]),
+            mx.array([depth for n in counts for depth in range(n)]),
+            requests=len(counts),
+            cap=4,
+        )
+        with packed_rows.window(layout):
+            got = model(inputs, cache=packed, return_hidden=True)
+        want = model(inputs, cache=block, return_hidden=True)
+        assert got.logits.shape[:2] == (1, sum(counts))
+        expected = mx.concatenate([want.logits[r, :n] for r, n in enumerate(counts)])
+        assert mx.allclose(got.logits[0], expected, atol=2e-3).item()
+        for cache, out in ((packed, got), (block, want)):
+            model.rollback_speculative_cache(cache, out.gdn_states, accepted, 4)
+
+    def step():
+        inputs = mx.array(tokens(*[1] * packed[0].batch_size))
+        after = [model(inputs, cache=cache).logits for cache in batches]
+        assert mx.allclose(*after, atol=2e-3).item()
+
+    verify([4, 2, 3], [3, 0, 1])
+    verify([2, 4, 2], [1, 2, 0])
+    step()
+    for cache in batches:
+        for layer, other in zip(cache, _model_batch(model, joining)):
+            layer.extend(other)
+    verify([2, 3, 4, 2], [0, 2, 2, 1])
+    verify([3, 2, 2, 4], [1, 1, 0, 3])
+    for cache in batches:
+        for layer in cache:
+            layer.filter([0, 2, 3])
+    verify([4, 3, 2], [2, 0, 1])
+    step()
 
 
 @pytest.mark.parametrize("leaves", [0, 1])
@@ -2864,7 +2936,8 @@ def test_detach_releases_shared_qsa_index_banks_layer_by_layer(monkeypatch, tigh
     assert released[-1] == (3, normal)
 
 
-def test_gather_dequant_q8_kv_rows_bit_exact_strided():
+@pytest.mark.parametrize("bits", [4, 8])
+def test_gather_dequant_affine_kv_rows_bit_exact_strided(bits):
     mx.random.seed(11)
     for batch, indices in (
         (1, mx.array([[0, 7, 15, 255, 511, 3]], dtype=mx.int32)),
@@ -2872,15 +2945,15 @@ def test_gather_dequant_q8_kv_rows_bit_exact_strided():
         (1, mx.array([[[0, 2, 17, 500], [1, 3, 250, 511]]], dtype=mx.int32)),
     ):
         raw = mx.random.normal((batch, 2, 768, 256)).astype(mx.bfloat16)
-        w, s, b = mx.quantize(raw, group_size=64, bits=8, mode="affine")
+        w, s, b = mx.quantize(raw, group_size=64, bits=bits, mode="affine")
         strided_kv = (w[..., :512, :], s[..., :512, :], b[..., :512, :])
-        actual = qsa_fast._gather_dequant_q8_kv_rows(
+        actual = qsa_fast._gather_dequant_affine_kv_rows(
             strided_kv, indices, out_dtype=mx.bfloat16
         )
         expected = mx.dequantize(
             *(qsa_fast._gather_kv_rows(p, indices) for p in strided_kv),
             group_size=64,
-            bits=8,
+            bits=bits,
             dtype=mx.bfloat16,
         )
         assert mx.array_equal(actual, expected).item()

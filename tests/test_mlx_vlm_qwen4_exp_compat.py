@@ -32,7 +32,7 @@ from omlx.engine.vlm import (
 from omlx.exceptions import InvalidRequestError
 from omlx.lora_adapters import LoRALinear
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
-from omlx.patches import qwen35_yarn, row_exact_qmv
+from omlx.patches import half_products, live_rows, qwen35_yarn, row_exact_qmv
 from omlx.patches.ernie5_5.processing import TokenizedPrompt
 from omlx.patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
@@ -117,6 +117,22 @@ def _tiny_config(sparse_layer_type="full_attention"):
         vision_end_token_id=59,
         vocab_size=64,
     )
+
+
+def test_a_live_window_uses_multi_row_kernels_only_within_the_sparse_budget(monkeypatch):
+    config = _tiny_config("qwen_sparse_attention")
+    monkeypatch.setattr(qwen4_language, "_SAMPLED_MULTI_ROW_FROM", 6)
+    model = qwen4_language.LanguageModel(config.text_config, config)
+    budget = config.text_config.indexer_budget
+    caches = [SimpleNamespace(offset=budget - 8) for _ in model.model.layers]
+    live = live_rows.window(mx.array([4]), 8)
+    assert not model._omlx_mtp_sampled_multi_row(5, caches)
+    with live:
+        assert model._omlx_mtp_sampled_multi_row(8, caches)
+        for cache in caches:
+            cache.offset += 1
+        assert not model._omlx_mtp_sampled_multi_row(8, caches)
+    assert model._omlx_mtp_sampled_multi_row(8, caches)
 
 
 def test_qwen4_exp_compat_registers_model_and_media_formatter():
@@ -1248,6 +1264,64 @@ def test_qwen4_exp_tiny_text_prefill_and_decode():
     mx.eval(logits.logits, next_logits.logits)
     assert logits.logits.shape == (1, 3, 64)
     assert next_logits.logits.shape == (1, 1, 64)
+
+
+@pytest.fixture
+def emulated_bf16(monkeypatch):
+    monkeypatch.setattr(half_products, "get_apple_gpu_generation", lambda: 14)
+    for name in ("quantized_matmul", "gather_qmm"):
+        monkeypatch.setattr(mx, name, getattr(mx, name))
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("experts", [False, True])
+def test_prompt_products_on_half_operands_stay_close_to_fp32(
+    emulated_bf16, bits, experts
+):
+    mx.random.seed(20261223)
+    weight = (mx.random.normal((4, 512, 256)) * 0.05).astype(mx.bfloat16)
+    x = (mx.random.normal((96, 1, 256)) * 40.0).astype(mx.bfloat16)
+    options = {"group_size": 64, "bits": bits}
+    if experts:
+        name = "gather_qmm"
+        routes = mx.sort(mx.random.randint(0, 4, (96,)).astype(mx.uint32))
+        options |= {"rhs_indices": routes, "sorted_indices": True}
+    else:
+        name, weight, x = "quantized_matmul", weight[0], x[:, 0]
+    quantized, *factors = mx.quantize(weight, group_size=64, bits=bits)
+
+    def product(x, factors):
+        out = getattr(mx, name)(x, quantized, *factors, **options)
+        mx.eval(out)
+        return out
+
+    stock = product(x, factors)
+    with half_products.scope(half_products._MIN_ROWS - 1):
+        assert mx.array_equal(product(x, factors), stock).item()
+    with half_products.scope(64):
+        half = product(x, factors)
+    assert mx.array_equal(product(x, factors), stock).item()
+    want = product(x.astype(mx.float32), [f.astype(mx.float32) for f in factors])
+
+    def error(out):
+        return mx.abs(out.astype(mx.float32) - want).mean().item()
+
+    assert half.dtype == mx.bfloat16
+    assert not mx.array_equal(half, stock).item()
+    assert error(half) <= 1.05 * error(stock)
+
+
+def test_long_qwen4_forwards_run_their_products_on_half_operands(
+    monkeypatch, emulated_bf16
+):
+    installed = MagicMock()
+    monkeypatch.setattr(half_products, "_install", installed)
+    config = _tiny_config()
+    model = qwen4_language.LanguageModel(config.text_config, config)
+    model(mx.array([[2] * 63], dtype=mx.int32), cache=model.make_cache())
+    assert not installed.called
+    model(mx.array([[2] * 64], dtype=mx.int32), cache=model.make_cache())
+    assert installed.called
 
 
 # The tiny config has budget 8 and ratio 2: query rows 0..8 see every block.

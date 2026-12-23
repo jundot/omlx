@@ -1510,6 +1510,8 @@ def _ensure_verify_window_patch(cls) -> None:
                 y = routed_verify_window(feed_forward, x)
             if y is not None:
                 return y.reshape(x.shape)
+            if not row_exact and x.size > _ROW_EXACT_MAX_ROWS * x.shape[-1]:
+                return feed_forward(x)
         return original(self, feed_forward, x)
 
     verify_window._omlx_routed_verify_window = True

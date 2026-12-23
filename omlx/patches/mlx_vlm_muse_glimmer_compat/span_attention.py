@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tensor-unit (NAX) attention for a few query rows that each read one key span.
+"""Attention for a few query rows that each read one key span.
 
-Sixteen query heads share a key head. One simdgroup takes a query row of all
-sixteen and a chunk of its keys, so each key is read once per row, not once per
-query head. Causality, a sliding window, left padding and a shorter row are all
-the row's own ``[start, end)``, so no mask is built or read. Chunks keep their
-softmax maximum and sum, and a second launch joins them.
+Sixteen query heads share a key head. On tensor units (NAX) one simdgroup takes a
+query row of all sixteen and a chunk of its keys, so each key is read once per row,
+not once per query head. Other GPUs stage 32 keys at a time for the heads of two
+rows and multiply with simdgroup matrices. Causality, a sliding window, left padding
+and a shorter row are all the row's own ``[start, end)``, so no mask is built or
+read. Chunks keep their softmax maximum and sum, and a second launch joins them.
 """
 
 from __future__ import annotations
@@ -15,14 +16,19 @@ import struct
 
 import mlx.core as mx
 
+from omlx.custom_kernels.launch import launches
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.nax_tiles import NAX_TILE_HEADER
 from omlx.utils.hardware import get_gpu_core_count
 
 GROUP = 16
-MAX_ROWS = 16
+MAX_ROWS = 32
 _PAGE = 32
 _UNITS_PER_CORE = 10
+_STAGED_UNITS_PER_CORE = 2
+_STAGED_ROWS = 2
+_VECTOR_LINES = 32
+_SPLIT_ROWS = 8
 
 _PARTIAL = """
     using namespace omlx_nax;
@@ -37,8 +43,10 @@ _PARTIAL = """
     const int chunk = params[0];
     const int parts = params[1];
     const float scale = as_type<float>(params[2]);
-    const int lo = max(int(spans[(batch * rows + row) * 2]), part * chunk);
-    const int hi = min(int(spans[(batch * rows + row) * 2 + 1]), (part + 1) * chunk);
+    const int span = (batch * rows + row) * 3;
+    const int lo = max(int(spans[span]), part * chunk);
+    const int hi = min(int(spans[span + 1]), (part + 1) * chunk);
+    const int bank = spans[span + 2];
     const long slot = (long(site) * rows + row) * parts + part;
     const short2 at = Frag::get_coord();
 
@@ -50,8 +58,8 @@ _PARTIAL = """
 
     if (lo < hi) {
         const device T* qh = q + ((long(batch) * KVH + head) * 16 * rows + row) * D;
-        const device T* kh = k + batch * k_strides[0] + head * k_strides[1];
-        const device T* vh = v + batch * v_strides[0] + head * v_strides[1];
+        const device T* kh = k + bank * k_strides[0] + head * k_strides[1];
+        const device T* vh = v + bank * v_strides[0] + head * v_strides[1];
         const int kst = int(k_strides[2]);
         const int vst = int(v_strides[2]);
         Frag::dtype_frag_t<T> Q[DF];
@@ -133,6 +141,166 @@ _PARTIAL = """
     }
 """
 
+_STAGED_HEADER = """
+#define OMLX_UNROLL _Pragma("clang loop unroll(full)")
+"""
+
+_STAGED_PARTIAL = """
+    using Wide = simdgroup_matrix<float, 8, 8>;
+    using Tile = simdgroup_matrix<T, 8, 8>;
+    constexpr int DH = D / 2;
+    constexpr int DF = DH / 8;
+    constexpr int LD = D + 8;
+    constexpr int VECTORS = D / 32;
+    const int lane = int(thread_index_in_simdgroup);
+    const int group = int(simdgroup_index_in_threadgroup);
+    const int thread_id = int(thread_position_in_threadgroup.x);
+    const int fm = ((lane >> 2) & 4) | ((lane >> 1) & 3);
+    const int fn = ((lane >> 1) & 4) | ((lane & 1) << 1);
+    const int side = (group % 2) * DH;
+    const int lead = leads[threadgroup_position_in_grid.x];
+    const int line = lead * 16 + group / 2 * 8 + fm;
+    const int part = int(threadgroup_position_in_grid.y);
+    const int site = int(threadgroup_position_in_grid.z);
+    const int batch = site / KVH;
+    const int head = site % KVH;
+    const int rows = q_shape[2];
+    const int total = k_shape[2];
+    const int chunk = params[0];
+    const int parts = params[1];
+    const float scale = as_type<float>(params[2]);
+    if (lead < 0) return;
+    const int first = (batch * rows + lead) * 3;
+    const int bank = spans[first + 2];
+    const bool pair = lead + 1 < rows && spans[first + 5] == bank;
+    const bool live = line < 16 * (lead + 1) || pair;
+    const int row = live ? line / 16 : lead;
+    const int lo = spans[(batch * rows + row) * 3];
+    const int hi = spans[(batch * rows + row) * 3 + 1];
+    const int begin = max(part * chunk, spans[first] / 32 * 32);
+    const int end = min((part + 1) * chunk, int(spans[first + (pair ? 4 : 1)]));
+    const long slot = (long(site) * rows + row) * parts + part;
+    const device T* qh = q + batch * q_strides[0] +
+        (head * 16 + line % 16) * q_strides[1] + row * q_strides[2] + side + fn;
+    const device T* kh = k + bank * k_strides[0] + head * k_strides[1];
+    const device T* vh = v + bank * v_strides[0] + head * v_strides[1];
+    const long kst = k_strides[2];
+    const long vst = v_strides[2];
+    threadgroup T stage[32 * (LD > 128 ? LD : 128)];
+
+    Tile Q[DF];
+    Wide acc[DF];
+    OMLX_UNROLL
+    for (int d = 0; d < DF; ++d) {
+        Q[d].thread_elements()[0] = qh[8 * d];
+        Q[d].thread_elements()[1] = qh[8 * d + 1];
+        acc[d] = Wide(0.0f);
+    }
+    float top = -INFINITY;
+    float mass = 0.0f;
+    const int put = thread_id * VECTORS;
+    for (int page = begin; page < end; page += 32) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        OMLX_UNROLL
+        for (int e = 0; e < VECTORS; ++e) {
+            const int key = (put + e) / (D / 4);
+            const int at = (put + e) % (D / 4) * 4;
+            *(threadgroup vec<T, 4>*)(stage + key * LD + at) = page + key < total
+                ? *(const device vec<T, 4>*)(kh + (page + key) * kst + at)
+                : vec<T, 4>(0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        Wide S[4];
+        OMLX_UNROLL
+        for (int f = 0; f < 4; ++f) {
+            S[f] = Wide(0.0f);
+            OMLX_UNROLL
+            for (int d = 0; d < DF; ++d) {
+                Tile K;
+                const threadgroup T* from = stage + (8 * f + fn) * LD + side + 8 * d + fm;
+                K.thread_elements()[0] = from[0];
+                K.thread_elements()[1] = from[LD];
+                simdgroup_multiply_accumulate(S[f], Q[d], K, S[f]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float2* halves = (threadgroup float2*)stage;
+        OMLX_UNROLL
+        for (int f = 0; f < 4; ++f)
+            halves[(group * 4 + f) * 32 + lane] =
+                float2(S[f].thread_elements()[0], S[f].thread_elements()[1]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float2 s[4];
+        OMLX_UNROLL
+        for (int f = 0; f < 4; ++f)
+            s[f] = scale * (halves[(group * 4 + f) * 32 + lane] +
+                            halves[((group ^ 1) * 4 + f) * 32 + lane]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        OMLX_UNROLL
+        for (int e = 0; e < VECTORS; ++e) {
+            const int key = (put + e) / (D / 4);
+            const int at = (put + e) % (D / 4) * 4;
+            *(threadgroup vec<T, 4>*)(stage + key * LD + at) = page + key < total
+                ? *(const device vec<T, 4>*)(vh + (page + key) * vst + at)
+                : vec<T, 4>(0);
+        }
+        if (page < lo || page + 32 > hi) {
+            OMLX_UNROLL
+            for (int f = 0; f < 4; ++f) {
+                const int key = page + 8 * f + fn;
+                s[f] = select(float2(-INFINITY), s[f],
+                              bool2(key >= lo && key < hi, key + 1 >= lo && key + 1 < hi));
+            }
+        }
+        float best = -INFINITY;
+        OMLX_UNROLL
+        for (int f = 0; f < 4; ++f) best = max(best, max(s[f].x, s[f].y));
+        best = max(best, simd_shuffle_xor(best, ushort(1)));
+        best = max(best, simd_shuffle_xor(best, ushort(8)));
+        best = max(best, top);
+        const bool seen = best > -INFINITY;
+        const float keep = top > -INFINITY ? exp(top - best) : 0.0f;
+        float sum = 0.0f;
+        OMLX_UNROLL
+        for (int f = 0; f < 4; ++f) {
+            const float2 p = seen ? exp(s[f] - best) : float2(0.0f);
+            sum += p.x + p.y;
+            S[f].thread_elements()[0] = p.x;
+            S[f].thread_elements()[1] = p.y;
+        }
+        sum += simd_shuffle_xor(sum, ushort(1));
+        sum += simd_shuffle_xor(sum, ushort(8));
+        mass = mass * keep + sum;
+        top = best;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        OMLX_UNROLL
+        for (int d = 0; d < DF; ++d) {
+            acc[d].thread_elements()[0] *= keep;
+            acc[d].thread_elements()[1] *= keep;
+            OMLX_UNROLL
+            for (int f = 0; f < 4; ++f) {
+                Tile V;
+                const threadgroup T* from = stage + (8 * f + fm) * LD + side + 8 * d + fn;
+                V.thread_elements()[0] = from[0];
+                V.thread_elements()[1] = from[1];
+                simdgroup_multiply_accumulate(acc[d], S[f], V, acc[d]);
+            }
+        }
+    }
+    if (live) {
+        device float* to = o_part + (slot * 16 + line % 16) * D + side + fn;
+        OMLX_UNROLL
+        for (int d = 0; d < DF; ++d) {
+            to[8 * d] = acc[d].thread_elements()[0];
+            to[8 * d + 1] = acc[d].thread_elements()[1];
+        }
+        if (fn == 0 && side == 0) {
+            stats[(slot * 16 + line % 16) * 2] = top;
+            stats[(slot * 16 + line % 16) * 2 + 1] = mass;
+        }
+    }
+"""
+
 _JOIN = """
     const uint d = thread_position_in_threadgroup.x;
     const int line = int(threadgroup_position_in_grid.y);
@@ -157,14 +325,14 @@ _JOIN = """
 
 
 @functools.cache
-def _kernels():
+def _kernels(staged: bool):
     return (
         mx.fast.metal_kernel(
-            name="omlx_span_attention",
-            input_names=["q", "k", "v", "spans", "params"],
+            name="omlx_span_attention" + ("_staged" if staged else ""),
+            input_names=["q", "k", "v", "spans", "params"] + ["leads"] * staged,
             output_names=["o_part", "stats"],
-            header=NAX_TILE_HEADER,
-            source=_PARTIAL,
+            header=_STAGED_HEADER if staged else NAX_TILE_HEADER,
+            source=_STAGED_PARTIAL if staged else _PARTIAL,
             ensure_row_contiguous=False,
         ),
         mx.fast.metal_kernel(
@@ -176,8 +344,8 @@ def _kernels():
     )
 
 
-def chunk_keys(keys: int, sites: int) -> int:
-    budget = _UNITS_PER_CORE * (get_gpu_core_count() or 32)
+def chunk_keys(keys: int, sites: int, units_per_core: int = _UNITS_PER_CORE) -> int:
+    budget = units_per_core * (get_gpu_core_count() or 32)
     parts = max(1, min(budget // sites, -(-keys // 64)))
     return -(-keys // (parts * _PAGE)) * _PAGE
 
@@ -186,43 +354,92 @@ def available() -> bool:
     return mx.default_device() == mx.gpu and is_nax_available()
 
 
-def fits(queries: mx.array, keys: mx.array) -> bool:
+def reads(queries: mx.array, keys: mx.array) -> bool:
+    """Whether the kernels take this head layout, width and dtype on this GPU."""
+    _, heads, _, width = queries.shape
     return (
-        available()
-        and queries.shape[2] <= MAX_ROWS
-        and queries.shape[1] == GROUP * keys.shape[1]
-        and queries.shape[-1] % 32 == 0
+        mx.default_device() == mx.gpu
+        and heads == GROUP * keys.shape[1]
+        and width % 32 == 0
         and queries.dtype == keys.dtype
         and queries.dtype in (mx.bfloat16, mx.float16)
+        and (is_nax_available() or _staged_launches(keys.shape[1], width, keys.dtype))
     )
+
+
+def _staged_launches(kv_heads: int, width: int, dtype) -> bool:
+    def launch():
+        queries = mx.zeros((1, GROUP * kv_heads, 1, width), dtype=dtype)
+        keys = mx.zeros((1, kv_heads, _PAGE, width), dtype=dtype)
+        spans = query_spans(((0, _PAGE),), 1, None)
+        return span_attention(queries, keys, keys, 1.0, spans)
+
+    return launches(("span_attention", kv_heads, width, dtype), launch)
+
+
+def fits(queries: mx.array, keys: mx.array, window: int | None = None) -> bool:
+    batch, _, rows, _ = queries.shape
+    return (
+        rows <= MAX_ROWS
+        and (available() or _stock_is_slower(batch, rows, keys.shape[2], window))
+        and reads(queries, keys)
+    )
+
+
+def _stock_is_slower(batch: int, rows: int, keys: int, window: int | None) -> bool:
+    # mlx: the split SDPA kernel takes 8 rows, no window and no ranges per row.
+    windowed = rows * GROUP > _VECTOR_LINES and keys > (window or keys)
+    return batch > 1 or rows > _SPLIT_ROWS or windowed
 
 
 @functools.lru_cache(maxsize=16)
 def query_spans(rows: tuple, length: int, window: int | None) -> mx.array:
-    """Each query row's keys when batch row ``b`` holds ``rows[b]`` after the update."""
+    """Each query row's keys when batch row ``b`` holds ``rows[b]`` after the update.
+
+    A span is the first key, the key after the last and the batch row of the keys.
+    """
     spans = []
-    for start, end in rows:
+    for bank, (start, end) in enumerate(rows):
         ends = range(end - length + 1, end + 1)
-        spans.append([(max(start, e - window) if window else start, e) for e in ends])
+        spans.append(
+            [(max(start, e - window) if window else start, e, bank) for e in ends]
+        )
     return mx.array(spans, dtype=mx.int32)
 
 
-def span_attention(queries, keys, values, scale: float, spans) -> mx.array:
+@functools.lru_cache(maxsize=16)
+def _pairs(rows: int) -> mx.array:
+    return mx.array(list(range(0, rows, _STAGED_ROWS)), dtype=mx.int32)
+
+
+def span_attention(queries, keys, values, scale: float, spans, leads=None) -> mx.array:
+    """Attend each query row to its span.
+
+    One batch of queries may read several batches of keys. ``leads`` then names the
+    rows that start a pair reading the same keys, padded with ``-1``.
+    """
     batch, heads, rows, width = queries.shape
     kv_heads, total = keys.shape[1], keys.shape[2]
     sites = batch * kv_heads
-    chunk = chunk_keys(total, sites * rows)
+    staged = not is_nax_available()
+    if staged:
+        leads = _pairs(rows) if leads is None else leads
+        groups = int(leads.shape[0])
+        chunk = chunk_keys(total, sites * groups, _STAGED_UNITS_PER_CORE)
+    else:
+        chunk = chunk_keys(total, sites * rows)
     parts = -(-total // chunk)
     bits = struct.unpack("<i", struct.pack("<f", scale))[0]
     params = mx.array([chunk, parts, bits, rows], dtype=mx.int32)
-    partial, join = _kernels()
+    partial, join = _kernels(staged)
     template = [("T", queries.dtype), ("D", width), ("KVH", kv_heads)]
     lines = sites * rows * parts * GROUP
+    inputs = [queries if staged else mx.contiguous(queries), keys, values, spans, params]
     o_part, stats = partial(
-        inputs=[mx.contiguous(queries), keys, values, spans, params],
+        inputs=[*inputs, leads] if staged else inputs,
         template=template,
-        grid=(32 * rows, parts, sites),
-        threadgroup=(32, 1, 1),
+        grid=(256 * groups if staged else 32 * rows, parts, sites),
+        threadgroup=(256 if staged else 32, 1, 1),
         output_shapes=[(lines, width), (lines, 2)],
         output_dtypes=[mx.float32, mx.float32],
     )

@@ -22,7 +22,7 @@ except ImportError:
 
 from ..kv_roll import reserve_append_room
 from . import batch_generator as bg
-from . import batched_head
+from . import batched_head, packed_rows
 
 logger = logging.getLogger(__name__)
 
@@ -199,14 +199,19 @@ def _independent_verify(model):
     return False
 
 
-def advance(batch, batch_state):
+def advance(batch, batch_state, total=None):
     """Advance empty row queues, sharing equal-depth target verification.
+
+    With ``total`` the requests share that many rows by how sure their drafts are.
 
     Models with vector rollback keep the complete target cache in place.
     Other models use a private view per distinct accepted length and their
     existing scalar rollback contract, including QSA caches.
     Sampling, processors and head caches always belong to an individual UID.
     """
+    if total is not None:
+        _advance_packed(batch, batch_state, total)
+        return
     states = [batch_state.states[uid] for uid in batch.uids]
     if (
         len(states) > 1
@@ -349,6 +354,151 @@ def _predraft_rows(drafter, rows, captured, host_arr, counts, anchors) -> bool:
         for index, (_, row, state) in enumerate(rows)
     ]
     return bool(drafter.predraft_batch(items))
+
+
+def _copies_if_every_row_copies(drafter, jobs):
+    copies = []
+    for row, state, _, committed, _ in jobs:
+        if (
+            not getattr(drafter, "context_copy", False)
+            or bg._wide_copy_rows(row.model) is None
+        ):
+            return []
+        copied = bg._context_copy_drafts(
+            row, state, committed.tolist(), block=drafter.depth
+        )
+        if not copied:
+            return []
+        copies.append(copied)
+    return copies
+
+
+def _settle_drafts(drafter, jobs, counts, predrafted, vocab):
+    if not jobs:
+        if predrafted:
+            drafter.discard_predraft()
+        return
+    copies = _copies_if_every_row_copies(drafter, jobs)
+    kept = [int(job[2][0].shape[1]) if job[2] else 0 for job in jobs]
+    if predrafted and kept == counts and not copies:
+        drafter.adopt_predraft_batch([job[1] for job in jobs], kept)
+        return
+    if predrafted:
+        drafter.discard_predraft()
+    if not copies:
+        drafter.draft(jobs)
+        return
+    for (row, state, captured, _, _), copied in zip(jobs, copies):
+        drafter.extend_context(state, captured)
+        bg._draft_from_copy(row, state, copied, vocab)
+
+
+def _advance_packed(batch, batch_state, total) -> None:
+    drafter = bg._drafter_for(batch.model)
+    cache = batch.prompt_cache
+    if _ragged_mixed_with_plain_kv(cache):
+        _align_mixed_rows_if_needed(cache)
+    states = [batch_state.states[uid] for uid in batch.uids]
+    rows = [
+        bg._make_row_batch(batch, index, prompt_cache=cache, state=state)
+        for index, state in enumerate(states)
+    ]
+    bg._set_batched_mrope_deltas(batch, list(batch.uids))
+    started = time.perf_counter()
+    confidences = [state.draft_accept_lps.conf for state in states]
+    most = total - 2 * (len(states) - 1) - 1
+    for state in states:
+        bg._clip_block_drafts(state, most)
+    drafts = mx.stack([state.drafts for state in states])
+    width = int(drafts.shape[1])
+    layout = packed_rows.share_rows(
+        mx.stack([confidence[:width] for confidence in confidences]), total
+    )
+    block = mx.concatenate([mx.stack([s.next_main for s in states]), drafts], axis=1)
+    with packed_rows.window(layout):
+        logits, hidden, gdn, captured = bg._call_backbone_captured(
+            batch.model,
+            block,
+            cache,
+            n_confirmed=1,
+            capture_layer_ids=bg._drafter_capture_ids(batch.model),
+        )
+    greedy = bool(bg._is_greedy(rows[0]))
+    packet, anchors = bg._packed_packet(
+        None if greedy else [bg._resolve_sampler(row) for row in rows],
+        logits,
+        layout,
+        drafts,
+        [state.draft_accept_lps for state in states],
+    )
+    mx.async_eval(packet)
+    predrafted = drafter.predraft_batch(
+        [
+            (row, state, None, packet[i, :1] + 1, anchors[i])
+            for i, (row, state) in enumerate(zip(rows, states))
+        ],
+        packed=(mx.concatenate(captured, axis=-1), layout),
+    )
+    lines = packet.tolist()
+    verify_ms = (time.perf_counter() - started) * 1000 / len(rows)
+    batch_state.shared_rows = [
+        (line[1] - 1, conf) for line, conf in zip(lines, confidences)
+    ]
+    jobs, finishes, kept, first = [], [], [], 0
+    for index, (row, state, line) in enumerate(zip(rows, states, lines)):
+        accepted, count = line[:2]
+        ids, nexts = line[2 : 2 + width], line[2 + width :]
+        drafted = count - 1
+        bg._clip_block_drafts(state, drafted)
+        own = slice(first, first + count)
+        first += count
+        settled = [accepted, *ids[:drafted], *nexts[:count]]
+        if greedy:
+            settled = [accepted, *nexts[:count], *ids[:drafted]]
+        bg._set_singleton_mrope_delta(row)
+        accepted, finish = bg._run_verify_cycle_chain(
+            row,
+            state,
+            verify_result=(
+                logits[:, own],
+                hidden[:, own],
+                None,
+                [layer[:, own] for layer in captured],
+            ),
+            commit_cache=lambda _, i=index, s=state: (
+                [layer.extract(i) for layer in cache]
+                if s.boundary_emit_pending
+                else cache
+            ),
+            verify_ms=verify_ms,
+            defer_commit=True,
+            draft_jobs=jobs,
+            greedy_result=settled if greedy else None,
+            stochastic_result=None if greedy else settled,
+        )
+        kept.append(accepted + 1)
+        finishes.append(finish)
+    started = time.perf_counter()
+    if gdn:
+        accepted = [count - 1 for count in kept]
+        with _ragged_trim_rows(cache, accepted, width):
+            batch.model.rollback_speculative_cache(cache, gdn, accepted, width + 1)
+        if _ragged_mixed_with_plain_kv(cache):
+            _align_mixed_rows_if_needed(cache)
+    else:
+        for layer in cache:
+            layer.commit_rows(kept)
+    commit_ms = (time.perf_counter() - started) * 1000 / len(rows)
+    replacements = {}
+    for index, (row, finish) in enumerate(zip(rows, finishes)):
+        finish(commit_ms)
+        if row.prompt_cache is not cache:
+            replacements[index] = row.prompt_cache
+            batch._token_context[index] = row._token_context[0]
+    counts = [line[0] + 1 for line in lines]
+    _settle_drafts(drafter, jobs, counts, predrafted, logits.shape[-1])
+    bg._clear_rollback(cache)
+    bg._replace_cache_rows(batch, replacements)
 
 
 def _advance_group(batch, depth, rows, replacements, *, cache=None):
@@ -550,23 +700,13 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
                 batch._token_context[index] = row._token_context[0]
         if whole_batch:
             batch.prompt_cache = cache
-    if draft_jobs:
-        if drafter is not None:
-            results = greedy_results if greedy_results is not None else stochastic_results
-            counts = [int(job[2][0].shape[1]) if job[2] else 0 for job in draft_jobs]
-            if (
-                batch_predrafted
-                and [job[1].uid for job in draft_jobs] == uids
-                and counts == [int(result[0]) + 1 for result in results]
-            ):
-                drafter.adopt_predraft_batch([job[1] for job in draft_jobs], counts)
-            else:
-                if batch_predrafted:
-                    drafter.discard_predraft()
-                drafter.draft(draft_jobs)
-        else:
-            batched_head.draft(batch, draft_jobs)
-    elif batch_predrafted and drafter is not None:
-        drafter.discard_predraft()
+    if draft_jobs and drafter is None:
+        batched_head.draft(batch, draft_jobs)
+    elif drafter is not None:
+        results = greedy_results if greedy_results is not None else stochastic_results
+        counts = None
+        if batch_predrafted and len(draft_jobs) == len(uids):
+            counts = [int(result[0]) + 1 for result in results]
+        _settle_drafts(drafter, draft_jobs, counts, batch_predrafted, logits.shape[-1])
     bg._clear_rollback(cache)
     return vector_rollback and whole_batch and not replacements
