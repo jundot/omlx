@@ -27,6 +27,7 @@ from omlx.patches.qwen35_deferred_realign import tails
 from omlx.patches.qwen35_verify_sdpa_split import _chunked_causal_sdpa
 
 from .config import TextConfig
+from omlx.affine4 import BatchAffine4KVCache
 
 # mlx: the split SDPA kernel takes at most 8 query rows and no mask or window.
 _SPLIT_ROWS = 8
@@ -353,6 +354,18 @@ class TextModel(nn.Module):
             if "sliding_attention" in self.layer_types
             else None
         )
+        self._full_indices = tuple(
+            i for i, kind in enumerate(self.layer_types) if kind == "full_attention"
+        )
+
+    def _full_mask(self, hidden_states, cache):
+        # Affine attention enforces each row's padding and end in the kernel.
+        # A dense last layer shares this mask and still needs the array.
+        if hidden_states.shape[0] > 1 and all(
+            isinstance(cache[i], BatchAffine4KVCache) for i in self._full_indices
+        ):
+            return "causal"
+        return create_attention_mask(hidden_states, cache[self.full_attention_idx])
 
     def __call__(
         self,
@@ -368,7 +381,7 @@ class TextModel(nn.Module):
         if cache is None:
             cache = [None] * len(self.layers)
 
-        full_mask = create_attention_mask(hidden_states, cache[self.full_attention_idx])
+        full_mask = self._full_mask(hidden_states, cache)
         sliding_mask = None
         if self.sliding_attention_idx is not None:
             sliding_cache = cache[self.sliding_attention_idx]
