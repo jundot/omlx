@@ -14037,25 +14037,25 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Derzeit passt kein größeres Modell. Mit höheren Speicherlimits würden passen: %@. Siehe „Leistung“."
+            "value" : "Derzeit passt kein größeres Modell. Passend bei höheren Speicherlimits: %@. Siehe „Leistung“."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No bigger model fits right now. With higher memory limits, these would fit: %@. See Performance."
+            "value" : "No bigger model fits right now. With higher memory limits, %@ would fit. See Performance."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Al momento nessun modello più grande è adatto. Con limiti di memoria più alti andrebbero bene: %@. Vedi Prestazioni."
+            "value" : "Al momento nessun modello più grande è adatto. Con limiti di memoria più alti è possibile usare: %@. Vedi Prestazioni."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Сейчас более крупные модели не помещаются. С более высокими лимитами памяти поместятся: %@. См. раздел «Производительность»."
+            "value" : "Сейчас более крупные модели не помещаются. При более высоких лимитах памяти поместится: %@. См. раздел «Производительность»."
           }
         },
         "zh-Hans" : {

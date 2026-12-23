@@ -79,7 +79,7 @@ struct RecommendationsView: View {
                     BestCard(item: item,
                              usableBytes: rec.memory.scenarios.now.usableBytes,
                              isBestMatch: item.id == sections.best.first?.id,
-                             action: action(item, rec))
+                             action: action(item, rec, kind: .primary))
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -160,8 +160,13 @@ struct RecommendationsView: View {
             .padding(.vertical, 8)
     }
 
-    private func action(_ item: HFRecommendedBuild, _ rec: HFRecommendationsResponse) -> DownloadAction {
+    private func action(
+        _ item: HFRecommendedBuild,
+        _ rec: HFRecommendationsResponse,
+        kind: OMLXButtonStyle.Kind
+    ) -> DownloadAction {
         DownloadAction(
+            kind: kind,
             state: state(item.repoId),
             isStarting: isStarting,
             isDiskShort: rec.disk.freeBytes > 0 && item.downloadBytes > rec.disk.freeBytes,
@@ -180,7 +185,7 @@ struct RecommendationsView: View {
                 BuildRow(item: item,
                          usableBytes: rec.memory.scenarios.now.usableBytes,
                          note: note(item),
-                         action: action(item, rec))
+                         action: action(item, rec, kind: .normal))
             }
         }
     }
@@ -214,14 +219,14 @@ struct RecommendationsView: View {
         let models = sections.unlock
             .filter { $0.kind == "fits" && $0.smarts > smartest && !bestNames.contains($0.name) }
             .map { "\($0.name) \($0.quantLabel)" }
-            .joined(separator: ", ")
+            .formatted(.list(type: .and))
         guard !models.isEmpty else {
             return String(localized: "downloads.recommendations.bigger.empty",
                           defaultValue: "No bigger model fits right now.",
                           comment: "Shown when no larger model fits in memory")
         }
         return String(localized: "downloads.recommendations.bigger.empty_unlock",
-                      defaultValue: "No bigger model fits right now. With higher memory limits, these would fit: \(models). See Performance.",
+                      defaultValue: "No bigger model fits right now. With higher memory limits, \(models) would fit. See Performance.",
                       comment: "Shown when larger models need higher memory limits. Placeholder: model names")
     }
 }
@@ -413,9 +418,9 @@ private struct BestCard: View {
                 caption(details)
             }
             BuildBadges(item: item)
-            HStack(alignment: .top) {
+            HStack(alignment: .top, spacing: 8) {
                 SmartsMeter(item: item)
-                Spacer(minLength: 8)
+                    .frame(width: 72, alignment: .leading)
                 SpeedMeter(item: item)
             }
             VStack(alignment: .leading, spacing: 5) {
@@ -435,6 +440,7 @@ private struct BestCard: View {
                 Spacer(minLength: 0)
                 action
             }
+            .frame(minHeight: 28)
         }
         .padding(12)
         .padding(.top, 4)
@@ -549,6 +555,7 @@ private struct BuildRow: View {
 }
 
 private struct DownloadAction: View {
+    let kind: OMLXButtonStyle.Kind
     let state: RecommendationState
     let isStarting: Bool
     let isDiskShort: Bool
@@ -576,7 +583,7 @@ private struct DownloadAction: View {
                           defaultValue: "Download",
                           comment: "Primary button that starts downloading the entered repo"),
                    action: onDownload)
-                .buttonStyle(.omlx(.primary, size: .small))
+                .buttonStyle(.omlx(kind, size: .small))
                 .fixedSize()
                 .disabled(isStarting || isDiskShort)
                 .help(isDiskShort
@@ -692,7 +699,8 @@ private struct Meter: View {
                 .font(.omlxText(DesignTokens.FontSize.subheadline))
                 .foregroundStyle(theme.textSecondary)
                 .lineLimit(1)
-                .fixedSize()
+                .minimumScaleFactor(0.8)
+                .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 4) {
                 ForEach(0..<5, id: \.self) { index in
                     Circle()
