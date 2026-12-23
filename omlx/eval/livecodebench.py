@@ -65,25 +65,9 @@ def _extract_code(response: str) -> str:
 
 
 # Starter signatures use typing names such as `List`.
-_FUNCTIONAL_PREAMBLE = "from typing import *\nimport json\nimport math\n"
-
-# Reference outputs are rounded prints (e.g. "1.16667"), so exact float
-# equality rejects mathematically correct solutions. Wrong answers diverge
-# by orders of magnitude, so a 1e-4 relative / 1e-6 absolute floor only
-# absorbs print rounding.
-_JSON_CLOSE = '''def _json_close(a, b):
-    if isinstance(a, bool) or isinstance(b, bool):
-        return a == b
-    if isinstance(a, int) and isinstance(b, int):
-        return a == b
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return math.isclose(a, b, rel_tol=1e-4, abs_tol=1e-6)
-    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
-        return len(a) == len(b) and all(_json_close(x, y) for x, y in zip(a, b))
-    if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(_json_close(a[k], b[k]) for k in a)
-    return a == b
-'''
+_FUNCTIONAL_PREAMBLE = (
+    "from typing import *\nimport json\nfrom math import isclose as _isclose\n"
+)
 
 
 def _entry_point(starter_code: str) -> str:
@@ -92,17 +76,25 @@ def _entry_point(starter_code: str) -> str:
 
 
 def _functional_script(code: str, item: dict) -> str:
-    """Wrap a functional solution in a self-checking script."""
+    """Wrap a functional solution in a self-checking script.
+
+    Float references are rounded to five decimals, so they compare within 1e-5.
+    Every other reference is exact.
+    """
     cases = json.dumps(list(zip(item["inputs"][:3], item["outputs"][:3])))
     return (
-        f"{_FUNCTIONAL_PREAMBLE}\n{_JSON_CLOSE}\n{code}\n\n"
+        f"{_FUNCTIONAL_PREAMBLE}\n{code}\n\n"
         "_solution = Solution()\n"
         f"for _raw, _expected in {cases}:\n"
         "    _args = [json.loads(_line) for _line in _raw.split('\\n')]\n"
         f"    _got = _solution.{_entry_point(item['starter_code'])}(*_args)\n"
         "    if isinstance(_got, tuple):\n"
         "        _got = list(_got)\n"
-        "    assert _json_close(_got, json.loads(_expected))\n"
+        "    _want = json.loads(_expected)\n"
+        "    if isinstance(_want, float):\n"
+        "        assert _isclose(_got, _want, abs_tol=1e-5)\n"
+        "    else:\n"
+        "        assert _got == _want\n"
     )
 
 
@@ -174,9 +166,7 @@ def _check_takahashi_quest(input_text: str, expected: str, actual: str) -> bool:
     tokens = input_text.split()
     try:
         n = int(tokens[0])
-        events = [
-            (int(tokens[1 + 2 * i]), int(tokens[2 + 2 * i])) for i in range(n)
-        ]
+        events = [(int(tokens[1 + 2 * i]), int(tokens[2 + 2 * i])) for i in range(n)]
         bits = [int(b) for b in actual_lines[1].split()]
     except (ValueError, IndexError):
         return False

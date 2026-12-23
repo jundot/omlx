@@ -352,50 +352,39 @@ class TestLiveCodeBench:
         )
         assert result.stdout.split() == ["7", "x"], result.stderr
 
-    def test_functional_tolerates_float_rounding(self):
+    def test_functional_tolerates_float_rounding(self, lcb_items):
         bench = LiveCodeBenchBenchmark()
-        item = {
-            "id": "t",
-            "testtype": "functional",
-            "starter_code": (
-                "class Solution:\n"
-                "    def f(self, x: float) -> float:\n        pass\n"
-            ),
-            "inputs": ["1.0", "[1.0, 2.0]"],
-            "outputs": ["1.16667", "[1.16667, 2.33333]"],
-        }
-        good = (
+        item = lcb_items["3763"]
+        gold = (
             "class Solution:\n"
-            "    def f(self, x):\n"
-            "        if isinstance(x, list):\n"
-            "            return [v + v / 6.0 for v in x]\n"
-            "        return x + x / 6.0\n"
+            "    def separateSquares(self, squares: List[List[int]]) -> float:\n"
+            "        half = sum(side * side for _, _, side in squares) / 2\n"
+            "        edges = [(y, side) for _, y, side in squares]\n"
+            "        edges += [(y + side, -side) for _, y, side in squares]\n"
+            "        area = width = last = 0\n"
+            "        for y, change in sorted(edges):\n"
+            "            if area + width * (y - last) >= half:\n"
+            "                return last + (half - area) / width\n"
+            "            area += width * (y - last)\n"
+            "            width += change\n"
+            "            last = y\n"
         )
-        assert bench.check_answer(good, item) is True
-        bad = good.replace("v / 6.0", "v").replace("x / 6.0", "x")
-        assert bench.check_answer(bad, item) is False
+        assert bench.check_answer(gold, item) is True
+        off = gold.replace("/ width", "/ width + 0.0001")
+        assert bench.check_answer(off, item) is False
 
-    def test_functional_ints_must_match_exactly(self):
-        bench = LiveCodeBenchBenchmark()
-        item = {
-            "id": "t",
-            "testtype": "functional",
-            "starter_code": (
-                "class Solution:\n"
-                "    def f(self, x: int) -> int:\n        pass\n"
-            ),
-            "inputs": ["1"],
-            "outputs": ["1000000000"],
-        }
-        # 100 off a billion is inside math.isclose's 1e-4 relative slack but is a wrong answer.
-        near = (
+    @pytest.mark.parametrize(
+        ("answer", "accepted"),
+        [("83943898", True), ("83943899", False), ("83943899.0", False)],
+    )
+    def test_functional_int_reference_is_exact(self, lcb_items, answer, accepted):
+        code = (
             "class Solution:\n"
-            "    def f(self, x):\n"
-            "        return 1000000100\n"
+            "    def stringCount(self, n: int) -> int:\n"
+            f"        return {{4: 12, 10: {answer}}}[n]\n"
         )
-        assert bench.check_answer(near, item) is False
-        exact = near.replace("1000000100", "1000000000")
-        assert bench.check_answer(exact, item) is True
+        bench = LiveCodeBenchBenchmark()
+        assert bench.check_answer(code, lcb_items["3200"]) is accepted
 
     def test_load_dataset_excludes_interactive(self, lcb_items):
         assert "abc355_e" not in lcb_items
