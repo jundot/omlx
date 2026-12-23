@@ -1231,7 +1231,13 @@ def apply_moe_expert_offload(
         return 0
 
     staging_sizes = Counter()
+    trellis = trellis_offload.is_trellis(config)
     if kind == "mistral_large5":
+        # Prefill waits on expert reads inside the GDP block, either expert format.
+        for layer in model.language_model.model.layers:
+            if isinstance(layer.self_attn, MistralGDPAttention):
+                layer.self_attn.offloaded_prefill = True
+    if kind == "mistral_large5" and not trellis:
         count, layout = mistral_expert_layout(config, store)
         capacity = min(count, max(minimum, round(count * resident_fraction)))
         modules = dict(model.named_modules())
@@ -1245,14 +1251,11 @@ def apply_moe_expert_offload(
                     plan.nbytes for _, _, plan in mlp.switch_mlp.cache._plans(0)
                 )
         _configure_staging(store, staging_sizes)
-        for layer in model.language_model.model.layers:
-            if isinstance(layer.self_attn, MistralGDPAttention):
-                layer.self_attn.offloaded_prefill = True
         return len(layout)
 
     layout = {}
     wrapped = 0
-    if trellis_offload.is_trellis(config):
+    if trellis:
         count, layout = oqh_switch_layout(config, store)
         capacity = min(count, max(minimum, round(count * resident_fraction)))
         modules = dict(model.named_modules())
@@ -1405,9 +1408,9 @@ def estimate_offload_admission_bytes(
                 return full_size
             if kind == "mistral_large5" or trellis_offload.is_trellis(config):
                 inspect = (
-                    mistral_expert_layout
-                    if kind == "mistral_large5"
-                    else oqh_switch_layout
+                    oqh_switch_layout
+                    if trellis_offload.is_trellis(config)
+                    else mistral_expert_layout
                 )
                 store = CheckpointExpertStore(model_dir)
                 count, layout = inspect(config, store)
