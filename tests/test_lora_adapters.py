@@ -676,3 +676,32 @@ def test_base_requests_get_the_fused_minimax_projections_back(tmp_path):
         attn._input_projections(mx.ones((1, 1, 64), mx.bfloat16))
     fused = attn.__dict__["_omlx_fused_projections"]
     assert [group.names for group in fused] == [("q_proj", "k_proj", "v_proj")]
+
+
+@pytest.mark.parametrize(
+    "shape", [(1, 8), (2, 8), (8,)], ids=["one-row", "two-rows", "2d"]
+)
+def test_row_exact_verify_delta_matches_decode(shape):
+    from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
+
+    k, n, rank = 2048, 8192, 32  # q_proj of Qwen4-35B-A3B (gated)
+    mx.random.seed(0)
+    a = (mx.random.normal((rank, k)) * 0.02).astype(mx.bfloat16)
+    b = (mx.random.normal((rank, n)) * 0.02).astype(mx.bfloat16)
+    wrapper = LoRALinear(nn.Identity(), a, b)
+    x = (mx.random.normal((*shape, k)) * 0.5).astype(mx.bfloat16)
+    y = mx.zeros((*shape, n), dtype=mx.bfloat16)
+    steps = shape[-1]
+    decode = mx.concatenate(
+        [
+            wrapper.add_delta(x[..., i : i + 1, :], y[..., i : i + 1, :])
+            for i in range(steps)
+        ],
+        axis=-2,
+    )
+    set_verify_qmm_armed(True, row_exact=True)
+    try:
+        verify = wrapper.add_delta(x, y)
+    finally:
+        set_verify_qmm_armed(False)
+    assert mx.array_equal(verify, decode)

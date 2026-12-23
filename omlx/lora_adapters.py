@@ -129,6 +129,12 @@ class InklingLoRASegment(nn.Module):
         return out if out.dtype == base.dtype else out.astype(base.dtype)
 
 
+def _row_exact_armed() -> bool:
+    from .patches.qwen35_verify_qmm import is_row_exact_armed
+
+    return is_row_exact_armed()
+
+
 class LoRALinear(nn.Module):
     """base(x) + x @ lora_a.T @ lora_b, with the LoRA scale folded into lora_b.
 
@@ -147,8 +153,28 @@ class LoRALinear(nn.Module):
         return self.add_delta(x, self.base(x))
 
     def add_delta(self, x: mx.array, y: mx.array) -> mx.array:
-        # One kernel for the up-projection and the add: decode is launch-bound.
-        out = mx.addmm(y, x @ self.lora_a.T, self.lora_b)
+        """``y + x @ lora_a.T @ lora_b`` in ``y``'s dtype.
+
+        Inside a row-exact verify forward each position must equal its decode
+        step. A matmul over several positions reduces in a different order
+        than the decode matmul, so each position along axis -2 then runs on
+        its own, shaped as in decode: (batch, 1, in), or (1, in) for 2D input.
+        """
+        if x.ndim >= 2 and x.shape[-2] > 1 and _row_exact_armed():
+            out = mx.concatenate(
+                [
+                    mx.addmm(
+                        y[..., i : i + 1, :],
+                        x[..., i : i + 1, :] @ self.lora_a.T,
+                        self.lora_b,
+                    )
+                    for i in range(x.shape[-2])
+                ],
+                axis=-2,
+            )
+        else:
+            # One kernel for the up-projection and the add: decode is launch-bound.
+            out = mx.addmm(y, x @ self.lora_a.T, self.lora_b)
         return out if out.dtype == y.dtype else out.astype(y.dtype)
 
 
