@@ -495,7 +495,9 @@ def _install_thinking_budget_support(mlx_server: Any, tokenizer: Any):
                 ThinkingBudgetProcessor(
                     think_end_token_ids=think_end_ids,
                     budget=budget,
-                    think_start_token_id=think_start_id,
+                    think_start_token_ids=(
+                        [think_start_id] if think_start_id is not None else None
+                    ),
                     leading_token_ids=leading_ids,
                     trailing_token_ids=trailing_ids,
                     token_to_piece=token_to_piece,
