@@ -324,6 +324,19 @@ class TestSchedulerStepOutputs:
 class TestSchedulerInitialization:
     """Tests for Scheduler initialization."""
 
+    def test_tokenizer_clone_isolates_large_vocab_tables(self):
+        encoder = {str(i): i for i in range(1001)}
+        decoder = {i: [str(i)] for i in range(1001)}
+        tokenizer = SimpleNamespace(encoder=encoder, decoder=decoder, alias=encoder)
+
+        clone = scheduler_module._clone_tokenizer_for_thread(tokenizer)
+        clone.encoder["new"] = 1001
+        clone.decoder[0].append("new")
+
+        assert clone.alias is clone.encoder
+        assert "new" not in tokenizer.encoder
+        assert tokenizer.decoder[0] == ["0"]
+
     def test_init_with_defaults(self, mock_model, mock_tokenizer):
         """Test Scheduler initializes with default config."""
         scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
@@ -4995,8 +5008,9 @@ class TestSchedulerArraysCacheBlockAlignment:
             scheduler.shutdown()
 
     @pytest.mark.parametrize("paged", [True, False])
+    @pytest.mark.parametrize("offload", [False, True])
     def test_qwen4_long_prompt_uses_wide_block_grid(
-        self, mock_tokenizer, tmp_path, paged
+        self, mock_tokenizer, tmp_path, paged, offload
     ):
         with (
             patch("omlx.settings.get_system_memory", return_value=128 * 1024**3),
@@ -5017,30 +5031,41 @@ class TestSchedulerArraysCacheBlockAlignment:
                     prefill_step_size=2048,
                     paged_ssd_cache_dir=str(tmp_path) if paged else None,
                     paged_cache_block_size=256,
+                    moe_offload_active=offload,
                 ),
             )
 
         try:
             step = scheduler._prefill_step_size_for_progress
-            assert scheduler._qwen4_wide_prefill_step == 8192
-            # Resident PLE (no gather-ahead): the first chunk is wide too.
-            assert scheduler._qwen4_wide_first_chunk is True
-            assert step(0, 16384) == 8192
-            assert step(0, 4095) == 8192
-            if paged:
-                # After the first chunk the rest runs wide; the block clamp
-                # ends each wide request on the 8192 grid.
-                assert scheduler.config.paged_cache_block_size == 8192
-                assert step(2048, 2047) == 8192
-                assert step(2048, 2048) == 8192
-                assert step(2048, 8191) == 8192
-                assert step(2048, 14336) == 8192
+            if offload:
+                assert scheduler._qwen4_wide_prefill_step == 8192
+                # Resident PLE (no gather-ahead): the first chunk is wide too.
+                assert scheduler._qwen4_wide_first_chunk is True
+                assert step(0, 16384) == 8192
+                assert step(0, 4095) == 8192
+                if paged:
+                    # After the first chunk the rest runs wide; the block clamp
+                    # ends each wide request on the 8192 grid.
+                    assert scheduler.config.paged_cache_block_size == 8192
+                    assert step(2048, 2047) == 8192
+                    assert step(2048, 2048) == 8192
+                    assert step(2048, 8191) == 8192
+                    assert step(2048, 14336) == 8192
+                else:
+                    # Without the clamp the wide step itself ends on the 8192 grid.
+                    assert step(2048, 2047) == 6144
+                    assert step(2048, 2048) == 6144
+                    assert step(2048, 8191) == 6144
+                    assert step(2048, 14336) == 6144
             else:
-                # Without the clamp the wide step itself ends on the 8192 grid.
-                assert step(2048, 2047) == 6144
-                assert step(2048, 2048) == 6144
-                assert step(2048, 8191) == 6144
-                assert step(2048, 14336) == 6144
+                # Resident NAX host keeps the 2048-token prefill/block grid for
+                # 4x finer prefix-cache granularity without pp regression.
+                assert scheduler._qwen4_wide_prefill_step == 0
+                assert scheduler._qwen4_wide_first_chunk is False
+                assert step(0, 16384) == 2048
+                assert step(0, 4095) == 2048
+                if paged:
+                    assert scheduler.config.paged_cache_block_size == 2048
         finally:
             scheduler.shutdown()
 
@@ -5060,6 +5085,11 @@ class TestSchedulerArraysCacheBlockAlignment:
             patch(
                 "omlx.custom_kernels.attention.fast.has_symbol",
                 return_value=True,
+            ),
+            patch.object(
+                Scheduler,
+                "_detect_qwen4_wide_prefill_step",
+                return_value=8192,
             ),
         ):
             scheduler = Scheduler(
