@@ -29,6 +29,7 @@ from transformers.utils.chat_template_utils import render_jinja_template
 from . import gguf
 from .model_settings import QWEN4_EXP_MODEL_TYPES
 from .patches.inkling2 import INKLING2_MODEL_TYPES
+from .settings import create_model_dir
 
 logger = logging.getLogger(__name__)
 
@@ -1518,11 +1519,10 @@ def model_directory_access_error(path: Path) -> str | None:
 def model_directory_write_error(path: Path, *, create: bool = False) -> str | None:
     """Return a user-facing error if a model directory cannot be written."""
     try:
-        if not path.exists():
-            if create:
-                path.mkdir(parents=True, exist_ok=True)
-            else:
-                return f"Model directory does not exist: {path}"
+        if create:
+            create_model_dir(path)
+        elif not path.exists():
+            return f"Model directory does not exist: {path}"
         if not path.is_dir():
             return f"Model directory is not a directory: {path}"
     except OSError as e:
