@@ -167,14 +167,13 @@ def normalize_input(
 
 
 def _content_part_url(part: Dict[str, Any], field: str) -> str:
-    """Read a media reference, including OpenRouter's inline input_video.data."""
     payload = part.get(field)
     if isinstance(payload, str) and payload:
         return payload
     if isinstance(payload, dict):
         url = payload.get("url")
-        if field == "input_video" and "data" in payload:
-            url = payload["data"]
+        if field == "input_video" and not url:
+            url = payload.get("data")
         if isinstance(url, str) and url:
             return url
     raise InvalidRequestError(f"Embedding content part '{field}' requires a non-empty url")
