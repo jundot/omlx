@@ -24,6 +24,7 @@ from .custom_kernels.nax import is_nax_available
 from .turboquant_kv import BatchTurboQuantKVCache, _growth_step
 from .utils.fatal import is_command_buffer_error
 from .utils.gpu_timing import faster_on_this_gpu
+from .utils.hardware import get_gpu_core_count
 
 logger = logging.getLogger(__name__)
 
@@ -1050,9 +1051,21 @@ def _padded_rows(active_rows: int) -> int:
     return max(8, ((active_rows + 7) // 8) * 8)
 
 
-def _attention_blocks(tokens: int, kv_heads: int, dim: int) -> int:
+def _attention_blocks(
+    tokens: int, kv_heads: int, dim: int, bits: int, chunks: int
+) -> int:
     token_tiles = (tokens + 63) // 64
     target_groups = 256 if dim <= 64 else 168
+    long_cache = tokens >= 128 * 1024
+    if (
+        dim >= 256
+        and chunks <= (3 if long_cache else 2)
+        and (long_cache or (bits == 8 and tokens >= 64 * 1024))
+        and is_nax_available()
+    ):
+        cores = get_gpu_core_count()
+        if cores is not None and cores <= 20:
+            target_groups *= 4 if bits == 8 else 2
     return min(token_tiles, max(1, (target_groups + kv_heads - 1) // kv_heads))
 
 
@@ -1254,7 +1267,9 @@ def _native_attention(
             (tokens + 63) // 64, max(1, _ROWS_SIMDGROUPS // (batch * kv_heads * chunks))
         )
         if rows_kernel
-        else _attention_blocks(tokens, kv_heads, dim)
+        else _attention_blocks(
+            tokens, kv_heads, dim, cache.key_codec.bits, batch * chunks
+        )
     )
     partition_tiles = ((tokens + 63) // 64 + blocks - 1) // blocks
     # Normalized probabilities are <= 1. Keep FP16 partials only when the
