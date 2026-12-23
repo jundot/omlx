@@ -11,13 +11,15 @@ import struct
 import threading
 import time
 import wave
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
+from fastapi.testclient import TestClient
 from mlx.utils import tree_flatten
 from mlx_embeddings.models.gemma3_text import Model as Gemma3Embedding
 from mlx_embeddings.models.gemma3_text import ModelArgs as Gemma3EmbeddingArgs
@@ -48,16 +50,19 @@ from omlx.api.embedding_utils import (
     encode_embedding_base64,
     normalize_embedding_items,
     normalize_input,
+    resolve_embedding_prompt,
     truncate_embedding,
 )
 from omlx.engine.embedding import EmbeddingEngine
 from omlx.engine.vlm import _patch_video_processor_bug
 from omlx.exceptions import InvalidRequestError
 from omlx.model_discovery import detect_model_type
+from omlx.model_settings import ModelSettings
 from omlx.models.embedding import EmbeddingOutput, MLXEmbeddingModel
 from omlx.models.jina_omni_embedding import JinaOmniModel
 from omlx.models.ministral3_embedding import Model as Ministral3Embedding
 from omlx.models.ministral3_embedding import ModelArgs as Ministral3EmbeddingArgs
+from omlx.server import ServerState, app
 
 
 def _wav_data_uri(seconds: float = 0.25, sample_rate: int = 16000) -> str:
@@ -431,6 +436,24 @@ class TestEmbeddingUtils:
             },
         ]
 
+    def test_input_type_selects_setting_then_model_prompt(self):
+        prompts = {"query": "Q: ", "passage": "P: ", "web": "W: "}
+
+        assert resolve_embedding_prompt("query", None, prompts) == "Q: "
+        assert resolve_embedding_prompt("search_document", None, prompts) == "P: "
+        assert resolve_embedding_prompt("query", None, prompts, "S: ") == "S: "
+        assert resolve_embedding_prompt("document", None, {}, None, "D: ") == "D: "
+        assert resolve_embedding_prompt("query", None, {"web": "W: "}) is None
+        assert resolve_embedding_prompt("clustering", None, prompts, "S: ") is None
+        assert resolve_embedding_prompt(None, None, prompts, "S: ") is None
+
+    def test_prompt_name_wins_and_must_exist(self):
+        prompts = {"web": "W: "}
+
+        assert resolve_embedding_prompt("query", "web", prompts, "S: ") == "W: "
+        with pytest.raises(ValueError, match="'sts'.*web"):
+            resolve_embedding_prompt(None, "sts", prompts)
+
     def test_count_tokens_with_encode(self):
         """Test token counting with tokenizer that has encode method."""
         mock_processor = MagicMock()
@@ -680,6 +703,31 @@ class TestEmbeddingCompileFallback:
         assert truncated.total_tokens == 8 + 3
         assert full.total_tokens == 100 + 3
 
+    def test_prompt_prefixes_text_inputs_only(self):
+        model = MLXEmbeddingModel("test-model")
+        model._loaded = True
+        model._is_compiled = False
+        model._compiled_embed = None
+        model.model = MagicMock()
+        model.processor = MagicMock(spec=["encode"])
+        model.processor.encode.side_effect = lambda text, add_special_tokens: (
+            text.split()
+        )
+
+        mock_outputs = MagicMock(spec=[])
+        mock_outputs.text_embeds = mx.array([[0.5, 0.6], [0.1, 0.2]])
+        mock_outputs.pooler_output = None
+        mock_outputs.last_hidden_state = None
+
+        with patch("mlx_embeddings.generate", return_value=mock_outputs) as generate:
+            result = model.embed(["a b", "c"], prompt="Instruct: x\nQuery: ")
+
+        assert generate.call_args.args[2] == [
+            "Instruct: x\nQuery: a b",
+            "Instruct: x\nQuery: c",
+        ]
+        assert result.total_tokens == 5 + 4
+
     def test_default_max_length_uses_tokenizer_config_fallback(self):
         """Tokenizer model_max_length is used when model config lacks a limit."""
         import mlx.core as mx
@@ -916,6 +964,48 @@ class TestEmbeddingCompileFallback:
             inputs, return_tensors="mlx"
         )
         assert result.embeddings[0] == pytest.approx([0.3, 0.4, 0.5], abs=1e-5)
+
+    def test_prompt_is_the_item_instruction_for_qwen3_vl_processor(self):
+        model = MLXEmbeddingModel("test-model")
+        model._loaded = True
+        model._is_compiled = False
+        model._compiled_embed = None
+
+        mock_outputs = MagicMock(spec=[])
+        mock_outputs.text_embeds = mx.array([[0.3, 0.4, 0.5]] * 2)
+        mock_outputs.pooler_output = None
+        mock_outputs.last_hidden_state = None
+        model.model = MagicMock(return_value=mock_outputs)
+
+        processor = MagicMock(spec=[])
+        processor.default_embedding_instruction = "Represent the user's input."
+        processor.prepare_embedding_inputs = MagicMock(
+            return_value={
+                "input_ids": mx.array([[4, 5, 6]] * 2),
+                "attention_mask": mx.array([[1, 1, 1]] * 2),
+            }
+        )
+        model.processor = processor
+
+        model.embed(
+            [{"text": "hello"}, {"image": IMAGE_DATA_URI}], prompt="Find the doc."
+        )
+
+        processor.prepare_embedding_inputs.assert_called_once_with(
+            [
+                {"text": "hello", "instruction": "Find the doc."},
+                {"image": IMAGE_DATA_URI, "instruction": "Find the doc."},
+            ],
+            return_tensors="mlx",
+        )
+
+    def test_reads_sentence_transformers_prompts(self, tmp_path):
+        (tmp_path / "config_sentence_transformers.json").write_text(
+            json.dumps({"prompts": {"web_search_query": "Q: "}})
+        )
+
+        assert MLXEmbeddingModel(str(tmp_path)).prompts == {"web_search_query": "Q: "}
+        assert MLXEmbeddingModel(str(tmp_path / "missing")).prompts == {}
 
     def test_custom_processor_rejects_remote_image_url(self):
         """Image embedding refs reject remote URLs before processor handling."""
@@ -1961,6 +2051,65 @@ class TestGetEmbeddingMaxLength:
 
         with patch.object(server, "get_max_context_window", return_value=None):
             assert server.get_embedding_max_length("m", None) is None
+
+
+class TestEmbeddingsEndpointPrompt:
+    """/v1/embeddings resolves input_type and prompt_name into one prompt."""
+
+    @staticmethod
+    def _post(body: dict, settings: ModelSettings | None = None):
+        engine = MagicMock()
+        engine.prompts = {"web_search_query": "W: "}
+        engine.embed = AsyncMock(
+            return_value=EmbeddingOutput(
+                embeddings=[[0.1, 0.2]], total_tokens=2, dimensions=2
+            )
+        )
+
+        @asynccontextmanager
+        async def _acquire(_model):
+            yield engine
+
+        with (
+            patch("omlx.server._server_state", ServerState()),
+            patch("omlx.server.get_embedding_engine", AsyncMock(return_value=engine)),
+            patch("omlx.server.acquire_embedding_engine", _acquire),
+            patch("omlx.server.get_embedding_max_length", return_value=512),
+            patch("omlx.server.resolve_model_id", return_value="emb"),
+            patch("omlx.server.get_server_metrics", return_value=MagicMock()),
+            patch("omlx.server.get_model_settings_for_request", return_value=settings),
+        ):
+            response = TestClient(app).post(
+                "/v1/embeddings", json={"model": "emb", "input": "hi", **body}
+            )
+        return response, engine.embed
+
+    def test_query_input_type_uses_model_setting(self):
+        settings = ModelSettings(embedding_query_prompt="Q: ")
+
+        response, embed = self._post({"input_type": "query"}, settings)
+
+        assert response.status_code == 200
+        assert embed.call_args.kwargs["prompt"] == "Q: "
+
+    def test_without_input_type_sends_no_prompt(self):
+        settings = ModelSettings(embedding_query_prompt="Q: ")
+
+        response, embed = self._post({}, settings)
+
+        assert response.status_code == 200
+        assert embed.call_args.kwargs["prompt"] is None
+
+    def test_prompt_name_reads_model_prompts(self):
+        response, embed = self._post({"prompt_name": "web_search_query"})
+
+        assert response.status_code == 200
+        assert embed.call_args.kwargs["prompt"] == "W: "
+
+        response, embed = self._post({"prompt_name": "sts_query"})
+
+        assert response.status_code == 400
+        embed.assert_not_awaited()
 
 
 class TestNativeQwen2Embedding:

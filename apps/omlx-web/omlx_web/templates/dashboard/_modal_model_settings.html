@@ -397,6 +397,23 @@
                             <input type="number" x-model.number="modelSettings.max_context_window" placeholder="{{ t('modal.model_settings.placeholder_default') }}" min="1"
                                    class="{{ ms_field_short }}">
                         </label>
+                        <!-- Embedding instructions (input_type query / document) -->
+                        <label class="{{ ms_row }}" x-show="selectedModel?.model_type === 'embedding'" x-cloak>
+                            <span class="min-w-0">
+                                <span class="block {{ ms_row_label }}">{{ t('modal.model_settings.embedding_query_prompt') }}</span>
+                                <span class="{{ ms_row_hint }}">{{ t('modal.model_settings.embedding_query_prompt_hint') }}</span>
+                            </span>
+                            <textarea x-model="modelSettings.embedding_query_prompt" rows="2" placeholder="{{ t('modal.model_settings.placeholder_default') }}"
+                                      class="{{ ms_field }} font-mono"></textarea>
+                        </label>
+                        <label class="{{ ms_row }}" x-show="selectedModel?.model_type === 'embedding'" x-cloak>
+                            <span class="min-w-0">
+                                <span class="block {{ ms_row_label }}">{{ t('modal.model_settings.embedding_document_prompt') }}</span>
+                                <span class="{{ ms_row_hint }}">{{ t('modal.model_settings.embedding_document_prompt_hint') }}</span>
+                            </span>
+                            <textarea x-model="modelSettings.embedding_document_prompt" rows="2" placeholder="{{ t('modal.model_settings.placeholder_default') }}"
+                                      class="{{ ms_field }} font-mono"></textarea>
+                        </label>
                         <!-- Reranker context window -->
                         <label class="{{ ms_row }}" x-show="selectedModel?.model_type === 'reranker'" x-cloak>
                             <span class="min-w-0">

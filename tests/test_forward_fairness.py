@@ -236,7 +236,14 @@ class EmbeddingEngineCacheClearTests(unittest.TestCase):
         engine = EmbeddingEngine("fake-embedding-model", batch_size=4)
 
         class FakeModel:
-            def embed(self, inputs, max_length=None, padding=True, truncation=True):
+            def embed(
+                self,
+                inputs,
+                max_length=None,
+                padding=True,
+                truncation=True,
+                prompt=None,
+            ):
                 return EmbeddingOutput(
                     embeddings=[[0.0] for _ in inputs],
                     total_tokens=len(inputs),

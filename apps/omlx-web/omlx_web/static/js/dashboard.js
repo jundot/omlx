@@ -354,6 +354,8 @@
                 trust_remote_code: false,
                 embedding_audio_enabled: false,
                 embedding_audio_max_seconds: null,
+                embedding_query_prompt: '',
+                embedding_document_prompt: '',
             },
             savingModelSettings: false,
             settingsApply: { open: false, mode: 'optimal', phase: 'input', recipeText: '', result: null, candidates: null, error: '' },
@@ -2445,6 +2447,8 @@
                     trust_remote_code: s.trust_remote_code || false,
                     embedding_audio_enabled: s.embedding_audio_enabled || false,
                     embedding_audio_max_seconds: s.embedding_audio_max_seconds ?? null,
+                    embedding_query_prompt: s.embedding_query_prompt || '',
+                    embedding_document_prompt: s.embedding_document_prompt || '',
                 };
             },
 
@@ -3901,6 +3905,11 @@
                         // Empty keeps the 30 s processor default.
                         embedding_audio_max_seconds: audioSeconds > 0 ? audioSeconds : null,
                     });
+                }
+                if (this.selectedModel?.model_type === 'embedding') {
+                    // Empty falls back to the model's own prompts.
+                    payload.embedding_query_prompt = ms.embedding_query_prompt || null;
+                    payload.embedding_document_prompt = ms.embedding_document_prompt || null;
                 }
                 return payload;
             },
