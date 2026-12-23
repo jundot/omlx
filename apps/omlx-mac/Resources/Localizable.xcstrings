@@ -32739,7 +32739,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Anyone who can reach this server will be able to use inference APIs, MCP tools, and web search without an API key.\n\nBy turning this on, you acknowledge that the server will be exposed to attacks from the network, that you understand you are removing this security protection, and that you have put appropriate security measures in place."
+            "value" : "Anyone who can reach this server will be able to use inference APIs without an API key. MCP tools and web search will accept keyless requests only from local/direct clients; cross-site browser origins still need an API key.\n\nBy turning this on, you acknowledge that the server will be exposed to attacks from the network, that you understand you are removing this security protection, and that you have put appropriate security measures in place."
           }
         },
         "it" : {
@@ -32811,7 +32811,7 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Keyless access to inference, MCP tools, and web search. Admin still requires authentication."
+            "value" : "Keyless access to inference. MCP tools and web search accept keyless requests only from local/direct clients; cross-site browser origins need an API key. Admin still requires authentication."
           }
         },
         "it" : {

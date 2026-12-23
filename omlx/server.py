@@ -2723,9 +2723,10 @@ def init_server(
     if allows_unauthenticated_inference():
         logger.warning(
             "Unauthenticated inference is enabled on %s. Anyone who can connect "
-            "can use inference, stored Responses, audio, MCP tools, and web "
-            "search/fetch. Management endpoints still require authentication "
-            "on non-loopback binds.",
+            "can use inference, stored Responses, and audio without a key. "
+            "MCP tools and web search/fetch accept keyless requests only from "
+            "local/direct clients. Management endpoints still require "
+            "authentication on non-loopback binds.",
             _server_state.bind_host,
         )
     if mlx_lacks_nax_kernels():
