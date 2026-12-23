@@ -3662,7 +3662,6 @@ class TestEnrichToolParamsForGemma4:
         assert result[0]["function"]["name"] == "get_time"
 
     def test_boolean_parameter_schemas(self):
-        """JSON Schema true (any value) is accepted; false is left alone."""
         tools = [
             {
                 "function": {
