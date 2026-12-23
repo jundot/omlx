@@ -3517,7 +3517,7 @@ class TestQuantizeChunked:
         assert mx.array_equal(out["model.layers.1.mlp.down_proj.weight"], packed)
         assert mx.array_equal(out["model.norm.weight"], tensors["model.norm.weight"])
 
-    def test_refine_writer_ignores_mtp_tensors_when_scheduling_shard_flush(
+    def test_refine_writer_ignores_non_layer_tensors_when_scheduling_shard_flush(
         self, tmp_path
     ):
         w = mx.random.normal((8, 64))
@@ -3525,7 +3525,9 @@ class TestQuantizeChunked:
         parts = {"weight": packed, "scales": scales, "biases": biases}
         tensors = {}
         for base in (
+            "model.embed_tokens",
             "model.layers.0.mlp.down_proj",
+            "lm_head",
             "mtp.fc_embedding",
             "mtp.hyper_connection_mixer.input_mix_weight_down",
         ):
@@ -3547,6 +3549,13 @@ class TestQuantizeChunked:
         assert writer.pending == {}
         assert mx.array_equal(out["model.layers.0.mlp.down_proj.weight"], refined)
         assert mx.array_equal(out["mtp.fc_embedding.weight"], packed)
+
+        writer.write("lm_head", refined)
+        writer.finish()
+        out = mx.load(str(path))
+
+        assert mx.array_equal(out["lm_head.weight"], refined)
+        assert mx.array_equal(out["model.layers.0.mlp.down_proj.weight"], refined)
 
     def test_streamed_refine_releases_embedded_and_previous_block_between_layers(
         self, monkeypatch
