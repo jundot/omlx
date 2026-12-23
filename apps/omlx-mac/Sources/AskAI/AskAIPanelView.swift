@@ -250,6 +250,7 @@ struct AskAIPanelView: View {
         .padding(.vertical, 7)
         .background {
             AskAIPanelDragHandle(chrome: chrome)
+                .padding(.horizontal, 6)
         }
     }
 
