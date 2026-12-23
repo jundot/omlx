@@ -174,31 +174,153 @@ class TestSessionFlows:
         cookie = _login(client, remember=True).headers["set-cookie"]
         assert "Max-Age=2592000" in cookie
 
-    def test_auto_login_with_main_key(self, web):
+    def test_auto_login_token_requires_admin_not_inference_key(self, web):
         client, _ = web
-        resp = client.get(
-            "/admin/auto-login",
-            params={"key": MAIN_KEY, "redirect": "/admin/chat"},
+        assert client.post("/admin/api/auto-login-token").status_code == 401
+        assert client.post(
+            "/admin/api/auto-login-token",
+            headers={"Authorization": f"Bearer {SUB_KEY}"},
+        ).status_code == 401
+        assert client.post(
+            "/admin/api/auto-login-token",
+            headers={"Authorization": f"Bearer {MAIN_KEY}"},
+        ).status_code == 200
+
+    def test_auto_login_with_one_time_token(self, web):
+        client, _ = web
+        _login(client)
+        issued = client.post("/admin/api/auto-login-token")
+        assert issued.status_code == 200
+        token = issued.json()["token"]
+        assert MAIN_KEY not in token
+
+        page = client.get("/admin/auto-login")
+        assert page.status_code == 200
+        assert "/admin/api/auto-login-consume" in page.text
+        assert token not in page.text
+
+        resp = client.post(
+            "/admin/api/auto-login-consume",
+            json={"token": token, "redirect": "/admin/chat"},
         )
-        assert resp.status_code == 302
-        assert resp.headers["location"] == "/admin/chat"
+        assert resp.status_code == 200
+        assert resp.json()["redirect"] == "/admin/chat"
         assert "omlx_admin_session=" in resp.headers["set-cookie"]
 
-    @pytest.mark.parametrize("key", [SUB_KEY, "wrong-key", ""])
-    def test_auto_login_rejects_other_keys(self, web, key):
+        replay = client.post(
+            "/admin/api/auto-login-consume",
+            json={"token": token, "redirect": "/admin/dashboard"},
+        )
+        assert replay.status_code == 401
+        assert "set-cookie" not in replay.headers
+
+    def test_auto_login_page_ignores_retired_key_query(self, web):
         client, _ = web
-        resp = client.get("/admin/auto-login", params={"key": key})
-        assert resp.status_code == 302
-        assert resp.headers["location"] == "/admin"
+        resp = client.get("/admin/auto-login", params={"key": MAIN_KEY})
+        assert resp.status_code == 200
+        assert "set-cookie" not in resp.headers
+        assert MAIN_KEY not in resp.text
+
+    def test_auto_login_rejects_invalid_token(self, web):
+        client, _ = web
+        resp = client.post(
+            "/admin/api/auto-login-consume",
+            json={"token": "wrong", "redirect": "/admin/dashboard"},
+        )
+        assert resp.status_code == 401
         assert "set-cookie" not in resp.headers
 
     def test_auto_login_rejects_foreign_redirect(self, web):
         client, _ = web
-        resp = client.get(
-            "/admin/auto-login",
-            params={"key": MAIN_KEY, "redirect": "https://example.com"},
+        _login(client)
+        token = client.post("/admin/api/auto-login-token").json()["token"]
+        resp = client.post(
+            "/admin/api/auto-login-consume",
+            json={"token": token, "redirect": "https://example.com"},
         )
         assert resp.status_code == 400
+
+
+class TestSessionCookieSecureAttribute:
+    """O04: the session cookie transport policy is explicit.
+
+    ``auto`` follows the ASGI request scheme only. A TLS tunnel whose upstream
+    hop is HTTP must use ``always``; client-provided forwarded headers are not
+    a trust boundary.
+    """
+
+    def test_plain_http_cookie_has_no_secure(self, web):
+        client, _ = web
+        cookie = _login(client).headers["set-cookie"]
+        assert "omlx_admin_session=" in cookie
+        assert "Secure" not in cookie
+        assert "HttpOnly" in cookie
+
+    def test_forwarded_proto_from_client_is_not_trusted(self, web):
+        client, _ = web
+        resp = client.post(
+            "/admin/api/login",
+            json={"api_key": MAIN_KEY},
+            headers={"X-Forwarded-Proto": "https"},
+        )
+        assert resp.status_code == 200
+        assert "Secure" not in resp.headers["set-cookie"]
+
+    def test_direct_https_sets_secure_in_auto_mode(self, web):
+        from omlx import server
+
+        https_client = TestClient(server.app, base_url="https://testserver")
+        resp = https_client.post(
+            "/admin/api/login", json={"api_key": MAIN_KEY}
+        )
+        assert resp.status_code == 200
+        assert "Secure" in resp.headers["set-cookie"]
+
+    def test_mode_always_sets_secure_even_on_http(self, web):
+        client, settings = web
+        settings.auth.session_cookie_secure = "always"
+        cookie = _login(client).headers["set-cookie"]
+        assert "Secure" in cookie
+
+    def test_mode_never_strips_secure(self, web):
+        client, settings = web
+        settings.auth.session_cookie_secure = "never"
+        resp = client.post(
+            "/admin/api/login",
+            json={"api_key": MAIN_KEY},
+            headers={"X-Forwarded-Proto": "https"},
+        )
+        assert "Secure" not in resp.headers["set-cookie"]
+
+    def test_auto_login_redirect_cookie_is_secure_in_always_mode(self, web):
+        client, settings = web
+        _login(client)
+        token = client.post("/admin/api/auto-login-token").json()["token"]
+        settings.auth.session_cookie_secure = "always"
+        resp = client.post(
+            "/admin/api/auto-login-consume",
+            json={"token": token, "redirect": "/admin/chat"},
+        )
+        assert resp.status_code == 200
+        assert "Secure" in resp.headers["set-cookie"]
+        assert resp.headers["cache-control"] == "no-store"
+        assert resp.headers["referrer-policy"] == "no-referrer"
+
+    def test_setting_is_exposed_and_validated(self, web):
+        client, settings = web
+        _login(client)
+        assert client.get("/admin/api/global-settings").json()["auth"][
+            "session_cookie_secure"
+        ] == "auto"
+        resp = client.post(
+            "/admin/api/global-settings", json={"session_cookie_secure": "always"}
+        )
+        assert resp.status_code == 200, resp.text
+        assert settings.auth.session_cookie_secure == "always"
+        bad = client.post(
+            "/admin/api/global-settings", json={"session_cookie_secure": "maybe"}
+        )
+        assert bad.status_code == 422
 
 
 def test_root_is_not_routed(web):
