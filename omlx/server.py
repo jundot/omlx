@@ -4639,9 +4639,19 @@ async def create_systemone(
     # The lease keeps the model loaded from encode() to the response.
     lease = _LLMEngineLease()
     reads_text = any(question.type == "text" for question in request.questions.values())
+    headers = None
     try:
         if _is_decision_model(request.model):
             engine = await get_decision_engine(request.model, lease)
+            if engine.kind == "hindsight":
+                # Hindsight rejects self-hosted decision responses that do
+                # not carry this identity header (#6645).
+                headers = {
+                    "x-hindsight-decision-model": _serving_model_id(
+                        lease, request.model
+                    )
+                    or request.model
+                }
             if reads_text and engine.kind != "d1":
                 raise HTTPException(400, detail="Text questions require a d1 model.")
             try:
@@ -4683,7 +4693,10 @@ async def create_systemone(
                     raise HTTPException(status_code=400, detail=str(e)) from e
 
         return await _json_response_or_keepalive(
-            http_request, _systemone_body(request, _decide(), lease), lease=lease
+            http_request,
+            _systemone_body(request, _decide(), lease),
+            headers=headers,
+            lease=lease,
         )
     except BaseException:
         await lease.release()

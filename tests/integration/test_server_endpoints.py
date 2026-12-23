@@ -279,6 +279,7 @@ class MockDecisionEngineImpl(DecisionEngine):
     def __init__(self, model_name: str = "test-clef-model"):
         # Don't call super().__init__ to avoid loading real model
         self._model_name = model_name
+        self._kind = None
         self.encode_error: Exception | None = None
         self.encoded: List[Dict[str, Any]] = []
 

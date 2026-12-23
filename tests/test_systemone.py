@@ -1555,3 +1555,48 @@ def test_hindsight_engine_answers_at_the_slot_codes(tmp_path):
 def _hs_prefill(length):
     yield length
     return mx.ones((length, 1))
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected_headers"),
+    [
+        ("hindsight", {"x-hindsight-decision-model": "hs-decide-1-flash"}),
+        ("clef", None),
+    ],
+)
+def test_systemone_hindsight_identity_header(monkeypatch, kind, expected_headers):
+    from omlx import server
+
+    class FakeEngine:
+        def __init__(self):
+            self.kind = kind
+
+        async def encode(self, request, truncate=True):
+            return request
+
+        async def systemone(self, plan):
+            return {"answers": {"q": {"type": "noul", "noul": 0.5}}, "input_tokens": 3}
+
+    async def fake_get_decision_engine(model, lease):
+        return FakeEngine()
+
+    async def fake_json_response(http_request, coro, headers=None, lease=None):
+        return SimpleNamespace(headers=headers, body=await coro)
+
+    monkeypatch.setattr(server, "_is_decision_model", lambda model: True)
+    monkeypatch.setattr(server, "get_decision_engine", fake_get_decision_engine)
+    monkeypatch.setattr(server, "_json_response_or_keepalive", fake_json_response)
+    monkeypatch.setattr(server, "_serving_model_id", lambda lease, model: model)
+    monkeypatch.setattr(
+        server,
+        "get_server_metrics",
+        lambda: SimpleNamespace(record_request_complete=lambda **kwargs: None),
+    )
+    request = SystemOneRequest(
+        model="hs-decide-1-flash",
+        state="s",
+        questions={"q": {"type": "noul", "instructions": "x"}},
+    )
+    response = asyncio.run(server.create_systemone(request, SimpleNamespace(), True))
+    assert response.headers == expected_headers
+    assert json.loads(response.body)["answers"] == {"q": {"type": "noul", "noul": 0.5}}
