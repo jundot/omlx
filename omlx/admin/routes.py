@@ -477,8 +477,8 @@ class ModelSettingsRequest(BaseModel):
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None
-    repetition_penalty: float | None = None
-    min_p: float | None = None
+    repetition_penalty: float | None = Field(default=None, ge=0)
+    min_p: float | None = Field(default=None, ge=0, le=1)
     presence_penalty: float | None = None
     force_sampling: bool | None = None
     max_tool_result_tokens: int | None = None
@@ -917,7 +917,7 @@ class GlobalSettingsRequest(BaseModel):
     sampling_temperature: float | None = None
     sampling_top_p: float | None = None
     sampling_top_k: int | None = None
-    sampling_repetition_penalty: float | None = None
+    sampling_repetition_penalty: float | None = Field(default=None, ge=0.0)
 
     # Claude Code settings
     claude_code_mode: str | None = None

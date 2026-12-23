@@ -14,6 +14,7 @@ import mlx.core as mx
 
 from ... import checkpoint, oqh, trellis
 from ...tensors import unpack
+from ..qwen4_exp.kernels import gather_experts
 from . import kernels
 
 _L2_EPS = 1e-6
@@ -315,18 +316,7 @@ class ExpertBank:
             return mx.gather_mm(
                 x, self.weight, rhs_indices=experts, sorted_indices=True
             )
-        return mx.gather_qmm(
-            x,
-            self.weight,
-            self.scales,
-            self.biases,
-            rhs_indices=experts,
-            transpose=True,
-            group_size=self.quant["group_size"],
-            bits=self.quant["bits"],
-            mode=self.quant.get("mode", "affine"),
-            sorted_indices=True,
-        )
+        return gather_experts(x, self.bank(), experts)
 
 
 def routed(banks, x, experts, weights, limit) -> mx.array:
@@ -407,7 +397,6 @@ class Moe:
         banks = (self.gate, self.up, self.down)
         if self.oqh_pair is not None:
             out += [a for a in self.oqh_pair[:3] if a is not None]
-            banks = (self.down,)
         for bank in banks:
             out += bank.parameters()
         return out + shared
@@ -805,9 +794,10 @@ class SparseAttention:
     def state_arrays(self, layer: int, state: SparseState) -> dict[str, mx.array]:
         """Latent and pooled rows added since the last call, and the tail."""
         kv_from, pool_from = state.sent
-        out = {f"{layer}.kv": state.kv[:, :, kv_from:]}
+        # mlx: a slice keeps the whole cache buffer.
+        out = {f"{layer}.kv": mx.contiguous(state.kv[:, :, kv_from:])}
         if state.pool is not None:
-            out[f"{layer}.pool"] = state.pool[:, pool_from:]
+            out[f"{layer}.pool"] = mx.contiguous(state.pool[:, pool_from:])
         if state.tail_kv is not None:
             out[f"{layer}.tail_kv"] = state.tail_kv
             out[f"{layer}.tail_gate"] = state.tail_gate
