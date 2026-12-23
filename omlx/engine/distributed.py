@@ -39,6 +39,7 @@ from ..patches.deepseek_v41.processing import (
     install_tokenizer_protocol as install_deepseek_v41_tokenizer_protocol,
 )
 from ..reasoning_effort import _fallback_candidate, _normalized_input
+from ..utils.proc_memory import get_phys_footprint, list_process_group_pids
 from .base import GenerationOutput
 from .batched import BatchedEngine
 
@@ -2089,6 +2090,15 @@ raise SystemExit(2)
         self._write_rank_cancel_request(
             reason=f"read timeout on {request_id}; possible rank stall",
             request_id=request_id,
+        )
+
+    def process_memory_bytes(self) -> int:
+        """Memory the launcher's process group holds on this Mac."""
+        process = self._supervisor.process
+        if process is None or process.poll() is not None:
+            return 0
+        return sum(
+            get_phys_footprint(pid) for pid in list_process_group_pids(process.pid)
         )
 
     def get_stats(self) -> dict[str, Any]:
