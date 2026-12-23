@@ -9818,7 +9818,11 @@ _QWEN3_5_STREAM_CASES = [
 
 
 def _muse_glimmer_stream_source(
-    path: Path, *, hidden_size: int = 32, intermediate_size: int = 64
+    path: Path,
+    *,
+    hidden_size: int = 32,
+    intermediate_size: int = 64,
+    dtype=mx.bfloat16,
 ) -> dict:
     text = {
         "model_type": "muse_glimmer_text",
@@ -9859,7 +9863,7 @@ def _muse_glimmer_stream_source(
     }
     mx.random.seed(17)
     model = _tiny_vlm_model(path, config)
-    model.set_dtype(mx.bfloat16)
+    model.set_dtype(dtype)
     weights = {}
     for key, value in tree_flatten(model.parameters()):
         if key.startswith("language_model.model."):
@@ -10420,7 +10424,7 @@ class TestStreamedCalibration:
 
     def test_muse_glimmer_sensitivity_matches_resident(self, tmp_path, monkeypatch):
         source = tmp_path / "source"
-        config = _muse_glimmer_stream_source(source)
+        config = _muse_glimmer_stream_source(source, dtype=mx.float32)
         tokens = (mx.arange(32).reshape(2, 16) * 7 % 120 + 1).astype(mx.int32)
         _assert_streamed_sensitivity_matches(
             monkeypatch,
