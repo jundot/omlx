@@ -33,6 +33,7 @@ class InputItem(BaseModel):
     arguments: Optional[str] = None
     # function_call_output fields
     output: Optional[Union[str, List[Any], Dict[str, Any]]] = None
+    tools: list["ResponsesTool"] | None = None
     # status field (present on many item types)
     status: Optional[str] = None
 
