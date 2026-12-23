@@ -10,6 +10,7 @@ required. Integration tests (marked @pytest.mark.slow) need a real model.
 
 import io
 import wave
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -208,6 +209,37 @@ class TestSTSEndpointBasic:
                 data={"model": model_name},
             )
             assert response.status_code == 200
+
+
+class TestSTSConditioningKwargs:
+    """Per-model conditioning kwargs reach engine.process()."""
+
+    def test_conditioning_kwargs_reach_process(self, server_sts_client):
+        """Saved chat_template_kwargs are forwarded to engine.process()."""
+        client, mock_pool = server_sts_client
+        fake_settings = SimpleNamespace(
+            chat_template_kwargs={"max_new_tokens": 256, "audio_temperature": 0.7},
+            forced_ct_kwargs=None,
+        )
+        fake_manager = MagicMock()
+        fake_manager.get_settings_for_request.return_value = fake_settings
+
+        with patch(
+            "omlx.api.audio_routes._get_settings_manager",
+            return_value=fake_manager,
+        ):
+            response = client.post(
+                "/v1/audio/process",
+                files={"file": ("audio.wav", TINY_WAV, "audio/wav")},
+                data={"model": "deepfilternet"},
+            )
+
+        assert response.status_code == 200
+        process: AsyncMock = mock_pool.get_engine.return_value.process
+        assert process.call_args.kwargs == {
+            "max_new_tokens": 256,
+            "audio_temperature": 0.7,
+        }
 
 
 # ---------------------------------------------------------------------------
