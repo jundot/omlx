@@ -48,10 +48,6 @@ def host(tmp_path):
     from omlx.cluster.pairing import PairingManager
 
     calls = []
-
-    def offline_get(url, timeout):
-        raise OSError("offline test")
-
     manager = PairingManager(
         None,
         base_path=tmp_path / "host",
@@ -67,7 +63,6 @@ def host(tmp_path):
         ssh_host_key_provider=lambda: calls.append("host key"),
         enrollment_driver=lambda peer: calls.append("enroll"),
         revocation_driver=lambda material: calls.append("revoke"),
-        http_get=offline_get,
     )
     pairing_routes.set_pairing_manager_getter(lambda: manager)
     app = FastAPI()

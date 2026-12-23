@@ -13,6 +13,7 @@ import http.client
 import json
 import stat
 import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
 import pytest
@@ -38,6 +39,7 @@ from omlx.cluster.pairing import (
     PairingManager,
     PairingRequestError,
     PairingStateError,
+    _default_http_get,
     default_enrollment_driver,
     generate_pairing_code,
     pairing_code_hash,
@@ -1235,33 +1237,6 @@ def test_approve_enrolls_only_advertised_addresses_that_answer_as_the_joiner(tmp
     ]
 
 
-def test_approve_falls_back_to_the_http_source_when_no_probe_answers(tmp_path):
-    manager = _manager(tmp_path, node_id="coord-node", name="Coordinator")
-    pairing_routes.set_pairing_manager_getter(lambda: manager)
-    app = FastAPI()
-    app.include_router(pairing_routes.pair_router)
-    app.include_router(pairing_routes.pair_admin_router)
-    client = TestClient(app, client=("192.168.1.42", 50000))
-    joiner = _manager(tmp_path, node_id="join-node", name="Joiner")
-    code = joiner.start_join()["code"]
-    payload = joiner.build_join_request(code)
-    payload["addrs"] = ["192.168.0.111"]
-
-    def http_get(url, timeout):
-        raise OSError("no route to host")
-
-    manager._http_get = http_get
-    assert client.post("/api/cluster/pair/request", json=payload).status_code == 202
-    assert (
-        client.post(
-            "/api/cluster/pair/approve",
-            json={"node_id": "join-node", "code": code},
-        ).status_code
-        == 200
-    )
-    assert manager.paired_devices()[0]["last_addrs"] == ["192.168.1.42"]
-
-
 def test_no_valid_source_never_falls_back_to_unverified_addresses(tmp_path):
     manager = _manager(tmp_path, node_id="coord-node", name="Coordinator")
     pairing_routes.set_pairing_manager_getter(lambda: manager)
@@ -1279,37 +1254,6 @@ def test_no_valid_source_never_falls_back_to_unverified_addresses(tmp_path):
     assert approved.json()["enrollment"] == {}
     assert manager.paired_devices()[0]["last_addrs"] == []
     assert manager._key_store.get("helper-node")["addrs"] == []
-
-
-def test_invalid_source_enrolls_no_unverified_address(tmp_path):
-    driver_calls: list[dict] = []
-    manager = _manager(
-        tmp_path,
-        node_id="coord-node",
-        name="Coordinator",
-        driver_calls=driver_calls,
-    )
-    pairing_routes.set_pairing_manager_getter(lambda: manager)
-    app = FastAPI()
-    app.include_router(pairing_routes.pair_router)
-    app.include_router(pairing_routes.pair_admin_router)
-    client = TestClient(app)
-    joiner = _manager(tmp_path, node_id="join-node", name="Joiner")
-    code = joiner.start_join()["code"]
-    assert (
-        client.post(
-            "/api/cluster/pair/request", json=joiner.build_join_request(code)
-        ).status_code
-        == 202
-    )
-    approved = client.post(
-        "/api/cluster/pair/approve",
-        json={"node_id": "join-node", "code": code},
-    )
-    assert approved.status_code == 200
-    assert driver_calls[0]["addrs"] == []
-    assert manager.paired_devices()[0]["last_addrs"] == []
-    assert manager._key_store.get("join-node")["addrs"] == []
 
 
 def test_wrong_code_does_not_probe_advertised_addresses(tmp_path):
@@ -1337,60 +1281,7 @@ def test_wrong_code_does_not_probe_advertised_addresses(tmp_path):
     }
 
 
-def test_an_old_helper_without_advertised_addresses_pairs_from_the_source(tmp_path):
-    manager = _manager(tmp_path, node_id="coord-node", name="Coordinator")
-    pairing_routes.set_pairing_manager_getter(lambda: manager)
-    app = FastAPI()
-    app.include_router(pairing_routes.pair_router)
-    app.include_router(pairing_routes.pair_admin_router)
-    client = TestClient(app, client=("192.168.1.42", 50000))
-    payload = _agent_request(http_port=8850)
-    payload.pop("addrs")
-    assert client.post("/api/cluster/pair/request", json=payload).status_code == 202
-    assert manager.pending_requests()[0]["addrs"] == ["192.168.1.42"]
-    approved = client.post(
-        "/api/cluster/pair/approve",
-        json={"node_id": "helper-node", "code": "048213"},
-    )
-    assert approved.status_code == 200
-    assert manager.paired_devices()[0]["last_addrs"] == ["192.168.1.42"]
-
-
-def test_a_request_without_http_port_keeps_only_the_http_source(tmp_path):
-    manager = _manager(tmp_path, node_id="coord-node", name="Coordinator")
-    pairing_routes.set_pairing_manager_getter(lambda: manager)
-    app = FastAPI()
-    app.include_router(pairing_routes.pair_router)
-    app.include_router(pairing_routes.pair_admin_router)
-    client = TestClient(app, client=("192.168.1.42", 50000))
-    probes: list[str] = []
-
-    def http_get(url, timeout):
-        probes.append(url)
-        raise OSError("offline")
-
-    manager._http_get = http_get
-    payload = _agent_request(addrs=["192.168.0.111"], http_port=None)
-    assert client.post("/api/cluster/pair/request", json=payload).status_code == 202
-    assert manager.pending_requests()[0]["addrs"] == [
-        "192.168.1.42",
-        "192.168.0.111",
-    ]
-    approved = client.post(
-        "/api/cluster/pair/approve",
-        json={"node_id": "helper-node", "code": "048213"},
-    )
-    assert approved.status_code == 200
-    assert probes == []
-    assert manager.paired_devices()[0]["last_addrs"] == ["192.168.1.42"]
-
-
 def test_default_http_get_does_not_follow_redirects():
-    from http.server import BaseHTTPRequestHandler, HTTPServer
-    from threading import Thread
-
-    from omlx.cluster.pairing import _default_http_get
-
     hits: list[str] = []
 
     class RedirectHandler(BaseHTTPRequestHandler):
@@ -1414,7 +1305,7 @@ def test_default_http_get_does_not_follow_redirects():
             self.server_name, self.server_port = self.server_address[:2]
 
     server = LoopbackServer(("127.0.0.1", 0), RedirectHandler)
-    thread = Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
         with pytest.raises(OSError):

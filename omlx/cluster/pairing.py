@@ -1377,13 +1377,9 @@ class PairingManager:
             return [self._pending[key].to_dict(now) for key in sorted(self._pending)]
 
     def _verified_join_addrs(self, pending: _PendingRequest) -> list[str]:
-        """Join addresses that answer as this joiner; a valid HTTP source is the fallback."""
-
         source = pending.source_addr
         port = pending.http_port
-        if not pending.addrs:
-            return []
-        if not port:
+        if not port or not pending.addrs:
             return [source] if source else []
 
         def probe(address: str) -> bool:
@@ -1395,8 +1391,6 @@ class PairingManager:
                 for address, ok in zip(pending.addrs, pool.map(probe, pending.addrs))
                 if ok
             ]
-        if not verified:
-            return [source] if source else []
         if source and source not in verified:
             verified.append(source)
         return verified
