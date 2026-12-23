@@ -2258,6 +2258,24 @@ def _ane_prefill_transient_bytes(model: Any) -> int:
     failure leaves the KV+SDPA estimate unchanged (issue #2841).
     """
     try:
+        if getattr(model, "_omlx_ane_backend", None) == "mistral5":
+            from omlx.patches.mistral_large5.ane_prefill import (
+                mistral5_ane_prefill_transient_bytes,
+            )
+
+            return int(mistral5_ane_prefill_transient_bytes(model))
+        if getattr(model, "_omlx_ane_backend", None) == "qwen4":
+            from omlx.patches.qwen4_ane_prefill import (
+                qwen4_ane_prefill_transient_bytes,
+            )
+
+            return int(qwen4_ane_prefill_transient_bytes(model))
+        if getattr(model, "_omlx_ane_backend", None) == "glimmer":
+            from omlx.patches.muse_glimmer_ane_prefill import (
+                muse_glimmer_ane_prefill_transient_bytes,
+            )
+
+            return int(muse_glimmer_ane_prefill_transient_bytes(model))
         from omlx.patches.qwen35_ane_prefill import ane_prefill_transient_bytes
 
         return int(ane_prefill_transient_bytes(model))

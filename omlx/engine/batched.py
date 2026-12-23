@@ -22,6 +22,8 @@ from ..model_settings import (
     a8_prefill_on,
     ane_prefill_backend,
     ane_prefill_fraction,
+    ane_prefill_gdn_fraction,
+    ane_prefill_shared_fraction,
     specprefill_draft,
     validate_ane_prefill,
 )
@@ -615,12 +617,273 @@ class BatchedEngine(BaseEngine):
                 lambda: enable_ane_prefill(
                     self._model,
                     fraction=ane_fraction,
-                    shared_fraction=self._model_settings.qwen35_ane_prefill_shared_fraction,
+                    shared_fraction=ane_prefill_shared_fraction(
+                        self._model_settings.qwen35_ane_prefill_shared_fraction,
+                        self.model_type,
+                    ),
                     width=self._model_settings.qwen35_ane_prefill_sequence_length,
                 ),
             )
 
         ane_prefill_sequence_length = 0
+        if ane_enabled and ane_backend == "mistral5":
+            try:
+                from ..patches.mistral_large5.ane_prefill import (
+                    enable_mistral5_ane_prefill,
+                )
+
+                requested_ane_sequence_length = int(
+                    getattr(
+                        self._model_settings,
+                        "qwen35_ane_prefill_sequence_length",
+                        2048,
+                    )
+                )
+
+                def _enable_mistral5_ane_prefill():
+                    raw_tail_pad = int(
+                        getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_tail_padding_min_tokens",
+                            0,
+                        )
+                        or 0
+                    )
+                    return enable_mistral5_ane_prefill(
+                        self._model,
+                        sequence_length=requested_ane_sequence_length,
+                        tail_padding_min_tokens=(
+                            raw_tail_pad if raw_tail_pad > 0 else None
+                        ),
+                        fraction=ane_fraction,
+                        shared_fraction=ane_prefill_shared_fraction(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_shared_fraction",
+                                None,
+                            ),
+                            self.model_type,
+                        ),
+                        max_layers=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_max_layers",
+                            64,
+                        ),
+                        gdn=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_gdn",
+                            True,
+                        ),
+                        gdn_fraction=ane_prefill_gdn_fraction(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_gdn_fraction",
+                                None,
+                            ),
+                            self.model_type,
+                        ),
+                        gdn_max_layers=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_gdn_max_layers",
+                            48,
+                        ),
+                        dual_ane=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_dual_ane",
+                            True,
+                        ),
+                        causal_pipeline=bool(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_causal_pipeline",
+                                False,
+                            )
+                        ),
+                    )
+
+                ane_count = await loop.run_in_executor(
+                    get_mlx_executor(),
+                    _enable_mistral5_ane_prefill,
+                )
+                if ane_count or getattr(
+                    self._model, "_omlx_ane_gdn_prefill_count", 0
+                ):
+                    ane_prefill_sequence_length = requested_ane_sequence_length
+            except Exception:
+                logger.warning("Mistral5 ANE prefill not enabled", exc_info=True)
+        if ane_enabled and ane_backend == "qwen4":
+            try:
+                from ..patches.qwen4_ane_prefill import enable_qwen4_ane_prefill
+
+                requested_ane_sequence_length = int(
+                    getattr(
+                        self._model_settings,
+                        "qwen35_ane_prefill_sequence_length",
+                        4096,
+                    )
+                )
+
+                def _enable_qwen4_ane_prefill():
+                    raw_tail_pad = int(
+                        getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_tail_padding_min_tokens",
+                            0,
+                        )
+                        or 0
+                    )
+                    return enable_qwen4_ane_prefill(
+                        self._model,
+                        sequence_length=requested_ane_sequence_length,
+                        tail_padding_min_tokens=(
+                            raw_tail_pad if raw_tail_pad > 0 else None
+                        ),
+                        shared_fraction=ane_prefill_shared_fraction(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_shared_fraction",
+                                None,
+                            ),
+                            self.model_type,
+                        ),
+                        max_layers=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_max_layers",
+                            64,
+                        ),
+                        gdn=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_gdn",
+                            True,
+                        ),
+                        gdn_fraction=ane_prefill_gdn_fraction(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_gdn_fraction",
+                                None,
+                            ),
+                            self.model_type,
+                        ),
+                        gdn_max_layers=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_gdn_max_layers",
+                            64,
+                        ),
+                        dual_ane=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_dual_ane",
+                            True,
+                        ),
+                        causal_pipeline=bool(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_causal_pipeline",
+                                False,
+                            )
+                        ),
+                    )
+
+                ane_count = await loop.run_in_executor(
+                    get_mlx_executor(),
+                    _enable_qwen4_ane_prefill,
+                )
+                if ane_count or getattr(
+                    self._model, "_omlx_ane_gdn_prefill_count", 0
+                ):
+                    ane_prefill_sequence_length = requested_ane_sequence_length
+            except Exception:
+                logger.warning("Qwen4 ANE prefill not enabled", exc_info=True)
+        if ane_enabled and ane_backend == "glimmer":
+            try:
+                from ..patches.muse_glimmer_ane_prefill import (
+                    enable_muse_glimmer_ane_prefill,
+                )
+
+                requested_ane_sequence_length = int(
+                    getattr(
+                        self._model_settings,
+                        "qwen35_ane_prefill_sequence_length",
+                        2048,
+                    )
+                )
+
+                def _enable_glimmer_ane_prefill():
+                    max_layers = getattr(
+                        self._model_settings,
+                        "qwen35_ane_prefill_max_layers",
+                        64,
+                    )
+                    raw_gdn_max_layers = getattr(
+                        self._model_settings,
+                        "qwen35_ane_prefill_gdn_max_layers",
+                        64,
+                    )
+                    gdn_max_layers = (
+                        max_layers
+                        if raw_gdn_max_layers == 48
+                        else raw_gdn_max_layers
+                    )
+                    raw_tail_pad = int(
+                        getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_tail_padding_min_tokens",
+                            0,
+                        )
+                        or 0
+                    )
+                    return enable_muse_glimmer_ane_prefill(
+                        self._model,
+                        sequence_length=requested_ane_sequence_length,
+                        tail_padding_min_tokens=(
+                            raw_tail_pad if raw_tail_pad > 0 else None
+                        ),
+                        fraction=ane_prefill_fraction(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_fraction",
+                                None,
+                            ),
+                            self.model_type,
+                        ),
+                        max_layers=max_layers,
+                        gdn=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_gdn",
+                            True,
+                        ),
+                        gdn_fraction=ane_prefill_gdn_fraction(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_gdn_fraction",
+                                None,
+                            ),
+                            self.model_type,
+                        ),
+                        gdn_max_layers=gdn_max_layers,
+                        dual_ane=getattr(
+                            self._model_settings,
+                            "qwen35_ane_prefill_dual_ane",
+                            True,
+                        ),
+                        causal_pipeline=bool(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_causal_pipeline",
+                                False,
+                            )
+                        ),
+                    )
+
+                ane_count = await loop.run_in_executor(
+                    get_mlx_executor(),
+                    _enable_glimmer_ane_prefill,
+                )
+                if ane_count or getattr(
+                    self._model, "_omlx_ane_gdn_prefill_count", 0
+                ):
+                    ane_prefill_sequence_length = requested_ane_sequence_length
+            except Exception:
+                logger.warning("Muse Glimmer ANE prefill not enabled", exc_info=True)
         if ane_enabled and ane_backend == "qwen":
             try:
                 from ..patches.qwen35_ane_prefill import enable_qwen35_ane_prefill
@@ -656,10 +919,13 @@ class BatchedEngine(BaseEngine):
                             "qwen35_ane_prefill_gdn",
                             True,
                         ),
-                        gdn_fraction=getattr(
-                            self._model_settings,
-                            "qwen35_ane_prefill_gdn_fraction",
-                            0.50,
+                        gdn_fraction=ane_prefill_gdn_fraction(
+                            getattr(
+                                self._model_settings,
+                                "qwen35_ane_prefill_gdn_fraction",
+                                None,
+                            ),
+                            self.model_type,
                         ),
                         gdn_max_layers=getattr(
                             self._model_settings,
@@ -829,14 +1095,42 @@ class BatchedEngine(BaseEngine):
                 configure_qwen35_ane_prefill_scheduler,
             )
 
+            _ane_cfg = getattr(
+                self._model, "_omlx_ane_causal_pipeline_config", None
+            )
             configure_qwen35_ane_prefill_scheduler(
                 scheduler,
                 ane_prefill_sequence_length,
-                causal_pipeline=getattr(
-                    self._model, "_omlx_ane_causal_pipeline_config", None
-                )
-                is not None,
+                causal_pipeline=bool(
+                    _ane_cfg is not None
+                    and getattr(_ane_cfg, "causal_pipeline", True)
+                ),
             )
+            monitor = getattr(scheduler, "memory_monitor", None)
+            if monitor is not None and ane_backend == "mistral5":
+                from ..patches.mistral_large5.ane_prefill import (
+                    mistral5_ane_prefill_transient_bytes,
+                )
+
+                monitor.set_ane_prefill_transient_bytes(
+                    mistral5_ane_prefill_transient_bytes(self._model)
+                )
+            elif monitor is not None and ane_backend == "qwen4":
+                from ..patches.qwen4_ane_prefill import (
+                    qwen4_ane_prefill_transient_bytes,
+                )
+
+                monitor.set_ane_prefill_transient_bytes(
+                    qwen4_ane_prefill_transient_bytes(self._model)
+                )
+            elif monitor is not None and ane_backend == "glimmer":
+                from ..patches.muse_glimmer_ane_prefill import (
+                    muse_glimmer_ane_prefill_transient_bytes,
+                )
+
+                monitor.set_ane_prefill_transient_bytes(
+                    muse_glimmer_ane_prefill_transient_bytes(self._model)
+                )
         if self._model_settings is not None:
             tq_enabled = getattr(self._model_settings, "turboquant_kv_enabled", False)
             if tq_enabled:
@@ -921,16 +1215,38 @@ class BatchedEngine(BaseEngine):
         # depend on a later GC pass to reclaim the ANE allocation.
         if self._model is not None:
             try:
-                from ..patches.qwen35_ane_prefill import release_qwen35_ane_prefill
-
-                released, programs = release_qwen35_ane_prefill(self._model)
-                if released:
-                    logger.info(
-                        "Released %d ANE prefill module state(s) (%d program(s)) "
-                        "on engine stop",
-                        released,
-                        programs,
+                ane_backend = getattr(self._model, "_omlx_ane_backend", None)
+                if ane_backend == "mistral5":
+                    from ..patches.mistral_large5.ane_prefill import (
+                        disable_mistral5_ane_prefill,
                     )
+
+                    disable_mistral5_ane_prefill(self._model)
+                elif ane_backend == "qwen4":
+                    from ..patches.qwen4_ane_prefill import (
+                        disable_qwen4_ane_prefill,
+                    )
+
+                    disable_qwen4_ane_prefill(self._model)
+                elif ane_backend == "glimmer":
+                    from ..patches.muse_glimmer_ane_prefill import (
+                        disable_muse_glimmer_ane_prefill,
+                    )
+
+                    disable_muse_glimmer_ane_prefill(self._model)
+                else:
+                    from ..patches.qwen35_ane_prefill import (
+                        release_qwen35_ane_prefill,
+                    )
+
+                    released, programs = release_qwen35_ane_prefill(self._model)
+                    if released:
+                        logger.info(
+                            "Released %d ANE prefill module state(s) (%d program(s)) "
+                            "on engine stop",
+                            released,
+                            programs,
+                        )
             except Exception:
                 # ANE is optional; a release failure must not prevent the
                 # normal wrapper teardown from clearing all other references.

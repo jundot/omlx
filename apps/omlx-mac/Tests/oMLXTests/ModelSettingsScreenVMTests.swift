@@ -727,6 +727,136 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertNil(qwen["qwen35_ane_prefill_shared_fraction"])
     }
 
+    func testMistral5AneRecommendationAppliesValidatesAndSerializes() throws {
+        let vm = ModelSettingsScreenVM()
+        vm.model = makeModel(id: "nemochonk", configModelType: "mistral_large5")
+        vm.modelID = "nemochonk"
+        XCTAssertTrue(vm.isMistral5AnePrefillModel)
+        XCTAssertFalse(vm.isQwen35AnePrefillModel)
+
+        let data = Data(#"{"tuning_id":"m5","model_id":"nemochonk","status":"completed","phase":"completed","message":"Tuning complete","current":13,"total":13,"results":[],"recommendation":{"backend":"mistral5","enabled":true,"dual_ane":true,"causal_pipeline":true,"mlp_fraction":0.45,"shared_fraction":0.0,"gdn_enabled":true,"gdn_fraction":1.0,"processing_tps":1962.7,"speedup_percent":51.17,"sequence_length":4096,"tail_padding_min_tokens":2717}}"#.utf8)
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        vm.aneTuningStatus = try decoder.decode(ANETuningStatusResponse.self, from: data)
+        vm.applyANETuningRecommendation()
+
+        XCTAssertTrue(vm.qwen35AnePrefillEnabled)
+        XCTAssertTrue(vm.qwen35AnePrefillDualAne)
+        XCTAssertTrue(vm.qwen35AnePrefillCausalPipeline)
+        XCTAssertTrue(vm.qwen35AnePrefillGdn)
+        XCTAssertEqual(vm.qwen35AnePrefillSequenceLength, "4096")
+        XCTAssertEqual(vm.qwen35AnePrefillTailPaddingMinTokens, "2717")
+        XCTAssertEqual(vm.qwen35AnePrefillFraction, "0.45")
+        XCTAssertEqual(vm.qwen35AnePrefillGdnFraction, "1")
+        XCTAssertEqual(vm.qwen35AnePrefillSharedFraction, "0")
+        XCTAssertFalse(vm.qwen35AnePrefillCpuEnabled)
+        XCTAssertTrue(vm.profileDirty)
+
+        let settings = vm.currentSettingsDict()
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillEnabled]?.value as? Bool, true)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillSequenceLength]?.value as? Int, 4096)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillTailPaddingMinTokens]?.value as? Int, 2717)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillFraction]?.value as? Double, 0.45)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillSharedFraction]?.value as? Double, 0)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillDualAne]?.value as? Bool, true)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillGdn]?.value as? Bool, true)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillGdnFraction]?.value as? Double, 1.0)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillCausalPipeline]?.value as? Bool, true)
+        XCTAssertNil(settings[ProfileSettingsKey.qwen35AnePrefillCpuEnabled])
+
+        // Validation accepts Mistral5 bounds (mlp=0.0, gdn=1.0) and rejects invalid causal pipeline
+        vm.qwen35AnePrefillFraction = "0"
+        vm.qwen35AnePrefillGdnFraction = "1.0"
+        XCTAssertTrue(vm.validateAneWorkingSettings())
+        vm.qwen35AnePrefillDualAne = false
+        XCTAssertFalse(vm.validateAneWorkingSettings())
+    }
+
+    func testQwen4AneRecommendationAppliesValidatesAndSerializes() throws {
+        let vm = ModelSettingsScreenVM()
+        vm.model = makeModel(id: "qwen4-35b", configModelType: "qwen4_moe")
+        vm.modelID = "qwen4-35b"
+        XCTAssertTrue(vm.isQwen4AnePrefillModel)
+        XCTAssertFalse(vm.isQwen35AnePrefillModel)
+        XCTAssertFalse(vm.isMistral5AnePrefillModel)
+
+        let data = Data(#"{"tuning_id":"q4","model_id":"qwen4-35b","status":"completed","phase":"completed","message":"Tuning complete","current":4,"total":4,"results":[],"recommendation":{"backend":"qwen4","enabled":true,"dual_ane":true,"causal_pipeline":true,"mlp_fraction":0.0,"shared_fraction":1.0,"gdn_enabled":true,"gdn_fraction":1.0,"processing_tps":2554.2,"speedup_percent":26.6,"sequence_length":4096,"tail_padding_min_tokens":0}}"#.utf8)
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        vm.aneTuningStatus = try decoder.decode(ANETuningStatusResponse.self, from: data)
+        vm.applyANETuningRecommendation()
+
+        XCTAssertTrue(vm.qwen35AnePrefillEnabled)
+        XCTAssertTrue(vm.qwen35AnePrefillDualAne)
+        XCTAssertTrue(vm.qwen35AnePrefillCausalPipeline)
+        XCTAssertTrue(vm.qwen35AnePrefillGdn)
+        XCTAssertEqual(vm.qwen35AnePrefillSequenceLength, "4096")
+        XCTAssertEqual(vm.qwen35AnePrefillFraction, "0")
+        XCTAssertEqual(vm.qwen35AnePrefillGdnFraction, "1")
+        XCTAssertEqual(vm.qwen35AnePrefillSharedFraction, "1")
+        XCTAssertFalse(vm.qwen35AnePrefillCpuEnabled)
+        XCTAssertTrue(vm.profileDirty)
+
+        let settings = vm.currentSettingsDict()
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillEnabled]?.value as? Bool, true)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillSequenceLength]?.value as? Int, 4096)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillFraction]?.value as? Double, 0)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillSharedFraction]?.value as? Double, 1.0)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillDualAne]?.value as? Bool, true)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillGdn]?.value as? Bool, true)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillGdnFraction]?.value as? Double, 1.0)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillCausalPipeline]?.value as? Bool, true)
+        XCTAssertNil(settings[ProfileSettingsKey.qwen35AnePrefillCpuEnabled])
+
+        // Qwen4 allows causal pipeline on both Dual-ANE and Single-ANE, but requires GDN/attn offload.
+        XCTAssertTrue(vm.validateAneWorkingSettings())
+        vm.qwen35AnePrefillDualAne = false
+        XCTAssertTrue(vm.validateAneWorkingSettings())
+        vm.qwen35AnePrefillGdn = false
+        XCTAssertFalse(vm.validateAneWorkingSettings())
+    }
+
+    func testGlimmerAneRecommendationAppliesValidatesAndSerializes() throws {
+        let vm = ModelSettingsScreenVM()
+        vm.model = makeModel(id: "glimmer-30b", configModelType: "muse_glimmer")
+        vm.modelID = "glimmer-30b"
+        XCTAssertTrue(vm.isGlimmerAnePrefillModel)
+        XCTAssertFalse(vm.isQwen35AnePrefillModel)
+        XCTAssertFalse(vm.isQwen4AnePrefillModel)
+
+        let data = Data(#"{"tuning_id":"gl","model_id":"glimmer-30b","status":"completed","phase":"completed","message":"Tuning complete","current":6,"total":6,"results":[],"recommendation":{"backend":"glimmer","enabled":true,"dual_ane":true,"causal_pipeline":true,"mlp_fraction":0.65,"shared_fraction":0.0,"gdn_enabled":true,"gdn_fraction":1.0,"processing_tps":568.4,"speedup_percent":72.2,"sequence_length":2048,"tail_padding_min_tokens":0}}"#.utf8)
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        vm.aneTuningStatus = try decoder.decode(ANETuningStatusResponse.self, from: data)
+        vm.applyANETuningRecommendation()
+
+        XCTAssertTrue(vm.qwen35AnePrefillEnabled)
+        XCTAssertTrue(vm.qwen35AnePrefillDualAne)
+        XCTAssertTrue(vm.qwen35AnePrefillCausalPipeline)
+        XCTAssertTrue(vm.qwen35AnePrefillGdn)
+        XCTAssertEqual(vm.qwen35AnePrefillSequenceLength, "2048")
+        XCTAssertEqual(vm.qwen35AnePrefillFraction, "0.65")
+        XCTAssertEqual(vm.qwen35AnePrefillGdnFraction, "1")
+        XCTAssertEqual(vm.qwen35AnePrefillSharedFraction, "0")
+        XCTAssertFalse(vm.qwen35AnePrefillCpuEnabled)
+        XCTAssertTrue(vm.profileDirty)
+
+        let settings = vm.currentSettingsDict()
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillEnabled]?.value as? Bool, true)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillSequenceLength]?.value as? Int, 2048)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillFraction]?.value as? Double, 0.65)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillDualAne]?.value as? Bool, true)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillGdn]?.value as? Bool, true)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillGdnFraction]?.value as? Double, 1.0)
+        XCTAssertEqual(settings[ProfileSettingsKey.qwen35AnePrefillCausalPipeline]?.value as? Bool, true)
+
+        XCTAssertTrue(vm.validateAneWorkingSettings())
+        vm.qwen35AnePrefillDualAne = false
+        XCTAssertTrue(vm.validateAneWorkingSettings())
+        vm.qwen35AnePrefillFraction = "1.5"
+        XCTAssertFalse(vm.validateAneWorkingSettings())
+    }
+
     func testMtplxImportIsOfferedOnlyForTheServerSideSidecarMarker() {
         let vm = ModelSettingsScreenVM()
         vm.model = makeModel(
@@ -1151,8 +1281,24 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         model.reasoningEffortOptions = model.thinkingForced == true ? ["low", "medium", "high"] : ["low", "medium", "high", "xhigh", "max"]
         model.reasoningEffortDefault = model.thinkingForced == true ? "high" : "low"
         model.reasoningEffortCustom = model.thinkingForced != true
-        model.anePrefillBackend = configModelType == "k2_horizon" ? "k2" : (configModelType?.hasPrefix("qwen3_5") == true ? "qwen" : nil)
-        model.anePrefillDefaultFraction = model.anePrefillBackend == "k2" ? 1.0 / 3.0 : 0.53
+        model.anePrefillBackend = configModelType == "k2_horizon"
+            ? "k2"
+            : (configModelType == "mistral_large5"
+                ? "mistral5"
+                : ((configModelType == "qwen4_moe" || configModelType == "qwen4_exp")
+                    ? "qwen4"
+                    : (configModelType == "muse_glimmer"
+                        ? "glimmer"
+                        : (configModelType?.hasPrefix("qwen3_5") == true ? "qwen" : nil))))
+        model.anePrefillDefaultFraction = model.anePrefillBackend == "k2"
+            ? 1.0 / 3.0
+            : (model.anePrefillBackend == "mistral5"
+                ? 0.55
+                : (model.anePrefillBackend == "qwen4"
+                    ? 0.0
+                    : (model.anePrefillBackend == "glimmer" ? 0.65 : 0.53)))
+        model.anePrefillDefaultGdnFraction = (model.anePrefillBackend == "mistral5" || model.anePrefillBackend == "qwen4" || model.anePrefillBackend == "glimmer") ? 1.0 : 0.5
+        model.anePrefillDefaultSharedFraction = (model.anePrefillBackend == "mistral5" || model.anePrefillBackend == "qwen4" || model.anePrefillBackend == "glimmer") ? 0.0 : 1.0
         model.anePrefillMlpFractions = [1.0 / 3.0, 0.5]
         model.anePrefillSharedFractions = [0, 1.0 / 3.0, 1]
         return model
