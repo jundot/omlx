@@ -9,6 +9,7 @@ retry) are cancelled on the next step, so they never hold the helper's queue.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from collections import deque
@@ -33,6 +34,8 @@ _EWMA = 0.5
 # less than this share of the time alone leaves one prompt here to time it.
 _TIME_ALONE_BELOW = 0.1
 _GROUPS = (1, 2, 4, 8)
+_UNTIMED_MAC_PACE = 2.5e-5
+_LAYERS_MOVE_BELOW = 0.05
 GROUP_TOKENS = 16384
 _WAITING_BYTES = 2 << 30
 LONG_PROMPT_TOKENS = 1 << 17
@@ -74,7 +77,14 @@ class HelperPrefill:
 class PrefillHelperSession:
     """``layers`` is how many the helper holds; each job uses the first
     ``pick_layers()`` of them. Without a fixed choice the split follows the
-    measured seconds per unit of work on each Mac (``work`` per layer)."""
+    measured seconds per unit of work on each Mac (``work`` per layer).
+
+    ``lanes`` are the paths its weights take for each group of chunks, the
+    helper's disk and on a helper daemon the link of its GPU: ``{"bps",
+    "bytes": [of each layer]}`` each. ``resident`` is there when the lane keeps
+    up with the GPU: nothing moves for a prompt that uses only so many layers.
+    ``runs_before`` comes with it: the lane waits in each group while the GPU
+    runs that range, which starts where the layers of a GPU before it end."""
 
     client: HelperClient
     adapter: StageAdapter
@@ -94,8 +104,7 @@ class PrefillHelperSession:
     # A prompt on this Mac alone over its estimate from the split's timings,
     # which assume ``work`` is right for the layers the helper takes.
     alone_ratio: float | None = None
-    streamed: list[int] = field(default_factory=list)
-    read_bps: float | None = None
+    lanes: list[dict[str, Any]] = field(default_factory=list)
     prompts: deque[list[int]] = field(default_factory=lambda: deque(maxlen=256))
     new_prompt: bool = False
     _saved: dict[int, tuple[float, float]] = field(default_factory=dict)
@@ -106,10 +115,19 @@ class PrefillHelperSession:
         hello = self.client.info
         seconds, tokens = hello.get("warm_seconds"), hello.get("warm_tokens")
         if seconds and tokens and self.unit_helper is None:
-            self.unit_helper = seconds / (self._work(0, self.layers) * tokens)
+            self.unit_helper = seconds / (self._slowest_gpu_work(self.layers) * tokens)
+
+    @property
+    def _host_pace(self) -> float | None:
+        fed = any("resident" in lane for lane in self.lanes)
+        return self.unit_host or (_UNTIMED_MAC_PACE if fed else None)
 
     def _work(self, start: int, end: int) -> float:
         return max(sum(self.work[start:end]), 1e-6)
+
+    def _slowest_gpu_work(self, k: int) -> float:
+        cut = min(k, self.client.info.get("first_layer", 0))
+        return max(self._work(0, cut), self._work(cut, k))
 
     def _link_seconds(self, k: int) -> float:
         """Seconds per token the link needs to carry a split at ``k``; 0 until
@@ -121,50 +139,74 @@ class PrefillHelperSession:
         return sent_bytes(getattr(self.client, "token_bytes", None) or {}, k)
 
     def _fastest_group(
-        self, k: int, grid: list[int], helper: float, streamed: list[int]
+        self, k: int, grid: list[int], helper: float, lanes: list[dict[str, Any]]
     ) -> tuple[float, int]:
-        compute, link = helper * self._work(0, k), self._link_seconds(k)
-        rest = (self.unit_host or 0.0) * self._work(k, len(self.work))
-        read = sum(streamed[:k]) / self.read_bps if self.read_bps else 0.0
-        steady = sum(grid) * max(compute, rest + (self.unit_extra or 0.0), link)
+        compute, link = helper * self._slowest_gpu_work(k), self._link_seconds(k)
+        rest = (self._host_pace or 0.0) * self._work(k, len(self.work))
+        host = rest + (self.unit_extra or 0.0)
+        resident = min((lane.get("resident", 0) for lane in lanes), default=0)
+        moved = lanes if k > resident else []
+        read = max(
+            (sum(lane["bytes"][:k]) / lane["bps"] for lane in moved), default=0.0
+        )
+        total = sum(grid)
+        steady = total * max(compute, host, link)
         most, chunk, sent = 1.0, max(grid), self._sent_bytes(k)
-        if read and sent:
-            waiting = _WAITING_BYTES / (chunk * sent)
+        if read and (sent or resident):
+            waiting = _WAITING_BYTES / (chunk * sent) if sent else math.inf
             most = min(GROUP_TOKENS / chunk, (waiting - wire.WINDOW) / 2)
 
         def seconds(group: int) -> float:
             first = max(sum(grid[:group]) * compute, read) + grid[0] * link
             return first + max(steady, -(-len(grid) // group) * read)
 
-        return min((seconds(g), g) for g in _GROUPS if g <= max(1, most))
+        def seconds_by_group(group: int) -> float:
+            cut, start = lanes[0]["runs_before"]
+            first_gpu = helper * sum(self.work[: min(cut, k)])
+            last_gpu = helper * sum(self.work[cut:k])
+            lane_waits = helper * sum(self.work[cut:start])
+            unpack = self.client.info.get("unpack_seconds", 0.0)
+            first_gpu_done = last_gpu_done = mac_done = 0.0
+            for i in range(0, len(grid), group):
+                tokens = sum(grid[i : i + group])
+                run = tokens * last_gpu + (k - start) * unpack
+                lane = tokens * lane_waits + read
+                first_gpu_done += tokens * first_gpu
+                last_gpu_done = max(first_gpu_done, last_gpu_done)
+                last_gpu_done += max(run, lane, tokens * link)
+                mac_done = max(last_gpu_done, mac_done) + tokens * host
+            return mac_done + grid[0] * link
+
+        needs = seconds_by_group if resident and moved else seconds
+        return min((needs(g), g) for g in _GROUPS if g <= max(1, most))
 
     @property
     def idle_after_prompt(self) -> bool:
         """Whether prompts came since the last ``better_plan`` and none runs."""
         return self.alive and self.new_prompt and not self.client.job_count()
 
-    def better_plan(self, plans: list[list[int]]) -> list[int] | None:
-        """Of ``plans``, the bytes each layer reads per group of chunks, the one
-        that would have saved the most time on the prompts since it was last
-        behind; None until that is a tenth of their time and pays for a start."""
+    def better_plan(self, plans: dict[int, list[dict[str, Any]]]) -> int | None:
+        """The number of layers in ``plans``, each with its ``lanes``, that would
+        have saved the most time on the prompts since it was last behind; None
+        until that is a tenth of their time and pays for a start."""
         helper = self.unit_helper
-        if not plans or None in (helper, self.unit_host) or not self.read_bps:
+        if not plans or None in (helper, self.unit_host):
             return None
 
-        def seconds(plan: list[int], grid: list[int]) -> float:
-            layers = range(1, len(plan) + 1)
-            return min(self._fastest_group(k, grid, helper, plan)[0] for k in layers)
+        def seconds(count: int, lanes: list[dict[str, Any]], grid: list[int]) -> float:
+            layers = range(1, count + 1)
+            return min(self._fastest_group(k, grid, helper, lanes)[0] for k in layers)
 
         while self.prompts:
             grid = self.prompts.popleft()
-            now = seconds(self.streamed, grid)
-            for plan in plans:
-                saved, spent = self._saved.get(len(plan), (0.0, 0.0))
-                saved += now - seconds(plan, grid)
+            now = seconds(self.layers, self.lanes, grid)
+            for count, lanes in plans.items():
+                saved, spent = self._saved.get(count, (0.0, 0.0))
+                saved += now - seconds(count, lanes, grid)
                 ahead = (saved, spent + now) if saved > 0 else (0.0, 0.0)
-                self._saved[len(plan)] = ahead
-        best = max(plans, key=lambda plan: self._saved.get(len(plan), (0.0, 0.0)))
-        saved, spent = self._saved.get(len(best), (0.0, 0.0))
+                self._saved[count] = ahead
+        best = max(plans, key=lambda count: self._saved.get(count, (0.0, 0.0)))
+        saved, spent = self._saved.get(best, (0.0, 0.0))
         worth = max(spent / 10, self.client.info.get("start_seconds", 0.0))
         return best if saved > worth else None
 
@@ -179,7 +221,7 @@ class PrefillHelperSession:
         """
         if self.fixed_layers:
             return min(self.fixed_layers, self.layers)
-        helper, host = self.unit_helper, self.unit_host
+        helper, host = self.unit_helper, self._host_pace
         if helper is None or host is None:
             # Until both Macs are timed the helper, usually the faster Mac,
             # takes all it holds; its first chunk times both.
@@ -187,15 +229,23 @@ class PrefillHelperSession:
         grid = grid or _LONG_PROMPT
 
         def seconds(k: int, compute: float) -> float:
-            return self._fastest_group(k, grid, compute, self.streamed)[0]
+            return self._fastest_group(k, grid, compute, self.lanes)[0]
 
-        best = min(range(1, self.layers + 1), key=lambda k: seconds(k, helper))
+        def fastest(most: int) -> int:
+            return min(range(1, most + 1), key=lambda k: seconds(k, helper))
+
+        best = fastest(self.layers)
+        resident = [lane.get("resident", best) for lane in self.lanes]
+        kept = fastest(min(resident, default=best))
+        if seconds(kept, helper) * (1 - _LAYERS_MOVE_BELOW) < seconds(best, helper):
+            best = kept
         alone = sum(grid) * host * self._work(0, len(self.work))
         if self.alone_ratio is None:
             alone *= 1 - _TIME_ALONE_BELOW
         else:
             alone *= self.alone_ratio
-        return 0 if seconds(best, 0.0) > alone else best
+        timed = self.unit_host is not None
+        return 0 if timed and seconds(best, 0.0) > alone else best
 
     def observe(
         self,
@@ -209,7 +259,7 @@ class PrefillHelperSession:
         this Mac's layers, ``extra_s`` the rest of its work on the chunk."""
         if tokens < _OBSERVE_TOKENS:
             return
-        helper = helper_s / (self._work(0, layers) * tokens)
+        helper = helper_s / (self._slowest_gpu_work(layers) * tokens)
         host = host_s / (self._work(layers, len(self.work)) * tokens)
         self.unit_helper = _blend(self.unit_helper, helper)
         self.unit_host = _blend(self.unit_host, host)
@@ -261,7 +311,7 @@ class PrefillHelperSession:
             prefix = self.adapter.prefix_state(cache, layers) if cache else None
             feed = self.adapter.job_feed(self.lm, cache, tokens, grid, layers)
             helper = self.unit_helper or 0.0
-            _, g = self._fastest_group(layers, grid, helper, self.streamed)
+            _, g = self._fastest_group(layers, grid, helper, self.lanes)
             job = self.client.submit(
                 tokens, grid, prefix, layers=layers, feed=feed, capture=wanted, group=g
             )

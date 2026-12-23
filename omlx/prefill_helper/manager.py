@@ -13,7 +13,8 @@ a restarted helper splits its first prompt by them instead of guessing.
 On Auto, a helper that runs out of GPU memory at start tries one layer fewer.
 A helper Mac also gets the files of the layers that do not fit there. Between
 prompts Auto restarts it with some layers read from its disk, or without, once
-that would have saved more time since its last start than a start takes.
+that would have saved more time since its last start than a start takes. A
+helper daemon with all files starts with every layer it can feed in time.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -196,13 +198,17 @@ def streamed_bytes(
     """Bytes each of ``count`` layers reads from the helper's disk per group of
     chunks; ``plan`` is the adapter's ``memory_plan``. ``info["most_layers"]``
     is how many whole layers loaded when that was fewer than the files' sizes say.
+    A helper daemon picks the layers that read itself, so all of them count.
 
     All 0 when they fit in its memory. Else as many stay there as leave room for
     the shared buffers and, by the measured ``token_bytes``, for the cache of a
     long prompt and one group's output. None when that does not fit.
     """
-    (shared, per_layer), (budget,) = plan, helper_budget(info)
+    shared, per_layer = plan
     layers, reserve = per_layer[:count], helper_reserve(info)
+    if "budgets" in info:
+        return layers
+    (budget,) = helper_budget(info)
     budget = min(budget, reserve + shared + sum(per_layer[: info.get("most_layers")]))
     if fit_layers(shared, layers, [budget], count, reserve) == count:
         return [0] * count
@@ -219,19 +225,24 @@ def streamed_bytes(
 
 
 def can_stream(adapter: StageAdapter, model_path: str, info: dict, as_is: bool) -> bool:
-    """Whether helper layers may read their weights from disk: a helper Mac, and
-    a model that computes with the arrays as its files hold them.
+    """Whether helper layers may read their weights from disk: a helper daemon
+    that can, or a helper Mac and a model that computes with the arrays as its
+    files hold them.
 
-    ``as_is`` is false with A8 or Float16 activations. Checkpoints in another
-    format than MLX's and oQh's are converted while they load.
+    ``as_is`` is false with A8 or Float16 activations, which a helper daemon
+    does not have. Checkpoints in another format than MLX's and oQh's are
+    converted while they load.
     """
-    return (
-        as_is
-        and adapter.streams_layers
-        and "budgets" not in info
-        and oqh_format.checkpoint_version(model_path) is None
-        and in_mlx_format(model_path)
-    )
+    if "budgets" in info:
+        able = not set(info.get("streams") or ()).isdisjoint(adapter.model_types)
+    else:
+        oqh = oqh_format.checkpoint_version(model_path)
+        able = as_is and adapter.streams_layers and oqh is None
+    return able and in_mlx_format(model_path)
+
+
+def _too_many(layers: int, name: str, most: int) -> str:
+    return f"{layers} layers do not fit in {name}'s GPU memory; at most {most} do."
 
 
 def held_layers(
@@ -256,13 +267,14 @@ def held_layers(
                 f"At most {limit} layers of this model can run on a helper."
             )
         if fixed > held:
-            raise _PermanentError(
-                f"{fixed} layers do not fit in {name}'s GPU memory; at most {held} do."
-            )
+            raise _PermanentError(_too_many(fixed, name, held))
         held = fixed
-    if held < 1:
-        raise _PermanentError(f"Not even one layer fits in {name}'s GPU memory.")
     return held
+
+
+def _most_fed(plans: dict[int, list[dict[str, Any]]]) -> int:
+    fed = [n for n, lanes in plans.items() if all("resident" in lane for lane in lanes)]
+    return max(fed, default=0)
 
 
 def _place(
@@ -276,16 +288,25 @@ def _place(
     as_is: bool,
 ) -> list[list[int]]:
     plan = adapter.memory_plan(model_path)
+    limit = adapter.split_limit(len(plan[1]))
     wanted, streamed = fixed or saved.get("layers") or 0, None
-    possible = 0 < wanted <= adapter.split_limit(len(plan[1]))
-    if possible and can_stream(adapter, model_path, info, as_is):
+    streams = can_stream(adapter, model_path, info, as_is)
+    if streams and not wanted and "budgets" in info:
+        files = launcher, target, model_path, limit, adapter
+        if not _missing_files(*files)[1]:
+            with suppress(launcher.LaunchError):
+                wanted = _most_fed(launcher.plans(target, model_path, adapter, limit))
+    if streams and 0 < wanted <= limit:
         streamed = streamed_bytes(plan, info, wanted, _token_bytes(saved))
     if fixed and streamed:
         return [streamed]
-    placements = [[0] * held_layers(adapter, model_path, info, target.name, fixed)]
+    held = held_layers(adapter, model_path, info, target.name, fixed)
+    placements = [[0] * held] if held else []
     args = launcher, target, model_path, wanted, adapter
     if streamed and any(streamed) and not _missing_files(*args)[1]:
         placements.insert(0, streamed)
+    if not placements:
+        raise _PermanentError(f"Not even one layer fits in {target.name}'s GPU memory.")
     return placements
 
 
@@ -314,10 +335,16 @@ def _launch_fitting(
         options = {"resident": streamed.count(0)} if any(streamed) else {}
         args = target, model_dir, model_type, held
         try:
-            return launcher.launch(*args, **options, **launch), streamed
+            process = launcher.launch(*args, **options, **launch)
+            most = process.hello.get("layers", held)
+            if options and not auto and most < held:
+                process.stop()
+                raise _PermanentError(_too_many(held, target.name, most))
+            return process, streamed
         except launcher.LaunchError as error:
             # The error ends with the helper's last lines of stderr.
-            if not auto or not is_metal_out_of_memory(error):
+            falls_back = placements and "budgets" in info
+            if not auto or not (falls_back or is_metal_out_of_memory(error)):
                 raise
             if held == 1:
                 raise _PermanentError(
@@ -327,7 +354,7 @@ def _launch_fitting(
             info["most_layers"] = held - 1
         placements = placements or [[0] * (held - 1)]
         logger.warning(
-            "Prefill helper on %s ran out of GPU memory with %d layers; trying %d",
+            "Prefill helper on %s did not start with %d layers; trying %d",
             target.name,
             held,
             len(placements[0]),
@@ -383,7 +410,7 @@ def _reach(
     if agent.searching(info):
         host = info["lending"]["host"]
         raise UnreachableError(f"busy with an oQh search for {host}")
-    update = agent.outdated(info) if "contracts" in info else None
+    update = agent.outdated(info)
     if update:
         logger.warning("Prefill helper on %s is outdated. %s", target.name, update)
     return target, info
@@ -460,6 +487,18 @@ class _Copy:
     stop: threading.Event = field(default_factory=threading.Event)
     progress: dict[str, Any] = field(default_factory=dict)
     layers: int = 0
+    daemon_plans: dict[int, list[dict[str, Any]]] | None = None
+    layers_now_fed: int = 0
+
+    def plans(self, client: HelperClient) -> dict[int, list[dict[str, Any]]]:
+        if self.daemon_plans is not None:
+            return self.daemon_plans
+        bps, sent, found = client.info["read_bps"], client.token_bytes, {}
+        for count in range(1, self.layers + 1):
+            streamed = streamed_bytes(self.plan, self.info, count, sent)
+            if streamed is not None and bps:
+                found[count] = [{"bps": bps, "bytes": streamed}]
+        return found
 
     def run(
         self, launcher: Any, target: Any, adapter: Any, path: str, client: HelperClient
@@ -477,6 +516,10 @@ class _Copy:
                 _prepare_files(
                     launcher, target, path, layers, adapter, report, None, stopped
                 )
+                if "budgets" in self.info:
+                    self.daemon_plans = launcher.plans(target, path, adapter, layers)
+                    if self.progress:
+                        self.layers_now_fed = _most_fed(self.daemon_plans)
             except _PermanentError:
                 continue
             except Exception as error:
@@ -489,6 +532,11 @@ class _Copy:
             break
         if self.progress:
             client.link_bps, self.progress = None, {}
+
+
+def _speeds_key(node_id: str | None, model_path: str, a8_min_tokens: int | None) -> str:
+    a8 = ":a8" if a8_min_tokens is not None else ""
+    return f"{node_id}:{Path(model_path).name}{a8}"
 
 
 class FilePrep:
@@ -612,7 +660,8 @@ class FilePrep:
                 self.launcher, self.node_id, self._set, self.adapter, self.model_path
             )
             where = self.launcher, target, info, self.adapter, self.model_path
-            key = f"{self.node_id}:{Path(self.model_path).name}"
+            a8 = (self._launch or {}).get("a8_min_tokens")
+            key = _speeds_key(self.node_id, self.model_path, a8)
             saved = _load_speeds(default_speeds_path()).get(key, {})
             placements = _place(*where, self.layers, saved, self.as_is)
             held = len(placements[0])
@@ -1011,6 +1060,9 @@ class PrefillHelperManager:
         # A helper daemon counts what it really loads and may hold fewer
         # layers than this Mac's estimate from the file sizes.
         held = min(len(streamed), int(client.info.get("layers") or len(streamed)))
+        bps, lanes = client.info.get("read_bps"), process.hello.get("lanes") or []
+        if bps:
+            lanes = [{"bps": bps, "bytes": streamed}]
         self._session = PrefillHelperSession(
             client,
             self.adapter,
@@ -1023,8 +1075,7 @@ class PrefillHelperManager:
             unit_host=saved.get("host"),
             unit_extra=saved.get("extra"),
             alone_ratio=saved.get("alone"),
-            streamed=streamed[:held],
-            read_bps=client.info.get("read_bps"),
+            lanes=lanes,
         )
         self._saved = tuple(
             saved.get(k) for k in ("helper", "host", "extra", "alone", "layers")
@@ -1034,7 +1085,7 @@ class PrefillHelperManager:
             "ready",
             node_id=self.node_id,
             held=held,
-            streamed=held - streamed[:held].count(0),
+            streamed=sum(map(any, zip(*(lane["bytes"] for lane in lanes)))),
             device=info.get("device"),
             memory=info.get("memory"),
             on_battery=bool(info.get("on_battery")),
@@ -1048,17 +1099,22 @@ class PrefillHelperManager:
         session, copy = self._session, self._copy
         if session is None or copy is None or self.keep_layers:
             return
+        if copy.layers_now_fed > session.layers and not session.client.job_count():
+            logger.info("Prefill helper %s restarts with its new files", session.name)
+            self._auto_layers = copy.layers_now_fed
+            self._teardown()
+            return
         if not (copy.layers and session.idle_after_prompt):
             return
-        sent, counts = session.client.token_bytes, range(1, copy.layers + 1)
-        plans = [streamed_bytes(copy.plan, copy.info, n, sent) for n in counts]
-        better = session.better_plan([plan for plan in plans if plan])
+        plans = copy.plans(session.client)
+        better = session.better_plan(plans)
         if not session.idle_after_prompt:
             return
         session.new_prompt = False
         if better is None:
             return
-        self._auto_layers = len(better) if any(better) else None
+        streams = any(any(lane["bytes"]) for lane in plans[better])
+        self._auto_layers = better if streams or "budgets" in copy.info else None
         self._most_layers = copy.info.get("most_layers")
         count = self._auto_layers or "only resident"
         logger.info("Prefill helper %s restarts with %s layers", session.name, count)
@@ -1094,8 +1150,7 @@ class PrefillHelperManager:
     def _speeds_key(self) -> str:
         # The folder name survives moving or linking the model elsewhere. A8
         # changes the helper's speed, so each setting keeps its own.
-        a8 = ":a8" if self.a8_min_tokens is not None else ""
-        return f"{self.node_id}:{Path(self.model_path).name}{a8}"
+        return _speeds_key(self.node_id, self.model_path, self.a8_min_tokens)
 
     def _saved_speeds(self) -> dict[str, Any]:
         data = _load_speeds(self.speeds_path)

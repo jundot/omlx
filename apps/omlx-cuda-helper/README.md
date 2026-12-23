@@ -36,6 +36,15 @@ Docker Desktop does not pass discovery through to the container, so the helper a
 
 When that address is not the one the Mac can connect to (another subnet, NAT), add `--advertise-address IPV4` with the address that answers from the Mac. The helper sends it with its pairing request, and the Mac keeps it only when that address answers as the helper.
 
+Layers that do not fit on the GPU wait in the memory Windows gives to Docker (WSL 2), by default half of the PC's. To give it more, create the file `%UserProfile%\.wslconfig`, for example on a PC with 64 GB:
+
+```ini
+[wsl2]
+memory=48GB
+```
+
+Then run `wsl --shutdown` and start Docker Desktop again. Leave about 8 to 16 GB for Windows itself.
+
 The volume holds the helper's identity, its pairings, the model files oMLX copies to it and the compiled kernels. To use model folders already on the machine, mount them at `/data/models`. Other commands run in the container, for example `docker exec omlx-helper omlx-cuda-helper --state-dir /data status`.
 
 To update, run `docker pull jundot/omlx-cuda-helper`, then `docker rm -f omlx-helper` and the same `docker run` command. The volume keeps the pairing and the model files. The Prefill Accelerator checks warn when the helper is older than the one the Mac's oMLX comes with.
@@ -128,7 +137,18 @@ Layer counts are for the oQ4e checkpoints (oQ3e for DeepSeek V4.1, the published
 
 ## Two GPUs
 
-Two GPUs run as a pipeline, not as one large GPU: each GPU has its own worker process and holds a contiguous range of layers, and the second worker continues from the first worker's output. With more than two GPUs, the two with the most free memory are used.
+Two GPUs run as a pipeline, not as one large GPU: each GPU has its own worker process and holds a contiguous range of layers, and the second worker continues from the first worker's output. With more than two GPUs, the two with the most free memory are used. If layers have to move, the GPU with the fastest PCIe link is always one of the two.
+
+## Layers that do not fit in GPU memory
+
+For Qwen3.8 27B, Flash-Next, MiniMax and GLM-5.3 the helper can take more layers than its GPUs hold, even when no layer can stay on the GPU. On **Auto**, the helper starts with every layer whose weights reach the GPU faster than it computes: those in system RAM, and on DGX Spark those on the disk. Each prompt then uses as many of them as save time, and a short one uses only layers that stay on the GPU. While files are missing, the helper starts with the layers that fit, oMLX copies the rest in the background and restarts the helper once between two prompts. Layers that a slower disk or link would have to deliver are added only when that would have saved more time than a restart takes, and at least 10%. The weights of the layers that do not fit move to the GPU for every group of prompt chunks: from system RAM, and from the disk when the RAM is too small. The output is the same, bit for bit, as with all layers on the GPU.
+
+- These layers stay in pinned system RAM for as long as the model is in use. The helper leaves 12 GiB of the RAM that was free at the start alone, or of the container's memory limit if that is lower. On DGX Spark the GPU shares the RAM, so these layers always come from the disk.
+- The GPU needs this much free memory at the start: 8.9 GiB for Flash-Next at 4 bits, 7.7 GiB for the 27B at 8 bits, 13.9 GiB for MiniMax at 4 bits and 15.7 GiB for GLM-5.3 at 5 bits.
+- The start takes longer, because the RAM is filled from the disk.
+- With two GPUs, the one with the faster PCIe link takes these layers. The other GPU holds only layers that stay.
+- The disk is read without the page cache, so the models folder must be on a file system with direct I/O (`O_DIRECT`), such as ext4 or XFS. Without it the helper holds only layers that fit, and its log says so at the start.
+- On Windows this is on too, but not tested on a Windows machine yet. WSL 2 may allow less pinned RAM than it has; the layers that do not get any come from the disk.
 
 ## Numerics
 
@@ -143,8 +163,8 @@ The helper computes in the checkpoint's 16-bit float type like the Mac does, but
 
 - At most two GPUs per model.
 - INT8 Activation Prefill is not available on the helper.
-- A model's layers must fit in GPU memory: the number of layers the helper can take, and with it the speedup, is set by the GPU memory. Qwen3.5-family checkpoints in affine quantization keep their weights packed when that holds more layers.
-- A long prompt's cache takes GPU memory too. When the next chunk would not fit, the helper drops its last layers one at a time and the Mac runs them from that chunk on. The helper loads them again while no prompt waits. On a GPU that shares the system RAM (DGX Spark) the limit is the RAM that was free when the helper loaded, less 16 GiB.
+- DeepSeek V4.1 and Inkling 2 layers must fit in GPU memory: the number of layers the helper can take, and with it the speedup, is set by the GPU memory. For the other families, see [Layers that do not fit in GPU memory](#layers-that-do-not-fit-in-gpu-memory). Qwen3.5-family checkpoints in affine quantization keep their weights packed when that holds more layers.
+- A long prompt's cache takes GPU memory too. When the next chunk would not fit, the helper drops its last layers one at a time and the Mac runs them from that chunk on. The helper loads them again while no prompt waits. The limit is the GPU memory that was free when the helper loaded, less 5% of the GPU's memory or 2 GiB, whichever is more. On a GPU that shares the system RAM (DGX Spark) it is the RAM that was free then, less 16 GiB.
 
 ## Third-party code
 
