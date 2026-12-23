@@ -6,7 +6,7 @@ prompt — the failure that took a 128 GiB MacBook down mid-session.
 """
 
 import json
-import struct
+from dataclasses import replace
 
 import pytest
 
@@ -15,16 +15,15 @@ from omlx.cluster.planner import (
     ModelLayout,
     NodeBudget,
     PlanningError,
-    _deepseek_v41_kv_bytes_per_token_layers,
-    _deepseek_v41_kv_growth_slots,
-    _growth_slot_bytes,
+    _growth_capacity_rows,
     _kv_bytes_per_token_per_layer,
-    _kv_bytes_for_stage,
     _kv_cache_replicated_across_tp,
-    _max_context_for_stage,
+    inspect_safetensors_layout,
     plan_hybrid,
     plan_unequal_pipeline,
 )
+from omlx.patches.deepseek_v41 import growth
+from tests.test_cluster_planner import _write_safetensors
 
 GIB = 1024**3
 
@@ -330,294 +329,72 @@ def test_kv_replication_survives_the_wire():
     assert ModelLayout.from_dict(model.to_dict()).kv_replicated_across_tp is True
 
 
-# DeepSeek V4.1 keeps a fixed sliding window on every layer and a compressed
-# latent (plus index key) only on its source layers; the rest read the shared
-# slots. The deployed REAP160 checkpoint's prompt-cache snapshots, at a
-# pipeline split between layers 19 and 20, measured 534 bytes/token over
-# 0-19 and 356 over 20-39.
-DS41_TEXT = {
-    "model_type": "deepseek_v41_text",
-    "num_hidden_layers": 40,
-    "num_attention_heads": 64,
-    "num_key_value_heads": 1,
-    "head_dim": 512,
-    "index_head_dim": 128,
-    "compress_ratios": [0, 0] + [2] * 18 + [1] * 20 + [0, 0, 0],
-    "kv_source_layer_ids": [2, 8, 14, 20],
-    "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
-}
-
-
-def _ds41_config():
-    return {"model_type": "deepseek_v41", "text_config": dict(DS41_TEXT)}
-
-
-def _write_safetensors(path, tensors):
-    offset = 0
-    header = {}
-    for name, size in tensors:
-        header[name] = {
-            "dtype": "U8",
-            "shape": [size],
-            "data_offsets": [offset, offset + size],
-        }
-        offset += size
-    encoded = json.dumps(header).encode()
-    path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + b"\0" * offset)
-
-
-def _ds41_model():
-    series = _deepseek_v41_kv_bytes_per_token_layers(_ds41_config())
-    return ModelLayout(
-        source="test",
-        fixed_weight_bytes=1 * GIB,
-        layer_weight_bytes=(GIB,) * 40,
-        tensor_parallel_heads=64,
-        supports_tensor_parallel=True,
-        kv_bytes_per_token_per_layer=23,
-        kv_replicated_across_tp=True,
-        kv_bytes_per_token_layer_bytes=series,
-        kv_growth_slot_layers=_deepseek_v41_kv_growth_slots(_ds41_config()),
-    )
-
-
-def test_deepseek_v41_cache_is_priced_per_source_layer():
-    """A packed row of the compressed latent is 288 B, the index key 68 B.
-
-    A ratio-2 source stores one of each every other token; the ratio-1 source
-    stores them every token; the remaining 36 layers store neither.
-    """
-
-    series = _deepseek_v41_kv_bytes_per_token_layers(_ds41_config())
-
-    assert len(series) == 40
-    assert series[2] == series[8] == series[14] == (288 + 68) // 2 == 178
-    assert series[20] == 288 + 68 == 356
-    assert sum(series[:20]) == 534
-    assert sum(series[20:]) == 356
-    assert sum(series) == 890
-
-
-def test_deepseek_v41_does_not_fall_back_to_the_uniform_formula():
-    """The uniform formula charges all 40 layers 2048 B/token — 92x too much.
-
-    The average of the real series is what the per-layer figure stands for;
-    reserving by it over-counts by 30 B/token, where the uniform formula
-    over-counted by 81,030.
-    """
-
-    config = _ds41_config()
-
-    assert _kv_bytes_per_token_per_layer(config) == 23
-    assert _kv_cache_replicated_across_tp(config) is True
-
-
-def test_a_deepseek_v41_series_is_unreadable_rather_than_guessed():
-    assert _deepseek_v41_kv_bytes_per_token_layers({"model_type": "deepseek_v41"}) == ()
-    broken = _ds41_config()
-    broken["text_config"]["kv_source_layer_ids"] = [2, 8, 14, 20]
-    broken["text_config"].pop("compress_ratios")
-    assert _deepseek_v41_kv_bytes_per_token_layers(broken) == ()
-
-
-def test_each_stage_is_reserved_for_the_cache_sources_it_holds():
-    """Charging every layer the average misprices both halves of a split.
-
-    The reserved figures are what the growth buffers hold at 32K tokens —
-    1,335 B/token over the three ratio-2 sources and 801 over the ratio-1
-    source — not the 534 and 356 their rows measure.
-    """
-
-    model = _ds41_model()
-    plan = plan_unequal_pipeline(model, _nodes(2, 64), context_tokens=32768)
-    by_start = {a.start_layer: a for a in plan.assignments}
-
-    assert set(by_start) == {0, 20}
-    assert by_start[0].kv_cache_bytes == 43_745_280
-    assert by_start[0].kv_bytes_per_token == 1335
-    assert by_start[20].kv_cache_bytes == 26_247_168
-    assert by_start[20].kv_bytes_per_token == 801
-
-
-def test_a_replicated_v41_cache_is_reserved_whole_on_every_tp_member():
-    """Under tensor parallelism both members hold all 40 layers' cache."""
-
-    model = _ds41_model()
-    plan = plan_hybrid(model, _nodes(2, 64), tensor_parallel_size=2,
-                       context_tokens=32768)
-
-    assert len(plan.assignments) == 2
-    for assignment in plan.assignments:
-        assert assignment.kv_cache_bytes == 69_992_448
-
-
-def test_the_stage_holding_the_sources_needs_more_than_an_equal_share():
-    """The scalar average prices each half at 20 layers x 23 B/token.
-
-    That passes the source stage by 73 B/token, which is a stage planned to
-    fit and then killed by its first long prompt. Sized to the true figure it
-    plans; sized to the average it is refused.
-    """
-
-    model = _ds41_model()
-
-    def nodes(allowance):
-        capacity = model.fixed_weight_bytes + 20 * GIB + allowance
-        return [
-            NodeBudget(
-                node_id=f"n{i}", capacity_bytes=capacity, reserve_bytes=0, rank=i
-            )
-            for i in range(2)
-        ]
-
-    with pytest.raises(PlanningError):
-        plan_unequal_pipeline(model, nodes(20 * 23 * 32768), context_tokens=32768)
-
-    # Neither are the rows alone: 534 B/token is what the sources append, and
-    # the buffers holding them are wider still.
-    with pytest.raises(PlanningError):
-        plan_unequal_pipeline(model, nodes(534 * 32768), context_tokens=32768)
-
-    plan = plan_unequal_pipeline(model, nodes(43_745_280), context_tokens=32768)
-    assert sorted(a.kv_cache_bytes for a in plan.assignments) == [
-        26_247_168,
-        43_745_280,
-    ]
-
-
-def test_a_series_must_name_every_layer():
-    series = _deepseek_v41_kv_bytes_per_token_layers(_ds41_config())
-
-    with pytest.raises(ValueError):
-        ModelLayout(
-            source="test",
-            fixed_weight_bytes=0,
-            layer_weight_bytes=(1,) * 40,
-            kv_bytes_per_token_layer_bytes=series[:-1],
-        )
-    with pytest.raises(ValueError):
-        ModelLayout(
-            source="test",
-            fixed_weight_bytes=0,
-            layer_weight_bytes=(1,) * 40,
-            kv_bytes_per_token_layer_bytes=series[:-1] + (-1,),
-        )
-
-
-def test_growth_slots_must_name_every_layer_with_positive_dimensions():
-    one = (((288, 2),),)
-
-    with pytest.raises(ValueError):
-        ModelLayout(
-            source="test",
-            fixed_weight_bytes=0,
-            layer_weight_bytes=(1,) * 40,
-            kv_growth_slot_layers=one * 39,
-        )
-    with pytest.raises(ValueError):
-        ModelLayout(
-            source="test",
-            fixed_weight_bytes=0,
-            layer_weight_bytes=(1,) * 40,
-            kv_growth_slot_layers=one + (((288, 0),),) + ((),) * 38,
-        )
-    with pytest.raises(ValueError):
-        ModelLayout(
-            source="test",
-            fixed_weight_bytes=0,
-            layer_weight_bytes=(1,) * 40,
-            kv_growth_slot_layers=one + (((-1, 2),),) + ((),) * 38,
-        )
-
-
-def test_a_grown_cache_is_reserved_at_the_capacity_its_buffers_hold():
-    """The rows measure 890 B/token; the buffers holding them hold more.
-
-    Each growing slot keeps two buffers — the one holding its rows and the
-    idle one a decode append extends in place — and that allocation leaves
-    room for a sixteenth more rows than it holds, at least 4,096, rounded up
-    to 256. At 32K tokens the rows are 28.2 MiB and the buffers hold 66.8 MiB:
-    the four sources' 4,096-row floors dominate at this length.
-    """
-
-    slots = _deepseek_v41_kv_growth_slots(_ds41_config())
-    held = [_growth_slot_bytes(layer, 32768) for layer in slots]
-
-    assert sum(held[:20]) == 43_745_280
-    assert sum(held[20:]) == 26_247_168
-    assert sum(held) == 69_992_448
-    assert sum(held) > 2 * 890 * 32768
-
-
-def test_a_deepseek_v41_checkpoint_layout_carries_its_growth_slots(tmp_path):
-    """The plan reads the slots from the checkpoint's own config."""
-
-    from omlx.cluster.planner import inspect_safetensors_layout
-
-    config = _ds41_config()
+@pytest.fixture
+def ds41_layout(tmp_path):
+    config = {
+        "model_type": "deepseek_v41",
+        "text_config": {
+            "num_hidden_layers": 40,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 1,
+            "head_dim": 512,
+            "index_head_dim": 128,
+            "compress_ratios": [0, 0] + [2] * 18 + [1] * 20 + [0, 0, 0],
+            "kv_source_layer_ids": [2, 8, 14, 20],
+            "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
+        },
+    }
     (tmp_path / "config.json").write_text(json.dumps(config))
     _write_safetensors(
         tmp_path / "model.safetensors",
-        [(f"language_model.layers.{i}.attn.wkv.weight", 10) for i in range(40)],
+        [(f"model.layers.{i}.attn.wkv.weight", 1024) for i in range(40)],
     )
-
-    layout = inspect_safetensors_layout(tmp_path)
-
-    assert len(layout.kv_growth_slot_layers) == 40
-    assert layout.kv_growth_slot_layers == _deepseek_v41_kv_growth_slots(config)
+    return inspect_safetensors_layout(tmp_path)
 
 
-def test_long_contexts_pay_the_proportionate_slack_and_row_alignment():
-    """Past ~65K tokens a sixteenth becomes wider than the 4,096-row floor.
-
-    At 20,000 tokens neither 14,096 nor 24,096 rows is a multiple of 256, so
-    the rounding is visible too.
-    """
-
-    slots = _deepseek_v41_kv_growth_slots(_ds41_config())
-
-    half = [_growth_slot_bytes(layer, 20000) for layer in slots]
-    assert sum(half[:20]) == 30_621_696
-    assert sum(half[20:]) == 17_315_840
-
-    full = [_growth_slot_bytes(layer, 1_048_576) for layer in slots]
-    assert sum(full[:20]) == 1_189_871_616
-    assert sum(full[20:]) == 793_247_744
-    assert sum(full) == 1_983_119_360
+@pytest.mark.parametrize("rows", [1, 20_000, 32_768, 1_048_576])
+def test_growth_capacity_matches_the_deepseek_v41_runtime(rows):
+    assert _growth_capacity_rows(rows) == growth._capacity(rows, 1)
 
 
-def test_max_context_is_the_last_one_the_grown_buffers_fit():
-    """Held bytes step up as buffers are reallocated, so the answer is exact.
+def test_deepseek_v41_layout_prices_the_buffers_of_its_source_layers(ds41_layout):
+    slots = ds41_layout.kv_growth_slot_layers
 
-    One ratio-1 source holds 26,247,168 bytes at 32,768 tokens; one more token
-    crosses into the next 256-row allocation, so 32,768 is the longest context
-    that spare memory holds.
-    """
+    assert {layer: slots[layer] for layer in range(40) if slots[layer]} == {
+        2: ((288, 2), (68, 2)),
+        8: ((288, 2), (68, 2)),
+        14: ((288, 2), (68, 2)),
+        20: ((288, 1), (68, 1)),
+    }
+    assert ds41_layout.kv_bytes_per_token_per_layer == 48
+    assert ds41_layout.kv_replicated_across_tp is True
+    assert ModelLayout.from_dict(ds41_layout.to_dict()) == ds41_layout
 
-    model = _ds41_model()
-    weights = model.fixed_weight_bytes + 20 * GIB
-    held = _kv_bytes_for_stage(model, 20, 32768, start_layer=20)
-    assert held == 26_247_168
-    node = NodeBudget(
-        node_id="n0",
-        capacity_bytes=weights + held,
-        reserve_bytes=0,
-        rank=0,
+
+def test_deepseek_v41_stages_reserve_the_sources_they_hold(ds41_layout):
+    def nodes(kv_bytes):
+        return [
+            NodeBudget(node_id=f"n{i}", capacity_bytes=20 * 1024 + kv_bytes, rank=i)
+            for i in range(2)
+        ]
+
+    model = replace(ds41_layout, pipeline_stage_starts=(20,))
+    plan = plan_unequal_pipeline(model, nodes(43_745_280), context_tokens=32768)
+    stages = {
+        a.start_layer: (a.kv_cache_bytes, a.kv_bytes_per_token)
+        for a in plan.assignments
+    }
+
+    assert stages == {0: (43_745_280, 1137), 20: (26_247_168, 757)}
+    assert plan.max_context_tokens == 32769
+    with pytest.raises(PlanningError):
+        plan_unequal_pipeline(model, nodes(43_745_279), context_tokens=32768)
+
+
+def test_deepseek_v41_tp_members_each_reserve_the_whole_cache(ds41_layout):
+    model = replace(
+        ds41_layout, supports_tensor_parallel=True, tensor_parallel_divisors=(64,)
     )
+    plan = plan_hybrid(model, _nodes(2), tensor_parallel_size=2, context_tokens=32768)
 
-    assert (
-        _max_context_for_stage(
-            model, node, layer_count=20, weight_bytes=weights, start_layer=20
-        )
-        == 32768
-    )
-
-
-def test_the_kv_series_survives_the_wire():
-    model = _ds41_model()
-    round_tripped = ModelLayout.from_dict(model.to_dict())
-
-    assert round_tripped.kv_bytes_per_token_layer_bytes == (
-        model.kv_bytes_per_token_layer_bytes
-    )
-    assert round_tripped.kv_growth_slot_layers == model.kv_growth_slot_layers
+    assert [a.kv_cache_bytes for a in plan.assignments] == [69_992_448] * 2

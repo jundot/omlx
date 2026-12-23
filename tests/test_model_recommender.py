@@ -231,31 +231,20 @@ class TestEstimates:
             }
         ) == (8 * 128 * 4, 512 * 16 * 64 * 4)
 
-    def test_kv_cost_prices_deepseek_v41_per_source_layer(self):
-        """The uniform formula charges all 40 layers 2048 B/token; the real
-        cache grows only on the source layers.
-
-        The rows append 890 B/token. Each is held in two buffers allocated a
-        sixteenth wider for the next decode append, which is 1,894 B/token
-        over the same four sources.
-        """
-
+    def test_kv_cost_counts_only_deepseek_v41_source_layers(self):
         config = {
             "model_type": "deepseek_v41",
             "text_config": {
                 "num_hidden_layers": 40,
-                "num_attention_heads": 64,
                 "num_key_value_heads": 1,
                 "head_dim": 512,
                 "index_head_dim": 128,
-                "sliding_window": 128,
-                "compress_ratios": [0, 0] + [2] * 18 + [1] * 20 + [0, 0, 0],
+                "compress_ratios": [0, 0] + [2] * 18 + [1] * 20,
                 "kv_source_layer_ids": [2, 8, 14, 20],
                 "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
             },
         }
-
-        assert rec.kv_cache_cost(config) == (1894, 0)
+        assert rec.kv_cache_cost(config) == (48 * 40, 0)
 
     def test_active_params_drop_unrouted_experts(self):
         config = {

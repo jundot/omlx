@@ -22,13 +22,7 @@ from huggingface_hub import HfApi, get_session, hf_hub_url
 from huggingface_hub.utils import build_hf_headers, hf_raise_for_status
 
 from .. import settings as _settings
-from ..cluster.planner import (
-    _config_int,
-    _deepseek_v41_kv_growth_slots,
-    _growth_slot_bytes_per_token,
-    _is_deepseek_v41,
-    _kv_bytes_per_token_per_layer,
-)
+from ..cluster.planner import _config_int, _kv_bytes_per_token_per_layer
 from ..model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
 from ..process_memory_enforcer import (
     _PREFILL_HEADROOM_SAFETY,
@@ -688,20 +682,10 @@ def kv_cache_cost(config: dict) -> tuple[int, int]:
     layers = _config_int(config, "num_hidden_layers", 0)
     if layers <= 0:
         return 0, 0
-    if _is_deepseek_v41(config):
-        slots = _deepseek_v41_kv_growth_slots(config)
-        if slots:
-            # Only the source layers grow a cache, and every member of a
-            # tensor-parallel group holds it whole. Each is grown through two
-            # buffers sized for the next decode append, so what it holds per
-            # token is twice the rows it appends. The sliding-window slots are
-            # under 3 MB in all and left out.
-            return sum(
-                _growth_slot_bytes_per_token(row_bytes, tokens_per_row)
-                for layer in slots
-                for row_bytes, tokens_per_row in layer
-            ), 0
-    if int(text.get("kv_lora_rank") or 0) > 0:
+    if (
+        int(text.get("kv_lora_rank") or 0) > 0
+        or config.get("model_type") == "deepseek_v41"
+    ):
         return _kv_bytes_per_token_per_layer(config) * layers, 0
 
     layer_types = text.get("layer_types")
