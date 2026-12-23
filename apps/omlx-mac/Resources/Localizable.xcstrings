@@ -16578,6 +16578,66 @@
         }
       }
     },
+    "integrations.splash.exact_cached_states" : {
+      "comment" : "Row label for Splash exact cached states",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exakte gecachte Zustände"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exact Cached States"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stati in cache esatti"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "精确缓存状态"
+          }
+        }
+      }
+    },
+    "integrations.splash.exact_cached_states.sub" : {
+      "comment" : "Sublabel for Splash exact cached states",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stellt gecachte Unterhaltungen Bit für Bit wieder her statt aus 8-Bit-Codes. Jeder gecachte Zustand braucht etwa viermal so viel Arbeitsspeicher und SSD-Platz. Benötigt Splash 1.7.0 oder neuer und gilt ab dem nächsten Laden des Modells."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restore cached conversations bit for bit instead of from 8-bit codes. Each cached state takes about four times the memory and SSD space. Needs Splash 1.7.0 or later and applies the next time the model loads."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ripristina le conversazioni in cache bit per bit anziché da codici a 8 bit. Ogni stato in cache occupa circa quattro volte la memoria e lo spazio SSD. Richiede Splash 1.7.0 o successivo e si applica al prossimo caricamento del modello."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "逐位还原缓存的对话，而不是从 8 位编码还原。每个缓存状态占用的内存和 SSD 空间约为原来的四倍。需要 Splash 1.7.0 或更高版本，并在下次加载模型时生效。"
+          }
+        }
+      }
+    },
     "integrations.splash.strict_thinking" : {
       "comment" : "Row label for Splash strict thinking",
       "extractionState" : "manual",

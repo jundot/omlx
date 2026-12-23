@@ -557,6 +557,8 @@
   "settings.integrations.splash.ane_prefill_hint": "Consente a Splash di eseguire parte dei prompt lunghi su Neural Engine quando è più veloce.",
   "settings.integrations.splash.strict_thinking": "Completa il ragionamento",
   "settings.integrations.splash.strict_thinking_hint": "Impedisce che una risposta termini mentre il modello sta ancora ragionando. Alcuni modelli di ragionamento si fermano a metà, e un agente di programmazione riceve una risposta di solo ragionamento. Richiede Splash 1.7.8 o successivo e si applica al prossimo caricamento del modello.",
+  "settings.integrations.splash.exact_cached_states": "Stati in cache esatti",
+  "settings.integrations.splash.exact_cached_states_hint": "Ripristina le conversazioni in cache bit per bit anziché da codici a 8 bit, che possono cambiare le scelte di token quasi equivalenti. Ogni stato in cache occupa circa quattro volte la memoria e lo spazio SSD, e i prompt in cache prima della modifica vengono riletti. Richiede Splash 1.7.0 o successivo e si applica al prossimo caricamento del modello.",
   "settings.integrations.splash.running": "In esecuzione",
   "settings.integrations.transformers.experimental": "Sperimentale",
   "settings.integrations.transformers.description": "Esegue modelli di chat (con immagini in ingresso sui modelli con visione supportati), modelli di embedding e reranker con Hugging Face Transformers su PyTorch invece che su MLX, all'interno del server oMLX. Sceglilo per ogni modello in Impostazioni modello → Avanzate.",

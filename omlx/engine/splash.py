@@ -162,6 +162,7 @@ _PLE_TENSOR = "per_layer_token_embd.weight"
 # Older launchers reject --max-concurrent-requests.
 MAX_CONCURRENT_REQUESTS_VERSION = (1, 7, 1)
 SPARSE_KV_MEMORY_VERSION = (1, 4, 0)
+CACHED_STATES_VERSION = (1, 7, 0)
 STRICT_THINKING_VERSION = (1, 7, 8)
 NVFP4_KV_VERSION = (1, 8, 0)
 LORA_VERSION = (1, 8, 1)
@@ -384,6 +385,10 @@ class SplashBinary:
     @property
     def accepts_sparse_kv_memory(self) -> bool:
         return self.version_tuple >= SPARSE_KV_MEMORY_VERSION
+
+    @property
+    def accepts_cached_states(self) -> bool:
+        return self.version_tuple >= CACHED_STATES_VERSION
 
     @property
     def accepts_strict_thinking(self) -> bool:
@@ -1424,6 +1429,7 @@ class SplashOptions:
     max_concurrent_requests: int | None = None
     sparse_kv_memory_bytes: int = 0
     strict_thinking: bool = False
+    exact_cached_states: bool = False
     lora_adapter: str | None = None
 
 
@@ -1597,6 +1603,8 @@ class SplashEngine(BaseEngine):
             command.append("--disable-ane")
         if options.strict_thinking and self._target.binary.accepts_strict_thinking:
             command.append("--strict-thinking")
+        if options.exact_cached_states and self._target.binary.accepts_cached_states:
+            command += ["--cached-states", "exact"]
         if (
             options.max_concurrent_requests
             and self._target.binary.accepts_max_concurrent_requests
