@@ -207,14 +207,16 @@ class MLP(nn.Module):
         self.down_proj = nn.Linear(args.intermediate_size, args.hidden_size, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
-        if x.shape[-2] <= _PACKED_MLP_CHUNK or not isinstance(
-            self.gate_proj, PackedLinear
+        step = max(1, _PACKED_MLP_CHUNK // max(1, math.prod(x.shape[:-2])))
+        if x.shape[-2] <= step or not any(
+            isinstance(proj, PackedLinear)
+            for proj in (self.gate_proj, self.up_proj, self.down_proj)
         ):
             return self._project(x)
         return mx.concatenate(
             [
-                self._project(x[..., i : i + _PACKED_MLP_CHUNK, :])
-                for i in range(0, x.shape[-2], _PACKED_MLP_CHUNK)
+                self._project(x[..., i : i + step, :])
+                for i in range(0, x.shape[-2], step)
             ],
             axis=-2,
         )
