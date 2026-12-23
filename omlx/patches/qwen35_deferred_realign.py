@@ -88,27 +88,32 @@ def trim_rows(cache, counts) -> int:
     return max(counts)
 
 
+def _reserve(cache, keys, values, length: int) -> None:
+    if cache.__dict__.get("_extracts"):
+        cache._settle_extracts()
+    if _early_growth["allowed"] and length < cache.step:
+        cache._grow_early(length)
+    prev = cache._idx
+    width = cache._logical_width()
+    if cache._keys is None or (prev + length) > width:
+        n_steps = (cache.step + length - 1) // cache.step
+        if cache._keys is None:
+            base = 0
+        elif prev % cache.step != 0:
+            base = prev
+        else:
+            base = width
+        cache._grow(keys, values, base, base + n_steps * cache.step)
+
+
 def append_with_tails(cache, keys, values, t) -> tuple:
     """The capacity update with row ``r`` written at ``_idx - t[r]``."""
     prev_internal = _internal()
     _state.internal = True
     try:
-        if cache.__dict__.get("_extracts"):
-            cache._settle_extracts()
         length = int(keys.shape[2])
-        if _early_growth["allowed"] and length < cache.step:
-            cache._grow_early(length)
+        _reserve(cache, keys, values, length)
         prev = cache._idx
-        width = cache._logical_width()
-        if cache._keys is None or (prev + length) > width:
-            n_steps = (cache.step + length - 1) // cache.step
-            if cache._keys is None:
-                base = 0
-            elif prev % cache.step != 0:
-                base = prev
-            else:
-                base = width
-            cache._grow(keys, values, base, base + n_steps * cache.step)
         cache.offset += length
         cache._idx += length
         for row, tail in enumerate(t):
@@ -126,6 +131,41 @@ def append_with_tails(cache, keys, values, t) -> tuple:
         )
     finally:
         _state.internal = prev_internal
+
+
+def _row_ends(cache) -> tuple:
+    behind = tails(cache) or [0] * int(cache.offset.shape[0])
+    return tuple(cache._idx - tail for tail in behind)
+
+
+def open_rows(cache, rows: int) -> tuple:
+    prev_internal = _internal()
+    _state.internal = True
+    try:
+        _reserve(cache, cache.keys, cache.values, rows)
+    finally:
+        _state.internal = prev_internal
+    cache.__dict__["_omlx_open_rows"] = rows
+    return tuple(cache.left_padding.tolist()), _row_ends(cache)
+
+
+def append_rows(cache, keys, values, layout) -> tuple:
+    """Write a packed step's rows, each behind its own request's last token."""
+    columns = layout.columns(_row_ends(cache))
+    cache._keys[layout.request, :, columns] = keys
+    cache._values[layout.request, :, columns] = values
+    width = cache._idx + cache.__dict__["_omlx_open_rows"]
+    live = slice(cache._rows)
+    return cache._keys[live, :, :width], cache._values[live, :, :width]
+
+
+def commit_rows(cache, kept) -> None:
+    """Keep the first ``kept[r]`` rows a packed step wrote for request ``r``."""
+    ends = [end + count for end, count in zip(_row_ends(cache), kept)]
+    cache.offset = cache.offset + mx.array(kept, dtype=cache.offset.dtype)
+    cache._idx = max(ends)
+    cache.__dict__[TAIL] = [cache._idx - end for end in ends]
+    cache.__dict__[IN_MASK] = True
 
 
 def realign_all(cache) -> None:
@@ -289,6 +329,9 @@ def _wrap_class(cls) -> None:
     cls.update_and_fetch = update_and_fetch
     cls.make_mask = make_mask
     cls.trim_rows = mask_trim_rows
+    cls.open_rows = open_rows
+    cls.append_rows = append_rows
+    cls.commit_rows = commit_rows
     cls.extract = extract
     cls.filter = filter
     cls.extend = extend

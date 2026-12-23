@@ -287,7 +287,7 @@ Drop-in replacement for OpenAI and Anthropic APIs. Supports streaming usage stat
 | `POST /v1/chat/completions` | Chat completions (streaming) |
 | `POST /v1/completions` | Text completions (streaming) |
 | `POST /v1/messages` | Anthropic Messages API |
-| `POST /v1/embeddings` | Text embeddings |
+| `POST /v1/embeddings` | [Text and multimodal embeddings](#multimodal-embeddings) |
 | `POST /v1/rerank` | Document reranking |
 | `POST /v1/systemone` | Typed decisions with decision models or chat models (TypeSafe System One) |
 | `GET /v1/models` | List available models |
@@ -296,6 +296,29 @@ Drop-in replacement for OpenAI and Anthropic APIs. Supports streaming usage stat
 | `POST /tokenize`, `POST /detokenize` | vLLM-compatible tokenizer API (also under `/v1`); embedding models take `prompt` only |
 
 The admin API for settings, models, downloads, quantization, and benchmarks takes the main API key as a Bearer token and also works in headless mode. See [Admin API](docs/admin-api.md).
+
+#### Multimodal embeddings
+
+For multimodal batches, `POST /v1/embeddings` aims to match the [OpenRouter embeddings contract](https://github.com/OpenRouterTeam/python-sdk/blob/46295ba3e889273023095bb8bf8cfc9c5ba58688/.speakeasy/in.openapi.yaml#L53802-L53899) for `input` objects with a `content` array. Each object produces one vector, in input order. A flat list of content parts still produces a single vector. Text inputs and the existing `items` field work as before.
+
+This example produces two vectors, one for the caption and image together and one for the video. Replace the model ID and the base64 placeholders with your local model and media.
+
+```json
+{
+  "model": "embeddinggemma-2",
+  "input": [
+    {"content": [
+      {"type": "text", "text": "A cat at the window"},
+      {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}
+    ]},
+    {"content": [
+      {"type": "input_video", "input_video": {"data": "data:video/mp4;base64,...", "format": "mp4"}}
+    ]}
+  ]
+}
+```
+
+Use inline base64 data URIs for images and videos. For audio, use `input_audio` with `data` and `format` on a model with audio enabled. Each item can include at most one image, one audio clip and one video, subject to model support. oMLX joins text parts with newlines and groups media by type. It does not preserve arbitrary interleaving or support OpenRouter's `input_file`, remote media URLs or local file paths.
 
 #### Transcription with speaker labels
 

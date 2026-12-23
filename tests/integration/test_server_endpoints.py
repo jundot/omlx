@@ -966,6 +966,7 @@ class TestModelsStatusEndpoint:
 
         class Settings:
             model_alias = "gpt-4o"
+            additional_aliases = ["coder"]
             max_context_window = 32768
             max_tokens = 8192
             is_favorite = False
@@ -989,6 +990,7 @@ class TestModelsStatusEndpoint:
         model = response.json()["models"][0]
         assert model["id"] == "test-model"
         assert model["model_alias"] == "gpt-4o"
+        assert model["additional_aliases"] == ["coder"]
         assert model["max_context_window"] == 32768
         assert model["max_tokens"] == 8192
 

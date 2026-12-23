@@ -24,6 +24,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
+from omlx.custom_kernels.quant_matmul import fast
+
 LOCAL_URL = "http://127.0.0.1:8000"
 OTHER_SITES = pytest.mark.parametrize(
     "headers",
@@ -85,9 +87,34 @@ def test_main_reaches_uvicorn_with_model_dir(module_entry):
     uvicorn_run.assert_called_once()
 
 
+def test_main_serves_the_model_dir_argument(module_entry, tmp_path):
+    server, _ = module_entry
+    model_dir = (tmp_path / "models").resolve()
+    assert server._server_state.global_settings.model.model_dirs == [str(model_dir)]
+    assert server._server_state.hf_downloader.model_dir == model_dir
+
+
 def test_main_defaults_to_loopback(module_entry):
     _, uvicorn_run = module_entry
     assert uvicorn_run.call_args.kwargs["host"] == "127.0.0.1"
+
+
+def test_init_server_warns_when_mlx_lacks_nax_kernels(
+    module_entry, monkeypatch, caplog
+):
+    server, _ = module_entry
+    monkeypatch.setattr(fast, "_EXT_HAS_NAX", False)
+
+    def nax_warnings(hardware, kernels):
+        monkeypatch.setattr(fast, "_nax_available_fallback", lambda: hardware)
+        monkeypatch.setattr(fast, "_stock_mlx_has_nax", lambda: kernels)
+        caplog.clear()
+        server.init_server([], global_settings=server._server_state.global_settings)
+        return [r.levelname for r in caplog.records if "NAX" in r.getMessage()]
+
+    assert nax_warnings(hardware=True, kernels=False) == ["WARNING"]
+    assert nax_warnings(hardware=True, kernels=True) == []
+    assert nax_warnings(hardware=False, kernels=False) == []
 
 
 def test_download_refresh_keeps_updated_model_dirs(module_entry, tmp_path):

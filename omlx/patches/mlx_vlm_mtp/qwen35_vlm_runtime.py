@@ -293,12 +293,6 @@ def _patch_vlm_language_model(q35_lang: Any) -> None:
             # foreign architecture (issue #2972, reverse leg).
             return original_init(self, args, config)
         original_init(self, args, config)
-        # Attach MTPModule when the config declares MTP heads so mlx-vlm's
-        # load_weights can place the persisted mtp.* tensors. Whether MTP
-        # speculative decode is actually invoked at inference time is gated
-        # downstream by ``mlx_lm_mtp.batch_generator._is_mtp_eligible``,
-        # which checks the per-instance ``_omlx_mtp_decode_enabled`` marker.
-        #
         # Gated by ``is_mtp_attach_enabled()`` so checkpoints that declare
         # mtp_num_hidden_layers > 0 but ship no mtp.* weights (unsloth
         # Qwen3.6 UD MLX builds, issue #1426) don't fail strict load_weights
@@ -309,9 +303,8 @@ def _patch_vlm_language_model(q35_lang: Any) -> None:
         self._omlx_mtp_decode_enabled = bool(
             n_mtp > 0 and attach_enabled and is_mtp_active()
         )
-        if n_mtp > 0 and attach_enabled:
-            self.mtp = q35_lang.MTPModule(args)
         if self._omlx_mtp_decode_enabled:
+            self.mtp = q35_lang.MTPModule(args)
             # Depth-k chained drafting works on this path: mtp_forward
             # supports return_hidden below, and rollback uses mlx-vlm's
             # stock rollback_speculative_cache (native partial accepts).

@@ -231,6 +231,21 @@ class TestEstimates:
             }
         ) == (8 * 128 * 4, 512 * 16 * 64 * 4)
 
+    def test_kv_cost_counts_only_deepseek_v41_source_layers(self):
+        config = {
+            "model_type": "deepseek_v41",
+            "text_config": {
+                "num_hidden_layers": 40,
+                "num_key_value_heads": 1,
+                "head_dim": 512,
+                "index_head_dim": 128,
+                "compress_ratios": [0, 0] + [2] * 18 + [1] * 20,
+                "kv_source_layer_ids": [2, 8, 14, 20],
+                "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
+            },
+        }
+        assert rec.kv_cache_cost(config) == (48 * 40, 0)
+
     def test_active_params_drop_unrouted_experts(self):
         config = {
             "num_hidden_layers": 4,

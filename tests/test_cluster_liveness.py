@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -20,6 +21,7 @@ from omlx.cluster.liveness import (
     probe_peer,
     raise_if_peer_lost,
     read_marker,
+    read_remote_marker,
 )
 
 HOSTS = {0: ("test-mbp", "127.0.0.1"), 1: ("mac-studio", "Studio.local")}
@@ -64,6 +66,34 @@ def test_the_local_rank_needs_no_ssh():
 
     assert probe_peer("127.0.0.1", runner=explode) is True
     assert probe_peer("localhost", runner=explode) is True
+
+
+def test_probe_peer_retries_a_failed_ssh_round_trip(monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+    calls = []
+
+    def runner(argv, **_kwargs):
+        calls.append(argv)
+        returncode = 255 if len(calls) == 1 else 0
+        return subprocess.CompletedProcess(
+            argv, returncode, "", "Could not resolve hostname"
+        )
+
+    assert probe_peer("studio.local", runner=runner) is True
+    assert len(calls) == 2
+
+
+def test_read_remote_marker_does_not_retry_a_failed_remote_command():
+    calls = []
+
+    def runner(argv, **_kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 1, "", "FileNotFoundError: x.json")
+
+    result = read_remote_marker("studio.local", "/tmp/x.json", runner=runner)
+
+    assert result == (None, None, None, "FileNotFoundError: x.json")
+    assert len(calls) == 1
 
 
 def test_an_unreachable_peer_is_reported_not_raised(tmp_path):

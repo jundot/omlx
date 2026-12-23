@@ -470,7 +470,7 @@ def _eval_generation_batch_cache(batch_generator) -> int:
         if state is not None:
             _collect_mx_arrays(state, arrays)
     if arrays:
-        mx.eval(*arrays)
+        mx.async_eval(*arrays)
     return len(arrays)
 
 
@@ -1211,6 +1211,10 @@ def _patched_merge_caches(caches):
     return merged
 
 
+# mlx: every eval is a round trip to the GPU, whatever it holds.
+_JOINT_EVAL_BYTES = 256 * 1024**2
+
+
 def _row_local_pool_limit(layer: Any) -> int | None:
     if getattr(layer, "_omlx_row_local_kv", False) is not True:
         return None
@@ -1236,6 +1240,40 @@ def _eval_cache_layer(layer: Any, finished: tuple | list = ()) -> None:
     BlockAwarePrefixCache._flush_restore_pool_if_over(limit)
 
 
+class _SmallLayers:
+    def __init__(self):
+        self._arrays: list = []
+        self._finished: list = []
+        self._bytes = 0
+
+    def add(self, layer: Any, finished: tuple | list = ()) -> None:
+        try:
+            state, size = _live_cache_arrays(layer), layer.nbytes
+        except (AttributeError, NotImplementedError):
+            state = None
+        if (
+            state is None
+            or _row_local_pool_limit(layer)
+            or self._bytes + size > _JOINT_EVAL_BYTES
+        ):
+            self.settle()
+            _eval_cache_layer(layer, finished)
+            return
+        self._arrays.append(state)
+        self._finished.extend(finished)
+        self._bytes += size
+
+    def settle(self) -> None:
+        if not self._arrays:
+            return
+        mx.async_eval(self._arrays, self._finished)
+        if self._finished:
+            # Invariant: the store worker reads a finished row on its own thread.
+            mx.eval(self._finished)
+        self._arrays, self._finished, self._bytes = [], [], 0
+        BlockAwarePrefixCache._flush_restore_pool_if_over(_RESTORE_POOL_FLUSH_BYTES)
+
+
 def _patched_extend_cache(cache_a, cache_b):
     if not cache_a:
         return cache_b
@@ -1244,6 +1282,7 @@ def _patched_extend_cache(cache_a, cache_b):
     # Materialize one layer before joining the next; otherwise all old,
     # padded and joined banks coexist in the lazy graph. The donor is consumed.
     extended = []
+    pending = _SmallLayers()
     # Indexed: zip/enumerate would keep the last donor tuple alive.
     for i in range(min(len(cache_a), len(cache_b))):
         ca, cb = cache_a[i], cache_b[i]
@@ -1254,8 +1293,9 @@ def _patched_extend_cache(cache_a, cache_b):
         if isinstance(cache_a, list) and layer is not ca:
             cache_a[i] = None
         del ca, cb
-        _eval_cache_layer(layer)
+        pending.add(layer)
         extended.append(layer)
+    pending.settle()
     return extended
 
 
@@ -1301,9 +1341,11 @@ class _EvalEachLayer(list):
         self.finished = finished
 
     def __iter__(self):
+        pending = _SmallLayers()
         for i, layer in enumerate(list.__iter__(self)):
             yield layer
-            _detach_finished_row([row[i] for row in self.finished], layer)
+            _detach_finished_row([row[i] for row in self.finished], layer, pending)
+        pending.settle()
 
 
 class _ExtractedRow(list):
@@ -1344,9 +1386,14 @@ def _patched_generation_batch_filter(self, keep):
     layers = self.prompt_cache
     self.prompt_cache = _EvalEachLayer(layers, finished)
     try:
-        return _original_generation_batch_filter(self, keep)
+        _original_generation_batch_filter(self, keep)
     finally:
         self.prompt_cache = layers
+    if len(keep) == 1:
+        for i in range(len(layers)):
+            if hasattr(layers[i], "to_singleton"):
+                layers[i] = layers[i].to_singleton()
+                _eval_cache_layer(layers[i])
 
 
 def _patched_batch_generator_extract_cache(self, uids):
@@ -1615,7 +1662,11 @@ def _detach(value, copies: list, seen: set, depth: int):
     return value
 
 
-def _detach_finished_row(caches: list[Any], live_layer: Any = None) -> list[Any]:
+def _detach_finished_row(
+    caches: list[Any],
+    live_layer: Any = None,
+    pending: _SmallLayers | None = None,
+) -> list[Any]:
     copies: list[mx.array] = []
     out = []
     for cache in caches:
@@ -1624,6 +1675,8 @@ def _detach_finished_row(caches: list[Any], live_layer: Any = None) -> list[Any]
             _eval_cache_layer(cache)
     if live_layer is None:
         mx.eval(copies)
+    elif pending is not None:
+        pending.add(live_layer, copies)
     else:
         _eval_cache_layer(live_layer, copies)
     return out
@@ -2423,21 +2476,22 @@ def system_prefix_end(request: Request, block_size: int) -> int:
     return n if 0 < n < limit and n % block_size else 0
 
 
-def junction_end(request: Request, branch: int, block_size: int) -> int:
+def junction_end(
+    request: Request, branch: int, block_size: int, min_tokens: int
+) -> int:
     """Return where the request leaves a stored prompt it shares ``branch``
     tokens with, or 0.
 
     Prefill stops there to store a shared tail when that saves at least
-    ``Scheduler._JUNCTION_MIN_TOKENS`` re-prefill tokens over the cached
-    prefix and the branch lies off the block grid, before the generation
-    prompt.
+    ``min_tokens`` re-prefill tokens over the cached prefix and the branch
+    lies off the block grid, before the generation prompt.
     """
     limit = (
         getattr(request, "generation_prompt_start", 0)
         or len(request.prompt_token_ids or []) - 1
     )
     if (
-        branch - (request.cached_tokens or 0) < Scheduler._JUNCTION_MIN_TOKENS
+        branch - (request.cached_tokens or 0) < min_tokens
         or branch % block_size == 0
         or branch >= limit
     ):
@@ -2988,10 +3042,10 @@ class Scheduler:
             or self._detect_pooling_cache()
             else 0
         )
-        self._tokens_since_kv_cache_eval: int = 0
+        self._row_steps_since_kv_cache_eval: int = 0
         if self._decode_eval_kv_cache_interval > 0:
             logger.info(
-                "Decode KV cache materialization interval set to %d tokens",
+                "Decode KV cache materialization interval set to %d row steps",
                 self._decode_eval_kv_cache_interval,
             )
 
@@ -5192,6 +5246,7 @@ class Scheduler:
                     if extra_kwargs:
                         extra_kwargs = _advance_vlm_extra(extra_kwargs, n_to_process)
             _trace_model_ms = (time.perf_counter() - _trace_model_start) * 1000.0
+            Scheduler._note_prefill_speed(self, n_to_process, _trace_model_ms)
             _, _post_total, _post_cpu = Scheduler._chunk_memory_sample()
             # Charge the chunk everything it grew above live arrays, including
             # the pool it filled, so the next chunk after a clear is priced.
@@ -7878,6 +7933,7 @@ class Scheduler:
             else:
                 Scheduler._forward_packed_prefill(self, plans)
         _trace_model_ms = (time.perf_counter() - _trace_model_start) * 1000.0
+        Scheduler._note_prefill_speed(self, total_tokens, _trace_model_ms)
         _post_active, _post_total, _post_cpu = Scheduler._chunk_memory_sample()
         _throttle_pre = _pre_active + _pre_cpu
         _throttle_post = _post_total + max(_pre_cpu, _post_cpu)
@@ -9045,6 +9101,27 @@ class Scheduler:
     # Fewest re-prefill tokens a branch point must save to get a shared tail:
     # below it the re-prefill costs less than the snapshot and its two SSD files.
     _JUNCTION_MIN_TOKENS = 512
+    _JUNCTION_MIN_MS = 150.0
+    _JUNCTION_FLOOR_TOKENS = 64
+    _prefill_ms_per_token = 0.0
+
+    def _note_prefill_speed(self, tokens: int, milliseconds: float) -> None:
+        if tokens >= Scheduler._JUNCTION_FLOOR_TOKENS:
+            self._prefill_ms_per_token = milliseconds / tokens
+
+    def _junction_min_tokens(self, request: "Request") -> int:
+        # Invariant: only a head of keys alone writes no more than the tokens it saves.
+        if (
+            not self._prefill_ms_per_token
+            or request.cached_tokens
+            or not all(
+                type(layer).__name__ in ("KVCache", "RotatingKVCache")
+                for layer in self.model.make_cache()
+            )
+        ):
+            return self._JUNCTION_MIN_TOKENS
+        tokens = int(self._JUNCTION_MIN_MS / self._prefill_ms_per_token)
+        return min(self._JUNCTION_MIN_TOKENS, max(self._JUNCTION_FLOOR_TOKENS, tokens))
 
     def _resolve_junction_end(self, request: "Request") -> None:
         """Plan a shared tail where this prompt leaves a recently stored sequence.
@@ -9063,7 +9140,10 @@ class Scheduler:
         ):
             return
         branch = junction_end(
-            request, lookup.get("common_prefix_tokens", 0), block_size
+            request,
+            lookup.get("common_prefix_tokens", 0),
+            block_size,
+            self._junction_min_tokens(request),
         )
         if not branch:
             return
@@ -9230,9 +9310,11 @@ class Scheduler:
             else:
                 think_end_ids = self._resolve_think_end_token_ids()
             if think_end_ids:
-                from .api.thinking import ThinkingBudgetProcessor
+                from .api.thinking import BudgetTokenPieces, ThinkingBudgetProcessor
 
                 think_start_id = self._get_think_token_id("think_start_id")
+                think_start_ids = [think_start_id] if think_start_id is not None else []
+                parser_factory = getattr(self, "_output_parser_factory", None)
                 # An optional reasoning phase is opened by the model with the
                 # parser's marker, which can differ from the tokenizer's.
                 optional_thinking = (
@@ -9242,16 +9324,20 @@ class Scheduler:
                         False,
                     )
                     is True
+                ) or (
+                    parser_factory is not None
+                    and parser_factory.thinking_optional
+                    and not request.needs_think_prefix
                 )
-                if optional_thinking or think_start_id is None:
+                if optional_thinking or not think_start_ids:
                     parser_start = self._get_output_parser_thinking_start_text()
                     start_ids = (
                         self._encode_thinking_marker(parser_start)
                         if parser_start
                         else None
                     )
-                    if start_ids and len(start_ids) == 1:
-                        think_start_id = start_ids[0]
+                    if start_ids and (optional_thinking or len(start_ids) == 1):
+                        think_start_ids = start_ids
                 leading_ids, trailing_ids = self._resolve_think_close_pattern(
                     self._get_output_parser_thinking_end_text()
                 )
@@ -9263,10 +9349,10 @@ class Scheduler:
                 processor = ThinkingBudgetProcessor(
                     think_end_token_ids=think_end_ids,
                     budget=sampling_params.thinking_budget,
-                    think_start_token_id=think_start_id,
+                    think_start_token_ids=think_start_ids,
                     leading_token_ids=leading_ids,
                     trailing_token_ids=trailing_ids,
-                    token_to_piece=self._thinking_budget_token_to_piece,
+                    token_to_piece=BudgetTokenPieces(self.tokenizer),
                     start_in_thinking=not optional_thinking,
                 )
                 logits_processors.append(processor)
@@ -9353,46 +9439,6 @@ class Scheduler:
 
         if ids:
             return list(ids)
-        return None
-
-    def _thinking_budget_token_to_piece(self, token_id: int) -> str | bytes | None:
-        """Best-effort token piece lookup for UTF-8-safe budget forcing."""
-        try:
-            token = self.tokenizer.convert_ids_to_tokens(token_id)
-            if token is not None:
-                byte_piece = self._token_piece_to_bytes(token)
-                return byte_piece if byte_piece is not None else token
-        except (AttributeError, KeyError, TypeError, ValueError):
-            pass
-
-        try:
-            return self.tokenizer.decode([token_id], skip_special_tokens=False)
-        except TypeError:
-            try:
-                return self.tokenizer.decode([token_id])
-            except Exception:
-                return None
-        except Exception:
-            return None
-
-    def _token_piece_to_bytes(self, token: str) -> bytes | None:
-        """Convert byte-fallback tokenizer pieces to raw bytes when possible."""
-        import re
-
-        byte_fallback = re.fullmatch(r"(?:<0x[0-9A-Fa-f]{2}>)+", token)
-        if byte_fallback is not None:
-            return bytes(
-                int(match.group(1), 16)
-                for match in re.finditer(r"<0x([0-9A-Fa-f]{2})>", token)
-            )
-
-        byte_decoder = getattr(self.tokenizer, "byte_decoder", None)
-        if isinstance(byte_decoder, dict) and token:
-            try:
-                return bytes(byte_decoder[ch] for ch in token)
-            except (KeyError, TypeError, ValueError):
-                pass
-
         return None
 
     def _resolve_output_parser_thinking_trailing_ids(self) -> list[int] | None:
@@ -15215,7 +15261,7 @@ class Scheduler:
                 ignore_parser_stop = (
                     parser_result.is_stop and request.sampling_params.ignore_eos
                 )
-                if parser_result.is_stop and not is_finished and not ignore_parser_stop:
+                if parser_result.is_stop and not ignore_parser_stop:
                     is_finished = True
                     is_stop = True
                     response.finish_reason = "stop"
@@ -15398,7 +15444,7 @@ class Scheduler:
                             )
                     if final_result.tool_calls:
                         output.tool_calls = final_result.tool_calls
-                    if final_result.finish_reason:
+                    if final_result.finish_reason and output.finish_reason != "length":
                         output.finish_reason = final_result.finish_reason
                     elif (
                         final_result.tool_call_failed
@@ -16990,13 +17036,13 @@ class Scheduler:
                     # tokens. MiniMax-M3 has one lazy cache-update chain per
                     # layer; evaluating the cache state periodically cuts those
                     # references before Metal's resource-count limit is hit.
-                    self._tokens_since_kv_cache_eval = getattr(
-                        self, "_tokens_since_kv_cache_eval", 0
-                    ) + len(responses)
+                    self._row_steps_since_kv_cache_eval = getattr(
+                        self, "_row_steps_since_kv_cache_eval", 0
+                    ) + len({response.uid for response in responses})
                     kv_eval_interval = self._decode_eval_kv_cache_interval
                     if (
                         kv_eval_interval > 0
-                        and self._tokens_since_kv_cache_eval >= kv_eval_interval
+                        and self._row_steps_since_kv_cache_eval >= kv_eval_interval
                     ):
                         with mx.stream(self._stream):
                             evaluated = _eval_generation_batch_cache(
@@ -17006,7 +17052,7 @@ class Scheduler:
                             "Materialized decode KV cache state: %d arrays",
                             evaluated,
                         )
-                        self._tokens_since_kv_cache_eval = 0
+                        self._row_steps_since_kv_cache_eval = 0
 
                     self._cleanup_finished(finished_ids)
 
@@ -17929,6 +17975,7 @@ class Scheduler:
                 )
             return None
         layer_cache_types, turboquant_kv_bits, cachelist_subtypes = inferred
+        numerics = numerics_revision_for_model(self.model)
 
         try:
             set_signature = getattr(manager, "set_expected_layer_signature", None)
@@ -17937,7 +17984,7 @@ class Scheduler:
                     layer_cache_types,
                     turboquant_kv_bits=turboquant_kv_bits,
                     cachelist_subtypes=cachelist_subtypes,
-                    numerics=numerics_revision_for_model(self.model),
+                    numerics=numerics,
                 )
             else:
                 manager.adopt_layer_signature_if_unset(layer_cache_types)
@@ -17946,6 +17993,8 @@ class Scheduler:
             logger.warning("Failed to refresh SSD layer cache signature: %s", e)
             return None
 
+        if self.paged_cache_manager is not None:
+            self.paged_cache_manager.cache_revision = numerics
         return layer_cache_types
 
     def _init_tiered_cache(self) -> bool:

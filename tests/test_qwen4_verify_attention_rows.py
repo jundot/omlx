@@ -442,3 +442,34 @@ def test_quantized_verify_rows_equal_serial_decode_steps(shared_prefill, bits, c
             assert _bit_equal(got, want)
         cache.trim(2)
         reference.trim(2)
+
+
+def test_batch_verify_reads_ragged_rows_where_they_are():
+    attn = _attention(seed=3)
+    lengths = [300, 211]
+
+    def merged():
+        rows = [_prefill(attn, n, seed=n) for n in lengths]
+        return language.BatchQSAKVCache.merge(rows)
+
+    ragged, aligned = merged(), merged()
+    for drops in ([2, 0], [0, 3], [3, 3], [2, 0]):
+        x = mx.random.normal((2, 4, _CONFIG.hidden_size)).astype(mx.bfloat16)
+        positions = mx.stack([_positions(n, 4)[:, 0] for n in lengths], axis=1)
+        outs = []
+        for cache in (ragged, aligned):
+            if cache is aligned:
+                cache.realign_tails()
+            mask = language._realigned_mask(x, cache, None)
+            outs.append(attn(x, mask, cache, positions, target_verify=True))
+        assert mx.allclose(*outs, rtol=1e-2, atol=1e-2).item()
+        for cache in (ragged, aligned):
+            cache.trim_right(drops)
+        lengths = [n + 4 - drop for n, drop in zip(lengths, drops)]
+        assert ragged.offset.tolist() == lengths
+    assert ragged.ragged_tails() == [1, 0]
+    for row, length in enumerate(lengths):
+        alone = [cache.extract(row) for cache in (ragged, aligned)]
+        assert [cache.offset for cache in alone] == [length] * 2
+        keys = [cache.keys[..., :length, :] for cache in alone]
+        assert mx.allclose(*keys, rtol=1e-2, atol=1e-2).item()

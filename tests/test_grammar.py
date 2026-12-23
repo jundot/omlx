@@ -26,6 +26,7 @@ from omlx.api.grammar import (
 )
 from omlx.api.openai_models import StructuredOutputOptions
 from omlx.api.thinking import ThinkingBudgetProcessor
+from omlx.api.utils import merge_reasoning_effort_chat_template_kwargs
 from omlx.patches.k2_horizon.tool_grammar import compile_tool_grammar
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler
@@ -1448,8 +1449,11 @@ _BUDGET_VOCAB = [bytes([i]) for i in range(256)] + [
     b"<|content_thinking|>",
     b"<|content_text|>",
     b"<|end_message|>",
+    b"[THINK]",
+    b"[/THINK]",
 ]
 _THINK_END, _THINK_START, _BUDGET_STOP = 256, 257, 258
+_M5_THINK_START, _M5_THINK_END = 271, 272
 _MM_THINK_START, _MM_THINK_END = 265, 266
 _INK_MODEL, _INK_THINKING, _INK_TEXT, _INK_END = 267, 268, 269, 270
 
@@ -1474,9 +1478,8 @@ def _budget_processors(
     scheduler._encode_thinking_marker.side_effect = (
         lambda text: [_BUDGET_VOCAB.index(text.encode())]
     )
-    scheduler._thinking_budget_token_to_piece.side_effect = (
-        lambda token: _BUDGET_VOCAB[token]
-    )
+    scheduler.tokenizer = MagicMock()
+    scheduler.tokenizer.convert_ids_to_tokens.side_effect = _BUDGET_VOCAB.__getitem__
     params = SamplingParams(temperature=0, thinking_budget=1, compiled_grammar=compiled)
     request = Request(request_id="grammar-budget", prompt="test", sampling_params=params)
     request.needs_think_prefix = True
@@ -1575,6 +1578,48 @@ class TestGrammarThinkingBudget:
         assert matcher.accept_string('\n\n{"n":791}')
         assert matcher.accept_token(_BUDGET_STOP)
         assert matcher.is_terminated()
+
+    @pytest.mark.parametrize("effort", [None, "none"])
+    def test_mistral5_reasoning_precedes_the_answer(self, compiler, effort):
+        engine = SimpleNamespace(model_type="mistral_large5", grammar_compiler=compiler)
+        compiled = _compile_grammar_for_request(
+            engine,
+            response_format={"type": "json_object"},
+            chat_template_kwargs=merge_reasoning_effort_chat_template_kwargs(
+                None, effort
+            ),
+            reasoning_parser=_grammar_reasoning_parser(engine, None),
+        )
+
+        matcher = xgr.GrammarMatcher(compiled)
+        assert matcher.accept_token(_M5_THINK_START)
+        assert not matcher.accept_token(_M5_THINK_START)
+        assert matcher.accept_string("Check.")
+        assert matcher.accept_token(_M5_THINK_END)
+        assert matcher.accept_string('{"n":791}')
+        assert matcher.accept_token(_BUDGET_STOP)
+        assert matcher.is_terminated()
+
+        matcher = xgr.GrammarMatcher(compiled)
+        assert matcher.accept_string('{"n":791}')
+        assert matcher.accept_token(_BUDGET_STOP)
+        assert matcher.is_terminated()
+
+    @pytest.mark.parametrize(
+        "expected",
+        [[*b"abc"], [_M5_THINK_START, _M5_THINK_END, *b"abc"]],
+    )
+    def test_mistral5_budget_waits_for_the_opener(self, compiler, expected):
+        compiled = _compile_with_structural_tag(
+            compiler, {"type": "regex", "pattern": "abc"}, "mistral_large5", {}
+        )
+        _sample_through(
+            _budget_processors(
+                compiled, think_end=_M5_THINK_END, think_start=_M5_THINK_START
+            ),
+            [*expected, _BUDGET_STOP],
+            preferred=lambda token: ord("x") if token == _M5_THINK_END else token,
+        )
 
     @pytest.mark.parametrize("thinking", [False, True])
     def test_qwen4_budget_close_needs_no_padding(self, compiler, thinking):

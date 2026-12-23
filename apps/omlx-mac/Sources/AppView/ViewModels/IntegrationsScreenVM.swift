@@ -11,6 +11,7 @@ final class IntegrationsScreenVM {
         case mcpConfig
         case splashPath, splashLimits, splashKvFormat, splashActivations
         case splashAnePrefill, splashMaxConcurrentRequests, splashStrictThinking
+        case splashExactCachedStates
         case transformersEngineEnabled, latestTransformersEnabled
         case markitdownEnabled, markitdownExposeModel, markitdownMaxFileSize
         case markitdownMaxFiles, markitdownPdfProcessingEngine
@@ -45,6 +46,7 @@ final class IntegrationsScreenVM {
     var splashActivations: String = "bf16"
     var splashAnePrefill = true
     var splashStrictThinking = false
+    var splashExactCachedStates = false
     /// Whole GB as text; empty means automatic.
     var splashMaxMemoryGb: String = ""
     var splashSsdCacheGb: String = ""
@@ -317,6 +319,7 @@ final class IntegrationsScreenVM {
                 self.splashActivations    = it.splashActivations ?? "bf16"
                 self.splashAnePrefill     = it.splashAnePrefill ?? true
                 self.splashStrictThinking = it.splashStrictThinking ?? false
+                self.splashExactCachedStates = it.splashExactCachedStates ?? false
                 self.splashMaxMemoryGb    = Self.gigabytesText(it.splashMaxMemoryGb)
                 self.splashSsdCacheGb     = Self.gigabytesText(it.splashSsdCacheGb)
                 self.splashSparseKvMemoryGb = Self.gigabytesText(it.splashSparseKvMemoryGb)
@@ -400,6 +403,7 @@ final class IntegrationsScreenVM {
         case .splashActivations:    patch.splashActivations = splashActivations
         case .splashAnePrefill:     patch.splashAnePrefill = splashAnePrefill
         case .splashStrictThinking: patch.splashStrictThinking = splashStrictThinking
+        case .splashExactCachedStates: patch.splashExactCachedStates = splashExactCachedStates
         case .splashMaxConcurrentRequests:
             patch.splashMaxConcurrentRequests = Int(splashMaxConcurrentRequests).map(PatchOptionalInt.value) ?? PatchOptionalInt.null
         case .transformersEngineEnabled:

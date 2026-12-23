@@ -4408,12 +4408,13 @@ def enrich_tool_params_for_gemma4(tools: list[dict]) -> list[dict]:
             new_props = {}
             new_required = []
             for pname, pdef in old_props.items():
-                pdef = dict(pdef)
+                if pdef is not False:
+                    pdef = {} if pdef is True else dict(pdef)
                 if pname in _GEMMA4_COLLIDING_PARAMS:
                     new_name = _GEMMA4_RENAME_PREFIX + pname
                 else:
                     new_name = pname
-                if not pdef.get("description"):
+                if pdef is not False and not pdef.get("description"):
                     label = "REQUIRED. " if pname in required else ""
                     pdef["description"] = (
                         f"{label}The '{pname}' value"

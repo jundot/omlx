@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import logging
 import signal
 import sys
@@ -31,6 +32,13 @@ def _host_port(value: str, default: int) -> tuple[str, int]:
     return (host, int(port)) if host else (value, default)
 
 
+def _ipv4(value: str) -> str:
+    try:
+        return str(ipaddress.IPv4Address(value))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"not an IPv4 address: {value}") from error
+
+
 def serve(args: argparse.Namespace) -> int:
     state = State(args.state_dir, name=args.name)
     models = Path(args.models_dir).expanduser() if args.models_dir else state.models_dir
@@ -53,6 +61,9 @@ def serve(args: argparse.Namespace) -> int:
             "loopback_only": False,
             "control": "agent",
         }
+
+    def advertised() -> list[str]:
+        return list(args.advertise_address or gpus.local_ipv4())
 
     supervisor = Supervisor(only, state.root / "run", data_port=args.data_port)
     control = ControlServer(
@@ -85,14 +96,14 @@ def serve(args: argparse.Namespace) -> int:
     discovery = Discovery(
         state,
         caps=caps,
-        addresses=gpus.local_ipv4,
+        addresses=advertised,
         control_port=lambda: control.port,
         on_invite=on_invite,
         cluster_name=args.cluster_name,
         bind=args.bind,
         http_port=args.http_port,
     )
-    joiner = Joiner(state, caps, discovery.http_port)
+    joiner = Joiner(state, caps, discovery.http_port, addresses=advertised)
     control.start()
     discovery.start(mdns=not args.no_mdns)
     hosts = state.hosts()
@@ -160,6 +171,13 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--gpus", help="GPU indices to use, e.g. 0,1 (default: all)")
     run.add_argument("--no-mdns", action="store_true")
     run.add_argument("--pair", metavar="HOST[:PORT]", help="join this oMLX at start")
+    run.add_argument(
+        "--advertise-address",
+        action="append",
+        type=_ipv4,
+        metavar="IPV4",
+        help="IPv4 address the Mac can use to reach this helper (repeatable)",
+    )
     run.set_defaults(run=serve)
 
     commands.add_parser("status", help="show the pairings").set_defaults(run=status)

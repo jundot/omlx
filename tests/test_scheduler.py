@@ -33,6 +33,7 @@ from mlx_lm.models.cache import BatchKVCache, CacheList, KVCache
 from mlx_lm.tokenizer_utils import BPEStreamingDetokenizer, SPMStreamingDetokenizer
 
 import omlx.scheduler as scheduler_module
+from omlx.adapter import muse_glimmer
 from omlx.adapter import output_parser as output_parser_module
 from omlx.affine4 import Affine8KVCache, BatchAffine8KVCache
 from omlx.adapter.harmony import load_harmony_gpt_oss_encoding
@@ -301,9 +302,11 @@ class TestSchedulerStepOutputs:
 
         scheduler.running = {"running": MagicMock()}
         scheduler.batch_generator = MagicMock()
-        scheduler.batch_generator.next_generated.return_value = iter([MagicMock()])
+        scheduler.batch_generator.next_generated.side_effect = lambda: iter(
+            [MagicMock(uid=uid) for uid in (1, 1, 2, 2)]
+        )
         scheduler._decode_eval_kv_cache_interval = 256
-        scheduler._tokens_since_kv_cache_eval = 255
+        scheduler._row_steps_since_kv_cache_eval = 252
 
         with patch.object(
             scheduler_module,
@@ -311,9 +314,11 @@ class TestSchedulerStepOutputs:
             return_value=1,
         ) as eval_cache:
             scheduler.step()
+            eval_cache.assert_not_called()
+            scheduler.step()
 
         eval_cache.assert_called_once_with(scheduler.batch_generator)
-        assert scheduler._tokens_since_kv_cache_eval == 0
+        assert scheduler._row_steps_since_kv_cache_eval == 0
 
 
 class TestSchedulerInitialization:
@@ -8630,6 +8635,45 @@ class TestStopStringOutputBuffer:
         assert outputs[-1].finish_reason == "tool_calls"
         assert outputs[-1].tool_calls is None
 
+    @pytest.mark.parametrize(
+        ("last_piece", "finish_reason"),
+        [
+            ('<atem:parameter name="content">x = 1\ny =', "length"),
+            ("</atem:invoke><|eot|>", "tool_calls"),
+        ],
+    )
+    def test_muse_glimmer_call_finish_at_max_tokens(
+        self, mock_model, monkeypatch, last_piece, finish_reason
+    ):
+        scheduler = self._setup(mock_model)
+        request = scheduler.running["stop-output"]
+        request.sampling_params.stop = []
+        tokenizer = scheduler.tokenizer
+        tokenizer.pieces = {
+            **tokenizer.pieces,
+            100: ' to=write<|message|><atem:invoke name="write">\n',
+            101: '<atem:parameter name="path">a.py</atem:parameter>\n',
+            102: last_piece,
+        }
+        scheduler._build_state_machine(request)
+        monkeypatch.setattr(
+            muse_glimmer,
+            "create_streaming_detokenizer",
+            lambda tokenizer, model_path: _StopSequenceDetokenizer(tokenizer),
+        )
+        session = muse_glimmer.MuseGlimmerOutputParserSession(tokenizer)
+        scheduler._get_output_parser_session = lambda request_id: session
+
+        outputs, _ = scheduler._process_batch_responses(
+            [
+                self._response(100),
+                self._response(101),
+                self._response(102, finish_reason="length"),
+            ]
+        )
+
+        assert outputs[-1].finish_reason == finish_reason
+
     def test_partial_stop_prefix_is_flushed_on_eos(self, mock_model):
         scheduler = self._setup(mock_model)
         responses = [
@@ -9709,6 +9753,7 @@ class _FilterBatch:
 
 
 def test_batch_filter_rebuilds_one_layer_at_a_time(monkeypatch):
+    monkeypatch.setattr(scheduler_module, "_JOINT_EVAL_BYTES", 0)
     layers = [BatchKVCache([0] * 3) for _ in range(3)]
     for c in layers:
         k = mx.zeros((3, 1, 4, 8))
@@ -9726,6 +9771,21 @@ def test_batch_filter_rebuilds_one_layer_at_a_time(monkeypatch):
     scheduler_module._patched_generation_batch_filter(batch, [1, 2])
     assert seen[:3] == [[2, 3, 3], [2, 2, 3], [2, 2, 2]]
     assert batch.uids == [1, 2]
+
+
+def test_joining_small_layers_does_not_wait_for_them(monkeypatch):
+    def layers(rows):
+        caches = [BatchKVCache([0] * rows) for _ in range(6)]
+        for c in caches:
+            k = mx.ones((rows, 1, 4, 8))
+            c.update_and_fetch(k, k)
+        return caches
+
+    evaluate, calls = mx.eval, []
+    monkeypatch.setattr(mx, "eval", lambda *a: calls.append(a) or evaluate(*a))
+    joined = scheduler_module._patched_extend_cache(layers(2), layers(1))
+    assert not calls
+    assert [c.keys.shape[0] for c in joined] == [3] * 6
 
 
 def test_finished_row_copy_lets_the_old_batch_free():
@@ -9879,6 +9939,39 @@ class TestSchedulerAdapterGrouping:
             assert base.output_token_ids == [11, 11]
             assert adapted.output_token_ids == [12, 12]
             assert (base.cached_tokens, adapted.cached_tokens) == (16 * round_,) * 2
+
+    def test_numerics_variant_blocks_survive_engine_reload(
+        self, make_scheduler, tmp_path
+    ):
+        config = dict(
+            model_name="marker",
+            paged_ssd_cache_dir=str(tmp_path),
+            paged_cache_block_size=8,
+            paged_ssd_cache_max_size=16 << 20,
+        )
+
+        def reload(revision):
+            scheduler = make_scheduler(**config)
+            object.__setattr__(
+                scheduler.model.projection, "_omlx_lora_signature", revision
+            )
+            scheduler.refresh_ssd_layer_signature()
+            return scheduler
+
+        for index, revision in enumerate(("first", "second")):
+            scheduler = reload(revision)
+            request = self._enqueue(scheduler, f"fill-{index}", None)
+            self._drain(scheduler)
+            assert scheduler.paged_ssd_cache_manager.wait_for_pending_writes(5)
+            assert request.cached_tokens == 0
+            scheduler.shutdown()
+
+        for revision in ("first", "second"):
+            scheduler = reload(revision)
+            request = self._enqueue(scheduler, f"reuse-{revision}", None)
+            self._drain(scheduler)
+            assert request.cached_tokens == 16
+            scheduler.shutdown()
 
     def test_deferred_prefix_keeps_its_place_across_adapters(
         self, make_scheduler, tmp_path

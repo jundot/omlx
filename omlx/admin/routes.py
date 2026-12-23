@@ -90,6 +90,7 @@ from ..model_profiles import (
 )
 from ..model_settings import (
     MAX_LIGHTNING_MTP_DRAFT_TOKENS,
+    InitialSettingsResult,
     ModelSettings,
     ModelSettingsManager,
     ane_prefill_backend,
@@ -469,14 +470,15 @@ class ModelSettingsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     model_alias: str | None = None
+    additional_aliases: list[str] | None = None
     model_type_override: str | None = None
     max_context_window: int | None = None
     max_tokens: int | None = Field(default=None, ge=1)
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None
-    repetition_penalty: float | None = None
-    min_p: float | None = None
+    repetition_penalty: float | None = Field(default=None, ge=0)
+    min_p: float | None = Field(default=None, ge=0, le=1)
     presence_penalty: float | None = None
     force_sampling: bool | None = None
     max_tool_result_tokens: int | None = None
@@ -915,7 +917,7 @@ class GlobalSettingsRequest(BaseModel):
     sampling_temperature: float | None = None
     sampling_top_p: float | None = None
     sampling_top_k: int | None = None
-    sampling_repetition_penalty: float | None = None
+    sampling_repetition_penalty: float | None = Field(default=None, ge=0.0)
 
     # Claude Code settings
     claude_code_mode: str | None = None
@@ -965,6 +967,7 @@ class GlobalSettingsRequest(BaseModel):
     splash_ane_prefill: bool | None = None
     splash_max_concurrent_requests: int | None = None
     splash_strict_thinking: bool | None = None
+    splash_exact_cached_states: bool | None = None
     transformers_engine_enabled: bool | None = None
     latest_transformers_enabled: bool | None = None
 
@@ -1503,7 +1506,7 @@ def _apply_log_level_runtime(level: str) -> None:
 
 async def _apply_model_dirs_runtime(
     model_dirs: list[str], *, writable: bool = True
-) -> tuple[bool, str]:
+) -> tuple[bool, str, InitialSettingsResult]:
     """
     Apply model directories change at runtime by re-scanning models.
 
@@ -1512,9 +1515,6 @@ async def _apply_model_dirs_runtime(
     2. Unload all currently loaded models
     3. Clear the entries dictionary
     4. Re-discover models from the new directories
-
-    Returns:
-        Tuple of (success, message)
     """
     from pathlib import Path
 
@@ -1525,10 +1525,14 @@ async def _apply_model_dirs_runtime(
     from ..server import _server_state
 
     if _server_state.engine_pool is None:
-        return False, "Engine pool not initialized"
+        return False, "Engine pool not initialized", InitialSettingsResult([], [])
 
     if not model_dirs:
-        return False, "At least one model directory is required"
+        return (
+            False,
+            "At least one model directory is required",
+            InitialSettingsResult([], []),
+        )
 
     primary_path = Path(model_dirs[0]).expanduser().resolve()
     dir_error = (
@@ -1537,7 +1541,7 @@ async def _apply_model_dirs_runtime(
         else model_directory_access_error(primary_path)
     )
     if dir_error is not None:
-        return False, dir_error
+        return False, dir_error, InitialSettingsResult([], [])
 
     active_model_dirs = [str(primary_path)]
     for model_dir in model_dirs[1:]:
@@ -1585,39 +1589,41 @@ async def _apply_model_dirs_runtime(
         _hf_uploader.update_model_dirs(active_model_dirs)
 
     # Re-discover models from new directories
+    settings_result = InitialSettingsResult([], [])
     try:
         pool.discover_models(active_model_dirs, pinned_models)
         if _server_state.settings_manager is not None:
-            pool.apply_settings_overrides(_server_state.settings_manager)
+            settings_result = pool.apply_settings_overrides(
+                _server_state.settings_manager
+            )
     except Exception as e:
-        return False, f"Failed to discover models: {e}"
+        return False, f"Failed to discover models: {e}", settings_result
 
     dir_count = len(active_model_dirs)
-    return True, (
+    return (
+        True,
         f"Re-discovered {pool.model_count} models "
-        f"from {dir_count} director{'ies' if dir_count > 1 else 'y'}"
+        f"from {dir_count} director{'ies' if dir_count > 1 else 'y'}",
+        settings_result,
     )
 
 
-async def _reload_models() -> tuple[bool, str]:
+async def _reload_models() -> tuple[bool, str, InitialSettingsResult]:
     """
     Reload models: re-read model_settings.json, re-scan dirs, re-apply overrides,
     and preload pinned models.
 
     This does NOT re-read settings.json (global settings). It only refreshes
     the model inventory and per-model settings.
-
-    Returns:
-        Tuple of (success, message)
     """
     from ..server import _server_state
 
     if _server_state.engine_pool is None:
-        return False, "Engine pool not initialized"
+        return False, "Engine pool not initialized", InitialSettingsResult([], [])
 
     global_settings = _get_global_settings()
     if global_settings is None:
-        return False, "Global settings not initialized"
+        return False, "Global settings not initialized", InitialSettingsResult([], [])
 
     # Re-read model_settings.json from disk
     settings_manager = _get_settings_manager()
@@ -1628,16 +1634,18 @@ async def _reload_models() -> tuple[bool, str]:
     model_dirs = [str(d) for d in global_settings.get_effective_model_dirs()]
 
     # Unload all, re-discover, re-apply overrides
-    success, msg = await _apply_model_dirs_runtime(model_dirs, writable=False)
+    success, msg, settings_result = await _apply_model_dirs_runtime(
+        model_dirs, writable=False
+    )
     if not success:
-        return False, msg
+        return False, msg, settings_result
 
     # Preload pinned models
     pool = _server_state.engine_pool
     if pool is not None:
         await pool.preload_pinned_models()
 
-    return True, msg
+    return True, msg, settings_result
 
 
 async def _apply_memory_guard_tier_runtime(
@@ -3158,9 +3166,14 @@ async def import_mtplx(
 @router.post("/api/reload")
 async def reload_models(is_admin: bool = Depends(require_admin)):
     """Reload models: re-read model settings, re-discover models, preload pinned."""
-    success, message = await _reload_models()
+    success, message, settings_result = await _reload_models()
     if success:
-        return {"status": "ok", "message": message}
+        return {
+            "status": "ok",
+            "message": message,
+            "settings_pending": settings_result.pending,
+            "settings_error": settings_result.error,
+        }
     raise HTTPException(status_code=500, detail=message)
 
 
@@ -3254,19 +3267,12 @@ async def update_model_settings(
         if alias_value == "":
             alias_value = None
         if alias_value is not None:
-            all_settings = settings_manager.get_all_settings()
-            for mid, ms in all_settings.items():
-                if mid != model_id and ms.model_alias == alias_value:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Alias '{alias_value}' is already used by model '{mid}'",
-                    )
-            for mid in engine_pool._entries:
-                if mid != model_id and mid.lower() == alias_value.lower():
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Alias '{alias_value}' conflicts with model directory name '{mid}'",
-                    )
+            _raise_if_alias_taken(
+                alias_value,
+                model_id=model_id,
+                settings_manager=settings_manager,
+                engine_pool=engine_pool,
+            )
             _raise_if_alias_conflicts_exposed_profiles(
                 alias_value=alias_value,
                 model_id=model_id,
@@ -3274,6 +3280,34 @@ async def update_model_settings(
                 engine_pool=engine_pool,
             )
         current_settings.model_alias = alias_value
+        if alias_value and alias_value in (current_settings.additional_aliases or []):
+            remaining = [
+                a for a in current_settings.additional_aliases if a != alias_value
+            ]
+            current_settings.additional_aliases = remaining or None
+    if "additional_aliases" in sent:
+        additional: list[str] = []
+        for raw in request.additional_aliases or []:
+            alias_value = raw.strip()
+            if (
+                not alias_value
+                or alias_value in additional
+                or alias_value == current_settings.model_alias
+            ):
+                continue
+            _raise_if_alias_taken(
+                alias_value,
+                model_id=model_id,
+                settings_manager=settings_manager,
+                engine_pool=engine_pool,
+            )
+            if alias_value in settings_manager.get_exposed_profile_model_ids():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Alias '{alias_value}' conflicts with an exposed profile model ID",
+                )
+            additional.append(alias_value)
+        current_settings.additional_aliases = additional or None
     if "model_type_override" in sent:
         valid_types = {
             "llm",
@@ -3995,10 +4029,34 @@ def _model_aliases(
     settings_manager, *, exclude_model_id: str | None = None
 ) -> dict[str, str]:
     return {
-        ms.model_alias: mid
+        alias: mid
         for mid, ms in settings_manager.get_all_settings().items()
-        if mid != exclude_model_id and ms.model_alias
+        if mid != exclude_model_id
+        for alias in ms.all_aliases()
     }
+
+
+def _raise_if_alias_taken(
+    alias_value: str,
+    *,
+    model_id: str,
+    settings_manager,
+    engine_pool,
+):
+    owner = _model_aliases(settings_manager, exclude_model_id=model_id).get(
+        alias_value
+    )
+    if owner is not None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Alias '{alias_value}' is already used by model '{owner}'",
+        )
+    for mid in engine_pool._entries:
+        if mid != model_id and mid.lower() == alias_value.lower():
+            raise HTTPException(
+                status_code=400,
+                detail=f"Alias '{alias_value}' conflicts with model directory name '{mid}'",
+            )
 
 
 def _raise_if_profile_id_conflicts_model_id(
@@ -5417,6 +5475,7 @@ def _global_settings_response(global_settings):
             "splash_ane_prefill": global_settings.integrations.splash_ane_prefill,
             "splash_max_concurrent_requests": global_settings.integrations.splash_max_concurrent_requests,
             "splash_strict_thinking": global_settings.integrations.splash_strict_thinking,
+            "splash_exact_cached_states": global_settings.integrations.splash_exact_cached_states,
             "transformers_engine_enabled": global_settings.integrations.transformers_engine_enabled,
             "latest_transformers_enabled": global_settings.integrations.latest_transformers_enabled,
         },
@@ -5541,6 +5600,7 @@ async def update_global_settings(
 
     # Track which settings were applied at runtime
     runtime_applied: list[str] = []
+    settings_result = InitialSettingsResult([], [])
     pending_embedding_batch_size: int | None = None
     previous_embedding_batch_size: int | None = None
     pending_max_concurrent_requests: int | None = None
@@ -5691,7 +5751,9 @@ async def update_global_settings(
             effective_dirs = [
                 str(d) for d in global_settings.get_effective_model_dirs(new_dirs)
             ]
-            success, msg = await _apply_model_dirs_runtime(effective_dirs)
+            success, msg, settings_result = await _apply_model_dirs_runtime(
+                effective_dirs
+            )
             if success:
                 global_settings.model.model_dirs = new_dirs
                 global_settings.model.model_dir = new_dirs[0] if new_dirs else None
@@ -6159,7 +6221,7 @@ async def update_global_settings(
             effective_dirs = [
                 str(d) for d in global_settings.get_effective_model_dirs()
             ]
-            success, msg = await _apply_model_dirs_runtime(
+            success, msg, settings_result = await _apply_model_dirs_runtime(
                 effective_dirs, writable=False
             )
             if not success:
@@ -6425,6 +6487,11 @@ async def update_global_settings(
     if "splash_strict_thinking" in request.model_fields_set:
         global_settings.integrations.splash_strict_thinking = bool(
             request.splash_strict_thinking
+        )
+        integrations_changed = True
+    if "splash_exact_cached_states" in request.model_fields_set:
+        global_settings.integrations.splash_exact_cached_states = bool(
+            request.splash_exact_cached_states
         )
         integrations_changed = True
     if "transformers_engine_enabled" in request.model_fields_set:
@@ -6775,6 +6842,8 @@ async def update_global_settings(
         "message": message,
         "runtime_applied": runtime_applied,
         "claude_desktop": claude_desktop_result,
+        "settings_pending": settings_result.pending,
+        "settings_error": settings_result.error,
     }
 
 
@@ -8615,6 +8684,7 @@ async def probe_cache(
             block_tokens,
             extra_keys=None,
             model_name=model_name,
+            cache_revision=getattr(paged_cache, "cache_revision", None),
         )
         parent_hash = block_hash
 
