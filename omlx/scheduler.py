@@ -12142,6 +12142,9 @@ class Scheduler:
                                 f"stateful cache type, falling back to full prefill "
                                 f"for deterministic kickoff"
                             )
+                            self._restore_exact_hit_block_boundary(
+                                request, prefix_cache, bypass_hot_cache, minimum_prefix
+                            )
                         elif self._trim_prompt_cache_for_generation(
                             request.prompt_cache
                         ):
@@ -12170,6 +12173,9 @@ class Scheduler:
                             logger.debug(
                                 f"Request {request.request_id}: exact cache hit could "
                                 f"not be trimmed safely, falling back to full prefill"
+                            )
+                            self._restore_exact_hit_block_boundary(
+                                request, prefix_cache, bypass_hot_cache, minimum_prefix
                             )
                     if block_table.num_tokens < original_tokens:
                         logger.debug(
@@ -12997,6 +13003,69 @@ class Scheduler:
             logger.debug(
                 f"SpecPrefill: RoPE restored for finished request {request_id}"
             )
+
+    def _restore_exact_hit_block_boundary(
+        self,
+        request: Request,
+        prefix_cache: Any,
+        bypass_hot_cache: bool,
+        minimum_prefix: int,
+    ) -> bool:
+        """Restore the last stored block boundary below an untrimmable exact hit.
+
+        Generation kickoff needs cache state at N-1, which stateful
+        non-sliceable caches cannot produce from state at N. Boundary snapshots
+        exist at full block boundaries, so the largest boundary below N is
+        restored and only the tail is prefilled again.
+        """
+        prompt = request.prompt_token_ids or []
+        block = max(1, self.config.paged_cache_block_size)
+        target = ((len(prompt) - 1) // block) * block
+        if target <= 0 or target < minimum_prefix:
+            return False
+        block_table, _ = prefix_cache.fetch_cache(
+            request.request_id,
+            prompt[:target],
+            extra_keys=request.vlm_extra_keys_for_cache,
+            extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
+            extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+            record_stats=False,
+        )
+        if (
+            block_table is None
+            or not block_table.block_ids
+            or block_table.num_tokens <= 0
+            or block_table.num_tokens >= len(prompt)
+            or block_table.num_tokens < minimum_prefix
+        ):
+            if block_table is not None and self.paged_cache_manager is not None:
+                self.paged_cache_manager.delete_block_table(request.request_id)
+            return False
+        with self._phase_timer("prefix_cache_reconstruct"):
+            reconstructed = prefix_cache.reconstruct_cache(
+                block_table,
+                promote_to_hot_cache=not bypass_hot_cache,
+            )
+        restore_cache = getattr(self.model, "restore_cache", None)
+        if reconstructed and restore_cache is not None:
+            reconstructed = restore_cache(reconstructed)
+        if not reconstructed:
+            if self.paged_cache_manager is not None:
+                self.paged_cache_manager.delete_block_table(request.request_id)
+            return False
+        request.prompt_cache = reconstructed
+        request.block_table = block_table
+        request.cached_tokens = block_table.num_tokens
+        request.shared_prefix_blocks = len(block_table.block_ids)
+        request.remaining_tokens = prompt[block_table.num_tokens :]
+        logger.debug(
+            "Request %s: exact cache hit could not be trimmed to N-1; restored "
+            "the %d-token block boundary instead (%d tail tokens to prefill)",
+            request.request_id,
+            request.cached_tokens,
+            len(request.remaining_tokens),
+        )
+        return True
 
     def _trim_prompt_cache_for_generation(self, cache_list: list[Any]) -> bool:
         """Trim each cache layer by one token for exact-hit generation kickoff."""
