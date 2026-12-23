@@ -17,6 +17,13 @@ import pytest
 
 try:
     import mlx.core as mx
+    from mlx_vlm.models import cache as vlm_cache
+
+    from omlx.patches.mlx_lm_mtp import cache_rollback
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
+    from omlx.patches.qwen35_deferred_realign import (
+        apply_qwen35_deferred_realign_patch,
+    )
 
     HAS_MLX = True
 except ImportError:
@@ -1080,7 +1087,95 @@ def test_sliding_window_native_sdpa_matches_dense_bool_mask_bit_exact(
     assert mx.array_equal(got, ref).item()
 
 
-def test_wide_verify_rows_equal_their_vector_kernel_blocks(applied):
+def test_fused_norms_match_the_separate_norms(applied):
+    if mx.default_device() != mx.gpu:
+        pytest.skip("needs Metal")
+    muse_lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    mx.random.seed(3)
+    first, second = (muse_lang.CenteredRMSNorm(6656, eps) for eps in (1e-8, 1e-5))
+    for norm in (first, second):
+        norm.weight = (mx.random.normal((6656,)) * 0.3).astype(mx.bfloat16)
+    residual, y = (
+        (mx.random.normal((2, 9, 6656)) * size).astype(mx.bfloat16) for size in (20, 3)
+    )
+    fuse = norm_kernels.norm_add_norm
+    got = [*fuse(residual, y, first, second), fuse(residual, y, first), first(y)]
+    want = [
+        *muse_lang._prepare_mlp_input(
+            residual, y, first.weight, second.weight, first.eps, second.eps
+        ),
+        muse_lang._finish_mlp(residual, y, first.weight, first.eps),
+        muse_lang._centered_rms_norm(y, first.weight, first.eps),
+    ]
+    for one, separate in zip(got, want):
+        assert (one == separate).mean().item() > 0.999
+        assert mx.allclose(one, separate, rtol=2**-7, atol=0).item()
+
+
+@pytest.mark.parametrize("window", [None, 512])
+def test_span_attention_reads_each_rows_own_keys(applied, window):
+    if not span_attention.available():
+        pytest.skip("needs a tensor-unit GPU")
+    mx.random.seed(5)
+    q = (3 * mx.random.normal((2, 32, 9, 128))).astype(mx.bfloat16)
+    k, v = (mx.random.normal((2, 2, 600, 128)).astype(mx.bfloat16) for _ in range(2))
+    spans = span_attention.query_spans(((0, 600), (77, 594)), 9, window)
+    columns = mx.arange(600)
+    mask = ((columns >= spans[..., :1]) & (columns < spans[..., 1:]))[:, None]
+    exact = mx.fast.scaled_dot_product_attention(
+        *(x.astype(mx.float32) for x in (q, k, v)), scale=128**-0.5, mask=mask
+    )
+    got = span_attention.span_attention(q, k, v, 128**-0.5, spans)
+    assert mx.abs(got - exact).max() < 0.01 * mx.abs(exact).max()
+
+
+@pytest.mark.parametrize("cache_cls", ["BatchKVCache", "BatchRotatingKVCache"])
+def test_batch_spans_hold_the_keys_the_mask_shows(applied, cache_cls):
+    muse_lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    cache_rollback.apply()
+    apply_qwen35_deferred_realign_patch()
+    sliding = cache_cls == "BatchRotatingKVCache"
+    window = 16 if sliding else None
+    cache = getattr(vlm_cache, cache_cls)(*([16] if sliding else []), [0, 9])
+    step = 0
+    drops = {4: (3, 1), 5: (0, 2)}
+    for length in (12, 1, 4, 5, 1, 1, 5, 4, 1):
+        block = mx.arange(step, step + length, dtype=mx.float32).reshape(1, 1, -1, 1)
+        block = mx.broadcast_to(block, (2, 1, length, 1))
+        rows = muse_lang._row_spans([cache], length)
+        mask = cache.make_mask(length, window_size=window)[:, 0].tolist()
+        keys = cache.update_and_fetch(block, block)[0][:, 0, :, 0].tolist()
+        step += length
+        if rows is not None:
+            spans = span_attention.query_spans(tuple(rows), length, window).tolist()
+            for held, shown, row in zip(keys, mask, spans):
+                for query, (start, end) in zip(shown, row):
+                    visible = sorted(key for key, on in zip(held, query) if on)
+                    assert sorted(held[start:end]) == visible
+        if length in drops:
+            cache.trim_rows(drops[length])
+
+
+@pytest.mark.parametrize("window", [None, 24])
+def test_row_ranges_match_the_dense_mask(applied, monkeypatch, window):
+    monkeypatch.setattr(span_attention, "available", lambda: False)
+    muse_lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    mx.random.seed(5)
+    q = mx.random.normal((2, 32, 9, 16))
+    k, v = (mx.random.normal((2, 2, 40, 16)) for _ in range(2))
+    ranges = [(0, 40), (7, 35)]
+    spans = span_attention.query_spans(tuple(ranges), 9, window)
+    columns = mx.arange(40)
+    mask = ((columns >= spans[..., :1]) & (columns < spans[..., 1:]))[:, None]
+    want = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.25, mask=mask)
+    got = muse_lang._attention_sdpa(
+        q, k, v, cache=None, scale=0.25, mask=ranges, sliding_window=window
+    )
+    assert mx.allclose(got, want, atol=1e-5).item()
+
+
+def test_wide_verify_rows_equal_their_vector_kernel_blocks(applied, monkeypatch):
+    monkeypatch.setattr(span_attention, "available", lambda: False)
     muse_lang = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
     rng = mx.random.key(7)
     q = mx.random.normal((1, 32, 13, 128), dtype=mx.bfloat16, key=rng)

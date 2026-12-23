@@ -1888,6 +1888,28 @@ def test_qwen4_batch_verify_rollback_matches_b1(
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("keep", [0, 3, 40])
+def test_wide_verify_commits_the_state_of_the_kept_rows(qwen4_verify, keep):
+    module = _real_qwen4_decode_module(None, 53)
+    mx.random.seed(59)
+    inputs = (mx.random.normal((1, 40, 2560)) * 0.5).astype(mx.bfloat16)
+    conv = (mx.random.normal((1, 3, module.conv_dim)) * 0.5).astype(mx.bfloat16)
+    state = mx.random.normal((1, HV, DV, DK)) * 0.05
+    _, cache, tx = _verify_block(module, inputs, conv, state, row_exact=False)
+    assert cache._speculation["records"][1][0] == "deferred"
+    tx.commit([keep])
+    want = [conv, state]
+    if keep:
+        _, prefix, tx = _verify_block(
+            module, inputs[:, :keep], conv, state, row_exact=False
+        )
+        tx.commit([keep])
+        want = prefix.state
+    for a, b in zip(cache.state, want):
+        assert mx.abs(a - b).max().item() < 0.05
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 @pytest.mark.parametrize("signatures", [((4, 64),) * 4, None, "trellis"])
 def test_qwen4_batch_verify_non_row_exact_engages_and_bounds(qwen4_verify, signatures):
     batch, rows = 2, 4
