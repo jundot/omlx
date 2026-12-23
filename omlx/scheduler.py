@@ -9475,7 +9475,6 @@ class Scheduler:
             if (
                 target > base_size
                 and target >= self._minimum_prefill_prefix(request)
-                and (block_size <= 0 or target % block_size != 0)
             ):
                 return target, False
             return None, False
