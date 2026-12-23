@@ -296,7 +296,7 @@ def test_existing_final_snapshot_eligibility(
     assert emitted == {request.request_id: last_emitted}
 
 
-@pytest.mark.parametrize("path", ["external", "resumable"])
+@pytest.mark.parametrize("path", ["external", "whole_prompt", "resumable"])
 @pytest.mark.parametrize(
     "base_tokens,prefill_tokens,gen_start,system_end,"
     "expected_snapshots,expected_tails,expected_chunks",
@@ -368,8 +368,9 @@ def test_prefill_end_emits_tail_snapshot_off_the_grid(
         keys = mx.zeros((1, 1, base_tokens, 1))
         cache[0].update_and_fetch(keys, keys)
 
+    scheduler.model.prefills_last_token = path == "whole_prompt"
     with patch.object(scheduler, "_emit_prefill_tail_snapshot", side_effect=tail):
-        if path == "external":
+        if path != "resumable":
             scheduler._do_external_prefill(request, request.remaining_tokens, cache)
         else:
             state = scheduler._begin_prefill(request, request.remaining_tokens, cache)
@@ -380,8 +381,13 @@ def test_prefill_end_emits_tail_snapshot_off_the_grid(
                 pass
             scheduler._emit_final_boundary_if_needed(state)
 
-    assert context.snapshots == expected_snapshots
     assert tails == expected_tails
+    if path == "whole_prompt":
+        at_end = [len(tokens)] if len(tokens) % 4 == 0 else []
+        assert context.snapshots == expected_snapshots + at_end
+        assert context.forwarded == request.remaining_tokens
+        return
+    assert context.snapshots == expected_snapshots
     assert [e[1] for e in context.events if e[0] == "forward"] == expected_chunks
 
 

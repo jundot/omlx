@@ -327,6 +327,9 @@ def apply() -> bool:
             return result
 
         def scoped_next(self, *args, **kwargs):
+            # mlx-lm: _next decodes before it joins, and asks again without tokens.
+            if self.__dict__.pop("_omlx_mtp_join_first", False):
+                return []
             realign_rows = getattr(self, "_omlx_realign_rows", None)
             if callable(realign_rows):
                 realign_rows()
@@ -377,6 +380,15 @@ def apply() -> bool:
                 waiting = _waiting_rows(self)
                 gen_batch._omlx_mtp_join_keeps_drafts = bool(
                     waiting and _join_keeps_drafts(gen_batch, waiting)
+                )
+                gen_batch._omlx_mtp_join_first = (
+                    gen_batch._omlx_mtp_join_keeps_drafts
+                    and not self._currently_processing
+                    and all(
+                        sum(map(len, segments)) == 1
+                        for _, segments, *_ in self._unprocessed_sequences
+                    )
+                    and len(gen_batch.uids) < self.completion_batch_size
                 )
             if (
                 _generation_batch_has_active_mtp(gen_batch)
@@ -1587,7 +1599,13 @@ def _batch_policy_for_next(gen_batch: Any):
         depth = depth if chain else 1
         fixed = _mtp_depth_fixed(gen_batch.model)
         if _packs_rows(gen_batch):
-            policy = StepPolicy(gen_batch.uids, depth, memory.costs, fixed=fixed)
+            policy = StepPolicy(
+                gen_batch.uids,
+                depth,
+                memory.costs,
+                fixed=fixed,
+                drafted=bool(_live_drafted_states(gen_batch)),
+            )
         else:
             policy = BatchPolicy(gen_batch.uids, depth, fixed=fixed)
         memory.seed(policy)
