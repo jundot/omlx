@@ -886,6 +886,14 @@ class TestExceptionHandlers:
         [
             (srv.SchedulerQueueFullError(current_depth=32, max_depth=32), 503, None),
             (srv.DistributedInferenceError("rank 1 is down"), 503, None),
+            (
+                srv.DecodeMemoryExceededError(
+                    message="[metal::malloc] Resource limit (499000) exceeded.",
+                    request_id="req-decode-anthropic",
+                ),
+                503,
+                "decode_memory_exceeded",
+            ),
             (RuntimeError("boom"), 500, None),
             (srv._ToolCallGenerationError({"message": "m", "code": "bad"}), 500, "bad"),
         ],

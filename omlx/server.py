@@ -1299,6 +1299,7 @@ def _decode_memory_openai_error_body(
     exc: DecodeMemoryExceededError,
     *,
     status_code: int = 503,
+    anthropic: bool = False,
 ) -> dict:
     content = _openai_error_body(
         _decode_memory_error_detail(exc),
@@ -1307,6 +1308,8 @@ def _decode_memory_openai_error_body(
     )
     content["type"] = "error"
     content["error"]["omlx_code"] = "decode_memory_exceeded"
+    if anthropic:
+        content["error"]["type"] = "api_error"
     return content
 
 
@@ -1327,7 +1330,9 @@ async def decode_memory_exceeded_handler(
         detail,
     )
     if _is_api_route(request):
-        content = _decode_memory_openai_error_body(exc)
+        content = _decode_memory_openai_error_body(
+            exc, anthropic=_is_anthropic_route(request)
+        )
     else:
         content = {"detail": detail, "omlx_code": "decode_memory_exceeded"}
     return JSONResponse(status_code=503, content=content)
@@ -3539,7 +3544,14 @@ async def _with_json_keepalive(
             return
         except DecodeMemoryExceededError as e:
             logger.warning(f"JSON keepalive decode memory exceeded: {e}")
-            yield json.dumps(_decode_memory_openai_error_body(e))
+            yield json.dumps(
+                _decode_memory_openai_error_body(
+                    e,
+                    anthropic=(
+                        http_request is not None and _is_anthropic_route(http_request)
+                    ),
+                )
+            )
             return
         except RequestAbortedError as e:
             logger.warning("JSON keepalive request aborted: %s", e)
@@ -3638,7 +3650,9 @@ async def _json_response_or_keepalive(
             logger.warning(f"JSON keepalive decode memory exceeded (fast path): {e}")
             return JSONResponse(
                 status_code=503,
-                content=_decode_memory_openai_error_body(e),
+                content=_decode_memory_openai_error_body(
+                    e, anthropic=_is_anthropic_route(http_request)
+                ),
                 headers=headers,
             )
         return Response(content=result, media_type=media_type, headers=headers)

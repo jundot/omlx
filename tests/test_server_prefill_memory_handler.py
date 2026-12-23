@@ -208,12 +208,21 @@ class TestPostCommitPrefillMemorySurface:
         assert body["error"]["omlx_code"] == "prefill_memory_exceeded"
 
     @pytest.mark.asyncio
-    async def test_json_keepalive_emits_decode_memory_error_body(self):
+    @pytest.mark.parametrize(
+        ("path", "error_type"),
+        [("/v1/chat/completions", "server_error"), ("/v1/messages", "api_error")],
+    )
+    async def test_json_keepalive_emits_decode_memory_error_body(
+        self, path, error_type
+    ):
         import json
+        from types import SimpleNamespace
 
         import omlx.server as srv
 
         class _Request:
+            url = SimpleNamespace(path=path)
+
             async def is_disconnected(self):
                 return False
 
@@ -230,6 +239,8 @@ class TestPostCommitPrefillMemorySurface:
             )
         ]
         body = json.loads("".join(chunks))
+        assert body["type"] == "error"
+        assert body["error"]["type"] == error_type
         assert body["error"]["code"] == "decode_memory_exceeded"
         assert body["error"]["omlx_code"] == "decode_memory_exceeded"
 
@@ -304,10 +315,21 @@ class TestJsonResponseOrKeepaliveFastPath:
         assert resp.body == b'{"ok": true}'
 
     @pytest.mark.asyncio
-    async def test_decode_memory_fast_failure_returns_503(self):
+    @pytest.mark.parametrize(
+        ("path", "error_type"),
+        [("/v1/chat/completions", "server_error"), ("/v1/messages", "api_error")],
+    )
+    async def test_decode_memory_fast_failure_returns_503(self, path, error_type):
         import json
+        from types import SimpleNamespace
 
         import omlx.server as srv
+
+        class _Request:
+            url = SimpleNamespace(path=path)
+
+            async def is_disconnected(self):
+                return False
 
         async def _raise_fast():
             raise DecodeMemoryExceededError(
@@ -315,9 +337,11 @@ class TestJsonResponseOrKeepaliveFastPath:
                 request_id="req-decode-fast",
             )
 
-        resp = await srv._json_response_or_keepalive(self._Request(), _raise_fast())
+        resp = await srv._json_response_or_keepalive(_Request(), _raise_fast())
         assert resp.status_code == 503
         body = json.loads(resp.body)
+        assert body["type"] == "error"
+        assert body["error"]["type"] == error_type
         assert body["error"]["code"] == "decode_memory_exceeded"
         assert body["error"]["omlx_code"] == "decode_memory_exceeded"
 
