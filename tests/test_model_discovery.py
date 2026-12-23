@@ -2930,3 +2930,133 @@ def test_splash_package_is_skipped_with_its_replacement(tmp_path, caplog):
 
     assert discover_models(tmp_path, tmp_path / "gguf") == {}
     assert "mlx-community/Qwen3.8-27B-4bit holds the same weights" in caplog.text
+
+
+def test_model_repo_id_covers_hf_cache_and_organized_dirs(tmp_path):
+    from omlx.model_discovery import model_repo_id
+
+    hub = tmp_path / "hub"
+    snapshot = hub / "models--mlx-community--gemma-4-31b-it-6bit" / "snapshots" / "abc"
+    snapshot.mkdir(parents=True)
+    assert (
+        model_repo_id(
+            "mlx-community--gemma-4-31b-it-6bit",
+            snapshot,
+            [hub],
+            source_repo_id="mlx-community/gemma-4-31b-it-6bit",
+        )
+        == "mlx-community/gemma-4-31b-it-6bit"
+    )
+
+    models_dir = tmp_path / "models"
+    organized = models_dir / "z-lab" / "gemma-4-31B-it-DFlash"
+    organized.mkdir(parents=True)
+    assert (
+        model_repo_id("gemma-4-31B-it-DFlash", organized, [models_dir])
+        == "z-lab/gemma-4-31B-it-DFlash"
+    )
+
+    flat = models_dir / "standalone-model"
+    flat.mkdir(parents=True)
+    assert model_repo_id("standalone-model", flat, [models_dir]) is None
+
+
+def test_admin_models_and_resolve_expose_canonical_repo_id(tmp_path):
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from omlx.admin import routes as admin_routes
+    from omlx.admin.auth import require_admin
+
+    models_dir = tmp_path / "models"
+    organized_path = models_dir / "mlx-community" / "Qwen4-35B-A3B-3bit-text"
+    organized_path.mkdir(parents=True)
+    hf_path = tmp_path / "hub" / "models--mlx-community--Llama-3.2-1B-Instruct-4bit"
+    hf_path.mkdir(parents=True)
+
+    fake_models = [
+        {
+            "id": "Qwen4-35B-A3B-3bit-text",
+            "model_path": str(organized_path),
+            "source_repo_id": None,
+            "model_context_length": 1048576,
+            "loaded": False,
+        },
+        {
+            "id": "mlx-community--Llama-3.2-1B-Instruct-4bit",
+            "model_path": str(hf_path),
+            "source_repo_id": "mlx-community/Llama-3.2-1B-Instruct-4bit",
+            "model_context_length": 131072,
+            "loaded": True,
+        },
+    ]
+
+    fake_pool = SimpleNamespace(
+        get_status=lambda: {"models": fake_models},
+        get_available_external_engines=lambda: {},
+        get_entry=lambda _id: None,
+    )
+    fake_settings = SimpleNamespace(
+        base_path=tmp_path,
+        model=SimpleNamespace(get_model_dirs=lambda _base: [models_dir]),
+        integrations=SimpleNamespace(splash_path=""),
+    )
+
+    admin_routes.set_admin_getters(
+        lambda: None,
+        lambda: fake_pool,
+        lambda: None,
+        lambda: fake_settings,
+    )
+    app = FastAPI()
+    app.dependency_overrides[require_admin] = lambda: True
+    app.include_router(admin_routes.router)
+    client = TestClient(app)
+
+    list_resp = client.get("/admin/api/models")
+    assert list_resp.status_code == 200
+    by_id = {m["id"]: m for m in list_resp.json()["models"]}
+    assert by_id["Qwen4-35B-A3B-3bit-text"]["repo_id"] == (
+        "mlx-community/Qwen4-35B-A3B-3bit-text"
+    )
+    assert by_id["mlx-community--Llama-3.2-1B-Instruct-4bit"]["repo_id"] == (
+        "mlx-community/Llama-3.2-1B-Instruct-4bit"
+    )
+
+    res_by_repo = client.get(
+        "/admin/api/models/resolve",
+        params={"q": "mlx-community/qwen4-35b-a3b-3bit-text"},
+    )
+    assert res_by_repo.status_code == 200
+    assert res_by_repo.json()["id"] == "Qwen4-35B-A3B-3bit-text"
+    assert res_by_repo.json()["model_context_length"] == 1048576
+
+    assert (
+        client.get("/admin/api/models/resolve", params={"q": "missing"}).status_code
+        == 404
+    )
+
+
+def test_cli_models_list_json(tmp_path, capsys):
+    from omlx import cli
+
+    models_dir = tmp_path / "models"
+    model_dir = models_dir / "z-lab" / "gemma-4-31B-it-DFlash"
+    model_dir.mkdir(parents=True)
+    (model_dir / "config.json").write_text('{"model_type": "gemma2"}')
+    (model_dir / "model.safetensors").write_bytes(b"weights")
+
+    rc = cli.models_command(
+        cli.argparse.Namespace(
+            models_action="list",
+            model_dir=[str(models_dir)],
+            json=True,
+        )
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert len(payload["models"]) == 1
+    entry = payload["models"][0]
+    assert entry["id"] == "gemma-4-31B-it-DFlash"
+    assert entry["repo_id"] == "z-lab/gemma-4-31B-it-DFlash"
