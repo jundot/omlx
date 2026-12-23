@@ -578,7 +578,9 @@ class PagedCacheManager(CacheManager):
 
         # Tail blocks by chain parent (None for a root). A tail is shorter
         # than a block, so the grid walk cannot derive its hash.
-        self._tail_index: Dict[Optional[BlockHash], "OrderedDict[BlockHash, int]"] = {}
+        self._tail_index: OrderedDict[
+            Optional[BlockHash], OrderedDict[BlockHash, int]
+        ] = OrderedDict()
         # Tails shared across conversations, capped apart from ordinary tails.
         self._shared_tails: set[BlockHash] = set()
 
@@ -1166,9 +1168,10 @@ class PagedCacheManager(CacheManager):
                 parent_hash not in self._tail_index
                 and len(self._tail_index) >= _TAIL_INDEX_MAX_PARENTS
             ):
-                self._tail_index.clear()
-                self._shared_tails.clear()
+                _, evicted = self._tail_index.popitem(last=False)
+                self._shared_tails.difference_update(evicted)
             tails = self._tail_index.setdefault(parent_hash, OrderedDict())
+            self._tail_index.move_to_end(parent_hash)
             tails.pop(tail_hash, None)
             tails[tail_hash] = token_count
             if shared:
@@ -1248,6 +1251,7 @@ class PagedCacheManager(CacheManager):
                 block.ref_count = 0
                 self.cached_block_hash_to_block.insert(tail_hash, block)
             tails.move_to_end(tail_hash)
+            self._tail_index.move_to_end(parent_hash)
             return block
         return None
 

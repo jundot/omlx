@@ -285,6 +285,10 @@ def load_tokenizer(path: Path, *, trust_remote_code: bool = False) -> Any:
             trust_remote_code=trust_remote_code,
         )
     load_chat_template(tokenizer, str(path))
+    vocab = tokenizer.get_added_vocab()
+    if "[THINK]" in vocab and "[/THINK]" in vocab:
+        tokenizer.think_start_id = vocab["[THINK]"]
+        tokenizer.think_end_id = vocab["[/THINK]"]
     return tokenizer
 
 

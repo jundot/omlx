@@ -302,6 +302,32 @@ class TestDiscoverModelsMerge:
 
         assert pool.get_entry("model-b") is entry_b
 
+    def test_rediscover_preserves_unloading_entry(self, small_mock_model_dir):
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+
+        entry_a = pool.get_entry("model-a")
+        pool._unloading_models["model-a"] = MagicMock()
+
+        pool.discover_models(str(small_mock_model_dir))
+
+        assert pool.get_entry("model-a") is entry_a
+
+    def test_rediscover_keeps_unloading_entry_missing_from_disk(
+        self, small_mock_model_dir
+    ):
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+
+        entry_b = pool.get_entry("model-b")
+        pool._unloading_models["model-b"] = MagicMock()
+
+        shutil.rmtree(small_mock_model_dir / "model-b")
+
+        pool.discover_models(str(small_mock_model_dir))
+
+        assert pool.get_entry("model-b") is entry_b
+
 
 class TestOrphanedLoadSafetyNet:
     """Tests for the post-load registry consistency check (#2307)."""
@@ -6106,6 +6132,11 @@ class TestIsMetalOutOfMemory:
         outer.__cause__ = oom
 
         assert is_metal_out_of_memory(outer) is True
+
+    def test_splash_memory_refusal(self):
+        exc = RuntimeError("Splash exited with code 1: not enough free memory to start")
+
+        assert is_metal_out_of_memory(exc) is True
 
 
 def _profile_pool(models, tmp_path, base, **profiles):

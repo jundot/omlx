@@ -12363,31 +12363,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vom Modell benötigte Dateien bleiben ausgewählt. Entfernen Sie das Häkchen bei zusätzlichen Dateien, die Sie nicht benötigen."
+            "value" : "Vom Modell benötigte Dateien sind ausgewählt. Entfernen Sie das Häkchen bei zusätzlichen Dateien, die Sie nicht benötigen."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Files the model needs stay checked. Uncheck the extras you do not want."
+            "value" : "Files the model needs are checked. Uncheck the extras you do not want."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "I file necessari al modello restano selezionati. Deseleziona gli extra che non vuoi."
+            "value" : "I file necessari al modello sono selezionati. Deseleziona gli extra che non vuoi."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Файлы, нужные модели, остаются отмеченными. Снимите отметку с ненужных дополнительных файлов."
+            "value" : "Файлы, нужные модели, отмечены. Снимите отметку с ненужных дополнительных файлов."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "模型所需的文件始终保持勾选。取消勾选不需要的其他文件。"
+            "value" : "模型所需的文件已勾选。取消勾选不需要的其他文件。"
           }
         }
       }
@@ -12496,6 +12496,42 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "必需"
+          }
+        }
+      }
+    },
+    "downloads.card.files.weights_unchecked" : {
+      "comment" : "Warning above the model card sheet's buttons when a weight file in the Files tab is unchecked",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sie haben eine Gewichtsdatei abgewählt. Ohne sie funktioniert das Modell möglicherweise nicht. Wählen Sie nur Dateien ab, die das Modell sicher nicht benötigt."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "You unchecked a weight file. The model may not work without it. Only uncheck files you know it does not need."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hai deselezionato un file di pesi. Il modello potrebbe non funzionare senza. Deseleziona solo i file che sai che non gli servono."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Вы сняли отметку с файла весов. Без него модель может не работать. Снимайте отметку только с тех файлов, которые модели точно не нужны."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "您取消勾选了权重文件。缺少该文件，模型可能无法正常工作。请仅取消勾选您确定模型不需要的文件。"
           }
         }
       }
@@ -21338,6 +21374,150 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "从磁盘删除"
+          }
+        }
+      }
+    },
+    "models.library.search.clear" : {
+      "comment" : "Accessibility label for the button that clears the Model Library search",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modellsuche löschen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Clear model search"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cancella ricerca modelli"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Очистить поиск моделей"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清除模型搜索"
+          }
+        }
+      }
+    },
+    "models.library.search.empty" : {
+      "comment" : "Empty-state message when the Model Library search has no matches",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keine passenden Modelle"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No matching models"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nessun modello corrispondente"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Нет подходящих моделей"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "没有匹配的模型"
+          }
+        }
+      }
+    },
+    "models.library.search.placeholder" : {
+      "comment" : "Placeholder and accessibility label for the Model Library search field",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modelle suchen…"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Search models…"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cerca modelli…"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Поиск моделей…"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "搜索模型…"
+          }
+        }
+      }
+    },
+    "models.library.search.subtitle" : {
+      "comment" : "Subtitle while filtering the Model Library. Placeholders: matching count, total model count, total bytes on disk",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modelle: %1$lld von %2$lld · %3$@ auf der Festplatte"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Models: %1$lld of %2$lld · %3$@ on disk"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modelli: %1$lld di %2$lld · %3$@ su disco"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Моделей: %1$lld из %2$lld · %3$@ на диске"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "模型：%1$lld / %2$lld · 磁盘占用 %3$@"
           }
         }
       }

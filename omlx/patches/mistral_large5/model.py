@@ -15,6 +15,8 @@ from .vision import MistralLarge5MultiModalProjector, build_vision_tower
 class Model(nn.Module):
     """Mistral Large 5 multimodal (Pixtral + hybrid GDP/DSA MoE) model."""
 
+    bf16_only_prefixes = ("vision_tower.", "multi_modal_projector.")
+
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
         self.config = config

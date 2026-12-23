@@ -41,6 +41,9 @@ from mlx_vlm.turboquant import (
     turboquant_enabled,
 )
 
+from .patches.vlm_batch_kv_capacity import _EARLY_GROWTH_MIN_BYTES
+from .utils.metal_sync import _sync_and_clear_cache
+
 logger = logging.getLogger(__name__)
 
 
@@ -542,12 +545,26 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         self._cached_state = None
         self._cached_state_offset = -1
 
+    def _reserve_columns(self, needed: int) -> None:
+        if self.keys is None or _state_length(self.keys) >= needed:
+            return
+        used, step = self._phys_end, self.cache_step
+        self.keys = _reserve_state_capacity(self.keys, used, needed, step)
+        self.values = _reserve_state_capacity(self.values, used, needed, step)
+        self._cached_state = None
+        self._cached_state_offset = -1
+        mx.eval(self.keys, self.values)
+        mx.synchronize()
+        if mx.get_cache_memory() >= _EARLY_GROWTH_MIN_BYTES:
+            _sync_and_clear_cache()
+
     # ---- update_and_fetch override for B>1 only ----------------------------
 
     def update_and_fetch(self, keys: mx.array, values: mx.array):
         if isinstance(self.offset, int):
             # B=1: parent's method directly (zero overhead)
             return super().update_and_fetch(keys, values)
+        self._reserve_columns(self._phys_end + keys.shape[2])
         if self._row_ends is not None:
             return self._update_rows(keys, values)
         # B>1: track per-request offset separately from state offset
@@ -678,9 +695,6 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         ends = None
         if self._row_ends is not None:
             ends = mx.array(self._row_ends)[batch_indices].reshape(-1).tolist()
-        if self.keys is not None:
-            self.keys = _filter_state(self.keys, batch_indices)
-            self.values = _filter_state(self.values, batch_indices)
         self.offset = self.offset[batch_indices]
         self.left_padding = self.left_padding[batch_indices]
         # Shift left to drop shared padding, mirroring BatchKVCache.filter().
@@ -690,12 +704,14 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         # leaves that mask min_left_pad columns wider than the dense layer's
         # keys and crashes the next decode step (#2237).
         min_left_pad = int(self.left_padding.min().item())
-        if min_left_pad > 0:
-            if self.keys is not None:
-                # Keep the spare columns past the written end.
+        if self.keys is not None:
+            if min_left_pad > 0:
                 capacity = _state_length(self.keys)
                 self.keys = _slice_state_range(self.keys, min_left_pad, capacity)
                 self.values = _slice_state_range(self.values, min_left_pad, capacity)
+            self.keys = _filter_state(self.keys, batch_indices)
+            self.values = _filter_state(self.values, batch_indices)
+        if min_left_pad > 0:
             self._phys_end -= min_left_pad
             self.left_padding = self.left_padding - min_left_pad
         if ends is not None:
