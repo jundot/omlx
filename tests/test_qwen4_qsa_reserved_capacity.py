@@ -57,7 +57,7 @@ def test_reserved_indexer_never_doubles_past_the_reservation():
     assert int(cache.index_keys.shape[1]) == 257  # logical view tracks length
 
 
-def test_unreserved_growth_still_doubles():
+def test_unreserved_growth_is_linear():
     cache = _cache()
 
     _append(cache, 0, 8)
