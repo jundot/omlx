@@ -19,6 +19,7 @@ import numpy as np
 from ... import checkpoint
 from ...tensors import Linear, from_host, load, peak_bytes, to_host
 from ...wire import HostArray
+from ..qwen4_exp.kernels import gather_experts
 from . import ROOT, Config, kernels, read_config, sparse
 
 logger = logging.getLogger("omlx_cuda_helper.minimax_m3_vl")
@@ -197,18 +198,8 @@ class _Bank:
                 rhs_indices=experts,
                 sorted_indices=True,
             )
-        return mx.gather_qmm(
-            x,
-            self.weight,
-            self.scales,
-            self.biases,
-            rhs_indices=experts,
-            transpose=True,
-            group_size=self.quant["group_size"],
-            bits=self.quant["bits"],
-            mode=self.quant.get("mode", "affine"),
-            sorted_indices=True,
-        )
+        bank = self.weight, self.scales, self.biases, self.quant
+        return gather_experts(x, bank, experts)
 
 
 class _MoE:

@@ -14,6 +14,7 @@ import mlx.core as mx
 
 from ... import checkpoint, oqh, trellis
 from ...tensors import unpack
+from ..qwen4_exp.kernels import gather_experts
 from . import kernels
 
 _L2_EPS = 1e-6
@@ -315,18 +316,7 @@ class ExpertBank:
             return mx.gather_mm(
                 x, self.weight, rhs_indices=experts, sorted_indices=True
             )
-        return mx.gather_qmm(
-            x,
-            self.weight,
-            self.scales,
-            self.biases,
-            rhs_indices=experts,
-            transpose=True,
-            group_size=self.quant["group_size"],
-            bits=self.quant["bits"],
-            mode=self.quant.get("mode", "affine"),
-            sorted_indices=True,
-        )
+        return gather_experts(x, self.bank(), experts)
 
 
 def routed(banks, x, experts, weights, limit) -> mx.array:
