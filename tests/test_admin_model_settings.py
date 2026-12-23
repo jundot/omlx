@@ -148,9 +148,12 @@ async def test_lora_adapter_is_checked_when_it_changes(tmp_path):
 
     with pytest.raises(HTTPException) as conflict:
         admin_routes._validate_model_settings(
-            entry, {"lora_adapter": str(adapter), "dflash_enabled": True}
+            entry, {"lora_adapter": str(adapter), "vlm_mtp_enabled": True}
         )
     assert conflict.value.status_code == 400
+    admin_routes._validate_model_settings(
+        entry, {"lora_adapter": str(adapter), "dflash_enabled": True}
+    )
 
     # The picker still lists the saved adapter, with why it cannot load.
     manager = MagicMock()
