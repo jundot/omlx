@@ -1482,8 +1482,8 @@ def test_qwen4_rank_two_text_positions_match_identical_mrope_plane_logits(
         mx.argmax(expected_logits, axis=-1),
     ).item()
     assert fast_cache.offset == reference_cache.offset == 20
-    fast_keys, fast_values, fast_index_keys, _ = fast_cache.state
-    reference_keys, reference_values, reference_index_keys, _ = reference_cache.state
+    fast_keys, fast_values, fast_pooled = fast_cache.state
+    reference_keys, reference_values, reference_pooled = reference_cache.state
     for fast_value, reference_value in (
         (fast_keys, reference_keys),
         (fast_values, reference_values),
@@ -1495,8 +1495,8 @@ def test_qwen4_rank_two_text_positions_match_identical_mrope_plane_logits(
             atol=2e-5,
         ).item()
     assert mx.allclose(
-        fast_index_keys,
-        reference_index_keys,
+        fast_pooled,
+        reference_pooled,
         rtol=2e-5,
         atol=2e-5,
     ).item()
@@ -1655,9 +1655,11 @@ def test_qwen4_batch_join_honors_model_owned_cache_conversion():
     import omlx.scheduler  # noqa: F401  (installs BatchGenerator cache patches)
 
     qsa_cache = QSAKVCache()
-    qsa_cache.state = (
+    qsa_cache.update_and_fetch(
         mx.arange(24, dtype=mx.float32).reshape(1, 2, 3, 4),
         mx.arange(24, 48, dtype=mx.float32).reshape(1, 2, 3, 4),
+    )
+    qsa_cache.update_indexer(
         mx.arange(12, dtype=mx.float32).reshape(1, 3, 4),
         mx.array([[5, 6, 7]], dtype=mx.int32),
     )
@@ -1733,15 +1735,15 @@ def test_qwen4_qsa_cache_round_trip_preserves_greedy_decode():
     full_cache = model.make_cache()
     prefix_cache = model.make_cache()
 
-    full = model(mx.array([[2, 3, 4, 5]], dtype=mx.int32), cache=full_cache)
-    model(mx.array([[2, 3, 4]], dtype=mx.int32), cache=prefix_cache)
+    full = model(mx.array([[2, 3, 4, 5, 6]], dtype=mx.int32), cache=full_cache)
+    model(mx.array([[2, 3, 4, 5]], dtype=mx.int32), cache=prefix_cache)
 
     restored = []
     for cache in prefix_cache:
         handler = CacheTypeRegistry.get_handler_by_class_name(type(cache).__name__)
         state = handler.extract_state(cache)
         if type(cache).__name__ == "ArraysCache":
-            restored.append(handler.reconstruct_cache(state, token_count=3))
+            restored.append(handler.reconstruct_cache(state, token_count=4))
         else:
             restored.append(handler.reconstruct_cache(state))
 
@@ -1752,14 +1754,14 @@ def test_qwen4_qsa_cache_round_trip_preserves_greedy_decode():
     restored = VLMModelAdapter(SimpleNamespace(language_model=model)).restore_cache(
         restored
     )
-    resumed = model(mx.array([[5]], dtype=mx.int32), cache=restored)
+    resumed = model(mx.array([[6]], dtype=mx.int32), cache=restored)
     expected = mx.argmax(full.logits[:, -1], axis=-1)
     actual = mx.argmax(resumed.logits[:, -1], axis=-1)
     mx.eval(expected, actual)
 
     assert mx.array_equal(actual, expected).item()
-    assert restored[1].index_keys.shape[1] == 4
-    assert restored[1].index_position_ids.shape[-1] == 4
+    assert restored[1].indexer_length == 5
+    assert restored[1].pooled_index_keys.shape[1] == 2
 
 
 def test_qwen4_verify_matches_singleton_greedy_and_rolls_back_qsa():
@@ -2691,9 +2693,8 @@ def _warm_qsa_row(length: int, start: int, index_dim: int = 4):
     values = mx.arange(start, start + 2 * length * 4, dtype=mx.float32).reshape(
         1, 2, length, 4
     )
-    cache.state = (
-        values,
-        values + 100,
+    cache.update_and_fetch(values, values + 100)
+    cache.update_indexer(
         mx.arange(start, start + length * index_dim, dtype=mx.float32).reshape(
             1, length, index_dim
         ),

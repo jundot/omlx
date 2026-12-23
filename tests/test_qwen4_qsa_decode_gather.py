@@ -1475,10 +1475,8 @@ def test_batch_bank_dropped_when_raw_bank_is_reassigned(monkeypatch):
     language, pair = _bank_setup(monkeypatch)
     pair.step()
     assert pair.fast._pooled_bank is not None
-    pair.fast.state = pair.fast.state
+    pair.fast.index_keys = pair.fast.index_keys
     assert pair.fast._pooled_bank is None
-    pair.reference.state = pair.reference.state
-    pair.step()
 
 
 def test_batch_bank_bytes_are_counted(monkeypatch):
@@ -2438,10 +2436,21 @@ class _Pair:
             for x, y in (
                 (a.keys, b.keys),
                 (a.values, b.values),
-                (a.index_keys, b.index_keys),
-                (a.index_position_ids, b.index_position_ids),
+                (a.pooled_index_keys, b.pooled_index_keys),
             ):
+                if x is None and y is None:
+                    continue
                 assert mx.array_equal(x, y).item()
+            if a.index_keys is not None and b.index_keys is not None:
+                rem = a.offset % self.attention.indexer.compress_ratio
+                if rem > 0:
+                    assert mx.array_equal(
+                        a.index_keys[:, -rem:], b.index_keys[:, -rem:]
+                    ).item()
+                    assert mx.array_equal(
+                        a.index_position_ids[..., -rem:],
+                        b.index_position_ids[..., -rem:],
+                    ).item()
 
 
 def test_deferred_rollbacks_match_the_stock_roll_through_a_running_batch(
@@ -2991,27 +3000,26 @@ def test_detach_releases_shared_qsa_index_banks_layer_by_layer(monkeypatch, tigh
         cache.state = (
             mx.zeros((1, 2, 64, 256)),
             mx.ones((1, 2, 64, 256)),
-            mx.full((2, 64, 128), i, dtype=mx.bfloat16)[:1],
-            mx.arange(128).reshape(2, 64)[:1],
+            mx.full((2, 16, 128), i, dtype=mx.bfloat16)[:1],
         )
         mx.eval(cache.state)
         layers.append(cache)
 
-    original = [layer._index_keys for layer in layers]
+    original = [layer._pooled_index_keys for layer in layers]
     released = []
 
     def record(limit):
-        replaced = sum(c._index_keys is not a for c, a in zip(layers, original))
+        replaced = sum(c._pooled_index_keys is not a for c, a in zip(layers, original))
         released.append((replaced, limit))
 
     monkeypatch.setattr(
         scheduler.BlockAwarePrefixCache, "_flush_restore_pool_if_over", record
     )
     detached = scheduler._detach_finished_row(layers)
-    limit = layers[0].index_keys.nbytes if tight else normal
+    limit = layers[0].pooled_index_keys.nbytes if tight else normal
     assert released == [(i, limit) for i in range(1, 4)]
     for i, layer in enumerate(detached):
-        assert mx.all(layer.index_keys == i).item()
+        assert mx.all(layer.pooled_index_keys == i).item()
 
     layers[0]._omlx_row_local_kv = False
     scheduler._eval_cache_layer(layers[0])

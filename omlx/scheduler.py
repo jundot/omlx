@@ -17,6 +17,7 @@ import gc
 import importlib
 import inspect
 import logging
+import math
 import threading
 import time
 import weakref
@@ -1241,7 +1242,9 @@ def _row_local_pool_limit(layer: Any) -> int | None:
     limit = _RESTORE_POOL_FLUSH_BYTES
     if mx.get_active_memory() + 2 * limit <= get_max_working_set_bytes():
         return None
-    index = layer.index_keys
+    index = getattr(layer, "pooled_index_keys", None)
+    if index is None:
+        index = getattr(layer, "index_keys", None)
     return min(limit, index.nbytes) if index is not None else None
 
 
@@ -2483,7 +2486,9 @@ def paged_cache_block_size(
     return target if target <= hi else max(hi // window * window, window)
 
 
-def system_prefix_end(request: Request, block_size: int) -> int:
+def system_prefix_end(
+    request: Request, block_size: int, *, tail_stride: int = 1
+) -> int:
     """Return where the request's shared system prefix ends, or 0.
 
     The end counts only off the block grid and before the generation prompt.
@@ -2499,12 +2504,19 @@ def system_prefix_end(request: Request, block_size: int) -> int:
         n = Scheduler._common_prefix_len(prefix_ids, token_ids)
         if len(prefix_ids) - n > 4:
             return 0
+    if tail_stride > 1:
+        n = (n // tail_stride) * tail_stride
     limit = getattr(request, "generation_prompt_start", 0) or len(token_ids) - 1
     return n if 0 < n < limit and n % block_size else 0
 
 
 def junction_end(
-    request: Request, branch: int, block_size: int, min_tokens: int
+    request: Request,
+    branch: int,
+    block_size: int,
+    min_tokens: int,
+    *,
+    tail_stride: int = 1,
 ) -> int:
     """Return where the request leaves a stored prompt it shares ``branch``
     tokens with, or 0.
@@ -2517,6 +2529,8 @@ def junction_end(
         getattr(request, "generation_prompt_start", 0)
         or len(request.prompt_token_ids or []) - 1
     )
+    if tail_stride > 1:
+        branch = (branch // tail_stride) * tail_stride
     if (
         branch - (request.cached_tokens or 0) < min_tokens
         or branch % block_size == 0
@@ -9203,9 +9217,79 @@ class Scheduler:
         if 0 < n < len(token_ids) and list(token_ids[-n:]) == list(suffix_ids):
             request.generation_prompt_start = len(token_ids) - n
 
+    @staticmethod
+    def _cache_tree_sequence_stride(cache_obj: Any) -> int:
+        if cache_obj is None:
+            return 1
+        sub_caches = getattr(cache_obj, "caches", None)
+        if isinstance(sub_caches, (list, tuple)) and sub_caches:
+            return math.lcm(
+                *(Scheduler._cache_tree_sequence_stride(sub) for sub in sub_caches)
+            )
+        stride = 1
+        if HAS_CACHE_TYPE_HANDLERS and CacheTypeRegistry is not None:
+            handler = CacheTypeRegistry.get_handler_by_class_name(
+                type(cache_obj).__name__
+            )
+            for info in handler.get_state_axis_info():
+                axis_stride = max(1, int(getattr(info, "sequence_stride", 1)))
+                stride = math.lcm(stride, axis_stride)
+        return stride
+
+    @staticmethod
+    def _resolve_tail_stride(
+        scheduler_like: Any, prompt_cache: list[Any] | None = None
+    ) -> int:
+        fn = getattr(scheduler_like, "_prefill_tail_stride", None)
+        if callable(fn):
+            return fn(prompt_cache)
+        return Scheduler._prefill_tail_stride(scheduler_like, prompt_cache)
+
+    def _prefill_tail_stride(self, prompt_cache: list[Any] | None = None) -> int:
+        if prompt_cache:
+            return math.lcm(
+                *(Scheduler._cache_tree_sequence_stride(c) for c in prompt_cache)
+            )
+        expected = getattr(
+            getattr(self, "paged_ssd_cache_manager", None),
+            "_expected_layer_cache_types",
+            None,
+        )
+        if expected and HAS_CACHE_TYPE_HANDLERS and CacheTypeRegistry is not None:
+            stride = 1
+            for class_name in set(expected):
+                handler = CacheTypeRegistry.get_handler_by_class_name(class_name)
+                for info in handler.get_state_axis_info():
+                    axis_stride = max(1, int(getattr(info, "sequence_stride", 1)))
+                    stride = math.lcm(stride, axis_stride)
+            return stride
+        cached_stride = getattr(self, "_cached_prefill_tail_stride", None)
+        if cached_stride is not None:
+            return cached_stride
+        model = getattr(self, "model", None)
+        if callable(getattr(model, "make_cache", None)):
+            try:
+                caches = make_prompt_cache(model)
+                stride = (
+                    math.lcm(
+                        *(Scheduler._cache_tree_sequence_stride(c) for c in caches)
+                    )
+                    if caches
+                    else 1
+                )
+            except Exception:
+                stride = 1
+            self._cached_prefill_tail_stride = stride
+            return stride
+        return 1
+
     def _resolve_system_prefix_end(self, request: "Request") -> None:
         """Locate where the shared system prefix ends; keep it only off the grid."""
-        end = system_prefix_end(request, self.config.paged_cache_block_size)
+        end = system_prefix_end(
+            request,
+            self.config.paged_cache_block_size,
+            tail_stride=Scheduler._resolve_tail_stride(self),
+        )
         if end:
             request.system_prefix_end = end
 
@@ -9255,6 +9339,7 @@ class Scheduler:
             lookup.get("common_prefix_tokens", 0),
             block_size,
             self._junction_min_tokens(request),
+            tail_stride=Scheduler._resolve_tail_stride(self),
         )
         if not branch:
             return
@@ -9291,14 +9376,30 @@ class Scheduler:
         """
         if not boundary_enabled:
             return None, False
+        stride = max(1, int(Scheduler._resolve_tail_stride(self)))
+        block_size = self.config.paged_cache_block_size
         gen_start = getattr(request, "generation_prompt_start", 0) or 0
         prefill_end = base_size + n_tokens - 1
         if gen_start <= 0 or gen_start == prefill_end:
+            if stride > 1 and prefill_end % stride != 0:
+                target = (prefill_end // stride) * stride
+                if (
+                    target > base_size
+                    and target >= self._minimum_prefill_prefix(request)
+                    and (block_size <= 0 or target % block_size != 0)
+                ):
+                    return target, False
+                return None, False
             return None, True
         if base_size < gen_start < prefill_end:
-            if gen_start < self._minimum_prefill_prefix(request):
-                return None, False
-            return gen_start, False
+            target = (gen_start // stride) * stride if stride > 1 else gen_start
+            if (
+                target > base_size
+                and target >= self._minimum_prefill_prefix(request)
+                and (block_size <= 0 or target % block_size != 0)
+            ):
+                return target, False
+            return None, False
         return None, False
 
     def _prefill_system_stop(
@@ -9330,7 +9431,13 @@ class Scheduler:
     ) -> None:
         """Capture the prefill state off the block grid as a tail snapshot."""
         block_size = self.config.paged_cache_block_size
-        if block_size <= 0 or total_tokens <= 0 or total_tokens % block_size == 0:
+        tail_stride = Scheduler._resolve_tail_stride(self, prompt_cache)
+        if (
+            block_size <= 0
+            or total_tokens <= 0
+            or total_tokens % block_size == 0
+            or (tail_stride > 1 and total_tokens % tail_stride != 0)
+        ):
             return
         if total_tokens < self._minimum_prefill_prefix(request):
             return
