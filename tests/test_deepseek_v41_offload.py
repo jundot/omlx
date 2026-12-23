@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from test_deepseek_v41 import raw_safetensors, write_checkpoint
 
+from omlx.oq import OQImatrixCollector
 from omlx.patches.deepseek_v41 import loading, storage
 from omlx.patches.deepseek_v41.convert import convert
 from omlx.patches.deepseek_v41.loading import load
@@ -680,34 +681,23 @@ def test_direct_quantized_experts_and_dense_projection_match_export(converted, b
         exported.close()
 
 
-def test_load_converts_wo_a_to_mxfp8_before_the_first_prefill(tmp_path):
-    """wo_a is converted at load, not at the first decode: the first prefill
-    already runs the quantized wo_a path and the block's memory drops."""
+@pytest.mark.parametrize("nax", [True, False])
+def test_wo_a_loads_packed_only_with_nax(tmp_path, monkeypatch, nax):
     source, _ = write_checkpoint(tmp_path, vision=False)
     path = source / "model.safetensors"
     weights = mx.load(str(path))
-    for key, value in list(weights.items()):
+    for key, value in weights.items():
         if key.endswith(".attn.wo_a.weight"):
-            weight = value.astype(mx.bfloat16)
-            quantized = mx.quantize(weight, group_size=32, bits=8, mode="mxfp8")
-            packed, scales = quantized[:2]
-            weights[key] = mx.dequantize(
-                packed,
-                scales,
-                None,
-                group_size=32,
-                bits=8,
-                mode="mxfp8",
-                dtype=mx.bfloat16,
-            )
+            weights[key] = mx.ones(value.shape, mx.bfloat16)
     mx.save_safetensors(str(path), weights)
+    monkeypatch.setattr(loading, "is_nax_available", lambda: nax)
     model, _ = load(source)
     try:
-        assert all(
-            getattr(layer.attn.wo_a, "mode", None) == "mxfp8"
-            for layer in model.language_model.layers
-        )
-        assert model.language_model.repacked_bytes > 0
+        layers = model.language_model.layers
+        assert [hasattr(layer.attn.wo_a, "mode") for layer in layers] == [nax] * 5
+        OQImatrixCollector().install(model)
+        logits = model(mx.array([[3, 4]]), cache=model.language_model.make_cache())
+        assert mx.isfinite(logits).all().item()
     finally:
         model.close()
 
