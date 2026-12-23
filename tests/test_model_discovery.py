@@ -1881,18 +1881,7 @@ class TestTwoLevelDiscovery:
         assert models["llama-3b"].model_path == str(
             tmp_path / "mlx-community" / "llama-3b"
         )
-
-    def test_two_level_org_folder_sets_source_repo_id(self, tmp_path):
-        """An org/model folder names the Hub repo it was downloaded from."""
-        self._make_model(tmp_path / "mlx-community" / "gemma-4-31b-it-6bit")
-        self._make_model(tmp_path / "flat-model")
-
-        models = discover_models(tmp_path)
-        assert (
-            models["gemma-4-31b-it-6bit"].source_type,
-            models["gemma-4-31b-it-6bit"].source_repo_id,
-        ) == ("local", "mlx-community/gemma-4-31b-it-6bit")
-        assert models["flat-model"].source_repo_id is None
+        assert models["llama-3b"].source_repo_id == "mlx-community/llama-3b"
 
 
 class TestDiscoverModelsFromDirs:
@@ -2877,6 +2866,7 @@ class TestGgufDiscovery:
             "qwen3_5",
         )
         assert model.source_path == str(repo / "Q-UD-Q4_K_M.gguf")
+        assert model.source_repo_id == "unsloth/Q-GGUF"
         name = model_display_name(
             model.model_id,
             model.model_path,
@@ -2899,17 +2889,6 @@ class TestGgufDiscovery:
 
         # Without a folder root GGUF repos are skipped, never taken for checkpoints.
         assert discover_models(models_dir) == {}
-
-    def test_org_folder_gguf_sets_source_repo_id(self, tmp_path, write_gguf):
-        models_dir = tmp_path / "models"
-        write_gguf(models_dir / "unsloth" / "Q-GGUF" / "Q-Q8_0.gguf", QWEN_GGUF)
-
-        model = discover_models(models_dir, tmp_path / "gguf")["Q-Q8_0"]
-
-        assert (model.source_type, model.source_repo_id) == (
-            "local",
-            "unsloth/Q-GGUF",
-        )
 
     def test_hf_cache_gguf_of_any_architecture(self, tmp_path, write_gguf):
         hub = tmp_path / "hub"
