@@ -32,8 +32,9 @@ from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
 from mlx_vlm.utils import get_model_path
 
+from ...custom_kernels.nax import is_nax_available
 from ...model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
-from ...patches import qwen35_packed_linear
+from ...patches import qwen35_packed_linear, qwen35_verify_qmm
 from .drafter import DFlashDrafter
 from .variants import apply_partial_rope, load_mask_embedding
 from .vocabulary import DraftVocabulary
@@ -43,6 +44,7 @@ logger = logging.getLogger(__name__)
 _FP16_MAX = 65504.0
 _CAUSAL_DFLASH2_BLOCK = 4
 _READ_WIDE_BLOCK = 16
+_MATRIX_TILE_ROWS = 8
 
 
 _qwen4_target_depth = ContextVar("qwen4_dflash2_target_depth", default=None)
@@ -88,6 +90,8 @@ def resolve_block_size(
         model, "candidate_selector"
     ):
         default = min(trained, _CAUSAL_DFLASH2_BLOCK)
+    elif not is_nax_available():
+        default = min(trained, _MATRIX_TILE_ROWS)
     block = int(requested or default or 0)
     if block <= 1:
         raise ValueError("DFlash block size must cover the anchor and one proposal")
@@ -367,6 +371,7 @@ def load_dflash_drafter(
     if qwen35_packed_linear.enabled(target_model):
         packed = qwen35_packed_linear.pack_drafter(model)
         logger.info("DFlash drafter packed 4-bit projections: %d layers", packed)
+    qwen35_verify_qmm.choose_routes(target_model, model)
     softcap_mode = dflash_cfg.get("selector_softcap_mode", "before_correction")
     if softcap_mode not in ("before_correction", "after_correction"):
         raise ValueError(f"Unknown selector_softcap_mode {softcap_mode!r}")

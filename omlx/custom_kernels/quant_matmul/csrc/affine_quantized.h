@@ -560,6 +560,18 @@ dequantize(const device uint8_t* w, U scale, U bias, threadgroup U* w_local) {
   }
 }
 
+constexpr constant float kHalfTileScale = 16.0f;
+
+template <typename W, typename T>
+METAL_FUNC W tile_weight(T value) {
+  if constexpr (metal::is_same_v<W, T>) {
+    return value;
+  } else {
+    // Metal: fast math narrows a plain product to fp16 factors, which lose bits.
+    return W(fma(float(value), kHalfTileScale, 0.0f));
+  }
+}
+
 template <
     typename T,
     short BROWS,
@@ -568,7 +580,8 @@ template <
     short reduction_dim,
     short tgp_size,
     short group_size,
-    short bits>
+    short bits,
+    typename S = T>
 struct QuantizedBlockLoader {
   static_assert(
       BCOLS <= group_size,
@@ -599,13 +612,13 @@ struct QuantizedBlockLoader {
 
   threadgroup T* dst;
   const device uint8_t* src;
-  const device T* scales;
-  const device T* biases;
+  const device S* scales;
+  const device S* biases;
 
   QuantizedBlockLoader(
       const device uint8_t* src_,
-      const device T* scales_,
-      const device T* biases_,
+      const device S* scales_,
+      const device S* biases_,
       const int src_ld_,
       threadgroup T* dst_,
       ushort simd_group_id [[simdgroup_index_in_threadgroup]],
@@ -630,8 +643,8 @@ struct QuantizedBlockLoader {
       return;
     }
 
-    T scale = *scales;
-    T bias = *biases;
+    T scale = tile_weight<T>(*scales);
+    T bias = tile_weight<T>(*biases);
     for (int i = 0; i < n_reads; i++) {
       dequantize<T, pack_factor, bits>(
           src + i * bytes_per_pack, scale, bias, dst + i * pack_factor);
@@ -657,8 +670,8 @@ struct QuantizedBlockLoader {
       return;
     }
 
-    T scale = *scales;
-    T bias = *biases;
+    T scale = tile_weight<T>(*scales);
+    T bias = tile_weight<T>(*biases);
     for (int i = 0; i < n_reads; i++) {
       dequantize<T, pack_factor, bits>(
           (device uint8_t*)(src + i * bytes_per_pack),
@@ -1090,15 +1103,16 @@ template <
     const bool aligned_N,
     const int BM = 32,
     const int BK = 32,
-    const int BN = 32>
+    const int BN = 32,
+    typename W = T>
 METAL_FUNC void qmm_t_impl(
     const device uint32_t* w,
     const device T* scales,
     const device T* biases,
-    const device T* x,
+    const device W* x,
     device T* y,
-    threadgroup T* Xs,
-    threadgroup T* Ws,
+    threadgroup W* Xs,
+    threadgroup W* Ws,
     const constant int& K,
     const constant int& N,
     const constant int& M,
@@ -1121,18 +1135,19 @@ METAL_FUNC void qmm_t_impl(
 
   // Instantiate the appropriate BlockMMA and Loader
   using mma_t = mlx::steel::
-      BlockMMA<T, T, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
+      BlockMMA<W, T, BM, BN, BK, WM, WN, false, true, BK_padded, BK_padded>;
   using loader_x_t =
-      mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
+      mlx::steel::BlockLoader<W, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
   using loader_w_t = QuantizedBlockLoader<
-      T,
+      W,
       BN,
       BK,
       BK_padded,
       1,
       WM * WN * SIMD_SIZE,
       group_size,
-      bits>;
+      bits,
+      T>;
 
   // Set the block
   const int K_w = K * bytes_per_pack / pack_factor;

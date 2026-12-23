@@ -19,6 +19,7 @@ import mlx.nn as nn
 
 from .m5_gather_qmm_a8 import _mtp_module_ids, tag_routed_a8_modules
 from .mlx_vlm_muse_glimmer_compat import is_applied as muse_compat_applied
+from .mlx_vlm_mtp.qwen35_verify_linear import verify_is_armed
 from .qwen35_packed_linear import PackedLinear
 from .qwen35_q4_mlp import apply_muse_glimmer_q4_prefill_patch
 
@@ -364,6 +365,8 @@ def _shape_eligible(x: mx.array, config: OqA8Config) -> bool:
     # Decode is out of scope for version 1; the kernel is built for
     # prefill and the tiles start at 32 rows.
     if x.ndim < 2 or x.dtype not in (mx.float16, mx.bfloat16):
+        return False
+    if verify_is_armed():
         return False
     if x.shape[-2] <= 1 or x.shape[-2] < config.min_tokens:
         return False
