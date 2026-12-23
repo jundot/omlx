@@ -1937,7 +1937,7 @@ def test_long_qsa_rows_reuse_kv_and_match_gather_after_rollback(
     generator = SimpleNamespace(_generation_batch=SimpleNamespace(prompt_cache=[batch]))
     scheduler._eval_cache_layer(batch)
     assert batch._independent is not None
-    assert scheduler._eval_generation_batch_cache(generator) == 8
+    assert scheduler._eval_generation_batch_cache(generator) == 9
     assert batch._independent is not None
 
     for step in range(6):

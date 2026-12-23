@@ -6914,7 +6914,24 @@ def test_batched_head_matches_row_caches_across_depth_changes(size, family, stoc
                             ).serialize_state(reference)
                         ),
                     ):
-                        assert mx.allclose(tensor, expected, rtol=1e-4, atol=1e-4)
+                        if tensor is None or expected is None:
+                            assert tensor is None and expected is None
+                        else:
+                            assert mx.allclose(tensor, expected, rtol=1e-4, atol=1e-4)
+                    if hasattr(actual, "pooled_index_keys") and hasattr(
+                        reference, "pooled_index_keys"
+                    ):
+                        for attr in ("index_keys", "index_position_ids"):
+                            a_tail = getattr(actual, attr, None)
+                            r_tail = getattr(reference, attr, None)
+                            if a_tail is None or r_tail is None:
+                                assert (a_tail is None or a_tail.size == 0) and (
+                                    r_tail is None or r_tail.size == 0
+                                )
+                            else:
+                                assert mx.allclose(
+                                    a_tail, r_tail, rtol=1e-4, atol=1e-4
+                                )
         batched_head.flush(owner)
         assert owner.head is None
         assert all(state.mtp_cache for state in states)

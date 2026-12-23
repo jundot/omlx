@@ -650,7 +650,15 @@ def _qwen4_layers():
     return [ArraysCache(size=2), qsa.QSAKVCache(), ArraysCache(size=2), qsa.QSAKVCache()]
 
 
-def _fill_qsa(cache, n, positions=None):
+def _position_aware_rope(x, pos):
+    if pos.ndim == 3:
+        shift = mx.mean(pos.astype(mx.float32), axis=0)[..., None] * 1e-3
+    else:
+        shift = pos.astype(mx.float32)[..., None] * 1e-3
+    return x + shift.astype(x.dtype)
+
+
+def _fill_qsa(cache, n, positions=None, *, pool=False):
     cache.update_and_fetch(
         mx.random.normal((1, 2, n, 64)).astype(mx.bfloat16),
         mx.random.normal((1, 2, n, 64)).astype(mx.bfloat16),
@@ -659,6 +667,8 @@ def _fill_qsa(cache, n, positions=None):
         mx.random.normal((1, n, 16)).astype(mx.bfloat16),
         mx.arange(n, dtype=mx.int32)[None] if positions is None else positions,
     )
+    if pool:
+        cache.pooled_indexer_keys(4, lambda x: x, _position_aware_rope)
 
 
 @pytest.mark.parametrize(("scheme", "bits"), [("affine8", 8.0), ("affine4", 4.0)])
@@ -757,7 +767,7 @@ def test_qwen4_qsa_quantized_ssd_prefix_cache_roundtrip_zero_shift(
     )
     for cache in (caches[1], caches[3]):
         _fill_qsa(cache, 16)
-        _fill_qsa(cache, 16, image_positions)
+        _fill_qsa(cache, 16, image_positions, pool=True)
     mx.eval([c.state for c in caches])
 
     extracted = []
@@ -814,11 +824,10 @@ def test_qwen4_qsa_quantized_ssd_prefix_cache_roundtrip_zero_shift(
             caches[1].keys + caches[1].values, restored[1].keys + restored[1].values
         ):
             assert mx.array_equal(part[..., :32, :], restored_part).item()
-        assert mx.array_equal(caches[1].index_keys, restored[1].index_keys).item()
-        assert restored[1].index_position_ids.shape == (3, 1, 32)
         assert mx.array_equal(
-            caches[1].index_position_ids, restored[1].index_position_ids
+            caches[1].pooled_index_keys, restored[1].pooled_index_keys
         ).item()
+        assert restored[1].indexer_aligned_with(32)
 
         packed = mx.array(restored[1].keys[0])
         scheduler._turboquant_kv_scheme = scheme

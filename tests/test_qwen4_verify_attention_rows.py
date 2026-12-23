@@ -226,11 +226,14 @@ def _state(cache):
     arrays = [
         cache.keys[..., : cache.offset, :],
         cache.values[..., : cache.offset, :],
+        cache.pooled_index_keys,
         cache.index_keys,
         cache.index_position_ids,
     ]
-    copies = [mx.array(a) for a in arrays]
-    mx.eval(copies)
+    copies = [None if a is None else mx.array(a) for a in arrays]
+    eval_list = [a for a in copies if a is not None]
+    if eval_list:
+        mx.eval(eval_list)
     return copies
 
 
@@ -407,24 +410,32 @@ def test_gathered_verify_keeps_causal_rows_after_rollback(shared_prefill, width)
         expected = _serial(attn, reference, x, text_positions=True)
         assert _bit_equal(verified, expected)
         for actual, wanted in zip(_state(cache), _state(reference)):
-            assert _bit_equal(actual, wanted)
+            assert (actual is None and wanted is None) or _bit_equal(actual, wanted)
         cache.trim(width - 1)
         reference.trim(width - 1)
 
 
 def _copy_quant_cache(cache):
-    copy = language.QSAQuantizedKVCache(group_size=cache.group_size, bits=cache.bits)
-    copy.state = tuple(
-        tuple(mx.array(p) for p in part) if isinstance(part, tuple) else mx.array(part)
-        for part in cache.state
+    copy = language.QSAQuantizedKVCache.__new__(language.QSAQuantizedKVCache)
+    copy.__dict__.update(
+        (
+            name,
+            tuple(mx.array(p) for p in value)
+            if isinstance(value, tuple)
+            else (mx.array(value) if isinstance(value, mx.array) else value),
+        )
+        for name, value in vars(cache).items()
     )
     return copy
 
 
 def _quant_state(cache):
-    keys, values, index_keys, positions = cache.state
-    copies = [mx.array(a) for a in (*keys, *values, index_keys, positions)]
-    mx.eval(copies)
+    keys, values, pooled = cache.state
+    arrays = [*keys, *values, pooled, cache.index_keys, cache.index_position_ids]
+    copies = [None if a is None else mx.array(a) for a in arrays]
+    eval_list = [a for a in copies if a is not None]
+    if eval_list:
+        mx.eval(eval_list)
     return copies
 
 
@@ -439,7 +450,7 @@ def test_quantized_verify_rows_equal_serial_decode_steps(shared_prefill, bits, c
         x = (mx.random.normal((1, 4, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
         assert _bit_equal(_verify(attn, cache, x), _serial(attn, reference, x))
         for got, want in zip(_quant_state(cache), _quant_state(reference)):
-            assert _bit_equal(got, want)
+            assert (got is None and want is None) or _bit_equal(got, want)
         cache.trim(2)
         reference.trim(2)
 
