@@ -36,6 +36,7 @@ from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
 
 from omlx.affine4 import Affine8KVCache
 from omlx.api.grammar import GrammarConstraintProcessor
+from omlx.api.thinking import ThinkingBudgetProcessor
 from omlx.engine.vlm import VLMBatchedEngine
 from omlx.model_settings import ModelSettings
 from omlx.models.vlm import VLMModelAdapter
@@ -6889,6 +6890,85 @@ def test_batched_head_drafts_between_commit_boundaries(monkeypatch, family):
         assert together == run()
     finally:
         mlx_lm_mtp.set_mtp_active(previous)
+        mlx_lm_mtp.set_mtp_depth(previous_depth)
+
+
+@pytest.mark.parametrize("stochastic", [False, True])
+@pytest.mark.parametrize(
+    "budget,row_verified,row_drafted",
+    [
+        (9, {9}, {5, 9}),
+        (10, {9, 13}, {9, 13}),
+        (11, {13}, {9, 13}),
+        (12, {13}, {9, 13}),
+        (1000, set(), set()),
+    ],
+)
+def test_thinking_budget_batches_until_it_can_act(
+    monkeypatch, budget, row_verified, row_drafted, stochastic
+):
+    active = mlx_lm_mtp.is_mtp_active()
+    previous_depth = mlx_lm_mtp.get_mtp_depth()
+    mlx_lm_mtp.set_mtp_active(True)
+    mlx_lm_mtp.set_mtp_depth(3)
+    verify, draft = bg._run_verify_cycle_chain, batched_head.draft
+    backbone = bg._call_backbone_captured
+    cycles, shared, drafted = {}, [], []
+
+    def record_cycle(row, state, **kwargs):
+        emitted = len(row.tokens[0])
+        cycles[state.uid, emitted] = state.drafts.tolist()
+        settled = kwargs.get("greedy_result"), kwargs.get("stochastic_result")
+        if state.uid == 0 and settled != (None, None):
+            shared.append(emitted)
+        return verify(row, state, **kwargs)
+
+    def record_draft(batch, jobs):
+        drafted.append(len(jobs[0][0].tokens[0]))
+        return draft(batch, jobs)
+
+    def accept_drafts(model, inputs, *args, **kwargs):
+        logits, *rest = backbone(model, inputs, *args, **kwargs)
+        targets = mx.concatenate(
+            [inputs[:, 1:], mx.argmax(logits[:, -1:], axis=-1)], axis=1
+        )
+        hit = mx.arange(logits.shape[-1]) == targets[..., None]
+        return (mx.where(hit, 0.0, -float("inf")), *rest)
+
+    monkeypatch.setattr(bg, "_DepthController", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bg, "_batch_policy_for_next", lambda batch: None)
+    monkeypatch.setattr(bg, "_run_verify_cycle_chain", record_cycle)
+    monkeypatch.setattr(batched_head, "draft", record_draft)
+    monkeypatch.setattr(bg, "_call_backbone_captured", accept_drafts)
+    try:
+        mx.random.seed(173)
+        model = _model("qwen_vlm")
+        mx.eval(model.parameters())
+
+        def run():
+            cycles.clear(), shared.clear(), drafted.clear()
+            output, _ = generate(
+                model,
+                [[3, 4, 5], [3, 6, 7]],
+                [40, 40],
+                processors=[[ThinkingBudgetProcessor([31], budget)], []],
+                samplers=(
+                    [_coupled_sampler(0), _coupled_sampler(1)] if stochastic else None
+                ),
+            )
+            return output, dict(cycles)
+
+        batched = run()
+        starts = {emitted for uid, emitted in batched[1] if uid == 0}
+        assert starts - set(shared) == row_verified
+        assert starts - set(drafted) == row_drafted
+        assert budget == 1000 or batched[0][0].index(31) == budget - 1
+        if not stochastic:
+            monkeypatch.setattr(bg, "_live_processors", lambda procs, positions: procs)
+            assert batched == run()
+            assert not shared and not drafted
+    finally:
+        mlx_lm_mtp.set_mtp_active(active)
         mlx_lm_mtp.set_mtp_depth(previous_depth)
 
 

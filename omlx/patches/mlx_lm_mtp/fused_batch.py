@@ -508,6 +508,11 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
         drafter is None
         and cache is not None
         and batched_head.eligible(batch, rows)
+        # The verify rows advance a processor before the head drafts.
+        and all(
+            bg._live_processors(bg._proc_list(row), depth + 1 + state.depth) is None
+            for _, row, state in rows
+        )
         and not all(bg._context_copy_drafts(row, state, []) for _, row, state in rows)
     )
     if not use_head_batch:
@@ -558,11 +563,12 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
             )
         )
     )
-    if depth > 0 and all(
-        bg._is_greedy(row) and bg._proc_list(row) is None for _, row, _ in rows
-    ):
+    raw_logits = depth > 0 and all(
+        bg._live_processors(bg._proc_list(row), depth + 1) is None for _, row, _ in rows
+    )
+    if raw_logits and all(bg._is_greedy(row) for _, row, _ in rows):
         # Resolve all acceptance counts and token IDs in one host transfer.
-        # Stateful processors and stochastic samplers retain their row path.
+        # Live processors and stochastic samplers retain their row path.
         targets = bg._greedy_targets(bg._logprobs(logits))
         drafts = inputs[:, 1:].astype(mx.int32)
         matches = (targets[:, :-1] == drafts).astype(mx.int32)
@@ -578,9 +584,7 @@ def _advance_group(batch, depth, rows, replacements, *, cache=None):
                 mx.take_along_axis(targets, accepted, axis=1),
             )
         greedy_results = host_arr.tolist()
-    elif depth > 0 and all(
-        not bg._is_greedy(row) and bg._proc_list(row) is None for _, row, _ in rows
-    ):
+    elif raw_logits and not any(bg._is_greedy(row) for _, row, _ in rows):
         samplers = [bg._resolve_sampler(row) for _, row, _ in rows]
         drafts = inputs[:, 1:]
         draft_qs = [state.draft_accept_lps for _, _, state in rows]
