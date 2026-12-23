@@ -17,6 +17,7 @@ the classification logic are exercised regardless.
 from __future__ import annotations
 
 import sys
+from importlib import import_module
 from types import SimpleNamespace
 
 import numpy as np
@@ -26,6 +27,11 @@ from omlx.patches import qwen35_q4_mlp as q4
 from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
 
 mx = pytest.importorskip("mlx.core")
+mlx_nn = import_module("mlx.nn")
+qad_dispatch = import_module("omlx.patches.qwen35_oq_a8")
+numerics_revision_for_model = import_module(
+    "omlx.cache.paged_ssd_cache"
+).numerics_revision_for_model
 
 GROUP_SIZE = 64
 
@@ -1344,6 +1350,90 @@ def _quantize_muse_linears(module, names, bits=4):
         )
 
 
+def _muse_qad_layer():
+    layer = mlx_nn.Module()
+    layer.mlp = mlx_nn.Module()
+    layer.self_attn = mlx_nn.Module()
+    for block, names in (
+        (layer.mlp, ("gate_proj", "up_proj", "down_proj")),
+        (layer.self_attn, ("q_proj", "k_proj", "v_proj", "gate_proj", "o_proj")),
+    ):
+        for name in names:
+            linear = _quantized_linear(512, 512, 4)
+            linear.set_dtype(mx.bfloat16)
+            for attr in ("scales", "biases"):
+                t = getattr(linear, attr)
+                setattr(linear, attr, mx.repeat(t[:, ::4], 4, axis=1))
+            setattr(block, name, linear)
+    return layer
+
+
+@requires_kernels
+@pytest.mark.parametrize(
+    "mismatch, faster",
+    [(None, True), (None, False), ("scales", True), ("biases", True)],
+)
+def test_muse_qad_requires_the_whole_affine_grid(monkeypatch, mismatch, faster):
+    mx.random.seed(23)
+    model = mlx_nn.Module()
+    model.layers = [_muse_qad_layer() for _ in range(4)]
+    _opt_in(model)
+    if mismatch:
+        t = getattr(model.layers[-1].self_attn.o_proj, mismatch)
+        t[-1, -1] = t[-1, -1] + 1
+
+    probes = []
+
+    def measure(key, candidate, stock, **kwargs):
+        grouped, original = candidate(), stock()
+        mx.eval(grouped, original)
+        probes.append((len(grouped), len(original)))
+        return faster
+
+    monkeypatch.setattr(qad_dispatch, "faster_on_this_gpu", measure)
+    layer = model.layers[0]
+    gate = layer.mlp.gate_proj
+    x = mx.random.normal((2, 129, 512)).astype(mx.bfloat16)
+    x[0, 0] = 127
+    x[0, 1] = -127
+    baseline = qad_dispatch.oq_a8_linear(gate, x)
+    original_revision = numerics_revision_for_model(model)
+    qad_dispatch._prepare_muse_qad(model)
+    result = qad_dispatch.oq_a8_linear(gate, x)
+    revision = numerics_revision_for_model(model)
+    if mismatch or not faster:
+        assert revision == original_revision
+        assert qad_dispatch.classify_linear(gate).group_size == 64
+        assert mx.array_equal(result, baseline).item()
+        assert probes == ([] if mismatch else [(4, 4)])
+        return
+
+    qad_dispatch._prepare_muse_qad(model)
+    assert probes == [(4, 4)]
+    assert revision == "a8-prefill-1,muse-qad-1"
+    assert result.shape == (2, 129, 512)
+    x32 = np.array(x.astype(mx.float32)).reshape(-1, 512)
+    qa, sa, ra = quantize_activations(x32, 0)
+    reference = affine_reference(
+        qa,
+        sa,
+        ra,
+        unpack_codes(np.array(gate.weight), 4, 512),
+        np.array(gate.scales.astype(mx.float32)),
+        np.array(gate.biases.astype(mx.float32)),
+        0,
+    )
+    expected = mx.array(reference.astype(np.float32)).astype(mx.bfloat16)
+    assert mx.array_equal(result.reshape(-1, 512), expected).item()
+
+    activation = qad_dispatch._swiglu()
+    u = qad_dispatch.oq_a8_linear(layer.mlp.up_proj, x)
+    down = qad_dispatch.oq_a8_linear(layer.mlp.down_proj, activation(result, u))
+    fused = qad_dispatch.oq_a8_mlp(layer.mlp, x, activation)
+    assert mx.array_equal(fused, down).item()
+    assert qad_dispatch.oq_a8_mlp(layer.mlp, x[:, :1], activation) is None
+
+
 @requires_kernels
 def test_muse_attention_wrapper_routes_prefill_and_leaves_decode_untouched(
     monkeypatch,
@@ -1421,10 +1511,15 @@ def test_muse_a8_patch_stays_outside_the_q4_wrappers(monkeypatch):
     monkeypatch.setattr(q4, "_has_native_qmm", lambda: True)
 
     assert dispatch._patch_muse_glimmer_a8() is True
+    wrappers = [
+        (cls, cls.__call__, cls._omlx_oq_a8_original_call) for cls in (MLP, Attention)
+    ]
     assert q4.apply_muse_glimmer_q4_prefill_patch() is True
     assert dispatch._patch_muse_glimmer_a8() is True
 
-    for cls in (MLP, Attention):
+    for cls, wrapper, original in wrappers:
+        assert cls.__call__ is wrapper
+        assert cls._omlx_oq_a8_original_call is original
         assert cls.__call__.__module__ == dispatch.__name__
         assert cls._omlx_oq_a8_original_call.__module__ == q4.__name__
 
