@@ -252,8 +252,9 @@ class _PrefixCache:
             expected_block_size_tokens=block_size,
             gdn_sidecar_state_dtype=config.gdn_sidecar_state_dtype,
         )
+        numerics = numerics_revision(model)
         self.ssd.set_expected_layer_signature(
-            layout.layer_cache_types, numerics=numerics_revision(model)
+            layout.layer_cache_types, numerics=numerics
         )
         self.ssd.invalidate_stale_layer_signature()
         self.paged = PagedCacheManager(
@@ -262,6 +263,7 @@ class _PrefixCache:
             model_name=model_name,
             initial_blocks=config.initial_cache_blocks,
         )
+        self.paged.cache_revision = numerics
         self.paged.set_paged_ssd_cache_manager(self.ssd)
         self.blocks = BlockAwarePrefixCache(
             layout,
