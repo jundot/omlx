@@ -2712,7 +2712,7 @@ class VLMBatchedEngine(BaseEngine):
             except Exception:
                 logger.warning("Qwen ANE prefill not enabled", exc_info=True)
 
-        # Dense Qwen3.5-family 4-bit projections -> tile-repacked layout for
+        # Dense Qwen3.5 and Muse Glimmer 4-bit projections are repacked for
         # the M5 tensor units. Replaces the layers in place, so resident
         # memory does not grow; runs on the MLX executor before any forward.
         try:
@@ -2723,9 +2723,9 @@ class VLMBatchedEngine(BaseEngine):
                     self._vlm_model,
                 )
                 if packed:
-                    logger.info("Qwen packed 4-bit projections: %d layers", packed)
+                    logger.info("Packed 4-bit projections: %d layers", packed)
         except Exception:
-            logger.warning("Qwen packed 4-bit projections not applied", exc_info=True)
+            logger.warning("Packed 4-bit projections not applied", exc_info=True)
 
         _fix_processor_none_pixels(self._processor)
         self._diffusion_family = self._detect_diffusion_family()
