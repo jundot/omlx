@@ -1810,6 +1810,8 @@ class SplashEngine(BaseEngine):
         budget = kwargs.get("thinking_budget")
         if budget is not None and self._target.binary.accepts_thinking_budget:
             body["thinking_token_budget"] = budget
+        if kwargs.get("bypass_prefix_cache"):
+            body["cache_salt"] = uuid.uuid4().hex
         return body
 
     async def _stream(
