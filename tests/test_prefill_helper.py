@@ -41,9 +41,12 @@ from omlx.engine.vlm import VLMBatchedEngine
 from omlx.oqh import remote_search
 from omlx.patches.deepseek_v41.language import LanguageModel
 from omlx.patches.deepseek_v41.storage import DiskEngramEmbedding
-from omlx.patches.mlx_lm_mtp import prompt_priming
+from omlx.patches.mlx_lm_mtp import drafter_target, prompt_priming
 from omlx.patches.mlx_vlm_minimax_m3_compat import (
     apply_mlx_vlm_minimax_m3_compat_patch,
+)
+from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+    apply_mlx_vlm_muse_glimmer_compat_patch,
 )
 from omlx.prefill_helper import agent, launcher, lending, streaming, wire
 from omlx.prefill_helper import manager as manager_module
@@ -64,6 +67,7 @@ GLM = adapter_for("glm5_next")
 QWEN4 = adapter_for("qwen4_exp")
 MINIMAX = adapter_for("minimax_m3_vl")
 INKLING2 = adapter_for("inkling2")
+MUSE = adapter_for("muse_glimmer")
 QWEN35 = adapter_for("qwen3_5")
 _TABLES = tempfile.TemporaryDirectory(prefix="omlx-prefill-helper-")
 _TABLE_IDS = itertools.count()
@@ -2847,6 +2851,48 @@ def test_inkling2_split_matches_whole_model(k, prefix):
     _split_matches(INKLING2, _inkling2, ids, [20, 10], k, prefix, _inkling2_state)
 
 
+def _muse():
+    apply_mlx_vlm_muse_glimmer_compat_patch()
+    muse = importlib.import_module("mlx_vlm.models.muse_glimmer.language")
+    sliding = [True, True, True, False, True, True]
+    args = muse.TextConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=len(sliding),
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        sliding_window=5,
+        layer_types=["sliding_attention" if s else "full_attention" for s in sliding],
+        layer_rope_theta=[10000.0 if s else 0 for s in sliding],
+    )
+    mx.random.seed(7)
+    lm = muse.LanguageModel(args)
+    lm.apply(lambda p: p + mx.random.uniform(-0.3, 0.3, p.shape) if p.ndim == 1 else p)
+    mx.eval(lm.parameters())
+    return lm
+
+
+def _muse_drafter_target():
+    lm = _muse()
+    drafter_target.apply(lm)
+    return lm
+
+
+def _muse_state(cache):
+    state = MUSE.prefix_state(cache, len(cache))
+    return [np.asarray(state[name]) for name in sorted(state)]
+
+
+@pytest.mark.parametrize("k", [2, 4])
+@pytest.mark.parametrize("sizes", [[3, 9, 1, 6], [9, 2, 1, 1]])
+@pytest.mark.parametrize("prefix", [0, 1])
+def test_muse_split_matches_whole_model(k, sizes, prefix):
+    ids = mx.array(np.random.default_rng(5).integers(3, 58, (1, 20)))
+    _split_matches(MUSE, _muse, ids, sizes, k, prefix, _muse_state)
+
+
 @pytest.mark.parametrize(
     "factory,make,adapter,k,state_of",
     [
@@ -2860,8 +2906,15 @@ def test_inkling2_split_matches_whole_model(k, prefix):
             5,
             _inkling2_state,
         ),
+        (
+            lambda: (_muse(), SimpleNamespace(model_type="muse_glimmer")),
+            _muse,
+            MUSE,
+            4,
+            _muse_state,
+        ),
     ],
-    ids=["glm", "qwen4", "qwen35", "inkling2"],
+    ids=["glm", "qwen4", "qwen35", "inkling2", "muse"],
 )
 def test_scheduler_family_helper_prefill_matches_local(
     factory, make, adapter, k, state_of
@@ -2961,8 +3014,9 @@ def test_minimax_split_matches_whole_model(k, prefix):
         (QWEN4, _qwen4_compiled, [12, 10, 5, 1, 5, 1]),
         (QWEN35, _qwen35, [12, 10, 5, 1, 5, 1]),
         (MINIMAX, _minimax, [96, 94, 9, 1, 5, 1]),
+        (MUSE, _muse, [12, 10, 5, 1, 5, 1]),
     ],
-    ids=["glm", "qwen4", "qwen35", "minimax"],
+    ids=["glm", "qwen4", "qwen35", "minimax", "muse"],
 )
 def test_layers_read_from_disk_match_loaded_ones(
     adapter, make, sizes, tmp_path, monkeypatch
@@ -3027,8 +3081,9 @@ class _Drafter:
     [
         (_minimax, "minimax_m3_vl", MINIMAX, 2, [0, 3]),
         (_inkling2, "inkling2", INKLING2, 5, [3, 6, 8]),
+        (_muse_drafter_target, "muse_glimmer", MUSE, 4, [1, 3, 5]),
     ],
-    ids=["minimax", "inkling2"],
+    ids=["minimax", "inkling2", "muse"],
 )
 def test_scheduler_seeds_a_block_drafter_from_both_macs(
     make, model_type, adapter, k, layers
@@ -3082,6 +3137,7 @@ _CONTRACT_CASES = {
     "glm5_next": (GLM, _glm_contract, 3, "language_model."),
     "deepseek_v41": (DSV41, _dsv41_contract, 6, "language_model."),
     "inkling2": (INKLING2, _inkling2_contract, 7, ""),
+    "muse_glimmer": (MUSE, _muse, 5, "language_model."),
 }
 
 

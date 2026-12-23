@@ -12,6 +12,7 @@ from __future__ import annotations
 import time
 from collections.abc import Generator, Iterator
 from pathlib import Path
+from typing import Any
 
 import mlx.core as mx
 import numpy as np
@@ -38,12 +39,11 @@ class Stage(LayerwiseStage):
         check_layout(index)
         root = "language_model.model."
         names = [name for name in index if resident(name)]
-        linear = linear_layers(text)
 
         def load_layer(i: int) -> Layer:
             wanted = [n for n in names if n.startswith(f"{root}layers.{i}.")]
             weights = Weights(load(model_dir, wanted), config, root)
-            return Layer(weights.at(f"layers.{i}"), text, linear[i])
+            return self.build_layer(weights.at(f"layers.{i}"), text, i)
 
         self.load_layers(load_layer)
         self.embedding = None
@@ -54,6 +54,12 @@ class Stage(LayerwiseStage):
         self.dtype = self.layers[0].input_norm.dtype
         self.frequencies = rotary_frequencies(text)
         mx.eval(self.frequencies)
+
+    def build_layer(self, weights: Weights, text: dict[str, Any], index: int) -> Any:
+        return Layer(weights, text, linear_layers(text)[index])
+
+    def embed(self, tokens: mx.array | np.ndarray) -> mx.array:
+        return self.embedding(tokens)[None]
 
     def new_job(self, layers: int) -> list:
         return [layer.new_cache() for layer in self.layers[:layers]]
@@ -91,8 +97,6 @@ class Stage(LayerwiseStage):
         kept: dict[int, mx.array] = {}
         for j, cache in enumerate(job):
             layer, index = self.layers[j], self.first + j
-            if not layer.linear and frequencies is None:
-                raise RuntimeError("No rotary frequencies for this chunk (rope)")
             h = layer(h, cache, frequencies)
             if layer.linear:
                 state[f"{index}.0"], state[f"{index}.1"] = cache
@@ -120,7 +124,7 @@ class Stage(LayerwiseStage):
         if self.first:
             h = mx.random.normal((1, tokens, self.hidden)).astype(self.dtype)
         else:
-            h = self.embedding(ids)[None]
+            h = self.embed(ids)
         mx.eval(h)
         seconds = 0.0
         # The first pass compiles kernels; the second one is the pace.
@@ -149,7 +153,7 @@ class Stage(LayerwiseStage):
         # The host's frequencies reach the first stage as an input and every
         # later stage with the hidden state.
         if boundary is None:
-            h = self.embedding(tokens)[None]
+            h = self.embed(tokens)
             rope = inputs.get("rope")
         else:
             h = from_host(boundary["h"])
