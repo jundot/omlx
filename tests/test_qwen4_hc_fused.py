@@ -1898,6 +1898,35 @@ def test_verify_forward_matches_reference_across_batched_shapes(
 
 
 @needs_metal
+@pytest.mark.parametrize("rows", [12, 24])
+def test_verify_rows_share_the_matrix_kernel(monkeypatch, rows):
+    monkeypatch.setattr(hc_fused.matrix_rows_qmm, "runs_here", lambda: True)
+    monkeypatch.setattr(hc_fused, "_nax_available", lambda: False)
+    kernel, names = hc_fused._kernel, []
+
+    def built(name, *args, **kw):
+        names.append(name)
+        return kernel(name, *args, **kw)
+
+    monkeypatch.setattr(hc_fused, "_kernel", built)
+
+    module = _module(8, use_combine=True, hidden=2048, group_size=64)
+    down = module.input_mix_weight_down
+    x = (mx.random.normal((1, rows, HC * 2048)) * 0.5).astype(mx.bfloat16)
+    assert hc_fused.compatible(module, x) == (rows <= hc_fused.MAX_ROWS)
+    set_verify_qmm_armed(True)
+    try:
+        mixed, _, inject = module(x, target_verify=True)
+        act = hc_fused._down_silu(down, x, rows, HC)
+    finally:
+        set_verify_qmm_armed(False)
+    exact = nn.silu(down(x) / HC), *_reference_fp32(module, x)
+    for got, want in zip((act, mixed, inject), exact, strict=True):
+        assert mx.linalg.norm(got - want) < 0.02 * mx.linalg.norm(want)
+    assert "omlx_qwen4_hc_row_tail" in names
+
+
+@needs_metal
 def test_verify_forward_dispatch_respects_arming_and_row_exact(monkeypatch):
     module = _module(8, use_combine=True, hidden=2048, group_size=64)
     width = HC * 2048
