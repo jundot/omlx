@@ -21,6 +21,7 @@ from omlx.cluster.liveness import (
     probe_peer,
     raise_if_peer_lost,
     read_marker,
+    read_remote_marker,
 )
 
 HOSTS = {0: ("test-mbp", "127.0.0.1"), 1: ("mac-studio", "Studio.local")}
@@ -82,25 +83,17 @@ def test_probe_peer_retries_a_failed_ssh_round_trip(monkeypatch):
     assert len(calls) == 2
 
 
-def test_read_remote_marker_retries_a_failed_ssh_round_trip(monkeypatch):
-    from omlx.cluster.liveness import read_remote_marker
-
-    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+def test_read_remote_marker_does_not_retry_a_failed_remote_command():
     calls = []
-    payload = '{"marker":{"rank":1},"process_live":true,"peer_now":123.0}'
 
     def runner(argv, **_kwargs):
         calls.append(argv)
-        if len(calls) == 1:
-            return subprocess.CompletedProcess(
-                argv, 255, "", "Could not resolve hostname"
-            )
-        return subprocess.CompletedProcess(argv, 0, payload, "")
+        return subprocess.CompletedProcess(argv, 1, "", "FileNotFoundError: x.json")
 
     result = read_remote_marker("studio.local", "/tmp/x.json", runner=runner)
 
-    assert result == ({"rank": 1}, True, 123.0, "")
-    assert len(calls) == 2
+    assert result == (None, None, None, "FileNotFoundError: x.json")
+    assert len(calls) == 1
 
 
 def test_an_unreachable_peer_is_reported_not_raised(tmp_path):

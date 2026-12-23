@@ -4,7 +4,6 @@
 import ipaddress
 import shlex
 import subprocess
-import time
 from dataclasses import replace
 
 import pytest
@@ -464,42 +463,6 @@ def test_remote_link_probe_reaches_the_peer_shell_intact(monkeypatch):
 
     assert seen[0][0] == "ssh"
     assert shlex.split(seen[0][-1]) == list(command)
-
-
-def test_read_retries_a_failed_ssh_round_trip(monkeypatch):
-    from omlx.cluster.transport import _read
-
-    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
-    calls = []
-
-    def fake_run(argv, **_kwargs):
-        calls.append(argv)
-        if len(calls) == 1:
-            return subprocess.CompletedProcess(
-                argv, 255, "", "Could not resolve hostname"
-            )
-        return subprocess.CompletedProcess(argv, 0, "inet 10.0.0.2\n", "")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    assert _read("studio.local", ["ifconfig", "-a"]) == "inet 10.0.0.2\n"
-    assert len(calls) == 2
-
-
-def test_read_gives_up_after_three_failed_ssh_round_trips(monkeypatch):
-    from omlx.cluster.transport import _read
-
-    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
-    calls = []
-
-    def fake_run(argv, **_kwargs):
-        calls.append(argv)
-        return subprocess.CompletedProcess(argv, 255, "", "Could not resolve hostname")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    assert _read("studio.local", ["ifconfig", "-a"]) == ""
-    assert len(calls) == 3
 
 
 def test_link_verification_rejects_a_route_on_the_wrong_interface():

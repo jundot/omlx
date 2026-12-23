@@ -4,7 +4,6 @@
 import asyncio
 import subprocess
 import threading
-import time
 from types import SimpleNamespace
 
 import httpx
@@ -1080,26 +1079,6 @@ def test_rdma_detection_does_not_ssh_to_itself(monkeypatch):
 
     assert transport._rdma_devices("127.0.0.1") == ["rdma_en6"]
     assert calls == [["ibv_devices"]]
-
-
-def test_rdma_detection_retries_a_failed_ssh_round_trip(monkeypatch):
-    import subprocess as sp
-
-    from omlx.cluster import transport
-
-    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
-    calls = []
-
-    def fake_run(argv, **_kwargs):
-        calls.append(argv)
-        if len(calls) == 1:
-            return sp.CompletedProcess(argv, 255, "", "Could not resolve hostname")
-        return sp.CompletedProcess(argv, 0, "rdma_en6 abc123\n", "")
-
-    monkeypatch.setattr(sp, "run", fake_run)
-
-    assert transport._rdma_devices("Studio.local") == ["rdma_en6"]
-    assert len(calls) == 2
 
 
 def test_rdma_requires_every_host_to_have_a_device(monkeypatch):

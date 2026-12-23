@@ -117,8 +117,12 @@ def run_ssh_retrying(
                 check=False,
                 timeout=remaining,
             )
-        except (OSError, subprocess.SubprocessError) as exc:
+        except subprocess.TimeoutExpired:
+            result = subprocess.CompletedProcess(
+                argv, 255, "", f"ssh timed out after {timeout:g} seconds"
+            )
+        except OSError as exc:
             result = subprocess.CompletedProcess(argv, 255, "", str(exc))
-        if result.returncode == 0:
+        if result.returncode != 255:
             break
     return result
