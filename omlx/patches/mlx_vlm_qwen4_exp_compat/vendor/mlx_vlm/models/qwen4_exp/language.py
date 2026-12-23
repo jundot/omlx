@@ -703,15 +703,16 @@ class _QSAIndexerCache:
     def _copy_indexer_row(self, target: "_QSAIndexerCache", idx: int) -> None:
         pooled = self.pooled_index_keys
         if pooled is not None:
-            pooled = mx.contiguous(pooled[idx : idx + 1])
+            pooled = own_row(pooled[idx : idx + 1], pooled.shape[0])
         tail_keys = None
         tail_pos = None
         if self.index_keys is not None and self.index_keys.shape[1] > 0:
-            tail_keys = mx.contiguous(self.index_keys[idx : idx + 1])
+            rows = self.index_keys.shape[0]
+            tail_keys = own_row(self.index_keys[idx : idx + 1], rows)
             if self.index_position_ids.ndim == 3:
-                tail_pos = mx.contiguous(self.index_position_ids[:, idx : idx + 1])
+                tail_pos = own_row(self.index_position_ids[:, idx : idx + 1], rows)
             else:
-                tail_pos = mx.contiguous(self.index_position_ids[idx : idx + 1])
+                tail_pos = own_row(self.index_position_ids[idx : idx + 1], rows)
         target._restore_pooled_indexer_state(
             pooled,
             tail_keys,
