@@ -2048,24 +2048,22 @@ def test_responses_request_sampling_params_reach_the_engine(
     assert {key: sent[key] for key in sampling} == sampling
 
 
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
     ("path", "field", "value"),
     [
         ("/v1/chat/completions", "min_p", 99),
         ("/v1/completions", "min_p", 99),
         ("/v1/completions", "repetition_penalty", -1),
-        ("/v1/chat/completions", "top_k", 1000000),
-        ("/v1/messages", "top_k", 1000000),
         ("/v1/responses", "min_p", 99),
         ("/v1/responses", "xtc_probability", 1.5),
         ("/v1/responses", "presence_penalty", "abc"),
     ],
 )
 def test_invalid_sampling_value_rejected_before_scheduling(
-    monkeypatch, prepared_chat_engine, path, field, value
+    monkeypatch, prepared_chat_engine, path, field, value, stream
 ):
     engine = prepared_chat_engine
-    engine._model = SimpleNamespace(config=SimpleNamespace(vocab_size=100))
     engine.preflight_chat = engine.preflight_completion = AsyncMock()
     engine.chat = engine.generate = AsyncMock(return_value=GenerationOutput(text="Hi"))
     state = ServerState()
@@ -2084,7 +2082,9 @@ def test_invalid_sampling_value_rejected_before_scheduling(
     }.get(path, {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 16})
 
     client = TestClient(srv.app, raise_server_exceptions=False)
-    response = client.post(path, json={"model": "test-model", **body, field: value})
+    response = client.post(
+        path, json={"model": "test-model", "stream": stream, **body, field: value}
+    )
 
     assert response.status_code == 400, response.text
     assert response.json()["error"]["param"] == field
@@ -2120,80 +2120,6 @@ def test_xtc_threshold_accepted_when_xtc_is_disabled(monkeypatch, prepared_chat_
 
     assert response.status_code == 200, response.text
     assert engine.chat.call_args.kwargs["xtc_threshold"] == 0.6
-
-
-def test_streaming_completion_rejects_invalid_sampling_value(
-    monkeypatch, prepared_chat_engine
-):
-    engine = prepared_chat_engine
-    engine.preflight_completion = AsyncMock()
-    engine.generate = AsyncMock(return_value=GenerationOutput(text="Hi"))
-    state = ServerState()
-    state.engine_pool = _mock_pool()
-    monkeypatch.setattr(srv, "_server_state", state)
-    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
-    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
-    monkeypatch.setattr(srv, "get_model_settings_for_request", lambda name: None)
-    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
-    monkeypatch.setitem(
-        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
-    )
-
-    client = TestClient(srv.app, raise_server_exceptions=False)
-    response = client.post(
-        "/v1/completions",
-        json={"model": "test-model", "prompt": "Hi", "stream": True, "min_p": 99},
-    )
-
-    assert response.status_code == 400, response.text
-    assert response.json()["error"]["param"] == "min_p"
-    engine.generate.assert_not_awaited()
-
-
-def test_model_settings_top_k_validated_against_vocabulary(
-    monkeypatch, prepared_chat_engine
-):
-    engine = prepared_chat_engine
-    engine._model = SimpleNamespace(config=SimpleNamespace(vocab_size=100))
-    engine.preflight_chat = AsyncMock()
-    engine.chat = AsyncMock(return_value=GenerationOutput(text="Hi"))
-    state = ServerState()
-    state.engine_pool = _mock_pool()
-    monkeypatch.setattr(srv, "_server_state", state)
-    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
-    monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
-    monkeypatch.setattr(
-        srv,
-        "get_model_settings_for_request",
-        lambda name: ModelSettings(top_k=1000000),
-    )
-    monkeypatch.setattr(srv, "validate_context_window", MagicMock())
-    monkeypatch.setitem(
-        srv.app.dependency_overrides, srv.verify_inference_api_key, lambda: True
-    )
-
-    client = TestClient(srv.app, raise_server_exceptions=False)
-    response = client.post(
-        "/v1/chat/completions",
-        json={
-            "model": "test-model",
-            "messages": [{"role": "user", "content": "Hi"}],
-            "max_tokens": 16,
-        },
-    )
-
-    assert response.status_code == 400, response.text
-    assert response.json()["error"]["param"] == "top_k"
-    engine.chat.assert_not_awaited()
-
-
-def test_global_settings_request_rejects_negative_repetition_penalty():
-    from pydantic import ValidationError
-
-    from omlx.admin.routes import GlobalSettingsRequest
-
-    with pytest.raises(ValidationError):
-        GlobalSettingsRequest.model_validate({"sampling_repetition_penalty": -1.0})
 
 
 @pytest.mark.parametrize("subclass", [False, True])

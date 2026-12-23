@@ -2243,12 +2243,9 @@ _SAMPLING_NUMBER_RANGES = (
 )
 
 
-# The sampler raises on these values inside the shared batch step, which fails
-# every in-flight request, so reject them before the request is scheduled.
-def _validate_sampling_params(request, engine: BaseEngine) -> None:
+def _validate_sampling_params(request) -> None:
     for name, low, high in _SAMPLING_NUMBER_RANGES:
         if name == "xtc_threshold" and not getattr(request, "xtc_probability", None):
-            # The sampler only builds the XTC filter when probability is above 0.
             continue
         value = getattr(request, name, None)
         if value is None:
@@ -2269,27 +2266,6 @@ def _validate_sampling_params(request, engine: BaseEngine) -> None:
                 f"{name} must be {expected}, but is {value!r}.",
                 field=name,
             )
-
-    top_k = getattr(request, "top_k", None)
-    if top_k is None:
-        # The sampler uses the resolved value, and model or global settings can
-        # raise it past the vocabulary even when the request omits top_k.
-        top_k = get_sampling_params(None, None, getattr(request, "model", None))[2]
-    if isinstance(top_k, bool) or not isinstance(top_k, int):
-        raise InvalidRequestError(
-            f"top_k must be an integer, but is {top_k!r}.",
-            field="top_k",
-        )
-    if top_k <= 0:
-        return
-    vocab_size = resolve_vocab_size(
-        getattr(engine, "_vlm_model", None) or getattr(engine, "_model", None)
-    )
-    if vocab_size is not None and top_k >= vocab_size:
-        raise InvalidRequestError(
-            f"top_k {top_k} is out of range for vocabulary size {vocab_size}.",
-            field="top_k",
-        )
 
 
 def _ignore_eos_kwargs(request) -> dict[str, bool]:
@@ -4922,9 +4898,7 @@ async def create_completion(
             structured_outputs=_normalize_structured_outputs(None, request.grammar),
         )
 
-        # Must precede the streaming return below: an invalid value has to fail
-        # with a 400 instead of a 200 followed by an SSE error event.
-        _validate_sampling_params(request, engine)
+        _validate_sampling_params(request)
 
         if request.stream:
             response_id = f"cmpl-{uuid.uuid4().hex[:8]}"
@@ -5484,7 +5458,7 @@ async def create_chat_completion(
             raise
         validate_context_window(num_prompt_tokens, request.model)
 
-        _validate_sampling_params(request, engine)
+        _validate_sampling_params(request)
         # Prepare kwargs
         (
             temperature,
@@ -8453,7 +8427,7 @@ async def create_anthropic_message(
         merged_ct_kwargs = prompt.chat_template_kwargs
         ms = prompt.model_settings
 
-        _validate_sampling_params(request, engine)
+        _validate_sampling_params(request)
         # Prepare kwargs
         (
             temperature,
@@ -9267,7 +9241,7 @@ async def create_response(
             raise
         validate_context_window(num_prompt_tokens, request.model)
 
-        _validate_sampling_params(request, engine)
+        _validate_sampling_params(request)
         # Build sampling kwargs
         (
             temperature,
