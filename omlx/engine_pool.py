@@ -1605,7 +1605,7 @@ class EnginePool:
         if (
             entry is None
             or manager is None
-            or entry.engine_type != "batched"
+            or entry.engine_type not in ("batched", "vlm")
             or entry.model_format == "gguf"
             or self._distributed_deployment_for_entry(entry) is not None
         ):
@@ -4674,6 +4674,14 @@ class EnginePool:
                     eviction_request=eviction_request,
                 )
 
+            lora_kwargs = {}
+            if lora_adapters:
+                base_settings = self._settings_manager.get_settings(model_id)
+                lora_kwargs = {
+                    "lora_adapters": lora_adapters,
+                    "lora_default": base_settings.lora_adapter or None,
+                }
+
             # Create engine based on engine type
             if engine is None:
                 if deployment is not None:
@@ -4738,6 +4746,7 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
+                        **lora_kwargs,
                     )
                 elif entry.engine_type == "audio_stt":
                     engine = STTEngine(model_name=entry.model_path)
@@ -4755,13 +4764,7 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
-                        lora_adapters=lora_adapters,
-                        lora_default=(
-                            self._settings_manager.get_settings(model_id).lora_adapter
-                            or None
-                            if lora_adapters
-                            else None
-                        ),
+                        **lora_kwargs,
                     )
 
             if isinstance(engine, SplashEngine):
@@ -4816,6 +4819,7 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
+                        **lora_kwargs,
                     )
                     try:
                         await self._start_engine(engine)
@@ -4854,6 +4858,7 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
+                        **lora_kwargs,
                     )
                     try:
                         await self._start_engine(engine)

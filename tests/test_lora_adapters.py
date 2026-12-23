@@ -18,7 +18,13 @@ from omlx.lora_adapters import (  # noqa: E402
     compatibility_problem,
     set_adapter,
 )
+from omlx.patches import mlx_vlm_glm5_next_compat  # noqa: E402
 from omlx.patches.inkling2.model import Inkling2Attention, TextArgs  # noqa: E402
+from tests import (  # noqa: E402
+    test_inkling_vlm_mtp,
+    test_mistral_large5,
+    test_mlx_vlm_glm5_next_compat,
+)
 
 DIMS, HIDDEN, RANK = 64, 128, 4
 
@@ -405,3 +411,107 @@ def test_refused_inkling_adapter_leaves_the_model_unchanged(tmp_path):
     assert numerics_revision_for_model(model) is None
     for got, want in zip(_project(attn, x), before, strict=True):
         assert mx.array_equal(got, want)
+
+
+def _mistral():
+    config = test_mistral_large5._tiny_config(pattern="M-ME")
+    model = test_mistral_large5.Model(config)
+    model.set_dtype(mx.bfloat16)
+    model.eval()
+    return model.language_model, "self_attn.o_proj", (32, 64)
+
+
+def _glm():
+    mlx_vlm_glm5_next_compat.apply_mlx_vlm_glm5_next_compat_patch()
+    from mlx_vlm.models.glm5_next.language import LanguageModel
+
+    config = test_mlx_vlm_glm5_next_compat._tiny_config()
+    return LanguageModel(config.text_config, config), "mlp.down_proj", (64, 32)
+
+
+def _inkling():
+    model = test_inkling_vlm_mtp._inkling2_tiny(**test_inkling_vlm_mtp._TINY_PLAIN)
+    return model, "attn.o_proj", (128, 128)
+
+
+def _inkling_segment():
+    return _inkling()[0], "self_attn.q_proj.linear", (128, 128)
+
+
+def _kimi():
+    from mlx_vlm.models.cache import ArraysCache
+    from mlx_vlm.models.kimi_k3.config import TextConfig
+    from mlx_vlm.models.kimi_k3.language import KimiK3DeltaAttention
+
+    config = TextConfig(
+        hidden_size=64,
+        linear_attn_config={
+            "num_heads": 2,
+            "head_dim": 32,
+            "short_conv_kernel_size": 4,
+        },
+    )
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = KimiK3DeltaAttention(config, 0)
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = [Layer()]
+            self.embed = mx.random.normal((100, 64))
+
+        def make_cache(self):
+            return ArraysCache(size=2)
+
+        def __call__(self, ids, cache):
+            return self.layers[0].self_attn(self.embed[ids], cache=cache)
+
+    model = Model()
+    model.eval()
+    return model, "self_attn.o_proj", (64, 64)
+
+
+@pytest.mark.parametrize("build", [_mistral, _glm, _inkling, _inkling_segment, _kimi])
+def test_switching_adapters_reaches_compiled_layers(tmp_path, build):
+    def load():
+        mx.random.seed(3)
+        return build()
+
+    model, name, (in_dims, out_dims) = load()
+    paths = []
+    for seed, folder in enumerate(("one", "two")):
+        keys = mx.random.split(mx.random.key(seed))
+        factors = {
+            f"layers.0.{name}": (
+                mx.random.normal((RANK, in_dims), key=keys[0]),
+                mx.random.normal((out_dims, RANK), key=keys[1]),
+            )
+        }
+        paths.append(str(_write(tmp_path / folder, "peft", factors)))
+    one, two = paths
+
+    def decode(model):
+        cache = model.make_cache()
+        outputs = [model(mx.array([[2, 3, 4, 5, 6, 7]]), cache=cache)]
+        for token in (8, 9, 10):
+            outputs.append(model(mx.array([[token]]), cache=cache))
+        outputs = [getattr(output, "logits", output) for output in outputs]
+        mx.eval(outputs)
+        return outputs
+
+    wrappers, errors = apply_adapter_set(model, [None, one, two])
+    assert not errors
+    last = {}
+    for adapter in (one, None, two, one):
+        set_adapter(wrappers, adapter)
+        got = decode(model)
+        alone, *_ = load()
+        set_adapter(apply_adapter_set(alone, [None, one, two])[0], adapter)
+        for actual, expected in zip(got, decode(alone), strict=True):
+            assert mx.array_equal(actual, expected).item()
+        last[adapter] = got[-1]
+    assert not mx.array_equal(last[one], last[two]).item()
+    assert not mx.array_equal(last[one], last[None]).item()
