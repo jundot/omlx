@@ -9127,7 +9127,7 @@ class Scheduler:
             else:
                 think_end_ids = self._resolve_think_end_token_ids()
             if think_end_ids:
-                from .api.thinking import ThinkingBudgetProcessor
+                from .api.thinking import BudgetTokenPieces, ThinkingBudgetProcessor
 
                 think_start_id = self._get_think_token_id("think_start_id")
                 # An optional reasoning phase is opened by the model with the
@@ -9163,7 +9163,7 @@ class Scheduler:
                     think_start_token_id=think_start_id,
                     leading_token_ids=leading_ids,
                     trailing_token_ids=trailing_ids,
-                    token_to_piece=self._thinking_budget_token_to_piece,
+                    token_to_piece=BudgetTokenPieces(self.tokenizer),
                     start_in_thinking=not optional_thinking,
                 )
                 logits_processors.append(processor)
@@ -9251,24 +9251,6 @@ class Scheduler:
         if ids:
             return list(ids)
         return None
-
-    def _budget_token_pieces(self):
-        """Per-tokenizer piece lookup, built once (detects byte-level BPE)."""
-        from .api.thinking import BudgetTokenPieces
-
-        pieces = getattr(self, "_budget_token_pieces_cache", None)
-        if pieces is None or pieces.tokenizer is not self.tokenizer:
-            pieces = BudgetTokenPieces(self.tokenizer)
-            self._budget_token_pieces_cache = pieces
-        return pieces
-
-    def _thinking_budget_token_to_piece(self, token_id: int) -> str | bytes | None:
-        """Best-effort token piece lookup for UTF-8-safe budget forcing."""
-        return self._budget_token_pieces()(token_id)
-
-    def _token_piece_to_bytes(self, token: str) -> bytes | None:
-        """Convert byte-fallback or byte-level BPE pieces to raw bytes."""
-        return self._budget_token_pieces().piece_to_bytes(token)
 
     def _resolve_output_parser_thinking_trailing_ids(self) -> list[int] | None:
         """Resolve parser-provided tokens that should follow a forced close."""

@@ -4,8 +4,10 @@
 from types import SimpleNamespace
 
 import pytest
+from tokenizers import decoders
 
 from omlx.api.thinking import (
+    BudgetTokenPieces,
     ThinkingParser,
     extract_thinking,
     leading_thinking_only,
@@ -576,3 +578,39 @@ def test_prompt_opens_thinking_scans_the_final_turn():
     assert prompt_opens_thinking(tokenizer, "", prompt_token_ids=trace)[0]
     earlier = [7, 100, 6, 7, 8]
     assert not prompt_opens_thinking(tokenizer, "", prompt_token_ids=earlier)[0]
+
+
+def _piece_tokenizer(pieces, decoder, added=()):
+    return SimpleNamespace(
+        convert_ids_to_tokens=pieces.__getitem__,
+        backend_tokenizer=SimpleNamespace(decoder=decoder),
+        added_tokens_decoder=dict.fromkeys(added),
+    )
+
+
+@pytest.mark.parametrize(
+    "decoder",
+    [
+        decoders.ByteLevel(),
+        decoders.Sequence([decoders.ByteLevel(), decoders.Strip(" ", 1, 0)]),
+    ],
+)
+def test_budget_pieces_are_bytes_for_byte_level_vocabularies(decoder):
+    vocab = {10: "æĢĿèĢĥ", 20: "ðŁ", 69: "</think>"}
+    pieces = BudgetTokenPieces(_piece_tokenizer(vocab, decoder, added=(69,)))
+
+    assert [pieces(i) for i in vocab] == ["思考".encode(), b"\xf0\x9f", "</think>"]
+
+
+def test_budget_pieces_keep_sentencepiece_text():
+    vocab = {1: "<0xE2><0x82>", 2: "▁hello", 3: "¤"}
+    pieces = BudgetTokenPieces(_piece_tokenizer(vocab, decoders.Metaspace()))
+
+    assert [pieces(i) for i in vocab] == [b"\xe2\x82", "▁hello", "¤"]
+
+
+def test_budget_pieces_use_a_slow_tokenizers_byte_decoder():
+    tokenizer = _piece_tokenizer({5: "Ġa"}, None)
+    tokenizer.byte_decoder = {"Ġ": 32, "a": 97}
+
+    assert BudgetTokenPieces(tokenizer)(5) == b" a"

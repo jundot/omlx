@@ -333,15 +333,6 @@ def _thinking_close_pattern(
     )
 
 
-def _thinking_budget_token_to_piece(
-    tokenizer: Any, token_id: int
-) -> str | bytes | None:
-    """Best-effort token piece lookup for UTF-8-safe budget forcing."""
-    from omlx.api.thinking import BudgetTokenPieces
-
-    return BudgetTokenPieces(tokenizer)(token_id)
-
-
 @contextmanager
 def _cache_only_prompt_prefill(mlx_generate: Any):
     """Mark MLX-LM's prompt loops as cache-only prefill for models that ask.
