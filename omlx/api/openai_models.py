@@ -342,6 +342,8 @@ class ChatCompletionRequest(BaseModel):
     top_k: int | None = None
     repetition_penalty: float | None = None
     repetition_context_size: Optional[int] = Field(default=None, gt=0)
+    presence_context_size: Optional[int] = Field(default=None, gt=0)
+    frequency_context_size: Optional[int] = Field(default=None, gt=0)
     no_repeat_ngram_size: int | None = Field(default=None, ge=0)
     ngram_window: int | None = Field(default=None, ge=0)
     # Not in OpenAI's API; vLLM and llama.cpp's server take the same field.
@@ -537,6 +539,8 @@ class CompletionRequest(BaseModel):
     top_k: int | None = None
     repetition_penalty: float | None = None
     repetition_context_size: Optional[int] = Field(default=None, gt=0)
+    presence_context_size: Optional[int] = Field(default=None, gt=0)
+    frequency_context_size: Optional[int] = Field(default=None, gt=0)
     no_repeat_ngram_size: int | None = Field(default=None, ge=0)
     ngram_window: int | None = Field(default=None, ge=0)
     # Not in OpenAI's API; vLLM and llama.cpp's server take the same field.
