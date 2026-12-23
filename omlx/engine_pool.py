@@ -1568,7 +1568,7 @@ class EnginePool:
         if (
             entry is None
             or manager is None
-            or entry.engine_type != "batched"
+            or entry.engine_type not in ("batched", "vlm")
             or entry.model_format == "gguf"
             or self._distributed_deployment_for_entry(entry) is not None
         ):
@@ -4698,6 +4698,13 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
+                        lora_adapters=lora_adapters,
+                        lora_default=(
+                            self._settings_manager.get_settings(model_id).lora_adapter
+                            or None
+                            if lora_adapters
+                            else None
+                        ),
                     )
                 elif entry.engine_type == "audio_stt":
                     engine = STTEngine(model_name=entry.model_path)
@@ -4774,6 +4781,13 @@ class EnginePool:
                         scheduler_config=self._scheduler_config,
                         model_settings=model_settings,
                         prefill_eviction_callback=prefill_eviction_callback,
+                        lora_adapters=lora_adapters,
+                        lora_default=(
+                            self._settings_manager.get_settings(model_id).lora_adapter
+                            or None
+                            if lora_adapters
+                            else None
+                        ),
                     )
                     try:
                         await self._start_engine(engine)

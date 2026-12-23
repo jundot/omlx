@@ -6272,3 +6272,34 @@ async def test_loading_a_variant_clears_its_profile_failure(small_mock_model_dir
         await pool.get_engine("model-a")
         await pool._unload_engine("model-a")
         assert await pool.get_engine("model-a", runtime_settings=profile) is engines[2]
+
+
+@pytest.mark.asyncio
+async def test_vlm_profiles_share_one_engine_with_their_adapters(
+    small_mock_model_dir, tmp_path
+):
+    profiles = {name: {"lora_adapter": name} for name in ("y", "z")}
+    pool, manager = _profile_pool(
+        small_mock_model_dir, tmp_path, {"lora_adapter": "y"}, **profiles
+    )
+    pool.get_entry("model-a").engine_type = "vlm"
+    created, make = _fake_engines({})
+    defaults = []
+
+    def make_vlm(*args, lora_default=None, **kwargs):
+        defaults.append(lora_default)
+        return make(*args, **kwargs)
+
+    with (
+        patch("omlx.engine_pool.VLMBatchedEngine", side_effect=make_vlm),
+        patch("omlx.engine_pool.BatchedEngine", side_effect=AssertionError),
+    ):
+        base = await pool.get_engine("model-a")
+        for name in profiles:
+            _, settings = manager.get_exposed_profile_runtime_settings_for_request(
+                f"model-a:{name}"
+            )
+            assert await pool.get_engine("model-a", runtime_settings=settings) is base
+    assert created == [base]
+    assert base.lora_adapters == ["y", "z"]
+    assert defaults == ["y"]

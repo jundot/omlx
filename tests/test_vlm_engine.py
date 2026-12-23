@@ -4198,3 +4198,62 @@ class TestNativeVideo:
         assert estimate.call_count == 2
         kwargs = engine._preflight_or_raise_with_eviction.call_args.kwargs
         assert kwargs["num_prompt_tokens"] == 1002
+
+
+class TestVLMEngineNamedAdapters:
+    """Named profile adapters reach the core request, as in BatchedEngine."""
+
+    @staticmethod
+    def _core():
+        async def outputs(_request_id):
+            yield SimpleNamespace(
+                output_text="ok",
+                new_text="ok",
+                prompt_tokens=1,
+                completion_tokens=1,
+                finished=True,
+                finish_reason="stop",
+                tool_calls=None,
+                logprobs=None,
+                cached_tokens=0,
+            )
+
+        return SimpleNamespace(
+            generate=AsyncMock(
+                return_value=TestVLMEngineFrequencyPenalty._fake_output()
+            ),
+            add_request=AsyncMock(return_value="req-1"),
+            abort_request=AsyncMock(return_value=True),
+            stream_outputs=outputs,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(
+        not HAS_MLX, reason="mlx is required to import VLMBatchedEngine"
+    )
+    @pytest.mark.parametrize(
+        ("default", "kwargs", "expected"),
+        [
+            (None, {}, None),
+            ("/a", {}, "/a"),
+            ("/a", {"adapter": "/b"}, "/b"),
+            ("/a", {"adapter": None}, None),
+        ],
+        ids=["no-adapters", "default", "named", "explicit-base"],
+    )
+    async def test_generate_and_stream_forward_the_adapter(
+        self, default, kwargs, expected
+    ):
+        engine = _make_loaded_engine(
+            model_type="test-vlm",
+            lora_adapters=None if default is None else [None, "/a", "/b"],
+            lora_default=default,
+        )
+        engine._engine = core = self._core()
+
+        await engine.generate("a prompt", **kwargs)
+        async for _ in engine.stream_generate("a prompt", **kwargs):
+            pass
+
+        assert core.generate.call_args.kwargs["adapter"] == expected
+        assert core.add_request.call_args.kwargs["adapter"] == expected
