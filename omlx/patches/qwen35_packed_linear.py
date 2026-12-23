@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tile-repacked 4-bit projections for dense Qwen3.5-family models on M5.
+"""Tile-repacked 4-bit projections for dense Qwen3.5 and Muse Glimmer on NAX GPUs.
 
 A Lightning MTP verify forward multiplies 1 + draft-depth rows against every
 target projection. The SIMD quantized matmuls become ALU-bound from about 4
@@ -43,6 +43,7 @@ from .qwen35_verify_qmm import _is_armed as _verify_armed
 logger = logging.getLogger(__name__)
 
 TILE_N = 128
+_MUSE_LANGUAGE = "mlx_vlm.models.muse_glimmer.language"
 _SMALL_ROWS = 8
 _KERNELS: dict = {}
 
@@ -649,7 +650,7 @@ def _pack(linears) -> list[PackedLinear]:
 _LAYER_GROUPS = (
     ("linear_attn", ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")),
     ("linear_attn", ("out_proj",)),
-    ("self_attn", ("q_proj", "k_proj", "v_proj")),
+    ("self_attn", ("q_proj", "k_proj", "v_proj", "gate_proj")),
     ("self_attn", ("o_proj",)),
     ("mlp", ("gate_proj", "up_proj")),
     ("mlp", ("down_proj",)),
@@ -700,7 +701,7 @@ def pack_drafter(model: Any) -> int:
 
 
 def pack_model(model: Any) -> int:
-    """Replace eligible 4-bit projections of a dense Qwen3.5 text model.
+    """Replace eligible 4-bit projections of the text model.
 
     Returns the number of replaced layers. Must run on the MLX executor
     thread after the weights are materialized.
@@ -719,7 +720,8 @@ def pack_model(model: Any) -> int:
         # transient stays at one layer's worth.
         _sync_and_clear_cache()
     head = getattr(language, "lm_head", None)
-    if eligible(head):
+    # DFlash draft vocabulary selection reads the original Muse head by row.
+    if type(language).__module__ != _MUSE_LANGUAGE and eligible(head):
         language.lm_head = _pack([head])[0]
         count += 1
         _sync_and_clear_cache()
@@ -728,7 +730,7 @@ def pack_model(model: Any) -> int:
         warmup(model)
         _sync_and_clear_cache()
         logger.info(
-            "Qwen packed projection kernels compiled in %.1fs",
+            "Packed projection kernels compiled in %.1fs",
             time.perf_counter() - start,
         )
     return count
@@ -763,10 +765,11 @@ def warmup(model: Any) -> None:
 
 
 def enabled(model: Any) -> bool:
-    """Dense Qwen3.5-family text model on a GPU with the NAX tensor unit."""
+    """Dense Qwen3.5 or Muse Glimmer on a GPU with the NAX tensor unit."""
     language = getattr(model, "language_model", model)
     module = type(language).__module__ or ""
-    if not ("qwen3_5" in module or "qwen35" in module) or "moe" in module:
+    qwen = ("qwen3_5" in module or "qwen35" in module) and "moe" not in module
+    if not qwen and module != _MUSE_LANGUAGE:
         return False
     try:
         from omlx.custom_kernels.nax import is_nax_available

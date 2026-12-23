@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import importlib
+
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
@@ -10,6 +12,9 @@ import pytest
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.patches import qwen35_packed_linear as pl
 from omlx.patches import qwen35_verify_qmm as vq
+from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+    apply_mlx_vlm_muse_glimmer_compat_patch,
+)
 
 pytestmark = pytest.mark.skipif(not is_nax_available(), reason="needs an M5 (NAX) GPU")
 
@@ -82,3 +87,37 @@ def test_armed_verify_rows_take_the_skinny_kernel_and_keep_their_bits():
     for M in (2, 5, 8):
         assert mx.array_equal(verify[M], full[:M]).item(), M
     assert mx.array_equal(verify[1], packed(x[:1])).item()
+
+
+def test_muse_packs_projections_and_keeps_the_draft_vocabulary_head():
+    apply_mlx_vlm_muse_glimmer_compat_patch()
+    muse = importlib.import_module("mlx_vlm.models.muse_glimmer")
+    model = muse.LanguageModel(
+        muse.TextConfig(
+            vocab_size=256,
+            hidden_size=256,
+            intermediate_size=512,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=64,
+        )
+    )
+    model.set_dtype(mx.bfloat16)
+    nn.quantize(model, bits=4, group_size=64)
+    layer = model.layers[0]
+    head = model.lm_head
+    gate = layer.self_attn.gate_proj
+    ids = mx.arange(9)[None]
+    x = _rows(2 * 513, 256, seed=42).reshape(2, 513, 256)
+    logits = model(ids).logits
+    hidden = layer.mlp(x)
+    mx.eval(logits, hidden)
+
+    assert pl.enabled(model)
+    assert pl.pack_model(model) == 8
+    assert model.lm_head is head
+    rows = layer.self_attn.gate_proj.quantized_rows(ids[0])
+    assert mx.array_equal(rows[0], gate.weight[:9]).item()
+    assert _max_rel(model(ids).logits, logits) < 0.03
+    assert _max_rel(layer.mlp(x), hidden) < 0.03

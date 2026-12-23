@@ -25,6 +25,7 @@ from mlx_lm.models.rope_utils import initialize_rope
 from omlx.patches.mlx_lm_mtp import packed_rows
 from omlx.patches.mlx_vlm_muse_glimmer_compat import norm_kernels, span_attention
 from omlx.patches.qwen35_deferred_realign import tails
+from omlx.patches.qwen35_packed_linear import PackedLinear
 from omlx.patches.qwen35_verify_qmm import project
 from omlx.patches.qwen35_verify_sdpa_split import _chunked_causal_sdpa
 
@@ -34,6 +35,7 @@ from .config import TextConfig
 _SPLIT_ROWS = 8
 _MAX_VERIFY_ROWS = 32
 _FLUSH_AFTER = (1, 9)
+_PACKED_MLP_CHUNK = 512
 
 
 def _row_spans(caches, length: int):
@@ -205,6 +207,19 @@ class MLP(nn.Module):
         self.down_proj = nn.Linear(args.intermediate_size, args.hidden_size, bias=False)
 
     def __call__(self, x: mx.array) -> mx.array:
+        if x.shape[-2] <= _PACKED_MLP_CHUNK or not isinstance(
+            self.gate_proj, PackedLinear
+        ):
+            return self._project(x)
+        return mx.concatenate(
+            [
+                self._project(x[..., i : i + _PACKED_MLP_CHUNK, :])
+                for i in range(0, x.shape[-2], _PACKED_MLP_CHUNK)
+            ],
+            axis=-2,
+        )
+
+    def _project(self, x: mx.array) -> mx.array:
         gate, up = project(x, self.gate_proj, self.up_proj)
         return project(swiglu(gate, up), self.down_proj)[0]
 
