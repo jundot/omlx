@@ -13,6 +13,7 @@ It suits a large model that fits on one Mac with fast memory (good for decoding)
 | DeepSeek V4.1 | `deepseek_v41` | Checkpoints converted by oMLX (any oQ level), not the original one. Engram rows are read on this Mac and sent with each chunk |
 | GLM-5.3 Flash | `glm5_next` | Works with a DFlash drafter |
 | Qwen3.8 Flash-Next | `qwen4_exp` | PLE rows are read on this Mac and sent with each chunk |
+| Qwen4 35B | `qwen4_moe` | The same code as Qwen3.8 Flash-Next |
 | MiniMax M3 / M3.1 | `minimax_m3_vl` | Works with the DSpark drafter |
 | Qwen3.8 27B (Qwen3.5 architecture) | `qwen3_5` | Checkpoints served by the VLM engine. With a context window above the native one, prompts stay on this Mac when the helper holds an attention layer |
 | Inkling 2 Small | `inkling2` | Checkpoints served by the VLM engine; prompts with images stay on this Mac. Works with the DSpark drafter |
@@ -71,7 +72,7 @@ The Cluster tab's Prefill Accelerator checks report which of these the Macs use.
 
 After each prompt, oMLX estimates how much time other numbers of layers would have saved and adds it up since that number was last behind. When one of them would have saved more time than a start of the helper takes, and at least 10% of the time of those prompts, oMLX restarts the helper with it. That can also mean going back to only the layers that fit. The next load starts with that number.
 
-This works for GLM-5.3, Qwen3.8 Flash-Next, Qwen3.8 27B and MiniMax M3 / M3.1 checkpoints in MLX format, except oQh ones, with INT8 Activation Prefill and Float16 Activations off. It does not run on a Linux helper.
+This works for GLM-5.3, Qwen3.8 Flash-Next, Qwen3.8 27B and MiniMax M3 / M3.1 checkpoints in MLX format. On a helper Mac it leaves out oQh checkpoints and needs INT8 Activation Prefill and Float16 Activations off. A Linux helper does it from version 0.1.11 on, also on Windows, though not tested on a Windows machine yet.
 
 DeepSeek V4.1 **CED prefill** is on unless turned off in the model's settings. **INT8 Activation Prefill** is off unless turned on there. On a Mac without INT8 tensor units (M4 and earlier), INT8 Activation Prefill applies only to the helper's layers, and changing it restarts the helper without reloading the model.
 
@@ -82,6 +83,7 @@ DeepSeek V4.1 **CED prefill** is on unless turned off in the model's settings. *
 - **No SSH and no oMLX on the helper.** The helper is a small daemon without a UI. Pair it in the Cluster tab with the 6-digit code it prints in its log; this Mac then drives it over a control channel that the pairing key protects. In the Cluster tab it has no Join button, because it can only be a prefill helper.
 - **Compatibility is per model family**, not per oMLX version. The checks list the families the helper serves and name the side to update when they disagree. A helper older than the one this oMLX comes with gets a warning with the update command.
 - **Two GPUs run as a pipeline.** Each GPU holds a range of layers. GPU memory decides how many layers the helper takes, and with it the speedup.
+- **Layers that do not fit** wait in the helper's RAM, and on its SSD when the RAM is too small. On **Auto** the helper starts with all layers it can bring to the GPU in time, once their files are there, instead of adding them after some prompts. Each prompt uses as many as save time. This also works on a GPU too small to keep any layer; the helper's README says how much memory each model needs. With two GPUs, the one with the faster PCIe link runs them. On DGX Spark the GPU shares the RAM, so they always come from the SSD. On Windows, Docker gets half of the PC's RAM by default; `memory` in `.wslconfig` raises it, see the helper's README.
 - **Long prompts drop layers.** When the next chunk's cache would not fit in the helper's GPU memory, the helper drops the layers the prompt does not use first, then its last layers one at a time, and this Mac runs them from that chunk on. The helper loads them again while no prompt waits.
 - **INT8 Activation Prefill** does not apply to the helper's layers.
 - **The link matters more.** The checks warn below 5 GbE. **Auto** measures the link and what each layer sends, uses fewer layers on a slow link, and keeps a prompt on this Mac when the transfer alone would take longer than prefilling here.

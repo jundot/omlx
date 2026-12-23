@@ -669,6 +669,11 @@ def _parts(weights: dict[str, mx.array], prefix: str) -> list[mx.array]:
     return [weights[f"{prefix}.{p}"] for p in _PARTS]
 
 
+def _sign_bytes(signs: mx.array) -> bytes:
+    # mlx: numpy moves the whole buffer that an array views to managed memory.
+    return np.asarray(signs + 0).tobytes()
+
+
 class Matrix:
     """``x @ W.T`` for a trellis-coded matrix ``<prefix>.tq_*``, bf16 in and out.
 
@@ -683,7 +688,7 @@ class Matrix:
         self.rs = rscale.astype(mx.float32) * (1.0 / np.sqrt(ROT_OUT))
         self.isign = isign.reshape(-1)
         self.osign = osign.reshape(-1)
-        self.key = (self.rot_in, np.asarray(self.isign).tobytes())
+        self.key = (self.rot_in, _sign_bytes(self.isign))
 
     def parameters(self) -> list[mx.array]:
         return [self.words, self.rs, self.isign, self.osign]
@@ -800,7 +805,7 @@ class Routed:
             sgu, sdn = shared
             if (
                 (sgu.n, sgu.k, sdn.n, sdn.k) != (gate_up.n, hidden, hidden, inner)
-                or sgu.key != (gate_up.rot_in, np.asarray(gate_up.isign).tobytes())
+                or sgu.key != (gate_up.rot_in, _sign_bytes(gate_up.isign))
                 or sdn.rot_in != down.rot_in
             ):
                 raise ValueError(

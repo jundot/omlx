@@ -140,6 +140,7 @@ def _candidate(device: dict[str, Any], model_path: str, adapter: Any) -> dict:
             info, adapter, row["name"], oqh_format.checkpoint_version(model_path)
         )
         is None,
+        "update_to": agent.MIN_HELPER_VERSION if agent.outdated(info) else None,
         "layers_fit": held,
         "budget": info.get("budget"),
         "on_battery": bool(info.get("on_battery")),

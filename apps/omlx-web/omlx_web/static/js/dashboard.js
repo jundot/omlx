@@ -3343,6 +3343,7 @@
                 } else if (device.layers_fit > 0) {
                     parts.push(window.t('modal.model_settings.prefill_helper_fits')
                         .replace('{n}', device.layers_fit));
+                    if (device.update_to) parts.push(window.t('modal.model_settings.prefill_helper_update'));
                 } else {
                     parts.push(window.t('modal.model_settings.prefill_helper_no_memory'));
                 }
@@ -3404,6 +3405,13 @@
                 }).then((resp) => {
                     if (resp.ok) model.settings = { ...(model.settings || {}), ...body };
                 }).catch(() => { /* network error */ });
+            },
+
+            prefillHelperUpdateText(device) {
+                if (!device?.update_to) return '';
+                return window.t('modal.model_settings.prefill_helper_update_required')
+                    .replace('{version}', device.version || '?')
+                    .replace('{needed}', device.update_to);
             },
 
             prefillHelperTakeoverText(device) {

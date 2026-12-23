@@ -12,7 +12,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from . import __version__, families, gpus
+from . import __version__, checkpoint, families, gpus
 from .control import ControlServer
 from .discovery import Discovery
 from .files import ModelStore
@@ -65,6 +65,9 @@ def serve(args: argparse.Namespace) -> int:
     def advertised() -> list[str]:
         return list(args.advertise_address or gpus.local_ipv4())
 
+    no_direct = checkpoint.direct_read_error(models)
+    if no_direct:
+        logger.warning("No direct I/O, layers must fit in GPU memory: %s", no_direct)
     supervisor = Supervisor(only, state.root / "run", data_port=args.data_port)
     control = ControlServer(
         state,
@@ -72,6 +75,7 @@ def serve(args: argparse.Namespace) -> int:
         supervisor,
         families.contracts(),
         oqh=families.oqh_formats(),
+        streams=() if no_direct else families.streaming(),
         gpu_indices=only,
         bind=args.bind,
         port=args.control_port,
