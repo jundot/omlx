@@ -2673,13 +2673,19 @@ class EnginePool:
         )
 
     def external_process_memory_bytes(self) -> int:
-        """Memory held by models that run in their own processes (Splash)."""
-        engines = [entry.engine for entry in list(self._entries.values())]
+        """Memory held by models that run in their own processes."""
+        engines = [
+            entry.engine
+            for entry in list(self._entries.values())
+            if isinstance(entry.engine, SplashEngine)
+            or (
+                entry.engine is not None
+                and self._distributed_deployment_for_entry(entry) is not None
+            )
+        ]
         engines += list(self._starting_external.values())
         total = 0
         for engine in engines:
-            if not isinstance(engine, SplashEngine):
-                continue
             try:
                 total += engine.process_memory_bytes()
             except Exception:  # noqa: BLE001

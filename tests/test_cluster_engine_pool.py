@@ -7,6 +7,8 @@ import pytest
 
 from omlx.cluster.deployment import ClusterDeployment, ClusterHost
 from omlx.cluster.planner import PipelineAssignment
+from omlx.engine import distributed
+from omlx.engine.distributed import DistributedBatchedEngine
 from omlx.engine_pool import EngineEntry, EnginePool
 
 
@@ -73,6 +75,26 @@ def test_activation_does_not_relabel_an_already_loaded_local_engine(tmp_path):
 
     assert pool._distributed_deployment_for_entry(entry) is None
     assert pool._entry_resident_size(entry) == 300
+
+
+def test_external_process_memory_counts_the_local_cluster_rank(tmp_path, monkeypatch):
+    model_path = str(tmp_path / "nemotron")
+    engine = DistributedBatchedEngine(_deployment(model_path))
+    engine._supervisor.process = SimpleNamespace(pid=4242, poll=lambda: None)
+    footprints = {4242: 7 * 1024**3, 4243: 26 * 1024**3}
+    monkeypatch.setattr(
+        distributed, "list_process_group_pids", lambda pgid: list(footprints)
+    )
+    monkeypatch.setattr(distributed, "get_phys_footprint", footprints.__getitem__)
+    pool = EnginePool()
+    entry = _entry(model_path)
+    entry.engine = engine
+    pool._entries[entry.model_id] = entry
+
+    assert pool.external_process_memory_bytes() == 33 * 1024**3
+
+    engine._supervisor.process = SimpleNamespace(pid=4242, poll=lambda: 1)
+    assert pool.external_process_memory_bytes() == 0
 
 
 def test_pool_status_reports_full_and_local_cluster_sizes(tmp_path):
