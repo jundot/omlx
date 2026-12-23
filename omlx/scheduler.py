@@ -24,7 +24,7 @@ from array import array
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection, Container
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import partial
 from pathlib import Path
@@ -88,6 +88,7 @@ from .patches.mlx_lm_mtp.batch_generator import _drafter_for as _block_drafter_f
 from .patches.mlx_lm_mtp.batch_generator import (
     _live_cache_arrays,
     interrupt_batch_timing,
+    register_short_suffix as _register_short_suffix,
 )
 from .patches.vlm_batch_kv_capacity import (
     _EARLY_GROWTH_MIN_BYTES,
@@ -1762,6 +1763,57 @@ def _mark_generation_resumed(request: Any, now: float) -> None:
     if not folded or request.generation_started_at is None:
         request.generation_started_at = now
     request.requeue_row_state = None
+
+
+def _coalesce_request_outputs(outputs: list[RequestOutput]) -> list[RequestOutput]:
+    """Coalesce multiple RequestOutputs for the same request_id within one step.
+
+    Preserves first-seen request order and matches
+    ``RequestOutputCollector._merge_outputs`` semantics.
+    """
+    if len(outputs) <= 1:
+        return outputs
+    merged: list[RequestOutput] = []
+    by_rid: dict[str, int] = {}
+    for item in outputs:
+        idx = by_rid.get(item.request_id)
+        if idx is None:
+            by_rid[item.request_id] = len(merged)
+            merged.append(item)
+            continue
+        prev = merged[idx]
+        merged[idx] = replace(
+            item,
+            new_token_ids=prev.new_token_ids + item.new_token_ids,
+            new_text=prev.new_text + item.new_text,
+            finished=item.finished or prev.finished,
+            finish_reason=(
+                item.finish_reason if item.finish_reason is not None else prev.finish_reason
+            ),
+            output_token_ids=(
+                item.output_token_ids if item.finished else prev.output_token_ids
+            ),
+            output_text=item.output_text if item.finished else prev.output_text,
+            generated_at=(
+                prev.generated_at if prev.generated_at is not None else item.generated_at
+            ),
+            generated_until=(
+                item.generated_until if item.generated_until is not None else prev.generated_until
+            ),
+            first_token_at=(
+                prev.first_token_at if prev.first_token_at is not None else item.first_token_at
+            ),
+            tool_calls=item.tool_calls if item.tool_calls is not None else prev.tool_calls,
+            logprobs=(
+                (prev.logprobs or []) + (item.logprobs or [])
+                if prev.logprobs or item.logprobs
+                else None
+            ),
+            error=item.error or prev.error,
+            error_code=item.error_code or prev.error_code,
+            error_metadata=item.error_metadata or prev.error_metadata,
+        )
+    return merged
 
 
 def _batch_generator_all_tokens(request: Any) -> list[int]:
@@ -4854,6 +4906,76 @@ class Scheduler:
                 n_tokens, gathered_core=gathered_core, **guard_kwargs
             )
         return n_tokens, gathered_core
+
+    def _can_single_pass_short_suffix(
+        self,
+        request: "Request",
+        tokens_to_process: list[int],
+        cache_to_use: list[Any] | None,
+    ) -> bool:
+        """Whether a cached DeepSeek-V4.1 short suffix (2..8 tokens) can fuse
+        prefill + initial decode logit into a single 40-layer forward pass."""
+        if cache_to_use is None or not tokens_to_process:
+            return False
+        n_tokens = len(tokens_to_process)
+        if not (2 <= n_tokens <= 8):
+            return False
+        base_size = int(getattr(request, "cached_tokens", 0) or 0)
+        if base_size <= 0:
+            return False
+        if request.specprefill_indices is not None:
+            return False
+        if (
+            request.vlm_inputs_embeds is not None
+            or getattr(request, "vlm_image_hash", None)
+            or getattr(request, "vlm_cache_key_ranges", None)
+        ):
+            return False
+        if (
+            self._vlm_mtp_drafter is not None
+            or _block_drafter_for(self.model) is not None
+            or self._turboquant_kv_bits is not None
+        ):
+            return False
+        model = self.model
+        if not (
+            getattr(model, "_omlx_dspark_decode_enabled", False)
+            and not getattr(model, "_omlx_mtp_verify_only", False)
+            and getattr(model, "pipeline_size", 1) == 1
+            and hasattr(model, "dspark_append_context")
+            and hasattr(model, "_forward")
+        ):
+            return False
+        bg = getattr(self, "batch_generator", None)
+        if bg is not None:
+            if getattr(bg, "_unprocessed_sequences", None):
+                return False
+            pb = getattr(bg, "_prompt_batch", None)
+            if pb is not None and getattr(pb, "uids", None):
+                return False
+        cache_size = _cache_base_sizes(cache_to_use)
+        if cache_size <= 0 or cache_size != base_size:
+            return False
+        block_size = self.config.paged_cache_block_size
+        boundary_enabled = (
+            block_size > 0
+            and self.block_aware_cache is not None
+            and not getattr(request, "skip_cache_store", False)
+            and _prompt_cache_needs_snapshots(cache_to_use)
+            and not self._model_has_unreconstructible_cache()
+        )
+        if boundary_enabled:
+            tail_at, _end_tail = self._prefill_tail_plan(
+                request, base_size, n_tokens, True
+            )
+            system_at = self._prefill_system_stop(
+                request, base_size, n_tokens, True
+            )
+            if tail_at is not None or system_at is not None:
+                return False
+            if (base_size + n_tokens - 1) // block_size > base_size // block_size:
+                return False
+        return True
 
     def _do_external_prefill(
         self,
@@ -14838,6 +14960,23 @@ class Scheduler:
                     self, request, len(request.prompt_token_ids) - 1
                 )
 
+            # Single-pass short-suffix cached prefix hit fusion for DeepSeek-V4.1:
+            # instead of running 2 separate 40-layer passes (prefill tokens[:-1]
+            # then GenerationBatch._step on tokens[-1:]), pass the last token to
+            # insert() and register the full 2..8-token suffix so GenerationBatch
+            # runs ONE row-exact fused forward advancing KV + DSpark ring + logits.
+            short_suffix_tokens: list[int] | None = None
+            if (
+                request.specprefill_indices is None
+                and len(tokens_to_process) > 1
+                and self._can_single_pass_short_suffix(
+                    request, tokens_to_process, cache_to_use
+                )
+            ):
+                request.prefill_started_at = time.monotonic()
+                short_suffix_tokens = list(tokens_to_process)
+                tokens_to_process = short_suffix_tokens[-1:]
+
             # External prefill: process tokens[0:N-1] outside BatchGenerator.
             # Only the last token goes to insert() for the first decode step.
             # SpecPrefill already handled its own prefill above, so skip for those.
@@ -15152,6 +15291,8 @@ class Scheduler:
                 request.prompt_cache = None
                 _register_uid_rows(self.model, uids, [sampler], [per_row_lps])
                 uid = uids[0]
+                if short_suffix_tokens is not None:
+                    _register_short_suffix(self.model, uid, short_suffix_tokens)
                 _mtp_priming.bind_uid(self.model, request.request_id, uid)
                 self._dflash_bind_uid(request.request_id, uid)
                 self.request_id_to_uid[request.request_id] = uid
@@ -17028,6 +17169,8 @@ class Scheduler:
 
                 if responses:
                     outputs, finished_ids = self._process_batch_responses(responses)
+                    if len(outputs) > 1:
+                        outputs = _coalesce_request_outputs(outputs)
                     output.outputs.extend(outputs)
                     output.finished_request_ids.update(finished_ids)
 
