@@ -1072,6 +1072,77 @@ def test_autoconfigure_gives_the_third_mac_of_a_mesh_its_own_route_to_rank_zero(
     assert routes_by_rank == [None, None, "10.0.2.1"]
 
 
+@pytest.mark.parametrize(
+    ("dead_interface", "rails", "warnings"),
+    [
+        (None, [["rdma_en3", "rdma_en4"], ["rdma_en13", "rdma_en2"]], []),
+        (
+            "en4",
+            ["rdma_en3", "rdma_en13"],
+            [
+                "Not using en4 on 127.0.0.1 and en2 on studio.local for RDMA: "
+                "127.0.0.1 cannot use en4."
+            ],
+        ),
+    ],
+)
+def test_autoconfigure_uses_every_cable_that_answers(
+    monkeypatch, dead_interface, rails, warnings
+):
+    _readings(
+        monkeypatch,
+        {
+            "127.0.0.1": _interfaces(
+                "127.0.0.1",
+                [("en4", "10.99.0.1", 30), ("en3", "10.99.2.1", 30)],
+                rdma={"en3", "en4"},
+            ),
+            "studio.local": _interfaces(
+                "studio.local",
+                [("en2", "10.99.0.2", 30), ("en13", "10.99.2.2", 30)],
+                rdma={"en2", "en13"},
+            ),
+        },
+    )
+    monkeypatch.setattr(
+        routes,
+        "verify_link_reachability",
+        lambda link: (
+            link.source.interface != dead_interface,
+            f"{link.source.host} cannot use {link.source.interface}.",
+        ),
+    )
+    monkeypatch.setattr(routes, "detect_cluster_transports", lambda hosts: _no_links())
+    monkeypatch.setattr(routes, "probe_remote_host", lambda ssh, **_: None)
+
+    proposal = (
+        _client()
+        .post(
+            "/admin/api/cluster/autoconfigure",
+            json={
+                "model_size_bytes": 40 * 1024**3,
+                "layer_count": 32,
+                "nodes": [
+                    {"node_id": f"node-{index}", "capacity_bytes": 64 * 1024**3}
+                    for index in range(2)
+                ],
+                "hosts": [
+                    {"node_id": "node-0", "ssh": "127.0.0.1", "ips": ["10.99.2.1"]},
+                    {"node_id": "node-1", "ssh": "studio.local", "ips": ["10.99.2.2"]},
+                ],
+            },
+        )
+        .json()
+    )
+
+    assert proposal["activation"]["backend"] == "jaccl"
+    assert [host["rdma"] for host in proposal["activation"]["hosts"]] == [
+        [None, rails[0]],
+        [rails[1], None],
+    ]
+    assert proposal["warnings"] == warnings
+
+
 def test_autoconfigure_rejects_an_invalid_manual_ip_before_planning():
     response = _client().post(
         "/admin/api/cluster/autoconfigure",
