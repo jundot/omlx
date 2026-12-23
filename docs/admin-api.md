@@ -69,6 +69,8 @@ Send `X-oMLX-Cache: off` on the same endpoints to skip both reading and writing 
 
 `POST /v1/models/{model_id}/load` and `/unload` do the same as the admin load and unload, and accept the main key or a sub key.
 
+In `GET /admin/api/models` and `GET /v1/models/status`, `source_repo_id` is the Hugging Face repo id (`org/repo`) of a model found in the Hub cache or in an `<org>/<repo>` folder under a model directory, and `null` for a flat local folder.
+
 ### Downloads and uploads
 
 | Endpoint | Description |

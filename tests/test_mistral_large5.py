@@ -22,6 +22,7 @@ from omlx import oq
 from omlx.adapter.output_parser import detect_output_parser
 from omlx.api.thinking import prompt_opens_thinking
 from omlx.api.utils import chat_template_preserves_mid_system
+from omlx.cache.paged_ssd_cache import numerics_revision_for_model
 from omlx.custom_kernels import moe_staging
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
@@ -75,6 +76,7 @@ from omlx.patches.moe_offload_compat import moe_offload_compatibility
 from omlx.patches.qwen35_verify_qmm import _is_armed, set_verify_qmm_armed
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
+from omlx.utils.model_loading import cast_bf16_params_to_fp16
 
 NEMOCHONK_PATTERN = (
     "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
@@ -367,6 +369,22 @@ def test_tiny_model_prefill_decode_equivalence_and_sparse_topk() -> None:
     lm(tokens[:, :4], cache=cache)
     steps = [lm(tokens[:, pos : pos + 1], cache=cache).logits for pos in range(4, 7)]
     assert mx.max(mx.abs(mx.concatenate(steps, axis=1) - full)).item() < 1e-3
+
+
+def test_fp16_recast_keeps_image_features_finite() -> None:
+    model = Model(_tiny_config(with_vision=True))
+    down_proj = model.vision_tower.transformer.layers[-1].feed_forward.down_proj
+    down_proj.weight = mx.full(down_proj.weight.shape, 6e4)
+    model.set_dtype(mx.bfloat16)
+    ids = mx.array([[10, 10, 10, 10, 1]])
+    pixels = mx.random.normal((1, 3, 56, 56))
+    before = model.get_input_embeddings(ids, pixels, image_sizes=[(56, 56)])
+
+    cast_bf16_params_to_fp16(model)
+    after = model.get_input_embeddings(ids, pixels, image_sizes=[(56, 56)])
+
+    assert mx.allclose(after.inputs_embeds, before.inputs_embeds, atol=1e-2)
+    assert numerics_revision_for_model(model) == "fp16-recast-lm"
 
 
 def test_logits_are_projected_in_float32() -> None:

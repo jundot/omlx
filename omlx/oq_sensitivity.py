@@ -253,6 +253,11 @@ _OPS_INSTEAD_OF_KERNELS: tuple[tuple[str, str, Callable], ...] = (
         lambda m: _while_measuring(lambda x: False, m._fused_rows),
     ),
     (
+        "omlx.patches.mlx_vlm_muse_glimmer_compat.norm_kernels",
+        "fits",
+        lambda m: _while_measuring(lambda x: False, m.fits),
+    ),
+    (
         "omlx.custom_kernels.quant_matmul.fast",
         "has_symbol",
         lambda m: _while_measuring(lambda name: False, m.has_symbol),
