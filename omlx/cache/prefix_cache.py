@@ -2716,6 +2716,16 @@ class BlockAwarePrefixCache(CacheManager):
                             ):
                                 slices = [slice(None)] * len(elem.shape)
                                 stride = getattr(info, "sequence_stride", 1)
+                                if (
+                                    stride > 1
+                                    and info.name == "pooled_index_keys"
+                                    and hasattr(elem, "shape")
+                                ):
+                                    blocks = int(elem.shape[info.sequence_axis])
+                                    for ratio in (4, 2):
+                                        if blocks * ratio <= seq_len < (blocks + 1) * ratio:
+                                            stride = ratio
+                                            break
                                 if stride > 1:
                                     if (
                                         start_idx % stride != 0

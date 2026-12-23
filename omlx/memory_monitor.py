@@ -1367,8 +1367,7 @@ class _Qwen4ExpPrefillMemoryProfile:
             return 0
         per_layer = (
             2 * self.num_kv_heads * self.head_dim * self.kv_dtype_size
-            + self.indexer_head_dim * self.dtype_size
-            + 3 * 8
+            + (self.indexer_head_dim * self.dtype_size) / max(self.compress_ratio, 1)
         )
         return int(self.qsa_layers * per_layer * int(num_tokens))
 
