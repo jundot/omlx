@@ -121,7 +121,7 @@ class _VLMConfigEmptySubConfigs:
     text_config = MagicMock(spec=["something_else"])  # no layer count
 
 
-def test_qwen4_qsa_memory_includes_indexer_and_mrope_state():
+def test_qwen4_qsa_memory_uses_pooled_indexer():
     caches = [QSAKVCache() for _ in range(12)]
 
     full_layers, rotating, arrays = collect_kv_layer_specs(caches)

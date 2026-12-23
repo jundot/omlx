@@ -380,8 +380,7 @@ _NUMERICS_REVISIONS = {
     "omlx.patches.hy_v4.flash": "hy4-flash-ranges-1",
     "mlx_lm.models.llama4": "chunked-kv-blocks-1",
     "mlx_vlm.models.llama4.language": "chunked-kv-blocks-1",
-    # Qwen4 QSA dropped raw historical indexer keys in favor of pooled blocks
-    # (4->3 tensors for QSAKVCache, 8->7 for QSAQuantizedKVCache).
+    # QSA caches dropped raw historical indexer keys (4->3, 8->7 tensors).
     "mlx_vlm.models.qwen4_exp.language": "qsa-pooled-index-1",
 }
 

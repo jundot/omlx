@@ -356,6 +356,55 @@ class _QSAIndexerCache:
     def _indexer_state(self):
         return (self.pooled_index_keys,)
 
+    def _attach_tail_deps(self, keys: mx.array) -> mx.array:
+        deps = [a for a in (self._index_keys, self._index_position_ids) if a is not None]
+        return mx.depends(keys, deps) if deps else keys
+
+    def _infer_pooled_ratio(self, pooled: Optional[mx.array]) -> int:
+        if pooled is not None and int(pooled.shape[1]) > 0:
+            blocks = int(pooled.shape[1])
+            for ratio in (4, 2):
+                if blocks * ratio <= self.offset < (blocks + 1) * ratio:
+                    return ratio
+        return 4
+
+    def prefix_cache_snapshot(self):
+        return {
+            "state": self.state,
+            "offset": self.offset,
+            "pooled_ratio": self._pooled_index_ratio,
+            "pooled_tag": self._pooled_index_tag,
+            "raw_tail_start": self._raw_tail_start,
+            "index_keys": self.index_keys,
+            "index_position_ids": self.index_position_ids,
+        }
+
+    def prefix_cache_restore(self, snapshot):
+        keys, values, pooled = snapshot["state"]
+        self.keys = keys
+        self.values = values
+        fallback = (
+            0
+            if keys is None
+            else (keys[0].shape[2] if isinstance(keys, tuple) else keys.shape[2])
+        )
+        self.offset = int(snapshot.get("offset", fallback))
+        self._geometric_capacity_managed = False
+        ratio = snapshot.get("pooled_ratio") or self._infer_pooled_ratio(pooled)
+        tail_keys = snapshot.get("index_keys")
+        tail_pos = snapshot.get("index_position_ids")
+        if tail_keys is not None and tail_keys.shape[1] == 0:
+            tail_keys = None
+            tail_pos = None
+        self._restore_pooled_indexer_state(
+            pooled,
+            tail_keys,
+            tail_pos,
+            compress_ratio=ratio,
+            total_tokens=self.offset,
+        )
+        self._pooled_index_tag = snapshot.get("pooled_tag")
+
     def _restore_pooled_indexer_state(
         self,
         pooled_index_keys: Optional[mx.array],
@@ -722,57 +771,11 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
         pooled = self.pooled_index_keys
         if self.keys is None:
             return None, None, pooled
-        keys = self.keys[..., : self.offset, :]
-        deps = [a for a in (self._index_keys, self._index_position_ids) if a is not None]
-        if deps:
-            keys = mx.depends(keys, deps)
         return (
-            keys,
+            self._attach_tail_deps(self.keys[..., : self.offset, :]),
             self.values[..., : self.offset, :],
             pooled,
         )
-
-    def _infer_pooled_ratio(self, pooled: Optional[mx.array]) -> int:
-        if pooled is not None and int(pooled.shape[1]) > 0:
-            blocks = int(pooled.shape[1])
-            if self.offset % blocks == 0 and (self.offset // blocks) in (2, 4):
-                return self.offset // blocks
-            ratio = self.offset // blocks
-            if ratio in (2, 4):
-                return ratio
-        return 4
-
-    def prefix_cache_snapshot(self):
-        return {
-            "state": self.state,
-            "offset": self.offset,
-            "pooled_ratio": self._pooled_index_ratio,
-            "pooled_tag": self._pooled_index_tag,
-            "raw_tail_start": self._raw_tail_start,
-            "index_keys": self.index_keys,
-            "index_position_ids": self.index_position_ids,
-        }
-
-    def prefix_cache_restore(self, snapshot):
-        keys, values, pooled = snapshot["state"]
-        self.keys = keys
-        self.values = values
-        self.offset = int(snapshot.get("offset", 0 if keys is None else keys.shape[2]))
-        self._geometric_capacity_managed = False
-        ratio = snapshot.get("pooled_ratio") or self._infer_pooled_ratio(pooled)
-        tail_keys = snapshot.get("index_keys")
-        tail_pos = snapshot.get("index_position_ids")
-        if tail_keys is not None and tail_keys.shape[1] == 0:
-            tail_keys = None
-            tail_pos = None
-        self._restore_pooled_indexer_state(
-            pooled,
-            tail_keys,
-            tail_pos,
-            compress_ratio=ratio,
-            total_tokens=self.offset,
-        )
-        self._pooled_index_tag = snapshot.get("pooled_tag")
 
     @state.setter
     def state(self, value):
@@ -906,8 +909,6 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
         return -(-int(tokens) // self.step) * self.step
 
     def _restored_index_growth(self) -> int:
-        # Historical raw indexer keys are evicted into pooled blocks; do not
-        # re-allocate a full-horizon raw buffer across chunks.
         return 0
 
     def prefill_capacity_bytes(self, tokens: int) -> int:
@@ -2605,56 +2606,9 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
             keys, values = None, None
         else:
             keys, values = super().state
-            deps = [
-                a for a in (self._index_keys, self._index_position_ids) if a is not None
-            ]
-            if deps and keys is not None:
-                keys = (mx.depends(keys[0], deps), *keys[1:])
+            if keys is not None:
+                keys = (self._attach_tail_deps(keys[0]), *keys[1:])
         return keys, values, pooled
-
-    def _infer_pooled_ratio(self, pooled: Optional[mx.array]) -> int:
-        if pooled is not None and int(pooled.shape[1]) > 0:
-            blocks = int(pooled.shape[1])
-            if self.offset % blocks == 0 and (self.offset // blocks) in (2, 4):
-                return self.offset // blocks
-            ratio = self.offset // blocks
-            if ratio in (2, 4):
-                return ratio
-        return 4
-
-    def prefix_cache_snapshot(self):
-        return {
-            "state": self.state,
-            "offset": self.offset,
-            "pooled_ratio": self._pooled_index_ratio,
-            "pooled_tag": self._pooled_index_tag,
-            "raw_tail_start": self._raw_tail_start,
-            "index_keys": self.index_keys,
-            "index_position_ids": self.index_position_ids,
-        }
-
-    def prefix_cache_restore(self, snapshot):
-        keys, values, pooled = snapshot["state"]
-        self.keys = keys
-        self.values = values
-        self.offset = int(
-            snapshot.get("offset", 0 if keys is None else keys[0].shape[2])
-        )
-        self._geometric_capacity_managed = False
-        ratio = snapshot.get("pooled_ratio") or self._infer_pooled_ratio(pooled)
-        tail_keys = snapshot.get("index_keys")
-        tail_pos = snapshot.get("index_position_ids")
-        if tail_keys is not None and tail_keys.shape[1] == 0:
-            tail_keys = None
-            tail_pos = None
-        self._restore_pooled_indexer_state(
-            pooled,
-            tail_keys,
-            tail_pos,
-            compress_ratio=ratio,
-            total_tokens=self.offset,
-        )
-        self._pooled_index_tag = snapshot.get("pooled_tag")
 
     @state.setter
     def state(self, value):
