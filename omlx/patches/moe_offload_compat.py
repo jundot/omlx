@@ -80,7 +80,9 @@ def _inspect(path, signature):
 
     if kind == "mistral_large5" or trellis_offload.is_trellis(raw):
         inspect = (
-            mistral_expert_layout if kind == "mistral_large5" else oqh_switch_layout
+            oqh_switch_layout
+            if trellis_offload.is_trellis(raw)
+            else mistral_expert_layout
         )
         try:
             inspect(raw, CheckpointExpertStore(path))

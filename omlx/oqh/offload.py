@@ -5,6 +5,7 @@ import math
 
 from ..custom_kernels.trellis import codes
 from .format import CONFIG_KEY, TRELLIS_VERSION
+from .targets import scheme_for
 
 _FIELDS = ("tq_words", "tq_rscale", "tq_osign")
 PAGED_FIELDS = {"gate_up_proj": _FIELDS, "down_proj": (*_FIELDS, "tq_isign")}
@@ -20,6 +21,7 @@ SWITCH_TYPES = frozenset(
         "ernie5_5_moe",
         "inkling2_loop",
         "flint",
+        "mistral_large5",
     }
 )
 
@@ -36,6 +38,9 @@ def expert_bytes(config, prefix, count, hidden, inter, spec):
     entries = config[CONFIG_KEY].get("tensors") or {}
     if not isinstance(entries, dict):
         raise ValueError("Invalid trellis tensor metadata")
+    # A non-gated expert stores w1 alone in gate_up_proj.
+    gated = getattr(scheme_for(config), "gated_experts", True)
+    gate_rows = 2 * inter if gated else inter
     code = None
     size = 0
     for proj, fields in PAGED_FIELDS.items():
@@ -47,7 +52,7 @@ def expert_bytes(config, prefix, count, hidden, inter, spec):
             raise ValueError(f"Inconsistent trellis codes: {prefix}")
         code = entry["code"]
         gate = proj == "gate_up_proj"
-        n, k = (2 * inter, hidden) if gate else (hidden, inter)
+        n, k = (gate_rows, hidden) if gate else (hidden, inter)
         rot = min(k & -k, 4096)
         signs = (k // rot, rot // 32)
         shapes = {
@@ -98,6 +103,13 @@ def switch_geometry(config):
         if not isinstance(types, list) or len(types) != layers:
             raise ValueError("Invalid trellis layer count")
         indices = [i for i, t in enumerate(types) if t == "sparse"]
+    elif kind == "mistral_large5":
+        # The experts run in the latent space; ffn_layer_types picks the layers.
+        hidden = text["moe_latent_size"]
+        types = text.get("ffn_layer_types")
+        if not isinstance(types, list) or len(types) != layers:
+            raise ValueError("Invalid trellis layer count")
+        indices = [i for i, t in enumerate(types) if t == "moe"]
     if not indices or count <= 0 or min(hidden, inter) <= 0:
         raise ValueError("Invalid routed expert geometry")
     return count, hidden, inter, [f"model.layers.{i}.{path}" for i in indices]
