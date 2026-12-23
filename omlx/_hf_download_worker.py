@@ -39,6 +39,7 @@ def _download_without_xet(
         from huggingface_hub import constants, snapshot_download
 
         constants.DOWNLOAD_CHUNK_SIZE = _DOWNLOAD_CHUNK_SIZE
+        constants.MAX_HTTP_DOWNLOAD_SIZE = sys.maxsize
         download_fn = snapshot_download
     download_fn(**kwargs)
 
