@@ -283,6 +283,24 @@ class TestAdaptiveChunkCap:
         assert s._decode_wall_acc[True] == pytest.approx([10.0, 1.0])
         assert s._decode_wall_acc[False] == [0.0, 0.0]
 
+    def test_contended_log_keeps_solo_wall_baseline(self):
+        from omlx.prefill_progress import get_prefill_tracker
+
+        s = _make_scheduler()
+        now = [100.0]
+        with patch("omlx.scheduler.time.perf_counter", lambda: now[0]):
+            s._sample_decode_rate(10, 0.1)
+            now[0] += 1.0
+            s._sample_decode_rate(10, 0.1)
+            assert s._decode_wall_acc[False] == pytest.approx([10.0, 1.0])
+            get_prefill_tracker().update("r", 10, 100, "m")
+            for _ in range(16):
+                now[0] += 1.0
+                s._sample_decode_rate(10, 0.1)
+        assert s._fairness_contended_samples == 16
+        assert s._decode_wall_acc[True] == [0.0, 0.0]
+        assert s._decode_wall_acc[False] == pytest.approx([10.0, 1.0])
+
     def test_prefilling_queue_keeps_decode_in_the_contended_regime(self):
         s = _make_scheduler()
         s.prefilling.append(MagicMock())

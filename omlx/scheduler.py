@@ -7334,7 +7334,8 @@ class Scheduler:
                 ),
                 wall_note,
             )
-            self._decode_wall_acc = {False: [0.0, 0.0], True: [0.0, 0.0]}
+            # Keep the solo accumulator as the baseline across contention.
+            self._decode_wall_acc[True] = [0.0, 0.0]
 
     def _should_clear_after_chunk(self) -> bool:
         """Whether the end-of-chunk Metal pool flush should run.
