@@ -413,6 +413,9 @@ class ModelSettings:
         model_type_override: "llm", "vlm", "embedding", "reranker", "decision",
             or None (auto-detect).
         model_alias: API-visible alternative to the directory name.
+        additional_aliases: Further API-visible names for the same loaded
+            model. They resolve like model_alias but are not used for display
+            or exposed profile IDs.
         index_cache_freq: IndexCache: every Nth layer keeps indexer (DeepSeek DSA
             only; GLM-5.2 uses its native checkpoint schedule).
         enable_thinking: Explicit toggle for thinking/reasoning mode (None = auto).
@@ -548,6 +551,7 @@ class ModelSettings:
     model_alias: Optional[str] = (
         None  # API-visible name (alternative to directory name)
     )
+    additional_aliases: Optional[list[str]] = None
     index_cache_freq: Optional[int] = (
         None  # IndexCache: every Nth layer keeps indexer (DeepSeek DSA only)
     )
@@ -803,6 +807,14 @@ class ModelSettings:
                     "turn it off or remove the adapter"
                 )
 
+    def all_aliases(self) -> list[str]:
+        """Return model_alias followed by additional_aliases, without duplicates."""
+        aliases = [self.model_alias] if self.model_alias else []
+        for alias in self.additional_aliases or []:
+            if alias and alias not in aliases:
+                aliases.append(alias)
+        return aliases
+
     def to_dict(self) -> dict:
         """Convert to dictionary, excluding None values.
 
@@ -837,6 +849,15 @@ class ModelSettings:
         }
 
         return cls(**filtered_data)
+
+
+@dataclass
+class InitialSettingsResult:
+    """Outcome of saving initial settings for newly discovered models."""
+
+    added: list[str]
+    pending: list[str]
+    error: str | None = None
 
 
 class ModelSettingsManager:
@@ -1127,41 +1148,45 @@ class ModelSettingsManager:
         with self._lock:
             return model_id in self._settings
 
-    def add_initial_settings(self, initial: dict[str, dict[str, Any]]) -> list[str]:
+    def add_initial_settings(
+        self, initial: dict[str, dict[str, Any]]
+    ) -> InitialSettingsResult:
         """Save settings for models that have none yet.
 
         Only the new records are added to the file. Records already on disk
         keep their content, including fields or records this build cannot
         load. Nothing is written when the file cannot be read. Returns the
-        IDs of the models that were added.
+        outcome, with the IDs of models whose settings could not be saved in
+        ``pending`` and the reason in ``error``.
         """
         with self._lock:
             pending = [mid for mid in initial if mid not in self._settings]
             if not pending:
-                return []
+                return InitialSettingsResult([], [])
             data: Any = {"version": SETTINGS_VERSION, "models": {}}
-            if self.settings_file.exists():
-                try:
+            try:
+                if self.settings_file.exists():
                     data = json.loads(self.settings_file.read_text(encoding="utf-8"))
-                except (OSError, ValueError) as e:
-                    logger.warning(f"Initial model settings not saved: {e}")
-                    return []
+            except (OSError, ValueError) as e:
+                return InitialSettingsResult([], pending, str(e))
             models = data.setdefault("models", {}) if isinstance(data, dict) else None
             if not isinstance(models, dict):
-                logger.warning("Initial model settings not saved: invalid file")
-                return []
+                return InitialSettingsResult([], pending, "invalid settings file")
             added = {
                 mid: ModelSettings.from_dict(initial[mid])
                 for mid in pending
                 if mid not in models
             }
             if not added:
-                return []
+                return InitialSettingsResult([], [])
             for mid, settings in added.items():
                 models[mid] = settings.to_dict()
-            self._write_settings_file(data)
+            try:
+                self._write_settings_file(data)
+            except OSError as e:
+                return InitialSettingsResult([], list(added), str(e))
             self._settings.update(added)
-            return list(added)
+            return InitialSettingsResult(list(added), [])
 
     def get_settings_for_request(
         self,
@@ -1277,10 +1302,10 @@ class ModelSettingsManager:
             }
 
     def get_model_id_for_alias(self, alias: str) -> Optional[str]:
-        """Return the model ID whose ``model_alias`` is ``alias``, if any."""
+        """Return the model ID that has ``alias`` as model or additional alias."""
         with self._lock:
             for model_id, settings in self._settings.items():
-                if settings.model_alias and settings.model_alias == alias:
+                if alias in settings.all_aliases():
                     return model_id
             return None
 
@@ -1596,11 +1621,12 @@ class ModelSettingsManager:
                     )
 
         for mid, settings in self._settings.items():
-            if settings.model_alias and settings.model_alias in candidate_ids:
-                raise ValueError(
-                    f"Exposed profile model ID '{settings.model_alias}' "
-                    f"conflicts with model alias for '{mid}'"
-                )
+            for alias in settings.all_aliases():
+                if alias in candidate_ids:
+                    raise ValueError(
+                        f"Exposed profile model ID '{alias}' "
+                        f"conflicts with model alias for '{mid}'"
+                    )
 
         existing_ids: set[str] = set()
         for base_model_id, profiles in self._profiles.items():
