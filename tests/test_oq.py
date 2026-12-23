@@ -18,6 +18,9 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 from safetensors.numpy import save_file as np_save
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import PreTrainedTokenizerFast
 
 try:
     import mlx.core as mx
@@ -39,7 +42,7 @@ try:
     from omlx.patches import mlx_vlm_qwen4_exp_compat
     from omlx.patches.bailing_moe_v3_vl import model as ling_vl
     from omlx.patches.inkling2.vision import VisionArgs, VisionTower
-    from omlx.patches.mlx_lm_mtp import set_mtp_active
+    from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch, set_mtp_active
     from omlx.patches.moe_expert_offload import apply_moe_expert_offload
     from omlx.patches.moe_offload_compat import moe_offload_compatibility
     from omlx.utils.model_loading import maybe_apply_pre_load_patches
@@ -2668,6 +2671,7 @@ class TestCalibrationWalkMatchesNativeForward:
         }
         mx.random.seed(17)
         model = _tiny_vlm_model(path, config)
+        model.set_dtype(mx.bfloat16)
         language_model = model.language_model
 
         def forward(tokens):
@@ -2875,7 +2879,8 @@ class TestCalibrationWalkMatchesNativeForward:
             assert np.array_equal(walk[name].counts, native.entries[name].counts)
 
     @pytest.mark.parametrize(
-        "family", ["deepseek_v3", "kimi_k3", "gpt_oss", "gemma3_text", "qwen3_5"]
+        "family",
+        ["deepseek_v3", "kimi_k3", "gpt_oss", "gemma3_text", "qwen3_5", "muse_glimmer"],
     )
     def test_sensitivity_scores_every_layer(self, family, tmp_path, monkeypatch):
         model, config, _, length = getattr(self, f"_{family}")(tmp_path)
@@ -3515,7 +3520,7 @@ class TestQuantizeChunked:
         assert mx.array_equal(out["model.layers.1.mlp.down_proj.weight"], packed)
         assert mx.array_equal(out["model.norm.weight"], tensors["model.norm.weight"])
 
-    def test_refine_writer_ignores_mtp_tensors_when_scheduling_shard_flush(
+    def test_refine_writer_ignores_non_layer_tensors_when_scheduling_shard_flush(
         self, tmp_path
     ):
         w = mx.random.normal((8, 64))
@@ -3523,7 +3528,9 @@ class TestQuantizeChunked:
         parts = {"weight": packed, "scales": scales, "biases": biases}
         tensors = {}
         for base in (
+            "model.embed_tokens",
             "model.layers.0.mlp.down_proj",
+            "lm_head",
             "mtp.fc_embedding",
             "mtp.hyper_connection_mixer.input_mix_weight_down",
         ):
@@ -3545,6 +3552,13 @@ class TestQuantizeChunked:
         assert writer.pending == {}
         assert mx.array_equal(out["model.layers.0.mlp.down_proj.weight"], refined)
         assert mx.array_equal(out["mtp.fc_embedding.weight"], packed)
+
+        writer.write("lm_head", refined)
+        writer.finish()
+        out = mx.load(str(path))
+
+        assert mx.array_equal(out["lm_head.weight"], refined)
+        assert mx.array_equal(out["model.layers.0.mlp.down_proj.weight"], refined)
 
     def test_streamed_refine_releases_embedded_and_previous_block_between_layers(
         self, monkeypatch
@@ -9158,7 +9172,7 @@ class TestGlm5NextLayerWalk:
             collector.restore(model)
         assert linear_attention.fuse_in
 
-    def test_mtp_head_imatrix_hooks_execute(self):
+    def test_mtp_head_imatrix_hooks_execute(self, monkeypatch):
         from omlx.oq import _collect_mtp_head_imatrix, _run_glm5_next_mtp_blocks
         from omlx.patches import mlx_vlm_glm5_next_compat
         from omlx.patches.mlx_vlm_mtp import glm5_next_vlm_runtime
@@ -9171,6 +9185,7 @@ class TestGlm5NextLayerWalk:
         config = _tiny_config()
         config.text_config.index_topk = 2048
         config.text_config.num_nextn_predict_layers = 1
+        monkeypatch.setattr("omlx.patches.mlx_lm_mtp._MTP_ACTIVE", True)
         model = Model(config)
         language_model = model.language_model
         # Past 8 rows, attention reads embed_q only through q_b_proj's hook.
@@ -9334,6 +9349,20 @@ class TestQwen35TextCheckpoint:
 
         loaded, _ = load_model(output, strict=True)
         assert mx.isfinite(loaded(mx.array([[1, 2, 3]]))).all().item()
+
+    def test_sensitivity_survives_mtp_patch_reapplied_in_flight(self, checkpoint):
+        _, model, config = checkpoint
+        tokens = (mx.arange(32).reshape(2, 16) % 63 + 1).astype(mx.int32)
+
+        def forward(ids):
+            out = model(ids)
+            apply_mlx_lm_mtp_patch()
+            return out
+
+        targets = oq._sensitivity_targets(model, config, 4, routed=False)
+        scores = oq_sensitivity.layer_fisher(model, forward, tokens, targets)
+
+        assert min(scores["other"].values()) > 0
 
 
 def _flint_config(window=513):
@@ -9753,6 +9782,7 @@ def _qwen3_5_stream_source(path, model_type, *, vlm, mtp):
             maybe_apply_pre_load_patches(str(path), for_vlm=True)
             apply_mlx_vlm_mtp_runtime_patch(model_type)
             set_mtp_attach_enabled(True)
+            set_mtp_active(mtp)
             cfg = json.loads(json.dumps(config))
             model_class, _ = get_model_and_args(config=cfg, model_path=path)
             model_config = update_module_configs(
@@ -9814,6 +9844,71 @@ _QWEN3_5_STREAM_CASES = [
 ]
 
 
+def _muse_glimmer_stream_source(
+    path: Path,
+    *,
+    hidden_size: int = 32,
+    intermediate_size: int = 64,
+    dtype=mx.bfloat16,
+) -> dict:
+    text = {
+        "model_type": "muse_glimmer_text",
+        "vocab_size": 128,
+        "hidden_size": hidden_size,
+        "intermediate_size": intermediate_size,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": hidden_size // 4,
+        "max_position_embeddings": 256,
+        "sliding_window": 8,
+        "layer_types": ["sliding_attention", "full_attention"],
+        "layer_rope_theta": [10000.0, 0],
+    }
+    vision = {
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_attention_heads": 2,
+        "num_hidden_layers": 2,
+        "patch_size": 2,
+        "patch_temporal": 2,
+        "merge_size": 2,
+        "pos_emb_height": 4,
+        "pos_emb_width": 4,
+        "max_position_embeddings": 16,
+        "layer_types": ["window_attention", "full_attention"],
+    }
+    config = {
+        "model_type": "muse_glimmer",
+        "architectures": ["MuseGlimmerForConditionalGeneration"],
+        "text_config": text,
+        "vision_config": vision,
+        "image_token_id": 7,
+        "video_token_id": 6,
+        "out_hidden_size": 32,
+        "projector_hidden_size": 16,
+    }
+    mx.random.seed(17)
+    model = _tiny_vlm_model(path, config)
+    model.set_dtype(dtype)
+    weights = {}
+    for key, value in tree_flatten(model.parameters()):
+        if key.startswith("language_model.model."):
+            key = "model.language_model." + key[len("language_model.model.") :]
+        elif key.startswith("language_model.lm_head."):
+            key = "lm_head." + key[len("language_model.lm_head.") :]
+        elif not key.startswith("model."):
+            key = "model." + key
+        weights[key] = value
+    mx.save_safetensors(str(path / "model.safetensors"), weights)
+    vocab = {f"t{i}": i for i in range(text["vocab_size"])}
+    tokenizer = Tokenizer(WordLevel(vocab, unk_token="t0"))
+    PreTrainedTokenizerFast(tokenizer_object=tokenizer, unk_token="t0").save_pretrained(
+        path
+    )
+    return config
+
+
 def _assert_streamed_sensitivity_matches(
     monkeypatch, source, config, tokens, load, rtol=1e-4
 ):
@@ -9824,12 +9919,18 @@ def _assert_streamed_sensitivity_matches(
         (
             oq._measure_sensitivity_from_model(load(), object(), resident, 2.5),
             oq._measure_sensitivity_streaming(source, streamed, 2.5),
-        ),
-        (
-            resident["_oq_routed_sensitivity_map"],
-            streamed["_oq_routed_sensitivity_map"],
-        ),
+        )
     ]
+    if (
+        "_oq_routed_sensitivity_map" in resident
+        or "_oq_routed_sensitivity_map" in streamed
+    ):
+        maps.append(
+            (
+                resident["_oq_routed_sensitivity_map"],
+                streamed["_oq_routed_sensitivity_map"],
+            )
+        )
     for want, got in maps:
         assert sorted(got) == sorted(want)
         np.testing.assert_allclose(
@@ -10008,6 +10109,7 @@ class TestStreamedCalibration:
             (True, "qwen4_exp", False, False, True),
             (None, "qwen3_5_moe", True, False, True),
             (None, "qwen3_5_text", True, False, True),
+            (None, "muse_glimmer", True, False, True),
         ],
     )
     def test_selection(self, explicit, kind, over_budget, block_fp8, expected):
@@ -10321,6 +10423,94 @@ class TestStreamedCalibration:
         assert resident.keys() == streamed.keys()
         for key, want in resident.items():
             # The streamed walk does not refine an untied lm_head.
+            if not key.startswith("language_model.lm_head."):
+                assert mx.array_equal(streamed[key], want), key
+
+    def test_muse_glimmer_collection_matches_resident(self, tmp_path, monkeypatch):
+        source = tmp_path / "source"
+        config = _muse_glimmer_stream_source(source)
+        tokens = (mx.arange(32).reshape(2, 16) * 7 % 120 + 1).astype(mx.int32)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        streamed, _ = oq._collect_imatrix_streaming(
+            source,
+            object(),
+            json.loads(json.dumps(config)),
+            num_samples=2,
+            seq_length=16,
+            calib_data=tokens,
+        )
+        resident, _ = oq._collect_imatrix(
+            str(source), json.loads(json.dumps(config)), num_samples=2, seq_length=16
+        )
+        assert "language_model.model.layers.0.self_attn.gate_proj" in resident
+        assert "language_model.model.layers.1.mlp.gate_proj" in resident
+        assert streamed.keys() == resident.keys()
+        for key, entry in resident.items():
+            np.testing.assert_array_equal(streamed[key].counts, entry.counts, key)
+            np.testing.assert_array_equal(streamed[key].in_sum2, entry.in_sum2, key)
+
+    def test_muse_glimmer_sensitivity_matches_resident(self, tmp_path, monkeypatch):
+        source = tmp_path / "source"
+        config = _muse_glimmer_stream_source(source, dtype=mx.float32)
+        tokens = (mx.arange(32).reshape(2, 16) * 7 % 120 + 1).astype(mx.int32)
+        _assert_streamed_sensitivity_matches(
+            monkeypatch,
+            source,
+            config,
+            tokens,
+            lambda: oq._load_calibration_model(str(source), dict(config))[0],
+        )
+
+    def test_muse_glimmer_decoder_refinement_matches_resident(
+        self, tmp_path, monkeypatch
+    ):
+        source = tmp_path / "source"
+        _muse_glimmer_stream_source(source, hidden_size=128, intermediate_size=128)
+        tokens = (mx.arange(32).reshape(2, 16) * 7 % 120 + 1).astype(mx.int32)
+        monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+        budget = oq._calibration_memory_budget
+        monkeypatch.setattr(
+            oq,
+            "_build_proxy_for_sensitivity",
+            MagicMock(side_effect=AssertionError("proxy built")),
+        )
+
+        def build(name, *, auto_over_budget: bool):
+            out = tmp_path / name
+            monkeypatch.setattr(
+                oq,
+                "_calibration_memory_budget",
+                lambda *a, **kw: {
+                    **budget(*a, **kw),
+                    "requires_proxy": auto_over_budget,
+                },
+            )
+            oq.quantize_oq_streaming(
+                str(source),
+                str(out),
+                4,
+                enhanced=True,
+                stream_calibration=None if auto_over_budget else False,
+                imatrix_num_samples=2,
+                imatrix_seq_length=16,
+                imatrix_cache_path=str(tmp_path / f"{name}.npz"),
+            )
+            weights = {}
+            for f in sorted(out.glob("*.safetensors")):
+                weights.update(mx.load(str(f)))
+            report = json.loads((out / "oq_imatrix_report.json").read_text())
+            return weights, report
+
+        resident, resident_report = build("resident", auto_over_budget=False)
+        streamed, streamed_report = build("streamed", auto_over_budget=True)
+        assert streamed_report["collection"]["load_kind"] == "streaming"
+        assert streamed_report["sensitivity_source"] == "streaming"
+        assert streamed_report["refine"]["status"] == "done"
+        assert streamed_report["refine"]["skipped_layers"] == 0
+        assert resident_report["refine"]["status"] == "done"
+        assert resident_report["refine"]["skipped_layers"] == 0
+        assert resident.keys() == streamed.keys()
+        for key, want in resident.items():
             if not key.startswith("language_model.lm_head."):
                 assert mx.array_equal(streamed[key], want), key
 

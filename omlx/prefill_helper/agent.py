@@ -48,7 +48,7 @@ VIA = "control"
 CONTROL_VERSION = 1
 # The helper release in this source tree (apps/omlx-cuda-helper). An older
 # helper still serves the families it reports, but its check warns.
-MIN_HELPER_VERSION = "0.1.10"
+MIN_HELPER_VERSION = "0.1.12"
 _READY_TIMEOUT_S = 900.0
 # The helper ends its workers within 10 s, by force if it must.
 _STOP_TIMEOUT_S = 15.0
@@ -345,6 +345,7 @@ def remote_info(target: AgentTarget, *, host: dict | None = None) -> dict:
         "data_protocol": info.get("data_protocol"),
         "contracts": info.get("contracts") or {},
         "oqh_versions": _oqh_versions(info),
+        "streams": info.get("streams"),
         "budgets": budgets,
         "budget": sum(budgets),
         "reserve": info.get("reserve"),
@@ -400,6 +401,8 @@ def incompatible(
 
 def outdated(info: dict) -> str | None:
     """How to update a helper older than MIN_HELPER_VERSION, or None."""
+    if "contracts" not in info:
+        return None
     version = info.get("version")
     try:
         if Version(str(version)) >= Version(MIN_HELPER_VERSION):
@@ -407,10 +410,10 @@ def outdated(info: dict) -> str | None:
     except InvalidVersion:
         pass
     return (
-        f"This oMLX comes with helper {MIN_HELPER_VERSION}; this helper runs "
-        f"{version}. To update, run docker pull jundot/omlx-cuda-helper, then "
-        "remove the omlx-helper container and start it again with the same "
-        "docker run command."
+        f"This helper runs {version}; this oMLX needs {MIN_HELPER_VERSION} for "
+        "full speed. Run docker pull jundot/omlx-cuda-helper, remove the "
+        "omlx-helper container, and start it again with the same docker run "
+        "command."
     )
 
 
@@ -482,6 +485,18 @@ def copy_files(
                         break
             if progress is not None:
                 progress(name)
+
+
+def plans(
+    target: AgentTarget, model_path: str, adapter: StageAdapter, layers: int
+) -> dict[int, list[dict[str, Any]]]:
+    """What each number of layers up to *layers* would move per group of
+    chunks, as the session's ``lanes``. Numbers that do not fit are left out."""
+    model, kind = Path(model_path).name, adapter.model_types[0]
+    meta = {"op": "plan", "model": model, "model_type": kind, "layers": layers}
+    with _session(target) as sock:
+        found = enumerate(_call(sock, meta)["plans"], 1)
+    return {count: lanes for count, lanes in found if lanes is not None}
 
 
 @dataclass
@@ -634,11 +649,13 @@ def launch(
     warm_tokens: int,
     a8_min_tokens: int | None = None,
     activation_fp16: bool = False,
+    resident: int | None = None,
 ) -> AgentProcess:
     """Start a session and wait until the helper loaded and warmed its layers.
 
     ``a8_min_tokens`` and ``activation_fp16`` have no meaning on a helper
-    daemon and are not sent.
+    daemon and are not sent. With ``resident`` the helper may hold layers that
+    do not fit on its GPUs; it picks those that stay there itself.
     """
     adapter = adapter_for(model_type)
     session = secrets.token_bytes(16)
@@ -656,6 +673,7 @@ def launch(
                 "host_name": host_name,
                 "session": session.hex(),
                 "contract": adapter.contract if adapter is not None else None,
+                "stream": resident is not None,
             },
         )
         sock.settimeout(None)

@@ -246,8 +246,15 @@ VLM_ARCHITECTURES = {
     "Moondream",  # vikhyatk/moondream2 (2024 revisions)
 }
 
+JINA_OMNI_MODEL_TYPES = {
+    "qwen3_vl_audio",
+    "llava_eurobert_audio",
+    "jina_omni_small_mlx",
+    "jina_omni_nano_mlx",
+}
+
 # Known embedding model types from mlx-embeddings
-EMBEDDING_MODEL_TYPES = {
+EMBEDDING_MODEL_TYPES = JINA_OMNI_MODEL_TYPES | {
     "bert",
     "xlm-roberta",
     "xlm_roberta",
@@ -473,7 +480,7 @@ class DiscoveredModel:
     reasoning_efforts: list[str] | None = None  # Template effort levels (None = no effort)
     model_context_length: int | None = None  # Declared context length from config.json (None if unknown)
     source_type: str = "local"  # "local" or "hf_cache"
-    source_repo_id: str | None = None  # HuggingFace repo id for cache-backed models
+    source_repo_id: str | None = None
     is_helper: bool = False  # Speculative-decoding drafter (dFlash/Assistant/MTP)
     model_format: str | None = None  # "gguf": served by an external engine only
     source_path: str | None = None  # The GGUF file a generated folder links to
@@ -1234,6 +1241,19 @@ def estimate_model_size(model_path: Path) -> int:
     return int(total_size * overhead_factor)
 
 
+SKIP_VISION_ENCODER_MODEL_TYPES = frozenset({"mistral_large5", "muse_glimmer"})
+
+GLIMMER_VISION_PREFIXES = tuple(
+    prefix + component + "."
+    for prefix in ("", "model.")
+    for component in (
+        "vision_tower",
+        "vision_adapter",
+        "vision_projection",
+        "perception_emb_norm",
+    )
+)
+
 # Weight-name prefixes that the text-only (mlx-lm) loaders drop when serving a
 # VLM-shaped checkpoint: qwen3_5(_moe) sanitize strips ``vision_tower.*`` and
 # ``model.visual.*``; the projector/vision-model spellings cover the other
@@ -1257,7 +1277,9 @@ _SAFETENSORS_DTYPE_BYTES = {
 }
 
 
-def _vision_weight_bytes(model_path: Path) -> int:
+def _vision_weight_bytes(
+    model_path: Path, prefixes: tuple[str, ...] = _VISION_WEIGHT_PREFIXES
+) -> int:
     """Sum tensor bytes under known vision prefixes from safetensors headers.
 
     Reads only each shard's JSON header (dtype x shape per tensor), never the
@@ -1276,9 +1298,7 @@ def _vision_weight_bytes(model_path: Path) -> int:
         except (OSError, ValueError, struct.error):
             continue
         for name, meta in header.items():
-            if name == "__metadata__" or not name.startswith(
-                _VISION_WEIGHT_PREFIXES
-            ):
+            if name == "__metadata__" or not name.startswith(prefixes):
                 continue
             try:
                 dtype_size = _SAFETENSORS_DTYPE_BYTES.get(meta["dtype"], 0)
@@ -1291,7 +1311,9 @@ def _vision_weight_bytes(model_path: Path) -> int:
     return total
 
 
-def estimate_text_only_model_size(model_path: Path) -> int:
+def estimate_text_only_model_size(
+    model_path: Path, config_model_type: str = ""
+) -> int:
     """
     Estimate memory usage when only the language part of a VLM-shaped
     checkpoint is loaded (force_lm / model_type_override): the text loaders
@@ -1303,7 +1325,12 @@ def estimate_text_only_model_size(model_path: Path) -> int:
     :func:`estimate_model_size`.
     """
     try:
-        vision_bytes = _vision_weight_bytes(model_path)
+        prefixes = (
+            GLIMMER_VISION_PREFIXES
+            if config_model_type == "muse_glimmer"
+            else _VISION_WEIGHT_PREFIXES
+        )
+        vision_bytes = _vision_weight_bytes(model_path, prefixes)
         if vision_bytes <= 0:
             return 0
         full = estimate_model_size(model_path)
@@ -1864,9 +1891,6 @@ def _register_model(
         else:
             engine_type = "batched"
         estimated_size = estimate_model_size(model_dir)
-        text_only_size = (
-            estimate_text_only_model_size(model_dir) if model_type == "vlm" else 0
-        )
 
         # Read raw config model_type for sub-type detection (e.g., OCR models)
         # and flag speculative-decoding drafters (dFlash/Assistant/MTP).
@@ -1884,6 +1908,12 @@ def _register_model(
             is_helper = is_helper_model_config(_config)
         except Exception:
             pass
+
+        text_only_size = (
+            estimate_text_only_model_size(model_dir, config_model_type)
+            if model_type == "vlm"
+            else 0
+        )
 
         if model_type == "llm" and config_model_type in QWEN4_EXP_MODEL_TYPES:
             engine_type = "vlm"
@@ -2213,13 +2243,23 @@ def discover_models(
                 if _is_adapter_dir(child):
                     has_children = True
                     _register_adapter(adapters, child, child.name)
-                elif _register_gguf_folder(models, child, gguf_root):
+                elif _register_gguf_folder(
+                    models,
+                    child,
+                    gguf_root,
+                    source_repo_id=f"{subdir.name}/{child.name}",
+                ):
                     has_children = True
                 elif _skip_splash_package(child):
                     has_children = True
                 elif _is_model_dir(child):
                     has_children = True
-                    _register_model(models, child, child.name)
+                    _register_model(
+                        models,
+                        child,
+                        child.name,
+                        source_repo_id=f"{subdir.name}/{child.name}",
+                    )
 
             if not has_children:
                 logger.debug(

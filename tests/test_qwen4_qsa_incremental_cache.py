@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import copy
 import importlib
+import io
 import math
 
 import mlx.core as mx
@@ -79,6 +81,35 @@ def test_mtp_prefix_snapshot_detaches_only_the_retained_qsa_rows():
     assert mx.array_equal(snapshot.state[1], cache.state[1][..., :length, :]).item()
     assert mx.array_equal(snapshot.state[2], cache.state[2][:, :length]).item()
     assert mx.array_equal(snapshot.state[3], cache.state[3][..., :length]).item()
+
+
+def test_qsa_pooled_bank_survives_cache_deepcopy():
+    class _Indexer:
+        def __init__(self):
+            self._compiled_apply = {3: mx.compile(lambda x: x + 1)}
+
+    cache = language.QSAKVCache()
+    raw = mx.sin(mx.arange(13 * 8, dtype=mx.float32)).reshape(1, 13, 8)
+    _append(cache, raw, 0, 13)
+    indexer = _Indexer()
+    pooled = cache.pooled_indexer_keys(
+        4, lambda x: x, _identity_rope, cache_tag=indexer
+    )
+    mx.eval(pooled)
+
+    cloned = copy.deepcopy(cache)
+    norm_calls = []
+
+    def tracked_norm(x):
+        norm_calls.append(int(x.shape[1]))
+        return x
+
+    cloned_pooled = cloned.pooled_indexer_keys(
+        4, tracked_norm, _identity_rope, cache_tag=indexer
+    )
+    mx.eval(cloned_pooled)
+    assert mx.array_equal(cloned_pooled, pooled).item()
+    assert norm_calls == []
 
 
 @pytest.mark.parametrize("chunks", [(2048, 2048, 2048), (2050, 2048, 2047)])
@@ -238,6 +269,17 @@ def test_qsa_ephemeral_pool_rebuilds_after_restore_extract_and_trim():
     )
     mx.eval(rebuilt, expected)
     assert mx.array_equal(rebuilt, expected).item()
+
+
+@pytest.mark.parametrize("cache_type", ["QSAKVCache", "QSAQuantizedKVCache"])
+def test_evaluating_qsa_state_leaves_no_lazy_pooled_bank(cache_type):
+    cache = getattr(language, cache_type)()
+    cache.update_indexer(mx.ones((1, 8, 8)), mx.arange(8, dtype=mx.int32)[None])
+    cache.pooled_indexer_keys(4, lambda x: x, _identity_rope, cache_tag=cache)
+    mx.eval(cache.state)
+    graph = io.StringIO()
+    mx.export_to_dot(graph, cache._pooled_index_keys)
+    assert "rectangle" not in graph.getvalue()
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])

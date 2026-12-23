@@ -1095,6 +1095,19 @@ def test_output_token_caps_below_one_are_rejected(value):
         admin_routes.GlobalSettingsRequest(sampling_max_tokens=value)
 
 
+@pytest.mark.parametrize(
+    ("request_type", "field", "value"),
+    [
+        ("ModelSettingsRequest", "min_p", 99),
+        ("ModelSettingsRequest", "repetition_penalty", -1),
+        ("GlobalSettingsRequest", "sampling_repetition_penalty", -1),
+    ],
+)
+def test_invalid_sampling_defaults_are_rejected(request_type, field, value):
+    with pytest.raises(pydantic.ValidationError, match=field):
+        getattr(admin_routes, request_type)(**{field: value})
+
+
 def test_unknown_settings_fields_are_rejected_loudly():
     """Unknown keys must 422 instead of silently returning success:true."""
     import pydantic

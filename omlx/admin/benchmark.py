@@ -569,6 +569,7 @@ async def _wait_for_prefill_helper(run: Any, engine: Any) -> dict | None:
     manager = getattr(engine, "prefill_helper", None)
     if not isinstance(manager, PrefillHelperManager):
         return None
+    manager.keep_layers = True
     deadline = time.monotonic() + _PREFILL_HELPER_WAIT_S
     announced = False
     while time.monotonic() < deadline:
@@ -2266,6 +2267,7 @@ async def run_benchmark(run: BenchmarkRun, engine_pool: Any) -> None:
             force_lm=force_lm,
             runtime_settings=runtime_settings,
         )
+        lora_adapter = lora_adapter or getattr(engine, "lora_adapters", None)
         logger.info(f"Benchmark: loaded {request.model_id}")
         if model_settings is not None:
             helper = None

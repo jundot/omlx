@@ -696,16 +696,23 @@ class TestCompatibility:
         assert reason == ""
         assert target.draft_path == draft
 
-    def test_flint_mlx_checkpoint_explains_gguf_requirement(self, tmp_path, launchers):
-        launchers("splash", version="1.4.1")
+    def test_flint_mlx_checkpoint_needs_splash_1_7_1(self, tmp_path, launchers):
+        text = splash_mod.SPLASH_FAMILIES["Flint"]
+        draft = _write_draft(tmp_path / "incoai" / "Flint-DFlash2", text)
         # Flint's own config.json is flat: no text_config.
-        model = _write_model(tmp_path / "flint-4bit")
-        config = {**splash_mod.SPLASH_FAMILIES["Flint"], "quantization": MLX_4BIT}
-        (model / "config.json").write_text(json.dumps(config))
+        model = _write_model(tmp_path / "flint-mixed-3-4bit")
+        (model / "config.json").write_text(
+            json.dumps({**text, "quantization": MLX_4BIT})
+        )
 
-        _, reason = resolve_splash_target(model, None, [])
+        launchers("splash", version="1.7.0")
+        _, reason = resolve_splash_target(model, None, [str(draft)])
+        assert reason == "Flint MLX checkpoints need Splash 1.7.1 or later"
 
-        assert reason == "Flint needs a GGUF; Splash cannot load its MLX checkpoints"
+        launchers("splash", version="1.7.1")
+        target, reason = resolve_splash_target(model, None, [str(draft)])
+        assert reason == ""
+        assert target.draft_path == draft
 
     def test_pruned_mlx_checkpoint_explains_the_expert_count(self, tmp_path, launchers):
         launchers("splash", version="1.4.1")
@@ -1452,6 +1459,18 @@ class TestRequestTranslation:
 
         assert ("--strict-thinking" in engine._serve_command(9000)) == sent
 
+    @pytest.mark.parametrize(
+        ("version", "exact", "sent"),
+        [("1.7.0", True, "exact"), ("1.6.1", True, None), ("1.7.0", False, None)],
+    )
+    def test_serve_command_cached_states(self, tmp_path, version, exact, sent):
+        engine = _engine(tmp_path, version=version, exact_cached_states=exact)
+
+        command = engine._serve_command(9000)
+
+        flag = "--cached-states"
+        assert (command[command.index(flag) + 1] if flag in command else None) == sent
+
     def test_serve_command_leaves_unset_limits_to_splash(self, tmp_path):
         command = _engine(tmp_path)._serve_command(9000)
 
@@ -1517,6 +1536,14 @@ class TestRequestTranslation:
         body = self._body_with(tmp_path, "1.3.1", {"thinking_budget": 4096})
 
         assert "thinking_token_budget" not in body
+
+    def test_cache_bypass_salts_each_request_differently(self, tmp_path):
+        bypass = {"bypass_prefix_cache": True}
+        first, second = (self._body_with(tmp_path, "1.3.2", bypass) for _ in range(2))
+
+        assert first["cache_salt"] and second["cache_salt"]
+        assert first["cache_salt"] != second["cache_salt"]
+        assert "cache_salt" not in self._body_with(tmp_path, "1.3.2", {})
 
 
 # -- streaming -------------------------------------------------------------------
@@ -1644,6 +1671,22 @@ class TestStreaming:
         ):
             pass
         assert seen["body"].get("preserve_thinking") is expected
+
+    async def test_uncallable_tools_go_out_with_tool_choice_none(self, tmp_path):
+        seen = {}
+
+        def handler(request):
+            seen["body"] = json.loads(request.content)
+            return httpx.Response(
+                200, content=_sse({"choices": [{"delta": {"content": "x"}}]})
+            )
+
+        tools = [{"type": "function", "function": {"name": "get"}}]
+        engine = _engine_with_transport(tmp_path, handler)
+        await engine.chat([{"role": "user", "content": "hi"}], uncallable_tools=tools)
+
+        assert seen["body"]["tools"] == tools
+        assert seen["body"]["tool_choice"] == "none"
 
     async def test_unfinished_reasoning_is_closed(self, tmp_path):
         def handler(request):
@@ -2507,6 +2550,7 @@ class TestAdminAPI:
             splash_max_concurrent_requests=6,
             splash_sparse_kv_memory_gb=4,
             splash_strict_thinking=True,
+            splash_exact_cached_states=True,
         )
 
         assert "integrations" in result["runtime_applied"]
@@ -2520,6 +2564,7 @@ class TestAdminAPI:
         assert restored.splash_max_concurrent_requests == 6
         assert restored.splash_sparse_kv_memory_gb == 4
         assert restored.splash_strict_thinking is True
+        assert restored.splash_exact_cached_states is True
         for fields in (
             {"splash_kv_format": "fp8"},
             {"splash_activations": "fp8"},
@@ -2800,6 +2845,58 @@ class TestNativeResponseFormat:
         # Splash enforces the format; no JSON instruction is injected.
         assert [m["content"] for m in captured["messages"]] == ["hi"]
 
+    @pytest.mark.parametrize("stream", [True, False])
+    @pytest.mark.parametrize(
+        ("path", "prompt"),
+        [
+            (
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "hi"}]},
+            ),
+            ("/v1/completions", {"prompt": "hi"}),
+            ("/v1/responses", {"input": "hi"}),
+        ],
+    )
+    def test_sampling_splash_lacks_is_rejected_before_streaming(
+        self, serve_engine, tmp_path, path, prompt, stream
+    ):
+        fields = _engine(tmp_path).unsupported_request_fields
+        engine = MagicMock(unsupported_request_fields=fields)
+        used = {
+            "logit_bias": {"5": -100},
+            "no_repeat_ngram_size": 3,
+            "repetition_context_size": 64,
+            "xtc_probability": 0.5,
+        }
+        with serve_engine(engine) as client:
+            for name, value in used.items():
+                body = {"model": "m", "stream": stream, **prompt, name: value}
+                response = client.post(path, json=body)
+                assert response.status_code == 400, name
+                assert response.json()["error"]["param"] == name
+
+    def test_neutral_values_of_sampling_splash_lacks_are_accepted(
+        self, serve_engine, tmp_path
+    ):
+        fields = _engine(tmp_path).unsupported_request_fields
+        engine = MagicMock(unsupported_request_fields=fields)
+        engine.preflight_chat = AsyncMock(
+            side_effect=HTTPException(status_code=418, detail="Reached the engine")
+        )
+        with serve_engine(engine) as client:
+            response = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "logit_bias": {},
+                    "no_repeat_ngram_size": 0,
+                    "xtc_probability": 0.0,
+                },
+            )
+
+        assert response.status_code == 418
+
 
 # -- memory -------------------------------------------------------------------------
 
@@ -2974,7 +3071,7 @@ class TestProcessMemory:
 
 
 def _bench_engine(prompt_tokens=10_000) -> MagicMock:
-    engine = MagicMock()
+    engine = MagicMock(lora_adapters=None)
     engine.benchmark_endpoint.return_value = {
         "base_url": "http://127.0.0.1:8123/v1",
         "api_key": "key",
