@@ -300,7 +300,6 @@ _FAMILY_VERSIONS = {
     _QWEN4_FAMILY: (1, 7, 6),
     _MUSE_FAMILY: (1, 9, 0),
 }
-# Families whose MLX checkpoints Splash loads only from a later release on.
 _MLX_FAMILY_VERSIONS = {"Flint": (1, 7, 1)}
 # Families Splash loads from GGUFs only, not from MLX checkpoints.
 _GGUF_ONLY_FAMILIES = frozenset({"Qwen3.8-Flash-Next"})
