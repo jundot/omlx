@@ -2037,6 +2037,8 @@ def test_responses_request_sampling_params_reach_the_engine(
         "frequency_penalty": 0.3,
         "xtc_probability": 0.5,
         "xtc_threshold": 0.2,
+        "presence_context_size": 64,
+        "frequency_context_size": 96,
     }
 
     client = TestClient(srv.app, raise_server_exceptions=False)

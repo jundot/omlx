@@ -1501,8 +1501,10 @@ class SplashEngine(BaseEngine):
     @property
     def unsupported_request_fields(self) -> tuple[str, ...]:
         return (
+            "frequency_context_size",
             "logit_bias",
             "no_repeat_ngram_size",
+            "presence_context_size",
             "repetition_context_size",
             "xtc_probability",
         )
