@@ -74,6 +74,8 @@ _FUNCTIONAL_PREAMBLE = "from typing import *\nimport json\nimport math\n"
 _JSON_CLOSE = '''def _json_close(a, b):
     if isinstance(a, bool) or isinstance(b, bool):
         return a == b
+    if isinstance(a, int) and isinstance(b, int):
+        return a == b
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
         return math.isclose(a, b, rel_tol=1e-4, abs_tol=1e-6)
     if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):

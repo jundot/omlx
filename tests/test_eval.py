@@ -375,6 +375,28 @@ class TestLiveCodeBench:
         bad = good.replace("v / 6.0", "v").replace("x / 6.0", "x")
         assert bench.check_answer(bad, item) is False
 
+    def test_functional_ints_must_match_exactly(self):
+        bench = LiveCodeBenchBenchmark()
+        item = {
+            "id": "t",
+            "testtype": "functional",
+            "starter_code": (
+                "class Solution:\n"
+                "    def f(self, x: int) -> int:\n        pass\n"
+            ),
+            "inputs": ["1"],
+            "outputs": ["1000000000"],
+        }
+        # 100 off a billion is inside math.isclose's 1e-4 relative slack but is a wrong answer.
+        near = (
+            "class Solution:\n"
+            "    def f(self, x):\n"
+            "        return 1000000100\n"
+        )
+        assert bench.check_answer(near, item) is False
+        exact = near.replace("1000000100", "1000000000")
+        assert bench.check_answer(exact, item) is True
+
     def test_load_dataset_excludes_interactive(self, lcb_items):
         assert "abc355_e" not in lcb_items
         assert "abc337_e" not in lcb_items
