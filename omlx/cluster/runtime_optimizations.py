@@ -161,6 +161,66 @@ class PrefillSlot:
         return self.start is not None
 
 
+@dataclass
+class _PingPongState:
+    """Persistent per-group sub-caches for cross-step two-group pipeline decode."""
+
+    uids: tuple[Any, ...]
+    mid: int
+    cache_a: list[Any]
+    cache_b: list[Any]
+    b_in_flight: bool = False
+    pending_inputs_b: Any = None
+    pending_tok_a: Any = None
+    pending_lp_a: list[Any] | None = None
+
+
+def _cache_supports_pingpong(prompt_cache: Any) -> bool:
+    return bool(prompt_cache) and all(
+        callable(getattr(entry, "extract", None))
+        and callable(getattr(entry, "merge", None))
+        and not (callable(getattr(entry, "empty", None)) and entry.empty())
+        for entry in prompt_cache
+    )
+
+
+def _slice_batch_cache(prompt_cache: list[Any], indices: list[int]) -> list[Any]:
+    """Extract a contiguous group of rows from a merged batch cache."""
+
+    if len(indices) == 1:
+        return [entry.extract(indices[0]) for entry in prompt_cache]
+    sliced: list[Any] = []
+    for entry in prompt_cache:
+        parts = [entry.extract(idx) for idx in indices]
+        sliced.append(type(parts[0]).merge(parts))
+    return sliced
+
+
+def _extract_pingpong_row(state: _PingPongState, idx: int) -> list[Any]:
+    """Extract one sequence's cache from its active ping-pong group."""
+
+    if idx < state.mid:
+        if state.mid == 1:
+            return list(state.cache_a)
+        return [entry.extract(idx) for entry in state.cache_a]
+    group_b_size = len(state.uids) - state.mid
+    if group_b_size == 1:
+        return list(state.cache_b)
+    return [entry.extract(idx - state.mid) for entry in state.cache_b]
+
+
+def _recombine_pingpong_cache(state: _PingPongState) -> list[Any]:
+    """Merge both ping-pong sub-caches back into one GenerationBatch cache."""
+
+    rows = [_extract_pingpong_row(state, idx) for idx in range(len(state.uids))]
+    if not rows or not rows[0]:
+        return []
+    return [
+        type(rows[0][layer]).merge([row[layer] for row in rows])
+        for layer in range(len(rows[0]))
+    ]
+
+
 def pipeline_prefill_schedule(
     token_count: int,
     prefill_step_size: int,
@@ -345,6 +405,32 @@ def install_runtime_optimizations(
     )
     batching_enabled = execution.pipeline_microbatch_size > 1
     batching_active = batching_enabled and batchable
+    pingpong_enabled = bool(execution.pipeline_decode_pingpong)
+    pingpong_active = bool(
+        pingpong_enabled
+        and execution.async_overlap
+        and sampling_active
+        and pipeline_parallel
+        and world_size == 2
+        and not execution.mtp
+    )
+    if pingpong_active:
+        pingpong_reason = (
+            "splits decode batches of 2+ requests into two groups so both "
+            "pipeline stages compute simultaneously"
+        )
+    elif not pingpong_enabled:
+        pingpong_reason = "two-group pipeline decode is disabled"
+    elif execution.mtp:
+        pingpong_reason = "disabled while cluster Lightning MTP is active"
+    elif world_size != 2:
+        pingpong_reason = "two-group pipeline decode currently requires world_size == 2"
+    elif not pipeline_parallel:
+        pingpong_reason = "requires pipeline parallelism"
+    else:
+        pingpong_reason = (
+            "requires async overlap and the validated rank-zero sampling path"
+        )
     capabilities = {
         "coalesced_batching": _capability(
             enabled=batching_enabled,
@@ -409,6 +495,11 @@ def install_runtime_optimizations(
                 )
             ),
         ),
+        "pipeline_decode_pingpong": _capability(
+            enabled=pingpong_enabled,
+            active=pingpong_active,
+            reason=pingpong_reason,
+        ),
     }
     if not sampling_active:
         yield capabilities
@@ -421,6 +512,12 @@ def install_runtime_optimizations(
     original_prompt = (
         mlx_generate.PromptProcessingBatch.prompt if prefill_active else None
     )
+    original_extract_cache = (
+        mlx_generate.GenerationBatch.extract_cache if pingpong_active else None
+    )
+    original_filter = mlx_generate.GenerationBatch.filter if pingpong_active else None
+    active_pingpong_batch: list[Any] = [None]
+    original_extend = mlx_generate.GenerationBatch.extend if pingpong_active else None
     local_state = threading.local()
 
     def selective_all_gather(value: Any, *args: Any, **kwargs: Any) -> Any:
@@ -470,6 +567,8 @@ def install_runtime_optimizations(
             raise ValueError("The batch length doesn't match the number of inputs")
         if not tokens:
             return
+        if active_pingpong_batch[0] is not None:
+            _drain_b_in_flight(active_pingpong_batch[0])
         before_prompt = getattr(instance, "_omlx_before_prompt", None)
         if callable(before_prompt):
             before_prompt()
@@ -534,13 +633,268 @@ def install_runtime_optimizations(
             mx.eval([cache.state for cache in instance.prompt_cache])
             mx.clear_cache()
 
+    def _sample_group(
+        instance: Any,
+        logits: Any,
+        group_inputs: Any,
+        start: int,
+        end: int,
+    ) -> tuple[Any, list[Any], list[Any]]:
+        token_context: list[Any] = []
+        group_procs = instance.logits_processors[start:end]
+        if any(group_procs):
+            processed_logits = []
+            for local_idx, global_idx in enumerate(range(start, end)):
+                ctx = instance._token_context[global_idx].update_and_fetch(
+                    group_inputs[local_idx : local_idx + 1]
+                )
+                token_context.append(ctx)
+                sample_logits = logits[local_idx : local_idx + 1]
+                for processor in instance.logits_processors[global_idx]:
+                    sample_logits = processor(ctx, sample_logits)
+                processed_logits.append(sample_logits)
+            logits = mx.concatenate(processed_logits, axis=0)
+        logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+        group_samplers = instance.samplers[start:end]
+        if any(group_samplers):
+            sampled_parts = []
+            for local_idx, sampler in enumerate(group_samplers):
+                fn = sampler or instance.fallback_sampler
+                sampled_parts.append(fn(logprobs[local_idx : local_idx + 1]))
+            sampled = mx.concatenate(sampled_parts, axis=0)
+        else:
+            sampled = instance.fallback_sampler(logprobs)
+        return sampled, list(logprobs), token_context
+
+    def _worker_placeholder_logprobs(count: int) -> list[Any]:
+        width = max(1, output_vocab_size)
+        placeholder = mx.zeros((width,), dtype=mx.float32)
+        return [placeholder] * count
+
+    def _worker_forward_queued(
+        instance: Any,
+        group_inputs: Any,
+        group_cache: list[Any],
+    ) -> list[Any]:
+        """Compute one group on the worker GPU and hold its send for FIFO flush."""
+        local_state.pending_prefill_sends = []
+        try:
+            local_state.queue_prefill_sends = True
+            try:
+                if rank_zero_logits_active:
+                    instance.model(
+                        group_inputs[:, None],
+                        cache=group_cache,
+                        skip_logits=True,
+                    )
+                else:
+                    instance.model(group_inputs[:, None], cache=group_cache)
+            finally:
+                local_state.queue_prefill_sends = False
+            queued = list(getattr(local_state, "pending_prefill_sends", []))
+            local_state.pending_prefill_sends = []
+            return queued
+        finally:
+            local_state.queue_prefill_sends = False
+            local_state.pending_prefill_sends = []
+
+    def _flush_queued_sends(queued: list[Any]) -> None:
+        for value, args, kwargs in queued:
+            sent = original_send(value, *args, **kwargs)
+            mx.async_eval(sent)
+
+    def _drain_b_in_flight(instance: Any) -> None:
+        state = getattr(instance, "_omlx_pingpong_state", None)
+        if state is None or not state.b_in_flight:
+            return
+        coordinator = int(group.rank()) == 0
+        total = len(state.uids)
+        count_b = total - state.mid
+        if coordinator:
+            logits_b = instance.model(
+                state.pending_inputs_b[:, None], cache=state.cache_b
+            )[:, -1, :]
+            tok_b, lp_b, tc_b = _sample_group(
+                instance,
+                logits_b,
+                state.pending_inputs_b,
+                state.mid,
+                total,
+            )
+            tok_b = mx.distributed.all_sum(tok_b, group=group)
+            mx.eval(tok_b, lp_b, tc_b)
+        else:
+            tok_b = mx.distributed.all_sum(
+                mx.zeros((count_b,), dtype=mx.uint32), group=group
+            )
+            mx.eval(tok_b)
+            lp_b = _worker_placeholder_logprobs(count_b)
+        instance._next_tokens = mx.concatenate([state.pending_tok_a, tok_b], axis=0)
+        instance._next_logprobs = list(state.pending_lp_a or []) + list(lp_b)
+        state.b_in_flight = False
+        state.pending_inputs_b = None
+        state.pending_tok_a = None
+        state.pending_lp_a = None
+        if active_pingpong_batch[0] is instance:
+            active_pingpong_batch[0] = None
+
     def coordinator_generation_step(instance: Any) -> Any:
         """Pinned GenerationBatch._step with one token collective per batch."""
+
+        if (
+            active_pingpong_batch[0] is not None
+            and active_pingpong_batch[0] is not instance
+        ):
+            _drain_b_in_flight(active_pingpong_batch[0])
+        coordinator = int(group.rank()) == 0
+        state = getattr(instance, "_omlx_pingpong_state", None)
+        current_uids = tuple(instance.uids)
+        if pingpong_active and len(current_uids) >= 2:
+            if state is not None and state.uids == current_uids:
+                use_pingpong = True
+            else:
+                cache_ok = getattr(instance, "_omlx_pingpong_cache_ok", None)
+                if cache_ok is None:
+                    local_ok = _cache_supports_pingpong(instance.prompt_cache)
+                    cache_ok = _agree_across_ranks(group, {"cache": local_ok})["cache"]
+                    if cache_ok:
+                        instance._omlx_pingpong_cache_ok = True
+                use_pingpong = bool(cache_ok)
+        else:
+            use_pingpong = False
+
+        if use_pingpong:
+            if state is None or state.uids != current_uids:
+                mid = len(current_uids) // 2
+                cache_a = _slice_batch_cache(instance.prompt_cache, list(range(mid)))
+                cache_b = _slice_batch_cache(
+                    instance.prompt_cache,
+                    list(range(mid, len(current_uids))),
+                )
+                state = _PingPongState(
+                    uids=current_uids,
+                    mid=mid,
+                    cache_a=cache_a,
+                    cache_b=cache_b,
+                )
+                instance._omlx_pingpong_state = state
+                # Release the superseded merged cache so steady-state decode
+                # does not hold two copies of the KV buffers in unified memory.
+                instance.prompt_cache = cache_a + cache_b
+
+            total = len(current_uids)
+            mid = state.mid
+            count_b = total - mid
+
+            if not state.b_in_flight:
+                # Fill step: rank 1 sends A(0) then immediately runs B(0) while
+                # rank 0 computes A(0). B(0) stays in flight for step 1's slot 1.
+                instance._current_tokens = instance._next_tokens
+                instance._current_logprobs = instance._next_logprobs
+                inputs = instance._current_tokens
+                mx.eval(inputs)
+                inputs_a = inputs[:mid]
+                inputs_b = inputs[mid:]
+                if coordinator:
+                    logits_a = instance.model(inputs_a[:, None], cache=state.cache_a)[
+                        :, -1, :
+                    ]
+                    tok_a_next, lp_a_next, tc_a = _sample_group(
+                        instance, logits_a, inputs_a, 0, mid
+                    )
+                    tok_a_next = mx.distributed.all_sum(tok_a_next, group=group)
+                    mx.eval(tok_a_next, lp_a_next, tc_a)
+                else:
+                    queued_a = _worker_forward_queued(instance, inputs_a, state.cache_a)
+                    _flush_queued_sends(queued_a)
+                    # Overlap B(0) GPU compute with rank 0's A(0), then keep
+                    # strict FIFO wire order: all_sum(tok_A1) before send(h_B0).
+                    queued_b = _worker_forward_queued(instance, inputs_b, state.cache_b)
+                    tok_a_next = mx.distributed.all_sum(
+                        mx.zeros((mid,), dtype=mx.uint32), group=group
+                    )
+                    mx.eval(tok_a_next)
+                    _flush_queued_sends(queued_b)
+                    lp_a_next = _worker_placeholder_logprobs(mid)
+                state.b_in_flight = True
+                active_pingpong_batch[0] = instance
+                state.pending_inputs_b = inputs_b
+                state.pending_tok_a = tok_a_next
+                state.pending_lp_a = lp_a_next
+                instance._next_tokens = None
+                instance._next_logprobs = []
+                mx.eval(inputs, instance._current_logprobs)
+                input_values = inputs.tolist()
+                for sequence_tokens, token in zip(instance.tokens, input_values):
+                    sequence_tokens.append(token)
+                return input_values, instance._current_logprobs
+
+            # Steady-state cross-step 2-slot Cerebros ring:
+            #   Slot 1: rank 1 runs A(t)   || rank 0 runs B(t-1) -> all_sum(tok_B_t)
+            #   Slot 2: rank 1 runs B(t)   || rank 0 runs A(t)   -> all_sum(tok_A_{t+1})
+            inputs_a = state.pending_tok_a
+            lp_a_cur = list(state.pending_lp_a or [])
+            prev_inputs_b = state.pending_inputs_b
+
+            if coordinator:
+                # Slot 1: finish B(t-1) while rank 1 computes A(t).
+                logits_b = instance.model(prev_inputs_b[:, None], cache=state.cache_b)[
+                    :, -1, :
+                ]
+                tok_b_cur, lp_b_cur, tc_b = _sample_group(
+                    instance, logits_b, prev_inputs_b, mid, total
+                )
+                tok_b_cur = mx.distributed.all_sum(tok_b_cur, group=group)
+                mx.eval(tok_b_cur, lp_b_cur, tc_b)
+
+                # Slot 2: finish A(t) while rank 1 computes B(t).
+                logits_a = instance.model(inputs_a[:, None], cache=state.cache_a)[
+                    :, -1, :
+                ]
+                tok_a_next, lp_a_next, tc_a = _sample_group(
+                    instance, logits_a, inputs_a, 0, mid
+                )
+                tok_a_next = mx.distributed.all_sum(tok_a_next, group=group)
+                mx.eval(tok_a_next, lp_a_next, tc_a)
+            else:
+                # Slot 1: compute A(t) on GPU while rank 0 finishes B(t-1), then
+                # strict FIFO wire order: all_sum(tok_B_t) before send(h_A_t).
+                queued_a = _worker_forward_queued(instance, inputs_a, state.cache_a)
+                tok_b_cur = mx.distributed.all_sum(
+                    mx.zeros((count_b,), dtype=mx.uint32), group=group
+                )
+                mx.eval(tok_b_cur)
+                _flush_queued_sends(queued_a)
+                lp_b_cur = _worker_placeholder_logprobs(count_b)
+
+                # Slot 2: compute B(t) on GPU while rank 0 finishes A(t), then
+                # strict FIFO wire order: all_sum(tok_A_{t+1}) before send(h_B_t).
+                queued_b = _worker_forward_queued(instance, tok_b_cur, state.cache_b)
+                tok_a_next = mx.distributed.all_sum(
+                    mx.zeros((mid,), dtype=mx.uint32), group=group
+                )
+                mx.eval(tok_a_next)
+                _flush_queued_sends(queued_b)
+                lp_a_next = _worker_placeholder_logprobs(mid)
+            state.b_in_flight = True
+            active_pingpong_batch[0] = instance
+            state.pending_inputs_b = tok_b_cur
+            state.pending_tok_a = tok_a_next
+            state.pending_lp_a = lp_a_next
+            emitted = mx.concatenate([inputs_a, tok_b_cur], axis=0)
+            emitted_logprobs = lp_a_cur + lp_b_cur
+            instance._current_tokens = emitted
+            instance._current_logprobs = emitted_logprobs
+            instance._next_tokens = None
+            instance._next_logprobs = []
+            input_values = emitted.tolist()
+            for sequence_tokens, token in zip(instance.tokens, input_values):
+                sequence_tokens.append(token)
+            return input_values, emitted_logprobs
 
         instance._current_tokens = instance._next_tokens
         instance._current_logprobs = instance._next_logprobs
         inputs = instance._current_tokens
-        coordinator = int(group.rank()) == 0
 
         if coordinator or not rank_zero_logits_active:
             logits = instance.model(inputs[:, None], cache=instance.prompt_cache)
@@ -626,17 +980,56 @@ def install_runtime_optimizations(
             sequence_tokens.append(token)
         return input_values, instance._current_logprobs
 
+    def pingpong_extract_cache(instance: Any, idx: int) -> Any:
+        _drain_b_in_flight(instance)
+        state = getattr(instance, "_omlx_pingpong_state", None)
+        if state is not None and tuple(instance.uids) == state.uids:
+            return _extract_pingpong_row(state, idx)
+        return original_extract_cache(instance, idx)
+
+    def pingpong_filter(instance: Any, keep: list[int]) -> None:
+        _drain_b_in_flight(instance)
+        state = getattr(instance, "_omlx_pingpong_state", None)
+        if state is not None:
+            instance._omlx_pingpong_state = None
+            if keep:
+                instance.prompt_cache = _recombine_pingpong_cache(state)
+        if not keep:
+            instance._omlx_pingpong_cache_ok = None
+        original_filter(instance, keep)
+
+    def pingpong_extend(instance: Any, batch: Any) -> None:
+        for target in (instance, batch):
+            _drain_b_in_flight(target)
+            state = getattr(target, "_omlx_pingpong_state", None)
+            if state is not None:
+                target.prompt_cache = _recombine_pingpong_cache(state)
+                target._omlx_pingpong_state = None
+            if hasattr(target, "_omlx_pingpong_cache_ok"):
+                target._omlx_pingpong_cache_ok = None
+        original_extend(instance, batch)
+
     mx.distributed.all_gather = selective_all_gather
     mx.distributed.send = queued_pipeline_send
     type(pipeline_model).__call__ = local_pipeline_output
     mlx_generate.GenerationBatch._step = coordinator_generation_step
     if prefill_active:
         mlx_generate.PromptProcessingBatch.prompt = staggered_pipeline_prompt
+    if pingpong_active:
+        mlx_generate.GenerationBatch.extract_cache = pingpong_extract_cache
+        mlx_generate.GenerationBatch.filter = pingpong_filter
+        mlx_generate.GenerationBatch.extend = pingpong_extend
     try:
         yield capabilities
     finally:
         if original_prompt is not None:
             mlx_generate.PromptProcessingBatch.prompt = original_prompt
+        if original_extend is not None:
+            mlx_generate.GenerationBatch.extend = original_extend
+        if original_filter is not None:
+            mlx_generate.GenerationBatch.filter = original_filter
+        if original_extract_cache is not None:
+            mlx_generate.GenerationBatch.extract_cache = original_extract_cache
         mlx_generate.GenerationBatch._step = original_generation_step
         type(pipeline_model).__call__ = original_pipeline_call
         mx.distributed.send = original_send
