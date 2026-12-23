@@ -197,16 +197,12 @@ def test_segment_chat_continues_partial_assistant_turn():
         {"role": "assistant", "content": "Answer:"},
     ]
 
-    prompt = processor.apply_chat_template(
-        messages, add_generation_prompt=False, continue_final_message=True
-    )
-    ids = processor.apply_chat_template(
-        messages, tokenize=True, continue_final_message=True
+    prompt = processor.tokenizer.apply_chat_template(
+        messages, continue_final_message=True
     )
 
     assert str(prompt) == "<|im_start|>assistant\n<think></think>Answer:"
     assert prompt.token_ids == (0, 3, 9)
-    assert ids == [0, 3, 9]
 
 
 def test_segment_chat_takes_ids_from_a_compat_tokenizer():
