@@ -16,7 +16,8 @@ import sys
 import threading
 import time
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+from socketserver import ThreadingTCPServer
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -171,9 +172,11 @@ class TestLifecycleCommand:
                 self.end_headers()
                 self.wfile.write(body)
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        # HTTPServer resolves the host name, which a broken resolver holds for 35 s.
+        server = ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        port = server.server_port
+        port = server.server_address[1]
         (lifecycle_settings / "settings.json").write_text(
             json.dumps({"server": {"port": port}})
         )
