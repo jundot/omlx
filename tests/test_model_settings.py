@@ -691,6 +691,21 @@ class TestModelSettingsManager:
             loaded = manager.get_settings("test-model")
             assert loaded.model_alias is None
 
+    def test_additional_aliases_persist_and_resolve(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = ModelSettingsManager(Path(tmpdir))
+            manager.set_settings(
+                "test-model",
+                ModelSettings(model_alias="main", additional_aliases=["a", "b"]),
+            )
+
+            manager2 = ModelSettingsManager(Path(tmpdir))
+            loaded = manager2.get_settings("test-model")
+            assert loaded.additional_aliases == ["a", "b"]
+            assert manager2.get_model_id_for_alias("main") == "test-model"
+            assert manager2.get_model_id_for_alias("b") == "test-model"
+            assert manager2.get_model_id_for_alias("c") is None
+
     def test_model_type_override_persist(self):
         """Test model_type_override survives save/load cycle."""
         with tempfile.TemporaryDirectory() as tmpdir:

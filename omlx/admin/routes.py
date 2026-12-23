@@ -469,6 +469,7 @@ class ModelSettingsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     model_alias: str | None = None
+    additional_aliases: list[str] | None = None
     model_type_override: str | None = None
     max_context_window: int | None = None
     max_tokens: int | None = Field(default=None, ge=1)
@@ -3254,19 +3255,12 @@ async def update_model_settings(
         if alias_value == "":
             alias_value = None
         if alias_value is not None:
-            all_settings = settings_manager.get_all_settings()
-            for mid, ms in all_settings.items():
-                if mid != model_id and ms.model_alias == alias_value:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Alias '{alias_value}' is already used by model '{mid}'",
-                    )
-            for mid in engine_pool._entries:
-                if mid != model_id and mid.lower() == alias_value.lower():
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Alias '{alias_value}' conflicts with model directory name '{mid}'",
-                    )
+            _raise_if_alias_taken(
+                alias_value,
+                model_id=model_id,
+                settings_manager=settings_manager,
+                engine_pool=engine_pool,
+            )
             _raise_if_alias_conflicts_exposed_profiles(
                 alias_value=alias_value,
                 model_id=model_id,
@@ -3274,6 +3268,34 @@ async def update_model_settings(
                 engine_pool=engine_pool,
             )
         current_settings.model_alias = alias_value
+        if alias_value and alias_value in (current_settings.additional_aliases or []):
+            remaining = [
+                a for a in current_settings.additional_aliases if a != alias_value
+            ]
+            current_settings.additional_aliases = remaining or None
+    if "additional_aliases" in sent:
+        additional: list[str] = []
+        for raw in request.additional_aliases or []:
+            alias_value = raw.strip()
+            if (
+                not alias_value
+                or alias_value in additional
+                or alias_value == current_settings.model_alias
+            ):
+                continue
+            _raise_if_alias_taken(
+                alias_value,
+                model_id=model_id,
+                settings_manager=settings_manager,
+                engine_pool=engine_pool,
+            )
+            if alias_value in settings_manager.get_exposed_profile_model_ids():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Alias '{alias_value}' conflicts with an exposed profile model ID",
+                )
+            additional.append(alias_value)
+        current_settings.additional_aliases = additional or None
     if "model_type_override" in sent:
         valid_types = {
             "llm",
@@ -3995,10 +4017,34 @@ def _model_aliases(
     settings_manager, *, exclude_model_id: str | None = None
 ) -> dict[str, str]:
     return {
-        ms.model_alias: mid
+        alias: mid
         for mid, ms in settings_manager.get_all_settings().items()
-        if mid != exclude_model_id and ms.model_alias
+        if mid != exclude_model_id
+        for alias in ms.all_aliases()
     }
+
+
+def _raise_if_alias_taken(
+    alias_value: str,
+    *,
+    model_id: str,
+    settings_manager,
+    engine_pool,
+):
+    owner = _model_aliases(settings_manager, exclude_model_id=model_id).get(
+        alias_value
+    )
+    if owner is not None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Alias '{alias_value}' is already used by model '{owner}'",
+        )
+    for mid in engine_pool._entries:
+        if mid != model_id and mid.lower() == alias_value.lower():
+            raise HTTPException(
+                status_code=400,
+                detail=f"Alias '{alias_value}' conflicts with model directory name '{mid}'",
+            )
 
 
 def _raise_if_profile_id_conflicts_model_id(
