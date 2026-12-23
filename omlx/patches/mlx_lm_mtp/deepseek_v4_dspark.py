@@ -14,7 +14,7 @@ exact rejection sampling, rollback, and output delivery.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import mlx.core as mx
@@ -25,6 +25,70 @@ from . import prompt_priming
 logger = logging.getLogger(__name__)
 
 _PRIME_CTX_ATTR = "_omlx_mtp_prime_ctx"
+_PRIME_PLAN_ATTR = "_omlx_mtp_prime_plan"
+
+
+def clone_dspark_caches(caches: list[DSparkContextCache]) -> list[DSparkContextCache]:
+    """Return detached DSparkContextCache copies preserving exact keys and offsets."""
+    cloned: list[DSparkContextCache] = []
+    for item in caches:
+        copy_item = DSparkContextCache(item.max_size)
+        copy_item.offset, copy_item.keys = int(item.offset), item.keys
+        cloned.append(copy_item)
+    return cloned
+
+
+@dataclass
+class _DSparkPrefixSnapshot:
+    boundary_tokens: int
+    caches: list[DSparkContextCache]
+    is_dspark_snapshot: bool = True
+
+
+def _valid_dspark_rings(caches: Any, boundary: int) -> bool:
+    return bool(caches) and all(
+        isinstance(c, DSparkContextCache)
+        and int(c.offset) == boundary
+        and c.keys is not None
+        and c.keys.shape[0] == 1
+        for c in caches
+    )
+
+
+def publish_dspark_snapshot(
+    plan: Any, boundary_tokens: int, caches: list[DSparkContextCache]
+) -> bool:
+    """Store a detached DSpark ring snapshot in the backbone prefix cache."""
+    if plan is None:
+        return False
+    prefix_cache = getattr(plan, "prefix_cache", None)
+    prompt_tokens = getattr(plan, "prompt_tokens", None)
+    store = getattr(prefix_cache, "store_mtp_prefix_snapshot", None)
+    boundary = int(boundary_tokens)
+    if (
+        not callable(store)
+        or not prompt_tokens
+        or not (0 < boundary <= len(prompt_tokens))
+        or not _valid_dspark_rings(caches, boundary)
+    ):
+        return False
+    try:
+        cloned = clone_dspark_caches(caches)
+        arrays = [c.keys for c in cloned if c.keys is not None]
+        if arrays:
+            mx.async_eval(arrays)
+        stored = store(
+            list(prompt_tokens),
+            boundary,
+            _DSparkPrefixSnapshot(boundary_tokens=boundary, caches=cloned),
+            extra_keys=getattr(plan, "extra_keys", None),
+            extra_key_token_start=getattr(plan, "extra_key_token_start", None),
+            extra_key_ranges=getattr(plan, "extra_key_ranges", None),
+        )
+    except Exception as exc:
+        logger.debug("DSpark prefix sidecar publish failed closed: %s", exc)
+        return False
+    return bool(stored)
 
 
 def is_dspark_config(config: Any) -> bool:
@@ -116,6 +180,10 @@ class DSparkContextCache:
 class _DSparkPrimeContext:
     caches: list[DSparkContextCache]
     expected_target_offset: int
+    boundary_snapshots: dict[int, list[DSparkContextCache]] = field(
+        default_factory=dict
+    )
+    published_boundaries: set[int] = field(default_factory=set)
 
 
 def _target_cache_offset(cache: Optional[list[Any]]) -> Optional[int]:
@@ -184,21 +252,67 @@ def _capture_prompt(host, inputs, aux_hidden, target_cache, schedule):
             expected_target_offset=start_offset,
         )
         setattr(host, _PRIME_CTX_ATTR, ctx)
+    plan = getattr(host, _PRIME_PLAN_ATTR, None)
+    prompt_tokens = getattr(plan, "prompt_tokens", None) if plan is not None else None
+    block_size = int(getattr(plan, "block_size", 0) or 0) if plan is not None else 0
+
+    # Capture the exact-hit trimmed boundary before appending the final prompt token.
+    if (
+        prompt_tokens
+        and start_offset == len(prompt_tokens) - 1 > 0
+        and start_offset not in ctx.boundary_snapshots
+        and _valid_dspark_rings(ctx.caches, start_offset)
+    ):
+        ctx.boundary_snapshots[start_offset] = clone_dspark_caches(ctx.caches)
+
+    last_full = (
+        (offset_after // block_size) * block_size
+        if block_size > 0 and prompt_tokens
+        else 0
+    )
+    split_mid = (
+        last_full
+        if start_offset < last_full < offset_after
+        and last_full <= len(prompt_tokens)
+        and 0 < (last_full - start_offset) < int(aux_hidden.shape[1])
+        else 0
+    )
     try:
-        host.dspark_append_context(
-            aux_hidden,
-            ctx.caches,
-            start_offset=start_offset,
-        )
+        if split_mid:
+            split = split_mid - start_offset
+            host.dspark_append_context(
+                aux_hidden[:, :split], ctx.caches, start_offset=start_offset
+            )
+            ctx.boundary_snapshots[split_mid] = clone_dspark_caches(ctx.caches)
+            host.dspark_append_context(
+                aux_hidden[:, split:], ctx.caches, start_offset=split_mid
+            )
+        else:
+            host.dspark_append_context(
+                aux_hidden, ctx.caches, start_offset=start_offset
+            )
     except Exception:
         drop_primed(host)
         logger.debug("DeepSeek DSpark prompt capture failed", exc_info=True)
         return
     ctx.expected_target_offset = offset_after
-    arrays = []
-    for cache in ctx.caches:
-        if cache.keys is not None:
-            arrays.append(cache.keys)
+    arrays = [c.keys for c in ctx.caches if c.keys is not None]
+    if prompt_tokens:
+        if split_mid:
+            arrays.extend(
+                b.keys
+                for b in ctx.boundary_snapshots.get(split_mid, ())
+                if b.keys is not None
+            )
+        if offset_after > 0 and (
+            (
+                block_size > 0
+                and offset_after % block_size == 0
+                and offset_after <= len(prompt_tokens)
+            )
+            or offset_after == len(prompt_tokens)
+        ):
+            ctx.boundary_snapshots[offset_after] = clone_dspark_caches(ctx.caches)
     if arrays and schedule:
         mx.async_eval(arrays)
 
@@ -211,6 +325,7 @@ def take_primed(
 ) -> Optional[tuple[list[DSparkContextCache], int]]:
     """Finish the prompt-to-decode seam for the native MTP batch loop."""
     ctx = getattr(host, _PRIME_CTX_ATTR, None)
+    plan = getattr(host, _PRIME_PLAN_ATTR, None)
     drop_primed(host)
     if not isinstance(ctx, _DSparkPrimeContext):
         return None
@@ -219,6 +334,12 @@ def take_primed(
     # Activation has already forwarded one target token with capture disabled.
     if target_offset is None or ctx.expected_target_offset != target_offset - 1:
         return None
+    if plan is not None and ctx.boundary_snapshots:
+        for boundary, snap_caches in ctx.boundary_snapshots.items():
+            if boundary not in ctx.published_boundaries and publish_dspark_snapshot(
+                plan, boundary, snap_caches
+            ):
+                ctx.published_boundaries.add(boundary)
     history_offset = min((cache.offset for cache in ctx.caches), default=0)
     return ctx.caches, history_offset
 
@@ -372,7 +493,9 @@ def register(dsv4: Any) -> None:
 __all__ = [
     "DSparkContextCache",
     "capture_prompt",
+    "clone_dspark_caches",
     "is_dspark_config",
+    "publish_dspark_snapshot",
     "register",
     "stage_count",
     "take_primed",

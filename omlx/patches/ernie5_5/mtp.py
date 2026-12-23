@@ -147,9 +147,15 @@ class DSparkHost:
         self.dspark.append_context([hidden_rows], [cache], start_offset)
 
     def dspark_forward(self, hidden_rows, anchor, cache=None, *, draft_length=None):
-        head = self.dspark_hidden_rows(
-            [hidden_rows], [anchor], [cache], draft_length=draft_length
-        )
+        if hidden_rows is None:
+            width = draft_length or self.config.dspark_block_size
+            head = self.dspark.block(
+                self.model.embed_tokens, anchor, [cache], width
+            )
+        else:
+            head = self.dspark_hidden_rows(
+                [hidden_rows], [anchor], [cache], draft_length=draft_length
+            )
         return self.dspark_logits(head), head
 
     def dspark_hidden_rows(self, hidden_rows, anchors, caches, *, draft_length=None):
@@ -165,9 +171,9 @@ class DSparkHost:
         bias, _ = self.dspark.markov_head(previous)
         return self.multimax(block[:, index] + bias)
 
-    def mtp_take_primed(self, cache, main_token):
+    def mtp_take_primed(self, cache, main_token, cache_offset=None):
         self._settle_draft_taps()
-        return take_primed(self, cache, main_token)
+        return take_primed(self, cache, main_token, target_offset=cache_offset)
 
     def mtp_partial_rollback(self, cache, accepted, num_drafts):
         for layer, c in zip(self.layers, cache):

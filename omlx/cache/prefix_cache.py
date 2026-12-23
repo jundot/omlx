@@ -125,6 +125,8 @@ _BACKFILL_CHECKED_MAX_ENTRIES = 4096
 # of an interactive conversation.  The entries are keyed by the *same* chain
 # hash as the backbone block and are dropped with that block/hash lifecycle.
 _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES = 4
+# DSpark snapshots hold only small physical rings, so keep more entries across prompts.
+_DSPARK_PREFIX_SNAPSHOT_MAX_ENTRIES = 64
 
 
 # Bounded paged-SSD restore (see _drop_superseded_arrays_snapshots and
@@ -5691,11 +5693,19 @@ class BlockAwarePrefixCache(CacheManager):
             snapshots[tip] = (int(boundary_tokens), snapshot)
             snapshots.move_to_end(tip)
             # As in the tail index, sidecars of shared tails have their own cap.
-            while len(snapshots) > _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES:
+            max_entries = (
+                _DSPARK_PREFIX_SNAPSHOT_MAX_ENTRIES
+                if all(
+                    getattr(v[1], "is_dspark_snapshot", False)
+                    for v in snapshots.values()
+                )
+                else _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES
+            )
+            while len(snapshots) > max_entries:
                 shared = [t for t in snapshots if self.paged_cache.is_shared_tail(t)]
-                if len(snapshots) - len(shared) > _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES:
+                if len(snapshots) - len(shared) > max_entries:
                     victim = next(t for t in snapshots if t not in shared)
-                elif len(shared) > _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES // 2:
+                elif len(shared) > max_entries // 2:
                     victim = shared[0]
                 else:
                     break

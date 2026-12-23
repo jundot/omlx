@@ -135,7 +135,8 @@ class DSparkMixin:
         from .dspark import proposal_forward
 
         cache = self.make_mtp_cache() if cache is None else cache
-        self.dspark_append_context(main_hidden, cache)
+        if main_hidden is not None:
+            self.dspark_append_context(main_hidden, cache)
         return proposal_forward(self, anchor_ids, cache, draft_length)
 
     def dspark_hidden_rows(self, main_hiddens, anchor_ids, caches, *, draft_length=None):
