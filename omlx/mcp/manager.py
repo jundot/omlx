@@ -230,11 +230,14 @@ class MCPClientManager:
                     error_message=f"Server '{server_name}' is not connected",
                 )
 
-        # Execute tool
+        # Timeout precedence: an explicit per-call value, then the
+        # server's own configured budget, then the manager default.
+        # Passing the manager default unconditionally would shadow a
+        # longer server timeout (120s server vs 30s default).
         return await client.call_tool(
             tool_name,
             arguments,
-            timeout=timeout or self.config.default_timeout,
+            timeout=timeout or client.config.timeout or self.config.default_timeout,
         )
 
     async def execute_tool_call(

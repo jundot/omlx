@@ -41,7 +41,10 @@ class ToolExecutor:
         """
         self.manager = manager
         self.max_parallel = max_parallel
-        self.default_timeout = default_timeout or manager.config.default_timeout
+        # Keep None when unset: the manager resolves per-server timeouts
+        # against its own default, and an executor-level copy of that
+        # default passed as an explicit value would shadow them.
+        self.default_timeout = default_timeout
 
     async def execute_tool_calls(
         self,

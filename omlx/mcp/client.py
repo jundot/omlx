@@ -29,7 +29,7 @@ def _streamable_http_read_timeout(config: MCPServerConfig) -> float:
     # default read timeout is 5s. Keep the read bound at the SDK's 300s
     # floor and never below the server's configured call budget, so the
     # wait_for budget in call_tool expires first.
-    return max(300.0, float(config.timeout))
+    return max(300.0, float(config.timeout or 0.0))
 
 
 def _is_transport_dead(exc: BaseException) -> bool:
@@ -396,7 +396,9 @@ class MCPClient:
         session = self._session
         try:
             # Call with timeout
-            timeout = timeout or self.config.timeout
+            # Direct callers without a manager still get the historical
+            # 30s budget when the server sets none of its own.
+            timeout = timeout or self.config.timeout or 30.0
 
             result = await asyncio.wait_for(
                 session.call_tool(tool_name, arguments),

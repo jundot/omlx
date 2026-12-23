@@ -488,6 +488,40 @@ class TestMCPClientManagerExecuteTool:
         assert "not connected" in result.error_message
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "server_timeout,call_timeout,expected",
+        [
+            # The server's own budget wins over the 30s manager default.
+            (120.0, None, 120.0),
+            # No server budget: the manager default applies.
+            (None, None, 30.0),
+            # An explicit per-call value wins over both.
+            (120.0, 45.0, 45.0),
+        ],
+    )
+    async def test_execute_tool_timeout_precedence(
+        self,
+        manager_with_connected_client: MCPClientManager,
+        server_timeout,
+        call_timeout,
+        expected,
+    ):
+        """Explicit > per-server > manager-default timeout precedence."""
+        client = manager_with_connected_client._clients["test"]
+        client.config.timeout = server_timeout
+        client.call_tool = AsyncMock(
+            return_value=MCPToolResult(tool_name="my_tool", content="ok")
+        )
+
+        await manager_with_connected_client.execute_tool(
+            "test__my_tool", {}, timeout=call_timeout
+        )
+
+        client.call_tool.assert_awaited_once_with(
+            "my_tool", {}, timeout=expected
+        )
+
+    @pytest.mark.asyncio
     async def test_execute_tool_call(
         self, manager_with_connected_client: MCPClientManager
     ):
