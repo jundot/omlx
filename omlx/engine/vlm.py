@@ -1853,7 +1853,6 @@ def wire_moe_offload_slot_hooks(scheduler, model) -> bool:
 
 
 _MEDIA_TOKEN = re.compile(r"\W.*(?:image|img|video|audio|vision).*\W", re.IGNORECASE)
-_LOCATEANYTHING_IMAGE_PLACEHOLDER = re.compile(r"<image-\d+>")
 _KEEPS_LITERAL_MEDIA_TOKENS = INKLING2_MODEL_TYPES | {
     "deepseek_v41",
     "qwen4_moe",
@@ -1875,11 +1874,11 @@ def _literal_media_token_pattern(
         token = getattr(processor, attr, None)
         if isinstance(token, str) and re.fullmatch(r"\W.*\W", token):
             tokens.add(token)
+    if not tokens:
+        return None
     patterns = [re.escape(token) for token in sorted(tokens, key=len, reverse=True)]
     if model_type == "locateanything":
-        patterns.append(_LOCATEANYTHING_IMAGE_PLACEHOLDER.pattern)
-    if not patterns:
-        return None
+        patterns.append(r"<image-\d+>")
     return re.compile("|".join(patterns))
 
 
@@ -4689,32 +4688,29 @@ class VLMBatchedEngine(BaseEngine):
             prompts = [prompt] if isinstance(prompt, str) else prompt
             # A text-only chat template renders images as prose, and the
             # processor then fails with a misleading image-count error.
-            # Gemma 3 uses boi_token; LocateAnything expands <image-N>.
+            # Gemma 3 expands boi_token into image tokens in its processor.
+            image_token = getattr(
+                self._processor,
+                "boi_token" if model_type == "gemma3" else "image_token",
+                None,
+            )
+            if model_type == "locateanything":
+                image_token = "<image-1>"
             texts = [item for item in prompts if isinstance(item, str)]
-            if num_images and texts:
-                if model_type == "locateanything":
-                    missing_image_tokens = not any(
-                        _LOCATEANYTHING_IMAGE_PLACEHOLDER.search(text) for text in texts
-                    )
-                else:
-                    image_token = getattr(
-                        self._processor,
-                        "boi_token" if model_type == "gemma3" else "image_token",
-                        None,
-                    )
-                    missing_image_tokens = (
-                        isinstance(image_token, str)
-                        and bool(image_token)
-                        and not any(image_token in text for text in texts)
-                    )
-                if missing_image_tokens:
-                    raise InvalidRequestError(
-                        "The chat template did not emit image tokens for the "
-                        "attached images. This checkpoint likely ships a text-only "
-                        "chat template; use the vision template from the upstream "
-                        "model repository.",
-                        field="messages",
-                    )
+            if (
+                num_images
+                and isinstance(image_token, str)
+                and image_token
+                and texts
+                and not any(image_token in text for text in texts)
+            ):
+                raise InvalidRequestError(
+                    "The chat template did not emit image tokens for the "
+                    "attached images. This checkpoint likely ships a text-only "
+                    "chat template; use the vision template from the upstream "
+                    "model repository.",
+                    field="messages",
+                )
             # The Unlimited-OCR processor reads a prompt list as a batch with
             # one image per prompt. A single prompt string keeps every page.
             if model_type == "unlimited-ocr" and isinstance(prompt, str):

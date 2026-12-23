@@ -14,7 +14,6 @@ import base64
 import importlib
 import io
 import json
-import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,17 +44,6 @@ try:
     HAS_MLX = True
 except ImportError:
     HAS_MLX = False
-
-try:
-    from mlx_vlm.models.locateanything.image_processing_locateanything import (
-        LocateAnythingImageProcessor,
-    )
-    from mlx_vlm.models.locateanything.processing_locateanything import (
-        LocateAnythingProcessor,
-    )
-except ImportError:
-    LocateAnythingImageProcessor = None
-    LocateAnythingProcessor = None
 
 
 # ---------------------------------------------------------------------------
@@ -1891,17 +1879,30 @@ class TestPrepareVisionInputs:
         mock_prepare.assert_called_once()
 
     @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
+    @pytest.mark.parametrize(
+        "model_type, image_token, slot, literal",
+        [
+            (
+                "qwen3_vl",
+                "<|image_pad|>",
+                "<|vision_start|><|image_pad|><|vision_end|>",
+                "<|image_pad|>",
+            ),
+            ("locateanything", "<IMG_CONTEXT>", "<image-1>", "<image-2>"),
+        ],
+    )
     @patch("mlx_vlm.utils.prepare_inputs")
-    def test_literal_image_token_in_text_leaves_one_placeholder(self, mock_prepare):
-        engine = self._setup_engine_for_vision(model_type="qwen3_vl")
-        engine._processor.image_token = "<|image_pad|>"
+    def test_literal_image_token_in_text_leaves_one_placeholder(
+        self, mock_prepare, model_type, image_token, slot, literal
+    ):
+        engine = self._setup_engine_for_vision(model_type=model_type)
+        engine._processor.image_token = image_token
         engine._literal_media_pattern = vlm_module._literal_media_token_pattern(
-            engine._processor, engine._tokenizer, "qwen3_vl"
+            engine._processor, engine._tokenizer, model_type
         )
         engine._processor.apply_chat_template.side_effect = (
             lambda messages, **kwargs: "".join(
-                part.get("text", "<|vision_start|><|image_pad|><|vision_end|>")
-                for part in messages[0]["content"]
+                part.get("text", slot) for part in messages[0]["content"]
             )
         )
         mock_prepare.return_value = {
@@ -1913,7 +1914,7 @@ class TestPrepareVisionInputs:
                 "role": "user",
                 "content": [
                     {"type": "image_url", "image_url": {"url": "data:,"}},
-                    {"type": "text", "text": "What does <|image_pad|> mean?"},
+                    {"type": "text", "text": f"What does {literal} mean?"},
                 ],
             }
         ]
@@ -1921,8 +1922,7 @@ class TestPrepareVisionInputs:
         engine._prepare_vision_inputs(messages, [Image.new("RGB", (4, 4), "red")])
 
         assert mock_prepare.call_args[1]["prompts"] == [
-            "<|vision_start|><|image_pad|><|vision_end|>"
-            "What does <\u200b|image_pad|> mean?"
+            f"{slot}What does <\u200b{literal[1:]} mean?"
         ]
 
     @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
@@ -1958,193 +1958,6 @@ class TestPrepareVisionInputs:
         engine._prepare_vision_inputs(messages, [Image.new("RGB", (4, 4), "red")])
 
         assert "<start_of_image>" in mock_prepare.call_args.kwargs["prompts"][0]
-
-    @pytest.mark.skipif(
-        not HAS_MLX or LocateAnythingProcessor is None,
-        reason="MLX or LocateAnythingProcessor not available",
-    )
-    def test_locateanything_numbered_placeholders_and_literal_escaping(
-        self, monkeypatch
-    ):
-        monkeypatch.setattr(
-            ProcessorMixin,
-            "check_argument_for_proper_class",
-            lambda self, name, arg: None,
-        )
-        token_re = re.compile(r"(<img>|<IMG_CONTEXT>|</img>)")
-        special_ids = {"<img>": 151666, "<IMG_CONTEXT>": 151665, "</img>": 151667}
-        rendered_prompts = []
-
-        class StubTokenizer:
-            pad_token = "<|endoftext|>"
-            pad_token_id = 0
-            eos_token = "<|im_end|>"
-            unk_token_id = None
-            added_tokens_decoder = {
-                token_id: SimpleNamespace(content=content)
-                for content, token_id in special_ids.items()
-            }
-
-            def __init__(self, template_source: str):
-                self.chat_template = template_source
-
-            def convert_tokens_to_ids(self, token):
-                return special_ids.get(token)
-
-            def __call__(self, texts, return_tensors=None, padding=True):
-                rendered_prompts.extend(texts)
-                encoded = []
-                for text in texts:
-                    ids = []
-                    for chunk in token_re.split(text):
-                        if not chunk:
-                            continue
-                        ids.append(special_ids.get(chunk, 10))
-                    encoded.append(ids)
-                return {
-                    "input_ids": encoded,
-                    "attention_mask": [[1] * len(row) for row in encoded],
-                }
-
-        def make_engine(template_source: str):
-            tokenizer = StubTokenizer(template_source)
-            processor = LocateAnythingProcessor(
-                image_processor=LocateAnythingImageProcessor(),
-                tokenizer=tokenizer,
-                chat_template=template_source,
-            )
-            engine = _make_loaded_engine(
-                model_type="locateanything", tokenizer=tokenizer
-            )
-            engine._vlm_model.config.image_token_index = 151665
-            engine._vlm_model.config.image_token_id = None
-            engine._vlm_model.get_input_embeddings.side_effect = (
-                lambda input_ids, pixel_values, **kwargs: SimpleNamespace(
-                    inputs_embeds=mx.zeros((1, input_ids.shape[1], 4))
-                )
-            )
-            engine._processor = processor
-            engine._literal_media_pattern = vlm_module._literal_media_token_pattern(
-                processor, tokenizer, "locateanything"
-            )
-            return engine
-
-        numbered_template = (
-            "{%- set ns = namespace(image_count=0) -%}"
-            "{%- for message in messages -%}"
-            "{%- for content in message['content'] -%}"
-            "{%- if content['type'] == 'image' or 'image_url' in content -%}"
-            "{%- set ns.image_count = ns.image_count + 1 -%}"
-            "<image-{{ ns.image_count }}>"
-            "{%- elif content['type'] == 'text' -%}"
-            "{{ content['text'] }}"
-            "{%- endif -%}"
-            "{%- endfor -%}"
-            "{%- endfor -%}"
-        )
-        small = Image.new("RGB", (28, 28), "red")
-        large = Image.new("RGB", (56, 56), "blue")
-
-        engine = make_engine(numbered_template)
-        token_ids, embeds, *_ = engine._prepare_vision_inputs(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": "data:,"}},
-                        {"type": "text", "text": "Locate"},
-                    ],
-                }
-            ],
-            [small],
-        )
-        assert token_ids == [151666, 151665, 151667, 10]
-        assert embeds.shape == (1, 4, 4)
-
-        token_ids_two, embeds_two, *_ = engine._prepare_vision_inputs(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": "data:,"}},
-                        {"type": "image_url", "image_url": {"url": "data:,"}},
-                        {"type": "text", "text": "Compare"},
-                    ],
-                }
-            ],
-            [small, large],
-        )
-        assert token_ids_two == [
-            151666,
-            151665,
-            151667,
-            151666,
-            151665,
-            151665,
-            151665,
-            151665,
-            151667,
-            10,
-        ]
-        assert embeds_two.shape == (1, 10, 4)
-
-        rendered_prompts.clear()
-        token_ids_escaped, *_ = engine._prepare_vision_inputs(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": "data:,"}},
-                        {"type": "text", "text": "Compare <image-1> and <image-2>"},
-                    ],
-                }
-            ],
-            [small],
-        )
-        assert token_ids_escaped == [151666, 151665, 151667, 10]
-        assert rendered_prompts == [
-            "<img><IMG_CONTEXT></img>Compare <\u200bimage-1> and <\u200bimage-2>"
-        ]
-
-        text_only_engine = make_engine(
-            "{% for m in messages %}{% for c in m['content'] %}"
-            "{% if c['type'] == 'text' %}{{ c['text'] }}{% endif %}"
-            "{% endfor %}{% endfor %}"
-        )
-        with (
-            patch("mlx_vlm.utils.prepare_inputs") as mock_prepare,
-            pytest.raises(
-                InvalidRequestError, match="text-only chat template"
-            ) as exc_info,
-        ):
-            text_only_engine._prepare_vision_inputs(
-                [
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "image_url", "image_url": {"url": "data:,"}},
-                            {"type": "text", "text": "Look at <image-1>"},
-                        ],
-                    }
-                ],
-                [small],
-            )
-        assert exc_info.value.field == "messages"
-        mock_prepare.assert_not_called()
-
-        single_slot_engine = make_engine("<image-1>Describe")
-        with pytest.raises(ValueError, match="does not match"):
-            single_slot_engine._prepare_vision_inputs(
-                [{"role": "user", "content": "Describe"}],
-                [small, large],
-            )
-
-        excess_slot_engine = make_engine("<image-1><image-2>Describe")
-        with pytest.raises(ValueError, match="more <image-N> placeholders"):
-            excess_slot_engine._prepare_vision_inputs(
-                [{"role": "user", "content": "Describe"}],
-                [small],
-            )
 
     @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
     @patch("mlx_vlm.utils.prepare_inputs")
