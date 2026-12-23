@@ -510,7 +510,10 @@ class Attention(nn.Module):
         adapter = base if isinstance(base, LoRALinear) else None
         if adapter is not None:
             base = adapter.base
-        quantized = isinstance(base, (nn.QuantizedLinear, QuantizedProjection))
+        quantized = (
+            isinstance(base, (nn.QuantizedLinear, QuantizedProjection))
+            or "scales" in base
+        )
         packed = quantized and (
             adapter is not None
             or isinstance(base, QuantizedProjection)
