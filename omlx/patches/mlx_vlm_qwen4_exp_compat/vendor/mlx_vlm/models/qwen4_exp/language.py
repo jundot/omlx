@@ -1589,7 +1589,7 @@ class BatchQSAKVCache:
             cache._pooled_index_keys = bank.keys
             cache._pooled_index_offset = bank.blocks[0]
             cache._pooled_index_ratio = bank.ratio
-            cache._pooled_index_tag = bank.tag()
+            cache._pooled_index_tag = bank.tag
         return cache
 
     @classmethod
