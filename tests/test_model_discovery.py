@@ -1890,6 +1890,7 @@ class TestTwoLevelDiscovery:
         assert models["llama-3b"].model_path == str(
             tmp_path / "mlx-community" / "llama-3b"
         )
+        assert models["llama-3b"].source_repo_id == "mlx-community/llama-3b"
 
 
 class TestDiscoverModelsFromDirs:
@@ -2874,6 +2875,7 @@ class TestGgufDiscovery:
             "qwen3_5",
         )
         assert model.source_path == str(repo / "Q-UD-Q4_K_M.gguf")
+        assert model.source_repo_id == "unsloth/Q-GGUF"
         name = model_display_name(
             model.model_id,
             model.model_path,

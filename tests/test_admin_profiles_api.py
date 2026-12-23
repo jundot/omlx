@@ -278,6 +278,37 @@ class TestProfileRoutes:
         assert r.json()["profile"]["api_name"] == "coding"
         assert r.json()["profile"]["settings"]["temperature"] == 0.2
 
+    @pytest.mark.parametrize("cleared", [None, ""])
+    def test_profile_explicit_lora_clear_round_trips(self, client, cleared):
+        c, mgr = client
+        mgr.set_settings("model-a", ModelSettings(lora_adapter="/base"))
+        mgr.save_profile(
+            "model-a",
+            "plain",
+            "Plain",
+            None,
+            {"temperature": 0.5, "lora_adapter": "/base"},
+            expose_as_model=True,
+        )
+        r = c.put(
+            "/admin/api/models/model-a/profiles/plain",
+            json={"settings": {"temperature": 0.5, "lora_adapter": cleared}},
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["profile"]["settings"] == {
+            "temperature": 0.5,
+            "lora_adapter": None,
+        }
+        _, runtime = mgr.get_exposed_profile_runtime_settings_for_request(
+            "model-a:plain"
+        )
+        assert runtime.lora_adapter is None
+        assert mgr.get_settings("model-a").lora_adapter == "/base"
+
+        r = c.post("/admin/api/models/model-a/profiles/plain/apply")
+        assert r.status_code == 200, r.text
+        assert mgr.get_settings("model-a").lora_adapter is None
+
     def test_update_profile_api_name(self, client):
         c, _ = client
         c.post(
@@ -849,6 +880,19 @@ class TestActiveProfileDriftClearing:
         assert r.status_code == 200
         assert r.json()["settings"].get("active_profile_name") is None
 
+    def test_active_cleared_when_explicit_lora_none_differs(self, client, monkeypatch):
+        c, mgr = client
+        mgr.set_settings("model-a", ModelSettings(lora_adapter="/base"))
+        mgr.save_profile("model-a", "plain", "Plain", None, {"lora_adapter": None})
+        mgr.apply_profile("model-a", "plain")
+        assert mgr.get_settings("model-a").active_profile_name == "plain"
+        monkeypatch.setattr(
+            admin_routes, "_draft_usability_problem", lambda *a, **k: None
+        )
+        r = c.put("/admin/api/models/model-a/settings", json={"lora_adapter": "/base"})
+        assert r.status_code == 200, r.text
+        assert r.json()["settings"].get("active_profile_name") is None
+
 
 class TestDefaultModelPointer:
     """``server_state.default_model`` must track is_default in both directions.
@@ -1099,6 +1143,94 @@ class TestExposeAsModelAPI:
         r = c.put("/admin/api/models/model-a/settings", json={"model_alias": "gpt"})
 
         assert r.status_code == 400
+
+    def test_additional_aliases_saved_trimmed_and_deduplicated(self, client):
+        c, mgr = client
+        r = c.put(
+            "/admin/api/models/model-a/settings",
+            json={
+                "model_alias": "main",
+                "additional_aliases": [" coder ", "", "review", "coder"],
+            },
+        )
+
+        assert r.status_code == 200
+        assert mgr.get_settings("model-a").additional_aliases == ["coder", "review"]
+
+    def test_additional_alias_rejects_alias_of_other_model(self, client):
+        c, mgr = client
+        mgr.set_settings(
+            "model-b", ModelSettings(model_alias="taken", additional_aliases=["also"])
+        )
+
+        for alias in ("taken", "also"):
+            r = c.put(
+                "/admin/api/models/model-a/settings",
+                json={"additional_aliases": [alias]},
+            )
+            assert r.status_code == 400
+            assert "model-b" in r.json()["detail"]
+
+    def test_model_alias_rejects_additional_alias_of_other_model(self, client):
+        c, mgr = client
+        mgr.set_settings("model-b", ModelSettings(additional_aliases=["coder"]))
+
+        r = c.put(
+            "/admin/api/models/model-a/settings", json={"model_alias": "coder"}
+        )
+
+        assert r.status_code == 400
+
+    def test_additional_alias_rejects_exposed_profile_id(self, client):
+        c, _ = client
+        c.post(
+            "/admin/api/models/model-a/profiles",
+            json={
+                "name": "thinking",
+                "display_name": "Thinking",
+                "api_name": "thinking",
+                "settings": {},
+                "expose_as_model": True,
+            },
+        )
+
+        r = c.put(
+            "/admin/api/models/model-a/settings",
+            json={"additional_aliases": ["model-a:thinking"]},
+        )
+
+        assert r.status_code == 400
+
+    def test_promoting_additional_alias_with_full_payload(self, client):
+        c, mgr = client
+        c.put(
+            "/admin/api/models/model-a/settings",
+            json={"model_alias": "main", "additional_aliases": ["coder", "review"]},
+        )
+        r = c.put(
+            "/admin/api/models/model-a/settings",
+            json={"model_alias": "coder", "additional_aliases": ["coder", "review"]},
+        )
+
+        assert r.status_code == 200
+        settings = mgr.get_settings("model-a")
+        assert settings.model_alias == "coder"
+        assert settings.additional_aliases == ["review"]
+
+    def test_promoting_additional_alias_moves_it(self, client):
+        c, mgr = client
+        c.put(
+            "/admin/api/models/model-a/settings",
+            json={"model_alias": "main", "additional_aliases": ["coder", "review"]},
+        )
+        r = c.put(
+            "/admin/api/models/model-a/settings", json={"model_alias": "coder"}
+        )
+
+        assert r.status_code == 200
+        settings = mgr.get_settings("model-a")
+        assert settings.model_alias == "coder"
+        assert settings.additional_aliases == ["review"]
 
     def test_settings_only_put_preserves_exposure(self, client):
         """An update that omits expose_as_model must not clear it — the Mac

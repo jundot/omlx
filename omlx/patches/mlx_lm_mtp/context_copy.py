@@ -15,12 +15,13 @@ zero-accept rounds. Differences, measured on Qwen3.8-Flash-Next: copies
 need a 12-token match (TensorFold uses 8; 8-11 token matches in chat and
 long-context replies accepted fewer tokens than the MTP chain they replace);
 only the 32 most recent occurrences are compared, which bounds the host time
-a cycle spends on repetitive text; and a copy proposes 7 tokens, or, on a
-target that verifies 16-row windows, 15 when the tail repeats the source
-verbatim for the configured match length and the previous copy was accepted whole
-(text being copied out, like an edited file, rather than a repeated pattern
-whose details change every few lines). A target that verifies longer windows
-copies 63, 255, then 511 tokens on such a run.
+a cycle spends on repetitive text; and a copy proposes 7 tokens (a block
+drafter's copy as many as its block), or, on a target that verifies 16-row
+windows, 15 when the tail repeats the source verbatim for the configured match
+length and the previous copy was accepted whole (text being copied out, like an
+edited file, rather than a repeated pattern whose details change every few
+lines). A target that verifies longer windows copies 63, 255, then 511 tokens
+on such a run.
 """
 
 from __future__ import annotations
@@ -31,8 +32,8 @@ import numpy as np
 
 # One verify window carries the pending token plus the drafts. Qwen4-Exp's
 # row-exact verify kernels (MoE routed window, router, row-exact qmv, fused
-# attention, GDN verify, hyper-connections) and Inkling 2's compiled verify
-# cover 16 rows, so there a copy proposes at most 15 tokens. An 8-row window
+# attention, GDN verify, hyper-connections), Inkling 2's compiled verify and
+# Muse cover 16 rows, so there a copy proposes at most 15 tokens. An 8-row window
 # costs about 55% of a 16-row one (M5 Ultra), so the wide window is kept for
 # verbatim runs, where it is accepted whole. Other targets keep 8-row windows
 # (GLM-5.3's sparse caches cannot undo a longer verify block), so their copies
@@ -65,10 +66,18 @@ class ContextCopy:
     """
 
     def __init__(
-        self, wide_window: bool = False, *, wide_after_one_window: bool = False
+        self,
+        wide_window: bool = False,
+        *,
+        wide_after_one_window: bool = False,
+        block: int | None = None,
     ) -> None:
-        """``wide_window``: the target verifies 16-row windows (MAX_COPY + 1)."""
+        """``wide_window``: the target verifies 16-row windows (MAX_COPY + 1).
+
+        ``block``: tokens of the drafter's block, which a narrow copy fills.
+        """
         self._wide_window = wide_window
+        self._narrow_copy = block or _NARROW_COPY
         self._enter_match, self._wide_match = _ENTER_MATCH, _MAX_MATCH
         if wide_after_one_window:
             self._enter_match = _DRAFTER_ENTER_MATCH
@@ -173,7 +182,7 @@ class ContextCopy:
             )
             take = min(limit if wide_limit is None else wide_limit, widest)
         else:
-            take = min(limit, _NARROW_COPY)
+            take = min(limit, self._narrow_copy)
         copied = ids[best_end + 1 : best_end + 1 + take]
         return copied if len(copied) >= _MIN_COPY else []
 

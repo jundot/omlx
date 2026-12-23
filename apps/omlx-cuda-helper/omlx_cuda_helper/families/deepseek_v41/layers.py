@@ -162,7 +162,7 @@ def _widen(weight: mx.array, bits: int, wide: int) -> mx.array:
 class ExpertBank:
     """One projection of every routed expert: dense [E, out, in] or packed.
 
-    A packed bank multiplies in the activation type with the expert kernel of MLX.
+    A packed bank multiplies in the activation type.
     """
 
     def __init__(self, weights: dict[str, mx.array], name: str, config: Config):
@@ -182,6 +182,7 @@ class ExpertBank:
         self.scales = weights[f"{name}.scales"]
         self.biases = weights.get(f"{name}.biases")
         self.bits = expert_bits(self.spec)
+        self.quant = {"group_size": 32, **self.spec, "bits": self.bits}
         if self.bits != self.spec["bits"]:
             self.weight = _widen(self.weight, self.spec["bits"], self.bits)
         experts, rows = self.weight.shape[:2]
@@ -191,9 +192,8 @@ class ExpertBank:
     def _check_last_expert(self, name: str) -> None:
         """Raise unless the kernel reads the last expert from its own weights."""
         last = self.weight.shape[0] - 1
-        quant = {"group_size": 32, **self.spec, "bits": self.bits}
         biases = None if self.biases is None else self.biases[last]
-        dense = unpack(self.weight[last], self.scales[last], biases, quant)
+        dense = unpack(self.weight[last], self.scales[last], biases, self.quant)
         x = mx.random.normal((8, 1, dense.shape[-1]), key=mx.random.key(0))
         x = x.astype(dense.dtype)
         got = self(x, mx.full((8,), last, mx.uint32))
@@ -207,7 +207,7 @@ class ExpertBank:
             )
 
     def bank(self) -> tuple:
-        """(weight, scales, biases, quantization) of an oQh bank."""
+        """(weight, scales, biases, quantization) as the expert kernel reads it."""
         return self.weight, self.scales, self.biases, self.quant
 
     def __call__(self, x: mx.array, experts: mx.array) -> mx.array:
@@ -216,19 +216,7 @@ class ExpertBank:
             return oqh.bank_gather(x, self.bank(), experts)
         if self.spec is None:
             return x @ self.weight[experts].swapaxes(-1, -2)
-        out = mx.gather_qmm(
-            x,
-            self.weight,
-            self.scales,
-            self.biases,
-            rhs_indices=experts,
-            transpose=True,
-            group_size=self.spec.get("group_size", 32),
-            bits=self.bits,
-            mode=self.spec["mode"],
-            sorted_indices=True,
-        )
-        return out.astype(x.dtype)
+        return expert_kernels.gather_experts(x, self.bank(), experts).astype(x.dtype)
 
 
 def _codes(x: mx.array) -> tuple[mx.array, mx.array]:

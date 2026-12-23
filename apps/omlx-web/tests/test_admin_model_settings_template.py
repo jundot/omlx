@@ -783,6 +783,36 @@ test('Template matching ignores nested dictionary ordering', () => {
     copy.settings.chat_template_kwargs.custom = 2;
     assert.equal(state.matchingProfileTemplate(copy), null);
 });
+
+test('Profile and template pills load a draft that only Save writes', async () => {
+    const html = fs.readFileSync('omlx_web/templates/dashboard/_modal_model_settings.html', 'utf8');
+    for (const [item, scope, path] of [
+        ['p', 'x-for="p in visibleModelProfiles"', 'profiles'],
+        ['tmpl', 'x-for="tmpl in templates"', 'profile-templates'],
+    ]) {
+        for (const topP of [null, 0.5]) {
+            const requests = [];
+            const state = setup(async (url, options) => {
+                requests.push([options.method, url.replace('/admin/api/models/model-a/', ''), options.body && JSON.parse(options.body)]);
+                return {ok: true, json: async () => ({settings: {temperature: 0.9, active_profile_name: 'hot'}})};
+            });
+            state.loadModels = async () => {};
+            state.profileFields = {universal: ['temperature', 'max_tokens', 'top_p'], model_specific: []};
+            state.selectedModel.settings = {temperature: 0.3, max_tokens: 1000};
+            const click = html.split(scope)[1].match(/@click="([^"]+)"/)[1];
+            const pill = {name: 'hot', settings: {temperature: 0.9}};
+            await new Function('state', item, `with (state) { return ${click}; }`)(state, pill);
+            assert.deepEqual(requests, []);
+            assert.equal(state.modelSettings.temperature, 0.9);
+            assert.equal(state.modelSettings.max_tokens, null);
+            assert.equal(state.selectedModel.settings.max_tokens, 1000);
+            state.modelSettings.top_p = topP;
+            await state.saveModelSettings();
+            const apply = ['POST', `${path}/hot/apply`, undefined];
+            assert.deepEqual(requests, topP === null ? [apply] : [apply, ['PUT', 'settings', {top_p: 0.5, mtp_fixed_depth: null}]]);
+        }
+    }
+});
 """
     result = subprocess.run(
         [node, "-e", script],

@@ -27,6 +27,8 @@ _KEPT_QUANT_BITS = 4
 _KEPT_QUANT_GROUP_SIZE = 64
 # Released rows waiting for the scheduler to name their tokens.
 _RELEASED_ROWS = 32
+# metal: the matrix kernels compute rows in whole tiles of 8 or 16.
+_SHARED_BLOCK_ROWS = 8
 
 
 @dataclass
@@ -234,12 +236,17 @@ class DFlashDrafter:
         block = self.block_size
         if self._grows_tree(states):
             return min(block, states[0].tree_sizer.nodes + 1)
+        shared = any(getattr(state, "shares_rows", False) for state in states)
         if self.reads_block:
+            if shared:
+                return min(self.fixed_block, _SHARED_BLOCK_ROWS)
             lone = states[0] if len(states) == 1 else None
             if not getattr(getattr(lone, "depth_sizer", None), "wide_block", False):
                 return self.fixed_block
             # Invariant: the depth controller times cycles that draft the fixed block.
             lone.draft_untimed = True
+            return block
+        if shared:
             return block
         if self.kind == "dflash2" and getattr(self.model.config, "is_causal", False):
             # Invariant: a causal block's leading proposals do not depend on its later rows.
@@ -694,27 +701,32 @@ class DFlashDrafter:
         """Commit the queued block: ``count`` verify rows entered the context."""
         self.adopt_predraft_batch([state], [count])
 
-    def predraft_batch(
-        self, items: Sequence[tuple]
-    ) -> bool:
-        """Queue the next block for a multi-row cohort before host sync."""
+    def predraft_batch(self, items: Sequence[tuple], packed=None) -> bool:
+        """Queue the next block for a multi-row cohort before host sync.
+
+        ``packed`` is ``(rows, layout)`` when one packed verify produced the
+        context of every item: its captured rows and the layout that names them.
+        """
         if not items:
             return False
         draft_rows = []
         counts = []
         unfed_list = []
         for gen_batch, state, captured, count, anchor in items:
-            if not captured:
-                return False
             row = self._row(state.uid)
-            if row.restored is not None:
+            if row.restored is not None or not (captured or packed):
                 return False
             unfed = row.pending_len
-            context = mx.concatenate(
-                [*row.pending, _concat_captured(captured)], axis=1
-            )
-            if int(context.shape[1]) > self.ring_slots:
-                return False
+            if packed:
+                if unfed or packed[1].cap > self.ring_slots:
+                    return False
+                context = None
+            else:
+                context = mx.concatenate(
+                    [*row.pending, _concat_captured(captured)], axis=1
+                )
+                if int(context.shape[1]) > self.ring_slots:
+                    return False
             sampler = None
             if gen_batch is not None and not bg._is_greedy(gen_batch):
                 sampler = bg._resolve_draft_sampler(gen_batch, state)
@@ -727,7 +739,11 @@ class DFlashDrafter:
         set_verify_qmm_armed(True)
         try:
             proposals = self._draft_batched(
-                draft_rows, counts=counts, commit=False, head_rows=head_rows
+                draft_rows,
+                counts=counts,
+                commit=False,
+                head_rows=head_rows,
+                packed=packed,
             )
         finally:
             set_verify_qmm_armed(False)
@@ -836,8 +852,56 @@ class DFlashDrafter:
         self._cohort = _Cohort(uids=uids, keys=keys, values=values, pos=pos)
         return self._cohort
 
+    def _project_contexts(self, contexts, restored):
+        # metal: a projection needs a nonempty shape, and a full window keeps no row.
+        width = max(1, max(int(seg.shape[1]) for seg in contexts))
+        padded = mx.concatenate(
+            [
+                (
+                    seg
+                    if seg.shape[1] == width
+                    else mx.concatenate(
+                        [
+                            seg,
+                            mx.zeros(
+                                (1, width - seg.shape[1], seg.shape[2]), dtype=seg.dtype
+                            ),
+                        ],
+                        axis=1,
+                    )
+                )
+                for seg in contexts
+            ],
+            axis=0,
+        )
+        h_ctx = variants.project_context(self.model, padded)
+        if all(prior is None for prior in restored):
+            return h_ctx
+        lengths = [
+            int(seg.shape[1]) + (0 if prior is None else int(prior.shape[1]))
+            for prior, seg in zip(restored, contexts)
+        ]
+        width = max(lengths)
+        parts = []
+        for index, (prior, seg) in enumerate(zip(restored, contexts)):
+            part = h_ctx[index : index + 1, : int(seg.shape[1])]
+            if prior is not None:
+                part = mx.concatenate([prior.astype(part.dtype), part], axis=1)
+            if int(part.shape[1]) < width:
+                pad = mx.zeros(
+                    (1, width - int(part.shape[1]), part.shape[2]), dtype=part.dtype
+                )
+                part = mx.concatenate([part, pad], axis=1)
+            parts.append(part)
+        return mx.concatenate(parts, axis=0)
+
     def _draft_batched(
-        self, rows: Sequence[tuple], counts=None, commit=True, head_rows=None
+        self,
+        rows: Sequence[tuple],
+        counts=None,
+        commit=True,
+        head_rows=None,
+        packed=None,
     ):
         """One draft forward for every row; mirrors DFlashAttention rowwise math.
 
@@ -863,6 +927,10 @@ class DFlashDrafter:
         # restored context precedes the captures and is already projected.
         segments, restored, lengths, bases = [], [], [], []
         for _state, row, context, _anchor, _sampler in rows:
+            if packed:
+                lengths.append(packed[1].cap)
+                bases.append(row.fed)
+                continue
             prior = row.restored if commit else None
             if commit:
                 row.restored = None
@@ -879,42 +947,12 @@ class DFlashDrafter:
                 int(context.shape[1]) + (0 if prior is None else int(prior.shape[1]))
             )
             bases.append(row.fed + skip)
-        # Metal projections need a nonempty shape even when the window keeps no context.
-        width = max(1, max(int(seg.shape[1]) for seg in segments))
-        padded = mx.concatenate(
-            [
-                (
-                    seg
-                    if seg.shape[1] == width
-                    else mx.concatenate(
-                        [
-                            seg,
-                            mx.zeros(
-                                (1, width - seg.shape[1], seg.shape[2]), dtype=seg.dtype
-                            ),
-                        ],
-                        axis=1,
-                    )
-                )
-                for seg in segments
-            ],
-            axis=0,
-        )
-        h_ctx = variants.project_context(model, padded)
-        if any(prior is not None for prior in restored):
-            width = max(lengths)
-            parts = []
-            for index, (prior, seg) in enumerate(zip(restored, segments)):
-                part = h_ctx[index : index + 1, : int(seg.shape[1])]
-                if prior is not None:
-                    part = mx.concatenate([prior.astype(part.dtype), part], axis=1)
-                if int(part.shape[1]) < width:
-                    pad = mx.zeros(
-                        (1, width - int(part.shape[1]), part.shape[2]), dtype=part.dtype
-                    )
-                    part = mx.concatenate([part, pad], axis=1)
-                parts.append(part)
-            h_ctx = mx.concatenate(parts, axis=0)
+        if packed:
+            context_rows = variants.project_context(model, packed[0])
+            h_ctx = packed[1].spread(context_rows[0])
+        else:
+            h_ctx = self._project_contexts(segments, restored)
+        width = int(h_ctx.shape[1])
 
         anchors = mx.concatenate([anchor for _, _, _, anchor, _ in rows]).astype(
             mx.int32
@@ -946,16 +984,9 @@ class DFlashDrafter:
 
         if wide:
             h = h.astype(mx.float32)
-        if (
-            self.kind == "dflash2"
-            and self.causal
-            and self.query_windows
-            and batch == 1
-            and rows[0][-1] is None
-        ):
-            # Invariant: an unwrapped ring keeps each position in its own slot.
-            end = max(1, bases[0] + lengths[0])
-            capacity = min(capacity, ((end + 127) // 128) * 128)
+        # Invariant: an unwrapped ring keeps each position in its own slot.
+        end = max(1, *(base + length for base, length in zip(bases, lengths)))
+        capacity = min(capacity, ((end + 127) // 128) * 128)
         cohort = self._assemble_cohort(uids, dtype, capacity)
         capacity = cohort.pos.shape[-1]
         base_arr = mx.array(bases, dtype=mx.int32)
@@ -1013,9 +1044,18 @@ class DFlashDrafter:
             if attention_conv is not None:
                 x, kernel = kernels.conv_prepare(attention_conv, x)
 
-            queries, ctx_keys, ctx_values, prop_keys, prop_values = (
-                variants.project_qkv(attn, x, h_ctx)
-            )
+            if packed:
+                queries, ctx_keys, ctx_values, prop_keys, prop_values = (
+                    variants.project_qkv(
+                        attn, x.reshape(1, batch * block, -1), context_rows
+                    )
+                )
+                ctx_keys = packed[1].spread(ctx_keys[0])
+                ctx_values = packed[1].spread(ctx_values[0])
+            else:
+                queries, ctx_keys, ctx_values, prop_keys, prop_values = (
+                    variants.project_qkv(attn, x, h_ctx)
+                )
             # Inkling 2 normalizes context keys with their own weights.
             ctx_k_norm = getattr(attn, "k_norm_ctx", attn.k_norm)
             ctx_keys = ctx_k_norm(

@@ -34,6 +34,9 @@ _MOVE_CHUNK_BYTES = 512 * 1024**2
 _EARLY_GROWTH_MIN_BYTES = 256 * 1024**2
 _early_growth = {"allowed": False, "grown": False}
 
+# mlx: a pending read makes the next write copy the bank; a copy this small costs less than an eval.
+_COPIED_BANK_BYTES = 64 * 1024**2
+
 
 def allow_early_kv_growth(allowed: bool) -> None:
     """Let the next decode step grow one large bank before it runs out of columns."""
@@ -258,7 +261,7 @@ class _CapacityMethods:
             self._right_padding = self._right_padding[batch_indices]
 
         # Shift left to reduce padding
-        min_left_pad = min(self.left_padding.min().item(), self._idx) if kept else 0
+        min_left_pad = min(*self.left_padding.tolist(), self._idx) if kept else 0
         if self._keys is not None:
             if not kept:
                 self._keys = self._keys[batch_indices]
@@ -287,8 +290,7 @@ class _CapacityMethods:
             dst = mx.array([d for d, _ in moves])
             src = mx.array([s for _, s in moves])
             moved_k, moved_v = self._keys[src], self._values[src]
-            # A pending gather of the bank would make the scatter copy it.
-            mx.eval(moved_k, moved_v)
+            self._read_before_write([moved_k, moved_v])
             self._keys[dst] = moved_k
             self._values[dst] = moved_v
         self._rows = count if count < int(self._keys.shape[0]) else None
@@ -430,7 +432,7 @@ class _CapacityMethods:
                 mx.take(bank[rows], columns, axis=2)
                 for bank in (self._keys, self._values)
             ]
-            mx.eval(moved)
+            self._read_before_write(moved)
             for bank, part in zip((self._keys, self._values), moved):
                 bank[rows, :, dst + start : dst + end] = part
 
@@ -525,8 +527,8 @@ class _CapacityMethods:
 
         return cache
 
-    def extract(self, idx):
-        padding = self.left_padding.tolist()[idx]
+    def extract(self, idx, start=0):
+        padding = self.left_padding.tolist()[idx] + start
         length = self._idx - padding
         row_keys = self.keys[idx : idx + 1, :, padding : self._idx, :]
         row_values = self.values[idx : idx + 1, :, padding : self._idx, :]
@@ -564,8 +566,12 @@ class _CapacityMethods:
         """
         self._own_views()
         pending = self.__dict__.pop("_extracts", None)
-        arrays = [a for a in (ref() for ref in pending or ()) if a is not None]
-        if arrays:
+        self._read_before_write(
+            [a for a in (ref() for ref in pending or ()) if a is not None]
+        )
+
+    def _read_before_write(self, arrays) -> None:
+        if arrays and self.nbytes > _COPIED_BANK_BYTES:
             mx.eval(arrays)
 
     def _own_views(self) -> None:

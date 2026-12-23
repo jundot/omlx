@@ -106,6 +106,7 @@ EXCLUDED_FROM_PROFILES = frozenset(
         "display_name",
         "description",
         "model_alias",
+        "additional_aliases",
         "model_type_override",
         "active_profile_name",
         "ttl_seconds",
@@ -188,8 +189,13 @@ def normalize_turboquant_kv_bits(value: Any) -> Any:
 
 
 def filter_profile_fields(data: dict[str, Any]) -> dict[str, Any]:
-    """Return a new dict of UNIVERSAL + MODEL_SPECIFIC keys with real values."""
+    """Return a new dict of UNIVERSAL + MODEL_SPECIFIC keys with real values.
+
+    A cleared lora_adapter stays as None, so a profile can turn off the base adapter.
+    """
     filtered = _filter_and_sanitize(data, PROFILE_FIELDS_SET)
+    if "lora_adapter" in data and not data["lora_adapter"]:
+        filtered["lora_adapter"] = None
     if "turboquant_kv_bits" in filtered:
         filtered["turboquant_kv_bits"] = normalize_turboquant_kv_bits(
             filtered["turboquant_kv_bits"]

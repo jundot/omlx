@@ -13,6 +13,7 @@ import select
 import socket
 import threading
 import time
+from collections.abc import Collection
 from contextlib import suppress
 from typing import Any
 
@@ -49,13 +50,14 @@ class ControlServer:
         contracts: dict[str, int],
         *,
         oqh: dict[str, tuple[int, ...]] | None = None,
+        streams: Collection[str] = (),
         gpu_indices: list[int] | None = None,
         bind: str = "",
         port: int = 0,
     ):
         self.state, self.store, self.supervisor = state, store, supervisor
         self.contracts, self.gpu_indices = contracts, gpu_indices
-        self.oqh = oqh or {}
+        self.oqh, self.streams = oqh or {}, streams
         self._listeners = [socket.create_server((bind, port), reuse_port=False)]
         self.port: int = self._listeners[0].getsockname()[1]
         if not bind and socket.has_ipv6:
@@ -199,6 +201,7 @@ class ControlServer:
                 "contracts": self.contracts,
                 "oqh": {t: 1 for t, versions in self.oqh.items() if 1 in versions},
                 "oqh_versions": {t: list(v) for t, v in self.oqh.items()},
+                "streams": list(self.streams),
                 "gpus": found,
                 "gpu_error": error,
                 "reserve": RESERVE_BYTES,
@@ -237,6 +240,12 @@ class ControlServer:
         if op == "delete":
             names = [str(n) for n in meta.get("names") or []]
             return {"op": "ok", "free": store.delete(names, running)}
+        if op == "plan":
+            folder = str(store.folder(str(meta["model"])))
+            plans = self.supervisor.plan(
+                folder, str(meta["model_type"]), int(meta["layers"])
+            )
+            return {"op": "ok", "plans": plans}
         if op == "start":
             model_type = str(meta["model_type"])
             if self.contracts.get(model_type) != meta.get("contract"):
@@ -264,6 +273,7 @@ class ControlServer:
                 host={"node_id": node_id, "name": str(meta.get("host_name") or "")},
                 token=wire.data_token(key, bytes.fromhex(str(meta["session"]))),
                 bind=local,
+                stream=bool(meta.get("stream")) and model_type in self.streams,
                 cancelled=lambda: _closed(sock),
             )
             return {"op": "ready", **ready}
