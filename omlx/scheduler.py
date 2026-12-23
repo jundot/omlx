@@ -5056,7 +5056,7 @@ class Scheduler:
             Scheduler._reserve_prefill_capacity(self, prompt_cache, reserve_tokens, request)
             remaining = input_arr.shape[1]
             prefill_step_size = self._prefill_step_size_for_progress(
-                processed_tokens, remaining
+                processed_tokens, remaining, kv_len=base_size + processed_tokens
             )
             n_to_process = min(prefill_step_size, remaining)
 
@@ -5183,7 +5183,9 @@ class Scheduler:
                     next_n = (
                         _expected_chunk_len(
                             self._prefill_step_size_for_progress(
-                                processed_tokens + n_to_process, rest
+                                processed_tokens + n_to_process,
+                                rest,
+                                kv_len=base_size + processed_tokens + n_to_process,
                             ),
                             rest,
                             base_size + processed_tokens + n_to_process,
@@ -5210,7 +5212,9 @@ class Scheduler:
                     after = processed_tokens + n_to_process
                     model_kwargs["next_prefill_tokens"] = (
                         _expected_chunk_len(
-                            self._prefill_step_size_for_progress(after, rest),
+                            self._prefill_step_size_for_progress(
+                                after, rest, kv_len=base_size + after
+                            ),
                             rest,
                             base_size + after,
                             boundary_enabled,
@@ -7308,11 +7312,24 @@ class Scheduler:
             return True
         return self._current_usage_bytes() >= self._memory_limit_bytes
 
+    def _long_context_qsa_prefill_cap(self, kv_len: int) -> int:
+        """Cap QSA prefill chunk size at long context to bound indexer memory and Metal command duration."""
+        if kv_len <= 0 or not self._qwen4_prefill_accounting_enabled():
+            return 0
+        if kv_len >= 400_000:
+            return 512
+        if kv_len >= 128_000:
+            return 1024
+        return 0
+
     def _prefill_step_size_for_progress(
-        self, processed_tokens: int, remaining_tokens: int
+        self, processed_tokens: int, remaining_tokens: int, *, kv_len: int = 0
     ) -> int:
         """Return the scheduler prefill chunk size for the current progress."""
         size = self._base_prefill_step_size(processed_tokens, remaining_tokens)
+        qsa_cap = self._long_context_qsa_prefill_cap(kv_len)
+        if qsa_cap and size > qsa_cap:
+            size = qsa_cap
         cap = self._contended_prefill_cap()
         if cap and size > cap:
             logger.debug(
