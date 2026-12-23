@@ -1480,6 +1480,10 @@ def _batch_policy_for_next(gen_batch: Any):
             depth if chain else 1,
             fixed=_mtp_depth_fixed(gen_batch.model),
         )
+        drafter = _drafter_for(gen_batch.model)
+        budget = getattr(drafter, "batch_row_budget", None)
+        if budget and not policy.fixed and len(gen_batch.uids) > 1:
+            policy.limit_depth(drafter.tile_depth(len(gen_batch.uids)))
         memory.seed(policy)
         gen_batch._omlx_mtp_batch_policy = policy
     return policy

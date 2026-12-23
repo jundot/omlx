@@ -118,6 +118,7 @@ class DFlashDrafter:
         block_size: int,
         sized_block: int | None = None,
         sizes_verify: bool = False,
+        batch_row_budget: int | None = None,
         source_path: str,
         adaptive: bool = True,
         window_size: int | None = None,
@@ -143,6 +144,7 @@ class DFlashDrafter:
         self.fixed_block = int(block_size)
         self.block_size = max(self.fixed_block, int(sized_block or 0))
         self.sizes_verify = bool(sizes_verify)
+        self.batch_row_budget = batch_row_budget
         # Adaptive: Lightning MTP's depth controllers choose how many drafts
         # of each block to verify. Otherwise the whole block is verified.
         self.adaptive = bool(adaptive)
@@ -209,7 +211,16 @@ class DFlashDrafter:
         sizer = getattr(state, "depth_sizer", None)
         return sizer is not None and sizer.sizes_next
 
+    def tile_depth(self, batch: int) -> int:
+        """The anchor and its proposals share the tensor tile across requests."""
+        if self.batch_row_budget is None or batch <= 1 or batch * 2 > self.batch_row_budget:
+            return self.fixed_block - 1
+        block = self.batch_row_budget // batch
+        return min(block, self.fixed_block) - 1
+
     def batch_depth_limit(self, states) -> int:
+        if self.batch_row_budget and len(states) > 1:
+            return self.tile_depth(len(states))
         if any(self._sizes_next(state) for state in states):
             return self.depth
         return self.fixed_block - 1
@@ -217,6 +228,8 @@ class DFlashDrafter:
     def _next_block(self, states) -> int:
         block = self.block_size
         if self.reads_block:
+            if self.batch_row_budget and len(states) > 1:
+                return self.batch_depth_limit(states) + 1
             lone = states[0] if len(states) == 1 else None
             if not getattr(getattr(lone, "depth_sizer", None), "wide_block", False):
                 return self.fixed_block
