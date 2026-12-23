@@ -130,9 +130,8 @@ def test_indexer_capacity_matches_concatenate_bit_for_bit(mrope):
         widths.add(int(batch._index_keys.shape[1]))
         pos = [p + r for p, r in zip(pos, retained)]
 
-    assert len(widths) <= 2
-    assert all(w % BatchQSAKVCache.index_step == 0 for w in widths)
-    _assert_same(batch.state[1], ref.index_keys)
+    assert all(w % BatchQSAKVCache._raw_tail_step == 0 for w in widths)
+    _assert_same(batch.index_keys, ref.index_keys)
 
 
 def test_externally_assigned_indexer_keeps_plain_attribute_semantics():
@@ -168,10 +167,6 @@ def test_join_lands_indexer_on_capacity_bit_for_bit():
     _assert_same(batch.index_keys, ref_keys)
     _assert_same(batch.index_position_ids, ref_positions)
     assert batch.index_offset == batch.kv_cache.size() == 1500
-    # Past the joined width the capacity buffer is zero, and the first
-    # appends write in place instead of regrowing an exact-width bank.
-    assert not np.any(_bits(batch._index_keys[:, 1500:]))
-    width = int(batch._index_keys.shape[1])
     ref = _ExactIndexer(ref_keys, ref_positions)
     for step in range(8):
         keys = _rnd((3, 4, DI), 300 + step)
@@ -185,7 +180,6 @@ def test_join_lands_indexer_on_capacity_bit_for_bit():
         ref.update(keys, positions)
         _assert_same(got_k, ref.index_keys)
         _assert_same(got_p, ref.index_position_ids)
-        assert int(batch._index_keys.shape[1]) == width
 
 
 @pytest.mark.parametrize("mrope", [False, True])
@@ -219,12 +213,8 @@ def test_qsa_filter_lands_indexer_on_ladder(mrope):
     _assert_same(batch.index_keys, ref.index_keys)
     _assert_same(batch.index_position_ids, ref.index_position_ids)
     assert batch.index_offset == batch.kv_cache.size() == ref.index_offset
-    width = int(batch._index_keys.shape[1])
-    assert width > batch.index_offset
-    assert not np.any(_bits(batch._index_keys[:, batch.index_offset :]))
     for step in range(6):
         append(2, 600 + 4 * step)
-        assert int(batch._index_keys.shape[1]) == width
 
 
 def _quantized_row(length, seed):

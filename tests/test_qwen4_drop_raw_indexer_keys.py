@@ -1,0 +1,129 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Unit tests for dropping historical raw Qwen4 QSA indexer keys."""
+
+from types import SimpleNamespace
+
+import mlx.core as mx
+import pytest
+
+from omlx.cache.type_handlers import (
+    Qwen4QSAKVCacheHandler,
+    Qwen4QSAQuantizedKVCacheHandler,
+)
+from omlx.memory_monitor import estimate_qwen4_exp_kv_bytes_per_token
+from omlx.patches.mlx_vlm_qwen4_exp_compat import apply_mlx_vlm_qwen4_exp_compat_patch
+from omlx.scheduler import Scheduler, junction_end, system_prefix_end
+
+
+def _load_qwen4_lang():
+    apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp import language as q4_lang
+
+    return q4_lang
+
+
+class _Tag:
+    pass
+
+
+def _identity_norm(x):
+    return x
+
+
+def _identity_rope(x, pos):
+    return x
+
+
+def test_raw_indexer_keys_evicted_to_rolling_tail_and_trim_semantics():
+    q4_lang = _load_qwen4_lang()
+    tag = _Tag()
+    cache = q4_lang.QSAKVCache()
+    ik = mx.random.normal((1, 8192, 128)).astype(mx.bfloat16)
+    pos = mx.arange(8192, dtype=mx.int32)[None]
+    cache.update_indexer(ik, pos)
+    pooled = cache.pooled_indexer_keys(4, _identity_norm, _identity_rope, cache_tag=tag)
+    mx.eval(pooled)
+
+    assert pooled.shape == (1, 2048, 128)
+    assert cache.index_keys.shape[1] == cache._raw_tail_tokens
+    assert cache._raw_tail_start == 8192 - cache._raw_tail_tokens
+    assert cache.indexer_nbytes < (8192 * 128 * 2) // 3
+
+    cache._trim_indexer(8189)
+    assert cache.indexer_length == 8189
+    assert cache.pooled_index_keys.shape == (1, 2047, 128)
+
+    cache._trim_indexer(256)
+    assert cache.indexer_length == 256
+    assert cache.pooled_index_keys.shape == (1, 64, 128)
+    assert cache.index_keys is None
+
+    with pytest.raises(ValueError, match="unaligned"):
+        cache._trim_indexer(253)
+
+
+def test_qsa_handlers_serialize_slice_concat_and_deserialize_stride4():
+    q4_lang = _load_qwen4_lang()
+    tag = _Tag()
+    k = mx.random.normal((1, 2, 128, 64)).astype(mx.bfloat16)
+    v = mx.random.normal((1, 2, 128, 64)).astype(mx.bfloat16)
+    ik = mx.random.normal((1, 128, 128)).astype(mx.bfloat16)
+    pos = mx.arange(128, dtype=mx.int32)[None]
+
+    cache = q4_lang.QSAKVCache()
+    cache.update_and_fetch(k, v)
+    cache.update_indexer(ik, pos)
+    pooled = cache.pooled_indexer_keys(4, _identity_norm, _identity_rope, cache_tag=tag)
+    mx.eval(pooled)
+
+    handler = Qwen4QSAKVCacheHandler()
+    extracted = handler.extract_state(cache)
+    assert len(extracted["states"]) == 3
+    assert extracted["pooled_index_keys"].shape == (1, 32, 128)
+
+    s1 = handler.slice_state(extracted, 0, 64)
+    s2 = handler.slice_state(extracted, 64, 128)
+    assert s1["pooled_index_keys"].shape == (1, 16, 128)
+    assert s2["pooled_index_keys"].shape == (1, 16, 128)
+    with pytest.raises(ValueError, match="stride-4"):
+        handler.slice_state(extracted, 0, 62)
+
+    merged = handler.concatenate_states([s1, s2])
+    restored = handler.reconstruct_cache(merged)
+    assert restored.offset == 128
+    assert restored.indexer_aligned_with(128)
+    assert mx.array_equal(restored.pooled_index_keys, pooled).item()
+
+    qcache = cache.to_quantized(group_size=64, bits=4)
+    qhandler = Qwen4QSAQuantizedKVCacheHandler()
+    qext = qhandler.extract_state(qcache)
+    assert len(qext["states"]) == 7
+    qrestored = qhandler.reconstruct_cache(qext, qext["meta_state"])
+    assert qrestored.offset == 128
+    assert qrestored.indexer_aligned_with(128)
+    assert mx.array_equal(qrestored.pooled_index_keys, pooled).item()
+
+
+def test_scheduler_tail_stride_and_memory_estimate():
+    q4_lang = _load_qwen4_lang()
+    caches = [q4_lang.QSAKVCache()]
+    assert Scheduler._cache_tree_sequence_stride(caches[0]) == 4
+
+    req = SimpleNamespace(
+        system_prefix_ids=list(range(30)),
+        prompt_token_ids=list(range(100)),
+        generation_prompt_start=90,
+        cached_tokens=0,
+    )
+    assert system_prefix_end(req, 64, tail_stride=4) == 28
+    assert junction_end(req, 50, 64, 16, tail_stride=4) == 48
+
+    cfg = SimpleNamespace(
+        model_type="qwen4_exp",
+        num_key_value_heads=2,
+        head_dim=256,
+        indexer_head_dim=128,
+        indexer_compress_ratio=4,
+    )
+    est = estimate_qwen4_exp_kv_bytes_per_token(cfg, caches, 2)
+    assert est == pytest.approx(2112.0)

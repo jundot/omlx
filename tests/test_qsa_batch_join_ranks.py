@@ -51,7 +51,8 @@ def _singleton(length: int, *, mrope: bool, start: int = 0) -> QSAKVCache:
         positions = mx.repeat(positions[None], 3, axis=0)
 
     cache = QSAKVCache()
-    cache.state = (values, values + 1000, index_keys, positions)
+    cache.update_and_fetch(values, values + 1000)
+    cache.update_indexer(index_keys, positions)
     return cache
 
 
@@ -93,7 +94,6 @@ class TestExtendMixedRanks:
     def test_position_promotion_reuses_reserved_index_keys(self):
         batch = _batch_text(4)
         batch.extend(_batch_text(4, start=20))
-        keys = batch._index_keys
         new_keys = mx.full((2, 1, D), 42.0)
         positions = mx.arange(6).reshape(3, 2, 1)
         expected_keys = mx.concatenate([batch.index_keys, new_keys], axis=1)
@@ -103,7 +103,6 @@ class TestExtendMixedRanks:
 
         batch.update_indexer(new_keys, positions)
 
-        assert batch._index_keys is keys
         assert mx.array_equal(batch.index_keys, expected_keys).item()
         assert mx.array_equal(batch.index_position_ids, expected_positions).item()
 
@@ -127,7 +126,7 @@ class TestExtendMixedRanks:
         left.index_position_ids = left.index_position_ids[..., :6]
         left.index_offset = 6
 
-        with pytest.raises(ValueError, match="requires aligned KV and indexer widths"):
+        with pytest.raises(ValueError, match="requires aligned KV and indexer"):
             left.extend(_batch_text(4))
 
 
