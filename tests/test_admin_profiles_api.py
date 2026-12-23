@@ -767,6 +767,38 @@ class TestModelsResponseActiveProfile:
         assert entry["settings"]["guided_grammar_enabled"] is True
         assert entry["settings"]["guided_grammar"] == 'root ::= "YES"'
 
+    def test_assistant_prefill_keeps_whitespace_and_clears(self, client):
+        c, _ = client
+        seed = "[THINK]Plan first.\n\nNew facts:\n"
+        r = c.put(
+            "/admin/api/models/model-a/settings",
+            json={"assistant_prefill": seed},
+        )
+        assert r.status_code == 200
+        assert r.json()["settings"]["assistant_prefill"] == seed
+
+        r = c.put(
+            "/admin/api/models/model-a/settings",
+            json={"assistant_prefill": ""},
+        )
+        assert r.status_code == 200
+        assert "assistant_prefill" not in r.json()["settings"]
+
+    def test_assistant_prefill_is_a_profile_field(self, client):
+        c, mgr = client
+        r = c.post(
+            "/admin/api/models/model-a/profiles",
+            json={
+                "name": "seeded",
+                "display_name": "Seeded",
+                "settings": {"assistant_prefill": "<think>\nPlan:"},
+                "expose_as_model": True,
+            },
+        )
+        assert r.status_code in (200, 201), r.text
+        settings = mgr.get_settings_for_request("model-a:seeded")
+        assert settings.assistant_prefill == "<think>\nPlan:"
+
     def test_diffusion_settings_update_sanitizes_unsupported_fields(self, client):
         c, _ = client
         pool = admin_routes._get_engine_pool()

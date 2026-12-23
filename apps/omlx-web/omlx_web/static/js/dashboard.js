@@ -25,6 +25,7 @@
         'reasoning_parser',
         'guided_grammar_enabled',
         'guided_grammar',
+        'assistant_prefill',
         'max_tool_result_tokens',
         'index_cache_freq',
         'turboquant_kv_enabled',
@@ -323,6 +324,7 @@
                 force_sampling: false,
                 enableToolResultLimit: false,
                 max_tool_result_tokens: null,
+                assistant_prefill: '',
                 ctKwargEntries: [],
                 is_diffusion_model: false,
                 qwen35_ane_prefill_enabled: false,
@@ -1867,6 +1869,11 @@
                         if (g) out.guided_grammar = g;
                         continue;
                     }
+                    if (k === 'assistant_prefill') {
+                        // Keep the text verbatim: whitespace is part of it.
+                        if (ms.assistant_prefill) out.assistant_prefill = ms.assistant_prefill;
+                        continue;
+                    }
                     // Standard field: omit unset values entirely — the server
                     // treats absent universal keys as "reset to default" when
                     // the profile is applied (snapshot semantics).
@@ -2370,6 +2377,7 @@
                     gpu_power_limit_supported: model?.gpu_power_limit_supported === true,
                     guided_grammar_enabled: s.guided_grammar_enabled || false,
                     guided_grammar: s.guided_grammar || '',
+                    assistant_prefill: s.assistant_prefill || '',
                     enableToolResultLimit: !!(s.max_tool_result_tokens),
                     max_tool_result_tokens: s.max_tool_result_tokens || null,
                     reasoning_parser: s.reasoning_parser || '',
@@ -2534,6 +2542,7 @@
                 ms.reasoning_parser = null;
                 ms.guided_grammar_enabled = false;
                 ms.guided_grammar = '';
+                ms.assistant_prefill = '';
                 ms.ttl_seconds = null;
                 ms.enable_thinking = null;
                 ms.enableThinkingBudget = false;
@@ -2571,6 +2580,8 @@
                         ms.guided_grammar_enabled = !!s[k];
                     } else if (k === 'guided_grammar') {
                         ms.guided_grammar = s[k] || '';
+                    } else if (k === 'assistant_prefill') {
+                        ms.assistant_prefill = s[k] || '';
                     } else if (k === 'chat_template_kwargs' || k === 'forced_ct_kwargs') {
                         ms.ctKwargEntries = this.buildCtKwargEntries(
                             s.chat_template_kwargs,
@@ -3717,6 +3728,7 @@
                     guided_grammar: ms.guided_grammar_enabled
                         ? (ms.guided_grammar || null)
                         : null,
+                    assistant_prefill: ms.assistant_prefill || null,
                     max_tool_result_tokens: ms.enableToolResultLimit
                         ? (ms.max_tool_result_tokens || null)
                         : 0,
@@ -4177,6 +4189,7 @@
                         this.modelSettings.reasoning_parser = null;
                         this.modelSettings.guided_grammar_enabled = false;
                         this.modelSettings.guided_grammar = '';
+                        this.modelSettings.assistant_prefill = '';
                         this.modelSettings.ttl_seconds = null;
                         this.modelSettings.enableIndexCache = false;
                         this.modelSettings.index_cache_freq = 0;

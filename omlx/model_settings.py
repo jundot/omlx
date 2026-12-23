@@ -426,6 +426,9 @@ class ModelSettings:
         reasoning_parser: xgrammar builtin name: "qwen", "harmony", "llama", etc.
         guided_grammar_enabled: Whether a default guided grammar is active.
         guided_grammar: Default EBNF grammar for constrained decoding.
+        assistant_prefill: Text the assistant turn starts with on every chat
+            request that does not already end on an assistant message. The
+            model continues it; the response holds only the continuation.
         turboquant_kv_enabled: Enable KV cache compression.
         turboquant_kv_scheme: Cache format: "turboquant", "affine4", or "affine8".
         turboquant_kv_bits: Cache bit depth (2/2.5/3/3.5/4/6/8); affine formats require their named depth.
@@ -591,6 +594,7 @@ class ModelSettings:
     )
     guided_grammar_enabled: bool = False
     guided_grammar: Optional[str] = None
+    assistant_prefill: Optional[str] = None
 
     # KV cache compression
     turboquant_kv_enabled: bool = False
