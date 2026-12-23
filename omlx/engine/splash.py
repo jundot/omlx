@@ -300,8 +300,10 @@ _FAMILY_VERSIONS = {
     _QWEN4_FAMILY: (1, 7, 6),
     _MUSE_FAMILY: (1, 9, 0),
 }
+# Families whose MLX checkpoints Splash loads only from a later release on.
+_MLX_FAMILY_VERSIONS = {"Flint": (1, 7, 1)}
 # Families Splash loads from GGUFs only, not from MLX checkpoints.
-_GGUF_ONLY_FAMILIES = frozenset({"Qwen3.8-Flash-Next", "Flint"})
+_GGUF_ONLY_FAMILIES = frozenset({"Qwen3.8-Flash-Next"})
 _TEXT_ONLY_FAMILIES = frozenset({"Flint"})
 # Families without YaRN; a longer --max-context stops their startup.
 _NATIVE_CONTEXT_FAMILIES = frozenset(
@@ -795,6 +797,9 @@ def _check_model(
         return f"{family} needs Splash {_version_text(minimum)} or later"
     if family in _GGUF_ONLY_FAMILIES and source is None:
         return f"{family} needs a GGUF; Splash cannot load its MLX checkpoints"
+    minimum = _MLX_FAMILY_VERSIONS.get(family) if source is None else None
+    if minimum is not None and binary.version_tuple < minimum:
+        return f"{family} MLX checkpoints need Splash {_version_text(minimum)} or later"
     problem = _experts_problem(family, text, source is not None, binary)
     if problem:
         return problem

@@ -696,16 +696,23 @@ class TestCompatibility:
         assert reason == ""
         assert target.draft_path == draft
 
-    def test_flint_mlx_checkpoint_explains_gguf_requirement(self, tmp_path, launchers):
-        launchers("splash", version="1.4.1")
+    def test_flint_mlx_checkpoint_needs_splash_1_7_1(self, tmp_path, launchers):
+        text = splash_mod.SPLASH_FAMILIES["Flint"]
+        draft = _write_draft(tmp_path / "incoai" / "Flint-DFlash2", text)
         # Flint's own config.json is flat: no text_config.
-        model = _write_model(tmp_path / "flint-4bit")
-        config = {**splash_mod.SPLASH_FAMILIES["Flint"], "quantization": MLX_4BIT}
-        (model / "config.json").write_text(json.dumps(config))
+        model = _write_model(tmp_path / "flint-mixed-3-4bit")
+        (model / "config.json").write_text(
+            json.dumps({**text, "quantization": MLX_4BIT})
+        )
 
-        _, reason = resolve_splash_target(model, None, [])
+        launchers("splash", version="1.7.0")
+        _, reason = resolve_splash_target(model, None, [str(draft)])
+        assert reason == "Flint MLX checkpoints need Splash 1.7.1 or later"
 
-        assert reason == "Flint needs a GGUF; Splash cannot load its MLX checkpoints"
+        launchers("splash", version="1.7.1")
+        target, reason = resolve_splash_target(model, None, [str(draft)])
+        assert reason == ""
+        assert target.draft_path == draft
 
     def test_pruned_mlx_checkpoint_explains_the_expert_count(self, tmp_path, launchers):
         launchers("splash", version="1.4.1")
