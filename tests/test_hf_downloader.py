@@ -4974,6 +4974,21 @@ class TestModelUpdates:
         assert [row["name"] for row in files if row["outdated"]] == ["config.json"]
         assert update == []
 
+    def test_left_out_weights_join_an_update_but_do_not_start_one(self, model_dir):
+        repo_dir = model_dir / "owner" / "model"
+        siblings = [
+            _remote("config.json", 100, "c1"),
+            _remote("model.safetensors", 100, "w1", lfs=True),
+            _remote("consolidated.safetensors", 100, "w2", lfs=True),
+        ]
+        assert self._describe(siblings, repo_dir)[1] == []
+
+        siblings[0] = _remote("config.json", 100, "c2")
+        assert self._describe(siblings, repo_dir)[1] == [
+            "config.json",
+            "consolidated.safetensors",
+        ]
+
     @pytest.mark.asyncio
     async def test_check_updates_reports_changed_repos(self, model_dir):
         for name in ("same", "busy", "broken", "plain"):
