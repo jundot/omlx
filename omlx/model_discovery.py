@@ -2070,6 +2070,67 @@ def _register_gguf_folder(
     return True
 
 
+# Sushi serves Mistral 5 packs in Mistral's own layout: params.json and a
+# tekken tokenizer, no config.json, so the scan above never sees them.
+SUSHI_MISTRAL5_PACK_KEY = "sushi_mistral5_pack"
+SUSHI_MISTRAL5_MODEL_TYPE = "mistral5"
+_SUSHI_MISTRAL5_FORMATS = frozenset({"mistral5_lossless_v1", "mistral5_stq_v1"})
+
+
+def sushi_mistral5_params(folder: Path) -> dict | None:
+    """``params.json`` of a Sushi Mistral 5 pack in ``folder``, else None."""
+    if (folder / "config.json").exists():
+        return None
+    try:
+        params = json.loads((folder / "params.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(params, dict):
+        return None
+    pack = params.get(SUSHI_MISTRAL5_PACK_KEY)
+    if not isinstance(pack, dict) or pack.get("format") not in _SUSHI_MISTRAL5_FORMATS:
+        return None
+    return params
+
+
+def _register_sushi_mistral5_folder(
+    models: dict[str, DiscoveredModel],
+    folder: Path,
+    source_repo_id: str | None = None,
+) -> bool:
+    """Register a Sushi Mistral 5 pack; False if ``folder`` is none."""
+    params = sushi_mistral5_params(folder)
+    if params is None:
+        return False
+    model_id = folder.name
+    if model_id in models:
+        logger.warning(
+            f"Duplicate model_id '{model_id}' found in {folder}, "
+            f"keeping version from {models[model_id].model_path}"
+        )
+        return True
+    size = 0
+    for shard in folder.glob("*.safetensors"):
+        with contextlib.suppress(OSError):
+            size += shard.stat().st_size
+    context = params.get("max_position_embeddings")
+    models[model_id] = DiscoveredModel(
+        model_id=model_id,
+        model_path=str(folder),
+        model_type="llm",
+        engine_type="batched",
+        estimated_size=size,
+        config_model_type=SUSHI_MISTRAL5_MODEL_TYPE,
+        model_context_length=context if isinstance(context, int) else None,
+        source_repo_id=source_repo_id,
+    )
+    logger.info(
+        f"Discovered model: {model_id} (type: llm, Sushi Mistral 5 pack, "
+        f"size: {size / 1024**3:.2f}GB)"
+    )
+    return True
+
+
 def model_display_name(
     model_id: str,
     model_path: str | Path | None,
@@ -2195,7 +2256,9 @@ def discover_models(
 
         if _is_adapter_dir(subdir):
             _register_adapter(adapters, subdir, subdir.name)
-        elif _register_gguf_folder(models, subdir, gguf_root):
+        elif _register_gguf_folder(
+            models, subdir, gguf_root
+        ) or _register_sushi_mistral5_folder(models, subdir):
             pass
         elif _is_model_dir(subdir):
             # Level 1: direct model folder
@@ -2248,6 +2311,8 @@ def discover_models(
                     child,
                     gguf_root,
                     source_repo_id=f"{subdir.name}/{child.name}",
+                ) or _register_sushi_mistral5_folder(
+                    models, child, source_repo_id=f"{subdir.name}/{child.name}"
                 ):
                     has_children = True
                 elif _skip_splash_package(child):
@@ -2270,7 +2335,9 @@ def discover_models(
     # Fallback: if no models found and the directory itself is a model, register it.
     # This supports pointing directly at a single model folder, e.g.:
     #   /Models/Qwen3.5-9B-MLX-4bit/  (contains config.json and weight files)
-    if _register_gguf_folder(models, model_dir, gguf_root):
+    if _register_gguf_folder(models, model_dir, gguf_root) or (
+        not models and _register_sushi_mistral5_folder(models, model_dir)
+    ):
         pass
     elif not models and _is_model_dir(model_dir):
         _register_model(models, model_dir, model_dir.name)
