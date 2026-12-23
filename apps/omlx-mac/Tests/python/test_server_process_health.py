@@ -115,7 +115,6 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-# HTTPServer resolves the host name, which a broken resolver holds for 35 s.
 class Server(TCPServer):
     allow_reuse_address = True
     address_family = socket.AF_INET6 if ":" in host else socket.AF_INET

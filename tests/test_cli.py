@@ -172,7 +172,6 @@ class TestLifecycleCommand:
                 self.end_headers()
                 self.wfile.write(body)
 
-        # HTTPServer resolves the host name, which a broken resolver holds for 35 s.
         server = ThreadingTCPServer(("127.0.0.1", 0), Handler)
         server.daemon_threads = True
         threading.Thread(target=server.serve_forever, daemon=True).start()
