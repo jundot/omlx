@@ -162,6 +162,7 @@ _PLE_TENSOR = "per_layer_token_embd.weight"
 # Older launchers reject --max-concurrent-requests.
 MAX_CONCURRENT_REQUESTS_VERSION = (1, 7, 1)
 SPARSE_KV_MEMORY_VERSION = (1, 4, 0)
+CACHE_SALT_VERSION = (1, 5, 0)
 STRICT_THINKING_VERSION = (1, 7, 8)
 NVFP4_KV_VERSION = (1, 8, 0)
 LORA_VERSION = (1, 8, 1)
@@ -368,6 +369,10 @@ class SplashBinary:
     @property
     def accepts_thinking_budget(self) -> bool:
         return self.version_tuple >= THINKING_BUDGET_VERSION
+
+    @property
+    def accepts_cache_salt(self) -> bool:
+        return self.version_tuple >= CACHE_SALT_VERSION
 
     @property
     def loads_nvidia_quantization(self) -> bool:
@@ -1789,6 +1794,10 @@ class SplashEngine(BaseEngine):
         budget = kwargs.get("thinking_budget")
         if budget is not None and self._target.binary.accepts_thinking_budget:
             body["thinking_token_budget"] = budget
+        # Splash has no per-request cache opt-out; a prompt under a salt no
+        # other request uses matches nothing in its cache.
+        if kwargs.get("bypass_prefix_cache") and self._target.binary.accepts_cache_salt:
+            body["cache_salt"] = uuid.uuid4().hex
         return body
 
     async def _stream(
