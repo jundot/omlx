@@ -1069,6 +1069,7 @@ class IntegrationSettings:
     splash_ane_prefill: bool = True
     splash_max_concurrent_requests: int | None = None  # None = Splash's default
     splash_strict_thinking: bool = False
+    splash_exact_cached_states: bool = False
     transformers_engine_enabled: bool = False
     latest_transformers_enabled: bool = False
 
@@ -1108,6 +1109,7 @@ class IntegrationSettings:
             "splash_ane_prefill": self.splash_ane_prefill,
             "splash_max_concurrent_requests": self.splash_max_concurrent_requests,
             "splash_strict_thinking": self.splash_strict_thinking,
+            "splash_exact_cached_states": self.splash_exact_cached_states,
             "transformers_engine_enabled": self.transformers_engine_enabled,
             "latest_transformers_enabled": self.latest_transformers_enabled,
         }
@@ -1157,6 +1159,7 @@ class IntegrationSettings:
             splash_ane_prefill=data.get("splash_ane_prefill", True),
             splash_max_concurrent_requests=data.get("splash_max_concurrent_requests"),
             splash_strict_thinking=data.get("splash_strict_thinking", False),
+            splash_exact_cached_states=data.get("splash_exact_cached_states", False),
             transformers_engine_enabled=data.get("transformers_engine_enabled", False),
             latest_transformers_enabled=data.get("latest_transformers_enabled", False),
         )

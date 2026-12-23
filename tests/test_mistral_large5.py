@@ -2162,3 +2162,33 @@ def test_metal3_indexer_matches_reference() -> None:
         scale = mx.max(mx.abs(mx.where(visible, reference, 0.0))).item()
         error = mx.max(mx.abs(mx.where(visible, got - reference, 0.0))).item()
         assert error <= 2e-2 * scale
+
+
+def test_stacked_images_are_encoded_one_at_a_time() -> None:
+    model = Model(_tiny_config(with_vision=True))
+    img = model.config.image_token_index
+    pixels = mx.random.normal((2, 3, 56, 56), key=mx.random.key(0))
+    sizes = mx.array([[56, 56], [28, 56]])
+    alone = [
+        model.get_input_embeddings(
+            mx.array([[img] * count]),
+            pixel_values=pixels[i : i + 1],
+            image_sizes=sizes[i : i + 1],
+        ).inputs_embeds
+        for i, count in enumerate((4, 2))
+    ]
+    tower = model.vision_tower
+    batches: list[int] = []
+
+    def tracked_tower(x, **kwargs):
+        batches.append(x.shape[0])
+        return tower(x, **kwargs)
+
+    model.vision_tower = tracked_tower
+
+    stacked = model.get_input_embeddings(
+        mx.array([[img] * 6]), pixel_values=pixels, image_sizes=sizes
+    ).inputs_embeds
+
+    assert batches == [1, 1]
+    assert mx.array_equal(stacked, mx.concatenate(alone, axis=1)).item()

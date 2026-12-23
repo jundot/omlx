@@ -82,6 +82,7 @@ from .model_discovery import (
 )
 from .custom_kernels.quant_matmul import fast as quant_fast
 from .model_settings import (
+    InitialSettingsResult,
     ModelSettings,
     a8_prefill_on,
     ced_prefill_on,
@@ -1801,12 +1802,14 @@ class EnginePool:
 
     def apply_settings_overrides(
         self, settings_manager: ModelSettingsManager
-    ) -> None:
+    ) -> InitialSettingsResult:
         """Apply persisted settings to discovered entries.
 
         Applies model_type_override, then saves the recommended sampling
         settings of generation models that have no saved settings yet. A
         new checkpoint with Lightning MTP weights also starts with MTP on.
+        Returns the initial-settings result, including any models whose
+        settings could not be saved.
         """
         for model_id, entry in self._entries.items():
             settings = settings_manager.get_settings(model_id)
@@ -1829,13 +1832,16 @@ class EnginePool:
                 values["mtp_enabled"] = True
             if values:
                 initial[model_id] = values
-        try:
-            added = settings_manager.add_initial_settings(initial)
-        except OSError as e:
-            logger.warning(f"Could not save initial model settings: {e}")
-            return
-        for model_id in added:
+        result = settings_manager.add_initial_settings(initial)
+        for model_id in result.added:
             logger.info(f"Applied initial settings for {model_id}: {initial[model_id]}")
+        if result.pending:
+            logger.warning(
+                "Could not save initial model settings for %s: %s",
+                ", ".join(result.pending),
+                result.error,
+            )
+        return result
 
     @classmethod
     def _starts_with_lightning_mtp(cls, entry: EngineEntry) -> bool:
@@ -2661,6 +2667,7 @@ class EnginePool:
                     (integrations.splash_sparse_kv_memory_gb or 0) * 1024**3
                 ),
                 strict_thinking=integrations.splash_strict_thinking,
+                exact_cached_states=integrations.splash_exact_cached_states,
                 lora_adapter=lora_adapter,
             ),
         )

@@ -129,6 +129,10 @@
                                                     <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 truncate max-w-[120px]"
                                                           x-text="managerModelInfo(model.name)?.settings?.model_alias"></span>
                                                 </template>
+                                                <template x-if="managerModelInfo(model.name)?.settings?.additional_aliases?.length">
+                                                    <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0"
+                                                          :title="managerModelInfo(model.name).settings.additional_aliases.join(', ')">{{ t('settings.models.table.aliased') }}</span>
+                                                </template>
                                                 <template x-if="model.source_type === 'hf_cache'">
                                                     <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
                                                           :title="window.t('models.manager.hf_cache_tooltip')"
