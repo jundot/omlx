@@ -62,7 +62,7 @@ from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from .config import ModelConfig, TextConfig
 from .qsa_batch_rows import batched_rows_attention
 from .qsa_fast import (
-    _gather_dequant_q8_kv_rows,
+    _gather_dequant_affine_kv_rows,
     _portable_indexer_head_scores,
     _select_per_thread,
     batched_causal_block_selection,
@@ -3420,16 +3420,16 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             tokens = tokens + mx.array(paddings, dtype=mx.int32)[:, None, None]
             gather = tokens.reshape(batch, 1, length * selected, 1)
             if isinstance(cache, BatchQSAQuantizedKVCache) and (
-                cache.bits == 8
+                cache.bits in (4, 8)
                 and cache.group_size == 64
-                and keys[0].shape[-1] == 64
+                and keys[0].shape[-1] == 8 * cache.bits
                 and queries.dtype in (mx.bfloat16, mx.float16)
             ):
                 flat_tokens = tokens.reshape(batch, length * selected)
-                selected_keys = _gather_dequant_q8_kv_rows(
+                selected_keys = _gather_dequant_affine_kv_rows(
                     keys, flat_tokens, out_dtype=queries.dtype
                 )
-                selected_values = _gather_dequant_q8_kv_rows(
+                selected_values = _gather_dequant_affine_kv_rows(
                     values, flat_tokens, out_dtype=queries.dtype
                 )
             elif isinstance(cache, BatchQSAQuantizedKVCache):

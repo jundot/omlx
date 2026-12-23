@@ -2864,7 +2864,8 @@ def test_detach_releases_shared_qsa_index_banks_layer_by_layer(monkeypatch, tigh
     assert released[-1] == (3, normal)
 
 
-def test_gather_dequant_q8_kv_rows_bit_exact_strided():
+@pytest.mark.parametrize("bits", [4, 8])
+def test_gather_dequant_affine_kv_rows_bit_exact_strided(bits):
     mx.random.seed(11)
     for batch, indices in (
         (1, mx.array([[0, 7, 15, 255, 511, 3]], dtype=mx.int32)),
@@ -2872,15 +2873,15 @@ def test_gather_dequant_q8_kv_rows_bit_exact_strided():
         (1, mx.array([[[0, 2, 17, 500], [1, 3, 250, 511]]], dtype=mx.int32)),
     ):
         raw = mx.random.normal((batch, 2, 768, 256)).astype(mx.bfloat16)
-        w, s, b = mx.quantize(raw, group_size=64, bits=8, mode="affine")
+        w, s, b = mx.quantize(raw, group_size=64, bits=bits, mode="affine")
         strided_kv = (w[..., :512, :], s[..., :512, :], b[..., :512, :])
-        actual = qsa_fast._gather_dequant_q8_kv_rows(
+        actual = qsa_fast._gather_dequant_affine_kv_rows(
             strided_kv, indices, out_dtype=mx.bfloat16
         )
         expected = mx.dequantize(
             *(qsa_fast._gather_kv_rows(p, indices) for p in strided_kv),
             group_size=64,
-            bits=8,
+            bits=bits,
             dtype=mx.bfloat16,
         )
         assert mx.array_equal(actual, expected).item()
