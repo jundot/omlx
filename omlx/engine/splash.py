@@ -162,7 +162,6 @@ _PLE_TENSOR = "per_layer_token_embd.weight"
 # Older launchers reject --max-concurrent-requests.
 MAX_CONCURRENT_REQUESTS_VERSION = (1, 7, 1)
 SPARSE_KV_MEMORY_VERSION = (1, 4, 0)
-# Splash 1.7.0 started storing cached recurrent states as int8 codes by default.
 CACHED_STATES_VERSION = (1, 7, 0)
 STRICT_THINKING_VERSION = (1, 7, 8)
 NVFP4_KV_VERSION = (1, 8, 0)
