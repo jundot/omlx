@@ -40,10 +40,12 @@ import mlx.core as mx
 
 from .custom_kernels.quant_matmul.fast import share_command_queue
 from .exceptions import (
+    DecodeMemoryExceededError,
     PrefillMemoryAbortedError,
     PrefillMemoryExceededError,
     RequestAbortedError,
     describe_ceiling_binding,
+    is_metal_out_of_memory,
 )
 from .model_registry import get_registry
 from .output_collector import RequestOutputCollector, RequestStreamState
@@ -199,6 +201,11 @@ def _raise_request_output_error(output: RequestOutput) -> None:
                 int(estimated_bytes) if estimated_bytes is not None else None
             ),
             limit_bytes=int(limit_bytes) if limit_bytes is not None else None,
+        )
+    if output.error_code == "decode_memory_exceeded":
+        raise DecodeMemoryExceededError(
+            output.error or "Metal allocation refused during decode",
+            request_id=output.request_id,
         )
     if output.error_code in ("model_unloading", "admin_abort"):
         raise RequestAbortedError(output.error, request_id=output.request_id)
@@ -789,6 +796,9 @@ class EngineCore:
                 failed_ids = await loop.run_in_executor(
                     self._mlx_executor, self.scheduler.fail_all_requests
                 )
+                error_code = (
+                    "decode_memory_exceeded" if is_metal_out_of_memory(e) else None
+                )
                 for rid in pending_ids.union(failed_ids):
                     collector = self._output_collectors.get(rid)
                     if collector is not None:
@@ -798,6 +808,7 @@ class EngineCore:
                                 finished=True,
                                 finish_reason="error",
                                 error=str(e),
+                                error_code=error_code,
                             )
                         )
                     self._mark_request_finished(rid)

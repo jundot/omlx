@@ -33,6 +33,7 @@ from omlx.engine_core import (
     _raise_request_output_error,
 )
 from omlx.exceptions import (
+    DecodeMemoryExceededError,
     PrefillMemoryAbortedError,
     PrefillMemoryExceededError,
     RequestAbortedError,
@@ -2393,6 +2394,28 @@ class TestStepBurst:
             await engine.stop()
             engine.close()
 
+    @pytest.mark.asyncio
+    async def test_metal_allocation_refusal_tags_failed_outputs(
+        self, mock_model, mock_tokenizer
+    ):
+        engine = self._make_engine(mock_model, mock_tokenizer, max_steps=1)
+        collector = RequestOutputCollector()
+        engine._output_collectors["a"] = collector
+        message = "[metal::malloc] Resource limit (499000) exceeded."
+
+        try:
+            engine.scheduler.step = MagicMock(side_effect=RuntimeError(message))
+            engine.scheduler.has_requests = lambda: engine.scheduler.step.call_count < 1
+            engine.scheduler.fail_all_requests = MagicMock(return_value=["a"])
+            await engine.start()
+            output = await asyncio.wait_for(collector.get(), timeout=3.0)
+            assert output.finish_reason == "error"
+            assert output.error == message
+            assert output.error_code == "decode_memory_exceeded"
+        finally:
+            await engine.stop()
+            engine.close()
+
 
 class TestOrphanedCollectorReaping:
     """Reaping of output collectors orphaned by a client disconnect (#1154).
@@ -2579,6 +2602,19 @@ class TestMemoryAbortErrorSurface:
         catch, so the relationship is part of the contract, not an accident."""
         with pytest.raises(PrefillMemoryExceededError):
             _raise_request_output_error(self._abort_output())
+
+    def test_decode_memory_code_raises_typed_error(self):
+        output = RequestOutput(
+            request_id="req-decode-oom",
+            finished=True,
+            finish_reason="error",
+            error="[metal::malloc] Resource limit (499000) exceeded.",
+            error_code="decode_memory_exceeded",
+        )
+        with pytest.raises(DecodeMemoryExceededError) as exc:
+            _raise_request_output_error(output)
+        assert exc.value.request_id == "req-decode-oom"
+        assert str(exc.value) == "[metal::malloc] Resource limit (499000) exceeded."
 
     def test_uncoded_error_still_raises_runtime_error(self):
         with pytest.raises(RuntimeError) as exc:
