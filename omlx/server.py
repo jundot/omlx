@@ -222,6 +222,7 @@ from .api.utils import (
     cache_reasoning_output,
     uses_native_reasoning_content,
 )
+from .custom_kernels.quant_matmul.fast import mlx_lacks_nax_kernels
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, VLMBatchedEngine
 from .engine.distributed import DistributedInferenceError
 from .engine.vlm import MINIMAX_M3_MODEL_TYPES, _apply_qwen4_moe_reasoning_mode
@@ -2673,6 +2674,12 @@ def init_server(
             "search/fetch. Management endpoints still require authentication "
             "on non-loopback binds.",
             _server_state.bind_host,
+        )
+    if mlx_lacks_nax_kernels():
+        logger.warning(
+            "This Mac supports NAX, but the installed mlx.metallib has no NAX "
+            "kernels, so models run slower. Install the macos26-27 DMG or an "
+            "mlx-metal wheel for macOS 26 or newer."
         )
     from .cluster.exposure import distributed_inference_enabled as is_enabled
 
@@ -10444,6 +10451,7 @@ model and sampling defaults are managed via the admin page.
     from .settings import GRACEFUL_SHUTDOWN_TIMEOUT_S, init_settings
 
     settings = init_settings()
+    settings.model.model_dirs = [args.model_dir]
     if args.host is not None:
         settings.server.host = args.host
     if args.api_key is not None:

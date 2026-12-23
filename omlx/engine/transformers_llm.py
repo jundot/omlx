@@ -988,7 +988,7 @@ class _TorchRunner:
             if not streamed_stop:
                 request.output_text += final.visible_text
                 output.tool_calls = final.tool_calls or None
-                if final.finish_reason:
+                if final.finish_reason and finish_reason != "length":
                     output.finish_reason = final.finish_reason
                 elif (
                     final.tool_call_failed and finish_reason == "stop" and request.tools

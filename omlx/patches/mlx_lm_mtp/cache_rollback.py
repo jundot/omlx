@@ -35,7 +35,12 @@ try:
 except ImportError:  # Cluster ranks can run without mlx-vlm.
     vlm_cache = None
 
+from .packed_rows import SlidingBank
+
 logger = logging.getLogger(__name__)
+
+# Invariant: a banked cache holds none of these, so an outside read restores them.
+_BANKED_FIELDS = ("keys", "values", "left_padding", "_idx", "_offset", "rotated")
 
 # Thread-local so concurrent engine steps of other models never see the
 # flag armed by an MTP verify forward running on a different engine thread.
@@ -219,10 +224,46 @@ def _wrap_rotating(cls, fields, grow_in_place=False, per_row=False) -> None:
         self.finalize()
         return max(counts)
 
+    def open_rows(self, rows):
+        bank = self.__dict__.get("_omlx_bank")
+        if bank is None:
+            self._temporal_order()
+            padding = [max(0, pad) for pad in self.left_padding.tolist()]
+            ends = [self._idx] * len(padding)
+            bank = SlidingBank(self.keys, self.values, padding, ends, self.max_size)
+            for field in _BANKED_FIELDS:
+                del self.__dict__[field]
+            self._omlx_bank = bank
+        bank.reserve(rows)
+        return tuple(bank.starts), tuple(bank.ends)
+
+    def append_rows(self, keys, values, layout):
+        return self._omlx_bank.append(keys, values, layout)
+
+    def commit_rows(self, kept):
+        self._omlx_bank.commit(kept)
+        self.offset = self.offset + mx.array(kept, dtype=self.offset.dtype)
+
+    def restore_banked_field(self, name):
+        bank = self.__dict__.get("_omlx_bank")
+        if bank is None or name not in _BANKED_FIELDS:
+            raise AttributeError(name)
+        del self.__dict__["_omlx_bank"]
+        self.keys, self.values, padding = bank.aligned()
+        self.left_padding = mx.array(padding)
+        self._idx = int(self.keys.shape[2])
+        self._offset = max(self._idx, *self.offset.tolist())
+        self.rotated = False
+        return self.__dict__[name]
+
     cls.update_and_fetch = update_and_fetch
     cls.is_trimmable = is_trimmable
     cls.trim = trim
     if per_row:
+        cls.open_rows = open_rows
+        cls.append_rows = append_rows
+        cls.commit_rows = commit_rows
+        cls.__getattr__ = restore_banked_field
         cls.trim_rows = trim_rows
         cls._omlx_mtp_batch_rollback_cache = True
     cls._mtp_undo = None

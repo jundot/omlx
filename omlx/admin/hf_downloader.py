@@ -821,18 +821,16 @@ def _default_safetensors_checkpoint(names: list[str]) -> str | None:
 
 
 def _update_files(files: list[dict], local_dir: Path | None) -> list[str]:
-    """Files that bring a downloaded copy up to date with the repo.
-
-    Changed files plus required files the copy lacks. Empty unless hub
-    downloaded into the folder and a required file changed or is missing, so
-    a model card edit alone is not an update. Without hub records the files
-    an update replaces could not be told from the user's own.
-    """
     if local_dir is None or not _has_download_records(local_dir):
         return []
     if not any(row["local"] or row["outdated"] for row in files):
         return []
-    if all(row["local"] for row in files if row["required"]):
+    has_update = any(
+        row["outdated"] or (not row["local"] and row["kind"] != "weights")
+        for row in files
+        if row["required"]
+    )
+    if not has_update:
         return []
     return [
         row["name"]
