@@ -278,6 +278,37 @@ class TestProfileRoutes:
         assert r.json()["profile"]["api_name"] == "coding"
         assert r.json()["profile"]["settings"]["temperature"] == 0.2
 
+    @pytest.mark.parametrize("cleared", [None, ""])
+    def test_profile_explicit_lora_clear_round_trips(self, client, cleared):
+        c, mgr = client
+        mgr.set_settings("model-a", ModelSettings(lora_adapter="/base"))
+        mgr.save_profile(
+            "model-a",
+            "plain",
+            "Plain",
+            None,
+            {"temperature": 0.5, "lora_adapter": "/base"},
+            expose_as_model=True,
+        )
+        r = c.put(
+            "/admin/api/models/model-a/profiles/plain",
+            json={"settings": {"temperature": 0.5, "lora_adapter": cleared}},
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["profile"]["settings"] == {
+            "temperature": 0.5,
+            "lora_adapter": None,
+        }
+        _, runtime = mgr.get_exposed_profile_runtime_settings_for_request(
+            "model-a:plain"
+        )
+        assert runtime.lora_adapter is None
+        assert mgr.get_settings("model-a").lora_adapter == "/base"
+
+        r = c.post("/admin/api/models/model-a/profiles/plain/apply")
+        assert r.status_code == 200, r.text
+        assert mgr.get_settings("model-a").lora_adapter is None
+
     def test_update_profile_api_name(self, client):
         c, _ = client
         c.post(
@@ -847,6 +878,19 @@ class TestActiveProfileDriftClearing:
         # Change temperature
         r = c.put("/admin/api/models/model-a/settings", json={"temperature": 0.5})
         assert r.status_code == 200
+        assert r.json()["settings"].get("active_profile_name") is None
+
+    def test_active_cleared_when_explicit_lora_none_differs(self, client, monkeypatch):
+        c, mgr = client
+        mgr.set_settings("model-a", ModelSettings(lora_adapter="/base"))
+        mgr.save_profile("model-a", "plain", "Plain", None, {"lora_adapter": None})
+        mgr.apply_profile("model-a", "plain")
+        assert mgr.get_settings("model-a").active_profile_name == "plain"
+        monkeypatch.setattr(
+            admin_routes, "_draft_usability_problem", lambda *a, **k: None
+        )
+        r = c.put("/admin/api/models/model-a/settings", json={"lora_adapter": "/base"})
+        assert r.status_code == 200, r.text
         assert r.json()["settings"].get("active_profile_name") is None
 
 

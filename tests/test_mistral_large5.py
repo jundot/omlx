@@ -15,9 +15,12 @@ from jinja2 import Template
 from mlx.utils import tree_flatten
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models.cache import KVCache
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
 
 from omlx import oq
 from omlx.adapter.output_parser import detect_output_parser
+from omlx.api.thinking import prompt_opens_thinking
 from omlx.api.utils import chat_template_preserves_mid_system
 from omlx.custom_kernels import moe_staging
 from omlx.custom_kernels.nax import is_nax_available
@@ -59,7 +62,7 @@ from omlx.patches.mistral_large5.moe import (
     SwitchClampedReLU2MLP,
     clamped_relu2,
 )
-from omlx.patches.mistral_large5.processing import CHAT_TEMPLATE
+from omlx.patches.mistral_large5.processing import CHAT_TEMPLATE, load_tokenizer
 from omlx.patches.mistral_large5.vision import MistralLarge5PatchMerger
 from omlx.patches.moe_expert_offload import (
     apply_moe_expert_offload,
@@ -461,9 +464,9 @@ def test_decode_switch_mlp_matches_stock_expert_order(
     switch.set_dtype(mx.bfloat16)
     nn.quantize(switch, group_size=32, bits=4, mode="mxfp4")
     x = mx.random.normal((16, 16, 768), key=mx.random.key(23)).astype(mx.bfloat16)
-    indices = (
-        (mx.arange(16 * 16 * 10).reshape(16, 16, 10) * 7 + 9) % experts
-    ).astype(mx.uint32)
+    indices = ((mx.arange(16 * 16 * 10).reshape(16, 16, 10) * 7 + 9) % experts).astype(
+        mx.uint32
+    )
     scores = mx.softmax(mx.random.normal((16, 16, 10), key=mx.random.key(31)), axis=-1)
     shapes = ((1, 1), (1, 6), (1, 16), (2, 4), (16, 1))
     expected = []
@@ -976,8 +979,9 @@ def test_load_reads_per_path_quantization(
         model,
         group_size=32,
         bits=4,
-        class_predicate=lambda path, module: hasattr(module, "to_quantized")
-        and quantization.get(path, True),
+        class_predicate=lambda path, module: (
+            hasattr(module, "to_quantized") and quantization.get(path, True)
+        ),
     )
     mx.save_safetensors(
         str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
@@ -1695,6 +1699,19 @@ def test_patch_merger_matches_unfold_order() -> None:
     assert out[0, 3].item() == x[5, 0].item()
 
 
+def test_mistral5_prompt_uses_native_think_ids(tmp_path) -> None:
+    backend = Tokenizer(WordLevel({"<unk>": 0, "a": 1}, unk_token="<unk>"))
+    boundaries = ["[/INST]", "[/TOOL_RESULTS]", "[/SYSTEM_PROMPT]"]
+    backend.add_special_tokens(["[THINK]", "[/THINK]", *boundaries])
+    backend.save(str(tmp_path / "tokenizer.json"))
+    tokenizer = load_tokenizer(tmp_path)
+
+    assert prompt_opens_thinking(tokenizer, "[THINK]a") == (True, "<think>")
+    assert prompt_opens_thinking(tokenizer, "[THINK]a[/THINK]") == (False, "<think>")
+    for boundary in boundaries:
+        assert not prompt_opens_thinking(tokenizer, "[THINK]" + boundary)[0]
+
+
 def test_output_parser_normalizes_mistral5_think_tokens() -> None:
     class _FakeTok:
         def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
@@ -2101,7 +2118,6 @@ def test_vlm_prompt_formatting_preserves_text_prefix_for_image_turns() -> None:
     assert p_prefix == p_text
 
 
-
 def test_snapshot_rollback_all_accept_lengths_matches_serial() -> None:
     """Force rejection at every accept length (0, 1, 2) for depth=3 (block_size=4)
     and verify conv_state, GDP state, cache offsets, and subsequent decode logits
@@ -2123,7 +2139,9 @@ def test_snapshot_rollback_all_accept_lengths_matches_serial() -> None:
         _ = lm(prompt, cache=spec_cache)
         mx.eval(spec_cache)
 
-        v_out = lm(mx.array([block], dtype=mx.int32), cache=spec_cache, return_hidden=True)
+        v_out = lm(
+            mx.array([block], dtype=mx.int32), cache=spec_cache, return_hidden=True
+        )
         mx.eval(v_out.logits, spec_cache)
         assert v_out.gdn_states is not None and len(v_out.gdn_states) > 0
         assert all(entry[0] == "snapshot" for entry in v_out.gdn_states)
@@ -2160,8 +2178,12 @@ def test_snapshot_rollback_all_accept_lengths_matches_serial() -> None:
         for sc, rc in zip(spec_cache, ser_cache):
             if isinstance(sc, ArraysCache):
                 gdp_checked += 1
-                conv_diff = mx.max(mx.abs(sc[0].astype(mx.float32) - rc[0].astype(mx.float32))).item()
-                gdp_diff = mx.max(mx.abs(sc[1].astype(mx.float32) - rc[1].astype(mx.float32))).item()
+                conv_diff = mx.max(
+                    mx.abs(sc[0].astype(mx.float32) - rc[0].astype(mx.float32))
+                ).item()
+                gdp_diff = mx.max(
+                    mx.abs(sc[1].astype(mx.float32) - rc[1].astype(mx.float32))
+                ).item()
                 assert conv_diff < 1e-4, f"accepted={accepted} conv_diff={conv_diff}"
                 assert gdp_diff < 1e-4, f"accepted={accepted} gdp_diff={gdp_diff}"
             elif isinstance(sc, KVCache):
@@ -2298,6 +2320,7 @@ def test_batched_mtp_stops_above_two_rows() -> None:
 
     assert mtp_bg._is_mtp_batch_eligible(batch(2))
     assert not mtp_bg._is_mtp_batch_eligible(batch(3))
+
 
 @needs_metal
 def test_batched_verify_compiled_gdp_rollback_matches_serial() -> None:

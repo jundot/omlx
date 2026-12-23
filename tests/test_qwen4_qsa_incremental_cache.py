@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import importlib
+import io
 import math
 
 import mlx.core as mx
@@ -238,6 +239,17 @@ def test_qsa_ephemeral_pool_rebuilds_after_restore_extract_and_trim():
     )
     mx.eval(rebuilt, expected)
     assert mx.array_equal(rebuilt, expected).item()
+
+
+@pytest.mark.parametrize("cache_type", ["QSAKVCache", "QSAQuantizedKVCache"])
+def test_evaluating_qsa_state_leaves_no_lazy_pooled_bank(cache_type):
+    cache = getattr(language, cache_type)()
+    cache.update_indexer(mx.ones((1, 8, 8)), mx.arange(8, dtype=mx.int32)[None])
+    cache.pooled_indexer_keys(4, lambda x: x, _identity_rope, cache_tag=cache)
+    mx.eval(cache.state)
+    graph = io.StringIO()
+    mx.export_to_dot(graph, cache._pooled_index_keys)
+    assert "rectangle" not in graph.getvalue()
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])

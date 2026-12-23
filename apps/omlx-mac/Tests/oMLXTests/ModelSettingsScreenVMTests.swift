@@ -1022,6 +1022,17 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         )
     }
 
+    func testClearedLoRAAdapterIsSerializedAsNullInProfiles() {
+        let vm = ModelSettingsScreenVM()
+        vm.model = makeModel(id: "m", configModelType: "qwen3_5")
+        XCTAssertTrue(vm.currentSettingsDict()[ProfileSettingsKey.loraAdapter]?.value is NSNull)
+        vm.loraAdapter = "/models/fits"
+        XCTAssertEqual(
+            vm.currentSettingsDict()[ProfileSettingsKey.loraAdapter]?.value as? String,
+            "/models/fits"
+        )
+    }
+
     func testLoopCDIsSentOnlyForLoopedModels() {
         let vm = ModelSettingsScreenVM()
         vm.model = makeModel(id: "m", configModelType: "inkling2")

@@ -369,6 +369,19 @@ def test_batched_forward_matches_rows_drafted_alone(make_drafter, window):
     assert batched.context_length(2) == sum(rows[2][0] for rows in plan if 2 in rows)
 
 
+def test_batched_forward_normalizes_the_sliced_hidden(monkeypatch):
+    drafter = _tiny_drafter(seed=5)
+    norm, shapes = drafter.model.norm, []
+
+    def spy(hidden):
+        shapes.append(hidden.shape)
+        return norm(hidden)
+
+    monkeypatch.setattr(drafter.model, "norm", spy)
+    _run_cycles(drafter, [{0: (5, 2), 1: (4, 3)}])
+    assert shapes == [(2, BLOCK - 1, HIDDEN)]
+
+
 def test_predraft_adopt_matches_drafting_committed_rows():
     """A predraft over every verify row equals drafting the committed rows, and
     a discarded one leaves the ring as it was, across ring wrap-around."""

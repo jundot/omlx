@@ -1645,6 +1645,22 @@ class TestStreaming:
             pass
         assert seen["body"].get("preserve_thinking") is expected
 
+    async def test_uncallable_tools_go_out_with_tool_choice_none(self, tmp_path):
+        seen = {}
+
+        def handler(request):
+            seen["body"] = json.loads(request.content)
+            return httpx.Response(
+                200, content=_sse({"choices": [{"delta": {"content": "x"}}]})
+            )
+
+        tools = [{"type": "function", "function": {"name": "get"}}]
+        engine = _engine_with_transport(tmp_path, handler)
+        await engine.chat([{"role": "user", "content": "hi"}], uncallable_tools=tools)
+
+        assert seen["body"]["tools"] == tools
+        assert seen["body"]["tool_choice"] == "none"
+
     async def test_unfinished_reasoning_is_closed(self, tmp_path):
         def handler(request):
             return httpx.Response(

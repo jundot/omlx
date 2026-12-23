@@ -20,6 +20,7 @@ import mlx.nn as nn
 from .m5_gather_qmm_a8 import _mtp_module_ids, tag_routed_a8_modules
 from .mlx_vlm_muse_glimmer_compat import is_applied as muse_compat_applied
 from .qwen35_packed_linear import PackedLinear
+from .qwen35_q4_mlp import apply_muse_glimmer_q4_prefill_patch
 
 logger = logging.getLogger(__name__)
 
@@ -610,10 +611,7 @@ def _make_patched_muse_attention(orig_call):
             batch, length, self.n_kv_heads, self.head_dim
         )
 
-        queries = self.qk_norm(queries)
-        queries = (queries.astype(mx.float32) * self.qk_scale_factor).astype(
-            queries.dtype
-        )
+        queries = muse_language._rescale(self.qk_norm(queries), self.qk_scale_factor)
         queries = queries.transpose(0, 2, 1, 3)
         keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
         values = values.transpose(0, 2, 1, 3)
@@ -656,6 +654,7 @@ def _patch_muse_glimmer_a8() -> bool:
     if not muse_compat_applied():
         return False
 
+    apply_muse_glimmer_q4_prefill_patch()
     module_name = "mlx_vlm.models.muse_glimmer.language"
     module = importlib.import_module(module_name)
     patched = _patch_mlp_class(module_name, "MLP")
