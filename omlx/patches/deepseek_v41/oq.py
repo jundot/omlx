@@ -26,17 +26,25 @@ import numpy as np
 from ...oq import (
     _OQE_REFINE_SAMPLES,
     _OQE_REFINE_SEQ_LENGTH,
+    _format_size,
     _refine_expert_grams,
 )
 from ...oqh import format as oqh_format
 from ...oqh import remote_search
+from ...utils.proc_memory import release_free_malloc_memory
+from .calibration import _memory_guard_headroom, calibration_moe_offload_fraction
 from .convert import iter_source_weights, source_engram_tables, strip_draft_config
+from .moe_offload import admission_bytes
 from .oq_inventory import projection_inventory
 from .oqh import (
     iter_layer_grams,
     plan_widths,
     planned_bytes,
     write_oqh,
+)
+from .sensitivity_offload import (
+    measure_offloaded_sensitivity,
+    offloaded_sensitivity_fraction,
 )
 from .sharding import ShardWriter
 from .storage import TensorFile, decode_array
@@ -396,6 +404,7 @@ def refine_experts(source, destination, weight_map, quantized, progress=None):
     }
     if not names:
         return {"status": "skipped", "reason": "no affine routed experts"}
+    mx.clear_cache()
     grams = iter_layer_grams(
         source,
         names,
@@ -663,6 +672,9 @@ def quantize(
             written_bytes += sum(value.nbytes for value in values.values())
             quantized.update(specs)
             if i % 25 == 0:
+                mx.synchronize()
+                mx.clear_cache()
+                release_free_malloc_memory()
                 logger.info(
                     "Exported %d projection groups (including DSpark=%s)",
                     i + 1,
@@ -677,6 +689,9 @@ def quantize(
                     / max(budget["remaining_weights"]["tensor_bytes"], 1),
                     f"Exported {i + 1} projection groups",
                 )
+    mx.synchronize()
+    mx.clear_cache()
+    release_free_malloc_memory()
     oqh_report = None
     if widths:
         with remote_search.helper_search(search_helpers) as search:
@@ -766,6 +781,40 @@ def quantize(
     _emit_progress(progress_callback, "complete", 100.0, "V4.1 export complete")
 
 
+def _preflight_calibration_memory(source, fraction, preserve_mtp) -> int:
+    resident_bytes = admission_bytes(
+        source,
+        1.0 if fraction is None else fraction,
+        engram_ssd_offload=True,
+        mtp_resident=preserve_mtp,
+    )
+    offload_label = (
+        "MoE expert offload disabled"
+        if fraction is None
+        else f"MoE expert offload fraction {fraction:g}"
+    )
+    ceiling, _soft, used = _memory_guard_headroom()
+    available_bytes = max(0, ceiling - used) if ceiling > 0 else 0
+    if ceiling > 0 and resident_bytes > available_bytes:
+        raise RuntimeError(
+            "V4.1 calibration needs about "
+            f"{_format_size(resident_bytes)} resident memory with {offload_label}, "
+            f"above the {_format_size(available_bytes)} available under the oMLX "
+            f"Memory Guard settings (ceiling {_format_size(ceiling)}, in use "
+            f"{_format_size(used)}). Unload other models, free memory, or enable/"
+            "lower the model's MoE expert offload resident fraction in Model Settings."
+        )
+    logger.info(
+        "V4.1 calibration: %s, estimated resident memory=%s, Memory Guard ceiling=%s, "
+        "in use=%s",
+        offload_label,
+        _format_size(resident_bytes),
+        _format_size(ceiling),
+        _format_size(used),
+    )
+    return resident_bytes
+
+
 def prepare_affine_conversion(
     source,
     destination,
@@ -803,6 +852,8 @@ def prepare_affine_conversion(
         raise ValueError(
             "V4.1 calibration sample count and sequence length must be positive"
         )
+    calibration_offload_fraction = calibration_moe_offload_fraction(str(source))
+    _preflight_calibration_memory(source, calibration_offload_fraction, preserve_mtp)
     calibration_source = (
         Path(sensitivity_model_path) if sensitivity_model_path else source
     )
@@ -855,17 +906,53 @@ def prepare_affine_conversion(
         _emit_progress(
             progress_callback, "sensitivity", 10, "Measuring V4.1 layer sensitivity"
         )
-        model, processor = load(calibration_source, engram_ssd_offload=True)
-        try:
-            sensitivity = _measure_sensitivity_from_model(
-                model,
-                processor.tokenizer,
-                sensitivity_config,
-                oq_level,
+        offloaded = calibration_offload_fraction is not None
+        sensitivity_fraction = calibration_offload_fraction
+        if offloaded:
+            sensitivity_fraction = offloaded_sensitivity_fraction(
+                calibration_source,
+                calibration_offload_fraction,
+                config=sensitivity_config,
                 num_samples=_SENS_NUM_SAMPLES,
                 seq_length=256,
-                hadamard=hadamard,
             )
+        model, processor = load(
+            calibration_source,
+            engram_ssd_offload=True,
+            moe_expert_offload_resident_fraction=sensitivity_fraction,
+        )
+        try:
+            if offloaded:
+
+                def progress(phase, done, total):
+                    start, span = (10, 3) if phase == "capture" else (13, 7)
+                    _emit_progress(
+                        progress_callback,
+                        "sensitivity",
+                        start + span * done / max(total, 1),
+                        f"V4.1 {phase} {done}/{total}",
+                    )
+
+                sensitivity = measure_offloaded_sensitivity(
+                    model,
+                    processor.tokenizer,
+                    sensitivity_config,
+                    oq_level,
+                    num_samples=_SENS_NUM_SAMPLES,
+                    seq_length=256,
+                    hadamard=hadamard,
+                    progress=progress,
+                )
+            else:
+                sensitivity = _measure_sensitivity_from_model(
+                    model,
+                    processor.tokenizer,
+                    sensitivity_config,
+                    oq_level,
+                    num_samples=_SENS_NUM_SAMPLES,
+                    seq_length=256,
+                    hadamard=hadamard,
+                )
         finally:
             model.close()
             del model, processor

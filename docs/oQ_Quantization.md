@@ -129,6 +129,7 @@ Qwen3.8-Flash-Next text-only exports use the mlx-vlm engine to serve text reques
 
 - Writing needs little memory. Tensors are handled one at a time.
 - Calibration needs the model in memory.
+- With MoE expert offload enabled for a DeepSeek V4.1 model, calibration loads only the resident experts, and the sensitivity and oQh Gram passes lower the temporary resident fraction when memory is tight.
 - If the model does not fit, oQ calibrates on a temporary 4-bit copy. This needs extra disk space while it runs.
 - MiniMax M3 and Qwen4-Exp calibrate one layer at a time.
 - If the model does not fit, some models skip oQe's output check. `oq_imatrix_report.json` records it.

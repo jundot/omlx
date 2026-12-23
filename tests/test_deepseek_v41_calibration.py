@@ -1,5 +1,7 @@
 """V4.1 mixed-format projections expose their real calibration inputs."""
 
+import json
+
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
@@ -120,6 +122,7 @@ def test_calibration_resume_matches_single_pass(monkeypatch):
         def __init__(self):
             super().__init__()
             self.proj = nn.Linear(4, 8)
+            self.layers = []
 
         def make_cache(self):
             return []
@@ -196,8 +199,15 @@ def test_official_v41_collector_closes_model_on_cancel(monkeypatch):
     events = []
     model = SimpleNamespace(close=lambda: events.append("close"))
 
+    monkeypatch.setattr(
+        calibration, "calibration_moe_offload_fraction", lambda path: 0.28
+    )
+
     def load(path, **kwargs):
-        assert kwargs == {"engram_ssd_offload": True}
+        assert kwargs == {
+            "engram_ssd_offload": True,
+            "moe_expert_offload_resident_fraction": 0.28,
+        }
         return model, SimpleNamespace(tokenizer="tokenizer")
 
     def collect(model, tokenizer, **kwargs):
@@ -243,6 +253,7 @@ def test_adaptive_calibration_stops_on_coverage_or_available_data(
 
     class Core:
         calls = 0
+        layers = []
 
         def make_cache(self):
             return []
@@ -413,3 +424,64 @@ def test_mtp_cache_reuse_requires_v41_preservation_policy(
         oq._oqe_cache_missing_mtp_entries(cache, {"model_type": model_type}, "source")
         is missing
     )
+
+
+def test_calibration_moe_offload_fraction_reads_model_settings(monkeypatch, tmp_path):
+    from omlx.patches.deepseek_v41 import calibration
+
+    model_dir = tmp_path / "DeepSeek-V4.1-Flash-1214-Uncensored"
+    model_dir.mkdir()
+    settings = tmp_path / "model_settings.json"
+
+    def write_fraction(fraction, enabled=True):
+        settings.write_text(
+            json.dumps(
+                {
+                    "models": {
+                        model_dir.name: {
+                            "moe_expert_offload_enabled": enabled,
+                            "moe_expert_offload_resident_fraction": fraction,
+                        }
+                    }
+                }
+            )
+        )
+
+    monkeypatch.setattr(calibration, "resolve_default_base_path", lambda: tmp_path)
+    write_fraction(0.28)
+    assert calibration.calibration_moe_offload_fraction(str(model_dir)) == 0.28
+    write_fraction(0.25)
+    assert calibration.calibration_moe_offload_fraction(str(model_dir)) == 0.25
+    write_fraction(0.25, enabled=False)
+    assert calibration.calibration_moe_offload_fraction(str(model_dir)) is None
+    write_fraction(1.5)
+    assert calibration.calibration_moe_offload_fraction(str(model_dir)) is None
+    settings.write_text(json.dumps({"models": {}}))
+    assert calibration.calibration_moe_offload_fraction(str(model_dir)) is None
+
+
+def test_offloaded_expert_imatrix_capture_maps_slots_to_original_experts():
+    from types import SimpleNamespace
+
+    from omlx.patches.deepseek_v41.calibration import _capture_offloaded_switch
+
+    collector = OQImatrixCollector()
+    slots = SimpleNamespace(plan=SimpleNamespace(count=4), slot_of={2: 0, 1: 1})
+    module = SimpleNamespace(input_dims=4)
+    x = mx.array(
+        [[1.0, 2.0, 0.0, 0.0], [0.0, 3.0, 0.0, 0.0]], dtype=mx.float32
+    ).reshape(2, 1, 1, 4)
+    indices = mx.array([[0, 0], [0, 1]], dtype=mx.int32)
+    _capture_offloaded_switch(
+        collector,
+        "language_model.layers.0.ffn.experts.w1",
+        slots,
+        module,
+        x,
+        indices,
+    )
+    entry = collector.entries["language_model.layers.0.ffn.experts.w1"]
+    np.testing.assert_array_equal(entry.counts, [0, 1, 3, 0])
+    assert entry.in_sum2.shape == (4, 4)
+    np.testing.assert_allclose(entry.in_sum2[1], [0.0, 9.0, 0.0, 0.0])
+    np.testing.assert_allclose(entry.in_sum2[2], [2.0, 17.0, 0.0, 0.0])

@@ -283,6 +283,13 @@ storage is independent: `deepseek_v41_engram_ssd_offload` can be enabled at
 the same time. Memory admission, loaded-model accounting, and unload targets
 include the expert savings and the selected Engram storage mode.
 
+DeepSeek V4.1 oQ, oQe and oQh quantization read this setting for calibration
+too. With offload enabled, calibration loads only the resident experts; Fisher
+sensitivity and oQh Gram passes keep the complete calibration data and lower
+the temporary resident fraction to fit the Memory Guard headroom. A preflight
+stops with an actionable message if the resident set does not fit. With
+offload disabled, calibration loads the full model as before.
+
 MoE offload cannot be combined with Lightning MTP (including DSpark), VLM
 MTP, or DFlash. Disable these before enabling offload. Settings and runtime
 validation reject conflicting combinations. V4.1 offload skips retained
