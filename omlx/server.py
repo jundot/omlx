@@ -9160,12 +9160,13 @@ async def create_response(
                 or [m for m in messages if m["role"] == "additional_tools"],
             )
         ) or (is_diffusion and not getattr(engine, "supports_tool_calling", False))
-        # Other engines render or parse on their own and take one tool list.
         adds_tools_in_place = (
             type(engine) in (BatchedEngine, VLMBatchedEngine)
             and not is_diffusion
             and not tools_disabled
         )
+        if _server_state.mcp_manager and not tools_disabled and mcp_tools_exposed():
+            openai_tools = _server_state.mcp_manager.get_merged_tools(openai_tools)
         messages, openai_tools, callable_tools = resolve_additional_tools(
             messages,
             openai_tools,
@@ -9223,12 +9224,6 @@ async def create_response(
         # Those extract functions expect Pydantic Message objects from OpenAI/Anthropic requests.
 
         effective_tools = None if tools_disabled else openai_tools
-        if _server_state.mcp_manager and not tools_disabled and mcp_tools_exposed():
-            effective_tools = _server_state.mcp_manager.get_merged_tools(openai_tools)
-            if callable_tools:
-                callable_tools = _server_state.mcp_manager.get_merged_tools(
-                    callable_tools
-                )
         tools_for_template = (
             convert_tools_for_template(effective_tools) if effective_tools else None
         )

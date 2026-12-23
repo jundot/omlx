@@ -30,6 +30,8 @@ from omlx.exceptions import (
     ModelNotFoundError,
     ModelUnavailableError,
 )
+from omlx.mcp.tools import merge_tools
+from omlx.mcp.types import MCPTool
 from omlx.model_settings import ModelSettings, ModelSettingsManager
 from omlx.request import TokenLogprob
 from omlx.server import (
@@ -2147,8 +2149,6 @@ _ADDITIONAL_TOOLS_TURN = [
 
 
 class _ToolListTokenizer:
-    """ChatML-like template that renders the tool list before the messages."""
-
     has_tool_calling = False
 
     def __init__(self, rejects_mid_system):
@@ -2176,9 +2176,15 @@ class _ToolListTokenizer:
 
 @pytest.fixture
 def responses_prompt(monkeypatch):
-    """Post to /v1/responses and return the prompt, parser tools and response."""
-
-    def send(items, *, rejects_mid_system=False, stream=False, text="Done.", **body):
+    def send(
+        items,
+        *,
+        rejects_mid_system=False,
+        stream=False,
+        text="Done.",
+        mcp_manager=None,
+        **body,
+    ):
         engine = BatchedEngine(model_name="test-model")
         engine._loaded = True
         engine._model = SimpleNamespace(config=SimpleNamespace(model_type="qwen3_5"))
@@ -2200,6 +2206,7 @@ def responses_prompt(monkeypatch):
         engine.stream_generate = stream_generate
         state = ServerState()
         state.engine_pool = _mock_pool()
+        state.mcp_manager = mcp_manager
         monkeypatch.setattr(srv, "_server_state", state)
         monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
         monkeypatch.setattr(srv, "resolve_model_id", lambda name: name)
@@ -2270,6 +2277,22 @@ def test_first_tools_arriving_late_join_the_tool_list(responses_prompt):
 
     assert prompt.startswith("tools=")
     assert "<system>" not in prompt
+
+
+def test_first_additional_tool_keeps_the_exposed_mcp_tool_list(responses_prompt):
+    mcp_tool = MCPTool(server_name="files", name="read", description="Read.")
+    manager = SimpleNamespace(
+        get_merged_tools=lambda tools: merge_tools([mcp_tool], tools)
+    )
+    history = [{"role": "user", "content": "Hi"}]
+
+    before, _, _ = responses_prompt(history, mcp_manager=manager)
+    after, tools, _ = responses_prompt(
+        [*history, _additional_tools(_lookup_tool("weather"))], mcp_manager=manager
+    )
+
+    assert after.startswith(before.removesuffix("<assistant>"))
+    assert [tool["function"]["name"] for tool in tools] == ["files__read", "weather"]
 
 
 @pytest.mark.parametrize("stream", [False, True])

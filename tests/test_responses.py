@@ -881,6 +881,27 @@ class TestResolveAdditionalTools:
         assert [tool["function"]["name"] for tool in available] == ["mcp__jira__search"]
         assert aliases == {"mcp__jira__search": ("mcp__jira", "search")}
 
+    @pytest.mark.parametrize("position", [1, 2, 3])
+    def test_tools_added_among_parallel_calls_follow_the_results(self, position):
+        turn = [
+            {"type": "function_call", "call_id": "a", "name": "load"},
+            {"type": "function_call", "call_id": "b", "name": "load"},
+            {"type": "function_call_output", "call_id": "a", "output": "A"},
+            {"type": "function_call_output", "call_id": "b", "output": "B"},
+        ]
+        turn.insert(position, self._item(self.WEATHER))
+        messages = convert_responses_input_to_messages(
+            [InputItem(**item) for item in turn], consolidate_system_messages=False
+        )
+
+        assert [message["role"] for message in messages] == [
+            "assistant",
+            "tool",
+            "tool",
+            "additional_tools",
+        ]
+        assert len(messages[0]["tool_calls"]) == 2
+
     def test_stored_response_chain_keeps_its_tools(self):
         store = ResponseStore()
         first_input = convert_responses_input_to_messages(

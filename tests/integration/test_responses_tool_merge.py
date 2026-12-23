@@ -521,6 +521,19 @@ class TestAnthropicToolChoiceNone:
                 "tool_choice": "none",
             },
         ),
+        (
+            "responses",
+            {
+                "input": [
+                    {"role": "user", "content": "Summarize."},
+                    {
+                        "type": "additional_tools",
+                        "tools": [{"type": "function", "name": "get_stock_price"}],
+                    },
+                ],
+                "tool_choice": "none",
+            },
+        ),
     ],
 )
 def test_none_keeps_tools_in_the_prompt_when_the_engine_blocks_calls(

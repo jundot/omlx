@@ -244,6 +244,7 @@ def convert_responses_input_to_messages(
     # Track images extracted from function_call_output lists; flushed as a
     # user message once the consecutive tool-output run ends
     pending_tool_images: List[Dict[str, Any]] = []
+    pending_added_tools: list[dict[str, Any]] = []
 
     for item in input_data:
         # Resolve effective type: EasyInputMessage has no type field
@@ -253,6 +254,9 @@ def convert_responses_input_to_messages(
 
         if item_type != "function_call_output":
             _flush_pending_tool_images(messages, pending_tool_images)
+            if not pending_tool_calls:
+                messages.extend(pending_added_tools)
+                pending_added_tools.clear()
 
         if item_type == "message":
             # Flush pending tool calls before a new message. Reasoning
@@ -378,13 +382,7 @@ def convert_responses_input_to_messages(
             )
 
         elif item.type == "additional_tools":
-            pending_reasoning = _flush_pending_tool_calls(
-                messages,
-                pending_tool_calls,
-                min_merge_index=current_message_start,
-                pending_reasoning=pending_reasoning,
-            )
-            messages.append(
+            pending_added_tools.append(
                 {
                     "role": _ADDITIONAL_TOOLS_ROLE,
                     "tools": [
@@ -403,6 +401,7 @@ def convert_responses_input_to_messages(
         min_merge_index=current_message_start,
         pending_reasoning=pending_reasoning,
     )
+    messages.extend(pending_added_tools)
 
     # Insert merged system message at position 0
     if system_parts:
@@ -513,10 +512,11 @@ def resolve_additional_tools(
 ]:
     """Place the tools that ``additional_tools`` items declare in the history.
 
-    Items before the first turn join the request's own tools. Later items become
-    system messages at their own position, so the prompt before them does not
-    change. A later definition replaces an earlier item's tool of the same name,
-    but not one of the request's own tools.
+    Items before the first turn join the request's own tools. So does the first
+    item of a request without tools, because templates explain the call syntax only
+    next to a tool list. Later items become system messages at their own position,
+    so the prompt before them does not change. A later definition replaces an
+    earlier item's tool of the same name, but not one of the request's own tools.
 
     Args:
         messages: Output of ``convert_responses_input_to_messages``.
@@ -552,8 +552,6 @@ def resolve_additional_tools(
             if tool["function"]["name"] not in own_names
         }
         available.update(added)
-        # Templates explain the call syntax only next to a tool list, so the
-        # first tools of a conversation go there even when they arrive late.
         if to_template is None or not started or not header:
             header.update(added)
         elif added:
