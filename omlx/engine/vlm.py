@@ -51,7 +51,7 @@ from ..api.utils import (
 from ..cache.paged_ssd_cache import numerics_revision_for_model
 from ..cache.vision_feature_cache import VisionFeatureSSDCache
 from ..exceptions import InvalidRequestError
-from ..lora_adapters import apply_adapter
+from ..lora_adapters import apply_adapter, apply_adapter_set
 from ..model_discovery import SKIP_VISION_ENCODER_MODEL_TYPES
 from ..model_settings import (
     QWEN4_EXP_MODEL_TYPES,
@@ -1930,6 +1930,8 @@ class VLMBatchedEngine(BaseEngine):
         enable_thinking: bool | None = None,
         model_settings: Any | None = None,
         prefill_eviction_callback: Any | None = None,
+        lora_adapters: list[str | None] | None = None,
+        lora_default: str | None = None,
     ):
         self._model_name = model_name
         self._trust_remote_code = trust_remote_code
@@ -1938,6 +1940,10 @@ class VLMBatchedEngine(BaseEngine):
         self._enable_thinking = enable_thinking
         self._model_settings = model_settings
         self._prefill_eviction_callback = prefill_eviction_callback
+        self.lora_adapters = lora_adapters
+        self._lora_default = lora_default
+        self._lora_wrappers: list = []
+        self.lora_errors: dict[str, str] = {}
 
         self._vlm_model = None
         self._processor = None
@@ -2528,7 +2534,21 @@ class VLMBatchedEngine(BaseEngine):
         # After the fp16 recast so the adapter takes the activation dtype, and
         # before the fusions and packers that replace the projections.
         lora_path = getattr(self._model_settings, "lora_adapter", None)
-        if lora_path:
+        if self.lora_adapters:
+            self._lora_wrappers, self.lora_errors = await loop.run_in_executor(
+                get_mlx_executor(),
+                apply_adapter_set,
+                self._vlm_model,
+                self.lora_adapters,
+            )
+            logger.info(
+                "LoRA adapters %s: %d projections",
+                self.lora_adapters,
+                len(self._lora_wrappers),
+            )
+            for path, reason in self.lora_errors.items():
+                logger.warning("LoRA adapter %s could not be loaded: %s", path, reason)
+        elif lora_path:
             wrapped = await loop.run_in_executor(
                 get_mlx_executor(), apply_adapter, self._vlm_model, lora_path
             )
@@ -2844,6 +2864,7 @@ class VLMBatchedEngine(BaseEngine):
             scheduler._prefill_helper_retry = self._prefill_helper.retry_if_offline
             self.configure_prefill_helper(self._model_settings)
 
+        scheduler._lora_wrappers = self._lora_wrappers
         # TurboQuant KV cache
         scheduler.moe_offload_stats = offload_stats
         scheduler.moe_offload_release = offload_release
@@ -5413,6 +5434,7 @@ class VLMBatchedEngine(BaseEngine):
             vlm_cache_key_start=vlm_cache_key_start,
             vlm_cache_key_ranges=vlm_cache_key_ranges,
             tools=tools,
+            adapter=kwargs.get("adapter", self._lora_default),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),
@@ -5538,6 +5560,7 @@ class VLMBatchedEngine(BaseEngine):
             vlm_image_hash=vlm_image_hash,
             vlm_cache_key_start=vlm_cache_key_start,
             vlm_cache_key_ranges=vlm_cache_key_ranges,
+            adapter=kwargs.get("adapter", self._lora_default),
             skip_cache_store=bool(kwargs.get("skip_cache_store", False)),
             bypass_prefix_cache=bool(kwargs.get("bypass_prefix_cache", False)),
             preserve_reasoning=bool(kwargs.get("preserve_reasoning", False)),

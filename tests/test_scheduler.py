@@ -9910,7 +9910,7 @@ class TestSchedulerAdapterGrouping:
         scheduled, _ = scheduler._schedule_waiting()
         assert [r.request_id for r in scheduled] == ["a", "b"]
         assert [r.request_id for r in scheduler.waiting] == ["c", "d"]
-        assert scheduler.model.projection.active == "tone"
+        assert scheduler.model.projection(mx.ones((1, 1))).item() == 2
 
     def test_unloaded_adapter_only_rejects_its_own_request(self, make_scheduler):
         scheduler = make_scheduler()
