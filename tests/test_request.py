@@ -494,3 +494,54 @@ class TestRequestOutput:
         )
         assert output.tool_calls == tool_calls
         assert len(output.tool_calls) == 2
+
+
+class TestAdapterImageCacheKeys:
+    """A LoRA adapter keys every block, with or without images (VLM engines)."""
+
+    @staticmethod
+    def _request(**kwargs):
+        return Request(
+            request_id="r",
+            prompt=[1] * 64,
+            sampling_params=SamplingParams(max_tokens=1),
+            **kwargs,
+        )
+
+    @staticmethod
+    def _block_keys(request, block_end):
+        from omlx.cache.paged_cache import resolve_block_extra_keys
+
+        return resolve_block_extra_keys(
+            block_end,
+            request.vlm_extra_keys_for_cache,
+            request.vlm_extra_key_token_start_for_cache,
+            request.vlm_extra_key_ranges_for_cache,
+        )
+
+    def test_no_adapter_keeps_image_keys_unchanged(self):
+        req = self._request(vlm_image_hash="img", vlm_cache_key_start=16)
+        assert req.vlm_extra_keys_for_cache == ("img",)
+        assert req.vlm_extra_key_ranges_for_cache is None
+        assert self._block_keys(req, 8) is None
+        assert self._block_keys(req, 32) == ("img",)
+
+    def test_text_only_adapter_keys_from_first_token(self):
+        req = self._request(adapter="a")
+        assert self._block_keys(req, 8) == ("lora", "a")
+
+    @pytest.mark.parametrize("ranges", [None, [(16, "img"), (48, "img2")]])
+    def test_adapter_keys_text_before_and_after_images(self, ranges):
+        kwargs = {"vlm_image_hash": "img", "vlm_cache_key_start": 16}
+        if ranges:
+            kwargs["vlm_cache_key_ranges"] = ranges
+        a = self._request(adapter="a", **kwargs)
+        b = self._request(adapter="b", **kwargs)
+        base = self._request(**kwargs)
+        for block_end in (8, 32, 64):
+            keys_a = self._block_keys(a, block_end)
+            assert keys_a is not None and keys_a[:2] == ("lora", "a")
+            assert keys_a != self._block_keys(b, block_end)
+            assert keys_a != self._block_keys(base, block_end)
+        assert self._block_keys(a, 32)[-1] == "img"
+        assert a.vlm_extra_keys_for_cache == ("lora", "a", "img")

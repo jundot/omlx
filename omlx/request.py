@@ -279,10 +279,15 @@ class Request:
 
     @property
     def vlm_extra_keys_for_cache(self) -> Optional[Tuple[str, ...]]:
-        """Whole-request image hash or LoRA adapter wrapped as extra_keys tuple."""
+        """Whole-request image hash and/or LoRA adapter as an extra_keys tuple.
+
+        An adapter changes every layer's KV from the first token, so its key
+        rides along with the image hash instead of being replaced by it.
+        """
+        lora = self.lora_cache_keys
         if self.vlm_image_hash:
-            return (self.vlm_image_hash,)
-        return self.lora_cache_keys
+            return (lora or ()) + (self.vlm_image_hash,)
+        return lora
 
     @property
     def vlm_extra_key_token_start_for_cache(self) -> Optional[int]:
@@ -296,11 +301,20 @@ class Request:
         self,
     ) -> Optional[List[Tuple[int, Tuple[str, ...]]]]:
         """Segmented VLM cache key ranges for per-image-turn keying."""
+        lora = self.lora_cache_keys
         if not self.vlm_cache_key_ranges:
-            return None
-        return [
-            (start, (image_hash,)) for start, image_hash in self.vlm_cache_key_ranges
+            if lora is None or not self.vlm_image_hash:
+                return None
+            # The text before the image still belongs to this adapter.
+            return [
+                (0, lora),
+                (self.vlm_cache_key_start, lora + (self.vlm_image_hash,)),
+            ]
+        ranges = [
+            (start, (lora or ()) + (image_hash,))
+            for start, image_hash in self.vlm_cache_key_ranges
         ]
+        return ranges if lora is None else [(0, lora), *ranges]
 
     # Metadata
     finish_reason: Optional[str] = None
