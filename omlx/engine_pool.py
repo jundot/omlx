@@ -1678,9 +1678,6 @@ class EnginePool:
                 or existing.is_loading
                 or model_id in self._unloading_models
             ):
-                # Loaded, loading, or unloading model: preserve runtime state, only
-                # update the pinned flag. Replacing an in-flight entry would
-                # orphan the entry the load or unload mutates (#2307).
                 existing.is_pinned = model_id in pinned_set
             else:
                 # New or unloaded model: create fresh entry
@@ -1710,7 +1707,6 @@ class EnginePool:
             if model_id in pinned_set:
                 logger.info(f"Pinned model: {model_id}")
 
-        # Remove entries no longer discovered and neither loaded, loading, nor unloading
         discovered_ids = set(discovered.keys())
         stale = [
             mid
