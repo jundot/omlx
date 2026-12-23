@@ -3898,7 +3898,7 @@ async def test_preflight_text_only_image_support(model_type, vision_config, with
 
 @pytest.mark.skipif(not HAS_MLX, reason="mlx is required to import VLMBatchedEngine")
 @pytest.mark.parametrize("media", ["images", "audio"])
-@pytest.mark.parametrize("model_type", ["flint", "minicpm5_moe"])
+@pytest.mark.parametrize("model_type", ["flint", "kolibri1", "minicpm5_moe"])
 def test_text_only_model_rejects_media_input(media, model_type):
     engine = _make_loaded_engine(model_type=model_type)
 
