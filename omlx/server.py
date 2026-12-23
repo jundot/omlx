@@ -110,6 +110,7 @@ from .api.embedding_utils import (
     find_non_finite_embeddings,
     normalize_embedding_items,
     normalize_input,
+    resolve_embedding_prompt,
     truncate_embedding,
 )
 from .api.grammar import (
@@ -4402,10 +4403,21 @@ async def create_embeddings(
         start_time = time.perf_counter()
         try:
             async with acquire_embedding_engine(request.model) as engine:
+                settings = (
+                    get_model_settings_for_request(request.model) or ModelSettings()
+                )
+                prompt = resolve_embedding_prompt(
+                    request.input_type,
+                    request.prompt_name,
+                    engine.prompts,
+                    query_prompt=settings.embedding_query_prompt,
+                    document_prompt=settings.embedding_document_prompt,
+                )
                 output = await engine.embed(
                     embedding_inputs,
                     max_length=max_length,
                     truncation=request.truncation,
+                    prompt=prompt,
                 )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))

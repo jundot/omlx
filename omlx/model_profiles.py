@@ -130,6 +130,9 @@ EXCLUDED_FROM_PROFILES = frozenset(
         # Memory residency of an embedding model's audio tower; explicit per model.
         "embedding_audio_enabled",
         "embedding_audio_max_seconds",
+        # Instructions belong to the embedding model they were written for.
+        "embedding_query_prompt",
+        "embedding_document_prompt",
     }
 )
 

@@ -9,12 +9,25 @@ Provides:
 """
 
 import base64
+import logging
 import math
 import struct
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
 from ..exceptions import InvalidRequestError
 from .embedding_models import EmbeddingInputItem
+
+logger = logging.getLogger(__name__)
+
+# input_type values of the OpenAI-compatible hosted embedding APIs (Cohere,
+# Voyage, Jina) mapped to the sentence-transformers prompt names they select.
+_INPUT_TYPE_PROMPT_NAMES = {
+    "query": ("query",),
+    "search_query": ("query",),
+    "document": ("document", "passage"),
+    "passage": ("document", "passage"),
+    "search_document": ("document", "passage"),
+}
 
 
 def encode_embedding_base64(embedding: List[float]) -> str:
@@ -301,3 +314,38 @@ def normalize_embedding_items(
     return normalized
 
 
+def resolve_embedding_prompt(
+    input_type: Optional[str],
+    prompt_name: Optional[str],
+    prompts: Mapping[str, str],
+    query_prompt: Optional[str] = None,
+    document_prompt: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Pick the prompt an embedding request asks for.
+
+    ``prompt_name`` selects one of the model's named ``prompts`` and fails
+    when the model has no such prompt. ``input_type`` selects the per-model
+    ``query_prompt`` / ``document_prompt`` setting when set, else the model's
+    prompt of that name. Unknown ``input_type`` values select nothing.
+
+    Returns:
+        The prompt text, or None when the request selects no prompt
+    """
+    if prompt_name is not None:
+        if prompt_name not in prompts:
+            available = ", ".join(sorted(prompts)) or "none"
+            raise ValueError(
+                f"Unknown prompt_name {prompt_name!r}; this model has: {available}"
+            )
+        return prompts[prompt_name]
+    if input_type is None:
+        return None
+    names = _INPUT_TYPE_PROMPT_NAMES.get(input_type)
+    if names is None:
+        logger.debug("Embedding: ignoring unknown input_type %r", input_type)
+        return None
+    setting = query_prompt if names[0] == "query" else document_prompt
+    if setting is not None:
+        return setting
+    return next((prompts[name] for name in names if name in prompts), None)

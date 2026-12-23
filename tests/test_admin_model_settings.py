@@ -309,6 +309,29 @@ async def test_resent_embedding_audio_settings_keep_loaded_engine():
     pool._unload_engine.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_embedding_prompts_save_without_reload():
+    pool, entry = _failed_pool()
+    entry.engine = _idle_engine()
+    entry.load_failed = False
+    pool._unload_engine = AsyncMock()
+    settings = ModelSettings(embedding_document_prompt="D: ")
+
+    result = await _update_settings(
+        pool,
+        settings,
+        admin_routes.ModelSettingsRequest(
+            embedding_query_prompt="Instruct: x\nQuery: ",
+            embedding_document_prompt="",
+        ),
+    )
+
+    assert settings.embedding_query_prompt == "Instruct: x\nQuery: "
+    assert settings.embedding_document_prompt is None
+    assert result["requires_reload"] is False
+    pool._unload_engine.assert_not_awaited()
+
+
 def test_embedding_audio_length_must_be_positive():
     with pytest.raises(ValueError):
         admin_routes.ModelSettingsRequest(embedding_audio_max_seconds=0)

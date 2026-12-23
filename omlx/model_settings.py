@@ -727,6 +727,10 @@ class ModelSettings:
     # The model's context still bounds it: EmbeddingGemma 2 fits about 327 s
     # (8192 tokens at 40 ms each); longer inputs get the token-limit error.
     embedding_audio_max_seconds: Optional[float] = None
+    # Text put in front of each input of a request with input_type query or
+    # document. None falls back to the model's own "query" / "document" prompt.
+    embedding_query_prompt: Optional[str] = None
+    embedding_document_prompt: Optional[str] = None
 
     # Metadata
     display_name: Optional[str] = None
