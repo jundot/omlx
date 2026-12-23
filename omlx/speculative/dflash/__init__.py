@@ -193,7 +193,6 @@ def _fits_fp16(arrays: Iterable[mx.array]) -> bool:
 
 
 def _stream_checkpoint(path: Path) -> Iterator[mx.array]:
-    """Yield a checkpoint's arrays without keeping any of them alive."""
     for file in sorted(path.glob("*.safetensors")):
         weights = mx.load(str(file))
         while weights:
@@ -333,7 +332,6 @@ def load_dflash_drafter(
         )
         token = _qwen4_target_depth.set(depth)
         try:
-            # Stay lazy: quantization or the eval below materializes the weights.
             model, kind = load_drafter(path, kind="dflash", lazy=True)
         finally:
             _qwen4_target_depth.reset(token)

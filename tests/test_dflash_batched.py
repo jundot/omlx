@@ -1838,7 +1838,6 @@ def test_load_dflash_drafter_skips_requantizing_prequantized_config(
     assert bool(calls) is expect_quantize
 
 
-
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
 def test_quantized_drafter_load_never_holds_the_full_drafter(tmp_path, dtype):
     config = _tiny_params(
