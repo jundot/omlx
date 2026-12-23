@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from ..model_discovery import _VISION_WEIGHT_PREFIXES
-from .ssh_policy import cluster_ssh_options
+from .ssh_policy import cluster_ssh_options, run_ssh_retrying
 from .worker_shim import CLUSTER_PYTHON_SHIM
 
 _LAYER = re.compile(r"(?:^|\.)(?:layers|h|blocks|block)\.(\d+)(?:\.|$)")
@@ -1173,16 +1173,13 @@ def run_remote_python(
         if not path.is_absolute() or "\x00" in executable or len(executable) > 4096:
             raise ValueError("remote Python executable must be an absolute path")
         executable_word = shlex.quote(executable)
-    result = subprocess.run(
+    result = run_ssh_retrying(
         [
             "ssh",
             *cluster_ssh_options(connect_timeout=10),
             ssh_target,
             f"{executable_word} -c {shlex.quote(snippet)} {shlex.quote(argument)}",
         ],
-        capture_output=True,
-        text=True,
-        check=False,
         timeout=timeout,
     )
     if result.returncode != 0:
