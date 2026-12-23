@@ -1835,6 +1835,10 @@ def test_trellis_mistral_expert_offload(tmp_path):
     off = layer.mlp.switch_mlp
     assert off.offloaded
     assert off.cache.capacity == count // 2
+    # Mistral's read/attention overlap and its shared cross-chunk prefill both
+    # reach for these once `offloaded` is true; the paged path declines both.
+    assert off.can_overlap((1, 8, 1, hidden), top_k) is False
+    assert not hasattr(off, "prefill")
     assert sum(v.nbytes for _, v in tree_flatten(off.parameters())) == (
         shared + (full - shared) // 2
     )
