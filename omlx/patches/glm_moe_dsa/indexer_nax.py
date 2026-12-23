@@ -35,6 +35,13 @@ _HEAD_DIM = 128
 _HEADER = """
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
+
+inline half4 idx_e4m3x4_to_half4(uchar4 b) {
+    ushort4 u = (ushort4(b) & 0x7Fu) << 7;
+    half4 v = as_type<half4>(u) * 256.0h;
+    v = select(v, -v, (b & 0x80u) != 0);
+    return select(v, half4(NAN), (b & 0x7Fu) == 0x7Fu);
+}
 """
 
 # One simdgroup owns a 32 (queries) x 32 (pooled keys) output block as 2x2
@@ -90,7 +97,7 @@ _SOURCE = """
                 krow[tn][i] = min(sn + tn * 16 + fm + i * 8, P - 1);
             }
         }
-        const device T* kbase[2][2];
+        const device KT* kbase[2][2];
         for (short tn = 0; tn < 2; ++tn) {
             for (short i = 0; i < 2; ++i) {
                 kbase[tn][i] = k + ulong(krow[tn][i]) * D + fn;
@@ -124,8 +131,17 @@ _SOURCE = """
                 }
                 for (short tn = 0; tn < 2; ++tn) {
                     for (short i = 0; i < 2; ++i) {
-                        for (short j = 0; j < 4; ++j) {
-                            ct_b[tn * 8 + i * 4 + j] = kbase[tn][i][kk + j];
+                        if (K_FP8) {
+                            const uchar4 b4 = *(const device uchar4*)(kbase[tn][i] + kk);
+                            const half4 h4 = idx_e4m3x4_to_half4(b4);
+                            ct_b[tn * 8 + i * 4 + 0] = T(h4.x);
+                            ct_b[tn * 8 + i * 4 + 1] = T(h4.y);
+                            ct_b[tn * 8 + i * 4 + 2] = T(h4.z);
+                            ct_b[tn * 8 + i * 4 + 3] = T(h4.w);
+                        } else {
+                            for (short j = 0; j < 4; ++j) {
+                                ct_b[tn * 8 + i * 4 + j] = T(kbase[tn][i][kk + j]);
+                            }
                         }
                     }
                 }
@@ -220,6 +236,7 @@ def indexer_scores_nax(
     entries set to bf16(-1e30) (``out_dtype=float32``: the unrounded fp32 score
     and -1e30), or None for unsupported inputs.
     """
+    k_fp8 = pool_keys.dtype == mx.uint8
     if (
         q.ndim != 3
         or pool_keys.ndim != 2
@@ -228,7 +245,7 @@ def indexer_scores_nax(
         or pool_keys.shape[-1] != _HEAD_DIM
         or weights.shape != q.shape[:2]
         or q.dtype != mx.bfloat16
-        or pool_keys.dtype != mx.bfloat16
+        or pool_keys.dtype not in (mx.bfloat16, mx.uint8)
         or weights.dtype != mx.bfloat16
         or ratio < 1
     ):
@@ -244,6 +261,8 @@ def indexer_scores_nax(
         inputs=[q, pool_keys, weights, params],
         template=[
             ("T", mx.bfloat16),
+            ("KT", pool_keys.dtype),
+            ("K_FP8", k_fp8),
             ("O", out_dtype),
             ("WM", _WM),
             ("WN", _WN),

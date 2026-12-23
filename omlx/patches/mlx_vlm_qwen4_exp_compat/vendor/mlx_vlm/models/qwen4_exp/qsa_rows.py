@@ -24,16 +24,37 @@ _DIM = 256
 _DECODE_SPLITS = 32
 _SELECT_THREADS = 512
 
+_FP8_HEADER = """
+inline half4 idx_e4m3x4_to_half4(uchar4 b) {
+    ushort4 u = (ushort4(b) & 0x7Fu) << 7;
+    half4 v = as_type<half4>(u) * 256.0h;
+    v = select(v, -v, (b & 0x80u) != 0);
+    return select(v, half4(NAN), (b & 0x7Fu) == 0x7Fu);
+}
+"""
+
 _SCORE = """
     const uint block = thread_position_in_grid.x, row = thread_position_in_grid.y;
-    const device vec<T, 4>* key = (const device vec<T, 4>*)(pooled + (size_t)block * DIM);
     float score = 0;
-    for (uint h = 0; h < HEADS; h++) {
-        const device vec<T, 4>* query =
-            (const device vec<T, 4>*)(queries + ((size_t)h * queries_shape[2] + row) * DIM);
-        float sum = 0;
-        for (uint i = 0; i < DIM / 4; i++) sum += dot(float4(query[i]), float4(key[i]));
-        score += max(sum, 0.0f);
+    if (K_FP8) {
+        const device uchar4* key = (const device uchar4*)(pooled + (size_t)block * DIM);
+        for (uint h = 0; h < HEADS; h++) {
+            const device vec<T, 4>* query =
+                (const device vec<T, 4>*)(queries + ((size_t)h * queries_shape[2] + row) * DIM);
+            float sum = 0;
+            for (uint i = 0; i < DIM / 4; i++)
+                sum += dot(float4(query[i]), float4(idx_e4m3x4_to_half4(key[i])));
+            score += max(sum, 0.0f);
+        }
+    } else {
+        const device vec<T, 4>* key = (const device vec<T, 4>*)(pooled + (size_t)block * DIM);
+        for (uint h = 0; h < HEADS; h++) {
+            const device vec<T, 4>* query =
+                (const device vec<T, 4>*)(queries + ((size_t)h * queries_shape[2] + row) * DIM);
+            float sum = 0;
+            for (uint i = 0; i < DIM / 4; i++) sum += dot(float4(query[i]), float4(key[i]));
+            score += max(sum, 0.0f);
+        }
     }
     scores[(size_t)row * scores_width[0] + block] = score;
 """
@@ -247,6 +268,7 @@ _score = _kernel(
     ["scores"],
     _SCORE,
     "thread_position_in_grid",
+    _FP8_HEADER,
 )
 _select = _kernel(
     "select",
@@ -302,6 +324,7 @@ def select_blocks(
         inputs=[index_queries, pooled, mx.array([blocks], dtype=mx.uint32)],
         template=[
             ("T", index_queries.dtype),
+            ("K_FP8", pooled.dtype == mx.uint8),
             ("HEADS", heads),
             ("DIM", dim),
         ],

@@ -561,6 +561,7 @@ class ModelSettings:
     # through mmap. The runtime may force this on when resident loading cannot
     # fit under the configured model-memory ceiling but mmap loading can.
     qwen4_ple_ssd_offload: bool = False
+    qwen4_qsa_indexer_kv_dtype: str = "bf16"
     deepseek_v41_engram_ssd_offload: bool = False
     hy4_engram_ssd_offload: bool = False
     # DeepSeek V4.1 CED: during prefill the decoder half only forwards the
@@ -756,6 +757,13 @@ class ModelSettings:
             validate_kv_compression_settings(
                 self.turboquant_kv_scheme, self.turboquant_kv_bits
             )
+        normalized_idx = str(self.qwen4_qsa_indexer_kv_dtype or "bf16").strip().lower()
+        if normalized_idx not in ("bf16", "fp8"):
+            raise ValueError(
+                "qwen4_qsa_indexer_kv_dtype must be 'bf16' or 'fp8', "
+                f"got {self.qwen4_qsa_indexer_kv_dtype!r}"
+            )
+        self.qwen4_qsa_indexer_kv_dtype = normalized_idx
         # Native MTP is mutually exclusive with DFlash (also speculative).
         # Reject the combo at construction time so the conflict surfaces in
         # the admin UI / API rather than at model load. TurboQuant KV is
