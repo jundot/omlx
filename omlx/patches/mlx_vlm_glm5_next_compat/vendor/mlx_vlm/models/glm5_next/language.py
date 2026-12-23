@@ -2526,6 +2526,7 @@ class Glm5NextDecoderLayer(nn.Module):
         self._ffn_vc = None
         self._ffn_dc = None
         self._ffn_eager_shapes = set()
+        object.__setattr__(self, "_omlx_lora_modules", [])
 
     def __call__(
         self,
@@ -2575,15 +2576,21 @@ class Glm5NextDecoderLayer(nn.Module):
         _decode_kernels.prepare_moe_views(self.mlp)
         if exact:
             if self._ffn_rc is None:
-                self._ffn_rc = mx.compile(self._ffn_block)
+                self._ffn_rc = mx.compile(
+                    self._ffn_block, inputs=self._omlx_lora_modules
+                )
             fn = self._ffn_rc
         elif armed:
             if self._ffn_vc is None:
-                self._ffn_vc = mx.compile(self._ffn_block)
+                self._ffn_vc = mx.compile(
+                    self._ffn_block, inputs=self._omlx_lora_modules
+                )
             fn = self._ffn_vc
         else:
             if self._ffn_c is None:
-                self._ffn_c = mx.compile(self._ffn_block)
+                self._ffn_c = mx.compile(
+                    self._ffn_block, inputs=self._omlx_lora_modules
+                )
             fn = self._ffn_c
         return fn(rows).reshape(x.shape)
 
@@ -2620,7 +2627,9 @@ class Glm5NextDecoderLayer(nn.Module):
         _decode_kernels.prepare_moe_views(self.mlp)
         if self.compile_ffn:
             if self._ffn_dc is None:
-                self._ffn_dc = mx.compile(self._ffn_block_deferred)
+                self._ffn_dc = mx.compile(
+                    self._ffn_block_deferred, inputs=self._omlx_lora_modules
+                )
             return _HCDeferred(*self._ffn_dc(r, h, post, comb, mm))
         return _HCDeferred(*self._ffn_block_deferred(r, h, post, comb, mm))
 

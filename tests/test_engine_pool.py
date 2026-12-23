@@ -6167,24 +6167,32 @@ def _fake_engines(lora_errors):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("base", "profile", "fields"),
+    ("base", "profile", "fields", "engine_type"),
     [
-        ({}, {"temperature": 0.2}, ["None", "None"]),
-        ({"lora_adapter": "x"}, {"temperature": 0.2}, ["'x'", "'x'"]),
-        ({"lora_adapter": "x"}, {"mtp_enabled": True}, ["'x'", "'x'"]),
-        ({"prefill_helper_node_id": "node-1"}, {"lora_adapter": "y"}, ["None", "'y'"]),
-        ({}, {"lora_adapter": "y"}, ['[null,"y"]'] * 2),
+        ({}, {"temperature": 0.2}, ["None", "None"], "batched"),
+        ({"lora_adapter": "x"}, {"temperature": 0.2}, ["'x'", "'x'"], "batched"),
+        ({"lora_adapter": "x"}, {"mtp_enabled": True}, ["'x'", "'x'"], "batched"),
+        (
+            {"prefill_helper_node_id": "node-1"},
+            {"lora_adapter": "y"},
+            ["None", "'y'"],
+            "batched",
+        ),
+        ({}, {"lora_adapter": "y"}, ['[null,"y"]'] * 2, "batched"),
+        ({}, {"lora_adapter": "y"}, ['[null,"y"]'] * 2, "vlm"),
     ],
-    ids=["no-adapter", "static", "static-mtp", "helper", "shared"],
+    ids=["no-adapter", "static", "static-mtp", "helper", "shared", "shared-vlm"],
 )
 async def test_profiles_share_an_engine_that_differs_only_by_adapter(
-    small_mock_model_dir, tmp_path, base, profile, fields
+    small_mock_model_dir, tmp_path, base, profile, fields, engine_type
 ):
     pool, manager = _profile_pool(small_mock_model_dir, tmp_path, base, p=profile)
+    pool.get_entry("model-a").engine_type = engine_type
+    engine_class = "VLMBatchedEngine" if engine_type == "vlm" else "BatchedEngine"
     _, settings = manager.get_exposed_profile_runtime_settings_for_request("model-a:p")
     created, make = _fake_engines({})
     seen = []
-    with patch("omlx.engine_pool.BatchedEngine", side_effect=make):
+    with patch(f"omlx.engine_pool.{engine_class}", side_effect=make):
         for runtime in (None, settings):
             await pool.get_engine("model-a", runtime_settings=runtime)
             seen.append(dict(pool.get_entry("model-a").runtime_settings_signature))
