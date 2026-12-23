@@ -9,6 +9,7 @@ batched right-padded prefill parity that the vendored conv_mask wiring
 
 from __future__ import annotations
 
+import importlib
 import json
 
 import numpy as np
@@ -69,6 +70,19 @@ def test_vendor_module_resolves(applied):
     arch, model_type = _get_model_and_args(vlm_utils, "inkling_mm_model")
     assert model_type == "inkling"
     assert arch is module
+
+
+def test_masked_scatter_past_int32_elements(applied):
+    inkling = importlib.import_module("mlx_vlm.models.inkling.inkling")
+    length, hidden = 349_526, 6_144
+    embeds = mx.zeros((1, length, hidden), dtype=mx.bfloat16)
+    last_token = (mx.arange(length) == length - 1)[None, :, None]
+    merged = inkling.masked_scatter(
+        embeds,
+        mx.broadcast_to(last_token, embeds.shape),
+        mx.ones((1, hidden), dtype=mx.bfloat16),
+    )
+    assert merged.shape == embeds.shape
 
 
 def _get_model_and_args(vlm_utils, model_type):

@@ -1,8 +1,8 @@
 class Omlx < Formula
   desc "LLM inference server optimized for Apple Silicon"
   homepage "https://github.com/jundot/omlx"
-  url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.6rc1.tar.gz"
-  sha256 "29cdb943e36971bf6db9680c9b4ce5fe6d83325dcf5bc946644c641e131f30a6"
+  url "https://github.com/jundot/omlx/archive/refs/tags/v0.8.9.tar.gz"
+  sha256 "ba9f37369862fd60eab4e24ddc1f3a1c9c37216d5fe484a6d1c08e956f9b48da"
   license "Apache-2.0"
 
   head "https://github.com/jundot/omlx.git", branch: "main"
@@ -12,6 +12,8 @@ class Omlx < Formula
   option "with-grammar", "Install xgrammar for structured output (requires torch, ~2GB)"
 
   depends_on "rust" => :build
+  # Homebrew: builds use the CLT SDK unless Xcode is required, and mlx links Xcode SDK frameworks (#6566).
+  depends_on xcode: :build if build.with?("custom-kernel")
   depends_on arch: :arm64
   depends_on macos: :sequoia
   depends_on "python@3.11"
@@ -22,6 +24,9 @@ class Omlx < Formula
   on_macos do
     skip_clean "libexec" if MacOS.version >= "27"
   end
+
+  # Homebrew: rewriting the @rpath dylib ID of a prebuilt wheel without header room fails the install (#6557).
+  preserve_rpath
 
   # Kokoro's English G2P path uses misaki + spaCy. Bundle the spaCy
   # language model so the first TTS request does not download into the

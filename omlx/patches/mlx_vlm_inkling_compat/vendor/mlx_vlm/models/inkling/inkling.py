@@ -13,17 +13,16 @@ from .vision import VisionModel
 
 def masked_scatter(input_tensor, mask, source):
     """MLX port of torch.Tensor.masked_scatter: fill mask==True slots with source in order."""
-    mask = mask.astype(mx.bool_)
-    if not mask.any():
+    token_mask = mask[..., 0].astype(mx.bool_).reshape(-1)
+    if not token_mask.any():
         return input_tensor
-    shape = input_tensor.shape
-    flat = input_tensor.flatten()
-    mask_flat = mask.flatten()
-    source_flat = source.flatten()
-    positions = mx.cumsum(mask_flat.astype(mx.int32)) - 1
-    positions = mx.clip(positions, 0, source_flat.size - 1)
-    selected = source_flat[positions]
-    return mx.where(mask_flat, selected, flat).reshape(shape)
+    hidden_size = input_tensor.shape[-1]
+    source_rows = source.reshape(-1, hidden_size)
+    positions = mx.cumsum(token_mask.astype(mx.int32)) - 1
+    positions = mx.clip(positions, 0, source_rows.shape[0] - 1)
+    rows = input_tensor.reshape(-1, hidden_size)
+    rows = mx.where(token_mask[:, None], source_rows[positions], rows)
+    return rows.reshape(input_tensor.shape)
 
 
 def _split_gate_up(v):
