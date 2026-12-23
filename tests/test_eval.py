@@ -351,7 +351,6 @@ class TestLiveCodeBench:
 
 @pytest.fixture
 def unusable_stdin(tmp_path):
-    # Python will not start with a directory as stdin, as with a revoked tty.
     saved = os.dup(0)
     fd = os.open(tmp_path, os.O_RDONLY)
     os.dup2(fd, 0)
