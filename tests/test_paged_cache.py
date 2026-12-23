@@ -1068,7 +1068,6 @@ class TestPagedCacheManager:
         assert [h for h in tails if manager.is_shared_tail(h)] == shared[-half:]
 
     def test_tail_index_evicts_least_recently_used_parent(self, monkeypatch):
-        """Adding a parent past the cap evicts only the oldest parent."""
         manager = PagedCacheManager(
             block_size=4, max_blocks=100, model_name="test-model", initial_blocks=100
         )
@@ -1080,7 +1079,6 @@ class TestPagedCacheManager:
         manager.register_tail_block(first_parent, first_tail, 2, shared=True)
         manager.register_tail_block(second_parent, second_tail, 2, shared=True)
 
-        # A lookup touches the first parent, so the second is now oldest.
         _, num_tokens = manager.get_computed_blocks([1, 2, 3, 4, 5, 6])
         assert num_tokens == 6
 
