@@ -125,6 +125,7 @@
 		DBB000000000000000000112 /* SystemStatsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000112 /* SystemStatsTests.swift */; };
 		DBB000000000000000000101 /* ModelCardDTO.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000101 /* ModelCardDTO.swift */; };
 		DBB000000000000000000102 /* ModelCardSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000102 /* ModelCardSheet.swift */; };
+		DBB000000000000000000201 /* RecommendationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000201 /* RecommendationsView.swift */; };
 		DBB000000000000000000103 /* ModelCardDTODecodeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000103 /* ModelCardDTODecodeTests.swift */; };
 		DBB000000000000000000901 /* BenchDTODecodeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000901 /* BenchDTODecodeTests.swift */; };
 		DBB000000000000000000104 /* ShellEnvWriterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCC000000000000000000104 /* ShellEnvWriterTests.swift */; };
@@ -298,6 +299,7 @@
 		DCC000000000000000000112 /* SystemStatsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemStatsTests.swift; sourceTree = "<group>"; };
 		DCC000000000000000000101 /* ModelCardDTO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelCardDTO.swift; sourceTree = "<group>"; };
 		DCC000000000000000000102 /* ModelCardSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelCardSheet.swift; sourceTree = "<group>"; };
+		DCC000000000000000000201 /* RecommendationsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecommendationsView.swift; sourceTree = "<group>"; };
 		DCC000000000000000000103 /* ModelCardDTODecodeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelCardDTODecodeTests.swift; sourceTree = "<group>"; };
 		DCC000000000000000000901 /* BenchDTODecodeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BenchDTODecodeTests.swift; sourceTree = "<group>"; };
 		DCC000000000000000000104 /* ShellEnvWriterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShellEnvWriterTests.swift; sourceTree = "<group>"; };
@@ -568,6 +570,7 @@
 				6CC000000000000000000010 /* PerformanceScreen.swift */,
 				FAC00000000000000000000B /* AskAIScreen.swift */,
 				DCC000000000000000000102 /* ModelCardSheet.swift */,
+				DCC000000000000000000201 /* RecommendationsView.swift */,
 			);
 			path = Screens;
 			sourceTree = "<group>";
@@ -882,6 +885,7 @@
 				DBB000000000000000000101 /* ModelCardDTO.swift in Sources */,
 				AAD9D51B2FE2841500FAEA05 /* LogsScreenVM.swift in Sources */,
 				DBB000000000000000000102 /* ModelCardSheet.swift in Sources */,
+				DBB000000000000000000201 /* RecommendationsView.swift in Sources */,
 				9BB000000000000000000006 /* PresetBundleStore.swift in Sources */,
 				AACFCBE42FE115A200B224C0 /* ProgressBar.swift in Sources */,
 				8BB000000000000000000004 /* ModelSettingsScreen.swift in Sources */,

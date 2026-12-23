@@ -13,8 +13,12 @@ import SwiftUI
 
 /// Active downloader source. Mirrors the HTML admin's `downloaderSource`
 /// state at `apps/omlx-web/omlx_web/static/js/dashboard.js:266`.
-enum DownloadSource: String, CaseIterable, Hashable, Sendable {
+enum DownloadSource: Sendable {
     case hf, ms
+}
+
+enum DownloadTab: CaseIterable, Hashable, Sendable {
+    case hf, ms, recommended
 
     var label: String {
         switch self {
@@ -24,6 +28,9 @@ enum DownloadSource: String, CaseIterable, Hashable, Sendable {
         case .ms: return String(localized: "downloads.source.ms",
                                 defaultValue: "ModelScope",
                                 comment: "Source selector option label for ModelScope")
+        case .recommended: return String(localized: "downloads.source.recommended",
+                                         defaultValue: "Recommended",
+                                         comment: "Source selector option label for models that fit this Mac")
         }
     }
 }
@@ -35,11 +42,21 @@ struct DownloadsScreen: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             SourceSwitcher(
-                source: $vm.source,
+                tab: $vm.tab,
                 msAvailable: vm.msAvailable
             )
 
-            if vm.source == .hf {
+            switch vm.tab {
+            case .recommended:
+                RecommendationsView(
+                    recommendations: vm.recommendations,
+                    error: vm.recommendationsError,
+                    isStarting: vm.isStarting,
+                    state: vm.recommendationState(repoId:),
+                    onDownload: { repo in vm.requestDownload(repo: repo, client: services.client) },
+                    onRetry: { Task { await vm.loadRecommendations(client: services.client) } }
+                )
+            case .hf:
                 AddFromHFSection(
                     repoText: $vm.repoText,
                     isStarting: vm.isStarting,
@@ -65,7 +82,7 @@ struct DownloadsScreen: View {
                     vm.updateSearch(query: vm.repoText, client: services.client)
                     Task { await vm.loadRecommended(client: services.client) }
                 }
-            } else {
+            case .ms:
                 AddFromMSSection(
                     repoText: $vm.msRepoText,
                     isStarting: vm.isStarting,
@@ -102,15 +119,17 @@ struct DownloadsScreen: View {
                 onShowCard: { repo in vm.showModelCard(repoId: repo) }
             )
 
-            SuggestedSection(
-                models: vm.sortedRecommended,
-                sort: $vm.recommendedSort,
-                format: vm.source == .hf ? $vm.hfModelFormat : nil,
-                isLoading: vm.recommendedLoading,
-                onGet: { repo in vm.requestDownload(repo: repo, client: services.client) },
-                onRefresh: { Task { await vm.loadRecommended(client: services.client) } },
-                onShowCard: { repo in vm.showModelCard(repoId: repo) }
-            )
+            if vm.tab != .recommended {
+                SuggestedSection(
+                    models: vm.sortedRecommended,
+                    sort: $vm.recommendedSort,
+                    format: vm.source == .hf ? $vm.hfModelFormat : nil,
+                    isLoading: vm.recommendedLoading,
+                    onGet: { repo in vm.requestDownload(repo: repo, client: services.client) },
+                    onRefresh: { Task { await vm.loadRecommended(client: services.client) } },
+                    onShowCard: { repo in vm.showModelCard(repoId: repo) }
+                )
+            }
 
             FooterBar(error: vm.lastError)
         }
@@ -133,27 +152,27 @@ struct DownloadsScreen: View {
 
 // MARK: - Source switcher
 
-/// HF / ModelScope tabs pinned at the top of Downloads, rendered as a
+/// HF / ModelScope / Recommended tabs pinned at the top of Downloads, rendered as a
 /// centered segmented control — the macOS convention for top-of-pane tabs
 /// (System Settings › Trackpad, Finder settings). When the server's
 /// modelscope SDK isn't installed (`/admin/api/ms/status` returns
-/// `available: false`), the MS option is disabled with a note underneath
-/// rather than hidden — so a user looking for it can see why it's not
-/// usable.
+/// `available: false`), the MS option is replaced by a note underneath, so
+/// a user looking for it can see why it's not usable.
 private struct SourceSwitcher: View {
-    @Binding var source: DownloadSource
+    @Binding var tab: DownloadTab
     let msAvailable: Bool
 
     var body: some View {
         VStack(spacing: 6) {
             Segmented(
-                selection: $source,
-                options: DownloadSource.allCases.map { ($0, $0.label) }
+                selection: $tab,
+                options: DownloadTab.allCases
+                    .filter { $0 != .ms || msAvailable }
+                    .map { ($0, $0.label) }
             )
-            .disabled(!msAvailable)
             // A fixed frame makes the picker split the width into equal
             // tab-sized segments instead of hugging the labels.
-            .frame(width: 280)
+            .frame(width: 400)
             if !msAvailable {
                 Text(String(localized: "downloads.source.ms_unavailable",
                             defaultValue: "ModelScope SDK unavailable in this build",

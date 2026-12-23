@@ -5,15 +5,18 @@ import SwiftUI
 final class DownloadsScreenVM {
     // MARK: - Active source
 
-    /// Currently selected download source. Drives which form, task list,
-    /// and recommended set the view shows. Switching the source kicks a
-    /// fresh load of that source's tasks + recommended on first activation.
-    var source: DownloadSource = .hf {
-        didSet { sourceDidChange() }
+    /// Currently selected tab. Switching it kicks a fresh load of that
+    /// tab's tasks + models on first activation.
+    var tab: DownloadTab = .hf {
+        didSet { tabDidChange() }
     }
 
+    /// Drives which form, task list, and downloader the view uses.
+    /// Recommended builds live on Hugging Face.
+    var source: DownloadSource { tab == .ms ? .ms : .hf }
+
     /// `true` when the server reports the modelscope SDK is importable. The
-    /// switcher disables the MS option when false so we never start a flow
+    /// switcher hides the MS option when false so we never start a flow
     /// that will only ever 503.
     private(set) var msAvailable: Bool = false
 
@@ -35,6 +38,11 @@ final class DownloadsScreenVM {
         }
     }
     static let hfModelFormatKey = "downloads.hfModelFormat"
+
+    private(set) var recommendations: HFRecommendationsResponse?
+    private(set) var recommendationsLoading: Bool = false
+    private(set) var recommendationsError: String?
+    private var downloadedRepoIds: Set<String> = []
 
     /// Configured HF mirror endpoint. Empty when using the HF default
     /// (huggingface.co). Loaded once on screen start, kept in sync with
@@ -174,11 +182,11 @@ final class DownloadsScreenVM {
         await loadActiveRecommendedIfNeeded(client: client)
     }
 
-    /// Source-switch hook. When the user picks the other source, kick a
-    /// task refresh + lazy recommended load for that source. Mirror state
+    /// Tab-switch hook. When the user picks another tab, kick a
+    /// task refresh + lazy recommended load for that tab. Mirror state
     /// already lives in the VM, so the new form's preview values are ready
     /// instantly.
-    private func sourceDidChange() {
+    private func tabDidChange() {
         guard let client else { return }
         Task { [weak self] in
             await self?.refreshTasks()
@@ -187,7 +195,11 @@ final class DownloadsScreenVM {
     }
 
     private func loadActiveRecommendedIfNeeded(client: OMLXClient) async {
-        switch source {
+        switch tab {
+        case .recommended:
+            if recommendations == nil {
+                await loadRecommendations(client: client)
+            }
         case .hf:
             if !hasLoadedHFRecommended {
                 hasLoadedHFRecommended = true
@@ -217,8 +229,8 @@ final class DownloadsScreenVM {
         do {
             let resp = try await client.getMSStatus()
             self.msAvailable = resp.available
-            if !resp.available && source == .ms {
-                self.source = .hf
+            if !resp.available && tab == .ms {
+                self.tab = .hf
             }
         } catch {
             self.msAvailable = false
@@ -497,6 +509,37 @@ final class DownloadsScreenVM {
         }
     }
 
+    func loadRecommendations(client: OMLXClient) async {
+        guard !recommendationsLoading else { return }
+        recommendationsLoading = true
+        recommendationsError = nil
+        defer { recommendationsLoading = false }
+        do {
+            await loadDownloadedRepos(client: client)
+            recommendations = try await client.getHFRecommendations()
+        } catch {
+            recommendationsError = error.omlxDescription
+        }
+    }
+
+    private func loadDownloadedRepos(client: OMLXClient) async {
+        do {
+            let models = try await client.listHFLocalModels().models
+            downloadedRepoIds = Set(models.compactMap { $0.repoId?.lowercased() })
+        } catch {
+            lastError = error.omlxDescription
+        }
+    }
+
+    func recommendationState(repoId: String) -> RecommendationState {
+        let wanted = repoId.lowercased()
+        let task = tasks.last { $0.repoId.lowercased() == wanted }
+        if let task, task.isActive { return .downloading(percent: task.progress) }
+        // A cancelled or failed download keeps its finished files for resume.
+        if let task, task.statusEnum != .completed { return .idle }
+        return downloadedRepoIds.contains(wanted) ? .downloaded : .idle
+    }
+
     private static func merge(trending: [HFModelInfo], popular: [HFModelInfo]) -> [HFModelInfo] {
         var seen = Set<String>()
         var merged: [HFModelInfo] = []
@@ -510,7 +553,12 @@ final class DownloadsScreenVM {
         guard let client else { return }
         do {
             switch source {
-            case .hf: self.tasks   = try await client.listHFTasks().tasks
+            case .hf:
+                let completed = Self.completedTaskIds(tasks)
+                self.tasks = try await client.listHFTasks().tasks
+                if tab == .recommended, Self.completedTaskIds(tasks) != completed {
+                    await loadDownloadedRepos(client: client)
+                }
             case .ms: self.msTasks = try await client.listMSTasks().tasks
             }
             self.lastError = nil
@@ -519,4 +567,7 @@ final class DownloadsScreenVM {
         }
     }
 
+    private static func completedTaskIds(_ tasks: [HFTaskDTO]) -> Set<String> {
+        Set(tasks.filter { $0.statusEnum == .completed }.map(\.taskId))
+    }
 }

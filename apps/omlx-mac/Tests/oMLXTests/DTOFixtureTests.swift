@@ -215,6 +215,23 @@ final class DTOFixtureTests: XCTestCase {
         XCTAssertNotNil(resp.templates)
     }
 
+    func testRecommendationMemorySegmentsSplitTotalRAM() throws {
+        let json = """
+        {"total_bytes": 137438953472, "tier": "custom", "reserve_bytes": 4294967296,
+         "static_ceiling_bytes": 128849018880, "wired_limit_set": false, "binding": "metal",
+         "scenarios": {"now": {"metal_cap_bytes": 115964116992, "ceiling_bytes": 115964116992,
+                               "usable_bytes": 111669149696}}}
+        """
+        let memory = try Self.makeDecoder().decode(HFRecommendationsResponse.Memory.self, from: Data(json.utf8))
+        XCTAssertEqual(memory.segments, [
+            .init(kind: .usable, bytes: 104 << 30),
+            .init(kind: .headroom, bytes: 4 << 30),
+            .init(kind: .gpuLimit, bytes: 12 << 30),
+            .init(kind: .customLimit, bytes: 4 << 30),
+            .init(kind: .reserve, bytes: 4 << 30),
+        ])
+    }
+
     // MARK: - Download tasks (live transfer speed)
 
     func testHFTaskDecodesSpeedAndFormatsIt() throws {
