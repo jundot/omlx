@@ -291,6 +291,13 @@ class _QSAIndexerCache:
         self._index_position_ids = value
         self._invalidate_pooled_indexer()
 
+    @property
+    def _indexer_state(self):
+        keys = self.index_keys
+        if self._pooled_index_keys is not None:
+            keys = mx.depends(keys, self._pooled_index_keys)
+        return keys, self.index_position_ids
+
     def _restore_indexer_state(self, keys, position_ids):
         if (keys is None) != (position_ids is None):
             raise ValueError("QSA raw keys and positions must be restored together")
@@ -520,12 +527,11 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
     @property
     def state(self):
         if self.keys is None:
-            return None, None, self.index_keys, self.index_position_ids
+            return None, None, *self._indexer_state
         return (
             self.keys[..., : self.offset, :],
             self.values[..., : self.offset, :],
-            self.index_keys,
-            self.index_position_ids,
+            *self._indexer_state,
         )
 
     @state.setter
@@ -1823,7 +1829,7 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
             keys, values = None, None
         else:
             keys, values = super().state
-        return keys, values, self.index_keys, self.index_position_ids
+        return keys, values, *self._indexer_state
 
     @state.setter
     def state(self, value):
