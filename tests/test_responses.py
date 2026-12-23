@@ -4,6 +4,7 @@
 import json
 
 import pytest
+from pydantic import ValidationError
 
 from omlx.api.responses_models import (
     InputItem,
@@ -1259,6 +1260,14 @@ class TestResponsesRequest:
         assert req.input is None
         assert req.stream is False
         assert req.store is None
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [("top_k", "abc"), ("repetition_context_size", "abc")],
+    )
+    def test_malformed_sampling_integer_is_rejected(self, field, value):
+        with pytest.raises(ValidationError, match=field):
+            ResponsesRequest(model="test", **{field: value})
 
     def test_string_input(self):
         req = ResponsesRequest(model="test", input="Hello")

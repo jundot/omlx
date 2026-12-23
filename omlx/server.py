@@ -2244,6 +2244,43 @@ def _parse_logit_bias(request, engine: BaseEngine) -> dict[str, dict[int, float]
     return {"logit_bias": bias}
 
 
+_SAMPLING_NUMBER_RANGES = (
+    ("min_p", 0.0, 1.0),
+    ("xtc_probability", 0.0, 1.0),
+    ("xtc_threshold", 0.0, 0.5),
+    ("repetition_penalty", 0.0, None),
+    ("temperature", None, None),
+    ("top_p", None, None),
+    ("presence_penalty", None, None),
+    ("frequency_penalty", None, None),
+)
+
+
+def _validate_sampling_params(request) -> None:
+    for name, low, high in _SAMPLING_NUMBER_RANGES:
+        if name == "xtc_threshold" and not getattr(request, "xtc_probability", None):
+            continue
+        value = getattr(request, name, None)
+        if value is None:
+            continue
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or (low is not None and value < low)
+            or (high is not None and value > high)
+        ):
+            expected = "a finite number"
+            if low is not None and high is not None:
+                expected = f"a number between {low} and {high}"
+            elif low is not None:
+                expected = f"a number of at least {low}"
+            raise InvalidRequestError(
+                f"{name} must be {expected}, but is {value!r}.",
+                field=name,
+            )
+
+
 def _ignore_eos_kwargs(request) -> dict[str, bool]:
     return {"ignore_eos": True} if getattr(request, "ignore_eos", False) else {}
 
@@ -4900,6 +4937,8 @@ async def create_completion(
             structured_outputs=_normalize_structured_outputs(None, request.grammar),
         )
 
+        _validate_sampling_params(request)
+
         if request.stream:
             response_id = f"cmpl-{uuid.uuid4().hex[:8]}"
             keepalive = _resolve_keepalive("openai_completion")
@@ -5465,6 +5504,7 @@ async def create_chat_completion(
             raise
         validate_context_window(num_prompt_tokens, request.model)
 
+        _validate_sampling_params(request)
         # Prepare kwargs
         (
             temperature,
@@ -8444,6 +8484,7 @@ async def create_anthropic_message(
         merged_ct_kwargs = prompt.chat_template_kwargs
         ms = prompt.model_settings
 
+        _validate_sampling_params(request)
         # Prepare kwargs
         (
             temperature,
@@ -9264,6 +9305,7 @@ async def create_response(
             raise
         validate_context_window(num_prompt_tokens, request.model)
 
+        _validate_sampling_params(request)
         # Build sampling kwargs
         (
             temperature,
