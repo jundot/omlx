@@ -79,6 +79,7 @@ from ..model_discovery import (
     REASONING_EFFORT_LEVELS,
     SKIP_VISION_ENCODER_MODEL_TYPES,
     _is_hf_cache_mlx_compatible,
+    _missing_weight_shards,
     _resolve_hf_cache_entry,
     is_dflash_draft_config,
 )
@@ -9149,6 +9150,14 @@ async def list_hf_models(is_admin: bool = Depends(require_admin)):
 
     # Sort by the UI display name so organization prefixes group together.
     models.sort(key=lambda m: m["display_name"].lower())
+    # External downloads have no queue entry to distinguish partial checkpoints.
+    for row in models:
+        if (
+            row["repo_id"]
+            and "model_format" not in row
+            and _missing_weight_shards(Path(row["path"]))
+        ):
+            row["incomplete"] = True
     return {"models": models}
 
 
