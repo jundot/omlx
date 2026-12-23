@@ -32,8 +32,6 @@ from .attention import QSACache
 from .layers import Layer, ple_rows
 from .ops import Weights
 
-_QSA_SLOTS = ("k", "v", "ik", "ip")
-
 
 class Stage(LayerwiseStage):
     def __init__(self, model_dir: str | Path, first: int, last: int):
@@ -80,11 +78,21 @@ class Stage(LayerwiseStage):
             name = f"{self.first + j}."
             if isinstance(cache, QSACache):
                 if name + "k" in state:
-                    *rows, positions = (from_host(state[name + s]) for s in _QSA_SLOTS)
-                    # Older hosts send a decoded cache's MRoPE ids [3, 1, n]; take the text plane.
-                    if positions.ndim == 3:
+                    keys = from_host(state[name + "k"])
+                    values = from_host(state[name + "v"])
+                    pooled = from_host(state[name + "pk"]) if name + "pk" in state else None
+                    ik = from_host(state[name + "ik"]) if name + "ik" in state else None
+                    positions = (
+                        from_host(state[name + "ip"]) if name + "ip" in state else None
+                    )
+                    if positions is not None and positions.ndim == 3:
                         positions = positions[0]
-                    cache.append(*rows, positions)
+                    ratio = (
+                        int(from_host(state[name + "r"]).item())
+                        if name + "r" in state
+                        else self.layers[j].mixer.ratio
+                    )
+                    cache.append(keys, values, ik, positions, pooled=pooled, ratio=ratio)
             else:
                 for slot in range(len(cache)):
                     if f"{name}{slot}" in state:
@@ -108,11 +116,22 @@ class Stage(LayerwiseStage):
             rows = None
             if layer.ple is not None and inputs is not None:
                 rows = ple_rows(inputs, f"p{index}.", tokens.shape[0])
+            before_blocks = (
+                (0 if cache.pooled is None else int(cache.pooled.shape[1]))
+                if isinstance(cache, QSACache)
+                else 0
+            )
             h = layer(h, tokens, rows, cache)
             if isinstance(cache, QSACache):
-                state.update(
-                    {f"{index}.{s}": a for s, a in zip(_QSA_SLOTS, cache.appended)}
-                )
+                ratio = layer.mixer.ratio
+                state[f"{index}.k"] = cache.appended[0]
+                state[f"{index}.v"] = cache.appended[1]
+                state[f"{index}.r"] = mx.array([ratio], dtype=mx.int32)
+                if cache.pooled is not None and int(cache.pooled.shape[1]) > before_blocks:
+                    state[f"{index}.pk"] = cache.pooled[:, before_blocks:]
+                if cache.index_keys is not None and int(cache.index_keys.shape[1]) > 0:
+                    state[f"{index}.ik"] = cache.index_keys
+                    state[f"{index}.ip"] = cache.positions
             else:
                 state.update(
                     {f"{index}.{s}": a for s, a in enumerate(cache) if a is not None}

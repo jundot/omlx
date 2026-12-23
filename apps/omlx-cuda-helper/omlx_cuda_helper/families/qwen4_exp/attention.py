@@ -36,6 +36,8 @@ class QSACache:
         self.positions: mx.array | None = None
         # Normalized, rotated mean key of each complete block.
         self.pooled: mx.array | None = None
+        # Token index corresponding to column 0 of index_keys / positions.
+        self.tail_start = 0
         self.offset = 0
         # (keys, values, index keys, positions) of the last chunk.
         self.appended: tuple[mx.array, ...] = ()
@@ -44,19 +46,34 @@ class QSACache:
         self,
         keys: mx.array,
         values: mx.array,
-        index_keys: mx.array,
-        positions: mx.array,
+        index_keys: mx.array | None,
+        positions: mx.array | None,
+        *,
+        pooled: mx.array | None = None,
+        ratio: int = 4,
     ) -> None:
-        """Add rows: keys/values [1, heads, n, dim], index keys [1, n, dim]."""
+        """Add rows: keys/values [1, heads, n, dim], optional pooled blocks and tail."""
         self.appended = (keys, values, index_keys, positions)
         if self.keys is None:
             self.keys, self.values = keys, values
-            self.index_keys, self.positions = index_keys, positions
         else:
             self.keys = mx.concatenate([self.keys, keys], axis=2)
             self.values = mx.concatenate([self.values, values], axis=2)
-            self.index_keys = mx.concatenate([self.index_keys, index_keys], axis=1)
-            self.positions = mx.concatenate([self.positions, positions], axis=1)
+        if pooled is not None and pooled.shape[1] > 0:
+            self.pooled = (
+                pooled
+                if self.pooled is None
+                else mx.concatenate([self.pooled, pooled], axis=1)
+            )
+            self.tail_start = int(self.pooled.shape[1]) * ratio
+            self.index_keys = index_keys
+            self.positions = positions
+        elif index_keys is not None and index_keys.shape[1] > 0:
+            if self.index_keys is None:
+                self.index_keys, self.positions = index_keys, positions
+            else:
+                self.index_keys = mx.concatenate([self.index_keys, index_keys], axis=1)
+                self.positions = mx.concatenate([self.positions, positions], axis=1)
         self.offset = self.keys.shape[2]
 
     def arrays(self) -> list[mx.array]:
@@ -234,16 +251,30 @@ class Attention:
         have = 0 if cache.pooled is None else cache.pooled.shape[1]
         complete = cache.offset // ratio
         if have < complete:
-            raw = cache.index_keys[:, have * ratio : complete * ratio]
+            rel_start = have * ratio - cache.tail_start
+            rel_end = complete * ratio - cache.tail_start
+            if rel_start < 0 or cache.index_keys is None or cache.positions is None:
+                raise ValueError("QSA pooled keys require raw tail state")
+            raw = cache.index_keys[:, rel_start:rel_end]
             raw = raw.reshape(1, complete - have, ratio, self.index_dim)
             pooled = mx.mean(raw.astype(mx.float32), axis=-2).astype(raw.dtype)
             pooled = norm(pooled, self.index_k_scale, self.eps)
             # A block is rotated by the position of its first token.
-            starts = cache.positions[0, have * ratio : complete * ratio : ratio]
+            starts = cache.positions[0, rel_start:rel_end:ratio]
             pooled = self._rope(pooled[:, None], starts)[:, 0]
             if cache.pooled is not None:
                 pooled = mx.concatenate([cache.pooled, pooled], axis=1)
             cache.pooled = pooled
+            keep_from = complete * ratio
+            rem = cache.offset - keep_from
+            if rem > 0:
+                rel_keep = keep_from - cache.tail_start
+                cache.index_keys = cache.index_keys[:, rel_keep:]
+                cache.positions = cache.positions[:, rel_keep:]
+            else:
+                cache.index_keys = None
+                cache.positions = None
+            cache.tail_start = keep_from
         return cache.pooled
 
     def _block_scores(self, index_queries: mx.array, pooled: mx.array) -> mx.array:
@@ -465,4 +496,6 @@ class Attention:
             else:
                 mask = token < visible[:, None]
             output = self._masked(queries, cache.keys, cache.values, mask)
+        if total // self.ratio > (0 if cache.pooled is None else cache.pooled.shape[1]):
+            self._pooled(cache)
         return self.o_proj(output.reshape(1, rows, -1) * mx.sigmoid(gate))

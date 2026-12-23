@@ -224,8 +224,14 @@ def _no_ple_fuse(module: Any):
         module.fuse_resident_ple_embeddings = fuse
 
 
-def _cache_state(i: int, item: Any, since: int | None) -> Arrays:
-    """A layer's state after a chunk: QSA rows from ``since``, else every slot."""
+def _cache_state(
+    i: int,
+    item: Any,
+    since: int | None,
+    *,
+    ratio: int | None = None,
+) -> Arrays:
+    """A layer's state after a chunk: QSA K/V from ``since``, pooled blocks, and unpooled tail."""
     if not _is_qsa(item):
         return {f"{i}.{s}": v for s, v in enumerate(item.cache) if v is not None}
     start = since or 0
@@ -241,19 +247,38 @@ def _cache_state(i: int, item: Any, since: int | None) -> Arrays:
         )
         for kv in (item.keys, item.values)
     )
-    positions = item.index_position_ids[..., start:]
-    return {
+    out: Arrays = {
         f"{i}.k": keys,
         f"{i}.v": values,
-        f"{i}.ik": item.index_keys[:, start:],
-        # Decoding promotes the ids to MRoPE [3, 1, n]; text planes are equal.
-        f"{i}.ip": positions[0] if positions.ndim == 3 else positions,
     }
+    pooled = item.pooled_index_keys
+    eff_ratio = ratio or item._pooled_index_ratio or 4
+    out[f"{i}.r"] = mx.array([eff_ratio], dtype=mx.int32)
+    pooled_blocks = 0 if pooled is None else int(pooled.shape[1])
+    if pooled is not None and pooled_blocks > 0:
+        start_block = start // eff_ratio
+        if start_block < pooled_blocks:
+            out[f"{i}.pk"] = mx.contiguous(pooled[:, start_block:pooled_blocks])
+        tail_start = pooled_blocks * eff_ratio
+    else:
+        tail_start = item._raw_tail_start
+    rem = item.offset - tail_start
+    if rem > 0 and item.index_keys is not None and item.index_position_ids is not None:
+        rel_start = tail_start - item._raw_tail_start
+        rel_end = item.offset - item._raw_tail_start
+        if rel_start >= 0 and rel_end > rel_start:
+            positions = item.index_position_ids[..., rel_start:rel_end]
+            out[f"{i}.ik"] = mx.contiguous(item.index_keys[:, rel_start:rel_end])
+            # Decoding promotes the ids to MRoPE [3, 1, n]; text planes are equal.
+            out[f"{i}.ip"] = mx.contiguous(
+                positions[0] if positions.ndim == 3 else positions
+            )
+    return out
 
 
 class Qwen4ExpAdapter(StageAdapter):
     model_types = ("qwen4_exp", "qwen4_moe")
-    contract = 1
+    contract = 2
     streams_layers = True
 
     def layer_count(self, lm: Any) -> int:
@@ -379,8 +404,19 @@ class Qwen4ExpAdapter(StageAdapter):
             if "ple" in layer:
                 layer.ple.ple_embedding.ngram_embedding.put(inputs, i)
             before = c.offset if _is_qsa(c) else None
+            ratio = None
             h = next(run)
-            yield {"h": h}, _cache_state(i, c, before)
+            if _is_qsa(c):
+                indexer = layer.self_attn.indexer
+                ratio = indexer.compress_ratio
+                if (c.offset // ratio) > c._pooled_index_offset:
+                    c.pooled_indexer_keys(
+                        ratio,
+                        indexer.k_layernorm,
+                        indexer._apply_rope,
+                        cache_tag=indexer,
+                    )
+            yield {"h": h}, _cache_state(i, c, before, ratio=ratio)
 
     def run_rest(
         self,
@@ -410,7 +446,44 @@ class Qwen4ExpAdapter(StageAdapter):
                 keys = state[f"{i}.k"]
                 if keys.shape[2]:
                     item.update_and_fetch(keys, state[f"{i}.v"])
-                    item.update_indexer(state[f"{i}.ik"], state[f"{i}.ip"])
+                    ratio = (
+                        int(state[f"{i}.r"].item())
+                        if f"{i}.r" in state
+                        else (item._pooled_index_ratio or 4)
+                    )
+                    new_pooled = state.get(f"{i}.pk")
+                    tail_keys = state.get(f"{i}.ik")
+                    tail_pos = state.get(f"{i}.ip")
+                    if new_pooled is not None and new_pooled.shape[1] > 0:
+                        existing = item.pooled_index_keys
+                        pooled = (
+                            mx.contiguous(new_pooled)
+                            if existing is None
+                            else mx.contiguous(
+                                mx.concatenate([existing, new_pooled], axis=1)
+                            )
+                        )
+                        if tail_keys is not None and tail_keys.shape[1] == 0:
+                            tail_keys = None
+                            tail_pos = None
+                        item._restore_pooled_indexer_state(
+                            pooled,
+                            None if tail_keys is None else mx.contiguous(tail_keys),
+                            None if tail_pos is None else mx.contiguous(tail_pos),
+                            compress_ratio=ratio,
+                            total_tokens=item.offset,
+                        )
+                    elif tail_keys is not None and tail_keys.shape[1] > 0:
+                        if item._pooled_index_offset == 0 and item._index_keys is None:
+                            item.update_indexer(tail_keys, tail_pos)
+                        else:
+                            item._restore_pooled_indexer_state(
+                                item.pooled_index_keys,
+                                mx.contiguous(tail_keys),
+                                mx.contiguous(tail_pos),
+                                compress_ratio=ratio,
+                                total_tokens=item.offset,
+                            )
             else:
                 for slot in range(len(item.cache)):
                     value = state.get(f"{i}.{slot}")
