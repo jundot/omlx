@@ -97,6 +97,10 @@ CONFIGS = {
         "model_type": "glm5_next",
         "text_config": asdict(lm.args),
     },
+    "mistral_large5": lambda lm: {
+        "model_type": "mistral_large5",
+        "text_config": asdict(lm.args),
+    },
     "qwen3_5": lambda lm: {
         "model_type": "qwen3_5",
         "text_config": {
