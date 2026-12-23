@@ -660,11 +660,10 @@ def maybe_apply_pre_load_patches(
       on a supported model_type. Always applied for sanitize correctness;
       head attachment is gated by ``model_settings.mtp_enabled``.
     - mlx-vlm side MTP runtime + nested-visual patches when ``for_vlm`` is
-      True. Required so persisted ``mtp.*`` weights can bind to the
-      LanguageModel tree even when ``mtp_enabled`` is False (otherwise
-      strict load fails on a Qwen3.6 *-mtp VLM and the engine falls back
-      to LLM, losing vision). VLMBatchedEngine passes ``for_vlm=True``;
-      BatchedEngine / LLM loaders keep the default.
+      True. Required even when ``mtp_enabled`` is False, to drop persisted
+      ``mtp.*`` weights (otherwise strict load fails on a Qwen3.6 *-mtp VLM
+      and the engine falls back to LLM, losing vision). VLMBatchedEngine
+      passes ``for_vlm=True``; BatchedEngine / LLM loaders keep the default.
     - mlx-vlm MoE VLM sanitize patch when ``for_vlm`` is True and the
       checkpoint is a Qwen3.6 MoE VLM without declared MTP heads.
       Pre-converted mlx-lm exports ship ``switch_mlp`` weights; stock
@@ -1212,14 +1211,6 @@ def maybe_apply_pre_load_patches(
         # parallel runtime patch so MTPModule is instantiated on
         # ``LanguageModel.__init__``.
         #
-        # Applied regardless of ``mtp_enabled``: with MTP off, persisted
-        # ``mtp.*`` weights still need a binding site on the language model
-        # tree or mlx-vlm's strict load_weights fails with "parameters not
-        # in model" (issue #1404). MTP decode invocation stays gated by
-        # ``is_mtp_active()`` downstream, so MTP off + module attached
-        # behaves identically to a stock no-MTP model at inference time
-        # (with a small constant memory cost for the unused MTPModule).
-        #
         # ``for_vlm=False`` skips this branch on BatchedEngine
         # paths so mlx-vlm classes are not touched when the load goes
         # through mlx-lm only.
@@ -1246,8 +1237,7 @@ def maybe_apply_pre_load_patches(
                     else:
                         logger.debug(
                             "mlx-vlm MTP sanitize patch applied for %s "
-                            "(mtp_enabled=False; allows persisted mtp.* "
-                            "weights to bind)",
+                            "(mtp_enabled=False; mtp.* weights not loaded)",
                             model_name,
                         )
                 if apply_mlx_vlm_mtp_runtime_patch(model_type):
@@ -1267,8 +1257,7 @@ def maybe_apply_pre_load_patches(
                     else:
                         logger.debug(
                             "mlx-vlm runtime MTP patch applied for %s "
-                            "(mtp_enabled=False; head attached for weight "
-                            "load only)",
+                            "(mtp_enabled=False; head not attached)",
                             model_name,
                         )
     elif (

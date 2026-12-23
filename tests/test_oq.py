@@ -9169,7 +9169,7 @@ class TestGlm5NextLayerWalk:
             collector.restore(model)
         assert linear_attention.fuse_in
 
-    def test_mtp_head_imatrix_hooks_execute(self):
+    def test_mtp_head_imatrix_hooks_execute(self, monkeypatch):
         from omlx.oq import _collect_mtp_head_imatrix, _run_glm5_next_mtp_blocks
         from omlx.patches import mlx_vlm_glm5_next_compat
         from omlx.patches.mlx_vlm_mtp import glm5_next_vlm_runtime
@@ -9182,6 +9182,7 @@ class TestGlm5NextLayerWalk:
         config = _tiny_config()
         config.text_config.index_topk = 2048
         config.text_config.num_nextn_predict_layers = 1
+        monkeypatch.setattr("omlx.patches.mlx_lm_mtp._MTP_ACTIVE", True)
         model = Model(config)
         language_model = model.language_model
         # Past 8 rows, attention reads embed_q only through q_b_proj's hook.
@@ -9778,6 +9779,7 @@ def _qwen3_5_stream_source(path, model_type, *, vlm, mtp):
             maybe_apply_pre_load_patches(str(path), for_vlm=True)
             apply_mlx_vlm_mtp_runtime_patch(model_type)
             set_mtp_attach_enabled(True)
+            set_mtp_active(mtp)
             cfg = json.loads(json.dumps(config))
             model_class, _ = get_model_and_args(config=cfg, model_path=path)
             model_config = update_module_configs(
