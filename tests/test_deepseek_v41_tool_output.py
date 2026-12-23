@@ -65,6 +65,23 @@ def test_real_call_after_reasoning_at_any_split():
         assert json.loads(final.tool_calls[0]["arguments"]) == {"city": "서울"}
 
 
+def test_call_separator_is_not_visible_content():
+    text = "Prose.\n\n" + CALL
+    for split in range(len(text) + 1):
+        visible, stops, final = replay(text, split)
+        assert visible == "Prose.", split
+        assert any(stops), split
+        assert final.finish_reason == "tool_calls"
+
+
+def test_trailing_newlines_without_call_stay_content():
+    text = "Prose.\n\n"
+    visible, stops, final = replay(text, 5, finish_reason="stop")
+    assert visible == text
+    assert not any(stops)
+    assert not final.tool_calls
+
+
 @pytest.mark.parametrize(
     "text", [CALL[:-3], CALL.replace('string="true"', 'string="bad"')]
 )
