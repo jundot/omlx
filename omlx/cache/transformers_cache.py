@@ -156,7 +156,7 @@ class _IndexerKeys:
 @dataclass(frozen=True)
 class _QSAAttention:
     positions_layer: int
-    class_name = "QSAKVCache"
+    class_name = "TransformersQSAKVCache"
     width = 4
     sliceable = True
 
