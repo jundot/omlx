@@ -23,6 +23,12 @@ from omlx.api.utils import chat_template_preserves_mid_system
 from omlx.cache.paged_ssd_cache import numerics_revision_for_model
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
+from omlx.lora_adapters import (
+    AdapterError,
+    adapter_info,
+    apply_adapter,
+    compatibility_problem,
+)
 from omlx.model_discovery import estimate_model_size
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches import m5_gather_qmm_nax as nax
@@ -1269,6 +1275,90 @@ def _write_release(path):
     }
     (path / "tekken.json").write_text(json.dumps(tekken))
     return tensors
+
+
+def _write_release_adapter(path, targets, *, b_rows=0):
+    shapes = _release_shapes()
+    path.mkdir()
+    tensors, deltas = {}, {}
+    for seed, name in enumerate(targets):
+        rows, cols = shapes.get(f"{name}.weight", (64, 64))
+        keys = mx.random.split(mx.random.key(seed))
+        a = 0.1 * mx.random.normal((4, cols), key=keys[0])
+        b = 0.1 * mx.random.normal((rows + b_rows, 4), key=keys[1])
+        tensors[f"base_model.model.{name}.lora_A.weight"] = a
+        tensors[f"base_model.model.{name}.lora_B.weight"] = b
+        deltas[f"{name}.weight"] = 2.0 * (b @ a)
+    config = {"peft_type": "LORA", "r": 4, "lora_alpha": 8}
+    (path / "adapter_config.json").write_text(json.dumps(config))
+    mx.save_safetensors(str(path / "adapter_model.safetensors"), tensors)
+    return deltas
+
+
+def _release_model(tmp_path):
+    (tmp_path / "params.json").write_text(json.dumps(_release_params()))
+    config = mistral5_oq.release_config(tmp_path)
+    model = Model(ModelConfig.from_dict(config))
+    released = {
+        name: mx.random.normal(shape, key=mx.random.key(seed))
+        for seed, (name, shape) in enumerate(_release_shapes().items())
+    }
+    sanitize = mistral5_oq.sanitizer(config, text_only=True)
+    model.load_weights(list(sanitize(dict(released)).items()), strict=False)
+    return config, model, released, sanitize
+
+
+def test_release_adapter_matches_the_merged_release(tmp_path) -> None:
+    config, model, released, sanitize = _release_model(tmp_path)
+    deltas = _write_release_adapter(
+        tmp_path / "adapter",
+        [
+            *(f"layers.0.attention.{name}" for name in ("wq", "wk", "wv", "wo")),
+            "layers.0.attention.wo_gate",
+            "layers.0.attention.w_beta",
+            "layers.1.ffn.ffn.w1",
+            *(f"layers.2.attention.{name}" for name in ("wq", "wv", "wo")),
+            "layers.2.attention.indexer.wq_b",
+            "layers.3.shared_experts.w1",
+        ],
+    )
+    base = sanitize(dict(released))
+    merged = sanitize(
+        {name: value + deltas.get(name, 0) for name, value in released.items()}
+    )
+    changed = [
+        name for name in merged if not mx.array_equal(merged[name], base[name]).item()
+    ]
+
+    info = adapter_info(tmp_path / "adapter")
+    assert compatibility_problem(info, config) is None
+    assert apply_adapter(model, tmp_path / "adapter") == len(changed) == 8
+    modules = dict(model.named_modules())
+    for name in changed:
+        x = mx.random.normal((3, merged[name].shape[1]))
+        got = modules[name.removesuffix(".weight")](x)
+        assert mx.allclose(got, x @ merged[name].T, rtol=1e-4, atol=1e-4).item(), name
+
+
+@pytest.mark.parametrize(
+    "target, b_rows, problem",
+    [
+        ("layers.0.attention.wk", 1, "attention.wk of block 0 has 192 outputs"),
+        ("layers.3.experts.0.w1", 0, "Unmapped"),
+        ("layers.4.attention.wq", 0, "sublayer 4; the model has 4"),
+    ],
+)
+def test_refused_release_adapter_leaves_the_model_unchanged(
+    tmp_path, target, b_rows, problem
+) -> None:
+    _, model, _, _ = _release_model(tmp_path)
+    before = {name: type(module) for name, module in model.named_modules()}
+    _write_release_adapter(
+        tmp_path / "adapter", ["layers.0.attention.wo", target], b_rows=b_rows
+    )
+    with pytest.raises(AdapterError, match=problem):
+        apply_adapter(model, tmp_path / "adapter")
+    assert {name: type(module) for name, module in model.named_modules()} == before
 
 
 def test_oq_builds_load_from_the_release_directory(

@@ -32,6 +32,14 @@ from mlx.utils import tree_flatten, tree_unflatten
 from .model_settings import is_qwen4_exp_model_type
 from .oqh import runtime as oqh_runtime
 from .patches.inkling2.model import Inkling2Attention
+from .patches.mistral_large5.config import blocks_of_sublayers
+from .patches.mistral_large5.gdp import MistralGDPAttention
+from .patches.mistral_large5.release import (
+    FUSED_PART,
+    GDP_FUSIONS,
+    MQA_FUSIONS,
+    rename,
+)
 
 CONFIG_FILE = "adapter_config.json"
 PEFT_WEIGHTS = "adapter_model.safetensors"
@@ -409,6 +417,9 @@ def compatibility_problem(info: AdapterInfo, model_config: dict) -> str | None:
     hidden = text.get("hidden_size")
     if not isinstance(layers, int) or not isinstance(hidden, int):
         return "the model config does not describe decoder layers"
+    if pattern := text.get("hybrid_layer_pattern"):
+        # Mistral release adapters number the sublayers, one per pattern symbol.
+        layers = len(pattern)
     if info.num_layers > layers:
         return (
             f"the adapter targets {info.num_layers} decoder layers; "
@@ -512,6 +523,88 @@ def fingerprint(path: str | Path) -> str:
     return digest.hexdigest()
 
 
+def _updates(
+    spec: _Spec, weights: dict[str, mx.array], pairs: dict[str, dict[str, Any]]
+) -> dict[str, tuple[mx.array, mx.array]]:
+    # A as [rank, in] and B as [rank, out], whatever the file stores.
+    updates = {}
+    for module_path, pair in pairs.items():
+        a, b = weights[pair["a"][0]], weights[pair["b"][0]]
+        if spec.format == "peft":
+            b = b.T
+        else:
+            a = a.T
+        updates[module_path] = a, b * _scale_for(spec, module_path, a.shape[0])
+    return updates
+
+
+def _mistral_part_widths(attn: nn.Module) -> dict[str, int]:
+    if isinstance(attn, MistralGDPAttention):
+        return {
+            "wq": attn.q_dim,
+            "wk": attn.k_dim,
+            "wv": attn.v_dim,
+            "wo_gate": attn.output_dim,
+            "w_decay": attn.num_v_heads,
+            "w_beta": attn.num_v_heads * attn.num_householder,
+        }
+    return {"wq": attn.q_size, "wk": attn.k_size, "wv": attn.v_size}
+
+
+def _from_mistral_release(
+    updates: dict[str, tuple[mx.array, mx.array]], language_model: nn.Module
+) -> dict[str, tuple[mx.array, mx.array]]:
+    blocks = blocks_of_sublayers(language_model.config.hybrid_layer_pattern)
+    runtime = {}
+    fused: dict[int, dict[str, tuple[mx.array, mx.array]]] = {}
+    for module_path, update in updates.items():
+        index, name = _location(module_path)
+        if index is None or name.startswith(("self_attn.", "mlp.")):
+            runtime[module_path] = update
+            continue
+        if index >= len(blocks):
+            raise AdapterError(
+                f"the adapter targets sublayer {index}; the model has {len(blocks)}"
+            )
+        block = blocks[index]
+        if part := FUSED_PART.fullmatch(f"{name}.weight"):
+            fused.setdefault(block, {})[part[1]] = update
+            continue
+        try:
+            name = rename(f"{name}.weight").removesuffix(".weight")
+        except ValueError as e:
+            raise AdapterError(str(e)) from e
+        runtime[f"layers.{block}.{name}"] = update
+
+    for block, parts in fused.items():
+        attn = language_model.layers[block].self_attn
+        widths = _mistral_part_widths(attn)
+        for name, update in parts.items():
+            if update[1].shape[1] != widths.get(name):
+                raise AdapterError(
+                    f"attention.{name} of block {block} has {widths.get(name)} "
+                    f"outputs; the adapter expects {update[1].shape[1]}"
+                )
+        gdp = isinstance(attn, MistralGDPAttention)
+        for projection, names in GDP_FUSIONS if gdp else MQA_FUSIONS:
+            present = [name for name in names if name in parts]
+            if not present:
+                continue
+            # The runtime stacks these outputs in one projection: B is block diagonal.
+            a = mx.concatenate([parts[name][0] for name in present])
+            b = mx.zeros((a.shape[0], sum(widths[name] for name in names)), a.dtype)
+            row = column = 0
+            for name in names:
+                if name in parts:
+                    part = parts[name][1]
+                    rows = slice(row, row + part.shape[0])
+                    b[rows, column : column + widths[name]] = part
+                    row = rows.stop
+                column += widths[name]
+            runtime[f"layers.{block}.self_attn.{projection}"] = a, b
+    return runtime
+
+
 def _plan_adapter(model: nn.Module, path: Path) -> tuple[list, list]:
     if not path.is_dir():
         raise AdapterError(f"LoRA adapter folder not found: {path}")
@@ -523,16 +616,20 @@ def _plan_adapter(model: nn.Module, path: Path) -> tuple[list, list]:
         raise AdapterError(f"Cannot read {spec.weights.name}: {e}") from e
     pairs = _pairs(spec, {key: list(value.shape) for key, value in weights.items()})
     layers = _decoder_layers(model)
+    updates = _updates(spec, weights, pairs)
+    language_model = _language_model(model)
+    if getattr(language_model, "model_type", None) == "mistral_large5":
+        updates = _from_mistral_release(updates, language_model)
 
     plan = []
     sidecars = []
-    for module_path, pair in pairs.items():
+    for module_path, (a, b) in updates.items():
         index, name = _location(module_path)
         if index is not None and index >= len(layers):
             raise AdapterError(
                 f"the adapter targets layer {index}; the model has {len(layers)}"
             )
-        parent = _language_model(model) if index is None else layers[index]
+        parent = language_model if index is None else layers[index]
         if index is None and not is_qwen4_exp_model_type(
             getattr(parent, "model_type", None)
         ):
@@ -556,12 +653,6 @@ def _plan_adapter(model: nn.Module, path: Path) -> tuple[list, list]:
             base = inkling.in_proj if inkling.sliding else getattr(inkling, segment)
         else:
             base = _target(parent, target)
-        # A as [rank, in] and B as [rank, out], whatever the file stores.
-        a, b = weights[pair["a"][0]], weights[pair["b"][0]]
-        if spec.format == "peft":
-            b = b.T
-        else:
-            a = a.T
         dtype = _activation_dtype(base)
         dims = _linear_dims(base) or (
             a.shape[1],
@@ -577,9 +668,8 @@ def _plan_adapter(model: nn.Module, path: Path) -> tuple[list, list]:
                 f"{module_path} is {dims[0]} -> {dims[1]}; the adapter "
                 f"expects {a.shape[1]} -> {b.shape[1]}"
             )
-        scale = _scale_for(spec, module_path, a.shape[0])
         a = mx.contiguous(a.astype(dtype))
-        b = mx.contiguous((b * scale).astype(dtype))
+        b = mx.contiguous(b.astype(dtype))
         if sidecar:
             sidecars.append((parent, inkling, segment, a, b))
         else:
