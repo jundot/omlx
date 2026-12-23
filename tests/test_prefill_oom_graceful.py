@@ -1149,6 +1149,44 @@ def test_record_chunk_transient_skips_partial_speed_sample():
     assert tracker.bytes_per_token == baseline_ewma
     assert tracker.last_n_tokens == 2048
     assert tracker.last_delta_bytes == full_delta
+
+
+def test_record_chunk_transient_skips_fairness_capped_speed_sample():
+    tracker = PrefillTransientTracker()
+    ns = SimpleNamespace(
+        _prefill_min_chunk_tokens=32,
+        _prefill_speed_priority=True,
+        _prefill_transient_tracker=tracker,
+        _PREFILL_TRANSIENT_SAFETY=Scheduler._PREFILL_TRANSIENT_SAFETY,
+        memory_monitor=None,
+        requests={},
+    )
+    ns._record_chunk_transient = Scheduler._record_chunk_transient.__get__(
+        ns, Scheduler
+    )
+
+    full_delta = 512 * 1024**2
+    ns._record_chunk_transient(
+        2048,
+        0,
+        full_delta,
+        request_id="req-solo",
+        loop_label="unit",
+        requested_step=2048,
+        full_step=2048,
+    )
+    ns._record_chunk_transient(
+        384,
+        0,
+        int(29278.6 * 1024 * 384),
+        request_id="req-contended",
+        loop_label="unit",
+        requested_step=384,
+        full_step=2048,
+    )
+
+    predicted = Scheduler._predicted_chunk_transient(ns, 2048, 0)
+    assert predicted == pytest.approx(full_delta * Scheduler._PREFILL_TRANSIENT_SAFETY)
     predicted = Scheduler._predicted_chunk_transient(ns, 2048, 65_000)
     assert predicted == pytest.approx(full_delta * Scheduler._PREFILL_TRANSIENT_SAFETY)
 
@@ -1489,6 +1527,7 @@ def test_step_prefill_reclaims_before_first_guard(monitor, expected_gathered):
         loop_label="chunked_step",
         kv_len=0,
         requested_step=2,
+        full_step=2,
         gathered_core=expected_gathered,
         unowned_pool_bytes=0,
     )
