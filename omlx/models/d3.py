@@ -166,13 +166,18 @@ def normalize_question(question_id: str, question: dict) -> D3Question:
     )
 
 
+def state_text(state: Any) -> str:
+    if state is None or (isinstance(state, str) and not state):
+        return EMPTY_STATE
+    return describe(state)
+
+
 def user_prompt(state: Any, question: D3Question, codes: list[str]) -> str:
     """The user turn: the state, the question and one coded line per option."""
-    empty_state = state is None or (isinstance(state, str) and not state)
     instructions = question.instructions
     parts = [
         "State:",
-        EMPTY_STATE if empty_state else describe(state),
+        state_text(state),
         "",
         "Question:",
         describe(instructions) if instructions else DEFAULT_INSTRUCTIONS,
@@ -563,8 +568,7 @@ class D3Model:
                     "a literal image or video placeholder token"
                 )
             if self.attention_mode == "prefix_bidir":
-                empty_state = state is None or (isinstance(state, str) and not state)
-                state_str = EMPTY_STATE if empty_state else describe(state)
+                state_str = state_text(state)
                 marker = f"State:\n{state_str}\n\nQuestion:\n"
                 marker_pos = text.find(marker)
                 if marker_pos < 0:
@@ -581,10 +585,6 @@ class D3Model:
                     if stop > end_char:
                         break
                     raw_state_n += 1
-                if raw_state_n < 1 or raw_state_n >= len(raw_ids):
-                    raise DecisionRequestError(
-                        "invalid state boundary for prefix_bidir"
-                    )
                 state_n = len(
                     self._expand(raw_ids[:raw_state_n], image_counts, video_ids)
                 )
@@ -710,8 +710,8 @@ class D3Model:
 
         answers = {}
         input_tokens = 0
-        cached_state_ids: np.ndarray | None = None
-        cached_state_snap: list | None = None
+        state_ids: np.ndarray | None = None
+        state_cache: list | None = None
         for item, ids, positions, state_n in zip(
             plan.items, plan.ids, plan.positions, plan.state_tokens, strict=True
         ):
@@ -727,10 +727,7 @@ class D3Model:
                 positions = np.tile(np.arange(len(ids), dtype=np.int32), (3, 1))
             pos_arr = mx.array(positions)[:, None, :]
             if state_n is not None:
-                prefix_ids = ids[:state_n]
-                if cached_state_snap is None or not np.array_equal(
-                    prefix_ids, cached_state_ids
-                ):
+                if state_cache is None or not np.array_equal(ids[:state_n], state_ids):
                     state_cache = backbone.make_cache()
                     yield from backbone.encode(
                         embeds[:, :state_n],
@@ -739,15 +736,13 @@ class D3Model:
                         False,
                         state_cache,
                     )
-                    cached_state_ids = prefix_ids.copy()
-                    cached_state_snap = [
-                        list(c.state) if isinstance(c.state, list) else c.state
-                        for c in state_cache
-                    ]
+                    state_ids = ids[:state_n]
                     input_tokens += state_n
                 q_cache = backbone.make_cache()
-                for qc, snap in zip(q_cache, cached_state_snap, strict=True):
-                    qc.state = list(snap) if isinstance(snap, list) else snap
+                for qc, sc in zip(q_cache, state_cache, strict=True):
+                    qc.state = (
+                        list(sc.state) if isinstance(sc.state, list) else sc.state
+                    )
                 hidden = yield from backbone.encode(
                     embeds[:, state_n:],
                     pos_arr[:, :, state_n:],
