@@ -1163,31 +1163,6 @@ def _to_batched_cache_layer(cache_obj: Any) -> Any:
     return cache_obj
 
 
-def _to_singleton_cache_layer(cache_obj: Any) -> Any:
-    sub_caches = getattr(cache_obj, "caches", None)
-    if isinstance(sub_caches, (list, tuple)):
-        converted = tuple(_to_singleton_cache_layer(c) for c in sub_caches)
-        if all(a is b for a, b in zip(sub_caches, converted)):
-            return cache_obj
-        return type(cache_obj)(*converted)
-    to_singleton = getattr(cache_obj, "to_singleton", None)
-    if callable(to_singleton):
-        unwrapped = to_singleton()
-        if unwrapped is not None:
-            return unwrapped
-    return cache_obj
-
-
-def _unwrap_singleton_cache_layers(layers: list[Any]) -> None:
-    for i in range(len(layers)):
-        layer = layers[i]
-        singleton = _to_singleton_cache_layer(layer)
-        if singleton is not layer:
-            layers[i] = singleton
-            del layer
-            _eval_cache_layer(singleton)
-
-
 def _extend_cache_layer(cache_a: Any, cache_b: Any) -> Any:
     sub_a = getattr(cache_a, "caches", None)
     sub_b = getattr(cache_b, "caches", None)
@@ -1317,18 +1292,6 @@ def _patched_ppb_split(self, indices):
 _mlx_lm_generate_module._merge_caches = _patched_merge_caches
 _mlx_lm_generate_module._extend_cache = _patched_extend_cache
 PromptProcessingBatch.split = _patched_ppb_split
-_original_ppb_filter = PromptProcessingBatch.filter
-
-
-def _patched_ppb_filter(self, keep):
-    shrunk = len(keep) < len(self.uids)
-    result = _original_ppb_filter(self, keep)
-    if shrunk and len(self.uids) == 1:
-        _unwrap_singleton_cache_layers(self.prompt_cache)
-    return result
-
-
-PromptProcessingBatch.filter = _patched_ppb_filter
 
 
 class _EvalEachLayer(list):
@@ -1381,12 +1344,14 @@ def _patched_generation_batch_filter(self, keep):
     layers = self.prompt_cache
     self.prompt_cache = _EvalEachLayer(layers, finished)
     try:
-        result = _original_generation_batch_filter(self, keep)
+        _original_generation_batch_filter(self, keep)
     finally:
         self.prompt_cache = layers
-    if len(self.uids) == 1:
-        _unwrap_singleton_cache_layers(layers)
-    return result
+    if len(keep) == 1:
+        for i in range(len(layers)):
+            if hasattr(layers[i], "to_singleton"):
+                layers[i] = layers[i].to_singleton()
+                _eval_cache_layer(layers[i])
 
 
 def _patched_batch_generator_extract_cache(self, uids):

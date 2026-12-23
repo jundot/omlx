@@ -1550,63 +1550,24 @@ class BatchQSAKVCache:
                 )
         return cache
 
-    def is_compact_singleton(self) -> bool:
-        """Return True when a single row's logical positions match stored positions."""
-        return (
-            self.left_padding.shape == (1,)
-            and self._kv._right_padding is None
-            and self.left_padding.item() == 0
-        )
-
-    def _transfer_kv_to_singleton(self, cache: QSAKVCache) -> None:
+    def to_singleton(self):
         kv = self._kv
-        if kv._keys is None:
-            return
-        kv._settle_extracts()
-        offset = self._idx
-        if kv._keys.shape[0] == 1:
-            cache.keys, cache.values = kv._keys, kv._values
-        else:
-            # Invariant: BatchKVCache._move_rows keeps spare rows; compact to drop dead rows.
-            capacity = -(-(offset + 1) // cache.step) * cache.step
-            keys = mx.zeros(
-                (1, kv._keys.shape[1], capacity, kv._keys.shape[3]),
-                dtype=kv._keys.dtype,
-            )
-            values = mx.zeros(
-                (1, kv._values.shape[1], capacity, kv._values.shape[3]),
-                dtype=kv._values.dtype,
-            )
-            if offset:
-                keys[..., :offset, :] = kv._keys[:1, :, :offset, :]
-                values[..., :offset, :] = kv._values[:1, :, :offset, :]
-            cache.keys, cache.values = keys, values
-
-    def to_singleton(self) -> Optional[QSAKVCache]:
-        """Unwrap a compact single-row batch cache back to its singleton form."""
-        self.realign_tails()
-        if not self.is_compact_singleton():
-            return None
         cache = self._new_row_cache()
-        self._transfer_kv_to_singleton(cache)
-        if cache.keys is not None:
-            cache.offset = self._idx
-            cache._geometric_capacity_managed = False
-            if self._idx >= cache.step:
-                cache.geometric_growth = False
-        if self._index_keys is not None:
-            cache._index_keys = self._index_keys
-            cache._index_position_ids = self._index_position_ids
-            cache._index_offset = self.index_offset
-            cache._index_capacity_managed = False
-            bank = self._pooled_bank
-            if bank is not None and bank.keys is not None and bank.blocks[0]:
-                tag = None if bank.tag is None else bank.tag()
-                if bank.tag is None or tag is not None:
-                    cache._pooled_index_keys = bank.keys
-                    cache._pooled_index_offset = bank.blocks[0]
-                    cache._pooled_index_ratio = bank.ratio
-                    cache._pooled_index_tag = tag
+        cache.keys, cache.values, cache.offset = kv.keys, kv.values, self._idx
+        if type(self) is BatchQSAKVCache and kv._rows is not None:
+            cache.keys, cache.values = cache.state[:2]
+            cache.reserve_prefill_capacity(self._idx + 1)
+        cache.geometric_growth = False
+        cache._index_keys = self._index_keys
+        cache._index_position_ids = self._index_position_ids
+        cache._index_offset = self.index_offset
+        cache._index_capacity_managed = False
+        bank = self._pooled_bank
+        if bank is not None:
+            cache._pooled_index_keys = bank.keys
+            cache._pooled_index_offset = bank.blocks[0]
+            cache._pooled_index_ratio = bank.ratio
+            cache._pooled_index_tag = bank.tag()
         return cache
 
     @classmethod
@@ -1974,6 +1935,14 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
         self.index_position_ids = None
         self.index_offset = 0
 
+    def is_compact_singleton(self) -> bool:
+        """Return True when a single row's logical positions match stored positions."""
+        return (
+            self.left_padding.shape == (1,)
+            and self.kv_cache._right_padding is None
+            and self.left_padding.item() == 0
+        )
+
     def make_mask(self, length: int, return_array: bool = False, **kwargs):
         if (
             not return_array
@@ -2006,10 +1975,6 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
 
     def _new_row_cache(self):
         return QSAQuantizedKVCache(group_size=self.group_size, bits=self.bits)
-
-    def _transfer_kv_to_singleton(self, cache: QSAQuantizedKVCache) -> None:
-        if self._kv.keys is not None:
-            cache.keys, cache.values = self._kv.keys, self._kv.values
 
     def trim_right(self, right_padding) -> None:
         rows = [int(value) for value in right_padding]
