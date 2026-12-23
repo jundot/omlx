@@ -550,9 +550,7 @@ class ModelSettings:
     model_alias: Optional[str] = (
         None  # API-visible name (alternative to directory name)
     )
-    additional_aliases: Optional[list[str]] = (
-        None  # More API-visible names, resolved like model_alias
-    )
+    additional_aliases: Optional[list[str]] = None
     index_cache_freq: Optional[int] = (
         None  # IndexCache: every Nth layer keeps indexer (DeepSeek DSA only)
     )

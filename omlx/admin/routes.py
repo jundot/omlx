@@ -3276,13 +3276,12 @@ async def update_model_settings(
         additional: list[str] = []
         for raw in request.additional_aliases or []:
             alias_value = raw.strip()
-            if not alias_value or alias_value in additional:
+            if (
+                not alias_value
+                or alias_value in additional
+                or alias_value == current_settings.model_alias
+            ):
                 continue
-            if alias_value == current_settings.model_alias:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Alias '{alias_value}' is already the model alias",
-                )
             _raise_if_alias_taken(
                 alias_value,
                 model_id=model_id,

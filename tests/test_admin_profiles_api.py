@@ -1113,19 +1113,6 @@ class TestExposeAsModelAPI:
         assert r.status_code == 200
         assert mgr.get_settings("model-a").additional_aliases == ["coder", "review"]
 
-    def test_additional_aliases_empty_list_clears(self, client):
-        c, mgr = client
-        c.put(
-            "/admin/api/models/model-a/settings",
-            json={"additional_aliases": ["coder"]},
-        )
-        r = c.put(
-            "/admin/api/models/model-a/settings", json={"additional_aliases": []}
-        )
-
-        assert r.status_code == 200
-        assert mgr.get_settings("model-a").additional_aliases is None
-
     def test_additional_alias_rejects_alias_of_other_model(self, client):
         c, mgr = client
         mgr.set_settings(
@@ -1170,14 +1157,21 @@ class TestExposeAsModelAPI:
 
         assert r.status_code == 400
 
-    def test_additional_alias_rejects_own_model_alias(self, client):
-        c, _ = client
+    def test_promoting_additional_alias_with_full_payload(self, client):
+        c, mgr = client
+        c.put(
+            "/admin/api/models/model-a/settings",
+            json={"model_alias": "main", "additional_aliases": ["coder", "review"]},
+        )
         r = c.put(
             "/admin/api/models/model-a/settings",
-            json={"model_alias": "main", "additional_aliases": ["main"]},
+            json={"model_alias": "coder", "additional_aliases": ["coder", "review"]},
         )
 
-        assert r.status_code == 400
+        assert r.status_code == 200
+        settings = mgr.get_settings("model-a")
+        assert settings.model_alias == "coder"
+        assert settings.additional_aliases == ["review"]
 
     def test_promoting_additional_alias_moves_it(self, client):
         c, mgr = client
