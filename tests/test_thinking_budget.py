@@ -4,6 +4,7 @@
 from unittest.mock import MagicMock
 
 import pytest
+from tokenizers import decoders
 
 # Lazy-import mlx.core — tests skip gracefully if unavailable.
 try:
@@ -349,9 +350,6 @@ class TestParserBackedThinkingBudgetWiring:
         scheduler._encode_thinking_marker = Scheduler._encode_thinking_marker.__get__(
             scheduler, Scheduler
         )
-        scheduler._token_piece_to_bytes = Scheduler._token_piece_to_bytes.__get__(
-            scheduler, Scheduler
-        )
         scheduler._resolve_output_parser_thinking_trailing_ids = (
             Scheduler._resolve_output_parser_thinking_trailing_ids.__get__(
                 scheduler, Scheduler
@@ -472,9 +470,31 @@ class TestParserBackedThinkingBudgetWiring:
         assert len(budget_processors) == 1
         assert budget_processors[0]._think_end_ids == [101]
 
-    def test_token_piece_to_bytes_handles_sentencepiece_byte_fallback(self):
+    def test_budget_waits_for_the_rest_of_a_split_emoji(self):
         scheduler = self._make_scheduler(None, {})
-        assert scheduler._token_piece_to_bytes("<0xE2><0x82><0xAC>") == "€".encode()
+        scheduler._get_chat_template_text = MagicMock(return_value="no close marker")
+        scheduler.tokenizer.backend_tokenizer.decoder = decoders.ByteLevel()
+        scheduler.tokenizer.convert_ids_to_tokens.side_effect = {
+            20: "ðŁ",
+            21: "¤",
+            22: "Ķ",
+        }.__getitem__
+        request = self._make_request()
+        request.sampling_params.thinking_budget = 2
+        request.needs_think_prefix = True
+        request.think_end_token_id = 69
+        _, processors = scheduler._build_sampler_and_processors(
+            request.sampling_params, request
+        )
+        proc = next(p for p in processors if isinstance(p, ThinkingBudgetProcessor))
+
+        proc(_make_tokens(10), _make_logits())
+        for history in ((10, 20), (10, 20, 21)):
+            logits = proc(_make_tokens(*history), _make_logits())
+            assert mx.array_equal(logits, _make_logits())
+
+        logits = proc(_make_tokens(10, 20, 21, 22), _make_logits())
+        assert mx.argmax(logits).item() == 69
 
     def test_parser_start_marker_reopens_budget_without_tokenizer_start_id(self):
         factory = OutputParserFactory(

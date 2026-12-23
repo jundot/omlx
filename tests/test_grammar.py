@@ -1474,9 +1474,8 @@ def _budget_processors(
     scheduler._encode_thinking_marker.side_effect = (
         lambda text: [_BUDGET_VOCAB.index(text.encode())]
     )
-    scheduler._thinking_budget_token_to_piece.side_effect = (
-        lambda token: _BUDGET_VOCAB[token]
-    )
+    scheduler.tokenizer = MagicMock()
+    scheduler.tokenizer.convert_ids_to_tokens.side_effect = _BUDGET_VOCAB.__getitem__
     params = SamplingParams(temperature=0, thinking_budget=1, compiled_grammar=compiled)
     request = Request(request_id="grammar-budget", prompt="test", sampling_params=params)
     request.needs_think_prefix = True
