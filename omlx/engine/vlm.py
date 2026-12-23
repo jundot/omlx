@@ -176,7 +176,6 @@ OCR_MODEL_PROMPTS: Dict[str, str] = {
     "dots_ocr": "Convert this page to clean Markdown while preserving reading order.",
     "glm_ocr": "Text Recognition:",
     "paddleocr_vl": "OCR:",
-    # Its task tokens: boxes, classes and markdown, text inside pictures included.
     "nemotron_parse_v3_5": (
         "</s><s><predict_bbox><predict_classes><output_markdown>"
         "<predict_text_in_pic>"
@@ -246,8 +245,8 @@ OCR_MODEL_GENERATION_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "temperature": 0.0,
         "max_tokens": 8192,
     },
-    # Model card: greedy, repetition penalty 1.1 over the whole history.
     "nemotron_parse_v3_5": {
+        # mlx-lm: repetition_context_size 0 slices the whole token history.
         "temperature": 0.0,
         "repetition_penalty": 1.1,
         "repetition_context_size": 0,
@@ -2080,13 +2079,12 @@ class VLMBatchedEngine(BaseEngine):
         return (self.model_type or "") in OCR_MODEL_TYPES
 
     def _repetition_context_size(self, kwargs: Dict[str, Any]) -> Optional[int]:
-        """The request's value, else the OCR model's default."""
         value = kwargs.get("repetition_context_size")
-        if value is None and self.is_ocr_model:
-            value = OCR_MODEL_GENERATION_DEFAULTS.get(self.model_type or "", {}).get(
-                "repetition_context_size"
-            )
-        return value
+        if value is not None:
+            return value
+        return OCR_MODEL_GENERATION_DEFAULTS.get(self.model_type or "", {}).get(
+            "repetition_context_size"
+        )
 
     @property
     def is_diffusion_model(self) -> bool:

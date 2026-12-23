@@ -1276,7 +1276,6 @@ class TestApplyOcrPrompt:
         assert engine._apply_ocr_prompt(custom) == custom
 
     def test_nemotron_parse_default_prompt_and_ocr_membership(self):
-        """An image-only Parse request gets the model's task-token prompt."""
         engine = _make_loaded_engine(model_type="nemotron_parse_v3_5")
         assert engine.is_ocr_model is True
 
@@ -1286,8 +1285,6 @@ class TestApplyOcrPrompt:
         )
 
     def test_nemotron_parse_repetition_context_default(self):
-        """The model card's whole-history repetition window applies unless the
-        request sets its own."""
         engine = _make_loaded_engine(model_type="nemotron_parse_v3_5")
         assert engine._repetition_context_size({}) == 0
         assert engine._repetition_context_size({"repetition_context_size": 64}) == 64
