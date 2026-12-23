@@ -1839,6 +1839,21 @@ class _SSDDirectory:
     def __init__(self, max_size_bytes: int):
         self.blocks = PagedSSDCacheIndex(max_size_bytes)
         self.gdn_sidecars = GDNCheckpointIndex(max_size_bytes)
+        self.eviction_lock = threading.Lock()
+        self.draining = False
+        self.watermarks: tuple[float, float] | None = None
+        value = os.getenv("OMLX_SSD_EVICTION_WATERMARKS")
+        if value is not None:
+            try:
+                high, low = map(float, value.split(","))
+                if not 0 < low < high <= 1:
+                    raise ValueError
+                self.watermarks = high, low
+            except ValueError:
+                logger.warning(
+                    "Ignoring OMLX_SSD_EVICTION_WATERMARKS: expected high,low "
+                    "with 0 < low < high <= 1"
+                )
 
 
 _SSD_DIRECTORIES: weakref.WeakValueDictionary[Path, _SSDDirectory] = (
@@ -5337,11 +5352,34 @@ class PagedSSDCacheManager(CacheManager):
         if max_count is None and not unbounded:
             max_count = _MAX_INLINE_UNLINKS_PER_SAVE
 
-        if self._tracked_ssd_size() > target_size:
-            evicted = self._evict_tracked_until_size(
-                target_size,
-                max_count=max_count,
-            )
+        directory = self._ssd_directory
+        if directory is not None and directory.watermarks is not None:
+            high, low = directory.watermarks
+            # Share the cycle across models. Serialize index selection only,
+            # never file deletion. A capped pass resumes on the next save.
+            with directory.eviction_lock:
+                size = self._tracked_ssd_size()
+                low_bytes = int(effective_max * low)
+                if size + estimated_new_size <= low_bytes:
+                    directory.draining = False
+                if size + estimated_new_size > int(effective_max * high):
+                    directory.draining = True
+                # For a block larger than the low mark, keep the normal
+                # admission target rather than emptying the entire cache.
+                if directory.draining and estimated_new_size <= low_bytes:
+                    target_size = low_bytes - estimated_new_size
+                evicted = self._evict_tracked_until_size(
+                    target_size, max_count=max_count
+                )
+                directory.draining = (
+                    directory.draining and self._tracked_ssd_size() > target_size
+                )
+        elif self._tracked_ssd_size() > target_size:
+            evicted = self._evict_tracked_until_size(target_size, max_count=max_count)
+        else:
+            return
+
+        if evicted:
             # Inline unlinks on the calling thread. Eviction typically returns
             # a single entry per save because the tracked LRU walk stops as
             # soon as the shared SSD budget is back under target. Inline
