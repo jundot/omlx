@@ -2668,6 +2668,7 @@ class TestCalibrationWalkMatchesNativeForward:
         }
         mx.random.seed(17)
         model = _tiny_vlm_model(path, config)
+        model.set_dtype(mx.bfloat16)
         language_model = model.language_model
 
         def forward(tokens):
@@ -2875,7 +2876,8 @@ class TestCalibrationWalkMatchesNativeForward:
             assert np.array_equal(walk[name].counts, native.entries[name].counts)
 
     @pytest.mark.parametrize(
-        "family", ["deepseek_v3", "kimi_k3", "gpt_oss", "gemma3_text", "qwen3_5"]
+        "family",
+        ["deepseek_v3", "kimi_k3", "gpt_oss", "gemma3_text", "qwen3_5", "muse_glimmer"],
     )
     def test_sensitivity_scores_every_layer(self, family, tmp_path, monkeypatch):
         model, config, _, length = getattr(self, f"_{family}")(tmp_path)
