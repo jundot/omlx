@@ -353,7 +353,11 @@ def test_completion_payload_folds_thinking_budget_into_chat_template_kwargs():
 
 def test_payloads_forward_repetition_context_size_when_requested():
     engine = DistributedBatchedEngine(_deployment())
-    kwargs = {"repetition_context_size": 128}
+    kwargs = {
+        "repetition_context_size": 128,
+        "presence_context_size": 96,
+        "frequency_context_size": 64,
+    }
     chat = engine._chat_payload(
         messages=[{"role": "user", "content": "hi"}],
         tools=None,
@@ -383,6 +387,10 @@ def test_payloads_forward_repetition_context_size_when_requested():
     )
     assert chat["repetition_context_size"] == 128
     assert completion["repetition_context_size"] == 128
+    assert chat["presence_context_size"] == 96
+    assert completion["presence_context_size"] == 96
+    assert chat["frequency_context_size"] == 64
+    assert completion["frequency_context_size"] == 64
 
 
 def test_payloads_omit_repetition_context_size_by_default():
@@ -416,8 +424,13 @@ def test_payloads_omit_repetition_context_size_by_default():
         stream=False,
         kwargs={},
     )
-    assert "repetition_context_size" not in chat
-    assert "repetition_context_size" not in completion
+    for field in (
+        "repetition_context_size",
+        "presence_context_size",
+        "frequency_context_size",
+    ):
+        assert field not in chat
+        assert field not in completion
 
 
 def test_model_thinking_budget_is_supported_by_distributed_engine():

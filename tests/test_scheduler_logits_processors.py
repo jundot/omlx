@@ -17,12 +17,16 @@ longer crash ``GenerationBatch._step``. oMLX still pins:
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import mlx.core as mx
 import numpy as np
 import pytest
 
 import omlx.scheduler as scheduler
 from omlx.exceptions import CACHE_CORRUPTION_PATTERNS, is_cache_corruption_error
+from omlx.request import SamplingParams
+from omlx.scheduler import Scheduler
 
 
 class TestLogitsProcessorsCallShape:
@@ -955,3 +959,60 @@ class TestRegistryCleanupPaths:
             "wholesale but leaves the registry rows behind; release by model "
             "so nothing survives a reset, recovery, or shutdown. See #1823."
         )
+
+
+class TestPenaltyContextSizes:
+    """Presence and frequency penalty windows reach both processor builders."""
+
+    @staticmethod
+    def _processors(sched, site, params, monkeypatch):
+        if site == "batch_generator":
+            captured = {}
+
+            def capture(**kwargs):
+                captured.update(kwargs)
+                return SimpleNamespace(_generation_batch=SimpleNamespace())
+
+            monkeypatch.setattr(scheduler, "BatchGenerator", capture)
+            sched._create_batch_generator(params)
+            return captured["logits_processors"]
+        return sched._build_sampler_and_processors(params)[1]
+
+    @staticmethod
+    def _delta(processors, history):
+        logits = mx.zeros((1, 8))
+        for processor in processors:
+            logits = processor(history, logits)
+        mx.eval(logits)
+        return float(logits[0, 3].item())
+
+    @pytest.mark.parametrize("site", ["batch_generator", "sampler_processors"])
+    def test_penalty_context_sizes_widen_presence_and_frequency_windows(
+        self, site, mock_model, mock_tokenizer, monkeypatch
+    ):
+        sched = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        history = mx.array([3, 0, 3] + [1] * 57)
+
+        default = self._processors(
+            sched,
+            site,
+            SamplingParams(presence_penalty=1.0, frequency_penalty=1.0),
+            monkeypatch,
+        )
+        assert self._delta(default, history) == 0.0
+
+        presence = self._processors(
+            sched,
+            site,
+            SamplingParams(presence_penalty=1.0, presence_context_size=60),
+            monkeypatch,
+        )
+        assert self._delta(presence, history) == -1.0
+
+        frequency = self._processors(
+            sched,
+            site,
+            SamplingParams(frequency_penalty=1.0, frequency_context_size=60),
+            monkeypatch,
+        )
+        assert self._delta(frequency, history) == -2.0

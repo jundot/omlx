@@ -734,3 +734,31 @@ def test_sampling_filters_follow_the_mlx_sampler(params, history, drawn):
     generator = torch.Generator().manual_seed(0)
 
     assert {_sample(logits, params, history, generator) for _ in range(200)} == drawn
+
+
+@needs_torch
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        (SamplingParams(temperature=0.0, presence_penalty=1.0), 3),
+        (
+            SamplingParams(
+                temperature=0.0, presence_penalty=1.0, presence_context_size=60
+            ),
+            4,
+        ),
+        (SamplingParams(temperature=0.0, frequency_penalty=1.0), 3),
+        (
+            SamplingParams(
+                temperature=0.0, frequency_penalty=1.0, frequency_context_size=60
+            ),
+            4,
+        ),
+    ],
+)
+def test_penalty_context_sizes_widen_presence_and_frequency_windows(params, expected):
+    torch = transformers_engine.torch
+    history = [3, 0, 3] + [1] * 57
+    logits = torch.tensor([0.0, 0.0, 0.0, 5.0, 4.5])
+
+    assert _sample(logits, params, history, None) == expected

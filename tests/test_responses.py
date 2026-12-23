@@ -1357,11 +1357,26 @@ class TestResponsesRequest:
 
     @pytest.mark.parametrize(
         ("field", "value"),
-        [("top_k", "abc"), ("repetition_context_size", "abc")],
+        [
+            ("top_k", "abc"),
+            ("repetition_context_size", "abc"),
+            ("presence_context_size", "abc"),
+            ("frequency_context_size", "abc"),
+        ],
     )
     def test_malformed_sampling_integer_is_rejected(self, field, value):
         with pytest.raises(ValidationError, match=field):
             ResponsesRequest(model="test", **{field: value})
+
+    def test_penalty_context_sizes_default_to_none_and_validate(self):
+        default = ResponsesRequest(model="test")
+        assert default.presence_context_size is None
+        assert default.frequency_context_size is None
+        for field in ("presence_context_size", "frequency_context_size"):
+            assert getattr(ResponsesRequest(model="test", **{field: 128}), field) == 128
+            for value in (0, -1):
+                with pytest.raises(ValidationError, match=field):
+                    ResponsesRequest(model="test", **{field: value})
 
     def test_string_input(self):
         req = ResponsesRequest(model="test", input="Hello")
