@@ -129,8 +129,6 @@ def test_no_attach_without_assistant_config():
 
 
 def test_no_head_when_mtp_inactive():
-    # mtp_enabled=False load: no idle head; the loader drops the persisted
-    # language_model.mtp.* weights instead of binding them.
     lm = _language_model(_text_config({"mtp_assistant_config": TINY_ASSISTANT_CONFIG}))
     assert getattr(lm, "mtp", None) is None
     assert lm._omlx_mtp_decode_enabled is False

@@ -247,13 +247,6 @@ def _patch_vlm_language_model(q35moe_lang: Any) -> None:
         from ..mlx_lm_mtp import is_mtp_active
 
         original_init(self, args, config)
-        # Attach MTPModule when the config declares MTP heads, so mlx-vlm's
-        # load_weights (which skips Model.sanitize for is_mlx_format
-        # checkpoints) can place the persisted mtp.* tensors. MTP speculative
-        # decode invocation is gated downstream by
-        # ``mlx_lm_mtp.batch_generator._is_mtp_eligible`` via the per-instance
-        # ``_omlx_mtp_decode_enabled`` marker.
-        #
         # Gated by ``is_mtp_attach_enabled()`` so checkpoints that declare
         # mtp_num_hidden_layers > 0 but ship no mtp.* weights (unsloth
         # Qwen3.6 UD MLX builds, issue #1426) don't trip strict load_weights

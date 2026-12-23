@@ -15,13 +15,17 @@ from unittest.mock import MagicMock, patch
 import mlx.core as mx
 import mlx.nn as nn
 import pytest
+from mlx.utils import tree_flatten
 from mlx_lm.models import qwen3_5 as lm_q35
 from mlx_vlm.models import qwen3_5 as vlm_q35
 from mlx_vlm.models.qwen3_5_moe import qwen3_5_moe as vlm_q35_moe
+from mlx_vlm.utils import load_model
 
 from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
 from omlx.patches.mlx_vlm_mtp import apply_mlx_vlm_mtp_runtime_patch
 from omlx.speculative import vlm_mtp
+from omlx.utils.model_loading import maybe_apply_pre_load_patches
+from tests.test_oq import _qwen3_5_stream_source
 
 
 def test_mtp_rounds_share_the_wrapper_generation_stream():
@@ -709,74 +713,19 @@ def test_qwen_gdn_padded_prefill_matches_unpadded_state(chunk_size):
             ).item()
 
 
-def test_dense_vlm_runtime_attaches_head_only_when_mtp_active(monkeypatch):
-    """An MTP-off load builds no idle head (its weights are not loaded)."""
-    from omlx.patches import mlx_lm_mtp
-    from omlx.patches.mlx_vlm_mtp import qwen35_vlm_runtime
-
-    class FakeLanguageModel:
-        def __init__(self, args, config=None):
-            self.args = args
-            self.model = SimpleNamespace()
-
-        def __call__(self, *args, **kwargs):
-            return None
-
-    q35_lang = SimpleNamespace(
-        LanguageModel=FakeLanguageModel,
-        MTPModule=lambda args: "head",
-    )
-    qwen35_vlm_runtime._patch_vlm_language_model(q35_lang)
-    args = SimpleNamespace(mtp_num_hidden_layers=1, tie_word_embeddings=True)
-
-    monkeypatch.setattr(mlx_lm_mtp, "_MTP_ACTIVE", False)
-    off = FakeLanguageModel(args)
-    monkeypatch.setattr(mlx_lm_mtp, "_MTP_ACTIVE", True)
-    on = FakeLanguageModel(args)
-
-    assert getattr(off, "mtp", None) is None
-    assert on.mtp == "head"
-
-
-def test_unbound_mtp_weights_are_dropped_before_load():
-    from omlx.patches.mlx_vlm_mtp import drop_unbound_mtp_weights
-
-    weights = {
-        "language_model.model.embed_tokens.weight": mx.zeros((4,)),
-        "language_model.mtp.fc.weight": mx.zeros((8,)),
-        "mtp.norm.weight": mx.zeros((2,)),
-    }
-    no_head = SimpleNamespace(language_model=SimpleNamespace())
-
-    assert list(drop_unbound_mtp_weights(no_head, weights)) == [
-        "language_model.model.embed_tokens.weight"
-    ]
-    assert drop_unbound_mtp_weights(_qwen_vlm_with_attached_mtp(), weights) is weights
-
-
-def test_mtp_weights_kept_for_a_head_nested_anywhere():
-    """A self-managed head below language_model.model still gets its weights."""
-    import mlx.nn as nn
-
-    from omlx.patches.mlx_vlm_mtp import drop_unbound_mtp_weights
-
-    class Inner(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.mtp = nn.Linear(2, 2)
-
-    class Language(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.model = Inner()
-
-    class Vlm(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.language_model = Language()
-
-    weights = {"language_model.model.mtp.weight": mx.zeros((2, 2))}
-    assert drop_unbound_mtp_weights(Vlm(), weights) is weights
+@pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe"])
+@pytest.mark.parametrize("mtp_enabled", [False, True])
+def test_vlm_load_keeps_mtp_head_only_when_enabled(
+    tmp_path, monkeypatch, model_type, mtp_enabled
+):
+    monkeypatch.setattr("omlx.patches.mlx_lm_mtp._MTP_ACTIVE", False)
+    source = tmp_path / "source"
+    _qwen3_5_stream_source(source, model_type, vlm=True, mtp=True)
+    settings = SimpleNamespace(mtp_enabled=mtp_enabled)
+    maybe_apply_pre_load_patches(str(source), settings, for_vlm=True)
+    model = load_model(source)
+    names = [name for name, _ in tree_flatten(model.parameters())]
+    assert any("mtp" in name.split(".") for name in names) == mtp_enabled
 
 
 def test_dense_vlm_runtime_delegates_foreign_subclasses_unchanged():

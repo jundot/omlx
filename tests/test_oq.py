@@ -9158,7 +9158,7 @@ class TestGlm5NextLayerWalk:
             collector.restore(model)
         assert linear_attention.fuse_in
 
-    def test_mtp_head_imatrix_hooks_execute(self):
+    def test_mtp_head_imatrix_hooks_execute(self, monkeypatch):
         from omlx.oq import _collect_mtp_head_imatrix, _run_glm5_next_mtp_blocks
         from omlx.patches import mlx_vlm_glm5_next_compat
         from omlx.patches.mlx_vlm_mtp import glm5_next_vlm_runtime
@@ -9171,15 +9171,8 @@ class TestGlm5NextLayerWalk:
         config = _tiny_config()
         config.text_config.index_topk = 2048
         config.text_config.num_nextn_predict_layers = 1
-        from omlx.patches.mlx_lm_mtp import is_mtp_active, set_mtp_active
-
-        # oQ loads MTP checkpoints with MTP active so the head attaches.
-        was_active = is_mtp_active()
-        set_mtp_active(True)
-        try:
-            model = Model(config)
-        finally:
-            set_mtp_active(was_active)
+        monkeypatch.setattr("omlx.patches.mlx_lm_mtp._MTP_ACTIVE", True)
+        model = Model(config)
         language_model = model.language_model
         # Past 8 rows, attention reads embed_q only through q_b_proj's hook.
         tokens = mx.arange(1, 13, dtype=mx.int32)[None]

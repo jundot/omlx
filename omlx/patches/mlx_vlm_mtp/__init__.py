@@ -22,16 +22,11 @@ import importlib
 import logging
 from functools import partial
 
+from mlx_vlm import utils as vlm_utils
+
 logger = logging.getLogger(__name__)
 
 
-# Process-wide gate read by ``LanguageModel.__init__`` (in both
-# ``qwen35_moe_vlm_runtime`` and ``qwen35_vlm_runtime``) to decide whether
-# to attach ``MTPModule`` when the config declares ``mtp_num_hidden_layers
-# > 0``. Default True preserves PR #1404 behavior: VLM checkpoints that
-# actually ship persisted ``mtp.*`` weights need the head bound even with
-# ``mtp_enabled=False`` so strict ``load_weights`` succeeds.
-#
 # Caller (``utils/model_loading.py::maybe_apply_pre_load_patches``) flips
 # this to False right before ``mlx_vlm.utils.load()`` runs when the
 # checkpoint declares MTP heads in config but ships no ``mtp.*`` weights
@@ -47,10 +42,8 @@ def set_mtp_attach_enabled(enabled: bool) -> None:
     """Toggle whether subsequent ``mlx_vlm.utils.load()`` calls attach the
     VLM MTPModule.
 
-    Independent of ``mlx_lm_mtp.set_mtp_active``: attach controls module
-    presence so strict load can bind persisted ``mtp.*`` weights, active
-    controls whether BatchGenerator actually invokes the MTP head during
-    decode.
+    The head attaches only when this and ``mlx_lm_mtp.set_mtp_active`` are
+    both on.
     """
     global _MTP_ATTACH_ENABLED
     _MTP_ATTACH_ENABLED = bool(enabled)
@@ -81,56 +74,27 @@ def apply_mlx_vlm_mtp_patch() -> bool:
     return True
 
 
-def _has_attached_mtp(model) -> bool:
-    """True when the model holds a module under an ``mtp`` path component.
-
-    Architectures that manage their own head may nest it anywhere, so the
-    module tree is searched rather than a fixed attribute.
-    """
-    named_modules = getattr(model, "named_modules", None)
-    if callable(named_modules):
-        return any("mtp" in name.split(".") for name, _ in named_modules())
-    hosts = (model, getattr(model, "language_model", None))
-    return any(getattr(h, "mtp", None) is not None for h in hosts if h is not None)
-
-
-def drop_unbound_mtp_weights(model, weights: dict) -> dict:
-    """Drop persisted ``mtp.*`` tensors when the model has no MTP head.
-
-    The runtime patches attach the head only when MTP decode is enabled for
-    this load. A checkpoint that ships ``mtp.*`` weights would then fail
-    strict ``load_weights`` (issue #1404), so the unused tensors are left
-    unloaded instead of being bound to an idle module.
-    """
-    if _has_attached_mtp(model):
+def _drop_unbound_mtp_weights(model, weights: dict) -> dict:
+    if any("mtp" in name.split(".") for name, _ in model.named_modules()):
         return weights
     kept = {k: v for k, v in weights.items() if "mtp" not in k.split(".")}
-    dropped = len(weights) - len(kept)
-    if dropped:
-        nbytes = sum(
-            getattr(v, "nbytes", 0) for k, v in weights.items() if k not in kept
-        )
+    if len(kept) < len(weights):
         logger.info(
-            "MTP disabled: skipped %d unused mtp.* tensors (%.2f GB)",
-            dropped,
-            nbytes / 1e9,
+            "No MTP head attached: skipped %d mtp.* tensors (%.2f GB)",
+            len(weights) - len(kept),
+            sum(v.nbytes for k, v in weights.items() if k not in kept) / 1e9,
         )
     return kept
 
 
 def _install_unbound_mtp_filter() -> None:
-    try:
-        from mlx_vlm import utils as vlm_utils
-    except Exception as e:
-        logger.debug(f"mlx_vlm.utils not importable for MTP filter: {e}")
-        return
     original = vlm_utils.load_model_weights
     if getattr(original, "_omlx_unbound_mtp_filter", False):
         return
 
     def load_model_weights(model, config, weights, *args, **kwargs):
         return original(
-            model, config, drop_unbound_mtp_weights(model, weights), *args, **kwargs
+            model, config, _drop_unbound_mtp_weights(model, weights), *args, **kwargs
         )
 
     load_model_weights._omlx_unbound_mtp_filter = True
