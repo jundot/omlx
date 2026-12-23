@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 from test_deepseek_v41 import raw_safetensors, write_checkpoint
 
+from omlx.oq import OQImatrixCollector
 from omlx.patches.deepseek_v41 import loading, storage
 from omlx.patches.deepseek_v41.convert import convert
 from omlx.patches.deepseek_v41.loading import load
@@ -678,6 +679,27 @@ def test_direct_quantized_experts_and_dense_projection_match_export(converted, b
     finally:
         direct.close()
         exported.close()
+
+
+@pytest.mark.parametrize("nax", [True, False])
+def test_wo_a_loads_packed_only_with_nax(tmp_path, monkeypatch, nax):
+    source, _ = write_checkpoint(tmp_path, vision=False)
+    path = source / "model.safetensors"
+    weights = mx.load(str(path))
+    for key, value in weights.items():
+        if key.endswith(".attn.wo_a.weight"):
+            weights[key] = mx.ones(value.shape, mx.bfloat16)
+    mx.save_safetensors(str(path), weights)
+    monkeypatch.setattr(loading, "is_nax_available", lambda: nax)
+    model, _ = load(source)
+    try:
+        layers = model.language_model.layers
+        assert [hasattr(layer.attn.wo_a, "mode") for layer in layers] == [nax] * 5
+        OQImatrixCollector().install(model)
+        logits = model(mx.array([[3, 4]]), cache=model.language_model.make_cache())
+        assert mx.isfinite(logits).all().item()
+    finally:
+        model.close()
 
 
 def test_source_iterator_releases_mappings_before_yield(converted, monkeypatch):
