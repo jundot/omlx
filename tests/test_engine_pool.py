@@ -7,6 +7,7 @@ import json
 import logging
 import shutil
 import threading
+import weakref
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1563,6 +1564,55 @@ class TestVLMFallback:
         assert "vision encoder weights missing" in msg
         assert isinstance(excinfo.value.__cause__, RuntimeError)
         assert isinstance(excinfo.value.__cause__.__cause__, TypeError)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("force_lm", [False, True])
+    @pytest.mark.parametrize("missing_attribute", [False, True])
+    async def test_fallback_starts_after_failed_load_is_freed(
+        self, small_mock_model_dir, force_lm, missing_attribute
+    ):
+        pool = _make_pool(ceiling=10 * 1024**3)
+        pool.discover_models(str(small_mock_model_dir))
+        entry = pool.get_entry("model-a")
+        entry.model_type = "vlm"
+        entry.engine_type = "vlm"
+
+        class Weights:
+            pass
+
+        loaded = []
+        alive_at_fallback = []
+
+        def load_weights():
+            weights = Weights()
+            loaded.append(weakref.ref(weights))
+            if missing_attribute:
+                return weights.language_model
+            raise ValueError("bad processor")
+
+        async def fail_start():
+            try:
+                load_weights()
+            except (AttributeError, ValueError) as e:
+                raise RuntimeError("load failed") from e
+
+        async def start_fallback():
+            alive_at_fallback.append(loaded[0]() is not None)
+
+        failed = MagicMock()
+        failed.start = fail_start
+        failed.stop = AsyncMock()
+        fallback = MagicMock()
+        fallback.start = start_fallback
+        batched, vlm = (failed, fallback) if force_lm else (fallback, failed)
+
+        with (
+            patch("omlx.engine_pool.BatchedEngine", return_value=batched),
+            patch("omlx.engine_pool.VLMBatchedEngine", return_value=vlm),
+        ):
+            await pool._load_engine("model-a", force_lm=force_lm)
+
+        assert alive_at_fallback == [False]
 
 
 class TestEnginePoolLRU:
