@@ -5179,6 +5179,10 @@ def _engine_accepts_images(engine: BaseEngine) -> bool:
     )
 
 
+def _keeps_uncallable_tools(engine: BaseEngine, tools: list | None) -> bool:
+    return bool(tools) and getattr(engine, "handles_tool_choice", False)
+
+
 def _resolve_template_tools(
     request: ChatCompletionRequest,
     engine: BaseEngine,
@@ -5187,7 +5191,9 @@ def _resolve_template_tools(
     """Return the request tools, plus exposed MCP tools, in template form."""
     # Merge MCP tools with user-provided tools unless the request explicitly
     # disables tool use.
-    tools_disabled = request.tool_choice == "none"
+    tools_disabled = request.tool_choice == "none" and not _keeps_uncallable_tools(
+        engine, request.tools
+    )
     if getattr(engine, "is_diffusion_model", False) and not getattr(
         engine, "supports_tool_calling", False
     ):
@@ -5502,7 +5508,10 @@ async def create_chat_completion(
             chat_kwargs["response_format"] = native_response_format
 
         # Add tools if provided (includes MCP tools)
-        if tools_for_template:
+        if tools_for_template and request.tool_choice == "none":
+            chat_kwargs["uncallable_tools"] = tools_for_template
+            tools_for_template = None
+        elif tools_for_template:
             chat_kwargs["tools"] = tools_for_template
 
         # Add chat template kwargs
@@ -7763,8 +7772,8 @@ async def stream_anthropic_messages(
         elif hasattr(engine, "tokenizer") and engine.tokenizer is not None:
             # Build the prompt using chat template
             template_kwargs = {"tokenize": False, "add_generation_prompt": True}
-            if kwargs.get("tools"):
-                template_kwargs["tools"] = kwargs["tools"]
+            if tools := kwargs.get("tools") or kwargs.get("uncallable_tools"):
+                template_kwargs["tools"] = tools
             if kwargs.get("chat_template_kwargs"):
                 template_kwargs.update(kwargs["chat_template_kwargs"])
             prompt = engine.tokenizer.apply_chat_template(messages, **template_kwargs)
@@ -8260,7 +8269,9 @@ async def _prepare_anthropic_prompt(
 
     # Merge MCP tools with user-provided Anthropic tools unless
     # tool_choice is {"type": "none"}, same as /v1/chat/completions.
-    tools_disabled = getattr(request.tool_choice, "type", None) == "none"
+    tools_disabled = getattr(
+        request.tool_choice, "type", None
+    ) == "none" and not _keeps_uncallable_tools(engine, request.tools)
     user_internal = (
         None if tools_disabled else convert_anthropic_tools_to_internal(request.tools)
     )
@@ -8438,7 +8449,10 @@ async def create_anthropic_message(
             # names. Bound reasoning to its deadline, but do not turn it on.
             chat_kwargs["thinking_budget"] = _AUTO_MODE_CLASSIFIER_THINKING_BUDGET
 
-        if internal_tools:
+        if internal_tools and getattr(request.tool_choice, "type", None) == "none":
+            chat_kwargs["uncallable_tools"] = internal_tools
+            internal_tools = None
+        elif internal_tools:
             chat_kwargs["tools"] = internal_tools
 
         # Add chat template kwargs
@@ -9089,7 +9103,10 @@ async def create_response(
         # returns plain dicts in {"role": str, "content": str} format.
         # Those extract functions expect Pydantic Message objects from OpenAI/Anthropic requests.
 
-        tools_disabled = request.tool_choice == "none" or (
+        tools_disabled = (
+            request.tool_choice == "none"
+            and not _keeps_uncallable_tools(engine, openai_tools)
+        ) or (
             getattr(engine, "is_diffusion_model", False)
             and not getattr(engine, "supports_tool_calling", False)
         )
@@ -9268,7 +9285,10 @@ async def create_response(
                     default_budget,
                 )
 
-        if tools_for_template:
+        if tools_for_template and request.tool_choice == "none":
+            chat_kwargs["uncallable_tools"] = tools_for_template
+            tools_for_template = None
+        elif tools_for_template:
             chat_kwargs["tools"] = tools_for_template
         if merged_ct_kwargs:
             chat_kwargs["chat_template_kwargs"] = merged_ct_kwargs

@@ -108,6 +108,9 @@ _TURN_START_TAGS = (
     "<|start_header_id|>",
     "<start_of_turn>",
     "<｜Assistant｜>",
+    "[/INST]",
+    "[/TOOL_RESULTS]",
+    "[/SYSTEM_PROMPT]",
 )
 
 

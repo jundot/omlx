@@ -10,6 +10,7 @@ from unittest.mock import patch
 import mlx.core as mx
 import numpy as np
 import pytest
+from mlx_lm.generate import BatchGenerator, GenerationBatch, StopSequences
 from mlx_lm.models.cache import (
     ArraysCache,
     KVCache,
@@ -32,6 +33,8 @@ from omlx.cache.type_registry import CacheTypeRegistry
 from omlx.engine_pool import EnginePool
 from omlx.model_settings import ModelSettings
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+from omlx.patches.deepseek_v41.cache import DeepseekV41Cache
+from omlx.patches.mlx_lm_mtp import batch_generator as mtp_batch
 from omlx.patches.turboquant_attention import apply_turboquant_attention_patch
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, _is_turboquant_kv_family_cache
@@ -68,6 +71,149 @@ def test_scheduler_preserves_hybrid_layout_and_last_layer(scheduler, populated):
     assert caches[0].offset == (7 if populated else 0)
     assert _is_turboquant_kv_family_cache(caches[0])
     assert scheduler._turboquant_eligible(caches)
+
+
+def _attend_packed(inputs, cache):
+    embed = mx.random.normal((32, 2, 1, 64), key=mx.random.key(7))
+    head = mx.random.normal((128, 32), key=mx.random.key(8))
+    hidden = embed[inputs[:, 0]]
+    for layer in cache:
+        mask = layer.make_mask(1)
+        keys, values = layer.update_and_fetch(hidden, hidden)
+        hidden = layer.attention(hidden, keys, values, scale=0.125, mask=mask)
+    return hidden.reshape(hidden.shape[0], 1, -1) @ head
+
+
+def _append_zeros(inputs, cache):
+    token = mx.zeros((inputs.shape[0], 2, 1, 64), mx.float16)
+    for layer in cache:
+        layer.update_and_fetch(token, token)
+    states = [part for layer in cache for state in layer.state for part in state]
+    return mx.depends(mx.zeros((inputs.shape[0], 1, 32)), states)
+
+
+def _three_row_batch(model, length, leavers, steps):
+    lengths = [
+        length if row == leavers[0] else length - 16 - 8 * row for row in range(3)
+    ]
+    layers = [
+        BatchAffine8KVCache.merge(
+            [_affine8_cache(n, 10 * i + row) for row, n in enumerate(lengths)]
+        )
+        for i in range(4)
+    ]
+    return GenerationBatch(
+        model,
+        [0, 1, 2],
+        mx.array([1, 2, 3]),
+        layers,
+        [[], [], []],
+        [None] * 3,
+        lambda logprobs: mx.argmax(logprobs, axis=-1),
+        [[], [], []],
+        [StopSequences()] * 3,
+        [steps if row in leavers else 100 for row in range(3)],
+    )
+
+
+@pytest.mark.parametrize("leavers", [(0,), (1,), (2,), (0, 2)])
+def test_a_leave_peaks_at_one_packed_layer(monkeypatch, leavers):
+    monkeypatch.setattr("omlx.scheduler._EARLY_GROWTH_MIN_BYTES", 1)
+    batch = _three_row_batch(_append_zeros, 4096, leavers, steps=2)
+    batch.next()
+    mx.synchronize()
+    mx.clear_cache()
+    bank = sum(a.nbytes for s in batch.prompt_cache[0].state for a in s)
+
+    def step():
+        mx.synchronize()
+        before = mx.get_active_memory()
+        mx.reset_peak_memory()
+        responses = batch.next()
+        mx.synchronize()
+        return responses, mx.get_peak_memory() - before
+
+    responses, leave_peak = step()
+    assert tuple(r.uid for r in responses if r.prompt_cache) == leavers
+    assert leave_peak < 1.25 * bank
+    _, append_peak = step()
+    assert append_peak < 0.25 * bank
+
+
+def test_growing_packed_layers_leave_one_old_bank_in_the_pool(monkeypatch):
+    monkeypatch.setattr("omlx.turboquant_kv._EARLY_GROWTH_MIN_BYTES", 1)
+    layers = [
+        BatchAffine8KVCache.merge([_affine8_cache(4096, row) for row in range(2)])
+        for _ in range(4)
+    ]
+    bank = layers[0].nbytes
+    capacity = layers[0].keys.norms.shape[2]
+    while layers[0].keys.norms.shape[2] == capacity:
+        mx.clear_cache()
+        mx.eval(_append_zeros(mx.zeros((2, 1)), layers))
+    mx.synchronize()
+    assert mx.get_cache_memory() < 1.5 * bank
+
+
+def test_a_leave_without_a_prefix_cache_frees_the_row(scheduler):
+    batch = scheduler._create_batch_generator(SamplingParams())._generation_batch
+    batch.model = _append_zeros
+    batch.extend(_three_row_batch(_append_zeros, 4096, [1], steps=2))
+    batch.next()
+    mx.synchronize()
+    states = [state for layer in batch.prompt_cache for state in layer.state]
+    row_bytes = sum(part.nbytes for state in states for part in state) // 3
+    del states
+    before = mx.get_active_memory()
+    responses = batch.next()
+    mx.synchronize()
+    assert [r.finish_reason for r in responses] == [None, "length", None]
+    assert before - mx.get_active_memory() > 0.9 * row_bytes
+
+
+@pytest.mark.parametrize("leaver", [0, 1, 2])
+def test_a_row_leaving_a_packed_batch_changes_no_row(scheduler, leaver):
+    def decode(steps):
+        batch = _three_row_batch(_attend_packed, 300, [leaver], steps)
+        responses = [r for _ in range(12) for r in batch.next()]
+        rows = [[r for r in responses if r.uid == uid] for uid in range(3)]
+        return batch, rows
+
+    with mx.stream(mx.cpu):
+        whole, expected = decode(100)
+        batch, rows = decode(3)
+        expected[leaver] = expected[leaver][:3]
+        for got, want in zip(rows, expected):
+            assert [r.token for r in got] == [r.token for r in want]
+            for a, b in zip(got, want):
+                assert mx.allclose(a.logprobs, b.logprobs, atol=1e-4).item()
+
+        stored, _ = scheduler._extract_cache_states(rows[leaver][-1].prompt_cache)
+        for i, layer in enumerate(batch.prompt_cache):
+            want = whole.prompt_cache[i]
+            parts = [part for state in stored[i]["state"] for part in state]
+            assert _fields_equal(parts, _row_fields(want, leaver, 0, 304))
+            for row, uid in enumerate(batch.uids):
+                length = layer.offset[row].item()
+                start, end = layer.left_padding[row].item(), layer._phys_end
+                assert end - start == length == want.offset[uid].item()
+                assert _fields_equal(
+                    _row_fields(layer, row, start, end),
+                    _row_fields(want, uid, want._phys_end - length, want._phys_end),
+                )
+
+
+def test_a_snapshot_taken_between_steps_is_left_alone_when_a_row_leaves():
+    batch = _three_row_batch(_append_zeros, 300, [0], steps=2)
+    batch.next()
+    generator = BatchGenerator(_append_zeros)
+    generator._generation_batch = batch
+    snapshot, _ = generator.extract_cache([1])[1]
+    keys = snapshot[0].keys
+    batch.next()
+    assert batch.uids == [2, 1]
+    assert snapshot[0].keys is keys
+    generator.close()
 
 
 def test_scheduler_signature_matches_selected_format(scheduler):
@@ -678,3 +824,41 @@ def test_qwen4_qsa_quantized_ssd_prefix_cache_roundtrip_zero_shift(
         scheduler._turboquant_kv_bits = bits
         scheduler._apply_turboquant_kv_convert(restored)
         assert mx.array_equal(packed, restored[1].keys[0]).item()
+
+
+def _cache_batch(layers):
+    batch = SimpleNamespace(prompt_cache=layers, uids=[0, 1, 2])
+    batch.extract_cache = lambda i: [c.extract(i) for c in batch.prompt_cache]
+    return batch
+
+
+def test_replacing_a_row_holds_one_layer_of_the_batch_at_a_time():
+    kv = mx.zeros((1, 2, 2048, 64), dtype=mx.bfloat16)
+
+    def row():
+        cache = Affine8KVCache()
+        cache.update_and_fetch(kv, kv)
+        return cache
+
+    batch = _cache_batch(
+        [BatchAffine8KVCache.merge([row() for _ in range(3)]) for _ in range(4)]
+    )
+    replacement = [row() for _ in range(4)]
+    mx.eval([c.state for c in [*batch.prompt_cache, *replacement]])
+    bank = sum(c.nbytes for c in batch.prompt_cache)
+    mx.synchronize()
+    active = mx.get_active_memory()
+    mx.reset_peak_memory()
+    mtp_batch._replace_cache_rows(batch, {1: replacement})
+    assert mx.get_peak_memory() - active < bank // 2
+
+
+def test_replacing_a_row_leaves_row_backed_caches_undensified():
+    def row():
+        cache = DeepseekV41Cache()
+        cache[1] = mx.zeros((1, 8, 4))
+        return cache
+
+    batch = _cache_batch([DeepseekV41Cache.merge([row() for _ in range(3)])])
+    mtp_batch._replace_cache_rows(batch, {1: [row()]})
+    assert batch.prompt_cache[0]._dense is None

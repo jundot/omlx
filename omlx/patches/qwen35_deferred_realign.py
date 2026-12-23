@@ -246,16 +246,16 @@ def _wrap_class(cls) -> None:
         self.__dict__[IN_MASK] = True
         return trim_rows(self, counts)
 
-    def extract(self, idx):
+    def extract(self, idx, start=0):
         t = tails(self)
         if t is None or not self.__dict__.get(IN_MASK):
             realign(self)
-            return orig_extract(self, idx)
+            return orig_extract(self, idx, start)
         end = self._idx
         del self.__dict__[TAIL]
         self._idx = end - t[idx]
         try:
-            return orig_extract(self, idx)
+            return orig_extract(self, idx, start)
         finally:
             self._idx = end
             self.__dict__[TAIL] = t

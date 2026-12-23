@@ -47,6 +47,7 @@ _READ_WIDE_BLOCK = 16
 
 _qwen4_target_depth = ContextVar("qwen4_dflash2_target_depth", default=None)
 _QWEN4_TEXT_MODEL_TYPES = frozenset({"qwen4_moe_text", "qwen4_exp_text"})
+_CONTEXT_COPY_MODEL_TYPES = _QWEN4_TEXT_MODEL_TYPES | {"muse_glimmer_text"}
 _upstream_dflash2_from_dict = DFlash2Config.from_dict.__func__
 
 
@@ -393,7 +394,7 @@ def load_dflash_drafter(
         valid_vocab_size=valid_vocab_size,
         vocabulary=vocabulary,
     )
-    if getattr(language_model, "model_type", None) in _QWEN4_TEXT_MODEL_TYPES:
+    if getattr(language_model, "model_type", None) in _CONTEXT_COPY_MODEL_TYPES:
         drafter.context_copy = True
         drafter.wide_after_one_window = True
     logger.info(

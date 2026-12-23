@@ -1603,6 +1603,7 @@ class TestSchedulerAddRequest:
             extra_key_token_start=None,
             extra_key_ranges=None,
             hot_cache_write_back=False,
+            cache_token_start=None,
             _store_tail_terminal=False,
         )
 
@@ -9782,7 +9783,7 @@ def test_batch_filter_rebuilds_one_layer_at_a_time(monkeypatch):
     monkeypatch.setattr(
         scheduler_module,
         "_eval_cache_layer",
-        lambda _: seen.append([c.keys.shape[0] for c in layers]),
+        lambda *_: seen.append([c.keys.shape[0] for c in layers]),
     )
     scheduler_module._patched_generation_batch_filter(batch, [1, 2])
     assert seen[:3] == [[2, 3, 3], [2, 2, 3], [2, 2, 2]]

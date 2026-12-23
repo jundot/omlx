@@ -45,6 +45,7 @@ from .cache import (
     KVCache,
     QuantizedKVCache,
     dynamic_roll,
+    own_row,
 )
 from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.speculative.cache_state import start_speculative_cache
@@ -290,6 +291,13 @@ class _QSAIndexerCache:
         self._index_position_ids = value
         self._invalidate_pooled_indexer()
 
+    @property
+    def _indexer_state(self):
+        keys = self.index_keys
+        if self._pooled_index_keys is not None:
+            keys = mx.depends(keys, self._pooled_index_keys)
+        return keys, self.index_position_ids
+
     def _restore_indexer_state(self, keys, position_ids):
         if (keys is None) != (position_ids is None):
             raise ValueError("QSA raw keys and positions must be restored together")
@@ -519,12 +527,11 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
     @property
     def state(self):
         if self.keys is None:
-            return None, None, self.index_keys, self.index_position_ids
+            return None, None, *self._indexer_state
         return (
             self.keys[..., : self.offset, :],
             self.values[..., : self.offset, :],
-            self.index_keys,
-            self.index_position_ids,
+            *self._indexer_state,
         )
 
     @state.setter
@@ -562,23 +569,23 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
     def extract(self, idx):
         cache = QSAKVCache()
         if self.keys is not None:
-            cache.keys = mx.contiguous(
-                self.keys[idx : idx + 1, :, : self.offset, :]
-            )
-            cache.values = mx.contiguous(
-                self.values[idx : idx + 1, :, : self.offset, :]
+            rows = self.keys.shape[0]
+            cache.keys = own_row(self.keys[idx : idx + 1, :, : self.offset, :], rows)
+            cache.values = own_row(
+                self.values[idx : idx + 1, :, : self.offset, :], rows
             )
             cache.offset = self.offset
             cache._geometric_capacity_managed = False
         if self.index_keys is not None:
-            index_keys = mx.contiguous(self.index_keys[idx : idx + 1])
+            rows = self.index_keys.shape[0]
+            index_keys = own_row(self.index_keys[idx : idx + 1], rows)
             if self.index_position_ids.ndim == 3:
-                index_position_ids = mx.contiguous(
-                    self.index_position_ids[:, idx : idx + 1]
+                index_position_ids = own_row(
+                    self.index_position_ids[:, idx : idx + 1], rows
                 )
             else:
-                index_position_ids = mx.contiguous(
-                    self.index_position_ids[idx : idx + 1]
+                index_position_ids = own_row(
+                    self.index_position_ids[idx : idx + 1], rows
                 )
             cache._restore_indexer_state(index_keys, index_position_ids)
         return cache
@@ -1531,18 +1538,21 @@ class BatchQSAKVCache:
             padding = int(self.left_padding[idx].item())
             if padding >= self.index_offset and cache.keys is None:
                 return cache
-            cache.index_keys = mx.contiguous(
-                self.index_keys[idx : idx + 1, padding : self.index_offset]
+            rows = self._index_keys.shape[0]
+            cache.index_keys = own_row(
+                self.index_keys[idx : idx + 1, padding : self.index_offset], rows
             )
             if self.index_position_ids.ndim == 3:
-                cache.index_position_ids = mx.contiguous(
+                cache.index_position_ids = own_row(
                     self.index_position_ids[
                         :, idx : idx + 1, padding : self.index_offset
-                    ]
+                    ],
+                    rows,
                 )
             else:
-                cache.index_position_ids = mx.contiguous(
-                    self.index_position_ids[idx : idx + 1, padding : self.index_offset]
+                cache.index_position_ids = own_row(
+                    self.index_position_ids[idx : idx + 1, padding : self.index_offset],
+                    rows,
                 )
         return cache
 
@@ -1819,7 +1829,7 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
             keys, values = None, None
         else:
             keys, values = super().state
-        return keys, values, self.index_keys, self.index_position_ids
+        return keys, values, *self._indexer_state
 
     @state.setter
     def state(self, value):
@@ -1856,25 +1866,26 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
     def extract(self, idx):
         cache = QSAQuantizedKVCache(self.group_size, self.bits)
         if self.keys is not None:
+            rows = self.keys[0].shape[0]
             cache.keys = tuple(
-                mx.contiguous(x[idx : idx + 1, :, : self.offset, :])
-                for x in self.keys
+                own_row(x[idx : idx + 1, :, : self.offset, :], rows) for x in self.keys
             )
             cache.values = tuple(
-                mx.contiguous(x[idx : idx + 1, :, : self.offset, :])
+                own_row(x[idx : idx + 1, :, : self.offset, :], rows)
                 for x in self.values
             )
             cache.offset = self.offset
             cache._geometric_capacity_managed = False
         if self.index_keys is not None:
-            index_keys = mx.contiguous(self.index_keys[idx : idx + 1])
+            rows = self.index_keys.shape[0]
+            index_keys = own_row(self.index_keys[idx : idx + 1], rows)
             if self.index_position_ids.ndim == 3:
-                index_position_ids = mx.contiguous(
-                    self.index_position_ids[:, idx : idx + 1]
+                index_position_ids = own_row(
+                    self.index_position_ids[:, idx : idx + 1], rows
                 )
             else:
-                index_position_ids = mx.contiguous(
-                    self.index_position_ids[idx : idx + 1]
+                index_position_ids = own_row(
+                    self.index_position_ids[idx : idx + 1], rows
                 )
             cache._restore_indexer_state(index_keys, index_position_ids)
         return cache
@@ -2640,7 +2651,10 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             and (
                 _rank_two_text_position_ids(position_ids, x.shape[1])
                 or (
-                    type(cache) is QSAQuantizedKVCache
+                    (
+                        type(cache) is QSAQuantizedKVCache
+                        or x.shape[1] > attn_fused.MAX_ROWS
+                    )
                     and position_ids is not None
                     and position_ids.ndim == 3
                     and tuple(position_ids.shape) == (3, 1, x.shape[1])
@@ -6621,6 +6635,7 @@ class LanguageModel(Qwen3_5LanguageModel):
     # Lightning MTP verify rows reproduce one-row decode arithmetic, so
     # greedy MTP output equals MTP-off output (batch_generator._row_exact_verify).
     _omlx_mtp_row_exact_verify = True
+    _omlx_mtp_wide_copy_rows = 512
 
     def __init__(self, args: TextConfig, config: ModelConfig = None):
         nn.Module.__init__(self)

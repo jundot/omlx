@@ -327,6 +327,19 @@ def test_ragged_rollbacks_defer_and_keep_rows_exact(patched):
     assert saw_tail and grew_with_tails
 
 
+@pytest.mark.parametrize("in_mask", [True, False])
+def test_extract_from_a_start_leaves_out_the_first_tokens(patched, in_mask):
+    _, exp = _pair([300, 500])
+    _cycle([exp], 4, [3, 1], seed=3)
+    exp.__dict__[dr.IN_MASK] = in_mask
+    assert dr.tails(exp) == [0, 2]
+    for i, (keys, values) in enumerate(_live_rows(exp)):
+        row = exp.extract(i, 100)
+        assert row.offset == keys.shape[1] - 100
+        assert mx.array_equal(row.keys[0], keys[:, 100:]).item()
+        assert mx.array_equal(row.values[0], values[:, 100:]).item()
+
+
 @pytest.mark.parametrize("block,verify", [(1, True), (4, True), (4, False)])
 def test_tail_attention_matches_the_realigned_cache(patched, block, verify):
     ref, exp = _pair([3000, 9000])
