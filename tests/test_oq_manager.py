@@ -3,12 +3,14 @@
 
 import json
 import shutil
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import omlx.admin.routes as admin_routes
+from omlx.admin import oq_manager
 from omlx.admin.oq_manager import OQManager, QuantStatus, QuantTask
 from omlx.model_settings import ModelSettings, ModelSettingsManager
 
@@ -479,40 +481,35 @@ class TestOQManagerAssistantCombine:
         assert combine_calls == [(task.output_path, str(assistant))]
 
     @pytest.mark.asyncio
-    async def test_completed_task_releases_mlx_buffers(self, fp_model_dir, monkeypatch):
-        from omlx.admin import oq_manager as manager_module
-
-        source = fp_model_dir / "Llama-3B"
-        events = []
+    @pytest.mark.parametrize("fails", [False, True])
+    async def test_finished_task_releases_mlx_buffers(
+        self, fp_model_dir, monkeypatch, fails
+    ):
+        weights = []
+        held_at_clear = []
 
         def _fake_quantize(model_path, output_path, *args, **kwargs):
-            events.clear()
-            events.append("quantize")
+            model = set()
+            weights.append(weakref.ref(model))
             Path(output_path).mkdir(parents=True)
+            if fails:
+                raise RuntimeError("calibration failed")
 
         monkeypatch.setattr("omlx.oq.quantize_oq_streaming", _fake_quantize)
-        monkeypatch.setattr(manager_module, "HAS_MLX", True)
+        monkeypatch.setattr(oq_manager.logger, "exception", lambda *args: None)
+        monkeypatch.setattr(oq_manager.mx, "synchronize", lambda: None)
         monkeypatch.setattr(
-            manager_module, "gc", SimpleNamespace(collect=lambda: events.append("gc"))
-        )
-        monkeypatch.setattr(
-            manager_module.mx, "synchronize", lambda: events.append("sync")
-        )
-        monkeypatch.setattr(
-            manager_module.mx, "clear_cache", lambda: events.append("clear_cache")
-        )
-        monkeypatch.setattr(
-            manager_module,
-            "release_free_malloc_memory",
-            lambda: events.append("release"),
+            oq_manager.mx,
+            "clear_cache",
+            lambda: held_at_clear.extend(ref() is not None for ref in weights),
         )
 
         manager = OQManager(model_dirs=[str(fp_model_dir)])
-        task = await manager.start_quantization(str(source), 4)
+        task = await manager.start_quantization(str(fp_model_dir / "Llama-3B"), 4)
         await manager._active_tasks[task.task_id]
 
-        assert task.status is QuantStatus.COMPLETED
-        assert events == ["quantize", "gc", "sync", "clear_cache", "release"]
+        assert task.status is (QuantStatus.FAILED if fails else QuantStatus.COMPLETED)
+        assert held_at_clear == [False]
 
     @pytest.mark.asyncio
     async def test_run_dispatches_gemma4_assistant_to_legacy_combine(
