@@ -5797,8 +5797,15 @@ def test_responses_namespace_tool_continuation(
     captured.clear()
     second = client.post("/v1/responses", json=payload)
     assert second.status_code == 200, second.text
+    request_messages = next(
+        messages
+        for messages in reversed(captured)
+        if any(
+            message.get("content") == "Search both sources." for message in messages
+        )
+    )
     history = [
-        call for message in captured[-1] for call in message.get("tool_calls", [])
+        call for message in request_messages for call in message.get("tool_calls", [])
     ]
     # Removing the flat collision changes the current wire name.
     assert [call["function"]["name"] for call in history] == [

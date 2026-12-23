@@ -5660,13 +5660,14 @@ class VLMBatchedEngine(BaseEngine):
 
         # SpecPrefill: protect the system-prompt region, mirroring stream_chat.
         self._inject_specprefill_system_end(messages, prompt, kwargs)
-        generation_prompt, persists = self._generation_prompt_text(ct_kwargs, partial)
+        template_tools = convert_tools_for_template(tools) if tools else None
+        generation_prompt, persists = self._generation_prompt_text(
+            ct_kwargs, partial, template_tools
+        )
         if generation_prompt:
             kwargs["generation_prompt_text"] = generation_prompt
             kwargs["generation_prompt_persists"] = persists
-        system_prefix = self._system_prefix_ids(
-            messages, convert_tools_for_template(tools) if tools else None, ct_kwargs
-        )
+        system_prefix = self._system_prefix_ids(messages, template_tools, ct_kwargs)
         if system_prefix:
             kwargs["system_prefix_ids"] = system_prefix
 
@@ -5931,13 +5932,14 @@ class VLMBatchedEngine(BaseEngine):
 
         # SpecPrefill: protect the system-prompt region from token dropping.
         self._inject_specprefill_system_end(messages, prompt, kwargs)
-        generation_prompt, persists = self._generation_prompt_text(ct_kwargs, partial)
+        template_tools = convert_tools_for_template(tools) if tools else None
+        generation_prompt, persists = self._generation_prompt_text(
+            ct_kwargs, partial, template_tools
+        )
         if generation_prompt:
             kwargs["generation_prompt_text"] = generation_prompt
             kwargs["generation_prompt_persists"] = persists
-        system_prefix = self._system_prefix_ids(
-            messages, convert_tools_for_template(tools) if tools else None, ct_kwargs
-        )
+        system_prefix = self._system_prefix_ids(messages, template_tools, ct_kwargs)
         if system_prefix:
             kwargs["system_prefix_ids"] = system_prefix
 

@@ -270,16 +270,28 @@ class BaseEngine(ABC):
         self,
         chat_template_kwargs: Optional[Dict[str, Any]],
         is_partial: Optional[bool],
+        tools: list[dict[str, Any]] | None = None,
     ) -> tuple[Optional[str], bool]:
         """Return ``(suffix, persists)`` for the template's generation prompt.
 
         ``persists`` is True when an assistant turn followed by a user turn still
-        renders that suffix, so cache state past it stays reusable. Memoized.
+        renders that suffix, so cache state past it stays reusable. Templates
+        can make that depend on the tools list (DeepSeek V4.1 keeps reasoning in
+        history only with tools), so the probe renders with the request's tools.
+        Memoized.
         """
         render = getattr(self, "_apply_chat_template", None)
         if is_partial or not callable(render):
             return None, False
-        key = repr(sorted((chat_template_kwargs or {}).items(), key=repr))
+        key = hashlib.blake2b(
+            repr(
+                (
+                    sorted((chat_template_kwargs or {}).items(), key=repr),
+                    tools,
+                )
+            ).encode(),
+            digest_size=16,
+        ).digest()
         cache = self.__dict__.setdefault("_generation_prompt_cache", {})
         if key in cache:
             return cache[key]
@@ -289,13 +301,13 @@ class BaseEngine(ABC):
             probe = [{"role": "user", "content": "probe"}]
             with_prompt = render(
                 [dict(m) for m in probe],
-                None,
+                tools,
                 chat_template_kwargs=chat_template_kwargs,
                 is_partial=False,
             )
             without = render(
                 [dict(m) for m in probe],
-                None,
+                tools,
                 chat_template_kwargs=chat_template_kwargs,
                 is_partial=False,
                 add_generation_prompt=False,
@@ -315,7 +327,7 @@ class BaseEngine(ABC):
                         {"role": "assistant", "content": "reply"},
                         {"role": "user", "content": "next"},
                     ],
-                    None,
+                    tools,
                     chat_template_kwargs=chat_template_kwargs,
                     is_partial=False,
                     add_generation_prompt=False,
