@@ -2098,6 +2098,8 @@ class PagedSSDCacheManager(CacheManager):
         # A write commits only while its entry is the pending one. Held from that
         # check to the end of the commit, and while a pending write is cancelled.
         self._write_commit_lock = threading.Lock()
+        # Blocks read from RAM whose file mtime the writer has yet to update.
+        self._ram_hit_hashes: set[bytes] = set()
 
         # Initialize directory structure and scan existing files
         # Skip in hot_cache_only mode: no SSD I/O, so no directories needed.
@@ -2341,6 +2343,22 @@ class PagedSSDCacheManager(CacheManager):
         if self._hot_cache_budget is not None:
             self._hot_cache_budget.touch(self, block_hash)
         return entry
+
+    def _touch_ram_hit(self, block_hash: bytes, entry: dict) -> None:
+        entry["block_metadata"].touch()
+        self._index.touch(block_hash)
+        if self._index.contains(block_hash):
+            self._ram_hit_hashes.add(block_hash)
+
+    def _stamp_ram_hit_files(self) -> None:
+        for _ in range(len(self._ram_hit_hashes)):
+            metadata = self._index.get(self._ram_hit_hashes.pop())
+            if metadata is not None:
+                times = (metadata.last_access, metadata.last_access)
+                with contextlib.suppress(OSError):
+                    os.utime(metadata.file_path, times)
+            if not (self._writer_shutdown.is_set() or self._write_queue.empty()):
+                break
 
     def _pending_write_buffer_get(self, block_hash: bytes) -> dict | None:
         """Get entry from pending-write buffer. Returns None on miss."""
@@ -3479,6 +3497,9 @@ class PagedSSDCacheManager(CacheManager):
                         temp_path.unlink(missing_ok=True)
                         return True
                     os.rename(str(temp_path), str(file_path))
+                    accessed = entry["block_metadata"].last_access
+                    with contextlib.suppress(OSError):
+                        os.utime(file_path, (accessed, accessed))
                     self._index.update_file_size(block_hash, actual_size)
                     # Check if block was evicted while write was pending.
                     if not self._index.contains(block_hash):
@@ -3605,6 +3626,7 @@ class PagedSSDCacheManager(CacheManager):
         standard file I/O operations.
         """
         while True:
+            self._stamp_ram_hit_files()
             if self._writer_shutdown.is_set() and self._write_queue.empty():
                 break
             item = None
@@ -3627,6 +3649,7 @@ class PagedSSDCacheManager(CacheManager):
                 # Avoid pinning the last raw tensor-byte batch while the
                 # writer thread blocks waiting for more work.
                 item = block_hash = entry = None
+        self._stamp_ram_hit_files()
 
     def save_block(
         self,
@@ -4414,7 +4437,7 @@ class PagedSSDCacheManager(CacheManager):
                 entry["layer_cache_types"],
             )
             if cache_data is not None:
-                self._index.touch(block_hash)
+                self._touch_ram_hit(block_hash, entry)
                 self._stats["loads"] += 1
                 self._stats["hits"] += 1
                 self._stats["hot_cache_hits"] += 1
@@ -4434,7 +4457,7 @@ class PagedSSDCacheManager(CacheManager):
                 entry["layer_cache_types"],
             )
             if cache_data is not None:
-                self._index.touch(block_hash)
+                self._touch_ram_hit(block_hash, entry)
                 self._stats["loads"] += 1
                 self._stats["hits"] += 1
                 self._stats["hot_cache_hits"] += 1
@@ -4598,7 +4621,7 @@ class PagedSSDCacheManager(CacheManager):
                 "layer_meta_states": blk_meta.layer_meta_states,
             }
 
-            self._index.touch(block_hash)
+            self._touch_ram_hit(block_hash, entry)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
             self._stats["hot_cache_hits"] += 1
@@ -4635,7 +4658,7 @@ class PagedSSDCacheManager(CacheManager):
                 "layer_meta_states": blk_meta.layer_meta_states,
             }
 
-            self._index.touch(block_hash)
+            self._touch_ram_hit(block_hash, entry)
             self._stats["loads"] += 1
             self._stats["hits"] += 1
             self._stats["hot_cache_hits"] += 1
