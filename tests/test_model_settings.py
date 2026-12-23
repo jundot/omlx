@@ -1249,3 +1249,31 @@ def test_oq_a8_is_a_model_specific_profile_field():
     for name in ("a8_prefill_enabled", "a8_prefill_min_tokens"):
         assert name in MODEL_SPECIFIC_PROFILE_FIELDS
         assert name not in UNIVERSAL_FIELDS_SET
+
+
+def test_steering_pack_profile_applies_per_request_without_reload(tmp_path):
+    mgr = ModelSettingsManager(tmp_path)
+    mgr.set_settings("ds", ModelSettings(temperature=0.5))
+    mgr.save_profile(
+        "ds", "unlocked", "Unlocked", None, {"steering_pack": "unlock"},
+        expose_as_model=True,
+    )
+    assert mgr.get_settings_for_request("ds:unlocked").steering_pack == "unlock"
+    assert mgr.get_settings_for_request("ds:unlocked").temperature == 0.5
+    assert mgr.get_settings_for_request("ds", resolved_model_id="ds").steering_pack is None
+    assert not mgr._has_engine_fields(mgr.get_profile("ds", "unlocked"))
+
+
+@pytest.mark.parametrize(
+    ("saved", "used"), [({"steering_pack": None}, None), ({"steering_pack": ""}, None), ({}, "base")]
+)
+def test_profile_saved_with_steering_off_does_not_use_the_pack_of_the_model(
+    tmp_path, saved, used
+):
+    mgr = ModelSettingsManager(tmp_path)
+    mgr.set_settings("ds", ModelSettings(steering_pack="base"))
+    mgr.save_profile("ds", "plain", "Plain", None, saved, expose_as_model=True)
+    mgr = ModelSettingsManager(tmp_path)
+    assert mgr.get_settings_for_request("ds:plain").steering_pack == used
+    assert mgr.get_settings_for_request("ds", resolved_model_id="ds").steering_pack == "base"
+    assert not mgr._has_engine_fields(mgr.get_profile("ds", "plain"))

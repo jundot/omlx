@@ -10,6 +10,8 @@ from dataclasses import replace
 import mlx.core as mx
 import mlx.nn as nn
 
+from omlx.steering import rows as steering_rows
+
 from ..mlx_lm_mtp.deepseek_v4_dspark import DSparkContextCache
 from . import decode_fused
 from .head import project_logits
@@ -156,21 +158,27 @@ class DSparkBlock(Block):
 
     def __call__(self, h, pre, cache):
         c = self._config
+        packs = steering_rows.scoped_packs(h.shape[0])
+        stage = self.attn._layer - c.n_layers
         items = cache if isinstance(cache, list) else [cache]
         if (
             h.shape[0] * h.shape[1] <= decode_fused.MAX_BATCH
             and all(item.keys is not None and item.keys.shape[2] == c.window_size for item in items)
             and decode_fused.supported(self, c)
         ):
-            return decode_fused.draft_block_nb(self, h, pre, items, c)
+            return decode_fused.draft_block_nb(self, h, pre, items, c, packs, stage)
         ap, ao, ac = hc_mixes(
             h, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self._config
         )
-        h = hc_post(self.attn(self.attn_norm(hc_pre(h, pre)), cache), h, ao, ac)
+        attn = self.attn(self.attn_norm(hc_pre(h, pre)), cache)
+        attn = steering_rows.project_draft(attn, packs, stage, "attn")
+        h = hc_post(attn, h, ao, ac)
         fp, fo, fc = hc_mixes(
             h, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, self._config
         )
-        h = hc_post(self.ffn(self.ffn_norm(hc_pre(h, ap)), None), h, fo, fc)
+        ffn = self.ffn(self.ffn_norm(hc_pre(h, ap)), None)
+        ffn = steering_rows.project_draft(ffn, packs, stage, "ffn")
+        h = hc_post(ffn, h, fo, fc)
         return h, fp
 
 

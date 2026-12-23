@@ -1806,6 +1806,30 @@
                             </div>
                         </template>
 
+                        <!-- Activation steering -->
+                        <div x-show="steeringPacks.supported || modelSettings.steering_pack" class="px-4 py-3.5 space-y-2">
+                            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-6">
+                                <div class="min-w-0">
+                                    <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.steering') }}</span>
+                                    <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.steering_hint') }}</p>
+                                </div>
+                                <select x-model="modelSettings.steering_pack" class="{{ ms_field }}">
+                                    <option value="">{{ t('modal.model_settings.steering_pack_none') }}</option>
+                                    <template x-for="p in steeringPackOptions()" :key="p.id">
+                                        <option :value="p.id"
+                                                :disabled="steeringPackDisabled(p)"
+                                                :selected="modelSettings.steering_pack === p.id"
+                                                x-text="steeringPackLabel(p)"></option>
+                                    </template>
+                                </select>
+                            </div>
+                            <p x-show="selectedSteeringPack()?.description" class="text-xs text-neutral-400" x-text="selectedSteeringPack()?.description"></p>
+                            <p x-show="selectedSteeringPack()?.error" class="text-xs text-amber-700" x-text="selectedSteeringPack()?.error"></p>
+                            <p x-show="steeringPacks.packs.length === 0 && !modelSettings.steering_pack" class="text-xs text-neutral-400"
+                               x-text="window.t('modal.model_settings.steering_pack_empty').replace('{folder}', steeringPacks.folder)"></p>
+                            <p x-show="modelSettings.steering_pack" class="text-xs text-neutral-400">{{ t('modal.model_settings.steering_profile_hint') }}</p>
+                        </div>
+
                         <!-- SpecPrefill -->
                         <div class="px-4 py-3.5 space-y-3">
                             <div class="flex items-start justify-between gap-3">

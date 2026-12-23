@@ -161,6 +161,9 @@ class SamplingParams:
     # Read-only logits processor, applied after every other processor.
     logits_observer: Any = None
 
+    # Activation steering pack (omlx.steering.SteeringPack) the request runs with.
+    steering_pack: Any = None
+
     def __post_init__(self):
         if self.stop is None:
             self.stop = []
@@ -279,10 +282,12 @@ class Request:
 
     @property
     def vlm_extra_keys_for_cache(self) -> Optional[Tuple[str, ...]]:
-        """Whole-request image hash or LoRA adapter wrapped as extra_keys tuple."""
+        """Steering pack and whole-request image hash, or LoRA adapter, as extra_keys tuple."""
+        pack = self.sampling_params.steering_pack
+        keys = (pack.cache_key,) if pack else ()
         if self.vlm_image_hash:
-            return (self.vlm_image_hash,)
-        return self.lora_cache_keys
+            keys += (self.vlm_image_hash,)
+        return keys or self.lora_cache_keys
 
     @property
     def vlm_extra_key_token_start_for_cache(self) -> Optional[int]:
@@ -295,12 +300,18 @@ class Request:
     def vlm_extra_key_ranges_for_cache(
         self,
     ) -> Optional[List[Tuple[int, Tuple[str, ...]]]]:
-        """Segmented VLM cache key ranges for per-image-turn keying."""
-        if not self.vlm_cache_key_ranges:
-            return None
-        return [
-            (start, (image_hash,)) for start, image_hash in self.vlm_cache_key_ranges
-        ]
+        """Segmented VLM cache key ranges for per-image-turn keying.
+
+        A steering pack changes the KV from token 0 on, so it keys every block.
+        """
+        ranges = self.vlm_cache_key_ranges
+        pack = self.sampling_params.steering_pack
+        if pack is None:
+            return [(start, (key,)) for start, key in ranges] if ranges else None
+        if not ranges and self.vlm_image_hash:
+            ranges = [(self.vlm_cache_key_start, self.vlm_image_hash)]
+        steered = [(start, (pack.cache_key, key)) for start, key in ranges or ()]
+        return [(0, (pack.cache_key,)), *steered]
 
     # Metadata
     finish_reason: Optional[str] = None

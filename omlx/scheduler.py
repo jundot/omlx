@@ -130,6 +130,7 @@ from .speculative.vlm_mtp import (
     run_vlm_mtp_decode,
     vlm_mtp_positioned_sampling_available,
 )
+from .steering import rows as steering_rows
 from .utils.fatal import (
     FATAL_TEARDOWN_TIMEOUT_S,
     fatal_exit,
@@ -820,6 +821,7 @@ def _register_uid_rows(model, uids, samplers, lps_rows) -> None:
 def _unregister_uid_row(model, uid) -> None:
     """Drop a finished request's row so heavy processors are not pinned
     until FIFO eviction; the bounded size stays as the backstop."""
+    steering_rows.release(model, uid)
     with _uid_row_registry_lock:
         _uid_row_registry.pop((id(model), uid), None)
 
@@ -832,6 +834,7 @@ def _unregister_uid_rows_for_model(model) -> None:
     nothing behind that a later engine load could match if ``id(model)`` were
     recycled.
     """
+    steering_rows.release_model(model)
     model_id = id(model)
     with _uid_row_registry_lock:
         for key in [key for key in _uid_row_registry if key[0] == model_id]:
@@ -989,7 +992,8 @@ def _patched_generation_batch_step(self):
     # is there to guarantee.
     _omlx_advance_grammar_rows(self)
 
-    return _original_generation_batch_step(self)
+    with steering_rows.batch_scope(self):
+        return _original_generation_batch_step(self)
 
 
 GenerationBatch._omlx_realign_rows = _omlx_realign_generation_batch_rows
@@ -7502,6 +7506,8 @@ class Scheduler:
         if (
             session is None
             or (drafter is not None and not session.adapter.captures_layers)
+            # The helper Mac runs stock layers.
+            or request.sampling_params.steering_pack is not None
             or not session.accepts(len(tokens) - 1)
         ):
             return False
@@ -7927,7 +7933,12 @@ class Scheduler:
         # The chunk views stay inside it for the same reason (single-stream
         # chunk eval graph, #2197/#2183).
         _trace_model_start = time.perf_counter()
-        with Scheduler._chunk_backpressure(self), mx.stream(self._stream):
+        packs = [plan.state.request.sampling_params.steering_pack for plan in plans]
+        with (
+            Scheduler._chunk_backpressure(self),
+            mx.stream(self._stream),
+            steering_rows.scope(packs),
+        ):
             if len(plans) == 1:
                 Scheduler._forward_prefill_chunk(self, head)
             else:
@@ -8324,6 +8335,7 @@ class Scheduler:
             uid = uids[0]
             try:
                 _register_uid_rows(self.model, uids, [state.sampler], [per_row_lps])
+                steering_rows.bind(self.model, uid, request.sampling_params.steering_pack)
                 _mtp_priming.bind_uid(self.model, request.request_id, uid)
                 self._dflash_bind_uid(request.request_id, uid)
                 if hasattr(self.model, "register_rope_delta"):
@@ -12343,6 +12355,9 @@ class Scheduler:
             )
         self._resolve_generation_prompt_start(request)
         self._resolve_system_prefix_end(request)
+        # A packed prefill does not run the writers the steering hooks wrap.
+        if request.sampling_params.steering_pack is not None:
+            request.packed_prefill_excluded = True
         if self.moe_offload_stats is not None:
             request.moe_offload_start = self.moe_offload_stats()
 
@@ -14996,12 +15011,13 @@ class Scheduler:
                 self.uid_to_request_id[temp_uid] = request.request_id
 
                 try:
-                    prefilled_cache, last_token = self._do_external_prefill(
-                        request,
-                        tokens_to_process,
-                        cache_to_use,
-                        vlm_embeds=vlm_embeds,
-                    )
+                    with steering_rows.scope([request.sampling_params.steering_pack]):
+                        prefilled_cache, last_token = self._do_external_prefill(
+                            request,
+                            tokens_to_process,
+                            cache_to_use,
+                            vlm_embeds=vlm_embeds,
+                        )
                 except _PrefillAbortedError:
                     self._cleanup_prefill_abort_request(request, temp_uid=temp_uid)
                     continue
@@ -15152,6 +15168,7 @@ class Scheduler:
                 request.prompt_cache = None
                 _register_uid_rows(self.model, uids, [sampler], [per_row_lps])
                 uid = uids[0]
+                steering_rows.bind(self.model, uid, request.sampling_params.steering_pack)
                 _mtp_priming.bind_uid(self.model, request.request_id, uid)
                 self._dflash_bind_uid(request.request_id, uid)
                 self.request_id_to_uid[request.request_id] = uid

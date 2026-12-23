@@ -120,6 +120,14 @@ from ..prefill_helper.routes import helper_status as prefill_helper_status
 from ..prefill_helper.manager import release_helper as release_prefill_helper
 from ..prefill_helper.routes import prepare_unloaded as prepare_prefill_helper
 from ..request import live_decode_rate
+from ..steering import (
+    SteeringPackError,
+    list_packs,
+    model_fingerprint,
+    pack_for_model,
+    steering_root,
+    supports_steering,
+)
 from ..torch_runtime import latest_transformers, torch_runtime
 from ..settings import (
     BURST_DECODE_MODES,
@@ -446,6 +454,16 @@ def _draft_usability_problem(
             problem = compatibility_problem(info, _model_config(entry))
         if problem:
             return f"LoRA adapter {adapter}: {problem}"
+    pack_id = settings.get("steering_pack")
+    if pack_id and "steering_pack" in touched and entry is not None:
+        try:
+            pack_for_model(
+                steering_root(_require_settings_manager().base_path),
+                pack_id,
+                entry.model_path,
+            )
+        except SteeringPackError as exc:
+            return str(exc)
     return None
 
 
@@ -560,6 +578,7 @@ class ModelSettingsRequest(BaseModel):
     vlm_mtp_draft_model: str | None = None
     vlm_mtp_draft_block_size: int | None = None
     lora_adapter: str | None = None
+    steering_pack: str | None = None
     loopcd_enabled: bool | None = None
     loopcd_skip_thinking: bool | None = None
     reasoning_parser: str | None = None
@@ -2917,6 +2936,22 @@ async def list_models(is_admin: bool = Depends(require_admin)):
     return {"models": models}
 
 
+@router.get("/api/models/{model_id}/steering-packs")
+async def list_steering_packs(model_id: str, is_admin: bool = Depends(require_admin)):
+    """Steering packs in the settings folder, each with why it does not fit this model."""
+    entry = _require_model(model_id)
+    root = steering_root(_require_settings_manager().base_path)
+    result = {"supported": False, "folder": str(root), "fingerprint": None, "packs": []}
+    if not supports_steering(entry.engine_type, _model_config(entry)):
+        return result
+    try:
+        fingerprint = await asyncio.to_thread(model_fingerprint, entry.model_path)
+    except SteeringPackError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    packs = await asyncio.to_thread(list_packs, root, entry.model_path)
+    return result | {"supported": True, "fingerprint": fingerprint, "packs": packs}
+
+
 @router.get("/api/models/{model_id}/lora-adapters")
 async def list_lora_adapters(model_id: str, is_admin: bool = Depends(require_admin)):
     """LoRA adapters in the model folders, each with why it does not fit this model."""
@@ -3814,6 +3849,11 @@ async def update_model_settings(
             # Whole-payload saves resend it; only a change is checked (#4217).
             touched.discard("lora_adapter")
         current_settings.lora_adapter = new_adapter
+    if "steering_pack" in sent:
+        new_pack = request.steering_pack or None
+        if new_pack == current_settings.steering_pack:
+            touched.discard("steering_pack")
+        current_settings.steering_pack = new_pack
 
     # Draft usability is only enforced for a feature that is on: the admin UI
     # re-sends the whole payload, so a draft directory deleted from disk (or a
