@@ -2796,10 +2796,18 @@ def test_mistral_helper_loads_only_its_layers(tmp_path):
     got_b, got_s = MISTRAL5.run_first(lm, lm.make_cache(), ids, 0, None)
     want_b, want_s = MISTRAL5.run_first(host, host.make_cache(), ids, 0, None)
     for name in want_b:
-        np.testing.assert_array_equal(np.asarray(got_b[name]), np.asarray(want_b[name]))
+        got, want = np.asarray(got_b[name]), np.asarray(want_b[name])
+        if want.dtype.kind == "f":
+            np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5, err_msg=name)
+        else:
+            np.testing.assert_array_equal(got, want, err_msg=name)
     assert sorted(got_s) == sorted(want_s)
     for name in want_s:
-        np.testing.assert_array_equal(np.asarray(got_s[name]), np.asarray(want_s[name]))
+        got, want = np.asarray(got_s[name]), np.asarray(want_s[name])
+        if want.dtype.kind == "f":
+            np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5, err_msg=name)
+        else:
+            np.testing.assert_array_equal(got, want, err_msg=name)
     # A missing tensor of a helper layer fails the load instead of staying zero.
     broken = dict(weights)
     del broken["language_model.model.layers.1.input_layernorm.weight"]

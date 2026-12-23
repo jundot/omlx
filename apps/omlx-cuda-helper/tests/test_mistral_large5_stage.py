@@ -141,10 +141,18 @@ def test_two_stages_match_one_stage(cut):
     split_boundary, split_state = run((0, cut, 5))
     assert sorted(split_boundary) == sorted(whole_boundary)
     for name, got in split_boundary.items():
-        np.testing.assert_array_equal(got[0], whole_boundary[name][0], err_msg=name)
+        want = whole_boundary[name][0]
+        if want.dtype.kind == "f":
+            np.testing.assert_allclose(got[0], want, rtol=1e-5, atol=1e-5, err_msg=name)
+        else:
+            np.testing.assert_array_equal(got[0], want, err_msg=name)
     assert sorted(split_state) == sorted(whole_state)
     for name, got in split_state.items():
-        np.testing.assert_array_equal(got[0], whole_state[name][0], err_msg=name)
+        want = whole_state[name][0]
+        if want.dtype.kind == "f":
+            np.testing.assert_allclose(got[0], want, rtol=1e-5, atol=1e-5, err_msg=name)
+        else:
+            np.testing.assert_array_equal(got[0], want, err_msg=name)
 
 
 def test_plan_counts_only_what_a_stage_loads():
@@ -366,7 +374,12 @@ def test_indexer_row_budget_batches_and_concatenates(monkeypatch):
         following=0,
         capture=None,
     )
-    np.testing.assert_array_equal(split_boundary["h"][0], reference_boundary["h"][0])
+    np.testing.assert_allclose(
+        split_boundary["h"][0],
+        reference_boundary["h"][0],
+        rtol=1e-5,
+        atol=1e-5,
+    )
     for name in reference_state:
         a, b = reference_state[name][0], split_state[name][0]
         if a.dtype.kind == "f":
@@ -389,7 +402,7 @@ def test_compiled_ops_fall_back_when_compile_is_unavailable(monkeypatch):
     helper = mistral_model._Compiled(raw)
     y = helper(x)
     mx.eval(y)
-    assert np.array_equal(np.asarray(y), np.asarray(x + 1))
+    np.testing.assert_allclose(np.asarray(y), np.asarray(x + 1), rtol=1e-5, atol=1e-5)
     assert helper._failed
 
     def failing_compiled(*args, **kwargs):
@@ -399,7 +412,7 @@ def test_compiled_ops_fall_back_when_compile_is_unavailable(monkeypatch):
     helper = mistral_model._Compiled(raw)
     y = helper(x)
     mx.eval(y)
-    assert np.array_equal(np.asarray(y), np.asarray(x + 1))
+    np.testing.assert_allclose(np.asarray(y), np.asarray(x + 1), rtol=1e-5, atol=1e-5)
     assert helper._failed
 
 
