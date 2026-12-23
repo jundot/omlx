@@ -487,6 +487,29 @@ class PrefillMemoryAbortedError(PrefillMemoryExceededError):
     """
 
 
+class DecodeMemoryExceededError(OMLXMemoryError):
+    """
+    Metal refused an allocation while requests were decoding.
+
+    Unlike the prefill guard, this failure happens after admission, inside
+    the engine step, so every in-flight request on that engine fails with
+    it. The server maps it to HTTP 503 with code ``decode_memory_exceeded``
+    instead of a generic 500.
+
+    Attributes:
+        request_id: The request that was failed.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        request_id: Optional[str] = None,
+        details: Optional[dict] = None,
+    ):
+        super().__init__(message, details)
+        self.request_id = request_id
+
+
 # =============================================================================
 # Engine Pool Exceptions
 # =============================================================================
@@ -643,7 +666,7 @@ def is_cache_corruption_error(error: Exception) -> bool:
 
 
 def is_metal_out_of_memory(exc: BaseException | None) -> bool:
-    """True when *exc* or its cause chain is a Metal OOM or a Splash memory refusal."""
+    """True when *exc* or its cause chain is a Metal OOM or allocation refusal."""
     # Track visited exceptions: a cause chain can loop (an exception raised
     # ``from`` itself), and this runs on the event loop during a failed load.
     seen: set[int] = set()
@@ -654,6 +677,7 @@ def is_metal_out_of_memory(exc: BaseException | None) -> bool:
             "kIOGPUCommandBufferCallbackErrorOutOfMemory" in text
             or "Insufficient Memory" in text
             or "not enough free memory to start" in text
+            or "[metal::malloc] Resource limit" in text
         ):
             return True
         exc = exc.__cause__

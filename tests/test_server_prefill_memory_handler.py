@@ -11,7 +11,11 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from omlx.exceptions import PrefillMemoryAbortedError, PrefillMemoryExceededError
+from omlx.exceptions import (
+    DecodeMemoryExceededError,
+    PrefillMemoryAbortedError,
+    PrefillMemoryExceededError,
+)
 
 
 def _build_test_app():
@@ -21,6 +25,9 @@ def _build_test_app():
     app = FastAPI()
     app.add_exception_handler(
         PrefillMemoryExceededError, srv.prefill_memory_exceeded_handler
+    )
+    app.add_exception_handler(
+        DecodeMemoryExceededError, srv.decode_memory_exceeded_handler
     )
 
     @app.get("/v1/raise")
@@ -55,6 +62,13 @@ def _build_test_app():
         raise PrefillMemoryExceededError(
             message="Prefill would require ~50 GB peak but limit is 40 GB.",
             request_id="req-xyz",
+        )
+
+    @app.get("/v1/raise-decode-oom")
+    def raise_decode_oom():
+        raise DecodeMemoryExceededError(
+            message="[metal::malloc] Resource limit (499000) exceeded.",
+            request_id="req-decode-oom",
         )
 
     return app
@@ -193,6 +207,54 @@ class TestPostCommitPrefillMemorySurface:
         assert body["error"]["code"] == "prefill_memory_exceeded"
         assert body["error"]["omlx_code"] == "prefill_memory_exceeded"
 
+    @pytest.mark.asyncio
+    async def test_json_keepalive_emits_decode_memory_error_body(self):
+        import json
+
+        import omlx.server as srv
+
+        class _Request:
+            async def is_disconnected(self):
+                return False
+
+        async def _raise_late():
+            raise DecodeMemoryExceededError(
+                message="[metal::malloc] Resource limit (499000) exceeded.",
+                request_id="req-decode-json",
+            )
+
+        chunks = [
+            chunk
+            async for chunk in srv._with_json_keepalive(
+                _Request(), _raise_late(), disconnect_poll=0.001
+            )
+        ]
+        body = json.loads("".join(chunks))
+        assert body["error"]["code"] == "decode_memory_exceeded"
+        assert body["error"]["omlx_code"] == "decode_memory_exceeded"
+
+    @pytest.mark.asyncio
+    async def test_sse_keepalive_emits_decode_memory_error_chunk(self):
+        import json
+
+        import omlx.server as srv
+
+        async def _gen():
+            raise DecodeMemoryExceededError(
+                message="[metal::malloc] Resource limit (499000) exceeded.",
+                request_id="req-decode-sse",
+            )
+            yield ""
+
+        chunks = [
+            chunk
+            async for chunk in srv._with_sse_keepalive(_gen(), keepalive_chunk=None)
+        ]
+        assert chunks[-1] == "data: [DONE]\n\n"
+        body = json.loads(chunks[0].removeprefix("data: ").strip())
+        assert body["error"]["code"] == "decode_memory_exceeded"
+        assert body["error"]["omlx_code"] == "decode_memory_exceeded"
+
 
 class TestJsonResponseOrKeepaliveFastPath:
     """Regression for the bug where a request aborted mid-prefill by the
@@ -240,6 +302,24 @@ class TestJsonResponseOrKeepaliveFastPath:
         )
         assert resp.status_code == 200
         assert resp.body == b'{"ok": true}'
+
+    @pytest.mark.asyncio
+    async def test_decode_memory_fast_failure_returns_503(self):
+        import json
+
+        import omlx.server as srv
+
+        async def _raise_fast():
+            raise DecodeMemoryExceededError(
+                message="[metal::malloc] Resource limit (499000) exceeded.",
+                request_id="req-decode-fast",
+            )
+
+        resp = await srv._json_response_or_keepalive(self._Request(), _raise_fast())
+        assert resp.status_code == 503
+        body = json.loads(resp.body)
+        assert body["error"]["code"] == "decode_memory_exceeded"
+        assert body["error"]["omlx_code"] == "decode_memory_exceeded"
 
     @pytest.mark.asyncio
     async def test_fast_failure_releases_lease(self):
@@ -486,3 +566,54 @@ class TestStreamingErrorPayload:
 
         body = srv._streaming_error_payload(ValueError("boom"), "chat streaming")
         assert body == {"error": {"message": "boom", "type": "server_error"}}
+
+    def test_decode_memory_keeps_structured_body(self):
+        import omlx.server as srv
+
+        e = DecodeMemoryExceededError(
+            message="[metal::malloc] Resource limit (499000) exceeded.",
+            request_id="req-decode-stream",
+        )
+        body = srv._streaming_error_payload(e, "chat streaming")
+        assert body == {
+            "type": "error",
+            "error": {
+                "message": (
+                    "oMLX failed this request because Metal refused an "
+                    "allocation during decode: "
+                    "[metal::malloc] Resource limit (499000) exceeded. "
+                    "Retry shortly; if it recurs, free system memory or reduce "
+                    "concurrent requests / context length."
+                ),
+                "type": "server_error",
+                "param": None,
+                "code": "decode_memory_exceeded",
+                "omlx_code": "decode_memory_exceeded",
+            },
+        }
+
+
+class TestDecodeMemoryHandler:
+    """#6355: a Metal allocation refusal during decode maps to HTTP 503."""
+
+    def test_returns_503_with_decode_memory_code(self):
+        with TestClient(_build_test_app()) as client:
+            resp = client.get("/v1/raise-decode-oom")
+        assert resp.status_code == 503
+        body = resp.json()
+        assert body == {
+            "type": "error",
+            "error": {
+                "message": (
+                    "oMLX failed this request because Metal refused an "
+                    "allocation during decode: "
+                    "[metal::malloc] Resource limit (499000) exceeded. "
+                    "Retry shortly; if it recurs, free system memory or reduce "
+                    "concurrent requests / context length."
+                ),
+                "type": "server_error",
+                "param": None,
+                "code": "decode_memory_exceeded",
+                "omlx_code": "decode_memory_exceeded",
+            },
+        }

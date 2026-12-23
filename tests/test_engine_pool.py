@@ -6138,6 +6138,16 @@ class TestIsMetalOutOfMemory:
 
         assert is_metal_out_of_memory(exc) is True
 
+    def test_metal_malloc_resource_limit_matches(self):
+        exc = RuntimeError("[metal::malloc] Resource limit (499000) exceeded.")
+        assert is_metal_out_of_memory(exc) is True
+
+        outer = RuntimeError("decode step failed")
+        outer.__cause__ = exc
+        assert is_metal_out_of_memory(outer) is True
+
+        assert is_metal_out_of_memory(RuntimeError("Resource limit exceeded")) is False
+
 
 def _profile_pool(models, tmp_path, base, **profiles):
     pool = _make_pool(ceiling=10 * 1024**3)
