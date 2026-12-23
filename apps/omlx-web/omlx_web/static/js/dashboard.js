@@ -2397,7 +2397,7 @@
                     qwen35_ane_prefill_max_layers: s.qwen35_ane_prefill_max_layers || 64,
                     qwen35_ane_prefill_dual_ane: s.qwen35_ane_prefill_dual_ane !== false,
                     qwen35_ane_prefill_gdn: s.qwen35_ane_prefill_gdn !== false,
-                    qwen35_ane_prefill_gdn_fraction: s.qwen35_ane_prefill_gdn_fraction ?? 0.5,
+                    qwen35_ane_prefill_gdn_fraction: s.qwen35_ane_prefill_gdn_fraction ?? model?.ane_prefill_default_gdn_fraction ?? 0.5,
                     qwen35_ane_prefill_gdn_max_layers: s.qwen35_ane_prefill_gdn_max_layers ?? 48,
                     qwen35_ane_prefill_cpu_enabled: s.qwen35_ane_prefill_cpu_enabled || false,
                     qwen35_ane_prefill_cpu_fraction: s.qwen35_ane_prefill_cpu_fraction ?? 0.135,
@@ -2427,7 +2427,7 @@
                     mtp_compatibility_reason: model?.mtp_compatibility_reason || '',
                     is_paroquant: model?.is_paroquant === true,
                     paroquant_reason: model?.paroquant_reason || '',
-                    qwen35_ane_prefill_shared_fraction: s.qwen35_ane_prefill_shared_fraction ?? 1,
+                    qwen35_ane_prefill_shared_fraction: s.qwen35_ane_prefill_shared_fraction ?? model?.ane_prefill_default_shared_fraction ?? 1,
                     vlm_mtp_enabled: s.vlm_mtp_enabled || false,
                     vlm_mtp_draft_model: s.vlm_mtp_draft_model || '',
                     vlm_mtp_draft_block_size: s.vlm_mtp_draft_block_size ?? null,
@@ -3058,6 +3058,19 @@
                     patch.qwen35_ane_prefill_fraction = Number(recommendation.mlp_fraction);
                     if (recommendation.backend === 'k2') {
                         patch.qwen35_ane_prefill_shared_fraction = recommendation.shared_fraction;
+                    } else if (recommendation.backend === 'mistral5' || recommendation.backend === 'qwen4') {
+                        patch.qwen35_ane_prefill_dual_ane = recommendation.dual_ane;
+                        patch.qwen35_ane_prefill_tail_padding_min_tokens = Number(
+                            recommendation.tail_padding_min_tokens ?? 0
+                        );
+                        patch.qwen35_ane_prefill_causal_pipeline = !!recommendation.causal_pipeline;
+                        patch.qwen35_ane_prefill_shared_fraction = Number(
+                            recommendation.shared_fraction ?? 0
+                        );
+                        patch.qwen35_ane_prefill_gdn = !!recommendation.gdn_enabled;
+                        patch.qwen35_ane_prefill_gdn_fraction = Number(
+                            recommendation.gdn_fraction ?? 0
+                        );
                     } else {
                         patch.qwen35_ane_prefill_dual_ane = recommendation.dual_ane;
                         patch.qwen35_ane_prefill_tail_padding_min_tokens = recommendation.tail_padding_min_tokens;

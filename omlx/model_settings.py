@@ -141,10 +141,12 @@ def ane_prefill_backend(model_type: str | None) -> str | None:
     model_type = (model_type or "").lower().replace("-", "_")
     if model_type == "k2_horizon":
         return "k2"
+    if model_type == "mistral_large5":
+        return "mistral5"
     if model_type.startswith(("qwen3_5", "qwen3_6", "qwen3_8")):
         return "qwen"
     if is_qwen4_exp_model_type(model_type):
-        return "qwen"
+        return "qwen4"
     return None
 
 
@@ -152,7 +154,28 @@ def ane_prefill_fraction(value: float | None, model_type: str | None) -> float:
     """Resolve an unset split without changing an explicitly saved fraction."""
     if value is not None:
         return value
-    return 1 / 3 if ane_prefill_backend(model_type) == "k2" else 0.53
+    backend = ane_prefill_backend(model_type)
+    if backend == "k2":
+        return 1 / 3
+    if backend == "mistral5":
+        return 0.55
+    if backend == "qwen4":
+        return 0.0
+    return 0.53
+
+
+def ane_prefill_gdn_fraction(value: float | None, model_type: str | None) -> float:
+    """Resolve an unset GDN/GDP ANE split for the model's backend."""
+    if value is not None:
+        return float(value)
+    return 1.0 if ane_prefill_backend(model_type) in ("mistral5", "qwen4") else 0.50
+
+
+def ane_prefill_shared_fraction(value: float | None, model_type: str | None) -> float:
+    """Resolve an unset shared-expert ANE split for the model's backend."""
+    if value is not None:
+        return float(value)
+    return 0.0 if ane_prefill_backend(model_type) in ("mistral5", "qwen4") else 1.0
 
 
 def validate_ane_prefill(settings: dict, model_type: str | None) -> None:
@@ -171,24 +194,31 @@ def validate_ane_prefill(settings: dict, model_type: str | None) -> None:
     )
     causal_pipeline = bool(settings.get("qwen35_ane_prefill_causal_pipeline", False))
     max_qwen_fraction = 1.0 if causal_pipeline else 0.90
-    valid_fraction = (
-        0 < fraction <= 1
-        if backend == "k2"
-        else 0.05 <= fraction <= max_qwen_fraction
-    )
+    if backend == "k2":
+        valid_fraction = 0 < fraction <= 1
+        bounds = "in (0, 1]"
+    elif backend in ("mistral5", "qwen4"):
+        valid_fraction = 0 <= fraction <= 1
+        bounds = "in [0, 1]"
+    else:
+        valid_fraction = 0.05 <= fraction <= max_qwen_fraction
+        bounds = f"between 0.05 and {max_qwen_fraction:.2f}"
     if not valid_fraction:
-        bounds = (
-            "in (0, 1]"
-            if backend == "k2"
-            else f"between 0.05 and {max_qwen_fraction:.2f}"
-        )
         raise ValueError(f"MLP ANE fraction must be {bounds}.")
     attn_mlp_fraction = settings.get("qwen35_ane_prefill_attn_mlp_fraction")
     if attn_mlp_fraction is not None and not 0.05 <= float(attn_mlp_fraction) <= 1.0:
         raise ValueError("Full-Attention MLP ANE fraction must be between 0.05 and 1.0.")
-    shared = settings.get("qwen35_ane_prefill_shared_fraction", 1.0)
-    if shared is None or not 0 <= shared <= 1:
+    shared = ane_prefill_shared_fraction(
+        settings.get("qwen35_ane_prefill_shared_fraction"), model_type
+    )
+    if not 0 <= shared <= 1:
         raise ValueError("ANE shared fraction must be in [0, 1].")
+    if backend in ("mistral5", "qwen4"):
+        gdn_frac = ane_prefill_gdn_fraction(
+            settings.get("qwen35_ane_prefill_gdn_fraction"), model_type
+        )
+        if not 0 <= gdn_frac <= 1:
+            raise ValueError("ANE GDN/GDP fraction must be in [0, 1].")
     if backend == "k2" and settings.get("qwen35_ane_prefill_enabled"):
         for name in (
             "dflash_enabled",
@@ -604,12 +634,12 @@ class ModelSettings:
     qwen35_ane_prefill_sequence_length: int = 2048
     qwen35_ane_prefill_tail_padding_min_tokens: int = 0
     qwen35_ane_prefill_fraction: Optional[float] = None  # Backend default
-    qwen35_ane_prefill_shared_fraction: float = 1.0
+    qwen35_ane_prefill_shared_fraction: Optional[float] = None  # Backend default
     qwen35_ane_prefill_fused_down: bool = False
     qwen35_ane_prefill_max_layers: int = 64
     qwen35_ane_prefill_dual_ane: bool = True
     qwen35_ane_prefill_gdn: bool = True
-    qwen35_ane_prefill_gdn_fraction: float = 0.50
+    qwen35_ane_prefill_gdn_fraction: Optional[float] = None  # Backend default
     qwen35_ane_prefill_gdn_max_layers: int = 48
     qwen35_ane_prefill_cpu_enabled: bool = False
     qwen35_ane_prefill_cpu_fraction: float = 0.135

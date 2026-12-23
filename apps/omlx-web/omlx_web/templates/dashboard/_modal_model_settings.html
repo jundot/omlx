@@ -1409,7 +1409,7 @@
                     <p x-show="effectiveExternalEngine()" x-cloak class="text-xs text-amber-700 mb-3">{{ t('modal.model_settings.external_engine_section_note') }}</p>
                     <div class="{{ ms_rows }}" :class="effectiveExternalEngine() ? 'opacity-40 pointer-events-none' : ''">
                         <!-- Qwen 3.5/3.6/3.8 private ANE/GPU prompt processing -->
-                        <template x-if="['qwen', 'k2'].includes(selectedModel?.ane_prefill_backend)">
+                        <template x-if="['qwen', 'k2', 'mistral5', 'qwen4'].includes(selectedModel?.ane_prefill_backend)">
                             <div x-data="{ advanced: false }" x-effect="if (!showModelSettingsModal || aneTuning.running) advanced = false" class="px-4 py-3.5 space-y-3">
                                 <div class="flex items-start justify-between gap-3">
                                     <div class="min-w-0">
@@ -1669,7 +1669,136 @@
                                     </label>
                                 </div>
                                     </template>
-                                    <details x-show="!aneTuning.running && selectedModel?.ane_prefill_backend !== 'k2'" x-cloak
+                                    <template x-if="selectedModel?.ane_prefill_backend === 'mistral5'">
+                                <div class="space-y-4 pt-1">
+                                    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                                        <div>
+                                            <label class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_prompt_block') }}</label>
+                                            <input type="number"
+                                                   x-model.number="modelSettings.qwen35_ane_prefill_sequence_length"
+                                                   min="1024" step="64" required placeholder="2048"
+                                                   class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
+                                        </div>
+                                        <div>
+                                            <label class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_tail_padding') }}</label>
+                                            <input type="number"
+                                                   x-model.number="modelSettings.qwen35_ane_prefill_tail_padding_min_tokens"
+                                                   min="0" step="1" required placeholder="0"
+                                                   class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
+                                        </div>
+                                        <div>
+                                            <label class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_gdn_fraction') }}</label>
+                                            <input type="number"
+                                                   x-model.number="modelSettings.qwen35_ane_prefill_gdn_fraction"
+                                                   min="0" max="1" step="0.05" placeholder="1.0"
+                                                   class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
+                                        </div>
+                                        <div>
+                                            <label class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_mlp_fraction') }}</label>
+                                            <input type="number"
+                                                   x-model.number="modelSettings.qwen35_ane_prefill_fraction"
+                                                   min="0" max="1" step="0.05" placeholder="0.55"
+                                                   class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
+                                        </div>
+                                        <div>
+                                            <label class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.k2_ane_shared') }}</label>
+                                            <input type="number"
+                                                   x-model.number="modelSettings.qwen35_ane_prefill_shared_fraction"
+                                                   min="0" max="1" step="0.05" placeholder="0.0"
+                                                   class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
+                                        </div>
+                                    </div>
+                                    <div class="flex items-start justify-between gap-3 pt-3 border-t border-neutral-200">
+                                        <div class="min-w-0">
+                                            <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.qwen_ane_dual') }}</span>
+                                            <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.qwen_ane_dual_hint') }}</p>
+                                        </div>
+                                        <button type="button"
+                                                @click="modelSettings.qwen35_ane_prefill_dual_ane = !modelSettings.qwen35_ane_prefill_dual_ane"
+                                                :disabled="modelSettings.qwen35_ane_prefill_causal_pipeline"
+                                                :class="[modelSettings.qwen35_ane_prefill_dual_ane ? 'bg-black' : 'bg-neutral-200', modelSettings.qwen35_ane_prefill_causal_pipeline ? 'opacity-40 cursor-not-allowed' : '']"
+                                                role="switch"
+                                                :aria-checked="modelSettings.qwen35_ane_prefill_dual_ane ? 'true' : 'false'"
+                                                class="relative flex-shrink-0 w-11 h-6 mt-0.5 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
+                                            <span :class="modelSettings.qwen35_ane_prefill_dual_ane ? 'translate-x-5' : 'translate-x-0'"
+                                                  class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
+                                        </button>
+                                    </div>
+                                    <div class="flex items-start justify-between gap-3 pt-3 border-t border-neutral-200">
+                                        <div class="min-w-0">
+                                            <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.qwen_ane_pipeline') }}</span>
+                                            <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.qwen_ane_pipeline_hint') }}</p>
+                                        </div>
+                                        <button type="button"
+                                                @click="modelSettings.qwen35_ane_prefill_causal_pipeline = !modelSettings.qwen35_ane_prefill_causal_pipeline; if (modelSettings.qwen35_ane_prefill_causal_pipeline) { modelSettings.qwen35_ane_prefill_dual_ane = true; modelSettings.qwen35_ane_prefill_gdn = true; modelSettings.qwen35_ane_prefill_shared_fraction = 0; }"
+                                                :class="modelSettings.qwen35_ane_prefill_causal_pipeline ? 'bg-black' : 'bg-neutral-200'"
+                                                role="switch"
+                                                :aria-checked="modelSettings.qwen35_ane_prefill_causal_pipeline ? 'true' : 'false'"
+                                                class="relative flex-shrink-0 w-11 h-6 mt-0.5 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
+                                            <span :class="modelSettings.qwen35_ane_prefill_causal_pipeline ? 'translate-x-5' : 'translate-x-0'"
+                                                  class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
+                                        </button>
+                                    </div>
+                                </div>
+                                    </template>
+                                    <template x-if="selectedModel?.ane_prefill_backend === 'qwen4'">
+                                <div class="space-y-4 pt-1">
+                                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                        <div>
+                                            <label class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_prompt_block') }}</label>
+                                            <input type="number"
+                                                   x-model.number="modelSettings.qwen35_ane_prefill_sequence_length"
+                                                   min="1024" step="64" required placeholder="4096"
+                                                   class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
+                                        </div>
+                                        <div>
+                                            <label class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.qwen_ane_tail_padding') }}</label>
+                                            <input type="number"
+                                                   x-model.number="modelSettings.qwen35_ane_prefill_tail_padding_min_tokens"
+                                                   min="0" step="1" required placeholder="0"
+                                                   class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
+                                        </div>
+                                        <div>
+                                            <label class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.k2_ane_shared') }}</label>
+                                            <input type="number"
+                                                   x-model.number="modelSettings.qwen35_ane_prefill_shared_fraction"
+                                                   min="0" max="1" step="0.5" placeholder="0.0"
+                                                   class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
+                                        </div>
+                                    </div>
+                                    <div class="flex items-start justify-between gap-3 pt-3 border-t border-neutral-200">
+                                        <div class="min-w-0">
+                                            <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.qwen_ane_dual') }}</span>
+                                            <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.qwen_ane_dual_hint') }}</p>
+                                        </div>
+                                        <button type="button"
+                                                @click="modelSettings.qwen35_ane_prefill_dual_ane = !modelSettings.qwen35_ane_prefill_dual_ane"
+                                                :class="modelSettings.qwen35_ane_prefill_dual_ane ? 'bg-black' : 'bg-neutral-200'"
+                                                role="switch"
+                                                :aria-checked="modelSettings.qwen35_ane_prefill_dual_ane ? 'true' : 'false'"
+                                                class="relative flex-shrink-0 w-11 h-6 mt-0.5 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
+                                            <span :class="modelSettings.qwen35_ane_prefill_dual_ane ? 'translate-x-5' : 'translate-x-0'"
+                                                  class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
+                                        </button>
+                                    </div>
+                                    <div class="flex items-start justify-between gap-3 pt-3 border-t border-neutral-200">
+                                        <div class="min-w-0">
+                                            <span class="text-sm font-medium text-neutral-700">{{ t('modal.model_settings.qwen_ane_pipeline') }}</span>
+                                            <p class="text-xs text-neutral-500 mt-0.5">{{ t('modal.model_settings.qwen_ane_pipeline_hint') }}</p>
+                                        </div>
+                                        <button type="button"
+                                                @click="modelSettings.qwen35_ane_prefill_causal_pipeline = !modelSettings.qwen35_ane_prefill_causal_pipeline; if (modelSettings.qwen35_ane_prefill_causal_pipeline) { modelSettings.qwen35_ane_prefill_gdn = true; }"
+                                                :class="modelSettings.qwen35_ane_prefill_causal_pipeline ? 'bg-black' : 'bg-neutral-200'"
+                                                role="switch"
+                                                :aria-checked="modelSettings.qwen35_ane_prefill_causal_pipeline ? 'true' : 'false'"
+                                                class="relative flex-shrink-0 w-11 h-6 mt-0.5 rounded-full transition-colors duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-black">
+                                            <span :class="modelSettings.qwen35_ane_prefill_causal_pipeline ? 'translate-x-5' : 'translate-x-0'"
+                                                  class="block w-5 h-5 bg-white rounded-full shadow-sm transform transition-transform duration-300 absolute top-0.5 left-0.5"></span>
+                                        </button>
+                                    </div>
+                                </div>
+                                    </template>
+                                    <details x-show="!aneTuning.running && selectedModel?.ane_prefill_backend === 'qwen'" x-cloak
                                              class="rounded-lg border border-neutral-200 bg-white px-3 py-2">
                                         <summary class="cursor-pointer select-none text-xs font-medium text-neutral-700">
                                             {{ t('modal.model_settings.qwen_ane_tune_overrides') }}

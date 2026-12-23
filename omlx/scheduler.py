@@ -3784,7 +3784,10 @@ class Scheduler:
             getattr(self.model, "language_model", None),
         ):
             pipeline = getattr(candidate, "_omlx_ane_causal_pipeline_config", None)
-            if getattr(pipeline, "active", False) is True:
+            if (
+                getattr(pipeline, "active", False) is True
+                and getattr(pipeline, "causal_pipeline", True) is True
+            ):
                 self._qwen35_ane_pipeline = pipeline
                 return 2 * pipeline.sequence_length
         return 0
@@ -3795,6 +3798,24 @@ class Scheduler:
             causal_floor = self._detect_qwen35_ane_causal_prefill_floor()
             if causal_floor > 0:
                 return causal_floor
+            for candidate in (
+                self.model,
+                getattr(self.model, "_vlm_model", None),
+                getattr(self.model, "_language_model", None),
+                getattr(self.model, "language_model", None),
+            ):
+                if getattr(candidate, "_omlx_ane_backend", None) in (
+                    "mistral5",
+                    "qwen4",
+                ) and (
+                    getattr(candidate, "_omlx_ane_mlp_prefill_count", 0)
+                    or getattr(candidate, "_omlx_ane_gdn_prefill_count", 0)
+                ):
+                    m5_seq = int(
+                        getattr(candidate, "_omlx_ane_prefill_sequence_length", 0) or 0
+                    )
+                    if m5_seq > 0:
+                        return m5_seq
             model_type = str(getattr(self.model, "model_type", "") or "")
             if not model_type:
                 model_type = str(

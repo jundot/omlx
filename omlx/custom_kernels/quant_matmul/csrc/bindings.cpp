@@ -232,6 +232,26 @@ NB_MODULE(_ext, m) {
           "start"_a,
           "stop"_a,
           nb::call_guard<nb::gil_scoped_release>());
+  nb::class_<omlx::quant_matmul::AneClampedReLU2BankBuilder>(
+      m, "AneClampedReLU2BankBuilder")
+      .def(nb::init<int>(), "sequence_length"_a)
+      .def(
+          "add",
+          &omlx::quant_matmul::AneClampedReLU2BankBuilder::add,
+          "w1_weight"_a,
+          "w2_weight"_a,
+          "clamp_scale"_a = 16.0f,
+          nb::call_guard<nb::gil_scoped_release>())
+      .def_prop_ro(
+          "size",
+          &omlx::quant_matmul::AneClampedReLU2BankBuilder::size)
+      .def(
+          "compile",
+          &omlx::quant_matmul::AneClampedReLU2BankBuilder::compile,
+          "ane_instance"_a,
+          "start"_a,
+          "stop"_a,
+          nb::call_guard<nb::gil_scoped_release>());
   m.def(
       "ane_compile_linear",
       static_cast<std::shared_ptr<

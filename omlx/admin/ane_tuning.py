@@ -47,7 +47,7 @@ _REFINE_SLOT = 5
 
 class ANETuningRequest(BaseModel):
     model_id: str
-    backend: Literal["qwen", "k2"] = "qwen"
+    backend: Literal["qwen", "k2", "mistral5", "qwen4"] = "qwen"
     sequence_length: int = 2048
     repeats: int = 2
     allow_cpu: bool = True
@@ -228,9 +228,72 @@ def _planned_rows() -> list[_Candidate]:
     ]
 
 
+def _planned_mistral5_rows() -> list[_Candidate]:
+    return [
+        _Candidate("GPU only", False, backend="mistral5"),
+        _Candidate(
+            "Shortcut-MoE & GDP calibration",
+            True,
+            stage="calibration",
+            backend="mistral5",
+        ),
+        _Candidate(
+            "Dense FFN & shared calibration",
+            True,
+            stage="calibration",
+            backend="mistral5",
+        ),
+        _Candidate("Predicted optimum", True, backend="mistral5"),
+        _Candidate("Full-model runner-up", True, backend="mistral5"),
+    ]
+
+
+def _planned_qwen4_rows() -> list[_Candidate]:
+    return [
+        _Candidate("GPU only", False, backend="qwen4"),
+        _Candidate(
+            "Single-chunk ANE",
+            True,
+            mlp_fraction=0.0,
+            gdn_enabled=True,
+            gdn_fraction=1.0,
+            shared_fraction=0.0,
+            causal_pipeline=False,
+            backend="qwen4",
+        ),
+        _Candidate(
+            "Causal 2-chunk pipeline",
+            True,
+            mlp_fraction=0.0,
+            gdn_enabled=True,
+            gdn_fraction=1.0,
+            shared_fraction=0.0,
+            causal_pipeline=True,
+            backend="qwen4",
+        ),
+        _Candidate(
+            "Causal 2-chunk + FP16 shared",
+            True,
+            mlp_fraction=0.0,
+            gdn_enabled=True,
+            gdn_fraction=1.0,
+            shared_fraction=1.0,
+            causal_pipeline=True,
+            backend="qwen4",
+        ),
+    ]
+
+
 def create_run(request: ANETuningRequest) -> ANETuningRun:
     fractions = _fraction_grid() if request.backend == "qwen" else []
-    planned = _planned_rows() if request.backend == "qwen" else []
+    if request.backend == "qwen":
+        planned = _planned_rows()
+    elif request.backend == "mistral5":
+        planned = _planned_mistral5_rows()
+    elif request.backend == "qwen4":
+        planned = _planned_qwen4_rows()
+    else:
+        planned = []
     run = ANETuningRun(
         tuning_id=str(uuid.uuid4()),
         request=request,
@@ -238,6 +301,15 @@ def create_run(request: ANETuningRequest) -> ANETuningRun:
         results=[_empty_result(candidate) for candidate in planned],
     )
     if request.backend == "k2":
+        _runs[run.tuning_id] = run
+        return run
+    if request.backend == "mistral5":
+        # GPU baseline + GDP sweep (4) + Dense/Shared sweep (6) + 2 full-model checks
+        run.total = 13
+        _runs[run.tuning_id] = run
+        return run
+    if request.backend == "qwen4":
+        run.total = len(planned)
         _runs[run.tuning_id] = run
         return run
     # This is an upper bound until the loaded checkpoint tells us whether CPU
@@ -483,6 +555,76 @@ def _settings_for_candidate(base: Any, request: ANETuningRequest, candidate: _Ca
             setattr(settings, field, False)
         settings.__post_init__()
         return settings
+    if candidate.backend == "mistral5":
+        settings.qwen35_ane_prefill_fraction = (
+            float(candidate.mlp_fraction)
+            if candidate.mlp_fraction is not None
+            else 0.0
+        )
+        settings.qwen35_ane_prefill_shared_fraction = float(candidate.shared_fraction)
+        settings.qwen35_ane_prefill_gdn = bool(
+            candidate.gdn_enabled and request.allow_ane_gdn
+        )
+        settings.qwen35_ane_prefill_gdn_fraction = (
+            float(candidate.gdn_fraction)
+            if candidate.gdn_fraction is not None and request.allow_ane_gdn
+            else 0.0
+        )
+        settings.qwen35_ane_prefill_dual_ane = bool(
+            getattr(base, "qwen35_ane_prefill_dual_ane", True)
+        )
+        settings.qwen35_ane_prefill_cpu_enabled = False
+        settings.qwen35_ane_prefill_fused_down = False
+        causal_active = bool(
+            candidate.enabled
+            and candidate.causal_pipeline
+            and request.allow_causal_pipeline
+            and settings.qwen35_ane_prefill_dual_ane
+            and settings.qwen35_ane_prefill_gdn
+        )
+        settings.qwen35_ane_prefill_causal_pipeline = causal_active
+        if causal_active:
+            settings.qwen35_ane_prefill_shared_fraction = 0.0
+        settings.qwen35_ane_prefill_tail_padding_min_tokens = 0
+        if hasattr(settings, "dflash_enabled"):
+            settings.dflash_enabled = False
+        if hasattr(settings, "specprefill_enabled"):
+            settings.specprefill_enabled = False
+        settings.__post_init__()
+        return settings
+    if candidate.backend == "qwen4":
+        settings.qwen35_ane_prefill_fraction = 0.0
+        settings.qwen35_ane_prefill_gdn = bool(
+            candidate.enabled and candidate.gdn_enabled and request.allow_ane_gdn
+        )
+        settings.qwen35_ane_prefill_gdn_fraction = (
+            float(candidate.gdn_fraction)
+            if candidate.enabled
+            and candidate.gdn_fraction is not None
+            and request.allow_ane_gdn
+            else 0.0
+        )
+        settings.qwen35_ane_prefill_shared_fraction = (
+            float(candidate.shared_fraction) if candidate.enabled else 0.0
+        )
+        settings.qwen35_ane_prefill_dual_ane = bool(
+            getattr(base, "qwen35_ane_prefill_dual_ane", True)
+        )
+        settings.qwen35_ane_prefill_cpu_enabled = False
+        settings.qwen35_ane_prefill_fused_down = False
+        settings.qwen35_ane_prefill_causal_pipeline = bool(
+            candidate.enabled
+            and candidate.causal_pipeline
+            and request.allow_causal_pipeline
+            and settings.qwen35_ane_prefill_gdn
+        )
+        settings.qwen35_ane_prefill_tail_padding_min_tokens = 0
+        if hasattr(settings, "dflash_enabled"):
+            settings.dflash_enabled = False
+        if hasattr(settings, "specprefill_enabled"):
+            settings.specprefill_enabled = False
+        settings.__post_init__()
+        return settings
     settings.qwen35_ane_prefill_fused_down = bool(
         candidate.enabled and candidate.fused_down
     )
@@ -657,7 +799,11 @@ async def _measure_candidate(
     if candidate.causal_pipeline:
         model = _loaded_model(engine)
         pipeline = getattr(model, "_omlx_ane_causal_pipeline_config", None)
-        if pipeline is None or not pipeline.active:
+        if (
+            pipeline is None
+            or not pipeline.active
+            or not getattr(pipeline, "causal_pipeline", True)
+        ):
             raise RuntimeError("ANE did not process two chunks together")
         candidate = replace(candidate, attn_q_gate=pipeline.attn_q_gate)
 
@@ -735,7 +881,8 @@ async def _measure_candidate(
                             else 0
                         ),
                     }
-                    if candidate.enabled and candidate.backend == "qwen"
+                    if candidate.enabled
+                    and candidate.backend in ("qwen", "mistral5", "qwen4")
                     else None
                 ),
             )
@@ -767,11 +914,24 @@ async def _measure_candidate(
         ):
             raise RuntimeError("K2 ANE candidate did not record native execution")
 
+    if candidate.backend == "mistral5":
+        require_mlp = bool(
+            (candidate.mlp_fraction or 0.0) > 0.0
+            or (candidate.shared_fraction or 0.0) > 0.0
+            or candidate.causal_pipeline
+        )
+        require_gdn = bool(candidate.gdn_enabled and (candidate.gdn_fraction or 0.0) > 0.0)
+    elif candidate.backend == "qwen4":
+        require_mlp = bool((candidate.shared_fraction or 0.0) >= 0.5)
+        require_gdn = bool(candidate.gdn_enabled and (candidate.gdn_fraction or 0.0) > 0.0)
+    else:
+        require_mlp = candidate.enabled
+        require_gdn = candidate.gdn_enabled
     observations = [
         _ane_execution_observed(
             trace,
-            require_mlp=candidate.enabled,
-            require_gdn=candidate.gdn_enabled,
+            require_mlp=require_mlp,
+            require_gdn=require_gdn,
         )
         for trace in traces
     ]
@@ -2551,6 +2711,12 @@ async def run_tuning(run: ANETuningRun, engine_pool: Any) -> None:
     if run.request.backend == "k2":
         await _run_k2_tuning(run, engine_pool)
         return
+    if run.request.backend == "mistral5":
+        await _run_mistral5_tuning(run, engine_pool)
+        return
+    if run.request.backend == "qwen4":
+        await _run_qwen4_tuning(run, engine_pool)
+        return
     # The serve path skips ANE gracefully when the private runtime is
     # missing, but the tuner used to find out only deep inside the
     # bank-split ladder — failing the run and leaving the model unloaded
@@ -3055,5 +3221,947 @@ async def _run_k2_tuning(run: ANETuningRun, engine_pool: Any) -> None:
             terminal = "error", "error", "Test model cleanup failed"
             run.recommendation = None
             run.error_message = run.termination_reason = _exception_reason(exc)
+        finally:
+            run.status, run.phase, run.message = terminal
+
+
+_M5_GDP_SLOT = 1
+_M5_FFN_SLOT = 2
+_M5_VERIFY_SLOT = 3
+_M5_RUNNER_UP_SLOT = 4
+
+
+@dataclass(frozen=True)
+class _Mistral5CalibrationChoice:
+    dual_ane: bool
+    gdn_enabled: bool
+    gdn_fraction: float
+    mlp_fraction: float
+    shared_fraction: float
+    runner_up_gdn_fraction: float | None = None
+    runner_up_mlp_fraction: float | None = None
+    runner_up_shared_fraction: float | None = None
+    runner_up_reason: str | None = None
+
+
+def _time_mistral5_layer(layer: Any, streams: Any, repeats: int = 5) -> float:
+    import mlx.core as mx
+
+    # Warmup (compiles/jits ANE & Metal pipelines)
+    out, _ = layer(streams, mask=None, cache=None)
+    mx.eval(out)
+    mx.synchronize()
+
+    samples: list[float] = []
+    for _ in range(repeats):
+        t0 = time.perf_counter()
+        out, _ = layer(streams, mask=None, cache=None)
+        mx.eval(out)
+        mx.synchronize()
+        samples.append((time.perf_counter() - t0) * 1000.0)
+    return float(statistics.median(samples))
+
+
+def _calibrate_mistral5_sync(
+    run: ANETuningRun,
+    engine: Any,
+    base_settings: Any,
+) -> _Mistral5CalibrationChoice:
+    import mlx.core as mx
+
+    from ..patches.mistral_large5.ane_prefill import (
+        disable_mistral5_ane_prefill,
+        enable_layers_for_calibration,
+        find_representative_layers,
+    )
+
+    model = _loaded_model(engine)
+    moe_layer, dense_layer = find_representative_layers(model)
+    if moe_layer is None and dense_layer is None:
+        raise RuntimeError(
+            "No eligible Mistral Large 5 affine GDP/FFN layers found for ANE tuning."
+        )
+
+    seq_len = int(run.request.sequence_length)
+    dual_ane = bool(getattr(base_settings, "qwen35_ane_prefill_dual_ane", True))
+    lang = getattr(model, "language_model", model)
+    inner = getattr(lang, "model", None)
+    ref_layer = moe_layer or dense_layer
+    num_streams = int(
+        getattr(inner, "num_residual_streams", 0)
+        or ref_layer.attention_wide_residual.read_logit.shape[0]
+    )
+    hidden_size = int(ref_layer.input_layernorm.weight.shape[0])
+    embed_dtype = mx.bfloat16
+    with suppress(Exception):
+        embed_dtype = ref_layer.self_attn.wqkv_gate.scales.dtype
+
+    streams = (
+        mx.random.normal((1, seq_len, num_streams, hidden_size)).astype(embed_dtype)
+        * 0.5
+    )
+    mx.eval(streams)
+
+    effective_dual = dual_ane
+    best_gdn = 0.0
+    best_mlp = 0.0
+    best_shared = 0.0
+    runner_up_gdn: float | None = None
+    runner_up_mlp: float | None = None
+    runner_up_shared: float | None = None
+    runner_up_reason: str | None = None
+
+    try:
+        # Stage 1: Shortcut-MoE + GDP wqkv_gate overlap calibration
+        _set_phase_running(
+            run, _M5_GDP_SLOT, "Calibrating Shortcut-MoE + GDP wqkv_gate ANE split…"
+        )
+        if moe_layer is not None and run.request.allow_ane_gdn:
+            disable_mistral5_ane_prefill(model)
+            gpu_moe_ms = _time_mistral5_layer(moe_layer, streams, repeats=4)
+            run.current += 1
+            best_moe_ms = gpu_moe_ms
+            gdn_grid = (0.50, 0.75, 1.0)
+            gdn_timings: list[tuple[float, float]] = [(0.0, gpu_moe_ms)]
+            for frac in gdn_grid:
+                _check_calibration_cancelled(run)
+                run.message = (
+                    f"Calibrating Shortcut-MoE GDP wqkv_gate (fraction={frac:.2f})…"
+                )
+                eff_dual, attached = enable_layers_for_calibration(
+                    [moe_layer],
+                    sequence_length=seq_len,
+                    gdn=True,
+                    gdn_fraction=frac,
+                    shared_fraction=0.0,
+                    mlp_fraction=0.0,
+                    dual_ane=effective_dual,
+                )
+                effective_dual = eff_dual
+                if attached > 0:
+                    ms = _time_mistral5_layer(moe_layer, streams, repeats=5)
+                    gdn_timings.append((frac, ms))
+                    if ms < best_moe_ms * 0.99:
+                        best_moe_ms = ms
+                        best_gdn = frac
+                run.current += 1
+                _preview_phase(
+                    run,
+                    _M5_GDP_SLOT,
+                    detail=(
+                        f"Best GDP={best_gdn:.2f} ({best_moe_ms:.1f} ms vs "
+                        f"GPU {gpu_moe_ms:.1f} ms)"
+                    ),
+                    latency_ms=best_moe_ms,
+                    gdn_enabled=best_gdn > 0.0,
+                    gdn_fraction=best_gdn if best_gdn > 0.0 else None,
+                )
+            _complete_phase(
+                run,
+                _M5_GDP_SLOT,
+                detail=(
+                    f"Shortcut-MoE GDP={best_gdn:.2f} ({best_moe_ms:.1f} ms vs "
+                    f"GPU {gpu_moe_ms:.1f} ms, dual_ane={effective_dual})"
+                ),
+                latency_ms=best_moe_ms,
+                gdn_enabled=best_gdn > 0.0,
+                gdn_fraction=best_gdn if best_gdn > 0.0 else None,
+            )
+            # Track closest non-zero runner-up for full-model check if needed
+            non_best = [
+                (f, t) for f, t in gdn_timings if f > 0.0 and f != best_gdn
+            ]
+            if non_best:
+                non_best.sort(key=lambda item: item[1])
+                if best_gdn > 0.0 and non_best[0][1] <= best_moe_ms * 1.05:
+                    runner_up_gdn = non_best[0][0]
+        else:
+            _complete_phase(
+                run,
+                _M5_GDP_SLOT,
+                detail="GDP calibration skipped",
+                latency_ms=None,
+                gdn_enabled=False,
+                gdn_fraction=None,
+            )
+            run.current += 4
+
+        # Stage 2: Dense FFN and Shared-expert calibration
+        _set_phase_running(
+            run, _M5_FFN_SLOT, "Calibrating Dense FFN and shared-expert ANE splits…"
+        )
+        dense_gpu_ms = 0.0
+        best_dense_ms = 0.0
+        if dense_layer is not None:
+            disable_mistral5_ane_prefill(model)
+            dense_gpu_ms = _time_mistral5_layer(dense_layer, streams, repeats=4)
+            best_dense_ms = dense_gpu_ms
+            run.current += 1
+            mlp_grid = (0.45, 0.55, 0.65)
+            for frac in mlp_grid:
+                _check_calibration_cancelled(run)
+                run.message = f"Calibrating Dense FFN (fraction={frac:.2f})…"
+                eff_dual, attached = enable_layers_for_calibration(
+                    [dense_layer],
+                    sequence_length=seq_len,
+                    gdn=best_gdn > 0.0,
+                    gdn_fraction=best_gdn,
+                    shared_fraction=0.0,
+                    mlp_fraction=frac,
+                    dual_ane=effective_dual,
+                )
+                effective_dual = eff_dual
+                if attached > 0:
+                    ms = _time_mistral5_layer(dense_layer, streams, repeats=5)
+                    # Require a clear margin (>2%) so single-ANE host-sync
+                    # overhead does not win on noise.
+                    if ms < best_dense_ms * 0.98:
+                        best_dense_ms = ms
+                        best_mlp = frac
+                run.current += 1
+        else:
+            run.current += 4
+
+        # Shared experts on MoE layer: full-model SRAM contention across 28
+        # small shared-expert blocks can erase small single-layer wins, so keep
+        # shared_fraction=0.0 as primary unless single-layer gain exceeds 8%
+        # (and test shared_fraction > 0 as a full-model runner-up when it wins
+        # locally by >3%).
+        local_shared_winner: tuple[float, float] | None = None
+        if moe_layer is not None:
+            disable_mistral5_ane_prefill(model)
+            enable_layers_for_calibration(
+                [moe_layer],
+                sequence_length=seq_len,
+                gdn=best_gdn > 0.0,
+                gdn_fraction=best_gdn,
+                shared_fraction=0.0,
+                mlp_fraction=0.0,
+                dual_ane=effective_dual,
+            )
+            base_sh_ms = _time_mistral5_layer(moe_layer, streams, repeats=4)
+            best_sh_ms = base_sh_ms
+            for sfrac in (0.45, 0.55):
+                _check_calibration_cancelled(run)
+                run.message = f"Calibrating MoE shared experts (fraction={sfrac:.2f})…"
+                eff_dual, attached = enable_layers_for_calibration(
+                    [moe_layer],
+                    sequence_length=seq_len,
+                    gdn=best_gdn > 0.0,
+                    gdn_fraction=best_gdn,
+                    shared_fraction=sfrac,
+                    mlp_fraction=0.0,
+                    dual_ane=effective_dual,
+                )
+                effective_dual = eff_dual
+                if attached > 0:
+                    ms = _time_mistral5_layer(moe_layer, streams, repeats=5)
+                    if ms < best_sh_ms * 0.97:
+                        best_sh_ms = ms
+                        local_shared_winner = (sfrac, ms)
+                run.current += 1
+            if local_shared_winner is not None:
+                sfrac, ms = local_shared_winner
+                if ms < base_sh_ms * 0.92:
+                    best_shared = sfrac
+                    runner_up_shared = 0.0
+                    runner_up_reason = "no-shared-expert"
+                else:
+                    # Keep shared=0.0 primary to avoid full-model SRAM thrash,
+                    # and verify shared=sfrac on the full model as runner-up.
+                    runner_up_shared = sfrac
+                    runner_up_reason = "shared-expert"
+        else:
+            run.current += 2
+
+        if runner_up_reason is None and best_mlp > 0.0:
+            runner_up_mlp = 0.0
+            runner_up_reason = "dense-ffn-off"
+        elif runner_up_reason is None and dense_layer is not None and effective_dual:
+            runner_up_mlp = 0.55
+            runner_up_reason = "dense-ffn-on"
+        elif runner_up_reason is None and runner_up_gdn is not None:
+            runner_up_reason = "gdp-fraction"
+
+        _complete_phase(
+            run,
+            _M5_FFN_SLOT,
+            detail=(
+                f"Dense FFN={best_mlp:.2f}, shared={best_shared:.2f}"
+                + (
+                    f" (dense {best_dense_ms:.1f} vs GPU {dense_gpu_ms:.1f} ms)"
+                    if dense_layer is not None
+                    else ""
+                )
+            ),
+            latency_ms=best_dense_ms if dense_layer is not None else None,
+            mlp_fraction=best_mlp,
+            gdn_enabled=best_gdn > 0.0,
+            gdn_fraction=best_gdn if best_gdn > 0.0 else None,
+        )
+    finally:
+        disable_mistral5_ane_prefill(model)
+
+    return _Mistral5CalibrationChoice(
+        dual_ane=effective_dual,
+        gdn_enabled=best_gdn > 0.0,
+        gdn_fraction=best_gdn,
+        mlp_fraction=best_mlp,
+        shared_fraction=best_shared,
+        runner_up_gdn_fraction=runner_up_gdn,
+        runner_up_mlp_fraction=runner_up_mlp,
+        runner_up_shared_fraction=runner_up_shared,
+        runner_up_reason=runner_up_reason,
+    )
+
+
+async def _run_mistral5_tuning(run: ANETuningRun, engine_pool: Any) -> None:
+    try:
+        from ..custom_kernels.nax import is_nax_available
+
+        nax = is_nax_available()
+    except Exception:
+        nax = False
+
+    if nax:
+        reason = "Mistral Large 5 ANE prefill is disabled on NAX GPUs"
+        logger.info("ANE tuning for %s skipped: %s", run.request.model_id, reason)
+        for result in run.results:
+            result["state"] = "skipped"
+            result["error"] = reason
+        run.recommendation = {
+            "backend": "mistral5",
+            "enabled": False,
+            "dual_ane": False,
+            "causal_pipeline": False,
+            "mlp_fraction": 0.0,
+            "shared_fraction": 0.0,
+            "gdn_enabled": False,
+            "gdn_fraction": 0.0,
+            "processing_tps": None,
+            "speedup_percent": None,
+            "sequence_length": run.request.sequence_length,
+            "tail_padding_min_tokens": 0,
+        }
+        run.status = "completed"
+        run.phase = "completed"
+        run.current = run.total
+        run.message = f"{reason}; GPU-only recommended"
+        return
+
+    try:
+        from ..custom_kernels.quant_matmul import ane as fast
+
+        runtime_available = fast.ane_available()
+        bank_available = fast.ane_bank_compiler_available()
+    except Exception:
+        runtime_available = True
+        bank_available = True
+
+    if not bank_available:
+        reason = (
+            "the private ANE runtime is unavailable on this machine"
+            if not runtime_available
+            else "the private ANE procedure-bank compiler is missing from this build"
+        )
+        logger.warning(
+            "Mistral5 ANE tuning for %s skipped: %s; recommending GPU-only",
+            run.request.model_id,
+            reason,
+        )
+        for result in run.results:
+            result["state"] = "skipped"
+            result["error"] = f"ANE unavailable: {reason}"
+        run.recommendation = {
+            "backend": "mistral5",
+            "enabled": False,
+            "dual_ane": False,
+            "causal_pipeline": False,
+            "mlp_fraction": 0.0,
+            "shared_fraction": 0.0,
+            "gdn_enabled": False,
+            "gdn_fraction": 0.0,
+            "processing_tps": None,
+            "speedup_percent": None,
+            "sequence_length": run.request.sequence_length,
+            "tail_padding_min_tokens": 0,
+        }
+        run.status = "completed"
+        run.phase = "completed"
+        run.current = run.total
+        run.message = (
+            f"ANE prefill is not usable here ({reason}); GPU-only recommended"
+        )
+        return
+
+    previous_speed_priority = _pin_speed_priority(engine_pool)
+    active_slot = _GPU_SLOT
+    try:
+        settings_manager = getattr(engine_pool, "_settings_manager", None)
+        if settings_manager is None:
+            raise RuntimeError("Model settings are unavailable")
+        base_settings = settings_manager.get_settings(run.request.model_id)
+        if hardware.parse_chip_info(hardware.get_chip_name())[1] != "Ultra":
+            base_settings = replace(base_settings, qwen35_ane_prefill_dual_ane=False)
+
+        run.phase = "unloading"
+        run.message = "Unloading models before tuning…"
+        for model_id in list(engine_pool.get_loaded_model_ids()):
+            await engine_pool._unload_engine(model_id)
+
+        baseline = _Candidate("GPU only", False, backend="mistral5")
+        await _measure_result_slot(
+            run, _GPU_SLOT, engine_pool, base_settings, baseline
+        )
+
+        gpu_settings = _settings_for_candidate(base_settings, run.request, baseline)
+        engine = await engine_pool.get_engine(
+            run.request.model_id,
+            force_lm=True,
+            runtime_settings=gpu_settings,
+        )
+        active_slot = _M5_GDP_SLOT
+        from ..engine_core import get_mlx_executor
+
+        loop = asyncio.get_running_loop()
+        choice = await loop.run_in_executor(
+            get_mlx_executor(),
+            _calibrate_mistral5_sync,
+            run,
+            engine,
+            base_settings,
+        )
+        # Drop calibration engine reference before staging full-model verify (#2908)
+        engine = None
+        base_settings = replace(
+            base_settings, qwen35_ane_prefill_dual_ane=choice.dual_ane
+        )
+
+        if not choice.gdn_enabled and choice.mlp_fraction <= 0.0 and choice.shared_fraction <= 0.0:
+            for slot in (_M5_VERIFY_SLOT, _M5_RUNNER_UP_SLOT):
+                _complete_phase(
+                    run,
+                    slot,
+                    detail="Calibration did not beat GPU baseline",
+                    latency_ms=None,
+                )
+                run.current += 1
+        else:
+            primary = _Candidate(
+                label="Predicted optimum",
+                enabled=True,
+                mlp_fraction=choice.mlp_fraction,
+                gdn_enabled=choice.gdn_enabled,
+                gdn_fraction=choice.gdn_fraction,
+                shared_fraction=choice.shared_fraction,
+                backend="mistral5",
+            )
+            active_slot = _M5_VERIFY_SLOT
+            await _measure_result_slot(
+                run, _M5_VERIFY_SLOT, engine_pool, base_settings, primary
+            )
+
+            causal_eligible = bool(
+                run.request.allow_causal_pipeline
+                and choice.dual_ane
+                and choice.gdn_enabled
+                and fast.ane_fw_events_available()
+                and fast.has_symbol("ane_dual_launch")
+                and fast.has_symbol("AneClampedReLU2BankBuilder")
+            )
+            ru_gdn = (
+                choice.runner_up_gdn_fraction
+                if choice.runner_up_gdn_fraction is not None
+                else choice.gdn_fraction
+            )
+            ru_mlp = (
+                choice.runner_up_mlp_fraction
+                if choice.runner_up_mlp_fraction is not None
+                else choice.mlp_fraction
+            )
+            ru_shared = (
+                choice.runner_up_shared_fraction
+                if choice.runner_up_shared_fraction is not None
+                else choice.shared_fraction
+            )
+            has_runner_up = (
+                (ru_gdn != choice.gdn_fraction
+                 or ru_mlp != choice.mlp_fraction
+                 or ru_shared != choice.shared_fraction)
+                and (ru_gdn > 0.0 or ru_mlp > 0.0 or ru_shared > 0.0)
+            )
+            if causal_eligible:
+                runner_up = _Candidate(
+                    label="Causal 2-chunk pipeline",
+                    enabled=True,
+                    mlp_fraction=choice.mlp_fraction,
+                    gdn_enabled=True,
+                    gdn_fraction=1.0,
+                    shared_fraction=0.0,
+                    causal_pipeline=True,
+                    backend="mistral5",
+                )
+            elif has_runner_up:
+                runner_up = _Candidate(
+                    label=(
+                        f"Full-model {choice.runner_up_reason} runner-up"
+                        if choice.runner_up_reason
+                        else "Full-model runner-up"
+                    ),
+                    enabled=True,
+                    mlp_fraction=ru_mlp,
+                    gdn_enabled=ru_gdn > 0.0,
+                    gdn_fraction=ru_gdn,
+                    shared_fraction=ru_shared,
+                    backend="mistral5",
+                )
+            else:
+                runner_up = None
+
+            if runner_up is not None:
+                active_slot = _M5_RUNNER_UP_SLOT
+                try:
+                    await _measure_result_slot(
+                        run, _M5_RUNNER_UP_SLOT, engine_pool, base_settings, runner_up
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Mistral5 ANE tuning skipped %s for %s",
+                        runner_up.label,
+                        run.request.model_id,
+                        exc_info=True,
+                    )
+                    run.termination_reason = (
+                        f"Skipped {runner_up.label} after it failed: "
+                        f"{_exception_reason(exc)}"
+                    )
+            else:
+                _complete_phase(
+                    run,
+                    _M5_RUNNER_UP_SLOT,
+                    detail="Initial prediction was already optimal",
+                    latency_ms=None,
+                    mlp_fraction=choice.mlp_fraction,
+                    gdn_enabled=choice.gdn_enabled,
+                    gdn_fraction=choice.gdn_fraction,
+                )
+                run.current += 1
+
+        baseline_result = run.results[_GPU_SLOT]
+        completed = [
+            run.results[idx]
+            for idx in (_M5_VERIFY_SLOT, _M5_RUNNER_UP_SLOT)
+            if run.results[idx]["processing_tps"] is not None
+        ]
+        best = (
+            max(completed, key=lambda r: r["processing_tps"])
+            if completed
+            else baseline_result
+        )
+        if (
+            best["processing_tps"] is None
+            or best["speedup_percent"] is None
+            or best["speedup_percent"] < 1.0
+        ):
+            best = baseline_result
+
+        best_causal = bool(best.get("causal_pipeline", False))
+        tail_padding_min_tokens = (
+            _tail_padding_min_tokens(
+                run.request.sequence_length,
+                baseline_result.get("processing_tps"),
+                best.get("processing_tps"),
+            )
+            if best["enabled"]
+            else 0
+        )
+        run.recommendation = {
+            "backend": "mistral5",
+            "enabled": bool(best["enabled"]),
+            "dual_ane": choice.dual_ane,
+            "causal_pipeline": best_causal,
+            "mlp_fraction": best.get("mlp_fraction") or 0.0,
+            "shared_fraction": 0.0 if best_causal else (best.get("shared_fraction") or 0.0),
+            "gdn_enabled": bool(best.get("gdn_enabled", False)),
+            "gdn_fraction": best.get("gdn_fraction") or 0.0,
+            "processing_tps": best["processing_tps"],
+            "speedup_percent": best["speedup_percent"],
+            "sequence_length": run.request.sequence_length,
+            "tail_padding_min_tokens": tail_padding_min_tokens,
+        }
+        run.status = "completed"
+        run.phase = "completed"
+        run.current = run.total
+        run.message = "Tuning complete"
+    except (_CalibrationCancelled, asyncio.CancelledError):
+        run.status = "cancelled"
+        run.phase = "cancelled"
+        run.message = "Tuning cancelled"
+        interrupted = next(
+            (r for r in run.results if r["state"] == "running"),
+            run.results[active_slot],
+        )
+        if interrupted["state"] in ("pending", "running"):
+            interrupted["state"] = "cancelled"
+            interrupted["error"] = "Cancelled by user"
+        run.termination_reason = (
+            f"Cancelled by user after {run.current} of {run.total} tests completed."
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Mistral5 ANE tuning failed for %s", run.request.model_id)
+        run.status = "error"
+        run.phase = "error"
+        run.error_message = _exception_reason(exc)
+        interrupted = next(
+            (r for r in run.results if r["state"] == "running"),
+            run.results[active_slot],
+        )
+        if interrupted["state"] in ("pending", "running"):
+            interrupted["state"] = "failed"
+            interrupted["error"] = run.error_message
+        run.termination_reason = (
+            f"Stopped after {run.current} of {run.total} tests: {run.error_message}"
+        )
+        run.message = "Tuning stopped early"
+        baseline_result = run.results[_GPU_SLOT]
+        if (
+            run.recommendation is None
+            and baseline_result.get("processing_tps") is not None
+        ):
+            run.recommendation = {
+                "backend": "mistral5",
+                "enabled": False,
+                "dual_ane": False,
+                "causal_pipeline": False,
+                "mlp_fraction": 0.0,
+                "shared_fraction": 0.0,
+                "gdn_enabled": False,
+                "gdn_fraction": 0.0,
+                "processing_tps": baseline_result["processing_tps"],
+                "speedup_percent": baseline_result.get("speedup_percent"),
+                "sequence_length": run.request.sequence_length,
+                "tail_padding_min_tokens": 0,
+            }
+    finally:
+        _restore_speed_priority(engine_pool, previous_speed_priority)
+        terminal = run.status, run.phase, run.message
+        run.status = "running"
+        run.phase = "cleaning_up"
+        run.message = "Unloading the test model…"
+        try:
+            if run.request.model_id in engine_pool.get_loaded_model_ids():
+                await engine_pool._unload_engine(run.request.model_id)
+        except Exception:
+            logger.warning(
+                "Failed to unload model after Mistral5 ANE tuning", exc_info=True
+            )
+        finally:
+            run.status, run.phase, run.message = terminal
+
+
+_Q4_SINGLE_SLOT = 1
+_Q4_CAUSAL_SLOT = 2
+_Q4_CAUSAL_SHARED_SLOT = 3
+
+
+async def _run_qwen4_tuning(run: ANETuningRun, engine_pool: Any) -> None:
+    try:
+        from ..custom_kernels.nax import is_nax_available
+
+        nax = is_nax_available()
+    except Exception:
+        nax = False
+
+    if nax:
+        reason = "Qwen4 ANE prefill is disabled on NAX GPUs"
+        logger.info("ANE tuning for %s skipped: %s", run.request.model_id, reason)
+        for result in run.results:
+            result["state"] = "skipped"
+            result["error"] = reason
+        run.recommendation = {
+            "backend": "qwen4",
+            "enabled": False,
+            "dual_ane": False,
+            "causal_pipeline": False,
+            "mlp_fraction": 0.0,
+            "shared_fraction": 0.0,
+            "gdn_enabled": False,
+            "gdn_fraction": 0.0,
+            "processing_tps": None,
+            "speedup_percent": None,
+            "sequence_length": run.request.sequence_length,
+            "tail_padding_min_tokens": 0,
+        }
+        run.status = "completed"
+        run.phase = "completed"
+        run.current = run.total
+        run.message = f"{reason}; GPU-only recommended"
+        return
+
+    try:
+        from ..custom_kernels.quant_matmul import ane as fast
+
+        runtime_available = fast.ane_available()
+        bank_available = fast.ane_bank_compiler_available()
+        fw_events = fast.ane_fw_events_available()
+        has_dual_launch = fast.has_symbol("ane_dual_launch")
+        has_fused_shared = fast.has_symbol("AneFusedBankBuilder")
+    except Exception:
+        runtime_available = True
+        bank_available = True
+        fw_events = True
+        has_dual_launch = True
+        has_fused_shared = True
+
+    if not bank_available or not fw_events or not has_dual_launch:
+        if not runtime_available:
+            reason = "the private ANE runtime is unavailable on this machine"
+        elif not bank_available:
+            reason = "the private ANE procedure-bank compiler is missing from this build"
+        else:
+            reason = "ANE firmware shared events are unavailable on this machine"
+        logger.warning(
+            "Qwen4 ANE tuning for %s skipped: %s; recommending GPU-only",
+            run.request.model_id,
+            reason,
+        )
+        for result in run.results:
+            result["state"] = "skipped"
+            result["error"] = f"ANE unavailable: {reason}"
+        run.recommendation = {
+            "backend": "qwen4",
+            "enabled": False,
+            "dual_ane": False,
+            "causal_pipeline": False,
+            "mlp_fraction": 0.0,
+            "shared_fraction": 0.0,
+            "gdn_enabled": False,
+            "gdn_fraction": 0.0,
+            "processing_tps": None,
+            "speedup_percent": None,
+            "sequence_length": run.request.sequence_length,
+            "tail_padding_min_tokens": 0,
+        }
+        run.status = "completed"
+        run.phase = "completed"
+        run.current = run.total
+        run.message = (
+            f"ANE prefill is not usable here ({reason}); GPU-only recommended"
+        )
+        return
+
+    previous_speed_priority = _pin_speed_priority(engine_pool)
+    active_slot = _GPU_SLOT
+    try:
+        settings_manager = getattr(engine_pool, "_settings_manager", None)
+        if settings_manager is None:
+            raise RuntimeError("Model settings are unavailable")
+        base_settings = settings_manager.get_settings(run.request.model_id)
+        is_ultra = hardware.parse_chip_info(hardware.get_chip_name())[1] == "Ultra"
+        if not is_ultra:
+            base_settings = replace(base_settings, qwen35_ane_prefill_dual_ane=False)
+        effective_dual = bool(getattr(base_settings, "qwen35_ane_prefill_dual_ane", True))
+
+        run.phase = "unloading"
+        run.message = "Unloading models before tuning…"
+        for model_id in list(engine_pool.get_loaded_model_ids()):
+            await engine_pool._unload_engine(model_id)
+
+        baseline = _Candidate("GPU only", False, backend="qwen4")
+        await _measure_result_slot(
+            run, _GPU_SLOT, engine_pool, base_settings, baseline
+        )
+
+        candidates: list[tuple[int, _Candidate, str | None]] = [
+            (
+                _Q4_SINGLE_SLOT,
+                _Candidate(
+                    label="Single-chunk ANE",
+                    enabled=True,
+                    mlp_fraction=0.0,
+                    gdn_enabled=True,
+                    gdn_fraction=1.0,
+                    shared_fraction=0.0,
+                    causal_pipeline=False,
+                    backend="qwen4",
+                ),
+                None if run.request.allow_ane_gdn else "ANE attention offload disabled",
+            ),
+            (
+                _Q4_CAUSAL_SLOT,
+                _Candidate(
+                    label="Causal 2-chunk pipeline",
+                    enabled=True,
+                    mlp_fraction=0.0,
+                    gdn_enabled=True,
+                    gdn_fraction=1.0,
+                    shared_fraction=0.0,
+                    causal_pipeline=True,
+                    backend="qwen4",
+                ),
+                (
+                    None
+                    if run.request.allow_ane_gdn and run.request.allow_causal_pipeline
+                    else "Causal 2-chunk pipeline disabled"
+                ),
+            ),
+            (
+                _Q4_CAUSAL_SHARED_SLOT,
+                _Candidate(
+                    label="Causal 2-chunk + FP16 shared",
+                    enabled=True,
+                    mlp_fraction=0.0,
+                    gdn_enabled=True,
+                    gdn_fraction=1.0,
+                    shared_fraction=1.0,
+                    causal_pipeline=True,
+                    backend="qwen4",
+                ),
+                (
+                    None
+                    if (
+                        run.request.allow_ane_gdn
+                        and run.request.allow_causal_pipeline
+                        and has_fused_shared
+                    )
+                    else "Causal 2-chunk FP16 shared expert unavailable"
+                ),
+            ),
+        ]
+
+        for slot_idx, candidate, skip_reason in candidates:
+            active_slot = slot_idx
+            if skip_reason is not None:
+                run.results[slot_idx]["state"] = "skipped"
+                run.results[slot_idx]["detail"] = skip_reason
+                run.current += 1
+                continue
+            try:
+                await _measure_result_slot(
+                    run, slot_idx, engine_pool, base_settings, candidate
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Qwen4 ANE tuning skipped %s for %s",
+                    candidate.label,
+                    run.request.model_id,
+                    exc_info=True,
+                )
+                run.termination_reason = (
+                    f"Skipped {candidate.label} after it failed: "
+                    f"{_exception_reason(exc)}"
+                )
+                run.current += 1
+
+        baseline_result = run.results[_GPU_SLOT]
+        completed = [
+            run.results[idx]
+            for idx in (_Q4_SINGLE_SLOT, _Q4_CAUSAL_SLOT, _Q4_CAUSAL_SHARED_SLOT)
+            if run.results[idx]["processing_tps"] is not None
+        ]
+        best = (
+            max(completed, key=lambda r: r["processing_tps"])
+            if completed
+            else baseline_result
+        )
+        if (
+            best["processing_tps"] is None
+            or best["speedup_percent"] is None
+            or best["speedup_percent"] < 1.0
+        ):
+            best = baseline_result
+
+        best_enabled = bool(best["enabled"])
+        tail_padding_min_tokens = (
+            _tail_padding_min_tokens(
+                run.request.sequence_length,
+                baseline_result.get("processing_tps"),
+                best.get("processing_tps"),
+            )
+            if best_enabled
+            else 0
+        )
+        run.recommendation = {
+            "backend": "qwen4",
+            "enabled": best_enabled,
+            "dual_ane": effective_dual if best_enabled else False,
+            "causal_pipeline": bool(best.get("causal_pipeline", False)) if best_enabled else False,
+            "mlp_fraction": 0.0,
+            "shared_fraction": (best.get("shared_fraction") or 0.0) if best_enabled else 0.0,
+            "gdn_enabled": bool(best.get("gdn_enabled", False)) if best_enabled else False,
+            "gdn_fraction": (best.get("gdn_fraction") or 0.0) if best_enabled else 0.0,
+            "processing_tps": best["processing_tps"],
+            "speedup_percent": best["speedup_percent"],
+            "sequence_length": run.request.sequence_length,
+            "tail_padding_min_tokens": tail_padding_min_tokens,
+        }
+        run.status = "completed"
+        run.phase = "completed"
+        run.current = run.total
+        run.message = "Tuning complete"
+    except (_CalibrationCancelled, asyncio.CancelledError):
+        run.status = "cancelled"
+        run.phase = "cancelled"
+        run.message = "Tuning cancelled"
+        interrupted = next(
+            (r for r in run.results if r["state"] == "running"),
+            run.results[active_slot],
+        )
+        if interrupted["state"] in ("pending", "running"):
+            interrupted["state"] = "cancelled"
+            interrupted["error"] = "Cancelled by user"
+        run.termination_reason = (
+            f"Cancelled by user after {run.current} of {run.total} tests completed."
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Qwen4 ANE tuning failed for %s", run.request.model_id)
+        run.status = "error"
+        run.phase = "error"
+        run.error_message = _exception_reason(exc)
+        interrupted = next(
+            (r for r in run.results if r["state"] == "running"),
+            run.results[active_slot],
+        )
+        if interrupted["state"] in ("pending", "running"):
+            interrupted["state"] = "failed"
+            interrupted["error"] = run.error_message
+        run.termination_reason = (
+            f"Stopped after {run.current} of {run.total} tests: {run.error_message}"
+        )
+        run.message = "Tuning stopped early"
+        baseline_result = run.results[_GPU_SLOT]
+        if (
+            run.recommendation is None
+            and baseline_result.get("processing_tps") is not None
+        ):
+            run.recommendation = {
+                "backend": "qwen4",
+                "enabled": False,
+                "dual_ane": False,
+                "causal_pipeline": False,
+                "mlp_fraction": 0.0,
+                "shared_fraction": 0.0,
+                "gdn_enabled": False,
+                "gdn_fraction": 0.0,
+                "processing_tps": baseline_result["processing_tps"],
+                "speedup_percent": baseline_result.get("speedup_percent"),
+                "sequence_length": run.request.sequence_length,
+                "tail_padding_min_tokens": 0,
+            }
+    finally:
+        _restore_speed_priority(engine_pool, previous_speed_priority)
+        terminal = run.status, run.phase, run.message
+        run.status = "running"
+        run.phase = "cleaning_up"
+        run.message = "Unloading the test model…"
+        try:
+            if run.request.model_id in engine_pool.get_loaded_model_ids():
+                await engine_pool._unload_engine(run.request.model_id)
+        except Exception:
+            logger.warning(
+                "Failed to unload model after Qwen4 ANE tuning", exc_info=True
+            )
         finally:
             run.status, run.phase, run.message = terminal

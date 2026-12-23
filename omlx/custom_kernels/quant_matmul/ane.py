@@ -410,6 +410,15 @@ def ane_fused_bank_builder(sequence_length: int):
     return _ext.AneFusedBankBuilder(sequence_length)
 
 
+def ane_clamped_relu2_bank_builder(sequence_length: int):
+    """Incremental FP16 fused ClampedReLU2 FFN bank builder (w1 -> relu2 -> w2)."""
+    if not ane_available() or _ext is None or not hasattr(
+        _ext, "AneClampedReLU2BankBuilder"
+    ):
+        raise RuntimeError("Private ANE ClampedReLU2 bank builder is unavailable")
+    return _ext.AneClampedReLU2BankBuilder(sequence_length)
+
+
 def ane_affine_qmm_t(
     x: mx.array,
     gpu_weight: mx.array,
