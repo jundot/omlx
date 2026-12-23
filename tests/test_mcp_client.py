@@ -7,13 +7,14 @@ requiring actual MCP server connections.
 """
 
 import asyncio
+import logging
 from types import SimpleNamespace
 from typing import Any, Dict, List
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
-from omlx.mcp.client import MCPClient
+from omlx.mcp.client import MCPClient, _is_transport_dead
 from omlx.mcp.types import (
     MCPServerConfig,
     MCPServerState,
@@ -839,6 +840,166 @@ class TestMCPClientCallTool:
 
         assert result.is_error is True
         assert result.content == {"answer": 42}
+
+
+class TestMCPClientTransportRecovery:
+    """A dead transport must not pin the client in a fake CONNECTED state."""
+
+    @pytest.fixture
+    def connected_client(self) -> MCPClient:
+        config = MCPServerConfig(
+            name="recovery-test",
+            transport=MCPTransport.STREAMABLE_HTTP,
+            url="http://localhost:3000/mcp",
+            timeout=120.0,
+        )
+        client = MCPClient(config)
+        client._state = MCPServerState.CONNECTED
+        client._session = AsyncMock()
+        return client
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "configured, expected_read", [(30.0, 300.0), (120.0, 300.0), (600.0, 600.0)]
+    )
+    async def test_streamable_http_timeout_honours_config(
+        self, connected_client: MCPClient, configured, expected_read
+    ):
+        pytest.importorskip("mcp")
+        connected_client.config.timeout = configured
+        http_client = MagicMock()
+        transport = MagicMock()
+        transport.__aenter__.return_value = (MagicMock(), MagicMock())
+        session = MagicMock()
+
+        with (
+            patch("httpx.AsyncClient", return_value=http_client) as mock_http,
+            patch(
+                "mcp.client.streamable_http.streamable_http_client",
+                return_value=transport,
+            ),
+            patch("mcp.ClientSession", return_value=session),
+        ):
+            await connected_client._connect_streamable_http()
+
+        timeout = mock_http.call_args.kwargs["timeout"]
+        assert timeout.read == expected_read
+        assert timeout.connect == 30.0
+        assert timeout.write == 30.0
+        assert timeout.pool == 30.0
+
+    @pytest.mark.asyncio
+    async def test_transport_death_moves_to_error_and_logs(
+        self, connected_client: MCPClient, caplog
+    ):
+        connected_client._session.call_tool.side_effect = RuntimeError(
+            "Connection closed"
+        )
+
+        with caplog.at_level(logging.ERROR, logger="omlx.mcp.client"):
+            result = await connected_client.call_tool("slow_tool", {})
+
+        assert result.is_error is True
+        assert connected_client.state == MCPServerState.ERROR
+        assert connected_client._session is None
+        assert "recovery-test" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_next_call_reconnects_without_replaying_the_failed_one(
+        self, connected_client: MCPClient
+    ):
+        dead_session = connected_client._session
+        dead_session.call_tool.side_effect = RuntimeError("Connection closed")
+        failed = await connected_client.call_tool("slow_tool", {})
+        assert failed.is_error is True
+        assert connected_client.state == MCPServerState.ERROR
+
+        new_session = AsyncMock()
+        new_session.call_tool.return_value = SimpleNamespace(
+            content=[SimpleNamespace(text="ok")], isError=False
+        )
+
+        async def fake_connect_transport():
+            connected_client._session = new_session
+
+        with (
+            patch.object(
+                connected_client,
+                "_connect_streamable_http",
+                side_effect=fake_connect_transport,
+            ),
+            patch.object(
+                connected_client, "_initialize_session", new_callable=AsyncMock
+            ),
+            patch.object(connected_client, "_discover_tools", new_callable=AsyncMock),
+        ):
+            result = await connected_client.call_tool("slow_tool", {})
+
+        assert result.is_error is False
+        assert result.content == "ok"
+        assert dead_session.call_tool.call_count == 1
+        assert new_session.call_tool.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_tool_exception_does_not_mark_transport_dead(
+        self, connected_client: MCPClient
+    ):
+        connected_client._session.call_tool.side_effect = RuntimeError("Tool error")
+
+        result = await connected_client.call_tool("bad_tool", {})
+
+        assert result.is_error is True
+        assert connected_client.state == MCPServerState.CONNECTED
+
+    @pytest.mark.asyncio
+    async def test_wait_for_timeout_logs_and_keeps_the_session(
+        self, connected_client: MCPClient, caplog
+    ):
+        async def slow_call(*args, **kwargs):
+            await asyncio.sleep(10)
+
+        connected_client._session.call_tool = slow_call
+
+        with caplog.at_level(logging.WARNING, logger="omlx.mcp.client"):
+            result = await connected_client.call_tool("slow_tool", {}, timeout=0.05)
+
+        assert result.is_error is True
+        assert connected_client.state == MCPServerState.CONNECTED
+        assert "timed out" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_concurrent_transport_deaths_clean_up_once(
+        self, connected_client: MCPClient
+    ):
+        connected_client._session.call_tool.side_effect = RuntimeError(
+            "Connection closed"
+        )
+        connected_client._cleanup_resources = AsyncMock()
+
+        results = await asyncio.gather(
+            connected_client.call_tool("tool_a", {}),
+            connected_client.call_tool("tool_b", {}),
+        )
+
+        assert all(r.is_error for r in results)
+        assert connected_client.state == MCPServerState.ERROR
+        connected_client._cleanup_resources.assert_awaited_once()
+
+    def test_transport_death_classifier(self):
+        import anyio
+        import httpx
+
+        request = httpx.Request("POST", "http://localhost:3000/mcp")
+        assert _is_transport_dead(httpx.ReadTimeout("slow", request=request))
+        assert _is_transport_dead(httpx.ConnectError("refused", request=request))
+        assert _is_transport_dead(anyio.ClosedResourceError())
+        assert _is_transport_dead(ConnectionError("reset"))
+        assert _is_transport_dead(RuntimeError("Connection closed"))
+        assert _is_transport_dead(
+            ExceptionGroup("transport", [anyio.BrokenResourceError()])
+        )
+        assert not _is_transport_dead(RuntimeError("Tool error"))
+        assert not _is_transport_dead(ValueError("bad argument"))
 
 
 class TestMCPClientRefreshTools:

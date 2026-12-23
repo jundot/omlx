@@ -32,7 +32,9 @@ class TestToolExecutorInit:
 
         assert executor.manager is manager
         assert executor.max_parallel == 5
-        assert executor.default_timeout == 30.0
+        # Unset stays None so per-server timeouts are not shadowed by a
+        # copy of the manager default passed as an explicit value.
+        assert executor.default_timeout is None
 
     def test_init_custom_values(self):
         """Test executor initialization with custom values."""
