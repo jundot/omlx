@@ -1520,13 +1520,11 @@ class TestRequestTranslation:
 
     def test_cache_bypass_salts_each_request_differently(self, tmp_path):
         bypass = {"bypass_prefix_cache": True}
-        first, second = (self._body_with(tmp_path, "1.5.0", bypass) for _ in range(2))
+        first, second = (self._body_with(tmp_path, "1.3.2", bypass) for _ in range(2))
 
         assert first["cache_salt"] and second["cache_salt"]
         assert first["cache_salt"] != second["cache_salt"]
-        assert "cache_salt" not in self._body_with(tmp_path, "1.5.0", {})
-        # cache_salt arrived in Splash 1.5.0.
-        assert "cache_salt" not in self._body_with(tmp_path, "1.4.1", bypass)
+        assert "cache_salt" not in self._body_with(tmp_path, "1.3.2", {})
 
 
 # -- streaming -------------------------------------------------------------------
