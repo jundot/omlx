@@ -122,6 +122,32 @@ def test_helper_refuses_another_host_than_the_one_that_invited(tmp_path, host):
         joiner.join("192.0.2.1", 8000, node_id="someone-else")
 
 
+def test_the_helper_advertises_its_reachable_addresses_when_it_asks_to_pair(tmp_path):
+    sent: list[dict] = []
+
+    def http(url, body=None, timeout=5.0):
+        if url.endswith("/api/cluster/node_id"):
+            return {"node_id": "host-node"}
+        if url.endswith("/api/cluster/pair/request"):
+            sent.append(body)
+        return {}
+
+    joiner = Joiner(
+        State(tmp_path / "helper"),
+        lambda: CAPS,
+        8765,
+        addresses=lambda: ["192.168.0.111"],
+        http=http,
+        poll_seconds=3600,
+    )
+    joiner.join("192.0.2.1", 8000)
+    try:
+        assert sent[0]["addrs"] == ["192.168.0.111"]
+        assert sent[0]["http_port"] == 8765
+    finally:
+        joiner.cancel()
+
+
 def test_the_helper_reports_its_wired_links(monkeypatch):
     addresses = [
         {"ifname": "lo", "flags": ["LOOPBACK", "UP", "LOWER_UP"], "addr_info": []},

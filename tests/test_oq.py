@@ -2668,6 +2668,7 @@ class TestCalibrationWalkMatchesNativeForward:
         }
         mx.random.seed(17)
         model = _tiny_vlm_model(path, config)
+        model.set_dtype(mx.bfloat16)
         language_model = model.language_model
 
         def forward(tokens):
@@ -2875,7 +2876,8 @@ class TestCalibrationWalkMatchesNativeForward:
             assert np.array_equal(walk[name].counts, native.entries[name].counts)
 
     @pytest.mark.parametrize(
-        "family", ["deepseek_v3", "kimi_k3", "gpt_oss", "gemma3_text", "qwen3_5"]
+        "family",
+        ["deepseek_v3", "kimi_k3", "gpt_oss", "gemma3_text", "qwen3_5", "muse_glimmer"],
     )
     def test_sensitivity_scores_every_layer(self, family, tmp_path, monkeypatch):
         model, config, _, length = getattr(self, f"_{family}")(tmp_path)
@@ -3515,7 +3517,7 @@ class TestQuantizeChunked:
         assert mx.array_equal(out["model.layers.1.mlp.down_proj.weight"], packed)
         assert mx.array_equal(out["model.norm.weight"], tensors["model.norm.weight"])
 
-    def test_refine_writer_ignores_mtp_tensors_when_scheduling_shard_flush(
+    def test_refine_writer_ignores_non_layer_tensors_when_scheduling_shard_flush(
         self, tmp_path
     ):
         w = mx.random.normal((8, 64))
@@ -3523,7 +3525,9 @@ class TestQuantizeChunked:
         parts = {"weight": packed, "scales": scales, "biases": biases}
         tensors = {}
         for base in (
+            "model.embed_tokens",
             "model.layers.0.mlp.down_proj",
+            "lm_head",
             "mtp.fc_embedding",
             "mtp.hyper_connection_mixer.input_mix_weight_down",
         ):
@@ -3545,6 +3549,13 @@ class TestQuantizeChunked:
         assert writer.pending == {}
         assert mx.array_equal(out["model.layers.0.mlp.down_proj.weight"], refined)
         assert mx.array_equal(out["mtp.fc_embedding.weight"], packed)
+
+        writer.write("lm_head", refined)
+        writer.finish()
+        out = mx.load(str(path))
+
+        assert mx.array_equal(out["lm_head.weight"], refined)
+        assert mx.array_equal(out["model.layers.0.mlp.down_proj.weight"], refined)
 
     def test_streamed_refine_releases_embedded_and_previous_block_between_layers(
         self, monkeypatch

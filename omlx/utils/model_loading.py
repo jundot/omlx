@@ -1790,7 +1790,7 @@ def checkpoint_has_bf16_leaves(model_path: str) -> bool:
 
 
 def cast_bf16_params_to_fp16(model: Any) -> int:
-    """Recast every bfloat16 parameter of a loaded model to float16.
+    """Recast bfloat16 parameters outside ``model.bf16_only_prefixes`` to float16.
 
     M1/M2 GPUs emulate bfloat16 but run float16 natively. The activation dtype
     follows the non-quantized leaves (scales, biases, norms, embeddings), so
@@ -1803,10 +1803,13 @@ def cast_bf16_params_to_fp16(model: Any) -> int:
 
     Returns the number of tensors recast.
     """
+    bf16_only = getattr(model, "bf16_only_prefixes", ())
     pending = [
         (key, value)
         for key, value in tree_flatten(model.parameters())
-        if isinstance(value, mx.array) and value.dtype == mx.bfloat16
+        if isinstance(value, mx.array)
+        and value.dtype == mx.bfloat16
+        and not key.startswith(bf16_only)
     ]
     count = len(pending)
     fp16_max = mx.finfo(mx.float16).max

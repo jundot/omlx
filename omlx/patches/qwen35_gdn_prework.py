@@ -46,6 +46,7 @@ from mlx_vlm.speculative.ops import linear as vlm_linear
 from ..lora_adapters import lora_base
 from ..oqh.trellis import TrellisLinear
 from . import live_rows, qwen35_gdn_verify_fused, qwen35_verify_qmm, row_exact_gemv
+from .mlx_lm_mtp import packed_rows
 from .module_cache import cached_per_module, stacked_weights
 from .qwen35_verify_qmm import is_row_exact_armed
 from .row_exact_qmv import one_row_qmv, rows_qmv
@@ -2072,7 +2073,7 @@ def _qwen4_verify(plan, inputs, cache, *, row_exact=True):
         flat = inputs if batch == 1 else inputs.reshape(1, batch * steps, -1)
         proj = _verify_block_rows(in_rows(flat), batch, steps)
     else:
-        proj = in_batch(inputs)
+        proj = packed_rows.project(in_batch, inputs)
     conv_start, start = cache[0], cache[1]
     deferred = (
         _QWEN4_VERIFY_DEFERRED_STATES
@@ -2525,7 +2526,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
         # and both cache states.
         batch = inputs.shape[0]
         armed_row_exact = is_row_exact_armed()
-        row_exact = batch == 1 or armed_row_exact
+        row_exact = armed_row_exact or inputs.shape[0] * length == 1
         if (
             l2_norm
             and _QWEN4_VERIFY_FUSED
@@ -2534,10 +2535,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             and cache.is_speculating
             and cache.lengths is None
             and 1 <= length <= _QWEN4_VERIFY_MAX_ROWS
-            and (
-                (batch == 1 and (length == 1 or armed_row_exact))
-                or (batch > 1 and (not armed_row_exact or batch * length <= _QWEN4_VERIFY_MAX_ROWS))
-            )
+            and (not armed_row_exact or batch * length <= _QWEN4_VERIFY_MAX_ROWS)
         ):
             plan = _qwen4_verify_plan(layer)
             # plan[2] is conv_w, which holds the layer's compute dtype.

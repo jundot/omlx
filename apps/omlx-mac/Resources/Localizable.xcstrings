@@ -12363,31 +12363,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Vom Modell benötigte Dateien bleiben ausgewählt. Entfernen Sie das Häkchen bei zusätzlichen Dateien, die Sie nicht benötigen."
+            "value" : "Vom Modell benötigte Dateien sind ausgewählt. Entfernen Sie das Häkchen bei zusätzlichen Dateien, die Sie nicht benötigen."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Files the model needs stay checked. Uncheck the extras you do not want."
+            "value" : "Files the model needs are checked. Uncheck the extras you do not want."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "I file necessari al modello restano selezionati. Deseleziona gli extra che non vuoi."
+            "value" : "I file necessari al modello sono selezionati. Deseleziona gli extra che non vuoi."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Файлы, нужные модели, остаются отмеченными. Снимите отметку с ненужных дополнительных файлов."
+            "value" : "Файлы, нужные модели, отмечены. Снимите отметку с ненужных дополнительных файлов."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "模型所需的文件始终保持勾选。取消勾选不需要的其他文件。"
+            "value" : "模型所需的文件已勾选。取消勾选不需要的其他文件。"
           }
         }
       }
@@ -12496,6 +12496,42 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "必需"
+          }
+        }
+      }
+    },
+    "downloads.card.files.weights_unchecked" : {
+      "comment" : "Warning above the model card sheet's buttons when a weight file in the Files tab is unchecked",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sie haben eine Gewichtsdatei abgewählt. Ohne sie funktioniert das Modell möglicherweise nicht. Wählen Sie nur Dateien ab, die das Modell sicher nicht benötigt."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "You unchecked a weight file. The model may not work without it. Only uncheck files you know it does not need."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Hai deselezionato un file di pesi. Il modello potrebbe non funzionare senza. Deseleziona solo i file che sai che non gli servono."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Вы сняли отметку с файла весов. Без него модель может не работать. Снимайте отметку только с тех файлов, которые модели точно не нужны."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "您取消勾选了权重文件。缺少该文件，模型可能无法正常工作。请仅取消勾选您确定模型不需要的文件。"
           }
         }
       }
