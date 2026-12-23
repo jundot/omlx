@@ -24,6 +24,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from ..cache.paged_ssd_cache import numerics_revision_for_model
+from ..utils.tokenizer import byte_level_piece_to_bytes
 from .control_plane import RankControlPlane
 from .coordinator_route import coordinator_addresses, listen_addresses
 from .deployment import (
@@ -354,7 +355,8 @@ def _thinking_budget_token_to_piece(
                     return bytes(byte_decoder[character] for character in token)
                 except (KeyError, TypeError, ValueError):
                     pass
-            return token
+            byte_piece = byte_level_piece_to_bytes(tokenizer, token)
+            return byte_piece if byte_piece is not None else token
     except (AttributeError, KeyError, TypeError, ValueError):
         pass
     try:
