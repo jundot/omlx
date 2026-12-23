@@ -641,3 +641,57 @@ class TestDecodeMemoryHandler:
                 "omlx_code": "decode_memory_exceeded",
             },
         }
+
+
+class TestAnthropicStreamingDecodeMemory:
+    """#6355: Anthropic streaming must surface a decode Metal refusal.
+
+    EngineCore yields the error output (finished=True, finish_reason="error")
+    and raises DecodeMemoryExceededError on the next anext. Breaking on
+    finished would treat the refusal as a normal end_turn response.
+    """
+
+    @pytest.mark.asyncio
+    async def test_decode_error_output_emits_sse_error_not_end_turn(self):
+        import json
+
+        import omlx.server as srv
+        from omlx.api.anthropic_models import MessagesRequest
+        from omlx.engine.base import GenerationOutput
+
+        class _Engine:
+            tokenizer = None
+
+            async def stream_chat(self, messages, **kwargs):
+                yield GenerationOutput(
+                    text="", finished=True, finish_reason="error"
+                )
+                raise DecodeMemoryExceededError(
+                    message="[metal::malloc] Resource limit (499000) exceeded.",
+                    request_id="req-decode-anthropic-stream",
+                )
+
+        request = MessagesRequest(
+            model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=8,
+            stream=True,
+        )
+        events = []
+        async for frame in srv.stream_anthropic_messages(
+            _Engine(), [{"role": "user", "content": "hi"}], request
+        ):
+            for line in frame.splitlines():
+                if line.startswith("data: "):
+                    events.append(json.loads(line[6:]))
+
+        errors = [e for e in events if e.get("type") == "error"]
+        assert len(errors) == 1
+        assert errors[0]["error"]["type"] == "api_error"
+        assert "Resource limit (499000) exceeded" in errors[0]["error"]["message"]
+        assert not [
+            e
+            for e in events
+            if e.get("type") == "message_delta"
+            and (e.get("delta") or {}).get("stop_reason") == "end_turn"
+        ]

@@ -8034,7 +8034,7 @@ async def stream_anthropic_messages(
                                 index=block_index, text=content_delta
                             )
 
-            if output.finished:
+            if output.finished and output.finish_reason != "error":
                 break
     except Exception as e:
         if isinstance(e, PrefillMemoryExceededError):
