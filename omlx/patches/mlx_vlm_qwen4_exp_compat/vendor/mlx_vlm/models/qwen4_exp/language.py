@@ -1565,6 +1565,26 @@ class BatchQSAKVCache:
                 )
         return cache
 
+    def to_singleton(self):
+        kv = self._kv
+        cache = self._new_row_cache()
+        cache.keys, cache.values, cache.offset = kv.keys, kv.values, self._idx
+        if type(self) is BatchQSAKVCache and kv._rows is not None:
+            cache.keys, cache.values = cache.state[:2]
+            cache.reserve_prefill_capacity(self._idx + 1)
+        cache.geometric_growth = False
+        cache._index_keys = self._index_keys
+        cache._index_position_ids = self._index_position_ids
+        cache._index_offset = self.index_offset
+        cache._index_capacity_managed = False
+        bank = self._pooled_bank
+        if bank is not None:
+            cache._pooled_index_keys = bank.keys
+            cache._pooled_index_offset = bank.blocks[0]
+            cache._pooled_index_ratio = bank.ratio
+            cache._pooled_index_tag = bank.tag()
+        return cache
+
     @classmethod
     def _row_cache_type(cls):
         return QSAKVCache

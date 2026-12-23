@@ -1386,9 +1386,14 @@ def _patched_generation_batch_filter(self, keep):
     layers = self.prompt_cache
     self.prompt_cache = _EvalEachLayer(layers, finished)
     try:
-        return _original_generation_batch_filter(self, keep)
+        _original_generation_batch_filter(self, keep)
     finally:
         self.prompt_cache = layers
+    if len(keep) == 1:
+        for i in range(len(layers)):
+            if hasattr(layers[i], "to_singleton"):
+                layers[i] = layers[i].to_singleton()
+                _eval_cache_layer(layers[i])
 
 
 def _patched_batch_generator_extract_cache(self, uids):

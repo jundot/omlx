@@ -14,6 +14,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 from mlx.utils import tree_map
+from mlx_lm.generate import GenerationBatch, StopSequences
 from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.speculative import cache_state
 
@@ -3096,3 +3097,83 @@ def test_quantized_batch_join_has_capacity_for_first_append(bits):
             mx.array_equal(left, right).item()
             for left, right in zip(actual, expected, strict=True)
         )
+
+
+@pytest.mark.parametrize("mode", ["float_dense", "float_independent", "quant8"])
+def test_qsa_generation_batch_filter_to_singleton_unwraps_and_matches(
+    monkeypatch, mode
+):
+    attention, hidden = _quantized_qsa_attention(
+        16, 811, [11, 11, 10], head_dim=256, indexer_head_dim=128
+    )
+    quant = mode == "quant8"
+    cache_cls = (
+        (lambda: language.QSAQuantizedKVCache(group_size=64, bits=8))
+        if quant
+        else language.QSAKVCache
+    )
+    long_cache, short_cache = cache_cls(), cache_cls()
+    for length, cache in ((79, long_cache), (29, short_cache)):
+        prompt = (mx.random.normal((1, length, hidden)) * 0.08).astype(mx.bfloat16)
+        mx.eval(attention(prompt, mask="causal", cache=cache))
+    reference = long_cache.extract(0)
+
+    if mode == "float_independent":
+        monkeypatch.setattr(language, "_select_per_thread", lambda _: None)
+    batch_cls = (
+        language.BatchQSAQuantizedKVCache if quant else language.BatchQSAKVCache
+    )
+    batch_cache = batch_cls.merge([long_cache, short_cache])
+
+    step0 = (mx.random.normal((2, 1, hidden)) * 0.08).astype(mx.bfloat16)
+    mx.eval(attention(step0[:1], mask="causal", cache=reference))
+
+    def model(_, cache):
+        mask = language._create_qwen3_5_attention_mask(step0, cache[0])
+        return attention(step0, mask=mask, cache=cache[0])
+
+    gen_batch = GenerationBatch(
+        model=model,
+        uids=[0, 1],
+        inputs=mx.zeros((2,), dtype=mx.int32),
+        prompt_cache=[batch_cache],
+        tokens=[[], []],
+        samplers=[None, None],
+        fallback_sampler=lambda logprobs: mx.argmax(logprobs, axis=-1),
+        logits_processors=[[], []],
+        stop_sequences=[StopSequences(), StopSequences()],
+        max_tokens=[64, 64],
+    )
+    row0_keys = (
+        batch_cache._independent.rows[0].keys if mode == "float_independent" else None
+    )
+
+    gen_batch.filter([0])
+    survivor = gen_batch.prompt_cache[0]
+    expected_type = language.QSAQuantizedKVCache if quant else language.QSAKVCache
+    assert type(survivor) is expected_type
+    assert survivor.offset == 80
+    assert survivor._pooled_index_offset == 20
+    if mode == "float_independent":
+        assert survivor.keys is row0_keys
+    elif mode == "float_dense":
+        assert survivor.keys.shape == (1, 2, language.QSAKVCache.step, 256)
+
+    def _forbid_dense(*args, **kwargs):
+        raise AssertionError("unwrapped singleton fell back to dense attention")
+
+    monkeypatch.setattr(language._VERIFIER, "_attention", _forbid_dense)
+    monkeypatch.setattr(language.Qwen3_5Attention, "__call__", _forbid_dense)
+
+    for width, verify in ((1, False), (3, True)):
+        monkeypatch.setattr(language, "_row_exact_verify_armed", lambda v=verify: v)
+        x = (mx.random.normal((1, width, hidden)) * 0.08).astype(mx.bfloat16)
+        pos = mx.arange(survivor.offset, survivor.offset + width, dtype=mx.int32)[None]
+        got, want = (
+            attention(
+                x, mask="causal", cache=cache, position_ids=pos, target_verify=verify
+            )
+            for cache in (survivor, reference)
+        )
+        assert mx.array_equal(got, want).item()
+    assert survivor.offset == reference.offset == 84
