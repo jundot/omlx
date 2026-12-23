@@ -11,6 +11,9 @@ started on the other Mac, and the loaded model takes it over; nothing is
 copied or started twice. The measured speeds of each model and helper Mac are kept on disk, so
 a restarted helper splits its first prompt by them instead of guessing.
 On Auto, a helper that runs out of GPU memory at start tries one layer fewer.
+A helper Mac also gets the files of the layers that do not fit there. Between
+prompts Auto restarts it with some layers read from its disk, or without, once
+that would have saved more time since its last start than a start takes.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -34,11 +38,17 @@ from ..exceptions import is_metal_out_of_memory
 from ..oqh import format as oqh_format
 from . import agent
 from . import launcher as default_launcher
-from .adapter import StageAdapter
+from .adapter import StageAdapter, in_mlx_format
 from .client import HelperClient
 from .launcher import UnreachableError
 from .lending import forget_host
-from .session import PrefillHelperSession
+from .session import (
+    GROUP_TOKENS,
+    LONG_PROMPT_TOKENS,
+    PrefillHelperSession,
+    sent_bytes,
+)
+from .streaming import BUFFERS, HAND_BACK_ABOVE, streamed_layers
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +74,17 @@ _SPEEDS_LOCK = threading.Lock()
 
 def default_speeds_path() -> Path:
     return default_devices_path().with_name("prefill_helper_speeds.json")
+
+
+def _load_speeds(path: Path) -> dict[str, Any]:
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _token_bytes(speeds: dict[str, Any]) -> dict[int, float]:
+    return {int(layer): n for layer, n in speeds.get("bytes", {}).items()}
 
 
 class _PermanentError(Exception):
@@ -164,9 +185,53 @@ def fit_layers(
 
 def _with_time_left(status: dict[str, Any]) -> dict[str, Any]:
     finish_at = status.pop("finish_at", None)
-    if finish_at is not None and status.get("state") == "copying":
+    if finish_at is not None:
         status["seconds_left"] = max(0, round(finish_at - time.time()))
     return status
+
+
+def streamed_bytes(
+    plan: tuple[int, list[int]], info: dict, count: int, token_bytes: dict[int, float]
+) -> list[int] | None:
+    """Bytes each of ``count`` layers reads from the helper's disk per group of
+    chunks; ``plan`` is the adapter's ``memory_plan``. ``info["most_layers"]``
+    is how many whole layers loaded when that was fewer than the files' sizes say.
+
+    All 0 when they fit in its memory. Else as many stay there as leave room for
+    the shared buffers and, by the measured ``token_bytes``, for the cache of a
+    long prompt and one group's output. None when that does not fit.
+    """
+    (shared, per_layer), (budget,) = plan, helper_budget(info)
+    layers, reserve = per_layer[:count], helper_reserve(info)
+    budget = min(budget, reserve + shared + sum(per_layer[: info.get("most_layers")]))
+    if fit_layers(shared, layers, [budget], count, reserve) == count:
+        return [0] * count
+    group = GROUP_TOKENS * sent_bytes(token_bytes, count)
+    cache = LONG_PROMPT_TOKENS * sent_bytes({**token_bytes, -1: 0.0}, count)
+    hand_back = HAND_BACK_ABOVE * info["budget"]
+    room = min(budget - reserve, hand_back - group - cache) - shared
+    for resident in range(count - 1, -1, -1):
+        chosen = streamed_layers(count, resident)
+        sizes = [size if i in chosen else 0 for i, size in enumerate(layers)]
+        if sum(layers) - sum(sizes) + BUFFERS * max(sizes) <= room:
+            return sizes
+    return None
+
+
+def can_stream(adapter: StageAdapter, model_path: str, info: dict, as_is: bool) -> bool:
+    """Whether helper layers may read their weights from disk: a helper Mac, and
+    a model that computes with the arrays as its files hold them.
+
+    ``as_is`` is false with A8 or Float16 activations. Checkpoints in another
+    format than MLX's and oQh's are converted while they load.
+    """
+    return (
+        as_is
+        and adapter.streams_layers
+        and "budgets" not in info
+        and oqh_format.checkpoint_version(model_path) is None
+        and in_mlx_format(model_path)
+    )
 
 
 def held_layers(
@@ -183,7 +248,8 @@ def held_layers(
     if not budgets:
         # A helper daemon starts only with a GPU, so a lost one may come back.
         raise UnreachableError(no_gpu(info, name))
-    held = fit_layers(shared, per_layer, budgets, limit, helper_reserve(info))
+    fitting = per_layer[: info.get("most_layers")]
+    held = fit_layers(shared, fitting, budgets, limit, helper_reserve(info))
     if fixed is not None:
         if fixed > limit:
             raise _PermanentError(
@@ -199,12 +265,37 @@ def held_layers(
     return held
 
 
+def _place(
+    launcher: Any,
+    target: Any,
+    info: dict,
+    adapter: StageAdapter,
+    model_path: str,
+    fixed: int | None,
+    saved: dict[str, Any],
+    as_is: bool,
+) -> list[list[int]]:
+    plan = adapter.memory_plan(model_path)
+    wanted, streamed = fixed or saved.get("layers") or 0, None
+    possible = 0 < wanted <= adapter.split_limit(len(plan[1]))
+    if possible and can_stream(adapter, model_path, info, as_is):
+        streamed = streamed_bytes(plan, info, wanted, _token_bytes(saved))
+    if fixed and streamed:
+        return [streamed]
+    placements = [[0] * held_layers(adapter, model_path, info, target.name, fixed)]
+    args = launcher, target, model_path, wanted, adapter
+    if streamed and any(streamed) and not _missing_files(*args)[1]:
+        placements.insert(0, streamed)
+    return placements
+
+
 def _launch_fitting(
     launcher: Any,
     target: Any,
+    info: dict,
     model_dir: str,
     model_type: str,
-    held: int,
+    placements: list[list[int]],
     *,
     auto: bool,
     report: Callable[..., None],
@@ -217,9 +308,13 @@ def _launch_fitting(
     On Auto, a helper out of GPU memory at start tries one layer fewer.
     """
     while True:
+        streamed, *placements = placements
+        held = len(streamed)
         report("starting", layers=held)
+        options = {"resident": streamed.count(0)} if any(streamed) else {}
+        args = target, model_dir, model_type, held
         try:
-            return launcher.launch(target, model_dir, model_type, held, **launch), held
+            return launcher.launch(*args, **options, **launch), streamed
         except launcher.LaunchError as error:
             # The error ends with the helper's last lines of stderr.
             if not auto or not is_metal_out_of_memory(error):
@@ -228,15 +323,17 @@ def _launch_fitting(
                 raise _PermanentError(
                     f"Not even one layer fits in {target.name}'s GPU memory."
                 ) from error
+        if not any(streamed):
+            info["most_layers"] = held - 1
+        placements = placements or [[0] * (held - 1)]
         logger.warning(
             "Prefill helper on %s ran out of GPU memory with %d layers; trying %d",
             target.name,
             held,
-            held - 1,
+            len(placements[0]),
         )
         if cancelled():
             raise _CancelledError("cancelled while starting the helper")
-        held -= 1
 
 
 def this_host() -> dict | None:
@@ -292,6 +389,15 @@ def _reach(
     return target, info
 
 
+def _missing_files(
+    launcher: Any, target: Any, model_path: str, held: int, adapter: StageAdapter
+) -> tuple[dict[str, Any], dict[str, int]]:
+    files = launcher.required_files(model_path, held, adapter)
+    where = launcher.locate_files(target, Path(model_path).name, files)
+    names = [] if where.get("found") else where["missing"]
+    return where, {name: files[name] for name in names}
+
+
 def _prepare_files(
     launcher: Any,
     target: Any,
@@ -299,7 +405,7 @@ def _prepare_files(
     held: int,
     adapter: StageAdapter,
     report: Callable[..., None],
-    ask: Callable[..., None],
+    ask: Callable[..., None] | None,
     cancelled: Callable[[], bool] | None = None,
 ) -> str:
     """The folder on the helper Mac with the files for *held* layers.
@@ -307,16 +413,13 @@ def _prepare_files(
     Missing files are copied there. ``ask`` blocks until the user agrees to
     remove other copies or fill the disk.
     """
-    files = launcher.required_files(model_path, held, adapter)
-    where = launcher.locate_files(target, Path(model_path).name, files)
-    if where.get("found"):
-        return where["found"]
-    model_dir, missing = where["copy"], where["missing"]
+    where, missing = _missing_files(launcher, target, model_path, held, adapter)
+    model_dir = where.get("found") or where["copy"]
     if not missing:
         return model_dir
-    size = sum(files[name] for name in missing)
+    size = sum(missing.values())
     plan = copy_plan(size, where["free"], where.get("copies", []))
-    if plan["kind"] == "no_space":
+    if plan["kind"] == "no_space" or (plan["kind"] != "copy" and ask is None):
         raise _PermanentError(
             f"{target.name} needs {size / 2**30:.0f} GiB free for the "
             f"model files; {where['free'] / 2**30:.0f} GiB is free."
@@ -336,18 +439,56 @@ def _prepare_files(
 
     def progress(name: str) -> None:
         nonlocal done
-        done += files[name]
+        done += missing[name]
         # The average speed so far sets when the copy should end.
         finish_at = started + (time.time() - started) * size / done
         report("copying", path=model_dir, done=done, bytes=size, finish_at=finish_at)
 
     report("copying", path=model_dir, done=0, bytes=size)
     launcher.copy_files(
-        target, model_path, model_dir, missing, progress, cancelled=cancelled
+        target, model_path, model_dir, list(missing), progress, cancelled=cancelled
     )
     if cancelled is not None and cancelled():
         raise _CancelledError
     return model_dir
+
+
+@dataclass
+class _Copy:
+    plan: tuple[int, list[int]]
+    info: dict
+    stop: threading.Event = field(default_factory=threading.Event)
+    progress: dict[str, Any] = field(default_factory=dict)
+    layers: int = 0
+
+    def run(
+        self, launcher: Any, target: Any, adapter: Any, path: str, client: HelperClient
+    ) -> None:
+        name, stopped = Path(path).name, self.stop.is_set
+
+        def report(state: str, **fields: Any) -> None:
+            if not fields["done"]:
+                size = fields["bytes"] >> 30
+                logger.info("Copying %d GiB more of %s to %s", size, name, target.name)
+            self.progress = fields
+
+        for layers in range(adapter.split_limit(len(self.plan[1])), 0, -1):
+            try:
+                _prepare_files(
+                    launcher, target, path, layers, adapter, report, None, stopped
+                )
+            except _PermanentError:
+                continue
+            except Exception as error:
+                if not stopped():
+                    logger.warning("Could not copy more of %s: %s", name, error)
+                break
+            if self.progress:
+                logger.info("%s has %d layers of %s", target.name, layers, name)
+            self.layers = layers
+            break
+        if self.progress:
+            client.link_bps, self.progress = None, {}
 
 
 class FilePrep:
@@ -368,13 +509,14 @@ class FilePrep:
         after: FilePrep | None = None,
         launch: dict[str, Any] | None = None,
         check_only: bool = False,
+        as_is: bool = False,
     ):
         self.model_path, self.adapter = model_path, adapter
+        self.as_is = as_is
         self.launcher = launcher or transport_for(node_id)
         self.check_only = check_only
         self.node_id, self.layers, self._after = node_id, layers, after
         self._launch, self._sealed = launch, False
-        # (target, remote_info, held layers, HelperProcess) once started.
         self.launched: tuple | None = None
         self._status: dict[str, Any] = {"state": "connecting", "node_id": node_id}
         self._ok, self._cancel = threading.Event(), threading.Event()
@@ -450,11 +592,11 @@ class FilePrep:
                 raise _CancelledError
 
     def _check(self, target: Any, held: int) -> None:
-        files = self.launcher.required_files(self.model_path, held, self.adapter)
-        where = self.launcher.locate_files(target, Path(self.model_path).name, files)
-        missing = [] if where.get("found") else where["missing"]
+        where, missing = _missing_files(
+            self.launcher, target, self.model_path, held, self.adapter
+        )
         if missing:
-            size = sum(files[name] for name in missing)
+            size = sum(missing.values())
             self._set("files_missing", held=held, bytes=size, free=where["free"])
         else:
             self._set("files_ready", held=held)
@@ -469,13 +611,11 @@ class FilePrep:
             target, info = _reach(
                 self.launcher, self.node_id, self._set, self.adapter, self.model_path
             )
-            held = held_layers(
-                self.adapter,
-                self.model_path,
-                info,
-                target.name,
-                self.layers,
-            )
+            where = self.launcher, target, info, self.adapter, self.model_path
+            key = f"{self.node_id}:{Path(self.model_path).name}"
+            saved = _load_speeds(default_speeds_path()).get(key, {})
+            placements = _place(*where, self.layers, saved, self.as_is)
+            held = len(placements[0])
             if self.check_only:
                 self._check(target, held)
                 return
@@ -494,12 +634,13 @@ class FilePrep:
             if launch is None:
                 self._set("files_ready", held=held)
                 return
-            process, held = _launch_fitting(
+            process, streamed = _launch_fitting(
                 self.launcher,
                 target,
+                info,
                 model_dir,
                 launch["model_type"],
-                held,
+                placements,
                 auto=self.layers is None,
                 report=self._set,
                 cancelled=self._cancel.is_set,
@@ -510,7 +651,13 @@ class FilePrep:
             )
             with self._lock:
                 if not self._cancel.is_set():
-                    self.launched, process = (target, info, held, process), None
+                    self.launched, process = (
+                        target,
+                        info,
+                        streamed,
+                        process,
+                        placements,
+                    ), None
             if process is not None:
                 process.stop()
                 raise _CancelledError
@@ -535,11 +682,20 @@ def prepare(
     launch: dict[str, Any] | None = None,
     check_only: bool = False,
     launcher: Any = None,
+    as_is: bool = False,
 ) -> None:
-    """Start, keep or cancel the file copy (and with ``launch`` the helper)."""
+    """Start, keep or cancel the file copy (and with ``launch`` the helper).
+
+    ``as_is`` says whether the model's saved settings leave its weights as
+    its files hold them; ``launch`` carries those settings itself.
+    """
     key = str(Path(model_path).expanduser())
+    if launch is not None:
+        as_is = launch["a8_min_tokens"] is None and not launch["activation_fp16"]
     with _PREPS_LOCK:
         prep = _PREPS.pop(key, None)
+        if prep is not None and restart:
+            as_is = prep.as_is
         if (
             prep is not None
             and not restart
@@ -547,7 +703,7 @@ def prepare(
             and prep.status()["state"] not in ("error", "stopped")
             # A check never replaces a copy; a copy replaces a check.
             and (check_only or not prep.check_only)
-            and (launch is None or prep.launch_with(launch))
+            and (launch is None or prep.as_is == as_is and prep.launch_with(launch))
         ):
             # Saving the same choice again keeps the copy going.
             _PREPS[key] = prep
@@ -556,7 +712,7 @@ def prepare(
             prep.cancel()
         if node_id is not None:
             _PREPS[key] = FilePrep(
-                key, adapter, node_id, layers, launcher, prep, launch, check_only
+                key, adapter, node_id, layers, launcher, prep, launch, check_only, as_is
             )
 
 
@@ -609,6 +765,10 @@ class PrefillHelperManager:
         self.launcher, self.connect = launcher, connect
         self.node_id: str | None = None
         self.fixed_layers: int | None = None
+        self._auto_layers: int | None = None
+        self._most_layers: int | None = None
+        self.keep_layers = False
+        self._copy: _Copy | None = None
         self._status: dict[str, Any] = {"state": "off"}
         self._commands: queue.Queue = queue.Queue()
         self._process = None
@@ -678,8 +838,9 @@ class PrefillHelperManager:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            status = _with_time_left(dict(self._status))
-        session = self._session
+            status = dict(self._status)
+        copy, session = self._copy, self._session
+        status = _with_time_left({**status, **(copy.progress if copy else {})})
         if session is not None and status.get("state") == "ready":
             status["layers"] = session.pick_layers()
             status["last_prompt"] = session.last_prompt
@@ -730,6 +891,7 @@ class PrefillHelperManager:
                     a8,
                 )
                 self.activation_fp16 = fp16
+                self._auto_layers = self._saved_speeds().get("layers")
                 wanted, attempt = node_id is not None, 0
                 if not wanted:
                     self._set("off")
@@ -743,6 +905,7 @@ class PrefillHelperManager:
                 wanted, attempt = self.node_id is not None, 0
             if not wanted:
                 continue
+            self._move_layers()
             if self._session is not None:
                 client = self._session.client
                 if client.stalled(_STALL_S):
@@ -799,34 +962,33 @@ class PrefillHelperManager:
                 self.a8_min_tokens,
                 self.activation_fp16,
             )
+        saved = {**self._saved_speeds(), "layers": self._auto_layers}
+        as_is = self.a8_min_tokens is None and not self.activation_fp16
         if adopted is not None:
-            target, info, held, process = adopted
+            target, info, streamed, process, placements = adopted
         else:
             target, info = _reach(
                 launcher, self.node_id, self._report, self.adapter, self.model_path
             )
-            held = held_layers(
-                self.adapter,
-                self.model_path,
-                info,
-                target.name,
-                self.fixed_layers,
-            )
+            info["most_layers"], self._most_layers = self._most_layers, None
+            where = launcher, target, info, self.adapter, self.model_path
+            placements = _place(*where, self.fixed_layers, saved, as_is)
             model_dir = _prepare_files(
                 launcher,
                 target,
                 self.model_path,
-                held,
+                len(placements[0]),
                 self.adapter,
                 self._report,
                 self._ask,
             )
-            process, held = _launch_fitting(
+            process, streamed = _launch_fitting(
                 launcher,
                 target,
+                info,
                 model_dir,
                 self.model_type,
-                held,
+                placements,
                 auto=self.fixed_layers is None,
                 report=self._report,
                 cancelled=lambda: not self._commands.empty(),
@@ -841,10 +1003,14 @@ class PrefillHelperManager:
             process.stop()
             raise
         self._process = process
+        if streamed != placements[0]:
+            self._auto_layers = None
+        streams = can_stream(self.adapter, self.model_path, info, as_is)
+        if streams:
+            client.token_bytes = _token_bytes(saved)
         # A helper daemon counts what it really loads and may hold fewer
         # layers than this Mac's estimate from the file sizes.
-        held = min(held, int(client.info.get("layers") or held))
-        saved = self._saved_speeds()
+        held = min(len(streamed), int(client.info.get("layers") or len(streamed)))
         self._session = PrefillHelperSession(
             client,
             self.adapter,
@@ -857,17 +1023,46 @@ class PrefillHelperManager:
             unit_host=saved.get("host"),
             unit_extra=saved.get("extra"),
             alone_ratio=saved.get("alone"),
+            streamed=streamed[:held],
+            read_bps=client.info.get("read_bps"),
         )
-        self._saved = tuple(saved.get(k) for k in ("helper", "host", "extra", "alone"))
+        self._saved = tuple(
+            saved.get(k) for k in ("helper", "host", "extra", "alone", "layers")
+        )
         self.attach(self._session)
         self._set(
             "ready",
             node_id=self.node_id,
             held=held,
+            streamed=held - streamed[:held].count(0),
             device=info.get("device"),
             memory=info.get("memory"),
             on_battery=bool(info.get("on_battery")),
         )
+        if streams and self.fixed_layers is None and streamed not in placements[1:]:
+            self._copy = _Copy(self.adapter.memory_plan(self.model_path), info)
+            args = launcher, target, self.adapter, self.model_path, client
+            threading.Thread(target=self._copy.run, args=args, daemon=True).start()
+
+    def _move_layers(self) -> None:
+        session, copy = self._session, self._copy
+        if session is None or copy is None or self.keep_layers:
+            return
+        if not (copy.layers and session.idle_after_prompt):
+            return
+        sent, counts = session.client.token_bytes, range(1, copy.layers + 1)
+        plans = [streamed_bytes(copy.plan, copy.info, n, sent) for n in counts]
+        better = session.better_plan([plan for plan in plans if plan])
+        if not session.idle_after_prompt:
+            return
+        session.new_prompt = False
+        if better is None:
+            return
+        self._auto_layers = len(better) if any(better) else None
+        self._most_layers = copy.info.get("most_layers")
+        count = self._auto_layers or "only resident"
+        logger.info("Prefill helper %s restarts with %s layers", session.name, count)
+        self._teardown()
 
     def _ask(self, **fields: Any) -> None:
         # Removing other copies or filling the disk waits for the user.
@@ -903,7 +1098,7 @@ class PrefillHelperManager:
         return f"{self.node_id}:{Path(self.model_path).name}{a8}"
 
     def _saved_speeds(self) -> dict[str, Any]:
-        data = self._load_speeds()
+        data = _load_speeds(self.speeds_path)
         if self._speeds_key() in data:
             return data[self._speeds_key()]
         # Older entries were keyed by the full model path.
@@ -916,12 +1111,6 @@ class PrefillHelperManager:
         ]
         return max(older, key=lambda value: value.get("at", 0), default={})
 
-    def _load_speeds(self) -> dict[str, Any]:
-        try:
-            return json.loads(self.speeds_path.read_text())
-        except (OSError, ValueError):
-            return {}
-
     def _save_speeds(self) -> None:
         session = self._session
         speeds = (
@@ -929,12 +1118,15 @@ class PrefillHelperManager:
             session.unit_host,
             session.unit_extra,
             session.alone_ratio,
+            self._auto_layers,
         )
         if None in speeds[:2] or speeds == self._saved:
             return
         with _SPEEDS_LOCK:
-            data = self._load_speeds()
+            data = _load_speeds(self.speeds_path)
             data[self._speeds_key()] = {
+                "layers": self._auto_layers,
+                "bytes": session.client.token_bytes,
                 "helper": speeds[0],
                 "host": speeds[1],
                 "extra": speeds[2],
@@ -952,6 +1144,9 @@ class PrefillHelperManager:
         self._saved = speeds
 
     def _teardown(self) -> None:
+        if self._copy is not None:
+            self._copy.stop.set()
+            self._copy = None
         if self._session is not None:
             self._save_speeds()
             self.attach(None)
