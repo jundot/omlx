@@ -201,6 +201,7 @@ VLM_LANGUAGE_PROMPT_KWARGS = ("mm_token_type_ids", "token_type_ids")
 COHERE2_MOE_MODEL_TYPE = "cohere2_moe"
 _TEXT_ONLY_MODEL_NAMES = {
     "flint": "Flint",
+    "kolibri1": "Kolibri-1",
     "ernie5_5_moe": "ERNIE 5.5",
     "minicpm5_moe": "MiniCPM5 MoE",
 }

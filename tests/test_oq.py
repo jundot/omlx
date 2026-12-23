@@ -7690,6 +7690,59 @@ class TestCollectImatrixTextLoad:
             )
 
 
+class TestKolibri1OQSupport:
+    @pytest.mark.parametrize(
+        ("config", "expected_for_vlm"),
+        [
+            ({"model_type": "kolibri1"}, True),
+            ({"model_type": "llama"}, False),
+        ],
+        ids=["mlx_vlm_native_text", "mlx_lm_text"],
+    )
+    def test_load_calibration_model_routes_text_checkpoint_to_its_loader(
+        self, monkeypatch, config, expected_for_vlm
+    ):
+        from omlx import oq as oq_mod
+        import omlx.utils.model_loading as model_loading
+
+        vlm_loads, lm_loads = [], []
+        maybe_apply = MagicMock()
+        monkeypatch.setattr(
+            model_loading, "_checkpoint_has_mtp_weights", lambda *_a, **_k: False
+        )
+        monkeypatch.setattr(
+            model_loading, "_has_mtp_heads", lambda *_a, **_k: False
+        )
+        monkeypatch.setattr(model_loading, "maybe_apply_pre_load_patches", maybe_apply)
+        monkeypatch.setattr(
+            model_loading,
+            "lm_load_compat",
+            lambda path, **kwargs: lm_loads.append((path, kwargs))
+            or (MagicMock(), MagicMock()),
+        )
+        monkeypatch.setitem(sys.modules, "mlx_vlm", MagicMock())
+        monkeypatch.setitem(
+            sys.modules,
+            "mlx_vlm.utils",
+            MagicMock(
+                load_model=lambda path, **kwargs: vlm_loads.append((path, kwargs))
+                or MagicMock()
+            ),
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "mlx_lm.tokenizer_utils",
+            MagicMock(load=lambda *_a, **_k: MagicMock()),
+        )
+
+        oq_mod._load_calibration_model("/unused/model", config)
+
+        assert len(vlm_loads) == (1 if expected_for_vlm else 0)
+        assert len(lm_loads) == (0 if expected_for_vlm else 1)
+        maybe_apply.assert_called_once()
+        assert maybe_apply.call_args.kwargs["for_vlm"] is expected_for_vlm
+
+
 class TestMeasureSensitivityQuantizedVlm:
     def test_quantized_vlm_proxy_uses_vlm_loader(self, monkeypatch):
         from omlx import oq as oq_mod
