@@ -1828,8 +1828,8 @@
                     if (k === 'enable_thinking' && this.selectedModel?.thinking_forced) continue;
                     if (k === 'chat_template_kwargs' || k === 'forced_ct_kwargs') continue;  // handle below
                     if (isDiffusion && this.isDiffusionUnsupportedProfileField(k)) continue;
-                    if (k === 'lora_adapter') {
-                        out.lora_adapter = ms.lora_adapter || null;
+                    if (k === 'lora_adapter' || k === 'steering_pack') {
+                        out[k] = ms[k] || null;
                         continue;
                     }
                     // A hidden A8 toggle stays unset rather than saved.

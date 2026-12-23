@@ -2377,3 +2377,26 @@ def test_only_a_usable_steering_pack_can_be_saved(steering_client):
     r = c.put(settings, json={"steering_pack": None})
     assert r.status_code == 200, r.text
     assert mgr.get_settings("model-a").steering_pack is None
+
+
+def test_profile_can_turn_steering_off(steering_client):
+    c, mgr, _ = steering_client
+    model = "/admin/api/models/model-a"
+    c.put(f"{model}/settings", json={"steering_pack": "fits"})
+    body = {
+        "name": "plain",
+        "display_name": "Plain",
+        "expose_as_model": True,
+        "settings": {"steering_pack": None},
+    }
+    r = c.post(f"{model}/profiles", json=body)
+    assert r.status_code == 200, r.text
+    assert r.json()["profile"]["settings"] == {"steering_pack": None}
+    assert mgr.get_settings_for_request("model-a:plain").steering_pack is None
+    assert mgr.get_settings("model-a").steering_pack == "fits"
+
+    r = c.post(f"{model}/profiles/plain/apply")
+    assert r.status_code == 200, r.text
+    assert mgr.get_settings("model-a").steering_pack is None
+    r = c.put(f"{model}/settings", json={"steering_pack": "fits"})
+    assert r.json()["settings"].get("active_profile_name") is None

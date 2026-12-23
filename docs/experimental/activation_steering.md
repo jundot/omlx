@@ -57,8 +57,9 @@ Set on the model itself, the pack applies to every request to that model.
 To keep the model as it is and serve a steered variant next to it, save the
 settings as a profile and turn on **Expose as model**. For a profile named
 `unlocked` on `deepseek`, the steered variant is `deepseek:unlocked` in
-`/v1/models`, and `deepseek` stays stock. A profile without a pack uses the
-pack set on the model.
+`/v1/models`, and `deepseek` stays stock. A profile saved with the pack **Off**
+(`"steering_pack": null`) is stock even when the model has a pack. A profile
+that doesn't have the field uses the pack set on the model.
 
 With the settings API:
 

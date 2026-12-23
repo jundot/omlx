@@ -1262,3 +1262,18 @@ def test_steering_pack_profile_applies_per_request_without_reload(tmp_path):
     assert mgr.get_settings_for_request("ds:unlocked").temperature == 0.5
     assert mgr.get_settings_for_request("ds", resolved_model_id="ds").steering_pack is None
     assert not mgr._has_engine_fields(mgr.get_profile("ds", "unlocked"))
+
+
+@pytest.mark.parametrize(
+    ("saved", "used"), [({"steering_pack": None}, None), ({"steering_pack": ""}, None), ({}, "base")]
+)
+def test_profile_saved_with_steering_off_does_not_use_the_pack_of_the_model(
+    tmp_path, saved, used
+):
+    mgr = ModelSettingsManager(tmp_path)
+    mgr.set_settings("ds", ModelSettings(steering_pack="base"))
+    mgr.save_profile("ds", "plain", "Plain", None, saved, expose_as_model=True)
+    mgr = ModelSettingsManager(tmp_path)
+    assert mgr.get_settings_for_request("ds:plain").steering_pack == used
+    assert mgr.get_settings_for_request("ds", resolved_model_id="ds").steering_pack == "base"
+    assert not mgr._has_engine_fields(mgr.get_profile("ds", "plain"))

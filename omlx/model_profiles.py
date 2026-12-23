@@ -100,6 +100,9 @@ MODEL_SPECIFIC_PROFILE_FIELDS = (
 # Model-specific fields read per request: a profile carrying one needs no engine reload.
 MODEL_SPECIFIC_REQUEST_FIELDS = frozenset({"steering_pack"})
 
+# Saved as None when cleared, so a profile can turn off what the base model uses.
+CLEARABLE_PROFILE_FIELDS = frozenset({"lora_adapter", "steering_pack"})
+
 # Excluded — never stored in a profile or template.
 EXCLUDED_FROM_PROFILES = frozenset(
     {
@@ -169,11 +172,14 @@ def _filter_and_sanitize(
 
     None and "" are "unset" markers (older clients stored them for cleared
     inputs); under snapshot apply an unset field must be absent, so both are
-    dropped on save and when overlaying stored (possibly legacy) records.
+    dropped on save and when overlaying stored (possibly legacy) records. Only
+    CLEARABLE_PROFILE_FIELDS keep them, as None.
     """
     data = rename_legacy_fields(data)
     return {
-        k: v for k, v in data.items() if k in allowed and v is not None and v != ""
+        k: None if v == "" else v
+        for k, v in data.items()
+        if k in allowed and (k in CLEARABLE_PROFILE_FIELDS or v not in (None, ""))
     }
 
 
@@ -198,13 +204,8 @@ def normalize_turboquant_kv_bits(value: Any) -> Any:
 
 
 def filter_profile_fields(data: dict[str, Any]) -> dict[str, Any]:
-    """Return a new dict of UNIVERSAL + MODEL_SPECIFIC keys with real values.
-
-    A cleared lora_adapter stays as None, so a profile can turn off the base adapter.
-    """
+    """Return a new dict of UNIVERSAL + MODEL_SPECIFIC keys with real values."""
     filtered = _filter_and_sanitize(data, PROFILE_FIELDS_SET)
-    if "lora_adapter" in data and not data["lora_adapter"]:
-        filtered["lora_adapter"] = None
     if "turboquant_kv_bits" in filtered:
         filtered["turboquant_kv_bits"] = normalize_turboquant_kv_bits(
             filtered["turboquant_kv_bits"]

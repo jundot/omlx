@@ -29,6 +29,13 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, '../omlx_web/static/js/dash
     assert.equal(app.selectedSteeringPack().error, 'modal.model_settings.steering_pack_missing');
     assert.equal(app.steeringPackDisabled(app.selectedSteeringPack()), false);
 
+    app.profileFields = {universal: [], model_specific: ['steering_pack']};
+    app.selectedModel = {id: 'a/b', config_model_type: 'deepseek_v41'};
+    app.modelSettings = app.buildModelSettingsState(app.selectedModel, {});
+    assert.equal(app.formValuesForProfile().steering_pack, null);
+    app.modelSettings.steering_pack = '1214';
+    assert.equal(app.formValuesForProfile().steering_pack, '1214');
+
     await app.loadSteeringPacks('unknown');
     assert.equal(app.steeringPacks.supported, false);
 })().catch(error => { console.error(error); process.exitCode = 1; });
