@@ -39,6 +39,7 @@ def scheduler_probe(monkeypatch):
     scheduler._model_suppress_tokens = []
     scheduler._get_stop_tokens = lambda: set()
     scheduler._stream = mx.new_stream(mx.gpu)
+    scheduler.block_aware_cache = None
     scheduler.batch_generator = None
     observed = []
     original = mtp._is_mtp_eligible

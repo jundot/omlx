@@ -1988,7 +1988,11 @@ final class ModelSettingsScreenVM {
                 putString(ProfileSettingsKey.vlmMtpDraftModel, vlmMtpDraftModel)
                 putInt(ProfileSettingsKey.vlmMtpDraftBlockSize, vlmMtpDraftBlockSize)
             }
-            putString(ProfileSettingsKey.loraAdapter, loraAdapter)
+            if loraAdapter.isEmpty {
+                out[ProfileSettingsKey.loraAdapter] = AnyCodable(NSNull())
+            } else {
+                out[ProfileSettingsKey.loraAdapter] = AnyCodable(loraAdapter)
+            }
         }
 
         return out

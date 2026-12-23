@@ -162,6 +162,7 @@ _PLE_TENSOR = "per_layer_token_embd.weight"
 # Older launchers reject --max-concurrent-requests.
 MAX_CONCURRENT_REQUESTS_VERSION = (1, 7, 1)
 SPARSE_KV_MEMORY_VERSION = (1, 4, 0)
+CACHED_STATES_VERSION = (1, 7, 0)
 STRICT_THINKING_VERSION = (1, 7, 8)
 NVFP4_KV_VERSION = (1, 8, 0)
 LORA_VERSION = (1, 8, 1)
@@ -300,8 +301,9 @@ _FAMILY_VERSIONS = {
     _QWEN4_FAMILY: (1, 7, 6),
     _MUSE_FAMILY: (1, 9, 0),
 }
+_MLX_FAMILY_VERSIONS = {"Flint": (1, 7, 1)}
 # Families Splash loads from GGUFs only, not from MLX checkpoints.
-_GGUF_ONLY_FAMILIES = frozenset({"Qwen3.8-Flash-Next", "Flint"})
+_GGUF_ONLY_FAMILIES = frozenset({"Qwen3.8-Flash-Next"})
 _TEXT_ONLY_FAMILIES = frozenset({"Flint"})
 # Families without YaRN; a longer --max-context stops their startup.
 _NATIVE_CONTEXT_FAMILIES = frozenset(
@@ -384,6 +386,10 @@ class SplashBinary:
     @property
     def accepts_sparse_kv_memory(self) -> bool:
         return self.version_tuple >= SPARSE_KV_MEMORY_VERSION
+
+    @property
+    def accepts_cached_states(self) -> bool:
+        return self.version_tuple >= CACHED_STATES_VERSION
 
     @property
     def accepts_strict_thinking(self) -> bool:
@@ -795,6 +801,9 @@ def _check_model(
         return f"{family} needs Splash {_version_text(minimum)} or later"
     if family in _GGUF_ONLY_FAMILIES and source is None:
         return f"{family} needs a GGUF; Splash cannot load its MLX checkpoints"
+    minimum = _MLX_FAMILY_VERSIONS.get(family) if source is None else None
+    if minimum is not None and binary.version_tuple < minimum:
+        return f"{family} MLX checkpoints need Splash {_version_text(minimum)} or later"
     problem = _experts_problem(family, text, source is not None, binary)
     if problem:
         return problem
@@ -1424,6 +1433,7 @@ class SplashOptions:
     max_concurrent_requests: int | None = None
     sparse_kv_memory_bytes: int = 0
     strict_thinking: bool = False
+    exact_cached_states: bool = False
     lora_adapter: str | None = None
 
 
@@ -1438,6 +1448,7 @@ class SplashEngine(BaseEngine):
     _prefill_memory_guard_managed_externally = True
     # Splash validates and enforces response_format in its own engine.
     supports_native_response_format = True
+    handles_tool_choice = True
 
     def __init__(
         self,
@@ -1486,6 +1497,15 @@ class SplashEngine(BaseEngine):
     @property
     def model_type(self) -> str | None:
         return self._model_type
+
+    @property
+    def unsupported_request_fields(self) -> tuple[str, ...]:
+        return (
+            "logit_bias",
+            "no_repeat_ngram_size",
+            "repetition_context_size",
+            "xtc_probability",
+        )
 
     @property
     def accepts_image_input(self) -> bool:
@@ -1596,6 +1616,8 @@ class SplashEngine(BaseEngine):
             command.append("--disable-ane")
         if options.strict_thinking and self._target.binary.accepts_strict_thinking:
             command.append("--strict-thinking")
+        if options.exact_cached_states and self._target.binary.accepts_cached_states:
+            command += ["--cached-states", "exact"]
         if (
             options.max_concurrent_requests
             and self._target.binary.accepts_max_concurrent_requests
@@ -1788,6 +1810,8 @@ class SplashEngine(BaseEngine):
         budget = kwargs.get("thinking_budget")
         if budget is not None and self._target.binary.accepts_thinking_budget:
             body["thinking_token_budget"] = budget
+        if kwargs.get("bypass_prefix_cache"):
+            body["cache_salt"] = uuid.uuid4().hex
         return body
 
     async def _stream(
@@ -1939,6 +1963,9 @@ class SplashEngine(BaseEngine):
         body["messages"] = splash_messages(messages)
         if tools:
             body["tools"] = tools
+        elif uncallable_tools := kwargs.get("uncallable_tools"):
+            body["tools"] = uncallable_tools
+            body["tool_choice"] = "none"
         template_kwargs = kwargs.get("chat_template_kwargs") or {}
         effort = splash_effort(template_kwargs)
         if effort:

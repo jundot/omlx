@@ -483,7 +483,7 @@ struct ServerHeroCard: View {
     }
 
     private var subtitle: String {
-        let host = services.config.host
+        let host = services.config.listenHost
         let port = services.config.port
         switch services.serverState {
         case .running, .unresponsive:

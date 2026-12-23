@@ -37,6 +37,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import logging
@@ -52,6 +53,7 @@ import time
 import urllib.request
 import uuid
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -613,6 +615,7 @@ class _PendingRequest:
     locked_until: float | None = None
     approving: bool = False
     cancel_token_hash: str | None = None
+    source_addr: str = ""
 
     def to_dict(self, now: float) -> dict[str, Any]:
         locked = self.locked_until is not None and self.locked_until > now
@@ -735,7 +738,8 @@ def _default_http_post(url: str, payload: dict[str, Any], timeout: float) -> Any
 
 
 def _default_http_get(url: str, timeout: float) -> Any:
-    with urllib.request.urlopen(url, timeout=timeout) as response:
+    opener = urllib.request.build_opener(_NoPairingRedirects())
+    with opener.open(url, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -1236,7 +1240,9 @@ class PairingManager:
 
     # -- coordinator side -----------------------------------------------------
 
-    def handle_join_request(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def handle_join_request(
+        self, payload: dict[str, Any], *, source: str | None = None
+    ) -> dict[str, Any]:
         """Register a joiner's pair/request as ``awaiting_approval``.
 
         The code itself never arrives — only a salted PBKDF2 verifier bound to
@@ -1294,6 +1300,13 @@ class PairingManager:
                 ) from exc
             if raw not in normalized_addrs:
                 normalized_addrs.append(raw)
+        if source is not None:
+            try:
+                ipaddress.ip_address(source.split("%", 1)[0])
+            except ValueError:
+                source = None
+            if source is not None and source not in normalized_addrs:
+                normalized_addrs.insert(0, source)
         if http_port is not None and not (1 <= int(http_port) <= 65535):
             raise PairingRequestError("join request http_port is out of range")
         if _agent_controlled(caps):
@@ -1344,6 +1357,7 @@ class PairingManager:
                 ssh_host_public_key=ssh_host_public_key,
                 created_at=now,
                 expires_at=now + CODE_TTL_SECONDS,
+                source_addr=source or "",
             )
             self._pending[node_id] = request
             self._denied.pop(node_id, None)
@@ -1361,6 +1375,33 @@ class PairingManager:
             now = self._clock()
             self._prune_pending(now)
             return [self._pending[key].to_dict(now) for key in sorted(self._pending)]
+
+    def _verified_join_addrs(self, pending: _PendingRequest) -> list[str]:
+        source = pending.source_addr
+        port = pending.http_port
+        if not port or not pending.addrs:
+            return [source] if source else []
+
+        def probe(address: str) -> bool:
+            return self._probe_join_addr(address, port, pending.node_id)
+
+        with ThreadPoolExecutor(max_workers=len(pending.addrs)) as pool:
+            verified = [
+                address
+                for address, ok in zip(pending.addrs, pool.map(probe, pending.addrs))
+                if ok
+            ]
+        if source and source not in verified:
+            verified.append(source)
+        return verified
+
+    def _probe_join_addr(self, address: str, port: int, node_id: str) -> bool:
+        host = f"[{address}]" if ":" in address else address
+        try:
+            reply = self._http_get(f"http://{host}:{port}/api/cluster/node_id", 3.0)
+        except (OSError, ValueError, http.client.HTTPException):
+            return False
+        return isinstance(reply, dict) and reply.get("node_id") == node_id
 
     def approve(self, node_id: str, code: str) -> dict[str, Any]:
         """Verify the displayed code, issue the cluster key, enroll the peer.
@@ -1429,6 +1470,7 @@ class PairingManager:
             # race an enrollment that has already passed code verification.
             pending.approving = True
 
+        addrs = self._verified_join_addrs(pending)
         agent = _agent_controlled(pending.caps)
         try:
             coordinator_material = self.local_ssh_material(ssh=not agent)
@@ -1456,7 +1498,7 @@ class PairingManager:
             "node_id": pending.node_id,
             "friendly_name": pending.friendly_name,
             "caps": pending.caps,
-            "addrs": list(pending.addrs),
+            "addrs": list(addrs),
             "http_port": pending.http_port,
             "ssh_public_key": pending.ssh_public_key,
             "ssh_host_public_key": pending.ssh_host_public_key,
@@ -1480,7 +1522,7 @@ class PairingManager:
             "friendly_name": pending.friendly_name,
             "caps": pending.caps,
             "paired_at": paired_at,
-            "last_addrs": list(pending.addrs),
+            "last_addrs": list(addrs),
             "http_port": pending.http_port,
             "state": "paired",
             "role": "peer",
@@ -1497,7 +1539,7 @@ class PairingManager:
             "coordinator_http_port": self.http_port,
             "coordinator_identity_tag": coordinator_tag,
             "peer_public_key": pending.ssh_public_key,
-            "addrs": list(pending.addrs),
+            "addrs": list(addrs),
             "paired_at": paired_at,
             "role": "peer",
         }
@@ -1528,7 +1570,7 @@ class PairingManager:
                     self._revocation_driver(
                         {
                             "peer_public_key": pending.ssh_public_key,
-                            "addrs": list(pending.addrs),
+                            "addrs": list(addrs),
                         }
                     )
             except Exception as rollback_exc:

@@ -22,6 +22,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from omlx.patches import qwen35_q4_mlp as q4
+from omlx.patches.qwen35_verify_qmm import set_verify_qmm_armed
+
 mx = pytest.importorskip("mlx.core")
 
 GROUP_SIZE = 64
@@ -975,9 +978,13 @@ def test_single_token_mlp_stays_on_decode_when_floor_is_one(monkeypatch, batch):
     assert wrapped(_opt_in(SimpleNamespace(), min_tokens=1), x) == "decode"
     route.assert_not_called()
     assert not dispatch._shape_eligible(x, dispatch.OqA8Config(min_tokens=1))
-    assert dispatch._shape_eligible(
-        mx.zeros((1, 128, 64), mx.float16), dispatch.OqA8Config(min_tokens=1)
-    )
+    prompt = mx.zeros((1, 128, 64), mx.float16)
+    assert dispatch._shape_eligible(prompt, dispatch.OqA8Config(min_tokens=1))
+    set_verify_qmm_armed(True)
+    try:
+        assert not dispatch._shape_eligible(prompt, dispatch.OqA8Config(min_tokens=1))
+    finally:
+        set_verify_qmm_armed(False)
 
 
 @requires_kernels
@@ -1400,7 +1407,7 @@ def test_muse_attention_wrapper_routes_prefill_and_leaves_decode_untouched(
     assert bool(mx.array_equal(patched, reference))
 
 
-def test_muse_a8_patch_installs_both_wrappers(monkeypatch):
+def test_muse_a8_patch_stays_outside_the_q4_wrappers(monkeypatch):
     from omlx.patches import qwen35_oq_a8 as dispatch
     from omlx.patches.mlx_vlm_muse_glimmer_compat import (
         apply_mlx_vlm_muse_glimmer_compat_patch,
@@ -1410,16 +1417,16 @@ def test_muse_a8_patch_installs_both_wrappers(monkeypatch):
     from mlx_vlm.models.muse_glimmer.language import MLP, Attention
 
     monkeypatch.setattr(dispatch, "_MUSE_PATCHED", False)
-    mlp_before = MLP.__call__
-    attn_before = Attention.__call__
+    monkeypatch.setattr(q4, "_MUSE_PATCHED", False)
+    monkeypatch.setattr(q4, "_has_native_qmm", lambda: True)
 
     assert dispatch._patch_muse_glimmer_a8() is True
-    assert MLP._omlx_oq_a8_original_call is mlp_before
-    assert Attention._omlx_oq_a8_original_call is attn_before
-
+    assert q4.apply_muse_glimmer_q4_prefill_patch() is True
     assert dispatch._patch_muse_glimmer_a8() is True
-    assert MLP._omlx_oq_a8_original_call is mlp_before
-    assert Attention._omlx_oq_a8_original_call is attn_before
+
+    for cls in (MLP, Attention):
+        assert cls.__call__.__module__ == dispatch.__name__
+        assert cls._omlx_oq_a8_original_call.__module__ == q4.__name__
 
 
 def test_muse_a8_patch_waits_for_vendored_module(monkeypatch):

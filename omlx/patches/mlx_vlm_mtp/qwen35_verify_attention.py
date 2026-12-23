@@ -33,10 +33,10 @@ _SOURCE = r"""
     threadgroup U max_scores[BN];
     threadgroup U sum_exp_scores[BN];
 
-    int K_SIZE = int(k_size[0]);
     int KV_STRIDE = int(kv_stride[0]);
     int query_token = int(q_batch_head_idx) % QUERY_T;
     int batch_idx = int(q_batch_head_idx) / (NUM_Q_HEADS * QUERY_T);
+    int K_SIZE = int(k_size[batch_idx]);
     int q_head_idx = (int(q_batch_head_idx) / QUERY_T) % NUM_Q_HEADS;
     int kv_head_idx = q_head_idx / GQA_FACTOR;
     int pad = int(pads[batch_idx]);
@@ -147,6 +147,11 @@ def _kernel():
     )
 
 
+def _ragged_tails(cache):
+    tails = getattr(cache, "ragged_tails", None)
+    return tails() if tails is not None else None
+
+
 def _cache_buffers(cache, keys, values):
     """Return the cache's backing K/V buffers when ``keys``/``values`` are their prefix.
 
@@ -178,6 +183,15 @@ def _cache_buffers(cache, keys, values):
     return key_buffer, value_buffer
 
 
+def verify_attention_fits(batch: int, size: int, dim: int, dtype) -> bool:
+    """Whether the kernel takes ``batch`` rows of ``size`` padded keys."""
+    return (
+        (size < 1024 or (batch > 1 and size <= 8192))
+        and dim in (64, 96, 128, 256)
+        and dtype in (mx.float16, mx.bfloat16)
+    )
+
+
 def verify_attention(queries, keys, values, *, cache, scale, mask):
     """Return bounded causal attention, or None for other contracts."""
     if (
@@ -199,9 +213,8 @@ def verify_attention(queries, keys, values, *, cache, scale, mask):
     # Keep singleton verification and contexts beyond the tested range on
     # the existing upstream attention path.
     if (
-        (size >= 1024 and (batch == 1 or size > 8192))
+        not verify_attention_fits(batch, size, dim, queries.dtype)
         or size < length
-        or dim not in (64, 96, 128, 256)
         or kv_dim != dim
         or kv_batch != batch
         or kv_heads == 0
@@ -231,11 +244,19 @@ def verify_attention(queries, keys, values, *, cache, scale, mask):
         mask_dims = (1, 1, 1)
         mask = mx.array([True])
 
-    buffers = _cache_buffers(cache, keys, values)
+    tails = _ragged_tails(cache)
+    if tails is not None:
+        if has_mask:
+            return None
+        bank = cache.kv_cache
+        buffers = (bank._keys, bank._values)
+    else:
+        buffers = _cache_buffers(cache, keys, values)
     if buffers is None:
         keys, values = mx.contiguous(keys), mx.contiguous(values)
     else:
         keys, values = buffers
+    ends = [size - tail for tail in tails or [0] * batch]
     return _kernel()(
         inputs=[
             mx.contiguous(queries),
@@ -243,7 +264,7 @@ def verify_attention(queries, keys, values, *, cache, scale, mask):
             values,
             pads.astype(mx.int32),
             mx.array([scale]),
-            mx.array([size], dtype=mx.int32),
+            mx.array(ends, dtype=mx.int32),
             mx.array([keys.shape[2]], dtype=mx.int32),
             mx.contiguous(mask),
         ],

@@ -253,6 +253,11 @@ _OPS_INSTEAD_OF_KERNELS: tuple[tuple[str, str, Callable], ...] = (
         lambda m: _while_measuring(lambda x: False, m._fused_rows),
     ),
     (
+        "omlx.patches.mlx_vlm_muse_glimmer_compat.norm_kernels",
+        "fits",
+        lambda m: _while_measuring(lambda x: False, m.fits),
+    ),
+    (
         "omlx.custom_kernels.quant_matmul.fast",
         "has_symbol",
         lambda m: _while_measuring(lambda name: False, m.has_symbol),
@@ -500,6 +505,7 @@ def _recorded(targets, calls, eps) -> Iterator[dict]:
     for cls in {type(block) for block, _ in targets.values()}:
         originals[cls] = cls.__call__
 
+        @functools.wraps(originals[cls])
         def hooked(self, *args, _call=originals[cls], **kwargs):
             layer = blocks.get(id(self))
             if layer is None:

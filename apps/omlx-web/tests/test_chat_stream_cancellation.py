@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regression contract for browser-to-inference stream cancellation."""
 
+import json
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 CHAT_TEMPLATE = (
     Path(__file__).parents[1] / "omlx_web" / "templates" / "chat.html"
@@ -62,3 +67,44 @@ def test_stream_error_still_reports_when_nothing_was_streamed():
     branch = _stream_error_branch()
 
     assert "Error: ${error.message}" in branch
+
+
+def test_server_error_event_mid_stream_reaches_the_reply():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required to exercise Chat JavaScript")
+    source = CHAT_TEMPLATE.read_text(encoding="utf-8")
+    start = source.index("async streamResponse(streamContext = null, depth = 0)")
+    method = source[start : source.index("stopStreaming()", start)]
+    script = "const methods = {" + method + "};\n" + """
+const session = {messages: [{role: 'user', content: 'hi'}], model: 'm'};
+const stream = {thinkingState: {}, statusLog: [], targetMessageId: null};
+const state = {
+    ...methods,
+    currentChatId: 'chat',
+    currentModel: 'm',
+    availableModels: [],
+    recentStats: {},
+    getChatSession: () => session,
+    getStreamSession: () => stream,
+    resolveGatewayModelId: id => id,
+    newMessageId: () => 'reply',
+    buildStreamRecentStats: () => ({}),
+};
+const app = new Proxy(state, {
+    get: (target, key) => key in target ? target[key] : () => undefined,
+});
+globalThis.window = {t: key => key};
+console.log = console.error = () => {};
+const events = [
+    {choices: [{delta: {content: 'partial'}}]},
+    {error: {message: 'memory limit', type: 'server_error'}},
+];
+globalThis.fetch = async () => new Response(
+    events.map(e => `data: ${JSON.stringify(e)}\\n\\n`).join('') + 'data: [DONE]\\n\\n');
+app.streamResponse().then(() => process.stdout.write(
+    JSON.stringify(session.messages.slice(1).map(m => m.content))));
+"""
+    result = json.loads(subprocess.check_output([node, "-e", script], text=True))
+
+    assert result == ["partial\n\nError: memory limit"]
