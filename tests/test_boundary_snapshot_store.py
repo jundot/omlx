@@ -605,6 +605,36 @@ class TestBoundarySnapshotSSDStore:
 
         assert not self.store._request_dir("req-1").exists()
 
+    def test_discard_deletes_a_written_snapshot_and_leaves_one_in_flight(self):
+        import threading
+        from unittest.mock import patch
+
+        self.store.save("req-1", 1024, [MagicMock()], _mock_extract_cache_states)
+        written = self._wait_for_disk(self.store, "req-1", 1024)
+        self.store.discard("req-1", 1024)
+        assert not written.exists()
+        assert not self.store.has("req-1", 1024)
+
+        release_writer = threading.Event()
+        processed = threading.Event()
+        process_item = self.store._process_write_item
+
+        def held_item(item):
+            assert release_writer.wait(timeout=5.0)
+            try:
+                return process_item(item)
+            finally:
+                processed.set()
+
+        with patch.object(self.store, "_process_write_item", side_effect=held_item):
+            self.store.save("req-1", 2048, [MagicMock()], _mock_extract_cache_states)
+            self.store.discard("req-1", 2048)
+            release_writer.set()
+            assert processed.wait(timeout=5.0)
+
+        assert self.store._file_path("req-1", 2048).is_file()
+        assert self.store.has("req-1", 2048)
+
     def test_cleanup_all_drains_queue(self):
         """cleanup_all() should leave the snapshot directory empty no
         matter where the writer thread was in its processing cycle.

@@ -2585,6 +2585,11 @@ class _BoundarySnapshotProvider:
             return self._store.load(self._request_id, tc)
         return None
 
+    def release(self, tc: int) -> None:
+        """Delete the staged snapshot of a boundary whose block is stored."""
+        if self._store is not None and not self.keep_staged_files:
+            self._store.discard(self._request_id, tc)
+
     def keys(self):
         return self._valid_tcs
 

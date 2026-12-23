@@ -386,9 +386,12 @@ def test_sidecar_and_main_block_share_global_lru_budget(
     import shutil
 
     cache_dir = tmp_path / "cache"
-    monkeypatch.setattr(
-        shutil, "disk_usage", lambda path: shutil._ntuple_diskusage(1000, 976, 24)
-    )
+
+    def disk_usage(_path):
+        used = sum(f.stat().st_size for f in cache_dir.rglob("*.safetensors"))
+        return shutil._ntuple_diskusage(1000, 976 + used, 24 - used)
+
+    monkeypatch.setattr(shutil, "disk_usage", disk_usage)
     manager = _make_manager(cache_dir, max_size=12, auto_size=auto_size)
     signature = "signature-v1"
     first_source = b"first"

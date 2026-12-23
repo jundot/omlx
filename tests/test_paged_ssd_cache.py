@@ -2771,6 +2771,39 @@ class TestEffectiveMaxSize:
         expected = int(100 * 1024**3 * 0.99)
         assert effective == expected
 
+    @pytest.mark.parametrize("auto_size", [False, True])
+    def test_disk_limit_is_measured_again_before_it_evicts(self, tmp_path, auto_size):
+        """Space freed since the last disk sample is not evicted for."""
+        free = [50]
+
+        def disk_usage(_path):
+            return self._make_disk_usage(total=10_000, used=0, free=free[0])
+
+        with patch("shutil.disk_usage", side_effect=disk_usage):
+            manager = PagedSSDCacheManager(
+                cache_dir=tmp_path / "cache", max_size_bytes=1000, auto_size=auto_size
+            )
+            try:
+                manager._index.add(
+                    PagedSSDBlockMetadata(
+                        block_hash=b"kept",
+                        file_path=tmp_path / "kept.safetensors",
+                        file_size=100,
+                        token_count=256,
+                        created_at=0,
+                        last_access=0,
+                        num_layers=1,
+                    )
+                )
+                # The sample in hand has no room for a second block.
+                assert manager._get_effective_max_size() == (25 if auto_size else 148)
+                free[0] = 950
+                manager._enforce_size_limit_for_new_block(100)
+
+                assert manager._index.contains(b"kept")
+            finally:
+                manager.close()
+
     def test_auto_budget_does_not_count_unwritten_reservations(self, tmp_path):
         manager = PagedSSDCacheManager(
             cache_dir=tmp_path / "cache", max_size_bytes=1000, auto_size=True

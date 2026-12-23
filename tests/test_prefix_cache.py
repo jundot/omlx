@@ -5300,6 +5300,53 @@ def _restore(cache, total, request_id):
     return restored, table.num_tokens
 
 
+def test_store_deletes_each_staged_snapshot_once_its_block_is_saved(tmp_path):
+    """Staged boundary snapshots do not hold their disk space until the store ends."""
+    from omlx.cache.boundary_snapshot_store import BoundarySnapshotSSDStore
+    from omlx.scheduler import _BoundarySnapshotProvider
+
+    cache, ssd = _make_cache(tmp_path / "ssd", ssd_only=True)
+    staged = BoundarySnapshotSSDStore(tmp_path / "ssd")
+    total = NUM_BLOCKS * BLOCK_SIZE
+    boundaries = [BLOCK_SIZE * i for i in range(1, NUM_BLOCKS + 1)]
+
+    def staged_after_store(request_id, first_token, keep):
+        for boundary in boundaries:
+            assert staged.save(
+                request_id, boundary, _cache_data(boundary), lambda c: (c, None)
+            )
+        with staged._pending_cond:
+            assert staged._pending_cond.wait_for(
+                lambda: not staged._pending_writes, timeout=5
+            )
+        files = [staged._file_path(request_id, boundary) for boundary in boundaries]
+        assert all(path.is_file() for path in files)
+        provider = _BoundarySnapshotProvider(staged, request_id, boundaries, {})
+        provider.keep_staged_files = keep
+        table = cache.store_cache(
+            request_id,
+            list(range(first_token, first_token + total + 2)),
+            _cache_data(total + 2),
+            model_cache_config=ModelCacheConfig.from_type_list(
+                TYPES, model_name="test-model"
+            ),
+            boundary_snapshots=provider,
+        )
+        assert len(table.block_ids) == NUM_BLOCKS
+        return [path.exists() for path in files]
+
+    try:
+        assert staged_after_store("released", 0, keep=False) == [False] * NUM_BLOCKS
+        assert staged_after_store("kept", 100, keep=True) == [True] * NUM_BLOCKS
+        # The same prompt again: every block is already stored.
+        assert staged_after_store("repeated", 0, keep=False) == [False] * NUM_BLOCKS
+        _, restored_tokens = _restore(cache, total, "after")
+        assert restored_tokens == total
+    finally:
+        staged.shutdown()
+        ssd.close()
+
+
 def _set_flush(monkeypatch, flush_bytes, min_tokens=1):
     monkeypatch.setattr(
         prefix_cache_module, "_RESTORE_POOL_FLUSH_BYTES", flush_bytes, raising=False
