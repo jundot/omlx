@@ -850,6 +850,15 @@ class ModelSettings:
         return cls(**filtered_data)
 
 
+@dataclass
+class InitialSettingsResult:
+    """Outcome of saving initial settings for newly discovered models."""
+
+    added: list[str]
+    pending: list[str]
+    error: str | None = None
+
+
 class ModelSettingsManager:
     """Manager for per-model settings with file persistence.
 
@@ -1138,41 +1147,45 @@ class ModelSettingsManager:
         with self._lock:
             return model_id in self._settings
 
-    def add_initial_settings(self, initial: dict[str, dict[str, Any]]) -> list[str]:
+    def add_initial_settings(
+        self, initial: dict[str, dict[str, Any]]
+    ) -> InitialSettingsResult:
         """Save settings for models that have none yet.
 
         Only the new records are added to the file. Records already on disk
         keep their content, including fields or records this build cannot
         load. Nothing is written when the file cannot be read. Returns the
-        IDs of the models that were added.
+        outcome, with the IDs of models whose settings could not be saved in
+        ``pending`` and the reason in ``error``.
         """
         with self._lock:
             pending = [mid for mid in initial if mid not in self._settings]
             if not pending:
-                return []
+                return InitialSettingsResult([], [])
             data: Any = {"version": SETTINGS_VERSION, "models": {}}
-            if self.settings_file.exists():
-                try:
+            try:
+                if self.settings_file.exists():
                     data = json.loads(self.settings_file.read_text(encoding="utf-8"))
-                except (OSError, ValueError) as e:
-                    logger.warning(f"Initial model settings not saved: {e}")
-                    return []
+            except (OSError, ValueError) as e:
+                return InitialSettingsResult([], pending, str(e))
             models = data.setdefault("models", {}) if isinstance(data, dict) else None
             if not isinstance(models, dict):
-                logger.warning("Initial model settings not saved: invalid file")
-                return []
+                return InitialSettingsResult([], pending, "invalid settings file")
             added = {
                 mid: ModelSettings.from_dict(initial[mid])
                 for mid in pending
                 if mid not in models
             }
             if not added:
-                return []
+                return InitialSettingsResult([], [])
             for mid, settings in added.items():
                 models[mid] = settings.to_dict()
-            self._write_settings_file(data)
+            try:
+                self._write_settings_file(data)
+            except OSError as e:
+                return InitialSettingsResult([], list(added), str(e))
             self._settings.update(added)
-            return list(added)
+            return InitialSettingsResult(list(added), [])
 
     def get_settings_for_request(
         self,

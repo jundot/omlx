@@ -2,13 +2,18 @@
 """Tests for admin reload models functionality."""
 
 import asyncio
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 import omlx.server  # noqa: F401 — ensure server module is imported first
 import omlx.admin.routes as admin_routes
+from omlx.engine_pool import EnginePool
+from omlx.model_settings import InitialSettingsResult, ModelSettingsManager
 
 
 def _setup_mocks(
@@ -65,9 +70,13 @@ class TestReloadModels:
                 with patch(
                     "omlx.admin.routes._apply_model_dirs_runtime",
                     new_callable=AsyncMock,
-                    return_value=(True, "Re-discovered 5 models from 1 directory"),
+                    return_value=(
+                        True,
+                        "Re-discovered 5 models from 1 directory",
+                        InitialSettingsResult([], []),
+                    ),
                 ) as mock_apply:
-                    success, msg = asyncio.run(admin_routes._reload_models())
+                    success, msg, _ = asyncio.run(admin_routes._reload_models())
 
                     assert success is True
                     assert "5 models" in msg
@@ -92,7 +101,7 @@ class TestReloadModels:
 
         try:
             with patch.object(omlx.server, "_server_state", mock_server_state):
-                success, msg = asyncio.run(admin_routes._reload_models())
+                success, msg, _ = asyncio.run(admin_routes._reload_models())
                 assert success is False
                 assert "not initialized" in msg
         finally:
@@ -113,7 +122,7 @@ class TestReloadModels:
 
         try:
             with patch.object(omlx.server, "_server_state", mock_server_state):
-                success, msg = asyncio.run(admin_routes._reload_models())
+                success, msg, _ = asyncio.run(admin_routes._reload_models())
                 assert success is False
                 assert "not initialized" in msg
         finally:
@@ -142,9 +151,13 @@ class TestReloadModels:
                 with patch(
                     "omlx.admin.routes._apply_model_dirs_runtime",
                     new_callable=AsyncMock,
-                    return_value=(False, "Model directory does not exist: /bad/path"),
+                    return_value=(
+                        False,
+                        "Model directory does not exist: /bad/path",
+                        InitialSettingsResult([], []),
+                    ),
                 ):
-                    success, msg = asyncio.run(admin_routes._reload_models())
+                    success, msg, _ = asyncio.run(admin_routes._reload_models())
                     assert success is False
                     assert "does not exist" in msg
                     pool.preload_pinned_models.assert_not_called()
@@ -176,9 +189,13 @@ class TestReloadModels:
                 with patch(
                     "omlx.admin.routes._apply_model_dirs_runtime",
                     new_callable=AsyncMock,
-                    return_value=(True, "Re-discovered 3 models from 1 directory"),
+                    return_value=(
+                        True,
+                        "Re-discovered 3 models from 1 directory",
+                        InitialSettingsResult([], []),
+                    ),
                 ) as mock_apply:
-                    success, msg = asyncio.run(admin_routes._reload_models())
+                    success, msg, _ = asyncio.run(admin_routes._reload_models())
                     assert success is True
                     mock_apply.assert_called_once_with(
                         ["/fallback/path"], writable=False
@@ -209,7 +226,7 @@ class TestApplyModelDirsRuntime:
         mock_server_state.settings_manager = None
 
         with patch.object(omlx.server, "_server_state", mock_server_state):
-            success, msg = asyncio.run(
+            success, msg, _ = asyncio.run(
                 admin_routes._apply_model_dirs_runtime([str(model_dir)])
             )
 
@@ -245,7 +262,7 @@ class TestApplyModelDirsRuntime:
         mock_server_state.settings_manager = None
 
         with patch.object(omlx.server, "_server_state", mock_server_state):
-            success, msg = asyncio.run(
+            success, msg, _ = asyncio.run(
                 admin_routes._apply_model_dirs_runtime(
                     [str(primary), str(secondary)]
                 )
@@ -273,7 +290,7 @@ class TestApplyModelDirsRuntime:
         mock_server_state.settings_manager = None
 
         with patch.object(omlx.server, "_server_state", mock_server_state):
-            success, msg = asyncio.run(
+            success, msg, _ = asyncio.run(
                 admin_routes._apply_model_dirs_runtime(
                     [str(primary)], writable=writable
                 )
@@ -309,10 +326,95 @@ class TestApplyModelDirsRuntime:
         mock_server_state.settings_manager = None
 
         with patch.object(omlx.server, "_server_state", mock_server_state):
-            success, msg = asyncio.run(
+            success, msg, _ = asyncio.run(
                 admin_routes._apply_model_dirs_runtime(
                     [str(primary)], writable=False
                 )
             )
         assert success is True
         pool.discover_models.assert_called_once_with([str(primary.resolve())], [])
+
+
+def _reload_client(tmp_path, monkeypatch):
+    models = tmp_path / "models"
+    model = models / "model-a"
+    model.mkdir(parents=True)
+    (model / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    (model / "generation_config.json").write_text(
+        json.dumps({"temperature": 0.6, "top_p": 0.9, "top_k": -1})
+    )
+    (model / "model.safetensors").write_bytes(b"0" * 1024)
+
+    settings_dir = tmp_path / "settings"
+    settings_dir.mkdir()
+    manager = ModelSettingsManager(settings_dir)
+    pool = EnginePool()
+
+    global_settings = MagicMock()
+    global_settings.get_effective_model_dirs.return_value = [str(models)]
+    state = MagicMock()
+    state.engine_pool = pool
+    state.settings_manager = manager
+    monkeypatch.setattr(omlx.server, "_server_state", state)
+    monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: global_settings)
+    monkeypatch.setattr(admin_routes, "_get_engine_pool", lambda: pool)
+    monkeypatch.setattr(admin_routes, "_get_settings_manager", lambda: manager)
+    for name in ("_hf_downloader", "_ms_downloader", "_oq_manager", "_hf_uploader"):
+        monkeypatch.setattr(admin_routes, name, None)
+
+    async def _fake_require_admin():
+        return True
+
+    app = FastAPI()
+    app.include_router(admin_routes.router)
+    app.dependency_overrides[admin_routes.require_admin] = _fake_require_admin
+    return TestClient(app), pool, manager
+
+
+class TestReloadSettingsPersistence:
+    def test_reload_reports_initial_settings_that_were_not_saved(
+        self, tmp_path, monkeypatch
+    ):
+        client, pool, manager = _reload_client(tmp_path, monkeypatch)
+        manager.settings_file.write_text("{not json")
+
+        response = client.post("/admin/api/reload")
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] == "ok"
+        assert body["settings_pending"] == ["model-a"]
+        assert body["settings_error"]
+        assert pool.get_model_ids() == ["model-a"]
+        assert not manager.has_settings("model-a")
+
+
+def test_global_settings_reports_initial_settings_pending(monkeypatch):
+    gs = MagicMock()
+    gs.server.host = "127.0.0.1"
+    gs.server.port = 8000
+    gs.auth.api_key = "secret"
+    gs.auth.skip_api_key_verification = False
+    gs.validate.return_value = []
+    gs.save.return_value = None
+    gs.get_effective_model_dirs.return_value = ["/models"]
+    monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: gs)
+
+    async def fake_apply_model_dirs_runtime(effective_dirs, **kwargs):
+        return (
+            True,
+            "Re-discovered 1 models from 1 directory",
+            InitialSettingsResult([], ["model-a"], "Permission denied"),
+        )
+
+    monkeypatch.setattr(
+        admin_routes, "_apply_model_dirs_runtime", fake_apply_model_dirs_runtime
+    )
+    result = asyncio.run(
+        admin_routes.update_global_settings(
+            admin_routes.GlobalSettingsRequest(model_dirs=["/models"]), is_admin=True
+        )
+    )
+
+    assert result["settings_pending"] == ["model-a"]
+    assert result["settings_error"] == "Permission denied"
