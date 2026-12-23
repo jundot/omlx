@@ -148,21 +148,7 @@ def compile_qwen4_grammar(
     )
 
 
-_MISTRAL5_EFFORT_OFF = frozenset({"off", "none", "no_think"})
-
-
-def _mistral5_thinking_enabled(chat_template_kwargs: dict) -> bool:
-    if chat_template_kwargs.get("enable_thinking") is False:
-        return False
-    effort = chat_template_kwargs.get("reasoning_effort")
-    if isinstance(effort, str):
-        return effort.strip().lower() not in _MISTRAL5_EFFORT_OFF
-    return effort != 0
-
-
-def compile_mistral5_grammar(
-    compiler, fmt: dict, chat_template_kwargs: dict, *, max_whitespace_cnt: int
-):
+def compile_mistral5_grammar(compiler, fmt: dict, *, max_whitespace_cnt: int):
     """Compile an answer after Mistral 5's model-opened [THINK] phase."""
     if fmt["type"] == "json_schema":
         fmt = {
@@ -172,28 +158,19 @@ def compile_mistral5_grammar(
                 {**fmt, "max_whitespace_cnt": max_whitespace_cnt},
             ],
         }
-    thinking = _mistral5_thinking_enabled(chat_template_kwargs)
-    output = fmt
-    if thinking:
-        thought = {
-            "type": "tag",
-            "begin": "[THINK]",
-            "content": {
-                "type": "any_text",
-                "excludes": ["[THINK]", "[/THINK]"],
-            },
-            "end": "[/THINK]",
-        }
-        output = {
-            "type": "or",
-            "elements": [
-                {"type": "sequence", "elements": [thought, fmt]},
-                fmt,
-            ],
-        }
+    thought = {
+        "type": "tag",
+        "begin": "[THINK]",
+        "content": {"type": "any_text", "excludes": ["[THINK]", "[/THINK]"]},
+        "end": "[/THINK]",
+    }
+    output = {
+        "type": "or",
+        "elements": [{"type": "sequence", "elements": [thought, fmt]}, fmt],
+    }
     return mark_grammar_thinking_phase(
         compiler.compile_structural_tag({"type": "structural_tag", "format": output}),
-        enabled=thinking,
+        enabled=True,
         optional=True,
     )
 
