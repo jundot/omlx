@@ -1288,7 +1288,6 @@ class PagedSSDCacheIndex:
         """
         self._index: dict[bytes, PagedSSDBlockMetadata] = {}
         self._lru: OrderedDict[bytes, float] = OrderedDict()
-        # Entries per parent.
         self._children: Counter[bytes | None] = Counter()
         self._total_size: int = 0
         self._max_size: int = max_size_bytes
@@ -5325,9 +5324,6 @@ class PagedSSDCacheManager(CacheManager):
         order block, sidecar, then by the index's stable key ordering.  This
         keeps the configured SSD limit safe while avoiding a second, competing
         budget for GDN history.
-
-        A block chain loses its tail first. The blocks in ``keep`` and their
-        sidecars stay.
         """
         evicted: list[tuple[Any, Any]] = []
 
@@ -5369,9 +5365,6 @@ class PagedSSDCacheManager(CacheManager):
         about to be inserted. The 1 MiB default is for callers that don't
         yet know the size at the time eviction is needed; passing the
         actual size avoids cache oscillation around the configured limit.
-
-        Returns False when the room could only come from the ``keep`` blocks,
-        the chain under them or their sidecars.
         """
         effective_max = self._get_effective_max_size()
 
@@ -5415,7 +5408,6 @@ class PagedSSDCacheManager(CacheManager):
             # entries in their indexes so subsequent saves drain the rest.
             # Bounds per-call latency at the cost of taking multiple saves
             # to fully reconverge.
-            # Read before the unlinks: a failed unlink puts its entry back.
             out_of_room = self._tracked_ssd_size() > target_size
             for source_index, metadata in evicted:
                 self._unlink_evicted(metadata, source_index)
@@ -5458,7 +5450,6 @@ class PagedSSDCacheManager(CacheManager):
         if parent_hash is None:
             return self._enforce_size_limit_for_new_block(growth)
         if self._tracked_ssd_size() + growth > self._get_effective_max_size():
-            # Nothing is evicted for a block that no lookup can reach.
             missing = self._missing_chain_block(parent_hash)
             if missing is not None:
                 now = time.monotonic()
@@ -5473,8 +5464,6 @@ class PagedSSDCacheManager(CacheManager):
         return self._enforce_size_limit_for_new_block(growth, keep=(parent_hash,))
 
     def _missing_chain_block(self, block_hash: bytes | None) -> bytes | None:
-        # Walks towards the root; a block counts when the SSD index or the
-        # hot cache holds it.
         while block_hash is not None:
             metadata = self._index.get(block_hash)
             if metadata is None:

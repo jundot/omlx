@@ -80,7 +80,6 @@ def test_unsupported_gdn_layout_logs_embedded_fallback_once(tmp_path, caplog):
 
 
 def test_split_store_larger_than_the_ssd_limit_keeps_a_restorable_prefix(tmp_path):
-    """A split store never evicts its own blocks or its newest sidecar."""
     cache_dir = tmp_path / "cache"
     paged = PagedCacheManager(
         block_size=BLOCK_SIZE,
@@ -90,7 +89,6 @@ def test_split_store_larger_than_the_ssd_limit_keeps_a_restorable_prefix(tmp_pat
     )
     ssd = PagedSSDCacheManager(
         cache_dir=cache_dir,
-        # Room for three and a half 32 KiB blocks with their 32 KiB sidecars.
         max_size_bytes=7 * 32 * 1024,
         expected_model_name="hybrid-model",
         expected_num_layers=2,

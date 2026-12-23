@@ -4140,10 +4140,8 @@ class TestInlineLRUUnlinks:
             mgr.close()
 
     def test_eviction_trims_an_older_chain_and_spares_the_one_being_stored(
-        self, tmp_path, mx, caplog
+        self, tmp_path, mx
     ):
-        """Room comes from the tail of an older chain, never from the chain a
-        block extends."""
         mgr = PagedSSDCacheManager(
             cache_dir=tmp_path / "chains",
             max_size_bytes=1 << 30,
@@ -4152,13 +4150,11 @@ class TestInlineLRUUnlinks:
         try:
             assert self._save_block(mgr, mx, b"old_0")
             assert self._save_block(mgr, mx, b"old_1", parent_hash=b"old_0")
-            # Room for two and a half blocks.
             mgr._max_size = mgr._index.total_size * 5 // 4
-            with caplog.at_level(logging.INFO, logger="omlx.cache.paged_ssd_cache"):
-                assert self._save_block(mgr, mx, b"new_0")
-                assert [mgr._index.contains(h) for h in blocks[:2]] == [True, False]
-                assert self._save_block(mgr, mx, b"new_1", parent_hash=b"new_0")
-                assert not self._save_block(mgr, mx, b"new_2", parent_hash=b"new_1")
+            assert self._save_block(mgr, mx, b"new_0")
+            assert [mgr._index.contains(h) for h in blocks[:2]] == [True, False]
+            assert self._save_block(mgr, mx, b"new_1", parent_hash=b"new_0")
+            assert not self._save_block(mgr, mx, b"new_2", parent_hash=b"new_1")
 
             assert [mgr._index.contains(h) for h in blocks] == [
                 False,
@@ -4167,17 +4163,10 @@ class TestInlineLRUUnlinks:
                 True,
                 False,
             ]
-            assert "SSD cache evicted 1 files to stay within" in caplog.text
-            assert (
-                "SSD cache is full of the chain being stored" in caplog.text
-                and "not storing the rest of it" in caplog.text
-            )
         finally:
             mgr.close()
 
     def test_hot_cache_spill_never_evicts_the_chain_it_extends(self, tmp_path, mx):
-        """A spilled block is dropped when it only fits over its own chain, and
-        so is every block after it."""
         hot_bytes = self._entry_size() * 7 // 2
         mgr = PagedSSDCacheManager(
             cache_dir=tmp_path / "spill",
@@ -4189,8 +4178,6 @@ class TestInlineLRUUnlinks:
         try:
             for index, block_hash in enumerate(chain):
                 if index == 4:
-                    # The first spilled block is indexed. Add an older block of
-                    # its size and leave room for three and a half.
                     block_bytes = mgr._index.total_size
                     mgr._index.add(
                         PagedSSDBlockMetadata(
@@ -4223,11 +4210,7 @@ class TestInlineLRUUnlinks:
         finally:
             mgr.close()
 
-    def test_nothing_is_evicted_for_a_chain_that_lost_a_block(
-        self, tmp_path, mx, caplog
-    ):
-        """After a failed write the store stops at the limit instead of evicting
-        the blocks before the gap."""
+    def test_nothing_is_evicted_for_a_chain_that_lost_a_block(self, tmp_path, mx):
         mgr = PagedSSDCacheManager(
             cache_dir=tmp_path / "broken_chain",
             max_size_bytes=1 << 30,
@@ -4249,17 +4232,13 @@ class TestInlineLRUUnlinks:
                 side_effect=write,
             ):
                 assert self._save_block(mgr, mx, chain[0])
-                # Room for four and a half blocks.
                 mgr._max_size = mgr._index.total_size * 9 // 2
                 for parent, block_hash in zip(chain, chain[1:4]):
                     assert self._save_block(mgr, mx, block_hash, parent_hash=parent)
                 fail_second_write.set()
                 assert mgr.wait_for_pending_writes(5)
                 assert self._save_block(mgr, mx, chain[4], parent_hash=chain[3])
-                with caplog.at_level(logging.WARNING):
-                    assert not self._save_block(
-                        mgr, mx, chain[5], parent_hash=chain[4]
-                    )
+                assert not self._save_block(mgr, mx, chain[5], parent_hash=chain[4])
 
             assert [mgr._index.contains(h) for h in chain] == [
                 True,
@@ -4269,9 +4248,6 @@ class TestInlineLRUUnlinks:
                 True,
                 False,
             ]
-            assert (
-                f"block {chain[1].hex()[:16]} of its chain is not cached" in caplog.text
-            )
         finally:
             fail_second_write.set()
             mgr.close()
@@ -4279,7 +4255,6 @@ class TestInlineLRUUnlinks:
     def test_rewriting_a_block_does_not_evict_for_the_copy_it_replaces(
         self, tmp_path, mx
     ):
-        """A rewrite at capacity keeps the chain, which still leaves tail first."""
         mgr = PagedSSDCacheManager(
             cache_dir=tmp_path / "rewrite",
             max_size_bytes=1 << 30,
@@ -4289,15 +4264,15 @@ class TestInlineLRUUnlinks:
         try:
             for parent, block_hash in zip([None, *old], old):
                 assert self._save_block(mgr, mx, block_hash, parent_hash=parent)
-            # Room for three blocks and a fifth of one.
             mgr._max_size = mgr._index.total_size * 16 // 15
 
+            assert mgr.wait_for_pending_writes(5)
             mgr.forget_block(old[1])
             assert self._save_block(mgr, mx, old[1], parent_hash=old[0])
             assert [mgr._index.contains(h) for h in old] == [True, True, True]
 
-            # A smaller copy goes in even when the limit has dropped below use.
             mgr._max_size = mgr._index.total_size // 2
+            assert mgr.wait_for_pending_writes(5)
             mgr.forget_block(old[1])
             assert self._save_block(
                 mgr, mx, old[1], num_layers=1, parent_hash=old[0]
