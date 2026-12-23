@@ -88,7 +88,6 @@ class OutputParserFactory:
     thinking_start_output_text: str | None = None
     thinking_end_text: str | None = None
     thinking_end_trailing_text: str | None = None
-    # The model may answer without reasoning, so only thinking_start_text opens it.
     thinking_optional: bool = False
     # Alternative (open, close) pairs when the prompt selects one of several.
     thinking_marker_pairs: tuple[tuple[str, str], ...] = ()
@@ -1664,7 +1663,6 @@ def detect_output_parser(
                 )
             ),
             stop_token_ids=muse_stop_ids,
-            # The tokenizer merges "=self", with or without a space before "to".
             thinking_start_text="=self" + _MUSE_MESSAGE,
             thinking_optional=True,
             thinking_start_output_text="<think>",

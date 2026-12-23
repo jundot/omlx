@@ -567,7 +567,7 @@ class ThinkingBudgetProcessor:
         self._force_idx: int = 0
         self._done: bool = False
         self._first_call: bool = True
-        # Sliding windows for multi-token end and start detection
+        # Sliding window for multi-token end detection
         self._recent_tokens: List[int] = []
         self._recent_start_tokens: List[int] = []
         self._last_token_utf8_complete: bool = True
