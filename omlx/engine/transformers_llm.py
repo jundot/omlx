@@ -751,7 +751,7 @@ class _TorchRunner:
             default=0,
         )
         request.junction_end = junction_end(
-            request, branch, prefix_cache.block_size
+            request, branch, prefix_cache.block_size, Scheduler._JUNCTION_MIN_TOKENS
         )
         gen_start = request.generation_prompt_start
         if gen_start <= 0 or gen_start == seq.prefill_end:
