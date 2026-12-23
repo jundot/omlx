@@ -111,9 +111,16 @@ struct QuantizationScreen: View {
 
             QueueSection(
                 tasks: vm.tasks,
+                searchHelpers: vm.searchHelpers,
                 onCancel: { id in vm.cancelTask(taskId: id, client: services.client) },
                 onRemove: { id in vm.removeTask(taskId: id, client: services.client) },
-                onUpload: { task in vm.uploadTarget = task }
+                onUpload: { task in vm.uploadTarget = task },
+                onAddHelper: { taskId, nodeId in
+                    vm.addSearchHelper(taskId: taskId, nodeId: nodeId, client: services.client)
+                },
+                onHelperAction: { taskId, nodeId, action in
+                    vm.searchHelperAction(taskId: taskId, nodeId: nodeId, action: action, client: services.client)
+                }
             )
 
             UploadTasksSection(
@@ -640,9 +647,12 @@ private struct EnhancedQuantizationSection: View {
 
 private struct QueueSection: View {
     let tasks: [OQTaskDTO]
+    let searchHelpers: [OQSearchHelper]
     let onCancel: (String) -> Void
     let onRemove: (String) -> Void
     let onUpload: (OQTaskDTO) -> Void
+    let onAddHelper: (String, String) -> Void
+    let onHelperAction: (String, String, String) -> Void
 
     @Environment(\.omlxTheme) private var theme
 
@@ -662,9 +672,14 @@ private struct QueueSection: View {
                     FreeRow(isLast: idx == tasks.count - 1) {
                         QueueRow(
                             task: task,
+                            searchHelpers: searchHelpers,
                             onCancel: { onCancel(task.taskId) },
                             onRemove: { onRemove(task.taskId) },
-                            onUpload: { onUpload(task) }
+                            onUpload: { onUpload(task) },
+                            onAddHelper: { nodeId in onAddHelper(task.taskId, nodeId) },
+                            onHelperAction: { nodeId, action in
+                                onHelperAction(task.taskId, nodeId, action)
+                            }
                         )
                     }
                 }
@@ -675,11 +690,23 @@ private struct QueueSection: View {
 
 private struct QueueRow: View {
     let task: OQTaskDTO
+    let searchHelpers: [OQSearchHelper]
     let onCancel: () -> Void
     let onRemove: () -> Void
     let onUpload: () -> Void
+    let onAddHelper: (String) -> Void
+    let onHelperAction: (String, String) -> Void
 
     @Environment(\.omlxTheme) private var theme
+
+    private var helperStatuses: [OQTaskHelperStatus] {
+        task.searchHelperStatus ?? []
+    }
+
+    private var addableHelpers: [OQSearchHelper] {
+        let known = Set(helperStatuses.map { $0.nodeId })
+        return searchHelpers.filter { $0.available && !known.contains($0.nodeId) }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -741,12 +768,109 @@ private struct QueueRow: View {
                         .foregroundStyle(theme.textTertiary)
                 }
             }
+            if task.isActive && task.hadamard == true
+                && (!helperStatuses.isEmpty || !addableHelpers.isEmpty) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(String(localized: "quant.queue.helpers",
+                                defaultValue: "CUDA search helpers",
+                                comment: "Label above the live CUDA search helper controls of a running oQh task"))
+                        .font(.omlxText(DesignTokens.FontSize.subheadline, weight: .semibold))
+                        .foregroundStyle(theme.textSecondary)
+                    ForEach(helperStatuses) { helper in
+                        HStack(spacing: 6) {
+                            Text(helper.name)
+                                .font(.omlxMono(DesignTokens.FontSize.subheadline))
+                                .foregroundStyle(theme.text)
+                            Text(helperStateLabel(helper.state))
+                                .font(.omlxText(DesignTokens.FontSize.subheadline))
+                                .foregroundStyle(theme.textTertiary)
+                            Spacer(minLength: 4)
+                            if helper.state == "active" {
+                                Button(String(localized: "quant.queue.helper.pause",
+                                              defaultValue: "Pause",
+                                              comment: "Button that pauses a CUDA search helper during oQh quantization")) {
+                                    onHelperAction(helper.nodeId, "pause")
+                                }
+                                .buttonStyle(.omlx(.normal, size: .small))
+                            } else if helper.state == "paused" {
+                                Button(String(localized: "quant.queue.helper.resume",
+                                              defaultValue: "Resume",
+                                              comment: "Button that resumes a paused CUDA search helper during oQh quantization")) {
+                                    onHelperAction(helper.nodeId, "resume")
+                                }
+                                .buttonStyle(.omlx(.normal, size: .small))
+                            } else if helper.state == "connecting" || helper.state == "disconnected" {
+                                Button(String(localized: "quant.queue.helper.reconnect",
+                                              defaultValue: "Reconnect",
+                                              comment: "Button that reconnects a CUDA search helper during oQh quantization")) {
+                                    onHelperAction(helper.nodeId, "reconnect")
+                                }
+                                .buttonStyle(.omlx(.normal, size: .small))
+                            }
+                            Button(String(localized: "quant.queue.helper.remove",
+                                          defaultValue: "Remove",
+                                          comment: "Button that removes a CUDA search helper from an oQh task")) {
+                                onHelperAction(helper.nodeId, "remove")
+                            }
+                            .buttonStyle(.omlx(.normal, size: .small))
+                        }
+                        if !helper.lastError.isEmpty {
+                            Text(helper.lastError)
+                                .font(.omlxMono(10.5))
+                                .foregroundStyle(theme.redDot)
+                                .lineLimit(2)
+                        }
+                    }
+                    if !addableHelpers.isEmpty {
+                        HStack(spacing: 6) {
+                            ForEach(addableHelpers) { helper in
+                                Button("+ \(helper.name)") {
+                                    onAddHelper(helper.nodeId)
+                                }
+                                .buttonStyle(.omlx(.normal, size: .small))
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 2)
+            }
             if !task.error.isEmpty {
                 Text(task.error)
                     .font(.omlxMono(10.5))
                     .foregroundStyle(theme.redDot)
                     .lineLimit(3)
             }
+        }
+    }
+
+    private func helperStateLabel(_ state: String) -> String {
+        switch state {
+        case "active":
+            return String(localized: "quant.queue.helper.state.active",
+                          defaultValue: "active",
+                          comment: "State label for a CUDA search helper taking oQh search chunks")
+        case "paused":
+            return String(localized: "quant.queue.helper.state.paused",
+                          defaultValue: "paused",
+                          comment: "State label for a paused CUDA search helper")
+        case "pausing":
+            return String(localized: "quant.queue.helper.state.pausing",
+                          defaultValue: "pausing",
+                          comment: "State label for a CUDA search helper waiting for in-flight chunks to finish")
+        case "connecting":
+            return String(localized: "quant.queue.helper.state.connecting",
+                          defaultValue: "connecting",
+                          comment: "State label for a CUDA search helper being reconnected")
+        case "disconnected":
+            return String(localized: "quant.queue.helper.state.disconnected",
+                          defaultValue: "disconnected",
+                          comment: "State label for a disconnected CUDA search helper")
+        case "pending":
+            return String(localized: "quant.queue.helper.state.pending",
+                          defaultValue: "waiting for oQh",
+                          comment: "State label for a CUDA search helper queued until the oQh search starts")
+        default:
+            return state
         }
     }
 

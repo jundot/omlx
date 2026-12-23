@@ -866,6 +866,102 @@ async def test_start_route_passes_trust_remote_code_and_search_helpers(
     ]
 
 
+@pytest.mark.asyncio
+async def test_oqh_task_gets_live_search_controller(fp_model_dir, monkeypatch):
+    manager = OQManager(model_dirs=[str(fp_model_dir)])
+
+    async def _noop_run(task_id):
+        return None
+
+    monkeypatch.setattr(manager, "_run_quantization", _noop_run)
+    task = await manager.start_quantization(
+        str(fp_model_dir / "Llama-3B"),
+        4,
+        hadamard=True,
+        search_helpers=("gpu-1",),
+    )
+    await manager._active_tasks[task.task_id]
+    assert task.search_controller is not None
+    assert manager.get_search_controller(task.task_id) is task.search_controller
+    assert task.to_dict()["search_helper_status"] == [
+        {
+            "node_id": "gpu-1",
+            "name": "gpu-1",
+            "state": "pending",
+            "last_error": "",
+            "gpus": 0,
+        }
+    ]
+    task.search_controller.close()
+
+
+@pytest.mark.asyncio
+async def test_oq_helper_routes_control_running_task(monkeypatch):
+    from fastapi import HTTPException
+
+    class FakeController:
+        def __init__(self):
+            self.calls = []
+
+        def helper_status(self):
+            return [
+                {
+                    "node_id": "gpu",
+                    "name": "gpu",
+                    "state": "active",
+                    "last_error": "",
+                    "gpus": 1,
+                }
+            ]
+
+        def open_helper(self, node_id):
+            self.calls.append(("open_helper", node_id))
+            return self.helper_status()[0]
+
+        def pause_helper(self, node_id):
+            self.calls.append(("pause_helper", node_id))
+            return {**self.helper_status()[0], "state": "paused"}
+
+        def remove_helper(self, node_id):
+            self.calls.append(("remove_helper", node_id))
+            return {**self.helper_status()[0], "state": "removed"}
+
+    controller = FakeController()
+    manager = OQManager(model_dirs=[])
+    task = SimpleNamespace(
+        task_id="task-1", hadamard=True, search_controller=controller
+    )
+    manager._tasks["task-1"] = task
+    monkeypatch.setattr(admin_routes, "_oq_manager", manager)
+
+    result = await admin_routes.add_oq_search_helper(
+        "task-1", admin_routes.OQHelperRequest(node_id="gpu")
+    )
+    assert result["success"] is True and result["helper"]["node_id"] == "gpu"
+    assert controller.calls == [("open_helper", "gpu")]
+    for handler, method in (
+        (admin_routes.pause_oq_search_helper, "pause_helper"),
+        (admin_routes.resume_oq_search_helper, "open_helper"),
+        (admin_routes.reconnect_oq_search_helper, "open_helper"),
+    ):
+        response = await handler("task-1", "gpu")
+        assert response["success"] is True
+        assert response["helper"]["node_id"] == "gpu"
+        assert controller.calls[-1] == (method, "gpu")
+    response = await admin_routes.remove_oq_search_helper("task-1", "gpu")
+    assert response["success"] is True and response["helper"]["state"] == "removed"
+    assert controller.calls[-1] == ("remove_helper", "gpu")
+
+    with pytest.raises(HTTPException) as error:
+        await admin_routes.pause_oq_search_helper("missing", "gpu")
+    assert error.value.status_code == 404
+
+    task.hadamard = False
+    with pytest.raises(HTTPException) as error:
+        await admin_routes.pause_oq_search_helper("task-1", "gpu")
+    assert error.value.status_code == 400
+
+
 class TestOQManagerHfCacheDiscovery:
     """HF cache models (non-MLX) should appear as quantization sources."""
 

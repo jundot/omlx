@@ -1862,7 +1862,7 @@ def _split_search(monkeypatch, open_helper, *helpers, local=None):
     monkeypatch.setattr(remote_search.quantize, "search_tiles", search_here)
     monkeypatch.setattr(remote_search, "_CHUNK_TILES", 4)
     monkeypatch.setattr(remote_search, "_MIN_CHUNK_TILES", 4)
-    split = remote_search.SplitSearch(open_helper, 2, delays=(0.0, 0.0, 0.0))
+    split = remote_search.SplitSearch(open_helper, delays=(0.0, 0.0, 0.0))
     split.helpers += helpers
     tiles = np.random.default_rng(3).standard_normal((40, 64, 4)).astype(np.float32)
     tiles[::5] = 0.0
@@ -1912,10 +1912,10 @@ def test_oqh_split_search_returns_every_chunk_a_failed_helper_took(monkeypatch):
 
 def test_oqh_split_search_shares_chunks_between_this_mac_and_helpers(monkeypatch):
     with remote_search.helper_search(()) as search:
-        assert search is None
-    assert remote_search.quantize.Engine(search).search is (
-        remote_search.quantize.search_tiles
-    )
+        assert isinstance(search, remote_search.SplitSearch)
+        assert search.helper_status() == []
+        assert search.has_active_helpers is False
+    assert remote_search.quantize.Engine(search).search is search
     a, b, old = _FakeSearch("a"), _FakeSearch("b"), _FakeSearch("old", codes=("t2",))
     a.peers, b.peers = (b,), (a,)
     local = []
@@ -1928,6 +1928,306 @@ def test_oqh_split_search_shares_chunks_between_this_mac_and_helpers(monkeypatch
         ["oQh search skips old for t4 tiles; update it"],
     )
     split.close()
+
+
+def test_oqh_split_search_adds_pauses_resumes_and_reconnects_helpers(monkeypatch):
+    opened = []
+
+    def open_helper(node_id):
+        helper = _FakeSearch(node_id)
+        opened.append(helper)
+        return helper
+
+    split = remote_search.SplitSearch(open_helper, delays=(0, 0, 0))
+    local = []
+
+    def search_here(x, code):
+        x = np.array(x)
+        if x.any():
+            local.append(len(x))
+            for helper in [h for h in split.helpers if code in h.codes]:
+                assert helper.took[code].wait(10), f"{helper.name} took no chunk"
+        return tuple(mx.array(a) for a in _searched(x))
+
+    monkeypatch.setattr(remote_search.quantize, "search_tiles", search_here)
+    monkeypatch.setattr(remote_search, "_CHUNK_TILES", 4)
+    monkeypatch.setattr(remote_search, "_MIN_CHUNK_TILES", 4)
+    tiles = np.random.default_rng(9).standard_normal((20, 64, 4)).astype(np.float32)
+    tiles[::5] = 0.0
+
+    def run(code="t4"):
+        with mx.stream(mx.cpu):
+            got = split(mx.array(tiles), code)
+        for array, want in zip(got, _searched(tiles)):
+            assert np.array_equal(np.array(array), want)
+
+    split.start(())
+    status = split.open_helper("a")
+    a = opened[-1]
+    assert status["state"] == "active" and split.helpers == [a]
+    run()
+    before_pause = list(a.calls)
+    assert before_pause
+
+    status = split.pause_helper("a")
+    assert status["state"] == "paused" and a.closed and split.helpers == []
+    run()
+    assert a.calls == before_pause
+
+    status = split.open_helper("a")
+    b = opened[-1]
+    assert status["state"] == "active" and b is not a and split.helpers == [b]
+    assert b.node_id == "a"
+    run()
+    assert b.calls
+
+    status = split.open_helper("c")
+    c = opened[-1]
+    b.peers, c.peers = (c,), (b,)
+    assert status["state"] == "active" and split.helpers == [b, c]
+    run()
+    assert b.calls and c.calls
+    assert {entry["node_id"]: entry["state"] for entry in split.helper_status()} == {
+        "a": "active",
+        "c": "active",
+    }
+    split.close()
+
+
+def test_oqh_split_search_queues_add_and_remove_before_start(monkeypatch):
+    opened = []
+
+    def open_helper(node_id):
+        helper = _FakeSearch(node_id)
+        opened.append(helper)
+        return helper
+
+    split = remote_search.SplitSearch(open_helper, node_ids=("a",))
+    assert split.helper_status()[0]["state"] == "pending"
+    with pytest.raises(ValueError, match="Cannot pause a pending helper"):
+        split.pause_helper("a")
+    assert split.remove_helper("a")["state"] == "removed"
+    assert split.helper_status() == []
+    assert split.open_helper("b")["state"] == "pending"
+    split.start(("a",))
+    assert [helper.node_id for helper in opened] == ["b"]
+    states = {entry["node_id"]: entry["state"] for entry in split.helper_status()}
+    assert states == {"b": "active"}
+    assert split.open_helper("a")["state"] == "active"
+    assert [helper.node_id for helper in opened] == ["b", "a"]
+    split.close()
+
+
+def test_oqh_split_search_manual_reconnect_after_retries_exhausted(monkeypatch):
+    tries = []
+    reopened = _FakeSearch("b")
+
+    def reopen(node_id):
+        tries.append(node_id)
+        if len(tries) <= 3:
+            raise launcher.LaunchError(f"{node_id} does not answer.")
+        return reopened
+
+    split, run = _split_search(monkeypatch, reopen, _FakeSearch("b", fails=("t4",)))
+    split.start(())
+    run()
+    _wait_until(lambda: split.warnings, "the helper was not dropped")
+    assert len(tries) == 3 and split.helpers == []
+    status = {entry["node_id"]: entry for entry in split.helper_status()}["b"]
+    assert status["state"] == "disconnected"
+    assert "does not answer" in status["last_error"]
+
+    status = split.open_helper("b")
+    assert status["state"] == "active" and status["last_error"] == ""
+    assert split.helpers == [reopened] and not split.warnings
+    run()
+    assert reopened.calls and set(reopened.calls) == {4}
+    split.close()
+
+
+def test_oqh_split_search_pause_during_round_drains_in_flight_chunks(monkeypatch):
+    release = threading.Event()
+    opened = []
+
+    class DrainingSearch(_FakeSearch):
+        def search_stream(self, take, code):
+            while (item := take()) is not None:
+                key, chunk = item
+                self.calls.append(len(chunk))
+                self.took[code].set()
+                release.wait(10)
+                yield key, *_searched(chunk)
+
+    def open_helper(node_id):
+        helper = DrainingSearch(node_id)
+        opened.append(helper)
+        return helper
+
+    def search_here(x, code):
+        if x.any():
+            assert opened[-1].took[code].wait(10), "the helper took no chunk"
+        return tuple(mx.array(a) for a in _searched(np.array(x)))
+
+    monkeypatch.setattr(remote_search.quantize, "search_tiles", search_here)
+    monkeypatch.setattr(remote_search, "_CHUNK_TILES", 4)
+    monkeypatch.setattr(remote_search, "_MIN_CHUNK_TILES", 4)
+    split = remote_search.SplitSearch(open_helper, delays=(0, 0, 0))
+    split.start(())
+    split.open_helper("b")
+    helper = opened[-1]
+    tiles = np.ones((20, 64, 4), np.float32)
+    result = []
+
+    def run():
+        with mx.stream(mx.cpu):
+            result.append(split(mx.array(tiles), "t4"))
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert helper.took["t4"].wait(10)
+    status = split.pause_helper("b")
+    assert status["state"] == "pausing" and split.helpers == []
+    assert not helper.closed and helper.calls == [4]
+    assert {entry["node_id"]: entry["state"] for entry in split.helper_status()} == {
+        "b": "pausing"
+    }
+    with pytest.raises(ValueError, match="still pausing"):
+        split.open_helper("b")
+    release.set()
+    thread.join(10)
+    assert not thread.is_alive() and result
+    for array, want in zip(result[0], _searched(tiles)):
+        assert np.array_equal(np.array(array), want)
+    assert helper.closed and helper.calls == [4] and split.warnings == []
+    assert {entry["node_id"]: entry["state"] for entry in split.helper_status()} == {
+        "b": "paused"
+    }
+    assert split.remove_helper("b")["state"] == "removed"
+    assert split.helper_status() == []
+    split.close()
+
+
+def test_oqh_split_search_remove_during_round_requeues_without_retry(monkeypatch):
+    started, release = threading.Event(), threading.Event()
+    opened = []
+
+    class BlockingSearch(_FakeSearch):
+        def search_stream(self, take, code):
+            started.set()
+            release.wait(10)
+            raise launcher.LaunchError("worker closed")
+
+    def open_helper(node_id):
+        helper = BlockingSearch(node_id)
+        opened.append(helper)
+        return helper
+
+    def search_here(x, code):
+        return tuple(mx.array(a) for a in _searched(np.array(x)))
+
+    monkeypatch.setattr(remote_search.quantize, "search_tiles", search_here)
+    monkeypatch.setattr(remote_search, "_CHUNK_TILES", 4)
+    monkeypatch.setattr(remote_search, "_MIN_CHUNK_TILES", 4)
+    split = remote_search.SplitSearch(open_helper, delays=(0, 0, 0))
+    split.start(())
+    split.open_helper("b")
+    helper = opened[-1]
+    tiles = np.ones((20, 64, 4), np.float32)
+    result = []
+
+    def run():
+        with mx.stream(mx.cpu):
+            result.append(split(mx.array(tiles), "t4"))
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert started.wait(10)
+    assert split.remove_helper("b")["state"] == "removed"
+    assert helper.closed and split.helpers == [] and split.helper_status() == []
+    release.set()
+    thread.join(10)
+    assert not thread.is_alive() and result
+    for array, want in zip(result[0], _searched(tiles)):
+        assert np.array_equal(np.array(array), want)
+    assert split.warnings == []
+    split.close()
+
+
+def test_helper_search_keeps_an_unopened_helper_reconnectable(monkeypatch):
+    opened = []
+    offline = [True]
+
+    def open_helper(node_id):
+        if offline[0]:
+            raise launcher.LaunchError(f"{node_id} does not answer.")
+        helper = _FakeSearch(node_id)
+        opened.append(helper)
+        return helper
+
+    monkeypatch.setattr(remote_search, "_open_helper", open_helper)
+    with remote_search.helper_search(("gpu",)) as search:
+        status = search.helper_status()
+        assert status == [
+            {
+                "node_id": "gpu",
+                "name": "gpu",
+                "state": "disconnected",
+                "last_error": "gpu does not answer.",
+                "gpus": 0,
+            }
+        ]
+        assert search.warnings == ["oQh search skips a helper: gpu does not answer."]
+        offline[0] = False
+        resumed = search.open_helper("gpu")
+        assert resumed["state"] == "active" and resumed["last_error"] == ""
+        assert search.helpers == opened and search.warnings == []
+    assert search.helper_status()[0]["state"] == "disconnected"
+
+
+def test_oqh_split_search_removes_a_helper_and_opens_it_again(monkeypatch):
+    opened = []
+
+    def open_helper(node_id):
+        helper = _FakeSearch(node_id)
+        opened.append(helper)
+        return helper
+
+    split = remote_search.SplitSearch(open_helper, node_ids=("a",))
+    removed = split.remove_helper("a")
+    assert removed["node_id"] == "a" and removed["state"] == "removed"
+    assert split.helper_status() == []
+    split.start(("a",))
+    assert opened == []
+    assert split.open_helper("a")["state"] == "active"
+    first = opened[-1]
+    assert split.helpers == [first]
+    removed = split.remove_helper("a")
+    assert removed["state"] == "removed" and first.closed and split.helpers == []
+    assert split.open_helper("a")["state"] == "active"
+    assert opened[-1] is not first and split.helpers == [opened[-1]]
+    split.close()
+
+
+def test_helper_search_uses_a_task_controller_created_before_the_pass(monkeypatch):
+    opened = []
+
+    def open_helper(node_id):
+        helper = _FakeSearch(node_id)
+        opened.append(helper)
+        return helper
+
+    monkeypatch.setattr(remote_search, "_open_helper", open_helper)
+    search = remote_search.SplitSearch(node_ids=("gpu-a",))
+    assert [e["state"] for e in search.helper_status()] == ["pending"]
+    assert search.open_helper("gpu-b")["state"] == "pending"
+    with remote_search.helper_search(("gpu-a",), controller=search) as live:
+        assert live is search
+        assert [h.node_id for h in opened] == ["gpu-a", "gpu-b"]
+        assert {e["node_id"]: e["state"] for e in search.helper_status()} == {
+            "gpu-a": "active",
+            "gpu-b": "active",
+        }
+        assert search.helpers == opened
 
 
 def test_oqh_split_search_reopens_a_failed_helper_in_the_background(monkeypatch):

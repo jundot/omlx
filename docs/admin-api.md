@@ -91,7 +91,11 @@ In `GET /admin/api/models` and `GET /v1/models/status`, `source_repo_id` is the 
 |---|---|
 | `GET /admin/api/oq/models`, `GET /admin/api/oq/estimate?model_path=&oq_level=` | Candidate models and size estimate |
 | `POST /admin/api/oq/start` | Start oQ, `{"model_path": "...", "oq_level": ...}`. See [oQ_Quantization.md](oQ_Quantization.md) |
+| `GET /admin/api/oq/search-helpers` | Paired CUDA helpers and whether each can share the oQh trellis search now |
 | `GET /admin/api/oq/tasks`, `POST .../cancel/{task_id}`, `DELETE .../task/{task_id}` | Progress, cancel, remove |
+| `POST /admin/api/oq/tasks/{task_id}/helpers` | Add a paired CUDA helper to a running oQh task, `{"node_id": "..."}` |
+| `POST /admin/api/oq/tasks/{task_id}/helpers/{node_id}/pause`, `.../resume`, `.../reconnect` | Pause an active helper after its in-flight chunks finish, resume a paused helper, or reconnect an offline helper while the oQh task runs |
+| `DELETE /admin/api/oq/tasks/{task_id}/helpers/{node_id}` | Remove a CUDA search helper from the oQh task (force-close an active helper, or gracefully forget a paused one); it appears again as an addable helper |
 
 ### Benchmarks
 

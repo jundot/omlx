@@ -7516,6 +7516,7 @@ def quantize_oq_streaming(
     preserve_ngram_table: bool = False,
     hadamard: bool = False,
     search_helpers: tuple[str, ...] = (),
+    search_controller=None,
 ) -> None:
     """Tensor-by-tensor quantization. Memory: ~3-4GB regardless of model size.
 
@@ -7597,6 +7598,9 @@ def quantize_oq_streaming(
             source that only a proxy can calibrate is refused.
         search_helpers: Node ids of paired CUDA helpers that share the oQh
             trellis search with this Mac. Empty searches on this Mac only.
+        search_controller: Optional live ``SplitSearch`` controller owned by
+            the task manager; when given, helpers can be added, paused,
+            resumed and reconnected while the oQh search is running.
     """
     if oq_level not in OQ_LEVELS:
         raise ValueError(
@@ -7688,6 +7692,7 @@ def quantize_oq_streaming(
             preserve_ngram_table=preserve_ngram_table,
             hadamard=hadamard,
             search_helpers=search_helpers,
+            search_controller=search_controller,
         )
     if (
         normalized_model_type in MLX_LM_TEXT_ONLY_MODEL_TYPES
@@ -8588,7 +8593,9 @@ def quantize_oq_streaming(
             (output / "model.safetensors").rename(output / single)
             for k in weight_map:
                 weight_map[k] = single
-        with remote_search.helper_search(search_helpers) as search:
+        with remote_search.helper_search(
+            search_helpers, controller=search_controller
+        ) as search:
             oqh_report = _write_oqh_output(
                 source,
                 output,

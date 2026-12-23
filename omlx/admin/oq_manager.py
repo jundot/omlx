@@ -20,7 +20,7 @@ from typing import Callable, Optional
 try:
     import mlx.core as mx
 
-    from ..oqh import targets as oqh_targets
+    from ..oqh import remote_search, targets as oqh_targets
     from ..patches.inkling2.dspark import bundled_inkling2_dspark_path
 
     HAS_MLX = True
@@ -99,6 +99,7 @@ class QuantTask:
     preserve_ngram_table: bool = False
     hadamard: bool = False
     search_helpers: tuple[str, ...] = ()
+    search_controller: object = field(default=None, repr=False, compare=False)
     trust_remote_code: bool = False
 
     @property
@@ -129,6 +130,11 @@ class QuantTask:
             "enhanced": self.enhanced,
             "hadamard": self.hadamard,
             "imatrix_cache_path": self.imatrix_cache_path,
+            "search_helper_status": (
+                self.search_controller.helper_status()
+                if self.search_controller is not None
+                else []
+            ),
         }
 
 
@@ -506,6 +512,10 @@ class OQManager:
                     )
                 )
 
+        search_controller = None
+        if hadamard and HAS_MLX:
+            search_controller = remote_search.SplitSearch(node_ids=search_helpers)
+
         task_id = str(uuid.uuid4())
         task = QuantTask(
             task_id=task_id,
@@ -531,6 +541,7 @@ class OQManager:
             preserve_ngram_table=preserve_ngram_table,
             hadamard=hadamard,
             search_helpers=search_helpers,
+            search_controller=search_controller,
             trust_remote_code=trust_remote_code,
         )
         self._tasks[task_id] = task
@@ -620,9 +631,22 @@ class OQManager:
             return False
         if task.status in _ACTIVE_STATUSES:
             return False
+        if task.search_controller is not None:
+            task.search_controller.close()
         del self._tasks[task_id]
         self._cancelled.discard(task_id)
         return True
+
+    def get_task(self, task_id: str) -> QuantTask | None:
+        """Return one task by id, or None."""
+        return self._tasks.get(task_id)
+
+    def get_search_controller(self, task_id: str) -> object | None:
+        """Return the live oQh search controller of a task, if it has one."""
+        task = self._tasks.get(task_id)
+        if task is None or not task.hadamard:
+            return None
+        return task.search_controller
 
     def get_tasks(self) -> list[dict]:
         """Return all tasks as serializable dicts."""
@@ -715,6 +739,7 @@ class OQManager:
                     preserve_ngram_table=task.preserve_ngram_table,
                     hadamard=task.hadamard,
                     search_helpers=task.search_helpers,
+                    search_controller=task.search_controller,
                 )
 
                 if task_id in self._cancelled:
@@ -778,6 +803,8 @@ class OQManager:
             pt = self._progress_tasks.pop(task_id, None)
             if pt and not pt.done():
                 pt.cancel()
+            if task.search_controller is not None:
+                task.search_controller.close()
             self._active_tasks.pop(task_id, None)
             if task.status is not QuantStatus.CANCELLED:
                 # asyncio: a resumed task holds the failed future until it yields

@@ -28953,6 +28953,18 @@
         }
       }
     },
+    "quant.error.helper_action" : {
+      "comment" : "Banner error when adding, pausing, resuming, reconnecting or removing a CUDA search helper fails. Placeholder is the underlying error",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Helper update failed: %@"
+          }
+        }
+      }
+    },
     "quant.error.load_models" : {
       "comment" : "Banner error message when listing OQ models fails. Placeholder is the underlying error",
       "localizations" : {
@@ -29342,6 +29354,138 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "取消"
+          }
+        }
+      }
+    },
+    "quant.queue.helper.pause" : {
+      "comment" : "Button that pauses a CUDA search helper during oQh quantization",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pause"
+          }
+        }
+      }
+    },
+    "quant.queue.helper.reconnect" : {
+      "comment" : "Button that reconnects a CUDA search helper during oQh quantization",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reconnect"
+          }
+        }
+      }
+    },
+    "quant.queue.helper.remove" : {
+      "comment" : "Button that removes a CUDA search helper from an oQh task",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove"
+          }
+        }
+      }
+    },
+    "quant.queue.helper.resume" : {
+      "comment" : "Button that resumes a paused CUDA search helper during oQh quantization",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Resume"
+          }
+        }
+      }
+    },
+    "quant.queue.helper.state.active" : {
+      "comment" : "State label for a CUDA search helper taking oQh search chunks",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "active"
+          }
+        }
+      }
+    },
+    "quant.queue.helper.state.connecting" : {
+      "comment" : "State label for a CUDA search helper being reconnected",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "connecting"
+          }
+        }
+      }
+    },
+    "quant.queue.helper.state.disconnected" : {
+      "comment" : "State label for a disconnected CUDA search helper",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "disconnected"
+          }
+        }
+      }
+    },
+    "quant.queue.helper.state.paused" : {
+      "comment" : "State label for a paused CUDA search helper",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "paused"
+          }
+        }
+      }
+    },
+    "quant.queue.helper.state.pausing" : {
+      "comment" : "State label for a CUDA search helper waiting for in-flight chunks to finish",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "pausing"
+          }
+        }
+      }
+    },
+    "quant.queue.helper.state.pending" : {
+      "comment" : "State label for a CUDA search helper queued until the oQh search starts",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "waiting for oQh"
+          }
+        }
+      }
+    },
+    "quant.queue.helpers" : {
+      "comment" : "Label above the live CUDA search helper controls of a running oQh task",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "CUDA search helpers"
           }
         }
       }

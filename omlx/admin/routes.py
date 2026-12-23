@@ -1050,6 +1050,12 @@ class OQStartRequest(BaseModel):
     search_helpers: list[str] = []
 
 
+class OQHelperRequest(BaseModel):
+    """Request model for adding a CUDA search helper to a running oQh task."""
+
+    node_id: str
+
+
 class HFUploadRequest(BaseModel):
     """Request model for starting a HuggingFace upload task."""
 
@@ -10646,6 +10652,83 @@ async def list_oq_tasks(is_admin: bool = Depends(require_admin)):
     if _oq_manager is None:
         raise HTTPException(status_code=503, detail="oQ quantizer not initialized")
     return {"tasks": _oq_manager.get_tasks()}
+
+
+def _oq_search_controller(task_id: str):
+    if _oq_manager is None:
+        raise HTTPException(status_code=503, detail="oQ quantizer not initialized")
+    task = _oq_manager.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+    controller = _oq_manager.get_search_controller(task_id)
+    if controller is None:
+        raise HTTPException(
+            status_code=400, detail="Task is not an oQh quantization task"
+        )
+    return controller
+
+
+async def _oq_run_helper_control(task_id: str, node_id: str, action: str):
+    controller = _oq_search_controller(task_id)
+    try:
+        helper = await asyncio.to_thread(getattr(controller, action), node_id)
+    except (ValueError, RuntimeError) as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {
+        "success": True,
+        "helper": helper,
+        "helpers": controller.helper_status(),
+    }
+
+
+@router.post("/api/oq/tasks/{task_id}/helpers")
+async def add_oq_search_helper(
+    task_id: str,
+    request: OQHelperRequest,
+    is_admin: bool = Depends(require_admin),
+):
+    """Add a paired CUDA helper to a running oQh task."""
+    return await _oq_run_helper_control(task_id, request.node_id, "open_helper")
+
+
+@router.post("/api/oq/tasks/{task_id}/helpers/{node_id}/pause")
+async def pause_oq_search_helper(
+    task_id: str,
+    node_id: str,
+    is_admin: bool = Depends(require_admin),
+):
+    """Pause a CUDA helper and free its GPU while the task continues on this Mac."""
+    return await _oq_run_helper_control(task_id, node_id, "pause_helper")
+
+
+@router.post("/api/oq/tasks/{task_id}/helpers/{node_id}/resume")
+async def resume_oq_search_helper(
+    task_id: str,
+    node_id: str,
+    is_admin: bool = Depends(require_admin),
+):
+    """Resume a paused CUDA helper in a running oQh task."""
+    return await _oq_run_helper_control(task_id, node_id, "open_helper")
+
+
+@router.post("/api/oq/tasks/{task_id}/helpers/{node_id}/reconnect")
+async def reconnect_oq_search_helper(
+    task_id: str,
+    node_id: str,
+    is_admin: bool = Depends(require_admin),
+):
+    """Manually reconnect a helper, including one whose retries were exhausted."""
+    return await _oq_run_helper_control(task_id, node_id, "open_helper")
+
+
+@router.delete("/api/oq/tasks/{task_id}/helpers/{node_id}")
+async def remove_oq_search_helper(
+    task_id: str,
+    node_id: str,
+    is_admin: bool = Depends(require_admin),
+):
+    """Remove a CUDA search helper from the oQh task."""
+    return await _oq_run_helper_control(task_id, node_id, "remove_helper")
 
 
 @router.post("/api/oq/cancel/{task_id}")
