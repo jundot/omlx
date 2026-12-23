@@ -288,15 +288,17 @@ def write_sidecars(source, output, config):
 
 
 def calibration_bytes(index, config):
-    """Release bytes resident while calibration runs the largest decoder block."""
+    """Release bytes resident across the peak calibration phase (embed or largest block)."""
     blocks = blocks_of_sublayers(config["text_config"]["hybrid_layer_pattern"])
-    per_block, trunk = Counter(), 0
+    per_block, shared, embed = Counter(), 0, 0
     for key, (_, _, start, end, _, _) in index._index.items():
         if match := _SUBLAYER.fullmatch(key):
             per_block[blocks[int(match[1])]] += end - start
-        elif key in _TOP and not _TOP[key].startswith("mtp."):
-            trunk += end - start
-    return trunk + max(per_block.values())
+        elif key == "tok_embeddings.weight":
+            embed += end - start
+        elif key in _TOP and not _TOP[key].startswith(("mtp.", "lm_head.")):
+            shared += end - start
+    return shared + max(embed, max(per_block.values(), default=0))
 
 
 def _load(module, plan, prefix, keys):
@@ -330,8 +332,11 @@ def _load_language(source, config):
         oq._discover_sanitize_plan(sanitizer(config, text_only=True), index), index
     )
     blocks, language.model.layers = language.model.layers, []
-    trunk = [k for k in plan if not k.startswith((_DRAFT_PREFIX, _BLOCKS))]
-    _load(language, plan, _PREFIX, trunk)
+    trunk_prefix = f"{_PREFIX}model."
+    trunk = [
+        k for k in plan if k.startswith(trunk_prefix) and not k.startswith(_BLOCKS)
+    ]
+    _load(language.model, plan, trunk_prefix, trunk)
     language.model.layers = blocks
     return language, _blocks(language, plan)
 
@@ -360,6 +365,9 @@ def _embedded(language, tokens):
         states.append(
             (mx.broadcast_to(h[:, :, None], (*h.shape[:2], width, h.shape[-1])), None)
         )
+    mx.eval(*(streams for streams, _ in states))
+    oq._release_weights(language.model.embed_tokens)
+    mx.clear_cache()
     return states
 
 
