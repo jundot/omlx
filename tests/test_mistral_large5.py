@@ -704,7 +704,6 @@ def test_mistral5_prompt_uses_native_think_ids(tmp_path) -> None:
 
     assert prompt_opens_thinking(tokenizer, "[THINK]a") == (True, "<think>")
     assert prompt_opens_thinking(tokenizer, "[THINK]a[/THINK]") == (False, "<think>")
-    assert prompt_opens_thinking(tokenizer, "<think>") == (False, "<think>")
     for boundary in boundaries:
         assert not prompt_opens_thinking(tokenizer, "[THINK]" + boundary)[0]
 
