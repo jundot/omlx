@@ -2191,6 +2191,11 @@ def merge_chat_template_request_kwargs(
     """
     merged: dict[str, Any] = {}
     forced_keys = forced_ct_keys(settings)
+    inherited_effort = (
+        settings is not None
+        and bool(settings.chat_template_kwargs)
+        and "reasoning_effort" in settings.chat_template_kwargs
+    )
 
     if settings is not None:
         if settings.chat_template_kwargs:
@@ -2212,6 +2217,22 @@ def merge_chat_template_request_kwargs(
         for key, value in request_ct_kwargs.items():
             if key not in forced_keys:
                 merged[key] = value
+        if (
+            inherited_effort
+            and "enable_thinking" in request_ct_kwargs
+            and "enable_thinking" not in forced_keys
+            and "reasoning_effort" not in request_ct_kwargs
+            and "reasoning_effort" not in forced_keys
+        ):
+            req_thinking = request_ct_kwargs["enable_thinking"]
+            cur_effort = merged.get("reasoning_effort")
+            cur_effort_norm = (
+                cur_effort.strip().lower() if isinstance(cur_effort, str) else None
+            )
+            if req_thinking is False and cur_effort_norm not in ("off", "none", "no_think"):
+                merged.pop("reasoning_effort", None)
+            elif req_thinking is True and cur_effort_norm in ("off", "none", "no_think"):
+                merged.pop("reasoning_effort", None)
 
     return merged
 
