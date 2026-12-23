@@ -690,13 +690,21 @@ def pack_drafter(model: Any) -> int:
 
     Its forward runs block x rows through every projection, like a verify.
     """
-    count = sum(_pack_layer(layer) for layer in getattr(model, "layers", ()))
+    from ..scheduler import _sync_and_clear_cache
+
+    count = 0
+    for layer in getattr(model, "layers", ()):
+        count += _pack_layer(layer)
+        _sync_and_clear_cache()
     fc = getattr(model, "fc", None)
     if eligible(fc):
         model.fc = _pack([fc])[0]
+        del fc
         count += 1
+        _sync_and_clear_cache()
     if count:
         warmup(model)
+        _sync_and_clear_cache()
     return count
 
 
@@ -723,6 +731,7 @@ def pack_model(model: Any) -> int:
     # DFlash draft vocabulary selection reads the original Muse head by row.
     if type(language).__module__ != _MUSE_LANGUAGE and eligible(head):
         language.lm_head = _pack([head])[0]
+        del head
         count += 1
         _sync_and_clear_cache()
     if count:
