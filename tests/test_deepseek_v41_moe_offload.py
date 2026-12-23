@@ -308,6 +308,10 @@ def test_original_quantized_expert_reads_repack_only_selected_experts(tmp_path, 
         Expert(config, True), plan, "language_model.layers.0.ffn.experts"
     )
     try:
+        if bits == 4:
+            assert disk.slots._views is not None
+        else:
+            assert disk.slots._views is None
         for ids in ([[0, 1]], [[2, 3]], [[0, 7]], [[6, 5]]):
             x = mx.random.normal((1, 1, 1, 64)).astype(mx.bfloat16)
             idx = mx.array(ids)
@@ -316,6 +320,8 @@ def test_original_quantized_expert_reads_repack_only_selected_experts(tmp_path, 
             mx.eval(a, b)
             np.testing.assert_array_equal(a.astype(mx.float32), b.astype(mx.float32))
         assert disk.slots.misses > 2
+        if bits == 4:
+            assert disk.slots._views is not None
     finally:
         plan.close()
 
