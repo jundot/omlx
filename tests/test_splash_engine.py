@@ -2836,6 +2836,7 @@ class TestNativeResponseFormat:
         used = {
             "logit_bias": {"5": -100},
             "no_repeat_ngram_size": 3,
+            "repetition_context_size": 64,
             "xtc_probability": 0.5,
         }
         with serve_engine(engine) as client:

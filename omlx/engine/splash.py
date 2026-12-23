@@ -1490,7 +1490,12 @@ class SplashEngine(BaseEngine):
 
     @property
     def unsupported_request_fields(self) -> tuple[str, ...]:
-        return ("logit_bias", "no_repeat_ngram_size", "xtc_probability")
+        return (
+            "logit_bias",
+            "no_repeat_ngram_size",
+            "repetition_context_size",
+            "xtc_probability",
+        )
 
     @property
     def accepts_image_input(self) -> bool:
