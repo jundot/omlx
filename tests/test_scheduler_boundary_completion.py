@@ -1087,3 +1087,21 @@ def test_skip_cache_store_writes_no_boundary_snapshots(mock_tokenizer, tmp_path)
         assert scheduler._boundary_snapshot_diagnostics.snapshot()["captures"] == 0
     finally:
         scheduler.shutdown()
+
+
+def test_first_new_question_restores_paragraph_tail(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(Scheduler, "_JUNCTION_MIN_TOKENS", 2)
+    model, scheduler, prefix = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
+    scheduler.tokenizer.encode = lambda text, add_special_tokens: [15, 16]
+    scheduler.tokenizer.decode = lambda ids: "\n\n" if ids == [16] else "x"
+    try:
+        document = [3, 4, 5, 16, 6, 7, 8, 9, 10, 16]
+        _run_through_scheduler(scheduler, document + [11, 12, 13, 29], 13, "first")
+        second = document + [17, 18, 19, 29]
+        _assert_restored_matches_cold(model, scheduler, prefix, second, 10)
+        request = _run_through_scheduler(scheduler, second, 13, "second")
+        assert request.cached_tokens == 10
+    finally:
+        scheduler.shutdown()

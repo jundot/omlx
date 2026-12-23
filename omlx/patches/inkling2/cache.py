@@ -322,6 +322,23 @@ def newest(state, count: int):
     )
 
 
+def rewound(state, count: int, conv: list) -> ArraysCache:
+    """A one-row state as it was ``count`` appended keys ago, with ``conv`` as
+    its conv windows: the state a prefill stopping there keeps."""
+    buffer = _buffer(state)
+    end = buffer.n - count
+    start = _floor_tile(end - (state.window - 1))
+    out = ArraysCache(SLOTS, window=state.window)
+    pads = [max(0, p - start) for p in buffer.pads]
+    out.cache = [
+        buffer.keys[:, :, start:end],
+        buffer.values[:, :, start:end],
+        *conv,
+        mx.array(pads, dtype=mx.int32),
+    ]
+    return out
+
+
 def visits(cache: list) -> list[tuple]:
     """``(KVCache or None, state)`` of each layer visit, read off the entries."""
     out, entry = [], 0
