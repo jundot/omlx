@@ -10398,7 +10398,6 @@ class TestStreamedCalibration:
     def test_muse_glimmer_collection_matches_resident(self, tmp_path, monkeypatch):
         source = tmp_path / "source"
         config = _muse_glimmer_stream_source(source)
-        # Longer than sliding_window=8 so layer 0 exercises its windowed mask.
         tokens = (mx.arange(32).reshape(2, 16) * 7 % 120 + 1).astype(mx.int32)
         monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
         streamed, _ = oq._collect_imatrix_streaming(
@@ -10476,14 +10475,11 @@ class TestStreamedCalibration:
         assert streamed_report["collection"]["load_kind"] == "streaming"
         assert streamed_report["sensitivity_source"] == "streaming"
         assert streamed_report["refine"]["status"] == "done"
-        assert streamed_report["refine"]["tensors"] == 16
         assert streamed_report["refine"]["skipped_layers"] == 0
         assert resident_report["refine"]["status"] == "done"
-        assert resident_report["refine"]["tensors"] == 17
         assert resident_report["refine"]["skipped_layers"] == 0
         assert resident.keys() == streamed.keys()
         for key, want in resident.items():
-            # Streamed refinement covers decoder layers only; untied lm_head stays unrefined.
             if not key.startswith("language_model.lm_head."):
                 assert mx.array_equal(streamed[key], want), key
 

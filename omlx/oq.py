@@ -11055,7 +11055,6 @@ def _streamed_embed(embed_weight, calib_data, config: dict):
     """Embed calibration tokens the way the text model does."""
     embedded = embed_weight[calib_data]
     if _stream_source_model_type(config) in ("muse_spark", "muse_glimmer"):
-        # Muse Spark and Muse Glimmer normalize token embeddings with a scaleless RMSNorm.
         eps = float((config.get("text_config") or {}).get("rms_norm_eps", 1e-5))
         embedded = mx.fast.rms_norm(embedded, None, eps)
     return embedded
