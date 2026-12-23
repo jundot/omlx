@@ -341,8 +341,8 @@ omlx serve --model-dir ~/models --memory-guard-gb 48
 # KV 블록용 SSD 캐시 활성화
 omlx serve --model-dir ~/models --paged-ssd-cache-dir ~/.omlx/cache
 
-# 메모리 내 Hot 캐시 크기 설정
-omlx serve --model-dir ~/models --hot-cache-max-size 20%
+# ‘Hot Cache만 사용’ 모드에서 접두사를 재사용하려면 캐시 한도를 0보다 크게 설정
+omlx serve --model-dir ~/models --hot-cache-max-size 2GB
 
 # 최대 동시 요청 수 조정 (기본값: 8)
 omlx serve --model-dir ~/models --max-concurrent-requests 16

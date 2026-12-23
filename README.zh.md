@@ -352,8 +352,8 @@ omlx serve --model-dir ~/models --memory-guard-gb 48
 # 启用 KV 块的 SSD 缓存
 omlx serve --model-dir ~/models --paged-ssd-cache-dir ~/.omlx/cache
 
-# 设置内存热缓存大小
-omlx serve --model-dir ~/models --hot-cache-max-size 20%
+# 启用“仅热缓存”时，将热缓存限制设为大于 0 的值以复用前缀
+omlx serve --model-dir ~/models --hot-cache-max-size 2GB
 
 # 调整最大并发请求数（默认: 8）
 omlx serve --model-dir ~/models --max-concurrent-requests 16

@@ -91,6 +91,19 @@ class TestEnginePoolInit:
         assert pool._current_ceiling() == 0
         assert pool.current_model_memory == 0
 
+    def test_warns_when_hot_cache_only_has_no_budget(self, tmp_path, caplog):
+        config = SchedulerConfig(paged_ssd_cache_dir=str(tmp_path), hot_cache_only=True)
+
+        with caplog.at_level(logging.WARNING, logger="omlx.engine_pool"):
+            _make_pool(scheduler_config=config)
+
+        assert (
+            "omlx.engine_pool",
+            logging.WARNING,
+            "KV prefix caching is off because Hot Cache Only has a zero limit. "
+            "Raise the Hot Cache Limit (--hot-cache-max-size) or allow SSD caching.",
+        ) in caplog.record_tuples
+
     def test_model_too_large_skipped_when_disabled(self, small_mock_model_dir):
         """Test that ModelTooLargeError is NOT raised when memory is disabled."""
         pool = _make_pool(ceiling=None)

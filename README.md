@@ -403,8 +403,8 @@ omlx serve --model-dir ~/models --memory-guard-gb 48
 # Enable SSD cache for KV blocks
 omlx serve --model-dir ~/models --paged-ssd-cache-dir ~/.omlx/cache
 
-# Set in-memory hot cache size
-omlx serve --model-dir ~/models --hot-cache-max-size 20%
+# Set a positive Hot Cache Limit to reuse prefixes in Hot Cache Only mode
+omlx serve --model-dir ~/models --hot-cache-max-size 2GB
 
 # Adjust max concurrent requests (default: 8)
 omlx serve --model-dir ~/models --max-concurrent-requests 16
