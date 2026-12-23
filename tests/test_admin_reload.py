@@ -207,6 +207,138 @@ class TestReloadModels:
 class TestApplyModelDirsRuntime:
     """Tests for runtime model directory application."""
 
+    @pytest.mark.parametrize(
+        "charges, ceiling", [((6,), 0), ((6, 3), 0), ((6,), 12)]
+    )
+    def test_reload_during_retirement(self, tmp_path, monkeypatch, charges, ceiling):
+        """A detached engine debits its own charge only after settlement."""
+        from types import SimpleNamespace
+
+        from omlx.engine_pool import EngineEntry
+        from omlx.exceptions import InsufficientMemoryError
+
+        pool = EnginePool()
+        state = SimpleNamespace(engine_pool=pool, settings_manager=None)
+        monkeypatch.setattr(omlx.server, "_server_state", state)
+        for name in ("_hf_downloader", "_ms_downloader", "_oq_manager", "_hf_uploader"):
+            monkeypatch.setattr(admin_routes, name, None)
+        monkeypatch.setattr(pool, "discover_models", MagicMock())
+        monkeypatch.setattr("omlx.engine_pool.mx.get_active_memory", lambda: 0)
+        monkeypatch.setattr("omlx.engine_pool.get_phys_footprint", lambda: 0)
+
+        monkeypatch.setattr("omlx.engine_pool._settled_phys_footprint", lambda: 0)
+        (tmp_path / "config.json").write_text("{}")
+
+        def admit(key, size):
+            entry = EngineEntry(key, str(tmp_path), "llm", "batched", size)
+            entry.engine = SimpleNamespace(stop=AsyncMock())
+            pool._entries[key] = entry
+            pool._current_model_memory += size
+
+        async def load(key, **kwargs):
+            admit(key, 10)
+
+        async def exercise():
+            detached = asyncio.Event()
+            release = asyncio.Event()
+            waiting = set()
+
+            async def settle(key):
+                waiting.add(key)
+                if len(waiting) == len(charges):
+                    detached.set()
+                await release.wait()
+
+            monkeypatch.setattr(pool, "_metal_sync_clear_cache", settle)
+            for index, size in enumerate(charges):
+                admit(str(index), size)
+            tasks = [
+                asyncio.create_task(pool._unload_engine(key))
+                for key in pool.get_loaded_model_ids()
+            ]
+            try:
+                await asyncio.wait_for(detached.wait(), timeout=5)
+                assert not pool.get_loaded_model_ids()
+                ok, _, _ = await admin_routes._apply_model_dirs_runtime([str(tmp_path)])
+                assert ok
+                before = pool.current_model_memory
+                pool._entries["new"] = EngineEntry(
+                    "new", str(tmp_path), "llm", "batched", 10
+                )
+                loader = AsyncMock(side_effect=load)
+                monkeypatch.setattr(pool, "_load_engine", loader)
+                # With zero live gauges only the outstanding charge binds.
+                if ceiling:
+                    pool._get_final_ceiling = lambda: ceiling
+                    with pytest.raises(InsufficientMemoryError) as refused:
+                        await pool.get_engine("new")
+                    assert refused.value.current == sum(charges)
+                    assert refused.value.required == 10
+                    loader.assert_not_awaited()
+                else:
+                    await pool.get_engine("new")
+                during = pool.current_model_memory
+            finally:
+                release.set()
+                await asyncio.gather(*tasks)
+            if ceiling:
+                assert during == before == sum(charges)
+                assert pool.current_model_memory == 0
+                await pool.get_engine("new")
+                assert pool.current_model_memory == 10
+                loader.assert_awaited_once()
+                return
+            assert (before, during, pool.current_model_memory) == (
+                sum(charges),
+                sum(charges) + 10,
+                10,
+            )
+
+        asyncio.run(exercise())
+
+    @pytest.mark.parametrize("condition", ["failed", "loading", "admitted"])
+    def test_reload_preserves_owned_entries(self, tmp_path, monkeypatch, condition):
+        pool = EnginePool()
+        state = MagicMock(engine_pool=pool, settings_manager=None)
+        monkeypatch.setattr(omlx.server, "_server_state", state)
+        entry = MagicMock(engine=object(), is_loading=False)
+        pool._entries["first"] = MagicMock(engine=object(), is_loading=False)
+        pool._entries["old"] = entry
+        pool._current_model_memory = 8
+
+        async def unload(key):
+            if key == "first":
+                pool._entries[key].engine = None
+                pool._current_model_memory -= 2
+                return
+            if condition == "failed":
+                raise RuntimeError("teardown failed")
+            entry.engine = None
+            pool._current_model_memory -= 6
+            pool._entries["new"] = MagicMock(
+                engine=None if condition == "loading" else object(),
+                is_loading=condition == "loading",
+            )
+            if condition == "admitted":
+                pool._current_model_memory += 10
+
+        monkeypatch.setattr(pool, "_unload_engine", unload)
+        monkeypatch.setattr(pool, "discover_models", MagicMock())
+        ok, message, _ = asyncio.run(
+            admin_routes._apply_model_dirs_runtime([str(tmp_path)])
+        )
+        assert not ok
+        assert "not rolled back" in message
+        assert pool.get_entry("first").engine is None
+        pool.discover_models.assert_not_called()
+        if condition == "failed":
+            assert "Failed to unload old. Completed unloads: 1." in message
+            assert pool.get_entry("old") is entry
+            assert pool.current_model_memory == 6
+        else:
+            assert pool.get_entry("new") is not None
+            assert pool.current_model_memory == (10 if condition == "admitted" else 0)
+
     def test_rejects_unreadable_model_dir(self, tmp_path, monkeypatch):
         """Unreadable model dirs should return a user-facing error."""
         model_dir = tmp_path / "models"
