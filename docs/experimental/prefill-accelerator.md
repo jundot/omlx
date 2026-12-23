@@ -17,6 +17,7 @@ It suits a large model that fits on one Mac with fast memory (good for decoding)
 | MiniMax M3 / M3.1 | `minimax_m3_vl` | Works with the DSpark drafter |
 | Qwen3.8 27B (Qwen3.5 architecture) | `qwen3_5` | Checkpoints served by the VLM engine. With a context window above the native one, prompts stay on this Mac when the helper holds an attention layer |
 | Inkling 2 Small | `inkling2` | Checkpoints served by the VLM engine; prompts with images stay on this Mac. Works with the DSpark drafter |
+| Muse Glimmer 1.5 30B | `muse_glimmer` | Tested with a 4-bit MLX conversion of the INT4 checkpoint. Works with a DFlash drafter |
 
 Measured on an M3 Ultra (512 GB) with an M5 Max over Thunderbolt 5, for a 64K-token prompt:
 
@@ -27,8 +28,9 @@ Measured on an M3 Ultra (512 GB) with an M5 Max over Thunderbolt 5, for a 64K-to
 | Qwen3.8 Flash-Next oQ4e | 1,310 tok/s | 3,670 tok/s | 2,860 tok/s |
 | MiniMax M3.1 Flash oQ4e | 300 tok/s | 570 tok/s | 390 tok/s |
 | Inkling 2 Small (NVFP4) | 410 tok/s | 580 tok/s | not measured |
+| Muse Glimmer 1.5 30B (4-bit) | 420 tok/s | 1,080 tok/s | not measured |
 
-Inkling 2 Small used its published checkpoint and the Code (Python) benchmark context; an M5 Max 128 GB holds 15 of its 48 layers. The 64 GB column keeps the helper to the layers a 64 GB M5 Max can hold, on the same GPU. A helper holding fewer layers takes a smaller share of each chunk, so models with large layers gain less from a smaller Mac.
+Inkling 2 Small used its published checkpoint and the Code (Python) benchmark context; an M5 Max 128 GB holds 15 of its 48 layers. Muse Glimmer used a 59K-token prompt. The 64 GB column keeps the helper to the layers a 64 GB M5 Max can hold, on the same GPU. A helper holding fewer layers takes a smaller share of each chunk, so models with large layers gain less from a smaller Mac.
 
 DeepSeek V4.1 and Qwen3.8 ran the helper's layers with INT8 Activation Prefill turned on. It changes numerics as it does on a single M5-series Mac. Greedy output matched the helper-off output on the tested prompts for DeepSeek V4.1 (INT8), GLM-5.3, and Qwen3.8 with 16-bit activations on the helper. MiniMax split and whole-model caches were identical on a partial checkpoint with 16-bit activations; MiniMax helper layers use INT8 Activation Prefill too when it is turned on.
 
@@ -72,7 +74,7 @@ The Cluster tab's Prefill Accelerator checks report which of these the Macs use.
 
 After each prompt, oMLX estimates how much time other numbers of layers would have saved and adds it up since that number was last behind. When one of them would have saved more time than a start of the helper takes, and at least 10% of the time of those prompts, oMLX restarts the helper with it. That can also mean going back to only the layers that fit. The next load starts with that number.
 
-This works for GLM-5.3, Qwen3.8 Flash-Next, Qwen3.8 27B and MiniMax M3 / M3.1 checkpoints in MLX format. On a helper Mac it leaves out oQh checkpoints and needs INT8 Activation Prefill and Float16 Activations off. A Linux helper does it from version 0.1.11 on, also on Windows, though not tested on a Windows machine yet.
+This works for GLM-5.3, Qwen3.8 Flash-Next, Qwen3.8 27B, MiniMax M3 / M3.1 and Muse Glimmer 1.5 checkpoints in MLX format. On a helper Mac it leaves out oQh checkpoints and needs INT8 Activation Prefill and Float16 Activations off. A Linux helper does it from version 0.1.11 on, also on Windows, though not tested on a Windows machine yet.
 
 DeepSeek V4.1 **CED prefill** is on unless turned off in the model's settings. **INT8 Activation Prefill** is off unless turned on there. On a Mac without INT8 tensor units (M4 and earlier), INT8 Activation Prefill applies only to the helper's layers, and changing it restarts the helper without reloading the model.
 
@@ -115,6 +117,8 @@ Inkling 2 Small (published NVFP4 checkpoint, Code (Python) benchmark context, Li
 | DGX Spark | 14 of 48 | 458 / 412 tok/s | 594 / 563 tok/s (+30% / +37%) | 95 KB |
 
 Each Inkling 2 layer takes 6.6 GiB, so the layers that stay on this Mac set the speed: per 2,048-token chunk the helper took 0.24 s (A6000) or 1.2 s (Spark) and this Mac 3.0 to 3.4 s.
+
+Muse Glimmer 1.5 30B at 4 bits fits on one RTX A6000 limited to 24 GB, 50 of its 52 layers in 13.4 GiB. **Auto** used 37 of them for a 59K-token prompt: 1,270 tok/s instead of 420 tok/s on this Mac alone, over 2.5 GbE.
 
 At 2.5 GbE the link was busy for about two thirds of each Qwen3.8 run and peaked at 308 MB/s. For DeepSeek V4.1, GLM-5.3 and MiniMax the layers that stay on this Mac set the speed, because only 10 to 22 of their layers fit in the two GPUs. On a slower link Auto uses fewer layers. It can keep DeepSeek V4.1 on this Mac there: most of the 45 KB each token sends is the boundary between layers (about 42 KB), which does not shrink when the helper takes fewer layers. Auto times a prompt on this Mac alone before it trusts a close call.
 

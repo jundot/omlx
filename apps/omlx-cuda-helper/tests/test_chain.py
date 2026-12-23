@@ -484,7 +484,7 @@ def test_supervisor_starts_a_session_whose_layers_take_turns(tmp_path, monkeypat
 
 @pytest.mark.skipif(not mx.cuda.is_available(), reason="needs the CUDA driver")
 @pytest.mark.parametrize(
-    "family", ["qwen3_5", "qwen4_exp", "glm5_next", "minimax_m3_vl"]
+    "family", ["qwen3_5", "qwen4_exp", "glm5_next", "minimax_m3_vl", "muse_glimmer"]
 )
 def test_layers_that_take_turns_give_the_bytes_of_held_ones(family, monkeypatch):
     folder = FIXTURES / family
