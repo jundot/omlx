@@ -2350,17 +2350,37 @@ class Qwen4ExpQSAIndexer(nn.Module):
             )
             if fused_mask is not None:
                 return fused_mask.reshape(1, 1, 1, key_len)
-        pooled_keys = mx.expand_dims(pooled_keys, axis=1)
+        blocks = key_len // self.compress_ratio
+        pooled_keys_t = (
+            mx.expand_dims(pooled_keys, axis=1)
+            .astype(mx.float32)
+            .transpose(0, 1, 3, 2)
+        )
         # Score in float32, as the reference does: which blocks win is a discrete
         # choice, and rounding the products flips the ones near the cut-off.
-        scores = query.astype(mx.float32) @ pooled_keys.astype(mx.float32).transpose(
-            0, 1, 3, 2
-        )
+        # Bound the temporary FP32 score sheet for long-context prefills so one
+        # layer cannot allocate multi-GiB tensors.
+        max_score_elems = int(getattr(self, "_POOLED_SCORE_MAX_ELEMENTS", 16_000_000))
+        if (
+            seq_len > 1
+            and blocks > 0
+            and max_score_elems > 0
+            and seq_len * blocks > max_score_elems
+        ):
+            q_step = max(1, max_score_elems // blocks)
+            masks = []
+            for start in range(0, seq_len, q_step):
+                stop = min(start + q_step, seq_len)
+                chunk_scores = query[:, :, start:stop].astype(mx.float32) @ pooled_keys_t
+                masks.append(
+                    self._selection_mask(chunk_scores, past_len + start, key_len, blocks)
+                )
+            return mx.concatenate(masks, axis=2)
+
+        scores = query.astype(mx.float32) @ pooled_keys_t
         if batch == 1 and seq_len == 1 and past_len == key_len - 1:
             return self.aligned_row_mask(scores, key_len)
-        return self._selection_mask(
-            scores, past_len, key_len, key_len // self.compress_ratio
-        )
+        return self._selection_mask(scores, past_len, key_len, blocks)
 
     def _batch_row_masks(
         self,
