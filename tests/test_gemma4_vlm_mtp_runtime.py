@@ -128,11 +128,9 @@ def test_no_attach_without_assistant_config():
     assert lm.make_mtp_cache() == []
 
 
-def test_attach_without_decode_when_mtp_inactive():
-    # mtp_enabled=False load: the head still attaches so persisted
-    # language_model.mtp.* weights bind, but decode stays off.
+def test_no_head_when_mtp_inactive():
     lm = _language_model(_text_config({"mtp_assistant_config": TINY_ASSISTANT_CONFIG}))
-    assert lm.mtp is not None
+    assert getattr(lm, "mtp", None) is None
     assert lm._omlx_mtp_decode_enabled is False
     assert not getattr(lm, "_omlx_mtp_chain", False)
 
@@ -163,6 +161,7 @@ def test_attach_and_chain_flags_when_active():
 
 def test_attach_leaves_drafter_unbound():
     # A bind here would pin the float embed_tokens that nn.quantize() replaces.
+    lm_mtp.set_mtp_active(True)
     lm = _language_model(_text_config({"mtp_assistant_config": TINY_ASSISTANT_CONFIG}))
     assert lm.mtp._input_embed is None
 

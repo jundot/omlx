@@ -1859,3 +1859,31 @@ def test_load_dflash_drafter_skips_requantizing_prequantized_config(
     dd.load_dflash_drafter(str(tmp_path), _tiny_target(), quant_enabled=quant_enabled)
     assert bool(calls) is expect_quantize
 
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_quantized_drafter_load_never_holds_the_full_drafter(tmp_path, dtype):
+    config = _tiny_params(
+        architectures=["DFlash2DraftModel"], intermediate_size=8192, num_hidden_layers=8
+    )
+    config["layer_types"] = ["sliding_attention"] * 8
+    model = DFlash2DraftModel(DFlash2Config.from_dict(config))
+    weights = {
+        key: mx.random.normal(value.shape).astype(dtype)
+        for key, value in nn.utils.tree_flatten(model.parameters())
+    }
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    full = sum(value.nbytes for value in weights.values())
+    del model, weights
+    target = _tiny_target()
+    target.language_model.model.embed_tokens.set_dtype(mx.float16)
+    mx.eval(target.language_model.model.embed_tokens.parameters())
+
+    gc.collect()
+    before = mx.get_active_memory()
+    mx.reset_peak_memory()
+    draft = dd.load_dflash_drafter(
+        str(tmp_path), target, quant_enabled=True, quant_group_size=32
+    )
+    assert draft.model.layers[0].mlp.up_proj.scales.dtype == mx.float16
+    assert mx.get_peak_memory() - before < 0.75 * full
