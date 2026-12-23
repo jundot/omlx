@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 from starlette.datastructures import URL
+from starlette.websockets import WebSocket
 from unittest.mock import MagicMock
 
 from omlx import server
@@ -30,6 +31,33 @@ def _mock_request(headers=None):
     req = MagicMock()
     req.headers = headers or {}
     return req
+
+
+def _websocket(origin=None):
+    headers = [(b"host", b"127.0.0.1:8000")]
+    if origin is not None:
+        headers.append((b"origin", origin.encode()))
+    scope = {
+        "type": "websocket",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "scheme": "ws",
+        "path": "/v1/audio/transcriptions/realtime",
+        "raw_path": b"/v1/audio/transcriptions/realtime",
+        "query_string": b"",
+        "headers": headers,
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8000),
+        "subprotocols": [],
+    }
+
+    async def receive():
+        return {"type": "websocket.disconnect"}
+
+    async def send(message):
+        pass
+
+    return WebSocket(scope, receive, send)
 
 
 class TestVerifyApiKey:
@@ -772,6 +800,79 @@ class TestUnauthenticatedInference:
         assert client.post("/v1/web/search", json={"query": "example"}).json()["ok"]
         search.assert_awaited_once()
 
+    def test_tool_routes_require_key_from_other_sites(
+        self, configured_server, monkeypatch
+    ):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from omlx.api import mcp_routes, websearch_routes
+
+        server, _ = configured_server
+        result = SimpleNamespace(
+            tool_name="example", content=[], is_error=False, error_message=None
+        )
+        manager = SimpleNamespace(execute_tool=AsyncMock(return_value=result))
+        monkeypatch.setattr(mcp_routes, "_get_mcp_manager", lambda: manager)
+        search = AsyncMock(return_value={"ok": True, "results": []})
+        fetch = AsyncMock(return_value={"ok": True, "title": "Example"})
+        monkeypatch.setattr(websearch_routes, "run_web_search", search)
+        monkeypatch.setattr(websearch_routes, "run_fetch_url", fetch)
+        monkeypatch.setattr(
+            websearch_routes,
+            "_get_global_settings",
+            lambda: server._server_state.global_settings,
+        )
+        client = TestClient(server.app)
+        cross_site = {"Origin": "https://evil.example"}
+        calls = [
+            ("/v1/mcp/execute", {"tool_name": "example", "arguments": {}}),
+            ("/v1/web/search", {"query": "example"}),
+            ("/v1/web/fetch", {"url": "https://example.com/"}),
+        ]
+        for path, payload in calls:
+            response = client.post(path, json=payload, headers=cross_site)
+            assert response.status_code == 401, response.text
+        manager.execute_tool.assert_not_awaited()
+        search.assert_not_awaited()
+        fetch.assert_not_awaited()
+
+        local = {"Origin": "http://testserver"}
+        assert (
+            client.post(
+                "/v1/mcp/execute",
+                json={"tool_name": "example", "arguments": {}},
+                headers=local,
+            ).status_code
+            == 200
+        )
+        key = {"Authorization": "Bearer management-key", **cross_site}
+        for path, payload in calls:
+            response = client.post(path, json=payload, headers=key)
+            assert response.status_code == 200, response.text
+        assert manager.execute_tool.await_count == 2
+        search.assert_awaited_once()
+        fetch.assert_awaited_once()
+
+    def test_realtime_audio_requires_key_from_other_sites(
+        self, configured_server, monkeypatch
+    ):
+        from fastapi import HTTPException
+        from omlx.api.audio_routes import _verify_ws_api_key
+
+        server, settings = configured_server
+        cross_site = _websocket("https://evil.example")
+        assert _verify_ws_api_key(cross_site, None) is False
+        assert _verify_ws_api_key(cross_site, "management-key") is True
+        assert _verify_ws_api_key(_websocket(), None) is True
+        assert _verify_ws_api_key(_websocket("http://127.0.0.1:8000"), None) is True
+
+        monkeypatch.setattr(server._server_state, "api_key", None)
+        monkeypatch.setattr(server._server_state, "bind_host", "127.0.0.1")
+        settings.server.host = "127.0.0.1"
+        with pytest.raises(HTTPException) as exc_info:
+            _verify_ws_api_key(cross_site, None)
+        assert exc_info.value.status_code == 401
+
     def test_stored_responses_can_be_read_and_deleted(
         self, configured_server, monkeypatch
     ):
@@ -810,7 +911,12 @@ class TestApiKeyLockout:
         monkeypatch.setattr(admin_routes, "_get_global_settings", lambda: settings)
         monkeypatch.setattr(auth, "_web_ui_enabled", True)
         client = TestClient(server.app)
-        ws_client = SimpleNamespace(client=SimpleNamespace(host="testclient"))
+        ws_client = SimpleNamespace(
+            client=SimpleNamespace(host="testclient"),
+            scope={"server": ("testserver", 8000)},
+            url=URL("http://testclient/v1/audio/transcriptions/realtime"),
+            headers={},
+        )
         wrong = {"Authorization": "Bearer wrong-key"}
         good = {"Authorization": "Bearer management-key"}
 
