@@ -1636,6 +1636,21 @@ class TestPagedSSDCacheManagerWithMLX:
             assert again_index == first_index
             assert again[other] == first[other]
 
+        # A single entry with a structurally valid -1 reference fails
+        # _metadata_from_header and must fall back to reading the file header.
+        index = json.loads((cache_dir / ssd._HEADER_INDEX_NAME).read_text())
+        ours_key = f"{ours.hex()[0]}/{ours.hex()}.safetensors"
+        index["blocks"][ours_key][3][keys.index("block_hash")] = -1
+        (cache_dir / ssd._HEADER_INDEX_NAME).write_text(json.dumps(index))
+        repaired, repaired_index = scan()
+        assert reads == [ours_path.name]
+        assert repaired_index == first_index
+        assert repaired[ours]["block_hash"] == first[ours]["block_hash"]
+        assert repaired[other] == first[other]
+        # The repaired entry was saved back, so the next reload skips it.
+        scan()
+        assert reads == []
+
         manager = PagedSSDCacheManager(cache_dir=cache_dir, max_size_bytes=1024**3)
         manager.clear()
         manager.close()

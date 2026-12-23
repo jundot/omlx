@@ -3334,9 +3334,11 @@ class PagedSSDCacheManager(CacheManager):
             getattr(file_stat, "st_birthtime", file_stat.st_mtime),
         )
         cached = cached_headers.get(name)
+        metadata = None
         if cached is not None and cached[:3] == stamp:
             header = cached[3]
-        else:
+            metadata = self._metadata_from_header(file_path, header, file_stat)
+        if metadata is None:
             read = self._read_block_header(file_path)
             if read is None:
                 return None
@@ -3345,7 +3347,7 @@ class PagedSSDCacheManager(CacheManager):
                 for key in _HEADER_INDEX_KEYS
                 if isinstance(read.get(key), str)
             }
-        metadata = self._metadata_from_header(file_path, header, file_stat)
+            metadata = self._metadata_from_header(file_path, header, file_stat)
         if metadata is not None:
             headers[name] = (*stamp, header)
         return metadata
