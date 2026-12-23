@@ -463,19 +463,18 @@ class TestModelSettingsManager:
             assert models["broken"] == broken
             assert models["new"]["top_k"] == 20
 
-    def test_initial_settings_write_failure_reports_pending(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("mode", [0o000, 0o555])
+    def test_initial_settings_blocked_directory_reports_pending(self, tmp_path, mode):
         manager = ModelSettingsManager(tmp_path)
-
-        def fail_write(data):
-            raise OSError("disk full")
-
-        monkeypatch.setattr(manager, "_write_settings_file", fail_write)
-
-        result = manager.add_initial_settings({"new": {"top_k": 20}})
+        tmp_path.chmod(mode)
+        try:
+            result = manager.add_initial_settings({"new": {"top_k": 20}})
+        finally:
+            tmp_path.chmod(0o755)
 
         assert result.added == []
         assert result.pending == ["new"]
-        assert "disk full" in result.error
+        assert "Permission denied" in result.error
         assert not manager.has_settings("new")
 
     def test_set_settings(self):

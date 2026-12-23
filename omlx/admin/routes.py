@@ -89,8 +89,8 @@ from ..model_profiles import (
     filter_universal_fields,
 )
 from ..model_settings import (
-    InitialSettingsResult,
     MAX_LIGHTNING_MTP_DRAFT_TOKENS,
+    InitialSettingsResult,
     ModelSettings,
     ModelSettingsManager,
     ane_prefill_backend,
@@ -1513,9 +1513,6 @@ async def _apply_model_dirs_runtime(
     2. Unload all currently loaded models
     3. Clear the entries dictionary
     4. Re-discover models from the new directories
-
-    Returns:
-        Tuple of (success, message, initial settings result)
     """
     from pathlib import Path
 
@@ -1616,9 +1613,6 @@ async def _reload_models() -> tuple[bool, str, InitialSettingsResult]:
 
     This does NOT re-read settings.json (global settings). It only refreshes
     the model inventory and per-model settings.
-
-    Returns:
-        Tuple of (success, message, initial settings result)
     """
     from ..server import _server_state
 

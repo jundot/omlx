@@ -1151,15 +1151,13 @@ class ModelSettingsManager:
             if not pending:
                 return InitialSettingsResult([], [])
             data: Any = {"version": SETTINGS_VERSION, "models": {}}
-            if self.settings_file.exists():
-                try:
+            try:
+                if self.settings_file.exists():
                     data = json.loads(self.settings_file.read_text(encoding="utf-8"))
-                except (OSError, ValueError) as e:
-                    logger.warning(f"Initial model settings not saved: {e}")
-                    return InitialSettingsResult([], pending, str(e))
+            except (OSError, ValueError) as e:
+                return InitialSettingsResult([], pending, str(e))
             models = data.setdefault("models", {}) if isinstance(data, dict) else None
             if not isinstance(models, dict):
-                logger.warning("Initial model settings not saved: invalid file")
                 return InitialSettingsResult([], pending, "invalid settings file")
             added = {
                 mid: ModelSettings.from_dict(initial[mid])

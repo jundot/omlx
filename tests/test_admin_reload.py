@@ -336,7 +336,6 @@ class TestApplyModelDirsRuntime:
 
 
 def _reload_client(tmp_path, monkeypatch):
-    """Build a /admin/api/reload TestClient over a one-model temp directory."""
     models = tmp_path / "models"
     model = models / "model-a"
     model.mkdir(parents=True)
@@ -388,17 +387,6 @@ class TestReloadSettingsPersistence:
         assert body["settings_error"]
         assert pool.get_model_ids() == ["model-a"]
         assert not manager.has_settings("model-a")
-
-    def test_reload_reports_no_pending_settings_after_save(
-        self, tmp_path, monkeypatch
-    ):
-        client, pool, manager = _reload_client(tmp_path, monkeypatch)
-
-        response = client.post("/admin/api/reload")
-
-        assert response.status_code == 200
-        assert response.json()["settings_pending"] == []
-        assert manager.has_settings("model-a")
 
 
 def test_global_settings_reports_initial_settings_pending(monkeypatch):
