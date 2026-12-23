@@ -1489,6 +1489,10 @@ class SplashEngine(BaseEngine):
         return self._model_type
 
     @property
+    def unsupported_request_fields(self) -> tuple[str, ...]:
+        return ("logit_bias", "no_repeat_ngram_size", "xtc_probability")
+
+    @property
     def accepts_image_input(self) -> bool:
         """Image content parts reach Splash for a checkpoint with a vision tower."""
         return self._vision

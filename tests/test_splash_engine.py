@@ -2816,6 +2816,57 @@ class TestNativeResponseFormat:
         # Splash enforces the format; no JSON instruction is injected.
         assert [m["content"] for m in captured["messages"]] == ["hi"]
 
+    @pytest.mark.parametrize("stream", [True, False])
+    @pytest.mark.parametrize(
+        ("path", "prompt"),
+        [
+            (
+                "/v1/chat/completions",
+                {"messages": [{"role": "user", "content": "hi"}]},
+            ),
+            ("/v1/completions", {"prompt": "hi"}),
+            ("/v1/responses", {"input": "hi"}),
+        ],
+    )
+    def test_sampling_splash_lacks_is_rejected_before_streaming(
+        self, serve_engine, tmp_path, path, prompt, stream
+    ):
+        fields = _engine(tmp_path).unsupported_request_fields
+        engine = MagicMock(unsupported_request_fields=fields)
+        used = {
+            "logit_bias": {"5": -100},
+            "no_repeat_ngram_size": 3,
+            "xtc_probability": 0.5,
+        }
+        with serve_engine(engine) as client:
+            for name, value in used.items():
+                body = {"model": "m", "stream": stream, **prompt, name: value}
+                response = client.post(path, json=body)
+                assert response.status_code == 400, name
+                assert response.json()["error"]["param"] == name
+
+    def test_neutral_values_of_sampling_splash_lacks_are_accepted(
+        self, serve_engine, tmp_path
+    ):
+        fields = _engine(tmp_path).unsupported_request_fields
+        engine = MagicMock(unsupported_request_fields=fields)
+        engine.preflight_chat = AsyncMock(
+            side_effect=HTTPException(status_code=418, detail="Reached the engine")
+        )
+        with serve_engine(engine) as client:
+            response = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "m",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "logit_bias": {},
+                    "no_repeat_ngram_size": 0,
+                    "xtc_probability": 0.0,
+                },
+            )
+
+        assert response.status_code == 418
+
 
 # -- memory -------------------------------------------------------------------------
 
