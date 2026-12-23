@@ -231,8 +231,11 @@ def pin_enrolled_host_key(
 ) -> bool:
     """Install the host key reported by a one-time enrolled worker.
 
-    Existing identities are compared rather than overwritten.  This preserves
-    the same changed-host fail-closed rule used by normal cluster SSH.
+    Existing identities are compared rather than overwritten, per key
+    algorithm: a changed key of a type the host is already pinned with is
+    refused, a key of an algorithm it is not pinned with becomes its own line.
+    OpenSSH strict host key checking is the same, so the pinning is what it
+    will accept.
     """
 
     hostname = validate_ssh_target(hostname)

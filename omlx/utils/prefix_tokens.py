@@ -91,7 +91,7 @@ class PrefixTokenCache:
 def _byte_level_bpe(backend: Any) -> bool:
     try:
         spec = json.loads(backend.to_str())
-    except Exception:
+    except (TypeError, ValueError):
         return False
 
     def has_byte_level(node) -> bool:
