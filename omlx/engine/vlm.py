@@ -1877,7 +1877,10 @@ def _literal_media_token_pattern(
             tokens.add(token)
     if not tokens:
         return None
-    return re.compile("|".join(map(re.escape, sorted(tokens, key=len, reverse=True))))
+    patterns = [re.escape(token) for token in sorted(tokens, key=len, reverse=True)]
+    if model_type == "locateanything":
+        patterns.append(r"<image-\d+>")
+    return re.compile("|".join(patterns))
 
 
 def _escape_literal_media_tokens(value: Any, pattern: re.Pattern[str]) -> Any:
@@ -4696,6 +4699,8 @@ class VLMBatchedEngine(BaseEngine):
                 "boi_token" if model_type == "gemma3" else "image_token",
                 None,
             )
+            if model_type == "locateanything":
+                image_token = "<image-1>"
             texts = [item for item in prompts if isinstance(item, str)]
             if (
                 num_images
