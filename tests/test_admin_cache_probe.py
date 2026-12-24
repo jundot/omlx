@@ -577,6 +577,14 @@ class TestCacheProbeChatTemplateKwargs:
     def test_no_settings_and_no_kwargs_renders_none(self):
         assert self._rendered_kwargs(None) is None
 
+    def test_off_effort_keeps_thinking_off_with_a_model_budget(self):
+        settings = ModelSettings(thinking_budget_enabled=True, thinking_budget_tokens=512)
+
+        assert self._rendered_kwargs(settings, {"reasoning_effort": "off"}) == {
+            "enable_thinking": False,
+            "reasoning_effort": "off",
+        }
+
     def test_probe_and_chat_path_resolve_identical_kwargs(self):
         """Anti-drift: both paths must agree, since disagreement is the bug."""
         settings = ModelSettings()

@@ -636,6 +636,34 @@ class TestCompletionsThinkingBudget:
         req = CompletionRequest(model="m", prompt="p")
         assert req.thinking_budget is None
 
+    @pytest.mark.parametrize(
+        ("fields", "enabled"),
+        [
+            ({}, True),
+            ({"reasoning_effort": "low"}, True),
+            ({"reasoning_effort": "off"}, False),
+            ({"reasoning_effort": "no_think"}, False),
+            ({"chat_template_kwargs": {"reasoning_effort": "off"}}, False),
+            ({"chat_template_kwargs": {"reasoning_effort": "no_think"}}, False),
+            ({"thinking_budget": 64}, True),
+        ],
+    )
+    def test_model_budget_does_not_undo_an_off_effort(self, monkeypatch, fields, enabled):
+        from omlx import server
+        from omlx.api.openai_models import ChatCompletionRequest
+        from omlx.model_settings import ModelSettings
+
+        settings = ModelSettings(thinking_budget_enabled=True, thinking_budget_tokens=512)
+        monkeypatch.setattr(server, "get_model_settings_for_request", lambda _: settings)
+        request = ChatCompletionRequest(
+            model="m", messages=[{"role": "user", "content": "hi"}], **fields
+        )
+
+        merged, budget = server._merge_chat_template_kwargs(request, settings)
+
+        assert merged["enable_thinking"] is enabled
+        assert budget == fields.get("thinking_budget", 512)
+
     def test_resolve_thinking_budget_reads_completion_request(self):
         from omlx.api.openai_models import CompletionRequest
         from omlx.server import _resolve_thinking_budget
