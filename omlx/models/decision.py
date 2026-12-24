@@ -56,7 +56,7 @@ def output_rows(head: nn.Module, ids: mx.array) -> mx.array:
     """Rows of an output projection for ``ids``, dequantized if needed."""
     if isinstance(head, nn.QuantizedLinear | nn.QuantizedEmbedding):
         biases = head.get("biases")
-        return mx.dequantize(
+        rows = mx.dequantize(
             head.weight[ids],
             head.scales[ids],
             None if biases is None else biases[ids],
@@ -64,6 +64,10 @@ def output_rows(head: nn.Module, ids: mx.array) -> mx.array:
             bits=head.bits,
             mode=getattr(head, "mode", "affine"),
         )
+        scale = head.get("output_scale")
+        if scale is not None:
+            rows = rows * (scale[ids, None] if scale.ndim == 1 else scale)
+        return rows
     return head.weight[ids]
 
 

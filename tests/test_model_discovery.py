@@ -763,6 +763,19 @@ class TestDetectModelType:
         (plain_dir / "decision.json").write_text("{}")
         (plain_dir / "decision_template.jinja").write_text("{{ decision_content }}")
         assert decision_kind(plain_dir) is None
+
+        wrong_type_dir = tmp_path / "llama-nemotron"
+        wrong_type_dir.mkdir()
+        (wrong_type_dir / "config.json").write_text(
+            json.dumps(
+                {"model_type": "llama", "architectures": ["NemotronForDecision"]}
+            )
+        )
+        (wrong_type_dir / "decision.json").write_text("{}")
+        (wrong_type_dir / "decision_template.jinja").write_text(
+            "{{ decision_content }}"
+        )
+        assert decision_kind(wrong_type_dir) is None
         assert "decision.json" in DECISION_SIDECAR_FILES
         assert "decision_template.jinja" in DECISION_SIDECAR_FILES
 
@@ -1851,6 +1864,40 @@ class TestReadModelContextLength:
         """A broken config.json must not raise — discovery should keep going."""
         (tmp_path / "config.json").write_text("{not valid json")
         assert _read_model_context_length(tmp_path) is None
+
+    def test_nemotron_context_length_capped_by_decision_json(self, tmp_path):
+        self._write(
+            tmp_path,
+            config={
+                "model_type": "ministral3",
+                "architectures": ["NemotronForDecision"],
+                "max_position_embeddings": 262144,
+            },
+        )
+        (tmp_path / "decision.json").write_text(
+            json.dumps({"max_input_tokens": 131072})
+        )
+        (tmp_path / "decision_template.jinja").write_text("{{ decision_content }}")
+        assert _read_model_context_length(tmp_path) == 131072
+
+        self._write(
+            tmp_path,
+            config={
+                "model_type": "ministral3",
+                "architectures": ["NemotronForDecision"],
+                "max_position_embeddings": 65536,
+            },
+        )
+        assert _read_model_context_length(tmp_path) == 65536
+
+        self._write(
+            tmp_path,
+            config={
+                "model_type": "ministral3",
+                "architectures": ["NemotronForDecision"],
+            },
+        )
+        assert _read_model_context_length(tmp_path) == 131072
 
 
 class TestTwoLevelDiscovery:

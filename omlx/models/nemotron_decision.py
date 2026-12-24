@@ -9,14 +9,12 @@ readout at a trailing mask token, described by ``decision.json`` and
 question, projecting only the question's candidate rows in FP32.
 """
 
-from __future__ import annotations
-
 import json
 import math
 from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 import mlx.core as mx
 import numpy as np
@@ -49,7 +47,7 @@ DEFAULT_MAX_QUESTIONS = 512
 DEFAULT_MAX_CANDIDATES = 1024
 
 
-def _is_int(value: Any) -> bool:
+def _is_int(value: object) -> TypeGuard[int]:
     return type(value) is int
 
 
@@ -59,7 +57,6 @@ class NemotronConfig:
 
     labels: dict[str, list[str]]
     temperature: dict[str, float]
-    noul_options: list[str]
     max_candidates_per_read: int
     max_questions: int
     max_input_tokens: int
@@ -128,7 +125,9 @@ def load_decision_config(model_path: Path) -> tuple[NemotronConfig, str]:
             raise ValueError(f"{name} must be a positive integer")
 
     raw_labels = raw.get("labels")
-    raw_temps = raw.get("temperature") or {}
+    raw_temps = raw.get("temperature")
+    if raw_temps is None:
+        raw_temps = {}
     if not isinstance(raw_labels, dict):
         raise ValueError("labels must be a JSON object")
     if not isinstance(raw_temps, dict):
@@ -147,10 +146,8 @@ def load_decision_config(model_path: Path) -> tuple[NemotronConfig, str]:
             raise ValueError(f"labels.{kind} must be a nonempty list of unique strings")
         labels[kind] = list(entries)
         raw_temp = raw_temps.get(kind, 1.0)
-        if isinstance(raw_temp, bool) or not isinstance(raw_temp, int | float):
-            raise ValueError(f"temperature.{kind} must be a positive finite number")
-        temp = float(raw_temp)
-        if not math.isfinite(temp) or temp <= 0:
+        temp = float(raw_temp) if isinstance(raw_temp, int | float) else math.nan
+        if isinstance(raw_temp, bool) or not math.isfinite(temp) or temp <= 0:
             raise ValueError(f"temperature.{kind} must be a positive finite number")
         temperature[kind] = temp
 
@@ -158,7 +155,6 @@ def load_decision_config(model_path: Path) -> tuple[NemotronConfig, str]:
         NemotronConfig(
             labels=labels,
             temperature=temperature,
-            noul_options=list(noul_options),
             max_candidates_per_read=max_candidates,
             max_questions=max_questions,
             max_input_tokens=max_input_tokens,
@@ -213,6 +209,10 @@ def normalize_question(
         )
     if "instructions" not in question:
         raise DecisionRequestError(f"questions.{question_id}: instructions is required")
+    if set(question) - {"type", "instructions", "criteria"}:
+        raise DecisionRequestError(
+            f"questions.{question_id}: unsupported question fields"
+        )
     instructions = question["instructions"]
     check_json(instructions, f"questions.{question_id}.instructions")
     criteria = question.get("criteria")
@@ -298,6 +298,10 @@ def encode_request(
     """Validate and tokenize one request in ``state_sees_own_question`` layout."""
     if request.get("images") or request.get("videos"):
         raise DecisionRequestError("this model does not take images or videos")
+    if "assets" in request and (
+        not isinstance(request["assets"], dict) or request["assets"]
+    ):
+        raise DecisionRequestError("assets must be an empty object")
     if "state" not in request or request["state"] is None:
         raise DecisionRequestError("state is required")
     state = request["state"]
@@ -370,6 +374,9 @@ def format_answer(question: NemotronQuestion, probabilities: list[float]) -> dic
     """Build a System One answer from probabilities in option order."""
     if question.kind == "noul":
         return {"type": "noul", "noul": round4(probabilities[1])}
+    rounded = {
+        opt: round4(p) for opt, p in zip(question.options, probabilities, strict=True)
+    }
     if question.kind == "score":
         expected = sum(index * p for index, p in enumerate(probabilities))
         return {
@@ -377,20 +384,14 @@ def format_answer(question: NemotronQuestion, probabilities: list[float]) -> dic
             "score": round4(expected),
             "confidence": round4(score_confidence(probabilities)),
             "legend": dict(zip(question.options, question.descriptions, strict=True)),
-            "probabilities": {
-                opt: round4(p)
-                for opt, p in zip(question.options, probabilities, strict=True)
-            },
+            "probabilities": rounded,
         }
     best = int(np.argmax(probabilities))
     return {
         "type": "choice",
         "choice": question.options[best],
         "confidence": round4(choice_confidence(probabilities)),
-        "probabilities": {
-            opt: round4(p)
-            for opt, p in zip(question.options, probabilities, strict=True)
-        },
+        "probabilities": rounded,
     }
 
 
@@ -431,11 +432,23 @@ class NemotronDecisionModel:
                 "state_end_token_id must identify an added tokenizer token"
             )
         label_ids = resolve_label_ids(tokenizer, config.labels)
+        vocab_size = model_config.get("vocab_size")
+        if _is_int(vocab_size) and vocab_size > 0:
+            checked_ids = [config.readout_token_id, *label_ids.values()]
+            if config.state_end_token_id is not None:
+                checked_ids.append(config.state_end_token_id)
+            for token_id in checked_ids:
+                if token_id >= vocab_size:
+                    raise ValueError(
+                        f"decision token id {token_id} is outside vocab_size "
+                        f"{vocab_size}"
+                    )
         rope = model_config.get("rope_parameters") or {}
         max_positions = model_config.get("max_position_embeddings")
         self.model = model
         self._text_model = model.model
-        self._lm_head = getattr(model, "lm_head", None) or self._text_model.embed_tokens
+        lm_head = getattr(model, "lm_head", None)
+        self._lm_head = self._text_model.embed_tokens if lm_head is None else lm_head
         self._tokenizer = tokenizer
         self._config = config
         self._template = template
@@ -496,6 +509,8 @@ class NemotronDecisionModel:
             temp = self._config.temperature[seq.question.kind]
             probs = mx.softmax((last_hidden @ rows.T) / temp, axis=-1)
             mx.eval(probs)
-            answers[seq.question.id] = format_answer(seq.question, probs.tolist())
+            answers[seq.question.id] = format_answer(
+                seq.question, [float(p) for p in np.asarray(probs)]
+            )
             input_tokens += length
         return {"answers": answers, "input_tokens": input_tokens}

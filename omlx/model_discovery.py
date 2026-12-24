@@ -143,7 +143,7 @@ D3_DECISION_CONFIG = "decision_config.json"
 D3_FORMAT_ID = "d3-code-readout-v1"
 HINDSIGHT_DECISION_CONFIG = "decision.json"
 HINDSIGHT_PROMPT_VERSION = 2
-NEMOTRON_DECISION_CONFIG = "decision.json"
+NEMOTRON_DECISION_CONFIG = HINDSIGHT_DECISION_CONFIG
 NEMOTRON_DECISION_TEMPLATE = "decision_template.jinja"
 # Files of a decision head, not of the backbone. Quantizers copy them as is.
 DECISION_SIDECAR_WEIGHTS = (CLEF_HEAD_WEIGHTS, D3_READOUT_WEIGHTS)
@@ -1126,6 +1126,28 @@ def _read_model_context_length(model_path: Path) -> int | None:
         except (OSError, json.JSONDecodeError) as e:
             logger.debug(f"Failed to read config.json for {model_path}: {e}")
             model_config = {}
+
+        if _is_nemotron_decision_config(model_path, model_config):
+            try:
+                decision_cfg = json.loads(
+                    (model_path / NEMOTRON_DECISION_CONFIG).read_text(encoding="utf-8")
+                )
+            except (OSError, json.JSONDecodeError) as e:
+                logger.debug(
+                    f"Failed to read {NEMOTRON_DECISION_CONFIG} for {model_path}: {e}"
+                )
+                decision_cfg = {}
+            max_input = (
+                decision_cfg.get("max_input_tokens")
+                if isinstance(decision_cfg, dict)
+                else None
+            )
+            if type(max_input) is int and max_input > 0:
+                for key in _CONTEXT_LENGTH_KEYS:
+                    value = model_config.get(key)
+                    if isinstance(value, int) and value > 0:
+                        return min(value, max_input)
+                return max_input
 
         for key in _CONTEXT_LENGTH_KEYS:
             value = model_config.get(key)
