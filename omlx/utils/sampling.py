@@ -26,7 +26,8 @@ import numpy as np
 
 
 def seed_request_stream(seed: int | None) -> None:
-    mx.random.seed(secrets.randbits(64) if seed is None else seed)
+    # mx.random.seed takes only an unsigned 64-bit integer.
+    mx.random.seed(secrets.randbits(64) if seed is None else seed % 2**64)
 
 
 def apply_top_p(logprobs: mx.array, top_p: float) -> mx.array:

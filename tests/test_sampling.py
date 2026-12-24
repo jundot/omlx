@@ -29,6 +29,7 @@ from omlx.utils.sampling import (
     make_logit_bias_processor,
     make_sampler,
     make_shared_sampler,
+    seed_request_stream,
     select_logprobs,
 )
 
@@ -71,6 +72,14 @@ def test_categorical_advances_rng_state_each_call():
 
     for i in range(1, len(states)):
         assert states[i] != states[i - 1], f"RNG did not advance at step {i}"
+
+
+@pytest.mark.parametrize(("seed", "wrapped"), [(-1, 2**64 - 1), (2**64, 0)])
+def test_seed_outside_64_bits_wraps(seed, wrapped):
+    mx.random.seed(wrapped)
+    expected = _capture_rng()
+    seed_request_stream(seed)
+    assert _capture_rng() == expected
 
 
 def test_make_sampler_is_stochastic_with_top_p():
