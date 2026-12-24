@@ -109,7 +109,7 @@ struct ModelCardSheet: View {
     let onDownload: (String, [String]?) -> Void
 
     @State private var state: LoadState = .idle
-    /// Files picked in the Files tab, beside the required ones.
+    /// Files picked in the Files tab, beside the locked ones.
     @State private var selected: Set<String> = []
     /// Currently selected tab in the sheet. Reset to `.card` whenever
     /// the target changes (different repo opened) so we never inherit
@@ -497,7 +497,7 @@ struct ModelCardSheet: View {
 
     private var checkpointFilesHint: String {
         String(localized: "downloads.card.files.hint.checkpoint",
-               defaultValue: "Files the model needs stay checked. Uncheck the extras you do not want.",
+               defaultValue: "Files the model needs are checked. Uncheck the extras you do not want.",
                comment: "Hint above the Files tab of a safetensors repo")
     }
 
@@ -510,11 +510,17 @@ struct ModelCardSheet: View {
     // MARK: File selection
 
     private func isLocked(_ file: ModelCardFile) -> Bool {
-        file.required == true || file.local == true
+        file.local == true || (file.required == true && file.kind != "weights")
     }
 
     private func isSelected(_ file: ModelCardFile) -> Bool {
-        file.local != true && (file.required == true || selected.contains(file.name))
+        file.local != true && (isLocked(file) || selected.contains(file.name))
+    }
+
+    private func skipsRequired(_ dto: ModelCardDTO) -> Bool {
+        dto.checkpoints?.isEmpty != false && (dto.files ?? []).contains {
+            $0.required == true && $0.local != true && !isSelected($0)
+        }
     }
 
     /// A split GGUF's parts toggle together; a GGUF brings its projector.
@@ -598,6 +604,16 @@ struct ModelCardSheet: View {
 
     @ViewBuilder
     private func footer(dto: ModelCardDTO) -> some View {
+        if skipsRequired(dto) {
+            Text(String(localized: "downloads.card.files.weights_unchecked",
+                        defaultValue: "You unchecked a weight file. The model may not work without it. Only uncheck files you know it does not need.",
+                        comment: "Warning above the model card sheet's buttons when a weight file in the Files tab is unchecked"))
+                .font(.omlxText(DesignTokens.FontSize.subheadline))
+                .foregroundStyle(theme.warningText)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
+        }
         Divider().overlay(theme.groupBorder)
         HStack(spacing: 10) {
             if let url = target.source.upstreamURL(repoId: target.repoId) {
@@ -651,7 +667,7 @@ struct ModelCardSheet: View {
         let updateFiles = dto.updateFiles ?? []
         let update = Set(target.checkpoint.map { checkpoint in
             updateFiles.filter { $0.hasPrefix(checkpoint + "/") }
-        } ?? updateFiles)
+        } ?? updateFiles).intersection(picked.map(\.name))
         let updateSize = (dto.files ?? [])
             .filter { update.contains($0.name) }
             .reduce(Int64(0)) { $0 + $1.size }
@@ -792,9 +808,15 @@ struct ModelCardSheet: View {
             case .modelScope:
                 dto = try await client.getMSModelCard(modelId: target.repoId)
             }
-            selected = Set(dto.checkpoints?.isEmpty == false ? [] : (dto.files ?? [])
-                .filter { ($0.preselected == true || $0.outdated == true) && $0.local != true }
-                .map(\.name))
+            if dto.checkpoints?.isEmpty == false {
+                selected = Set((dto.updateFiles ?? []).filter { name in
+                    target.checkpoint.map { name.hasPrefix($0 + "/") } ?? true
+                })
+            } else {
+                selected = Set((dto.files ?? [])
+                    .filter { ($0.preselected == true || $0.outdated == true) && $0.local != true }
+                    .map(\.name))
+            }
             state = .loaded(dto)
         } catch {
             state = .failed(error.omlxDescription)

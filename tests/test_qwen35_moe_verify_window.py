@@ -14,8 +14,8 @@ import mlx.nn as nn
 import pytest
 
 import omlx.patches.qwen35_moe_routed_decode as routed
+from omlx.patches import live_rows, qwen35_verify_qmm
 from omlx.patches import qwen35_moe_router as router
-from omlx.patches import qwen35_verify_qmm
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
@@ -61,14 +61,14 @@ def _patched(monkeypatch):
 _BLOCKS: dict = {}
 
 
-def _quantized_experts(experts, out_dims, in_dims, bits, dtype, chunk=32):
-    """Stacked gs64 expert weights, quantized a few experts at a time so the
-    FP32 draws never exceed one chunk."""
+def _quantized_experts(
+    experts, out_dims, in_dims, bits, dtype, chunk=32, group_size=64, mode="affine"
+):
     scale = in_dims**-0.5
     parts = []
     for _ in range(0, experts, chunk):
         w = mx.random.uniform(-scale, scale, (chunk, out_dims, in_dims)).astype(dtype)
-        parts.append(mx.quantize(w, 64, bits))
+        parts.append(mx.quantize(w, group_size, bits, mode=mode))
         mx.eval(parts[-1])
     return tuple(mx.concatenate(p) for p in zip(*parts, strict=True))
 
@@ -234,7 +234,7 @@ def test_window_rows_equal_one_token_decode(topk_fold, engaged):
     _check(block, _inputs(4, 1, batch=2), engaged)
 
 
-@pytest.mark.parametrize("rows", [3, 8])
+@pytest.mark.parametrize("rows", [3, 32])
 def test_batched_decode_rows_equal_one_token_decode(rows, engaged):
     """Several requests' one-token decode ([B, 1, hidden], not a verify
     window) runs the window launches: every row equals its own fused
@@ -471,3 +471,84 @@ def test_fp32_window_router_equals_one_row_router():
         assert mx.array_equal(logits[r].view(mx.uint32), logits_r.view(mx.uint32)).item()
         assert mx.array_equal(inds[r], inds_r).item()
         assert mx.array_equal(scores[r].view(mx.uint32), scores_r.view(mx.uint32)).item()
+
+
+def test_wide_row_exact_window_rows_equal_one_token_decode(engaged, monkeypatch):
+    sorted_calls = []
+    monkeypatch.setattr(routed, "routed_nax_moe", lambda *a: sorted_calls.append(a))
+    block = _block(0)
+    _check(block, _inputs(4, 1, batch=8), engaged)
+    assert not sorted_calls
+
+
+def test_quantized_router_window_stops_at_the_row_exact_cap():
+    layout = dict(bits=4, hidden=2048, inter=512, top_k=8, shared_bits=4)
+    block = _block(6, **layout, shared_group=64, router_bits=8)
+    x = _inputs(17, 1, hidden=2048)
+    assert routed.routed_verify_window(block, x) is None
+
+
+def test_mxfp8_dense_shared_verify_window_is_bit_identical(engaged):
+    from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
+
+    from omlx.patches.qwen35_moe_gate_up import apply_qwen35_moe_gate_up_fusion
+
+    hidden, inter, experts = 2048, 512, 256
+    mx.random.seed(123)
+    args = SimpleNamespace(
+        hidden_size=hidden,
+        moe_intermediate_size=inter,
+        shared_expert_intermediate_size=inter,
+        num_experts=experts,
+        num_experts_per_tok=8,
+        norm_topk_prob=True,
+    )
+    block = Qwen3_5MoeSparseMoeBlock(args)
+    block.set_dtype(mx.bfloat16)
+    sm = block.switch_mlp
+    for name in ("gate_proj", "up_proj", "down_proj"):
+        layer = getattr(sm, name).to_quantized(32, 8, mode="mxfp8")
+        layer.weight, layer.scales = _quantized_experts(
+            experts,
+            layer.output_dims,
+            layer.input_dims,
+            8,
+            mx.bfloat16,
+            group_size=32,
+            mode="mxfp8",
+        )
+        setattr(sm, name, layer)
+    block.eval()
+    model = _FakeQwen4Model()
+    model.named_modules = lambda: [("mlp.switch_mlp", sm)]
+    assert apply_qwen35_moe_gate_up_fusion(model) == 1
+    mx.eval(block.parameters())
+
+    for rows in (1, 3, 4, 8):
+        x = _inputs(rows, 1, hidden=hidden)
+        _check(block, x, engaged)
+
+    batched = _inputs(4, 0, hidden=hidden).reshape(4, 1, hidden)
+    count = len(engaged)
+    got = block(batched)
+    ref = _serial(block, batched)
+    assert engaged[count:] == [True]
+    assert _same_bits(got, ref.reshape(got.shape))
+
+
+@pytest.mark.parametrize("live", [1, 2, 5, 8])
+def test_live_window_rows_equal_one_token_decode(live, engaged):
+    block = _block(0)
+    x = _inputs(8, 1)
+    with live_rows.window(mx.array([live], dtype=mx.uint32), 8):
+        new = _verify(block, x, window=True)
+    assert engaged == [True]
+    assert _same_bits(new[:, :live], _serial(block, x[:, :live]))
+
+
+def test_rows_past_the_window_run_the_block_itself(monkeypatch):
+    monkeypatch.setattr(routed, "routed_nax_moe", lambda *a: None)
+    block = _block(0)
+    x = _inputs(65, 1)
+    got = _verify(block, x, window=False, row_exact=False)
+    assert _same_bits(got, block(x))

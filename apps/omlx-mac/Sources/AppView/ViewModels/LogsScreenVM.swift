@@ -105,6 +105,7 @@ final class LogsScreenVM {
     }
 
     func apply(logs: String, totalLines: Int) {
+        guard logs != logText || totalLines != self.totalLines else { return }
         logText = logs
         self.totalLines = totalLines
         records = LogParser.parse(logs, totalLines: totalLines)

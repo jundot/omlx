@@ -14,6 +14,7 @@ mx = pytest.importorskip("mlx.core")
 nn = pytest.importorskip("mlx.nn")
 
 from mlx.utils import tree_flatten, tree_unflatten  # noqa: E402
+from mlx_vlm.utils import load_model as load_vlm_model  # noqa: E402
 from mlx_lm.models.cache import (  # noqa: E402
     BatchKVCache,
     BatchRotatingKVCache,
@@ -31,6 +32,7 @@ from omlx.engine.vlm import (  # noqa: E402
 )
 from omlx.models.vlm import VLMModelAdapter  # noqa: E402
 from omlx.patches.hy_v4 import (  # noqa: E402
+    apply_patch,
     exact,
     indexing,
     language,  # noqa: E402
@@ -53,8 +55,11 @@ from omlx.patches.hy_v4.processor import (  # noqa: E402
 from omlx.patches.hy_v4.rope import rope_index  # noqa: E402
 from omlx.patches.hy_v4.tool_parser import parse_tool_call  # noqa: E402
 from omlx.patches.hy_v4.vision import VisionModel  # noqa: E402
+from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch  # noqa: E402
+from omlx.patches.mlx_lm_mtp import batch_generator as bg  # noqa: E402
 from omlx.patches.mlx_lm_mtp import cache_rollback  # noqa: E402
 from omlx.patches.qwen35_verify_qmm import apply_verify_qmm_patch  # noqa: E402
+from tests.test_oq import _assert_streamed_sensitivity_matches  # noqa: E402
 
 VOCAB = 320
 SEQ = 40
@@ -661,6 +666,22 @@ def test_mtp_drafts_for_concurrent_requests(monkeypatch, kind):
     assert len(drafts) > 2
 
 
+def test_concurrent_mtp_rows_verify_at_one_buffer_size(monkeypatch):
+    assert apply_mlx_lm_mtp_patch()
+    model = _quantized_model("flash", None, dfly=True, calm=True, dtype=mx.float32)
+    widths = []
+    verify = bg._run_verify_cycle
+
+    def tracked(row, state):
+        verify(row, state)
+        widths.append(row.prompt_cache[0].caches[0].keys.shape[2])
+
+    monkeypatch.setattr(bg, "_run_verify_cycle", tracked)
+    _generate(model, [_ids(11, n=26), _ids(12, n=19)], 10, use_mtp=True)
+    assert len(widths) > 4
+    assert set(widths) == {768}
+
+
 def _checkpoint(path, cfg, model):
     """Save a tiny model as an oMLX-layout BF16 checkpoint."""
     weights = {
@@ -714,9 +735,6 @@ def test_streamed_calibration_matches_resident(tmp_path, monkeypatch, kind):
         num_samples=2,
         seq_length=12,
     )
-    sensitivity = oq._measure_sensitivity_from_model(
-        resident_model, object(), cfg, 4, num_samples=2, seq_length=12
-    )
     streamed = oq._load_or_collect_imatrix(
         str(source),
         cfg,
@@ -727,10 +745,6 @@ def test_streamed_calibration_matches_resident(tmp_path, monkeypatch, kind):
         strict=True,
         trust_remote_code=False,
         stream_calibration=True,
-        measure_sensitivity=True,
-        sensitivity_oq_level=4,
-        sensitivity_num_samples=2,
-        sensitivity_seq_length=12,
         require_mtp_entries=False,
     )
     assert "language_model.lm_head" in streamed.entries
@@ -740,8 +754,54 @@ def test_streamed_calibration_matches_resident(tmp_path, monkeypatch, kind):
         np.testing.assert_allclose(
             streamed.entries[name].in_sum2, entry.in_sum2, rtol=1e-5
         )
-    measured = streamed.metadata["collection"]["sensitivity_map"]
-    assert measured == pytest.approx(sensitivity, abs=1e-6)
+
+
+@pytest.mark.parametrize("kind", ["hy4", "flash"])
+def test_streamed_sensitivity_matches_resident(tmp_path, monkeypatch, kind):
+    apply_patch()
+    cfg = _hy4_config() if kind == "hy4" else _flash_config()
+    schedule = "indexer_types" if kind == "hy4" else "layer_types"
+    cfg["text_config"].update(
+        {"num_hidden_layers": 4, schedule: cfg["text_config"][schedule][:4]}
+    )
+    tmp_path.joinpath("config.json").write_text(json.dumps(cfg))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"),
+        dict(tree_flatten(_model(cfg).parameters())),
+    )
+    tokens = mx.array(np.stack([_ids(10 + i, n=12) for i in range(2)]).astype(np.int32))
+    _assert_streamed_sensitivity_matches(
+        monkeypatch,
+        tmp_path,
+        cfg,
+        tokens,
+        lambda: load_vlm_model(tmp_path, lazy=False, strict=True),
+    )
+
+
+@pytest.mark.parametrize("kind", ["hy4", "flash"])
+def test_bf16_sensitivity_at_release_head_widths(monkeypatch, kind):
+    apply_patch()
+    cfg = _hy4_config() if kind == "hy4" else _flash_config()
+    schedule = "indexer_types" if kind == "hy4" else "layer_types"
+    cfg["text_config"].update(
+        {
+            "num_hidden_layers": 2,
+            schedule: cfg["text_config"][schedule][:2],
+            "qk_nope_head_dim": 192,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 256,
+        }
+    )
+    model = _model(cfg)
+    model.set_dtype(mx.bfloat16)
+    tokens = mx.array(np.stack([_ids(10 + i, n=32) for i in range(2)]).astype(np.int32))
+    monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **kw: tokens)
+
+    scores = oq._measure_sensitivity_from_model(model, object(), cfg, 3)
+
+    assert sorted(scores) == [0, 1]
+    assert all(np.isfinite(v) and v > 0 for v in scores.values())
 
 
 @pytest.mark.skipif(not indexing.available(), reason="needs sparse_index kernels")

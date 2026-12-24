@@ -8,9 +8,10 @@ import mlx.nn as nn
 from mlx_vlm.speculative.ops import linear as verify_linear
 
 from .. import qwen35_packed_linear, qwen35_verify_qmm, row_exact_qmv
+from ..mlx_lm_mtp import packed_rows
 
 
-def _routes_quantized_linear() -> bool:
+def verify_is_armed() -> bool:
     """True while an armed MTP forward owns QuantizedLinear verify routing."""
     return qwen35_verify_qmm._is_armed() or qwen35_verify_qmm.is_row_exact_armed()
 
@@ -24,7 +25,8 @@ def apply():
     def use_verify_dense(linear, x):
         if x.ndim == 3 and (
             x.shape[0] > 1
-            or (_routes_quantized_linear() and isinstance(linear, nn.QuantizedLinear))
+            or packed_rows.sharing()
+            or (verify_is_armed() and isinstance(linear, nn.QuantizedLinear))
         ):
             return False
         return original(linear, x)
@@ -34,7 +36,7 @@ def apply():
 
     @wraps(original_quantized)
     def target_verify_quantized(linear, x):
-        if _routes_quantized_linear() and x.ndim == 3 and x.shape[1] > 1:
+        if verify_is_armed() and x.ndim == 3 and x.shape[1] > 1:
             return linear(x)
         return original_quantized(linear, x)
 
@@ -48,7 +50,7 @@ def apply():
         ):
             return row_exact_qmv.quantized_linears(linears, x)
         if x.ndim == 3 and (
-            x.shape[0] > 1 or (x.shape[1] > 1 and _routes_quantized_linear())
+            x.shape[0] > 1 or (x.shape[1] > 1 and verify_is_armed())
         ):
             return tuple(verify_linear._target_verify_linear(linear, x) for linear in linears)
         return original_linears(linears, x)

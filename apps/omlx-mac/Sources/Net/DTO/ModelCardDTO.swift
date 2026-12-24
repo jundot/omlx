@@ -81,7 +81,7 @@ struct ModelCardFile: Decodable, Equatable, Sendable, Identifiable {
     let kind: String?
     let group: String?
     let mmproj: String?
-    /// A file the checkpoint cannot load without; always downloaded.
+    /// A file the checkpoint cannot load without.
     let required: Bool?
     /// A file a selection starts with.
     let preselected: Bool?

@@ -41,7 +41,7 @@ def _make_budget_processor(budget: int) -> ThinkingBudgetProcessor:
     return ThinkingBudgetProcessor(
         think_end_token_ids=[CLOSE],
         budget=budget,
-        think_start_token_id=None,
+        think_start_token_ids=None,
         leading_token_ids=[],  # force sequence = just [CLOSE]
         trailing_token_ids=[],
         token_to_piece=None,

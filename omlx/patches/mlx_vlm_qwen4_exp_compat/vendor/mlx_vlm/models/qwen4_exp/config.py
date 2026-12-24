@@ -96,7 +96,11 @@ class TextConfig(BaseModelConfig):
             ]
         else:
             self.layer_types = [
-                "qwen_sparse_attention" if kind == "full_attention" else kind
+                (
+                    "qwen_sparse_attention"
+                    if kind in {"full_attention", "indexed_attention"}
+                    else kind
+                )
                 for kind in self.layer_types
             ]
 

@@ -847,7 +847,9 @@ def _extract_tool_result_content(
     Returns:
         Extracted text, potentially truncated if max_tokens is set.
     """
-    if isinstance(content, str):
+    if content is None:
+        result_text = ""
+    elif isinstance(content, str):
         result_text = content
     elif isinstance(content, list):
         # List of content blocks

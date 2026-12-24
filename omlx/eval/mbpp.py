@@ -70,6 +70,7 @@ def _execute_with_tests(code: str, test_list: list[str], setup_code: str = "") -
             limited_python_command(
                 tmp_path, EXEC_MEMORY_LIMIT_BYTES, EXEC_TIMEOUT_SECONDS + 5
             ),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=EXEC_TIMEOUT_SECONDS,

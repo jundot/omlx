@@ -100,7 +100,7 @@ struct HFTaskDTO: Codable, Equatable, Sendable, Identifiable {
 
 /// The Hugging Face downloader's repo filter for search and suggestions.
 enum HFModelFormat: String, CaseIterable, Hashable, Sendable {
-    case mlx, gguf, all
+    case mlx, gguf, oqh, all
 }
 
 struct StartHFDownloadRequest: Encodable, Sendable {
@@ -143,6 +143,7 @@ struct HFModelInfo: Codable, Equatable, Sendable, Identifiable {
     let paramsFormatted: String?
     /// GGUF architecture from the Hub metadata, e.g. "qwen35".
     let architecture: String?
+    let oqhTrellis: Bool?
 
     var id: String { repoId }
 }
