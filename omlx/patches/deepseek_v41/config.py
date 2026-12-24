@@ -330,9 +330,13 @@ class ModelConfig:
         )
 
     def ced_tail(self, layer: int | None = None) -> int:
-        """Rows ``layer`` (default: the midpoint) reads for an exact last row and window."""
-        first = self.n_layers // 2 if layer is None else layer
-        return (self.n_layers - first) * (self.window_size - 1) + 1
+        """Rows the midpoint, or a later ``layer``, reads for an exact last row and window.
+
+        Later layers share a count in pairs, so that their buffers are reused."""
+        depth = self.n_layers - self.n_layers // 2
+        if layer is not None:
+            depth = (self.n_layers - layer + 1) // 2 * 2
+        return depth * (self.window_size - 1) + 1
 
     def ced_layout_supported(self) -> bool:
         # CED requires an even split whose midpoint CSA2 layer owns the whole

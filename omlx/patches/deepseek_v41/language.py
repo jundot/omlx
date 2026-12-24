@@ -978,12 +978,13 @@ _prefill_cache_scope_saved = None
 
 
 @contextmanager
-def _prefill_cache_scope():
+def _prefill_cache_scope(tokens=256):
     """Bound the allocator pool for one wide-prefill layer loop."""
     global _prefill_cache_scope_depth, _prefill_cache_scope_saved
     with _prefill_cache_scope_lock:
         if _prefill_cache_scope_depth == 0:
-            _prefill_cache_scope_saved = mx.set_cache_limit(_prefill_cache_limit())
+            limit = _prefill_cache_limit() // (1 if tokens >= 256 else 2)
+            _prefill_cache_scope_saved = mx.set_cache_limit(limit)
         _prefill_cache_scope_depth += 1
     try:
         yield
@@ -1457,13 +1458,17 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             "candidates": candidates,
         }
         captured, end = {}, start + h.shape[1]
-        for j in range(mid + 1, len(stage)):
-            i, layer = stage[j]
-            if capture and i in self._config.dspark_target_layer_ids:
-                captured[i] = mx.mean(h, axis=2)
-            tail = self._config.ced_tail(i)
-            h, pre = layer(h, pre, rc[j], shared, end - h.shape[1], None, ced_tail=tail)
-            mx.async_eval(h, pre)
+        trims = h.shape[1] == self._config.ced_tail()
+        with _prefill_cache_scope(0):
+            for j in range(mid + 1, len(stage)):
+                i, layer = stage[j]
+                if capture and i in self._config.dspark_target_layer_ids:
+                    captured[i] = mx.mean(h, axis=2)
+                tail = self._config.ced_tail(i) if trims else h.shape[1]
+                h, pre = layer(
+                    h, pre, rc[j], shared, end - h.shape[1], None, ced_tail=tail
+                )
+                mx.async_eval(h, pre)
         rc[mid].set_pending(None)
         return {i: rows[:, -h.shape[1] :] for i, rows in captured.items()}
 
@@ -1768,7 +1773,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 cursor = 0
                 for r, b, e, st, tail in active:
                     if tail is not None:
-                        keep = min(c.ced_tail(i), e - b)
+                        keep = min(c.ced_tail(i) if tail == c.ced_tail() else tail, e - b)
                         sl = e - keep
                         new_st = st + (e - b) - keep
                         if keep < e - b:
@@ -1913,11 +1918,15 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         following_prefetch = getattr(self, "_engram_next_prefetch", None)
         if following_prefetch is not None:
             following_prefetch.drain()
-        prefill_backpressure = input_ids.shape[1] >= 256
+        prefill_backpressure = input_ids.shape[1] >= 256 or any(
+            tail is not None for *_, tail in active
+        )
         lagged = None
         h_dtype = h.dtype
         with (
-            _prefill_cache_scope() if prefill_backpressure else nullcontext(),
+            _prefill_cache_scope(input_ids.shape[1])
+            if prefill_backpressure
+            else nullcontext(),
             prefetch.forward() if prefetch is not None else nullcontext(),
         ):
             first = self._next_engram(stage, -1)
@@ -1989,6 +1998,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             keep_pre.append(pr)
                             size = hr.shape[1]
                             st -= size - (e - b)
+                            tail = tail and min(tail, size)
                             next_active.append((r, cursor, cursor + size, st, tail))
                             cursor += size
                         if next_active:
@@ -2023,7 +2033,9 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                                             st,
                                             None,
                                             ced_tail=(
-                                                None if tail is None else c.ced_tail(di)
+                                                c.ced_tail(di)
+                                                if tail == c.ced_tail()
+                                                else tail
                                             ),
                                         )
                                         st += size - hr.shape[1]
@@ -2230,10 +2242,12 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             # waited on, so the CPU builds layer k+1 while the GPU runs layer k
             # and at most two layers' intermediates are alive. Decode/verify
             # widths are only submitted (async_eval).
-            prefill_backpressure = end - begin >= 256
-            lagged = None
+            prefill_backpressure = ced_chunk or end - begin >= 256
+            lagged, trims = None, False
             with (
-                _prefill_cache_scope() if prefill_backpressure else nullcontext(),
+                _prefill_cache_scope(end - begin)
+                if prefill_backpressure
+                else nullcontext(),
                 prefetch.forward(release_carry)
                 if prefetch is not None
                 else nullcontext(),
@@ -2285,16 +2299,13 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             shared,
                             query_start,
                             image_mask,
-                            ced_tail=(
-                                c.ced_tail(i)
-                                if ced_tail is not None and i >= ced_mid
-                                else None
-                            ),
+                            ced_tail=c.ced_tail(i) if trims else ced_tail if i >= ced_mid else None,
                         )
                     if i == ced_mid and ced_tail is not None:
                         h, pre = _ced_decoder_input(
                             h, pre, rc, j, shared, end - begin, ced_tail, skip_decoder
                         )
+                        trims = h.shape[1] == ced_tail
                         if image_mask is not None and h.shape[1] > end - begin:
                             image_mask = mx.pad(
                                 image_mask, [(0, 0), (h.shape[1] - (end - begin), 0)]

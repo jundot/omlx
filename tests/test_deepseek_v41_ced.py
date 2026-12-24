@@ -98,6 +98,19 @@ def test_skipped_decoder_tail_matches_running_it(follow):
             np.testing.assert_array_equal(x, y)
 
 
+@pytest.mark.parametrize("last", [5, 2])
+def test_a_short_chunk_that_runs_the_held_tail_bounds_the_pool(last, monkeypatch):
+    model = make_model().language_model
+    cache = model.make_cache()
+    model._omlx_prefill(mx.array([[3, 9, 7, 12, 20, 7, 4]]), cache=cache, next_prefill_tokens=5)
+    limits = []
+    real = mx.set_cache_limit
+    monkeypatch.setattr(v41_lang, "_prefill_cache_limit", lambda: 1 << 30)
+    monkeypatch.setattr(v41_lang.mx, "set_cache_limit", lambda n: limits.append(n) or real(n))
+    model._omlx_prefill(mx.array([[5, 9, 3, 12, 20][:last]]), cache=cache)
+    assert limits[0] == 1 << 29 and len(limits) == 2
+
+
 @pytest.mark.parametrize("wide", [False, True])
 def test_ced_prefill_matches_full_prefill(wide):
     config = dict(index_topk=64, candidate_topk_blocks=64) if wide else {}
@@ -114,7 +127,7 @@ def test_ced_prefill_matches_full_prefill(wide):
                 cache=cache,
                 next_prefill_tokens=(sizes + [0])[k + 1],
             )
-            assert out.shape[1] == (4 if ced and k == 2 else n)
+            assert out.shape[1] == n
             start += n
         windows = [item[1] for item in cache]
         suffix = model(ids[:, 19:], cache=cache)
@@ -214,7 +227,7 @@ def test_scoring_and_explicit_capture_are_full_depth():
     np.testing.assert_array_equal(baseline, expected)
     model.config.ced_prefill = True
     tail = adapter._omlx_prefill(ids, cache=adapter.make_cache())
-    assert tail.shape == (1, 4, 64)
+    assert tail.shape == (1, 7, 64)
     logits, hidden = model.language_model(
         ids, cache=adapter.make_cache(), return_hidden=True
     )

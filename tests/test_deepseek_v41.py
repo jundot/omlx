@@ -1395,9 +1395,9 @@ def test_ced_inactive_within_window_is_bitwise_full_compute():
     ids = mx.array([[5, 9, 3, 12, 20, 7]])
     ln = np.asarray(on._omlx_prefill(ids, cache=on.make_cache()))
     # Cache-only prefill returns computed tail logits, not fabricated zeros.
-    assert ln.shape == (1, 4, 64)
-    full = np.asarray(off(ids, cache=off.make_cache()))
-    np.testing.assert_array_equal(full[:, -1], ln[:, -1])
+    assert ln.shape == (1, 6, 64)
+    assert np.isfinite(ln).all()
+    np.testing.assert_array_equal(np.asarray(off(ids, cache=off.make_cache())), ln)
     # A sequence within the window stays on the full-compute path bitwise.
     short = mx.array([[5, 9, 3, 12]])
     np.testing.assert_array_equal(
@@ -1412,7 +1412,7 @@ def test_ced_chunked_continuity_and_decode_seam():
     ca = on.make_cache()
     first = np.asarray(on._omlx_prefill(full[:, :6], cache=ca))
     second = np.asarray(on._omlx_prefill(full[:, 6:], cache=ca))
-    assert (first.shape[1], second.shape[1]) == (4, 4)
+    assert (first.shape[1], second.shape[1]) == (6, 4)
     decoded = np.asarray(on(mx.array([[11]]), cache=ca))[:, -1]
     assert np.isfinite(decoded).all()
     for i in (3, 4, 5):
