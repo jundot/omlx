@@ -5308,9 +5308,14 @@ class TestManagersShareOneDirectory:
             b.close()
 
     @pytest.mark.parametrize("load", ["load_block", "load_block_with_metadata"])
-    def test_read_order_survives_a_restart(self, tmp_path: Path, load: str):
+    @pytest.mark.parametrize(
+        "tier",
+        [{}, {"hot_cache_max_bytes": 1 << 30, "hot_cache_write_through": True}],
+        ids=["ssd", "hot"],
+    )
+    def test_read_order_survives_a_restart(self, tmp_path: Path, load: str, tier: dict):
         warm, cold = b"\x11" * 32, b"\x12" * 32
-        a = self._open(tmp_path, "a", 1 << 30)
+        a = self._open(tmp_path, "a", 1 << 30, **tier)
         warm_path = self._save(a, warm)
         cold_path = self._save(a, cold)
         os.utime(warm_path, (100, 100))
@@ -5325,6 +5330,27 @@ class TestManagersShareOneDirectory:
             assert not cold_path.exists() and not reopened.has_block(cold)
         finally:
             reopened.close()
+
+    def test_write_back_flush_keeps_the_last_access_order(self, tmp_path: Path):
+        on_disk, unread, unwritten = (bytes([i]) * 32 for i in (0x11, 0x12, 0x13))
+        hot = {"hot_cache_max_bytes": 1 << 30}
+        a = self._open(tmp_path, "a", 1 << 30, **hot)
+        on_disk_path = self._save(a, on_disk)
+        a.close()
+
+        a = self._open(tmp_path, "a", 1 << 30, **hot)
+        assert a.load_block(on_disk) is not None
+        unread_path = self._save(a, unread)
+        unwritten_path = self._save(a, unwritten)
+        assert a.load_block(on_disk) is not None
+        assert a.load_block(unwritten) is not None
+        a.close()
+
+        assert (
+            unread_path.stat().st_mtime
+            < on_disk_path.stat().st_mtime
+            < unwritten_path.stat().st_mtime
+        )
 
     def test_auto_limit_includes_blocks_of_other_managers(self, tmp_path: Path):
         free = 1 << 30
