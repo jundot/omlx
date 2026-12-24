@@ -38,6 +38,8 @@
         "enabled": true,
         "ssd_cache_dir": "/Users/test/.omlx/cache",
         "ssd_cache_max_size": "20GB",
+        "vision_ssd_cache_max_size": "10GB",
+        "vision_ssd_cache_ttl_seconds": 0,
         "hot_cache_only": false,
         "hot_cache_max_size": "0",
         "initial_cache_blocks": 256

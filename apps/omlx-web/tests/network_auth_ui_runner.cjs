@@ -110,6 +110,8 @@ test('reset stages defaults and preserves paths and credentials until Save', asy
     s.sampling.temperature = 0.2;
     s.cache.ssd_cache_dir = '/custom/cache';
     s.cache.hot_cache_max_size = '8GB';
+    s.cache.vision_ssd_cache_max_size = '0';
+    s.cache.vision_ssd_cache_ttl_seconds = 120;
     s.network.ca_bundle = '/custom/ca.pem';
     s.network.http_proxy = 'http://localhost:9999';
     s.mcp.config_path = '/custom/mcp.json';
@@ -141,6 +143,8 @@ test('reset stages defaults and preserves paths and credentials until Save', asy
     assert.equal(requests.length, 1);
     assert.equal(requests[0].port, defaults.server.port);
     assert.equal(requests[0].ssd_cache_max_size, 'auto');
+    assert.equal(requests[0].vision_ssd_cache_max_size, '10GB');
+    assert.equal(requests[0].vision_ssd_cache_ttl_seconds, 0);
     assert.equal(requests[0].api_key, 'keep-this-key');
     assert.equal(requests[0].ui_language, 'en');
     assert.equal(state.globalDefaultsPending, false);

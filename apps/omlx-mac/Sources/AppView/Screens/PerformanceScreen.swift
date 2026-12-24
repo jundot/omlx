@@ -337,7 +337,7 @@ private struct CacheSection: View {
                    defaultValue: "Cache",
                    comment: "Section header for KV cache settings"),
             subtitle: String(localized: "performance.section.cache.sub",
-                             defaultValue: "KV cache spillover. The master switch gates everything below.",
+                             defaultValue: "KV cache spillover and vision feature SSD storage.",
                              comment: "Subtitle for the Cache section")
         )
 
@@ -424,8 +424,7 @@ private struct CacheSection: View {
                               comment: "Row label for the initial cache blocks field"),
                 sublabel: String(localized: "performance.cache.initial_blocks.sub",
                                  defaultValue: "Pre-allocated cache blocks at server start. Requires restart to apply.",
-                                 comment: "Sublabel for the initial cache blocks field"),
-                isLast: true
+                                 comment: "Sublabel for the initial cache blocks field")
             ) {
                 TextInput(
                     text: $vm.initialCacheBlocksText,
@@ -436,6 +435,29 @@ private struct CacheSection: View {
                     width: .controlCompact
                 )
                 .disabled(!vm.cacheEnabled)
+            }
+            Row(
+                label: String(localized: "performance.cache.vision_ssd_limit",
+                              defaultValue: "Vision Feature SSD Limit",
+                              comment: "Row label for the vision feature SSD cache limit"),
+                sublabel: String(localized: "performance.cache.vision_ssd_limit.sub",
+                                 defaultValue: "Shared by all vision models. Enter a size such as 2GB. Enter 0 to delete existing vision feature files from SSD and use RAM only.",
+                                 comment: "Sublabel for the vision feature SSD cache limit")
+            ) {
+                TextInput(text: $vm.visionSsdCacheMaxSize, placeholder: "10GB",
+                          mono: true, width: .controlCompact)
+            }
+            Row(
+                label: String(localized: "performance.cache.vision_ssd_ttl",
+                              defaultValue: "Vision Feature SSD Idle Timeout (Seconds)",
+                              comment: "Row label for the vision feature SSD idle timeout"),
+                sublabel: String(localized: "performance.cache.vision_ssd_ttl.sub",
+                                 defaultValue: "Expire vision features on SSD after this long without reuse. Enter 0 to keep entries until size-based eviction.",
+                                 comment: "Sublabel for the vision feature SSD idle timeout"),
+                isLast: true
+            ) {
+                TextInput(text: $vm.visionSsdCacheTtlText, placeholder: "0",
+                          mono: true, width: .controlCompact)
             }
         }
     }

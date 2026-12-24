@@ -25,6 +25,8 @@ final class PerformanceScreenVM {
     var ssdCacheDir: String = ""
     private(set) var ssdCacheUnavailable: Bool = false
     var ssdCacheMaxSize: String = ""
+    var visionSsdCacheMaxSize: String = "10GB"
+    var visionSsdCacheTtlText: String = "0"
     var initialCacheBlocksText: String = ""
 
     // Loaded baselines (everything that drives Apply's enabled state)
@@ -44,6 +46,8 @@ final class PerformanceScreenVM {
     private(set) var loadedHotCacheMaxSize: String = ""
     private(set) var loadedSsdCacheDir: String = ""
     private(set) var loadedSsdCacheMaxSize: String = ""
+    private(set) var loadedVisionSsdCacheMaxSize: String = "10GB"
+    private(set) var loadedVisionSsdCacheTtlSeconds: Int = 0
     private(set) var loadedInitialCacheBlocks: Int? = nil
 
     private(set) var isSaving: Bool = false
@@ -77,6 +81,8 @@ final class PerformanceScreenVM {
             || canonicalHotCacheMaxSize(hotCacheMaxSize) != loadedHotCacheMaxSize
             || trim(ssdCacheDir) != loadedSsdCacheDir
             || trim(ssdCacheMaxSize) != loadedSsdCacheMaxSize
+            || trim(visionSsdCacheMaxSize) != loadedVisionSsdCacheMaxSize
+            || parsedVisionSsdCacheTtl != loadedVisionSsdCacheTtlSeconds
             || parsedInitialCacheBlocks != loadedInitialCacheBlocks
     }
 
@@ -100,6 +106,8 @@ final class PerformanceScreenVM {
             hotCacheOnly: hotCacheOnly,
             hotCacheMaxSize: hotCacheMaxSize,
             ssdCacheMaxSize: ssdCacheMaxSize,
+            visionSsdCacheMaxSize: visionSsdCacheMaxSize,
+            visionSsdCacheTtlText: visionSsdCacheTtlText,
             initialCacheBlocksText: initialCacheBlocksText,
             lastError: lastError
         )
@@ -122,6 +130,8 @@ final class PerformanceScreenVM {
                 self.hotCacheOnly = previous.hotCacheOnly
                 self.hotCacheMaxSize = previous.hotCacheMaxSize
                 self.ssdCacheMaxSize = previous.ssdCacheMaxSize
+                self.visionSsdCacheMaxSize = previous.visionSsdCacheMaxSize
+                self.visionSsdCacheTtlText = previous.visionSsdCacheTtlText
                 self.initialCacheBlocksText = previous.initialCacheBlocksText
                 self.lastError = previous.lastError
             }
@@ -154,6 +164,8 @@ final class PerformanceScreenVM {
                 let hotCacheMaxSize = canonicalHotCacheMaxSize(cache.hotCacheMaxSize ?? "")
                 self.hotCacheMaxSize = hotCacheMaxSize
                 self.ssdCacheMaxSize = cache.ssdCacheMaxSize ?? ""
+                self.visionSsdCacheMaxSize = cache.visionSsdCacheMaxSize ?? "10GB"
+                self.visionSsdCacheTtlText = String(cache.visionSsdCacheTtlSeconds ?? 0)
                 self.initialCacheBlocksText = cache.initialCacheBlocks.map { String($0) } ?? ""
             }
 
@@ -227,6 +239,12 @@ final class PerformanceScreenVM {
                 self.ssdCacheUnavailable = cache.ssdCacheUnavailable ?? false
                 self.ssdCacheMaxSize = cache.ssdCacheMaxSize ?? ""
                 self.loadedSsdCacheMaxSize = cache.ssdCacheMaxSize ?? ""
+                let visionSize = cache.visionSsdCacheMaxSize ?? "10GB"
+                self.visionSsdCacheMaxSize = visionSize
+                self.loadedVisionSsdCacheMaxSize = visionSize
+                let visionTtl = cache.visionSsdCacheTtlSeconds ?? 0
+                self.visionSsdCacheTtlText = String(visionTtl)
+                self.loadedVisionSsdCacheTtlSeconds = visionTtl
                 self.initialCacheBlocksText = cache.initialCacheBlocks.map { String($0) } ?? ""
                 self.loadedInitialCacheBlocks = cache.initialCacheBlocks
             }
@@ -287,6 +305,12 @@ final class PerformanceScreenVM {
             }
             initBlocks = n
         }
+        guard let visionTtl = parsedVisionSsdCacheTtl, visionTtl >= 0 else {
+            self.lastError = String(localized: "performance.error.vision_ssd_ttl_invalid",
+                                    defaultValue: "Vision Feature SSD Idle Timeout must be a non-negative integer.",
+                                    comment: "Performance screen error when vision SSD idle timeout input is invalid")
+            return
+        }
         let tier = canonicalMemoryGuardTier(memoryGuardTier)
         let customCeiling = parsedMemoryGuardCustomCeiling
         if prefillMemoryGuard && tier == "custom" && customCeiling <= 0 {
@@ -340,6 +364,9 @@ final class PerformanceScreenVM {
         if scd != loadedSsdCacheDir { patch.ssdCacheDir = scd }
         let scm = trim(ssdCacheMaxSize)
         if scm != loadedSsdCacheMaxSize { patch.ssdCacheMaxSize = scm }
+        let visionSize = trim(visionSsdCacheMaxSize)
+        if visionSize != loadedVisionSsdCacheMaxSize { patch.visionSsdCacheMaxSize = visionSize }
+        if visionTtl != loadedVisionSsdCacheTtlSeconds { patch.visionSsdCacheTtlSeconds = visionTtl }
         if initBlocks != loadedInitialCacheBlocks, let n = initBlocks {
             patch.initialCacheBlocks = n
         }
@@ -370,6 +397,8 @@ final class PerformanceScreenVM {
             self.loadedHotCacheMaxSize = hcm
             self.loadedSsdCacheDir = scd
             self.loadedSsdCacheMaxSize = scm
+            self.loadedVisionSsdCacheMaxSize = visionSize
+            self.loadedVisionSsdCacheTtlSeconds = visionTtl
             if let n = initBlocks { self.loadedInitialCacheBlocks = n }
             self.lastError = nil
         } catch {
@@ -391,6 +420,10 @@ final class PerformanceScreenVM {
         let t = idleTimeoutText.trimmingCharacters(in: .whitespaces)
         guard !t.isEmpty, let value = Int(t) else { return nil }
         return value == 0 ? nil : value
+    }
+
+    private var parsedVisionSsdCacheTtl: Int? {
+        Int(trim(visionSsdCacheTtlText))
     }
 
     private var parsedInitialCacheBlocks: Int? {

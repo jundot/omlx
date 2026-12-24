@@ -117,6 +117,8 @@ enum SettingsSearch {
             ("performance.cache.ssd_dir", "disk directory folder path"),
             ("performance.cache.ssd_size", "disk storage limit"),
             ("performance.cache.initial_blocks", "preallocation startup"),
+            ("performance.cache.vision_ssd_limit", "vision image feature disk storage capacity"),
+            ("performance.cache.vision_ssd_ttl", "vision image feature TTL expiration seconds"),
         ])
         add(.appearance, ["appearance.section.general"], [
             ("appearance.row.refresh_interval", "menu bar update frequency polling"),

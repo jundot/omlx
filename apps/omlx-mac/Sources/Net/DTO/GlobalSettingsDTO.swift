@@ -87,6 +87,8 @@ struct GlobalSettingsDTO: Codable, Equatable, Sendable {
         let ssdCacheDir: String?
         let ssdCacheUnavailable: Bool?
         let ssdCacheMaxSize: String?
+        let visionSsdCacheMaxSize: String?
+        let visionSsdCacheTtlSeconds: Int?
         let hotCacheOnly: Bool?
         let hotCacheMaxSize: String?
         let initialCacheBlocks: Int?
@@ -483,6 +485,8 @@ struct GlobalSettingsPatch: Encodable, Equatable, Sendable {
     var hotCacheMaxSize: String? = nil
     var ssdCacheDir: String? = nil
     var ssdCacheMaxSize: String? = nil
+    var visionSsdCacheMaxSize: String? = nil
+    var visionSsdCacheTtlSeconds: Int? = nil
     /// Starting cache block count. Requires server restart to take effect.
     var initialCacheBlocks: Int? = nil
 
