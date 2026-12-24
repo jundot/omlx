@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 mx = pytest.importorskip("mlx.core")
+nn = pytest.importorskip("mlx.nn")
 
 from omlx.patches.hy_v4.dfly import DFlyModel  # noqa: E402
 from omlx.patches.hy_v4.model import (  # noqa: E402
@@ -113,6 +114,29 @@ def _native_weights():
     return weights
 
 
+@pytest.mark.parametrize(
+    "converted, has_draft", [(False, False), (True, True), (True, False)]
+)
+def test_sanitize_detaches_only_absent_drafter(converted, has_draft):
+    class Target(nn.Module):
+        def configure_mtp(self, enabled):
+            self.enabled = enabled
+
+    proxy = _SanitizeProxy()
+    lm = proxy.language_model = Target()
+    lm["dfly"] = nn.Module()
+    lm.configure_mtp(True)
+    key = "model.embed_tokens.weight"
+    weights = {("language_model." if converted else "") + key: mx.zeros((32, 8))}
+    if has_draft:
+        weights.update(_SanitizeProxy().sanitize(_native_weights()))
+    result = proxy.sanitize(weights)
+    if converted:
+        assert result is weights
+    assert ("dfly" in lm) is has_draft
+    assert lm.enabled is has_draft
+
+
 def test_native_draft_is_remapped_alongside_presanitized_target():
     target = "language_model.model.embed_tokens.weight"
     weights = {target: mx.zeros((32, 8)), **_native_weights()}
@@ -196,10 +220,11 @@ def test_native_draft_splits_each_layer_kv_b_in_head_order():
     assert set(result) == expected
 
 
-def test_legacy_dfly_keeps_slot0_and_hidden_correction():
+@pytest.mark.parametrize("fusion, fallback", [(None, False), ("slot0", True)])
+def test_legacy_dfly_keeps_slot0_and_hidden_correction(fusion, fallback):
     model = _SanitizeProxy(
-        dfly_mtp_fusion=None,
-        dfly_use_mtp_fuse012=False,
+        dfly_mtp_fusion=fusion,
+        dfly_use_mtp_fuse012=fallback,
         dfly_sample_from_anchor=False,
         dfly_enable_hidden_correction=True,
         dfly_enable_logit_correction=False,
@@ -221,6 +246,22 @@ def test_legacy_dfly_keeps_slot0_and_hidden_correction():
     assert not _dfly_config(model.config).enable_confidence_head
 
 
+def test_legacy_hidden_correction_uses_configured_width():
+    proxy = _SanitizeProxy(
+        dfly_mtp_fusion="slot0",
+        dfly_use_mtp_fuse012=False,
+        dfly_sample_from_anchor=False,
+        dfly_enable_hidden_correction=True,
+        dfly_hidden_correction_intermediate_size=11,
+        dfly_enable_logit_correction=False,
+    )
+    key = "hidden_correction.gate_proj.weight"
+    gate = mx.zeros((11, 16))
+    assert proxy.sanitize({_RAW + key: gate})[_MLX + key] is gate
+    with pytest.raises(ValueError, match="hidden_correction.*8 rows, expected 11"):
+        proxy.sanitize({_RAW + key: mx.zeros((8, 16))})
+
+
 def test_native_remapped_weights_strict_load_into_drafter():
     proxy = _SanitizeProxy()
     args = proxy.config.text_config
@@ -237,3 +278,123 @@ def test_mixed_raw_and_sanitized_draft_is_rejected():
     weights[_MLX + "mtp_fusion.gate1"] = mx.zeros((8,))
     with pytest.raises(ValueError, match=r"mixes raw and sanitized DFly"):
         _SanitizeProxy().sanitize(weights)
+
+
+def test_private_draft_head_strict_load_preserves_target_head():
+    proxy = _SanitizeProxy(dfly_has_own_lm_head=True)
+    args = proxy.config.text_config
+    cfg = _dfly_config(proxy.config)
+    assert cfg.has_own_lm_head
+    drafter = DFlyModel(args, cfg, args.hidden_size)
+    target = "language_model.lm_head.weight"
+    head = mx.ones((32, 8), dtype=mx.bfloat16)
+    weights = {target: mx.zeros((32, 8)), _RAW + "lm_head.weight": head}
+    result = proxy.sanitize({**weights, **_native_weights()})
+    assert result[target] is weights[target]
+    assert result[_MLX + "lm_head.weight"] is head
+    assert proxy.sanitize(result) is result
+    drafter.load_weights(
+        [(k.removeprefix(_MLX), v) for k, v in result.items() if k.startswith(_MLX)],
+        strict=True,
+    )
+    assert mx.array_equal(drafter.lm_head.weight, head).item()
+
+
+@pytest.mark.parametrize("prefix", [_RAW, _MLX])
+@pytest.mark.parametrize(
+    "defect", ["missing", "transposed", "fp32", "packed", "fp8", "scale"]
+)
+def test_private_head_requires_dense_bf16(prefix, defect):
+    proxy = _SanitizeProxy(dfly_has_own_lm_head=True)
+    weights = _native_weights()
+    if prefix == _MLX:
+        weights = _SanitizeProxy().sanitize(weights)
+    key = prefix + "lm_head.weight"
+    if defect == "transposed":
+        weights[key] = mx.zeros((8, 32), dtype=mx.bfloat16)
+    elif defect == "fp32":
+        weights[key] = mx.zeros((32, 8), dtype=mx.float32)
+    elif defect in ("packed", "fp8"):
+        weights[key] = mx.zeros((32, 8), dtype=mx.uint8)
+        if defect == "fp8":
+            weights[key + "_scale_inv"] = mx.ones((1, 1))
+    elif defect == "scale":
+        weights[key] = mx.zeros((32, 8), dtype=mx.bfloat16)
+        weights[prefix + "lm_head.scales"] = mx.ones((32, 1))
+    with pytest.raises(ValueError, match="lm_head"):
+        proxy.sanitize(weights)
+
+
+@pytest.mark.parametrize("prefix", [_RAW, _MLX])
+def test_shared_head_rejects_undeclared_draft_head(prefix):
+    proxy = _SanitizeProxy(
+        dfly_use_mtp_fuse012=False,
+        dfly_mtp_fusion="slot0",
+        dfly_sample_from_anchor=False,
+        dfly_enable_logit_correction=False,
+    )
+    with pytest.raises(ValueError, match="lm_head"):
+        proxy.sanitize({prefix + "lm_head.weight": mx.ones((32, 8), dtype=mx.bfloat16)})
+
+
+@pytest.mark.parametrize("anchor", [False, True])
+@pytest.mark.parametrize("slots", [-1, 6, 7.5, True, "7"])
+def test_slot_scales_must_cover_every_draft_index(anchor, slots):
+    proxy = _SanitizeProxy(
+        dfly_sample_from_anchor=anchor, dfly_logit_correction_num_slots=slots
+    )
+    with pytest.raises(ValueError, match="slots"):
+        _dfly_config(proxy.config)
+
+
+@pytest.mark.parametrize("slots", [None, 0, 7, 8])
+def test_slot_scaling_can_be_absent_exact_or_overprovisioned(slots):
+    proxy = _SanitizeProxy(dfly_logit_correction_num_slots=slots)
+    assert _dfly_config(proxy.config).logit_correction_num_slots == (slots or 0)
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "dfly_enable_hidden_correction",
+        "dfly_enable_logit_correction",
+        "dfly_sample_from_anchor",
+        "dfly_has_own_lm_head",
+        "dfly_enable_lm_head_fp32",
+    ],
+)
+def test_draft_flags_reject_truthy_strings(flag):
+    proxy = _SanitizeProxy(**{flag: "false"})
+    with pytest.raises(ValueError, match=flag):
+        _dfly_config(proxy.config)
+
+
+@pytest.mark.parametrize("anchor", [False, True])
+@pytest.mark.parametrize(
+    "hidden, logit, expected_hidden",
+    [
+        (None, False, True),
+        (None, True, False),
+        (False, False, False),
+        (True, False, True),
+    ],
+)
+def test_anchor_does_not_select_correction(anchor, hidden, logit, expected_hidden):
+    proxy = _SanitizeProxy(
+        dfly_sample_from_anchor=anchor,
+        dfly_enable_hidden_correction=hidden,
+        dfly_enable_logit_correction=logit,
+    )
+    cfg = _dfly_config(proxy.config)
+    assert cfg.sample_from_anchor is anchor
+    assert cfg.enable_hidden_correction is expected_hidden
+    assert cfg.enable_logit_correction is logit
+    assert not cfg.has_own_lm_head
+
+
+def test_private_head_does_not_allow_two_corrections():
+    proxy = _SanitizeProxy(
+        dfly_has_own_lm_head=True, dfly_enable_hidden_correction=True
+    )
+    with pytest.raises(ValueError, match="cannot enable both"):
+        _dfly_config(proxy.config)

@@ -292,6 +292,7 @@ class ModelConfig(BaseModelConfig):
     dfly_enable_ihc: bool = False
     dfly_mlp_type: str = "dense"
     speculative_config: dict | None = None
+    dfly_has_own_lm_head: bool = False
 
     @classmethod
     def from_dict(cls, params):

@@ -134,9 +134,10 @@ def _split_kv_b(weights, layer, args, prefix=None, dims=None):
 def _has_native_dfly(config: ModelConfig) -> bool:
     return (
         config.dfly_sample_from_anchor
-        or config.dfly_use_mtp_fuse012
         or config.dfly_mtp_fusion == "fuse012"
+        or (config.dfly_mtp_fusion is None and config.dfly_use_mtp_fuse012)
         or config.dfly_enable_logit_correction
+        or config.dfly_has_own_lm_head
     )
 
 
@@ -149,6 +150,33 @@ def _dfly_config(config: ModelConfig) -> DFlyConfig:
     if not _has_native_dfly(config):
         cfg.enable_confidence_head = False
     return cfg
+
+
+def _detach_dfly(lm):
+    if isinstance(lm, nn.Module) and "dfly" in lm:
+        del lm["dfly"]
+        lm.configure_mtp(False)
+
+
+def _check_dfly_head(weights, prefix, config):
+    """Reject packed draft heads before the target's generic FP8 conversion."""
+    head = prefix + "lm_head."
+    keys = {k for k in weights if k.startswith(head)}
+    if not config.dfly_has_own_lm_head:
+        if keys:
+            raise ValueError(f"Unexpected DFly lm_head weights: {sorted(keys)}")
+        return
+    key = head + "weight"
+    if key not in keys:
+        if any(k.startswith(prefix) for k in weights):
+            raise ValueError(f"Missing DFly weight: {key}")
+        return  # No drafter in this checkpoint.
+    args = config.text_config
+    shape = (args.vocab_size, args.hidden_size)
+    if keys != {key} or weights[key].dtype != mx.bfloat16:
+        raise ValueError(f"Only a dense BF16 {key} is supported")
+    if weights[key].shape != shape:
+        raise ValueError(f"{key} has shape {weights[key].shape}, expected {shape}")
 
 
 def _check_native_dfly_shapes(weights, names, args, cfg, dims):
@@ -184,6 +212,8 @@ def _check_native_dfly_shapes(weights, names, args, cfg, dims):
     }
     if cfg.use_mtp_fuse012:
         expected["mtp_fusion.gate1"] = expected["mtp_fusion.gate2"] = (d,)
+    if cfg.has_own_lm_head:
+        expected["lm_head.weight"] = (args.vocab_size, d)
     if cfg.enable_hidden_correction:
         width = cfg.hidden_correction_intermediate_size or d
         expected.update(
@@ -317,12 +347,17 @@ class Model(nn.Module):
             # A converted target can carry the original BF16 draft shard.
             # Preserve the target's layout and sanitize only that raw shard.
             draft = {k: v for k, v in weights.items() if k.startswith(_DFLY_PREFIX)}
+            converted_draft = any(k.startswith(_MLX_DFLY_PREFIX) for k in weights)
             if not draft:
+                _check_dfly_head(weights, _MLX_DFLY_PREFIX, self.config)
+                if not converted_draft:
+                    _detach_dfly(self.language_model)
                 return weights
-            if any(k.startswith(_MLX_DFLY_PREFIX) for k in weights):
+            if converted_draft:
                 raise ValueError("Checkpoint mixes raw and sanitized DFly weights")
             out = {k: v for k, v in weights.items() if k not in draft}
             weights = draft
+        _check_dfly_head(weights, _DFLY_PREFIX, self.config)
         args = self.config.text_config
         skip = _SKIPPED_PREFIXES
         if not _has_native_dfly(self.config):
@@ -375,11 +410,8 @@ class Model(nn.Module):
         the config.
         """
         names = [k for k in weights if k.startswith(_DFLY_PREFIX)]
-        lm = self.language_model
         if not names:
-            if isinstance(lm, nn.Module) and "dfly" in lm:
-                del lm["dfly"]
-                lm.configure_mtp(False)
+            _detach_dfly(self.language_model)
             return
         # Draft layers have the shape of the target's sparse attention layers.
         dims = args.head_dims(args.attention_kinds.index("sparse"))
@@ -400,7 +432,9 @@ class Model(nn.Module):
             return
         expected = {
             "dfly.layers.0.mlp.gate_proj.weight": _DFLY_FFN_RATIO * args.hidden_size,
-            "dfly.hidden_correction.gate_proj.weight": args.hidden_size,
+            "dfly.hidden_correction.gate_proj.weight": (
+                config.dfly_hidden_correction_intermediate_size or args.hidden_size
+            ),
         }
         for name, rows in expected.items():
             got = weights.get(name)

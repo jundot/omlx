@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import mlx.core as mx
 import mlx.nn as nn
+import pytest
 
 from omlx.patches.hy_v4.language import LanguageModel
 
@@ -10,11 +11,18 @@ from omlx.patches.hy_v4.language import LanguageModel
 def test_dfly_slot_alignment():
     block = mx.arange(16).reshape(2, 8, 1).astype(mx.float32)
     previous = mx.array([2, 3])
+
     def embed(ids):
         return ids.reshape(-1, 1)
 
     draft = SimpleNamespace(
-        cfg=SimpleNamespace(sample_from_anchor=False, enable_lm_head_fp32=False),
+        cfg=SimpleNamespace(
+            sample_from_anchor=False,
+            enable_lm_head_fp32=False,
+            enable_hidden_correction=True,
+            enable_logit_correction=False,
+            has_own_lm_head=False,
+        ),
         correct=lambda emb, hidden, prev: hidden + emb(prev),
         correct_logits=lambda emb, hidden, prev, index, logits: (
             logits + emb(prev) + index
@@ -29,10 +37,24 @@ def test_dfly_slot_alignment():
     for index in range(7):
         actual = step(host, block, index, previous)
         assert mx.array_equal(actual, 10 * (block[:, index + 1] + embed(previous)))
+    draft.cfg.enable_hidden_correction = False
+    draft.cfg.enable_logit_correction = True
     draft.cfg.sample_from_anchor = True
     for index in range(7):
         actual = step(host, block, index, previous)
         assert mx.array_equal(actual, block[:, index] * 10 + embed(previous) + index)
+
+    # The slot origin and the correction operation are independent.
+    draft.cfg.sample_from_anchor = False
+    assert mx.array_equal(
+        step(host, block, 0, previous), 10 * block[:, 1] + embed(previous)
+    )
+    draft.cfg.sample_from_anchor = True
+    draft.cfg.enable_logit_correction = False
+    draft.cfg.enable_hidden_correction = True
+    assert mx.array_equal(
+        step(host, block, 0, previous), 10 * (block[:, 0] + embed(previous))
+    )
 
 
 def test_draft_can_use_bf16_with_fp32_target():
@@ -41,7 +63,13 @@ def test_draft_can_use_bf16_with_fp32_target():
         lm_head = nn.Linear(8, 16, bias=False)
         model = SimpleNamespace(embed_tokens=None)
         dfly = SimpleNamespace(
-            cfg=SimpleNamespace(sample_from_anchor=True, enable_lm_head_fp32=False),
+            cfg=SimpleNamespace(
+                sample_from_anchor=True,
+                enable_lm_head_fp32=False,
+                enable_hidden_correction=False,
+                enable_logit_correction=True,
+                has_own_lm_head=False,
+            ),
             correct_logits=lambda *args: args[-1],
         )
         project = LanguageModel.project
@@ -52,3 +80,68 @@ def test_draft_can_use_bf16_with_fp32_target():
     logits = LanguageModel.dspark_step_logits(host, block, 0, mx.array([1]))
     assert logits.dtype == mx.bfloat16
     assert host.project(block[:, 0]).dtype == mx.float32
+
+
+def test_private_head_does_not_use_target_projection():
+    cfg = SimpleNamespace(
+        sample_from_anchor=True,
+        has_own_lm_head=True,
+        enable_lm_head_fp32=False,
+        enable_hidden_correction=False,
+        enable_logit_correction=False,
+    )
+    draft = SimpleNamespace(cfg=cfg, lm_head=nn.Linear(2, 3, bias=False))
+    draft.lm_head.weight = mx.ones((3, 2))
+    host = SimpleNamespace(dfly=draft, model=SimpleNamespace(embed_tokens=None))
+    result = LanguageModel.dspark_step_logits(
+        host, mx.ones((1, 1, 2)), 0, mx.array([0])
+    )
+    assert mx.array_equal(result, mx.full((1, 3), 2.0))
+
+
+@pytest.mark.parametrize("layer", [0, 1])
+def test_seven_slot_preparation_matches_rolled_back_forward(monkeypatch, layer):
+    from omlx.patches.hy_v4 import language
+
+    monkeypatch.setattr(language.verify_dispatch, "_supported_gpu", lambda: True)
+    monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
+    cfg = SimpleNamespace(
+        block_size=8, sample_from_anchor=True, kv_layers=[layer], index_layers=[layer]
+    )
+    keys = mx.arange(2060).reshape(1, 1, -1, 1)
+    # A sliding first layer's ring cursor is not the sparse history length.
+    cache = [SimpleNamespace(offset=2060, _idx=1024)] * layer
+    cache.append(SimpleNamespace(offset=2060, keys=keys, values=keys))
+    topk = mx.broadcast_to(mx.arange(12, 2060), (1, 1, 8, 2048))
+    hidden = mx.arange(8).reshape(1, 8, 1).astype(mx.bfloat16)
+    anchor = mx.array([3])
+
+    def capture(embed, h, token, start, histories, width):
+        return width, h, token, mx.array(start).reshape(-1), *histories[0]
+
+    host = SimpleNamespace(
+        dfly=SimpleNamespace(cfg=cfg, block_hidden=capture),
+        training=False,
+        config=SimpleNamespace(dspark_block_size=7),
+        _dfly_cache=cache,
+        layers=[None] * layer
+        + [SimpleNamespace(self_attn=SimpleNamespace(_captured_topk=topk))],
+        _position_delta=SimpleNamespace(value=None),
+        model=SimpleNamespace(embed_tokens=None),
+    )
+    prepare = LanguageModel.dspark_prepare_block
+    assert prepare(host, cache, hidden, mx.array([4]), anchor, 7, 8) is None
+    for depth in (1, 5, 7):
+        for row in (0, 4, 7):
+            cache[layer].offset = 2060
+            prepared = prepare(host, cache, hidden, mx.array([row]), anchor, 7, depth)
+            assert prepared is not None
+            cache[layer].offset -= 7 - row
+            regular, _ = LanguageModel.dspark_forward(
+                host, hidden[:, : row + 1], anchor, draft_length=depth
+            )
+            fast = prepared()
+            assert fast[0] == regular[0] == depth
+            assert fast[3].item() == regular[3].item() == 2060 - 7 + row
+            for actual, expected in zip(fast[1:], regular[1:]):
+                assert mx.array_equal(actual, expected)

@@ -49,6 +49,7 @@ class DFlyConfig:
     logit_correction_num_slots: int = 0
     enable_confidence_head: bool = False
     confidence_head_with_lc: bool = False
+    has_own_lm_head: bool = False
 
     @classmethod
     def from_model(cls, config: ModelConfig, ffn_width: int, post_proj_norm: bool):
@@ -71,12 +72,38 @@ class DFlyConfig:
             fusion = "fuse012" if config.dfly_use_mtp_fuse012 else "slot0"
         if fusion not in ("slot0", "fuse012"):
             raise ValueError(f"Unsupported DFly fusion: {fusion!r}")
+        for flag in (
+            "dfly_enable_hidden_correction",
+            "dfly_enable_logit_correction",
+            "dfly_sample_from_anchor",
+            "dfly_has_own_lm_head",
+            "dfly_enable_lm_head_fp32",
+        ):
+            value = getattr(config, flag)
+            if value is None and flag in (
+                "dfly_enable_hidden_correction",
+                "dfly_enable_lm_head_fp32",
+            ):
+                continue
+            if not isinstance(value, bool):
+                raise ValueError(f"{flag} must be a boolean, got {value!r}")
         logit_correction = config.dfly_enable_logit_correction
         hidden_correction = config.dfly_enable_hidden_correction
         if hidden_correction is None:
             hidden_correction = not logit_correction
         if hidden_correction and logit_correction:
             raise ValueError("DFly cannot enable both hidden and logit correction")
+        slots = config.dfly_logit_correction_num_slots
+        if slots is None:
+            slots = 0
+        # Scales index draft tokens, not hidden rows, even with anchor sampling.
+        if logit_correction and (
+            type(slots) is not int or (slots != 0 and slots < int(block) - 1)
+        ):
+            raise ValueError(
+                "dfly_logit_correction_num_slots must be 0 or an integer "
+                f"covering all {int(block) - 1} drafts, got {slots!r}"
+            )
         return cls(
             layers=n,
             block_size=int(block),
@@ -86,6 +113,7 @@ class DFlyConfig:
             ffn_width=ffn_width,
             post_proj_norm=post_proj_norm,
             sample_from_anchor=config.dfly_sample_from_anchor,
+            has_own_lm_head=config.dfly_has_own_lm_head,
             enable_lm_head_fp32=config.dfly_enable_lm_head_fp32,
             use_mtp_fuse012=fusion == "fuse012",
             enable_hidden_correction=hidden_correction,
@@ -97,7 +125,7 @@ class DFlyConfig:
                 config.dfly_logit_correction_intermediate_size
             ),
             logit_correction_rank=config.dfly_logit_correction_rank or 128,
-            logit_correction_num_slots=config.dfly_logit_correction_num_slots or 0,
+            logit_correction_num_slots=slots,
             enable_confidence_head=config.dfly_enable_confidence_head,
             confidence_head_with_lc=config.dfly_confidence_head_with_lc,
         )
@@ -300,6 +328,8 @@ class DFlyModel(nn.Module):
         self.layers = [DFlyLayer(args, cfg) for _ in range(cfg.layers)]
         self.final_norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.mtp_fusion = DFlyFusion(args, cfg.use_mtp_fuse012)
+        if cfg.has_own_lm_head:
+            self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
         if cfg.enable_hidden_correction:
             self.hidden_correction = DFlyCorrection(
                 args, cfg.hidden_correction_intermediate_size or correction_width

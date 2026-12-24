@@ -403,15 +403,16 @@ class LanguageModel(nn.Module):
             or hidden is None
             or hidden.shape[:2] != (1, width)
             or hidden.dtype != mx.bfloat16
-            or not 2 <= width <= 6
-            or not 1 <= depth <= 5
+            or not 2 <= width <= self.dfly.cfg.block_size
+            or not 1 <= depth < self.dfly.cfg.block_size
             or self.training
             or mx.default_device() != mx.gpu
             or not verify_dispatch._supported_gpu()
         ):
             return None
 
-        extent = _latent_cache(cache[0])
+        dfly = self.dfly
+        extent = _latent_cache(cache[dfly.cfg.kv_layers[0]])
         padded_end = getattr(extent, "_idx", None)
         left = getattr(extent, "left_padding", None)
         if padded_end is None:
@@ -422,7 +423,6 @@ class LanguageModel(nn.Module):
         # num_drafts - row. The retained keys themselves are unchanged.
         first = left.reshape(1) if left is not None else mx.zeros((1,), dtype=mx.int32)
         end = padded_end - num_drafts + row
-        dfly = self.dfly
         histories = []
         for kv_layer, index_layer in zip(dfly.cfg.kv_layers, dfly.cfg.index_layers):
             kv = _latent_cache(cache[kv_layer])
@@ -454,7 +454,7 @@ class LanguageModel(nn.Module):
             anchor,
             start,
             histories,
-            depth + 1,
+            depth + int(not dfly.cfg.sample_from_anchor),
         )
 
     def dspark_forward(self, hidden_rows, anchor, cache=None, *, draft_length=None):
@@ -468,8 +468,14 @@ class LanguageModel(nn.Module):
         if target is None:
             raise RuntimeError("DFly2 needs a target forward before drafting")
         dfly = self.dfly
-        width = 1 + int(draft_length or dfly.cfg.block_size - 1)
-        first, end = _cache_extent(_latent_cache(target[0]))
+        # Only DFly2 needs a separate anchor row before the first prediction.
+        depth = (
+            int(draft_length) if draft_length is not None else dfly.cfg.block_size - 1
+        )
+        if not 1 <= depth < dfly.cfg.block_size:
+            raise ValueError("Draft length exceeds the configured DFly slots")
+        width = depth + int(not dfly.cfg.sample_from_anchor)
+        first, end = _cache_extent(_latent_cache(target[dfly.cfg.kv_layers[0]]))
         row = hidden_rows.shape[1] - 1
         histories = []
         for kv_layer, index_layer in zip(dfly.cfg.kv_layers, dfly.cfg.index_layers):
@@ -504,17 +510,25 @@ class LanguageModel(nn.Module):
 
     def dspark_step_logits(self, block, index, previous):
         """Logits of draft slot ``index`` corrected with the previous token."""
-        if self.dfly.cfg.sample_from_anchor:
-            # DFly2.1 predicts the first token from the anchor row itself.
-            hidden = block[:, index]
-            logits = self.project(hidden, fp32=self.dfly.cfg.enable_lm_head_fp32)
-            return self.dfly.correct_logits(
+        draft = self.dfly
+        cfg = draft.cfg
+        hidden = block[:, index + int(not cfg.sample_from_anchor)]
+        if cfg.enable_hidden_correction:
+            hidden = draft.correct(self.model.embed_tokens, hidden, previous)
+
+        if cfg.has_own_lm_head:
+            head = draft.lm_head
+            if cfg.enable_lm_head_fp32:
+                logits = exact.fp32_head(head, hidden)
+            else:
+                logits = exact.linear(head, hidden)
+        else:
+            logits = self.project(hidden, fp32=cfg.enable_lm_head_fp32)
+        if cfg.enable_logit_correction:
+            logits = draft.correct_logits(
                 self.model.embed_tokens, hidden, previous, index, logits
             )
-        hidden = self.dfly.correct(
-            self.model.embed_tokens, block[:, index + 1], previous
-        )
-        return self.project(hidden)
+        return logits
 
     def mtp_partial_rollback(self, cache, accepted: int, num_drafts: int) -> bool:
         """Drop the rejected drafts from every target cache.
