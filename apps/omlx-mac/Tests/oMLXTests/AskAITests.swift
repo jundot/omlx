@@ -580,6 +580,136 @@ final class AskAITests: XCTestCase {
     }
 
     @MainActor
+    func testModelOptionsUseAliasesAndPreserveSavedIDs() throws {
+        let installed = [
+            try decodeModel(id: "mlx-community/qwen4", settingsAlias: "  mlx-qwen4 \n"),
+            try decodeModel(id: "unsloth/qwen4", topLevelAlias: "unsloth-qwen4"),
+            try decodeModel(id: "org/blank", settingsAlias: "   \t "),
+            try decodeModel(id: "org/empty", settingsAlias: ""),
+            try decodeModel(id: "org/plain"),
+        ].map(AskAIModelOption.init)
+
+        let withInstalledSelection = AskAIScreen.modelOptions(installed, current: "mlx-community/qwen4")
+        XCTAssertEqual(withInstalledSelection.dropFirst().map(\.0), [
+            "mlx-community/qwen4",
+            "unsloth/qwen4",
+            "org/blank",
+            "org/empty",
+            "org/plain",
+        ])
+        XCTAssertEqual(withInstalledSelection.dropFirst().map(\.1), [
+            "mlx-qwen4",
+            "unsloth-qwen4",
+            "org/blank",
+            "org/empty",
+            "org/plain",
+        ])
+
+        let unloaded = AskAIScreen.modelOptions(nil, current: "saved/model")
+        XCTAssertEqual(unloaded.dropFirst().map(\.0), ["saved/model"])
+        XCTAssertEqual(unloaded.dropFirst().map(\.1), ["saved/model"])
+
+        let uninstalled = AskAIScreen.modelOptions(installed, current: "removed/model")
+        XCTAssertEqual(uninstalled[1].0, "removed/model")
+        XCTAssertEqual(
+            uninstalled[1].1,
+            String(localized: "askai.model.missing",
+                   defaultValue: "\("removed/model") (not installed)")
+        )
+        XCTAssertEqual(uninstalled.count, installed.count + 2)
+    }
+
+    @MainActor
+    func testModelOptionsKeepDuplicateAliasesDistinctByID() throws {
+        let models = [
+            try decodeModel(id: "mlx/qwen4", settingsAlias: "qwen4"),
+            try decodeModel(id: "unsloth/qwen4", settingsAlias: "qwen4"),
+        ].map(AskAIModelOption.init)
+        let options = AskAIScreen.modelOptions(models, current: "unsloth/qwen4")
+        XCTAssertEqual(options.dropFirst().map(\.0), ["mlx/qwen4", "unsloth/qwen4"])
+        XCTAssertEqual(options.dropFirst().map(\.1), ["qwen4", "qwen4"])
+    }
+
+    @MainActor
+    func testDisplayNameUsesAliasAndFallsBackToRawID() throws {
+        let models = [
+            try decodeModel(id: "mlx/qwen4", settingsAlias: "mlx-qwen4"),
+            try decodeModel(id: "org/plain", settingsAlias: "  "),
+        ].map(AskAIModelOption.init)
+        XCTAssertEqual(AskAIScreen.displayName(for: "mlx/qwen4", in: models), "mlx-qwen4")
+        XCTAssertEqual(AskAIScreen.displayName(for: "mlx/qwen4", in: nil), "mlx/qwen4")
+        XCTAssertEqual(AskAIScreen.displayName(for: "org/plain", in: models), "org/plain")
+        XCTAssertEqual(AskAIScreen.displayName(for: "deleted/model", in: models), "deleted/model")
+        XCTAssertEqual(AskAIScreen.displayName(for: "", in: models), "")
+    }
+
+    @MainActor
+    func testControllerDisplayNameResolvesAliasWhileKeepingRawModelIDs() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AskAIAliasTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = AskAIStore(url: dir.appendingPathComponent("ask-ai.json"))
+        store.prefs.defaultModel = "mlx-community/qwen4"
+        store.prefs.presets = [
+            AskAIPreset(command: "tldr", model: "unsloth/qwen4"),
+            AskAIPreset(command: "plain", model: "org/plain"),
+        ]
+        let controller = AskAIController(store: store)
+
+        XCTAssertEqual(controller.pendingTarget?.model, "mlx-community/qwen4")
+        XCTAssertEqual(controller.displayName(for: "mlx-community/qwen4"), "mlx-community/qwen4")
+
+        controller.updateModelMetadata(from: [
+            try decodeModel(id: "mlx-community/qwen4", settingsAlias: " mlx-qwen4 "),
+            try decodeModel(id: "unsloth/qwen4", topLevelAlias: "unsloth-qwen4"),
+            try decodeModel(id: "org/plain", settingsAlias: "   "),
+        ])
+
+        let defaultTarget = try XCTUnwrap(controller.pendingTarget)
+        XCTAssertNil(defaultTarget.command)
+        XCTAssertEqual(defaultTarget.model, "mlx-community/qwen4")
+        XCTAssertEqual(controller.displayName(for: defaultTarget.model), "mlx-qwen4")
+
+        controller.draft = "/tldr summarize this"
+        let presetTarget = try XCTUnwrap(controller.pendingTarget)
+        XCTAssertEqual(presetTarget.command, "tldr")
+        XCTAssertEqual(presetTarget.model, "unsloth/qwen4")
+        XCTAssertEqual(controller.displayName(for: presetTarget.model), "unsloth-qwen4")
+
+        XCTAssertEqual(controller.displayName(for: "org/plain"), "org/plain")
+        XCTAssertEqual(controller.displayName(for: "uninstalled/model"), "uninstalled/model")
+
+        controller.updateModelMetadata(from: [
+            try decodeModel(id: "mlx-community/qwen4", settingsAlias: ""),
+        ])
+        XCTAssertEqual(controller.displayName(for: "mlx-community/qwen4"), "mlx-community/qwen4")
+    }
+
+    private func decodeModel(
+        id: String,
+        settingsAlias: String? = nil,
+        topLevelAlias: String? = nil
+    ) throws -> ModelDTO {
+        var json: [String: Any] = [
+            "id": id,
+            "loaded": false,
+            "is_loading": false,
+            "estimated_size": 0,
+        ]
+        if let settingsAlias {
+            json["settings"] = ["model_alias": settingsAlias]
+        }
+        if let topLevelAlias {
+            json["model_alias"] = topLevelAlias
+        }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(ModelDTO.self, from: JSONSerialization.data(withJSONObject: json))
+    }
+
+    @MainActor
     private func waitUntilDone(_ conversation: AskAIConversation) async throws {
         let deadline = ContinuousClock.now + .seconds(5)
         while conversation.isStreaming, ContinuousClock.now < deadline {

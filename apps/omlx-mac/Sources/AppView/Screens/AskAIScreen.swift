@@ -29,14 +29,24 @@ enum AskAIPage: Hashable, Sendable {
     }
 }
 
+struct AskAIModelOption: Equatable, Sendable {
+    let id: String
+    let label: String
+
+    init(_ model: ModelDTO) {
+        self.id = model.id
+        self.label = model.apiModelName
+    }
+}
+
 struct AskAIScreen: View {
     @Environment(AppServices.self) private var services
     @Environment(\.omlxTheme) private var theme
     /// Nil until the model list loads, so saved models are not marked as
     /// missing while the server is still starting.
-    @State private var models: [String]?
+    @State private var models: [AskAIModelOption]?
     /// Models with a realtime voice backend, for Ask via Voice.
-    @State private var voiceModels: [String]?
+    @State private var voiceModels: [AskAIModelOption]?
     /// Models that read images, for the screen capture tool.
     @State private var visionModels: Set<String>?
     @State private var modelsUnavailable = false
@@ -77,7 +87,7 @@ struct AskAIScreen: View {
             case .textAdvanced:
                 TextAdvancedSection(store: askAI.store, visionModels: visionModels)
             case .voiceAdvanced:
-                VoiceAdvancedSection(store: askAI.store)
+                VoiceAdvancedSection(store: askAI.store, models: voiceModels)
             }
         }
         .toolbar {
@@ -146,9 +156,12 @@ struct AskAIScreen: View {
         do {
             guard let endpoint = services.askAI.currentEndpoint() else { throw OMLXClientError.invalidURL }
             let all = try await services.askAI.listModels(on: endpoint)
+            if services.askAI.currentEndpoint() == endpoint {
+                services.askAI.updateModelMetadata(from: all, endpoint: endpoint)
+            }
             gpuPowerLimitSupported = all.first?.gpuPowerLimitSupported
-            models = all.filter { Self.isChatModel(type: $0.modelType, virtual: $0.virtual) }.map(\.id)
-            voiceModels = all.filter { $0.realtimeVoice == true && $0.virtual != true }.map(\.id)
+            models = all.filter { Self.isChatModel(type: $0.modelType, virtual: $0.virtual) }.map(AskAIModelOption.init)
+            voiceModels = all.filter { $0.realtimeVoice == true && $0.virtual != true }.map(AskAIModelOption.init)
             visionModels = Set(all.filter { $0.modelType == "vlm" }.map(\.id))
             modelsUnavailable = false
         } catch {
@@ -165,24 +178,28 @@ struct AskAIScreen: View {
         return visionModels.contains(model)
     }
 
+    static func displayName(for modelID: String, in models: [AskAIModelOption]?) -> String {
+        models?.first { $0.id == modelID }?.label ?? modelID
+    }
+
     /// Popup options with a placeholder first. A saved model missing from
     /// the list stays selectable so the value is not lost. It is marked as
     /// not installed only when the list actually loaded.
-    static func modelOptions(_ models: [String]?, current: String) -> [(String, String)] {
-        let names = models ?? []
+    static func modelOptions(_ models: [AskAIModelOption]?, current: String) -> [(String, String)] {
+        let options = models ?? []
         var out: [(String, String)] = [
             ("", String(localized: "askai.model.select_placeholder",
                         defaultValue: "Select model…",
                         comment: "Placeholder option at the top of the Ask AI model picker")),
         ]
-        if !current.isEmpty, !names.contains(current) {
+        if !current.isEmpty, !options.contains(where: { $0.id == current }) {
             out.append((current, models != nil
                 ? String(localized: "askai.model.missing",
                          defaultValue: "\(current) (not installed)",
                          comment: "Model picker option for a saved model that is no longer found")
                 : current))
         }
-        out += names.map { ($0, $0) }
+        out += options.map { ($0.id, $0.label) }
         return out
     }
 }
@@ -464,7 +481,7 @@ private struct ServerSection: View {
 private struct TextSection: View {
     let controller: AskAIController
     @Bindable var store: AskAIStore
-    let models: [String]?
+    let models: [AskAIModelOption]?
     let gpuPowerLimitSupported: Bool?
 
     @Environment(AppServices.self) private var services
@@ -784,7 +801,7 @@ private struct GPUPowerLimitRow: View {
 private struct VoiceSection: View {
     let controller: AskAIController
     @Bindable var store: AskAIStore
-    let models: [String]?
+    let models: [AskAIModelOption]?
     let gpuPowerLimitSupported: Bool?
     let microphone: MicrophoneAccess.State
     @Binding var showsMicrophoneGuide: Bool
@@ -906,6 +923,7 @@ private struct VoiceSection: View {
 
 private struct VoiceAdvancedSection: View {
     @Bindable var store: AskAIStore
+    let models: [AskAIModelOption]?
 
     @Environment(AppServices.self) private var services
     /// Voices the selected model's realtime session can pick; empty hides the row.
@@ -917,6 +935,7 @@ private struct VoiceAdvancedSection: View {
 
     var body: some View {
         let model = store.prefs.talk.model
+        let modelLabel = AskAIScreen.displayName(for: model, in: models)
         ListGroup {
             if !voices.isEmpty {
                 Row(label: String(localized: "talkai.row.voice",
@@ -939,7 +958,7 @@ private struct VoiceAdvancedSection: View {
                                               defaultValue: "Model Prompt",
                                               comment: "Label above the prompt used only with the selected voice model"),
                                 caption: String(localized: "talkai.prompt.model.sub",
-                                                defaultValue: "Used only with \(model), before the general prompt. Reset to Default puts back the model's recommended prompt.",
+                                                defaultValue: "Used only with \(modelLabel), before the general prompt. Reset to Default puts back the model's recommended prompt.",
                                                 comment: "Explains the voice model prompt; the argument is the model name"))
                 }
             }
@@ -1124,7 +1143,7 @@ private struct MicrophoneGuideSheet: View {
 
 private struct PresetsSection: View {
     @Bindable var store: AskAIStore
-    let models: [String]?
+    let models: [AskAIModelOption]?
     let visionModels: Set<String>?
 
     /// Id of the preset being edited; not in the list yet for a new one.
@@ -1188,7 +1207,7 @@ private struct PresetsSection: View {
                 if editingID == preset.id {
                     editor(isLast: isLast)
                 } else {
-                    PresetRow(preset: preset, isLast: isLast, isLocked: editingID != nil) {
+                    PresetRow(preset: preset, models: models, isLast: isLast, isLocked: editingID != nil) {
                         editError = nil
                         draft = preset
                         editingID = preset.id
@@ -1253,6 +1272,7 @@ private struct PresetsSection: View {
 
 private struct PresetRow: View {
     let preset: AskAIPreset
+    let models: [AskAIModelOption]?
     let isLast: Bool
     let isLocked: Bool
     let onEdit: () -> Void
@@ -1261,7 +1281,9 @@ private struct PresetRow: View {
     @Environment(\.omlxTheme) private var theme
 
     private var detail: String {
-        var parts = [preset.model.isEmpty ? AskAIScreenStrings.noModel : preset.model]
+        var parts = [preset.model.isEmpty
+            ? AskAIScreenStrings.noModel
+            : AskAIScreen.displayName(for: preset.model, in: models)]
         if preset.allowThinking { parts.append(AskAIScreenStrings.thinking) }
         if preset.autoCopy { parts.append(AskAIScreenStrings.autoCopy) }
         if preset.tools.enabled { parts.append(AskAIScreenStrings.toolCalling) }
@@ -1313,7 +1335,7 @@ private struct PresetRow: View {
 
 private struct PresetEditor: View {
     @Binding var preset: AskAIPreset
-    let models: [String]?
+    let models: [AskAIModelOption]?
     let visionModels: Set<String>?
     let error: String?
     let isLast: Bool

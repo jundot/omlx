@@ -689,8 +689,12 @@ extension ModelDTO {
     }
 
     var displayAlias: String? {
-        guard let alias = settings?.modelAlias, !alias.isEmpty else { return nil }
-        return alias
+        for raw in [settings?.modelAlias, modelAlias] {
+            if let alias = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !alias.isEmpty {
+                return alias
+            }
+        }
+        return nil
     }
 
     var apiModelName: String { displayAlias ?? id }
