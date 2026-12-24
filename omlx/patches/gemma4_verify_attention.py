@@ -8,7 +8,7 @@ has no fused MLX route; for global layers that unfused cost grows with context
 and is what makes MTP verify cycles lose to plain decoding on low-accept
 content.
 
-Two routes, picked per layer:
+The embedded MTP patch picks between two routes per layer:
 
 - Global (full-attention, head_dim 512) layers: the fused multi-row
   vector kernel (``gemma4_verify_kernel``) scans the linear KV once per
@@ -25,14 +25,14 @@ Two routes, picked per layer:
   its bf16 score rounding across 50 layers flips near-tie verify rows.
   The fp32-score per-token path keeps verify noise at the shipped level.
 
-The routes ignore the mask argument (verify blocks are strictly
+The embedded routes ignore the mask argument (verify blocks are strictly
 end-aligned causal, and decode-step masks carry no bidirectional image
 overlay — non-square masks bypass it upstream). Logit parity vs stock:
 near-tie rows (top-2 gap under ~0.2) can flip — same class as the
 verify-qmm route — while stable rows agree; max|dlogit| ~1-2.5
 post-softcap.
 
-Scope gates (everything else passes through unchanged):
+Embedded MTP scope gates (everything else passes through unchanged):
 - cache present, no ``shared_kv`` input;
 - backbones without KV sharing only (``num_kv_shared_layers == 0`` —
   26B/31B): on E2B/E4B a decomposed donor would hand downstream shared
@@ -43,15 +43,28 @@ Scope gates (everything else passes through unchanged):
 - the kernel route additionally requires a lane-splittable head_dim and a
   plain 4-D KV buffer of the activations dtype (quantized caches fall
   back to per-token).
+
+External MTP uses the shared KV view for the draft and four causal
+rows for verification, with the reduction order of the pinned MLX.
 """
 
 from __future__ import annotations
 
 import logging
+from contextvars import ContextVar
 
 import mlx.core as mx
 
+from . import gemma4_verify_kernel, sdpa_vector
+
+try:
+    from mlx_vlm.models.gemma4 import language as g4_lang
+except ImportError:
+    g4_lang = None
+
 logger = logging.getLogger(__name__)
+
+external_mtp = ContextVar("gemma4_external_mtp", default=False)
 
 _MIN_L = 2
 _MAX_L = 3  # per-token route ceiling (sliding layers / kernel fallback)
@@ -72,13 +85,8 @@ def _mlx0322_default_fused(head_dim: int, query_len: int, gqa_factor: int) -> bo
 
 def apply() -> bool:
     """Wrap ``mlx_vlm.models.gemma4.language.Attention.__call__``. Idempotent."""
-    try:
-        from mlx_vlm.models.gemma4 import language as g4_lang
-    except Exception as e:
-        logger.debug(f"mlx_vlm.gemma4 not importable for verify attention: {e}")
+    if g4_lang is None:
         return False
-
-    from . import gemma4_verify_kernel
 
     cls = g4_lang.Attention
     if getattr(cls, "_omlx_verify_attn_patched", False):
@@ -115,7 +123,8 @@ def apply() -> bool:
         B, L, _ = x.shape
         gqa_factor = self.n_heads // self.n_kv_heads
         if (
-            shared_kv is not None
+            external_mtp.get()
+            or shared_kv is not None
             or cache is None
             or L < _MIN_L
             or getattr(self.config, "num_kv_shared_layers", 0)
@@ -201,4 +210,42 @@ def apply() -> bool:
     cls.__call__ = __call__
     cls._omlx_verify_attn_patched = True
     logger.info("gemma4 small-L verify attention patch applied (kernel + per-token)")
+    return True
+
+
+def apply_external() -> bool:
+    """Install long-context attention for single-stream external Gemma MTP."""
+    if g4_lang is None or not gemma4_verify_kernel.supports_external_sdpa():
+        return False
+
+    # Loading a TurboQuant model can rebind this entry point between requests.
+    original = g4_lang.scaled_dot_product_attention
+    if getattr(original, "_omlx_gemma4_external", False):
+        return True
+
+    def sdpa(queries, keys, values, cache, scale, mask, sinks=None):
+        draft = cache is None and mask is None and queries.shape == (1, 32, 1, 512)
+        verify = (
+            type(cache) is g4_lang.KVCache
+            and isinstance(mask, str)
+            and mask == "causal"
+            and queries.shape == (1, 32, 4, 512)
+        )
+        if (
+            (draft or verify)
+            and external_mtp.get()
+            and scale == 1.0
+            and sinks is None
+            and isinstance(keys, mx.array)
+            and keys.shape == values.shape == (1, 4, keys.shape[2], 512)
+            and sdpa_vector.uses_two_pass(
+                keys.shape[2], queries.shape[1] // keys.shape[1]
+            )
+            and queries.dtype == keys.dtype == values.dtype == mx.bfloat16
+        ):
+            return gemma4_verify_kernel.external_sdpa(queries, keys, values)
+        return original(queries, keys, values, cache, scale, mask, sinks=sinks)
+
+    sdpa._omlx_gemma4_external = True
+    g4_lang.scaled_dot_product_attention = sdpa
     return True

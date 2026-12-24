@@ -37,6 +37,8 @@ generated tokens.
 from __future__ import annotations
 
 import logging
+from contextvars import copy_context
+from functools import partial
 from typing import Any, Callable, Generator, List, Optional, Set, Union
 
 import mlx.core as mx
@@ -58,6 +60,7 @@ from mlx_vlm.speculative.utils import (  # noqa: E402, SLF001
     _mtp_rounds_batch,
 )
 
+from ..patches import gemma4_verify_attention
 from ..patches.mlx_lm_mtp.batch_generator import _head_input  # noqa: E402
 from ..patches.mlx_vlm_mtp import apply_external_mtp_runtime_patch  # noqa: E402
 from ..patches.qwen35_verify_qmm import set_verify_qmm_armed  # noqa: E402
@@ -295,7 +298,8 @@ def run_vlm_mtp_decode(
     target_for_rounds = target_language_model
     apply_external_mtp_runtime_patch()
     drafter_model = drafter.model
-    qwen_drafter = _read_model_type(drafter.model) == "qwen3_5_mtp"
+    model_type = _read_model_type(drafter.model)
+    qwen_drafter = model_type == "qwen3_5_mtp"
     adapter_lm = getattr(target_language_model, "_language_model", None)
     if adapter_lm is not None:
         target_for_rounds = _VLMAdapterMTPProxy(
@@ -369,8 +373,14 @@ def run_vlm_mtp_decode(
         draft_block_size=draft_block_size,
         token_dtype=token_dtype,
     )
+    steps = rounds
+    if model_type == "gemma4_assistant" and gemma4_verify_attention.apply_external():
+        # The scheduler may run unrelated forwards between generator yields.
+        context = copy_context()
+        context.run(gemma4_verify_attention.external_mtp.set, True)
+        steps = iter(partial(context.run, next, rounds, None), None)
     try:
-        for tok, _ in rounds:
+        for tok, _ in steps:
             if not clear_before_replay:
                 _sync_and_clear_cache(_vlm_generation_stream)
             yield tok

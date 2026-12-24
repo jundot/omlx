@@ -2,17 +2,18 @@
 """Row-exact verify attention for Inkling 2 in one launch per visit.
 
 Each row must keep the bits of its token's one-row decode step, which MLX
-0.32.4 runs through ``sdpa_vector_2pass``. Pass 1 and pass 2 below repeat that
-kernel's arithmetic for all rows at once, so rerun
+0.32.5 runs through ``sdpa_vector_2pass``. Pass 1 and the shared reduction
+repeat that kernel's arithmetic for all rows at once, so rerun
 tests/test_inkling2_verify_attention.py after an MLX pin change.
 """
 
 from __future__ import annotations
 
-import os
 from functools import cache
 
 import mlx.core as mx
+
+from .. import sdpa_vector
 
 # Lightning MTP copy blocks verify up to 16 rows.
 MAX_ROWS = 16
@@ -244,61 +245,6 @@ _PASS1_SHARED = r"""
 """
 
 
-# sdpa_vector_2pass_2 over (batch * head, row).
-_PASS2 = r"""
-    constexpr int BN = 32;
-    constexpr int BD = 32;
-    constexpr int EPT = D / BD;
-    const uint simd_gid = simdgroup_index_in_threadgroup;
-    const uint simd_lid = thread_index_in_simdgroup;
-    const int blocks = n_blocks[0];
-    float o[EPT] = {0};
-    threadgroup float outputs[BN * BD];
-
-    const int head_idx = int(threadgroup_position_in_grid.x);
-    const int q_seq_idx = int(threadgroup_position_in_grid.y);
-    const int q_offset = head_idx * L + q_seq_idx;
-    const device T* pp = partials + q_offset * blocks * D + simd_gid * D +
-        simd_lid * EPT;
-    const device float* sp = sums + q_offset * blocks;
-    const device float* mp = maxs + q_offset * blocks;
-    device T* op = out + (q_seq_idx * HQ + head_idx) * D + simd_gid * EPT;
-
-    float sum_exp_score = 0.0;
-    float max_score = Limits<float>::finite_min;
-    for (int b = 0; b < blocks / BN; ++b) {
-      max_score = max(max_score, mp[simd_lid + BN * b]);
-    }
-    max_score = simd_max(max_score);
-    for (int b = 0; b < blocks / BN; ++b) {
-      float factor = fast::exp(mp[simd_lid + BN * b] - max_score);
-      sum_exp_score += factor * sp[simd_lid + BN * b];
-    }
-    sum_exp_score = simd_sum(sum_exp_score);
-    for (int b = 0; b < blocks / BN; ++b) {
-      float factor = fast::exp(mp[simd_gid] - max_score);
-      for (int i = 0; i < EPT; i++) {
-        o[i] += factor * static_cast<float>(pp[i]);
-      }
-      mp += BN;
-      sp += BN;
-      pp += BN * D;
-    }
-    for (int i = 0; i < EPT; i++) {
-      outputs[simd_lid * BD + simd_gid] = o[i];
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      o[i] = simd_sum(outputs[simd_gid * BD + simd_lid]);
-      o[i] = sum_exp_score == 0 ? o[i] : (o[i] / sum_exp_score);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (simd_lid == 0) {
-      for (int i = 0; i < EPT; i++) {
-        op[i] = static_cast<T>(o[i]);
-      }
-    }
-"""
-
-
 @cache
 def _pass1():
     return mx.fast.metal_kernel(
@@ -319,59 +265,6 @@ def _pass1_shared():
         source=_PASS1_SHARED,
         ensure_row_contiguous=False,
     )
-
-
-@cache
-def _pass2():
-    return mx.fast.metal_kernel(
-        name="omlx_inkling2_verify_sdpa_pass2",
-        input_names=["partials", "sums", "maxs", "n_blocks"],
-        output_names=["out"],
-        source=_PASS2,
-    )
-
-
-@cache
-def _arch_suffix() -> str:
-    return str(mx.device_info().get("architecture", ""))[-1:]
-
-
-def _two_pass(n_keys: int, gqa: int) -> bool:
-    """MLX 0.32.4's route to ``sdpa_vector_2pass`` for one decode row."""
-    devc = _arch_suffix()
-    return (devc in ("d", "s") and n_keys >= 1024) or (gqa > 1 and n_keys >= 4096)
-
-
-def _blocks(n_keys: int, gqa: int) -> int:
-    """MLX 0.32.4's block count for a one-row (``n_simds == gqa``) call."""
-    devc = _arch_suffix()
-    n_simds = gqa
-    if devc == "s":
-        blocks = 64
-        if n_keys > 1024 and n_simds > 4:
-            if n_keys <= 8192:
-                blocks = 128
-            elif n_keys <= 32768:
-                blocks = 256
-            elif n_keys <= 65536:
-                blocks = 512
-            else:
-                blocks = 1024
-    elif devc == "d":
-        blocks = 128
-        if n_simds <= 2 and n_keys > 8192:
-            blocks = 256
-        elif n_simds >= 6:
-            if 16384 <= n_keys < 65536:
-                blocks = 512
-            elif n_keys >= 65536:
-                blocks = 1024
-    else:
-        blocks = 64 if n_simds >= 4 else 32
-    env = int(os.environ.get("MLX_SDPA_BLOCKS", "0") or 0)
-    if env > 0:
-        blocks = ((env + 31) // 32) * 32
-    return blocks
 
 
 def rows_attention(q, k, v, rel, sink, *, scale: float, window: int):
@@ -402,9 +295,9 @@ def rows_attention(q, k, v, rel, sink, *, scale: float, window: int):
         lo = max(0, sr - window) if window else 0
         n_rows.append(sr - lo)
         lo_rows.append(lo)
-    if not all(_two_pass(n, gqa) for n in n_rows):
+    if not all(sdpa_vector.uses_two_pass(n, gqa) for n in n_rows):
         return None
-    blocks = {_blocks(n, gqa) for n in n_rows}
+    blocks = {sdpa_vector.block_count(n, gqa) for n in n_rows}
     if len(blocks) != 1:
         return None
     blocks = blocks.pop()
@@ -463,12 +356,4 @@ def rows_attention(q, k, v, rel, sink, *, scale: float, window: int):
             output_shapes=out_shapes,
             output_dtypes=[dt, mx.float32, mx.float32],
         )
-    out = _pass2()(
-        inputs=[partials, sums, maxs, mx.array([blocks], dtype=mx.int32)],
-        template=[("T", dt), ("D", d), ("L", length), ("HQ", hq)],
-        grid=(1024 * b * hq, length, 1),
-        threadgroup=(1024, 1, 1),
-        output_shapes=[(b, length, hq, d)],
-        output_dtypes=[dt],
-    )[0]
-    return out.transpose(0, 2, 1, 3)
+    return sdpa_vector.reduce_partials(partials, sums, maxs, q.shape, blocks)
