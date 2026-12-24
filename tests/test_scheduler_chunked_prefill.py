@@ -1722,6 +1722,39 @@ def test_step_prefill_chunk_announces_engram_next_chunk_to_the_model():
     ]
 
 
+@pytest.mark.parametrize("loop", ["external", "chunked"])
+def test_announced_chunks_end_at_the_generation_prompt(loop):
+    model = _RecordingModel("vlm")
+    seen = []
+    model.prefetch_engram = lambda following, current, cache=None: seen.append(
+        (following.shape[1], current.shape[1])
+    )
+    tokenizer = MagicMock()
+    tokenizer.eos_token_id = 2
+    scheduler = Scheduler(
+        model=model,
+        tokenizer=tokenizer,
+        config=SchedulerConfig(
+            prefill_step_size=4, chunked_prefill=loop == "chunked", paged_cache_block_size=0
+        ),
+    )
+    request = _make_request(loop, n_tokens=11)
+    with (
+        patch("omlx.scheduler._sync_and_clear_cache"),
+        patch.object(scheduler, "_prefill_tail_plan", return_value=(7, False)),
+    ):
+        if loop == "external":
+            cache = [SimpleNamespace(state=mx.array([0]))]
+            scheduler._do_external_prefill(request, list(range(10, 21)), cache)
+        else:
+            state = _make_prefill_state(scheduler, request, n_remaining=10)
+            state.tail_at = 7
+            while not scheduler._step_prefill_chunk(state):
+                pass
+    assert model.chunk_lengths == [4, 3, 3]
+    assert seen == [(4, 0), (3, 4), (3, 3), (0, 3)]
+
+
 # ---------------------------------------------------------------------------
 # Packed prefill
 # ---------------------------------------------------------------------------

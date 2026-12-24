@@ -2198,13 +2198,16 @@ def _takes_next_prefill_tokens(prefill_model: Any) -> bool:
         return False
 
 
-def _expected_chunk_len(step_size: int, remaining: int, kv_total: int, boundary_enabled: bool, block_size: int) -> int:
+def _expected_chunk_len(step_size: int, remaining: int, kv_total: int, boundary_enabled: bool, block_size: int, stops: tuple[int | None, ...] = ()) -> int:
     """Size the prefill loops give the next chunk: the step, clamped to the next block boundary."""
     next_n = min(step_size, remaining)
     if boundary_enabled and block_size > 0:
         delta = ((kv_total // block_size) + 1) * block_size - kv_total
         if delta > 0:
             next_n = min(next_n, delta)
+    for stop_at in stops:
+        if stop_at is not None and kv_total < stop_at:
+            next_n = min(next_n, stop_at - kv_total)
     return max(1, next_n)
 
 
@@ -5040,7 +5043,7 @@ class Scheduler:
         reserve_tokens = _cache_base_sizes(prompt_cache) + n_tokens
         self._reserve_qsa_index_capacity(prompt_cache, reserve_tokens)
 
-        Scheduler._announce_first_prefill_chunk(self, input_arr, base_size, boundary_enabled, block_size, embeds_array, prompt_cache)
+        Scheduler._announce_first_prefill_chunk(self, input_arr, base_size, boundary_enabled, block_size, embeds_array, prompt_cache, (system_at, tail_at))
 
         def _chunk_route(n_tokens: int, cache_tokens: int) -> bool:
             return self._qwen4_text_gathered_pricing(
@@ -5189,6 +5192,7 @@ class Scheduler:
                             base_size + processed_tokens + n_to_process,
                             boundary_enabled,
                             block_size,
+                            (system_at, tail_at),
                         )
                         if rest > 0
                         else 0
@@ -5215,6 +5219,7 @@ class Scheduler:
                             base_size + after,
                             boundary_enabled,
                             block_size,
+                            (system_at, tail_at),
                         )
                         if rest > 0
                         else 0
@@ -7454,7 +7459,7 @@ class Scheduler:
         )
         return state
 
-    def _announce_first_prefill_chunk(self, tokens, base_size, boundary_enabled, block_size, embeds_array, cache=None) -> None:
+    def _announce_first_prefill_chunk(self, tokens, base_size, boundary_enabled, block_size, embeds_array, cache=None, stops=()) -> None:
         """Let gather-ahead models start on the first chunk before the loop reaches it (empty current chunk)."""
         prefetch = getattr(self.model, "prefetch_ple", None)
         engram_prefetch = getattr(self.model, "prefetch_engram", None)
@@ -7462,7 +7467,7 @@ class Scheduler:
             return
         remaining = tokens.shape[1]
         first_n = _expected_chunk_len(
-            self._prefill_step_size_for_progress(0, remaining), remaining, base_size, boundary_enabled, block_size
+            self._prefill_step_size_for_progress(0, remaining), remaining, base_size, boundary_enabled, block_size, stops
         )
         if prefetch is not None:
             prefetch(tokens[:, :first_n], tokens[:, :0])
@@ -7744,6 +7749,7 @@ class Scheduler:
             state.base_size + processed,
             state.boundary_enabled,
             state.block_size,
+            (state.system_at, state.tail_at),
         )
 
     def _step_prefill_chunk(self, state: _PrefillState) -> bool:
@@ -7805,7 +7811,7 @@ class Scheduler:
             if guarded:
                 Scheduler._clear_cache(self)
                 if state.helper is None:
-                    Scheduler._announce_first_prefill_chunk(self, state.tokens_remaining, state.base_size, state.boundary_enabled, state.block_size, None, state.cache)
+                    Scheduler._announce_first_prefill_chunk(self, state.tokens_remaining, state.base_size, state.boundary_enabled, state.block_size, None, state.cache, (state.system_at, state.tail_at))
             # Known horizon: size the QSA indexer once instead of doubling
             # mid-prefill (see _reserve_qsa_index_capacity).
             self._reserve_qsa_index_capacity(
