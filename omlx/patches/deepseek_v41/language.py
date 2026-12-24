@@ -1157,6 +1157,7 @@ class Block(nn.Module):
                 )
             if tail < full_len:
                 cache[1] = None
+                _keep_ids(shared, tail)
             h, pre, x = h[:, -tail:], pre[:, -tail:], x[:, -tail:]
             if image_mask is not None:
                 image_mask = image_mask[:, -tail:]
@@ -1192,6 +1193,12 @@ class Block(nn.Module):
             fc,
         )
         return h, fp
+
+
+def _keep_ids(shared, rows):
+    for name in ("idx", "candidates"):
+        if name in shared:
+            shared[name] = shared[name][:, -rows:]
 
 
 def _join_ids(held, rows):
@@ -1449,15 +1456,16 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             "idx": idx,
             "candidates": candidates,
         }
-        captured = {}
+        captured, end = {}, start + h.shape[1]
         for j in range(mid + 1, len(stage)):
             i, layer = stage[j]
             if capture and i in self._config.dspark_target_layer_ids:
                 captured[i] = mx.mean(h, axis=2)
-            h, pre = layer(h, pre, rc[j], shared, start, None, ced_tail=h.shape[1])
+            tail = self._config.ced_tail(i)
+            h, pre = layer(h, pre, rc[j], shared, end - h.shape[1], None, ced_tail=tail)
             mx.async_eval(h, pre)
         rc[mid].set_pending(None)
-        return captured
+        return {i: rows[:, -h.shape[1] :] for i, rows in captured.items()}
 
     def _stages_decode_fused(self):
         """Whether the fused decode supports the layers of every stage.
@@ -1707,7 +1715,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         c = self._config
         exact_min = max(32, -(-4 * c.n_routed_experts // c.n_activated_experts))
 
-        if i == ced_mid and any(tail is not None for *_, tail in active):
+        if i >= ced_mid and any(tail is not None for *_, tail in active):
             if hasattr(layer.attn, "compressor"):
                 ap, ao, ac = hc_mixes(
                     h, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, c
@@ -1760,11 +1768,12 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 cursor = 0
                 for r, b, e, st, tail in active:
                     if tail is not None:
-                        keep = min(int(tail), e - b)
+                        keep = min(c.ced_tail(i), e - b)
                         sl = e - keep
                         new_st = st + (e - b) - keep
                         if keep < e - b:
                             rc[r][j][1] = None
+                            _keep_ids(shared_rows[r], keep)
                         h_parts.append(h[:, sl:e])
                         pre_parts.append(pre[:, sl:e])
                         new_active.append((r, cursor, cursor + keep, new_st, tail))
@@ -1881,7 +1890,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             orig_starts.append(start)
             orig_lens.append(length)
             skip_decoder_rows.append(skip_dec)
-            out_lens.append(min(ced_tail, length) if ced_tail is not None else length)
+            last_rows = length if ced_tail is None else c.ced_tail(c.n_layers - 1)
+            out_lens.append(min(last_rows, length))
             active.append((r, begin, end, start, ced_tail))
 
         h = mx.repeat(self.embed(input_ids)[..., None, :], c.hc_mult, -2)
@@ -2002,6 +2012,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                                     for dj, (di, dlayer) in enumerate(
                                         stage[j + 1 :], start=j + 1
                                     ):
+                                        size = hr.shape[1]
                                         if capture and di in c.dspark_target_layer_ids:
                                             captured_rows[r][di] = mx.mean(hr, axis=2)
                                         hr, pr = dlayer(
@@ -2011,8 +2022,11 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                                             shared_rows[r],
                                             st,
                                             None,
-                                            ced_tail=tail,
+                                            ced_tail=(
+                                                None if tail is None else c.ced_tail(di)
+                                            ),
                                         )
+                                        st += size - hr.shape[1]
                                         mx.async_eval(hr, pr)
                                 for dj in range(j + 1, len(stage)):
                                     for r in range(num_rows):
@@ -2271,7 +2285,11 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             shared,
                             query_start,
                             image_mask,
-                            ced_tail=ced_tail if i >= ced_mid else None,
+                            ced_tail=(
+                                c.ced_tail(i)
+                                if ced_tail is not None and i >= ced_mid
+                                else None
+                            ),
                         )
                     if i == ced_mid and ced_tail is not None:
                         h, pre = _ced_decoder_input(

@@ -329,8 +329,10 @@ class ModelConfig:
             * split.experts[rank],
         )
 
-    def ced_tail(self) -> int:
-        return (self.n_layers - self.n_layers // 2) * (self.window_size - 1) + 1
+    def ced_tail(self, layer: int | None = None) -> int:
+        """Rows ``layer`` (default: the midpoint) reads for an exact last row and window."""
+        first = self.n_layers // 2 if layer is None else layer
+        return (self.n_layers - first) * (self.window_size - 1) + 1
 
     def ced_layout_supported(self) -> bool:
         # CED requires an even split whose midpoint CSA2 layer owns the whole
