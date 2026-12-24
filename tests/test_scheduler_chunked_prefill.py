@@ -48,6 +48,7 @@ from omlx.scheduler import (
     _PrefillEvictionNeeded,
     _PrefillState,
 )
+from omlx.speculative.dflash import depth as draft_depth
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -179,6 +180,30 @@ def test_prefill_interrupts_mtp_cost_timing(chunked):
     assert model.chunk_lengths == [8]
     assert policy.cycle_time_ms("mtp", 2.0, 2.02) is None
     assert abs(policy.cycle_time_ms("mtp", 2.025, 2.04) - 20) < 1e-6
+
+
+def test_prefill_chunk_is_not_learned_as_a_lone_request_cycle_cost(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(draft_depth, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    stats = draft_depth.SizerStats()
+    sizer = draft_depth.ConfidenceSizer(stats, 7, 7, reads=True)
+    scheduler, model = _make_recording_scheduler("qwen3_5_moe")
+    scheduler.batch_generator = SimpleNamespace(
+        _generation_batch=SimpleNamespace(
+            _omlx_mtp_state=SimpleNamespace(depth_sizer=sizer)
+        )
+    )
+    state = _make_prefill_state(scheduler, _make_request("timing"), n_remaining=8)
+    for cycle in range(4):
+        sizer.begin(None, 7)
+        sizer.note(2, 1)
+        clock[0] += 0.05
+        if cycle == 1:
+            with patch("omlx.scheduler._sync_and_clear_cache"):
+                scheduler._step_prefill_chunk(state)
+            clock[0] += 0.5
+    assert model.chunk_lengths == [8]
+    assert stats.table(0)[1] == {2: [pytest.approx(50.0), 1]}
 
 
 def test_prefill_chunk_forward_is_counted():
