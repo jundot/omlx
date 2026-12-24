@@ -737,7 +737,7 @@ class TestPagedSSDCacheManager:
             )
             files.append((path, size))
         assert PagedSSDCacheManager.warm_files(
-            files, threading.Event(), True, chunk_bytes=1024
+            files, threading.Event(), chunk_bytes=1024
         ) == (3, 3 * size - 2 * (8192 + 2048))
 
     def test_enforce_size_limit(self, tmp_path: Path):

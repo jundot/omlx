@@ -11686,7 +11686,6 @@ class Scheduler:
                 PagedSSDCacheManager.warm_files,
                 files,
                 self._ssd_prefetch_stop,
-                not self.config.hot_cache_max_size,
             ),
             started_s=time.monotonic(),
             blocks=len(files),
