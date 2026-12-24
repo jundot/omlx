@@ -142,10 +142,10 @@ def _affine(formats):
 
 
 def gemv_fp8(x, a, b=None, tiles=False):
-    """MXFP8 / affine GEMV of one vector. tiles: affine projections take the matrix-tile
-    kernel of gemv_fp8_nb (as verify blocks do) instead of the faster rows kernel."""
-    if tiles and _affine(_pair_formats(a, b)):
-        ya, yb = gemv_fp8_nb(x.reshape(1, -1), a, b)
+    """MXFP8 / affine GEMV of one vector. tiles: take the matrix-tile kernel of
+    gemv_fp8_nb where verify blocks do, instead of the rows kernel."""
+    if tiles and (DN.nax_enabled() or _affine(_pair_formats(a, b))):
+        ya, yb = gemv_fp8_nb(x.reshape(1, -1), a, b, mma=True)
         return ya.reshape(-1), (yb.reshape(-1) if b is not None else None)
     na, k = a.weight.shape[0], a.input_dims
     nb = 0 if b is None else b.weight.shape[0]
@@ -173,7 +173,7 @@ def attn_mid(att, qa, kv_in, cos, sin, c):
 
 
 def wqb_rope(att, qrq, cos, sin, c, tiles=False):
-    if tiles and _affine((DM.weight_format(att.wq_b),)):
+    if tiles and (DN.nax_enabled() or _affine((DM.weight_format(att.wq_b),))):
         return wqb_rope_nb(att, qrq.reshape(1, -1), cos.reshape(1, -1), sin.reshape(1, -1), c, True).reshape(-1)
     nq = c.n_heads * c.head_dim
     return DL.kernel("wqb_rope", (DM.weight_format(att.wq_b),))(
@@ -995,10 +995,8 @@ def decode_block_nb(blk, h, pre, caches, shareds, starts, c, together=True):
     coef_a, x, xq, _ = mix_nb(blk, "attn", c, hf, pre.reshape(b_n, hc))
     ap, ao, ac = coef_a[:, :hc], coef_a[:, hc:2 * hc], coef_a[:, 2 * hc:]
     tiles = DM.use_mma(b_n) or getattr(blk, "_omlx_verify_exact", False)
-    # Below MMA_MIN_BATCH, MXFP8 projections take matrix tiles only where requests verify
-    # together (their shared verify runs on tiles); the rows kernels are faster there.
-    mx_tiles = DM.use_mma(b_n) or (together and getattr(blk, "_omlx_verify_exact", False))
     exact = getattr(blk, "_omlx_verify_exact", False)
+    mx_tiles = DM.use_mma(b_n) or (exact and (together or DN.nax_enabled()))
     qa, kv_in = _qa_kv_nb(att, x, xq, mx_tiles, exact)
     cos, sin = _cos_sin_nb(c, bool(ratio), starts)
     qr, qrq, packed = attn_mid_nb(att, qa, kv_in, cos, sin, c)
@@ -1114,9 +1112,7 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
     coef_a, x, xq, _ = mix_nb(blk, "attn", c, hf, pre.reshape(t_n, hc))
     ap, ao, ac = coef_a[:, :hc], coef_a[:, hc:2 * hc], coef_a[:, 2 * hc:]
     tiles = getattr(blk, "_omlx_verify_exact", False)
-    # One request keeps one-token decode's MXFP8 row kernels; several requests run on matrix
-    # tiles, as their batched decode does.
-    mx_tiles = tiles and b_n > 1
+    mx_tiles = tiles and (b_n > 1 or DN.nax_enabled())
     qa, kv_in = _qa_kv_nb(att, x, xq, mx_tiles, True)
     positions = [s + j for s in starts for j in range(r_n)]
     cos, sin = _cos_sin_nb(c, bool(ratio), positions)
