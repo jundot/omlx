@@ -10,7 +10,7 @@ import SwiftUI
 
 enum AppSection: String, Hashable, CaseIterable, Identifiable, Sendable {
     case server, status, appearance, network, performance, askAI, logs
-    case models, downloads, integrations, quantization, chat
+    case models, downloads, integrations, quantization, chat, endpoints
     case throughputBench, accuracyBench, contextBench
     case security, about
 
@@ -34,6 +34,10 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable, Sendable {
             return String(localized: "sidebar.chat",
                           defaultValue: "Chat",
                           comment: "Sidebar row label / navigation title for the in-app Chat section")
+        case .endpoints:
+            return String(localized: "sidebar.endpoints",
+                          defaultValue: "Endpoints",
+                          comment: "Sidebar row label / navigation title for the Endpoints section")
         case .askAI:
             return String(localized: "sidebar.askAI",
                           defaultValue: "Ask AI",
@@ -95,6 +99,7 @@ enum AppSection: String, Hashable, CaseIterable, Identifiable, Sendable {
         case .network:         return "network"
         case .performance:     return "bolt.fill"
         case .chat:            return "bubble.left.and.bubble.right"
+        case .endpoints:       return "arrow.left.arrow.right"
         case .askAI:           return "text.bubble"
         case .status:          return "gauge.with.dots.needle.50percent"
         case .appearance:      return "paintbrush"

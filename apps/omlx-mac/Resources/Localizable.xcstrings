@@ -1,6 +1,60 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "chat.api.help.completions" : {
+      "comment" : "Tooltip on the Chat API picker for the text completion API; the argument is the path",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@: Das Modell setzt den reinen Text fort, ohne Chat-Vorlage, Bilder und Tools."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@: the model continues the plain text, without chat template, images or tools."
+          }
+        }
+      }
+    },
+    "chat.api.help.messages" : {
+      "comment" : "Tooltip on the Chat API picker for the Anthropic Messages API; the argument is the path",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ (Anthropic). Min P und die Penalties werden nicht mitgeschickt."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ (Anthropic). Min P and the penalties are not sent."
+          }
+        }
+      }
+    },
+    "chat.api.label" : {
+      "comment" : "Accessibility label of the Chat picker for the server API",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server-Schnittstelle"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Server API"
+          }
+        }
+      }
+    },
     "chat.button.attach" : {
       "comment" : "Tooltip on the Chat button that attaches images to the next message",
       "extractionState" : "manual",
@@ -681,6 +735,24 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "The model list couldn't be loaded."
+          }
+        }
+      }
+    },
+    "chat.notice.completions_no_images" : {
+      "comment" : "Notice on the Chat screen when images are attached while the plain text Completions API is chosen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Schnittstelle „Completions“ nimmt nur Text an. Wählen Sie für Nachrichten mit Bildern eine andere."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The Completions API takes text only. Pick another API for messages with images."
           }
         }
       }
@@ -1833,6 +1905,960 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Web search: %@"
+          }
+        }
+      }
+    },
+    "endpoints.answer" : {
+      "comment" : "Endpoints screen label of the kind of answer a question wants",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Art der Antwort"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Answer Type"
+          }
+        }
+      }
+    },
+    "endpoints.answer.choice" : {
+      "comment" : "Answer type: one of several options",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auswahl"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choice"
+          }
+        }
+      }
+    },
+    "endpoints.answer.score" : {
+      "comment" : "Answer type: a level on a scale",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stufe"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Score"
+          }
+        }
+      }
+    },
+    "endpoints.answer.yes_no" : {
+      "comment" : "Answer type: yes or no",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ja/Nein"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Yes/No"
+          }
+        }
+      }
+    },
+    "endpoints.copy" : {
+      "comment" : "Button that copies the JSON response",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Antwort kopieren"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Copy Response"
+          }
+        }
+      }
+    },
+    "endpoints.documents" : {
+      "comment" : "Endpoints screen label of the documents to rerank",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dokumente, eines pro Zeile"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Documents, one per line"
+          }
+        }
+      }
+    },
+    "endpoints.error.file" : {
+      "comment" : "Endpoints screen error when no audio file is chosen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wählen Sie zuerst eine Audiodatei aus."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose an audio file first."
+          }
+        }
+      }
+    },
+    "endpoints.error.options" : {
+      "comment" : "Endpoints screen error when a choice or score question has too few options",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geben Sie mindestens zwei Optionen an, durch Kommas getrennt."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enter at least two options, separated by commas."
+          }
+        }
+      }
+    },
+    "endpoints.error.text" : {
+      "comment" : "Endpoints screen error when a text field is empty",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Füllen Sie zuerst alle Textfelder aus."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fill in all text fields first."
+          }
+        }
+      }
+    },
+    "endpoints.error.tokens" : {
+      "comment" : "Endpoints screen error when the token list for detokenize is not numeric",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geben Sie Token-IDs als Zahlen ein, getrennt durch Leerzeichen oder Kommas."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enter token IDs as numbers, separated by spaces or commas."
+          }
+        }
+      }
+    },
+    "endpoints.example.documents" : {
+      "comment" : "Example documents for reranking, one per line",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bananen enthalten viel Kalium.\nWien ist die Hauptstadt von Österreich.\nBerlin ist die Hauptstadt von Deutschland."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bananas are rich in potassium.\nVienna is the capital of Austria.\nBerlin is the capital of Germany."
+          }
+        }
+      }
+    },
+    "endpoints.example.embeddings" : {
+      "comment" : "Example texts for embeddings, one per line: two similar sentences and an unrelated one",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Katze schläft auf dem Sofa.\nEin Kätzchen döst auf der Couch.\nDie Börse ist heute gefallen."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The cat sleeps on the sofa.\nA kitten naps on the couch.\nThe stock market fell today."
+          }
+        }
+      }
+    },
+    "endpoints.example.query" : {
+      "comment" : "Example search query for reranking",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Was ist die Hauptstadt von Österreich?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "What is the capital of Austria?"
+          }
+        }
+      }
+    },
+    "endpoints.example.question" : {
+      "comment" : "Example yes/no question about the example text",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ist das dringend?"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Is this urgent?"
+          }
+        }
+      }
+    },
+    "endpoints.example.sentence" : {
+      "comment" : "Example input text on the Endpoints screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Seit dem letzten Update schlägt die Bezahlung bei allen Kunden fehl."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The checkout fails for every customer since the last update."
+          }
+        }
+      }
+    },
+    "endpoints.file" : {
+      "comment" : "Endpoints screen label of the audio file",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Audiodatei"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Audio File"
+          }
+        }
+      }
+    },
+    "endpoints.file.choose" : {
+      "comment" : "Button that chooses an audio file on the Endpoints screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auswählen …"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose…"
+          }
+        }
+      }
+    },
+    "endpoints.hint.audio_process" : {
+      "comment" : "What the audio processing endpoint does",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bereinigt oder trennt den Ton einer Audiodatei."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cleans up or separates the sound of an audio file."
+          }
+        }
+      }
+    },
+    "endpoints.hint.count_tokens" : {
+      "comment" : "What the Anthropic count_tokens endpoint does",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zählt die Tokens einer Nachricht samt Chat-Vorlage."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Counts the tokens of a message, chat template included."
+          }
+        }
+      }
+    },
+    "endpoints.hint.decisions" : {
+      "comment" : "What the decisions and System One endpoints do",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Beantwortet eine Frage zu einem Text mit Wahrscheinlichkeiten."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Answers a question about a text with probabilities."
+          }
+        }
+      }
+    },
+    "endpoints.hint.detokenize" : {
+      "comment" : "What the detokenize endpoint does",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Macht aus Token-IDs wieder Text."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Turns token IDs back into text."
+          }
+        }
+      }
+    },
+    "endpoints.hint.embeddings" : {
+      "comment" : "What the embeddings endpoint does on the Endpoints screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wandelt jede Zeile in einen Vektor um und vergleicht ihn mit dem ersten."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Turns each line into a vector and compares it with the first."
+          }
+        }
+      }
+    },
+    "endpoints.hint.rerank" : {
+      "comment" : "What the rerank endpoint does",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sortiert Dokumente danach, wie gut sie zur Suchanfrage passen."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sorts documents by how well they answer the query."
+          }
+        }
+      }
+    },
+    "endpoints.hint.speech" : {
+      "comment" : "What the speech endpoint does",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Liest einen Text vor."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reads a text aloud."
+          }
+        }
+      }
+    },
+    "endpoints.hint.tokenize" : {
+      "comment" : "What the tokenize endpoint does",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zeigt die Token-IDs eines Textes."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shows the token IDs of a text."
+          }
+        }
+      }
+    },
+    "endpoints.hint.transcription" : {
+      "comment" : "What the transcription endpoint does",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schreibt auf, was in einer Audiodatei gesprochen wird."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Writes down what is said in an audio file."
+          }
+        }
+      }
+    },
+    "endpoints.model" : {
+      "comment" : "Endpoints screen model picker label",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Modell"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Model"
+          }
+        }
+      }
+    },
+    "endpoints.model.none" : {
+      "comment" : "Shown when no model fits the endpoint; the argument lists the model types that would",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kein passendes Modell installiert (%@)."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No suitable model is installed (%@)."
+          }
+        }
+      }
+    },
+    "endpoints.name.audio_process" : {
+      "comment" : "Endpoint name: speech enhancement and source separation",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Audiobearbeitung"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Audio Processing"
+          }
+        }
+      }
+    },
+    "endpoints.name.count_tokens" : {
+      "comment" : "Endpoint name: Anthropic token counting",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tokens zählen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Count Tokens"
+          }
+        }
+      }
+    },
+    "endpoints.name.decisions" : {
+      "comment" : "Endpoint name: OpenAI Decisions API",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Entscheidungen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Decisions"
+          }
+        }
+      }
+    },
+    "endpoints.name.detokenize" : {
+      "comment" : "Endpoint name: token IDs to text",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tokens in Text"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Detokenize"
+          }
+        }
+      }
+    },
+    "endpoints.name.embeddings" : {
+      "comment" : "Endpoint name: turns texts into vectors",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Embeddings"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Embeddings"
+          }
+        }
+      }
+    },
+    "endpoints.name.rerank" : {
+      "comment" : "Endpoint name: sorts documents by relevance",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reranking"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Rerank"
+          }
+        }
+      }
+    },
+    "endpoints.name.speech" : {
+      "comment" : "Endpoint name: text to speech",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sprachausgabe"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Speech"
+          }
+        }
+      }
+    },
+    "endpoints.name.systemone" : {
+      "comment" : "Endpoint name: TypeSafe System One API",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "System One"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "System One"
+          }
+        }
+      }
+    },
+    "endpoints.name.tokenize" : {
+      "comment" : "Endpoint name: text to token IDs",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Text in Tokens"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tokenize"
+          }
+        }
+      }
+    },
+    "endpoints.name.transcription" : {
+      "comment" : "Endpoint name: speech to text",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transkription"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Transcription"
+          }
+        }
+      }
+    },
+    "endpoints.options" : {
+      "comment" : "Endpoints screen label of the comma separated answer options",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Optionen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Options"
+          }
+        }
+      }
+    },
+    "endpoints.options.placeholder" : {
+      "comment" : "Placeholder for comma separated answer options",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "niedrig, mittel, hoch"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "low, medium, high"
+          }
+        }
+      }
+    },
+    "endpoints.play" : {
+      "comment" : "Button that plays the audio result",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abspielen"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Play"
+          }
+        }
+      }
+    },
+    "endpoints.query" : {
+      "comment" : "Endpoints screen label of the search query",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suchanfrage"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Query"
+          }
+        }
+      }
+    },
+    "endpoints.question" : {
+      "comment" : "Endpoints screen label of the question about the text",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Frage"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Question"
+          }
+        }
+      }
+    },
+    "endpoints.result" : {
+      "comment" : "Endpoints screen section header of the result",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ergebnis"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Result"
+          }
+        }
+      }
+    },
+    "endpoints.run" : {
+      "comment" : "Button that sends the request on the Endpoints screen",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Anfrage senden"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Send Request"
+          }
+        }
+      }
+    },
+    "endpoints.save" : {
+      "comment" : "Button that saves the audio result",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sichern …"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Save…"
+          }
+        }
+      }
+    },
+    "endpoints.subtitle" : {
+      "comment" : "Endpoints screen subtitle",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Schickt eine Anfrage an den laufenden Server. Die Chat-Schnittstellen finden Sie unter „Chat“."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sends one request to the running server. The chat APIs are on the Chat screen."
+          }
+        }
+      }
+    },
+    "endpoints.text" : {
+      "comment" : "Endpoints screen label of the input text",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Text"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Text"
+          }
+        }
+      }
+    },
+    "endpoints.texts" : {
+      "comment" : "Endpoints screen label of the texts to embed",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Texte, einer pro Zeile"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Texts, one per line"
+          }
+        }
+      }
+    },
+    "endpoints.title" : {
+      "comment" : "Endpoints screen title",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Endpunkte des Servers ausprobieren"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Try the server's endpoints"
+          }
+        }
+      }
+    },
+    "endpoints.tokens" : {
+      "comment" : "Endpoints screen label of the token IDs",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Token-IDs"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Token IDs"
+          }
+        }
+      }
+    },
+    "endpoints.voice" : {
+      "comment" : "Endpoints screen label of the speech voice",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Stimme"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Voice"
+          }
+        }
+      }
+    },
+    "endpoints.voice.placeholder" : {
+      "comment" : "Placeholder of the voice field when the model picks the voice",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatisch"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Automatic"
           }
         }
       }
@@ -6721,6 +7747,24 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Chat"
+          }
+        }
+      }
+    },
+    "sidebar.endpoints" : {
+      "comment" : "Sidebar row label / navigation title for the Endpoints section",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Endpunkte"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Endpoints"
           }
         }
       }

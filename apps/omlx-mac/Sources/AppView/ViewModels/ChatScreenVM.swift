@@ -213,6 +213,14 @@ final class ChatScreenVM {
         updateCurrent { $0.sampling = value }
     }
 
+    /// Server API that answers in this chat.
+    var currentAPI: ChatAPI { current.api ?? .chatCompletions }
+
+    func setAPI(_ api: ChatAPI) {
+        notice = nil
+        updateCurrent { $0.api = api == .chatCompletions ? nil : api }
+    }
+
     var webSearchOn: Bool { current.webSearch ?? false }
     var mcpToolsOn: Bool { current.mcpTools ?? true }
 
@@ -250,7 +258,8 @@ final class ChatScreenVM {
     }
 
     var activeToolCount: Int {
-        activeMCPTools(for: current).count + (webSearchOn ? 2 : 0)
+        guard currentAPI.takesImagesAndTools else { return 0 }
+        return activeMCPTools(for: current).count + (webSearchOn ? 2 : 0)
     }
 
     func newChat() {
@@ -313,6 +322,10 @@ final class ChatScreenVM {
         let model = currentModel
         guard !model.isEmpty else {
             notice = Self.noModelNotice
+            return
+        }
+        if !images.isEmpty, !currentAPI.takesImagesAndTools {
+            notice = Self.completionsNoImagesNotice
             return
         }
         if !images.isEmpty, let refusal = imageRefusal(model: model) {
@@ -478,12 +491,20 @@ final class ChatScreenVM {
         moveToTop(id)
         if let i = index(of: id) { persist(conversations[i]) }
 
-        guard let endpoint, let url = endpoint.httpURL(path: "/v1/chat/completions") else {
+        let api = conversations.first { $0.id == id }?.api ?? .chatCompletions
+        guard let endpoint, let url = endpoint.httpURL(path: api.path) else {
             fail(answer.id, in: id, message: AskAIConversation.describe(URLError(.cannotFindHost)))
             return
         }
-        let client = makeClient?(url, endpoint.apiKey)
-            ?? ChatCompletionClient(url: url, apiKey: endpoint.apiKey)
+        let client: any ChatStreaming
+        if let makeClient {
+            client = makeClient(url, endpoint.apiKey)
+        } else if api == .chatCompletions {
+            client = ChatCompletionClient(url: url, apiKey: endpoint.apiKey)
+        } else {
+            client = ChatAPIClient(api: api, url: url, apiKey: endpoint.apiKey,
+                                   maxTokens: currentModelInfo?.settings?.maxTokens ?? ChatAPI.defaultMaxTokens)
+        }
         let webSearch = current(id)?.webSearch ?? false
         let executor = ChatToolExecutor(endpoint: endpoint, webSearch: webSearch)
         let runTool = self.runTool
@@ -881,6 +902,12 @@ final class ChatScreenVM {
         String(localized: "chat.notice.no_model",
                defaultValue: "Pick a model first.",
                comment: "Notice on the Chat screen when no model is selected")
+    }
+
+    static var completionsNoImagesNotice: String {
+        String(localized: "chat.notice.completions_no_images",
+               defaultValue: "The Completions API takes text only. Pick another API for messages with images.",
+               comment: "Notice on the Chat screen when images are attached while the plain text Completions API is chosen")
     }
 
     static var tooManyImagesNotice: String {

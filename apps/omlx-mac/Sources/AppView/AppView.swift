@@ -186,6 +186,7 @@ struct AppView: View {
         case .performance:  PerformanceScreen()
         case .askAI:        AskAIScreen()
         case .chat:         ChatScreen()
+        case .endpoints:    EndpointsScreen(vm: services.endpoints)
         case .status:       StatusScreen()
         case .logs:         LogsScreen()
         case .models:
@@ -605,6 +606,7 @@ private struct SettingsSidebar: View {
                 SidebarRow(section: .integrations)
                 SidebarRow(section: .quantization)
                 SidebarRow(section: .chat)
+                SidebarRow(section: .endpoints)
             } header: {
                 Text(String(localized: "sidebar.group.models",
                             defaultValue: "Models",

@@ -396,6 +396,7 @@ private struct ChatHeader: View {
     var body: some View {
         HStack(spacing: 10) {
             modelPicker
+            apiPicker
             Button {
                 promptText = vm.current.systemPrompt
                 editingPrompt = true
@@ -438,6 +439,7 @@ private struct ChatHeader: View {
             }
             .buttonStyle(.omlx(vm.webSearchOn ? .normal : .plain, size: .small))
             .foregroundStyle(vm.webSearchOn ? theme.accent : theme.textSecondary)
+            .disabled(!vm.currentAPI.takesImagesAndTools)
             .help(vm.webSearchOn
                   ? String(localized: "chat.tools.web_search.on", defaultValue: "Web search is on",
                            comment: "Tooltip on the Chat web search button while it is on")
@@ -455,6 +457,7 @@ private struct ChatHeader: View {
                 }
             }
             .buttonStyle(.omlx(.plain, size: .small))
+            .disabled(!vm.currentAPI.takesImagesAndTools)
             .help(String(localized: "chat.tools.title", defaultValue: "Tools for this chat",
                          comment: "Title of the Chat tools popover"))
             .popover(isPresented: $showingTools, arrowEdge: .bottom) {
@@ -513,6 +516,36 @@ private struct ChatHeader: View {
                        comment: "Tooltip on the Chat model picker when the server model list failed to load")
               : String(localized: "chat.model.help", defaultValue: "Model for this chat",
                        comment: "Tooltip on the Chat model picker"))
+    }
+
+    private var apiPicker: some View {
+        Picker(selection: Binding(get: { vm.currentAPI }, set: { vm.setAPI($0) })) {
+            ForEach(ChatAPI.allCases) { Text(verbatim: $0.title).tag($0) }
+        } label: {
+            Text(String(localized: "chat.api.label", defaultValue: "Server API",
+                        comment: "Accessibility label of the Chat picker for the server API"))
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .frame(minWidth: 90, maxWidth: 150)
+        .disabled(vm.selectedIsStreaming)
+        .help(Self.apiHelp(vm.currentAPI))
+    }
+
+    /// Path and what the API leaves out, so a missing setting is no surprise.
+    private static func apiHelp(_ api: ChatAPI) -> String {
+        switch api {
+        case .chatCompletions, .responses:
+            return api.path
+        case .messages:
+            return String(localized: "chat.api.help.messages",
+                          defaultValue: "\(api.path) (Anthropic). Min P and the penalties are not sent.",
+                          comment: "Tooltip on the Chat API picker for the Anthropic Messages API; the argument is the path")
+        case .completions:
+            return String(localized: "chat.api.help.completions",
+                          defaultValue: "\(api.path): the model continues the plain text, without chat template, images or tools.",
+                          comment: "Tooltip on the Chat API picker for the text completion API; the argument is the path")
+        }
     }
 
     private var systemPromptEditor: some View {

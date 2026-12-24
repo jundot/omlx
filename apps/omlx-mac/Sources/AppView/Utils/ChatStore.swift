@@ -22,6 +22,8 @@ struct ChatConversation: Codable, Identifiable, Equatable, Sendable {
     var mcpTools: Bool?
     /// MCP servers whose tools are not offered in this chat.
     var disabledMCPServers: [String]?
+    /// Server API that answers in this chat; nil means chat completions.
+    var api: ChatAPI?
     /// Id of the web chat entry this chat was imported from, kept so a
     /// second import or an export round trip matches it again.
     var webID: String?

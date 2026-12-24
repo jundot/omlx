@@ -74,6 +74,9 @@ final class AppServices: NSObject {
     /// streaming while another section is shown.
     let chat = ChatScreenVM()
 
+    /// Endpoints screen; keeps inputs and results while another section is shown.
+    let endpoints = EndpointsScreenVM()
+
     @ObservationIgnored
     private weak var server: ServerProcess?
 
