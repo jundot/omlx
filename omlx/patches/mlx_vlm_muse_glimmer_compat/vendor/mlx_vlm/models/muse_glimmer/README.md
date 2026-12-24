@@ -19,6 +19,10 @@ than oMLX's mlx-vlm pin (`78b96eb`).
 2. `muse_glimmer.py` — public `encode_image()` alias for `_encode_image`
    so oMLX's vision feature cache can precompute/persist image features
    (`engine/vlm.py::_compute_vision_features` strategy 1).
+3. `processing_muse_glimmer.py`: `__call__` names `add_special_tokens`.
+   The chat template already emits BOS, and `process_inputs` drops the flag
+   for a processor that only takes `**kwargs`, so image prompts got a second
+   BOS and missed the text prefix cache.
 
 Upstream #1848 replaced the PR #1839 NormedEmbedding quantization
 workaround with the cleaner design we now carry: `embed_tokens` is a

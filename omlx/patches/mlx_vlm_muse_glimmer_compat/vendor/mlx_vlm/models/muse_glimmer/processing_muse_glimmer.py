@@ -154,6 +154,8 @@ class MuseGlimmerProcessor(ProcessorMixin):
         self,
         images=None,
         text: Optional[Union[str, List[str]]] = None,
+        # oMLX: process_inputs only forwards this when it is a named parameter.
+        add_special_tokens=False,
         **kwargs,
     ):
         image_inputs = {}
@@ -185,7 +187,9 @@ class MuseGlimmerProcessor(ProcessorMixin):
                 )
 
         return_tensors = kwargs.pop("return_tensors", None)
-        text_inputs = self.tokenizer(text, **kwargs)
+        text_inputs = self.tokenizer(
+            text, add_special_tokens=add_special_tokens, **kwargs
+        )
         data = to_mlx({**text_inputs, **image_inputs})
         return BatchFeature(data=data, tensor_type=return_tensors)
 
