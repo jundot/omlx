@@ -553,13 +553,29 @@ def test_cache_handler_restores_type_and_continuation():
     )
 
 
-def test_sensitivity_backward_runs_through_the_v41_kernels(monkeypatch):
+_ENGRAM = dict(
+    engram_layer_ids=(1, 3),
+    engram_num_embeddings=(72, 204),
+    engram_vocab_size=5,
+    engram_max_ngram_size=4,
+    engram_n_heads=2,
+    engram_head_dim=32,
+    engram_compressed_vocab_size=64,
+)
+
+
+@pytest.mark.parametrize("length,ngrams", [(32, {}), (80, _ENGRAM)])
+def test_sensitivity_backward_runs_through_the_v41_kernels(monkeypatch, length, ngrams):
     model = Model(
-        tiny(n_heads=64, head_dim=512, n_routed_experts=8, n_activated_experts=6)
+        tiny(
+            n_heads=64, head_dim=512, n_routed_experts=8, n_activated_experts=6, **ngrams
+        )
     )
     load_reference_weights(model)
+    if ngrams:
+        model.language_model.set_token_map(np.arange(64))
     model.set_dtype(mx.bfloat16)
-    tokens = (mx.arange(64).reshape(2, 32) * 7 % 60 + 1).astype(mx.int32)
+    tokens = (mx.arange(2 * length).reshape(2, length) * 7 % 60 + 1).astype(mx.int32)
     monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
     before = model.language_model(tokens[:1])
     config = {"model_type": "deepseek_v41", "n_routed_experts": 8}
@@ -1520,17 +1536,6 @@ def run_two_ranks(tmp_path, script, *args):
 @pytest.mark.slow
 def test_pipelined_forward_matches_single_process(tmp_path):
     run_two_ranks(tmp_path, _PIPELINE_RANK, Path(__file__).parent)
-
-
-_ENGRAM = dict(
-    engram_layer_ids=(1, 3),
-    engram_num_embeddings=(72, 204),
-    engram_vocab_size=5,
-    engram_max_ngram_size=4,
-    engram_n_heads=2,
-    engram_head_dim=32,
-    engram_compressed_vocab_size=64,
-)
 
 
 def test_cluster_stage_loads_only_its_text_weights(tmp_path):

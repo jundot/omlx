@@ -7317,9 +7317,11 @@ class Scheduler:
     def _next_chunk_fits_beside_pool(self, next_tokens: int, kv_len: int) -> bool:
         if next_tokens <= 0 or getattr(self.model, "bounds_prefill_pool", False) is not True:
             return False
+        current = self._current_usage_bytes()
+        if 0 < self._memory_limit_bytes < current:
+            return False
         target = Scheduler._prefill_peak_target(self)
-        predicted = self._predicted_chunk_transient(next_tokens, kv_len)
-        return self._current_usage_bytes() + predicted <= target
+        return current + self._predicted_chunk_transient(next_tokens, kv_len) <= target
 
     def _should_clear_after_chunk(self, next_tokens: int = 0, kv_len: int = 0) -> bool:
         """Whether the end-of-chunk Metal pool flush should run.

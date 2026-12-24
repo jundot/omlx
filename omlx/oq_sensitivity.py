@@ -154,7 +154,7 @@ def _gpu_hidden(module):
 
 
 _V41 = "omlx.patches.deepseek_v41."
-_V41_DISPATCH_MODULES = ("language", "routing", "hyper_connection")
+_V41_DISPATCH_MODULES = ("language", "routing", "hyper_connection", "engram")
 _V41_ACTIVATION_MODULES = ("language", "quantization")
 _V41_ATTENTION_KV_FORMATS = frozenset({(8, 32, False), (4, 16, True)})
 

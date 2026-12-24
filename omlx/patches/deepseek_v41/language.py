@@ -574,7 +574,7 @@ class Expert(nn.Module):
         )
 
     def sorted_rows(self, x, row_map, indices, weights):
-        if not all(
+        if mx.default_device() != mx.gpu or not all(
             isinstance(p, QuantizedProjection) and p.quantize_input and "bias" not in p
             for p in (self.w1, self.w3, self.w2)
         ):

@@ -284,6 +284,8 @@ class TestConditionalChunkClear:
         s._predicted_chunk_transient = lambda n, kv_len: 50
         with patch.object(Scheduler, "_prefill_peak_target", return_value=150):
             assert s._should_clear_after_chunk(next_tokens, 0) is clears
+            s._memory_limit_bytes = usage - 1
+            assert s._should_clear_after_chunk(next_tokens, 0)
 
     def test_clears_when_guard_off(self):
         s = _make_scheduler()

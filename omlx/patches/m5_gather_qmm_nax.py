@@ -1326,7 +1326,7 @@ METAL_FUNC void store_rounded(
   for (short i = 0; i < kTM; i++) {
     for (short h = 0; h < 2; h++) {
       const int r = i * 16 + h * 8 + sc.y;
-      const float route = a.route_weights[row0 + min(r, max(rows, 1) - 1)];
+      const float route = rows > 0 ? a.route_weights[row0 + min(r, rows - 1)] : 0.0f;
       for (short j = 0; j < 4; j++) {
         const float g = min(float(static_cast<T>(D.frag_at(i, 0)[h * 4 + j])), a.bound);
         const float u = clamp(float(static_cast<T>(D.frag_at(i, 1)[h * 4 + j])), -a.bound, a.bound);
