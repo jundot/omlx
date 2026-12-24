@@ -918,9 +918,15 @@ class MemoryMonitor:
         self, query_tokens: int, cache_tokens: int
     ) -> bool:
         profile = self._prefill_memory_profile
-        return isinstance(
-            profile, _Qwen4ExpPrefillMemoryProfile
-        ) and qwen4_gathered_prefill_route(
+        if not isinstance(profile, _Qwen4ExpPrefillMemoryProfile):
+            return False
+        if cache_tokens + query_tokens <= profile.indexer_budget:
+            return False
+        if query_tokens == 1:
+            return True
+        if profile.kv_dtype_size != profile.dtype_size and query_tokens >= 2:
+            return True
+        return qwen4_gathered_prefill_route(
             query_tokens, cache_tokens, profile.indexer_budget
         )
 
