@@ -128,6 +128,7 @@ class TestMtpBoundaryCommit:
         prepare=None,
         draft_calls=None,
         commit_align=4,
+        copied=False,
     ):
         import mlx.core as mx
 
@@ -153,6 +154,7 @@ class TestMtpBoundaryCommit:
             next_main=mx.array([15], dtype=mx.uint32),
             drafts=mx.array(draft_ids, dtype=mx.uint32),
             draft_lps=[mx.zeros((32,)) for _ in draft_ids],
+            copy_drafts=copied,
         )
         if context_copy is not None:
             state.context_copy = context_copy
@@ -232,6 +234,25 @@ class TestMtpBoundaryCommit:
             assert draft_calls[0][1] is block
         else:
             assert draft_calls[0] is None
+
+    def test_a_copied_window_queues_no_block(self, monkeypatch):
+        def prepare(*args, **kwargs):
+            raise AssertionError("queued behind a copy")
+
+        copier = SimpleNamespace(
+            wide_window=False,
+            extend=lambda history, committed: False,
+            propose=lambda limit: [],
+            observe=lambda accepted, drafted: None,
+        )
+        self._run_full_accept_cycle(
+            monkeypatch,
+            emitted=0,
+            drafts=3,
+            prepare=prepare,
+            copied=True,
+            context_copy=copier,
+        )
 
     def test_dspark_predraft_discarded_after_dense_redraw(self, monkeypatch):
         queued = []

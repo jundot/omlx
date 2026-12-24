@@ -5479,6 +5479,7 @@ def _run_verify_cycle_chain(
     if (
         k > 0
         and drafter is None
+        and not copy_cycle
         and sync is None
         and not defer_commit
         and draft_jobs is None
