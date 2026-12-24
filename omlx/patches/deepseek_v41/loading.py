@@ -4,6 +4,8 @@
 import fcntl
 import json
 import logging
+import re
+import struct
 from contextlib import ExitStack, closing
 from dataclasses import replace
 from pathlib import Path
@@ -13,6 +15,7 @@ from mlx.utils import tree_flatten
 from mlx_lm.generate import wired_limit
 from transformers import PreTrainedTokenizerFast
 
+from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
 
 from ...oqh import format as oqh_format
@@ -20,6 +23,7 @@ from ...oqh.modules import from_tensors as oqh_module
 from ...oqh.trellis import WORDS, TrellisExperts, TrellisLinear
 from ...oqh.trellis import install as install_trellis
 from ..mlx_lm_mtp import get_mtp_depth
+from . import decode_fused
 from .a8 import MIN_TOKENS_FLOOR, tag_dense_a8
 from .config import ModelConfig
 from .convert import iter_source_weights, source_engram_tables
@@ -33,14 +37,41 @@ from .storage import DiskEngramEmbedding, EngramPrefetch, TensorFile, decode_arr
 logger = logging.getLogger(__name__)
 
 
-def _load_shard(path):
+class _ShardWithoutKeys:
+    def __init__(self, reader, skip):
+        size = struct.unpack("<Q", reader.read(8))[0]
+        header = json.loads(reader.read(size))
+        kept = {k: v for k, v in header.items() if not k.startswith(skip)}
+        kept = json.dumps(kept, separators=(",", ":"), ensure_ascii=False).encode()
+        self._head = struct.pack("<Q", size) + kept.ljust(size)
+        reader.seek(0)
+        self._reader = reader
+        self.name, self.seek, self.tell = reader.name, reader.seek, reader.tell
+
+    @property
+    def closed(self):
+        return self._reader.closed
+
+    def readinto(self, buffer):
+        start = self.tell()
+        if start >= len(self._head):
+            return self._reader.readinto(buffer)
+        count = min(len(buffer), len(self._head) - start)
+        buffer[:count] = self._head[start : start + count]
+        self.seek(start + count)
+        if count < len(buffer):
+            count += self._reader.readinto(memoryview(buffer)[count:]) or 0
+        return count
+
+
+def _load_shard(path, skip=()):
     # The model retains a full Metal copy. Avoid filling the unified file cache
     # with a second copy of hundreds of GiB of ordinary checkpoint weights.
     with Path(path).open("rb") as reader:
         nocache = getattr(fcntl, "F_NOCACHE", None)
         if nocache is not None:
             fcntl.fcntl(reader.fileno(), nocache, 1)
-        values = mx.load(reader)
+        values = mx.load(_ShardWithoutKeys(reader, skip) if skip else reader)
         # File-object reads must finish before the descriptor is closed.
         mx.eval(values)
     # CPU file reads alone do not submit GPU work. Establish Metal residency
@@ -162,6 +193,14 @@ def load(
             raise ValueError("Expected a DeepSeek V4.1 checkpoint")
         format_spec = {"engram_tables": source_engram_tables(mapping, raw)}
     config = ModelConfig.from_dict(raw)
+    name = path.parent.parent.name if path.parent.name == "snapshots" else path.name
+    if (
+        re.search(r"(?<!\d)1214(?!\d)", name)
+        and config.n_layers == 40
+        and config.n_routed_experts == 384
+    ):
+        config.bos_sink_guard = True
+        logger.info("DeepSeek V4.1 1214 BOS-sink expert guard enabled")
     whole_config = None
     if stage is not None or tensor is not None:
         if source_checkpoint:
@@ -517,6 +556,9 @@ def load(
         if config.a8_prefill:
             tagged = tag_dense_a8(model.language_model, config.a8_prefill_min_tokens)
             logger.info("DeepSeek V4.1 dense A8 prefill on %d projections", tagged)
+        if is_nax_available():
+            for layer in model.language_model.pipeline_layers:
+                decode_fused._woa_mxfp8(layer.attn)
         model.eval()
         return model, processor
     except BaseException:

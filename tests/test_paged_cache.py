@@ -6,11 +6,13 @@ This module tests the block-based paged KV cache management following vLLM's
 architecture, adapted for MLX on Apple Silicon.
 """
 
+import threading
 from typing import List
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+import omlx.cache.paged_cache as paged_cache_module
 from omlx.cache.paged_cache import (
     BlockHash,
     BlockHashToBlockMap,
@@ -679,6 +681,36 @@ class TestPagedCacheManager:
         assert "req-001" not in manager.request_tables
         assert manager.free_blocks == initial_free + 3
 
+    def test_block_hash_is_computed_outside_the_lock(self, monkeypatch):
+        """Store and lookup hash before taking the lock, under the live revision."""
+        manager = PagedCacheManager(block_size=4, max_blocks=10, initial_blocks=10)
+        manager.cache_revision = "first"
+        lock_free = []
+        real_hash = paged_cache_module.compute_block_hash
+
+        def probe_lock(*args, **kwargs):
+            # The lock is reentrant, so only another thread can tell.
+            def probe():
+                acquired = manager._lock.acquire(blocking=False)
+                if acquired:
+                    manager._lock.release()
+                lock_free.append(acquired)
+
+            thread = threading.Thread(target=probe)
+            thread.start()
+            thread.join()
+            return real_hash(*args, **kwargs)
+
+        monkeypatch.setattr(paged_cache_module, "compute_block_hash", probe_lock)
+
+        tokens = [1, 2, 3, 4]
+        block = manager.get_new_blocks(1)[0]
+        manager.register_block_hash(block, tokens, None)
+        assert manager.find_cached_block(tokens, None) is block
+        manager.cache_revision = "second"
+        assert manager.find_cached_block(tokens, None) is None
+        assert lock_free == [True, True, True]
+
     def test_find_shared_prefix(self):
         """Test finding shared prefix blocks."""
         manager = PagedCacheManager(block_size=4, max_blocks=100, initial_blocks=100)
@@ -1066,6 +1098,31 @@ class TestPagedCacheManager:
         half = _TAIL_INDEX_PER_PARENT // 2
         assert len(tails) == _TAIL_INDEX_PER_PARENT + half
         assert [h for h in tails if manager.is_shared_tail(h)] == shared[-half:]
+
+    def test_tail_index_evicts_least_recently_used_parent(self, monkeypatch):
+        manager = PagedCacheManager(
+            block_size=4, max_blocks=100, model_name="test-model", initial_blocks=100
+        )
+        monkeypatch.setattr("omlx.cache.paged_cache._TAIL_INDEX_MAX_PARENTS", 2)
+        first_parent = self._register_full(manager, None, [1, 2, 3, 4])
+        first_tail = self._register_tail(manager, first_parent, [5, 6])
+        second_parent = self._register_full(manager, None, [7, 8, 9, 10])
+        second_tail = self._register_tail(manager, second_parent, [11, 12])
+        manager.register_tail_block(first_parent, first_tail, 2, shared=True)
+        manager.register_tail_block(second_parent, second_tail, 2, shared=True)
+
+        _, num_tokens = manager.get_computed_blocks([1, 2, 3, 4, 5, 6])
+        assert num_tokens == 6
+
+        third_parent = self._register_full(manager, None, [13, 14, 15, 16])
+        self._register_tail(manager, third_parent, [17, 18])
+
+        _, num_tokens = manager.get_computed_blocks([1, 2, 3, 4, 5, 6])
+        assert num_tokens == 6
+        _, num_tokens = manager.get_computed_blocks([7, 8, 9, 10, 11, 12])
+        assert num_tokens == 4
+        assert manager.is_shared_tail(first_tail)
+        assert not manager.is_shared_tail(second_tail)
 
     def test_get_computed_blocks_tail_cold_registration_and_stale_pruning(self):
         """Indexed tails are verified against the tiers on every lookup."""

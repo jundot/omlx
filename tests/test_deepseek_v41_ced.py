@@ -305,6 +305,11 @@ def test_a8_prefill_blocks_get_their_own_numerics_revision():
     assert revision(a8_prefill=True) == "a8-prefill-1,ced-prefill-2"
 
 
+def test_bos_sink_guard_blocks_get_their_own_numerics_revision():
+    model = Model(tiny_ced(ced_prefill=False, bos_sink_guard=True))
+    assert numerics_revision_for_model(VLMModelAdapter(model)) == "bos-sink-guard-1"
+
+
 def test_vlm_adapter_skip_lm_head_skips_project_logits(monkeypatch):
     model = make_model(ced_prefill=False)
     adapter = VLMModelAdapter(model)

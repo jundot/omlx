@@ -493,6 +493,68 @@ class TestAnthropicToolChoiceNone:
         assert {t["function"]["name"] for t in tools} == expected
 
 
+@pytest.mark.parametrize(
+    ("endpoint", "payload"),
+    [
+        (
+            "chat/completions",
+            {
+                "messages": [{"role": "user", "content": "Summarize."}],
+                "tools": [{"type": "function", "function": {"name": "get_stock_price"}}],
+                "tool_choice": "none",
+            },
+        ),
+        (
+            "messages",
+            {
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "Summarize."}],
+                "tools": [ANTHROPIC_STOCK_TOOL],
+                "tool_choice": {"type": "none"},
+            },
+        ),
+        (
+            "responses",
+            {
+                "input": "Summarize.",
+                "tools": [{"type": "function", "name": "get_stock_price"}],
+                "tool_choice": "none",
+            },
+        ),
+        (
+            "responses",
+            {
+                "input": [
+                    {"role": "user", "content": "Summarize."},
+                    {
+                        "type": "additional_tools",
+                        "tools": [{"type": "function", "name": "get_stock_price"}],
+                    },
+                ],
+                "tool_choice": "none",
+            },
+        ),
+    ],
+)
+def test_none_keeps_tools_in_the_prompt_when_the_engine_blocks_calls(
+    client_with_mcp, engine, endpoint, payload
+):
+    engine.handles_tool_choice = True
+
+    resp = client_with_mcp.post(
+        f"/v1/{endpoint}", json={"model": "test-model", **payload}
+    )
+
+    assert resp.status_code == 200, resp.text
+    kwargs = engine.recorded_chat_kwargs[-1]
+    assert "tools" not in kwargs
+    assert kwargs["uncallable_tools"] == engine.recorded_count_calls[-1]["tools"]
+    assert {t["function"]["name"] for t in kwargs["uncallable_tools"]} == {
+        "get_stock_price",
+        "weather__get_weather",
+    }
+
+
 class TestAnthropicCountTokensMatchesMessages:
     """count_tokens counts the prompt /v1/messages renders, not a raw template."""
 

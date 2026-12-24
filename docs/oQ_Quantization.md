@@ -42,7 +42,7 @@ Size in GB is about parameters × bits per weight ÷ 8. A 9B model at oQ4 is abo
 ## How it works
 
 1. Reads the model one tensor at a time.
-2. Measures how much each layer suffers from quantization.
+2. Measures how much the bits it plans for each layer change the model's next-token predictions.
 3. Plans the bits. Sensitive tensors get extra bits.
 4. Rounds and writes each tensor.
 

@@ -236,6 +236,7 @@ _PACKED_CACHE_TYPES = (
     "BatchTurboQuantKVCache",
     *_AFFINE_CACHE_TYPES,
 )
+_QSA_QUANTIZED_CACHE_TYPES = ("QSAQuantizedKVCache", "BatchQSAQuantizedKVCache")
 
 
 def _validate_affine_meta(meta: Any, scheme: str | None = None) -> tuple[str, ...]:
@@ -285,6 +286,7 @@ def _canonicalize_layer_cache_types(
         "BatchTurboQuantKVCache": "TurboQuantKVCache",
         "BatchAffine4KVCache": "Affine4KVCache",
         "BatchAffine8KVCache": "Affine8KVCache",
+        "BatchQSAQuantizedKVCache": "QSAQuantizedKVCache",
     }
     return [
         wrapper_to_canonical.get(cache_type, cache_type)
@@ -373,7 +375,7 @@ _NUMERICS_REVISIONS = {
     "mlx_vlm.models.phi4mm.vision": "mlx-vlm-36494b4",
     "mlx_vlm.models.mage_vl.vision": "mlx-vlm-36494b4",
     # oMLX's Muse Glimmer swaps the position grid axes of non-square images.
-    "mlx_vlm.models.muse_glimmer.vision": "glimmer-position-xy-1",
+    "mlx_vlm.models.muse_glimmer.vision": "glimmer-position-ij-1",
     # Hy4 Flash blocks stored after a restore before #5534 hold wrong ranges.
     "omlx.patches.hy_v4.flash": "hy4-flash-ranges-1",
     "mlx_lm.models.llama4": "chunked-kv-blocks-1",
@@ -418,8 +420,11 @@ def numerics_revision_for_model(model: Any) -> str | None:
     if yarn := _yarn_revision(modules):
         revisions.add(yarn)
     # Set by cast_bf16_params_to_fp16: KV computed before the recast is bf16.
-    if any(getattr(module, "_omlx_fp16_recast", False) for module in modules):
-        revisions.add("fp16-recast")
+    revisions.update(
+        "fp16-recast-lm" if getattr(module, "bf16_only_prefixes", ()) else "fp16-recast"
+        for module in modules
+        if getattr(module, "_omlx_fp16_recast", False)
+    )
     # Set by apply_adapter: KV depends on the LoRA weights.
     revisions.update(
         f"lora-{signature}"
@@ -432,6 +437,12 @@ def numerics_revision_for_model(model: Any) -> str | None:
         for module in modules
     ):
         revisions.add("ced-prefill-2")
+    if any(
+        type(module).__module__ == _DEEPSEEK_V41_LANGUAGE_MODULE
+        and getattr(getattr(module, "_config", None), "bos_sink_guard", False)
+        for module in modules
+    ):
+        revisions.add("bos-sink-guard-1")
     # A8 prefill computes KV from INT8 activations. apply_qwen35_oq_a8_patch
     # tags the modules of a model; DeepSeek V4.1 keeps the flag in its config.
     # MiniMax M3 tags its projections and expert banks (minimax_m3_compat.a8).
@@ -526,14 +537,18 @@ def _block_turboquant_bits(
     if not layer_cache_types or not layer_meta_states:
         return None
     for i, cache_type in enumerate(layer_cache_types):
-        if cache_type not in _PACKED_CACHE_TYPES:
+        if cache_type in _PACKED_CACHE_TYPES:
+            bits_index = 1
+        elif cache_type in _QSA_QUANTIZED_CACHE_TYPES:
+            bits_index = 2
+        else:
             continue
         if i >= len(layer_meta_states):
             continue
         meta_state = layer_meta_states[i]
         if isinstance(meta_state, (list, tuple)) and len(meta_state) >= 3:
             try:
-                return float(meta_state[1])
+                return float(meta_state[bits_index])
             except (TypeError, ValueError):
                 return None
     return None
@@ -1276,6 +1291,7 @@ class PagedSSDCacheIndex:
         """
         self._index: dict[bytes, PagedSSDBlockMetadata] = {}
         self._lru: OrderedDict[bytes, float] = OrderedDict()
+        self._children: Counter[bytes | None] = Counter()
         self._total_size: int = 0
         self._max_size: int = max_size_bytes
         self._directory = directory
@@ -1298,13 +1314,20 @@ class PagedSSDCacheIndex:
                 old_meta = self._index[metadata.block_hash]
                 self._total_size -= old_meta.file_size
                 del self._lru[metadata.block_hash]
+                self._drop_child(old_meta.parent_hash)
 
             self._index[metadata.block_hash] = metadata
             self._lru[metadata.block_hash] = metadata.last_access
+            self._children[metadata.parent_hash] += 1
             self._total_size += metadata.file_size
             if self._directory is not None:
                 # Each index adjusts its own total from its own entry's size.
                 self._directory.add(replace(metadata))
+
+    def _drop_child(self, parent_hash: bytes | None) -> None:
+        self._children[parent_hash] -= 1
+        if not self._children[parent_hash]:
+            del self._children[parent_hash]
 
     def sort_lru_by_last_access(self) -> None:
         """Restore LRU ordering from each entry's last access timestamp."""
@@ -1349,6 +1372,7 @@ class PagedSSDCacheIndex:
 
             metadata = self._index.pop(block_hash)
             del self._lru[block_hash]
+            self._drop_child(metadata.parent_hash)
             self._total_size -= metadata.file_size
             if self._directory is not None:
                 self._directory.remove(block_hash)
@@ -1387,6 +1411,18 @@ class PagedSSDCacheIndex:
                 if block_hash in self._index:
                     result.append(self._index[block_hash])
             return result
+
+    def lru_leaf(self, keep: tuple[bytes, ...] = ()) -> PagedSSDBlockMetadata | None:
+        """Least recently used block that no indexed block continues.
+
+        A prefix match starts at the root and stops at the first miss, so a
+        chain is evicted from its tail. A block in ``keep`` is never returned.
+        """
+        with self._lock:
+            for block_hash in self._lru:
+                if block_hash not in keep and block_hash not in self._children:
+                    return self._index[block_hash]
+            return None
 
     def evict_until_size(
         self,
@@ -1591,6 +1627,14 @@ class GDNCheckpointIndex:
                 if metadata is not None:
                     result.append(metadata)
             return result
+
+    def lru_entry(self, keep: tuple[bytes, ...] = ()) -> GDNCheckpointMetadata | None:
+        """Least recently used sidecar of a block outside ``keep``."""
+        with self._lock:
+            for key in self._lru:
+                if key[1] not in keep:
+                    return self._index[key]
+            return None
 
     def sort_lru_by_last_access(self) -> None:
         with self._lock:
@@ -1999,6 +2043,10 @@ class PagedSSDCacheManager(CacheManager):
         self._disk_usage_cache_time: float = 0.0
         self._disk_cache_size_at_check: int = 0
         self._last_disk_pressure_warn: float = 0.0
+        self._last_chain_full_warn: float = 0.0
+        self._last_broken_chain_warn: float = 0.0
+        self._last_eviction_log: float = 0.0
+        self._unreported_evictions = 0
         self._last_promotion_failure_warn: float = 0.0
 
         # Statistics
@@ -2233,6 +2281,14 @@ class PagedSSDCacheManager(CacheManager):
         if not entry.get("tensors_raw"):
             return False
 
+        if not (
+            self._index.contains(block_hash)
+            or self._make_room_for_block(
+                block_hash, blk_meta.file_size, blk_meta.parent_hash
+            )
+        ):
+            return False
+
         # 1. Buffer first — instant read-back for concurrent loads (CPD K1).
         #    Must precede _index.add so load_block never sees an index hit
         #    for a block that has no file and no buffer entry yet.
@@ -2249,7 +2305,6 @@ class PagedSSDCacheManager(CacheManager):
 
         # 2. Index second — makes the block discoverable in has_block/contains.
         if not self._index.contains(block_hash):
-            self._enforce_size_limit_for_new_block(blk_meta.file_size)
             self._index.add(blk_meta)
 
         # 3. Queue third — enqueue for background writer.
@@ -2770,7 +2825,15 @@ class PagedSSDCacheManager(CacheManager):
                     # replaced. Account for the full incoming file while the old
                     # entry is protected; on promotion failure the old metadata
                     # is restored below and its file remains intact.
-                    self._enforce_size_limit_for_new_block(staged_stat.st_size)
+                    block = self._directory_index.get(source_block_hash)
+                    parent_hash = block.parent_hash if block is not None else None
+                    if not self._enforce_size_limit_for_new_block(
+                        staged_stat.st_size,
+                        keep=(source_block_hash, parent_hash)
+                        if parent_hash is not None
+                        else (source_block_hash,),
+                    ):
+                        raise OSError(errno.ENOSPC, "no room beside its own chain")
                     os.replace(staged_path, final_path)
                     _fsync_parent_dir(final_path)
                     committed_at = time.time()
@@ -3097,8 +3160,14 @@ class PagedSSDCacheManager(CacheManager):
             expected_types is not None
             and expected_types != actual_types
             and (
-                any(name in _AFFINE_CACHE_TYPES for name in expected_types)
-                or any(name in _AFFINE_CACHE_TYPES for name in (actual_types or []))
+                any(
+                    name in (*_AFFINE_CACHE_TYPES, *_QSA_QUANTIZED_CACHE_TYPES)
+                    for name in expected_types
+                )
+                or any(
+                    name in (*_AFFINE_CACHE_TYPES, *_QSA_QUANTIZED_CACHE_TYPES)
+                    for name in (actual_types or [])
+                )
             )
         ):
             return f"layer cache types: expected {expected_types}, got {actual_types}"
@@ -4028,7 +4097,8 @@ class PagedSSDCacheManager(CacheManager):
             # Evict LRU blocks to make room for the new block. Done here
             # (post-tensor-build) so the actual block size is known and the
             # cache doesn't oscillate around the configured limit.
-            self._enforce_size_limit_for_new_block(estimated_size)
+            if not self._make_room_for_block(block_hash, estimated_size, parent_hash):
+                return False
 
             # SSD path: add to index for SSD file tracking
             self._index.add(block_metadata)
@@ -4706,12 +4776,42 @@ class PagedSSDCacheManager(CacheManager):
         return files
 
     @staticmethod
+    def _rotating_snapshots(f, size: int) -> list[tuple[int, int]]:
+        length = int.from_bytes(f.read(8), "little")
+        if not 0 < length <= min(size - 8, 8 * 1024**2):
+            return []
+        try:
+            header = json.loads(f.read(length))
+            types = json.loads(header["__metadata__"]["layer_cache_types"])
+            prefixes = tuple(
+                f"layer_{i}_state_"
+                for i, kind in enumerate(types)
+                if kind in _ROTATING_CACHE_TYPES
+            )
+            if not prefixes:
+                return []
+            base = 8 + length
+            skips = []
+            for name, tensor in header.items():
+                if name.startswith(prefixes):
+                    start, end = tensor["data_offsets"]
+                    if type(start) is not int or type(end) is not int:
+                        return []
+                    if not 0 <= start <= end <= size - base:
+                        return []
+                    skips.append((base + start, base + end))
+            return sorted(skips)
+        except (KeyError, ValueError, TypeError, RecursionError):
+            return []
+
+    @staticmethod
     def warm_files(
         files: list[tuple[Path, int]],
         stop: threading.Event,
+        skip_superseded_rotating: bool = False,
         chunk_bytes: int = 8 * 1024**2,
     ) -> tuple[int, int]:
-        """Read ``files`` once so that the OS page cache holds them.
+        """Warm the pages consumed by a prefix restore.
 
         Plain file I/O without MLX, so it can run beside inference. Returns
         the number of files and bytes read. Stops early once ``stop`` is set.
@@ -4719,13 +4819,28 @@ class PagedSSDCacheManager(CacheManager):
         view = memoryview(bytearray(chunk_bytes))
         n_files = 0
         n_bytes = 0
-        for path, _size in files:
+        for i, (path, _size) in enumerate(files):
             try:
                 with open(path, "rb", buffering=0) as f:
-                    while got := f.readinto(view):
-                        n_bytes += got
+                    size = os.fstat(f.fileno()).st_size
+                    skips = []
+                    if skip_superseded_rotating and i + 1 < len(files):
+                        skips = PagedSSDCacheManager._rotating_snapshots(f, size)
+                        n_bytes += f.tell()
                         if stop.is_set():
                             return n_files, n_bytes
+                    for start, end in [*skips, (size, size)]:
+                        left = start - f.tell()
+                        while left > 0:
+                            got = f.readinto(view[:left])
+                            if not got:
+                                break
+                            n_bytes += got
+                            left -= got
+                            if stop.is_set():
+                                return n_files, n_bytes
+                        if end > f.tell():
+                            f.seek(end)
             except OSError as exc:
                 logger.debug("SSD prefetch skipped %s: %s", path, exc)
                 continue
@@ -5203,6 +5318,7 @@ class PagedSSDCacheManager(CacheManager):
         self,
         target_size: int,
         max_count: int | None = None,
+        keep: tuple[bytes, ...] = (),
     ) -> list[tuple[Any, Any]]:
         """Remove globally oldest tracked main or sidecar files.
 
@@ -5218,21 +5334,21 @@ class PagedSSDCacheManager(CacheManager):
             if max_count is not None and len(evicted) >= max_count:
                 break
 
-            blocks = self._directory_index.get_lru_entries(1)
-            sidecars = self._gdn_sidecar_index.get_lru_entries(1)
-            if not blocks and not sidecars:
+            block = self._directory_index.lru_leaf(keep)
+            sidecar = self._gdn_sidecar_index.lru_entry(keep)
+            if block is None and sidecar is None:
                 break
 
-            if sidecars and (
-                not blocks or sidecars[0].last_access < blocks[0].last_access
+            if sidecar is not None and (
+                block is None or sidecar.last_access < block.last_access
             ):
                 source_index = self._gdn_sidecar_index
-                metadata = source_index.remove_key(sidecars[0].key)
+                metadata = source_index.remove_key(sidecar.key)
             else:
                 # Only the owner's view can serve the block again if its
                 # unlink fails, so restore through that view.
-                source_index = self._directory_index.view_of(blocks[0].block_hash)
-                metadata = source_index.remove(blocks[0].block_hash)
+                source_index = self._directory_index.view_of(block.block_hash)
+                metadata = source_index.remove(block.block_hash)
             if metadata is not None:
                 evicted.append((source_index, metadata))
 
@@ -5242,9 +5358,10 @@ class PagedSSDCacheManager(CacheManager):
         self,
         estimated_new_size: int = 1 * 1024 * 1024,
         *,
+        keep: tuple[bytes, ...] = (),
         max_unlinks: int | None = None,
         unbounded: bool = False,
-    ) -> None:
+    ) -> bool:
         """Enforce size limit before adding a new block.
 
         ``estimated_new_size`` should be the actual byte size of the block
@@ -5278,6 +5395,7 @@ class PagedSSDCacheManager(CacheManager):
             evicted = self._evict_tracked_until_size(
                 target_size,
                 max_count=max_count,
+                keep=keep,
             )
             # Inline unlinks on the calling thread. Eviction typically returns
             # a single entry per save because the tracked LRU walk stops as
@@ -5293,14 +5411,74 @@ class PagedSSDCacheManager(CacheManager):
             # entries in their indexes so subsequent saves drain the rest.
             # Bounds per-call latency at the cost of taking multiple saves
             # to fully reconverge.
+            out_of_room = self._tracked_ssd_size() > target_size
             for source_index, metadata in evicted:
                 self._unlink_evicted(metadata, source_index)
+            self._unreported_evictions += len(evicted)
+            now = time.monotonic()
+            if self._unreported_evictions and now - self._last_eviction_log > 60.0:
+                self._last_eviction_log = now
+                logger.info(
+                    "SSD cache evicted %d files to stay within %s",
+                    self._unreported_evictions,
+                    format_bytes(effective_max),
+                )
+                self._unreported_evictions = 0
             if max_count is not None and len(evicted) >= max_count:
                 logger.debug(
                     f"Inline eviction capped at {max_count} entries; "
                     f"{self._tracked_ssd_size() - target_size} bytes remain "
                     f"above target for subsequent saves to drain"
                 )
+            elif out_of_room:
+                if now - self._last_chain_full_warn > 60.0:
+                    self._last_chain_full_warn = now
+                    logger.warning(
+                        "SSD cache is full of the chain being stored (%s used, "
+                        "limit %s of %s configured): not storing the rest of it",
+                        format_bytes(self._tracked_ssd_size()),
+                        format_bytes(effective_max),
+                        format_bytes(self._max_size),
+                    )
+                return False
+        return True
+
+    def _make_room_for_block(
+        self, block_hash: bytes, size: int, parent_hash: bytes | None
+    ) -> bool:
+        replaced = self._directory_index.get(block_hash)
+        growth = size - (replaced.file_size if replaced is not None else 0)
+        if growth <= 0:
+            return True
+        if parent_hash is None:
+            return self._enforce_size_limit_for_new_block(growth)
+        if self._tracked_ssd_size() + growth > self._get_effective_max_size():
+            missing = self._missing_chain_block(parent_hash)
+            if missing is not None:
+                now = time.monotonic()
+                if now - self._last_broken_chain_warn > 60.0:
+                    self._last_broken_chain_warn = now
+                    logger.warning(
+                        "SSD cache did not store a block: block %s of its chain "
+                        "is not cached",
+                        missing.hex()[:16],
+                    )
+                return False
+        return self._enforce_size_limit_for_new_block(growth, keep=(parent_hash,))
+
+    def _missing_chain_block(self, block_hash: bytes | None) -> bytes | None:
+        while block_hash is not None:
+            metadata = self._index.get(block_hash)
+            if metadata is None:
+                with self._hot_cache_lock:
+                    entry = self._hot_cache.get(block_hash)
+                if entry is None:
+                    return block_hash
+                metadata = entry.get("block_metadata")
+                if metadata is None:
+                    return None
+            block_hash = metadata.parent_hash
+        return None
 
     def enforce_size_limit(self) -> int:
         """

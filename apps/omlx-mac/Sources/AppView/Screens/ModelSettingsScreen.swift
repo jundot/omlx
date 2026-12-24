@@ -75,6 +75,10 @@ struct ModelSettingsScreen: View {
         case .acceleration:
             EnginePage(vm: vm) {
                 VStack(alignment: .leading, spacing: 16) {
+                    if let drafterError = vm.model?.drafterError {
+                        HintLine(text: drafterError, icon: "exclamationmark.triangle")
+                            .padding(.horizontal, 28)
+                    }
                     AccelerationSection(vm: vm, client: services.client)
                     if vm.prefillHelperSupported {
                         PrefillAcceleratorGroup(vm: vm, client: services.client) {
@@ -1504,6 +1508,15 @@ private struct PrefillAcceleratorGroup: View {
                           width: .controlWide, options: macOptions)
                 }
             }
+            if let text = updateWarning {
+                FreeRow {
+                    Text(text)
+                        .font(.omlxText(11.5))
+                        .foregroundStyle(theme.redDot)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
             if !vm.prefillHelperAvailable {
                 FreeRow(isLast: true) {
                     HStack(spacing: 10) {
@@ -1588,13 +1601,12 @@ private struct PrefillAcceleratorGroup: View {
                                 defaultValue: "offline",
                                 comment: "Picker suffix for a paired Mac that does not answer"))
         } else if device.versionOk != true {
-            parts.append(String(localized: "settings.acceleration.prefill_helper.update",
-                                defaultValue: "needs an update",
-                                comment: "Picker suffix for a paired helper that needs an update"))
+            parts.append(needsUpdate)
         } else if let fit = device.layersFit, fit > 0 {
             parts.append(String(localized: "settings.acceleration.prefill_helper.fits",
                                 defaultValue: "\(fit) layers fit",
                                 comment: "Picker suffix with how many layers fit on the helper Mac"))
+            if device.updateTo != nil { parts.append(needsUpdate) }
         } else {
             parts.append(String(localized: "settings.acceleration.prefill_helper.no_memory",
                                 defaultValue: "not enough memory",
@@ -1603,11 +1615,25 @@ private struct PrefillAcceleratorGroup: View {
         return parts.joined(separator: " · ")
     }
 
+    private var needsUpdate: String {
+        String(localized: "settings.acceleration.prefill_helper.update",
+               defaultValue: "needs an update",
+               comment: "Picker suffix for a paired helper that needs an update")
+    }
+
     private var layerOptions: [(Int?, String)] {
         [(nil, String(localized: "settings.acceleration.prefill_helper.auto",
                       defaultValue: "Auto",
                       comment: "Layer count option that splits by measured speed"))]
             + vm.prefillHelperLayerChoices.map { (Optional($0), "\($0)") }
+    }
+
+    private var updateWarning: String? {
+        guard let device = vm.prefillHelperCandidates.first(where: { $0.nodeId == vm.prefillHelperNodeID }),
+              let needed = device.updateTo else { return nil }
+        return String(localized: "settings.acceleration.prefill_helper.update_required",
+                      defaultValue: "Helper update required. This helper runs \(device.version ?? "?"); this oMLX needs \(needed) for full speed. Run docker pull jundot/omlx-cuda-helper, remove the omlx-helper container, and start it again with the same docker run command.",
+                      comment: "Red warning when the chosen helper is older than this oMLX needs; it keeps working")
     }
 
     private var takeoverWarning: String? {
@@ -1807,6 +1833,18 @@ private struct MemorySavingSection: View {
                         Task { await vm.save(.ssdNgramOffload, client: client) }
                     }))
                     .disabled(vm.ssdNgramOffloadForced)
+                }
+            }
+            if vm.skipVisionEncoderSupported {
+                Row(label: String(localized: "settings.memory.skip_vision_encoder.label",
+                                  defaultValue: "Skip Vision Encoder",
+                                  comment: "Row label for the toggle that loads a vision model without its vision encoder"),
+                    sublabel: String(localized: "settings.memory.skip_vision_encoder.sub",
+                                     defaultValue: "Image and video input stops working. Frees about \(formatBytes(vm.model?.visionEncoderBytes ?? 0)).",
+                                     comment: "Sublabel for the skip vision encoder toggle; placeholder is the memory it frees")) {
+                    RowSwitch(isOn: vm.bind($vm.skipVisionEncoder, save: {
+                        Task { await vm.save(.skipVisionEncoder, client: client) }
+                    }))
                 }
             }
             if vm.moeExpertOffloadSupported {
@@ -2404,7 +2442,7 @@ private struct AccelerationSection: View {
     private var a8PrefillSublabel: String {
         if let reason = vm.a8PrefillConflictReason { return reason }
         let text = String(localized: "settings.experimental.qwen_oq_a8.sub",
-                      defaultValue: "Experimental GPU INT8 activation quantization for supported Q4/Q5/Q8 prefill operations on Qwen3.5/3.6/3.8, routed expert gate/up projections on Qwen3.8 Flash-Next, and the expert and attention projections of DeepSeek V4.1 and MiniMax M3. Requires M5-series or newer and the native kernels. Outputs and model quality may change; some quantization formats receive no acceleration. Cannot be combined with ANE prefill. Applies after the model reloads.",
+                      defaultValue: "Experimental GPU INT8 activation quantization for supported Q4/Q5/Q6/Q8 prefill operations on Qwen3.5/3.6/3.8, routed expert gate/up projections on Qwen3.8 Flash-Next, the expert and attention projections of DeepSeek V4.1 and MiniMax M3, and Muse Glimmer's dense attention and MLP projections. Requires M5-series or newer and the native kernels. Outputs and model quality may change; some quantization formats receive no acceleration. Cannot be combined with ANE prefill. Applies after the model reloads.",
                       comment: "Sublabel describing the oQ INT8-activation prefill kernels")
         guard vm.model?.a8PrefillSupported != true, !vm.prefillHelperNodeID.isEmpty else {
             return text

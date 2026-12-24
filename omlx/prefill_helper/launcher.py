@@ -278,7 +278,7 @@ def required_files(
 # model in its model folders, else reports what the copy folder still lacks
 # and the other copies there (the running helper's is never offered).
 _PROBE = r"""
-import json, os, shutil, sys
+import json, os, shutil, sys, time
 from omlx.model_discovery import discover_models_from_dirs
 from omlx.settings import GlobalSettings
 req = json.loads(sys.argv[1])
@@ -300,6 +300,10 @@ if req["files"]:
             break
 root = os.path.expanduser(req["copy_dir"])
 copy = os.path.join(root, req["name"])
+for n in os.listdir(copy) if req["name"] and os.path.isdir(copy) else []:
+    part = os.path.join(copy, n)
+    if n.startswith(".omlx-stage-") and time.time() - os.path.getmtime(part) > 3600:
+        os.unlink(part)
 missing = [n for n, s in req["files"].items()
            if not (os.path.isfile(os.path.join(copy, n)) and os.path.getsize(os.path.join(copy, n)) == s)]
 if found is None and req["files"] and os.path.isdir(copy):
@@ -454,6 +458,8 @@ def launch(
     host_name: str,
     warm_tokens: int,
     a8_min_tokens: int | None = None,
+    activation_fp16: bool = False,
+    resident: int | None = None,
 ) -> HelperProcess:
     """Start the helper and wait until it has loaded and warmed its layers."""
     token = secrets.token_hex(32).encode()
@@ -475,6 +481,10 @@ def launch(
     )
     if a8_min_tokens is not None:
         arguments += ("--a8-min-tokens", str(a8_min_tokens))
+    if activation_fp16:
+        arguments += ("--activation-fp16",)
+    if resident is not None:
+        arguments += ("--resident", str(resident))
     remote = f"/usr/bin/caffeinate -i {target.python} " + " ".join(
         shlex.quote(part) for part in arguments
     )

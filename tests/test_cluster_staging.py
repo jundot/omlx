@@ -21,6 +21,7 @@ from omlx.cluster.staging import (
     index_shards,
     plan_cluster_staging,
     plan_staging,
+    run_remote_python,
     scp_copy,
     scp_push,
     shards_for_stage,
@@ -909,6 +910,18 @@ def test_remote_default_uses_published_worker_shim(monkeypatch):
         == {}
     )
     assert commands[0][-1].startswith(CLUSTER_PYTHON_SHIM + " -c ")
+
+
+def test_remote_python_reports_an_ssh_timeout(monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+
+    def run(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    with pytest.raises(RuntimeError, match="ssh timed out after 600 seconds"):
+        run_remote_python("studio.local", "print(1)", "model", description="test")
 
 
 @pytest.mark.parametrize(

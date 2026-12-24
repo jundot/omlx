@@ -434,7 +434,11 @@ class TestModelSettingsManager:
             settings_file.write_text("{not json")
             manager = ModelSettingsManager(Path(tmpdir))
 
-            assert manager.add_initial_settings({"new": {"top_k": 20}}) == []
+            result = manager.add_initial_settings({"new": {"top_k": 20}})
+
+            assert result.added == []
+            assert result.pending == ["new"]
+            assert result.error
             assert settings_file.read_text() == "{not json"
 
     def test_initial_settings_keep_records_on_disk(self):
@@ -447,15 +451,31 @@ class TestModelSettingsManager:
             )
             manager = ModelSettingsManager(Path(tmpdir))
 
-            added = manager.add_initial_settings(
+            result = manager.add_initial_settings(
                 {"old": {"top_k": 1}, "broken": {"top_k": 1}, "new": {"top_k": 20}}
             )
 
-            assert added == ["new"]
+            assert result.added == ["new"]
+            assert result.pending == []
+            assert result.error is None
             models = json.loads(settings_file.read_text())["models"]
             assert models["old"] == old
             assert models["broken"] == broken
             assert models["new"]["top_k"] == 20
+
+    @pytest.mark.parametrize("mode", [0o000, 0o555])
+    def test_initial_settings_blocked_directory_reports_pending(self, tmp_path, mode):
+        manager = ModelSettingsManager(tmp_path)
+        tmp_path.chmod(mode)
+        try:
+            result = manager.add_initial_settings({"new": {"top_k": 20}})
+        finally:
+            tmp_path.chmod(0o755)
+
+        assert result.added == []
+        assert result.pending == ["new"]
+        assert "Permission denied" in result.error
+        assert not manager.has_settings("new")
 
     def test_set_settings(self):
         """Test setting and saving settings."""
@@ -565,6 +585,26 @@ class TestModelSettingsManager:
             assert manager.get_settings("model-1").is_default is False
             assert manager.get_settings("model-2").is_default is True
 
+    def test_failed_save_preserves_settings_and_default(self, tmp_path, monkeypatch):
+        manager = ModelSettingsManager(tmp_path)
+        manager.set_settings("first", ModelSettings(is_default=True))
+        manager.set_settings("second", ModelSettings(temperature=0.3))
+        before = manager.get_all_settings()
+
+        def fail_write(data):
+            raise OSError("disk full")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(manager, "_write_settings_file", fail_write)
+            with pytest.raises(OSError, match="disk full"):
+                manager.set_settings("second", ModelSettings(is_default=True))
+
+        assert manager.get_all_settings() == before
+        manager.set_settings("third", ModelSettings())
+        restored = ModelSettingsManager(tmp_path)
+        assert restored.get_default_model_id() == "first"
+        assert restored.get_settings("second") == before["second"]
+
     def test_multiple_pinned(self):
         """Test multiple models can be pinned."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -670,6 +710,21 @@ class TestModelSettingsManager:
             manager.set_settings("test-model", settings)
             loaded = manager.get_settings("test-model")
             assert loaded.model_alias is None
+
+    def test_additional_aliases_persist_and_resolve(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = ModelSettingsManager(Path(tmpdir))
+            manager.set_settings(
+                "test-model",
+                ModelSettings(model_alias="main", additional_aliases=["a", "b"]),
+            )
+
+            manager2 = ModelSettingsManager(Path(tmpdir))
+            loaded = manager2.get_settings("test-model")
+            assert loaded.additional_aliases == ["a", "b"]
+            assert manager2.get_model_id_for_alias("main") == "test-model"
+            assert manager2.get_model_id_for_alias("b") == "test-model"
+            assert manager2.get_model_id_for_alias("c") is None
 
     def test_model_type_override_persist(self):
         """Test model_type_override survives save/load cycle."""

@@ -75,9 +75,12 @@ from ..exceptions import (
 from ..logging_config import console_log_level, is_console_handler
 from ..lora_adapters import adapter_info, compatibility_problem, is_adapter_dir
 from ..model_discovery import (
+    JINA_OMNI_MODEL_TYPES,
     REASONING_EFFORT_LEVELS,
+    SKIP_VISION_ENCODER_MODEL_TYPES,
     _is_hf_cache_mlx_compatible,
     _resolve_hf_cache_entry,
+    is_dflash_draft_config,
 )
 from ..model_discovery import model_display_name as _model_display_name
 from ..model_profiles import (
@@ -87,6 +90,7 @@ from ..model_profiles import (
 )
 from ..model_settings import (
     MAX_LIGHTNING_MTP_DRAFT_TOKENS,
+    InitialSettingsResult,
     ModelSettings,
     ModelSettingsManager,
     ane_prefill_backend,
@@ -171,12 +175,13 @@ from .benchmark import (
     _UPLOADED_SETTING_FIELDS,
     OMLX_AI_API_URL,
     OMLX_AI_BEST_URL,
+    OMLX_AI_HEADERS,
     _sanitize_upload_error,
     _upload_model_name,
 )
 from .benchmark import get_active_run as get_active_throughput_run
 from .benchmark import get_queue as get_throughput_queue
-from .hf_downloader import MODEL_FORMATS, _is_repo_id
+from .hf_downloader import MODEL_FORMATS, _free_disk_bytes, _is_repo_id
 from .recipe import (
     ALL_FIELDS,
     DEFAULTS,
@@ -465,14 +470,15 @@ class ModelSettingsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     model_alias: str | None = None
+    additional_aliases: list[str] | None = None
     model_type_override: str | None = None
     max_context_window: int | None = None
     max_tokens: int | None = Field(default=None, ge=1)
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None
-    repetition_penalty: float | None = None
-    min_p: float | None = None
+    repetition_penalty: float | None = Field(default=None, ge=0)
+    min_p: float | None = Field(default=None, ge=0, le=1)
     presence_penalty: float | None = None
     force_sampling: bool | None = None
     max_tool_result_tokens: int | None = None
@@ -565,6 +571,7 @@ class ModelSettingsRequest(BaseModel):
     is_favorite: bool | None = None
     # Security: per-model opt-in for trust_remote_code (issue #926)
     trust_remote_code: bool | None = None
+    skip_vision_encoder: bool | None = None
     embedding_audio_enabled: bool | None = None
     embedding_audio_max_seconds: float | None = Field(default=None, gt=0)
 
@@ -635,11 +642,10 @@ def _normalize_profile_settings(
 ) -> dict[str, Any] | None:
     if value is None:
         return None
-    filtered = (filter_universal_fields if universal else filter_profile_fields)(value)
+    filter_fields = filter_universal_fields if universal else filter_profile_fields
     # Reuse the settings API's types and validators, preserving absent fields.
-    return ModelSettingsRequest.model_validate(filtered).model_dump(
-        exclude_unset=True, exclude_none=True
-    )
+    request = ModelSettingsRequest.model_validate(filter_fields(value))
+    return filter_fields(request.model_dump(exclude_unset=True))
 
 
 class ApplyRecipeRequest(BaseModel):
@@ -911,7 +917,7 @@ class GlobalSettingsRequest(BaseModel):
     sampling_temperature: float | None = None
     sampling_top_p: float | None = None
     sampling_top_k: int | None = None
-    sampling_repetition_penalty: float | None = None
+    sampling_repetition_penalty: float | None = Field(default=None, ge=0.0)
 
     # Claude Code settings
     claude_code_mode: str | None = None
@@ -931,6 +937,7 @@ class GlobalSettingsRequest(BaseModel):
     integrations_openclaw_model: str | None = None
     integrations_hermes_model: str | None = None
     integrations_pi_model: str | None = None
+    integrations_omp_model: str | None = None
     integrations_vibe_model: str | None = None
     integrations_dsh_model: str | None = None
     integrations_openclaw_tools_profile: (
@@ -960,6 +967,7 @@ class GlobalSettingsRequest(BaseModel):
     splash_ane_prefill: bool | None = None
     splash_max_concurrent_requests: int | None = None
     splash_strict_thinking: bool | None = None
+    splash_exact_cached_states: bool | None = None
     transformers_engine_enabled: bool | None = None
     latest_transformers_enabled: bool | None = None
 
@@ -1146,6 +1154,18 @@ def _dflash_compat_for_model(model_info: dict) -> tuple[bool, str]:
     if is_paro and model_type not in _PAROQUANT_DFLASH_MODEL_TYPES:
         return False, paro_reason
     return dflash_compatibility(model_type, model_info.get("engine_type"))
+
+
+def _is_dflash_draft_model(model_info: dict) -> bool:
+    if not model_info.get("is_helper"):
+        return False
+    try:
+        config = json.loads(
+            (Path(model_info.get("model_path") or "") / "config.json").read_text()
+        )
+    except (OSError, ValueError):
+        return False
+    return is_dflash_draft_config(config)
 
 
 def _external_engines_for_model(engine_pool, model_info: dict, settings) -> list[dict]:
@@ -1486,7 +1506,7 @@ def _apply_log_level_runtime(level: str) -> None:
 
 async def _apply_model_dirs_runtime(
     model_dirs: list[str], *, writable: bool = True
-) -> tuple[bool, str]:
+) -> tuple[bool, str, InitialSettingsResult]:
     """
     Apply model directories change at runtime by re-scanning models.
 
@@ -1495,9 +1515,6 @@ async def _apply_model_dirs_runtime(
     2. Unload all currently loaded models
     3. Clear the entries dictionary
     4. Re-discover models from the new directories
-
-    Returns:
-        Tuple of (success, message)
     """
     from pathlib import Path
 
@@ -1508,10 +1525,14 @@ async def _apply_model_dirs_runtime(
     from ..server import _server_state
 
     if _server_state.engine_pool is None:
-        return False, "Engine pool not initialized"
+        return False, "Engine pool not initialized", InitialSettingsResult([], [])
 
     if not model_dirs:
-        return False, "At least one model directory is required"
+        return (
+            False,
+            "At least one model directory is required",
+            InitialSettingsResult([], []),
+        )
 
     primary_path = Path(model_dirs[0]).expanduser().resolve()
     dir_error = (
@@ -1520,7 +1541,7 @@ async def _apply_model_dirs_runtime(
         else model_directory_access_error(primary_path)
     )
     if dir_error is not None:
-        return False, dir_error
+        return False, dir_error, InitialSettingsResult([], [])
 
     active_model_dirs = [str(primary_path)]
     for model_dir in model_dirs[1:]:
@@ -1568,39 +1589,41 @@ async def _apply_model_dirs_runtime(
         _hf_uploader.update_model_dirs(active_model_dirs)
 
     # Re-discover models from new directories
+    settings_result = InitialSettingsResult([], [])
     try:
         pool.discover_models(active_model_dirs, pinned_models)
         if _server_state.settings_manager is not None:
-            pool.apply_settings_overrides(_server_state.settings_manager)
+            settings_result = pool.apply_settings_overrides(
+                _server_state.settings_manager
+            )
     except Exception as e:
-        return False, f"Failed to discover models: {e}"
+        return False, f"Failed to discover models: {e}", settings_result
 
     dir_count = len(active_model_dirs)
-    return True, (
+    return (
+        True,
         f"Re-discovered {pool.model_count} models "
-        f"from {dir_count} director{'ies' if dir_count > 1 else 'y'}"
+        f"from {dir_count} director{'ies' if dir_count > 1 else 'y'}",
+        settings_result,
     )
 
 
-async def _reload_models() -> tuple[bool, str]:
+async def _reload_models() -> tuple[bool, str, InitialSettingsResult]:
     """
     Reload models: re-read model_settings.json, re-scan dirs, re-apply overrides,
     and preload pinned models.
 
     This does NOT re-read settings.json (global settings). It only refreshes
     the model inventory and per-model settings.
-
-    Returns:
-        Tuple of (success, message)
     """
     from ..server import _server_state
 
     if _server_state.engine_pool is None:
-        return False, "Engine pool not initialized"
+        return False, "Engine pool not initialized", InitialSettingsResult([], [])
 
     global_settings = _get_global_settings()
     if global_settings is None:
-        return False, "Global settings not initialized"
+        return False, "Global settings not initialized", InitialSettingsResult([], [])
 
     # Re-read model_settings.json from disk
     settings_manager = _get_settings_manager()
@@ -1611,16 +1634,18 @@ async def _reload_models() -> tuple[bool, str]:
     model_dirs = [str(d) for d in global_settings.get_effective_model_dirs()]
 
     # Unload all, re-discover, re-apply overrides
-    success, msg = await _apply_model_dirs_runtime(model_dirs, writable=False)
+    success, msg, settings_result = await _apply_model_dirs_runtime(
+        model_dirs, writable=False
+    )
     if not success:
-        return False, msg
+        return False, msg, settings_result
 
     # Preload pinned models
     pool = _server_state.engine_pool
     if pool is not None:
         await pool.preload_pinned_models()
 
-    return True, msg
+    return True, msg, settings_result
 
 
 async def _apply_memory_guard_tier_runtime(
@@ -2507,6 +2532,8 @@ def reasoning_levels(model_info: dict) -> list[str]:
     model_type = (model_info.get("config_model_type") or "").lower().replace("-", "_")
     if model_type == "qwen4_moe":
         return ["off", "low", "high", "xhigh"]
+    if model_type == "mistral_large5":
+        return ["low", "high", "max"]
     # K2 Horizon always thinks, so it has no "off" stop.
     forced = model_type == "k2_horizon"
     toggle = model_info.get("thinking_default") is not None or model_type.startswith(
@@ -2563,7 +2590,8 @@ def _model_options(model_info: dict, settings) -> dict:
         "ane_prefill_default_fraction": ane_prefill_fraction(None, model_type),
         "ane_prefill_mlp_fractions": [1 / 3, 0.5] if ane_backend == "k2" else [],
         "ane_prefill_shared_fractions": [0, 1 / 3, 1] if ane_backend == "k2" else [],
-        "embedding_audio_supported": model_type == "embedding_gemma2",
+        "embedding_audio_supported": model_type == "embedding_gemma2"
+        or model_type in JINA_OMNI_MODEL_TYPES,
         # Lets the settings UIs hide the toggle the save would reject.
         "a8_prefill_supported": (
             not oqh
@@ -2743,6 +2771,13 @@ async def list_models(is_admin: bool = Depends(require_admin)):
                     model_id,
                     exc_info=True,
                 )
+        text_only_size = model_info.get("text_only_size") or 0
+        vision_encoder_bytes = 0
+        if (
+            text_only_size
+            and model_info.get("config_model_type") in SKIP_VISION_ENCODER_MODEL_TYPES
+        ):
+            vision_encoder_bytes = model_info["estimated_size"] - text_only_size
 
         model_data = {
             "id": model_id,
@@ -2778,6 +2813,7 @@ async def list_models(is_admin: bool = Depends(require_admin)):
                 or model_info.get("model_path") in referenced_drafts
                 or model_info.get("source_repo_id") in referenced_drafts
             ),
+            "is_dflash_draft": _is_dflash_draft_model(model_info),
             "engine_type": model_info.get("engine_type", "batched"),
             "model_type": model_info.get("model_type", "llm"),
             "config_model_type": model_info.get("config_model_type", ""),
@@ -2800,6 +2836,7 @@ async def list_models(is_admin: bool = Depends(require_admin)):
             "dflash_compatibility_reason": compat_reason,
             "mtp_compatible": mtp_compat_ok,
             "mtp_compatibility_reason": mtp_compat_reason,
+            "drafter_error": model_info.get("drafter_error"),
             "moe_expert_offload_supported": moe_offload_supported,
             "moe_offload_allows_mtp": (
                 (model_info.get("config_model_type") or "").replace("-", "_").lower()
@@ -2814,6 +2851,8 @@ async def list_models(is_admin: bool = Depends(require_admin)):
             "deepseek_v41_engram_resident_bytes": v41_resident_bytes,
             "deepseek_v41_engram_mmap_bytes": v41_mmap_bytes,
             "hy4_engram_ssd_offload_supported": hy4_engram_ssd_offload_supported,
+            "skip_vision_encoder_supported": vision_encoder_bytes > 0,
+            "vision_encoder_bytes": vision_encoder_bytes,
             "is_paroquant": is_paroquant,
             "paroquant_reason": paroquant_reason,
             "activation_fp16_supported": activation_fp16_supported,
@@ -3127,9 +3166,14 @@ async def import_mtplx(
 @router.post("/api/reload")
 async def reload_models(is_admin: bool = Depends(require_admin)):
     """Reload models: re-read model settings, re-discover models, preload pinned."""
-    success, message = await _reload_models()
+    success, message, settings_result = await _reload_models()
     if success:
-        return {"status": "ok", "message": message}
+        return {
+            "status": "ok",
+            "message": message,
+            "settings_pending": settings_result.pending,
+            "settings_error": settings_result.error,
+        }
     raise HTTPException(status_code=500, detail=message)
 
 
@@ -3223,19 +3267,12 @@ async def update_model_settings(
         if alias_value == "":
             alias_value = None
         if alias_value is not None:
-            all_settings = settings_manager.get_all_settings()
-            for mid, ms in all_settings.items():
-                if mid != model_id and ms.model_alias == alias_value:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Alias '{alias_value}' is already used by model '{mid}'",
-                    )
-            for mid in engine_pool._entries:
-                if mid != model_id and mid == alias_value:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Alias '{alias_value}' conflicts with model directory name '{mid}'",
-                    )
+            _raise_if_alias_taken(
+                alias_value,
+                model_id=model_id,
+                settings_manager=settings_manager,
+                engine_pool=engine_pool,
+            )
             _raise_if_alias_conflicts_exposed_profiles(
                 alias_value=alias_value,
                 model_id=model_id,
@@ -3243,6 +3280,34 @@ async def update_model_settings(
                 engine_pool=engine_pool,
             )
         current_settings.model_alias = alias_value
+        if alias_value and alias_value in (current_settings.additional_aliases or []):
+            remaining = [
+                a for a in current_settings.additional_aliases if a != alias_value
+            ]
+            current_settings.additional_aliases = remaining or None
+    if "additional_aliases" in sent:
+        additional: list[str] = []
+        for raw in request.additional_aliases or []:
+            alias_value = raw.strip()
+            if (
+                not alias_value
+                or alias_value in additional
+                or alias_value == current_settings.model_alias
+            ):
+                continue
+            _raise_if_alias_taken(
+                alias_value,
+                model_id=model_id,
+                settings_manager=settings_manager,
+                engine_pool=engine_pool,
+            )
+            if alias_value in settings_manager.get_exposed_profile_model_ids():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Alias '{alias_value}' conflicts with an exposed profile model ID",
+                )
+            additional.append(alias_value)
+        current_settings.additional_aliases = additional or None
     if "model_type_override" in sent:
         valid_types = {
             "llm",
@@ -3774,25 +3839,16 @@ async def update_model_settings(
     _validate_model_settings(staged, current_settings.to_dict())
     if request.is_pinned is not None:
         current_settings.is_pinned = request.is_pinned
-        # Also update the engine pool entry
-        entry.is_pinned = request.is_pinned
     if request.is_default is not None:
         current_settings.is_default = request.is_default
-        if server_state:
-            if request.is_default:
-                server_state.default_model = model_id
-            elif server_state.default_model == model_id:
-                # Unsetting the model that IS the current default must clear
-                # the pointer, not just this model's own flag -- otherwise the
-                # server keeps treating an unpinned model as default until the
-                # next restart re-derives it from persisted settings.
-                server_state.default_model = None
     if request.is_hidden is not None:
         current_settings.is_hidden = request.is_hidden
     if request.is_favorite is not None:
         current_settings.is_favorite = request.is_favorite
     if "trust_remote_code" in sent:
         current_settings.trust_remote_code = bool(request.trust_remote_code)
+    if "skip_vision_encoder" in sent:
+        current_settings.skip_vision_encoder = bool(request.skip_vision_encoder)
     if "embedding_audio_enabled" in sent:
         current_settings.embedding_audio_enabled = bool(
             request.embedding_audio_enabled
@@ -3820,16 +3876,8 @@ async def update_model_settings(
             profile_settings = profile.get("settings", {}) or {}
             candidate = current_settings.to_dict()
             diverged = False
-            for key, expected in profile_settings.items():
-                # Profile None means "unconstrained" — candidate.to_dict()
-                # drops None, so treat profile None as no constraint to
-                # keep the comparison symmetric.
-                if expected is None:
-                    continue
-                if key not in candidate:
-                    diverged = True
-                    break
-                if candidate[key] != expected:
+            for key, expected in filter_profile_fields(profile_settings).items():
+                if candidate.get(key) != expected:
                     diverged = True
                     break
             if diverged:
@@ -3849,8 +3897,15 @@ async def update_model_settings(
                         settings=profile_settings,
                     )
 
-    # Persist settings
     settings_manager.set_settings(model_id, current_settings)
+
+    if request.is_pinned is not None:
+        entry.is_pinned = request.is_pinned
+    if request.is_default is not None and server_state:
+        if request.is_default:
+            server_state.default_model = model_id
+        elif server_state.default_model == model_id:
+            server_state.default_model = None
     if "model_type_override" in sent:
         entry.model_type = staged.model_type
         entry.engine_type = staged.engine_type
@@ -3929,7 +3984,7 @@ async def update_model_settings(
             logger.warning(f"Auto-unload failed for {model_id}: {e}")
         if auto_unloaded and was_pinned:
             try:
-                await engine_pool._load_engine(model_id)
+                await engine_pool.get_engine(model_id)
                 auto_reloaded = True
                 logger.info(f"Auto-reloaded pinned model {model_id} with new settings.")
             except Exception as e:
@@ -3974,10 +4029,34 @@ def _model_aliases(
     settings_manager, *, exclude_model_id: str | None = None
 ) -> dict[str, str]:
     return {
-        ms.model_alias: mid
+        alias: mid
         for mid, ms in settings_manager.get_all_settings().items()
-        if mid != exclude_model_id and ms.model_alias
+        if mid != exclude_model_id
+        for alias in ms.all_aliases()
     }
+
+
+def _raise_if_alias_taken(
+    alias_value: str,
+    *,
+    model_id: str,
+    settings_manager,
+    engine_pool,
+):
+    owner = _model_aliases(settings_manager, exclude_model_id=model_id).get(
+        alias_value
+    )
+    if owner is not None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Alias '{alias_value}' is already used by model '{owner}'",
+        )
+    for mid in engine_pool._entries:
+        if mid != model_id and mid.lower() == alias_value.lower():
+            raise HTTPException(
+                status_code=400,
+                detail=f"Alias '{alias_value}' conflicts with model directory name '{mid}'",
+            )
 
 
 def _raise_if_profile_id_conflicts_model_id(
@@ -4089,7 +4168,8 @@ def _validate_model_settings(entry, settings):
                 status_code=400,
                 detail=(
                     "A8 prefill is available only for Qwen3.5/3.6/3.8, "
-                    "Qwen3.8-Flash-Next, DeepSeek V4.1 and MiniMax M3 models."
+                    "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3 and "
+                    "Muse Glimmer models."
                 ),
             )
         if settings.get("qwen35_ane_prefill_enabled"):
@@ -4458,7 +4538,8 @@ def _feature_problem(
         if not _oq_a8_model_supported(entry.config_model_type):
             return (
                 "A8 prefill is available only for Qwen3.5/3.6/3.8, "
-                "Qwen3.8-Flash-Next, DeepSeek V4.1 and MiniMax M3 models."
+                "Qwen3.8-Flash-Next, DeepSeek V4.1, MiniMax M3 and "
+                "Muse Glimmer models."
             )
         if not _oq_a8_kernels_available() and not snapshot.get(
             "prefill_helper_node_id"
@@ -4580,7 +4661,9 @@ async def _apply_settings_snapshot(
 async def _fetch_omlx_ai(url: str, params: dict | None = None) -> dict:
     """GET JSON from omlx.ai through the server; failures surface as 502."""
     try:
-        resp = await asyncio.to_thread(requests.get, url, params=params, timeout=10)
+        resp = await asyncio.to_thread(
+            requests.get, url, params=params, headers=OMLX_AI_HEADERS, timeout=10
+        )
     except Exception as error:
         raise HTTPException(
             status_code=502, detail=f"omlx.ai lookup failed: {error}"
@@ -4812,6 +4895,7 @@ async def refresh_presets(is_admin: bool = Depends(require_admin)):
         resp = await asyncio.to_thread(
             requests.get,
             PRESET_REMOTE_URL,
+            headers=OMLX_AI_HEADERS,
             timeout=10,
         )
     except Exception as e:
@@ -5363,6 +5447,7 @@ def _global_settings_response(global_settings):
             "openclaw_model": global_settings.integrations.openclaw_model,
             "hermes_model": global_settings.integrations.hermes_model,
             "pi_model": global_settings.integrations.pi_model,
+            "omp_model": global_settings.integrations.omp_model,
             "vibe_model": global_settings.integrations.vibe_model,
             "copilot_model": global_settings.integrations.copilot_model,
             "dsh_model": global_settings.integrations.dsh_model,
@@ -5390,6 +5475,7 @@ def _global_settings_response(global_settings):
             "splash_ane_prefill": global_settings.integrations.splash_ane_prefill,
             "splash_max_concurrent_requests": global_settings.integrations.splash_max_concurrent_requests,
             "splash_strict_thinking": global_settings.integrations.splash_strict_thinking,
+            "splash_exact_cached_states": global_settings.integrations.splash_exact_cached_states,
             "transformers_engine_enabled": global_settings.integrations.transformers_engine_enabled,
             "latest_transformers_enabled": global_settings.integrations.latest_transformers_enabled,
         },
@@ -5514,6 +5600,7 @@ async def update_global_settings(
 
     # Track which settings were applied at runtime
     runtime_applied: list[str] = []
+    settings_result = InitialSettingsResult([], [])
     pending_embedding_batch_size: int | None = None
     previous_embedding_batch_size: int | None = None
     pending_max_concurrent_requests: int | None = None
@@ -5664,7 +5751,9 @@ async def update_global_settings(
             effective_dirs = [
                 str(d) for d in global_settings.get_effective_model_dirs(new_dirs)
             ]
-            success, msg = await _apply_model_dirs_runtime(effective_dirs)
+            success, msg, settings_result = await _apply_model_dirs_runtime(
+                effective_dirs
+            )
             if success:
                 global_settings.model.model_dirs = new_dirs
                 global_settings.model.model_dir = new_dirs[0] if new_dirs else None
@@ -6132,7 +6221,7 @@ async def update_global_settings(
             effective_dirs = [
                 str(d) for d in global_settings.get_effective_model_dirs()
             ]
-            success, msg = await _apply_model_dirs_runtime(
+            success, msg, settings_result = await _apply_model_dirs_runtime(
                 effective_dirs, writable=False
             )
             if not success:
@@ -6310,6 +6399,9 @@ async def update_global_settings(
     if "integrations_pi_model" in request.model_fields_set:
         global_settings.integrations.pi_model = request.integrations_pi_model
         integrations_changed = True
+    if "integrations_omp_model" in request.model_fields_set:
+        global_settings.integrations.omp_model = request.integrations_omp_model
+        integrations_changed = True
     if "integrations_vibe_model" in request.model_fields_set:
         global_settings.integrations.vibe_model = request.integrations_vibe_model
         integrations_changed = True
@@ -6395,6 +6487,11 @@ async def update_global_settings(
     if "splash_strict_thinking" in request.model_fields_set:
         global_settings.integrations.splash_strict_thinking = bool(
             request.splash_strict_thinking
+        )
+        integrations_changed = True
+    if "splash_exact_cached_states" in request.model_fields_set:
+        global_settings.integrations.splash_exact_cached_states = bool(
+            request.splash_exact_cached_states
         )
         integrations_changed = True
     if "transformers_engine_enabled" in request.model_fields_set:
@@ -6570,6 +6667,7 @@ async def update_global_settings(
             f"openclaw={global_settings.integrations.openclaw_model}, "
             f"hermes={global_settings.integrations.hermes_model}, "
             f"pi={global_settings.integrations.pi_model}, "
+            f"omp={global_settings.integrations.omp_model}, "
             f"markitdown_enabled={global_settings.integrations.markitdown_enabled}, "
             f"markitdown_expose_model={global_settings.integrations.markitdown_expose_model}, "
             f"markitdown_pdf_processing_engine={global_settings.integrations.markitdown_pdf_processing_engine}, "
@@ -6744,6 +6842,8 @@ async def update_global_settings(
         "message": message,
         "runtime_applied": runtime_applied,
         "claude_desktop": claude_desktop_result,
+        "settings_pending": settings_result.pending,
+        "settings_error": settings_result.error,
     }
 
 
@@ -8584,6 +8684,7 @@ async def probe_cache(
             block_tokens,
             extra_keys=None,
             model_name=model_name,
+            cache_revision=getattr(paged_cache, "cache_revision", None),
         )
         parent_hash = block_hash
 
@@ -8742,17 +8843,6 @@ async def get_recommended_models(
         )
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
-
-
-def _free_disk_bytes(path: str | Path) -> int:
-    """Free bytes on the volume holding `path` (or its nearest existing parent)."""
-    try:
-        check_path = Path(path).expanduser().resolve()
-        while not check_path.exists() and check_path.parent != check_path:
-            check_path = check_path.parent
-        return shutil.disk_usage(check_path).free
-    except OSError:
-        return 0
 
 
 @router.get("/api/hf/recommendations")

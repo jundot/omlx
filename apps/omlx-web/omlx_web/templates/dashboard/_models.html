@@ -95,6 +95,10 @@
                                         {{ t('models.manager.table.size') }}
                                         <span x-show="managerSortBy === 'size'" x-text="managerSortOrder === 'asc' ? '▲' : '▼'" class="text-caption"></span>
                                     </div>
+                                    <div class="hidden sm:flex w-20 text-center items-center justify-center gap-1 cursor-pointer hover:text-neutral-700 select-none" @click="toggleManagerSort('loaded')">
+                                        {{ t('settings.models.table.status') }}
+                                        <span x-show="managerSortBy === 'loaded'" x-text="managerSortOrder === 'asc' ? '▲' : '▼'" class="text-caption"></span>
+                                    </div>
                                     <div class="w-20 text-center"></div>
                                 </div>
 
@@ -125,6 +129,10 @@
                                                     <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 truncate max-w-[120px]"
                                                           x-text="managerModelInfo(model.name)?.settings?.model_alias"></span>
                                                 </template>
+                                                <template x-if="managerModelInfo(model.name)?.settings?.additional_aliases?.length">
+                                                    <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0"
+                                                          :title="managerModelInfo(model.name).settings.additional_aliases.join(', ')">{{ t('settings.models.table.aliased') }}</span>
+                                                </template>
                                                 <template x-if="model.source_type === 'hf_cache'">
                                                     <span class="badge bg-neutral-100 text-neutral-500 border-neutral-200 flex-shrink-0 whitespace-nowrap"
                                                           :title="window.t('models.manager.hf_cache_tooltip')"
@@ -146,10 +154,6 @@
                                                     <svg x-show="!copied" class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
                                                     <svg x-show="copied" x-cloak class="w-3.5 h-3.5" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
                                                 </button>
-                                                <span x-show="managerModelStatus(model.name)" x-cloak
-                                                      class="badge flex-shrink-0 whitespace-nowrap"
-                                                      :class="{loading: 'bg-amber-50 text-amber-700 border-amber-200', loaded: 'bg-green-50 text-green-700 border-green-200', unloaded: 'bg-neutral-100 text-neutral-500 border-neutral-200'}[managerModelStatus(model.name)]"
-                                                      x-text="window.t('models.status.' + managerModelStatus(model.name))"></span>
                                                 <button x-show="hfUpdateFor(model)" x-cloak
                                                         @click.stop="openModelDetail(model.repo_id, 'files')"
                                                         class="flex-shrink-0"
@@ -166,6 +170,11 @@
                                             </div>
                                             <!-- Size -->
                                             <div class="hidden sm:block w-24 text-center text-xs text-neutral-500 tabular-nums" x-text="model.size_formatted"></div>
+                                            <div class="hidden sm:block w-20 flex-shrink-0">
+                                                <template x-if="managerModelInfo(model.name)">
+                                                    {{ ui.model_status('managerModelInfo(model.name)') }}
+                                                </template>
+                                            </div>
                                             <!-- Actions: as wide as the header column so rows without settings align -->
                                             <div class="flex items-center justify-end gap-1 shrink-0 min-w-20">
                                                 <template x-if="managerModelInfo(model.name)">
@@ -1453,6 +1462,7 @@
                                     <p x-show="oqPrecision === 'oq'" x-cloak class="text-xs text-neutral-400 leading-relaxed">{{ t('models.oq.precision_oq_help') }}</p>
                                     <p x-show="oqPrecision === 'oqe'" x-cloak class="text-xs text-neutral-400 leading-relaxed">{{ t('models.oq.precision_oqe_help') }}</p>
                                     <p x-show="oqPrecision === 'oqh'" x-cloak class="text-xs text-neutral-400 leading-relaxed">{{ t('models.oq.precision_oqh_help') }}</p>
+                                    <p x-show="oqPrecision === 'oqh'" x-cloak class="text-xs text-amber-700 leading-relaxed">{{ t('models.oq.precision_oqh_time_warning') }}</p>
                                     <div x-show="oqPrecision !== 'oq'" x-cloak x-transition class="pl-4 border-l border-neutral-200 space-y-3">
                                         <div x-show="oqPrecision === 'oqh' && oqSearchHelpers.length > 0" x-cloak
                                              x-effect="oqSearchHelpersShown() && oqLoadSearchHelpers()">
@@ -2179,6 +2189,8 @@
                                         </div>
                                     </div>
                                 </div>
+                                <p x-show="hfSkipsRequired()" x-cloak role="alert"
+                                   class="px-6 py-2 text-xs text-amber-700 bg-amber-50 border-t border-amber-200 shrink-0">{{ t('models.detail.weights_unchecked') }}</p>
                                 <!-- Footer -->
                                 <div class="px-6 py-4 border-t border-neutral-200 flex items-center justify-between shrink-0 bg-neutral-50">
                                     <a :href="'https://huggingface.co/' + hfModelDetail.repo_id" target="_blank" rel="noopener noreferrer"
@@ -2205,8 +2217,8 @@
                                             {{ t('models.browse.downloaded') }}
                                         </span>
                                         <template x-if="hfShowsUpdate()">
-                                            <button @click="submitHFDownload(hfModelDetail.update_files)"
-                                                    :disabled="hfDownloading || !hfFitsDisk(hfUpdateSize())"
+                                            <button @click="submitHFDownload(hfUpdateNames())"
+                                                    :disabled="hfDownloading || !hfUpdateNames().length || !hfFitsDisk(hfUpdateSize())"
                                                     class="px-5 py-2 text-xs font-semibold text-white bg-neutral-900 hover:bg-neutral-800 rounded-full transition-all
                                                        disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5">
                                                 <i data-lucide="cloud-download" class="w-3.5 h-3.5"></i>
@@ -2218,7 +2230,7 @@
                                             <span class="px-4 py-2 text-xs font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded-lg max-w-md"
                                                   x-text="hfModelDetail.unsupported_reason"></span>
                                         </template>
-                                        <template x-if="!hfModelDetail.unsupported_reason && (hfModelDetail.layout === 'gguf' || !isModelDownloaded(hfModelDetail.repo_id))">
+                                        <template x-if="!hfModelDetail.unsupported_reason && (hfModelDetail.layout === 'gguf' || !isModelDownloaded(hfModelDetail.repo_id) || (!hfShowsUpdate() && hfLacksWeights()))">
                                             <div class="flex items-center gap-2">
                                                 <button @click="submitHFDownload(null)"
                                                         :disabled="hfDownloading || !hfFitsDisk(hfDownloadAllSize())"

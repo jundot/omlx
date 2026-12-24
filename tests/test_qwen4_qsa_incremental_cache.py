@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import copy
 import importlib
+import io
 import math
 
 import mlx.core as mx
@@ -79,6 +81,35 @@ def test_mtp_prefix_snapshot_detaches_only_the_retained_qsa_rows():
     assert mx.array_equal(snapshot.state[1], cache.state[1][..., :length, :]).item()
     assert mx.array_equal(snapshot.state[2], cache.state[2][:, :length]).item()
     assert mx.array_equal(snapshot.state[3], cache.state[3][..., :length]).item()
+
+
+def test_qsa_pooled_bank_survives_cache_deepcopy():
+    class _Indexer:
+        def __init__(self):
+            self._compiled_apply = {3: mx.compile(lambda x: x + 1)}
+
+    cache = language.QSAKVCache()
+    raw = mx.sin(mx.arange(13 * 8, dtype=mx.float32)).reshape(1, 13, 8)
+    _append(cache, raw, 0, 13)
+    indexer = _Indexer()
+    pooled = cache.pooled_indexer_keys(
+        4, lambda x: x, _identity_rope, cache_tag=indexer
+    )
+    mx.eval(pooled)
+
+    cloned = copy.deepcopy(cache)
+    norm_calls = []
+
+    def tracked_norm(x):
+        norm_calls.append(int(x.shape[1]))
+        return x
+
+    cloned_pooled = cloned.pooled_indexer_keys(
+        4, tracked_norm, _identity_rope, cache_tag=indexer
+    )
+    mx.eval(cloned_pooled)
+    assert mx.array_equal(cloned_pooled, pooled).item()
+    assert norm_calls == []
 
 
 @pytest.mark.parametrize("chunks", [(2048, 2048, 2048), (2050, 2048, 2047)])
@@ -240,6 +271,17 @@ def test_qsa_ephemeral_pool_rebuilds_after_restore_extract_and_trim():
     assert mx.array_equal(rebuilt, expected).item()
 
 
+@pytest.mark.parametrize("cache_type", ["QSAKVCache", "QSAQuantizedKVCache"])
+def test_evaluating_qsa_state_leaves_no_lazy_pooled_bank(cache_type):
+    cache = getattr(language, cache_type)()
+    cache.update_indexer(mx.ones((1, 8, 8)), mx.arange(8, dtype=mx.int32)[None])
+    cache.pooled_indexer_keys(4, lambda x: x, _identity_rope, cache_tag=cache)
+    mx.eval(cache.state)
+    graph = io.StringIO()
+    mx.export_to_dot(graph, cache._pooled_index_keys)
+    assert "rectangle" not in graph.getvalue()
+
+
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
 def test_portable_qsa_flattened_gemm_is_exactly_the_broadcast_reference(dtype):
     mx.random.seed(909)
@@ -252,3 +294,56 @@ def test_portable_qsa_flattened_gemm_is_exactly_the_broadcast_reference(dtype):
     actual = qsa_fast._portable_indexer_scores(queries, pooled, 128)
     mx.eval(actual, expected)
     assert mx.array_equal(actual, expected).item()
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_mtp_prefix_snapshot_detaches_quantized_qsa_rows(bits):
+    cache = language.QSAQuantizedKVCache(group_size=64, bits=bits)
+    raw = (
+        mx.sin(mx.arange(8194 * 64, dtype=mx.float32))
+        .reshape(1, 8194, 64)
+        .astype(mx.bfloat16)
+    )
+    for start, stop in ((0, 4096), (4096, 8194)):
+        length = stop - start
+        keys = mx.broadcast_to(
+            raw[:, start:stop, :].reshape(1, 1, length, 64), (1, 1, length, 64)
+        )
+        values = (keys + 1).astype(mx.bfloat16)
+        cache.update_and_fetch(keys, values)
+        cache.update_indexer(
+            raw[:, start:stop, :8],
+            mx.arange(start, stop, dtype=mx.int32)[None],
+        )
+
+    pooled = cache.pooled_indexer_keys(
+        4, lambda x: x, _identity_rope, cache_tag=cache
+    )
+    length = 8191
+    (snapshot,) = prompt_priming._cache_at_offset([cache], length)
+    assert type(snapshot) is language.QSAQuantizedKVCache
+    assert (snapshot.group_size, snapshot.bits, snapshot.offset) == (
+        64,
+        bits,
+        length,
+    )
+    compact_pooled = snapshot.pooled_indexer_keys(
+        4, lambda x: x, _identity_rope, cache_tag=cache
+    )
+    assert mx.array_equal(compact_pooled, pooled[:, : length // 4]).item()
+    for p_snap, p_orig in zip(snapshot.state[0], cache.state[0]):
+        assert mx.array_equal(p_snap, p_orig[..., :length, :]).item()
+    for p_snap, p_orig in zip(snapshot.state[1], cache.state[1]):
+        assert mx.array_equal(p_snap, p_orig[..., :length, :]).item()
+    assert mx.array_equal(snapshot.state[2], cache.state[2][:, :length]).item()
+    assert mx.array_equal(snapshot.state[3], cache.state[3][..., :length]).item()
+
+    snap_k0 = mx.array(snapshot.state[0][0])
+    extra_k = mx.ones((1, 1, 2, 64), dtype=mx.bfloat16) * 7
+    cache.update_and_fetch(extra_k, extra_k)
+    cache.update_indexer(
+        mx.ones((1, 2, 8), dtype=mx.bfloat16) * 7,
+        mx.arange(8194, 8196, dtype=mx.int32)[None],
+    )
+    assert snapshot.offset == length
+    assert mx.array_equal(snapshot.state[0][0], snap_k0).item()

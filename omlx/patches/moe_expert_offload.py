@@ -53,10 +53,22 @@ from mlx_lm.models.switch_layers import (
 
 from ..custom_kernels.moe_staging import EXPERTS, MAX_BYTES, Staging
 from ..custom_kernels.moe_staging import NATIVE_AVAILABLE as STAGING_AVAILABLE
+from ..custom_kernels.quant_matmul import fast as quant_fast
 from ..model_settings import is_qwen4_exp_model_type
 from ..oqh import offload as trellis_offload
 from ..scheduler import _sync_and_clear_cache
-from .moe_offload_compat import oqh_switch_layout
+from .mistral_large5.config import TextConfig
+from .mistral_large5.gdp import MistralGDPAttention
+from .mistral_large5.kernels import mxfp4_down, mxfp4_relu2
+from .mistral_large5.moe import (
+    SwitchClampedReLU2MLP,
+    _can_fuse_relu2,
+    _can_sum_routes,
+    _combine_experts,
+    _sort_experts,
+    clamped_relu2,
+)
+from .moe_offload_compat import mistral_expert_layout, oqh_switch_layout
 from .moe_slot_cache import SlotCache
 
 logger = logging.getLogger(__name__)
@@ -92,6 +104,8 @@ def _minimum_experts(model_dir):
         return 8
     config = json.loads(path.read_text())
     text = config.get("text_config", config)
+    if config.get("model_type") == "mistral_large5":
+        return max(8, text.get("num_experts_per_tok", TextConfig.num_experts_per_tok))
     return max(
         8,
         *(
@@ -169,6 +183,10 @@ class CheckpointExpertStore:
 
     def has(self, name: str) -> bool:
         return name in self._specs
+
+    def names(self) -> list[str]:
+        """The tensors in the shards that are present."""
+        return list(self._specs)
 
     def spec(self, name: str) -> tuple[tuple[int, ...], str]:
         _, dtype, shape, _ = self._specs[name]
@@ -386,13 +404,19 @@ class ExpertCache:
     moe_offload_cache = True  # walked by materialize_offload_state / stats
 
     def __init__(
-        self, glu: SwitchGLU, capacity: int, disk: _GLUStoreView, floor: int = 1
+        self,
+        glu: nn.Module,
+        capacity: int,
+        disk: _GLUStoreView,
+        floor: int = 1,
+        *,
+        projs=_PROJS,
     ):
-        self.n_experts = glu.gate_proj["weight"].shape[0]
+        self.n_experts = glu[projs[0]]["weight"].shape[0]
         self.full_capacity = min(capacity, self.n_experts)
         # The capacity release_slots() shrinks to: the routing top-k floor.
         self.floor = min(max(floor, 1), self.full_capacity)
-        self.projs = _PROJS
+        self.projs = projs
         self.disk = disk
         self._staging = None
         self._slot_specs = {
@@ -752,11 +776,11 @@ class OffloadSwitchGLU(nn.Module):
         # reads of missing experts are pending.
         self._overlap = True
 
-    def _glu(self, x: mx.array, slots: mx.array) -> mx.array:
+    def _glu(self, x: mx.array, slots: mx.array, do_sort=False) -> mx.array:
         c = self.cache
-        up = c.qmm("up_proj", x, slots)
-        gate = c.qmm("gate_proj", x, slots)
-        return c.qmm("down_proj", self.activation(up, gate), slots)
+        up = c.qmm("up_proj", x, slots, do_sort)
+        gate = c.qmm("gate_proj", x, slots, do_sort)
+        return c.qmm("down_proj", self.activation(up, gate), slots, do_sort)
 
     def _glu_routes(self, flat_x: mx.array, flat: list, pos: list, k: int) -> mx.array:
         """The experts' output for the flat route positions ``pos`` only.
@@ -837,9 +861,7 @@ class OffloadSwitchGLU(nn.Module):
         inv = None
         if do_sort:
             x, slots, inv = _gather_sort(x, slots)
-        up = c.qmm("up_proj", x, slots, do_sort)
-        gate = c.qmm("gate_proj", x, slots, do_sort)
-        out = c.qmm("down_proj", self.activation(up, gate), slots, do_sort)
+        out = self._glu(x, slots, do_sort)
         if do_sort:
             out = _scatter_unsort(out, inv, indices.shape)
         return out.squeeze(-2)
@@ -905,9 +927,7 @@ class OffloadSwitchGLU(nn.Module):
                 inv = None
                 if do_sort:
                     xe, slots, inv = _gather_sort(xe, slots)
-                up = c.qmm("up_proj", xe, slots, do_sort)
-                gate = c.qmm("gate_proj", xe, slots, do_sort)
-                o = c.qmm("down_proj", self.activation(up, gate), slots, do_sort)
+                o = self._glu(xe, slots, do_sort)
                 if do_sort:
                     o = _scatter_unsort(o, inv, (padded_routes, 1))
                 o = o.squeeze(-2)[:n_routes, 0, :]
@@ -921,8 +941,9 @@ class OffloadSwitchGLU(nn.Module):
         finally:
             _drain(ahead)
         out = mx.concatenate(outs, axis=0)
-        inverse = mx.array(np.argsort(order, kind="stable"), dtype=mx.int32)
-        return mx.take(out, inverse, axis=0).reshape(-1, k, d_model)
+        inverse = np.empty(order.size, dtype=np.int32)
+        inverse[order] = np.arange(order.size, dtype=np.int32)
+        return mx.take(out, mx.array(inverse), axis=0).reshape(-1, k, d_model)
 
     def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
         # A single _forward must have every expert it routes to resident AT
@@ -946,6 +967,53 @@ class OffloadSwitchGLU(nn.Module):
         do_sort = _sorted_qmm(indices.size, c.n_experts)
         out = self._forward_expert_major(flat_x, ids, k, do_sort)
         return out.reshape(indices.shape + (x.shape[-1],))
+
+
+class OffloadSwitchReLU2(OffloadSwitchGLU):
+    """Mistral latent experts with the shared slot and route scheduler."""
+
+    offloaded = True
+
+    def __init__(self, mlp: SwitchClampedReLU2MLP, capacity, disk, floor):
+        nn.Module.__init__(self)
+        self.train(mlp.training)
+        self.cache = ExpertCache(mlp, capacity, disk, floor, projs=("w1", "w2"))
+        self.clamp_scale = mlp.clamp_scale
+        self._overlap = True
+
+    def _glu(self, x, slots, do_sort=False):
+        w, scales, _ = self.cache.resident["w1"]
+        if not do_sort and _can_fuse_relu2(
+            x, slots, w, scales, self.cache.qparams["w1"]
+        ):
+            h = mxfp4_relu2(x, w, scales, slots, self.clamp_scale)
+            if self.cache.qparams["w2"] == (32, 4, "mxfp4"):
+                down, down_scales, _ = self.cache.resident["w2"]
+                return mxfp4_down(h, down, down_scales, slots)
+        else:
+            h = clamped_relu2(self.cache.qmm("w1", x, slots, do_sort), self.clamp_scale)
+        return self.cache.qmm("w2", h, slots, do_sort)
+
+    def __call__(self, x, indices, scores=None, weighted_sum=False):
+        out = super().__call__(x, indices)
+        if not weighted_sum:
+            return out
+        if _sort_experts(indices) and _can_sum_routes(out, indices):
+            w, scales, _ = self.cache.resident["w1"]
+            if self.training or not _can_fuse_relu2(
+                mx.expand_dims(x, (-2, -3)),
+                indices,
+                w,
+                scales,
+                self.cache.qparams["w1"],
+            ):
+                # Invariant: slot outputs are already in route order.
+                return quant_fast.moe_weighted_sum(
+                    out.reshape(indices.size, 1, -1),
+                    mx.arange(indices.size, dtype=mx.uint32),
+                    scores,
+                )
+        return _combine_experts(out, scores)
 
 
 def _resolve_model_dir(model_path: str | Path) -> Path | None:
@@ -1116,6 +1184,19 @@ def _resolve_store_view(
     return view, None
 
 
+def _configure_staging(store, counts):
+    if not counts:
+        return
+    sizes = [
+        size for size, count in sorted(counts.items()) for _ in range(count * EXPERTS)
+    ]
+    # mlx: allocations round up to 16 KiB pages.
+    if sum((size + 16383) // 16384 * 16384 for size in sizes) <= MAX_BYTES:
+        store._staging = Staging(sizes, store.read, store.to_mx)
+    else:
+        logger.warning("moe offload staging layout exceeds 128 MiB; using bytes")
+
+
 def apply_moe_expert_offload(
     model,
     model_path: str | Path,
@@ -1123,7 +1204,7 @@ def apply_moe_expert_offload(
     *,
     mtp_resident: bool = False,
 ) -> int:
-    """Replace covered SwitchGLU instances with offloaded ones.
+    """Replace covered routed experts with offloaded ones.
 
     Returns the number of layers wrapped (0 when the model has no stock
     SwitchGLU or the checkpoint does not cover them). Must run before lazy
@@ -1148,6 +1229,26 @@ def apply_moe_expert_offload(
     if not store:
         logger.warning("moe expert offload: no safetensors under %s", model_dir)
         return 0
+
+    staging_sizes = Counter()
+    if kind == "mistral_large5":
+        count, layout = mistral_expert_layout(config, store)
+        capacity = min(count, max(minimum, round(count * resident_fraction)))
+        modules = dict(model.named_modules())
+        for path in layout:
+            mlp = modules[path.rsplit(".", 1)[0]]
+            mlp.switch_mlp = OffloadSwitchReLU2(
+                mlp.switch_mlp, capacity, _GLUStoreView(store, path), minimum
+            )
+            if STAGING_AVAILABLE and capacity < count:
+                staging_sizes |= Counter(
+                    plan.nbytes for _, _, plan in mlp.switch_mlp.cache._plans(0)
+                )
+        _configure_staging(store, staging_sizes)
+        for layer in model.language_model.model.layers:
+            if isinstance(layer.self_attn, MistralGDPAttention):
+                layer.self_attn.offloaded_prefill = True
+        return len(layout)
 
     layout = {}
     wrapped = 0
@@ -1197,7 +1298,6 @@ def apply_moe_expert_offload(
             model, model_dir, resident_fraction
         )
     total_bytes = resident_bytes = 0
-    staging_sizes = {}
     staging_requested = (
         is_qwen4_exp_model_type(kind)
         and not mtp_resident
@@ -1242,10 +1342,7 @@ def apply_moe_expert_offload(
             if name not in (*_PROJS, "activation"):
                 setattr(new, name, child)
         if staging_requested:
-            for size, count in Counter(
-                p.nbytes for _, _, p in new.cache._plans(0)
-            ).items():
-                staging_sizes[size] = max(staging_sizes.get(size, 0), count)
+            staging_sizes |= Counter(p.nbytes for _, _, p in new.cache._plans(0))
         if isinstance(parent, nn.Module):
             setattr(parent, key, new)  # registers via Module.__setattr__
         else:
@@ -1258,17 +1355,7 @@ def apply_moe_expert_offload(
 
     if layout and wrapped != len(layout):
         raise ValueError("Not all oQh expert layers were bound to offload slots")
-    if staging_sizes:
-        sizes = [
-            size
-            for size, count in sorted(staging_sizes.items())
-            for _ in range(count * EXPERTS)
-        ]
-        # MLX allocations round up to pages, so bound actual reserved memory.
-        if sum((size + 16383) // 16384 * 16384 for size in sizes) <= MAX_BYTES:
-            store._staging = Staging(sizes, store.read, store.to_mx)
-        else:
-            logger.warning("moe offload staging layout exceeds 128 MiB; using bytes")
+    _configure_staging(store, staging_sizes)
 
     if total_bytes:
         logger.info(
@@ -1316,12 +1403,23 @@ def estimate_offload_admission_bytes(
             if kind == "deepseek_v41":
                 # V4.1 admission is owned by its own adapter's estimator.
                 return full_size
-            if trellis_offload.is_trellis(config):
-                count, layout = oqh_switch_layout(
-                    config, CheckpointExpertStore(model_dir)
+            if kind == "mistral_large5" or trellis_offload.is_trellis(config):
+                inspect = (
+                    mistral_expert_layout
+                    if kind == "mistral_large5"
+                    else oqh_switch_layout
                 )
+                store = CheckpointExpertStore(model_dir)
+                count, layout = inspect(config, store)
                 capacity = min(count, max(minimum, round(count * resident_fraction)))
-                return full_size - (count - capacity) * sum(layout.values())
+                saved = (count - capacity) * sum(layout.values())
+                if kind == "mistral_large5" and not mtp_resident:
+                    saved += sum(
+                        store.plan_tensor(name).nbytes
+                        for name in store._specs
+                        if name.startswith("language_model.mtp.")
+                    )
+                return full_size - saved
             if kind == "inkling2_loop":
                 projs, nvfp4_ok = ("w13", "w2"), True
             if kind in ("qwen3_5_moe", "qwen4_moe", "inkling2_loop", "flint"):

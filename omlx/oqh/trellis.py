@@ -7,8 +7,9 @@ and the sign bits of its input and output rotations, ``tq_isign``
 ``[K / rot_in, rot_in / 32]`` and ``tq_osign`` ``[N / 128, 4]``, whose last
 axes give the Hadamard blocks. The routed experts of a MoE block
 stack these on a leading expert axis under ``switch_mlp.gate_up_proj`` (gate and
-up rows of each expert as one ``[2I, H]`` matrix, one input sign vector shared
-with the shared expert's gate_up) and ``switch_mlp.down_proj``; the shared
+up rows of each expert as one ``[2I, H]`` matrix, or the ``[I, H]`` input
+projection of non-gated experts, one input sign vector shared with the shared
+expert's gate_up) and ``switch_mlp.down_proj``; the shared
 expert keeps the same two names. The code type, input rotation block and unit
 of every path follow from these shapes. Weight values follow FITQ
 FORMAT.md sections 6-7 (https://github.com/Morrowmake/fitq, CC BY 4.0).
@@ -24,7 +25,8 @@ import numpy as np
 from mlx.utils import tree_unflatten
 from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 
-from ..custom_kernels.trellis import codes, gemm, gemv, moe
+from ..custom_kernels.trellis import codes, gemm, gemv, moe, nax_rows
+from ..patches import live_rows
 from ..patches.moe_slot_cache import expert_groups
 from ..patches.qwen35_moe_router import (
     router_gemv,
@@ -77,6 +79,7 @@ class TrellisLinear(_Tensors):
 
     _input_key = None
     _group = None
+    _nax = None
 
     def __init__(self, path: str, weights: dict[str, mx.array]):
         super().__init__(path, weights)
@@ -108,15 +111,24 @@ class TrellisLinear(_Tensors):
         rows = x.size // x.shape[-1]
         if rows == 0:
             return mx.zeros((*x.shape[:-1], decode.n), x.dtype)
-        if rows <= gemv.MAX_ROWS or (
-            rows <= QMV_MAX_ROWS
-            and (
-                _EXACT.depth
-                or is_row_exact_armed()
-                or (not prefill.nax and rows <= _SIMD_CHUNKED_ROWS)
-            )
-        ):
+        if rows < gemv.MAX_ROWS:
             return self._decoded(x, decode).astype(x.dtype)
+        if rows <= QMV_MAX_ROWS:
+            exact = _EXACT.depth or is_row_exact_armed()
+            if (
+                prefill.nax
+                and rows <= nax_rows.ROWS
+                and self._group is None
+                and not exact
+                and not live_rows.active(rows)
+            ):
+                return self.nax_rows(x)
+            if (
+                rows == gemv.MAX_ROWS
+                or exact
+                or (not prefill.nax and rows <= _SIMD_CHUNKED_ROWS)
+            ):
+                return self._decoded(x, decode).astype(x.dtype)
         flat = x.reshape(rows, -1).astype(mx.bfloat16)
         if prefill.expands(rows):
             y = flat @ prefill.weight().T
@@ -124,11 +136,18 @@ class TrellisLinear(_Tensors):
             y = prefill(flat, self._rotated(x, flat, prefill))
         return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
 
-    def prefill_nax(self, x: mx.array) -> mx.array:
-        """``x @ W.T`` through the NAX GEMM directly (bit-exact across 1..16 rows)."""
-        _, prefill = self.kernels()
+    def nax_rows(self, x: mx.array) -> mx.array:
+        """``x @ W.T`` on the tensor unit in 16-row tiles, each row bit-exact at any row count."""
+        if self._nax is None:
+            object.__setattr__(self, "_nax", nax_rows.NaxRows(self.kernels()[0]))
         flat = x.reshape(-1, x.shape[-1]).astype(mx.bfloat16)
-        y = prefill(flat, self._rotated(x, flat, prefill))
+        step = nax_rows.ROWS
+        if flat.shape[0] <= step:
+            y = self._nax(flat)
+        else:
+            y = mx.concatenate(
+                [self._nax(flat[i : i + step]) for i in range(0, flat.shape[0], step)]
+            )
         return y.reshape(*x.shape[:-1], -1).astype(x.dtype)
 
     def _decoded(self, x, decode) -> mx.array:
@@ -230,7 +249,8 @@ class _PagedBlock:
     def _prefill(self, x, indices, scores, residual):
         ids = np.asarray(indices).reshape(-1)
         k = self.top_k
-        order, sorted_ids, cuts = expert_groups(self.cache, ids)
+        cache = self.cache
+        order, sorted_ids, cuts = expert_groups(cache, ids)
         rows = x.astype(mx.bfloat16)
         weights = (
             mx.ones((ids.size,), mx.bfloat16)
@@ -238,15 +258,20 @@ class _PagedBlock:
             else scores.reshape(-1).astype(mx.bfloat16)
         )
         parts = []
-        for a, b in zip(cuts, cuts[1:]):
-            pos = mx.array(order[a:b], mx.int32)
-            slots = self.cache.route(mx.array(sorted_ids[a:b, None]))
-            block = self.build(1, None)
-            part, inv = block._prefill_contributions(
-                rows[pos // k], slots, weights[pos]
-            )
-            parts.append(part[inv])
-            mx.eval(parts[-1])
+        try:
+            for i, (a, b) in enumerate(zip(cuts, cuts[1:])):
+                pos = mx.array(order[a:b], mx.int32)
+                slots = cache.route(mx.array(sorted_ids[a:b, None]))
+                if i + 2 < len(cuts):
+                    cache.read_ahead(sorted_ids[cuts[i + 1] : cuts[i + 2]].tolist())
+                block = self.build(1, None)
+                part, inv = block._prefill_contributions(
+                    rows[pos // k], slots, weights[pos]
+                )
+                parts.append(part[inv])
+                mx.eval(parts[-1])
+        finally:
+            cache.release_read_ahead()
         inverse = mx.array(np.argsort(order), mx.uint32)
         if scores is None:
             return mx.concatenate(parts)[inverse].astype(x.dtype)
@@ -274,7 +299,7 @@ class _PagedBlock:
         ids = indices.reshape(-1, k)
         weights = scores.reshape(-1, k) if scores is not None else None
         skip = residual.reshape(-1, hidden) if residual is not None else None
-        if len(rows) > moe.DECODE_ROWS:
+        if len(rows) > moe.decode_rows():
             return self._prefill(rows, ids, weights, skip).reshape(shape)
         step = self.cache.capacity // k
         outputs = []
@@ -443,6 +468,8 @@ def _activation(experts: nn.Module) -> tuple:
         return ("silu", float(experts._limit))
     if module is None and hasattr(experts, "_gcap"):
         return ("situ", experts._gcap.item(), experts._ucap.item())
+    if module is None and hasattr(experts, "clamp_scale"):
+        return ("relu2", float(experts.clamp_scale))
     if module is None or type(module).__name__ == "SwiGLU":
         return ("silu",)
     if hasattr(module, "beta") and hasattr(module, "linear_beta"):
@@ -460,8 +487,9 @@ class TrellisExperts(nn.Module):
     ``(x, indices)`` gives each selected expert's output ``[..., k, hidden]`` like
     ``SwitchGLU``; with ``scores`` and ``weighted_sum`` the score-weighted sum
     ``[..., hidden]``. The activation is the replaced module's: SiLU, SiLU with
-    its clamp ``limit``, or SiTU with its ``beta`` and ``linear_beta`` (Inkling 2's
-    gate and up softcaps).
+    its clamp ``limit``, SiTU with its ``beta`` and ``linear_beta`` (Inkling 2's
+    gate and up softcaps), or for non-gated ``w1`` / ``w2`` experts with a
+    ``clamp_scale`` the clamped squared ReLU, whose ``gate_up_proj`` holds ``w1``.
     """
 
     def __init__(self, experts: nn.Module, path: str, weights: dict):
@@ -478,6 +506,10 @@ class TrellisExperts(nn.Module):
         self.code = found.pop()
         object.__setattr__(self, "_activation", _activation(experts))
         object.__setattr__(self, "_blocks", {})
+
+    @property
+    def offloaded(self) -> bool:
+        return getattr(self, "cache", None) is not None
 
     def kernels(self, top_k: int) -> moe.MoEBlock:
         """The expert launcher for ``top_k`` routes per row, built once."""
@@ -680,6 +712,7 @@ def bank(siblings: list[TrellisLinear], path: str) -> TrellisLinear | None:
         mx.eval(m.tq_words, m.tq_rscale, m.tq_osign)
         object.__setattr__(m, "_kernels", None)
         object.__setattr__(m, "_group", None)
+        object.__setattr__(m, "_nax", None)
         start += n
     return out
 

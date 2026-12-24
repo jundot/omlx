@@ -6,11 +6,12 @@ import SwiftUI
 final class IntegrationsScreenVM {
     enum Field: Hashable, Sendable {
         case claudeMode, opusModel, sonnetModel, haikuModel, desktopEnabled
-        case codexModel, opencodeModel, openclawModel, piModel, openclawToolsProfile
+        case codexModel, opencodeModel, openclawModel, piModel, ompModel, openclawToolsProfile
         case hermesModel, copilotModel, dshModel, vibeModel
         case mcpConfig
         case splashPath, splashLimits, splashKvFormat, splashActivations
         case splashAnePrefill, splashMaxConcurrentRequests, splashStrictThinking
+        case splashExactCachedStates
         case transformersEngineEnabled, latestTransformersEnabled
         case markitdownEnabled, markitdownExposeModel, markitdownMaxFileSize
         case markitdownMaxFiles, markitdownPdfProcessingEngine
@@ -28,6 +29,7 @@ final class IntegrationsScreenVM {
     var opencodeModel: String = ""
     var openclawModel: String = ""
     var piModel: String = ""
+    var ompModel: String = ""
     var vibeModel: String = ""
     var openclawToolsProfile: String = "coding"
     var hermesModel: String = ""
@@ -44,6 +46,7 @@ final class IntegrationsScreenVM {
     var splashActivations: String = "bf16"
     var splashAnePrefill = true
     var splashStrictThinking = false
+    var splashExactCachedStates = false
     /// Whole GB as text; empty means automatic.
     var splashMaxMemoryGb: String = ""
     var splashSsdCacheGb: String = ""
@@ -231,6 +234,7 @@ final class IntegrationsScreenVM {
     }
     var hermesCommand: String   { "\(cliCommandPrefix) launch hermes" }
     var piCommand: String       { "\(cliCommandPrefix) launch pi" }
+    var ompCommand: String      { "\(cliCommandPrefix) launch omp" }
     var vibeCommand: String {
         let command = "\(cliCommandPrefix) launch vibe"
         return vibeModel.isEmpty ? command : "\(command) --model \(Self.shellQuote(vibeModel))"
@@ -304,6 +308,7 @@ final class IntegrationsScreenVM {
                 self.opencodeModel        = it.opencodeModel ?? ""
                 self.openclawModel        = it.openclawModel ?? ""
                 self.piModel              = it.piModel ?? ""
+                self.ompModel             = it.ompModel ?? ""
                 self.vibeModel            = it.vibeModel ?? ""
                 self.openclawToolsProfile = it.openclawToolsProfile ?? "coding"
                 self.hermesModel          = it.hermesModel ?? ""
@@ -314,6 +319,7 @@ final class IntegrationsScreenVM {
                 self.splashActivations    = it.splashActivations ?? "bf16"
                 self.splashAnePrefill     = it.splashAnePrefill ?? true
                 self.splashStrictThinking = it.splashStrictThinking ?? false
+                self.splashExactCachedStates = it.splashExactCachedStates ?? false
                 self.splashMaxMemoryGb    = Self.gigabytesText(it.splashMaxMemoryGb)
                 self.splashSsdCacheGb     = Self.gigabytesText(it.splashSsdCacheGb)
                 self.splashSparseKvMemoryGb = Self.gigabytesText(it.splashSparseKvMemoryGb)
@@ -383,6 +389,7 @@ final class IntegrationsScreenVM {
         case .opencodeModel:        patch.integrationsOpencodeModel = opencodeModel
         case .openclawModel:        patch.integrationsOpenclawModel = openclawModel
         case .piModel:              patch.integrationsPiModel = piModel
+        case .ompModel:             patch.integrationsOmpModel = ompModel
         case .vibeModel:            patch.integrationsVibeModel = vibeModel
         case .openclawToolsProfile: patch.integrationsOpenclawToolsProfile = openclawToolsProfile
         case .hermesModel:          patch.integrationsHermesModel = hermesModel
@@ -396,6 +403,7 @@ final class IntegrationsScreenVM {
         case .splashActivations:    patch.splashActivations = splashActivations
         case .splashAnePrefill:     patch.splashAnePrefill = splashAnePrefill
         case .splashStrictThinking: patch.splashStrictThinking = splashStrictThinking
+        case .splashExactCachedStates: patch.splashExactCachedStates = splashExactCachedStates
         case .splashMaxConcurrentRequests:
             patch.splashMaxConcurrentRequests = Int(splashMaxConcurrentRequests).map(PatchOptionalInt.value) ?? PatchOptionalInt.null
         case .transformersEngineEnabled:

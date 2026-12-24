@@ -92,6 +92,27 @@ for (const [scheme, bits] of [['affine8', 8], ['affine4', 4], ['turboquant', 4]]
     assert result.returncode == 0, result.stderr
 
 
+def test_skip_vision_encoder_is_sent_only_where_the_toggle_shows():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise dashboard state")
+    script = """
+const assert = require('node:assert/strict');
+globalThis.localStorage = {getItem: () => null};
+globalThis.window = {t: key => key};
+""" + _dashboard_script() + """
+const app = dashboard();
+for (const supported of [true, false]) {
+    app.selectedModel = {skip_vision_encoder_supported: supported};
+    app.modelSettings = app.buildModelSettingsState(app.selectedModel, {skip_vision_encoder: true});
+    const payload = app.buildModelSettingsPayload(app.modelSettings);
+    assert.equal(payload.skip_vision_encoder, supported ? true : undefined);
+}
+"""
+    result = subprocess.run([node], input=script, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
 def test_reasoning_effort_has_presets_and_custom_input():
     """Common strings stay convenient while model-specific values remain usable."""
     html = _model_settings_template()
@@ -222,6 +243,8 @@ def test_model_settings_feature_i18n_keys_exist_in_every_locale():
         "modal.model_settings.qwen_ane_tune_test",
         "modal.model_settings.qwen_ane_tune_throughput",
         "modal.model_settings.qwen_ane_tail_padding",
+        "modal.model_settings.skip_vision_encoder",
+        "modal.model_settings.skip_vision_encoder_hint",
     }
 
     for locale_path in sorted(i18n_dir.glob("*.json")):
@@ -759,6 +782,36 @@ test('Template matching ignores nested dictionary ordering', () => {
     assert.equal(state.matchingProfileTemplate(copy).name, 'coding');
     copy.settings.chat_template_kwargs.custom = 2;
     assert.equal(state.matchingProfileTemplate(copy), null);
+});
+
+test('Profile and template pills load a draft that only Save writes', async () => {
+    const html = fs.readFileSync('omlx_web/templates/dashboard/_modal_model_settings.html', 'utf8');
+    for (const [item, scope, path] of [
+        ['p', 'x-for="p in visibleModelProfiles"', 'profiles'],
+        ['tmpl', 'x-for="tmpl in templates"', 'profile-templates'],
+    ]) {
+        for (const topP of [null, 0.5]) {
+            const requests = [];
+            const state = setup(async (url, options) => {
+                requests.push([options.method, url.replace('/admin/api/models/model-a/', ''), options.body && JSON.parse(options.body)]);
+                return {ok: true, json: async () => ({settings: {temperature: 0.9, active_profile_name: 'hot'}})};
+            });
+            state.loadModels = async () => {};
+            state.profileFields = {universal: ['temperature', 'max_tokens', 'top_p'], model_specific: []};
+            state.selectedModel.settings = {temperature: 0.3, max_tokens: 1000};
+            const click = html.split(scope)[1].match(/@click="([^"]+)"/)[1];
+            const pill = {name: 'hot', settings: {temperature: 0.9}};
+            await new Function('state', item, `with (state) { return ${click}; }`)(state, pill);
+            assert.deepEqual(requests, []);
+            assert.equal(state.modelSettings.temperature, 0.9);
+            assert.equal(state.modelSettings.max_tokens, null);
+            assert.equal(state.selectedModel.settings.max_tokens, 1000);
+            state.modelSettings.top_p = topP;
+            await state.saveModelSettings();
+            const apply = ['POST', `${path}/hot/apply`, undefined];
+            assert.deepEqual(requests, topP === null ? [apply] : [apply, ['PUT', 'settings', {top_p: 0.5, mtp_fixed_depth: null}]]);
+        }
+    }
 });
 """
     result = subprocess.run(

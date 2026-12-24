@@ -244,7 +244,12 @@ private struct SourceModelSection: View {
             Row(label: String(localized: "quant.source.row.precision.label",
                               defaultValue: "Precision",
                               comment: "Row label for the oQ, oQe or oQh precision picker"),
-                sublabel: precisionSublabel) {
+                sublabel: precisionSublabel,
+                warning: precision == .oqh
+                    ? String(localized: "quant.precision.oqh.time_warning",
+                             defaultValue: "oQh can take hours to days, about 20 hours for Qwen3.8-Flash-Next on an M3 Ultra 512GB. CUDA helpers make it faster.",
+                             comment: "Precision row warning when oQh is picked")
+                    : nil) {
                 Popup(
                     selection: $precision,
                     width: .controlMedium,

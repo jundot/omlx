@@ -205,6 +205,7 @@
                     openclaw_model: null,
                     hermes_model: null,
                     pi_model: null,
+                    omp_model: null,
                     vibe_model: null,
                     dsh_model: null,
                     openclaw_tools_profile: 'full',
@@ -231,6 +232,7 @@
                     splash_ane_prefill: true,
                     splash_max_concurrent_requests: null,
                     splash_strict_thinking: false,
+                    splash_exact_cached_states: false,
                     transformers_engine_enabled: false,
                     latest_transformers_enabled: false,
                 },
@@ -308,6 +310,7 @@
             moeOffloadFitUrl: null,
             modelSettings: {
                 model_alias: '',
+                additional_aliases: [],
                 model_type_override: '',
                 max_context_window: null,
                 max_tokens: null,
@@ -395,6 +398,7 @@
             refreshingPresets: false,
             activeProfileName: null,     // currently-active profile for the form
             profilesDrift: false,        // true if form values differ from active profile
+            profileDraft: null,
             _applySeq: 0,               // monotonic counter for apply race guard
             profileError: '',
             showNewProfileForm: false,
@@ -1822,6 +1826,10 @@
                     if (k === 'enable_thinking' && this.selectedModel?.thinking_forced) continue;
                     if (k === 'chat_template_kwargs' || k === 'forced_ct_kwargs') continue;  // handle below
                     if (isDiffusion && this.isDiffusionUnsupportedProfileField(k)) continue;
+                    if (k === 'lora_adapter') {
+                        out.lora_adapter = ms.lora_adapter || null;
+                        continue;
+                    }
                     // A hidden A8 toggle stays unset rather than saved.
                     if (k.startsWith('a8_prefill_') && !this.showsA8Prefill(this.selectedModel)) continue;
                     if (k === 'thinking_budget_enabled') {
@@ -1972,6 +1980,7 @@
                 return this.profiles.filter(p => p.expose_as_model || !this.matchingProfileTemplate(p));
             },
             get activeTemplateName() {
+                if (this.profileDraft?.fromTemplate) return this.profileDraft.name;
                 const profile = this.profiles.find(p => p.name === this.activeProfileName);
                 return this.matchingProfileTemplate(profile)?.name || null;
             },
@@ -2151,6 +2160,9 @@
             },
 
             isDflashDraftModel(model) {
+                if (model?.is_dflash_draft) {
+                    return true;
+                }
                 const configType = String(model?.config_model_type || '').toLowerCase();
                 if (DFLASH_DRAFTER_CONFIG_MODEL_TYPES.has(configType)) {
                     return true;
@@ -2309,6 +2321,7 @@
                 const isOcr = OCR_CONFIG_MODEL_TYPES.has(model?.config_model_type || '');
                 return {
                     model_alias: s.model_alias || '',
+                    additional_aliases: [...(s.additional_aliases || [])],
                     model_type_override: s.model_type_override || '',
                     max_context_window: s.max_context_window || null,
                     max_tokens: s.max_tokens || null,
@@ -2349,6 +2362,7 @@
                         model?.deepseek_v41_engram_ssd_offload_forced === true,
                     hy4_engram_ssd_offload: s.hy4_engram_ssd_offload === true,
                     hy4_engram_ssd_offload_supported: model?.hy4_engram_ssd_offload_supported === true,
+                    skip_vision_encoder: s.skip_vision_encoder === true,
                     enableThinkingBudget: !!(s.thinking_budget_tokens),
                     thinking_budget_tokens: s.thinking_budget_tokens || null,
                     enableGpuPowerLimit: !!(s.gpu_power_limit_w),
@@ -2408,6 +2422,7 @@
                     dflash_verify_mode: s.dflash_verify_mode || 'adaptive',
                     dflash_compatible: model?.dflash_compatible !== false,
                     dflash_compatibility_reason: model?.dflash_compatibility_reason || '',
+                    drafter_error: model?.drafter_error || '',
                     mtp_enabled: s.mtp_enabled || false,
                     mtp_adaptive_max_depth: [3, 4, 5, 6, 7, 8].includes(s.mtp_adaptive_max_depth)
                         ? String(s.mtp_adaptive_max_depth) : '',
@@ -2568,6 +2583,7 @@
                 }
                 this.activeProfileName = null;
                 this.profilesDrift = false;
+                this.profileDraft = null;
             },
 
             setScope(scope) {
@@ -2643,6 +2659,16 @@
                     this.profileError = String(e);
                 }
             },
+            loadProfileToForm(profile, fromTemplate = false) {
+                const settings = { ...this.selectedModel.settings };
+                for (const key of this.profileFields.universal) delete settings[key];
+                if ('mtp_enabled' in profile.settings) delete settings.mtp_adaptive_max_depth;
+                this.modelSettings = this.buildModelSettingsState(this.selectedModel, { ...settings, ...profile.settings });
+                this.activeProfileName = fromTemplate ? null : profile.name;
+                this.profilesDrift = false;
+                this.profileError = '';
+                this.profileDraft = { name: profile.name, fromTemplate, form: JSON.stringify(this.modelSettings) };
+            },
             async applyProfileToForm(profile, fromTemplate = false) {
                 const modelId = this.selectedModel?.id;
                 if (!modelId) return;
@@ -2670,12 +2696,14 @@
                             this.selectedModel.settings = { ...settings };
                         }
                         this.activeProfileName = activeName;
+                        this.profileDraft = null;
                         this.profilesDrift = false;
                         this._modelSettingsBaseline = JSON.stringify(this.modelSettings);
                         // Update the models list so the profile badge reflects the change
                         const m = this.models.find(m => m.id === modelId);
                         if (m) m.settings = { ...settings };
                         await this.loadProfilesForModel(modelId);
+                        return seq === this._applySeq;
                     } else if (r.status === 401) {
                         window.location.href = '/admin';
                     } else {
@@ -2698,7 +2726,10 @@
                         { method: 'DELETE' }
                     );
                     if (r.ok) {
-                        if (this.activeProfileName === name) this.activeProfileName = null;
+                        if (this.activeProfileName === name) {
+                            this.activeProfileName = null;
+                            this.profileDraft = null;
+                        }
                         await this.loadProfilesForModel(this.selectedModel.id);
                     } else if (r.status === 401) {
                         window.location.href = '/admin';
@@ -2738,7 +2769,8 @@
                     settings: this.formValuesForProfile(),
                 });
                 if (updated && this.activeProfileName === p.name) {
-                    await this.applyProfileToForm(updated);
+                    if (this.profileDraft) this.loadProfileToForm(updated);
+                    else await this.applyProfileToForm(updated);
                 }
             },
             async updateProfile(name, patch) {
@@ -2824,7 +2856,8 @@
                         const active = this.profiles.find(p => p.name === this.activeProfileName);
                         if (patch.settings && active?.source_template === name) {
                             const template = this.templates.find(t => t.name === name);
-                            if (template) await this.applyTemplateToForm(template);
+                            if (template && this.profileDraft) this.loadProfileToForm(template, true);
+                            else if (template) await this.applyTemplateToForm(template);
                         }
                         this.editingTemplate = null;
                     } else if (r.status === 401) {
@@ -2844,6 +2877,7 @@
                         { method: 'DELETE' }
                     );
                     if (r.ok) {
+                        if (this.profileDraft?.fromTemplate && this.profileDraft.name === name) this.profileDraft = null;
                         await this.loadTemplates();
                         if (this.selectedModel) await this.loadProfilesForModel(this.selectedModel.id);
                     } else if (r.status === 401) {
@@ -3112,7 +3146,7 @@
                 if (JSON.stringify(this.modelSettings) !== baseline) return;
                 if (this.showNewProfileForm || this.showNewTemplateForm || this.editingProfile || this.editingTemplate) return;
                 await this.loadModels();
-                if (!this.showModelSettingsModal || this.selectedModel?.id !== modelId
+                if (!this.showModelSettingsModal || this.selectedModel?.id !== modelId || this.profileDraft
                     || JSON.stringify(this.modelSettings) !== baseline) return;
                 const model = this.models.find(m => m.id === modelId);
                 if (model) await this.openModelSettings(model, true);
@@ -3127,6 +3161,7 @@
                 this.editingTemplate = null;
                 this.profileDeleteConfirm = null;
                 this.templateDeleteConfirm = null;
+                this.profileDraft = null;
                 const isDiffusion = this.isDiffusionModel(model);
                 this.activeProfileName = isDiffusion
                     ? null
@@ -3308,6 +3343,7 @@
                 } else if (device.layers_fit > 0) {
                     parts.push(window.t('modal.model_settings.prefill_helper_fits')
                         .replace('{n}', device.layers_fit));
+                    if (device.update_to) parts.push(window.t('modal.model_settings.prefill_helper_update'));
                 } else {
                     parts.push(window.t('modal.model_settings.prefill_helper_no_memory'));
                 }
@@ -3369,6 +3405,13 @@
                 }).then((resp) => {
                     if (resp.ok) model.settings = { ...(model.settings || {}), ...body };
                 }).catch(() => { /* network error */ });
+            },
+
+            prefillHelperUpdateText(device) {
+                if (!device?.update_to) return '';
+                return window.t('modal.model_settings.prefill_helper_update_required')
+                    .replace('{version}', device.version || '?')
+                    .replace('{needed}', device.update_to);
             },
 
             prefillHelperTakeoverText(device) {
@@ -3483,7 +3526,7 @@
             isA8PrefillModel(model) {
                 const type = String(model?.config_model_type || '').toLowerCase().replaceAll('-', '_');
                 // Exact matches: only these validated families have routed-expert A8.
-                return ['qwen4_exp', 'qwen4_moe', 'deepseek_v41', 'minimax_m3', 'minimax_m3_vl'].includes(type)
+                return ['qwen4_exp', 'qwen4_moe', 'deepseek_v41', 'minimax_m3', 'minimax_m3_vl', 'muse_glimmer'].includes(type)
                     || ['qwen3_5', 'qwen3_6', 'qwen3_8'].some(prefix => type.startsWith(prefix));
             },
 
@@ -3632,6 +3675,7 @@
                 }
                 const payload = {
                     model_alias: ms.model_alias?.trim() || null,
+                    additional_aliases: ms.additional_aliases.map(alias => alias.trim()).filter(Boolean),
                     model_type_override: ms.model_type_override || null,
                     max_context_window: ms.max_context_window || null,
                     max_tokens: ms.max_tokens || null,
@@ -3787,6 +3831,9 @@
                     payload.a8_prefill_enabled = !!ms.a8_prefill_enabled;
                     payload.a8_prefill_min_tokens = Number(ms.a8_prefill_min_tokens) || 128;
                 }
+                if (this.selectedModel?.skip_vision_encoder_supported) {
+                    payload.skip_vision_encoder = !!ms.skip_vision_encoder;
+                }
                 if (isDiffusion) {
                     Object.assign(payload, {
                         top_p: null,
@@ -3883,6 +3930,23 @@
 
                 this.savingModelSettings = true;
                 try {
+                    if (this.profileDraft) {
+                        const { name, fromTemplate, form } = this.profileDraft;
+                        const edited = this.modelSettings;
+                        if (!await this.applyProfileToForm({ name }, fromTemplate)) {
+                            if (this.profileError) {
+                                this.profileDraft = null;
+                                alert(this.profileError);
+                            }
+                            return;
+                        }
+                        if (JSON.stringify(edited) === form) {
+                            this.showModelSettingsModal = false;
+                            return;
+                        }
+                        this.modelSettings = edited;
+                        this._modelSettingsBaseline = form;
+                    }
                     const payload = this.buildModelSettingsPayload(this.modelSettings);
                     if (this._modelSettingsBaseline) {
                         // Send only edited fields so a stale form does not overwrite other changes.
@@ -4070,6 +4134,7 @@
 
             async _applySettingsResponse(data) {
                 if (data.settings && this.selectedModel) {
+                    this.profileDraft = null;
                     this.modelSettings = this.buildModelSettingsState(this.selectedModel, data.settings);
                     this.activeProfileName = data.settings.active_profile_name || null;
                     if (!this.modelSettings.is_diffusion_model) this.computeDrift();
@@ -4176,6 +4241,7 @@
                 }
                 this.activeProfileName = null;
                 this.profilesDrift = false;
+                this.profileDraft = null;
             },
 
             // Status tab functions
@@ -4838,6 +4904,10 @@
                 return this._launchCmd('pi');
             },
 
+            get ompCommand() {
+                return this._launchCmd('omp');
+            },
+
             get vibeCommand() {
                 const model = this.globalSettings.integrations.vibe_model;
                 const command = this._launchCmd('vibe');
@@ -4872,6 +4942,7 @@
                             integrations_openclaw_model: this.globalSettings.integrations.openclaw_model,
                             integrations_hermes_model: this.globalSettings.integrations.hermes_model,
                             integrations_pi_model: this.globalSettings.integrations.pi_model,
+                            integrations_omp_model: this.globalSettings.integrations.omp_model,
                             integrations_vibe_model: this.globalSettings.integrations.vibe_model,
                             integrations_dsh_model: this.globalSettings.integrations.dsh_model,
                             integrations_openclaw_tools_profile: this.globalSettings.integrations.openclaw_tools_profile,
@@ -4898,6 +4969,7 @@
                             splash_ane_prefill: this.globalSettings.integrations.splash_ane_prefill,
                             splash_max_concurrent_requests: this.globalSettings.integrations.splash_max_concurrent_requests,
                             splash_strict_thinking: this.globalSettings.integrations.splash_strict_thinking,
+                            splash_exact_cached_states: this.globalSettings.integrations.splash_exact_cached_states,
                         }),
                     });
                     if (!response.ok) {
@@ -7725,17 +7797,6 @@
 
             // ---- Manager (Browse Models > Local) filter + sort ----
 
-            // Cross-reference the richer /api/models entry (has model_type,
-            // settings) for a manager row keyed by its model name.
-            // Loaded state of a manager row. Requests can load and unload models
-            // on their own, so the list refreshes while the Models tab is open.
-            managerModelStatus(name) {
-                const info = this.managerModelInfo(name);
-                if (!info) return '';
-                if (info.is_loading) return 'loading';
-                return info.loaded ? 'loaded' : 'unloaded';
-            },
-
             startManagerStatusRefresh() {
                 this.stopManagerStatusRefresh();
                 this._managerStatusTimer = setInterval(() => {
@@ -7793,6 +7854,10 @@
                         case 'size':
                             aVal = a.size || 0;
                             bVal = b.size || 0;
+                            break;
+                        case 'loaded':
+                            aVal = this.managerModelInfo(a.name)?.loaded ? 1 : 0;
+                            bVal = this.managerModelInfo(b.name)?.loaded ? 1 : 0;
                             break;
                         default:
                             return 0;
@@ -9654,11 +9719,21 @@
             },
 
             isHfFileLocked(file) {
-                return file.required || file.local;
+                return file.local || (file.required && file.kind !== 'weights');
             },
 
             isHfFileSelected(file) {
-                return !file.local && (file.required || !!this.hfSelectedFiles[file.name]);
+                return !file.local && (this.isHfFileLocked(file) || !!this.hfSelectedFiles[file.name]);
+            },
+
+            hfSkipsRequired() {
+                return (this.hfModelDetail?.files || [])
+                    .some(file => file.required && !file.local && !this.isHfFileSelected(file));
+            },
+
+            hfLacksWeights() {
+                return (this.hfModelDetail?.files || [])
+                    .some(file => file.required && file.kind === 'weights' && !file.local && !file.outdated);
             },
 
             // A split GGUF's parts toggle together; a GGUF brings its vision projector.
@@ -9689,8 +9764,13 @@
                     && detail.update_files?.length && this.isModelDownloaded(detail.repo_id));
             },
 
-            hfUpdateSize() {
+            hfUpdateNames() {
                 const names = new Set(this.hfModelDetail?.update_files || []);
+                return this.hfSelectedNames().filter(name => names.has(name));
+            },
+
+            hfUpdateSize() {
+                const names = new Set(this.hfUpdateNames());
                 return (this.hfModelDetail?.files || [])
                     .filter(file => names.has(file.name))
                     .reduce((total, file) => total + (file.size || 0), 0);
