@@ -118,6 +118,8 @@ class ClusterRegistry:
 
     def get_for_model(self, model: str) -> ClusterDeployment | None:
         with self._lock:
+            if not self._deployments:
+                return None
             return self._deployments.get(_model_key(model))
 
     def get(self, deployment_id: str) -> ClusterDeployment | None:

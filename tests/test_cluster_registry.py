@@ -3,6 +3,8 @@
 import json
 import re
 import stat
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -40,6 +42,13 @@ def test_registry_persists_atomically_with_private_permissions(tmp_path):
     assert restored.get_for_model(str(model)) == deployment
     assert restored.get("test-cluster") == deployment
     assert stat.S_IMODE(registry.path.stat().st_mode) == 0o600
+
+
+def test_empty_registry_skips_model_path_lookup(tmp_path):
+    registry = ClusterRegistry(tmp_path)
+
+    with patch.object(Path, "stat", side_effect=AssertionError("unexpected stat")):
+        assert registry.get_for_model(str(tmp_path / "model")) is None
 
 
 def test_registry_corruption_fails_closed_without_blocking_server(tmp_path):
