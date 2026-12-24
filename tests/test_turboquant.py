@@ -1370,7 +1370,11 @@ def test_turboquant_convert_hybrid_cache_keeps_rotating_passthrough():
     )
     mx.eval(first.state, rotating.state, last.state)
 
-    ns = SimpleNamespace(_turboquant_kv_bits=4.0, _turboquant_skip_last=True)
+    ns = SimpleNamespace(
+        _turboquant_kv_bits=4.0,
+        _turboquant_skip_last=True,
+        _turboquant_kv_converted_layers=0,
+    )
     cache = [first, rotating, last]
 
     Scheduler._apply_turboquant_kv_convert(ns, cache)
@@ -1407,7 +1411,11 @@ def test_turboquant_convert_preserves_skip_last_after_partial_tq_restore():
     )
     mx.eval(first_tq.keys, first_tq.values, rotating.state, last.state)
 
-    ns = SimpleNamespace(_turboquant_kv_bits=4.0, _turboquant_skip_last=True)
+    ns = SimpleNamespace(
+        _turboquant_kv_bits=4.0,
+        _turboquant_skip_last=True,
+        _turboquant_kv_converted_layers=0,
+    )
     cache = [first_tq, rotating, last]
 
     Scheduler._apply_turboquant_kv_convert(ns, cache)
@@ -1418,6 +1426,39 @@ def test_turboquant_convert_preserves_skip_last_after_partial_tq_restore():
     assert isinstance(cache[1], RotatingKVCache)
     assert cache[2] is last
     assert isinstance(cache[2], KVCache)
+
+
+def test_turboquant_convert_records_converted_layers():
+    from types import SimpleNamespace
+
+    from mlx_lm.models.cache import KVCache
+
+    from omlx.scheduler import Scheduler
+
+    def caches():
+        first = KVCache()
+        last = KVCache()
+        for cache in (first, last):
+            cache.update_and_fetch(
+                mx.random.normal((1, 2, 4, 32)),
+                mx.random.normal((1, 2, 4, 32)),
+            )
+        mx.eval(first.state, last.state)
+        return [first, last]
+
+    ns = SimpleNamespace(
+        _turboquant_kv_bits=4.0,
+        _turboquant_skip_last=True,
+        _turboquant_kv_converted_layers=0,
+    )
+
+    Scheduler._apply_turboquant_kv_convert(ns, caches())
+
+    assert ns._turboquant_kv_converted_layers == 1
+
+    Scheduler._apply_turboquant_kv_convert(ns, caches())
+
+    assert ns._turboquant_kv_converted_layers == 1
 
 
 def test_from_cache_merge_builds_working_batch():
