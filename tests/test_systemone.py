@@ -22,7 +22,7 @@ from mlx.utils import tree_flatten  # noqa: E402
 from omlx.engine import decision as decision_engine  # noqa: E402
 from omlx.engine.decision import DecisionEngine  # noqa: E402
 from omlx.exceptions import InvalidRequestError  # noqa: E402
-from omlx.models import clef, d1, d3, decision, hindsight, openjev  # noqa: E402
+from omlx.models import clef, d1, d3, decision, hindsight, nemotron_decision, openjev  # noqa: E402
 from omlx.models.decision import (  # noqa: E402
     DecisionBackbone,
     DecisionContextLengthError,
@@ -1555,3 +1555,329 @@ def test_hindsight_engine_answers_at_the_slot_codes(tmp_path):
 def _hs_prefill(length):
     yield length
     return mx.ones((length, 1))
+
+
+# --------------------------------------------------------------------------
+# Nemotron 3.5 Decision 8B
+
+_NEM_TEMPLATE = (
+    "{%- if decision_part != 'question' -%}S:{%- endif -%}"
+    "{{- decision_content -}}"
+    "{%- if decision_part != 'state' -%}R{%- endif -%}"
+)
+_NEM_REQUEST = {
+    "state": "Database latency spiked after deploy.",
+    "questions": {
+        "rollback": {"type": "noul", "instructions": "Should we roll back?"},
+        "owner": {
+            "type": "choice",
+            "instructions": "Which team owns this?",
+            "criteria": {"db": "Database", "app": "Application", "net": "Network"},
+        },
+        "severity": {
+            "type": "score",
+            "instructions": "How severe is it?",
+            "criteria": ["low", "medium", "high"],
+        },
+    },
+}
+
+
+class _NemotronTokenizer:
+    def __init__(self, readout_id=100, separator_id=101):
+        self.unk_token_id = 0
+        self.readout_id = readout_id
+        self.separator_id = separator_id
+        self.added_tokens_decoder = {readout_id: object(), separator_id: object()}
+        self.label_map = {code: 200 + i for i, code in enumerate("ABCDEFGH")}
+        self.calls = []
+
+    def encode(self, text, add_special_tokens=False):
+        if text in self.label_map:
+            return [self.label_map[text]]
+        return [1000 + ord(ch) for ch in text]
+
+    def apply_chat_template(
+        self,
+        messages,
+        *,
+        chat_template,
+        decision_content,
+        decision_part,
+        sanitize_control_tokens,
+        tokenize,
+        return_dict,
+        add_generation_prompt,
+    ):
+        assert tokenize is True and return_dict is False
+        assert add_generation_prompt is False
+        assert sanitize_control_tokens is True
+        self.calls.append((decision_part, decision_content))
+        ids = []
+        if decision_part != "question":
+            ids.extend([10, 11])
+        ids.extend(self.encode(decision_content))
+        if decision_part != "state":
+            ids.append(self.readout_id)
+        return ids
+
+
+def _nem_config_dict(**overrides):
+    base = {
+        "labels": {
+            "choice": ["A", "B", "C", "D"],
+            "score": ["A", "B", "C", "D"],
+            "noul": ["A", "B"],
+        },
+        "temperature": {"choice": 2.0, "score": 0.5, "noul": 1.0},
+        "noul_options": ["false", "true"],
+        "max_candidates_per_read": 4,
+        "max_questions": 8,
+        "max_input_tokens": 2048,
+        "readout_token_id": 100,
+        "state_end_token_id": 101,
+    }
+    base.update(overrides)
+    return base
+
+
+def _write_nem_files(tmp_path, **overrides):
+    (tmp_path / "decision.json").write_text(json.dumps(_nem_config_dict(**overrides)))
+    (tmp_path / "decision_template.jinja").write_text(_NEM_TEMPLATE)
+    return nemotron_decision.load_decision_config(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"noul_options": ["true", "false"]},
+        {"readout_token_id": True},
+        {"state_end_token_id": 100},
+        {"max_input_tokens": 0},
+        {
+            "labels": {
+                "choice": ["A", "A"],
+                "score": ["A", "B"],
+                "noul": ["A", "B"],
+            }
+        },
+        {"temperature": {"choice": 0.0, "score": 1.0, "noul": 1.0}},
+        {"temperature": {"choice": float("nan"), "score": 1.0, "noul": 1.0}},
+    ],
+)
+def test_nemotron_config_validation_rejects_bad_configs(tmp_path, overrides):
+    with pytest.raises(ValueError):
+        _write_nem_files(tmp_path, **overrides)
+
+
+def test_nemotron_prompt_layout_and_separator(tmp_path):
+    cfg, template = _write_nem_files(tmp_path)
+    tokenizer = _NemotronTokenizer()
+    label_ids = nemotron_decision.resolve_label_ids(tokenizer, cfg.labels)
+    request = {
+        "state": "Disk full",
+        "questions": {
+            "n1": {
+                "type": "noul",
+                "instructions": "Urgent?",
+                "criteria": {"false": None},
+            },
+            "c1": {
+                "type": "choice",
+                "instructions": "Team?",
+                "criteria": {"ops": "Operations", "dev": "Engineering"},
+            },
+            "s1": {
+                "type": "score",
+                "instructions": "Impact?",
+                "criteria": ["none", "minor", "major"],
+            },
+        },
+    }
+    plan = nemotron_decision.encode_request(
+        tokenizer, template, cfg, label_ids, request, 4096
+    )
+    assert len(plan.sequences) == 3
+    for seq in plan.sequences:
+        ids = seq.ids.tolist()
+        assert ids[-1] == cfg.readout_token_id
+        assert ids.count(cfg.readout_token_id) == 1
+        assert ids.count(cfg.state_end_token_id) == 1
+    assert tokenizer.calls[0] == ("state", '{"state": "Disk full"')
+    noul_payload = json.loads("{" + tokenizer.calls[1][1][2:])
+    assert noul_payload["options"] == [
+        {"code": "A", "label": "false", "meaning": None},
+        {
+            "code": "B",
+            "label": "true",
+            "meaning": nemotron_decision.DEFAULT_NOUL_DESCRIPTIONS["true"],
+        },
+    ]
+    choice_payload = json.loads("{" + tokenizer.calls[2][1][2:])
+    assert [o["label"] for o in choice_payload["options"]] == ["ops", "dev"]
+    score_payload = json.loads("{" + tokenizer.calls[3][1][2:])
+    assert [o["meaning"] for o in score_payload["options"]] == [
+        "none",
+        "minor",
+        "major",
+    ]
+
+
+@pytest.mark.parametrize(
+    "request_override",
+    [
+        {"images": ["data:image/png;base64,AA=="]},
+        {"videos": ["data:video/mp4;base64,AA=="]},
+        {"state": float("nan")},
+        {"questions": {"q": {"type": "text", "instructions": "x"}}},
+        {"questions": {"q": {"type": "noul"}}},
+        {
+            "questions": {
+                "q": {
+                    "type": "noul",
+                    "instructions": "x",
+                    "criteria": {"maybe": "nope"},
+                }
+            }
+        },
+        {
+            "questions": {
+                "q": {"type": "choice", "instructions": "x", "criteria": {"only": "a"}}
+            }
+        },
+        {
+            "questions": {
+                "q": {"type": "score", "instructions": "x", "criteria": ["one"]}
+            }
+        },
+        {
+            "questions": {
+                "q": {
+                    "type": "choice",
+                    "instructions": "x",
+                    "criteria": {f"k{i}": f"v{i}" for i in range(5)},
+                }
+            }
+        },
+    ],
+)
+def test_nemotron_encode_rejects_invalid_requests(tmp_path, request_override):
+    cfg, template = _write_nem_files(tmp_path)
+    tokenizer = _NemotronTokenizer()
+    label_ids = nemotron_decision.resolve_label_ids(tokenizer, cfg.labels)
+    request = {
+        "state": "ok",
+        "questions": {"q": {"type": "noul", "instructions": "ok?"}},
+        **request_override,
+    }
+    with pytest.raises(DecisionRequestError):
+        nemotron_decision.encode_request(
+            tokenizer, template, cfg, label_ids, request, 4096
+        )
+
+
+def test_nemotron_refuses_request_over_context_limit(tmp_path):
+    cfg, template = _write_nem_files(tmp_path, max_input_tokens=32)
+    tokenizer = _NemotronTokenizer()
+    label_ids = nemotron_decision.resolve_label_ids(tokenizer, cfg.labels)
+    with pytest.raises(DecisionContextLengthError):
+        nemotron_decision.encode_request(
+            tokenizer, template, cfg, label_ids, _NEM_REQUEST, 4096
+        )
+
+
+def test_nemotron_engine_bidirectional_and_quantized_readout(tmp_path):
+    cfg, template = _write_nem_files(tmp_path)
+    tokenizer = _NemotronTokenizer()
+    label_ids = nemotron_decision.resolve_label_ids(tokenizer, cfg.labels)
+    seen_calls = []
+    yielded = []
+
+    class _FakeLayer:
+        def __call__(self, x, attn_scale, mask, cache):
+            seen_calls.append((mask, cache))
+            return x
+
+    class _FakeTextModel:
+        def __init__(self):
+            self.layers = [_FakeLayer() for _ in range(4)]
+
+        def embed_tokens(self, ids):
+            return mx.ones((ids.shape[0], ids.shape[1], 32), dtype=mx.float32)
+
+        def norm(self, x):
+            return x
+
+    raw_weight = mx.zeros((256, 32), dtype=mx.float32)
+    raw_weight[label_ids["A"]] = 1.0
+    raw_weight[label_ids["B"]] = 2.0
+    raw_weight[label_ids["C"]] = 3.0
+    dense_head = nn.Linear(32, 256, bias=False)
+    dense_head.weight = raw_weight
+    quant_head = nn.QuantizedLinear.from_linear(dense_head, group_size=32, bits=8)
+    mx.eval(dense_head.parameters(), quant_head.parameters())
+
+    def _run_with_head(head):
+        seen_calls.clear()
+        yielded.clear()
+        model = nemotron_decision.NemotronDecisionModel(str(tmp_path))
+        model._text_model = _FakeTextModel()
+        model._lm_head = head
+        model._tokenizer = tokenizer
+        model._config = cfg
+        model._template = template
+        model._label_ids = label_ids
+        model._attn_scale_beta = 0.1
+        model._orig_max_pos = 16384
+        model._max_positions = 4096
+        plan = model.encode(_NEM_REQUEST)
+        steps = model.run(plan, lambda: 1)
+        while True:
+            try:
+                yielded.append(next(steps))
+            except StopIteration as stop:
+                return stop.value
+
+    dense_result = _run_with_head(dense_head)
+    assert seen_calls and all(mask is None and cache is None for mask, cache in seen_calls)
+    assert len(yielded) > 3
+
+    engine = DecisionEngine(str(tmp_path))
+    model = nemotron_decision.NemotronDecisionModel(str(tmp_path))
+    model._text_model = _FakeTextModel()
+    model._lm_head = quant_head
+    model._tokenizer = tokenizer
+    model._config = cfg
+    model._template = template
+    model._label_ids = label_ids
+    model._attn_scale_beta = 0.1
+    model._orig_max_pos = 16384
+    model._max_positions = 4096
+    engine._model = model
+    quant_result = asyncio.run(engine.systemone(asyncio.run(engine.encode(_NEM_REQUEST))))
+
+    # Expected logits per label are dot(ones(32), label_row) = 32, 64, 96.
+    def _softmax(values):
+        top = max(values)
+        exps = [math.exp(v - top) for v in values]
+        total = sum(exps)
+        return [round(v / total, 4) for v in exps]
+
+    assert dense_result["answers"]["rollback"] == {
+        "type": "noul",
+        "noul": _softmax([32.0, 64.0])[1],
+    }
+    choice_probs = _softmax([32.0 / 2.0, 64.0 / 2.0, 96.0 / 2.0])
+    assert dense_result["answers"]["owner"]["choice"] == "net"
+    assert dense_result["answers"]["owner"]["probabilities"] == {
+        "db": choice_probs[0],
+        "app": choice_probs[1],
+        "net": choice_probs[2],
+    }
+    assert dense_result["answers"]["severity"]["probabilities"] == {
+        "0": _softmax([32.0 / 0.5, 64.0 / 0.5, 96.0 / 0.5])[0],
+        "1": _softmax([32.0 / 0.5, 64.0 / 0.5, 96.0 / 0.5])[1],
+        "2": _softmax([32.0 / 0.5, 64.0 / 0.5, 96.0 / 0.5])[2],
+    }
+    assert quant_result["answers"] == dense_result["answers"]
+    assert quant_result["input_tokens"] == dense_result["input_tokens"]
