@@ -36,6 +36,7 @@ from .base_model import (
     last_token_pool,
     mean_pooling,
     normalize_embeddings,
+    record_compiled_shape,
     token_budget_batches,
 )
 from .jina_omni_embedding import JinaOmniInputs, JinaOmniModel
@@ -254,6 +255,7 @@ class MLXEmbeddingModel:
         self._using_native = False
         self._is_compiled = False
         self._compiled_embed = None
+        self._compiled_shapes: set[tuple] = set()
         self._remap_input_ids_to_inputs = False
         self._pooling_mode: Optional[str] = None
         self._pooling_source: str = "not resolved"
@@ -1033,6 +1035,7 @@ class MLXEmbeddingModel:
         )
 
         self._compiled_embed = None
+        self._compiled_shapes.clear()
         self._is_compiled = False
 
         self.model = None
@@ -1301,6 +1304,8 @@ class MLXEmbeddingModel:
                     if not isinstance(inputs, dict):
                         inputs = dict(inputs)
                     total_tokens = self._count_prepared_tokens(inputs)
+                    if record_compiled_shape(self._compiled_shapes, inputs):
+                        self._try_compile()
                     embeddings_array = self._compiled_embed(inputs)
                 except Exception as e:
                     logger.warning(
