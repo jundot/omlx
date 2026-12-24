@@ -2930,7 +2930,8 @@ def test_deepseek_v41_oqh_applies_routed_expert_deltas(
 
     Zero arrays leave the output bit for bit unchanged, single-row and
     multi-row. A rank-1 delta then adds exactly the float model of the split
-    experts, and the shared expert stays folded in the same launches.
+    experts, is row-exact within the decode launches, and keeps the shared
+    expert folded in the same launches.
     """
     _, out, _ = v41_oqh_adapter_checkpoint
     built, _ = load_v41(out)
@@ -3060,6 +3061,15 @@ def test_deepseek_v41_oqh_applies_routed_expert_deltas(
             want = routed_bias(x, idx)
             assert _rel(want, plain.slots(x, idx).astype(mx.float32)) > 0.05
             assert _rel(got, want) < 1e-2
+
+        # The decode launches are row-exact: with the delta bound, row 0 of
+        # the 16-row launch equals the one-row launch, bit for bit. (Past the
+        # decode row cap the block runs the prefill launches instead.)
+        x72, idx72, _ = samples[72]
+        x16, idx16 = x72[:16], idx72[:16]
+        multi, one = experts(x16, idx16), experts(x72[:1], idx72[:1])
+        mx.eval(multi, one)
+        assert mx.array_equal(multi[:1], one).item()
 
         # With zero arrays the delta adds nothing, so the logits match the same
         # model without a delta, bit for bit. Both sides run the split path.
