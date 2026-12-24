@@ -550,7 +550,7 @@ def test_live_window_rows_equal_one_token_decode(live, engaged):
 
 def test_rows_past_the_window_run_the_block_itself(monkeypatch):
     monkeypatch.setattr(routed, "routed_nax_moe", lambda *a: None)
-    monkeypatch.setattr(matrix_rows_qmm, "runs_here", lambda: False)
+    monkeypatch.setattr(routed, "routed_grouped_rows", lambda *a: None)
     block = _block(0)
     x = _inputs(65, 1)
     got = _verify(block, x, window=False, row_exact=False)
@@ -585,13 +585,21 @@ def _fp32_block(block, x):
     return mx.stack(out)
 
 
+@pytest.fixture(params=["tensor_units", "matrix"])
+def lanes(request, monkeypatch):
+    if request.param == "matrix":
+        monkeypatch.setattr(grouped, "is_nax_available", lambda: False)
+        monkeypatch.setattr(matrix_rows_qmm, "runs_here", lambda: True)
+    elif not grouped.is_nax_available():
+        pytest.skip("requires tensor units")
+
+
 @pytest.mark.parametrize(
     "bits,rows", [(4, 16), (4, 300), (5, 25), (5, 90), (6, 32), (8, 33)]
 )
 def test_grouped_rows_are_as_close_to_fp32_as_one_token_decode(
-    monkeypatch, bits, rows, engaged
+    lanes, bits, rows, engaged
 ):
-    monkeypatch.setattr(matrix_rows_qmm, "runs_here", lambda: True)
     block = _block(20 + bits, bits=bits, hidden=2048, inter=512, top_k=8)
     for step in (0, 1, 2):
         x = _inputs(rows, step, hidden=2048)
@@ -599,6 +607,19 @@ def test_grouped_rows_are_as_close_to_fp32_as_one_token_decode(
         want = _fp32_block(block, x[0])
         assert mx.linalg.norm(got[0] - want) < 1.1 * mx.linalg.norm(one[0] - want)
     assert not engaged
+
+
+@pytest.mark.parametrize("bits,rows", [(4, 24), (5, 40)])
+def test_down_columns_left_to_the_last_gate_tile_are_the_same(
+    monkeypatch, lanes, bits, rows
+):
+    block = _block(20 + bits, bits=bits, hidden=2048, inter=512, top_k=8)
+    x = _inputs(rows, 1, hidden=2048)
+    want = _verify(block, x, window=True, row_exact=False)
+    # mlx: a reused buffer still holds the last answer, so that must be another one.
+    _verify(block, -x, window=True, row_exact=False)
+    monkeypatch.setattr(grouped, "_WAITS", 0)
+    assert _same_bits(_verify(block, x, window=True, row_exact=False), want)
 
 
 @pytest.mark.parametrize("inter,row_exact", [(512, True), (576, False)])
@@ -611,18 +632,19 @@ def test_row_exact_windows_and_odd_widths_keep_the_one_row_kernels(
 
 
 @pytest.mark.parametrize(
-    "generation,rows,experts,runs",
+    "nax,generation,rows,experts,runs",
     [
-        (14, 15, 256, False),
-        (14, 16, 256, True),
-        (14, 512, 256, True),
-        (14, 321, 384, False),
-        (15, 24, 256, False),
+        (False, 14, 15, 256, False),
+        (False, 14, 16, 256, True),
+        (True, 17, 512, 256, True),
+        (True, 17, 321, 384, False),
+        (False, 15, 24, 256, False),
     ],
 )
 def test_grouped_rows_run_where_they_are_faster(
-    monkeypatch, generation, rows, experts, runs
+    monkeypatch, nax, generation, rows, experts, runs
 ):
+    monkeypatch.setattr(grouped, "is_nax_available", lambda: nax)
     monkeypatch.setattr(matrix_rows_qmm, "get_apple_gpu_generation", lambda: generation)
     assert grouped.beats_stock_kernels(rows, experts) is runs
     with live_rows.window(mx.array([5]), rows):

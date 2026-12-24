@@ -8044,6 +8044,16 @@ def test_later_cohorts_size_their_step_from_the_costs_of_earlier_ones():
     assert StepPolicy(range(3), 7, costs, drafted=True).needs_standard()
 
 
+@pytest.mark.parametrize("confidence,timed", [(0.97, False), (0.3, True)])
+def test_drafts_that_win_clearly_are_not_paused_to_time_ordinary_decode(confidence, timed):
+    policy = StepPolicy(range(4), 7, StepCosts(), drafted=True)
+    for cycle in range(2 * StepPolicy.SETTLED_CYCLES):
+        assert timed or not policy.needs_standard()
+        policy.cycle_time_ms("mtp", cycle, cycle + 1)
+        policy.observe_rows(32, [[confidence] * 7] * 4, 30.0)
+    assert policy.needs_standard() is timed
+
+
 @pytest.mark.parametrize(
     "before,after,ordinary,confidences,rows",
     [(1.6, 1.0, 37.5, (0.6, 0.97), 32), (1.0, 1.9, 30.0, (0.75,), 16)],

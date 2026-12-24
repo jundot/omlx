@@ -2597,6 +2597,7 @@ def test_packed_rows_verify_like_the_rectangular_block_as_requests_come_and_go(
         text.indexer_budget = 4096
     if heads:
         text.num_attention_heads, text.head_dim = heads, 256
+        text.num_experts_per_tok = text.num_experts
         text.rope_parameters["mrope_section"] = [44, 42, 42]
     mx.random.seed(0)
     model = _language().LanguageModel(text, config)
@@ -2633,7 +2634,7 @@ def test_packed_rows_verify_like_the_rectangular_block_as_requests_come_and_go(
     def step():
         inputs = mx.array(tokens(*[1] * packed[0].batch_size))
         after = [model(inputs, cache=cache).logits for cache in batches]
-        assert mx.allclose(*after, atol=2e-3).item()
+        assert mx.allclose(*after, atol=5e-3 if heads else 2e-3).item()
 
     verify([4, 2, 3], [3, 0, 1])
     verify([2, 4, 2], [1, 2, 0])

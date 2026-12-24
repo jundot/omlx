@@ -36,6 +36,7 @@ struct MatrixLane {
         row = ((lane >> 1) & 4) | ((lane & 1) << 1);
         column = ((lane >> 2) & 4) | ((lane >> 1) & 3);
     }
+    int line(int i) const thread { return row + i; }
 };
 
 template <typename T, int BITS>
