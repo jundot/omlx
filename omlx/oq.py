@@ -7704,7 +7704,8 @@ def quantize_oq_streaming(
     ernie5_5_oq.check_level(config, oq_level)
     mistral_large5_oq.check_level(config, oq_level)
     oq_level, keep_routed_up = mistral_large5_oq.plan_level(config, oq_level)
-    if decision_kind(source, config) == "d3":
+    kind = decision_kind(source, config)
+    if kind == "d3":
         if text_only:
             raise ValueError(
                 "Decision 3.0 reads images with its vision tower; text-only "
@@ -7713,6 +7714,8 @@ def quantize_oq_streaming(
         d3_config = json.loads((source / D3_DECISION_CONFIG).read_text())
         if d3_config.get("attention_mode") == "noncausal_full_attention":
             config["_oq_noncausal_attention"] = True
+    elif kind == "nemotron":
+        config["_oq_noncausal_attention"] = True
     static_sensitivity_map = _normalize_sensitivity_map_override(
         config, sensitivity_map_override
     )
@@ -9827,7 +9830,7 @@ def _prepare_layer_inputs(model, layers, calib_data, inputs, *, noncausal=False)
     block-level sensitivity forwards.
 
     ``noncausal`` drops every mask, for models that read whole prompts with
-    non-causal attention (Decision 3.0).
+    non-causal attention (Decision 3.0, Nemotron 3.5 Decision).
 
     DeepSeek V4 blocks run on a 4D hidden (B, S, hc_mult, hidden), take a
     window-limited array mask, need the real token ids as their 4th

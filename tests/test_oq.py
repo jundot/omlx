@@ -6151,6 +6151,60 @@ class TestQuantizeOqStreamingPassthroughDtypes:
                 str(src), str(tmp_path / "out"), oq_level=4, text_only=True
             )
 
+    def test_nemotron_sets_noncausal_attention_and_copies_sidecars(
+        self, tmp_path, monkeypatch
+    ):
+        src = tmp_path / "nemotron_src"
+        src.mkdir()
+        hidden = 64
+        np_save(
+            {
+                "model.layers.0.input_layernorm.weight": np.ones(
+                    hidden, dtype=np.float32
+                ),
+                "model.layers.0.self_attn.q_proj.weight": np.ones(
+                    (hidden, hidden), dtype=np.float32
+                ),
+            },
+            str(src / "model.safetensors"),
+        )
+        (src / "decision.json").write_text(
+            json.dumps({"readout_token_id": 100, "noul_options": ["false", "true"]})
+        )
+        (src / "decision_template.jinja").write_text("{{ decision_content }}")
+        (src / "config.json").write_text(
+            json.dumps(
+                {
+                    "architectures": ["NemotronForDecision"],
+                    "model_type": "ministral3",
+                    "num_hidden_layers": 1,
+                    "hidden_size": hidden,
+                    "vocab_size": 256,
+                    "is_causal": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (src / "oq_sensitivity_map.json").write_text(
+            json.dumps({"0": 0.1}), encoding="utf-8"
+        )
+        seen = []
+        orig = oq._normalize_sensitivity_map_override
+
+        def _capture(config, override):
+            seen.append(config.get("_oq_noncausal_attention"))
+            return orig(config, override)
+
+        monkeypatch.setattr(oq, "_normalize_sensitivity_map_override", _capture)
+        out = tmp_path / "nemotron_out"
+        quantize_oq_streaming(str(src), str(out), oq_level=4)
+
+        assert seen == [True]
+        for name in ("decision.json", "decision_template.jinja"):
+            assert (out / name).read_bytes() == (src / name).read_bytes()
+        config = json.loads((out / "config.json").read_text())
+        assert "_oq_noncausal_attention" not in config
+
     @pytest.mark.parametrize(
         "index_name",
         ["model.safetensors.index.json", "consolidated.safetensors.index.json"],

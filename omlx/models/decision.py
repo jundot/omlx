@@ -52,6 +52,25 @@ def round4(value: float) -> float:
     return round(float(value), 4)
 
 
+def output_rows(head: nn.Module, ids: mx.array) -> mx.array:
+    """Rows of an output projection for ``ids``, dequantized if needed."""
+    if isinstance(head, nn.QuantizedLinear | nn.QuantizedEmbedding):
+        biases = head.get("biases")
+        rows = mx.dequantize(
+            head.weight[ids],
+            head.scales[ids],
+            None if biases is None else biases[ids],
+            group_size=head.group_size,
+            bits=head.bits,
+            mode=getattr(head, "mode", "affine"),
+        )
+        scale = head.get("output_scale")
+        if scale is not None:
+            rows = rows * (scale[ids, None] if scale.ndim == 1 else scale)
+        return rows
+    return head.weight[ids]
+
+
 def decode_images(urls: list[str] | None) -> list:
     return [load_image(url, field="images") for url in urls or []]
 
@@ -425,15 +444,4 @@ class DecisionBackbone:
 
     def output_rows(self, ids: mx.array) -> mx.array:
         """Rows of the output projection for ``ids``, dequantized if needed."""
-        head = self._lm_head
-        if isinstance(head, nn.QuantizedLinear | nn.QuantizedEmbedding):
-            biases = head.get("biases")
-            return mx.dequantize(
-                head.weight[ids],
-                head.scales[ids],
-                None if biases is None else biases[ids],
-                group_size=head.group_size,
-                bits=head.bits,
-                mode=getattr(head, "mode", "affine"),
-            )
-        return head.weight[ids]
+        return output_rows(self._lm_head, ids)

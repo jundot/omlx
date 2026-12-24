@@ -12,7 +12,7 @@ Supports:
 - Reranker models: Use RerankerEngine for document reranking
 - Audio STT models: Use STTEngine for speech-to-text (Whisper, Qwen3-ASR, ...)
 - Audio TTS models: Use TTSEngine for text-to-speech (Qwen3-TTS, Kokoro, ...)
-- Decision models: Use DecisionEngine for /v1/systemone (Clef, OpenJev, d3, d1, Hindsight)
+- Decision models: Use DecisionEngine for /v1/systemone (Clef, OpenJev, d3, d1, Hindsight, Nemotron)
 """
 
 import contextlib
@@ -38,7 +38,7 @@ ModelType = Literal[
 EngineType = Literal[
     "batched", "vlm", "embedding", "reranker", "audio_stt", "audio_tts", "audio_sts", "decision"
 ]
-DecisionKind = Literal["clef", "openjev", "d3", "d1", "hindsight"]
+DecisionKind = Literal["clef", "openjev", "d3", "d1", "hindsight", "nemotron"]
 
 # Known VLM (Vision-Language Model) types from mlx-vlm
 VLM_MODEL_TYPES = {
@@ -143,6 +143,8 @@ D3_DECISION_CONFIG = "decision_config.json"
 D3_FORMAT_ID = "d3-code-readout-v1"
 HINDSIGHT_DECISION_CONFIG = "decision.json"
 HINDSIGHT_PROMPT_VERSION = 2
+NEMOTRON_DECISION_CONFIG = HINDSIGHT_DECISION_CONFIG
+NEMOTRON_DECISION_TEMPLATE = "decision_template.jinja"
 # Files of a decision head, not of the backbone. Quantizers copy them as is.
 DECISION_SIDECAR_WEIGHTS = (CLEF_HEAD_WEIGHTS, D3_READOUT_WEIGHTS)
 DECISION_SIDECAR_FILES = (
@@ -150,6 +152,7 @@ DECISION_SIDECAR_FILES = (
     CLEF_HEAD_CONFIG,
     D3_DECISION_CONFIG,
     HINDSIGHT_DECISION_CONFIG,
+    NEMOTRON_DECISION_TEMPLATE,
 )
 
 # Speculative-decoding "helper" checkpoints (dFlash / MTP / assistant drafters)
@@ -564,6 +567,19 @@ def _is_hindsight_decision_config(path: Path) -> bool:
     )
 
 
+def _is_nemotron_decision_config(path: Path, config: dict) -> bool:
+    if config.get("model_type") != "ministral3":
+        return False
+    is_nemotron = "NemotronForDecision" in (config.get("architectures") or ()) or str(
+        (config.get("auto_map") or {}).get("AutoModel", "")
+    ).endswith("NemotronForDecision")
+    return (
+        is_nemotron
+        and (path / NEMOTRON_DECISION_CONFIG).is_file()
+        and (path / NEMOTRON_DECISION_TEMPLATE).is_file()
+    )
+
+
 def decision_kind(model_path: Path, config: dict | None = None) -> DecisionKind | None:
     """Return the decision-model family of a checkpoint, or None.
 
@@ -572,7 +588,9 @@ def decision_kind(model_path: Path, config: dict | None = None) -> DecisionKind 
     LFM3-VL or LFM3-Omni config. OpenJev is a plain Qwen3.5 checkpoint, so it
     is identified by its helper directory or, for MLX conversions without the
     helper, by the directory name. Hindsight is identified by the
-    ``decision.json`` beside its weights.
+    ``decision.json`` beside its weights. Nemotron 3.5 Decision declares
+    ``NemotronForDecision`` on a Ministral 3 config with ``decision.json`` and
+    ``decision_template.jinja``.
     """
     if (model_path / CLEF_HEAD_WEIGHTS).is_file() and (
         model_path / CLEF_HEAD_CONFIG
@@ -596,6 +614,8 @@ def decision_kind(model_path: Path, config: dict | None = None) -> DecisionKind 
         or str((config.get("auto_map") or {}).get("AutoModel", "")).endswith("D1Model")
     ):
         return "d1"
+    if _is_nemotron_decision_config(model_path, config):
+        return "nemotron"
     if model_type != "qwen3_5":
         return None
     if (model_path / _OPENJEV_HELPER).is_file() or "openjev" in _model_name_hint(
@@ -1106,6 +1126,28 @@ def _read_model_context_length(model_path: Path) -> int | None:
         except (OSError, json.JSONDecodeError) as e:
             logger.debug(f"Failed to read config.json for {model_path}: {e}")
             model_config = {}
+
+        if _is_nemotron_decision_config(model_path, model_config):
+            try:
+                decision_cfg = json.loads(
+                    (model_path / NEMOTRON_DECISION_CONFIG).read_text(encoding="utf-8")
+                )
+            except (OSError, json.JSONDecodeError) as e:
+                logger.debug(
+                    f"Failed to read {NEMOTRON_DECISION_CONFIG} for {model_path}: {e}"
+                )
+                decision_cfg = {}
+            max_input = (
+                decision_cfg.get("max_input_tokens")
+                if isinstance(decision_cfg, dict)
+                else None
+            )
+            if type(max_input) is int and max_input > 0:
+                for key in _CONTEXT_LENGTH_KEYS:
+                    value = model_config.get(key)
+                    if isinstance(value, int) and value > 0:
+                        return min(value, max_input)
+                return max_input
 
         for key in _CONTEXT_LENGTH_KEYS:
             value = model_config.get(key)
