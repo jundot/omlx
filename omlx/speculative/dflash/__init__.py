@@ -23,6 +23,7 @@ import logging
 from collections.abc import Iterable, Iterator
 from contextvars import ContextVar
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import mlx.core as mx
@@ -36,6 +37,7 @@ from mlx_vlm.utils import get_model_path
 from ...custom_kernels.nax import is_nax_available
 from ...model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
 from ...patches import qwen35_packed_linear, qwen35_verify_qmm
+from ...patches.mlx_lm_mtp.drafter_target import decoder_passes
 from .drafter import DFlashDrafter
 from .variants import apply_partial_rope, load_mask_embedding
 from .vocabulary import DraftVocabulary
@@ -74,6 +76,25 @@ def _dflash2_from_dict(cls, params: dict) -> DFlash2Config:
 
 # mlx-vlm: DFlash2Config.from_dict lacks DFlashConfig's num_target_layers fallback.
 DFlash2Config.from_dict = classmethod(_dflash2_from_dict)
+
+_upstream_validate_target = DFlash2DraftModel.validate_target_compatibility
+
+
+def _validate_dflash2_target(self, target_model: Any) -> None:
+    language_model = getattr(target_model, "language_model", target_model)
+    passes = decoder_passes(language_model)
+    if passes > 1:
+        target_model = SimpleNamespace(
+            args=language_model.args,
+            model=SimpleNamespace(layers=list(language_model.model.layers) * passes),
+            rollback_speculative_cache=language_model.rollback_speculative_cache,
+        )
+    _upstream_validate_target(self, target_model)
+
+
+# mlx-vlm: validate_dflash_target counts stored layers, but a looped target's
+# draft counts the layers it executes.
+DFlash2DraftModel.validate_target_compatibility = _validate_dflash2_target
 
 
 def resolve_block_size(
