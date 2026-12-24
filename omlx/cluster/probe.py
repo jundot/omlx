@@ -15,6 +15,7 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from omlx._version import __version__
@@ -205,7 +206,7 @@ def _warning_for(result: CommandResult, label: str) -> str | None:
     return f"{label} probe unavailable: {detail}"
 
 
-def _advertised_python_executable() -> str:
+def _advertised_python_executable(base_path: Path) -> str:
     """The interpreter another Mac should run over SSH to reach this node.
 
     ``sys.executable`` loses the environment a launcher (the packaged app or a
@@ -215,9 +216,7 @@ def _advertised_python_executable() -> str:
     a different install must not be advertised.
     """
 
-    from pathlib import Path
-
-    shim = Path.home() / ".omlx" / "bin" / "omlx-cluster-python"
+    shim = base_path / "bin" / "omlx-cluster-python"
     try:
         if (
             shim.is_file()
@@ -232,6 +231,7 @@ def _advertised_python_executable() -> str:
 
 def collect_cluster_status(
     *,
+    base_path: Path,
     route_to: str | None = None,
     runner: CommandRunner = run_command,
     now: Callable[[], datetime] | None = None,
@@ -349,7 +349,7 @@ def collect_cluster_status(
             mlx_lm_version=hardware.get_mlx_lm_version(),
             python_version=platform.python_version(),
             macos_version=platform.mac_ver()[0] or "unknown",
-            python_executable=_advertised_python_executable(),
+            python_executable=_advertised_python_executable(base_path),
         ),
         transport_state=transport_state,
         rdma=RDMACapability(
