@@ -504,7 +504,9 @@ private struct ChatHeader: View {
         }
         .labelsHidden()
         .pickerStyle(.menu)
-        .fixedSize()
+        // Not fixedSize: that takes the width of the longest model name and
+        // pushes the pane past the edge of a narrow window.
+        .frame(minWidth: 120, maxWidth: 240)
         .disabled(vm.selectedIsStreaming)
         .help(vm.modelsUnavailable
               ? String(localized: "chat.model.unavailable", defaultValue: "The model list couldn't be loaded.",

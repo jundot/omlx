@@ -5,6 +5,9 @@ Reserving only weight bytes is how a stage that "fits" dies on the first long
 prompt — the failure that took a 128 GiB MacBook down mid-session.
 """
 
+import json
+from dataclasses import replace
+
 import pytest
 
 from omlx.cluster.performance import NodePerformanceProfile
@@ -12,11 +15,15 @@ from omlx.cluster.planner import (
     ModelLayout,
     NodeBudget,
     PlanningError,
+    _growth_capacity_rows,
     _kv_bytes_per_token_per_layer,
     _kv_cache_replicated_across_tp,
+    inspect_safetensors_layout,
     plan_hybrid,
     plan_unequal_pipeline,
 )
+from omlx.patches.deepseek_v41 import growth
+from tests.test_cluster_planner import _write_safetensors
 
 GIB = 1024**3
 
@@ -101,6 +108,20 @@ def test_mla_models_are_not_over_counted():
     assert _kv_bytes_per_token_per_layer(mla) < _kv_bytes_per_token_per_layer(uniform) / 10
     assert _kv_cache_replicated_across_tp(mla) is True
     assert _kv_cache_replicated_across_tp(uniform) is False
+
+
+def test_kimi_k31_attention_layers_also_cache_the_indexer():
+    text = {
+        "num_hidden_layers": 93,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "linear_attn_config": {"kda_layers": list(range(1, 70))},
+        "dsa_config": {"index_head_dim": 128},
+    }
+    config = {"model_type": "kimi_k31", "text_config": text}
+
+    per_attention_layer = (512 + 64 + 128) * 2
+    assert _kv_bytes_per_token_per_layer(config) == -(-per_attention_layer * 24 // 93)
 
 
 def test_glm5_next_nope_hybrid_uses_sparse_layer_average():
@@ -306,3 +327,74 @@ def test_kv_replication_survives_the_wire():
 
     model = _model(kv_per_token_per_layer=1152, kv_replicated=True)
     assert ModelLayout.from_dict(model.to_dict()).kv_replicated_across_tp is True
+
+
+@pytest.fixture
+def ds41_layout(tmp_path):
+    config = {
+        "model_type": "deepseek_v41",
+        "text_config": {
+            "num_hidden_layers": 40,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 1,
+            "head_dim": 512,
+            "index_head_dim": 128,
+            "compress_ratios": [0, 0] + [2] * 18 + [1] * 20 + [0, 0, 0],
+            "kv_source_layer_ids": [2, 8, 14, 20],
+            "index_source_layer_ids": [2, 8, 14, 20, 24, 28, 32, 36],
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    _write_safetensors(
+        tmp_path / "model.safetensors",
+        [(f"model.layers.{i}.attn.wkv.weight", 1024) for i in range(40)],
+    )
+    return inspect_safetensors_layout(tmp_path)
+
+
+@pytest.mark.parametrize("rows", [1, 20_000, 32_768, 1_048_576])
+def test_growth_capacity_matches_the_deepseek_v41_runtime(rows):
+    assert _growth_capacity_rows(rows) == growth._capacity(rows, 1)
+
+
+def test_deepseek_v41_layout_prices_the_buffers_of_its_source_layers(ds41_layout):
+    slots = ds41_layout.kv_growth_slot_layers
+
+    assert {layer: slots[layer] for layer in range(40) if slots[layer]} == {
+        2: ((288, 2), (68, 2)),
+        8: ((288, 2), (68, 2)),
+        14: ((288, 2), (68, 2)),
+        20: ((288, 1), (68, 1)),
+    }
+    assert ds41_layout.kv_bytes_per_token_per_layer == 48
+    assert ds41_layout.kv_replicated_across_tp is True
+    assert ModelLayout.from_dict(ds41_layout.to_dict()) == ds41_layout
+
+
+def test_deepseek_v41_stages_reserve_the_sources_they_hold(ds41_layout):
+    def nodes(kv_bytes):
+        return [
+            NodeBudget(node_id=f"n{i}", capacity_bytes=20 * 1024 + kv_bytes, rank=i)
+            for i in range(2)
+        ]
+
+    model = replace(ds41_layout, pipeline_stage_starts=(20,))
+    plan = plan_unequal_pipeline(model, nodes(43_745_280), context_tokens=32768)
+    stages = {
+        a.start_layer: (a.kv_cache_bytes, a.kv_bytes_per_token)
+        for a in plan.assignments
+    }
+
+    assert stages == {0: (43_745_280, 1137), 20: (26_247_168, 757)}
+    assert plan.max_context_tokens == 32769
+    with pytest.raises(PlanningError):
+        plan_unequal_pipeline(model, nodes(43_745_279), context_tokens=32768)
+
+
+def test_deepseek_v41_tp_members_each_reserve_the_whole_cache(ds41_layout):
+    model = replace(
+        ds41_layout, supports_tensor_parallel=True, tensor_parallel_divisors=(64,)
+    )
+    plan = plan_hybrid(model, _nodes(2), tensor_parallel_size=2, context_tokens=32768)
+
+    assert [a.kv_cache_bytes for a in plan.assignments] == [69_992_448] * 2

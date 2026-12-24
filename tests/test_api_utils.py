@@ -7,6 +7,7 @@ text processing, content extraction, and format conversion.
 """
 
 import logging
+from types import SimpleNamespace
 
 import pytest
 
@@ -49,6 +50,7 @@ from omlx.api.utils import (
     cache_reasoning_output,
     chat_template_preserves_mid_system,
     clean_output_text,
+    clean_special_tokens,
     detect_and_strip_partial,
     extract_harmony_messages,
     extract_multimodal_content,
@@ -263,6 +265,23 @@ class TestSpecialTokensPattern:
         assert SPECIAL_TOKENS_PATTERN.search("[PAD]")
         assert SPECIAL_TOKENS_PATTERN.search("[SEP]")
         assert SPECIAL_TOKENS_PATTERN.search("[CLS]")
+
+    def test_tokenizer_limits_removal_to_its_own_special_tokens(self):
+        qwen = SimpleNamespace(
+            all_special_tokens=["<|im_end|>", "<think>", "</think>"],
+            added_tokens_decoder={
+                1: SimpleNamespace(content="<|im_start|>", special=True),
+                2: SimpleNamespace(content="<tool_call>", special=True),
+            },
+        )
+        text = r"<|im_start|><think>r</think><tool_call>(?P<s>\d+) [CLS]<|im_end|>"
+        assert clean_special_tokens(text, qwen) == (
+            r"<think>r</think><tool_call>(?P<s>\d+) [CLS]"
+        )
+        mistral = SimpleNamespace(
+            all_special_tokens=["<s>", "</s>"], added_tokens_decoder=lambda: {}
+        )
+        assert clean_special_tokens("<s>hi <pad></s>", mistral) == "hi <pad>"
 
 
 class TestExtractTextContent:
@@ -764,6 +783,10 @@ class TestUsesNativeReasoningContent:
     @pytest.mark.parametrize("key", ["config_model_type", "engine_model_type"])
     def test_detects_glm5_next(self, key):
         assert uses_native_reasoning_content("any-name", **{key: "glm5_next"})
+
+    @pytest.mark.parametrize("model_type", ["mimo_v2", "mimo_v2_flash"])
+    def test_detects_mimo_v2_family(self, model_type):
+        assert uses_native_reasoning_content("any-name", config_model_type=model_type)
 
 
 class TestConvertAnthropicToInternal:
@@ -2542,6 +2565,24 @@ class TestPrepareSystemMessagesForTemplate:
 
         assert [m["role"] for m in result] == ["user", "system", "assistant"]
 
+    def test_preserves_system_between_assistant_and_user_turns(self):
+        messages = [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Hi"},
+            {"role": "system", "content": "Output style changed"},
+            {"role": "user", "content": "Continue"},
+        ]
+
+        assert (
+            prepare_system_messages_for_template(messages, self.PreserveTokenizer())
+            == messages
+        )
+
+        fallback = prepare_system_messages_for_template(
+            messages, self.UserOnlyMidSystemTokenizer()
+        )
+        assert [m["role"] for m in fallback] == ["system", "user", "assistant", "user"]
+
     def test_preserves_between_system_after_tool_when_exact_probe_passes(self):
         messages = [
             {"role": "user", "content": "Use the lookup tool"},
@@ -3453,6 +3494,40 @@ class TestExtractMultimodalContent:
         assert "call_123" in result[0]["content"]
         assert "success" in result[0]["content"]
         assert isinstance(result[0]["content"], str)
+
+    def test_tool_result_images_follow_the_tool_run_as_user_message(self):
+        class NativeToolTokenizer:
+            has_tool_calling = True
+
+        ids = ("a", "b")
+        calls = [
+            {"id": tid, "function": {"name": "shot", "arguments": "{}"}} for tid in ids
+        ]
+        images = [
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{tid}"}}
+            for tid in ids
+        ]
+        messages = [
+            Message(role="assistant", content="", tool_calls=calls),
+            *(
+                Message(
+                    role="tool",
+                    tool_call_id=tid,
+                    content=[{"type": "text", "text": tid}, image],
+                )
+                for tid, image in zip(ids, images)
+            ),
+            Message(role="user", content="What changed?"),
+        ]
+
+        result = extract_multimodal_content(messages, tokenizer=NativeToolTokenizer())
+
+        assert [msg["role"] for msg in result] == ["assistant", "tool", "tool", "user"]
+        assert [msg["content"] for msg in result[1:3]] == ["a", "b"]
+        assert result[3]["content"] == [
+            *images,
+            {"type": "text", "text": "What changed?"},
+        ]
 
     def test_converts_input_text_and_input_image(self):
         """Responses-style input_text/input_image should normalize for VLM."""

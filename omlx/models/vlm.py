@@ -27,6 +27,8 @@ import mlx.nn as nn
 import numpy as np
 from mlx_vlm.models.cache import RotatingKVCache
 
+from ..model_settings import QWEN4_EXP_MODEL_TYPES, is_qwen4_exp_model_type
+
 logger = logging.getLogger(__name__)
 
 
@@ -78,8 +80,11 @@ def restore_bonsai_quantized_modules(model: nn.Module) -> int:
 
 
 # Language models whose forward accepts ``skip_logits`` for cache-only prefill.
-_SKIP_LOGITS_MODEL_TYPES = frozenset(
-    {"qwen4_exp", "hy_v4_vl", "hy_v4_flash", "ernie5_5_moe"}
+_SKIP_LOGITS_MODEL_TYPES = (
+    frozenset(
+        {"hy_v4_vl", "hy_v4_flash", "ernie5_5_moe", "deepseek_v41", "mistral_large5"}
+    )
+    | QWEN4_EXP_MODEL_TYPES
 )
 
 # M-RoPE language models whose layer caches are CacheLists (the position offset
@@ -190,6 +195,7 @@ class VLMModelAdapter(nn.Module):
         mtp_cache,
         return_hidden: bool = False,
         logits_keep: int = 0,
+        **kwargs,
     ):
         return self._language_model.mtp_forward(
             hidden_states,
@@ -197,6 +203,7 @@ class VLMModelAdapter(nn.Module):
             mtp_cache,
             return_hidden=return_hidden,
             logits_keep=logits_keep,
+            **kwargs,
         )
 
     def make_mtp_cache(self):
@@ -446,13 +453,12 @@ class VLMModelAdapter(nn.Module):
         self._uid_text_positions.add(uid)
 
     def set_step_rope_deltas(self, deltas: mx.array, uids) -> None:
-        """Bind rope deltas for one decode/verify step; a text-proven batch-one
-        request keeps Qwen4's rank-two positions, others stay rank-three."""
+        """Bind rope deltas for one decode/verify step of active requests."""
         self._batch_rope_deltas = deltas
         uids = list(uids) if uids is not None else []
         self._qwen4_text_prefill_positions = False
-        self._qwen4_step_text_positions = bool(
-            len(uids) == 1 and uids[0] in self._uid_text_positions
+        self._qwen4_step_text_positions = len(uids) == 1 and (
+            uids[0] in self._uid_text_positions or uids[0] in self._uid_rope_deltas
         )
 
     def set_batch_rope_deltas(self, deltas: mx.array) -> None:
@@ -532,7 +538,7 @@ class VLMModelAdapter(nn.Module):
         if self._uses_minimax_m3_positions:
             return seq_positions
         if (
-            self.model_type == "qwen4_exp"
+            is_qwen4_exp_model_type(self.model_type)
             and qwen4_text_prefill_positions
             and batch_size == 1
         ):
@@ -705,7 +711,7 @@ class VLMModelAdapter(nn.Module):
                 # scalar offset is the batch-one case the proof is bound to.
                 qwen4_text_prefill_positions = prefill_text_positions or (
                     step_text_positions
-                    and self.model_type == "qwen4_exp"
+                    and is_qwen4_exp_model_type(self.model_type)
                     and isinstance(offsets, (int, float))
                     and offsets >= _step_text_positions_min_context()
                 )

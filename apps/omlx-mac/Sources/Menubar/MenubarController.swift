@@ -44,7 +44,6 @@ final class MenubarController: NSObject {
     private let openAppView: () -> Void
     private let openAppearanceSettings: () -> Void
     private let openChatView: (() -> Void)?
-    private let requestQuit: () -> Void
 
     private var statusItem: NSStatusItem
     private let menu = NSMenu()
@@ -89,6 +88,7 @@ final class MenubarController: NSObject {
     private var systemStatsTimer: Timer?
     private var systemStatsTimerInterval: TimeInterval = 0
     private var systemStatsSubmenuOpen = false
+    private var mainMenuOpen = false
     private var lastSystemTickAt: Date?
     private var cpuPanelHost: NSHostingView<AnyView>?
     private var gpuPanelHost: NSHostingView<AnyView>?
@@ -112,8 +112,7 @@ final class MenubarController: NSObject {
         openModelSettings: @escaping (String) -> Void = { _ in },
         openAppView: @escaping () -> Void = {},
         openAppearanceSettings: @escaping () -> Void = {},
-        openChatView: (() -> Void)? = nil,
-        requestQuit: @escaping () -> Void = { NSApp.terminate(nil) }
+        openChatView: (() -> Void)? = nil
     ) {
         self.server = server
         self.config = config
@@ -124,7 +123,6 @@ final class MenubarController: NSObject {
         self.openAppView = openAppView
         self.openAppearanceSettings = openAppearanceSettings
         self.openChatView = openChatView
-        self.requestQuit = requestQuit
 
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
@@ -848,11 +846,10 @@ final class MenubarController: NSObject {
             serverRunning: serverIsRunning && tickOK
         )
         metricItemsController.sync()
-        // Stats only need to redraw if the submenu is open or about to open;
-        // menuWillOpen (NSMenuDelegate) handles the latter, so for now we
-        // rebuild eagerly — the next render will pick up fresh values.
         refreshMenuState()
-        rebuildStatsSubmenu()
+        if mainMenuOpen {
+            rebuildStatsSubmenu()
+        }
     }
 
     @objc private func updateStateChanged(_ note: Notification) {
@@ -1074,11 +1071,7 @@ final class MenubarController: NSObject {
     }
 
     @objc private func quitApp() {
-        // Real quit (menubar item) — calls AppDelegate.requestQuit which
-        // sets the explicit-quit flag and then terminates. Cmd-Q / Dock →
-        // Quit go through `applicationShouldTerminate` and are intercepted
-        // to close the window only.
-        requestQuit()
+        NSApp.terminate(nil)
     }
 
     // MARK: - Models submenu
@@ -1533,6 +1526,7 @@ extension MenubarController: NSMenuDelegate {
         // on a click that lands on our own main status item.
         metricItemsController.closeAllPopovers()
         systemItemsController.closeAllPopovers()
+        mainMenuOpen = true
         refreshMenuState()
         rebuildStatsSubmenu()
         rebuildModelsSubmenu()
@@ -1540,6 +1534,9 @@ extension MenubarController: NSMenuDelegate {
     }
 
     func menuDidClose(_ menu: NSMenu) {
+        if menu === self.menu {
+            mainMenuOpen = false
+        }
         // The submenu posts its own close; the main-menu close is the
         // belt-and-suspenders for teardown paths that skip it.
         if menu === systemStatsSubmenu || menu === self.menu {

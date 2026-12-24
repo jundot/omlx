@@ -634,6 +634,21 @@ _GATE = r"""
     }
 """
 
+_ROUTE = r"""
+    threadgroup int chosen[TOPK];
+    const uint tid = thread_index_in_threadgroup, b = threadgroup_position_in_grid.y;
+    const device float* sc = scores + b * NE;
+    topk_select<NE, TOPK>(sc, bias, chosen, tid);
+    if (tid == 0) {
+        float wsum = 0.0f;
+        for (int j = 0; j < TOPK; ++j) wsum += sc[chosen[j]];
+        for (int j = 0; j < TOPK; ++j) {
+            out_idx[b * TOPK + j] = uint(chosen[j]);
+            out_w[b * TOPK + j] = sc[chosen[j]] / (wsum + 1e-20f) * route_scale[0];
+        }
+    }
+"""
+
 # M2: up projections of the K routed experts (MXFP4) + shared expert (MXFP8), SwiGLU,
 # routing weight, bf16, and act_quant over each 32-row block (= one threadgroup).
 _UP = r"""
@@ -1068,6 +1083,24 @@ def _gate(moe, x, config, xq_dtype=mx.float32):
 
 
 @cache
+def _route_kernel():
+    return mx.fast.metal_kernel(name="v41_decode_moe_route", input_names=["scores", "bias", "route_scale"],
+                                output_names=["out_idx", "out_w"], source=_ROUTE, header=_HEADER)
+
+
+def route(moe, x, config):
+    """Routes of x [NB, dim] bf16 with the fused kernels' scores and top-k: expert indices
+    [NB, TOPK] uint32 and routing weights [NB, TOPK] fp32, as _UP derives them."""
+    nb, ne, topk = x.shape[0], config.n_routed_experts, config.n_activated_experts
+    scores, _ = _gate(moe, x, config)
+    return _route_kernel()(
+        inputs=[scores, moe.gate.routing_bias(), _const((config.route_scale,))],
+        template=[("NE", ne), ("TOPK", topk)],
+        grid=(32, nb, 1), threadgroup=(32, 1, 1),
+        output_shapes=[(nb, topk), (nb, topk)], output_dtypes=[mx.uint32, mx.float32])
+
+
+@cache
 def _routed_up_kernel(formats):
     header = format_macros(zip(_ROLES, formats)) + _HEADER
     tag = format_tag(formats)
@@ -1131,7 +1164,7 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
         up_r = _routed_up_kernel(formats)
         lim = _const((config.swiglu_limit,))
         hq, idx, w, *hb = up_r(
-            inputs=[scores, moe.gate.bias, _const((config.route_scale,)), lim, xq,
+            inputs=[scores, moe.gate.routing_bias(), _const((config.route_scale,)), lim, xq,
                     *_parts(e.w1), *_parts(e.w3)] + ([e.w1.rotate(x)] if rot_x else []),
             template=[("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter), ("NB", nb)],
             grid=(nb * topk * 256, inter // 32, 1), threadgroup=(256, 1, 1),
@@ -1149,7 +1182,7 @@ def fused_decode_moe_nb(moe, x, config, mma=None):
     up_k, down_r, down_s = _kernels_nb(mma, formats)
     scores, xq = _gate(moe, x, config)
     hq, hqs, idx, w, *hb = up_k(
-        inputs=[scores, moe.gate.bias, _const((config.route_scale,)), _const((config.swiglu_limit,)), xq,
+        inputs=[scores, moe.gate.routing_bias(), _const((config.route_scale,)), _const((config.swiglu_limit,)), xq,
                 *_parts(e.w1), *_parts(e.w3), *_parts(s.w1), *_parts(s.w3)] + ([e.w1.rotate(x)] if rot_x else []),
         template=[("NE", ne), ("TOPK", topk), ("DIM", dim), ("INTER", inter), ("NB", nb)],
         grid=((nb * topk + 1) * 256, inter // 32, 1), threadgroup=(256, 1, 1),
@@ -1222,7 +1255,7 @@ def fused_decode_moe(moe, x, config):
     e, s = moe.experts, moe.shared_experts
     rot_x, rot_h = _oqh_io(formats)
     hq, idx, w, *hb = up_k(
-        inputs=[scores, moe.gate.bias, _const((config.route_scale,)),
+        inputs=[scores, moe.gate.routing_bias(), _const((config.route_scale,)),
                 _const((config.swiglu_limit,)), xq,
                 *_parts(e.w1), *_parts(e.w3), *_parts(s.w1), *_parts(s.w3)]
         + ([e.w1.rotate(x.reshape(1, -1))] if rot_x else []),

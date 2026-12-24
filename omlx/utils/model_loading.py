@@ -14,15 +14,23 @@ import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_unflatten
 
 from ..model_discovery import is_inkling2_release_config
+from ..model_settings import is_qwen4_exp_model_type
 from ..patches.arrays_cache_metadata import apply_arrays_cache_metadata_patch
+from ..patches.bailing_moe_v3_vl import MODEL_TYPE as LING_VL_MODEL_TYPE
+from ..patches.bailing_moe_v3_vl import with_nextn_default
 from ..patches.deepseek_v4 import apply_pooling_cache_support
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.inkling2.loader import is_mlx_vlm_quantization, mlx_vlm_quantization
 from ..patches.inkling2.loopcd import apply_loopcd
 from ..patches.inkling2.model import TextArgs
+from ..patches.kimi_k31 import apply_kimi_k31_patch
+from ..patches.minicpm5_moe import apply_minicpm5_moe_patch
+from ..patches.mlx_vlm_chat_template_sandbox import apply_chat_template_sandbox_patch
+from ..patches.mlx_vlm_masked_scatter import apply_mlx_vlm_masked_scatter_patch
 from ..patches.mlx_vlm_minimax_m3_compat import adopt_expert_global_scales
 from ..patches.qwen35_yarn import apply_qwen35_yarn_patch, set_context_window
 from ..patches.raon1_mini import normalize_raon1_mini_model_file
+from ..patches.trusted_remote_code import apply_trusted_remote_code_patch
 
 try:
     import mlx_vlm.utils as mlx_vlm_utils
@@ -99,6 +107,7 @@ def _patch_mlx_vlm_model_file_trust() -> None:
 
 if mlx_vlm_utils is not None:
     _patch_mlx_vlm_model_file_trust()
+apply_trusted_remote_code_patch()
 
 
 def preflight_text_remote_code(
@@ -444,7 +453,11 @@ def normalize_bailing_hybrid_fp8_quant(cfg: dict) -> dict:
 
     Mutates *cfg* in place and returns it for convenience.
     """
-    if cfg.get("model_type") != "bailing_hybrid":
+    if cfg.get("model_type") == "bailing_hybrid":
+        text = cfg
+    elif cfg.get("model_type") == LING_VL_MODEL_TYPE:
+        text = with_nextn_default(cfg)["text_config"]
+    else:
         return cfg
     if isinstance(cfg.get("quantization"), dict):
         return cfg
@@ -455,8 +468,8 @@ def normalize_bailing_hybrid_fp8_quant(cfg: dict) -> dict:
     quantization: dict[str, Any] = {"group_size": 64, "bits": 8}
     if qc.get("routed_experts_quant_method") == "mxfp4":
         group_size = int(qc.get("routed_experts_group_size", 32))
-        first_sparse_layer = int(cfg.get("first_k_dense_replace", 0))
-        num_hidden_layers = int(cfg.get("num_hidden_layers", 0))
+        first_sparse_layer = int(text.get("first_k_dense_replace", 0))
+        num_hidden_layers = int(text.get("num_hidden_layers", 0))
         expert_quantization = {
             "group_size": group_size,
             "bits": 4,
@@ -467,7 +480,7 @@ def normalize_bailing_hybrid_fp8_quant(cfg: dict) -> dict:
             for layer_idx in range(first_sparse_layer, num_hidden_layers)
         ]
         # Sanitize moves the nextn layer, MXFP4 experts included, to mtp.0.
-        if int(cfg.get("num_nextn_predict_layers") or 0):
+        if int(text.get("num_nextn_predict_layers") or 0):
             bases.append("mtp.0.mlp.switch_mlp")
         for base in bases:
             for projection in ("gate_proj", "up_proj", "down_proj"):
@@ -631,6 +644,8 @@ def maybe_apply_pre_load_patches(
     - Ling 3.0 Flash mixed MLA/KDA model when ``config.json`` declares
       ``model_type == "bailing_hybrid"``. The vendored module is registered
       as ``mlx_lm.models.bailing_hybrid`` before mlx-lm resolves its classes.
+      Ling 3.2 Flash (``bailing_moe_v3_vl``) registers its vision model on
+      top of it as ``mlx_lm.models.bailing_moe_v3_vl``.
     - Raon-1 mini RDA/MLA hybrid when ``config.json`` declares
       ``model_type == "raon1_mini"``. The checkpoint's ``model_file`` is
       served by the vendored ``mlx_lm.models.raon1_mini`` instead of being
@@ -645,11 +660,10 @@ def maybe_apply_pre_load_patches(
       on a supported model_type. Always applied for sanitize correctness;
       head attachment is gated by ``model_settings.mtp_enabled``.
     - mlx-vlm side MTP runtime + nested-visual patches when ``for_vlm`` is
-      True. Required so persisted ``mtp.*`` weights can bind to the
-      LanguageModel tree even when ``mtp_enabled`` is False (otherwise
-      strict load fails on a Qwen3.6 *-mtp VLM and the engine falls back
-      to LLM, losing vision). VLMBatchedEngine passes ``for_vlm=True``;
-      BatchedEngine / LLM loaders keep the default.
+      True. Required even when ``mtp_enabled`` is False, to drop persisted
+      ``mtp.*`` weights (otherwise strict load fails on a Qwen3.6 *-mtp VLM
+      and the engine falls back to LLM, losing vision). VLMBatchedEngine
+      passes ``for_vlm=True``; BatchedEngine / LLM loaders keep the default.
     - mlx-vlm MoE VLM sanitize patch when ``for_vlm`` is True and the
       checkpoint is a Qwen3.6 MoE VLM without declared MTP heads.
       Pre-converted mlx-lm exports ship ``switch_mlp`` weights; stock
@@ -780,7 +794,14 @@ def maybe_apply_pre_load_patches(
                 )
 
     model_type = config.get("model_type")
-    if for_vlm and model_type in {"qwen3_5", "qwen3_5_moe", "qwen4_exp"}:
+    if for_vlm and apply_chat_template_sandbox_patch(model_type):
+        logger.info("Sandboxed %s chat template rendering", model_type)
+
+    if for_vlm and model_type == "minicpm5_moe":
+        apply_minicpm5_moe_patch()
+    if for_vlm and (
+        model_type in {"qwen3_5", "qwen3_5_moe"} or is_qwen4_exp_model_type(model_type)
+    ):
         from ..patches.qwen35_ssm_mask import apply_qwen35_ssm_mask_patch
 
         apply_qwen35_ssm_mask_patch()
@@ -842,6 +863,11 @@ def maybe_apply_pre_load_patches(
 
         if apply_bailing_hybrid_patch():
             logger.info("Ling 3.0 Flash pre-load patch applied for %s", model_name)
+
+    if model_type == "bailing_moe_v3_vl":
+        from ..patches.bailing_moe_v3_vl import apply_ling_vl_patch
+
+        apply_ling_vl_patch()
 
     if model_type == "raon1_mini":
         from ..patches.raon1_mini import apply_raon1_mini_patch
@@ -918,6 +944,10 @@ def maybe_apply_pre_load_patches(
         if apply_glm5_next_mlx_lm_patch():
             logger.info("GLM-5.3 mlx-lm registration applied for %s", model_name)
 
+    if model_type == "kimi_k31":
+        if apply_kimi_k31_patch():
+            logger.info("Kimi K3.1 mlx-lm registration applied for %s", model_name)
+
     if for_vlm and (
         model_type in minimax_m3_types or text_model_type in minimax_m3_types
     ):
@@ -939,6 +969,17 @@ def maybe_apply_pre_load_patches(
         if apply_mlx_vlm_unlimited_ocr_compat_patch():
             logger.info(
                 "Unlimited-OCR mlx-vlm compatibility patch applied for %s",
+                model_name,
+            )
+
+    if for_vlm and model_type == "nemotron_parse_v3_5":
+        from ..patches.mlx_vlm_nemotron_parse_compat import (
+            apply_mlx_vlm_nemotron_parse_compat_patch,
+        )
+
+        if apply_mlx_vlm_nemotron_parse_compat_patch():
+            logger.info(
+                "Nemotron 3.5 Parse mlx-vlm compatibility patch applied for %s",
                 model_name,
             )
 
@@ -964,7 +1005,7 @@ def maybe_apply_pre_load_patches(
                 model_name,
             )
 
-    if for_vlm and model_type == "qwen4_exp":
+    if for_vlm and is_qwen4_exp_model_type(model_type):
         from ..patches.mlx_vlm_qwen4_exp_compat import (
             apply_mlx_vlm_qwen4_exp_compat_patch,
             configure_qwen4_exp_runtime,
@@ -1170,14 +1211,6 @@ def maybe_apply_pre_load_patches(
         # parallel runtime patch so MTPModule is instantiated on
         # ``LanguageModel.__init__``.
         #
-        # Applied regardless of ``mtp_enabled``: with MTP off, persisted
-        # ``mtp.*`` weights still need a binding site on the language model
-        # tree or mlx-vlm's strict load_weights fails with "parameters not
-        # in model" (issue #1404). MTP decode invocation stays gated by
-        # ``is_mtp_active()`` downstream, so MTP off + module attached
-        # behaves identically to a stock no-MTP model at inference time
-        # (with a small constant memory cost for the unused MTPModule).
-        #
         # ``for_vlm=False`` skips this branch on BatchedEngine
         # paths so mlx-vlm classes are not touched when the load goes
         # through mlx-lm only.
@@ -1204,8 +1237,7 @@ def maybe_apply_pre_load_patches(
                     else:
                         logger.debug(
                             "mlx-vlm MTP sanitize patch applied for %s "
-                            "(mtp_enabled=False; allows persisted mtp.* "
-                            "weights to bind)",
+                            "(mtp_enabled=False; mtp.* weights not loaded)",
                             model_name,
                         )
                 if apply_mlx_vlm_mtp_runtime_patch(model_type):
@@ -1225,12 +1257,11 @@ def maybe_apply_pre_load_patches(
                     else:
                         logger.debug(
                             "mlx-vlm runtime MTP patch applied for %s "
-                            "(mtp_enabled=False; head attached for weight "
-                            "load only)",
+                            "(mtp_enabled=False; head not attached)",
                             model_name,
                         )
     elif (
-        model_type != "qwen4_exp"
+        not is_qwen4_exp_model_type(model_type)
         and model_settings is not None
         and getattr(model_settings, "mtp_enabled", False)
     ):
@@ -1302,6 +1333,9 @@ def maybe_apply_pre_load_patches(
                     model_name,
                 )
 
+    if for_vlm:
+        apply_mlx_vlm_masked_scatter_patch()
+
 
 def _has_dspark_heads(config: dict) -> bool:
     """True for checkpoints with an embedded DSpark drafter."""
@@ -1317,6 +1351,7 @@ def _has_dspark_heads(config: dict) -> bool:
 
 def _has_mtp_heads(config: dict) -> bool:
     """True iff the model config declares any MTP head layers."""
+    config = with_nextn_default(config)
     if _has_dspark_heads(config):
         return True
     # Hy4 and Hy4-flash ship a DFly2 block drafter.
@@ -1343,6 +1378,7 @@ _MTP_WEIGHT_PREFIXES = (
     "language_model.mtp.",
     "model.mtp.",
     "model.language_model.mtp.",
+    "language_model.model.mtp.",
     "model.dfly_layers.",
     "language_model.dfly.",
 )
@@ -1350,6 +1386,7 @@ _MTP_WEIGHT_PREFIXES = (
 
 def _nextn_weight_prefixes_from_config(config: dict) -> tuple[str, ...]:
     """Return every supported weight prefix for native nextn layers."""
+    config = with_nextn_default(config)
     cfgs = (config, config.get("text_config") or {})
     n_mtp = max(int(c.get("num_nextn_predict_layers", 0) or 0) for c in cfgs)
     if n_mtp <= 0:
@@ -1380,7 +1417,7 @@ def _nextn_weight_prefixes(model_path: str | Path) -> tuple[str, ...]:
         config = json.loads((Path(model_path) / "config.json").read_text())
     except Exception:
         return ()
-    if config.get("model_type") == "qwen4_exp":
+    if is_qwen4_exp_model_type(config.get("model_type")):
         # The dedicated Qwen4 runtime constructs a root-level MTP module and
         # can bind only the embedded mtp.* layouts. Extra nextn decoder layers
         # must not make generic callers report this checkpoint as compatible.
@@ -1455,7 +1492,11 @@ def _checkpoint_has_mtp_weights(model_path: str | Path) -> bool:
     ``mtp/model_mtp.safetensors`` sidecar. If neither contains MTP weights,
     callers skip attaching the MTP module.
     """
-    prefixes = _MTP_WEIGHT_PREFIXES + _nextn_weight_prefixes(model_path)
+    prefixes = (
+        *_MTP_WEIGHT_PREFIXES,
+        "mtp_layers.",
+        *_nextn_weight_prefixes(model_path),
+    )
     if _checkpoint_weight_prefix(model_path, prefixes) is not None:
         return True
     return _checkpoint_weight_prefix(Path(model_path) / "mtp", prefixes) is not None
@@ -1466,6 +1507,8 @@ _DFLASH_BATCHED_MODEL_TYPES = {
     "vlm": (
         "qwen3_5",
         "qwen3_5_moe",
+        "qwen4_moe",
+        "qwen4_exp",
         "minicpmv4_7",
         "glm5_next",
         "gemma4",
@@ -1498,7 +1541,7 @@ def dflash_compatibility(
     if dflash_batched_supported(model_type, engine_type):
         return True, ""
     return False, (
-        "DFlash supports Qwen3, Qwen3.5/3.6, Laguna, MiMo V2, GLM-5.3, Gemma 4, "
+        "DFlash supports Qwen3, Qwen3.5/3.6, Qwen4 MoE, Qwen3.8 Flash Next, Laguna, MiMo V2, GLM-5.3, Gemma 4, "
         "Muse Glimmer, MiniCPM-V 4.7 and Inkling 2 models "
         f"(model_type='{model_type or ''}', "
         f"engine='{engine_type}')"
@@ -1565,9 +1608,10 @@ def _is_mtp_compatible(config: dict, model_type: str | None) -> bool:
         or model_type in ("gemma4", "gemma4_unified")
         or model_type in ("inkling", "inkling_mm_model")
         or model_type == "step3p7"
-        or model_type == "bailing_hybrid"
+        or model_type in ("bailing_hybrid", LING_VL_MODEL_TYPE)
         or model_type in ("hy_v4_vl", "hy_v4_flash")
         or model_type == "ernie5_5_moe"
+        or model_type == "mistral_large5"
     )
 
 
@@ -1591,7 +1635,7 @@ def lightning_mtp_supported(model_path: str | Path) -> bool:
         from ..patches.inkling2.dspark import bundled_inkling2_dspark_path
 
         return bundled_inkling2_dspark_path(model_path) is not None
-    if model_type == "qwen4_exp":
+    if is_qwen4_exp_model_type(model_type):
         if not _has_mtp_heads(config):
             return False
     elif not _is_mtp_compatible(config, model_type):
@@ -1735,7 +1779,7 @@ def checkpoint_has_bf16_leaves(model_path: str) -> bool:
 
 
 def cast_bf16_params_to_fp16(model: Any) -> int:
-    """Recast every bfloat16 parameter of a loaded model to float16.
+    """Recast bfloat16 parameters outside ``model.bf16_only_prefixes`` to float16.
 
     M1/M2 GPUs emulate bfloat16 but run float16 natively. The activation dtype
     follows the non-quantized leaves (scales, biases, norms, embeddings), so
@@ -1748,10 +1792,13 @@ def cast_bf16_params_to_fp16(model: Any) -> int:
 
     Returns the number of tensors recast.
     """
+    bf16_only = getattr(model, "bf16_only_prefixes", ())
     pending = [
         (key, value)
         for key, value in tree_flatten(model.parameters())
-        if isinstance(value, mx.array) and value.dtype == mx.bfloat16
+        if isinstance(value, mx.array)
+        and value.dtype == mx.bfloat16
+        and not key.startswith(bf16_only)
     ]
     count = len(pending)
     fp16_max = mx.finfo(mx.float16).max

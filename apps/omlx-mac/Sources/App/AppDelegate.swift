@@ -40,21 +40,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var welcomeController: WelcomeWindowController?
     private var welcomeCloseObserver: NSObjectProtocol?
 
-    /// Set true by `requestQuit()` to permit a real terminate. Cmd-Q / Dock
-    /// Quit / "Quit oMLX" from the application menu all route through
-    /// `applicationShouldTerminate`, which (when this flag is false) closes
-    /// any visible app window instead of terminating — preserving the
-    /// menubar status item + the running server. The menubar's own "Quit"
-    /// item flips this flag before triggering termination.
-    private var explicitQuitRequested: Bool = false
-
-    /// Set true by `hideWindowsAndDropDockIcon()` so the willCloseNotification
-    /// observer knows this close was app-initiated (Cmd-Q / Dock Quit) and
-    /// should drop the Dock icon. When false, the close came from the user
-    /// clicking the red traffic-light button — leave the Dock icon up so
-    /// the user can click it to bring the window back.
-    private var dropDockIconOnNextClose: Bool = false
-
     /// Appearance → "Show Dock Icon". While true, every `.accessory` drop is
     /// suppressed so the Dock icon stays up with no window open.
     private var dockIconAlwaysVisible: Bool {
@@ -64,11 +49,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Last value of the pref that was acted on, so the chatty
     /// UserDefaults notification only triggers policy work on real flips.
     private var lastAppliedDockIconPref: Bool?
-
-    func requestQuit() {
-        explicitQuitRequested = true
-        NSApp.terminate(nil)
-    }
 
     /// Quits for real and opens this bundle again after the process exits,
     /// for permissions that apply only to a new process.
@@ -88,13 +68,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSLog("oMLX: relaunch helper failed to start: \(error)")
             return
         }
-        requestQuit()
+        NSApp.terminate(nil)
     }
 
-    /// Cmd-Q / Dock → Quit path: hide every titled window AND set
-    /// `.accessory` so the Dock icon vanishes. Server + menubar stay alive.
     func hideWindowsAndDropDockIcon() {
-        dropDockIconOnNextClose = true
         var hidAny = false
         for win in NSApp.windows where win.styleMask.contains(.titled) && win.isVisible {
             win.close()
@@ -107,7 +84,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !stillVisible, !dockIconAlwaysVisible {
             NSApp.setActivationPolicy(.accessory)
         }
-        dropDockIconOnNextClose = false
         _ = hidAny
     }
 
@@ -183,13 +159,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             object: UserDefaults.standard
         )
         services.relaunchApp = { [weak self] in self?.relaunch() }
-        services.updates.setTerminateForUpdate { [weak self] in
-            if let self {
-                self.requestQuit()
-            } else {
-                NSApp.terminate(nil)
-            }
-        }
         services.updates.setPresentUpdateConfirmation { [weak self] in
             self?.presentAppView()
         }
@@ -330,8 +299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 self.services.requestedSection = .chat
                 self.presentAppView()
-            },
-            requestQuit:  { [weak self] in self?.requestQuit() }
+            }
         )
     }
 
@@ -357,8 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
-        let anyVisible = NSApp.windows.contains { $0.isVisible && isAppOwnedWindow($0) }
-        if !anyVisible, NSApp.activationPolicy() != .accessory {
+        if !hasOpenWindow, NSApp.activationPolicy() != .accessory {
             NSApp.setActivationPolicy(.accessory)
         }
     }
@@ -369,6 +336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let server = ServerProcess(
                 runtime: runtime,
                 bindAddress: config.bindAddress,
+                tlsEnabled: config.tlsEnabled,
                 port: config.port,
                 basePath: URL(fileURLWithPath: config.basePath, isDirectory: true)
             )
@@ -456,31 +424,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func windowWillCloseNotification(_ notif: Notification) {
         guard let win = notif.object as? NSWindow, isAppOwnedWindow(win) else { return }
-        let shouldDropDockIcon = dropDockIconOnNextClose
         // The closing window is still in NSApp.windows at notification time;
         // defer the visible-count check so it reflects post-close state.
         DispatchQueue.main.async {
-            let stillVisible = NSApp.windows.contains { other in
-                other !== win && other.isVisible && self.isAppOwnedWindow(other)
-            }
-            // Only drop to .accessory when the app initiated the close (Cmd-Q /
-            // Dock Quit / Welcome wizard finish). Red-button close keeps the
-            // Dock icon up so clicking it can re-open the window via
-            // applicationShouldHandleReopen.
-            if !stillVisible, shouldDropDockIcon, !self.dockIconAlwaysVisible {
+            if !self.hasOpenWindow, !self.dockIconAlwaysVisible {
                 NSApp.setActivationPolicy(.accessory)
             }
         }
     }
 
-    /// True for windows we own — excludes Sparkle's update windows, panel
-    /// chrome from system services, etc. Heuristic: must be titled
-    /// (so panel popovers don't count) and not excluded from the windows
-    /// menu (so system status windows don't count).
+    private var hasOpenWindow: Bool {
+        NSApp.windows.contains { isAppOwnedWindow($0) && ($0.isVisible || $0.isMiniaturized) }
+    }
+
     private func isAppOwnedWindow(_ win: NSWindow) -> Bool {
-        guard win.styleMask.contains(.titled) else { return false }
-        guard !win.isExcludedFromWindowsMenu else { return false }
-        return true
+        win.styleMask.contains(.titled)
     }
 
     // MARK: - Welcome wizard
@@ -533,7 +491,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Close before Start Server is cancellation: no menubar, no settings,
         // no base directory. Quit completely so relaunch shows Welcome again.
         guard server != nil else {
-            explicitQuitRequested = true
             NSApp.terminate(nil)
             return
         }
@@ -561,54 +518,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
-    /// Intercept terminate so Cmd-Q / Dock → Quit *only* close the window.
-    /// Real quits are the menubar status item's "Quit oMLX", which routes
-    /// through `requestQuit()` to set the explicit flag, and system logout,
-    /// restart, or shutdown.
-    ///
-    /// Notes:
-    /// - We always cancel any other terminate.
-    ///   SwiftUI's Window scene appears to dismiss the window before
-    ///   `applicationShouldTerminate` runs, so a "no visible windows"
-    ///   guard fires when we'd really want to keep cancelling.
-    /// - We use `close()`, not `performClose(_:)`. SwiftUI's window has a
-    ///   delegate that vetoes `windowShouldClose:` in some cases — `close()`
-    ///   bypasses that and reliably hides the window + fires
-    ///   `willClose`/`didClose` so the Dock-icon observer drops to
-    ///   `.accessory`.
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if explicitQuitRequested { return .terminateNow }
-        // Cancelling this quit also cancels the logout, restart, or shutdown.
-        if Self.isSystemQuitEvent(NSAppleEventManager.shared().currentAppleEvent) {
-            return .terminateNow
-        }
-        // Same close path used by the SwiftUI Cmd-Q command in oMLXApp.swift.
-        hideWindowsAndDropDockIcon()
-        return .terminateCancel
-    }
-
-    /// True for the quit event that macOS sends on logout, restart, or
-    /// shutdown. Dock Quit and AppleScript `quit` send no quit reason.
-    /// System Settings' Quit & Reopen after a privacy change sends
-    /// kAEReallyLogOut too.
-    nonisolated static func isSystemQuitEvent(_ event: NSAppleEventDescriptor?) -> Bool {
-        guard let event,
-              event.eventClass == AEEventClass(kCoreEventClass),
-              event.eventID == AEEventID(kAEQuitApplication)
-        else { return false }
-        // The reason arrives as an attribute, but AERegistry.h documents it
-        // as a parameter, so accept both.
-        let keyword = AEKeyword(kAEQuitReason)
-        guard let reason = event.attributeDescriptor(forKeyword: keyword)
-            ?? event.paramDescriptor(forKeyword: keyword)
-        else { return false }
-        let systemReasons = [
-            OSType(kAEQuitAll), OSType(kAEShutDown),
-            OSType(kAERestart), OSType(kAEReallyLogOut),
-        ]
-        return systemReasons.contains(reason.typeCodeValue)
-    }
-
     private func startControlServer() {
         let control = AppControlServer()
         control.handler = self
@@ -620,11 +529,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Dock icon click while no window is visible: bring the main window
-    /// back. macOS calls this only when the user clicks the Dock icon of an
-    /// already-running app whose windows are all hidden. With our policy
-    /// of keeping the Dock icon up after a red-button close, this is the
-    /// canonical "re-open" path.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
             presentAppView()

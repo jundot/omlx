@@ -7,7 +7,7 @@ from typing import Any
 
 import mlx.core as mx
 
-from ... import checkpoint
+from ... import checkpoint, trellis
 from ...tensors import unpack
 
 
@@ -48,6 +48,8 @@ class Weights:
 
     def float32(self, name: str) -> mx.array:
         """A linear weight in float32; a quantized one is not rounded."""
+        if trellis.is_trellis(self.arrays, self.root + name):
+            return self.trellis(name).astype(mx.float32)
         if f"{name}.{checkpoint.OQH_SIGNS}" in self:
             raise ValueError(f"oQh {name}: this family reads oQh only in its experts")
         weight = self[f"{name}.weight"]
@@ -61,8 +63,14 @@ class Weights:
             )
         return weight.astype(mx.float32)
 
+    def trellis(self, name: str) -> mx.array:
+        """A trellis-coded linear's bf16 weight in the input's own basis."""
+        return trellis.Matrix(self.arrays, self.root + name).dense()
+
     def linear(self, name: str) -> Linear:
         """A dense linear layer in the dtype the checkpoint computes in."""
+        if trellis.is_trellis(self.arrays, self.root + name):
+            return Linear(self.trellis(name))
         dtype = self[f"{name}.weight"].dtype
         if f"{name}.scales" in self:
             dtype = self[f"{name}.scales"].dtype

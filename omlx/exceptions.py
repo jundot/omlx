@@ -476,14 +476,14 @@ class PrefillMemoryExceededError(OMLXMemoryError):
 
 class PrefillMemoryAbortedError(PrefillMemoryExceededError):
     """
-    An admitted request was aborted mid-prefill by the memory enforcer.
+    An admitted request was aborted by the memory enforcer.
 
     The pre-flight guard let this request in, but process usage crossed the
-    hard watermark while it was prefilling, so the enforcer aborted it to
-    keep the server alive. Subclassing PrefillMemoryExceededError is what
-    routes this to the same HTTP 400 mapping and the JSON keepalive body;
-    the separate type only exists so the wording can say "aborted
-    mid-prefill" instead of "rejected this prompt".
+    hard watermark while it was prefilling or generating, so the enforcer
+    aborted it to keep the server alive. Subclassing PrefillMemoryExceededError
+    is what routes this to the same HTTP 400 mapping and the JSON keepalive
+    body; the separate type only exists so the wording can say "aborted"
+    instead of "rejected this prompt".
     """
 
 
@@ -643,7 +643,7 @@ def is_cache_corruption_error(error: Exception) -> bool:
 
 
 def is_metal_out_of_memory(exc: BaseException | None) -> bool:
-    """True when *exc* or an exception in its cause chain is a Metal OOM."""
+    """True when *exc* or its cause chain is a Metal OOM or a Splash memory refusal."""
     # Track visited exceptions: a cause chain can loop (an exception raised
     # ``from`` itself), and this runs on the event loop during a failed load.
     seen: set[int] = set()
@@ -653,6 +653,7 @@ def is_metal_out_of_memory(exc: BaseException | None) -> bool:
         if (
             "kIOGPUCommandBufferCallbackErrorOutOfMemory" in text
             or "Insufficient Memory" in text
+            or "not enough free memory to start" in text
         ):
             return True
         exc = exc.__cause__

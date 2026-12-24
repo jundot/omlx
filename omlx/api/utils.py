@@ -4,17 +4,23 @@
 Utility functions for text processing.
 """
 
+import contextlib
 import json
 import re
+import weakref
 from typing import Any, List
 
 from .openai_models import Message
+from .responses_utils import _flush_pending_tool_images
 from .thinking import extract_thinking
 
 # Model families whose chat templates consume message.reasoning_content directly.
 _NATIVE_REASONING_MODEL_TYPES = {
     "minimax_m3",
     "minimax_m3_vl",
+    "qwen4_moe",
+    "mimo_v2",
+    "mimo_v2_flash",
     # Inkling's chat template renders history reasoning_content back into
     # <|content_thinking|> blocks.
     "inkling",
@@ -32,6 +38,7 @@ _NATIVE_REASONING_MODEL_TYPES = {
     # Hy4 templates apply their own native markers and history-retention policy.
     "hy_v4_vl",
     "hy_v4_flash",
+    "mistral_large5",
 }
 
 
@@ -41,6 +48,8 @@ _LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 def find_lone_surrogate(value: Any, path: str = "") -> str | None:
     """Return the path of the first string with an unpaired UTF-16 surrogate."""
     if isinstance(value, str):
+        if value.isascii():
+            return None
         return (path or "body") if _LONE_SURROGATE_RE.search(value) else None
     if isinstance(value, dict):
         for key, item in value.items():
@@ -171,27 +180,50 @@ SPECIAL_TOKENS_PATTERN = re.compile(
 )
 
 
-def clean_special_tokens(text: str) -> str:
+_TOKENIZER_PATTERNS: "weakref.WeakKeyDictionary[Any, re.Pattern[str]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _special_tokens_pattern(tokenizer: Any) -> re.Pattern[str]:
+    if tokenizer is None:
+        return SPECIAL_TOKENS_PATTERN
+    with contextlib.suppress(KeyError, TypeError):
+        return _TOKENIZER_PATTERNS[tokenizer]
+    special = set(getattr(tokenizer, "all_special_tokens", None) or ())
+    added = getattr(tokenizer, "added_tokens_decoder", None)
+    if isinstance(added, dict):
+        special.update(token.content for token in added.values() if token.special)
+    tokens = sorted(t for t in special if SPECIAL_TOKENS_PATTERN.fullmatch(t))
+    pattern = re.compile("|".join(map(re.escape, tokens)) or r"(?!)")
+    with contextlib.suppress(TypeError):
+        _TOKENIZER_PATTERNS[tokenizer] = pattern
+    return pattern
+
+
+def clean_special_tokens(text: str, tokenizer: Any = None) -> str:
     """Clean model output by removing only special tokens.
 
     Preserves <think>...</think> blocks for downstream processing.
 
     Args:
         text: Raw model output
+        tokenizer: Loaded tokenizer; only the listed tokens it marks special
+            are removed
 
     Returns:
         Text with special tokens removed but think tags preserved
     """
     if not text:
         return text
-    return SPECIAL_TOKENS_PATTERN.sub("", text).strip()
+    return _special_tokens_pattern(tokenizer).sub("", text).strip()
 
 
-def remove_special_tokens_preserve_whitespace(text: str) -> str:
+def remove_special_tokens_preserve_whitespace(text: str, tokenizer: Any = None) -> str:
     """Remove special tokens without trimming surrounding whitespace."""
     if not text:
         return text
-    return SPECIAL_TOKENS_PATTERN.sub("", text)
+    return _special_tokens_pattern(tokenizer).sub("", text)
 
 
 def clean_output_text(text: str) -> str:
@@ -336,6 +368,14 @@ def _extract_multimodal_content_list(content: list) -> list:
     return parts
 
 
+def _extract_media_parts(content: list) -> list:
+    return [
+        part
+        for part in _extract_multimodal_content_list(content)
+        if part["type"] != "text"
+    ]
+
+
 # Roles eligible for merging when consecutive.
 # System and tool messages are excluded: system messages have distinct semantics
 # (e.g., JSON schema instructions), and tool messages carry tool_call_id.
@@ -349,6 +389,16 @@ _MID_SYSTEM_USER_MARKER = "__OMLX_MID_SYSTEM_PROBE_USER__"
 _MID_SYSTEM_TOOL_MARKER = "__OMLX_MID_SYSTEM_PROBE_TOOL__"
 _MID_SYSTEM_MARKER = "__OMLX_MID_SYSTEM_PROBE_SYSTEM__"
 _MID_SYSTEM_ASSISTANT_MARKER = "__OMLX_MID_SYSTEM_PROBE_ASSISTANT__"
+_MID_SYSTEM_NEXT_USER_MARKER = "__OMLX_MID_SYSTEM_PROBE_NEXT_USER__"
+_MID_SYSTEM_PROBE_PLACEMENTS = frozenset(
+    {
+        ("user", "tail"),
+        ("user", "between"),
+        ("tool", "tail"),
+        ("tool", "between"),
+        ("assistant", "before_user"),
+    }
+)
 _MID_SYSTEM_PROBE_TOOL_CALL_ID = "omlx_mid_system_probe_call"
 _MID_SYSTEM_PROBE_TOOL = [
     {
@@ -484,9 +534,7 @@ def chat_template_preserves_mid_system(
     """
     if tokenizer is None or not hasattr(tokenizer, "apply_chat_template"):
         return False
-    if placement not in {"tail", "between"}:
-        return False
-    if preceding_role not in {"user", "tool"}:
+    if (preceding_role, placement) not in _MID_SYSTEM_PROBE_PLACEMENTS:
         return False
 
     explicit_capability = getattr(tokenizer, "_omlx_supports_mid_system_messages", None)
@@ -536,11 +584,18 @@ def chat_template_preserves_mid_system(
             ]
         )
         preceding_marker = _MID_SYSTEM_TOOL_MARKER
+    elif preceding_role == "assistant":
+        probe_messages.append(
+            {"role": "assistant", "content": _MID_SYSTEM_ASSISTANT_MARKER}
+        )
+        preceding_marker = _MID_SYSTEM_ASSISTANT_MARKER
     probe_messages.append({"role": "system", "content": _MID_SYSTEM_MARKER})
     if placement == "between":
         probe_messages.append(
             {"role": "assistant", "content": _MID_SYSTEM_ASSISTANT_MARKER}
         )
+    elif placement == "before_user":
+        probe_messages.append({"role": "user", "content": _MID_SYSTEM_NEXT_USER_MARKER})
 
     try:
         rendered = _apply_mid_system_probe_template(
@@ -561,6 +616,10 @@ def chat_template_preserves_mid_system(
     supported = preceding_idx >= 0 and system_idx > preceding_idx
     if placement == "between":
         supported = supported and assistant_idx > system_idx
+    elif placement == "before_user":
+        supported = (
+            supported and rendered.find(_MID_SYSTEM_NEXT_USER_MARKER) > system_idx
+        )
 
     _MID_SYSTEM_PROBE_CACHE[cache_key] = supported
     return supported
@@ -628,6 +687,9 @@ def _mid_system_placement_kinds(
 
         prev_role = messages[start - 1].get("role") if start > 0 else None
         next_role = messages[i].get("role") if i < len(messages) else None
+        if prev_role == "assistant" and next_role == "user":
+            placements.add((prev_role, "before_user"))
+            continue
         if prev_role not in ("user", "tool"):
             return None
         if next_role is None:
@@ -1292,10 +1354,13 @@ def extract_multimodal_content(
         List of message dicts. Messages with images have content as list.
     """
     processed_messages = []
+    tool_media: list[dict] = []
 
     for msg in messages:
         role = msg.role
         content = msg.content
+        if role != "tool":
+            _flush_pending_tool_images(processed_messages, tool_media)
 
         # Reconstruct reasoning (see extract_text_content).
         reasoning = getattr(msg, "reasoning_content", None)
@@ -1312,6 +1377,7 @@ def extract_multimodal_content(
             # Convert list content to string if needed
             if isinstance(content, list):
                 tool_content = _extract_text_from_content_list(content)
+                tool_media += _extract_media_parts(content)
             else:
                 tool_content = content if content else ""
             if max_tool_result_tokens and tokenizer and tool_content:
@@ -1439,6 +1505,7 @@ def extract_multimodal_content(
         else:
             processed_messages.append({"role": role, "content": str(content), **_extra})
 
+    _flush_pending_tool_images(processed_messages, tool_media)
     processed_messages = _drop_void_assistant_messages(processed_messages)
     if consolidate_system_messages:
         processed_messages = _consolidate_system_messages(processed_messages)
