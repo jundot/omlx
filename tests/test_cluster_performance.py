@@ -736,12 +736,26 @@ def test_nano_outer_prompt_step_sends_ordered_cache_only_chunks(
 
 
 def test_nano_prefill_disagreement_keeps_both_ranks_on_stock_prompt(monkeypatch):
+    emitted = []
+
+    def unanimous(votes, group):
+        emitted.append(votes)
+        return votes + votes
+
+    monkeypatch.setattr(mx.distributed, "all_sum", unanimous)
+    common = {"rank_zero_logits": True, "sampling": True}
+    prompts = ("nano_prompt", "prompt")
+    for prompt in prompts:
+        local = {prompt: True, **common}
+        assert _agree_across_ranks(_Group(), local) == local
+    assert [v.tolist() for v in emitted] == [[-1, 1, 1], [1, 1, 1]]
+
     monkeypatch.setattr(
-        mx.distributed, "all_sum", lambda votes, group: mx.array([0, 2, 2])
+        mx.distributed, "all_sum", lambda votes, group: emitted[0] + emitted[1]
     )
-    for prompt in ("nano_prompt", "prompt"):
-        votes = {prompt: True, "rank_zero_logits": True, "sampling": True}
-        assert _agree_across_ranks(_Group(), votes) == {**votes, prompt: False}
+    for prompt in prompts:
+        result = _agree_across_ranks(_Group(), {prompt: True, **common})
+        assert result == {prompt: False, **common}
 
 
 def test_staggered_prompt_matches_stock_chunking_padding_and_cache_lifecycle(
