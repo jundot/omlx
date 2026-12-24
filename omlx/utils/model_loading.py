@@ -30,6 +30,7 @@ from ..patches.mlx_vlm_masked_scatter import apply_mlx_vlm_masked_scatter_patch
 from ..patches.mlx_vlm_minimax_m3_compat import adopt_expert_global_scales
 from ..patches.qwen35_yarn import apply_qwen35_yarn_patch, set_context_window
 from ..patches.raon1_mini import normalize_raon1_mini_model_file
+from ..patches.sensenova_loop_sinkhorn import apply as apply_sensenova_sinkhorn
 from ..patches.trusted_remote_code import apply_trusted_remote_code_patch
 
 try:
@@ -175,7 +176,9 @@ def lm_load_compat(path_or_repo: str, *, trust_remote_code: bool = False, **kwar
         trust_remote_code=trust_remote_code,
     )
     from mlx_lm import load
-    return load(path_or_repo, trust_remote_code=trust_remote_code, **kwargs)
+    model, tokenizer = load(path_or_repo, trust_remote_code=trust_remote_code, **kwargs)
+    apply_sensenova_sinkhorn(model)
+    return model, tokenizer
 
 
 def _add_glm5_next_nextn_quant_keys(cfg: dict, quant: dict) -> None:
