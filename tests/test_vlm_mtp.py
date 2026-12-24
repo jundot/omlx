@@ -18,9 +18,11 @@ import pytest
 from mlx.utils import tree_flatten
 from mlx_lm.models import qwen3_5 as lm_q35
 from mlx_vlm.models import qwen3_5 as vlm_q35
+from mlx_vlm.models.gemma4 import language as gemma4
 from mlx_vlm.models.qwen3_5_moe import qwen3_5_moe as vlm_q35_moe
 from mlx_vlm.utils import load_model
 
+from omlx.patches import gemma4_verify_attention, gemma4_verify_kernel, sdpa_vector
 from omlx.patches.mlx_lm_mtp import apply_mlx_lm_mtp_patch
 from omlx.patches.mlx_vlm_mtp import apply_mlx_vlm_mtp_runtime_patch
 from omlx.speculative import vlm_mtp
@@ -164,6 +166,55 @@ def test_run_vlm_mtp_decode_single_request_dispatches_to_mtp_rounds():
     assert kwargs["first_bonus"] == 7
     assert kwargs["max_tokens"] == 4
     assert kwargs["prompt_tokens"] is prompt_tokens
+
+
+@pytest.mark.parametrize(("device", "expected"), [(mx.gpu, 1), (mx.cpu, 2)])
+def test_gemma_long_attention_is_scoped_to_rounds(monkeypatch, device, expected):
+    q = mx.zeros((1, 32, 4, 512), dtype=mx.bfloat16)
+    kv = mx.zeros((1, 4, 1024, 512), dtype=mx.bfloat16)
+
+    def attend(n_keys):
+        prefix = kv[:, :, :n_keys]
+        result = gemma4.scaled_dot_product_attention(
+            q, prefix, prefix, cache=gemma4.KVCache(), scale=1.0, mask="causal"
+        )
+        return int(result[0, 0, 0, 0].item())
+
+    def rounds(*args, **kwargs):
+        yield attend(1023), None
+        yield attend(1024), None
+
+    def replacement(queries, *args, **kwargs):
+        return mx.full_like(queries, 2)
+
+    monkeypatch.setattr(mx, "default_device", lambda: device)
+    monkeypatch.setattr(gemma4_verify_kernel, "is_nax_available", lambda: True)
+    monkeypatch.setattr(sdpa_vector, "architecture_suffix", lambda: "s")
+    monkeypatch.setattr(gemma4, "scaled_dot_product_attention", replacement)
+    gemma4_verify_attention.apply_external()
+    gemma4.scaled_dot_product_attention = replacement
+    monkeypatch.setattr(vlm_mtp, "_mtp_rounds", rounds)
+    monkeypatch.setattr(vlm_mtp, "_buffer_mtp_target_cache", lambda *args: None)
+    monkeypatch.setattr(
+        gemma4_verify_kernel, "external_sdpa", lambda q, k, v: mx.ones_like(q)
+    )
+    draft = _fake_drafter_model("gemma4_assistant")
+    gen = vlm_mtp.run_vlm_mtp_decode(
+        target_language_model=SimpleNamespace(),
+        drafter=vlm_mtp.VLMMTPDrafter(draft, "mtp", "/p"),
+        prompt_cache=[],
+        hidden=mx.zeros((1, 1, 8)),
+        shared_kv_states={},
+        first_bonus=7,
+        max_tokens=3,
+        sampler=lambda x: x,
+    )
+    assert next(gen) == 7
+    assert next(gen) == 2
+    assert attend(1024) == 2
+    assert next(gen) == expected
+    gen.close()
+    assert attend(1024) == 2
 
 
 def test_run_vlm_mtp_decode_batch_dispatches_to_mtp_rounds_batch():
