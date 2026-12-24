@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import logging
 from contextvars import ContextVar
+from importlib.metadata import entry_points
 from pathlib import Path
 from typing import Any
 
@@ -1899,7 +1900,8 @@ def maybe_load_custom_quantization(
     Returns ``None`` when the model does not declare a known custom
     quantization method. The custom loaders (e.g. paroquant) handle
     their own tokenizer/processor wiring, so omlx's tokenizer_config
-    and trust_remote_code are not forwarded.
+    and trust_remote_code are not forwarded. External packages may
+    register loaders under the ``omlx.quant_loaders`` entry-point group.
     """
     config_path = Path(model_name) / "config.json"
     if not config_path.exists():
@@ -1921,7 +1923,9 @@ def maybe_load_custom_quantization(
     if not quant_method:
         return None
 
-    if quant_method.lower() == "compressed-tensors":
+    method = quant_method.lower()
+
+    if method == "compressed-tensors":
         from ..patches import qwen38_modelopt_mixed
 
         if qwen38_modelopt_mixed.is_supported_config(config):
@@ -1932,7 +1936,7 @@ def maybe_load_custom_quantization(
                 )
             return qwen38_modelopt_mixed.load(model_name)
 
-    if quant_method.lower() == "paroquant":
+    if method == "paroquant":
         try:
             from paroquant.inference.backends.mlx.load import load as paro_load
         except ImportError as e:
@@ -1947,8 +1951,10 @@ def maybe_load_custom_quantization(
                 "ParoQuant loader returned a text-only model for VLM load: "
                 f"{model_name}"
             )
-    else:
-        # The quant method may be already supported by mlx-lm; simply return None.
-        return None
+        return model, processor
 
-    return model, processor
+    for ep in entry_points(group="omlx.quant_loaders"):
+        if ep.name.lower() == method:
+            return ep.load()(model_name, is_vlm=is_vlm)
+
+    return None

@@ -327,6 +327,41 @@ class TestParoquantDispatch:
         assert captured["called"] is True
 
 
+class TestEntryPointDispatch:
+    @pytest.mark.parametrize("is_vlm", [False, True])
+    def test_registered_entry_point_loads_model(self, tmp_path, monkeypatch, is_vlm):
+        calls = []
+
+        def fake_loader(model_path, *, is_vlm):
+            calls.append((model_path, is_vlm))
+            return "EP_MODEL", "EP_PROC"
+
+        ep = types.SimpleNamespace(name="ext_quant", load=lambda: fake_loader)
+        monkeypatch.setattr(
+            model_loading,
+            "entry_points",
+            lambda *, group: (ep,) if group == "omlx.quant_loaders" else (),
+        )
+        path = _write_config(
+            tmp_path,
+            '{"quantization_config": {"quant_method": "Ext_Quant"}}',
+        )
+        assert maybe_load_custom_quantization(path, is_vlm=is_vlm) == (
+            "EP_MODEL",
+            "EP_PROC",
+        )
+        assert calls == [(path, is_vlm)]
+
+    def test_unmatched_entry_point_returns_none(self, tmp_path, monkeypatch):
+        ep = types.SimpleNamespace(name="other_quant", load=lambda: None)
+        monkeypatch.setattr(model_loading, "entry_points", lambda *, group: (ep,))
+        path = _write_config(
+            tmp_path,
+            '{"quantization_config": {"quant_method": "awq"}}',
+        )
+        assert maybe_load_custom_quantization(path, is_vlm=False) is None
+
+
 class TestLlama4PreLoadDispatch:
     @pytest.mark.parametrize(
         "body",
