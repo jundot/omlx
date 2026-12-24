@@ -1632,8 +1632,31 @@ def test_trellis_proj_adds_bound_delta_on_every_path():
         mx.random.normal((256, 8)).astype(mx.bfloat16),
     )
     set_proj_delta(proj, delta, "sig")
-    assert mx.array_equal(decode_fused._trellis_proj(proj, x, True), base + delta(x))
+    exact_delta = mx.concatenate([delta(x[i : i + 1]) for i in range(x.shape[0])])
+    assert mx.array_equal(decode_fused._trellis_proj(proj, x, True), base + exact_delta)
     assert mx.array_equal(decode_fused._trellis_proj(proj, x, False), plain + delta(x))
+
+
+def test_trellis_proj_rank8_delta_verify_matches_decode(monkeypatch):
+    """Exact multi-row verify applies the same delta as one-row decode."""
+    monkeypatch.setattr(decode_nax, "nax_enabled", lambda: True)
+
+    class ZeroProjection:
+        def nax_rows(self, x):
+            return mx.zeros((x.shape[0], 5120), dtype=x.dtype)
+
+    rng = np.random.default_rng(9401)
+    x = mx.array(rng.normal(0, 0.1, (6, 8192)).astype(np.float32)).astype(mx.bfloat16)
+    a = mx.array(rng.normal(0, 0.05, (8, 8192)).astype(np.float32))
+    b = mx.array(rng.normal(0, 0.05, (5120, 8)).astype(np.float32))
+    proj = ZeroProjection()
+    set_proj_delta(proj, ProjDelta(1.0, a, b), "test-r8")
+
+    verify = decode_fused._trellis_proj(proj, x, True)
+    decode = mx.concatenate([
+        decode_fused._trellis_proj(proj, x[i : i + 1], True) for i in range(x.shape[0])
+    ])
+    assert mx.array_equal(verify, decode).item()
 
 
 def test_trellis_nax_verify_exact_and_woa_bf16():

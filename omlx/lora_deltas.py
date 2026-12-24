@@ -142,8 +142,24 @@ class ProjDelta:
     def __call__(self, x: mx.array) -> mx.array:
         lead = x.shape[:-1]
         flat = x.reshape(-1, x.shape[-1]).astype(mx.float32)
-        s = mx.einsum("ni,ri->nr", flat, self.a.astype(mx.float32))
-        out = mx.einsum("nr,or->no", s * self.scale, self.b.astype(mx.float32))
+        n = flat.shape[0]
+        if n == 0:
+            return mx.zeros((*lead, self.b.shape[0]), dtype=x.dtype)
+        # Fixed 64-row chunks keep the einsum's accumulation order identical
+        # at any row count, so verify rows round exactly as one-row decode.
+        a = self.a.astype(mx.float32)
+        b = self.b.astype(mx.float32)
+        outs = []
+        for start in range(0, n, 64):
+            chunk = flat[start : start + 64]
+            rows = chunk.shape[0]
+            if rows < 64:
+                chunk = mx.concatenate(
+                    [chunk, mx.zeros((64 - rows, chunk.shape[1]), dtype=chunk.dtype)]
+                )
+            s = mx.einsum("ni,ri->nr", chunk, a)
+            outs.append(mx.einsum("nr,or->no", s * self.scale, b)[:rows])
+        out = mx.concatenate(outs)
         return out.astype(x.dtype).reshape(*lead, out.shape[-1])
 
 
