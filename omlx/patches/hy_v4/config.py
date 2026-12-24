@@ -293,6 +293,8 @@ class ModelConfig(BaseModelConfig):
     dfly_mlp_type: str = "dense"
     speculative_config: dict | None = None
     dfly_has_own_lm_head: bool = False
+    # mlx-vlm restores the target's quantization after transforming mixed weights.
+    quantization: dict | None = None
 
     @classmethod
     def from_dict(cls, params):

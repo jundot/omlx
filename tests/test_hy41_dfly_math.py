@@ -7,6 +7,7 @@ from math import exp, sqrt
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+import pytest
 from mlx.utils import tree_flatten
 
 from omlx.patches.hy_v4.config import ModelConfig
@@ -51,6 +52,8 @@ class TestDFly21Config(unittest.TestCase):
         self.assertIs(cfg.sample_from_anchor, False)
         self.assertIsNone(cfg.enable_lm_head_fp32)
         self.assertEqual(cfg.block_size, 6)
+        self.assertEqual(cfg.index_layers, (1,))
+        self.assertEqual(cfg.logit_correction_rank, 128)
 
     def test_explicit_slot0_takes_precedence_over_fuse012_alias(self):
         config = _config(dfly_mtp_fusion="slot0", dfly_use_mtp_fuse012=True)
@@ -65,6 +68,125 @@ class TestDFly21Config(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "cannot enable both"):
             DFlyConfig.from_model(config, 6, False)
+
+
+@pytest.mark.parametrize("field", ["dfly_target_kv_layers", "dfly_target_index_layer"])
+@pytest.mark.parametrize("mapping", [[-1], [2], [True], [1.0], [], {1: 0}, 1])
+def test_target_mappings_require_one_valid_layer_per_draft_layer(field, mapping):
+    with pytest.raises(ValueError, match=field):
+        DFlyConfig.from_model(_config(**{field: mapping}), 6, False)
+
+
+@pytest.mark.parametrize("field", ["dfly_target_kv_layers", "dfly_target_index_layer"])
+def test_target_mappings_reject_sliding_cache_sources(field):
+    config = _config(
+        text_config={
+            "num_hidden_layers": 2,
+            "model_type": "hy_v4_flash",
+            "layer_types": ["sliding_attention", "deepseek_sparse_attention"],
+        },
+        **{field: [0]},
+    )
+    with pytest.raises(ValueError, match=field):
+        DFlyConfig.from_model(config, 6, False)
+
+
+def test_index_source_requires_an_indexer_or_inherited_selection():
+    config = _config(
+        dfly_target_kv_layers=[2],
+        dfly_target_index_layer=[1],
+        text_config={
+            "num_hidden_layers": 3,
+            "layer_types": [
+                "sliding_attention",
+                "indexed_attention",
+                "indexed_attention",
+            ],
+            "indexer_types": ["full", "shared", "full"],
+        },
+    )
+    with pytest.raises(ValueError, match="dfly_target_index_layer"):
+        DFlyConfig.from_model(config, 6, False)
+
+
+@pytest.mark.parametrize(
+    ("model_type", "first_indexer"), [("hy_v4", "full"), ("hy_v4_flash", "shared")]
+)
+def test_sparse_shared_index_source_remains_supported(model_type, first_indexer):
+    config = _config(
+        dfly_target_kv_layers=[0],
+        dfly_target_index_layer=[1],
+        text_config={
+            "num_hidden_layers": 2,
+            "model_type": model_type,
+            "indexer_types": [first_indexer, "shared"],
+        },
+    )
+    cfg = DFlyConfig.from_model(config, 6, False)
+    assert (cfg.kv_layers, cfg.index_layers) == ((0,), (1,))
+
+
+@pytest.mark.parametrize("token_id", [None, -1, 5, True, 4.5, "4"])
+def test_mask_token_must_be_an_integer_in_the_target_vocabulary(token_id):
+    with pytest.raises(ValueError, match="dfly_mask_token_id"):
+        DFlyConfig.from_model(_config(dfly_mask_token_id=token_id), 6, False)
+
+
+@pytest.mark.parametrize("block_size", [-1, 0, 1, True, 2.5, "6"])
+def test_block_size_must_include_an_anchor_and_at_least_one_draft(block_size):
+    with pytest.raises(ValueError, match="dfly_block_size"):
+        DFlyConfig.from_model(_config(dfly_block_size=block_size), 6, False)
+
+
+@pytest.mark.parametrize("depth", [0, -1, True, 2.5, "5", None])
+def test_block_size_fallback_requires_positive_integer_draft_depth(depth):
+    config = _config(speculative_config={"num_speculative_tokens": depth})
+    with pytest.raises(ValueError, match="num_speculative_tokens"):
+        DFlyConfig.from_model(config, 6, False)
+
+
+def test_block_size_fallback_rejects_non_object_speculative_config():
+    with pytest.raises(ValueError, match="speculative_config"):
+        DFlyConfig.from_model(_config(speculative_config=[]), 6, False)
+
+
+def test_block_size_uses_speculative_depth_only_when_unspecified():
+    speculative = {"num_speculative_tokens": 3}
+    implicit = DFlyConfig.from_model(_config(speculative_config=speculative), 6, False)
+    config = _config(
+        dfly_block_size=2, speculative_config=speculative, dfly_mask_token_id=0
+    )
+    explicit = DFlyConfig.from_model(config, 6, False)
+    assert implicit.block_size == 4
+    assert (explicit.block_size, explicit.mask_token_id) == (2, 0)
+
+
+@pytest.mark.parametrize("rank", [0, -1, True, 1.5, "4", None])
+def test_logit_correction_rank_requires_a_positive_integer(rank):
+    config = _config(dfly_enable_logit_correction=True, dfly_logit_correction_rank=rank)
+    with pytest.raises(ValueError, match="dfly_logit_correction_rank"):
+        DFlyConfig.from_model(config, 6, False)
+
+
+@pytest.mark.parametrize("layers", [True, 1.5, "1"])
+def test_draft_layer_count_is_not_coerced(layers):
+    with pytest.raises(ValueError, match="dfly_num_hidden_layers"):
+        DFlyConfig.from_model(_config(dfly_num_hidden_layers=layers), 6, False)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "dfly_use_mtp_fuse012",
+        "dfly_enable_confidence_head",
+        "dfly_confidence_head_with_lc",
+    ],
+)
+@pytest.mark.parametrize("value", ["false", 0, None])
+def test_fusion_and_confidence_flags_require_booleans(field, value):
+    config = _config(dfly_mtp_fusion="slot0", **{field: value})
+    with pytest.raises(ValueError, match=field):
+        DFlyConfig.from_model(config, 6, False)
 
 
 class TestDFlyFusion(unittest.TestCase):

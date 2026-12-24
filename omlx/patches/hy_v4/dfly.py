@@ -53,31 +53,74 @@ class DFlyConfig:
 
     @classmethod
     def from_model(cls, config: ModelConfig, ffn_width: int, post_proj_norm: bool):
-        n = int(config.dfly_num_hidden_layers or 0)
-        kv = tuple(config.dfly_target_kv_layers or ())
-        index = tuple(config.dfly_target_index_layer or kv)
-        if not n or len(kv) != n or len(index) != n:
-            raise ValueError("DFly needs one target KV and index layer per layer")
+        n = config.dfly_num_hidden_layers
+        if type(n) is not int or n < 1:
+            raise ValueError(
+                f"dfly_num_hidden_layers must be a positive integer, got {n!r}"
+            )
+        text = config.text_config
+        kinds = text.attention_kinds
+        # Hy4 shared layers inherit the last sparse indexer's selection.
+        first_indexed = next(
+            (
+                i
+                for i, kind in enumerate(kinds)
+                if kind == "sparse"
+                and (text.is_flash or text.indexer_types[i] == "full")
+            ),
+            len(kinds),
+        )
+        kv = config.dfly_target_kv_layers
+        index = config.dfly_target_index_layer
+        if index is None:
+            index = kv
+        for field, layers in (
+            ("dfly_target_kv_layers", kv),
+            ("dfly_target_index_layer", index),
+        ):
+            if not isinstance(layers, (list, tuple)) or len(layers) != n:
+                raise ValueError(f"{field} needs one target layer per DFly layer")
+            for layer in layers:
+                if type(layer) is not int or not 0 <= layer < len(kinds):
+                    raise ValueError(f"{field} has an invalid target layer: {layer!r}")
+                if kinds[layer] != "sparse":
+                    raise ValueError(f"{field} target layer {layer} is not sparse")
+                if field == "dfly_target_index_layer" and layer < first_indexed:
+                    raise ValueError(f"{field} layer {layer} has no index selection")
+        mask = config.dfly_mask_token_id
+        if type(mask) is not int or not 0 <= mask < text.vocab_size:
+            raise ValueError(
+                "dfly_mask_token_id must be an integer in the target vocabulary, "
+                f"got {mask!r}"
+            )
         if config.dfly_context_local_window:
             raise ValueError("DFly local-window context is not supported")
         if not config.dfly_attn_causal or config.dfly_enable_ihc:
             raise ValueError("Only the causal, single-stream DFly layout is supported")
-        speculative = config.speculative_config or {}
-        # Hy4-flash's config carries no block size; its serving default is 6.
-        block = config.dfly_block_size or (
-            int(speculative.get("num_speculative_tokens", 5)) + 1
-        )
-        fusion = config.dfly_mtp_fusion
-        if fusion is None:
-            fusion = "fuse012" if config.dfly_use_mtp_fuse012 else "slot0"
-        if fusion not in ("slot0", "fuse012"):
-            raise ValueError(f"Unsupported DFly fusion: {fusion!r}")
+        block = config.dfly_block_size
+        if block is None:
+            speculative = config.speculative_config
+            if speculative is not None and not isinstance(speculative, dict):
+                raise ValueError("speculative_config must be an object")
+            depth = (speculative or {}).get("num_speculative_tokens", 5)
+            if type(depth) is not int or depth < 1:
+                raise ValueError(
+                    f"num_speculative_tokens must be a positive integer, got {depth!r}"
+                )
+            block = depth + 1
+        elif type(block) is not int or block < 2:
+            raise ValueError(
+                f"dfly_block_size must be an integer of at least 2, got {block!r}"
+            )
         for flag in (
             "dfly_enable_hidden_correction",
             "dfly_enable_logit_correction",
             "dfly_sample_from_anchor",
             "dfly_has_own_lm_head",
             "dfly_enable_lm_head_fp32",
+            "dfly_use_mtp_fuse012",
+            "dfly_enable_confidence_head",
+            "dfly_confidence_head_with_lc",
         ):
             value = getattr(config, flag)
             if value is None and flag in (
@@ -87,29 +130,40 @@ class DFlyConfig:
                 continue
             if not isinstance(value, bool):
                 raise ValueError(f"{flag} must be a boolean, got {value!r}")
+        fusion = config.dfly_mtp_fusion
+        if fusion is None:
+            fusion = "fuse012" if config.dfly_use_mtp_fuse012 else "slot0"
+        if fusion not in ("slot0", "fuse012"):
+            raise ValueError(f"Unsupported DFly fusion: {fusion!r}")
         logit_correction = config.dfly_enable_logit_correction
         hidden_correction = config.dfly_enable_hidden_correction
         if hidden_correction is None:
             hidden_correction = not logit_correction
         if hidden_correction and logit_correction:
             raise ValueError("DFly cannot enable both hidden and logit correction")
+        rank = config.dfly_logit_correction_rank
+        if type(rank) is not int or rank < 1:
+            raise ValueError(
+                "dfly_logit_correction_rank must be a positive integer, "
+                f"got {rank!r}"
+            )
         slots = config.dfly_logit_correction_num_slots
         if slots is None:
             slots = 0
         # Scales index draft tokens, not hidden rows, even with anchor sampling.
         if logit_correction and (
-            type(slots) is not int or (slots != 0 and slots < int(block) - 1)
+            type(slots) is not int or (slots != 0 and slots < block - 1)
         ):
             raise ValueError(
                 "dfly_logit_correction_num_slots must be 0 or an integer "
-                f"covering all {int(block) - 1} drafts, got {slots!r}"
+                f"covering all {block - 1} drafts, got {slots!r}"
             )
         return cls(
             layers=n,
-            block_size=int(block),
-            mask_token_id=int(config.dfly_mask_token_id),
-            kv_layers=kv,
-            index_layers=index,
+            block_size=block,
+            mask_token_id=mask,
+            kv_layers=tuple(kv),
+            index_layers=tuple(index),
             ffn_width=ffn_width,
             post_proj_norm=post_proj_norm,
             sample_from_anchor=config.dfly_sample_from_anchor,
@@ -124,7 +178,7 @@ class DFlyConfig:
             logit_correction_intermediate_size=(
                 config.dfly_logit_correction_intermediate_size
             ),
-            logit_correction_rank=config.dfly_logit_correction_rank or 128,
+            logit_correction_rank=rank,
             logit_correction_num_slots=slots,
             enable_confidence_head=config.dfly_enable_confidence_head,
             confidence_head_with_lc=config.dfly_confidence_head_with_lc,
