@@ -43,6 +43,10 @@ final class GlobalSettingsSamplingTests: XCTestCase {
         server.samplingTemperatureText = "0.23"
         performance.maxConcurrentText = "42"
         performance.idleTimeoutText = "900"
+        XCTAssertEqual(performance.visionSsdCacheMaxSize, "3GB")
+        XCTAssertEqual(performance.visionSsdCacheTtlText, "900")
+        performance.visionSsdCacheMaxSize = "2GB"
+        performance.visionSsdCacheTtlText = "120"
         network.httpProxy = "http://unsaved-proxy:8080"
         let modelDirs = server.modelDirTexts
         let cacheDir = performance.ssdCacheDir
@@ -70,6 +74,10 @@ final class GlobalSettingsSamplingTests: XCTestCase {
         XCTAssertEqual(performance.ssdCacheDir, cacheDir)
         XCTAssertEqual(performance.loadedMaxConcurrent, loadedConcurrent)
         XCTAssertEqual(performance.maxConcurrentText, "8")
+        XCTAssertEqual(performance.visionSsdCacheMaxSize, "10GB")
+        XCTAssertEqual(performance.visionSsdCacheTtlText, "0")
+        XCTAssertEqual(performance.loadedVisionSsdCacheMaxSize, "3GB")
+        XCTAssertEqual(performance.loadedVisionSsdCacheTtlSeconds, 900)
         XCTAssertEqual(network.caBundle, caBundle)
         XCTAssertEqual(network.loadedHttpProxy, loadedProxy)
         XCTAssertEqual(network.httpProxy, "")
@@ -92,6 +100,8 @@ final class GlobalSettingsSamplingTests: XCTestCase {
         XCTAssertEqual(server.logLevel, "info")
         XCTAssertEqual(performance.maxConcurrentText, "42")
         XCTAssertEqual(performance.idleTimeoutText, "900")
+        XCTAssertEqual(performance.visionSsdCacheMaxSize, "2GB")
+        XCTAssertEqual(performance.visionSsdCacheTtlText, "120")
         XCTAssertEqual(network.httpProxy, "http://unsaved-proxy:8080")
         XCTAssertEqual(performance.loadedMaxConcurrent, loadedConcurrent)
         XCTAssertEqual(network.loadedHttpProxy, loadedProxy)
@@ -114,6 +124,33 @@ final class GlobalSettingsSamplingTests: XCTestCase {
         server.cancelReset()
         XCTAssertTrue(server.hasPendingDefaults)
         XCTAssertEqual(server.samplingTemperatureText, "0.45")
+    }
+
+    @MainActor
+    func testVisionSSDCacheSettingsSaveZeroWithoutChangingKVSettings() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SettingsDefaultsURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = OMLXClient(host: "127.0.0.1", port: 18160, session: session)
+        let performance = PerformanceScreenVM()
+        await performance.load(client: client)
+        XCTAssertNil(performance.lastError)
+        XCTAssertEqual(performance.visionSsdCacheMaxSize, "3GB")
+        XCTAssertEqual(performance.visionSsdCacheTtlText, "900")
+        XCTAssertFalse(performance.hasPendingChanges)
+        performance.visionSsdCacheMaxSize = "0"
+        performance.visionSsdCacheTtlText = "-1"
+        await performance.save(client: client)
+        XCTAssertNotNil(performance.lastError)
+        XCTAssertEqual(performance.loadedVisionSsdCacheMaxSize, "3GB")
+        performance.visionSsdCacheTtlText = "0"
+        await performance.save(client: client)
+        XCTAssertNil(performance.lastError)
+        XCTAssertEqual(performance.loadedVisionSsdCacheMaxSize, "0")
+        XCTAssertEqual(performance.loadedVisionSsdCacheTtlSeconds, 0)
+        XCTAssertEqual(performance.loadedSsdCacheMaxSize, "20GB")
+        XCTAssertFalse(performance.hasPendingChanges)
     }
 
     // MARK: - Decode
@@ -361,13 +398,43 @@ final class GlobalSettingsSamplingTests: XCTestCase {
 
 private final class SettingsDefaultsURLProtocol: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool {
-        request.url?.host == "127.0.0.1" && request.url?.port == 18159
+        request.url?.host == "127.0.0.1" && [18159, 18160].contains(request.url?.port ?? 0)
     }
 
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
         do {
+            if request.url?.port == 18160, request.httpMethod == "POST" {
+                XCTAssertEqual(request.url?.path, "/admin/api/global-settings")
+                let body: Data
+                if let data = request.httpBody {
+                    body = data
+                } else {
+                    let stream = try XCTUnwrap(request.httpBodyStream)
+                    stream.open()
+                    defer { stream.close() }
+                    var data = Data()
+                    var buffer = [UInt8](repeating: 0, count: 1024)
+                    while stream.hasBytesAvailable {
+                        let count = stream.read(&buffer, maxLength: buffer.count)
+                        if count < 0 { throw stream.streamError ?? URLError(.cannotDecodeRawData) }
+                        if count == 0 { break }
+                        data.append(contentsOf: buffer.prefix(count))
+                    }
+                    body = data
+                }
+                let patch = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+                XCTAssertEqual(Set(patch.keys), Set(["vision_ssd_cache_max_size", "vision_ssd_cache_ttl_seconds"]))
+                XCTAssertEqual(patch["vision_ssd_cache_max_size"] as? String, "0")
+                XCTAssertEqual(patch["vision_ssd_cache_ttl_seconds"] as? Int, 0)
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200,
+                                               httpVersion: nil, headerFields: nil)!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(#"{"success":true,"runtime_applied":["cache"]}"#.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+                return
+            }
             XCTAssertEqual(request.httpMethod, "GET", "Reset must not save settings")
             let path = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
                 .appendingPathComponent("Fixtures/global-settings.json")
@@ -379,6 +446,10 @@ private final class SettingsDefaultsURLProtocol: URLProtocol, @unchecked Sendabl
                 var scheduler = json["scheduler"] as! [String: Any]
                 scheduler["max_concurrent_requests"] = 64
                 json["scheduler"] = scheduler
+                var cache = json["cache"] as! [String: Any]
+                cache["vision_ssd_cache_max_size"] = "3GB"
+                cache["vision_ssd_cache_ttl_seconds"] = 900
+                json["cache"] = cache
                 json["network"] = ["http_proxy": "http://proxy:8080", "https_proxy": "",
                                    "no_proxy": "localhost", "ca_bundle": "/custom/ca.pem"]
             }

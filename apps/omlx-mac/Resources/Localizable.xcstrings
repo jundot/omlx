@@ -21177,6 +21177,222 @@
         }
       }
     },
+    "performance.cache.vision_ssd_limit" : {
+      "comment" : "Row label for the vision feature SSD cache limit",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SSD-Limit für Bildmerkmale"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vision Feature SSD Limit"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Limite della cache SSD per le caratteristiche visive"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Лимит SSD-кэша для визуальных признаков"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "画像特徴量の SSD キャッシュ上限"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "시각 특징 SSD 캐시 용량 한도"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "视觉特征 SSD 容量上限"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "視覺特徵 SSD 容量上限"
+          }
+        }
+      }
+    },
+    "performance.cache.vision_ssd_limit.sub" : {
+      "comment" : "Sublabel for the vision feature SSD cache limit",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Limit gilt gemeinsam für alle Bildmodelle. Geben Sie eine Größe wie 2GB ein. Bei 0 werden vorhandene Bildmerkmalsdateien vom SSD gelöscht und nur noch im RAM zwischengespeichert."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Shared by all vision models. Enter a size such as 2GB. Enter 0 to delete existing vision feature files from SSD and use RAM only."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tutti i modelli visivi condividono questo limite. Inserisci una dimensione come 2GB. Con 0 i file delle caratteristiche visive già presenti sull’SSD vengono eliminati e si usa solo la RAM."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Лимит общий для всех моделей с поддержкой изображений. Введите размер, например 2GB. При значении 0 существующие файлы визуальных признаков удаляются с SSD и используется только оперативная память."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "すべての視覚モデルで上限を共有します。2GB のように容量を指定してください。0 を指定すると SSD 上の既存の画像特徴量ファイルが削除され、RAM のみが使用されます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "모든 비전 모델이 이 한도를 공유합니다. 2GB와 같이 용량을 입력하세요. 0을 입력하면 SSD에 저장된 기존 시각 특징 파일을 삭제하고 RAM만 사용합니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所有视觉模型共享此上限。可输入 2GB 等容量值。输入 0 会删除 SSD 上已有的视觉特征文件，之后仅使用内存缓存。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "所有視覺模型共用此上限。可輸入 2GB 等容量值。輸入 0 會刪除 SSD 上現有的視覺特徵檔案，之後僅使用記憶體快取。"
+          }
+        }
+      }
+    },
+    "performance.cache.vision_ssd_ttl" : {
+      "comment" : "Row label for the vision feature SSD idle timeout",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SSD-Aufbewahrungsdauer für ungenutzte Bildmerkmale (Sekunden)"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vision Feature SSD Idle Timeout (Seconds)"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tempo di inattività delle caratteristiche visive su SSD (secondi)"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Срок хранения неиспользуемых визуальных признаков на SSD (секунды)"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SSD 上の画像特徴量の未使用時の有効期間（秒）"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SSD 시각 특징 미사용 만료 시간(초)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "视觉特征 SSD 空闲过期时间（秒）"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "視覺特徵 SSD 閒置到期時間（秒）"
+          }
+        }
+      }
+    },
+    "performance.cache.vision_ssd_ttl.sub" : {
+      "comment" : "Sublabel for the vision feature SSD idle timeout",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bildmerkmale werden vom SSD-Cache entfernt, wenn sie so lange nicht wiederverwendet wurden. Bei 0 werden Einträge nur beim Erreichen des Größenlimits entfernt."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Expire vision features on SSD after this long without reuse. Enter 0 to keep entries until size-based eviction."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le caratteristiche visive vengono rimosse dall’SSD dopo questo intervallo senza essere riutilizzate. Con 0, le voci vengono rimosse solo al raggiungimento del limite di dimensione."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Визуальные признаки удаляются с SSD, если они не использовались повторно в течение указанного времени. При значении 0 записи удаляются только при достижении лимита размера."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "指定した時間内に再利用されなかった画像特徴量は SSD から削除されます。0 を指定すると、容量の上限に達したときのみ削除されます。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "지정한 시간 동안 재사용되지 않은 시각 특징을 SSD에서 삭제합니다. 0을 입력하면 용량 한도에 도달할 때만 삭제합니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "视觉特征超过此时间未被复用后会从 SSD 缓存中淘汰。输入 0 时仅按容量淘汰。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "視覺特徵超過此時間未被重複使用後，會從 SSD 快取中移除。輸入 0 時僅依容量移除。"
+          }
+        }
+      }
+    },
     "performance.cache.ssd_size" : {
       "comment" : "Row label for the SSD cache size field",
       "extractionState" : "manual",
@@ -21353,6 +21569,60 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "空闲超时必须 ≥ 60 秒（或为空/0 以禁用）。"
+          }
+        }
+      }
+    },
+    "performance.error.vision_ssd_ttl_invalid" : {
+      "comment" : "Performance screen error when vision SSD idle timeout input is invalid",
+      "extractionState" : "manual",
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Die Leerlaufzeit für visuelle Merkmale auf der SSD muss eine nichtnegative ganze Zahl sein."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vision Feature SSD Idle Timeout must be a non-negative integer."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il timeout di inattività delle caratteristiche visive su SSD deve essere un numero intero non negativo."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Время ожидания неиспользуемых визуальных признаков на SSD должно быть неотрицательным целым числом."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SSD 上の画像特徴量の未使用時の有効期間は 0 以上の整数で指定してください。"
+          }
+        },
+        "ko" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SSD 시각 특징 미사용 만료 시간은 0 이상의 정수여야 합니다."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "视觉特征 SSD 空闲过期时间必须为非负整数。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "視覺特徵 SSD 閒置到期時間必須為非負整數。"
           }
         }
       }
@@ -22768,31 +23038,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Auslagerung des KV-Cache. Der Hauptschalter steuert alle Einstellungen darunter."
+            "value" : "Auslagerung des KV-Cache und Speicherung visueller Merkmale auf der SSD."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "KV cache spillover. The master switch gates everything below."
+            "value" : "KV cache spillover and vision feature SSD storage."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Riversamento della cache KV. L'interruttore generale controlla tutte le opzioni seguenti."
+            "value" : "Riversamento della cache KV e archiviazione delle caratteristiche visive su SSD."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Выгрузка KV-кэша. Главный переключатель управляет всеми параметрами ниже."
+            "value" : "Выгрузка KV-кэша и хранение визуальных признаков на SSD."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "KV 缓存溢出。主开关控制下方所有设置。"
+            "value" : "KV 缓存溢出和视觉特征 SSD 存储。"
           }
         }
       }
