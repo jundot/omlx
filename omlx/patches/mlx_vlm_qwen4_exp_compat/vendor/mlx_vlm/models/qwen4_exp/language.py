@@ -203,7 +203,14 @@ def _ple_row_manifest(model_path: Path) -> Path | None:
         return None
     text_config = json.loads(config_path.read_text()).get("text_config") or {}
     storage = text_config.get("ple_storage")
-    return model_path / storage["manifest"] if storage else None
+    if not storage:
+        return None
+    manifest_path = model_path / storage["manifest"]
+    if not manifest_path.is_file():
+        return None
+    # Other layouts only point at safetensors shards, which load without a manifest.
+    layout = json.loads(manifest_path.read_text()).get("layout")
+    return manifest_path if layout == "interleaved_q4" else None
 
 
 def configure_ple_runtime(model_path: str | Path, mode: str | None = None) -> str:
@@ -5525,10 +5532,9 @@ class RowFileEmbedding(DiskBackedShardedEmbedding):
 
     def _open_tables(self, model_path: Path, prefix: str) -> None:
         manifest = self._manifest
-        version, layout = manifest["version"], manifest.get("layout")
-        # The name predates other bit widths; "quantization" has the real ones.
-        if version != 2 or layout != "interleaved_q4":
-            raise ValueError(f"Unsupported PLE storage: version {version}, {layout}")
+        if manifest["version"] != 2:
+            raise ValueError(f"Unsupported PLE storage version: {manifest['version']}")
+        # The layout is named "interleaved_q4" for every bit width.
         quantization = manifest["quantization"]
         bits, group_size = quantization["bits"], quantization["group_size"]
         mode = quantization["mode"]

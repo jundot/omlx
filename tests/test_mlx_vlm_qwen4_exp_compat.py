@@ -3489,3 +3489,17 @@ def test_ple_storage_row_file_replaces_safetensors_shards(tmp_path, quantization
             ((88, 1), "bfloat16"),
         ]
     embedding.close()
+
+
+@pytest.mark.parametrize("manifest", [{"layout": "safetensors_ranges"}, None])
+def test_ple_storage_over_safetensors_shards_loads_them_as_usual(tmp_path, manifest):
+    if manifest is not None:
+        (tmp_path / "ple-store.json").write_text(json.dumps(manifest))
+    (tmp_path / "config.json").write_text(
+        json.dumps({"text_config": {"ple_storage": {"manifest": "ple-store.json"}}})
+    )
+
+    mode = qwen4_language.configure_ple_runtime(tmp_path, mode="resident")
+
+    assert mode == "resident"
+    assert qwen4_language._PLE_RUNTIME_MANIFEST is None
