@@ -363,6 +363,8 @@ def _clear_traceback_locals(exc: BaseException) -> None:
             traceback.clear_frames(current.__traceback__)
             if isinstance(current, AttributeError):
                 current.obj = None
+            if isinstance(current, BaseExceptionGroup):
+                pending += current.exceptions
             pending += (current.__cause__, current.__context__)
 
 
@@ -4775,6 +4777,7 @@ class EnginePool:
                         await engine.stop()
                     except Exception:
                         pass
+                    engine = None
                     _clear_traceback_locals(start_error)
                     gc.collect()
                     loop = asyncio.get_running_loop()
@@ -4812,6 +4815,7 @@ class EnginePool:
                         await engine.stop()
                     except Exception:
                         pass
+                    engine = None
                     _clear_traceback_locals(start_error)
                     gc.collect()
                     loop = asyncio.get_running_loop()
