@@ -809,6 +809,11 @@ def gemv_fp8_nb(x, a, b=None, mma=None):
     return ya.reshape(b_n, na), (yb.reshape(b_n, nb) if b is not None else None)
 
 
+def draft_trig(c, starts, rows):
+    """cos / sin of the draft blocks of ``rows`` positions from each of ``starts``."""
+    return _cos_sin_nb(c, False, [start + j for start in starts for j in range(rows)])
+
+
 def _cos_sin_nb(c, compressed, starts):
     trig = [_cos_sin(c, compressed, s) for s in starts]
     return mx.stack([t[0] for t in trig]), mx.stack([t[1] for t in trig])
@@ -1169,10 +1174,10 @@ def decode_block_verify_nb(blk, h, pre, caches, shareds, starts, c):
     return h3.reshape(b_n, r_n, hc, dim), fp.reshape(b_n, r_n, hc)
 
 
-def draft_block_nb(blk, h, pre, items, c):
+def draft_block_nb(blk, h, pre, rings, cos, sin, c):
     """A DSpark stage over B requests' draft blocks (h: [B, R, hc, dim], pre: [B, R, hc]):
-    every block row attends to its request's full context ring (items) and its whole block,
-    one window of window_size + R rows."""
+    every block row attends to its request's full context ring (rings, packed rows) and its
+    whole block, one window of window_size + R rows. cos / sin: the RoPE of all B * R rows."""
     b_n, r_n = h.shape[0], h.shape[1]
     t_n = b_n * r_n
     hc, dim, w = c.hc_mult, c.dim, c.window_size
@@ -1182,11 +1187,10 @@ def draft_block_nb(blk, h, pre, items, c):
     ap, ao, ac = coef_a[:, :hc], coef_a[:, hc:2 * hc], coef_a[:, 2 * hc:]
     mma = DM.use_mma(t_n)
     qa, kv_in = gemv_fp8_nb(xq, att.wq_a, att.wkv, mma=mma)
-    cos, sin = _cos_sin_nb(c, False, [item.offset + j for item in items for j in range(r_n)])
     _, qrq, packed = attn_mid_nb(att, qa, kv_in, cos, sin, c)
     q = wqb_rope_nb(att, qrq, cos, sin, c, mma)
     block = packed.reshape(b_n, r_n, -1)
-    win = mx.concatenate([part for b, item in enumerate(items) for part in (pack_activation(item.keys[0, 0]), block[b])])
+    win = mx.concatenate([part for b, ring in enumerate(rings) for part in (ring, block[b])])
     span = w + r_n
     oq = window_attention_bq(att, q, win, None, {}, cos, sin, c, win_offs=[b * span for b in range(b_n) for _ in range(r_n)], window=span)
     a = gemv_fp8_nb(woa_nb(att, oq, c, mma), att.wo_b, mma=mma)[0]

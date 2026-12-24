@@ -215,7 +215,7 @@ class TestMtpBoundaryCommit:
         draft_calls = []
         block = mx.array([99])
 
-        def prepare(_cache, _hidden, row, anchor, count, depth):
+        def prepare(_cache, _hidden, row, anchor, count, depth, draft_cache):
             queued.append((int(row.item()), int(anchor.item()), count, depth))
             return lambda: block
 
@@ -237,7 +237,7 @@ class TestMtpBoundaryCommit:
         queued = []
         draft_calls = []
 
-        def prepare(_cache, _hidden, row, anchor, _count, _depth):
+        def prepare(_cache, _hidden, row, anchor, _count, _depth, draft_cache):
             queued.append((int(row.item()), int(anchor.item())))
             return lambda: mx.array([99])
 

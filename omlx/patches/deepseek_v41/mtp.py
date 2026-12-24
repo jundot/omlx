@@ -138,6 +138,25 @@ class DSparkMixin:
         self.dspark_append_context(main_hidden, cache)
         return proposal_forward(self, anchor_ids, cache, draft_length)
 
+    def dspark_prepare_block(self, cache, hidden, row, anchor, num_drafts, depth, draft_cache):
+        if hidden is None or hidden.shape[:2] != (1, num_drafts + 1):
+            return None
+
+        def build():
+            queued = self.mtp[0].queue_block(self, hidden, row, anchor, draft_cache, depth)
+            if queued is None:
+                return None
+            logits, rows = queued
+            object.__setattr__(self, "_dspark_context_rows", rows)
+            return logits
+
+        return build
+
+    def dspark_commit_block(self, draft_cache, count):
+        """Append the ``count`` committed rows of the block dspark_prepare_block built."""
+        for item, rows in zip(draft_cache, self._dspark_context_rows, strict=True):
+            item.append(rows[:, None, :count])
+
     def dspark_hidden_rows(self, main_hiddens, anchor_ids, caches, *, draft_length=None):
         """The hidden dspark_forward returns, for several requests in one pass over the
         stages: [B, L, D]. Each request appends its own committed rows to its own context
@@ -269,7 +288,7 @@ class DSparkMixin:
                 item[6] = mx.array(history, mx.int64)
             item.left_padding, item.lengths = padding, lengths
             item.advance(count)
-        mx.eval([item.state for item in cache])
+        mx.async_eval([item.state for item in cache])
         return True
 
     def __call__(

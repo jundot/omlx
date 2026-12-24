@@ -3422,12 +3422,16 @@ def _queue_dspark_block(host, prepare, gen_batch, state, hidden, packet, k, *, g
             mx.take(residual, mx.minimum(m, k - 1)),
             packet[2 * k + 1 : 2 * k + 2],
         )
-    build = prepare(gen_batch.prompt_cache, hidden, m, anchor, k, depth)
+    build = prepare(
+        gen_batch.prompt_cache, hidden, m, anchor, k, depth, draft_cache=state.mtp_cache
+    )
     if build is None:
         return None
     # The host reads the acceptance packet without waiting for the new block.
     mx.async_eval(packet)
     block = build()
+    if block is None:
+        return None
     mx.async_eval(block)
     return depth, block
 
@@ -3469,6 +3473,7 @@ def _dspark_next_drafts(
     if logits is None:
         if prepared_block is not None and prepared_block[0] == depth:
             logits = prepared_block[1]
+            host.dspark_commit_block(state.mtp_cache, n)
         else:
             logits, _ = host.dspark_forward(
                 hidden_rows,
@@ -3518,9 +3523,10 @@ def _dspark_next_drafts(
     _restore_snapshotable(draft_procs, snap)
 
     state.drafts = mx.concatenate(draft_toks)
-    state.draft_lps = draft_lps
+    tops = mx.exp(mx.stack([row.max() for row in draft_lps]))
+    state.draft_lps = _BlockRows(draft_lps, tops)
     state.draft_accept_lps = draft_accept_lps
-    mx.async_eval(state.drafts)
+    mx.async_eval(state.drafts, tops)
 
 
 def _dspark_draft_jobs(jobs: List[tuple]) -> None:
@@ -4654,6 +4660,12 @@ def _dense_q_rows(draft_accept_lps) -> list:
     return list(draft_accept_lps)
 
 
+class _BlockRows(list):
+    def __init__(self, rows, tops):
+        super().__init__(rows)
+        self.tops = tops
+
+
 def _block_confidence(state: _MtpState) -> list | None:
     conf = getattr(state.draft_accept_lps, "conf", None)
     if conf is not None:
@@ -4661,6 +4673,8 @@ def _block_confidence(state: _MtpState) -> list | None:
     width = int(state.drafts.shape[0])
     if not state.draft_lps or len(state.draft_lps) < width:
         return None
+    if isinstance(state.draft_lps, _BlockRows):
+        return state.draft_lps.tops.tolist()[:width]
     tops = [lp.max() for lp in state.draft_lps[:width]]
     return [math.exp(float(top)) for top in tops]
 

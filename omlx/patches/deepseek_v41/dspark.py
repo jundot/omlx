@@ -14,17 +14,19 @@ from ..mlx_lm_mtp.deepseek_v4_dspark import DSparkContextCache
 from . import decode_fused
 from .head import project_logits
 from .language import Attention, Block, RMSNorm, hc_mixes, hc_post, hc_pre, rope
-from .quantization import quantize_activation
+from .quantization import pack_activation, quantize_activation
 
 
 class DSparkAttention(Attention):
-    def append_context(self, main_x, cache, *, start_offset=None):
-        c = self._config
-        start = cache.offset if start_offset is None else start_offset
+    def context_rows(self, main_x, start):
         positions = range(start, start + main_x.shape[1])
-        kv = quantize_activation(
-            rope(self.kv_norm(self.wkv(main_x)), positions, c, False)
+        return quantize_activation(
+            rope(self.kv_norm(self.wkv(main_x)), positions, self._config, False)
         )
+
+    def append_context(self, main_x, cache, *, start_offset=None):
+        start = cache.offset if start_offset is None else start_offset
+        kv = self.context_rows(main_x, start)
         cache.append(kv[:, None], start_offset=start_offset)
 
     def append_context_rows(self, main_xs, caches):
@@ -162,7 +164,9 @@ class DSparkBlock(Block):
             and all(item.keys is not None and item.keys.shape[2] == c.window_size for item in items)
             and decode_fused.supported(self, c)
         ):
-            return decode_fused.draft_block_nb(self, h, pre, items, c)
+            rings = [pack_activation(item.keys[0, 0]) for item in items]
+            trig = decode_fused.draft_trig(c, [item.offset for item in items], h.shape[1])
+            return decode_fused.draft_block_nb(self, h, pre, rings, *trig, c)
         ap, ao, ac = hc_mixes(
             h, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self._config
         )
@@ -172,6 +176,38 @@ class DSparkBlock(Block):
         )
         h = hc_post(self.ffn(self.ffn_norm(hc_pre(h, ap)), None), h, fo, fc)
         return h, fp
+
+    def queue_block(self, model, main_hidden, row, anchor, cache, depth):
+        """proposal_forward for a verify whose last committed row (``row``, an array) the
+        host does not know yet, from the first stage. Returns the draft logits and every
+        stage's context rows of ``main_hidden``, or None where the fused stages do not run."""
+        c = model._config
+        ready = all(
+            item.keys is not None
+            and item.keys.shape[2] == c.window_size
+            and decode_fused.supported(stage, stage._config)
+            for stage, item in zip(model.mtp, cache)
+        )
+        if not ready or not 1 <= depth <= min(c.dspark_block_size, decode_fused.MAX_BATCH):
+            return None
+        start, rows = cache[0].offset, main_hidden.shape[1]
+        projected = self.main_norm(self.main_proj(main_hidden))
+        cos, sin = decode_fused.draft_trig(c, [start + 1], rows + depth - 1)
+        at = row + mx.arange(depth)
+        slots = mx.arange(c.window_size)
+        age = (start + row - slots) % c.window_size
+        held = mx.where(age <= row, c.window_size + row - age, slots)
+        h, pre = _block_input(model, anchor.reshape(1, 1), depth)
+        context = []
+        for stage, item in zip(model.mtp, cache):
+            kv = stage.attn.context_rows(projected, start)
+            context.append(kv)
+            ring = pack_activation(mx.concatenate([item.keys[0, 0], kv[0]]))[held]
+            h, pre = decode_fused.draft_block_nb(
+                stage, h, pre, [ring], cos[at], sin[at], stage._config
+            )
+        final = model.mtp[-1]
+        return project_logits(final.norm(hc_pre(h, pre)), model.head.weight), context
 
 
 def make_stages(c):
@@ -252,6 +288,14 @@ def proposal_hidden(model, input_ids, cache, draft_length=None):
     (several requests' blocks can share one head projection)."""
     c = model._config
     width = max(1, min(draft_length or c.dspark_block_size, c.dspark_block_size))
+    h, pre = _block_input(model, input_ids, width)
+    for stage, item in zip(model.mtp, cache):
+        h, pre = stage(h, pre, item)
+    return hc_pre(h, pre)
+
+
+def _block_input(model, input_ids, width):
+    c = model._config
     input_ids = input_ids.reshape(input_ids.shape[0], -1)[:, -1:]
     ids = mx.concatenate(
         [
@@ -266,6 +310,4 @@ def proposal_hidden(model, input_ids, cache, draft_length=None):
     )
     h = mx.repeat(model.embed(ids)[..., None, :], c.hc_mult, -2)
     pre = mx.broadcast_to((mx.arange(c.hc_mult) == 0).astype(mx.float32), h.shape[:-1])
-    for stage, item in zip(model.mtp, cache):
-        h, pre = stage(h, pre, item)
-    return hc_pre(h, pre)
+    return h, pre

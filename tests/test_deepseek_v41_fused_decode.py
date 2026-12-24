@@ -969,7 +969,7 @@ def test_mtp_generation_of_several_requests_verifies_them_together(monkeypatch, 
         assert result[uid][:8] == want
 
 
-def _dspark_build(fmt="affine"):
+def _dspark_build(fmt="affine", **overrides):
     return build(
         fmt=fmt,
         vocab_size=4096,
@@ -979,6 +979,7 @@ def _dspark_build(fmt="affine"):
         dspark_noise_token_id=2,
         dspark_target_layer_ids=(2, 3, 4),
         dspark_markov_rank=32,
+        **overrides,
     )
 
 
@@ -1014,9 +1015,8 @@ def test_batched_decode_returns_each_requests_draft_inputs(fmt, batch):
         assert batched[0].extract(r).size() == cache[0].size()
 
 
-def test_dspark_stages_run_on_the_decode_kernels(monkeypatch):
-    model = _dspark_build("mxfp")
-    c = model._config
+def _release_drafter(**overrides):
+    model = _dspark_build("mxfp", **overrides)
     for stage in model.mtp:
         att, ffn = stage.attn, stage.ffn
         packed, scales = mx.quantize(att.wo_a.weight, group_size=32, bits=8, mode="mxfp8")[:2]
@@ -1030,6 +1030,12 @@ def test_dspark_stages_run_on_the_decode_kernels(monkeypatch):
                 packed, scales = mx.quantize(getattr(owner, name).weight, group_size=32, bits=bits, mode=mode)[:2]
                 setattr(owner, name, QuantizedProjection(packed, scales, bits, mode))
     mx.eval(model.parameters())
+    return model
+
+
+def test_dspark_stages_run_on_the_decode_kernels(monkeypatch):
+    model = _release_drafter()
+    c = model._config
     rng = np.random.default_rng(11)
     taps = len(c.dspark_target_layer_ids) * c.dim
     caches = []
@@ -1059,6 +1065,27 @@ def test_dspark_stages_run_on_the_decode_kernels(monkeypatch):
     for got, want in zip(fused, drafts()):
         got, want = np.asarray(got.astype(mx.float32)), np.asarray(want.astype(mx.float32))
         assert np.sqrt(np.mean((got - want) ** 2) / np.mean(want**2)) < 0.05
+
+
+@pytest.mark.parametrize("accepted", [0, 2, 3])
+def test_a_block_queued_before_the_accept_count_is_known_matches(accepted):
+    model = _release_drafter(dspark_n_routed_experts=16, dspark_n_activated_experts=1)
+    c = model._config
+    rng = np.random.default_rng(12)
+    taps = len(c.dspark_target_layer_ids) * c.dim
+    rows = mx.array(rng.normal(0, 0.5, (1, c.window_size + 9, taps)).astype(np.float32)).astype(mx.bfloat16)
+    queued, plain = model.make_mtp_cache(), model.make_mtp_cache()
+    for cache in (queued, plain):
+        model.dspark_append_context(rows[:, :-4], cache)
+    verified, anchor, count = rows[:, -4:], mx.array([7]), accepted + 1
+    build = model.dspark_prepare_block(None, verified, mx.array([accepted]), anchor, 3, 3, queued)
+    got = build()
+    model.dspark_commit_block(queued, count)
+    want, _ = model.dspark_forward(verified[:, :count], anchor[None], plain, draft_length=3)
+    assert mx.allclose(got, want, rtol=1e-2, atol=1e-2)
+    for ring, other in zip(queued, plain):
+        assert ring.offset == other.offset
+        assert mx.allclose(ring.keys, other.keys, rtol=1e-2, atol=1e-3)
 
 
 def test_requests_activate_drafting_in_one_forward(monkeypatch):
