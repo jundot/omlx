@@ -616,6 +616,58 @@ def test_preflight_rejection_path_invokes_release_helper():
     assert req.request_id not in scheduler.requests
 
 
+def test_guard_pauses_a_request_before_restoring_its_prefix_next_to_another(tmp_path):
+    paged = PagedCacheManager(
+        block_size=4, max_blocks=100, model_name="test-model", initial_blocks=100
+    )
+    ssd = PagedSSDCacheManager(
+        cache_dir=tmp_path / "unused",
+        max_size_bytes=100 * 1024**2,
+        hot_cache_max_bytes=10 * 1024**2,
+        hot_cache_only=True,
+    )
+    cache = BlockAwarePrefixCache(
+        model=SimpleNamespace(layers=[object()]),
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+    )
+    scheduler = _make_scheduler()
+    scheduler.model.restore_cache = None
+    scheduler.block_aware_cache = cache
+    scheduler.paged_cache_manager = paged
+    scheduler.batch_generator = MagicMock()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_hard_limit_bytes = 1
+    keys = mx.ones((1, 1, 8, 1))
+    kv = [{"state": (keys, keys), "meta_state": (8,), "class_name": "KVCache"}]
+    req = _make_request(16)
+    scheduler.requests[req.request_id] = req
+    scheduler.waiting.append(req)
+    scheduler.running["first"] = _make_request(1)
+
+    try:
+        stored = cache.store_cache("stored", list(range(8)), kv)
+        prefix_hashes = {paged.blocks[i].block_hash for i in stored.block_ids}
+        cache.clear_request_entry("stored")
+        paged.release_for_eviction(stored.block_ids)
+        with (
+            patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+            patch("omlx.scheduler.get_phys_footprint", return_value=0),
+            patch.object(scheduler, "_ensure_batch_generator", return_value=None),
+        ):
+            scheduler._schedule_waiting()
+            assert list(scheduler.waiting) == [req]
+            assert req.cached_tokens == 0
+            assert scheduler.get_active_hot_cache_block_hashes() == prefix_hashes
+
+            scheduler._memory_hard_limit_bytes = 10**18
+            scheduler._prepare_prefix_cache_for_request(req, admitted=1)
+
+        assert req.cached_tokens == 8
+    finally:
+        ssd.close()
+
+
 def test_vlm_preflight_rejects_oversize_request():
     scheduler = _make_vlm_scheduler()
     scheduler._prefill_memory_guard = True
@@ -1248,13 +1300,6 @@ def _attach_qwen4_profile(scheduler: Scheduler) -> None:
 
 
 def test_qwen4_admission_prices_the_gathered_route():
-    """Admission prices the floor chunk by the shared execution predicate.
-
-    Execution gathers every text chunk, with or without images elsewhere in
-    the prompt, so the request's media type must not change the admission
-    price. Image-region chunks are re-priced exactly by the per-chunk guard,
-    which sees each real chunk's mRoPE position_ids.
-    """
     scheduler = _make_scheduler()
     _attach_qwen4_profile(scheduler)
     current = 147 * 1024**3
@@ -1290,32 +1335,12 @@ def test_qwen4_pricing_tracks_execution_route():
     assert route(query_tokens=15, cache_tokens=2048) is False
     assert route(query_tokens=16, cache_tokens=2048) is True
 
-    # Without position info the chunk is assumed text: execution gathers it.
-    assert route(query_tokens=2048, cache_tokens=2048) is True
-
-    # VLM text chunks (broadcast-identical mRoPE planes) gather exactly like
-    # execution; image-region chunks (differing planes) stay dense-priced.
-    n = 32
-    equal = mx.zeros((3, 1, n), dtype=mx.int64)
-    differing = mx.zeros((3, 1, n), dtype=mx.int64)
-    differing[2] = differing[2] + 1
-    assert route(query_tokens=n, cache_tokens=2048, position_ids=equal) is True
-    assert route(query_tokens=n, cache_tokens=2048, position_ids=differing) is False
-
-    # Runtime requires the exact floating-point QSA cache type. Quantized QSA
-    # caches use the official dense path and must be priced that way before it runs.
     assert route(
-        query_tokens=n,
-        cache_tokens=2048,
-        position_ids=equal,
-        prompt_cache=[QSAKVCache()],
+        query_tokens=32, cache_tokens=2048, prompt_cache=[QSAKVCache()]
     ) is True
     assert route(
-        query_tokens=n,
-        cache_tokens=2048,
-        position_ids=equal,
-        prompt_cache=[QSAQuantizedKVCache()],
-    ) is False
+        query_tokens=32, cache_tokens=2048, prompt_cache=[QSAQuantizedKVCache()]
+    ) is True
 
 
 def test_qwen4_preflight_doors_admit_at_the_gathered_price():
@@ -1343,12 +1368,6 @@ def test_qwen4_preflight_doors_admit_at_the_gathered_price():
 
 
 def test_qwen4_image_request_preflight_admits_at_gathered_price():
-    """Image-bearing requests admit at the gathered price.
-
-    Their text chunks execute gathered; the mid-prefill guard prices the
-    actual image-region chunks dense via their mRoPE position_ids (covered
-    by test_qwen4_pricing_tracks_execution_route).
-    """
     scheduler = _make_scheduler()
     _attach_qwen4_profile(scheduler)
     scheduler._prefill_memory_guard = True

@@ -86,6 +86,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from . import live_rows
 from .module_cache import cached_per_module
 from .moe_verify_gather import _GROUP_SIZES, qmv_fast_layout
 from .moe_verify_gather import _HEADER as _QMV_HEADER
@@ -98,8 +99,10 @@ from .qwen35_moe_router import (
     softmax_topk_row,
     softmax_topk_rows,
 )
+from .qwen35_moe_weighted_sum import routed_nax_moe
 from .qwen35_verify_qmm import _is_armed as is_verify_armed
 from .qwen35_verify_qmm import is_row_exact_armed
+from .row_exact_qmv import MAX_ROWS as _ROW_EXACT_MAX_ROWS
 from .row_exact_qmv import quantized_linear as row_exact_linear
 
 logger = logging.getLogger(__name__)
@@ -117,9 +120,7 @@ _PROVEN = False
 # four rows on the gate+up launch runs out of ALU headroom and the separate
 # routing launch is as fast or faster (M5 Ultra, oQ5e shapes).
 _TOPK_FOLD_MAX_ROWS = 3
-# Row-exact verify windows up to the hyper-connection and GDN verify
-# kernels' 16-row ceiling; the kernels index rows from the grid.
-WINDOW_MAX_ROWS = 16
+WINDOW_MAX_ROWS = 64
 _WINDOW_DISABLED = False
 _WINDOW_PROVEN = False
 
@@ -743,7 +744,9 @@ def _gate_up_window_kernel(routed: _Format, shared: _Format, gate: _Format):
         + _format_header("st", shared)
         + _format_header("gt", gate)
     )
-    return mx.fast.metal_kernel(
+    return live_rows.kernel(
+        row="int(threadgroup_position_in_grid.y) % M",
+        rows=live_rows.template_rows("M"),
         name=(
             f"omlx_qwen35_moe_gate_up_window_{_name(routed)}"
             f"_shared_{_name(shared)}_gate_{_name(gate)}"
@@ -765,7 +768,9 @@ def _down_window_kernel(routed: _Format, shared: _Format):
     tail = _DOWN_TAIL.replace("SHARED_VALUE", "part[TOPK * RPS + int(simd_lid)]").replace(
         "GATE_VALUE", "x[TOPK * K + KS]"
     )
-    return mx.fast.metal_kernel(
+    return live_rows.kernel(
+        row="int(threadgroup_position_in_grid.y) % M",
+        rows=live_rows.template_rows("M"),
         name=f"omlx_qwen35_moe_down_combine_window_{_name(routed)}_shared_{_name(shared)}",
         input_names=["x", "w", "scales", "biases", "sd_w", "sd_s", "sd_b", "rhs", "scores"],
         output_names=["y"],
@@ -1247,7 +1252,9 @@ def routed_verify_window(block, x):
     if plan is None or plan.hidden != hidden or plan.dtype != x.dtype or not plan.fold:
         return None
     gate = block.get("gate")
-    if plan.router_logits is None and not _quantized_ok(gate, nn.QuantizedLinear):
+    if plan.router_logits is None and (
+        rows > _ROW_EXACT_MAX_ROWS or not _quantized_ok(gate, nn.QuantizedLinear)
+    ):
         return None
     x = x.reshape(rows, hidden)
     if plan.router_logits is not None:
@@ -1295,11 +1302,15 @@ def _ensure_verify_window_patch(cls) -> None:
 
     @wraps(original)
     def verify_window(self, feed_forward, x):
-        armed = is_row_exact_armed() or is_verify_armed()
-        if armed and isinstance(feed_forward, cls):
-            y = routed_verify_window(feed_forward, x)
+        row_exact = is_row_exact_armed()
+        if (row_exact or is_verify_armed()) and isinstance(feed_forward, cls):
+            y = None if row_exact else routed_nax_moe(feed_forward, x)
+            if y is None:
+                y = routed_verify_window(feed_forward, x)
             if y is not None:
                 return y.reshape(x.shape)
+            if not row_exact and x.size > _ROW_EXACT_MAX_ROWS * x.shape[-1]:
+                return feed_forward(x)
         return original(self, feed_forward, x)
 
     verify_window._omlx_routed_verify_window = True

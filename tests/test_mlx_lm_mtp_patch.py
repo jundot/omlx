@@ -8,7 +8,10 @@ import copy
 import gc
 import importlib.util
 import json
+import math
+import random
 import sys
+from collections import deque
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -17,15 +20,25 @@ import pytest
 from mlx.utils import tree_flatten
 from omlx.cache.type_registry import CacheTypeRegistry
 from mlx_lm.generate_utils import BatchCounters
-from mlx_lm.generate import BatchGenerator
+from mlx_lm.generate import BatchGenerator, GenerationBatch
 from mlx_lm.models import qwen3, qwen3_5
-from mlx_lm.models.cache import KVCache, make_prompt_cache
+from mlx_lm.models.cache import (
+    BatchKVCache,
+    BatchRotatingKVCache,
+    KVCache,
+    RotatingKVCache,
+    make_prompt_cache,
+)
+from mlx_vlm.models import cache as vlm_cache
 from mlx_vlm.models.cache import BatchPoolingCache
 from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
 from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
 
+from omlx.affine4 import Affine8KVCache
 from omlx.api.grammar import GrammarConstraintProcessor
+from omlx.engine.vlm import VLMBatchedEngine
 from omlx.model_settings import ModelSettings
+from omlx.models.vlm import VLMModelAdapter
 from omlx.patches import batched_decode_qmm, mlx_lm_mtp, qwen35_verify_qmm
 from omlx.patches.laguna import laguna_model
 from omlx.patches.mlx_lm_mtp import batch_generator as bg
@@ -33,18 +46,26 @@ from omlx.patches.mlx_lm_mtp import (
     batched_head,
     cache_rollback,
     fused_batch,
+    packed_rows,
     qwen35_model,
 )
-from omlx.patches.mlx_lm_mtp.batch_policy import BatchPolicy
+from omlx.patches.mlx_lm_mtp.batch_policy import BatchPolicy, StepCosts, StepPolicy
 from omlx.patches.mlx_vlm_mtp import qwen35_verify_linear
+from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+    apply_mlx_vlm_muse_glimmer_compat_patch,
+)
+from omlx.patches.qwen35_deferred_realign import apply_qwen35_deferred_realign_patch
+from omlx.patches.turboquant_attention import apply_turboquant_attention_patch
 from omlx.patches.vlm_batch_kv_capacity import apply_batch_kv_capacity_patch
 from omlx.speculative import dflash as dd
+from omlx.speculative.dflash import selection
 from omlx.utils.model_loading import (
     _has_mtp_heads,
     _is_mtp_compatible,
     maybe_apply_pre_load_patches,
 )
-from omlx.utils.sampling import make_sampler
+from omlx.utils.sampling import apply_min_p, make_sampler
+from test_mlx_vlm_muse_glimmer_compat import _tiny_config as _tiny_glimmer_config
 from test_scheduler_logits_processors import branchy_dfa, dfa_processor, forced_dfa
 
 # ---------------------------------------------------------------------------
@@ -2304,8 +2325,13 @@ class TestMtpCompatibilityHelpers:
 
 
 class TestRowExactVerifyGate:
-    @pytest.mark.parametrize("batch, armed", [(1, True), (4, False)])
-    def test_row_exact_verify_arms_single_stream_only(self, monkeypatch, batch, armed):
+    @pytest.mark.parametrize(
+        "batch, rows, armed",
+        [(1, 4, True), (1, 16, True), (1, 17, False), (4, 4, False)],
+    )
+    def test_row_exact_verify_arms_single_stream_only(
+        self, monkeypatch, batch, rows, armed
+    ):
         # B > 1 verify has no one-row decode to match, and row-exact would run
         # its B x R rows one by one.
         calls = []
@@ -2318,11 +2344,19 @@ class TestRowExactVerifyGate:
         class _Model:
             _omlx_mtp_row_exact_verify = True
 
+            def _omlx_mtp_sampled_multi_row(self, rows, cache):
+                return rows >= 6
+
             def __call__(self, inputs, **kwargs):
                 return mx.zeros((*inputs.shape, 8)), mx.zeros((*inputs.shape, 4))
 
-        bg._call_backbone(_Model(), mx.zeros((batch, 4), dtype=mx.int32), [])
+        bg._call_backbone(_Model(), mx.zeros((batch, rows), dtype=mx.int32), [])
         assert calls[0] == (True, armed)
+
+        calls.clear()
+        inputs = mx.zeros((batch, rows), dtype=mx.int32)
+        bg._call_backbone_impl(_Model(), inputs, [], 1, None, sampled=True)
+        assert calls[0] == (True, armed and rows < 6)
 
 
 class TestPreLoadPatchDispatch:
@@ -2706,6 +2740,22 @@ class TestRestoreOrTrimAtomicity:
 # ---------------------------------------------------------------------------
 
 
+def _row_ids(tag, start, count, keep=None):
+    values = (1000 * tag + mx.arange(start, start + count)).astype(mx.float32)
+    if keep is not None:
+        values = mx.where(mx.arange(count) < keep, values, -values)
+    return mx.broadcast_to(values.reshape(1, 1, count, 1), (1, 1, count, 4))
+
+
+def _masked_reads(cache, keys, **mask):
+    mask = cache.make_mask(keys.shape[2], **mask)
+    fetched, _ = cache.update_and_fetch(keys, keys)
+    return [
+        [sorted(v for v, on in zip(row, query) if on) for query in queries]
+        for row, queries in zip(fetched[:, 0, :, 0].tolist(), mask[:, 0].tolist())
+    ]
+
+
 class TestRotatingCacheMtpUndo:
     """A rotated RotatingKVCache cannot trim, so MTP draft rejection needs
     the armed verify-block undo log: restore the pre-verify state and replay
@@ -2794,6 +2844,91 @@ class TestRotatingCacheMtpUndo:
             lambda: vlm_cache.BatchRotatingKVCache(8, [0]), num_drafts=num_drafts
         )
 
+    @pytest.mark.parametrize("window", [32, 256], ids=["wrapped", "unfilled"])
+    @pytest.mark.parametrize(
+        "cache_cls",
+        [BatchRotatingKVCache, vlm_cache.BatchRotatingKVCache],
+        ids=["mlx_lm", "mlx_vlm"],
+    )
+    def test_batch_rows_keep_different_counts(self, cache_cls, window):
+        cache_rollback.apply()
+        lengths, tags = [70, 45, 3], [0, 1, 2]
+
+        ids, read = _row_ids, _masked_reads
+        cache = cache_cls(window, [max(lengths) - n for n in lengths])
+        prompt = [ids(tag, 0, n) for tag, n in zip(tags, lengths)]
+        cache.update_and_fetch(
+            *[
+                mx.concatenate(
+                    [
+                        mx.concatenate(
+                            [mx.zeros((1, 1, max(lengths) - n, 4)), row], axis=2
+                        )
+                        for row, n in zip(prompt, lengths)
+                    ]
+                )
+            ]
+            * 2
+        )
+        refs = [cache_cls(window, [0]) for _ in tags]
+        for ref, row in zip(refs, prompt):
+            ref.update_and_fetch(row, row)
+        assert fused_batch._supports_batch_rollback(cache)
+
+        def token():
+            rows = [ids(tag, n, 1) for tag, n in zip(tags, lengths)]
+            assert read(cache, mx.concatenate(rows)) == [
+                read(ref, row)[0] for ref, row in zip(refs, rows)
+            ]
+            lengths[:] = [n + 1 for n in lengths]
+
+        def verify(drops):
+            rows = [
+                ids(tag, n, 9, keep=9 - drop)
+                for tag, n, drop in zip(tags, lengths, drops)
+            ]
+            cache_rollback.set_undo_armed(True)
+            try:
+                seen = read(cache, mx.concatenate(rows))
+            finally:
+                cache_rollback.set_undo_armed(False)
+            assert seen == [
+                read(copy.deepcopy(ref), row)[0] for ref, row in zip(refs, rows)
+            ]
+            assert cache.trim_rows(drops) == max(drops)
+            for ref, row, drop in zip(refs, rows, drops):
+                ref.update_and_fetch(row[..., : 9 - drop, :], row[..., : 9 - drop, :])
+            lengths[:] = [n + 9 - drop for n, drop in zip(lengths, drops)]
+            assert cache.offset.tolist() == lengths
+
+        for _ in range(3):
+            token()
+        verify([0, 8, 3])
+        verify([5, 2, 8])
+        token()
+        verify([3, 3, 3])
+        verify([8, 0, 4])
+        assert lengths[2] < window
+        for index, (tag, ref, n) in enumerate(zip(tags, refs, lengths)):
+            row, solo = cache.extract(index), ref.extract(0)
+            assert row.offset == solo.offset == n
+            got, _ = row.update_and_fetch(ids(tag, n, 1), ids(tag, n, 1))
+            want, _ = solo.update_and_fetch(ids(tag, n, 1), ids(tag, n, 1))
+            assert sorted(got[0, 0, :, 0].tolist()) == sorted(want[0, 0, :, 0].tolist())
+
+        cache.filter(mx.array([0, 2]))
+        joined, joined_ref = cache_cls(window, [0]), cache_cls(window, [0])
+        joined.update_and_fetch(ids(3, 0, 11), ids(3, 0, 11))
+        joined_ref.update_and_fetch(ids(3, 0, 11), ids(3, 0, 11))
+        cache.extend(joined)
+        tags[:], lengths[:] = [0, 2, 3], [lengths[0], lengths[2], 11]
+        refs[:] = [refs[0], refs[2], joined_ref]
+        token()
+        verify([1, 7, 0])
+        token()
+        verify([8, 2, 6])
+        token()
+
     def test_unarmed_update_keeps_stock_semantics(self):
         import mlx.core as mx
 
@@ -2820,6 +2955,29 @@ class TestRotatingCacheMtpUndo:
         assert cache.is_trimmable()
         assert cache.trim(1) == 1
         assert cache.offset == 3
+
+    @pytest.mark.parametrize(
+        "cache_cls",
+        [RotatingKVCache, vlm_cache.RotatingKVCache],
+        ids=["mlx_lm", "mlx_vlm"],
+    )
+    def test_verify_before_the_window_fills_writes_in_place(self, cache_cls):
+        cache_rollback.apply()
+        cache, ref = cache_cls(max_size=1024), cache_cls(max_size=1024)
+        prompt = mx.random.normal((1, 2, 20, 4))
+        cache.update_and_fetch(prompt, prompt)
+        ref.update_and_fetch(prompt, prompt)
+        for _ in range(3):
+            verify = mx.random.normal((1, 2, 5, 4))
+            cache_rollback.set_undo_armed(True)
+            try:
+                got = cache.update_and_fetch(verify, verify)
+            finally:
+                cache_rollback.set_undo_armed(False)
+            want = ref.update_and_fetch(verify, verify)
+            assert all(mx.array_equal(g, w).item() for g, w in zip(got, want))
+            assert cache.trim(2) == ref.trim(2) == 2
+        assert cache.keys.shape[2] == cache.step
 
 
 class TestReversiblePerformancePark:
@@ -3401,6 +3559,7 @@ def generate(
     join_step=2,
     processors=None,
     samplers=None,
+    stream=None,
 ):
     bg.apply()
     cache_rollback.apply()
@@ -3410,6 +3569,7 @@ def generate(
         prefill_batch_size=len(prompts),
         max_tokens=max(limits),
         stop_tokens=stop_tokens,
+        stream=stream,
     )
     output, terminal = {}, {}
     try:
@@ -3859,10 +4019,11 @@ class TableDrafter:
 
     def draft(self, jobs):
         for row_batch, state, captured, committed, _ in jobs:
-            assert len(captured) == len(self.target_layer_ids)
-            hidden = mx.concatenate(list(captured), axis=-1)
-            assert hidden.shape[0] == 1 and hidden.shape[1] == committed.shape[0]
-            self.fed[state.uid] = self.fed.get(state.uid, 0) + int(hidden.shape[1])
+            if captured is not None:
+                assert len(captured) == len(self.target_layer_ids)
+                hidden = mx.concatenate(list(captured), axis=-1)
+                assert hidden.shape[0] == 1 and hidden.shape[1] == committed.shape[0]
+                self.fed[state.uid] = self.fed.get(state.uid, 0) + int(hidden.shape[1])
             anchor = int(committed.reshape(-1)[-1].item())
             drafts = [(anchor + 1 + j) % 64 for j in range(self.depth)]
             if self.wrong_from is not None and self.wrong_from < self.depth:
@@ -3903,6 +4064,69 @@ def _drafted_counting_model(depth, wrong_from=None, adaptive=False):
 
 def _verify_widths(model):
     return [shape for shape, _ in model.captures if shape[1] > 1]
+
+
+def test_the_last_request_of_a_batch_stops_sharing_rows(monkeypatch):
+    monkeypatch.setattr(bg, "_mtp_batch_state_valid_for_batch", lambda *_: True)
+    states = {uid: SimpleNamespace(shares_rows=True) for uid in (1, 2)}
+    batch = SimpleNamespace(
+        uids=[1], _omlx_mtp_batch_state=bg._MtpBatchState(states=states)
+    )
+    assert bg._drop_invalid_mtp_batch_state(batch, "finish") is None
+    assert not batch._omlx_mtp_state.shares_rows
+
+
+@pytest.mark.parametrize("align,kept", [(0, True), (3, False)])
+def test_a_join_keeps_the_drafts_of_the_running_requests(monkeypatch, align, kept):
+    prompts, limits = [[1, 2], [10, 11, 12], [30, 31]], [40, 20, 25]
+    standard = CapturingCountingModel()
+    standard._omlx_mtp_decode_enabled = False
+    expected, _ = generate(standard, prompts, limits, late_join=True, join_step=6)
+    restarts, start = [], bg._initial_batch_forward
+    monkeypatch.setattr(
+        bg,
+        "_initial_batch_forward",
+        lambda batch: restarts.append(list(batch.uids)) or start(batch),
+    )
+    model = _drafted_counting_model(7)
+    model._omlx_mtp_commit_align = align
+    output, _ = generate(model, prompts, limits, late_join=True, join_step=6)
+    assert output == expected
+    assert bool(restarts) != kept
+    assert any(shape[0] == 3 for shape in _verify_widths(model))
+
+
+@pytest.mark.parametrize("joiner", ["grammar", "xtc", "past_max_batch"])
+def test_a_join_without_shared_drafts_replays_no_history(monkeypatch, joiner):
+    bg.apply()
+    cache_rollback.apply()
+    replays, replay = [], bg._reconcile_mtp_to_standard
+    monkeypatch.setattr(
+        bg,
+        "_reconcile_mtp_to_standard",
+        lambda batch, state: replays.append(state.uid) or replay(batch, state),
+    )
+    model = _drafted_counting_model(7)
+    options = {}
+    if joiner == "grammar":
+        options["logits_processors"] = [[dfa_processor(forced_dfa(FORCED))]]
+    elif joiner == "xtc":
+        options["samplers"] = [make_sampler(temp=1.0, xtc_probability=0.5)]
+    else:
+        model._omlx_mtp_max_batch = 1
+    gen = BatchGenerator(model, sampler=lambda lp: mx.argmax(lp, -1), max_tokens=40)
+    try:
+        gen.insert([[1, 2]])
+        lengths = {}
+        for step in range(60):
+            if step == 5:
+                gen.insert([[10, 11]], max_tokens=[4], **options)
+            for response in gen.next()[1]:
+                lengths[response.uid] = lengths.get(response.uid, 0) + 1
+    finally:
+        gen.close()
+    assert lengths == {0: 40, 1: 4}
+    assert not replays
 
 
 @pytest.mark.parametrize(
@@ -4117,6 +4341,23 @@ def test_block_drafter_depth_controller_narrows_verify_window(adaptive, rows):
         assert widths[:6] == [8, 8, 8, 7, 7, 7]
 
 
+def test_batch_probes_reachable_depths_and_reopens_wide_blocks():
+    model = _drafted_counting_model(7, wrong_from=0, adaptive=True)
+    drafter = model._omlx_drafter
+    draft = drafter.draft
+
+    def vary_width(jobs):
+        drafter.depth = 3 if drafter.jobs < 16 else 7
+        draft(jobs)
+
+    drafter.draft = vary_width
+    drafter.batch_depth_limit = lambda states: drafter.depth
+    generate(model, [[1, 2], [10, 11]], [24, 24])
+    widths = [width for _, width in _verify_widths(model)]
+    assert 3 in widths[:8]
+    assert 8 in widths[8:]
+
+
 def test_block_drafter_clips_sampled_draft_distributions():
     """A narrowed window verifies against the matching prefix of q."""
     from omlx.utils.sampling import make_sampler
@@ -4158,6 +4399,46 @@ def test_block_drafter_drops_predraft_when_verify_is_redrawn(monkeypatch, rows):
     )
     assert "predraft" in calls
     assert "adopt" not in calls
+
+
+def test_block_drafter_skips_empty_draft_jobs_on_shared_commit_boundary():
+    model = _drafted_counting_model(2)
+    model._omlx_mtp_commit_align = 4
+    drafter = model._omlx_drafter
+    orig_draft = drafter.draft
+    empty_calls = []
+    discards = []
+
+    def checked_draft(jobs):
+        if not jobs:
+            empty_calls.append(jobs)
+            raise ValueError("max() arg is an empty sequence")
+        return orig_draft(jobs)
+
+    queued = []
+
+    def predraft_batch(items):
+        queued[:] = items
+        return True
+
+    def adopt_predraft_batch(states, counts):
+        orig_draft(
+            [
+                (row, state, [c[:, :n] for c in cap], mx.repeat(anchor.reshape(-1), n), None)
+                for (row, state, cap, _, anchor), n in zip(queued, counts)
+            ]
+        )
+
+    drafter.draft = checked_draft
+    drafter.predraft_batch = predraft_batch
+    drafter.adopt_predraft_batch = adopt_predraft_batch
+    drafter.discard_predraft = lambda: discards.append(1)
+    output, terminal = generate(model, [[1, 2], [10, 11]], [12, 12])
+    assert not empty_calls
+    assert discards
+    assert output[0] == list(range(3, 15))
+    assert output[1] == list(range(12, 24))
+    assert {r.finish_reason for r in terminal.values()} == {"length"}
 
 
 def _tiny_qwen3(seed=0, layers=6, hidden=32, vocab=64):
@@ -4315,49 +4596,38 @@ def test_text_targets_return_drafter_layer_captures(family, apply_drafter_target
     assert uids == (3,) and caps[0].shape[:2] == (1, 1)
 
 
-@pytest.mark.parametrize("make_target", [_tiny_qwen3, _tiny_laguna])
-def test_plain_attention_target_drafts_like_plain_decode(
-    monkeypatch, apply_drafter_target, make_target
-):
-    """A Qwen3 or Laguna target with a DFlash2 drafter emits the plain decode
-    tokens, and rejected verify rows are trimmed from the KV caches, also
-    after Laguna's sliding window wraps."""
-    prompts, limits = [[1, 2, 3, 4]], [14]
-    plain_model = make_target(seed=3)
-    plain_model._omlx_mtp_decode_enabled = False
-    expected, _ = generate(plain_model, prompts, limits)
+def _tiny_dflash2_params(hidden, layer_ids, block_size=4):
+    return {
+        "model_type": "qwen3",
+        "hidden_size": hidden,
+        "intermediate_size": hidden * 3 // 2,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": hidden // 4,
+        "vocab_size": 64,
+        "rms_norm_eps": 1e-6,
+        "max_position_embeddings": 512,
+        "num_target_layers": layer_ids[-1] + 1,
+        "sliding_window": 16,
+        "layer_types": ["sliding_attention"],
+        "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+        "tie_word_embeddings": False,
+        "dflash_config": {
+            "block_size": block_size,
+            "conv_group_size": 8,
+            "conv_kernel_size": 2,
+            "mask_token_id": 63,
+            "selector_rank": 8,
+            "selector_top_k": 4,
+            "target_layer_ids": layer_ids,
+        },
+    }
 
-    model = make_target(seed=3)
-    apply_drafter_target(model)
-    config = DFlash2Config.from_dict(
-        {
-            "model_type": "qwen3",
-            "hidden_size": 32,
-            "intermediate_size": 48,
-            "num_hidden_layers": 1,
-            "num_attention_heads": 4,
-            "num_key_value_heads": 2,
-            "head_dim": 8,
-            "vocab_size": 64,
-            "rms_norm_eps": 1e-6,
-            "max_position_embeddings": 512,
-            "num_target_layers": 6,
-            "sliding_window": 16,
-            "layer_types": ["sliding_attention"],
-            "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
-            "tie_word_embeddings": False,
-            "dflash_config": {
-                "block_size": 4,
-                "conv_group_size": 8,
-                "conv_kernel_size": 2,
-                "mask_token_id": 63,
-                "selector_rank": 8,
-                "selector_top_k": 4,
-                "target_layer_ids": [1, 3, 5],
-            },
-        }
-    )
-    mx.random.seed(4)
+
+def _attach_tiny_dflash2(target, host, *, hidden, layer_ids, seed):
+    config = DFlash2Config.from_dict(_tiny_dflash2_params(hidden, layer_ids))
+    mx.random.seed(seed)
     draft = DFlash2DraftModel(config)
     draft.load_weights(
         [
@@ -4366,9 +4636,23 @@ def test_plain_attention_target_drafts_like_plain_decode(
         ],
         strict=False,
     )
-    draft.bind(model)
+    draft.bind(target)
     drafter = dd.DFlashDrafter(draft, block_size=4, source_path="tiny", adaptive=False)
-    dd.attach_drafter(model, drafter)
+    dd.attach_drafter(host, drafter)
+
+
+@pytest.mark.parametrize("make_target", [_tiny_qwen3, _tiny_laguna])
+def test_plain_attention_target_drafts_like_plain_decode(
+    monkeypatch, apply_drafter_target, make_target
+):
+    prompts, limits = [[1, 2, 3, 4]], [14]
+    plain_model = make_target(seed=3)
+    plain_model._omlx_mtp_decode_enabled = False
+    expected, _ = generate(plain_model, prompts, limits)
+
+    model = make_target(seed=3)
+    apply_drafter_target(model)
+    _attach_tiny_dflash2(model, model, hidden=32, layer_ids=[1, 3, 5], seed=4)
     assert model._omlx_mtp_multi_request is False
     trims = []
     rollback = type(model).mtp_partial_rollback
@@ -4381,6 +4665,398 @@ def test_plain_attention_target_drafts_like_plain_decode(
     output, _ = generate(model, prompts, limits)
     assert output == expected
     assert any(trim > 0 for trim in trims)
+
+
+def _tiny_glimmer(seed, kv):
+    apply_mlx_vlm_muse_glimmer_compat_patch()
+    muse_glimmer = importlib.import_module("mlx_vlm.models.muse_glimmer")
+    affine = {"plain": [False], "affine8": [True], "skip_last": [True, False]}[kv]
+    config = _tiny_glimmer_config()
+    text = config.text_config
+    text.num_hidden_layers = 1 + len(affine)
+    text.layer_types = ["sliding_attention"] + ["full_attention"] * len(affine)
+    text.layer_rope_theta = [10000.0] + [0] * len(affine)
+    mx.random.seed(seed)
+    vlm = muse_glimmer.Model(config)
+    mx.eval(vlm.parameters())
+    model = VLMModelAdapter(vlm)
+    if any(affine):
+        apply_turboquant_attention_patch()
+        make_cache = vlm.language_model.make_cache
+        model.make_cache = lambda: [
+            Affine8KVCache(bits=8) if quantized else layer
+            for quantized, layer in zip([False, *affine], make_cache())
+        ]
+    return model
+
+
+@pytest.mark.parametrize("kv", ["plain", "affine8", "skip_last"])
+def test_vlm_target_drafts_three_requests_like_each_alone(
+    monkeypatch, apply_drafter_target, kv
+):
+    monkeypatch.setattr(bg, "_batch_policy_for_next", lambda batch: None)
+    prompts, limits = [[1, 2, 3, 4], list(range(10, 22)), [30, 31]], [40, 30, 12]
+    calls = []
+    # mlx-lm: the default generation stream stays on the device it was imported on.
+    stream = mx.new_thread_local_stream(mx.cpu)
+    previous_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        expected = {
+            uid: generate(_tiny_glimmer(0, kv), [prompt], [limit], stream=stream)[0][0]
+            for uid, (prompt, limit) in enumerate(zip(prompts, limits))
+        }
+        rng = random.Random(0)
+        scripted = {
+            uid: [(token + (rng.random() < 0.25)) % 64 for token in tokens]
+            for uid, tokens in expected.items()
+        }
+
+        model = _tiny_glimmer(0, kv)
+        model._omlx_mtp_commit_align = 4
+        vlm, language_model = model._vlm_model, model._language_model
+        apply_drafter_target(language_model)
+        engine = VLMBatchedEngine.__new__(VLMBatchedEngine)
+        engine._vlm_model, engine._adapter = vlm, model
+        assert engine.prepare_dflash_target() is vlm
+        last = len(language_model.model.layers) - 1
+        _attach_tiny_dflash2(
+            vlm, language_model, hidden=16, layer_ids=[0, last], seed=1
+        )
+        assert language_model._omlx_mtp_multi_request is True
+
+        forward = type(language_model).__call__
+        rollback = type(language_model).rollback_speculative_cache
+        advance = fused_batch.advance
+
+        def counted_forward(self, inputs=None, cache=None, *args, **kwargs):
+            if kwargs.get("n_confirmed"):
+                calls.append(("verify", inputs.shape[0]))
+            return forward(self, inputs, cache, *args, **kwargs)
+
+        def counted_rollback(self, caches, gdn_states, accepted, block_size):
+            calls.append(("commit", accepted))
+            return rollback(self, caches, gdn_states, accepted, block_size)
+
+        def scripted_advance(batch, batch_state, total=None):
+            for index, uid in enumerate(batch.uids):
+                state = batch_state.states[uid]
+                if state.drafts is not None and not state.queue:
+                    start = batch._num_tokens[index]
+                    stop = start + state.drafts.shape[0]
+                    state.drafts = mx.array(scripted[uid][start:stop], dtype=mx.uint32)
+            return advance(batch, batch_state, total)
+
+        monkeypatch.setattr(type(language_model), "__call__", counted_forward)
+        monkeypatch.setattr(
+            type(language_model), "rollback_speculative_cache", counted_rollback
+        )
+        monkeypatch.setattr(fused_batch, "advance", scripted_advance)
+        output, _ = generate(
+            model, prompts, limits, late_join=True, join_step=3, stream=stream
+        )
+    finally:
+        mx.set_default_device(previous_device)
+    assert output == expected
+    shared = [
+        (calls[index - 1], accepted)
+        for index, (kind, accepted) in enumerate(calls)
+        if kind == "commit" and isinstance(accepted, list)
+    ]
+    assert all(before == ("verify", len(accepted)) for before, accepted in shared)
+    assert ("verify", 3) in calls
+    assert any(len(set(accepted) - {0}) > 1 for _, accepted in shared)
+    assert any(
+        isinstance(accepted, int) for kind, accepted in calls if kind == "commit"
+    )
+
+
+def _tiny_drafter_target(family):
+    if family == "muse":
+        return _tiny_glimmer(0, "plain")
+    mx.random.seed(0)
+    return _model("qwen4")
+
+
+@pytest.mark.parametrize(
+    "family",
+    [
+        "muse",
+        pytest.param(
+            "qwen4",
+            marks=pytest.mark.skipif(
+                not mx.metal.is_available(), reason="requires Metal"
+            ),
+        ),
+    ],
+)
+def test_packed_steps_with_uneven_rows_match_each_request_alone(
+    monkeypatch, apply_drafter_target, family
+):
+    monkeypatch.setattr(packed_rows, "_BANK_STEP", 4)
+    prompts = [[1, 2, 3, 4], list(range(10, 22)), list(range(30, 42))]
+    limits = [40, 30, 12]
+    device = mx.cpu if family == "muse" else mx.default_device()
+    # mlx-lm: the default generation stream stays on the device it was imported on.
+    stream = mx.new_thread_local_stream(device)
+    previous_device = mx.default_device()
+    mx.set_default_device(device)
+    try:
+        expected = {}
+        for uid, (prompt, limit) in enumerate(zip(prompts, limits)):
+            alone = _tiny_drafter_target(family)
+            alone._language_model._omlx_mtp_decode_enabled = False
+            alone._omlx_mtp_decode_enabled = False
+            expected[uid] = generate(alone, [prompt], [limit], stream=stream)[0][0]
+        rng = random.Random(0)
+        scripted = {
+            uid: [(token + (rng.random() < 0.25)) % 64 for token in tokens]
+            for uid, tokens in expected.items()
+        }
+        model = _tiny_drafter_target(family)
+        model._omlx_mtp_commit_align = 16
+        vlm, language_model = model._vlm_model, model._language_model
+        if family == "muse":
+            apply_drafter_target(language_model)
+        engine = VLMBatchedEngine.__new__(VLMBatchedEngine)
+        engine._vlm_model, engine._adapter = vlm, model
+        engine.prepare_dflash_target()
+        last = len(language_model.model.layers) - 1
+        _attach_tiny_dflash2(
+            vlm,
+            language_model,
+            hidden=language_model.args.hidden_size,
+            layer_ids=[0, last],
+            seed=1,
+        )
+        language_model._omlx_drafter.adaptive = True
+        costs = StepCosts()
+        for requests in (2, 3):
+            costs.standard[requests] = deque([1000.0] * 3)
+        monkeypatch.setattr(
+            bg._batch_park_memory(model), "costs", costs, raising=False
+        )
+        monkeypatch.setattr(
+            StepPolicy,
+            "plan_rows",
+            lambda self, drafts: rng.randint(
+                2 * len(self.uids), len(self.uids) * (drafts + 1)
+            ),
+        )
+        cycle = bg._run_verify_cycle_batched
+        shared = []
+
+        def scripted_cycle(batch, batch_state):
+            for index, uid in enumerate(batch.uids):
+                state = batch_state.states[uid]
+                if state.queue:
+                    continue
+                start = batch._num_tokens[index]
+                drafts = scripted[uid][start : start + 3]
+                drafts += [0] * (3 - len(drafts))
+                state.drafts = mx.array(drafts, dtype=mx.uint32)
+                state.draft_accept_lps = selection.GreedyDraft(
+                    mx.array([rng.random() for _ in range(3)])
+                )
+            result = cycle(batch, batch_state)
+            shared.append([drafted for drafted, _ in batch_state.shared_rows])
+            return result
+
+        monkeypatch.setattr(bg, "_run_verify_cycle_batched", scripted_cycle)
+        output, _ = generate(
+            model, prompts, limits, late_join=True, join_step=6, stream=stream
+        )
+    finally:
+        mx.set_default_device(previous_device)
+    assert output == expected
+    assert any(len(set(counts)) > 1 for counts in shared)
+    assert any(len(counts) == 3 for counts in shared)
+
+
+def test_drafter_target_rollback_reports_a_cache_that_cannot_trim(
+    apply_drafter_target,
+):
+    cache_rollback.apply()
+    model = _tiny_qwen3(seed=3)
+    apply_drafter_target(model)
+    cache = vlm_cache.BatchRotatingKVCache(8, [0, 0])
+    for width in (12, 4):
+        block = mx.zeros((2, 2, width, 4))
+        cache.update_and_fetch(block, block)
+    assert not bg._chain_rollback(model, [cache], 1, 3, [])
+    with pytest.raises(RuntimeError, match="cannot trim"):
+        model.rollback_speculative_cache([cache], [], [1, 2], 4)
+    assert cache.offset.tolist() == [16, 16]
+
+
+@pytest.mark.parametrize(
+    "cache_cls", [BatchKVCache, vlm_cache.BatchKVCache], ids=["mlx_lm", "mlx_vlm"]
+)
+def test_drafter_target_keeps_plain_kv_rows_in_place(apply_drafter_target, cache_cls):
+    apply_qwen35_deferred_realign_patch()
+    model = _tiny_qwen3(seed=3)
+    apply_drafter_target(model)
+    ids, read = _row_ids, _masked_reads
+    lengths, tags = [70, 45, 3], [0, 1, 2]
+    cache = cache_cls([max(lengths) - n for n in lengths])
+    refs = [cache_cls([0]) for _ in tags]
+    prompt = [ids(tag, 0, n) for tag, n in zip(tags, lengths)]
+    padded = [
+        mx.concatenate([mx.zeros((1, 1, max(lengths) - n, 4)), row], axis=2)
+        for row, n in zip(prompt, lengths)
+    ]
+    cache.update_and_fetch(*[mx.concatenate(padded)] * 2)
+    for ref, row in zip(refs, prompt):
+        ref.update_and_fetch(row, row)
+
+    def step(count, drops=(0, 0, 0), **mask):
+        rows = [
+            ids(tag, n, count, keep=count - drop)
+            for tag, n, drop in zip(tags, lengths, drops)
+        ]
+        assert read(cache, mx.concatenate(rows), **mask) == [
+            read(copy.deepcopy(ref), row, **mask)[0] for ref, row in zip(refs, rows)
+        ]
+        bank, padding = cache._keys, cache.left_padding.tolist()
+        accepted = [count - 1 - drop for drop in drops]
+        model.rollback_speculative_cache([cache], [], accepted, count)
+        assert cache.left_padding.tolist() == padding
+        assert cache._keys is bank
+        for ref, row, drop in zip(refs, rows, drops):
+            ref.update_and_fetch(*[row[..., : count - drop, :]] * 2)
+        lengths[:] = [n + count - drop for n, drop in zip(lengths, drops)]
+        assert cache.offset.tolist() == lengths
+        assert cache._idx == max(pad + n for pad, n in zip(padding, lengths))
+
+    step(1)
+    step(9, [0, 8, 3])
+    step(9, [0, 8, 8], window_size=5)
+    step(1)
+    step(9, [3, 3, 3])
+    step(9, [0, 8, 8])
+    bank, padding = cache._keys, cache.left_padding.tolist()
+    for index, (tag, ref, n) in enumerate(zip(tags, refs, lengths)):
+        row, solo = cache.extract(index), ref.extract(0)
+        assert row.offset == solo.offset == n
+        got, _ = row.update_and_fetch(ids(tag, n, 1), ids(tag, n, 1))
+        want, _ = solo.update_and_fetch(ids(tag, n, 1), ids(tag, n, 1))
+        assert got[0, 0, :, 0].tolist() == want[0, 0, :, 0].tolist()
+    assert cache.left_padding.tolist() == padding
+    assert cache._keys is bank
+
+    step(9, [2, 6, 0])
+    cache.filter(mx.array([0, 2]))
+    assert cache.left_padding.tolist() == [padding[0], padding[2]]
+    tags[:], lengths[:], refs[:] = [0, 2], [lengths[0], lengths[2]], [refs[0], refs[2]]
+    step(9, [4, 0])
+    joined, joined_ref = cache_cls([0]), cache_cls([0])
+    joined.update_and_fetch(ids(3, 0, 11), ids(3, 0, 11))
+    joined_ref.update_and_fetch(ids(3, 0, 11), ids(3, 0, 11))
+    cache.extend(joined)
+    tags.append(3), lengths.append(11), refs.append(joined_ref)
+    step(1)
+    step(9, [1, 7, 0])
+    step(1)
+
+
+def test_muse_drafter_verifies_context_copies(
+    tmp_path, monkeypatch, apply_drafter_target
+):
+    params = _tiny_dflash2_params(16, [0, 1], block_size=16)
+    draft = DFlash2DraftModel(DFlash2Config.from_dict(params))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), dict(tree_flatten(draft.parameters()))
+    )
+    params["architectures"] = ["DFlash2DraftModel"]
+    (tmp_path / "config.json").write_text(json.dumps(params))
+
+    prompt, limit = [1, 2, 3, 4], 60
+    expected, _ = generate(_tiny_glimmer(0, "plain"), [prompt], [limit])
+    model = _tiny_glimmer(0, "plain")
+    language_model = model._language_model
+    apply_drafter_target(language_model)
+    drafter = dd.load_dflash_drafter(
+        str(tmp_path), model._vlm_model, quant_enabled=False
+    )
+    dd.attach_drafter(language_model, drafter)
+    flips, accepted, widths = [15, 0, 7, 14], [], []  # 15 flips nothing
+
+    def propose(self, limit, wide_limit=None):
+        done = len(self._ids) - len(prompt)
+        copied = expected[0][done : done + min(wide_limit or limit, 15)]
+        wrong = flips[len(accepted) % len(flips)]
+        if wrong < len(copied):
+            copied[wrong] = (copied[wrong] + 7) % 64
+        return copied
+
+    def observe(self, count, drafted):
+        accepted.append(count)
+        widths.append(drafted + 1)
+
+    monkeypatch.setattr(bg._context_copy.ContextCopy, "propose", propose)
+    monkeypatch.setattr(bg._context_copy.ContextCopy, "observe", observe)
+    output, _ = generate(model, [prompt], [limit])
+    assert output == expected
+    assert accepted[:4] == flips
+    assert max(widths) == 16
+
+
+def test_snapshot_and_leave_keep_one_mask_for_a_ragged_skip_last_batch(
+    apply_drafter_target,
+):
+    bg.apply()
+    cache_rollback.apply()
+    model = _tiny_glimmer(0, "skip_last")
+    language_model = model._language_model
+    apply_drafter_target(language_model)
+    engine = VLMBatchedEngine.__new__(VLMBatchedEngine)
+    engine._vlm_model, engine._adapter = model._vlm_model, model
+    engine.prepare_dflash_target()
+    rows = []
+    for prompt in ([1, 2, 3, 4], list(range(10, 22)), [30, 31]):
+        rows.append(model.make_cache())
+        language_model(mx.array([prompt]), cache=rows[-1])
+    cache = bg._merge_row_caches(rows)
+    cache_rollback.set_undo_armed(True)
+    try:
+        language_model(mx.arange(40, 52).reshape(3, 4), cache=cache)
+    finally:
+        cache_rollback.set_undo_armed(False)
+    accepted = [3, 0, 2]
+    with fused_batch._ragged_trim_rows(cache, accepted, 3):
+        language_model.rollback_speculative_cache(cache, [], accepted, 4)
+
+    def layouts():
+        quantized, plain = cache[1], cache[2]
+        assert mx.array_equal(quantized.make_mask(1), plain.make_mask(1)).item()
+        return quantized.left_padding.tolist(), plain.left_padding.tolist()
+
+    assert layouts() == ([8, 0, 10], [8, 0, 10])
+    for layer in cache:
+        layer.extract(1)
+    assert layouts() == ([8, 0, 10], [8, 0, 10])
+    batch = SimpleNamespace(
+        model=language_model,
+        uids=[0, 1, 2],
+        prompt_cache=cache,
+        _next_tokens=mx.array([52, 53, 54]),
+        **{
+            name: [None] * 3
+            for name in (
+                "tokens",
+                "samplers",
+                "logits_processors",
+                "max_tokens",
+                "stop_sequences",
+                "_next_logprobs",
+                "_token_context",
+                "_num_tokens",
+                "_matchers",
+            )
+        },
+    )
+    GenerationBatch.filter(batch, [1, 2])
+    assert layouts() == ([10, 0], [10, 0])
 
 
 def test_clip_block_drafts_keeps_aligned_proposal_prefix():
@@ -4932,6 +5608,39 @@ def test_sparse_stochastic_acceptance_preserves_filtered_target_marginal():
         # though the draft proposes it.
         assert counts[0].item() == 0
         assert mx.all(mx.abs(counts / 4096 - filtered) < 0.03)
+    finally:
+        mx.set_default_device(previous_device)
+
+
+def test_sparse_acceptance_stops_at_the_live_drafts():
+    previous_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        mx.random.seed(791)
+        first_target = mx.array([0.1, 0.3, 0.6])
+        second_target = mx.array([0.7, 0.2, 0.1])
+        q = mx.log(mx.array([0.3, 0.4, 0.3]))
+        ids = mx.broadcast_to(mx.arange(3, dtype=mx.int32), (3, 3))
+        logp = mx.log(mx.stack([first_target, second_target, first_target]))
+        limit = mx.array([1], dtype=mx.int32)
+        first = mx.zeros((3,), dtype=mx.int32)
+        second = mx.zeros((3,), dtype=mx.int32)
+        for _ in range(64):
+            packets = []
+            for _ in range(64):
+                drafts = mx.random.categorical(mx.broadcast_to(q, (2, 3)))
+                packets.append(bg._verify_on_support(ids, logp, drafts, [q, q], limit))
+            packets = mx.stack(packets)
+            accepted = packets[:, 0]
+            assert mx.all(accepted <= 1).item()
+            emitted = mx.where(accepted > 0, packets[:, 1], packets[:, 3])
+            first += (emitted[:, None] == mx.arange(3)).sum(axis=0)
+            reached = (accepted == 1)[:, None] & (packets[:, 4:5] == mx.arange(3))
+            second += reached.sum(axis=0)
+            mx.eval(first, second)
+        assert mx.all(mx.abs(first / 4096 - first_target) < 0.03), first.tolist()
+        share = second / second.sum()
+        assert mx.all(mx.abs(share - second_target) < 0.04), second.tolist()
     finally:
         mx.set_default_device(previous_device)
 
@@ -5653,9 +6362,14 @@ def test_context_copy_width_follows_the_targets_verify_window(family, width):
     source = list(range(1000, 1200))
     history = source + source[:100]  # the tail repeats the source verbatim
     gen_batch = SimpleNamespace(
-        model=_model(family), tokens=[history], max_tokens=[1000], _num_tokens=[0]
+        model=_model(family),
+        tokens=[history],
+        max_tokens=[1000],
+        _num_tokens=[0],
+        samplers=[None],
+        fallback_sampler=None,
     )
-    state = SimpleNamespace(context_copy=None)
+    state = SimpleNamespace(context_copy=None, batch_rows=1)
     assert bg._context_copy_drafts(gen_batch, state, []) == source[100:107]
     state.context_copy.observe(7, 7)
     gen_batch.tokens = [history + source[100:107]]
@@ -5663,8 +6377,10 @@ def test_context_copy_width_follows_the_targets_verify_window(family, width):
     assert copied == source[107 : 107 + width]
 
 
-@pytest.mark.parametrize("cap, width", [(16, 15), (None, 7)])
-def test_block_drafter_copy_runs_past_the_block_only_verbatim(cap, width):
+@pytest.mark.parametrize(
+    "cap, block, width", [(16, 7, 15), (None, 7, 7), (16, 8, 15), (None, 8, 8)]
+)
+def test_block_drafter_copy_runs_past_the_block_only_verbatim(cap, block, width):
     """A block drafter's copy must fill its block, except a verbatim run on a
     target that declares 16-row windows (Inkling 2), which copies 15 tokens."""
     source = list(range(1000, 1200))
@@ -5675,15 +6391,16 @@ def test_block_drafter_copy_runs_past_the_block_only_verbatim(cap, width):
         max_tokens=[1000],
         _num_tokens=[0],
     )
-    state = SimpleNamespace(context_copy=None)
-    assert bg._context_copy_drafts(gen_batch, state, [], block=7) == source[100:107]
-    state.context_copy.observe(7, 7)
-    gen_batch.tokens = [history + source[100:107]]
-    copied = bg._context_copy_drafts(gen_batch, state, [], block=7)
-    assert copied == source[107 : 107 + width]
+    state = SimpleNamespace(context_copy=None, batch_rows=1)
+    end = 100 + block
+    assert bg._context_copy_drafts(gen_batch, state, [], block=block) == source[100:end]
+    state.context_copy.observe(block, block)
+    gen_batch.tokens = [history + source[100:end]]
+    copied = bg._context_copy_drafts(gen_batch, state, [], block=block)
+    assert copied == source[end : end + width]
     # Four tokens of room left: a copy that cannot fill the block is dropped.
     gen_batch.max_tokens = [5]
-    assert bg._context_copy_drafts(gen_batch, state, [], block=7) == []
+    assert bg._context_copy_drafts(gen_batch, state, [], block=block) == []
 
 
 @pytest.mark.parametrize("short_match, width", [(True, 15), (False, 2)])
@@ -5693,15 +6410,70 @@ def test_block_drafter_widens_after_one_matched_window(short_match, width):
     model = _model("qwen4")
     model._omlx_drafter = SimpleNamespace(wide_after_one_window=short_match)
     batch = SimpleNamespace(
-        model=model, tokens=[history], max_tokens=[128], _num_tokens=[0]
+        model=model,
+        tokens=[history],
+        max_tokens=[128],
+        _num_tokens=[0],
+        samplers=[None],
+        fallback_sampler=None,
     )
-    state = SimpleNamespace(context_copy=None)
+    state = SimpleNamespace(context_copy=None, batch_rows=1)
     assert bg._context_copy_drafts(batch, state, [], block=2) == source[16:18]
     state.context_copy.observe(2, 2)
     batch.tokens = [history + source[16:18]]
     assert bg._context_copy_drafts(batch, state, [], block=2) == source[18 : 18 + width]
     state.context_copy.observe(1, width)
     assert bg._context_copy_drafts(batch, state, [], block=2) == source[18:20]
+
+
+@pytest.mark.parametrize(
+    "temp, rows, align, widths",
+    [
+        (0.7, 1, 0, [15, 63, 255, 511, 511]),
+        (0.7, 1, 2048, [15, 63, 255, 511, 228]),
+        (0.0, 1, 0, [15] * 5),
+        (0.7, 4, 0, [15, 31, 31, 31, 31]),
+        (0.0, 4, 0, [15, 31, 31, 31, 31]),
+        (0.7, 32, 0, [15] * 5),
+    ],
+)
+def test_whole_copies_widen_unless_a_lone_greedy_request(temp, rows, align, widths):
+    source = list(range(1000, 4000))
+    history = source + source[:16]
+    model = _model("qwen4")
+    model._omlx_drafter = SimpleNamespace(wide_after_one_window=True)
+    model._omlx_mtp_commit_align = align
+    batch = SimpleNamespace(
+        model=model,
+        tokens=[history],
+        max_tokens=[9000],
+        _num_tokens=[0],
+        samplers=[make_sampler(temp=temp)],
+        fallback_sampler=None,
+    )
+    state = SimpleNamespace(context_copy=None, batch_rows=rows)
+    seen = []
+    for _ in range(6):
+        copied = bg._context_copy_drafts(batch, state, [], block=7)
+        batch.tokens = [batch.tokens[0] + copied]
+        state.context_copy.observe(len(copied), len(copied))
+        seen.append(len(copied))
+    assert seen == [7, *widths]
+
+
+def test_a_copy_grows_no_longer_than_its_match_supports():
+    source = list(range(1000, 1400))
+    history = source + source[:9]
+    copier = bg._context_copy.ContextCopy(True, wide_after_one_window=True)
+    copier.extend(history, [])
+    for width in (7, 15, 63):
+        copied = copier.propose(7, wide_limit=511)
+        assert len(copied) == width
+        copier.observe(width, width)
+        copier.extend(history, copied)
+        history += copied
+    copier.extend(history, [1, 2, *source[200:216]])
+    assert len(copier.propose(7, wide_limit=511)) == 15
 
 
 def test_block_drafter_verifies_a_copy_past_its_block(monkeypatch):
@@ -6063,6 +6835,107 @@ def test_batched_head_survives_join_and_staggered_finish(monkeypatch, family):
 
 
 @pytest.mark.parametrize("family", ["qwen_vlm", "qwen4"])
+def test_batched_head_drafts_between_commit_boundaries(monkeypatch, family):
+    previous = mlx_lm_mtp.is_mtp_active()
+    previous_depth = mlx_lm_mtp.get_mtp_depth()
+    mlx_lm_mtp.set_mtp_active(True)
+    mlx_lm_mtp.set_mtp_depth(3)
+    verify, draft = bg._run_verify_cycle_chain, batched_head.draft
+    materialize, backbone = bg._materialize_mtp_boundary_emit, bg._call_backbone_captured
+    cycles, batched, materialized = {}, [], []
+
+    def record_cycle(row, state, **kwargs):
+        key = (state.uid, len(row.tokens[0]))
+        cycles[key] = (tuple(state.drafts.tolist()), state.hist_offset)
+        return verify(row, state, **kwargs)
+
+    def record_draft(batch, jobs):
+        batched.append(len(jobs))
+        return draft(batch, jobs)
+
+    def record_materialize(row, state):
+        materialized.append(state.uid)
+        return materialize(row, state)
+
+    def accept_drafts(model, inputs, *args, **kwargs):
+        logits, *rest = backbone(model, inputs, *args, **kwargs)
+        targets = mx.concatenate(
+            [inputs[:, 1:], mx.argmax(logits[:, -1:], axis=-1)], axis=1
+        )
+        hit = mx.arange(logits.shape[-1]) == targets[..., None]
+        return (mx.where(hit, 0.0, -float("inf")), *rest)
+
+    monkeypatch.setattr(bg, "_DepthController", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bg, "_batch_policy_for_next", lambda batch: None)
+    monkeypatch.setattr(bg, "_run_verify_cycle_chain", record_cycle)
+    monkeypatch.setattr(batched_head, "draft", record_draft)
+    monkeypatch.setattr(bg, "_materialize_mtp_boundary_emit", record_materialize)
+    monkeypatch.setattr(bg, "_call_backbone_captured", accept_drafts)
+    try:
+        mx.random.seed(173)
+        model = _model(family)
+        mx.eval(model.parameters())
+        model._omlx_mtp_commit_align = 13
+        prompts = [[3, 4, 5, 6, 7], [3, 6, 7, 8, 4, 5, 6], [4, 5, 6]]
+
+        def run():
+            cycles.clear(), materialized.clear()
+            output, _ = generate(model, prompts, [41, 45, 43])
+            return output, dict(cycles), list(materialized)
+
+        together = run()
+        assert batched and together[2]
+        monkeypatch.setattr(batched_head, "eligible", lambda batch, rows: False)
+        assert together == run()
+    finally:
+        mlx_lm_mtp.set_mtp_active(previous)
+        mlx_lm_mtp.set_mtp_depth(previous_depth)
+
+
+@pytest.mark.parametrize("copying", [1, 2])
+def test_batched_head_yields_when_every_row_copies(monkeypatch, copying):
+    active = mlx_lm_mtp.is_mtp_active()
+    mlx_lm_mtp.set_mtp_active(True)
+    draft, backbone, batched = batched_head.draft, bg._call_backbone_captured, []
+
+    def record_draft(batch, jobs):
+        batched.append(len(jobs))
+        return draft(batch, jobs)
+
+    def accept_drafts(model, inputs, *args, **kwargs):
+        logits, *rest = backbone(model, inputs, *args, **kwargs)
+        following = mx.concatenate([inputs[:, 1:], inputs[:, -1:]], axis=1)
+        hit = mx.arange(logits.shape[-1]) == following[..., None]
+        return (mx.where(hit, 0.0, -float("inf")), *rest)
+
+    monkeypatch.setattr(bg, "_DepthController", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bg, "_batch_policy_for_next", lambda batch: None)
+    monkeypatch.setattr(batched_head, "draft", record_draft)
+    monkeypatch.setattr(bg, "_call_backbone_captured", accept_drafts)
+    monkeypatch.setattr(
+        bg._context_copy.ContextCopy,
+        "propose",
+        lambda self, limit: [9, 9] if self._ids[0] <= copying else [],
+    )
+    try:
+        model = _model("qwen_vlm")
+        mx.eval(model.parameters())
+        generate(model, [[1, 4, 5], [2, 4, 5]], [24, 24])
+        assert bool(batched) == (copying == 1)
+    finally:
+        mlx_lm_mtp.set_mtp_active(active)
+
+
+def test_context_copy_index_catches_up_without_a_rebuild():
+    history = list(range(40)) + list(range(20))
+    behind, fresh = (bg._context_copy.ContextCopy() for _ in range(2))
+    assert behind.extend(history[:45], [])
+    assert not behind.extend(history[:-1], history[-1:])
+    fresh.extend(history, [])
+    assert behind.propose(7) == fresh.propose(7) == list(range(20, 27))
+
+
+@pytest.mark.parametrize("family", ["qwen_vlm", "qwen4"])
 def test_cancel_restores_surviving_head_cache(monkeypatch, family):
     from mlx_lm.generate import BatchGenerator
 
@@ -6251,6 +7124,9 @@ def test_singleton_and_ordinary_dispatch_are_preserved(monkeypatch):
     assert first(None, mx.zeros((1, 3, 64)))
     assert not first(None, mx.zeros((4, 3, 64)))
     assert calls == [(1, 3, 64)]
+    layout = packed_rows.RowLayout(mx.array([0, 0, 1]), mx.array([0, 1, 0]), 2, 2)
+    with packed_rows.window(layout):
+        assert not first(None, mx.zeros((1, 3, 64)))
 
 
 @pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
@@ -6588,6 +7464,8 @@ def test_verify_qmm_routes_batched_rows_through_mma_kernel(
     monkeypatch.setattr(qwen35_verify_qmm, "is_nax_available", lambda: False)
     monkeypatch.setattr(qwen35_verify_qmm, "_MIN_MMA_ROUTE_N", 256)
     monkeypatch.setattr(qwen35_verify_qmm, "_MIN_ROUTE_N", 256)
+    monkeypatch.setattr(qwen35_verify_qmm, "_TIMED_ROUTES", {})
+    monkeypatch.setattr(qwen35_verify_qmm, "_beats_stock", lambda *args: True)
     routed = []
     original = qwen35_verify_qmm.vk_qmm_mma
 
@@ -7102,6 +7980,116 @@ def test_batch_park_verdict_outlives_its_cohort():
     assert fresh.remaining == 0
 
 
+def test_later_cohorts_size_their_step_from_the_costs_of_earlier_ones():
+    costs = StepCosts()
+    first = StepPolicy(range(4), 7, costs)
+    for _ in range(5):
+        assert first.needs_standard()
+        first.observe_standard(30.0)
+    compiling = 900.0
+    price = {8: 50.0, 16: 75.0, 24: 93.0, 32: 117.0}
+    sure, unsure = [1.0] * 7, [0.3] * 7
+
+    def settle(policy, confidences):
+        for total in price:
+            for _ in range(8):
+                policy.observe_rows(total, confidences, price[total])
+        return policy.plan_rows(7)
+
+    for total in price:
+        first.observe_rows(total, [sure] * 4, compiling)
+    assert settle(first, [sure] * 4) == 32
+    assert settle(first, [sure, unsure, unsure, unsure]) == 16
+    later = StepPolicy(range(10, 14), 7, costs)
+    assert not later.needs_standard()
+    assert settle(later, [unsure] * 4) == 8
+    assert not later.should_park()
+    for _ in range(5):
+        assert later.needs_standard()
+        later.observe_standard(30.0)
+    assert settle(later, [unsure] * 4) == 8
+    assert later.should_park()
+    assert StepPolicy(range(3), 7, costs).needs_standard()
+
+
+@pytest.mark.parametrize(
+    "before,after,ordinary,confidences,rows",
+    [(1.6, 1.0, 37.5, (0.6, 0.97), 32), (1.0, 1.9, 30.0, (0.75,), 16)],
+)
+def test_a_cohort_whose_steps_cost_otherwise_measures_them_anew(
+    before, after, ordinary, confidences, rows
+):
+    costs = StepCosts()
+    price = {8: 50.0, 16: 75.0, 24: 93.0, 32: 117.0}
+    asked = 0
+
+    def run(policy, confidence, scale, steps):
+        nonlocal asked
+        for _ in range(steps):
+            while policy.needs_standard():
+                policy.observe_standard(ordinary * scale)
+                asked += 1
+            total = policy.plan_rows(7)
+            policy.observe_rows(total, [[confidence] * 7] * 4, price[total] * scale)
+            assert not policy.should_park()
+        return total
+
+    first = StepPolicy(range(4), 7, costs)
+    for sure in (0.75, 0.97):
+        run(first, sure, before, 100)
+    assert asked == 5
+    later = StepPolicy(range(10, 14), 7, costs)
+    assert [run(later, sure, after, 100) for sure in confidences][-1] == rows
+    assert asked == 10
+
+
+def test_packed_rows_go_to_the_likeliest_drafts():
+    with mx.stream(mx.cpu):
+        confidence = mx.array(
+            [[0.9, 0.9, 0.9], [0.2, 1.0, 1.0], [0.6, 0.6, 0.1], [0.0, 0.0, 0.0]]
+        )
+        layout = packed_rows.share_rows(confidence, 11)
+        assert layout.counts.tolist() == [4, 2, 3, 2]
+        assert layout.request.tolist() == [0] * 4 + [1] * 2 + [2] * 3 + [3] * 2
+        assert layout.depth.tolist() == [0, 1, 2, 3, 0, 1, 0, 1, 2, 0, 1]
+        assert layout.leads.tolist() == [0, 2, 4, 6, 8, 9, -1]
+        block = mx.arange(16).reshape(4, 4)
+        spread = layout.spread(layout.pack(block)).tolist()
+        assert spread == [[0, 1, 2, 3], [4, 5, 5, 5], [8, 9, 10, 10], [12, 13, 13, 13]]
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_packed_acceptance_is_the_whole_verify_cut_at_the_shared_rows():
+    counts, vocab = [2, 5, 3], 256
+    rows = [(r, d) for r, count in enumerate(counts) for d in range(count)]
+    layout = packed_rows.RowLayout(*mx.array(rows, dtype=mx.int32).T, 3, 5)
+    samplers = [make_sampler(temp=1.0, top_p=0.95, top_k=k) for k in (8, 16, 8)]
+    cut = 0
+    for seed in range(24):
+        mx.random.seed(seed)
+        logits = mx.random.normal((3, 5, vocab)) * 3
+        order = mx.argsort(-logits[:, :4], axis=-1)[..., :16].astype(mx.int32)
+        drafts = order[..., 0].astype(mx.uint32)
+        logq = mx.log(mx.softmax(-0.5 * mx.arange(16.0)))
+        logq = mx.broadcast_to(logq, (4, 16))
+        q = [bg.SparseDraftQ(order[r], logq, vocab) for r in range(3)]
+        mx.random.seed(100 + seed)
+        packed, anchors = bg._packed_packet(
+            samplers, layout.pack(logits)[None], layout, drafts, q
+        )
+        mx.random.seed(100 + seed)
+        whole = bg._verify_stochastic_batch(samplers, logits, drafts, q)[0]
+        for r, (line, full) in enumerate(zip(packed.tolist(), whole.tolist())):
+            assert line[0] == min(full[0], counts[r] - 1) and line[1] == counts[r]
+            assert line[2:6] == full[1:5]
+            assert anchors[r].item() == line[6 + line[0]]
+            if full[0] < counts[r] - 1 or counts[r] == 5:
+                assert anchors[r].item() == full[5 + full[0]]
+            else:
+                cut += 1
+    assert cut
+
+
 def test_batch_park_expires_while_cohorts_come_and_go():
     """A park ends on the model's step clock, not per cohort: with a cohort
     change every 50-150 steps and MTP winning once measured again, new
@@ -7179,11 +8167,11 @@ def test_rows_rebuilt_under_a_lowered_policy_depth_keep_tokens(monkeypatch):
     advance = fused_batch.advance
     fired = []
 
-    def fall_back_once(batch, batch_state):
+    def fall_back_once(batch, batch_state, total=None):
         if not fired and batch._omlx_mtp_batch_policy.cur < 2:
             fired.append(True)
             raise bg._MtpStepFallback("test")
-        return advance(batch, batch_state)
+        return advance(batch, batch_state, total)
 
     monkeypatch.setattr(fused_batch, "advance", fall_back_once)
     model = CountingModel()
@@ -7194,3 +8182,132 @@ def test_rows_rebuilt_under_a_lowered_policy_depth_keep_tokens(monkeypatch):
     actual, _ = generate(model, prompts, limits)
     assert fired
     assert actual == expected
+
+
+def _reading_state(tops, **fields):
+    rows = []
+    for top in tops:
+        rest = (1.0 - top) / 3
+        rows.append(mx.log(mx.array([top, rest, rest, rest])))
+    return bg._MtpState(
+        uid=1,
+        chain=True,
+        depth=len(tops),
+        mtp_cache=[],
+        next_main=mx.array([15], dtype=mx.uint32),
+        drafts=mx.array(list(range(1, len(tops) + 1)), dtype=mx.uint32),
+        draft_lps=rows,
+        **fields,
+    )
+
+
+class _RecordingSizer:
+    reads = True
+
+    def __init__(self, depth):
+        self.depth = depth
+        self.seen = []
+
+    def begin(self, earlier, drafts):
+        self.seen.append(("begin", earlier, drafts))
+
+    def choose(self, conf):
+        self.seen.append(("choose", [round(value, 3) for value in conf]))
+        return self.depth
+
+
+def test_reading_sizer_clips_a_lone_block_by_its_draft_probabilities():
+    state = _reading_state([0.9, 0.8, 0.5, 0.25])
+    sizer = _RecordingSizer(2)
+    assert bg._read_block_depth(state, sizer, None)
+    assert state.drafts.tolist() == [1, 2] and len(state.draft_lps) == 2
+    assert sizer.seen == [("begin", None, 4), ("choose", [0.9, 0.8, 0.5, 0.25])]
+    sizer.reading = lambda drafts: False
+    sizer.whole_block = lambda: False
+    assert not bg._read_block_depth(_reading_state([0.9, 0.8]), sizer, None)
+    assert len(sizer.seen) == 2
+    sizer.whole_block = lambda: True
+    sizer.interrupt = lambda: sizer.seen.append(("interrupt",))
+    whole = _reading_state([0.9, 0.8, 0.5, 0.25])
+    assert bg._read_block_depth(whole, sizer, None)
+    assert whole.drafts.shape[0] == 4 and sizer.seen[-1] == ("interrupt",)
+    assert [round(value, 3) for value in state.earlier_conf] == [0.9, 0.8, 0.5, 0.25]
+
+
+def test_reading_sizer_leaves_shared_and_copied_blocks_alone():
+    for fields in ({"verifies_alone": False}, {"copy_drafts": True}):
+        state = _reading_state([0.9, 0.8, 0.5, 0.25], **fields)
+        sizer = _RecordingSizer(1)
+        assert not bg._read_block_depth(state, sizer, None)
+        assert state.drafts.shape[0] == 4 and sizer.seen == []
+
+
+def test_a_lone_request_with_a_reading_sizer_drafts_its_full_depth():
+    state = _reading_state([0.9] * 5)
+    state.controller = SimpleNamespace(cur=2)
+    assert bg._next_draft_depth(state) == 2
+    state.depth_sizer = _RecordingSizer(1)
+    assert bg._next_draft_depth(state) == 5
+    state.verifies_alone = False
+    assert bg._next_draft_depth(state) == 2
+
+
+def test_a_cluster_rank_gets_no_reading_sizer(monkeypatch):
+    reader = _RecordingSizer(1)
+    live = SimpleNamespace(reads=False)
+    gen_batch = SimpleNamespace(model=SimpleNamespace())
+    monkeypatch.setattr(bg, "_dspark_host", lambda model: None)
+    monkeypatch.setattr(bg, "_live_window_ready", lambda gen_batch: True)
+    for sizer in (reader, live):
+        drafter = SimpleNamespace(depth_sizer=lambda gen_batch, depth, s=sizer: s)
+        monkeypatch.setattr(bg, "_cluster_mtp", lambda model: None)
+        assert bg._make_depth_sizer(gen_batch, drafter, 4) is sizer
+        monkeypatch.setattr(bg, "_cluster_mtp", lambda model: object())
+        kept = bg._make_depth_sizer(gen_batch, drafter, 4)
+        assert kept is (None if sizer.reads else sizer)
+    assert bg._make_depth_sizer(gen_batch, SimpleNamespace(), 4) is None
+
+
+def test_min_p_verify_keeps_the_dense_support_of_each_row():
+    params = [(0.05, 0.7), (0.2, 1.0), (0.05, 0.5)]
+    samplers = [make_sampler(temp=t, top_p=1.0, min_p=p) for p, t in params]
+    assert not bg._min_p_eligible(make_sampler(temp=0.7, top_p=0.95, min_p=0.05), 1024)
+    mx.random.seed(0)
+    logits = mx.random.normal((3, 2, 1024)) * 1.5
+    ids, logp, exact = bg._min_p_support(samplers, logits)
+    assert exact.tolist() == [True] * 3
+    for row, (min_p, temp) in enumerate(params):
+        dense = apply_min_p(bg._logprobs(logits[row]), min_p) / temp
+        dense = dense - mx.logsumexp(dense, axis=-1, keepdims=True)
+        sparse = mx.put_along_axis(
+            mx.full((2, 1024), -mx.inf), ids[row], logp[row], axis=-1
+        )
+        assert mx.allclose(mx.exp(sparse), mx.exp(dense), atol=1e-6).item()
+        assert mx.array_equal(mx.isfinite(sparse), mx.isfinite(dense)).item()
+
+
+def test_min_p_verify_redraws_only_rows_wider_than_the_candidates():
+    samplers = [make_sampler(temp=1.0, top_p=1.0, min_p=p) for p in (0.05, 0.2)]
+    mx.random.seed(1)
+    logits = mx.stack([mx.random.normal((3, 1024)) * 1.5, mx.zeros((3, 1024))])
+    drafts = mx.array([[0, 1], [0, 1]], dtype=mx.uint32)
+    q = bg.SparseDraftQ(
+        mx.broadcast_to(mx.arange(4, dtype=mx.int32), (2, 4)),
+        mx.full((2, 4), -math.log(4), dtype=mx.float32),
+        1024,
+    )
+    packet, _ = bg._verify_stochastic_batch(samplers, logits, drafts, [q, q])
+    assert packet[:, -1].tolist() == [1, 0]
+    host, lp = packet[1].tolist(), bg._logprobs(logits[1])
+    assert len(bg._settled_verify(host, samplers[1], lp, drafts[1], q)) == 6
+
+
+def test_min_p_draft_reports_the_cut_distribution_it_drew_from():
+    sampler = make_sampler(temp=0.7, top_p=1.0, min_p=0.05)
+    mx.random.seed(2)
+    lp = bg._logprobs(mx.random.normal((1, 1024)) * 4)
+    token, ids, logq = bg._sample_draft_sparse(sampler, lp, 64)
+    want = apply_min_p(lp, 0.05) / 0.7
+    want = want - mx.logsumexp(want, axis=-1, keepdims=True)
+    assert mx.allclose(mx.exp(logq), mx.exp(want[:, ids]), atol=1e-6).item()
+    assert mx.isfinite(want[0, token]).all().item()

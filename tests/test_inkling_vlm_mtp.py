@@ -25,6 +25,7 @@ from omlx.patches import qwen35_deferred_realign as deferred
 from omlx.patches.inkling2 import cache as windows
 from omlx.patches.inkling2 import fused, kernels, loopcd
 from omlx.patches.inkling2 import model as inkling2_model
+from omlx.patches.mlx_lm_mtp import fused_batch
 from omlx.patches.mlx_lm_mtp.fused_batch import _ragged_trim_rows
 from omlx.patches.moe_expert_offload import (
     apply_moe_expert_offload,
@@ -2578,4 +2579,55 @@ def test_inkling2_ragged_batch_rollback_matches_realigned_rows():
     block = mx.random.randint(0, 300, (rows, 40))
     got, want = model(block, cache=ragged), model(block, cache=aligned)
     assert not _inkling2_ragged(model, ragged)
+    assert mx.allclose(got[..., :300], want[..., :300], atol=5e-2).item()
+
+
+def test_inkling2_mixed_affine8_batch_avoids_realign_past_max_tail():
+    model = _bf16(_inkling2_tiny(**_TINY_LOOPCD))
+    mx.random.seed(11)
+    prompts = [mx.random.randint(0, 300, (n,)) for n in (13, 21)]
+
+    def make_mixed_batch():
+        rows = []
+        for ids in prompts:
+            cache = model.make_cache()
+            kv_indices = [i for i, c in enumerate(cache) if type(c) is KVCache]
+            assert len(kv_indices) >= 2
+            for i in kv_indices[:-1]:
+                cache[i] = Affine8KVCache(bits=8)
+            model(ids[None], cache=cache)
+            rows.append(cache)
+        joined = []
+        for entries in zip(*rows):
+            if hasattr(entries[0], "offset"):
+                joined.append(type(entries[0]).merge(list(entries)))
+            else:
+                merged = entries[0]
+                for other in entries[1:]:
+                    merged.extend(other)
+                joined.append(merged)
+        return joined
+
+    ragged, aligned = make_mixed_batch(), make_mixed_batch()
+    assert fused_batch._ragged_mixed_with_plain_kv(ragged)
+    max_plain_tail = 0
+    for step, accepted in enumerate([(2, 0)] * 6 + [(0, 2), (1, 1)]):
+        inputs = mx.random.randint(0, 300, (2, 3))
+        got = model(inputs, cache=ragged, return_hidden=True)
+        want = model(inputs, cache=aligned, return_hidden=True)
+        assert mx.array_equal(got.logits, want.logits), step
+        with fused_batch._ragged_trim_rows(ragged, accepted, 2):
+            model.rollback_speculative_cache(ragged, got.gdn_states, accepted, 3)
+        assert not fused_batch._align_mixed_rows_if_needed(ragged), step
+        with fused_batch._ragged_trim_rows(aligned, accepted, 2):
+            model.rollback_speculative_cache(aligned, want.gdn_states, accepted, 3)
+        fused_batch._align_mixed_rows(aligned)
+        for kv, _ in model.model.visit_caches(ragged):
+            if kv is not None and fused_batch._is_plain_batch_kv(kv):
+                tail = inkling2_model._kv_tails(kv)
+                if tail:
+                    max_plain_tail = max(max_plain_tail, max(tail))
+    assert max_plain_tail > deferred._MAX_TAIL
+    block = mx.random.randint(0, 300, (2, 40))
+    got, want = model(block, cache=ragged), model(block, cache=aligned)
     assert mx.allclose(got[..., :300], want[..., :300], atol=5e-2).item()

@@ -327,6 +327,19 @@ def test_ragged_rollbacks_defer_and_keep_rows_exact(patched):
     assert saw_tail and grew_with_tails
 
 
+@pytest.mark.parametrize("in_mask", [True, False])
+def test_extract_from_a_start_leaves_out_the_first_tokens(patched, in_mask):
+    _, exp = _pair([300, 500])
+    _cycle([exp], 4, [3, 1], seed=3)
+    exp.__dict__[dr.IN_MASK] = in_mask
+    assert dr.tails(exp) == [0, 2]
+    for i, (keys, values) in enumerate(_live_rows(exp)):
+        row = exp.extract(i, 100)
+        assert row.offset == keys.shape[1] - 100
+        assert mx.array_equal(row.keys[0], keys[:, 100:]).item()
+        assert mx.array_equal(row.values[0], values[:, 100:]).item()
+
+
 @pytest.mark.parametrize("block,verify", [(1, True), (4, True), (4, False)])
 def test_tail_attention_matches_the_realigned_cache(patched, block, verify):
     ref, exp = _pair([3000, 9000])
@@ -462,3 +475,49 @@ def test_mixed_quantized_batch_rolls_back_like_the_deepcopy(
                 )
         step = mx.random.randint(0, 100, (2, 1), key=mx.random.key(200 + cycle))
         mx.eval(language.model(step, cache=cache))
+
+
+def test_mixed_quantized_batch_stays_unrealigned_past_max_tail(patched):
+    ref_plain, exp_plain = _pair([300, 500])
+
+    def make_q8_pair():
+        rows = []
+        for idx, length in enumerate((300, 500)):
+            c = quantized_cache_class("affine8")(bits=8)
+            mx.random.seed(10 + idx)
+            k = mx.random.normal((1, KV_HEADS, length, D)).astype(DTYPE)
+            v = mx.random.normal((1, KV_HEADS, length, D)).astype(DTYPE)
+            c.update_and_fetch(k, v)
+            rows.append(c)
+        return bg._merge_row_caches([[r] for r in rows])[0]
+
+    ref_q8, exp_q8 = make_q8_pair(), make_q8_pair()
+    exp_cache = [exp_q8, exp_plain]
+    ref_cache = [ref_q8, ref_plain]
+    depth = 3
+    max_tail = 0
+    for cycle, accepted in enumerate(([3, 0],) * 5 + ([0, 3], [1, 2])):
+        mx.random.seed(100 + cycle)
+        nk = mx.random.normal((2, KV_HEADS, depth + 1, D)).astype(DTYPE)
+        nv = mx.random.normal((2, KV_HEADS, depth + 1, D)).astype(DTYPE)
+        for c in (*exp_cache, *ref_cache):
+            c.update_and_fetch(nk, nv)
+        with fused_batch._ragged_trim_rows(exp_cache, accepted, depth):
+            cache_state._trim_append_caches(
+                exp_cache, [a + 1 for a in accepted], depth + 1
+            )
+        assert not fused_batch._align_mixed_rows_if_needed(exp_cache), cycle
+        tail = dr.tails(exp_plain)
+        if tail:
+            max_tail = max(max_tail, max(tail))
+        with fused_batch._ragged_trim_rows(ref_cache, accepted, depth):
+            cache_state._trim_append_caches(
+                ref_cache, [a + 1 for a in accepted], depth + 1
+            )
+        fused_batch._align_mixed_rows(ref_cache)
+        _assert_same_rows(ref_plain, exp_plain)
+    assert max_tail > dr._MAX_TAIL
+    ref_plain.filter([0, 1])
+    exp_plain.filter([0, 1])
+    assert dr.tails(exp_plain) is None
+    _assert_same_rows(ref_plain, exp_plain)

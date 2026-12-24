@@ -63,6 +63,7 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     /// True when the model is structurally compatible with native MTP.
     let mtpCompatible: Bool?
     let mtpCompatibilityReason: String?
+    var drafterError: String? = nil
     /// Qwen4-Exp PLE mmap capability and server-side forced residency decision.
     let qwen4PleSsdOffloadSupported: Bool?
     let qwen4PleSsdOffloadForced: Bool?
@@ -73,6 +74,8 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     var deepseekV41EngramSsdOffloadForced: Bool? = nil
     var deepseekV41EngramResidentBytes: Int64? = nil
     var deepseekV41EngramMmapBytes: Int64? = nil
+    var skipVisionEncoderSupported: Bool? = nil
+    var visionEncoderBytes: Int64? = nil
     var moeExpertOffloadSupported: Bool? = nil
     /// True on M1/M2 for checkpoints that still carry bfloat16 leaves.
     var activationFp16Supported: Bool? = nil
@@ -88,6 +91,7 @@ struct ModelDTO: Codable, Equatable, Sendable, Identifiable {
     var prefillHelper: PrefillHelperStatusDTO? = nil
     /// "hf_cache" for models found in the shared Hugging Face Hub cache.
     var sourceType: String? = nil
+    var sourceRepoId: String? = nil
     /// "gguf" for a GGUF file, which only an external engine serves.
     var modelFormat: String? = nil
     /// True for builtin virtual entries (e.g. the MarkItDown document
@@ -139,6 +143,7 @@ struct ModelSettingsDTO: Codable, Equatable, Sendable {
     var activationFp16Enabled: Bool? = nil
     var deepseekV41EngramSsdOffload: Bool? = nil
     var deepseekV41CedPrefillEnabled: Bool? = nil
+    var skipVisionEncoder: Bool? = nil
     var prefillHelperNodeId: String? = nil
     var prefillHelperLayers: Int? = nil
     let thinkingBudgetEnabled: Bool?
@@ -179,6 +184,9 @@ struct ModelSettingsDTO: Codable, Equatable, Sendable {
     let qwen35AnePrefillTailPaddingMinTokens: Int?
     let qwen35AnePrefillFraction: Double?
     let qwen35AnePrefillFusedDown: Bool?
+    var qwen35AnePrefillCausalPipeline: Bool? = nil
+    var qwen35AnePrefillAttnMlpFraction: Double? = nil
+    var qwen35AnePrefillAttnQGate: Bool? = nil
     let qwen35AnePrefillMaxLayers: Int?
     let qwen35AnePrefillDualAne: Bool?
     let qwen35AnePrefillGdn: Bool?
@@ -240,6 +248,7 @@ struct ModelSettingsPatch: Encodable, Equatable, Sendable {
     var activationFp16Enabled: Bool? = nil
     var deepseekV41EngramSsdOffload: Bool? = nil
     var deepseekV41CedPrefillEnabled: Bool? = nil
+    var skipVisionEncoder: Bool? = nil
     var prefillHelperNodeId: String?? = nil // .some(nil) sends JSON null (off).
     var prefillHelperLayers: Int?? = nil // .some(nil) sends JSON null (auto).
     var thinkingBudgetEnabled: Bool? = nil
@@ -269,6 +278,9 @@ struct ModelSettingsPatch: Encodable, Equatable, Sendable {
     var qwen35AnePrefillTailPaddingMinTokens: Int? = nil
     var qwen35AnePrefillFraction: Double? = nil
     var qwen35AnePrefillFusedDown: Bool? = nil
+    var qwen35AnePrefillCausalPipeline: Bool? = nil
+    var qwen35AnePrefillAttnMlpFraction: Double? = nil
+    var qwen35AnePrefillAttnQGate: Bool? = nil
     var qwen35AnePrefillMaxLayers: Int? = nil
     var qwen35AnePrefillDualAne: Bool? = nil
     var qwen35AnePrefillGdn: Bool? = nil
@@ -463,10 +475,12 @@ struct PrefillHelperCandidatesDTO: Codable, Equatable, Sendable {
         var link: String? = nil
         var version: String? = nil
         var versionOk: Bool? = nil
+        var updateTo: String? = nil
         var layersFit: Int? = nil
         var onBattery: Bool? = nil
         /// What the Mac helps now, when it is another model.
         var lending: Lending? = nil
+        var searching: Bool? = nil
 
         struct Lending: Codable, Equatable, Sendable {
             var host: String? = nil
