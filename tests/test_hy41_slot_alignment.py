@@ -8,7 +8,7 @@ import pytest
 from omlx.patches.deepseek_v4 import verify_qmv
 from omlx.patches.hy_v4 import verify_dispatch
 from omlx.patches.hy_v4.dfly import DFlyLogitCorrection, DFlyModel
-from omlx.patches.hy_v4.language import LanguageModel
+from omlx.patches.hy_v4.language import LanguageModel, _dfly_block
 
 
 def test_dfly_slot_alignment():
@@ -64,7 +64,7 @@ def test_dfly_slot_alignment():
     "private, depth, fp32", [(False, 7, False), (True, 4, False), (False, 4, None)]
 )
 def test_base_logits_keep_one_row_arithmetic(monkeypatch, private, depth, fp32):
-    monkeypatch.setattr(verify_dispatch, "_supported_gpu", lambda: True)
+    monkeypatch.setattr(verify_dispatch, "_supported_gpu", lambda **kwargs: True)
     cfg = SimpleNamespace(
         block_size=8,
         sample_from_anchor=True,
@@ -146,6 +146,48 @@ def test_base_logits_keep_one_row_arithmetic(monkeypatch, private, depth, fp32):
             assert mx.array_equal(actual, expected)
             previous = mx.argmax(actual, axis=-1)
     assert widths == [min(depth, 6)] * 2
+
+
+@pytest.mark.parametrize(
+    "architecture, batched, verify",
+    [
+        ("applegpu_g15d", True, False),
+        ("applegpu_g17d", True, True),
+        ("applegpu_g17s", True, True),
+        ("unknown", False, False),
+    ],
+)
+def test_draft_projection_is_independent_of_verify(
+    monkeypatch, architecture, batched, verify
+):
+    cfg = SimpleNamespace(
+        block_size=8,
+        sample_from_anchor=True,
+        enable_logit_correction=True,
+        enable_hidden_correction=False,
+        enable_lm_head_fp32=False,
+        has_own_lm_head=True,
+    )
+    rows = mx.ones((1, 3, 128), dtype=mx.bfloat16)
+    head = nn.Linear(128, 4096, bias=False)
+    head.set_dtype(mx.bfloat16)
+    host = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=None),
+        training=False,
+        dfly=SimpleNamespace(cfg=cfg, lm_head=head, block_hidden=lambda *args: rows),
+    )
+    monkeypatch.setattr(mx, "device_info", lambda: {"architecture": architecture})
+    verify_dispatch._supported_gpu.cache_clear()
+    try:
+        assert verify_dispatch._supported_gpu() is verify
+        result = _dfly_block(host, None, None, 0, [], 3)
+        if batched and mx.default_device() == mx.gpu:
+            assert isinstance(result, tuple)
+            assert mx.array_equal(result[1][:, 0], head(rows[:, 0]))
+        else:
+            assert result is rows
+    finally:
+        verify_dispatch._supported_gpu.cache_clear()
 
 
 def test_draft_can_use_bf16_with_fp32_target():

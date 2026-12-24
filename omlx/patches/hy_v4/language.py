@@ -354,7 +354,7 @@ def _dfly_block(host, hidden, anchor, start, histories, width):
         or block.shape[0] != 1
         or block.dtype != mx.bfloat16
         or mx.default_device() != mx.gpu
-        or not verify_dispatch._supported_gpu()
+        or not verify_dispatch._supported_gpu(draft_projection=True)
     ):
         return block
     if not cfg.has_own_lm_head and host.config.tie_word_embeddings:
