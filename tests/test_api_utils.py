@@ -87,12 +87,22 @@ class TestReasoningEffortChatTemplateKwargs:
         assert merged == {"reasoning_effort": 0.9}
         assert isinstance(merged["reasoning_effort"], float)
 
-    @pytest.mark.parametrize("effort", ["none", " Off "])
+    @pytest.mark.parametrize("effort", ["none", " Off ", "no_think"])
     def test_off_effort_disables_thinking_and_keeps_effort(self, effort):
         assert merge_reasoning_effort_chat_template_kwargs(None, effort) == {
             "enable_thinking": False,
             "reasoning_effort": effort,
         }
+
+    @pytest.mark.parametrize("effort", ["none", "off", "no_think"])
+    @pytest.mark.parametrize("top_level", [None, "high"])
+    def test_off_effort_in_template_kwargs_disables_thinking(self, effort, top_level):
+        original = {"reasoning_effort": effort}
+
+        merged = merge_reasoning_effort_chat_template_kwargs(original, top_level)
+
+        assert merged == {"enable_thinking": False, "reasoning_effort": effort}
+        assert original == {"reasoning_effort": effort}
 
     def test_explicit_enable_thinking_wins_over_none_effort(self):
         merged = merge_reasoning_effort_chat_template_kwargs(

@@ -46,7 +46,10 @@ from .. import gguf
 from .._version import __version__ as _omlx_version
 from ..api.markitdown import MARKITDOWN_MODEL_ID, markitdown_model_visible
 from ..api.openai_models import _coerce_tool_call_arguments
-from ..api.utils import _try_parse_json
+from ..api.utils import (
+    _try_parse_json,
+    merge_reasoning_effort_chat_template_kwargs,
+)
 from ..engine.splash import (
     EXTERNAL_ENGINES,
     SPLASH_INSTALL_HINT,
@@ -8526,7 +8529,9 @@ def _probe_chat_template_kwargs(
     return (
         merge_chat_template_kwargs(
             settings,
-            request.chat_template_kwargs,
+            merge_reasoning_effort_chat_template_kwargs(
+                request.chat_template_kwargs, None
+            ),
             thinking_budget=request.thinking_budget,
             preserve_thinking_default=preserve_thinking_default,
         )
