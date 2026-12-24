@@ -126,6 +126,10 @@ MLX_LM_TEXT_ONLY_MODEL_TYPES = {
     "kimi_k31",
     "mimo_v2",
     "mimo_v2_flash",
+    # Ships its own mlx-lm model file (config.json:model_file). mlx-vlm builds
+    # models from ModelConfig, which that file does not define, so the mlx-vlm
+    # load fails on it.
+    "sensenova_loop",
 }
 
 _MIMO_VISION_SIDECAR = Path("omnimodal/vision_encoder.safetensors")
