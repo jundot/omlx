@@ -101,30 +101,31 @@ def prefill_ids(scheduler: Scheduler) -> list[str]:
     return [request.request_id for request in scheduler.prefilling]
 
 
-def test_each_forward_rechecks_debt_and_rotates_without_starvation():
+def test_each_forward_rechecks_debt_and_finishes_one_prefill_first():
     scheduler = make_scheduler()
     scheduler.running["decoder"] = make_request("decoder")
     request_ids = ["prefill-a", "prefill-b", "prefill-c"]
     for request_id in request_ids:
         add_prefill(scheduler, request_id)
+    expected = [request_id for request_id in request_ids for _ in range(2)]
     advanced = []
 
     def advance(state):
         advanced.append(state.request.request_id)
         scheduler._accrue_decode_debt(0.5)
-        return False
+        return advanced.count(state.request.request_id) == 2
 
     with patch.object(scheduler, "_step_prefill_chunk", side_effect=advance):
-        for turn, request_id in enumerate(request_ids * 2):
+        for turn in range(len(expected)):
             scheduler._advance_chunked_prefills([], [])
-            assert advanced == (request_ids * 2)[: turn + 1]
-            assert prefill_ids(scheduler)[-1] == request_id
+            assert advanced == expected[: turn + 1]
+            assert prefill_ids(scheduler) == request_ids[(turn + 1) // 2 :]
             assert scheduler._decode_time_owed_s > 0
             scheduler._advance_chunked_prefills([], [])
             assert len(advanced) == turn + 1
             scheduler._repay_decode_debt(scheduler._decode_time_owed_s)
 
-    assert prefill_ids(scheduler) == request_ids
+    assert set(scheduler.running) == {"decoder", *request_ids}
 
 
 def test_shared_hold_from_another_prefiller_interrupts_current_loop(clock):
@@ -144,20 +145,20 @@ def test_shared_hold_from_another_prefiller_interrupts_current_loop(clock):
         scheduler._advance_chunked_prefills([], [])
         assert advanced == ["prefill-a"]
         assert scheduler._prefill_hold_until == 0
-        assert prefill_ids(scheduler) == ["prefill-b", "prefill-c", "prefill-a"]
+        assert prefill_ids(scheduler) == ["prefill-a", "prefill-b", "prefill-c"]
         scheduler._advance_chunked_prefills([], [])
         assert advanced == ["prefill-a"]
         clock.now = get_decode_activity().hold_until()
         scheduler._advance_chunked_prefills([], [])
 
-    assert advanced == ["prefill-a", "prefill-b"]
-    assert prefill_ids(scheduler) == ["prefill-c", "prefill-a", "prefill-b"]
+    assert advanced == ["prefill-a", "prefill-a"]
+    assert prefill_ids(scheduler) == ["prefill-a", "prefill-b", "prefill-c"]
 
 
 @pytest.mark.parametrize(
     ("decode_fairness", "has_decoder"), [(True, False), (False, True)]
 )
-def test_uncontended_or_disabled_fairness_keeps_advancing_all_requests(
+def test_uncontended_or_disabled_fairness_keeps_advancing_one_request(
     decode_fairness, has_decoder
 ):
     scheduler = make_scheduler(decode_fairness=decode_fairness)
@@ -175,10 +176,67 @@ def test_uncontended_or_disabled_fairness_keeps_advancing_all_requests(
 
     with patch.object(scheduler, "_step_prefill_chunk", side_effect=advance):
         scheduler._advance_chunked_prefills([], [])
+        scheduler._advance_chunked_prefills([], [])
 
-    assert advanced == request_ids
+    assert advanced == ["prefill-a", "prefill-a"]
     assert prefill_ids(scheduler) == request_ids
     assert scheduler._decode_time_owed_s == 0
+
+
+def run_prompts(arrivals):
+    """Step until every (id, cached, uncached) prompt is prefilled.
+
+    ``arrivals`` maps a step to the prompts added before it. Returns the owner
+    of each forward and the order in which the prompts finished.
+    """
+    scheduler = make_scheduler(decode_fairness=False, max_num_seqs=64)
+    uncached = {}
+    owners, finished = [], []
+    run = Scheduler._run_prefill_chunks
+
+    def restore_prefix(request, admitted):
+        tokens = request.prompt_token_ids
+        request.remaining_tokens = tokens[-uncached[request.request_id] :]
+
+    def record(self, plans):
+        owners.extend(plan.state.request.request_id for plan in plans)
+        return run(self, plans)
+
+    with (
+        patch.object(Scheduler, "_run_prefill_chunks", record),
+        patch.object(scheduler, "_prepare_prefix_cache_for_request", restore_prefix),
+        patch("omlx.scheduler.make_prompt_cache", return_value=[]),
+    ):
+        for step in count():
+            for request_id, cached, new in arrivals.get(step, []):
+                uncached[request_id] = new
+                scheduler.add_request(make_request(request_id, cached + new))
+            finished += scheduler.step().scheduled_request_ids
+            if len(finished) == sum(map(len, arrivals.values())):
+                return owners, finished
+
+
+def test_prefills_finish_in_the_order_they_would_finish_alone():
+    owners, finished = run_prompts(
+        {0: [("cold", 0, 41)], 2: [("late", 0, 41), ("cached", 100, 10)]}
+    )
+    # Each prompt runs its first 4-token chunk when it is admitted.
+    assert owners == (
+        ["cold"] * 3 + ["late"] + ["cached"] * 3 + ["cold"] * 7 + ["late"] * 9
+    )
+    assert finished == ["cached", "cold", "late"]
+
+
+def test_later_short_prompts_cannot_hold_back_a_long_one():
+    arrivals = {step: [(f"short-{step}", 0, 13)] for step in range(1, 12)}
+    _, finished = run_prompts({0: [("long", 0, 41)], **arrivals})
+    # short-3 arrives after 28 prefilled tokens: 28 + 13 is no earlier than 41.
+    assert finished == [
+        "short-1",
+        "short-2",
+        "long",
+        *(f"short-{step}" for step in range(3, 12)),
+    ]
 
 
 def test_completed_request_creates_contention_for_remaining_prefills():
@@ -203,7 +261,7 @@ def test_completed_request_creates_contention_for_remaining_prefills():
     assert rejected == []
     assert scheduler.running == {"completed": completed}
     assert "completed" not in scheduler._prefill_states
-    assert prefill_ids(scheduler) == ["prefill-b", "prefill-a"]
+    assert prefill_ids(scheduler) == ["prefill-a", "prefill-b"]
 
 
 def test_missing_and_aborted_rows_do_not_discard_waiting_prefills():
@@ -231,7 +289,7 @@ def test_missing_and_aborted_rows_do_not_discard_waiting_prefills():
         scheduler._advance_chunked_prefills([], [])
 
     assert advanced == ["aborted", "prefill-a"]
-    assert prefill_ids(scheduler) == ["prefill-b", "prefill-a"]
+    assert prefill_ids(scheduler) == ["prefill-a", "prefill-b"]
 
 
 def test_inflight_chunk_debt_defers_new_admission_until_decode_runs():

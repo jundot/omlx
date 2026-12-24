@@ -2836,6 +2836,7 @@ class Scheduler:
         # Chunked prefill queue: requests whose prefill spans multiple steps.
         # Populated when chunked_prefill=True and prompt exceeds prefill_step_size.
         self.prefilling: deque[Request] = deque()
+        self._chunk_prefilled_tokens = 0
         self._lora_wrappers: list = []
         self._prefill_states: dict[str, _PrefillState] = {}
         # Prefill Accelerator session for this model (see attach_prefill_helper).
@@ -7386,6 +7387,7 @@ class Scheduler:
         token splitting) without running any model forward passes.
         """
         request.prefill_started_at = time.monotonic()
+        request.prefill_due = self._chunk_prefilled_tokens + len(tokens)
         if hasattr(self.model, "clear_vlm_position_state"):
             self.model.clear_vlm_position_state()
             _seed_text_only_mrope_delta_for_cached_prefill(self.model, request)
@@ -7914,6 +7916,7 @@ class Scheduler:
             plan.state.base_size + plan.state.tokens_processed for plan in plans
         )
         total_tokens = sum(plan.tokens for plan in plans)
+        self._chunk_prefilled_tokens += total_tokens
         for plan in plans:
             if getattr(plan.state.request, "benchmark_trace", False):
                 plan.state.request.benchmark_prefill_chunks.append(int(plan.tokens))
@@ -8644,7 +8647,8 @@ class Scheduler:
     ) -> None:
         """Advance in-flight prefills until decode fairness requires a yield.
 
-        Each request advances by at most one chunk per call. Deferred requests precede already-advanced requests in the next round.
+        Unpacked prefills run in ``prefill_due`` order, and a call ends after
+        the first chunk that leaves its request unfinished.
         With packed prefill, later requests can ride in an earlier request's
         forward (see _plan_prefill_rows).
         Completed prefills are inserted into BatchGenerator and moved to self.running.
@@ -8677,6 +8681,9 @@ class Scheduler:
             # These chunks finish their requests; behind a longer head they
             # would wait for its whole prefill, so they run first.
             pending_prefills.sort(key=lambda request: not too_short_to_pack(request))
+        else:
+            # An unpacked chunk serves one request: turns would delay every finish.
+            pending_prefills.sort(key=lambda request: request.prefill_due)
         if first:
             pending_prefills.sort(key=lambda request: request.request_id not in first)
 
@@ -8790,10 +8797,10 @@ class Scheduler:
                     self._complete_chunked_prefill(
                         companion, plan.state, scheduled, None
                     )
-            if packed or contended:
+            if packed or contended or (not packing and not done[0]):
                 # One forward per step after a pack or a contended chunk, so
-                # finished rows decode first. An uncontended lone head lets
-                # later prefills advance, as unpacked ones do.
+                # finished rows decode first. An uncontended lone head of a
+                # packable model lets later prefills advance.
                 still_prefilling.extend(pending_prefills[index + 1 :])
                 break
 

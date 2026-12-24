@@ -867,8 +867,8 @@ class TestAdvanceChunkedPrefills:
         }
         assert req.prefill_oom_retries == 0
 
-    def test_multiple_requests_all_advanced(self):
-        """All requests in prefilling get one chunk advanced per call."""
+    def test_unfinished_request_ends_the_call(self):
+        """Later requests wait until the first one is prefilled."""
         sched = _make_scheduler()
         reqs = [_make_request(f"r{i}") for i in range(3)]
         for req in reqs:
@@ -880,17 +880,17 @@ class TestAdvanceChunkedPrefills:
             sched.prefilling.append(req)
             sched._prefill_states[req.request_id] = state
 
-        call_count = 0
+        advanced = []
 
         def fake_step(state):
-            nonlocal call_count
-            call_count += 1
+            advanced.append(state.request.request_id)
             return False  # All still in-progress
 
         with patch.object(sched, "_step_prefill_chunk", side_effect=fake_step):
             sched._advance_chunked_prefills([], [])
 
-        assert call_count == 3  # One chunk per request
+        assert advanced == ["r0"]
+        assert list(sched.prefilling) == reqs
 
 
 # ---------------------------------------------------------------------------
