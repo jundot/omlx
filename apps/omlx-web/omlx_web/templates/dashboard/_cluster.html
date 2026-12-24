@@ -689,14 +689,16 @@
                                 <span class="w-5 h-5 mt-0.5 flex items-center justify-center flex-shrink-0">
                                     <i x-show="row.status === 'pass'" data-lucide="check-circle-2" class="w-4 h-4 text-green-500"></i>
                                     <i x-show="row.status === 'warn'" data-lucide="triangle-alert" class="w-4 h-4 text-amber-500"></i>
+                                    <i x-show="row.status === 'update'" data-lucide="triangle-alert" class="w-4 h-4 text-red-500"></i>
                                     <i x-show="row.status === 'fail'" data-lucide="x-circle" class="w-4 h-4 text-red-500"></i>
                                 </span>
                                 <div class="min-w-0 flex-1">
                                     <span class="text-xs font-semibold text-neutral-900" x-text="row.label"></span>
                                     <div class="text-xs mt-0.5"
-                                         :class="{ 'text-green-700': row.status === 'pass', 'text-amber-700': row.status === 'warn', 'text-red-700': row.status === 'fail' }"
+                                         :class="{ 'text-green-700': row.status === 'pass', 'text-amber-700': row.status === 'warn', 'text-red-700': ['update', 'fail'].includes(row.status) }"
                                          x-text="row.detail"></div>
-                                    <div class="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 mt-2"
+                                    <div class="text-xs border rounded-lg px-2.5 py-1.5 mt-2"
+                                         :class="row.status === 'update' ? 'text-red-700 bg-red-50 border-red-200' : 'text-amber-800 bg-amber-50 border-amber-200'"
                                          x-show="row.fix" x-text="row.fix"></div>
                                 </div>
                             </div>

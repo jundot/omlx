@@ -34,7 +34,7 @@ class TestThinkingTemperatureProcessor:
     THINK_START_ID = 41
 
     def _proc(self, temperature=0.6, thinking_temperature=0.9, **kw):
-        kw.setdefault("think_start_token_id", self.THINK_START_ID)
+        kw.setdefault("think_start_token_ids", [self.THINK_START_ID])
         return ThinkingTemperatureProcessor(
             think_end_token_ids=[self.THINK_END_ID],
             temperature=temperature,
@@ -110,6 +110,19 @@ class TestThinkingTemperatureProcessor:
             mx.array([1, self.THINK_END_ID, self.THINK_START_ID, 4]), logits
         )
         assert mx.allclose(out2, logits * (0.6 / 0.9)).item()
+
+    def test_multi_token_start(self):
+        p = self._proc(start_in_thinking=False, think_start_token_ids=[40, 41])
+        logits = _hot_logits()
+        p(mx.array([1]), logits)  # baseline prompt
+        assert p(mx.array([1, 40]), logits) is logits
+        snap = p.snapshot_state()
+        out = p(mx.array([1, 40, 41]), logits)
+        assert mx.allclose(out, logits * (0.6 / 0.9)).item()
+        # A rewind to mid-marker still completes the marker.
+        p.restore_state(snap)
+        out = p(mx.array([1, 40, 41]), logits)
+        assert mx.allclose(out, logits * (0.6 / 0.9)).item()
 
     def test_logits_none_passthrough(self):
         # The spec-decode advance path calls processors with logits=None.

@@ -439,12 +439,10 @@ def top_k_indices_wide(values: mx.array, k: int) -> mx.array:
 
 def apply_top_k(logprobs: mx.array, top_k: int) -> mx.array:
     """Top-k filtering — keep only the ``top_k`` highest-probability tokens."""
-    vocab_size = logprobs.shape[-1]
-    if not isinstance(top_k, int) or not (0 < top_k < vocab_size):
-        raise ValueError(
-            f"`top_k` has to be an integer in the (0, {vocab_size}] interval,"
-            f" but is {top_k}."
-        )
+    if not isinstance(top_k, int) or top_k <= 0:
+        raise ValueError(f"`top_k` has to be a positive integer, but is {top_k}.")
+    if top_k >= logprobs.shape[-1]:
+        return logprobs
     keep = top_k_indices(logprobs, top_k)
     out = mx.full(logprobs.shape, -float("inf"), dtype=logprobs.dtype)
     return mx.put_along_axis(
@@ -529,6 +527,26 @@ def make_no_repeat_ngram_processor(
         return mx.where(banned[:vocab], -mx.inf, logits)
 
     return no_repeat_ngram_processor
+
+
+def make_logit_bias_processor(
+    logit_bias: dict[int, float],
+) -> Callable[[mx.array, mx.array], mx.array]:
+    """Add per-token biases before sampling (-100 bans a token)."""
+    bias_vec: mx.array | None = None
+
+    def logit_bias_processor(tokens: mx.array, logits: mx.array) -> mx.array:
+        nonlocal bias_vec
+        vocab = logits.shape[-1]
+        if bias_vec is None or bias_vec.shape[-1] != vocab:
+            added = np.zeros(vocab, dtype=np.float32)
+            for token_id, value in logit_bias.items():
+                if 0 <= token_id < vocab:
+                    added[token_id] = -math.inf if value <= -100.0 else float(value)
+            bias_vec = mx.array(added)
+        return (logits.astype(mx.float32) + bias_vec).astype(logits.dtype)
+
+    return logit_bias_processor
 
 
 _FUSED_TOPK_SAMPLE_SOURCE = """

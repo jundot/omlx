@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import importlib
 import json
@@ -114,6 +115,7 @@ class ModelLayout:
     # MLA models keep one latent cache per layer that every tensor-parallel
     # member holds whole; sharding divides the heads, not this cache.
     kv_replicated_across_tp: bool = False
+    kv_growth_slot_layers: tuple[tuple[tuple[int, int], ...], ...] = ()
     supports_tensor_parallel: bool = False
     # Whether mlx-lm can split this architecture into pipeline stages. False
     # means the model runs on one node or not at all, however well it fits.
@@ -160,6 +162,12 @@ class ModelLayout:
             raise ValueError("tensor_parallel_kv_heads must be non-negative")
         if self.kv_bytes_per_token_per_layer < 0:
             raise ValueError("kv_bytes_per_token_per_layer must be non-negative")
+        growth = self.kv_growth_slot_layers
+        if growth and (
+            len(growth) != len(self.layer_weight_bytes)
+            or any(min(slot) < 1 for layer in growth for slot in layer)
+        ):
+            raise ValueError("kv_growth_slot_layers must give each layer's slots")
         if self.tensor_parallel_kv_heads == 0:
             object.__setattr__(
                 self, "tensor_parallel_kv_heads", self.tensor_parallel_heads
@@ -241,6 +249,10 @@ class ModelLayout:
         # Omitted when unrestricted so existing plan hashes stay the same.
         if self.pipeline_stage_starts:
             payload["pipeline_stage_starts"] = list(self.pipeline_stage_starts)
+        if self.kv_growth_slot_layers:
+            payload["kv_growth_slot_layers"] = [
+                [list(slot) for slot in layer] for layer in self.kv_growth_slot_layers
+            ]
         if any(self.tensor_parallel_ssd_layer_bytes):
             payload["tensor_parallel_ssd_layer_bytes"] = list(
                 self.tensor_parallel_ssd_layer_bytes
@@ -293,6 +305,10 @@ class ModelLayout:
                 ),
                 kv_replicated_across_tp=bool(
                     payload.get("kv_replicated_across_tp", False)
+                ),
+                kv_growth_slot_layers=tuple(
+                    tuple((int(row), int(tokens)) for row, tokens in layer)
+                    for layer in payload.get("kv_growth_slot_layers", ())
                 ),
                 supports_tensor_parallel=bool(
                     payload.get("supports_tensor_parallel", False)
@@ -729,7 +745,11 @@ def _supports_tensor_parallel(config: dict[str, Any]) -> bool:
     if not isinstance(model_type, str):
         return False
     if oqh_format.is_oqh_config(config):
-        return model_type in oqh_format.TENSOR_PARALLEL_TYPES
+        version = (config.get(oqh_format.CONFIG_KEY) or {}).get("version")
+        return (
+            model_type in oqh_format.TENSOR_PARALLEL_TYPES
+            and version == oqh_format.FORMAT_VERSION
+        )
     if supports_model_type(model_type):
         return True
     if not model_type.replace("_", "").isalnum():
@@ -1235,6 +1255,50 @@ def _declares_pipeline(model_type: str, *, seen: frozenset[str] = frozenset()) -
     )
 
 
+def _deepseek_v41_kv_growth_slots(
+    config: dict[str, Any], layers: int
+) -> tuple[tuple[tuple[int, int], ...], ...]:
+    if config.get("model_type") != "deepseek_v41":
+        return ()
+    text = config.get("text_config")
+    text = text if isinstance(text, dict) else config
+    ratios = text.get("compress_ratios") or ()
+    sources = text.get("kv_source_layer_ids") or ()
+    index_sources = text.get("index_source_layer_ids") or ()
+    head_dim = _config_int(config, "head_dim", 0)
+    index_dim = _config_int(config, "index_head_dim", 0)
+    if not (sources and head_dim and index_dim and layers <= len(ratios)):
+        return ()
+    slots = (
+        (head_dim // 2 + head_dim // 16, sources),
+        (index_dim // 2 + index_dim // 32, index_sources),
+    )
+    return tuple(
+        tuple(
+            (row_bytes, ratios[layer])
+            for row_bytes, owners in slots
+            if ratios[layer] and layer in sources and layer in owners
+        )
+        for layer in range(layers)
+    )
+
+
+def _growth_capacity_rows(rows: int) -> int:
+    return (rows + max(4096, rows // 16) + 255) // 256 * 256 if rows else 0
+
+
+def _growth_slot_bytes(slots: tuple[tuple[int, int], ...], context_tokens: int) -> int:
+    return sum(
+        2 * _growth_capacity_rows(context_tokens // tokens_per_row) * row_bytes
+        for row_bytes, tokens_per_row in slots
+    )
+
+
+def _growth_slot_bytes_per_token(slots: tuple[tuple[int, int], ...]) -> int:
+    long_context = 1 << 30
+    return -(-_growth_slot_bytes(slots, long_context) // long_context)
+
+
 def _kv_cache_replicated_across_tp(config: dict[str, Any]) -> bool:
     """Whether every tensor-parallel member holds this model's full KV cache.
 
@@ -1262,6 +1326,13 @@ def _kv_bytes_per_token_per_layer(config: dict[str, Any]) -> int:
     Returns 0 when the config does not describe the cache, so callers can tell
     "no KV reservation" from "zero KV".
     """
+
+    growth_layers = _deepseek_v41_kv_growth_slots(
+        config, _config_int(config, "num_hidden_layers", 0)
+    )
+    if growth_layers:
+        total = sum(map(_growth_slot_bytes_per_token, growth_layers))
+        return -(-total // len(growth_layers))
 
     # Stored cache is fp16/bf16 even when weights are quantised.
     dtype_size = 2
@@ -1600,6 +1671,7 @@ def inspect_safetensors_layout(model_path: str | Path) -> ModelLayout:
         loadable, unsupported_reason = _mlx_lm_accepts_config(config), ""
     except ValueError as exc:
         loadable, unsupported_reason = False, str(exc)
+    growth_slots = _deepseek_v41_kv_growth_slots(config, len(expected_indices))
     return ModelLayout(
         source=str(root.resolve()),
         fixed_weight_bytes=fixed_bytes,
@@ -1614,7 +1686,10 @@ def inspect_safetensors_layout(model_path: str | Path) -> ModelLayout:
         unsupported_reason=unsupported_reason,
         pipeline_stage_starts=_pipeline_stage_starts(config) if loadable else (),
         kv_bytes_per_token_per_layer=_kv_bytes_per_token_per_layer(config),
-        kv_replicated_across_tp=_kv_cache_replicated_across_tp(config),
+        kv_replicated_across_tp=(
+            bool(growth_slots) or _kv_cache_replicated_across_tp(config)
+        ),
+        kv_growth_slot_layers=growth_slots,
         tensor_parallel_ssd_layer_bytes=(
             tuple(ssd_sizes.get(index, 0) for index in expected_indices)
             if ssd_sizes
@@ -2027,7 +2102,7 @@ def plan_unequal_pipeline(
     # rank zero (late layers / HTTP coordinator), so partition in reverse rank.
     pipeline_nodes = tuple(sorted(nodes, key=lambda item: item.rank, reverse=True))
     performance_aware = all(node.performance is not None for node in pipeline_nodes)
-    kv_bytes_per_layer = _kv_bytes_for_stage(model, 1, context_tokens)
+    kv_layer_bytes = _kv_layer_bytes(model, context_tokens)
     held_layer_bytes = _held_layer_bytes(model, engram_ssd_offload)
     try:
         ranges = _partition_layers(
@@ -2035,7 +2110,8 @@ def plan_unequal_pipeline(
             pipeline_nodes,
             fixed_weight_bytes=model.fixed_weight_bytes,
             layer_resident_sizes=tuple(
-                weight_bytes + kv_bytes_per_layer for weight_bytes in held_layer_bytes
+                weight_bytes + kv_bytes
+                for weight_bytes, kv_bytes in zip(held_layer_bytes, kv_layer_bytes)
             ),
             activation_bytes_per_token=model.activation_bytes_per_token,
             workload_profile=workload_profile,
@@ -2043,7 +2119,7 @@ def plan_unequal_pipeline(
             stage_starts=model.pipeline_stage_starts,
         )
     except PlanningError as exc:
-        if kv_bytes_per_layer:
+        if any(kv_layer_bytes):
             raise PlanningError(
                 f"model weights and KV cache for {context_tokens} tokens do not "
                 f"fit the supplied per-node budgets: {exc}"
@@ -2201,7 +2277,9 @@ def _finish_pipeline_plan(
     for node, (start, end) in zip(pipeline_nodes, ranges):
         layer_weight_bytes = sum(model.layer_weight_bytes[start:end])
         held_bytes = sum(held_layer_bytes[start:end])
-        kv_bytes = _kv_bytes_for_stage(model, end - start, context_tokens)
+        kv_bytes = _kv_bytes_for_stage(
+            model, end - start, context_tokens, start_layer=start
+        )
         planned = model.fixed_weight_bytes + held_bytes + kv_bytes
         if planned > node.usable_bytes:
             raise PlanningError(
@@ -2232,12 +2310,15 @@ def _finish_pipeline_plan(
                 memory_guard_tier=node.memory_guard_tier,
                 ssd_weight_bytes=layer_weight_bytes - held_bytes,
                 kv_cache_bytes=kv_bytes,
-                kv_bytes_per_token=_kv_bytes_per_token_for_stage(model, end - start),
+                kv_bytes_per_token=_kv_bytes_per_token_for_stage(
+                    model, end - start, start_layer=start
+                ),
                 max_context_tokens=_max_context_for_stage(
                     model,
                     node,
                     layer_count=end - start,
                     weight_bytes=model.fixed_weight_bytes + held_bytes,
+                    start_layer=start,
                 ),
                 predicted_compute_seconds=(
                     compute_seconds if performance_aware else None
@@ -2388,11 +2469,21 @@ def format_shard_plan(plan: ShardPlan) -> str:
     return "\n".join(lines)
 
 
+def _kv_layer_bytes(model: ModelLayout, context_tokens: int) -> tuple[int, ...]:
+    if model.kv_growth_slot_layers:
+        return tuple(
+            _growth_slot_bytes(slots, context_tokens)
+            for slots in model.kv_growth_slot_layers
+        )
+    return (model.kv_bytes_per_token_per_layer * context_tokens,) * model.layer_count
+
+
 def _kv_bytes_for_stage(
     model: ModelLayout,
     layer_count: int,
     context_tokens: int,
     tensor_parallel_size: int = 1,
+    start_layer: int = 0,
 ) -> int:
     """KV bytes a node holds for its layers at the planned context length.
 
@@ -2404,7 +2495,8 @@ def _kv_bytes_for_stage(
 
     if model.kv_bytes_per_token_per_layer <= 0 or context_tokens <= 0:
         return 0
-    total = model.kv_bytes_per_token_per_layer * layer_count * context_tokens
+    layers = _kv_layer_bytes(model, context_tokens)
+    total = sum(layers[start_layer : start_layer + layer_count])
     if model.kv_replicated_across_tp:
         return total
     return total // max(1, tensor_parallel_size)
@@ -2414,12 +2506,17 @@ def _kv_bytes_per_token_for_stage(
     model: ModelLayout,
     layer_count: int,
     tensor_parallel_size: int = 1,
+    start_layer: int = 0,
 ) -> int:
     """What one more token of context costs this node."""
 
     if model.kv_bytes_per_token_per_layer <= 0:
         return 0
-    per_token = model.kv_bytes_per_token_per_layer * layer_count
+    if model.kv_growth_slot_layers:
+        stage = model.kv_growth_slot_layers[start_layer : start_layer + layer_count]
+        per_token = sum(map(_growth_slot_bytes_per_token, stage))
+    else:
+        per_token = model.kv_bytes_per_token_per_layer * layer_count
     if model.kv_replicated_across_tp:
         return per_token
     return per_token // max(1, tensor_parallel_size)
@@ -2432,6 +2529,7 @@ def _max_context_for_stage(
     layer_count: int,
     weight_bytes: int,
     tensor_parallel_size: int = 1,
+    start_layer: int = 0,
 ) -> int:
     """Longest context this node could hold once its weights are resident.
 
@@ -2443,10 +2541,19 @@ def _max_context_for_stage(
     "not known" rather than "unlimited".
     """
 
+    spare = node.usable_bytes - weight_bytes
+    if model.kv_growth_slot_layers:
+        too_long = bisect.bisect_right(
+            range(1 << 40),
+            spare,
+            key=lambda tokens: _kv_bytes_for_stage(
+                model, layer_count, tokens, tensor_parallel_size, start_layer
+            ),
+        )
+        return max(0, too_long - 1)
     per_token = _kv_bytes_per_token_for_stage(model, layer_count, tensor_parallel_size)
     if per_token <= 0:
         return 0
-    spare = node.usable_bytes - weight_bytes
     return max(0, spare // per_token)
 
 
@@ -2567,7 +2674,7 @@ def _tensor_stage_assignment(
         tensor_parallel_size=tensor_parallel_size,
         kv_cache_bytes=kv_bytes,
         kv_bytes_per_token=_kv_bytes_per_token_for_stage(
-            model, end - start, tensor_parallel_size
+            model, end - start, tensor_parallel_size, start_layer=start
         ),
         max_context_tokens=_max_context_for_stage(
             model,
@@ -2575,6 +2682,7 @@ def _tensor_stage_assignment(
             layer_count=end - start,
             weight_bytes=fixed_bytes + held_layer_bytes,
             tensor_parallel_size=tensor_parallel_size,
+            start_layer=start,
         ),
         sharded_weight_bytes=held_layer_bytes if tensor_parallel_size > 1 else 0,
         predicted_compute_seconds=compute_seconds if performance_aware else None,
@@ -2902,9 +3010,9 @@ def plan_hybrid(
     # the same degree when assignments are materialised below. A replicated
     # MLA cache is the exception: every member pays it whole, so at the
     # aggregate level one layer costs the group N caches.
-    kv_bytes_per_layer = _kv_bytes_for_stage(model, 1, context_tokens)
+    kv_layer_bytes = _kv_layer_bytes(model, context_tokens)
     if model.kv_replicated_across_tp:
-        kv_bytes_per_layer *= tensor_parallel_size
+        kv_layer_bytes = tuple(size * tensor_parallel_size for size in kv_layer_bytes)
     layer_bytes = model.tensor_parallel_layer_bytes
     try:
         ranges = _partition_layers(
@@ -2912,7 +3020,8 @@ def plan_hybrid(
             stage_budgets,
             fixed_weight_bytes=model.fixed_weight_bytes,
             layer_resident_sizes=tuple(
-                weight_bytes + kv_bytes_per_layer for weight_bytes in layer_bytes
+                weight_bytes + kv_bytes
+                for weight_bytes, kv_bytes in zip(layer_bytes, kv_layer_bytes)
             ),
             activation_bytes_per_token=model.activation_bytes_per_token,
             workload_profile=workload_profile,
@@ -2920,7 +3029,7 @@ def plan_hybrid(
             stage_starts=model.pipeline_stage_starts,
         )
     except PlanningError as exc:
-        if kv_bytes_per_layer:
+        if any(kv_layer_bytes):
             raise PlanningError(
                 f"model weights and KV cache for {context_tokens} tokens do not "
                 f"fit the supplied per-node budgets: {exc}"
@@ -2937,7 +3046,7 @@ def plan_hybrid(
         per_member = stage_layer_bytes // tensor_parallel_size
         remainder = stage_layer_bytes % tensor_parallel_size
         kv_bytes = _kv_bytes_for_stage(
-            model, end - start, context_tokens, tensor_parallel_size
+            model, end - start, context_tokens, tensor_parallel_size, start_layer=start
         )
         for tp_rank, node in enumerate(group):
             held_layer_bytes = per_member + (1 if tp_rank < remainder else 0)

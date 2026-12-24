@@ -142,6 +142,7 @@ class SamplingParams:
     # Logprobs settings (memory optimization: disabled by default)
     logprobs: bool = False  # Whether to return logprobs
     top_logprobs: Optional[int] = None  # Number of top logprobs (1-20)
+    logit_bias: dict[int, float] | None = None
 
     # Thinking budget (None = unlimited thinking)
     thinking_budget: Optional[int] = None
@@ -197,6 +198,7 @@ class Request:
     sampling_params: SamplingParams
     arrival_time: float = field(default_factory=time.monotonic)
     priority: int = 0  # Lower is higher priority
+    adapter: str | None = None
 
     # Set after tokenization
     prompt_token_ids: Optional[List[int]] = None
@@ -227,6 +229,7 @@ class Request:
     shared_prefix_blocks: int = 0  # Number of shared prefix blocks
     # Ordinary prefix reuse awaiting scheduling validation; None once recorded.
     pending_prefix_cache_tokens: int | None = None
+    prefix_published_tokens: int = 0
 
     # Memory-pressure requeue. The first ``requeued_output_tokens`` outputs
     # are folded into ``prompt_token_ids`` so re-admission prefills them;
@@ -240,10 +243,6 @@ class Request:
     # then, so the resumed prefix must cover every media token.
     requeue_media_end: int = 0
 
-    # Skip the post-completion prefix/SSD cache store for this request.
-    # Set by internal probes (context benchmark) whose KV must never
-    # pollute the shared cache tiers or trigger the completion-time
-    # host memcpy + disk write.
     skip_cache_store: bool = False
     # Emit per-chunk timing diagnostics for an internal throughput benchmark.
     # This is never set by ordinary API traffic.
@@ -279,11 +278,16 @@ class Request:
     rope_deltas: float = 0.0  # Per-request mRoPE position delta (set after VLM prefill)
 
     @property
+    def lora_cache_keys(self) -> Optional[Tuple[str, str]]:
+        """The LoRA adapter this request runs with, as prefix cache extra_keys."""
+        return None if self.adapter is None else ("lora", self.adapter)
+
+    @property
     def vlm_extra_keys_for_cache(self) -> Optional[Tuple[str, ...]]:
-        """Whole-request image hash wrapped as extra_keys tuple."""
+        """Whole-request image hash or LoRA adapter wrapped as extra_keys tuple."""
         if self.vlm_image_hash:
             return (self.vlm_image_hash,)
-        return None
+        return self.lora_cache_keys
 
     @property
     def vlm_extra_key_token_start_for_cache(self) -> Optional[int]:
@@ -348,6 +352,11 @@ class Request:
 
     # Request-scoped tool schemas used by protocol output parsers.
     tools: list[dict[str, Any]] | None = None
+    bypass_prefix_cache: bool = False
+
+    def __post_init__(self) -> None:
+        if self.bypass_prefix_cache:
+            self.skip_cache_store = True
 
     @property
     def num_output_tokens(self) -> int:
