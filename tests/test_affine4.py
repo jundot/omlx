@@ -20,6 +20,7 @@ from omlx.affine4 import (
     BatchAffine8KVCache,
 )
 from omlx.patches import turboquant_attention
+from omlx.patches.mlx_lm_mtp.packed_rows import RowLayout
 from omlx.scheduler import Scheduler
 from omlx.utils import gpu_timing
 
@@ -1060,6 +1061,74 @@ def test_trim_rows_keeps_each_row_through_filter_and_extend():
     batch.extend(Affine8KVCache.merge([joiner]))
     assert batch._row_ends is None
     assert same(0, references[2]) and same(1, references[0]) and same(2, joiner)
+
+
+@pytest.mark.parametrize("cache_class", [Affine4KVCache, Affine8KVCache])
+@pytest.mark.parametrize("kernel", ["rows", "chunks", None])
+def test_packed_rows_match_a_masked_block(monkeypatch, cache_class, kernel):
+    if kernel:
+        launches = _rows_kernel_launches(monkeypatch, kernel == "rows")
+    else:
+        monkeypatch.setattr(affine4, "_tensor_ops_available", lambda: False)
+    heads, dim, cap = 2, 128, 5
+
+    def kv(rows, length, seed):
+        shape = (rows, heads, length, dim)
+        return random(shape, mx.bfloat16, seed), random(shape, mx.bfloat16, seed + 1)
+
+    def batch_of(*lengths):
+        singles = [cache_class() for _ in lengths]
+        for seed, (single, length) in enumerate(zip(singles, lengths)):
+            single.update_and_fetch(*kv(1, length, 2 * seed))
+        return cache_class.merge(singles)
+
+    def step(counts, kept, seed):
+        layout = RowLayout(
+            mx.array([row for row, n in enumerate(counts) for _ in range(n)]),
+            mx.array([depth for n in counts for depth in range(n)]),
+            len(counts),
+            cap,
+        )
+        keys, values = kv(len(counts), cap, seed)
+        queries = random((len(counts), 32, cap, dim), mx.bfloat16, seed + 2)
+        mask = masked.make_mask(cap)
+        states = masked.update_and_fetch(keys, values)
+        want = masked.attention(queries, *states, dim**-0.5, mask)
+        masked.trim_rows([cap - count for count in kept])
+
+        spans = layout.spans(*packed.open_rows(cap), None)
+        rows = [layout.pack(x.transpose(0, 2, 1, 3)) for x in (keys, values, queries)]
+        states = packed.append_rows(*rows[:2], layout)
+        got = packed.attend_rows(
+            rows[2][:, :, None], *states, dim**-0.5, spans, layout
+        )
+        close(got[:, :, 0], layout.pack(want.transpose(0, 2, 1, 3)), 4e-3, 4e-3)
+        packed.commit_rows(kept)
+        assert packed.offset.tolist() == masked.offset.tolist()
+        assert packed._ends() == masked._ends()
+        for row in range(len(counts)):
+            pairs = zip(packed.extract(row).state, masked.extract(row).state)
+            for state, reference in pairs:
+                assert mx.array_equal(state.norms, reference.norms).item()
+                assert mx.array_equal(state.indices, reference.indices).item()
+
+    packed, masked = (batch_of(190, 150, 183) for _ in range(2))
+    assert packed.keys.norms.shape[2] == 256
+    for seed in range(14):
+        step([5, 1, 4], [5, 1, 2], 10 * seed)
+    assert packed._ends() == [260, 204, 218]
+    for batch in (packed, masked):
+        batch.filter([1, 2])
+    step([2, 5], [1, 5], 201)
+    for batch in (packed, masked):
+        batch.extend(batch_of(400))
+    step([1, 4, 5], [1, 2, 5], 211)
+    step([3, 3, 2], [2, 2, 2], 221)
+    if kernel:
+        warps = 1 if kernel == "rows" else 4
+        geometry = (dim, 16, 1, 16, 1, 16, warps, heads, cache_class.bits)
+        single_rows = {launch for launch in launches if launch[2] == 1}
+        assert single_rows == {(*geometry, kernel == "rows")}
 
 
 @pytest.mark.parametrize("cache_class", [Affine4KVCache, Affine8KVCache])

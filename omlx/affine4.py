@@ -15,6 +15,7 @@ from mlx_vlm.turboquant import (
     _rht_inverse,
     _rht_sign_vector,
     _rotation_matrix,
+    _slice_state,
     _state_length,
     _state_nbytes,
     _unpack_lowbit,
@@ -645,13 +646,14 @@ _MPP_ATTENTION_SOURCE = r"""
     int tokens = int(params[0]);
     int blocks = int(params[1]);
     float attention_scale = as_type<float>(params[2]);
-    int key_word_offset = batch * int(keys_strides[0]) +
+    int bank = int(banks[batch]);
+    int key_word_offset = bank * int(keys_strides[0]) +
         kv_head * int(keys_strides[1]);
-    int value_word_offset = batch * int(values_strides[0]) +
+    int value_word_offset = bank * int(values_strides[0]) +
         kv_head * int(values_strides[1]);
-    int key_scale_offset = batch * int(key_scales_strides[0]) +
+    int key_scale_offset = bank * int(key_scales_strides[0]) +
         kv_head * int(key_scales_strides[1]);
-    int value_scale_offset = batch * int(value_scales_strides[0]) +
+    int value_scale_offset = bank * int(value_scales_strides[0]) +
         kv_head * int(value_scales_strides[1]);
     affine_attention_impl<
         Dim, Repeats, QueryLength, ChunkRows, Chunks, PaddedRows, Warps,
@@ -745,6 +747,7 @@ _MPP_ROWS_SOURCE = r"""
     int fn = int((((lane >> 2) & 2) | (lane & 1)) * 4);
 
     int batch = int(group.y);
+    int bank = int(banks[batch]);
     int kv_head = int(group.x) / Chunks;
     int row_base = (int(group.x) % Chunks) * 16;
     int block = int(group.z);
@@ -759,9 +762,9 @@ _MPP_ROWS_SOURCE = r"""
     int tile_begin = block * tiles_per_block;
     int tile_end = min(ntiles, tile_begin + tiles_per_block);
 
-    auto key_scale = key_scales + batch * int(key_scales_strides[0]) +
+    auto key_scale = key_scales + bank * int(key_scales_strides[0]) +
         kv_head * int(key_scales_strides[1]);
-    auto value_scale = value_scales + batch * int(value_scales_strides[0]) +
+    auto value_scale = value_scales + bank * int(value_scales_strides[0]) +
         kv_head * int(value_scales_strides[1]);
     int key_scale_stride = int(key_scales_strides[2]);
     int value_scale_stride = int(value_scales_strides[2]);
@@ -773,12 +776,12 @@ _MPP_ROWS_SOURCE = r"""
     using RowTensor = tensor<threadgroup half, dextents<int, 2>, tensor_inline>;
     KVTensor k_tensor(
         reinterpret_cast<device KVStorage*>((device uchar*)(keys +
-            batch * int(keys_strides[0]) + kv_head * int(keys_strides[1]))),
+            bank * int(keys_strides[0]) + kv_head * int(keys_strides[1]))),
         dextents<int, 2>{Dim, tokens},
         array<int, 2>{1, int(keys_strides[2]) * ValuesPerWord});
     KVTensor v_tensor(
         reinterpret_cast<device KVStorage*>((device uchar*)(values +
-            batch * int(values_strides[0]) + kv_head * int(values_strides[1]))),
+            bank * int(values_strides[0]) + kv_head * int(values_strides[1]))),
         dextents<int, 2>{Dim, tokens},
         array<int, 2>{1, int(values_strides[2]) * ValuesPerWord});
 
@@ -1012,6 +1015,7 @@ def _mpp_attention_kernel(
             "value_scales",
             "valid_starts",
             "valid_ends",
+            "banks",
             "mask",
             "params",
         ],
@@ -1080,6 +1084,7 @@ def _rows_lanes_as_assumed(dim: int, bits: int) -> bool:
                 scales,
                 mx.zeros((1,), dtype=mx.int32),
                 mx.full((1,), 64, dtype=mx.int32),
+                mx.zeros((1,), dtype=mx.int32),
                 mx.ones((1, 1, 1, 64), dtype=mx.bool_),
                 mx.array([64, 1, 0, 0], dtype=mx.uint32),
             ],
@@ -1138,6 +1143,7 @@ def _native_attention(
     mask,
     sinks: mx.array | None = None,
     rows_kernel: bool | None = None,
+    spans: mx.array | None = None,
 ) -> mx.array | None:
     if (
         mx.default_device() != mx.gpu
@@ -1164,7 +1170,7 @@ def _native_attention(
         dim != cache.key_codec.dim
         or dim != cache.value_codec.dim
         or kv_heads <= 0
-        or keys_state.norms.shape[:2] != (batch, kv_heads)
+        or (spans is None and keys_state.norms.shape[0] != batch)
         or values_state.norms.shape != keys_state.norms.shape
         or keys_state.indices.shape[:3] != keys_state.norms.shape
         or values_state.indices.shape != keys_state.indices.shape
@@ -1222,6 +1228,10 @@ def _native_attention(
         valid_ends = mx.array([min(int(e), tokens) for e in row_ends], dtype=mx.int32)
     else:
         valid_ends = mx.full((batch,), tokens, dtype=mx.int32)
+    banks = mx.array(list(range(batch)), dtype=mx.int32)
+    if spans is not None:
+        # The kernels read these three without strides.
+        valid_starts, valid_ends, banks = mx.contiguous(spans.T)
 
     if (
         rows_kernel is None
@@ -1240,6 +1250,7 @@ def _native_attention(
                 "causal" if causal else mask if has_mask else None,
                 sinks,
                 choice,
+                spans,
             )
             for choice in (True, False)
         )
@@ -1308,6 +1319,7 @@ def _native_attention(
                 values_state.norms,
                 valid_starts,
                 valid_ends,
+                banks,
                 mx.broadcast_to(mask, (batch, query_heads, query_length, tokens)),
                 params,
             ],
@@ -1925,6 +1937,52 @@ class BatchAffine4KVCache(BatchTurboQuantKVCache, Affine4KVCache):
     def _new_single_cache(self):
         cache_class = Affine8KVCache if self.bits == 8 else Affine4KVCache
         return cache_class(bits=self.bits, seed=self.seed)
+
+    def open_rows(self, rows: int) -> tuple:
+        """Make room for ``rows`` tokens per request; return each one's columns."""
+        self._reserve_columns(self._phys_end + rows)
+        return tuple(self.left_padding.tolist()), tuple(self._ends())
+
+    def append_rows(self, keys, values, layout) -> tuple:
+        """Write a packed step's rows, each behind its own request's last token."""
+        columns = layout.columns(tuple(self._ends()))
+        states = self._quantize_kv(keys[:, :, None], values[:, :, None])
+        for bank, state in zip((self.keys, self.values), states):
+            for field, rows in zip(bank, state):
+                field[layout.request, :, columns] = rows[:, :, 0]
+        width = self._phys_end + layout.cap
+        return tuple(
+            _QuantizedStateProxy(_slice_state(bank, width), width, keys.shape[1])
+            for bank in (self.keys, self.values)
+        )
+
+    def commit_rows(self, kept) -> None:
+        """Keep the first ``kept[r]`` rows a packed step wrote for request ``r``."""
+        self.offset = self.offset + mx.array(kept, dtype=self.offset.dtype)
+        self._set_ends([end + count for end, count in zip(self._ends(), kept)])
+
+    def attend_rows(self, queries, keys, values, scale, spans, layout) -> mx.array:
+        """Attend ``(rows, heads, 1, width)`` queries of a packed step to their spans."""
+        output = _native_attention(
+            self,
+            queries,
+            self._unwrap(keys),
+            self._unwrap(values),
+            scale,
+            None,
+            spans=spans,
+        )
+        if output is not None:
+            return output
+        # One block per request unpacks the bank once instead of once per row.
+        block = layout.spread(queries[:, :, 0]).transpose(0, 2, 1, 3)
+        bounds = layout.spread(spans)[:, None]
+        columns = mx.arange(keys.shape[2])
+        mask = (columns >= bounds[..., :1]) & (columns < bounds[..., 1:2])
+        single = self._new_single_cache()
+        single.key_codec, single.value_codec = self.key_codec, self.value_codec
+        output = single.attention(block, keys, values, scale, mask)
+        return layout.pack(output.transpose(0, 2, 1, 3))[:, :, None]
 
     def _attention_mask(self, mask, query_length, tokens):
         causal = isinstance(mask, str) and mask == "causal"

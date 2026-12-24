@@ -495,13 +495,17 @@ class BatchTurboQuantKVCache(TurboQuantKVCache):
         self._set_ends([end - n for end, n in zip(ends, counts)])
         return max(counts)
 
-    def _update_rows(self, keys: mx.array, values: mx.array):
-        """Append ``keys``/``values`` row by row at each row's own end."""
+    def _quantize_kv(self, keys: mx.array, values: mx.array):
         self._ensure_codecs(keys, values)
         new_keys, new_values = self._try_fused_kv_quantize(keys, values)
         if new_keys is None:
             new_keys = self.key_codec.quantize(keys)
             new_values = self.value_codec.quantize(values)
+        return new_keys, new_values
+
+    def _update_rows(self, keys: mx.array, values: mx.array):
+        """Append ``keys``/``values`` row by row at each row's own end."""
+        new_keys, new_values = self._quantize_kv(keys, values)
         ends = self._ends()
         n_new = keys.shape[2]
         used = self._phys_end

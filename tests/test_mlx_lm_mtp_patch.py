@@ -4772,8 +4772,8 @@ def test_vlm_target_drafts_three_requests_like_each_alone(
 
 
 def _tiny_drafter_target(family):
-    if family == "muse":
-        return _tiny_glimmer(0, "plain")
+    if family in ("muse", "muse_affine8"):
+        return _tiny_glimmer(0, "plain" if family == "muse" else "skip_last")
     mx.random.seed(0)
     return _model("qwen4")
 
@@ -4782,6 +4782,7 @@ def _tiny_drafter_target(family):
     "family",
     [
         "muse",
+        "muse_affine8",
         pytest.param(
             "qwen4",
             marks=pytest.mark.skipif(
@@ -4796,7 +4797,7 @@ def test_packed_steps_with_uneven_rows_match_each_request_alone(
     monkeypatch.setattr(packed_rows, "_BANK_STEP", 4)
     prompts = [[1, 2, 3, 4], list(range(10, 22)), list(range(30, 42))]
     limits = [40, 30, 12]
-    device = mx.cpu if family == "muse" else mx.default_device()
+    device = mx.default_device() if family == "qwen4" else mx.cpu
     # mlx-lm: the default generation stream stays on the device it was imported on.
     stream = mx.new_thread_local_stream(device)
     previous_device = mx.default_device()
@@ -4816,7 +4817,7 @@ def test_packed_steps_with_uneven_rows_match_each_request_alone(
         model = _tiny_drafter_target(family)
         model._omlx_mtp_commit_align = 16
         vlm, language_model = model._vlm_model, model._language_model
-        if family == "muse":
+        if family != "qwen4":
             apply_drafter_target(language_model)
         engine = VLMBatchedEngine.__new__(VLMBatchedEngine)
         engine._vlm_model, engine._adapter = vlm, model

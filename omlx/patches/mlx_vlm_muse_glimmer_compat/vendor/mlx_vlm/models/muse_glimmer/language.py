@@ -311,7 +311,11 @@ class Attention(nn.Module):
             keys = self.rope(keys, offset=layout.positions)
         keys, values = cache.append_rows(keys.squeeze(2), values, layout)
         packed = queries.transpose(2, 1, 0, 3)
-        if span_attention.reads(packed, keys):
+        if not isinstance(keys, mx.array):
+            output = cache.attend_rows(
+                queries, keys, values, self.scale, spans, layout
+            ).transpose(2, 1, 0, 3)
+        elif span_attention.reads(packed, keys):
             output = span_attention.span_attention(
                 packed, keys, values, self.scale, spans, layout.leads
             )
