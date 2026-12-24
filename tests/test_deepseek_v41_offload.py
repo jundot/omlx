@@ -472,6 +472,80 @@ def test_memory_decision_and_reload_signature(
         assert before != pool._engine_runtime_signature("v41", settings)
 
 
+def test_status_exports_planned_resident_size_for_unloaded_models(monkeypatch):
+    from test_engine_pool import _make_pool
+
+    from omlx.engine_pool import EngineEntry
+    from omlx.model_settings import ModelSettings
+    from omlx.patches.deepseek_v41.residency import EngramResidencyEstimate
+
+    estimate = EngramResidencyEstimate(True, 1000, 400, 600)
+    monkeypatch.setattr(
+        "omlx.patches.deepseek_v41.residency.deepseek_v41_residency_estimate",
+        lambda _: estimate,
+    )
+
+    def v41_entry():
+        return EngineEntry(
+            model_id="v41",
+            model_path="/fixture",
+            model_type="vlm",
+            engine_type="vlm",
+            config_model_type="deepseek_v41",
+            estimated_size=1000,
+        )
+
+    def status_row(pool, model_id="v41"):
+        return next(m for m in pool.get_status()["models"] if m["id"] == model_id)
+
+    # Forced offload: the unloaded row publishes the mmap plan admission
+    # would use, not the full footprint.
+    pool = _make_pool(ceiling=500)
+    pool._entries["v41"] = v41_entry()
+    row = status_row(pool)
+    assert row["resident_estimated_size"] == 400
+    assert row["estimated_size"] == 1000
+    assert row["loaded"] is False
+
+    # Requested offload through saved settings publishes the same plan.
+    pool = _make_pool(ceiling=1000)
+    pool._settings_manager = SimpleNamespace(
+        get_settings=lambda _: ModelSettings(deepseek_v41_engram_ssd_offload=True)
+    )
+    pool._entries["v41"] = v41_entry()
+    assert status_row(pool)["resident_estimated_size"] == 400
+
+    # A loaded entry keeps the runtime size recorded at load time.
+    pool = _make_pool(ceiling=500)
+    loaded = v41_entry()
+    loaded.runtime_estimated_size = 400
+    pool._entries["v41"] = loaded
+    assert status_row(pool)["resident_estimated_size"] == 400
+
+    # An entry without any offload plan keeps its full estimate.
+    pool = _make_pool(ceiling=500)
+    pool._entries["plain"] = EngineEntry(
+        model_id="plain",
+        model_path="/fixture",
+        model_type="llm",
+        engine_type="batched",
+        config_model_type="llama",
+        estimated_size=1000,
+    )
+    assert status_row(pool, "plain")["resident_estimated_size"] == 1000
+
+    # A sizing failure falls back to the full estimate instead of
+    # failing the whole status payload.
+    pool = _make_pool(ceiling=500)
+    pool._entries["v41"] = v41_entry()
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("geometry unreadable")
+
+    monkeypatch.setattr(pool, "_entry_runtime_resident_size", fail)
+    assert status_row(pool)["resident_estimated_size"] == 1000
+
+
 def test_setting_roundtrip_excludes_shared_profile(tmp_path):
     from omlx.model_settings import ModelSettingsManager
 

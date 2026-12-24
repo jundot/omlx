@@ -785,6 +785,32 @@ class EnginePool:
                 extra += info.resident_bytes
         return base + extra
 
+    def _planned_resident_size(self, model_id: str, entry: EngineEntry) -> int:
+        """Return the resident size admission would plan for an unloaded entry."""
+
+        settings = None
+        if self._settings_manager is not None:
+            get_settings = getattr(self._settings_manager, "get_settings", None)
+            if callable(get_settings):
+                settings = get_settings(model_id)
+        ceiling = None
+        model_type = (entry.config_model_type or "").replace("-", "_").lower()
+        if is_qwen4_exp_model_type(model_type) or model_type == "deepseek_v41":
+            candidate = self._current_ceiling()
+            if candidate <= 0:
+                candidate = self._fallback_admission_ceiling()
+            if candidate > 0:
+                ceiling = candidate
+        settings = self._effective_qwen4_model_settings(
+            entry, settings, ceiling=ceiling
+        )
+        settings = self._effective_deepseek_v41_model_settings(
+            entry, settings, ceiling=ceiling
+        )
+        return self._entry_runtime_resident_size(
+            entry, settings, log_decision=False
+        )
+
     def _dflash_drafter_estimated_bytes(
         self, drafter_id: str, runtime_settings: object
     ) -> int:
@@ -5197,6 +5223,14 @@ class EnginePool:
                 # Report the live footprint of the Splash process group.
                 external_engine = "splash"
                 actual_size = e.engine.process_memory_bytes() or actual_size
+            resident_size = self._entry_resident_size(e)
+            if e.engine is None and e.runtime_estimated_size is None:
+                try:
+                    resident_size = self._planned_resident_size(mid, e)
+                except Exception:
+                    # Status is a monitoring endpoint: one entry whose
+                    # on-disk geometry cannot be read must not fail it.
+                    resident_size = self._entry_resident_size(e)
             models.append(
                 {
                     "id": mid,
@@ -5205,7 +5239,7 @@ class EnginePool:
                     "is_loading": e.is_loading,
                     "loading_started_at": e.loading_started_at,
                     "estimated_size": e.estimated_size,
-                    "resident_estimated_size": self._entry_resident_size(e),
+                    "resident_estimated_size": resident_size,
                     "text_only_size": e.text_only_size,
                     "distributed": deployment is not None,
                     "cluster": (
