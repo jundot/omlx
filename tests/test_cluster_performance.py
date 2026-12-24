@@ -681,7 +681,10 @@ def test_staggered_prompt_queues_and_flushes_every_real_chunk(monkeypatch):
     assert mlx_generate.PromptProcessingBatch.prompt is original_prompt
 
 
-def test_nano_outer_prompt_step_sends_ordered_cache_only_chunks(monkeypatch):
+@pytest.mark.parametrize("concurrency, guard_step", [(1, 128), (2, 512)])
+def test_nano_outer_prompt_step_sends_ordered_cache_only_chunks(
+    monkeypatch, concurrency, guard_step
+):
     sent = []
     monkeypatch.setattr(
         mx.distributed, "send", lambda x, dst: sent.append((dst, x.tolist())) or x
@@ -710,12 +713,26 @@ def test_nano_outer_prompt_step_sends_ordered_cache_only_chunks(monkeypatch):
         prompt_cache=[SimpleNamespace(state=mx.array([0]))],
     )
     tokens = list(range(257))
-    settings = replace(execution_profile("interactive"), prefill_step_size=512)
-    with install_runtime_optimizations(model, _WorkerGroup(), settings, batchable=True):
+    settings = replace(
+        execution_profile("interactive"),
+        prefill_step_size=512,
+        prompt_concurrency=concurrency,
+    )
+    with install_runtime_optimizations(
+        model, _WorkerGroup(), settings, batchable=True
+    ) as capabilities:
+        overlap = capabilities["pipeline_prefill_overlap"]
+        assert overlap.get("guard_step_size", settings.prefill_step_size) == guard_step
         mlx_generate.PromptProcessingBatch.prompt(batch, [tokens])
+    assert batch.prefill_step_size == 512
     assert sent == [(0, [tokens[:128]]), (0, [tokens[128:256]]), (0, [[256]])]
     assert model.projections == [False, False, False]
     assert batch.tokens == [[9, *tokens]]
+
+    with install_runtime_optimizations(
+        model, _WorkerGroup(), settings, batchable=False
+    ) as capabilities:
+        assert "guard_step_size" not in capabilities["pipeline_prefill_overlap"]
 
 
 def test_nano_prefill_disagreement_keeps_both_ranks_on_stock_prompt(monkeypatch):

@@ -432,6 +432,9 @@ def install_runtime_optimizations(
             ),
         ),
     }
+    # Only single-sequence prompt batches are subdivided on the Nano path.
+    if prefill_active and nano_prompt and execution.prompt_concurrency == 1:
+        capabilities["pipeline_prefill_overlap"]["guard_step_size"] = _NANO_PROMPT_CHUNK
     if not sampling_active:
         yield capabilities
         return
