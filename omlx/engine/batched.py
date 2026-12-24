@@ -17,6 +17,7 @@ from typing import Any
 from ..adapter.output_parser import repair_tool_parser
 from ..api.tool_calling import convert_tools_for_template
 from ..api.utils import clean_special_tokens, detect_and_strip_partial
+from ..conversation_date import keep_conversation_date
 from ..lora_adapters import apply_adapter, apply_adapter_set
 from ..model_settings import (
     a8_prefill_on,
@@ -1015,6 +1016,7 @@ class BatchedEngine(BaseEngine):
                 validate_chat_template_kwargs(template_kwargs)
                 if tools and self.grammar_compiler is not None:
                     validate_tool_prefix(messages, tools, is_partial)
+            keep_conversation_date(self._tokenizer, messages, template_kwargs)
             try:
                 return apply_chat_template_with_reasoning_effort_fallback(
                     self._tokenizer,
