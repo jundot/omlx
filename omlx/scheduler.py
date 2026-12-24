@@ -5100,7 +5100,7 @@ class Scheduler:
             )
             n_to_process = min(prefill_step_size, remaining)
 
-            if processed_tokens == 0 and self._should_clear_after_chunk():
+            if processed_tokens == 0 and self._should_clear_prompt_pool(n_tokens):
                 Scheduler._clear_cache(self)
 
             # Boundary-limited step size
@@ -5404,7 +5404,7 @@ class Scheduler:
                 Scheduler._clear_cache(self)
                 raise _PrefillAbortedError(abort_uids, processed_tokens)
 
-            if self._should_clear_after_chunk():
+            if self._should_clear_prompt_pool(n_tokens):
                 Scheduler._clear_cache(self)
             if vlm_embeds is None:
                 self._accrue_decode_debt(time.perf_counter() - _trace_chunk_start)
@@ -5457,7 +5457,7 @@ class Scheduler:
             elif end_tail and processed_tokens > 0 and total_tokens % block_size != 0:
                 self._emit_prefill_tail_snapshot(request, prompt_cache, total_tokens)
 
-        if self._should_clear_after_chunk():
+        if self._should_clear_prompt_pool(n_tokens):
             Scheduler._clear_cache(self)
 
         # Restore _rope_deltas after cached VLM prefill (for decode capture)
@@ -6724,6 +6724,7 @@ class Scheduler:
 
     # Matches ProcessMemoryEnforcer._POOL_RECLAIM_FLOOR.
     _PRE_STORE_POOL_CLEAR_FLOOR_BYTES = 2 * 1024**3
+    _SHORT_PROMPT_POOL_BYTES = 2 * 1024**3
 
     def _clear_pool_before_store(self) -> None:
         """Clear a large pool under pressure before a cache store starts.
@@ -7352,6 +7353,14 @@ class Scheduler:
         if self._memory_limit_bytes <= 0:
             return True
         return self._current_usage_bytes() >= self._memory_limit_bytes
+
+    def _should_clear_prompt_pool(self, prompt_tokens: int) -> bool:
+        if (
+            prompt_tokens <= self.config.prefill_step_size
+            and mx.get_cache_memory() <= self._SHORT_PROMPT_POOL_BYTES
+        ):
+            return False
+        return self._should_clear_after_chunk()
 
     def _prefill_step_size_for_progress(
         self, processed_tokens: int, remaining_tokens: int

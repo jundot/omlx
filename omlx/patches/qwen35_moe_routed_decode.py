@@ -1294,11 +1294,11 @@ def routed_verify_window(block, x):
     return y
 
 
-def routed_grouped_rows(block, x):
+def routed_grouped_rows(block, x, prompt: bool = False):
     """The block's output for ``x`` ([B, L, hidden]) with each expert read once
     for all of its rows, or None outside ``qwen35_moe_grouped_rows``' layout."""
     rows = x.size // x.shape[-1]
-    if not beats_stock_kernels(rows, block.num_experts):
+    if not beats_stock_kernels(rows, block.num_experts, prompt):
         return None
     plan = cached_per_module(block, "_omlx_routed_decode_plan", _build_plan, depth=2)
     if plan is None or plan.grouped_formats is None or plan.dtype != x.dtype:

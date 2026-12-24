@@ -89,7 +89,7 @@ from .qsa_fast import (
     masked_decode_sdpa_rows,
     pool_completed_index_keys,
 )
-from . import attn_fused, hc_fused, qsa_nax, qsa_verify
+from . import attn_fused, hc_fused, qsa_nax, qsa_rows, qsa_verify
 
 _ORIGINAL_DECODE_SELECT_MASK = decode_block_selection_mask
 
@@ -2873,6 +2873,105 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             else self.o_proj(output * mx.sigmoid(gate))
         )
 
+    def _reads_blocks_in_place(self, cache) -> bool:
+        return (
+            type(cache) is QSAKVCache
+            and cache._index_keys is not None
+            and qsa_rows.takes(
+                self.num_attention_heads,
+                self.num_key_value_heads,
+                self.head_dim,
+                self.indexer.compress_ratio,
+                cache._index_keys.dtype,
+            )
+        )
+
+    def _sparse_rows_ready(
+        self, x, mask, cache, position_ids, position_embeddings, target_verify
+    ) -> bool:
+        """A decode step or a verify window of one text request that ends past
+        the block budget."""
+        rows, indexer = x.shape[-2], self.indexer
+        return (
+            self._reads_blocks_in_place(cache)
+            and x.ndim == 3
+            and x.shape[0] == 1
+            and (rows == 1 or (target_verify and rows <= attn_fused.MAX_ROWS))
+            and (mask is None or (isinstance(mask, str) and mask == "causal"))
+            and position_embeddings is None
+            and (
+                position_ids is None
+                or tuple(position_ids.shape) in ((1, rows), (3, 1, rows))
+            )
+            and isinstance(cache.offset, int)
+            and cache._index_offset == cache.offset
+            and (cache.offset + rows) // indexer.compress_ratio > indexer.block_topk
+        )
+
+    def _sparse_rows(self, x, cache, position_ids, target_verify: bool) -> mx.array:
+        """Each row attends its own blocks in place, with the bits of one row alone."""
+        rows, indexer = x.shape[1], self.indexer
+        ratio, past = indexer.compress_ratio, cache.offset
+        fused = (
+            not target_verify or _row_exact_verify_armed()
+        ) and self._fused_projections_ready(x, position_ids)
+        if fused:
+            q_out, projected, v_out, queries, keys, positions = self._fused_prologue(
+                x, past, position_ids
+            )
+            values = v_out.reshape(1, rows, self.num_key_value_heads, -1)
+            keys, values = cache.update_and_fetch(keys, values.transpose(0, 2, 1, 3))
+            gate = q_out.reshape(rows, self.num_attention_heads, 2, -1)[:, :, 1]
+        else:
+            linears = (self.q_proj, self.k_proj, self.v_proj, indexer.index_qk_proj)
+            q_out, keys, values, projected = (
+                _target_verify_linears(linears, x)
+                if target_verify
+                else tuple(linear(x) for linear in linears)
+            )
+            positions = (
+                indexer._default_position_ids(1, past, rows)
+                if position_ids is None
+                else position_ids
+            )
+            queries, keys, values, gate, _ = self._prepare_projected_qkv(
+                q_out, keys, values, cache, position_ids, None, None
+            )
+        projected = projected.reshape(1, rows, -1, indexer.head_dim)
+        cache.update_indexer(projected[:, :, indexer.n_heads :].squeeze(2), positions)
+        index_queries = indexer.q_layernorm(projected[:, :, : indexer.n_heads])
+        index_queries = indexer._apply_rope(index_queries.transpose(0, 2, 1, 3), positions)
+        pooled = cache.pooled_indexer_keys(
+            ratio, indexer.k_layernorm, indexer._apply_rope, cache_tag=indexer
+        )
+        dense = min(rows, max(0, (indexer.block_topk + 1) * ratio - 1 - past))
+        outputs = [
+            q35_language.scaled_dot_product_attention(
+                mx.contiguous(queries[:, :, row : row + 1]),
+                keys[:, :, : past + row + 1],
+                values[:, :, : past + row + 1],
+                cache=cache,
+                scale=self.scale,
+                mask=None,
+            ).transpose(0, 2, 1, 3)
+            for row in range(dense)
+        ]
+        selected = qsa_rows.select_blocks(
+            index_queries[:, :, dense:], pooled, past + dense, indexer.block_topk
+        )
+        outputs.append(
+            qsa_rows.attend_blocks(
+                queries[:, :, dense:], keys, values, selected, past + dense, self.scale
+            )
+        )
+        output = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=1)
+        output = output.reshape(1, rows, -1) * mx.sigmoid(gate).reshape(1, rows, -1)
+        if fused:
+            return self._fused_output(output, rows)
+        if target_verify:
+            return _target_verify_linear(self.o_proj, output)
+        return self.o_proj(output)
+
     def _gathered_text_decode(
         self,
         x: mx.array,
@@ -3608,6 +3707,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 return _VERIFIER._attention(self, x, None, cache, position_ids, None)
             cache.realign_tails()
             mask = _realigned_mask(x, cache, mask)
+        if self._sparse_rows_ready(
+            x, mask, cache, position_ids, position_embeddings, target_verify
+        ):
+            if x.shape[1] > 1:
+                cache._omlx_last_prefill_gathered = True
+            return self._sparse_rows(x, cache, position_ids, target_verify)
+
         if self._gathered_text_decode_eligible(
             x,
             mask,
@@ -6462,7 +6568,7 @@ def _prefill_moe(mlp, x):
     routed, rows = None, x.shape[1]
     if rows > 1 and isinstance(mlp, Qwen3_5MoeSparseMoeBlock):
         limit = getattr(mlp.switch_mlp, INT8_ROUTE_TAG, None) or WEIGHTED_SUM_MIN_TOKENS
-        routed = routed_grouped_rows(mlp, x)
+        routed = routed_grouped_rows(mlp, x, prompt=True)
         if routed is None and rows < limit:
             routed = routed_nax_moe(mlp, x)
     return mlp(x) if routed is None else routed
@@ -7054,9 +7160,14 @@ class LanguageModel(Qwen3_5LanguageModel):
     def _omlx_mtp_sampled_multi_row(self, rows: int, cache) -> bool:
         if rows < _SAMPLED_MULTI_ROW_FROM:
             return False
-        # Invariant: only the one-row kernels skip the rows past a live window.
-        end = cache[self.model.fa_idx].offset + rows
-        return not live_rows.active(rows) or end <= self.args.indexer_budget
+        # Invariant: attention over gathered blocks computes the rows past a live window.
+        kv = cache[self.model.fa_idx]
+        attention = self.model.layers[self.model.fa_idx]["self_attn"]
+        return (
+            not live_rows.active(rows)
+            or kv.offset + rows <= self.args.indexer_budget
+            or attention._reads_blocks_in_place(kv)
+        )
 
     prefills_last_token = True
 

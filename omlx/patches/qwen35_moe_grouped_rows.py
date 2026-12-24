@@ -24,11 +24,15 @@ import mlx.core as mx
 from omlx.custom_kernels import matrix_rows_qmm
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.nax_tiles import NAX_TILE_HEADER
+from omlx.utils.hardware import get_apple_gpu_generation
 
 from . import live_rows
 from .qwen35_moe_router import TOPK_HEADER
 
-_MIN_ROWS = 16
+_M2_ROWS = 8
+_M3_ROWS = 16
+_NAX_ROWS = 10
+_M3_GENERATION = 15
 _ROUTE_WORDS = 4096
 _NAX_TILE_ROWS = 16
 _MATRIX_TILE_ROWS = 8
@@ -41,6 +45,7 @@ _GROUP_SIZES = (64, 128)
 
 _TILES_SOURCE = """
     const uint M = logits_shape[0];
+    const uint LIVE = M;
     const uint WORDS = (M + 31) / 32;
     const uint lid = thread_index_in_threadgroup;
     const uint lane = thread_index_in_simdgroup;
@@ -50,12 +55,12 @@ _TILES_SOURCE = """
     for (uint i = lid; i < E * WORDS; i += THREADS) {
         atomic_store_explicit(&picked[i], 0u, memory_order_relaxed);
     }
-    for (uint row = sg; row < M; row += THREADS / 32) {
+    for (uint row = sg; row < LIVE; row += THREADS / 32) {
         omlx_router_topk<T, E>::template write<TOPK>(
             logits + row * E, lane, routes + row * TOPK, scores + row * TOPK);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-    for (uint i = lid; i < M * TOPK; i += THREADS) {
+    for (uint i = lid; i < LIVE * TOPK; i += THREADS) {
         const uint row = i / TOPK;
         atomic_fetch_or_explicit(&picked[routes[i] * WORDS + row / 32], 1u << (row % 32), memory_order_relaxed);
     }
@@ -513,12 +518,14 @@ def _kernels(nax: bool):
     make = mx.fast.metal_kernel
     lanes = NAX_TILE_HEADER + _HEADER + _NAX_LANES if nax else _HEADER + _MATRIX_LANES
     return (
-        make(
+        live_rows.kernel(
             name="omlx_moe_route_tiles",
             input_names=["logits"],
             output_names=["routes", "scores", "tiles", "tile_count", "passes"],
             header=TOPK_HEADER + _TILE_HEADER,
             source=_TILES_SOURCE,
+            live_source=_TILES_SOURCE.replace("LIVE = M", "LIVE = min(M, live_row_count[0])"),
+            rows=lambda launch: launch["inputs"][0].shape[0],
         ),
         make(
             name="omlx_moe_grouped_experts",
@@ -560,17 +567,20 @@ def _kernels(nax: bool):
     )
 
 
-def beats_stock_kernels(rows: int, experts: int) -> bool:
+def beats_stock_kernels(rows: int, experts: int, prompt: bool = False) -> bool:
     """Whether this GPU runs ``rows`` rows faster with the grouped launch.
 
-    A row's last bits depend on the rows it shares experts with, so a live window
-    keeps the one-row kernels.
+    The M3 has faster kernels for verify steps, but none for a ``prompt``.
     """
-    return (
-        (is_nax_available() or matrix_rows_qmm.runs_here())
-        and _MIN_ROWS <= rows <= _ROUTE_WORDS // experts * 32
-        and not live_rows.active(rows)
-    )
+    if is_nax_available():
+        fewest = _NAX_ROWS
+    elif matrix_rows_qmm.runs_here():
+        fewest = _M2_ROWS
+    elif prompt and get_apple_gpu_generation() == _M3_GENERATION:
+        fewest = _M3_ROWS
+    else:
+        return False
+    return fewest <= rows <= _ROUTE_WORDS // experts * 32
 
 
 def grouped_formats(gate_up, down, shared_gate_up, shared_down, gate, inner: int):

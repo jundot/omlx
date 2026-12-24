@@ -609,6 +609,19 @@ def test_grouped_rows_are_as_close_to_fp32_as_one_token_decode(
     assert not engaged
 
 
+@pytest.mark.parametrize("live", [3, 12])
+def test_grouped_rows_leave_out_the_rows_past_a_live_window(lanes, live, engaged):
+    block = _block(24, bits=4, hidden=2048, inter=512, top_k=8)
+    x = _inputs(16, 1, hidden=2048)
+    one, want = _serial(block, x[:, :live]), _fp32_block(block, x[0, :live])
+    x[:, live:] = mx.nan
+    with live_rows.window(mx.array([live], dtype=mx.uint32), 16):
+        got = _verify(block, x, window=True, row_exact=False)
+    error = mx.linalg.norm(got[0, :live] - want)
+    assert error < 1.1 * mx.linalg.norm(one[0] - want)
+    assert not engaged
+
+
 @pytest.mark.parametrize("bits,rows", [(4, 24), (5, 40)])
 def test_down_columns_left_to_the_last_gate_tile_are_the_same(
     monkeypatch, lanes, bits, rows
@@ -632,20 +645,22 @@ def test_row_exact_windows_and_odd_widths_keep_the_one_row_kernels(
 
 
 @pytest.mark.parametrize(
-    "nax,generation,rows,experts,runs",
+    "nax,generation,rows,experts,verify,prompt",
     [
-        (False, 14, 15, 256, False),
-        (False, 14, 16, 256, True),
-        (True, 17, 512, 256, True),
-        (True, 17, 321, 384, False),
-        (False, 15, 24, 256, False),
+        (False, 14, 7, 256, False, False),
+        (False, 14, 8, 256, True, True),
+        (True, 17, 9, 256, False, False),
+        (True, 17, 512, 256, True, True),
+        (True, 17, 321, 384, False, False),
+        (False, 15, 24, 256, False, True),
+        (False, 16, 24, 256, False, False),
     ],
 )
 def test_grouped_rows_run_where_they_are_faster(
-    monkeypatch, nax, generation, rows, experts, runs
+    monkeypatch, nax, generation, rows, experts, verify, prompt
 ):
     monkeypatch.setattr(grouped, "is_nax_available", lambda: nax)
-    monkeypatch.setattr(matrix_rows_qmm, "get_apple_gpu_generation", lambda: generation)
-    assert grouped.beats_stock_kernels(rows, experts) is runs
-    with live_rows.window(mx.array([5]), rows):
-        assert not grouped.beats_stock_kernels(rows, experts)
+    for module in (grouped, matrix_rows_qmm):
+        monkeypatch.setattr(module, "get_apple_gpu_generation", lambda: generation)
+    assert grouped.beats_stock_kernels(rows, experts) is verify
+    assert grouped.beats_stock_kernels(rows, experts, prompt=True) is prompt
