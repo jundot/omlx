@@ -1010,6 +1010,33 @@ def test_decode_lookup_advises_every_page_before_copying(tmp_path, monkeypatch):
         embed.close()
 
 
+def test_cached_scales_leave_one_read_for_a_cold_row(tmp_path, monkeypatch):
+    path = tmp_path / "scales.safetensors"
+    raw = np.arange(8192 * 64, dtype=np.uint8).reshape(8192, 64) % 120
+    scales = np.arange(8192 * 2, dtype=np.uint8).reshape(8192, 2) % 100 + 60
+    raw_safetensors(path, {"a_weight": (raw, "F8_E4M3"), "b_scale": (scales, "F8_E8M0")})
+    embed = DiskEngramEmbedding(path, "a_weight", "b_scale")
+    first_scale = embed._scales._start + raw.nbytes
+    original, offsets = storage.os.pread, []
+
+    def counted(fd, count, offset):
+        offsets.append(offset)
+        return original(fd, count, offset)
+
+    monkeypatch.setattr(storage.os, "pread", counted)
+    try:
+        enough = storage.SCALE_CACHE_SHARE * scales.nbytes
+        assert storage.cache_scales([embed], enough - 1) is None
+        storage.cache_scales([embed], enough).join()
+        rows = np.arange(0, 8192, 8)
+        (weight, _), (scale, _) = embed._read_rows(rows)
+        np.testing.assert_array_equal(weight, raw[rows])
+        np.testing.assert_array_equal(scale, scales[rows])
+        assert offsets and max(offsets) < first_scale
+    finally:
+        embed.close()
+
+
 def test_wide_mixed_reads_only_read_rows_on_new_pages(tmp_path, monkeypatch):
     path = tmp_path / "mixed.safetensors"
     row_bytes = 519

@@ -25,6 +25,7 @@ from omlx.utils.hardware import get_max_working_set_bytes
 
 from ...oqh.trellis import TrellisExperts, fold_shared
 from ..deepseek_v4.switch_layers import _block_config, _build_mxfp4_blocks
+from ..m5_gather_qmm import split_gate_up_swiglu_rounded
 from . import decode_fused, growth
 from .a8 import dense_a8_pair, routed_experts_a8, shared_expert_a8
 from .activation import (
@@ -389,19 +390,13 @@ class Attention(nn.Module):
             )
         return self.wq_a(x), self.wkv(x)
 
-    def __call__(self, x, cache, shared, start, ced_kv=None, ced_kv_start=None):
+    def __call__(
+        self, x, cache, shared, start, ced_kv=None, ced_kv_start=None, window_rows=0
+    ):
         c, layer = self._config, self._layer
-        ratio, length = c.compress_ratios[layer], x.shape[1]
-        positions = mx.arange(start, start + length)
-        rope_positions = range(start, start + length)
+        ratio = c.compress_ratios[layer]
         query, kv_input = self._input_projections(x)
-        qr = self.q_norm(query)
-        q = rope(
-            self.wq_b(qr).reshape(1, length, c.n_heads, c.head_dim),
-            rope_positions,
-            c,
-            bool(ratio),
-        )
+        rope_positions = range(start, start + x.shape[1])
         new = pack_activation(rope(self.kv_norm(kv_input), rope_positions, c, bool(ratio)))
         old = cache[1]
         # CED clears the stale window whenever bounded replay skips tokens.
@@ -411,14 +406,23 @@ class Attention(nn.Module):
         if verify_state is not None:
             verify_state["window"] = kv
         cache[1] = kv[:, -c.window_size :]
+        x, query, start = x[:, window_rows:], query[:, window_rows:], start + window_rows
+        length = x.shape[1]
+        if not length:
+            return None
+        positions = mx.arange(start, start + length)
+        rope_positions = range(start, start + length)
+        qr = self.q_norm(query)
+        unturned = self.wq_b(qr).reshape(1, length, c.n_heads, c.head_dim)
+        first = start + length - kv.shape[1]
         # List only the causal local window, including the current token.
         if start == 0:
             local = mx.maximum(positions[:, None] - c.window_size + 1, 0)
             local = local + mx.arange(min(length, c.window_size))
         else:
             local = positions[:, None] - c.window_size + 1 + mx.arange(c.window_size)
-        valid = (local >= max(0, start - old_len)) & (local <= positions[:, None])
-        idx = mx.where(valid, local - (start - old_len), -1)[None]
+        valid = (local >= first) & (local <= positions[:, None])
+        idx = mx.where(valid, local - first, -1)[None]
         pooled = mx.zeros((1, 0, c.head_dim // 2 + c.head_dim // 16), mx.uint8)
         ci = mx.zeros((1, length, 0), mx.int32)
         if ratio:
@@ -455,8 +459,9 @@ class Attention(nn.Module):
                     cache, 2, shared["kv"], compressed, kv_start // ratio
                 )
             ci, pooled = shared["idx"], shared["kv"]
+        turned = unturned[..., -c.rope_head_dim :]
         out = nax_packed_sparse_attention(
-            q,
+            unturned,
             kv,
             pooled,
             ci,
@@ -465,7 +470,10 @@ class Attention(nn.Module):
             start,
             ratio,
             c.window_size,
+            q_tail=rope(turned, rope_positions, c, bool(ratio)),
         )
+        if out is None:
+            q = rope(unturned, rope_positions, c, bool(ratio))
         if out is not None:
             heads_major = True
         elif (
@@ -564,6 +572,19 @@ class Expert(nn.Module):
             isinstance(p, QuantizedProjection) and p.quantize_input
             for p in (self.w1, self.w3)
         )
+
+    def sorted_rows(self, x, row_map, indices, weights):
+        if not all(
+            isinstance(p, QuantizedProjection) and p.quantize_input and "bias" not in p
+            for p in (self.w1, self.w3, self.w2)
+        ):
+            return None
+        hidden = split_gate_up_swiglu_rounded(
+            self.w1, self.w3, x, row_map, indices, weights, self._limit
+        )
+        if hidden is None:
+            return None
+        return self.w2.project_quantized(hidden, indices, True)
 
     def __call__(
         self,
@@ -888,16 +909,19 @@ class MoE(nn.Module):
                 else None
             )
             if routed is None:
-                selected = routed_input.reshape(-1, x.shape[-1])[order // shape[-1]][
-                    :, None, :
-                ]
-                routed = self.experts(
-                    selected,
-                    flat[order],
-                    weights.reshape(-1)[order],
-                    sorted_indices=True,
-                    input_quantized=routed_quantized,
-                )
+                rows = routed_input.reshape(-1, 1, x.shape[-1])
+                row_map, ids = order // shape[-1], flat[order]
+                sorted_weights = weights.reshape(-1)[order]
+                if routed_quantized and isinstance(self.experts, Expert):
+                    routed = self.experts.sorted_rows(rows, row_map, ids, sorted_weights)
+                if routed is None:
+                    routed = self.experts(
+                        rows[row_map],
+                        ids,
+                        sorted_weights,
+                        sorted_indices=True,
+                        input_quantized=routed_quantized,
+                    )
             shared = shared_expert_a8(self.shared_experts, x) if a8 else None
             if shared is None:
                 shared = self.shared_experts(
@@ -975,7 +999,9 @@ def _prefill_cache_scope(tokens=256):
     global _prefill_cache_scope_depth, _prefill_cache_scope_saved
     with _prefill_cache_scope_lock:
         if _prefill_cache_scope_depth == 0:
-            limit = _prefill_cache_limit() // (1 if tokens >= 256 else 2)
+            limit = _prefill_cache_limit()
+            if tokens < 256:
+                limit = max(limit // 2, min(limit, int(mx.get_cache_memory())))
             _prefill_cache_scope_saved = mx.set_cache_limit(limit)
         _prefill_cache_scope_depth += 1
     try:
@@ -1098,6 +1124,27 @@ class Block(nn.Module):
         group = self._tensor_group
         return x if group is None else mx.distributed.all_sum(x, group=group)
 
+    def attend(self, x, cache, shared, start, tail=None):
+        rows = x.shape[1]
+        if tail is None or tail >= rows:
+            return self.sum_ranks(self.attn(x, cache, shared, start))
+        span = min(self._config.ced_span(tail), rows)
+        if span < rows:
+            cache[1] = None
+        _keep_ids(shared, tail)
+        full = {}
+        if hasattr(self.attn, "compressor"):
+            full = dict(ced_kv=x, ced_kv_start=start)
+        out = self.attn(
+            x[:, -span:],
+            cache,
+            shared,
+            start + rows - span,
+            window_rows=span - tail,
+            **full,
+        )
+        return out if out is None else self.sum_ranks(out)
+
     def __call__(self, h, pre, cache, shared, start, image_mask, ced_tail=None):
         if (
             ced_tail is None
@@ -1116,60 +1163,19 @@ class Block(nn.Module):
             and getattr(cache, "_mtp_verify_state", None) is not None
         ):
             return decode_fused.decode_block_verify(self, h, pre, cache, shared, start, self._config)
-        ced_kv = ced_kv_start = None
-        if ced_tail is not None:
-            # CED bounded replay: queries, SWA KV and MoE run on the tail
-            # only. The midpoint CSA2 layer still projects global KV from the
-            # full encoder-final hidden states it receives as ced_kv.
-            tail = min(int(ced_tail), h.shape[1])
-            full_len = h.shape[1]
-            if hasattr(self.attn, "compressor"):
-                ap, ao, ac = hc_mixes(
-                    h,
-                    self.hc_attn_fn,
-                    self.hc_attn_scale,
-                    self.hc_attn_base,
-                    self._config,
-                )
-                x = hc_pre_norm(
-                    h, pre, self.attn_norm.weight, self.attn_norm.eps
-                )
-                ced_kv, ced_kv_start = x, start
-                ap, ao, ac = ap[:, -tail:], ao[:, -tail:], ac[:, -tail:]
-            else:
-                h, pre = h[:, -tail:], pre[:, -tail:]
-                ap, ao, ac = hc_mixes(
-                    h,
-                    self.hc_attn_fn,
-                    self.hc_attn_scale,
-                    self.hc_attn_base,
-                    self._config,
-                )
-                x = hc_pre_norm(
-                    h, pre, self.attn_norm.weight, self.attn_norm.eps
-                )
-            if tail < full_len:
-                cache[1] = None
-                _keep_ids(shared, tail)
-            h, pre, x = h[:, -tail:], pre[:, -tail:], x[:, -tail:]
-            if image_mask is not None:
-                image_mask = image_mask[:, -tail:]
-            start = start + full_len - tail
-        else:
-            ap, ao, ac = hc_mixes(
-                h, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self._config
-            )
-            x = hc_pre_norm(h, pre, self.attn_norm.weight, self.attn_norm.eps)
-        h = hc_post(
-            self.sum_ranks(
-                self.attn(
-                    x, cache, shared, start, ced_kv=ced_kv, ced_kv_start=ced_kv_start
-                )
-            ),
-            h,
-            ao,
-            ac,
+        x = hc_pre_norm(h, pre, self.attn_norm.weight, self.attn_norm.eps)
+        attended = self.attend(x, cache, shared, start, ced_tail)
+        if attended is None:
+            return h, pre
+        rows = attended.shape[1]
+        start += h.shape[1] - rows
+        h = h[:, -rows:]
+        if image_mask is not None:
+            image_mask = image_mask[:, -rows:]
+        ap, ao, ac = hc_mixes(
+            h, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base, self._config
         )
+        h = hc_post(attended, h, ao, ac)
         fp, fo, fc = hc_mixes(
             h, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, self._config
         )
@@ -1226,6 +1232,8 @@ def _ced_decoder_input(h, pre, cache, mid, shared, length, tail, skip):
 
 
 class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
+    bounds_prefill_pool = True
+
     def __init__(self, config):
         super().__init__()
         self._config = config
@@ -1403,6 +1411,14 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             return False
         return all(not item.empty() for item in cache) and self._stages_decode_fused()
 
+    def _decoder_rows(self, layer, ced_tail, trims, skip_logits):
+        c = self._config
+        if ced_tail is None or layer < c.n_layers // 2:
+            return None
+        if skip_logits and layer == c.n_layers - 1:
+            return 0
+        return c.ced_tail(layer) if trims else ced_tail
+
     def _restore_pending(self, rc, mid, length, ced_tail):
         current = rc[mid]
         replay = current.deferred
@@ -1458,6 +1474,8 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                 if capture and i in self._config.dspark_target_layer_ids:
                     captured[i] = mx.mean(h, axis=2)
                 tail = self._config.ced_tail(i) if trims else h.shape[1]
+                if j == len(stage) - 1:
+                    tail = 0
                 h, pre = layer(
                     h, pre, rc[j], shared, end - h.shape[1], None, ced_tail=tail
                 )
@@ -1716,87 +1734,24 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         exact_min = max(32, -(-4 * c.n_routed_experts // c.n_activated_experts))
 
         if i >= ced_mid and any(tail is not None for *_, tail in active):
-            if hasattr(layer.attn, "compressor"):
-                ap, ao, ac = hc_mixes(
-                    h, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, c
+            x = hc_pre_norm(h, pre, layer.attn_norm.weight, layer.attn_norm.eps)
+            attn_parts, h_parts, new_active = [], [], []
+            cursor = 0
+            for r, b, e, st, tail in active:
+                rows = c.ced_tail(i) if tail == c.ced_tail() else tail
+                attn_parts.append(
+                    layer.attend(x[:, b:e], rc[r][j], shared_rows[r], st, rows)
                 )
-                x = hc_pre_norm(h, pre, layer.attn_norm.weight, layer.attn_norm.eps)
-                attn_parts, h_parts, ap_parts, ao_parts, ac_parts = [], [], [], [], []
-                new_active = []
-                cursor = 0
-                for r, b, e, st, tail in active:
-                    if tail is not None:
-                        keep = min(int(tail), e - b)
-                        sl = e - keep
-                        new_st = st + (e - b) - keep
-                        if keep < e - b:
-                            rc[r][j][1] = None
-                        attn_parts.append(
-                            layer.attn(
-                                x[:, sl:e],
-                                rc[r][j],
-                                shared_rows[r],
-                                new_st,
-                                ced_kv=x[:, b:e],
-                                ced_kv_start=st,
-                            )
-                        )
-                        h_parts.append(h[:, sl:e])
-                        ap_parts.append(ap[:, sl:e])
-                        ao_parts.append(ao[:, sl:e])
-                        ac_parts.append(ac[:, sl:e])
-                        new_active.append((r, cursor, cursor + keep, new_st, tail))
-                        cursor += keep
-                    else:
-                        attn_parts.append(
-                            layer.attn(x[:, b:e], rc[r][j], shared_rows[r], st)
-                        )
-                        h_parts.append(h[:, b:e])
-                        ap_parts.append(ap[:, b:e])
-                        ao_parts.append(ao[:, b:e])
-                        ac_parts.append(ac[:, b:e])
-                        new_active.append((r, cursor, cursor + (e - b), st, None))
-                        cursor += e - b
-                h = mx.concatenate(h_parts, axis=1)
-                ap = mx.concatenate(ap_parts, axis=1)
-                ao = mx.concatenate(ao_parts, axis=1)
-                ac = mx.concatenate(ac_parts, axis=1)
-                attn_out = mx.concatenate(attn_parts, axis=1)
-                active = new_active
-            else:
-                h_parts, pre_parts, new_active = [], [], []
-                cursor = 0
-                for r, b, e, st, tail in active:
-                    if tail is not None:
-                        keep = min(c.ced_tail(i) if tail == c.ced_tail() else tail, e - b)
-                        sl = e - keep
-                        new_st = st + (e - b) - keep
-                        if keep < e - b:
-                            rc[r][j][1] = None
-                            _keep_ids(shared_rows[r], keep)
-                        h_parts.append(h[:, sl:e])
-                        pre_parts.append(pre[:, sl:e])
-                        new_active.append((r, cursor, cursor + keep, new_st, tail))
-                        cursor += keep
-                    else:
-                        h_parts.append(h[:, b:e])
-                        pre_parts.append(pre[:, b:e])
-                        new_active.append((r, cursor, cursor + (e - b), st, None))
-                        cursor += e - b
-                h = mx.concatenate(h_parts, axis=1)
-                pre = mx.concatenate(pre_parts, axis=1)
-                active = new_active
-                ap, ao, ac = hc_mixes(
-                    h, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, c
-                )
-                x = hc_pre_norm(h, pre, layer.attn_norm.weight, layer.attn_norm.eps)
-                attn_out = mx.concatenate(
-                    [
-                        layer.attn(x[:, b:e], rc[r][j], shared_rows[r], st)
-                        for r, b, e, st, _ in active
-                    ],
-                    axis=1,
-                )
+                keep = attn_parts[-1].shape[1]
+                h_parts.append(h[:, e - keep : e])
+                new_active.append((r, cursor, cursor + keep, st + e - b - keep, tail))
+                cursor += keep
+            h = mx.concatenate(h_parts, axis=1)
+            attn_out = mx.concatenate(attn_parts, axis=1)
+            active = new_active
+            ap, ao, ac = hc_mixes(
+                h, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, c
+            )
         else:
             ap, ao, ac = hc_mixes(
                 h, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, c
@@ -2296,7 +2251,7 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
                             shared,
                             query_start,
                             image_mask,
-                            ced_tail=c.ced_tail(i) if trims else ced_tail if i >= ced_mid else None,
+                            ced_tail=self._decoder_rows(i, ced_tail, trims, skip_logits),
                         )
                     if i == ced_mid and ced_tail is not None:
                         h, pre = _ced_decoder_input(

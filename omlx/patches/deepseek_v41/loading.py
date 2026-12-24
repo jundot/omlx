@@ -17,6 +17,7 @@ from transformers import PreTrainedTokenizerFast
 
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
+from omlx.utils.hardware import get_total_memory_bytes
 
 from ...oqh import format as oqh_format
 from ...oqh.modules import from_tensors as oqh_module
@@ -32,7 +33,13 @@ from .model import Model
 from .moe_offload import ExpertOffloadPlan
 from .processing import Processor
 from .quantization import QuantizedProjection
-from .storage import DiskEngramEmbedding, EngramPrefetch, TensorFile, decode_array
+from .storage import (
+    DiskEngramEmbedding,
+    EngramPrefetch,
+    TensorFile,
+    cache_scales,
+    decode_array,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -546,13 +553,17 @@ def load(
         if model.config.engram_layer_ids:
             model.language_model.set_tokenizer(tokenizer)
         # Load the backbone before reserving RAM for large Engram tables.
+        tables = [
+            layer.engram.embed
+            for layer in model.language_model.pipeline_layers
+            if "engram" in layer and isinstance(layer.engram.embed, DiskEngramEmbedding)
+        ]
         if not engram_ssd_offload:
-            for layer in model.language_model.pipeline_layers:
-                if "engram" in layer and isinstance(
-                    layer.engram.embed, DiskEngramEmbedding
-                ):
-                    layer.engram.embed.make_resident()
+            for table in tables:
+                table.make_resident()
         mx.eval(model.parameters())
+        if engram_ssd_offload and tables:
+            cache_scales(tables, get_total_memory_bytes() - mx.get_active_memory())
         if config.a8_prefill:
             tagged = tag_dense_a8(model.language_model, config.a8_prefill_min_tokens)
             logger.info("DeepSeek V4.1 dense A8 prefill on %d projections", tagged)

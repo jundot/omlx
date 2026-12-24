@@ -17,7 +17,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
-from threading import RLock
+from threading import RLock, Thread
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -171,6 +171,28 @@ class TensorFile:
             for page in np.unique(np.concatenate((first, last))).tolist():
                 self._mapping.madvise(mmap.MADV_WILLNEED, page * PAGE_SIZE, PAGE_SIZE)
 
+    def tensor_bytes(self, key):
+        start, end = self.header[key]["data_offsets"]
+        return end - start
+
+    def fill_file_cache(self, key):
+        """Read ``key`` once, so that its rows come from the evictable file cache."""
+        with self._lock:
+            if self._mapping is None:
+                return
+            fd = os.dup(self._file.fileno())
+            start, end = (self._start + o for o in self.header[key]["data_offsets"])
+        block = bytearray(RESIDENT_READ_BYTES)
+        try:
+            for offset in range(start, end, len(block)):
+                if self._mapping is None or not os.preadv(fd, [block], offset):
+                    return
+        finally:
+            os.close(fd)
+        with self._lock:
+            if self._mapping is not None:
+                self._pages_seen()[start // PAGE_SIZE : (end - 1) // PAGE_SIZE + 1] = 1
+
     def read(self, key, rows=None, *, metal_backed=False):
         with self._lock:
             if self._mapping is None:
@@ -308,16 +330,20 @@ class TensorFile:
 
     def _unseen_rows(self, rows, base, row_bytes):
         """Unseen pages and a mask of rows touching any of those pages."""
+        seen = self._pages_seen()
+        offsets = base + rows.reshape(-1) * row_bytes
+        first = offsets // PAGE_SIZE
+        last = (offsets + row_bytes - 1) // PAGE_SIZE
+        cold = (seen[first] == 0) | (seen[last] == 0)
+        pages = np.unique(np.concatenate((first[cold], last[cold])))
+        return pages[seen[pages] == 0], cold
+
+    def _pages_seen(self):
         if self._seen_pages is None:
             self._seen_pages = np.zeros(
                 (self._file_size + PAGE_SIZE - 1) // PAGE_SIZE, dtype=np.uint8
             )
-        offsets = base + rows.reshape(-1) * row_bytes
-        first = offsets // PAGE_SIZE
-        last = (offsets + row_bytes - 1) // PAGE_SIZE
-        cold = (self._seen_pages[first] == 0) | (self._seen_pages[last] == 0)
-        pages = np.unique(np.concatenate((first[cold], last[cold])))
-        return pages[self._seen_pages[pages] == 0], cold
+        return self._seen_pages
 
     def close(self):
         with self._lock:
@@ -451,6 +477,11 @@ class DiskEngramEmbedding(nn.Module):
             if self._scales is not self._weights:
                 self._scales.close()
 
+    def scale_tensors(self):
+        """``(file, key)`` of the tensors that hold a few bytes for every row."""
+        keys = (self._scale_key, self._bias_key)
+        return [(self._scales, key) for key in keys if key is not None]
+
     def selected_bytes(self, rows):
         total = 0
         for reader, key in (
@@ -518,6 +549,29 @@ class DiskEngramEmbedding(nn.Module):
             self._weights.close()
             if self._scales is not self._weights:
                 self._scales.close()
+
+
+SCALE_CACHE_SHARE = 8
+
+
+def cache_scales(embeds, free_bytes):
+    """Fill the file cache with the tables' scales on a thread of its own, if they
+    take a small enough share of ``free_bytes`` to stay there.
+
+    A cold row costs one page read for its weights and one for each of its scales.
+    """
+    tensors = [t for embed in embeds for t in embed.scale_tensors()]
+    size = sum(file.tensor_bytes(key) for file, key in tensors)
+    if size > free_bytes // SCALE_CACHE_SHARE:
+        return None
+
+    def fill():
+        for file, key in tensors:
+            file.fill_file_cache(key)
+
+    thread = Thread(target=fill, name="v41-engram-scales", daemon=True)
+    thread.start()
+    return thread
 
 
 # Include packed rows and their IDs for wider prefill chunks. Only one read

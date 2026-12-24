@@ -108,6 +108,8 @@ from typing import NamedTuple, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from omlx.patches.deepseek_v41.activation import quantize_swiglu_activation
+
 logger = logging.getLogger(__name__)
 
 # Output tile width and column simdgroups (fixed; the Metal source assumes
@@ -330,6 +332,7 @@ struct AffineQ {
   using WT = T;
   STEEL_CONST int kBits = BITS;
   STEEL_CONST int kGroup = GS;
+  STEEL_CONST bool kWordwise = false;
   const device T* scales;
   const device T* biases;
 
@@ -355,6 +358,7 @@ struct RowQ {
   using WT = T;
   STEEL_CONST int kBits = BITS;
   STEEL_CONST int kGroup = GS;
+  STEEL_CONST bool kWordwise = false;
   const device T* rscale;
   int row_groups;
 
@@ -383,6 +387,7 @@ struct Fp4Q {
   using WT = bfloat;
   STEEL_CONST int kBits = 4;
   STEEL_CONST int kGroup = GS;
+  STEEL_CONST bool kWordwise = true;
   const device uint8_t* scales;
 
   struct P {
@@ -395,14 +400,33 @@ struct Fp4Q {
   METAL_FUNC P params(const int g) const thread {
     uint8_t sb = scales[g];
     if constexpr (GS == 16) {
-      return P{float(static_cast<bfloat>(*(thread fp8_e4m3*)(&sb)))};
+      return P{16384.0f * float(static_cast<bfloat>(*(thread fp8_e4m3*)(&sb)))};
     } else {
-      return P{float(static_cast<bfloat>(*(thread fp8_e8m0*)(&sb)))};
+      return P{16384.0f * float(static_cast<bfloat>(*(thread fp8_e8m0*)(&sb)))};
     }
   }
+  // An e2m1 code is a half whose exponent is 14 lower; the group scale holds 2^14.
   METAL_FUNC static WT dq(thread const P& p, const uint32_t q) {
-    uint8_t qb = uint8_t(q);
-    return static_cast<WT>(p.s * float(*(thread fp4_e2m1*)(&qb)));
+    return static_cast<WT>(
+        p.s * float(as_type<half>(ushort(((q & 7) << 9) | ((q & 8) << 12)))));
+  }
+  // dq of a word: codes i and i + 4 are unpacked together.
+  METAL_FUNC static vec<WT, 8> dq_word(thread const P& p, const uint32_t w) {
+    constexpr uint32_t kValue = 0x0E000E00u;
+    constexpr uint32_t kSign = 0x80008000u;
+    const half2 h0 = as_type<half2>(((w << 9) & kValue) | ((w << 12) & kSign));
+    const half2 h1 = as_type<half2>(((w << 5) & kValue) | ((w << 8) & kSign));
+    const half2 h2 = as_type<half2>(((w << 1) & kValue) | ((w << 4) & kSign));
+    const half2 h3 = as_type<half2>(((w >> 3) & kValue) | (w & kSign));
+    vec<WT, 8> v;
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < 2; i++) {
+      v[i * 4] = static_cast<WT>(p.s * float(h0[i]));
+      v[i * 4 + 1] = static_cast<WT>(p.s * float(h1[i]));
+      v[i * 4 + 2] = static_cast<WT>(p.s * float(h2[i]));
+      v[i * 4 + 3] = static_cast<WT>(p.s * float(h3[i]));
+    }
+    return v;
   }
 };
 
@@ -411,6 +435,7 @@ struct Fp8Q {
   using WT = bfloat;
   STEEL_CONST int kBits = 8;
   STEEL_CONST int kGroup = GS;
+  STEEL_CONST bool kWordwise = false;
   const device uint8_t* scales;
 
   struct P {
@@ -458,12 +483,23 @@ struct ActArgs {
   float beta;
   float gate_scale;
   float up_scale;
+  const device float* route_weights;
+  threadgroup float* peaks;
+  uint sgid;
 };
 
 // Activation epilogue of a paired simdgroup block (defined with the
 // activation kernels only; see _ACT_HEADER).
 template <typename T, int EPI, typename DTile>
 METAL_FUNC void store_act(
+    thread const DTile& D,
+    device T* y,
+    const int ld,
+    const int rows,
+    thread const ActArgs<T>& args);
+
+template <typename T, typename DTile>
+METAL_FUNC void store_rounded(
     thread const DTile& D,
     device T* y,
     const int ld,
@@ -606,9 +642,13 @@ struct TileLoader {
       for (short i = 0; i < kWords; i++) {
         if (col + i * kPer < k_valid) {
           vec<WT, kPer> v;
-          STEEL_PRAGMA_UNROLL
-          for (short j = 0; j < kPer; j++) {
-            v[j] = Q::dq(p[i / kWPG], (raw[i] >> (kBits * j)) & kMask);
+          if constexpr (Q::kWordwise) {
+            v = Q::dq_word(p[i / kWPG], raw[i]);
+          } else {
+            STEEL_PRAGMA_UNROLL
+            for (short j = 0; j < kPer; j++) {
+              v[j] = Q::dq(p[i / kWPG], (raw[i] >> (kBits * j)) & kMask);
+            }
           }
           *(threadgroup vec<WT, kPer>*)(dst + i * kPer) = v;
         }
@@ -936,7 +976,9 @@ METAL_FUNC void gather_seg(
       }
     }
 
-    if constexpr (kPair) {
+    if constexpr (EPI == 4) {
+      store_rounded<T>(Dtile, y + tm * ldy + tn / 2, ldy, int(sgp_sm), args);
+    } else if constexpr (kPair) {
       if (sg_active) {
         store_act<T, EPI>(
             Dtile, y + tm * ldy + tn / 2, ldy, int(sgp_sm), args);
@@ -1081,7 +1123,14 @@ METAL_FUNC void gather_db(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  if constexpr (kPair) {
+  if constexpr (EPI == 4) {
+    store_rounded<T>(
+        D,
+        y + size_t(row_start + m0) * half_n + w_col + (kSN / 2) * (sgid % kWN),
+        half_n,
+        rows,
+        args);
+  } else if constexpr (kPair) {
     if (rows > 0) {
       store_act<T, EPI>(
           D,
@@ -1262,6 +1311,59 @@ METAL_FUNC void store_act(
   }
 }
 
+template <typename T, typename DTile>
+METAL_FUNC void store_rounded(
+    thread const DTile& D,
+    device T* y,
+    const int ld,
+    const int rows,
+    thread const ActArgs<T>& a) {
+  const short2 sc = BaseNAXFrag::get_coord();
+  const int row0 = kSM * int(a.sgid / kWN);
+  const int side = int(a.sgid % kWN);
+  float4 v[kTM][2];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (short i = 0; i < kTM; i++) {
+    for (short h = 0; h < 2; h++) {
+      const int r = i * 16 + h * 8 + sc.y;
+      const float route = a.route_weights[row0 + min(r, max(rows, 1) - 1)];
+      for (short j = 0; j < 4; j++) {
+        const float g = min(float(static_cast<T>(D.frag_at(i, 0)[h * 4 + j])), a.bound);
+        const float u = clamp(float(static_cast<T>(D.frag_at(i, 1)[h * 4 + j])), -a.bound, a.bound);
+        const float low = 1.0f / (1.0f + metal::precise::exp(abs(g)));
+        const float sigmoid = g < 0 ? low : 1.0f - low;
+        v[i][h][j] = float(static_cast<T>(((g * sigmoid) * u) * route));
+      }
+      float peak = max(max(abs(v[i][h].x), abs(v[i][h].y)), max(abs(v[i][h].z), abs(v[i][h].w)));
+      peak = max(peak, simd_shuffle_xor(peak, 1u));
+      peak = max(peak, simd_shuffle_xor(peak, 8u));
+      if (sc.x == 0) {
+        a.peaks[(row0 + r) * kWN + side] = peak;
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (short i = 0; i < kTM; i++) {
+    for (short h = 0; h < 2; h++) {
+      const int r = i * 16 + h * 8 + sc.y;
+      if (r >= rows) {
+        continue;
+      }
+      const threadgroup float* peaks = a.peaks + (row0 + r) * kWN;
+      const float amax = max(max(peaks[0], peaks[1]), 1e-4f);
+      const uint bits = as_type<uint>(amax * (1.0f / 448.0f));
+      const int exponent = int((bits >> 23) & 0xFFu) - 127 + int((bits & 0x7FFFFFu) != 0u);
+      const float scale = as_type<float>(uint(exponent + 127) << 23);
+      const float4 scaled = clamp(v[i][h] / scale, -448.0f, 448.0f);
+      const float4 m = abs(scaled);
+      const int4 steps = max(int4((as_type<uint4>(m) >> 23) & 0xFFu) - 130, int4(-9));
+      const float4 step = as_type<float4>(uint4(steps + 127) << 23);
+      *(device vec<T, 4>*)(y + size_t(r) * ld + sc.x) =
+          vec<T, 4>(sign(scaled) * min(rint(m / step) * step, 448.0f) * scale);
+    }
+  }
+}
+
 } // namespace omlx_gqmm
 """
 
@@ -1301,22 +1403,22 @@ _FP_SPLIT_INIT = """const bool up_row = omlx_gqmm::loads_up<G>(
     const device uint8_t* w_sel = (const device uint8_t*)(up_row ? wu : w);"""
 
 
-def _act_source(q_type: str, q_init: str, mapped: bool, oai: bool = False) -> str:
+_OAI_ARGS = "T(0), oai[0], oai[1], oai[2], gsc[desc.y], usc[desc.y]"
+_ROUNDED_ARGS = """T(0), 0.0f, bound[0], 0.0f, 0.0f, 0.0f, routes + desc.x,
+        (threadgroup float*)Ws, simdgroup_index_in_threadgroup"""
+
+
+def _act_source(q_type: str, q_init: str, mapped: bool, split_args: str = "") -> str:
     # Mapped kernels read the sorted rows through the ``rmap`` input; the
     # others pass ``tiles`` as the (unread) row map.
-    # ``oai`` selects the split gate/up and SwiGLU-OAI operands.
     return _ACT_SOURCE_TMPL.format(
         q_type=q_type,
-        q_init=_FP_SPLIT_INIT if oai else q_init,
-        args=(
-            "T(0), oai[0], oai[1], oai[2], gsc[desc.y], usc[desc.y]"
-            if oai
-            else "lim[0]"
-        ),
+        q_init=_FP_SPLIT_INIT if split_args else q_init,
+        args=split_args or "lim[0]",
         mapped="true" if mapped else "false",
-        split="true" if oai else "false",
+        split="true" if split_args else "false",
         rmap="rmap" if mapped else "tiles",
-        w="w_sel" if oai else "(const device uint8_t*)w",
+        w="w_sel" if split_args else "(const device uint8_t*)w",
     )
 
 
@@ -1331,8 +1433,9 @@ _FP8_ACT_SOURCE = _act_source(*_FP8_MM_Q, mapped=False)
 _AFFINE_ACT_MAP_SOURCE = _act_source(*_AFFINE_Q, mapped=True)
 _FP_ACT_MAP_SOURCE = _act_source(*_FP_Q, mapped=True)
 _FP8_ACT_MAP_SOURCE = _act_source(*_FP8_MM_Q, mapped=True)
-_FP_OAI_SOURCE = _act_source(*_FP_Q, mapped=False, oai=True)
-_FP_OAI_MAP_SOURCE = _act_source(*_FP_Q, mapped=True, oai=True)
+_FP_OAI_SOURCE = _act_source(*_FP_Q, mapped=False, split_args=_OAI_ARGS)
+_FP_OAI_MAP_SOURCE = _act_source(*_FP_Q, mapped=True, split_args=_OAI_ARGS)
+_FP_ROUNDED_MAP_SOURCE = _act_source(*_FP_Q, mapped=True, split_args=_ROUNDED_ARGS)
 
 _AFFINE_SPLIT_ACT = _ACT_SOURCE_TMPL.format(
     q_type=_AFFINE_Q[0],
@@ -1352,6 +1455,7 @@ _AFFINE_SPLIT_ACT = _ACT_SOURCE_TMPL.format(
 _EPI_SWIGLU = 1
 _EPI_CLAMPED = 2
 _EPI_OAI = 3
+_EPI_ROUNDED = 4
 
 _SCHED_SEG = 0
 _SCHED_DB = 1
@@ -1419,9 +1523,13 @@ def _get_act_kernel(kind: str):
             "affine_act": ["biases"],
             "affine_split_act": ["biases", "wu", "su", "bu"],
             "fp_oai": ["wu", "su"],
+            "fp_rounded": ["wu", "su"],
         }.get(family, [])
         inputs += ["tiles", "tile_count", "params"]
-        inputs += ["oai", "gsc", "usc"] if family == "fp_oai" else ["lim"]
+        inputs += {
+            "fp_oai": ["oai", "gsc", "usc"],
+            "fp_rounded": ["bound", "routes"],
+        }.get(family, ["lim"])
         if mapped:
             inputs.append("rmap")
         source = {
@@ -1434,6 +1542,7 @@ def _get_act_kernel(kind: str):
             "fp_act_map": _FP_ACT_MAP_SOURCE,
             "fp8_act_map": _FP8_ACT_MAP_SOURCE,
             "fp_oai_map": _FP_OAI_MAP_SOURCE,
+            "fp_rounded_map": _FP_ROUNDED_MAP_SOURCE,
         }[kind]
         name = {
             "affine_act": "omlx_gqmm_affine_swiglu",
@@ -1441,6 +1550,7 @@ def _get_act_kernel(kind: str):
             "fp_act": "omlx_gqmm_mxfp4_swiglu",
             "fp8_act": "omlx_gqmm_mxfp8_swiglu",
             "fp_oai": "omlx_gqmm_fp4_swiglu_oai",
+            "fp_rounded": "omlx_gqmm_mxfp4_swiglu_rounded",
         }[family]
         kernel = mx.fast.metal_kernel(
             name=name + ("_map" if mapped else ""),
@@ -1455,7 +1565,7 @@ def _get_act_kernel(kind: str):
 
 def _get_kernel(kind: str):
     global _header_failed
-    if kind.removesuffix("_map").endswith(("_act", "_oai")):
+    if kind.removesuffix("_map").endswith(("_act", "_oai", "_rounded")):
         return _get_act_kernel(kind)
     kernel = _kernels.get(kind)
     if kernel is not None or _header_failed:
@@ -1635,6 +1745,7 @@ def _launch(
     row_map=None,
     up=None,
     expert_scales=None,
+    route_weights=None,
 ):
     scan = _get_kernel("scan")
     kind = {"affine": "affine", "mxfp8": "fp8", "oqh": "row"}.get(mode, "fp")
@@ -1644,7 +1755,7 @@ def _launch(
         if mode == "affine" and up is not None:
             kind = "affine_split_act"
         else:
-            kind += "_oai" if epi == _EPI_OAI else "_act"
+            kind += {_EPI_OAI: "_oai", _EPI_ROUNDED: "_rounded"}.get(epi, "_act")
     if row_map is not None:
         kind += "_map"
     mm = _get_kernel(kind)
@@ -1679,6 +1790,8 @@ def _launch(
     if epi == _EPI_OAI:
         inputs.append(mx.array(limit, dtype=mx.float32))
         inputs += [scale.astype(mx.float32) for scale in expert_scales]
+    elif epi == _EPI_ROUNDED:
+        inputs += [mx.array([limit], dtype=mx.float32), route_weights]
     elif epi:
         # The clip bound converts like the unfused path's Python-float
         # operand of mx.clip (float, then the activation dtype).
@@ -2346,4 +2459,68 @@ def split_affine_swiglu(x, gate, up, indices, row_map, limit, *, bits, group_siz
         limit=limit,
         row_map=row_map,
         up=up,
+    )
+
+
+def _self_test_rounded(key: tuple) -> bool | None:
+    dtype, mode, bits, group_size, plan, _, align_k, _, limit = key
+    k = _canary_k(plan, align_k)
+    try:
+        m = sum(_CANARY_COUNTS)
+        t = m // 3
+        row_scale = mx.power(10.0, mx.linspace(-1.0, 1.2, t)).reshape(t, 1, 1)
+        w, scales, _, _, _, idx = _canary_problem(
+            dtype, mode, bits, group_size, 2 * _BN, k
+        )
+        x = (mx.random.normal((t, 1, k), key=mx.random.key(0x70E)) * row_scale).astype(dtype)
+        row_map = ((mx.arange(m, dtype=mx.uint32) * 7 + 3) % t).astype(mx.uint32)
+        routes = mx.random.uniform(0.01, 1.5, (m,), key=mx.random.key(0x70F))
+        gate, up = ((w[:, a:b], scales[:, a:b]) for a, b in ((0, _BN), (_BN, None)))
+        tail = (idx, group_size, bits, mode, plan, None)
+        out = _launch(
+            x, *gate, None, *tail, epi=_EPI_ROUNDED, limit=limit, row_map=row_map,
+            up=up, route_weights=routes,
+        )
+        parts = [_launch(x[row_map], *part, None, *tail) for part in (gate, up)]
+        if out is None or any(part is None for part in parts):
+            return False
+        return _bits_equal(out, quantize_swiglu_activation(*parts, routes, dtype, limit))
+    except Exception as e:
+        if "transformation" in str(e):
+            return None
+        logger.warning("NAX rounded SwiGLU self-test raised for %s: %s", _describe(key), e)
+        return False
+
+
+def sorted_gather_qmm_swiglu_rounded(
+    x, gate, up, indices, row_map, route_weights, *, limit, plan=None
+):
+    """DeepSeek V4.1's routed gate and up projections in one kernel, or None.
+
+    ``gate`` and ``up`` are the MXFP4 ``(w, scales)`` of ``[E, n, K]`` operands
+    and ``x[row_map]`` the sorted rows. Returns ``[M, 1, n]``: the clamped
+    SwiGLU times ``route_weights``, rounded to FP8 per 32 columns.
+    """
+    (w, scales), (wu, su) = gate, up
+    if wu.shape != w.shape or su.shape != scales.shape or not limit:
+        return None
+    if not supports(x, w, scales, None, indices, 32, 4, "mxfp4", row_map):
+        return None
+    if x.dtype != mx.bfloat16 or route_weights.shape != indices.shape:
+        return None
+    rows, width = int(indices.shape[0]), int(x.shape[2])
+    experts, n = int(w.shape[0]), int(w.shape[1])
+    if (2 * n) % _BN:
+        return None
+    plan = plan or _plan(rows, experts, width, 2 * n)
+    if plan.sched == _SCHED_DB and width % 64:
+        plan = plan._replace(sched=_SCHED_SEG)
+    key = (x.dtype, "mxfp4", 4, 32, plan, True, width % plan.bk == 0)
+    if not _checked(key, _self_test) or not _checked(
+        key + (_EPI_ROUNDED, float(limit)), _self_test_rounded
+    ):
+        return None
+    return _launch(
+        x, w, scales, None, indices, 32, 4, "mxfp4", plan, None, epi=_EPI_ROUNDED,
+        limit=float(limit), row_map=row_map, up=(wu, su), route_weights=route_weights,
     )

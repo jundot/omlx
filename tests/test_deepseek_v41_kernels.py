@@ -630,27 +630,7 @@ def test_mxfp8_gemv_matches_quantized_matmul(n, k, dtype):
     assert mxfp8_gemv(mx.zeros((5, 1, k), dtype), weight, scales) is None
 
 
-@pytest.mark.parametrize("width,distinct", [(4096, 0), (70000, 0), (9000, 3)])
-def test_radix_selection_matches_tile_selection(width, distinct):
-    rng = np.random.default_rng(width)
-    if distinct:
-        # Few distinct scores overflow the gathered threshold bin.
-        data = rng.integers(0, distinct, (1, 3, width)).astype(np.float32)
-    else:
-        data = rng.normal(size=(1, 3, width)).astype(np.float32)
-    data[0, 0, :700] = -np.inf
-    data[0, 1, ::3] = 0.0
-    data[0, 1, 1::3] = -0.0
-    scores = mx.array(data)
-    for count in (1, 512, 2048):
-        _, expected = kernels._tile_topk(scores, count)
-        actual = kernels._radix_topk(scores, count)
-        np.testing.assert_array_equal(
-            np.sort(np.asarray(actual), -1), np.sort(np.asarray(expected), -1)
-        )
-
-
-@pytest.mark.parametrize("width,distinct", [(7, 0), (2048, 0), (4096, 4), (9000, 0)])
+@pytest.mark.parametrize("width,distinct", [(7, 0), (2048, 0), (4096, 4), (9000, 0), (70000, 0), (9000, 3)])
 def test_index_select_matches_selection_pipelines(width, distinct):
     """Decode / verify selection: the tile top-k + sort pipeline (packed_index_topk) and the
     argsort pipeline over candidates (Indexer), ties to the lower position, -inf as -1."""
@@ -698,7 +678,8 @@ def test_deep_prefill_index_selection_matches_full_scores():
     [
         (2, False, 4103, 37),
         (2, True, 4103, 37),
-        (1, False, 65539, 257),  # More than one 64 MiB score group.
+        (1, False, 65539, 257),
+        (1, False, 1027, 300),
     ],
 )
 def test_deep_prefill_candidate_source_matches_full_scores(
@@ -719,13 +700,14 @@ def test_deep_prefill_candidate_source_matches_full_scores(
     lengths = (mx.arange(start + 1, start + length + 1) // ratio)[None, :, None]
     expected_blocks = mx.sort(candidate_block_ids(scores, lengths, 512, 8), -1)
     calls = []
-    original = kernels._radix_topk
+    original = kernels.index_select
 
     def tracked(scores, count):
         calls.append(scores.nbytes)
         return original(scores, count)
 
-    monkeypatch.setattr(kernels, "_radix_topk", tracked)
+    monkeypatch.setattr(kernels, "_SCORE_GROUP_BYTES", 64 << 20)
+    monkeypatch.setattr(kernels, "index_select", tracked)
     actual, blocks = kernels.packed_index_topk(
         q, keys, weights, start, ratio, 512, block_count=512, block_size=8
     )
