@@ -29,14 +29,14 @@ from ...oq import (
     _refine_expert_grams,
 )
 from ...oqh import format as oqh_format
+from ...oqh import remote_search
 from .convert import iter_source_weights, source_engram_tables, strip_draft_config
 from .oq_inventory import projection_inventory
 from .oqh import (
-    expert_layer,
-    iter_expert_grams,
+    iter_layer_grams,
     plan_widths,
     planned_bytes,
-    write_experts,
+    write_oqh,
 )
 from .sharding import ShardWriter
 from .storage import TensorFile, decode_array
@@ -396,31 +396,14 @@ def refine_experts(source, destination, weight_map, quantized, progress=None):
     }
     if not names:
         return {"status": "skipped", "reason": "no affine routed experts"}
-    grams = iter_expert_grams(
+    grams = iter_layer_grams(
         source,
-        {expert_layer(name) for name in names},
+        names,
         num_samples=_OQE_REFINE_SAMPLES,
         seq_length=_OQE_REFINE_SEQ_LENGTH,
     )
     return _refine_expert_grams(
-        destination,
-        weight_map,
-        quantized,
-        names,
-        (
-            (
-                i,
-                {
-                    f"language_model.layers.{i}.ffn.experts.{part}": getattr(
-                        experts, part
-                    )
-                    for part in ("w1", "w3", "w2")
-                },
-                collector,
-            )
-            for i, experts, collector in grams
-        ),
-        progress,
+        destination, weight_map, quantized, names, grams, progress
     )
 
 
@@ -446,6 +429,7 @@ def quantize(
     imatrix_seq_length=512,
     preserve_ngram_table=False,
     hadamard=False,
+    search_helpers=(),
 ):
     from ...oq import (
         _OQ_BPW_TARGETS,
@@ -515,6 +499,7 @@ def quantize(
             imatrix_num_samples=imatrix_num_samples,
             imatrix_seq_length=imatrix_seq_length,
             progress_callback=progress_callback,
+            hadamard=hadamard,
         )
         budget["remaining_weights"].update(
             {key: preparation[key] for key in ("tensor_bytes", "effective_bpw")}
@@ -524,14 +509,16 @@ def quantize(
             + budget["engram"]["tensor_bytes"]
         )
     # oQh experts: the bytes their affine plan holds buy the widths.
-    widths, oqh_planned = {}, 0
+    widths, oqh_planned, shapes, scores, routed = {}, 0, {}, {}, None
     if hadamard:
         inventory = projection_inventory(
             source, config, mapping, preserve_mtp=preserve_mtp
         )
         scores = {str(k): v for k, v in (preparation.get("sensitivity") or {}).items()}
-        widths = plan_widths(inventory, allocation, scores)
+        routed = preparation.get("routed_sensitivity")
+        widths = plan_widths(inventory, allocation, scores, routed)
         oqh_planned = planned_bytes(inventory, allocation, widths)
+        shapes = {name: tuple(inventory[name]["shape"]) for name in widths}
     destination.parent.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(destination.parent).free < budget["tensor_bytes"] + 1024**3:
         raise OSError("Insufficient space for V4.1 export plus 1 GiB headroom")
@@ -692,19 +679,27 @@ def quantize(
                 )
     oqh_report = None
     if widths:
-        oqh_report = write_experts(
-            source,
-            writer,
-            widths,
-            num_samples=imatrix_num_samples,
-            seq_length=imatrix_seq_length,
-            progress=lambda done, total: _emit_progress(
-                progress_callback,
-                "oqh",
-                99,
-                f"V4.1 oQh experts: layer {done}/{total}",
-            ),
-        )
+        with remote_search.helper_search(search_helpers) as search:
+            oqh_report = write_oqh(
+                source,
+                writer,
+                widths,
+                shapes,
+                scores,
+                routed_scores=routed,
+                num_samples=imatrix_num_samples,
+                seq_length=imatrix_seq_length,
+                progress=lambda done, total: _emit_progress(
+                    progress_callback,
+                    "oqh",
+                    99,
+                    remote_search.progress_detail(
+                        f"V4.1 oQh trellis encode {100 * done / max(total, 1):.0f}%",
+                        search,
+                    ),
+                ),
+                search=search,
+            )
         if oqh_report["bytes"] > oqh_planned:
             raise ValueError("V4.1 oQh experts exceed their affine budget")
         report["oqh"] = {k: v for k, v in oqh_report.items() if k != "entries"}
@@ -747,7 +742,7 @@ def quantize(
     }
     if oqh_report is not None:
         config[oqh_format.CONFIG_KEY] = {
-            "version": oqh_format.FORMAT_VERSION,
+            "version": oqh_format.TRELLIS_VERSION,
             "tensors": oqh_report["entries"],
         }
     for name in (
@@ -790,18 +785,19 @@ def prepare_affine_conversion(
     imatrix_num_samples,
     imatrix_seq_length,
     progress_callback,
+    hadamard=False,
 ):
     from ...oq import (
         _OQE_CALIB_DATASET,
-        _base_bits_for_level,
+        _SENS_NUM_SAMPLES,
         _emit_progress,
         _load_or_collect_imatrix,
+        _measure_sensitivity_from_model,
         _normalize_sensitivity_map_override,
         _source_imatrix_signature,
     )
     from .loading import load
     from .oq_inventory import build_affine_plan, projection_inventory
-    from .sensitivity import measure_sensitivity
 
     if imatrix_num_samples < 1 or imatrix_seq_length < 1:
         raise ValueError(
@@ -857,36 +853,30 @@ def prepare_affine_conversion(
     )
     if sensitivity is None:
         _emit_progress(
-            progress_callback, "sensitivity", 10, "Measuring V4.1 layer distortion"
+            progress_callback, "sensitivity", 10, "Measuring V4.1 layer sensitivity"
         )
         model, processor = load(calibration_source, engram_ssd_offload=True)
         try:
-
-            def progress(phase, done, total):
-                start, span = (10, 3) if phase == "capture" else (13, 7)
-                _emit_progress(
-                    progress_callback,
-                    "sensitivity",
-                    start + span * done / total,
-                    f"V4.1 {phase} {done}/{total}",
-                )
-
-            sensitivity = measure_sensitivity(
+            sensitivity = _measure_sensitivity_from_model(
                 model,
                 processor.tokenizer,
-                bits=_base_bits_for_level(oq_level),
-                progress=progress,
+                sensitivity_config,
+                oq_level,
+                num_samples=_SENS_NUM_SAMPLES,
+                seq_length=256,
+                hadamard=hadamard,
             )
         finally:
             model.close()
             del model, processor
             mx.synchronize()
             mx.clear_cache()
+    routed = sensitivity_config.get("_oq_routed_sensitivity_map")
     inventory = projection_inventory(source, config, mapping, preserve_mtp=preserve_mtp)
     allocation, report = build_affine_plan(
         inventory,
         budget,
-        config,
+        {**config, "_oq_routed_sensitivity_map": routed},
         imatrix,
         sensitivity,
         oq_level=oq_level,
@@ -898,6 +888,7 @@ def prepare_affine_conversion(
         imatrix_cache_reused=imatrix.reused,
         expert_coverage=coverage,
         sensitivity=sensitivity,
+        routed_sensitivity=routed,
         calibration_model=str(calibration_source),
         uncalibrated_policy="preserve_source_precision",
     )

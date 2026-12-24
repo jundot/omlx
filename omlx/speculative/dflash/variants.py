@@ -26,11 +26,11 @@ def gated_mlp(mlp, x: mx.array) -> mx.array:
     up = getattr(mlp, "up_proj", None)
     # The fused kernel computes SiLU gating; MLPs with their own activation
     # (MiniMax SwiGLU-OAI) run their module.
-    if (
-        gate is not None
-        and not hasattr(mlp, "act_fn")
-        and qwen35_verify_qmm.sg8_swiglu_eligible(gate, up, x)
-    ):
+    silu = gate is not None and not hasattr(mlp, "act_fn")
+    if silu and qwen35_verify_qmm.shares_launch(x, gate, up):
+        gated, hidden = qwen35_verify_qmm.project(x, gate, up)
+        return qwen35_verify_qmm.project(nn.silu(gated) * hidden, mlp.down_proj)[0]
+    if silu and qwen35_verify_qmm.sg8_swiglu_eligible(gate, up, x):
         batch, length, width = x.shape
         hidden = qwen35_verify_qmm.vk_swiglu_sg8(
             x.reshape(batch * length, width), gate, up
@@ -68,13 +68,9 @@ def project_qkv(attn, x: mx.array, context: mx.array) -> tuple:
     if fused is None:
         project_kv = getattr(attn, "_project_kv", None)
         if project_kv is None:
-            return (
-                attn.q_proj(x),
-                attn.k_proj(context),
-                attn.v_proj(context),
-                attn.k_proj(x),
-                attn.v_proj(x),
-            )
+            project = qwen35_verify_qmm.project
+            queries, *block = project(x, attn.q_proj, attn.k_proj, attn.v_proj)
+            return (queries, *project(context, attn.k_proj, attn.v_proj), *block)
         return (attn.q_proj(x), *project_kv(context), *project_kv(x))
     # One read of the fused weight serves the context and the block rows.
     width = int(context.shape[1])

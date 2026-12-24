@@ -8,7 +8,12 @@ import types
 
 import mlx.core as mx
 import pytest
+from mlx_vlm.models.qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 
+from omlx.custom_kernels.nax import is_nax_available
+from omlx.patches import m5_gather_qmm
+from omlx.patches import qwen35_moe_weighted_sum as weighted_sum
+from omlx.patches.qwen35_moe_gate_up import apply_qwen35_moe_gate_up_fusion
 from omlx.request import Request, SamplingParams
 from omlx.scheduler import Scheduler, SchedulerConfig
 
@@ -198,3 +203,38 @@ def test_qwen3_moe_patch_matches_stock_and_skips_decode(monkeypatch, top_k):
     y_decode = block(x[:, :1])
     mx.eval(y_decode)
     assert calls["count"] == 0
+
+
+@pytest.mark.skipif(not is_nax_available(), reason="requires tensor units")
+@pytest.mark.parametrize("bits", [4, 6, 8])
+def test_sorted_verify_block_matches_the_composed_block(bits):
+    m5_gather_qmm.apply_m5_gather_qmm_workaround()
+    mx.random.seed(41)
+    block = Qwen3_5MoeSparseMoeBlock(
+        types.SimpleNamespace(
+            hidden_size=256,
+            moe_intermediate_size=128,
+            shared_expert_intermediate_size=128,
+            num_experts=128,
+            num_experts_per_tok=8,
+            norm_topk_prob=True,
+        )
+    )
+    block.set_dtype(mx.bfloat16)
+    for name in ("gate_proj", "up_proj", "down_proj"):
+        layer = getattr(block.switch_mlp, name).to_quantized(64, bits)
+        setattr(block.switch_mlp, name, layer)
+    block.eval()
+    x = (mx.random.normal((6, 4, 256)) * 0.2).astype(mx.bfloat16)
+    ref = Qwen3_5MoeSparseMoeBlock.__call__(block, x)
+    mx.eval(ref)
+
+    model_type = type("Model", (), {"__module__": "mlx_vlm.models.qwen4_exp"})
+    model = model_type()
+    model.named_modules = lambda: [("mlp.switch_mlp", block.switch_mlp)]
+    assert apply_qwen35_moe_gate_up_fusion(model) == 1
+
+    assert weighted_sum.routed_nax_moe(block, x[:3]) is None
+    got = weighted_sum.routed_nax_moe(block, x)
+    assert got.shape == ref.shape and got.dtype == ref.dtype
+    assert mx.allclose(got.astype(mx.float32), ref.astype(mx.float32), atol=2e-2)

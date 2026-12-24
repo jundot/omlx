@@ -25,6 +25,7 @@ from typing import Any
 import numpy as np
 
 from . import DATA_PROTOCOL, READY_PREFIX, __version__, families, tensors, wire
+from .streaming import LayerStream
 
 logger = logging.getLogger("omlx_cuda_helper.worker")
 
@@ -134,9 +135,22 @@ class _Job:
     capture: dict | None = None
     # The host follows the layers each chunk reports, so the job may drop some.
     fewer: bool = False
+    group: int = 1
     inputs: dict[int, Arrays] = field(default_factory=dict)
     acked: int = -1
     cancelled: bool = False
+
+
+@dataclass
+class _Chunk:
+    index: int
+    start: int
+    size: int
+    inputs: Arrays
+    boundary: Arrays | None = None
+    arrays: Arrays = field(default_factory=dict)
+    seconds: float = 0.0
+    layers: int = 0
 
 
 @dataclass
@@ -172,6 +186,7 @@ class StageServer:
     ):
         """``working`` is what the warm chunk held while it ran."""
         self.stage, self.token, self.info, self.upstream = stage, token, info, upstream
+        self.stream = tensors.stream
         # A chunk that would take the stage past this drops layers first; a
         # job with no layer left to drop hands the prompt back to the host.
         self.memory_limit = memory_limit
@@ -265,6 +280,7 @@ class StageServer:
             bool(meta.get("feed")),
             meta.get("capture"),
             bool(meta.get("fewer_layers")),
+            int(meta.get("group", 1)),
         )
         if self.upstream is not None:
             first = self.stage.first
@@ -277,6 +293,7 @@ class StageServer:
                 "job_id": job.job_id,
                 "chunks": job.chunks,
                 "layers": min(job.layers, first),
+                "group": job.group,
             }
             if job.feed:
                 up["feed"] = True
@@ -352,29 +369,37 @@ class StageServer:
         self._dropped.append(max(0, held - self.stage.memory_bytes()))
         logger.info("layer %d left GPU memory for a long prompt", self.stage.last)
 
-    def _fit(self, job: _Job, state: Any, own: int, size: int, use: _Use) -> int:
+    def _too_much(self, own: int, size: int, use: _Use) -> bool:
+        need = self.stage.memory_bytes()
+        if own:
+            need += int(own * size * use.kept) + use.passing
+        return need > self.memory_limit > 0
+
+    def _fit(
+        self, job: _Job, state: Any, own: int, sizes: list[int], use: _Use
+    ) -> tuple[int, int]:
         """The own layers the next chunk can run within the memory limit.
 
         Layers the job does not use go first, then the job's last ones; the
         host runs those from this chunk on. The first stage keeps one layer.
         """
-        stage = self.stage
-        while True:
-            need = stage.memory_bytes()
-            if own:
-                need += int(own * size * use.kept) + use.passing
-            if need <= self.memory_limit:
-                return own
-            if stage.last > stage.first + own:
+        stage, stream = self.stage, self.stream
+        while self._too_much(own, sum(sizes), use):
+            unused = range(stage.first + own, stage.last)
+            if stream is not None and stream.loaded:
+                stream.unload()
+            elif len(sizes) > 1:
+                return own, len(sizes) // 2
+            elif any(stream is None or i not in stream.layers for i in unused):
                 self._drop()
             elif job.fewer and own > (0 if stage.first else 1):
                 own -= 1
                 stage.trim(state, own)
-                self._drop()
             else:
                 raise _OutOfMemoryError(
                     "the helper has no GPU memory left for this prompt"
                 )
+        return own, len(sizes)
 
     def _run_job(self, session: _Session, job: _Job) -> None:
         try:
@@ -398,7 +423,7 @@ class StageServer:
             session.outbox.put(("release", None))
 
     def _run_chunks(self, session: _Session, job: _Job) -> None:
-        stage, upstream = self.stage, self.upstream
+        stage = self.stage
         if not job.fewer:
             # This host runs the layers it asked for on every chunk.
             while stage.last < job.layers:
@@ -427,81 +452,138 @@ class StageServer:
             capture = (
                 {"layers": wanted, "from": job.capture["from"]} if wanted else None
             )
-        start, use, rise, ahead = 0, self._opening, 0, 0
-        for index, size in enumerate(job.chunks):
-            with session.changed:
-                while (
-                    index - job.acked > WINDOW or (job.feed and index not in job.inputs)
-                ) and not (job.cancelled or session.closed):
-                    session.changed.wait()
-                if job.cancelled or session.closed:
-                    return
-                inputs = job.inputs.pop(index, {})
-            arrays: Arrays = {}
-            boundary: Arrays | None = None
-            before = 0.0
-            if upstream is not None:
-                taken = upstream.take(job.job_id, index)
-                if taken is None:
-                    return
-                meta, received = taken
-                before = float(meta["seconds"])
-                ahead = int(meta.get("layers", stage.first))
-                if own and ahead < stage.first:
-                    # The stage before dropped layers; these cannot follow them.
-                    own = 0
-                    stage.trim(state, 0)
-                boundary = {}
-                for name, value in received.items():
-                    if name.startswith("b:") and not name.startswith("b:cap."):
-                        boundary[name[2:]] = value
-                    else:
-                        # State and captured layers of the stages before.
-                        arrays[name] = value
-                if earlier is not None and own:
-                    earlier(state, {n: v for n, v in arrays.items() if n[:2] == "s:"})
-            if self.memory_limit:
-                # A chunk's passing bytes can grow with the prompt: count the
-                # last rise once more.
-                expected = _Use(use.kept, use.passing + rise)
-                own = self._fit(job, state, own, size, expected)
-            began = time.perf_counter()
+        index, use, rise = 0, self._opening, 0
+        taken: list[_Chunk] | None = []
+        while index < len(job.chunks):
+            count = job.group if self.stream is not None and own else 1
+            taken = taken or self._next_chunks(session, job, index, count)
+            if taken is None:
+                return
+            passing_if_it_rises_again = use.passing + rise
+            expected = _Use(use.kept, passing_if_it_rises_again)
+            group = taken[:count]
+            running = [c for c in group if own and c.layers >= stage.first]
+            if own and not running:
+                own = 0
+                stage.trim(state, 0)
+            sizes = [chunk.size for chunk in running]
+            own, fits = self._fit(job, state, own, sizes, expected)
+            if fits < len(running):
+                job.group = fits
+                group, running = group[:fits], running[:fits]
+            taken = taken[len(group) :]
+            tokens = sum(sizes[:fits])
             if own:
-                held = stage.memory_bytes()
+                held, cached = stage.memory_bytes(), tensors.held_bytes(state)
                 stage.peak_bytes()
-                following = job.chunks[index + 1] if index + 1 < len(job.chunks) else 0
-                boundary, mine = stage.run(
-                    state,
-                    start=start,
-                    tokens=job.tokens[start : start + size],
-                    boundary=boundary,
-                    inputs=inputs,
-                    following=following,
-                    capture=capture,
-                )
-                arrays.update({f"s:{n}": v for n, v in mine.items()})
-                kept = stage.memory_bytes()
-                passing = max(0, stage.peak_bytes() - kept)
+                if not self._run_group(session, job, state, running, capture):
+                    return
+                grown = tensors.held_bytes(state) - cached
+                makes_fixed_state = index == 0
+                kept = use.kept
+                if not kept or not makes_fixed_state:
+                    kept = grown / (own * tokens)
+                rest = min(held, stage.memory_bytes()) + int(kept * own * tokens)
+                passing = stage.peak_bytes() - rest
                 rise = max(0, passing - use.passing) if index else 0
-                use = _Use(max(0, kept - held) / (own * size), passing)
-                if index == 0:
-                    self._opening = use
-            elapsed = time.perf_counter() - began
-            arrays.update({f"b:{n}": v for n, v in (boundary or {}).items()})
-            reply = {
-                "op": "chunk",
-                "job_id": job.job_id,
-                "index": index,
-                "start": start,
-                "size": size,
-                # The stages overlap in time, so the slower one paces.
-                "seconds": max(before, elapsed),
-            }
-            if job.fewer:
-                reply["layers"] = stage.first + own if own else ahead
-            session.outbox.put((reply, arrays))
-            start += size
+                use = _Use(kept, max(0, passing))
+                first = self._opening.passing if index else use.passing
+                self._opening = _Use(kept, first)
+                for chunk in running:
+                    chunk.layers = stage.first + own
+            for chunk in group:
+                boundary = chunk.boundary or {}
+                chunk.arrays.update({f"b:{n}": v for n, v in boundary.items()})
+                reply = {
+                    "op": "chunk",
+                    "job_id": job.job_id,
+                    "index": chunk.index,
+                    "start": chunk.start,
+                    "size": chunk.size,
+                    "seconds": chunk.seconds,
+                }
+                if job.fewer:
+                    reply["layers"] = chunk.layers
+                session.outbox.put((reply, chunk.arrays))
+            index += len(group)
         session.outbox.put(({"op": "done", "job_id": job.job_id}, None))
+
+    def _next_chunks(
+        self, session: _Session, job: _Job, first: int, count: int
+    ) -> list[_Chunk] | None:
+        indices = range(first, min(first + count, len(job.chunks)))
+        with session.changed:
+            while (
+                first - job.acked >= WINDOW + job.group
+                or (job.feed and any(i not in job.inputs for i in indices))
+            ) and not (job.cancelled or session.closed):
+                session.changed.wait()
+            if job.cancelled or session.closed:
+                return None
+            chunks = [
+                _Chunk(i, sum(job.chunks[:i]), job.chunks[i], job.inputs.pop(i, {}))
+                for i in indices
+            ]
+        if self.upstream is None:
+            return chunks
+        for chunk in chunks:
+            taken = self.upstream.take(job.job_id, chunk.index)
+            if taken is None:
+                return None
+            meta, received = taken
+            chunk.seconds = float(meta["seconds"])
+            chunk.layers = int(meta.get("layers", self.stage.first))
+            chunk.boundary = {}
+            for name, value in received.items():
+                if name.startswith("b:") and not name.startswith("b:cap."):
+                    chunk.boundary[name[2:]] = value
+                else:
+                    chunk.arrays[name] = value
+        return chunks
+
+    def _run_group(
+        self,
+        session: _Session,
+        job: _Job,
+        state: Any,
+        chunks: list[_Chunk],
+        capture: dict | None,
+    ) -> bool:
+        stage, sizes = self.stage, [*job.chunks, 0]
+        calls = [
+            {
+                "start": c.start,
+                "tokens": job.tokens[c.start : c.start + c.size],
+                "boundary": c.boundary,
+                "inputs": c.inputs,
+                "following": sizes[c.index + 1],
+                "capture": capture,
+            }
+            for c in chunks
+        ]
+        began = time.perf_counter()
+        if hasattr(stage, "run_group"):
+            results = stage.run_group(
+                state, calls, lambda: job.cancelled or session.closed
+            )
+        else:
+            results = []
+            for chunk, call in zip(chunks, calls):
+                if self.upstream is not None and hasattr(stage, "load_upstream"):
+                    rows = {n: v for n, v in chunk.arrays.items() if n[:2] == "s:"}
+                    stage.load_upstream(state, rows)
+                results.append(stage.run(state, **call))
+        if results is None:
+            return False
+        elapsed = time.perf_counter() - began
+        if self.stream is not None:
+            elapsed -= self.stream.waited
+        tokens = sum(c.size for c in chunks)
+        for chunk, (boundary, rows) in zip(chunks, results):
+            chunk.boundary = boundary
+            chunk.arrays.update({f"s:{n}": v for n, v in rows.items()})
+            chunk.seconds = max(chunk.seconds, elapsed * chunk.size / tokens)
+        return True
 
 
 def _listen(spec: str) -> tuple[socket.socket, int]:
@@ -545,6 +627,7 @@ def _connect_unix(path: str, timeout: float) -> socket.socket:
 
 
 def main(argv: list[str] | None = None) -> int:
+    began = time.monotonic()
     parser = argparse.ArgumentParser(prog="omlx_cuda_helper.worker")
     parser.add_argument("--model", required=True)
     parser.add_argument("--model-type", required=True)
@@ -561,6 +644,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--weights-on-gpu", action="store_true")
     parser.add_argument("--packed-weights", action="store_true")
+    for source in ("ram", "disk"):
+        parser.add_argument(
+            f"--from-{source}",
+            type=lambda layers: [int(i) for i in layers.split(",")],
+            default=[],
+            help="layers whose weights move to the GPU for each group of chunks",
+        )
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.INFO,
@@ -578,12 +668,23 @@ def main(argv: list[str] | None = None) -> int:
     tensors.limit_memory(args.memory_limit)
     tensors.weights_on_gpu = args.weights_on_gpu
     tensors.packed_weights = args.packed_weights
+    if args.from_ram or args.from_disk:
+        tensors.stream = LayerStream(
+            args.model,
+            families.planner(args.model_type).resident,
+            args.from_ram,
+            args.from_disk,
+        )
     stage = families.stage_module(args.model_type).load_stage(
         args.model, args.first, args.last
     )
     held = stage.memory_bytes()
     stage.peak_bytes()
     warm_seconds = stage.warm(args.warm_tokens)
+    unpack_seconds = 0.0
+    if tensors.stream is not None:
+        warm_seconds -= tensors.stream.waited
+        unpack_seconds = tensors.stream.unpack_seconds
     working = max(0, stage.peak_bytes() - held)
     listener, port = _listen(args.listen)
     upstream = None
@@ -598,11 +699,15 @@ def main(argv: list[str] | None = None) -> int:
         "version": __version__,
         "contract": families.FAMILIES[args.model_type].contract,
         "model_type": args.model_type,
+        "first_layer": args.first,
         "layers": args.last,
         "warm_tokens": args.warm_tokens,
         "warm_seconds": max(warm_seconds, warm_before),
+        "unpack_seconds": unpack_seconds,
         "active_gib": stage.memory_bytes() / 2**30 + active_before,
         "device": stage.device,
+        "in_ram": list(tensors.stream.held) if tensors.stream else [],
+        "start_seconds": time.monotonic() - began,
     }
     server = StageServer(stage, token, hello, upstream, args.memory_limit, working)
 

@@ -19,19 +19,7 @@ from mlx_lm.models.cache import BatchKVCache as LMBatchKVCache
 from mlx_lm.models.cache import KVCache as LMKVCache
 from mlx_vlm.models.cache import BatchKVCache, KVCache
 
-from .kv_roll import _roll_logical_prefix
-
-
-def _ladder_capacity(needed: int, step: int, fraction: int = 16) -> int:
-    """Capacity for ``needed`` columns with spare in ``[g, 2g)``.
-
-    ``g`` is ``1/fraction`` of the largest power of two <= ``needed``, at least one ``step``.
-    Sizes are piecewise constant, so MLX's pool can reuse a released bank.
-    """
-    needed = max(int(needed), 1)
-    grain = max(step, (1 << (needed.bit_length() - 1)) // fraction)
-    grain = ((grain + step - 1) // step) * step
-    return ((needed + 2 * grain - 1) // grain) * grain
+from .kv_roll import _ladder_capacity, _roll_logical_prefix
 
 
 # A batch bank regrow copies every row, so batch banks keep twice the spare.
@@ -45,6 +33,9 @@ _MOVE_CHUNK_BYTES = 512 * 1024**2
 # Smaller banks grow all layers in the step that needs the columns.
 _EARLY_GROWTH_MIN_BYTES = 256 * 1024**2
 _early_growth = {"allowed": False, "grown": False}
+
+# mlx: a pending read makes the next write copy the bank; a copy this small costs less than an eval.
+_COPIED_BANK_BYTES = 64 * 1024**2
 
 
 def allow_early_kv_growth(allowed: bool) -> None:
@@ -270,7 +261,7 @@ class _CapacityMethods:
             self._right_padding = self._right_padding[batch_indices]
 
         # Shift left to reduce padding
-        min_left_pad = min(self.left_padding.min().item(), self._idx) if kept else 0
+        min_left_pad = min(*self.left_padding.tolist(), self._idx) if kept else 0
         if self._keys is not None:
             if not kept:
                 self._keys = self._keys[batch_indices]
@@ -299,8 +290,7 @@ class _CapacityMethods:
             dst = mx.array([d for d, _ in moves])
             src = mx.array([s for _, s in moves])
             moved_k, moved_v = self._keys[src], self._values[src]
-            # A pending gather of the bank would make the scatter copy it.
-            mx.eval(moved_k, moved_v)
+            self._read_before_write([moved_k, moved_v])
             self._keys[dst] = moved_k
             self._values[dst] = moved_v
         self._rows = count if count < int(self._keys.shape[0]) else None
@@ -442,7 +432,7 @@ class _CapacityMethods:
                 mx.take(bank[rows], columns, axis=2)
                 for bank in (self._keys, self._values)
             ]
-            mx.eval(moved)
+            self._read_before_write(moved)
             for bank, part in zip((self._keys, self._values), moved):
                 bank[rows, :, dst + start : dst + end] = part
 
@@ -537,13 +527,14 @@ class _CapacityMethods:
 
         return cache
 
-    def extract(self, idx):
-        padding = self.left_padding.tolist()[idx]
+    def extract(self, idx, start=0):
+        padding = self.left_padding.tolist()[idx] + start
         length = self._idx - padding
         row_keys = self.keys[idx : idx + 1, :, padding : self._idx, :]
         row_values = self.values[idx : idx + 1, :, padding : self._idx, :]
-        if isinstance(self, LMBatchKVCache):
-            cache = LMKVCache()
+        lm_batch = isinstance(self, LMBatchKVCache)
+        if lm_batch or self._keys.shape[0] == 1:
+            cache = LMKVCache() if lm_batch else KVCache()
             cache.keys = row_keys
             cache.values = row_values
             views = self.__dict__.setdefault("_views", [])
@@ -575,8 +566,12 @@ class _CapacityMethods:
         """
         self._own_views()
         pending = self.__dict__.pop("_extracts", None)
-        arrays = [a for a in (ref() for ref in pending or ()) if a is not None]
-        if arrays:
+        self._read_before_write(
+            [a for a in (ref() for ref in pending or ()) if a is not None]
+        )
+
+    def _read_before_write(self, arrays) -> None:
+        if arrays and self.nbytes > _COPIED_BANK_BYTES:
             mx.eval(arrays)
 
     def _own_views(self) -> None:

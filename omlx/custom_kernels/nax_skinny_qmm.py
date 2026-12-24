@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Skinny tensor-unit (NAX) matmul for verify-width rows against affine weights.
 
-``y[M, N] = x[M, K] @ dequant(W[N, K])^T`` for M in 9..48, group size 64, on M5 GPUs.
+``y[M, N] = x[M, K] @ dequant(W[N, K])^T`` for M up to 48, group size 64, on M5 GPUs.
 A threadgroup owns 32 output columns and all rows, so each weight is read and
 dequantized once per call. Its S simdgroups split K by quant group and reduce in
 threadgroup memory; each issues 16x32x16 ``matmul2d`` ops with x on the left and the
