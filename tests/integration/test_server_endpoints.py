@@ -13,12 +13,13 @@ import threading
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from fastapi.testclient import TestClient
 from mlx_embeddings.tokenizer_utils import TokenizerWrapper
+from starlette.datastructures import Headers
 
 from omlx.api.responses_utils import ResponseStore
 from omlx.engine.base import BaseEngine
@@ -27,6 +28,7 @@ from omlx.engine.embedding import EmbeddingEngine
 from omlx.engine.reranker import RerankerEngine
 from omlx.mcp.types import MCPToolResult
 from omlx.models.decision import DecisionContextLengthError, DecisionRequestError
+from omlx.server import _cache_kwargs
 
 
 @dataclass
@@ -71,6 +73,7 @@ class MockEmbeddingEngineImpl(EmbeddingEngine):
         # Don't call super().__init__ to avoid loading real model
         self._model_name = model_name
         self._model = None  # Set as None but present
+        self._transformers = False
         self.calls: List[Dict[str, Any]] = []
 
     @property
@@ -773,9 +776,7 @@ class TestResponsesEndpoint:
                 "Need to inspect first.Then continue."
             )
             assert "<tool_call>" not in reasoning_items[0]["summary"][0]["text"]
-            assert len(message_items) == 1
-            assert message_items[0]["content"][0]["text"] == ""
-            assert "<tool_call>" not in message_items[0]["content"][0]["text"]
+            assert message_items == []
             assert len(function_items) == 1
             assert function_items[0]["name"] == "exec_command"
             assert function_items[0]["arguments"] == '{"cmd": "ls"}'
@@ -965,6 +966,7 @@ class TestModelsStatusEndpoint:
 
         class Settings:
             model_alias = "gpt-4o"
+            additional_aliases = ["coder"]
             max_context_window = 32768
             max_tokens = 8192
             is_favorite = False
@@ -988,6 +990,7 @@ class TestModelsStatusEndpoint:
         model = response.json()["models"][0]
         assert model["id"] == "test-model"
         assert model["model_alias"] == "gpt-4o"
+        assert model["additional_aliases"] == ["coder"]
         assert model["max_context_window"] == 32768
         assert model["max_tokens"] == 8192
 
@@ -1194,6 +1197,34 @@ class TestCompletionEndpoint:
 
         assert response.status_code == 200
         assert mock_llm_engine.generate.call_args.kwargs["thinking_budget"] == 256
+
+    def test_completion_rejects_echo_and_logprobs(self, client):
+        response = client.post(
+            "/v1/completions",
+            json={
+                "model": "test-model",
+                "prompt": "Hello",
+                "echo": True,
+                "logprobs": 1,
+            },
+        )
+
+        assert response.status_code == 400
+        body = response.json()
+        message = body["error"]["message"]
+        assert "logprobs" in message
+        assert "echo" in message
+
+        stream_response = client.post(
+            "/v1/completions",
+            json={
+                "model": "test-model",
+                "prompt": "Hello",
+                "stream": True,
+                "logprobs": 1,
+            },
+        )
+        assert stream_response.status_code == 400
 
 
 class TestChatCompletionEndpoint:
@@ -2149,6 +2180,26 @@ class TestSystemOneEndpoint:
             "billing": None,
             "tech": None,
         }
+
+    def test_systemone_records_reused_prefix_tokens(
+        self, client, mock_decision_engine, monkeypatch
+    ):
+        metrics = SimpleNamespace(record_request_complete=MagicMock())
+        monkeypatch.setattr("omlx.server.get_server_metrics", lambda: metrics)
+        mock_decision_engine.systemone = AsyncMock(
+            return_value={
+                "answers": {"urgent": {"type": "noul", "noul": 0.5}},
+                "input_tokens": 42,
+                "cached_tokens": 30,
+            }
+        )
+
+        response = client.post("/v1/systemone", json=self._BODY)
+
+        assert response.status_code == 200
+        assert response.json()["usage"] == {"input_tokens": 42, "output_tokens": 0}
+        kwargs = metrics.record_request_complete.call_args.kwargs
+        assert (kwargs["prompt_tokens"], kwargs["cached_tokens"]) == (42, 30)
 
     def test_systemone_leases_model_before_encode(
         self, client, mock_engine_pool, mock_decision_engine
@@ -3667,8 +3718,6 @@ def test_responses_preserve_thinking_model_follows_rendered_prompt(
 
 
 class TestCacheStoreHeader:
-    """X-oMLX-Cache-Store: off forwards skip_cache_store to the engine."""
-
     @staticmethod
     def _record(mock_llm_engine):
         recorded: list[dict[str, Any]] = []
@@ -3701,24 +3750,16 @@ class TestCacheStoreHeader:
 
     @pytest.mark.parametrize("value", ["off", "OFF", " off "])
     def test_off_skips_cache_store(self, value):
-        from starlette.datastructures import Headers
-
-        from omlx.server import _cache_store_kwargs
-
         request = SimpleNamespace(headers=Headers({"x-omlx-cache-store": value}))
-        assert _cache_store_kwargs(request) == {"skip_cache_store": True}
+        assert _cache_kwargs(request) == {"skip_cache_store": True}
 
     @pytest.mark.parametrize(
         "headers", [{}, {"x-omlx-cache-store": "on"}, {"x-omlx-cache-store": "false"}]
     )
     def test_other_values_keep_default(self, headers):
-        from starlette.datastructures import Headers
-
-        from omlx.server import _cache_store_kwargs
-
         request = SimpleNamespace(headers=Headers(headers))
-        assert _cache_store_kwargs(request) == {}
-        assert _cache_store_kwargs(None) == {}
+        assert _cache_kwargs(request) == {}
+        assert _cache_kwargs(None) == {}
 
     @pytest.mark.parametrize(
         "path,body",
@@ -3760,8 +3801,15 @@ class TestCacheStoreHeader:
         response = client.post(path, json=body, headers={"X-oMLX-Cache-Store": "off"})
         assert response.status_code == 200
         assert recorded and recorded[-1].get("skip_cache_store") is True
+        assert "bypass_prefix_cache" not in recorded[-1]
+
+        recorded.clear()
+        response = client.post(path, json=body, headers={"X-oMLX-Cache": "OFF"})
+        assert response.status_code == 200
+        assert recorded[-1].get("bypass_prefix_cache") is True
 
         recorded.clear()
         response = client.post(path, json=body)
         assert response.status_code == 200
         assert recorded and "skip_cache_store" not in recorded[-1]
+        assert "bypass_prefix_cache" not in recorded[-1]

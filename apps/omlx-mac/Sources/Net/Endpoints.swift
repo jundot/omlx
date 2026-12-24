@@ -43,6 +43,11 @@ enum AdminAPI {
     static func modelGenerationConfig(_ id: String) -> String { "\(models)/\(id)/generation_config" }
     static func modelLoRAAdapters(_ id: String) -> String { "\(models)/\(id)/lora-adapters" }
     static let reloadModels    = "\(prefix)/reload"
+    static let transformersRuntime = "\(prefix)/transformers-runtime"
+    static let transformersRuntimeDownload = "\(transformersRuntime)/download"
+    static let latestTransformers = "\(transformersRuntime)/latest"
+    static let latestTransformersOnPyPI = "\(latestTransformers)/pypi"
+    static let latestTransformersDownload = "\(latestTransformers)/download"
 
     static func modelProfiles(_ id: String) -> String { "\(models)/\(id)/profiles" }
     static func modelProfile(_ id: String, _ name: String) -> String {
@@ -97,6 +102,7 @@ enum AdminAPI {
     static let oqEstimate      = "\(prefix)/oq/estimate"
     static let oqStart         = "\(prefix)/oq/start"
     static let oqTasks         = "\(prefix)/oq/tasks"
+    static let oqSearchHelpers = "\(prefix)/oq/search-helpers"
     static func oqCancel(_ taskId: String) -> String { "\(prefix)/oq/cancel/\(taskId)" }
     static func oqTask(_ taskId: String) -> String   { "\(prefix)/oq/task/\(taskId)" }
 

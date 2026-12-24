@@ -242,6 +242,19 @@ def remote_info(
         raise LaunchError(f"oMLX is not installed on {target.name}.") from None
 
 
+_FORGET = "import sys, omlx.prefill_helper.lending as L; L.forget_host(sys.argv[1])"
+
+
+def release_host(
+    target: HelperTarget, host_node_id: str, *, runner: Runner = subprocess.run
+) -> None:
+    """Tell the helper Mac that the Mac *host_node_id* no longer uses it."""
+    command = f"{target.python} -c {shlex.quote(_FORGET)} {shlex.quote(host_node_id)}"
+    result = _ssh(target.ssh_target, command, runner=runner)
+    if result.returncode != 0:
+        raise LaunchError(f"{target.name} kept this Mac as its host.")
+
+
 def incompatible(
     info: dict, adapter: StageAdapter | None, name: str, oqh: int | None = None
 ) -> str | None:
@@ -265,17 +278,11 @@ def required_files(
 # model in its model folders, else reports what the copy folder still lacks
 # and the other copies there (the running helper's is never offered).
 _PROBE = r"""
-import json, os, shutil, sys
+import json, os, shutil, sys, time
+from omlx.model_discovery import discover_models_from_dirs
+from omlx.settings import GlobalSettings
 req = json.loads(sys.argv[1])
 home = os.path.expanduser("~")
-dirs = []
-try:
-    with open(os.path.join(home, ".omlx", "settings.json")) as f:
-        model = json.load(f).get("model") or {}
-    dirs = list(model.get("model_dirs") or []) or [model.get("model_dir")]
-except Exception:
-    pass
-dirs = [os.path.expanduser(d) for d in dirs if d] or [os.path.join(home, ".omlx", "models")]
 def complete(root):
     for name, size in req["files"].items():
         path = os.path.join(root, name)
@@ -283,17 +290,20 @@ def complete(root):
             return False
     return True
 found = None
-for top in dirs:
-    for root, subdirs, _ in os.walk(top):
-        if root[len(top):].count(os.sep) >= 3:
-            subdirs[:] = []
-        if os.path.basename(root) == req["name"] and complete(root):
-            found = root
+if req["files"]:
+    for entry in discover_models_from_dirs(
+        GlobalSettings.load().get_effective_model_dirs()
+    ).values():
+        names = (os.path.basename(entry.model_path), (entry.source_repo_id or "").split("/")[-1])
+        if req["name"] in names and complete(entry.model_path):
+            found = entry.model_path
             break
-    if found:
-        break
 root = os.path.expanduser(req["copy_dir"])
 copy = os.path.join(root, req["name"])
+for n in os.listdir(copy) if req["name"] and os.path.isdir(copy) else []:
+    part = os.path.join(copy, n)
+    if n.startswith(".omlx-stage-") and time.time() - os.path.getmtime(part) > 3600:
+        os.unlink(part)
 missing = [n for n, s in req["files"].items()
            if not (os.path.isfile(os.path.join(copy, n)) and os.path.getsize(os.path.join(copy, n)) == s)]
 if found is None and req["files"] and os.path.isdir(copy):
@@ -448,6 +458,8 @@ def launch(
     host_name: str,
     warm_tokens: int,
     a8_min_tokens: int | None = None,
+    activation_fp16: bool = False,
+    resident: int | None = None,
 ) -> HelperProcess:
     """Start the helper and wait until it has loaded and warmed its layers."""
     token = secrets.token_hex(32).encode()
@@ -469,6 +481,10 @@ def launch(
     )
     if a8_min_tokens is not None:
         arguments += ("--a8-min-tokens", str(a8_min_tokens))
+    if activation_fp16:
+        arguments += ("--activation-fp16",)
+    if resident is not None:
+        arguments += ("--resident", str(resident))
     remote = f"/usr/bin/caffeinate -i {target.python} " + " ".join(
         shlex.quote(part) for part in arguments
     )

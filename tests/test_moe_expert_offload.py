@@ -145,6 +145,19 @@ class TestCheckpointExpertStore:
             assert store.has(k)
             assert bool(mx.array_equal(store.fetch_expert(k, 2), t[k][2]))
 
+    def test_indexed_shards_with_relative_paths(self, tmp_path):
+        for name in ("x", "y", "mtp"):
+            mx.save_safetensors(
+                str(tmp_path / f"{name}.safetensors"), {name: mx.ones((2, 4))}
+            )
+        weight_map = {"x": "./x.safetensors", "y": "./y.safetensors"}
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": weight_map})
+        )
+        store = CheckpointExpertStore(tmp_path)
+        assert store.has("x") and store.has("y")
+        assert not store.has("mtp")
+
     def test_empty_dir_is_falsy(self, tmp_path):
         assert not CheckpointExpertStore(tmp_path)
 

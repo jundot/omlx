@@ -18,19 +18,27 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import mlx.core as mx
+import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_map
 from mlx_vlm.embedding_loader import load_embedding_model
 from mlx_vlm.utils import load_audio, load_config, load_processor
 
+from ..model_discovery import JINA_OMNI_MODEL_TYPES
+from ..patches.mlx_vlm_embedding_gemma2_compat import (
+    apply_mlx_vlm_embedding_gemma2_compat_patch,
+)
 from ..patches.modernbert_attention import patch_modernbert_attention
 from ..utils.image import _decode_input_audio_data, load_image, validate_image_data_uri
+from ..utils.video import _decode_video_frames
 from .base_model import (
     ENCODER_BATCH_TOKEN_BUDGET,
+    check_media_input_length,
     last_token_pool,
     mean_pooling,
     normalize_embeddings,
     token_budget_batches,
 )
+from .jina_omni_embedding import JinaOmniInputs, JinaOmniModel
 from .mlx_embeddings_compat import (
     patch_qwen3_vl_position_ids_recompute,
     patch_qwen3_vl_processor_for_torch_free_image_loading,
@@ -79,6 +87,8 @@ class _ChatTemplateEmbeddingInputs:
         self, processor, max_length: int, audio_max_seconds: Optional[float] = None
     ):
         self._processor = processor
+        self.tokenizer = processor.tokenizer
+        self.video_processor = processor.video_processor
         self._max_length = max_length
         feature_extractor = getattr(processor, "feature_extractor", None)
         self._sampling_rate = getattr(feature_extractor, "sampling_rate", 16000)
@@ -103,8 +113,11 @@ class _ChatTemplateEmbeddingInputs:
                 # as-is and only loads str/Path values itself.
                 waveform = load_audio(io.BytesIO(item["audio"]), sr=self._sampling_rate)
                 content.append({"type": "audio", "audio": waveform})
+            if item.get("video"):
+                content.append({"type": "video", "video": item["video"]})
             conversations.append([{"role": "user", "content": content}])
         has_audio = any(item.get("audio") for item in inputs)
+        has_video = any(item.get("video") for item in inputs)
         batch = self._processor.apply_chat_template(
             conversations,
             tokenize=True,
@@ -115,14 +128,9 @@ class _ChatTemplateEmbeddingInputs:
                 if has_audio and self._audio_kwargs
                 else {}
             ),
+            **({"videos_kwargs": {"do_sample_frames": False}} if has_video else {}),
         )
-        # Truncation can cut media placeholders, so reject long inputs instead.
-        length = batch["input_ids"].shape[1]
-        if length > self._max_length:
-            raise ValueError(
-                f"Embedding input is {length} tokens, which exceeds the "
-                f"{self._max_length}-token limit for media inputs"
-            )
+        check_media_input_length(batch["input_ids"], self._max_length)
         return batch
 
 
@@ -163,6 +171,36 @@ class _SiglipEmbeddingInputs:
         )
 
 
+def sentence_transformers_dense_modules(
+    model_path: Path,
+) -> list[tuple[Path, dict[str, Any], str]]:
+    """List the sentence-transformers Dense modules of a checkpoint.
+
+    Returns ``(directory, config, activation)`` for each Dense module in
+    ``modules.json`` order, ``activation`` being a ``torch.nn`` class name.
+    Raises ValueError for a module other than Transformer, Pooling, Dense and
+    Normalize, and for an activation outside ``torch.nn``.
+    """
+    modules_path = model_path / "modules.json"
+    if not modules_path.is_file():
+        return []
+    dense = []
+    for module in json.loads(modules_path.read_text()):
+        kind = module["type"].rpartition(".")[2]
+        if kind in ("Transformer", "Pooling", "Normalize"):
+            continue
+        if kind != "Dense":
+            raise ValueError(f"oMLX does not run sentence-transformers {kind} modules")
+        path = model_path / module["path"]
+        config = json.loads((path / "config.json").read_text())
+        activation = config.get("activation_function", "torch.nn.Tanh")
+        package, _, name = activation.rpartition(".")
+        if not package.startswith("torch.nn"):
+            raise ValueError(f"oMLX does not run the Dense activation {activation}")
+        dense.append((path, config, name))
+    return dense
+
+
 class MLXEmbeddingModel:
     """
     Wrapper around mlx-embeddings for generating text embeddings.
@@ -175,7 +213,8 @@ class MLXEmbeddingModel:
     - Native BERT embedding (no mlx-embeddings dependency)
     - Native Qwen2-decoder embedding (last-token + L2; jina-code, gte-Qwen2)
       — mlx-embeddings has no qwen2 module
-    - mlx-vlm for EmbeddingGemma 2 (text, image, and audio inputs)
+    - mlx-vlm for EmbeddingGemma 2 and Jina Embeddings v5 omni (text, image,
+      audio, and video inputs)
     - mlx-embeddings fallback for other architectures
 
     Example:
@@ -218,8 +257,10 @@ class MLXEmbeddingModel:
         self._remap_input_ids_to_inputs = False
         self._pooling_mode: Optional[str] = None
         self._pooling_source: str = "not resolved"
+        self._dense = nn.Sequential()
         self._media_processor = None
         self._supports_audio = False
+        self._video_processor = None
 
     # (hidden_size, num_hidden_layers) of Qwen3-Embedding-0.6B and -8B.
     _FP16_PROMOTE_SHAPES = {(1024, 28), (4096, 36)}
@@ -359,6 +400,27 @@ class MLXEmbeddingModel:
                 return mode, f"known family ({needle})"
         return None, "not declared"
 
+    def _load_dense(self) -> nn.Sequential:
+        layers = []
+        for path, config, activation in sentence_transformers_dense_modules(
+            Path(self.model_name)
+        ):
+            if not hasattr(nn, activation):
+                raise ValueError(
+                    f"The MLX engine does not run the Dense activation {activation}"
+                )
+            linear = nn.Linear(
+                config["in_features"],
+                config["out_features"],
+                bias=config.get("bias", True),
+            )
+            weights = mx.load(str(path / "model.safetensors"))
+            linear.load_weights(
+                [(key.removeprefix("linear."), value) for key, value in weights.items()]
+            )
+            layers += [linear, getattr(nn, activation)()]
+        return nn.Sequential(*layers)
+
     def _load_native(self) -> bool:
         """
         Try to load using native omlx implementations (xlm_roberta, bert).
@@ -388,6 +450,8 @@ class MLXEmbeddingModel:
             "BertModel": "xlm_roberta",
             "BertForMaskedLM": "xlm_roberta",
             "Qwen2ForCausalLM": "qwen2_embedding",
+            "Ministral3Model": "ministral3_embedding",
+            "Ministral3BidirectionalModel": "ministral3_embedding",
         }
         module_name = native_arch_modules.get(arch)
         if module_name is None:
@@ -423,6 +487,16 @@ class MLXEmbeddingModel:
                 weights.update(mx.load(str(wf)))
 
             weights = model_instance.sanitize(weights)
+            quantization = config_dict.get("quantization")
+            if isinstance(quantization, dict):
+                nn.quantize(
+                    model_instance,
+                    group_size=int(quantization.get("group_size", 64)),
+                    bits=int(quantization.get("bits", 4)),
+                    mode=str(quantization.get("mode", "affine")),
+                    class_predicate=lambda p, m: hasattr(m, "to_quantized")
+                    and f"{p}.scales" in weights,
+                )
             self._validate_native_weights(model_instance, weights)
             model_instance.load_weights(list(weights.items()), strict=False)
             mx.eval(model_instance.parameters())
@@ -469,8 +543,8 @@ class MLXEmbeddingModel:
                 model_type = json.load(fh).get("model_type")
         except (OSError, ValueError):
             return False
-        context_length = _MLX_VLM_EMBEDDING_CONTEXT.get(model_type)
-        if context_length is None:
+        is_jina_omni = model_type in JINA_OMNI_MODEL_TYPES
+        if not is_jina_omni and model_type not in _MLX_VLM_EMBEDDING_CONTEXT:
             return False
 
         logger.info(f"Loading embedding model via mlx-vlm: {self.model_name}")
@@ -479,19 +553,30 @@ class MLXEmbeddingModel:
         # only when the model's embedding_audio_enabled setting asks for it.
         if not self.audio_enabled:
             config["audio_config"] = None
-        model = load_embedding_model(model_path, config=config)
-        processor = load_processor(model_path, add_detokenizer=False)
-        model.max_input_length = context_length
+        if is_jina_omni:
+            model = JinaOmniModel.from_pretrained(model_path, config)
+            model.max_input_length = model.config.max_position_embeddings
+            media = JinaOmniInputs(
+                model_path, config, model.max_input_length, self.audio_max_seconds
+            )
+            self._hidden_size = model.config.hidden_size
+        else:
+            model = load_embedding_model(model_path, config=config)
+            apply_mlx_vlm_embedding_gemma2_compat_patch()
+            processor = load_processor(model_path, add_detokenizer=False)
+            model.max_input_length = _MLX_VLM_EMBEDDING_CONTEXT[model_type]
+            media = _ChatTemplateEmbeddingInputs(
+                processor, model.max_input_length, self.audio_max_seconds
+            )
+            self._hidden_size = model.config.text_config.embedding_dim
 
         self.model = model
         # Text requests use the tokenizer path. The processor's own __call__
         # takes images as its first positional argument.
-        self.processor = processor.tokenizer
-        self._media_processor = _ChatTemplateEmbeddingInputs(
-            processor, context_length, self.audio_max_seconds
-        )
+        self.processor = media.tokenizer
+        self._media_processor = media
+        self._video_processor = media.video_processor
         self._supports_audio = getattr(model, "audio_tower", None) is not None
-        self._hidden_size = model.config.text_config.embedding_dim
         self._using_native = False
         self._detect_input_key_remapping()
         self._is_compiled = self._try_compile()
@@ -519,6 +604,7 @@ class MLXEmbeddingModel:
                 f"Embedding pooling for {self.model_name}: "
                 f"{self._pooling_mode} (source: {self._pooling_source})"
             )
+            self._dense = self._load_dense()
 
         # 1. Try native loading first (xlm_roberta, bert)
         if self._load_native():
@@ -592,14 +678,14 @@ class MLXEmbeddingModel:
         last_hidden = getattr(outputs, "last_hidden_state", None)
         if self._pooling_mode and last_hidden is not None and last_hidden.ndim == 3:
             if self._pooling_mode == "cls":
-                return normalize_embeddings(last_hidden[:, 0, :])
+                return normalize_embeddings(self._dense(last_hidden[:, 0, :]))
             if self._pooling_mode == "lasttoken":
                 return normalize_embeddings(
-                    last_token_pool(last_hidden, attention_mask)
+                    self._dense(last_token_pool(last_hidden, attention_mask))
                 )
             if self._pooling_mode == "mean" and attention_mask is not None:
                 return normalize_embeddings(
-                    mean_pooling(last_hidden, attention_mask)
+                    self._dense(mean_pooling(last_hidden, attention_mask))
                 )
 
         if hasattr(outputs, "text_embeds") and outputs.text_embeds is not None:
@@ -954,6 +1040,7 @@ class MLXEmbeddingModel:
         self._media_processor = None
         self._supports_audio = False
         self._hidden_size = None
+        self._dense = nn.Sequential()
         self._loaded = False
         self._using_native = False
         self._remap_input_ids_to_inputs = False
@@ -988,6 +1075,17 @@ class MLXEmbeddingModel:
 
         max_length = self.effective_max_length(max_length)
         normalized_inputs = self._normalize_embedding_inputs(inputs)
+        media_rows = [
+            row for row, item in enumerate(normalized_inputs) if item.keys() - {"text"}
+        ]
+        if (
+            isinstance(self._media_processor, JinaOmniInputs)
+            and media_rows
+            and len(normalized_inputs) > 1
+        ):
+            return self._embed_media_separately(
+                normalized_inputs, media_rows, max_length, padding, truncation
+            )
         for item in normalized_inputs:
             image_ref = item.get("image")
             if isinstance(image_ref, str):
@@ -1001,9 +1099,23 @@ class MLXEmbeddingModel:
                     audio_ref,
                     field="items[].audio",
                 )
+            video_ref = item.get("video")
+            if isinstance(video_ref, str):
+                if self._video_processor is None:
+                    raise ValueError(
+                        f"Embedding model '{self.model_name}' does not support "
+                        "video inputs"
+                    )
+                item["video"] = _decode_video_frames(
+                    video_ref,
+                    self._video_processor.max_frames,
+                    field="items[].video",
+                    fps=self._video_processor.fps,
+                )
         input_texts = [item["text"] for item in normalized_inputs if "text" in item]
         has_image_inputs = any("image" in item for item in normalized_inputs)
         has_audio_inputs = any("audio" in item for item in normalized_inputs)
+        has_video_inputs = any("video" in item for item in normalized_inputs)
         if has_audio_inputs and not self._supports_audio:
             hint = (
                 " (enable embedding_audio_enabled in its model settings)"
@@ -1016,7 +1128,8 @@ class MLXEmbeddingModel:
             )
 
         processor = self.processor
-        if (has_image_inputs or has_audio_inputs) and self._media_processor is not None:
+        has_media = has_image_inputs or has_audio_inputs or has_video_inputs
+        if has_media and self._media_processor is not None:
             processor = self._media_processor
         uses_custom_embedding_inputs = self._uses_custom_embedding_inputs(processor)
         # Unwrap only mlx-embeddings' TokenizerWrapper. transformers tokenizers
@@ -1051,7 +1164,7 @@ class MLXEmbeddingModel:
         rows: list[list[float]] = []
         total_tokens: int | None = 0
         for batch in batches:
-            embeddings_array, batch_tokens = self._embed_batch(
+            batch_rows, batch_tokens = self._embed_batch(
                 processor,
                 [normalized_inputs[i] for i in batch],
                 max_length,
@@ -1059,10 +1172,8 @@ class MLXEmbeddingModel:
                 truncation,
                 uses_custom_embedding_inputs,
             )
-            # Evaluate per batch so peak memory stays at one batch.
-            mx.eval(embeddings_array)
             positions.extend(batch)
-            rows.extend(embeddings_array.tolist())
+            rows.extend(batch_rows)
             if total_tokens is not None and batch_tokens is not None:
                 total_tokens += batch_tokens
             else:
@@ -1078,6 +1189,33 @@ class MLXEmbeddingModel:
             embeddings=embeddings,
             total_tokens=total_tokens,
             dimensions=dimensions,
+        )
+
+    def _embed_media_separately(
+        self,
+        items: list[dict[str, Any]],
+        media_rows: list[int],
+        max_length: int,
+        padding: bool,
+        truncation: bool,
+    ) -> EmbeddingOutput:
+        groups = [[row] for row in media_rows]
+        text_rows = [row for row in range(len(items)) if row not in media_rows]
+        if text_rows:
+            groups.append(text_rows)
+        outputs = [
+            self.embed([items[row] for row in rows], max_length, padding, truncation)
+            for rows in groups
+        ]
+        vectors = {
+            row: vector
+            for rows, output in zip(groups, outputs)
+            for row, vector in zip(rows, output.embeddings)
+        }
+        return EmbeddingOutput(
+            embeddings=[vectors[row] for row in range(len(items))],
+            total_tokens=sum(output.total_tokens for output in outputs),
+            dimensions=outputs[0].dimensions,
         )
 
     def _text_token_lengths(
@@ -1102,7 +1240,7 @@ class MLXEmbeddingModel:
         padding: bool,
         truncation: bool,
         uses_custom_embedding_inputs: bool,
-    ) -> tuple[mx.array, int | None]:
+    ) -> tuple[list[list[float]], int | None]:
         """Run one padded batch and return its embeddings and token count."""
         embeddings_array = None
         total_tokens: int | None = None
@@ -1201,7 +1339,8 @@ class MLXEmbeddingModel:
                     )
                 embeddings_array = self._extract_embeddings_array(outputs, eager_mask)
 
-        return embeddings_array, total_tokens
+        mx.eval(embeddings_array)
+        return embeddings_array.tolist(), total_tokens
 
     def _count_tokens(
         self,

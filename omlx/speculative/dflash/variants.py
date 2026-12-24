@@ -26,11 +26,11 @@ def gated_mlp(mlp, x: mx.array) -> mx.array:
     up = getattr(mlp, "up_proj", None)
     # The fused kernel computes SiLU gating; MLPs with their own activation
     # (MiniMax SwiGLU-OAI) run their module.
-    if (
-        gate is not None
-        and not hasattr(mlp, "act_fn")
-        and qwen35_verify_qmm.sg8_swiglu_eligible(gate, up, x)
-    ):
+    silu = gate is not None and not hasattr(mlp, "act_fn")
+    if silu and qwen35_verify_qmm.shares_launch(x, gate, up):
+        gated, hidden = qwen35_verify_qmm.project(x, gate, up)
+        return qwen35_verify_qmm.project(nn.silu(gated) * hidden, mlp.down_proj)[0]
+    if silu and qwen35_verify_qmm.sg8_swiglu_eligible(gate, up, x):
         batch, length, width = x.shape
         hidden = qwen35_verify_qmm.vk_swiglu_sg8(
             x.reshape(batch * length, width), gate, up
@@ -68,13 +68,9 @@ def project_qkv(attn, x: mx.array, context: mx.array) -> tuple:
     if fused is None:
         project_kv = getattr(attn, "_project_kv", None)
         if project_kv is None:
-            return (
-                attn.q_proj(x),
-                attn.k_proj(context),
-                attn.v_proj(context),
-                attn.k_proj(x),
-                attn.v_proj(x),
-            )
+            project = qwen35_verify_qmm.project
+            queries, *block = project(x, attn.q_proj, attn.k_proj, attn.v_proj)
+            return (queries, *project(context, attn.k_proj, attn.v_proj), *block)
         return (attn.q_proj(x), *project_kv(context), *project_kv(x))
     # One read of the fused weight serves the context and the block rows.
     width = int(context.shape[1])
@@ -123,7 +119,23 @@ def apply_partial_rope(model: nn.Module, config: dict) -> None:
 
 
 def load_mask_embedding(path: Path, hidden_size: int) -> mx.array:
-    """Read MiMo's bf16 mask vector from its torch zip archive."""
+    """Read a bf16 mask vector from ``.safetensors`` or a torch ``.pt`` zip."""
+    if path.suffix == ".safetensors":
+        tensors = mx.load(str(path))
+        if not isinstance(tensors, dict) or not tensors:
+            raise ValueError(f"{path} holds no tensors")
+        values = tensors.get("mask_embedding")
+        if values is None:
+            if len(tensors) != 1:
+                raise ValueError(f"{path} must hold a single tensor or 'mask_embedding'")
+            values = next(iter(tensors.values()))
+        if values.size != int(hidden_size):
+            raise ValueError(
+                f"{path} holds {values.size} elements, expected {hidden_size}"
+            )
+        values = values.reshape(int(hidden_size)).astype(mx.bfloat16)
+        mx.eval(values)
+        return values
     with zipfile.ZipFile(path) as archive:
         names = [name for name in archive.namelist() if name.endswith("/data/0")]
         if len(names) != 1:

@@ -22,7 +22,7 @@ from functools import cache
 import mlx.core as mx
 
 MAX_ROWS = 8
-_BITS = (4, 5, 6, 8)
+_BITS = (2, 3, 4, 5, 6, 8)
 _GROUP_SIZES = (32, 64, 128)
 
 _HEADER = r"""
@@ -405,7 +405,7 @@ def supported(linear, dtype) -> bool:
         return False
     n = int(weight.shape[-2])
     k = int(scales.shape[-1]) * group_size
-    values_per_thread = (8 if bits == 5 else (4 if bits == 6 else 32 // bits)) * (
+    values_per_thread = (8 if bits in (3, 5) else (4 if bits == 6 else 32 // bits)) * (
         2 if qmv_fast_layout(k, n, bits, gathered=True) else 1
     )
     return (

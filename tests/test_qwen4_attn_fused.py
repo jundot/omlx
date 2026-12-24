@@ -17,10 +17,14 @@ import importlib
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 import pytest
 
+from omlx.oqh import trellis
+from omlx.patches import live_rows
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches.qwen35_yarn import apply_qwen35_yarn_patch
+from tests.test_qwen4_hc_fused import _trellis_linear
 
 pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
 
@@ -122,7 +126,7 @@ _YARN_CONFIG = dataclasses.replace(
 )
 
 
-def _attention(seed: int, config=_CONFIG):
+def _attention(seed: int, config=_CONFIG, bits: int | None = 6):
     mx.random.seed(seed)
     attn = language.Qwen4ExpAttention(config)
     for _, module in attn.named_modules():
@@ -133,11 +137,34 @@ def _attention(seed: int, config=_CONFIG):
             )
     for norm in (attn.q_norm, attn.k_norm, attn.indexer.q_layernorm, attn.indexer.k_layernorm):
         norm.weight = (mx.random.normal(norm.weight.shape) * 0.1).astype(mx.bfloat16)
-    nn.quantize(attn, group_size=64, bits=6, class_predicate=lambda _, m: isinstance(m, nn.Linear))
+    if bits is not None:
+        nn.quantize(
+            attn, group_size=64, bits=bits, class_predicate=lambda _, m: isinstance(m, nn.Linear)
+        )
     for _, module in attn.named_modules():
         if isinstance(module, nn.QuantizedLinear):
             module.scales = module.scales.astype(mx.bfloat16)
             module.biases = module.biases.astype(mx.bfloat16)
+    mx.eval(attn.parameters())
+    return attn
+
+
+def _trellis_attention(seed: int):
+    attn = _attention(seed, bits=None)
+    rng = np.random.default_rng(seed)
+    hidden = _CONFIG.hidden_size
+    siblings = []
+    for owner, name in (
+        (attn, "q_proj"),
+        (attn, "k_proj"),
+        (attn, "v_proj"),
+        (attn.indexer, "index_qk_proj"),
+    ):
+        isign = siblings[0]["tq_isign"] if siblings else None
+        owner[name] = _trellis_linear(rng, owner[name].weight.shape[0], hidden, isign)
+        siblings.append(owner[name])
+    attn.o_proj = _trellis_linear(rng, hidden, attn.o_proj.weight.shape[1])
+    trellis._stack(siblings)
     mx.eval(attn.parameters())
     return attn
 
@@ -254,6 +281,23 @@ def test_dense_rows_equal_mlx_path(monkeypatch, context, rows):
     dense = context + rows <= 2043 + 8
     if dense and attn_fused.row_plan(context + 1, context + rows) is not None:
         assert prologues == [rows, rows]
+
+
+@requires_kernels
+@pytest.mark.parametrize("context", [0, 700, 1500])
+@pytest.mark.parametrize("rows", [1, 4, 16])
+def test_bf16_rows_equal_mlx_path(monkeypatch, context, rows):
+    attn = _attention(seed=3, bits=None)
+    cache = _prefill(attn, context, seed=4)
+    assert _assert_fused_equals_mlx(monkeypatch, attn, cache, rows, (11,)) == [rows]
+
+
+@requires_kernels
+@pytest.mark.parametrize("rows", [1, 4, 16])
+def test_trellis_rows_equal_mlx_path(monkeypatch, rows):
+    attn = _trellis_attention(seed=3)
+    cache = _prefill(attn, 700, seed=4)
+    assert _assert_fused_equals_mlx(monkeypatch, attn, cache, rows, (11,)) == [rows]
 
 
 # Past the block budget: a decode row (_masked_decode) and a row-exact verify
@@ -469,3 +513,22 @@ def test_decode_prep_matches_mlx_path(monkeypatch, context, positions):
     want_state = _state(cache)
     assert _bit_equal(got, want)
     assert all(_bit_equal(g, w) for g, w in zip(got_state, want_state))
+
+
+@requires_kernels
+@pytest.mark.parametrize("context", [700, 1500, 2060])
+@pytest.mark.parametrize("live", [2, 5, 8])
+def test_live_window_rows_equal_a_window_of_the_live_rows(context, live):
+    attn = _attention(seed=7)
+    cache = _prefill_chunked(attn, context, seed=8)
+    mx.random.seed(context + live)
+    x = (mx.random.normal((1, 8, _CONFIG.hidden_size)) * 0.5).astype(mx.bfloat16)
+    want = _step(attn, cache, x[:, :live])
+    want_state = _state(cache)
+    cache.trim(live)
+    with live_rows.window(mx.array([live], dtype=mx.uint32), 8):
+        got = _step(attn, cache, x)
+    cache.trim(8 - live)
+    assert _bit_equal(got[:, :live], want)
+    for a, b in zip(_state(cache), want_state):
+        assert _bit_equal(a, b)

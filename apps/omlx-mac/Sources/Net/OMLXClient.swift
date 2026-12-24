@@ -87,6 +87,30 @@ final class OMLXClient: ObservableObject {
         try await post("/admin/api/global-settings", body: patch)
     }
 
+    func getTransformersRuntime() async throws -> GlobalSettingsDTO.TransformersStatus {
+        try await get(AdminAPI.transformersRuntime)
+    }
+
+    func downloadTransformersRuntime() async throws -> GlobalSettingsDTO.TransformersStatus {
+        try await postEmpty(AdminAPI.transformersRuntimeDownload)
+    }
+
+    func removeTransformersRuntime() async throws -> GlobalSettingsDTO.TransformersStatus {
+        try await delete(AdminAPI.transformersRuntime)
+    }
+
+    func getLatestTransformersOnPyPI() async throws -> GlobalSettingsDTO.LatestTransformersOnPyPI {
+        try await get(AdminAPI.latestTransformersOnPyPI)
+    }
+
+    func downloadLatestTransformers() async throws -> GlobalSettingsDTO.TransformersStatus {
+        try await postEmpty(AdminAPI.latestTransformersDownload)
+    }
+
+    func removeLatestTransformers() async throws -> GlobalSettingsDTO.TransformersStatus {
+        try await delete(AdminAPI.latestTransformers)
+    }
+
     func testWebSearch(_ settings: WebSearchTestRequest) async throws -> WebSearchTestResponse {
         try await post("/admin/api/web-search/test", body: settings, timeout: 60)
     }
@@ -493,6 +517,10 @@ final class OMLXClient: ObservableObject {
         try await get(AdminAPI.oqTasks)
     }
 
+    func listOQSearchHelpers() async throws -> OQSearchHelpersResponse {
+        try await get(AdminAPI.oqSearchHelpers)
+    }
+
     @discardableResult
     func cancelOQTask(taskId: String) async throws -> SimpleStatusResponse {
         try await postEmpty(AdminAPI.oqCancel(taskId))
@@ -505,8 +533,8 @@ final class OMLXClient: ObservableObject {
 
     // PR 13 — HF Upload (merged into QuantizationScreen)
 
-    func validateHFUploadToken(hfToken: String) async throws -> HFValidateTokenResponse {
-        try await post(AdminAPI.uploadValidateToken, body: HFValidateTokenRequest(hfToken: hfToken))
+    func validateHFUploadToken() async throws -> HFValidateTokenResponse {
+        try await post(AdminAPI.uploadValidateToken, body: HFValidateTokenRequest())
     }
 
     func listHFUploadModels() async throws -> HFUploadModelsResponse {

@@ -235,3 +235,20 @@ def test_expert_rejects_prequantized_input_for_unquantized_projections():
     expert = language.Expert(ModelConfig(dim=64, moe_inter_dim=64))
     with pytest.raises(ValueError, match="matching quantized projections"):
         expert(mx.zeros((1, 1, 64)), input_quantized=True)
+
+
+def test_bos_sink_experts_route_only_the_first_token_of_a_sequence():
+    config = ModelConfig(
+        dim=8, n_routed_experts=384, n_activated_experts=6, bos_sink_guard=True
+    )
+    gate = language.Gate(config, 35)
+    sinks = set(language.BOS_SINK_EXPERTS[35])
+    gate.bias = mx.zeros((384,)).at[mx.array(list(sinks))].add(50.0)
+    x = mx.random.normal((1, 3, 8))
+    hits = [
+        [bool(sinks & set(row)) for row in idx[0].tolist()]
+        for idx in (gate(x, None, True)[0], gate(x, None)[0])
+    ]
+    assert hits == [[True, False, False], [False, False, False]]
+    decode_pick = np.argsort(-np.asarray(gate.routing_bias()))[:6]
+    assert sinks.isdisjoint(decode_pick.tolist())
