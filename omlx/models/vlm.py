@@ -599,6 +599,11 @@ class VLMModelAdapter(nn.Module):
         if hook is not None:
             hook(next_ids, current_ids, cache=cache)
 
+    @property
+    def bounds_prefill_pool(self) -> bool:
+        """Whether a prefill forward caps the buffer pool it fills."""
+        return getattr(self._language_model, "bounds_prefill_pool", False) is True
+
     def ple_gathers_ahead(self) -> bool:
         """Whether the language model gathers PLE rows one prefill chunk ahead."""
         probe = getattr(self._language_model, "ple_gathers_ahead", None)

@@ -5141,7 +5141,7 @@ class Scheduler:
                 request.benchmark_prefill_chunks.append(int(n_to_process))
                 request.benchmark_requested_steps.append(int(prefill_step_size))
 
-            _pre_active, _, _pre_cpu = Scheduler._chunk_memory_sample()
+            _pre_active, _pre_total, _pre_cpu = Scheduler._chunk_memory_sample()
             # External prefill bypasses BatchGenerator, so it must establish
             # the per-engine stream context itself. Native lazy primitives
             # otherwise bind to the worker's unrelated default stream and can
@@ -5252,7 +5252,7 @@ class Scheduler:
                         extra_kwargs = _advance_vlm_extra(extra_kwargs, n_to_process)
             _trace_model_ms = (time.perf_counter() - _trace_model_start) * 1000.0
             Scheduler._note_prefill_speed(self, n_to_process, _trace_model_ms)
-            _, _post_total, _post_cpu = Scheduler._chunk_memory_sample()
+            _post_active, _post_total, _post_cpu = Scheduler._chunk_memory_sample()
             # Charge the chunk everything it grew above live arrays, including
             # the pool it filled, so the next chunk after a clear is priced.
             _throttle_pre = _pre_active + _pre_cpu
@@ -5281,6 +5281,12 @@ class Scheduler:
                 kv_len=base_size + processed_tokens,
                 requested_step=prefill_step_size,
                 gathered_core=gathered_core,
+                unowned_pool_bytes=Scheduler._unowned_pool_bytes(
+                    self,
+                    n_to_process,
+                    _pre_total - _pre_active,
+                    _post_total - _post_active,
+                ),
             )
             self._maybe_record_fixed_state_bytes(prompt_cache)
             # Enforcer-requested hard-pressure drain. The flag's normal
@@ -5359,7 +5365,21 @@ class Scheduler:
                 raise _PrefillAbortedError(abort_uids, processed_tokens)
 
             # Reclaim Metal intermediates between prefill chunks.
-            Scheduler._clear_cache(self)
+            if not Scheduler._next_chunk_fits_beside_pool(
+                self,
+                _expected_chunk_len(
+                    self._prefill_step_size_for_progress(processed_tokens, rest),
+                    rest,
+                    base_size + processed_tokens,
+                    boundary_enabled,
+                    block_size,
+                    (system_at, tail_at),
+                )
+                if rest > 0
+                else 0,
+                base_size + processed_tokens,
+            ):
+                Scheduler._clear_cache(self)
             if vlm_embeds is None:
                 self._accrue_decode_debt(time.perf_counter() - _trace_chunk_start)
             if getattr(request, "benchmark_trace", False):
@@ -7294,7 +7314,14 @@ class Scheduler:
                 ),
             )
 
-    def _should_clear_after_chunk(self) -> bool:
+    def _next_chunk_fits_beside_pool(self, next_tokens: int, kv_len: int) -> bool:
+        if next_tokens <= 0 or getattr(self.model, "bounds_prefill_pool", False) is not True:
+            return False
+        target = Scheduler._prefill_peak_target(self)
+        predicted = self._predicted_chunk_transient(next_tokens, kv_len)
+        return self._current_usage_bytes() + predicted <= target
+
+    def _should_clear_after_chunk(self, next_tokens: int = 0, kv_len: int = 0) -> bool:
         """Whether the end-of-chunk Metal pool flush should run.
 
         The flush is process-global (``mx.clear_cache``), so under decode
@@ -7305,10 +7332,8 @@ class Scheduler:
         today's per-chunk clearing, so guard behavior in the caution zone
         is unchanged.
         """
-        if not self._decode_fairness:
-            return True
-        if not self._decode_contention():
-            return True
+        if not self._decode_fairness or not self._decode_contention():
+            return not Scheduler._next_chunk_fits_beside_pool(self, next_tokens, kv_len)
         if self._memory_limit_bytes <= 0:
             return True
         return self._current_usage_bytes() >= self._memory_limit_bytes
@@ -7864,6 +7889,11 @@ class Scheduler:
         gathered_core = qwen4_route(n)
         unthrottled = n
         if guarded:
+            if (
+                getattr(self.model, "bounds_prefill_pool", False) is True
+                and not Scheduler._next_chunk_fits_beside_pool(self, n, cache_tokens)
+            ):
+                Scheduler._clear_cache(self)
             n = self._adaptive_chunk_size(
                 n,
                 request_id=state.request.request_id,
@@ -7992,7 +8022,15 @@ class Scheduler:
             loop_label="chunked_step" if len(plans) == 1 else "packed_step",
         )
 
-        if self._should_clear_after_chunk():
+        state = head.state
+        next_tokens = (
+            Scheduler._next_prefill_chunk_len(self, state, 0)
+            if len(plans) == 1 and state.tokens_remaining.shape[1] > 0
+            else 0
+        )
+        if self._should_clear_after_chunk(
+            next_tokens, state.base_size + state.tokens_processed
+        ):
             Scheduler._clear_cache(self)
         chunk_dt = time.perf_counter() - head.started
         for plan, before in zip(plans, processed_before):

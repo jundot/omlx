@@ -1755,6 +1755,38 @@ def test_announced_chunks_end_at_the_generation_prompt(loop):
     assert seen == [(4, 0), (3, 4), (3, 3), (0, 3)]
 
 
+def test_a_kept_pool_is_dropped_before_a_chunk_is_cut():
+    model = _RecordingModel("vlm")
+    model.bounds_prefill_pool = True
+    tokenizer = MagicMock()
+    tokenizer.eos_token_id = 2
+    scheduler = Scheduler(
+        model=model,
+        tokenizer=tokenizer,
+        config=SchedulerConfig(
+            prefill_step_size=4, chunked_prefill=True, paged_cache_block_size=0
+        ),
+    )
+    scheduler._memory_limit_bytes, scheduler._memory_hard_limit_bytes = 200, 200
+    state = _make_prefill_state(scheduler, _make_request("pool", n_tokens=11), n_remaining=6)
+    state.tokens_processed = 4
+    pool = [80]
+
+    def clear(_stream):
+        pool[0] = 0
+
+    with (
+        patch("omlx.scheduler._sync_and_clear_cache", side_effect=clear),
+        patch.object(Scheduler, "_prefill_peak_target", return_value=150),
+        patch.object(scheduler, "_current_usage_bytes", side_effect=lambda: 60 + pool[0]),
+        patch.object(scheduler, "_predicted_chunk_transient", return_value=50.0),
+        patch.object(scheduler, "_raise_prefill_eviction_if_available") as evict,
+    ):
+        plan = scheduler._plan_prefill_chunk(state)
+    assert (plan.tokens, pool[0]) == (4, 0)
+    evict.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # Packed prefill
 # ---------------------------------------------------------------------------

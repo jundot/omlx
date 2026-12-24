@@ -2006,7 +2006,7 @@ def test_prefill_rate_excludes_pool_the_chunk_did_not_fill(monkeypatch):
     )
     ns._prefill_min_chunk_tokens = 32
     # Contended chunked prefill below soft keeps its pool between chunks.
-    ns._should_clear_after_chunk = lambda: False
+    ns._should_clear_after_chunk = lambda *_: False
     mib = 1024**2
     pool = [0]
     cleared = [True]
