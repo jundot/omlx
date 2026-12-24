@@ -13,7 +13,6 @@ from omlx.model_discovery import (
     DiscoveredModel,
     _is_adapter_dir,
     _is_causal_lm_reranker,
-    _is_helper_checkpoint,
     _is_hf_cache_mlx_compatible,
     _is_unsupported_model,
     _read_model_context_length,
@@ -2450,6 +2449,88 @@ class TestHfCacheDiscovery:
 
         assert (f"{org}--{name}" in discover_models(tmp_path)) is discovered
 
+    @pytest.mark.parametrize(
+        "model_type,architecture,tokenizer_name",
+        [
+            ("gemma4", "Gemma4ForConditionalGeneration", "tokenizer.json"),
+            ("qwen3_5", "Qwen3_5ForConditionalGeneration", "tokenizer.json"),
+            ("qwen4_moe", "Qwen4MoeForConditionalGeneration", "tiktoken.model"),
+        ],
+    )
+    def test_native_vlm_hf_cache(
+        self, tmp_path, model_type, architecture, tokenizer_name
+    ):
+        _, snapshot = self._make_hf_cache_entry(tmp_path, "org", "Original")
+        weights = snapshot / "model.safetensors"
+        (snapshot / tokenizer_name).touch()
+        config = {
+            "model_type": model_type,
+            "architectures": [architecture],
+            "text_config": {"dtype": "bfloat16"},
+            "vision_config": {"hidden_size": 8},
+        }
+        if model_type == "gemma4":
+            config["text_config"]["tie_word_embeddings"] = True
+            key = "model.embed_vision.embedding_projection.weight"
+        else:
+            key = "model.visual.merger.linear_fc2.weight"
+        (snapshot / "config.json").write_text(json.dumps(config))
+        _write_safetensors(weights, {key: ("BF16", (8, 8))})
+        entry = discover_models(tmp_path)["org--Original"]
+        assert entry.source_type == "hf_cache"
+        assert entry.source_repo_id == "org/Original"
+        assert entry.engine_type == "vlm"
+        assert entry.model_path == str(snapshot)
+
+    @pytest.mark.parametrize(
+        "change,tokenizer,weight_dtype",
+        [
+            ({"architectures": ["OtherModel"]}, True, "BF16"),
+            ({"vision_config": "bad"}, True, "BF16"),
+            (
+                {"text_config": {"dtype": "float16", "tie_word_embeddings": True}},
+                True,
+                "BF16",
+            ),
+            (
+                {"text_config": {"dtype": "bfloat16", "tie_word_embeddings": False}},
+                True,
+                "BF16",
+            ),
+            ({"quantization_config": {"quant_method": "fp8"}}, True, "BF16"),
+            ({}, False, "BF16"),
+            ({}, True, "F16"),
+            ({}, True, None),
+        ],
+    )
+    def test_incompatible_native_gemma_export(
+        self, tmp_path, change, tokenizer, weight_dtype
+    ):
+        _, snap = self._make_hf_cache_entry(tmp_path, "org", "Export")
+        config = {
+            "model_type": "gemma4",
+            "architectures": ["Gemma4ForConditionalGeneration"],
+            "text_config": {"dtype": "bfloat16", "tie_word_embeddings": True},
+            "vision_config": {"hidden_size": 8},
+            **change,
+        }
+        (snap / "config.json").write_text(json.dumps(config))
+        if tokenizer:
+            (snap / "tokenizer.json").touch()
+        weights = {"model.language_model.embed_tokens.weight": ("BF16", (8, 8))}
+        if weight_dtype:
+            key = "model.embed_vision.embedding_projection.weight"
+            weights[key] = (weight_dtype, (8, 8))
+        _write_safetensors(snap / "model.safetensors", weights)
+        assert discover_models(tmp_path) == {}
+
+    def test_non_object_config_does_not_interrupt_hub_scan(self, tmp_path):
+        _, snap = self._make_hf_cache_entry(tmp_path, "acme", "Broken")
+        (snap / "config.json").write_text("[]")
+        (snap / "model.safetensors").touch()
+        self._make_hf_cache_model(tmp_path, "mlx-community", "Healthy")
+        assert list(discover_models(tmp_path)) == ["mlx-community--Healthy"]
+
     def test_hf_cache_mlx_metadata_is_discovered(self, tmp_path):
         """HF cache entries with safetensors format=mlx metadata are discovered."""
         np = pytest.importorskip("numpy")
@@ -2500,53 +2581,22 @@ class TestHfCacheDiscovery:
         # a helper so it lands in the draft picker, not the chat-model list.
         assert models["z-lab--Qwen3.6-27B-DFlash"].is_helper is True
 
-    def test_is_helper_checkpoint_on_disk_edge_cases(self, tmp_path):
-        """The on-disk wrapper qualifies a drafter config and never raises on
-        unreadable entries (it runs outside discover_models' per-model guard).
-
-        Marker-family coverage lives in TestIsHelperModelConfig; this pins
-        only the wrapper's own file-handling behavior.
-        """
-        draft = tmp_path / "draft"
-        draft.mkdir()
-        (draft / "config.json").write_text(
-            json.dumps({"model_type": "qwen3", "architectures": ["DFlashDraftModel"]})
-        )
-        assert _is_helper_checkpoint(draft) is True
-
-        # plain (non-draft) model config stays excluded
-        plain = tmp_path / "plain"
-        plain.mkdir()
-        (plain / "config.json").write_text(
-            json.dumps({"model_type": "llama", "architectures": ["LlamaForCausalLM"]})
-        )
-        assert _is_helper_checkpoint(plain) is False
-
-        # no config.json at all
-        empty = tmp_path / "empty"
-        empty.mkdir()
-        assert _is_helper_checkpoint(empty) is False
-
-        # malformed JSON must not raise
-        bad_json = tmp_path / "bad-json"
-        bad_json.mkdir()
-        (bad_json / "config.json").write_text("{not json")
-        assert _is_helper_checkpoint(bad_json) is False
-
-        # non-UTF-8 bytes must not raise: UnicodeDecodeError is a ValueError,
-        # not a JSONDecodeError, and an escape here aborts the whole scan
-        bad_bytes = tmp_path / "bad-bytes"
-        bad_bytes.mkdir()
-        (bad_bytes / "config.json").write_bytes(b'\xff\xfe{"a": 1}')
-        assert _is_helper_checkpoint(bad_bytes) is False
-
-        # valid JSON with an unexpected schema must not raise either
-        bad_schema = tmp_path / "bad-schema"
-        bad_schema.mkdir()
-        (bad_schema / "config.json").write_text(
-            json.dumps({"model_type": "qwen3", "architectures": 123})
-        )
-        assert _is_helper_checkpoint(bad_schema) is False
+    @pytest.mark.parametrize(
+        "config_bytes,expected",
+        [
+            (b'{"model_type":"qwen3","architectures":["DFlashDraftModel"]}', True),
+            (b'{"model_type":"llama","architectures":["LlamaForCausalLM"]}', False),
+            (None, False),
+            (b"{not json", False),
+            (b'\xff\xfe{"a": 1}', False),
+            (b'{"model_type":"qwen3","architectures":123}', False),
+        ],
+    )
+    def test_hf_cache_helper_configs(self, tmp_path, config_bytes, expected):
+        (tmp_path / "model.safetensors").write_bytes(b"\x00" * 8)
+        if config_bytes is not None:
+            (tmp_path / "config.json").write_bytes(config_bytes)
+        assert _is_hf_cache_mlx_compatible(tmp_path, "org/draft") is expected
 
     def test_mixed_flat_and_hf_cache(self, tmp_path):
         """Mix of flat models and HF cache entries."""
