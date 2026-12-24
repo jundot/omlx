@@ -90,6 +90,10 @@ INKLING2_TEXT = {
     "head_dim": 128,
 }
 MUSE_TEXT = dict(splash_mod.SPLASH_FAMILIES["Muse-Glimmer-1.5-30B"])
+QWEN4_TEXT = {
+    **splash_mod.SPLASH_FAMILIES["Qwen4-35B-A3B"],
+    "model_type": "qwen4_moe_text",
+}
 REPO_ID = splash_repo_id("Qwen3.8-27B-4bit")
 MLX_4BIT = {"mode": "affine", "bits": 4, "group_size": 64}
 GIB = 1024**3
@@ -522,6 +526,37 @@ class TestCompatibility:
         config["quantization_config"] = {"quant_method": "fractional_q4"}
         (model / "config.json").write_text(json.dumps(config))
         assert resolve_splash_target(model, None, [str(draft)])[0] is not None
+
+    def test_fp4_kv_uses_each_familys_trained_format(self, tmp_path, launchers):
+        def resolve(name, text, version):
+            model = _write_model(tmp_path / name, text)
+            draft = _write_draft(tmp_path / f"{name}-draft", text)
+            if text["model_type"].startswith("qwen4"):
+                # Qwen4 drafts carry no target layer count.
+                config = json.loads((draft / "config.json").read_text())
+                (draft / "config.json").write_text(
+                    json.dumps({**config, "num_target_layers": None})
+                )
+            launchers("splash", version=version)
+            target, reason = resolve_splash_target(model, None, [str(draft)])
+            assert reason == ""
+            return target
+
+        # The stored nvfp4 requests the 4-bit KV each family was
+        # trained with; older launchers and other families stay on int8.
+        assert resolve("qwen4", QWEN4_TEXT, "1.8.0").kv_format_for("nvfp4") == "nvfp4"
+        assert (
+            resolve("qwen4-old", QWEN4_TEXT, "1.7.6").kv_format_for("nvfp4") == "int8"
+        )
+        assert (
+            resolve("muse", MUSE_TEXT, "1.9.1").kv_format_for("nvfp4")
+            == "q4_gs32_zpf16"
+        )
+        assert resolve("muse-old", MUSE_TEXT, "1.9.0").kv_format_for("nvfp4") == "int8"
+        assert resolve("qwen38", QWEN38_TEXT, "1.9.1").kv_format_for("nvfp4") == "int8"
+        muse = resolve("muse-again", MUSE_TEXT, "1.9.1")
+        assert muse.kv_format_for("int8") == "int8"
+        assert muse.kv_format_for("bf16") == "bf16"
 
     def test_flash_next_mlx_checkpoint_explains_gguf_requirement(
         self, tmp_path, launchers
@@ -2922,6 +2957,17 @@ class TestMemoryEstimate:
         assert nvfp4 - fixed == 65_536 * 18_432
         # No limit means the whole native window.
         assert splash_memory_estimate(model, draft, None, "int8") == int8
+
+    def test_muse_glimmer_q4_kv_bytes_per_token(self):
+        # 13 full-attention layers x K/V x 2 heads x 128 values is 6,656
+        # values a token; q4_gs32_zpf16 holds 4 bits a value plus an fp16
+        # scale and zero point per group of 32, 39% less than int8.
+        text = {
+            **MUSE_TEXT,
+            "layer_types": ["full_attention"] * 13 + ["sliding_attention"] * 39,
+        }
+        assert splash_mod._kv_bytes_per_token(text, "q4_gs32_zpf16") == 4160
+        assert splash_mod._kv_bytes_per_token(text, "int8") == 6760
 
     def test_counts_a_vision_tower_in_a_subdirectory(self, tmp_path):
         model = _write_model(tmp_path / "m")

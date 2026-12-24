@@ -1061,7 +1061,7 @@ class IntegrationSettings:
     # External engines: Splash (omlx/engine/splash.py). An empty path means
     # oMLX looks for an installed launcher itself.
     splash_path: str | None = None
-    splash_kv_format: str = "int8"  # "int8" | "bf16" | "nvfp4"
+    splash_kv_format: str = "int8"  # "int8" | "bf16" | "nvfp4", the 4-bit KV request
     splash_activations: str = "bf16"  # "auto" | "bf16" (Splash 1.6.1+)
     splash_max_memory_gb: float | None = None  # None = what the ceiling leaves
     splash_ssd_cache_gb: float | None = None  # None = oMLX's SSD cache size
