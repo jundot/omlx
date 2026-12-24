@@ -3430,3 +3430,76 @@ def test_qwen4_model_forward_with_mixed_qsa_caches_after_trim_right():
     out = model(next_tokens, cache=batch_caches)
     mx.eval(out)
     assert out.shape == (2, 2, args.hidden_size)
+
+
+@pytest.mark.parametrize(
+    "quantization",
+    [
+        {"bits": 3, "group_size": 32, "mode": "affine"},
+        {"bits": 4, "group_size": 16, "mode": "nvfp4"},
+    ],
+)
+def test_ple_storage_row_file_replaces_safetensors_shards(tmp_path, quantization):
+    config = _tiny_config().text_config
+    config.ple_embed_dim = 128
+    # Four prime-sized heads (17, 19, 23, 29) make 88 rows of width 32.
+    table = mx.random.normal((88, 32), key=mx.random.key(0)).astype(mx.bfloat16)
+    parts = mx.quantize(table, **quantization)
+    rows = np.concatenate(
+        [np.array(part.view(mx.uint8)).reshape(88, -1) for part in parts], axis=1
+    )
+    (tmp_path / "ple.rows").write_bytes(rows.tobytes())
+    manifest = {
+        "version": 2,
+        "layout": "interleaved_q4",
+        "data_file": "ple.rows",
+        "row_width": 32,
+        "row_count": 88,
+        "row_stride": rows.shape[1],
+        "quantization": quantization,
+    }
+    (tmp_path / "ple-store.json").write_text(json.dumps(manifest))
+    (tmp_path / "config.json").write_text(
+        json.dumps({"text_config": {"ple_storage": {"manifest": "ple-store.json"}}})
+    )
+
+    assert qwen4_language.configure_ple_runtime(tmp_path, mode="resident") == "mmap"
+    try:
+        embedding = qwen4_language.Qwen4ExpNGramEmbedding(
+            config, config.ple_embed_dim, 0, 0
+        ).ngram_embedding
+    finally:
+        (tmp_path / "config.json").unlink()
+        qwen4_language.configure_ple_runtime(tmp_path, mode="resident")
+
+    indices = np.array([[87, 0], [41, 87]], dtype=np.int64)
+    expected = mx.dequantize(*parts, **quantization)[mx.array(indices)]
+    many = np.arange(87, -1, -1, dtype=np.int64)
+    embedding.prefetch(mx.array(many))
+    assert mx.array_equal(embedding(mx.array(indices)), expected).item()
+    small = embedding.gather_host(indices.reshape(-1), indices.shape)
+    assert mx.array_equal(small, expected).item()
+    whole = mx.dequantize(*parts, **quantization)[::-1]
+    assert mx.array_equal(embedding(mx.array(many)), whole).item()
+    if quantization["mode"] == "affine":
+        sent, _ = _ple_reader(embedding, qwen4_language)(many)
+        assert [(a.shape, name) for a, name in sent] == [
+            ((88, 3), "u32"),
+            ((88, 1), "bfloat16"),
+            ((88, 1), "bfloat16"),
+        ]
+    embedding.close()
+
+
+@pytest.mark.parametrize("manifest", [{"layout": "safetensors_ranges"}, None])
+def test_ple_storage_over_safetensors_shards_loads_them_as_usual(tmp_path, manifest):
+    if manifest is not None:
+        (tmp_path / "ple-store.json").write_text(json.dumps(manifest))
+    (tmp_path / "config.json").write_text(
+        json.dumps({"text_config": {"ple_storage": {"manifest": "ple-store.json"}}})
+    )
+
+    mode = qwen4_language.configure_ple_runtime(tmp_path, mode="resident")
+
+    assert mode == "resident"
+    assert qwen4_language._PLE_RUNTIME_MANIFEST is None

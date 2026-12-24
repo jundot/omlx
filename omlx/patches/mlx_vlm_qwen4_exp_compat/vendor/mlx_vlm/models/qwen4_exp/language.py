@@ -92,6 +92,7 @@ logger = logging.getLogger(__name__)
 install_capacity_methods(BatchKVCache)
 
 _PLE_RUNTIME_MODEL_PATH: Path | None = None
+_PLE_RUNTIME_MANIFEST: Path | None = None
 _PLE_RUNTIME_MODE = "resident"
 _HYPER_SPLIT_INDICES: dict[tuple[int, int], tuple[mx.array, mx.array]] = {}
 
@@ -196,12 +197,30 @@ def resolve_ple_runtime_mode(
     return "mmap" if checkpoint_bytes > physical_memory * 0.70 else "resident"
 
 
+def _ple_row_manifest(model_path: Path) -> Path | None:
+    config_path = model_path / "config.json"
+    if not config_path.is_file():
+        return None
+    text_config = json.loads(config_path.read_text()).get("text_config") or {}
+    storage = text_config.get("ple_storage")
+    if not storage:
+        return None
+    manifest_path = model_path / storage["manifest"]
+    if not manifest_path.is_file():
+        return None
+    # Other layouts only point at safetensors shards, which load without a manifest.
+    layout = json.loads(manifest_path.read_text()).get("layout")
+    return manifest_path if layout == "interleaved_q4" else None
+
+
 def configure_ple_runtime(model_path: str | Path, mode: str | None = None) -> str:
     """Bind same-directory PLE storage before Qwen4 model construction."""
-    global _PLE_RUNTIME_MODEL_PATH, _PLE_RUNTIME_MODE
+    global _PLE_RUNTIME_MODEL_PATH, _PLE_RUNTIME_MANIFEST, _PLE_RUNTIME_MODE
 
     compute_path = Path(model_path).expanduser().resolve()
-    requested = mode or "auto"
+    _PLE_RUNTIME_MANIFEST = _ple_row_manifest(compute_path)
+    # A row file has no safetensors shards that a resident table could load.
+    requested = "mmap" if _PLE_RUNTIME_MANIFEST else mode or "auto"
     checkpoint_bytes = sum(
         path.stat().st_size
         for path in compute_path.glob("*.safetensors")
@@ -4529,9 +4548,7 @@ class _SafeTensorMMap:
             try:
                 # FileIO has no buffered-reader mutex inherited from another thread.
                 self._file = path.open("rb", buffering=0)
-                header_size = struct.unpack("<Q", self._file.read(8))[0]
-                self._header = json.loads(self._file.read(header_size))
-                self._data_start = 8 + header_size
+                self._header, self._data_start = self._read_header()
                 self._mapping = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
                 self._seen_pages = bytearray(
                     1 + (max(path.stat().st_size, 1) - 1) // _PLE_PAGE_SIZE
@@ -4546,6 +4563,10 @@ class _SafeTensorMMap:
                 self._close_resources()
                 raise
         register_ple_resource(self)
+
+    def _read_header(self) -> tuple[dict, int]:
+        header_size = struct.unpack("<Q", self._file.read(8))[0]
+        return json.loads(self._file.read(header_size)), 8 + header_size
 
     def _require_owner(self):
         _ple_require_owner(self._owner_pid)
@@ -4796,7 +4817,10 @@ class DiskBackedShardedEmbedding(nn.Module):
         ] = {}
 
         register_ple_resource(self, priority=1)
-        model_path = Path(model_path)
+        self._open_tables(Path(model_path), prefix)
+
+    def _open_tables(self, model_path: Path, prefix: str) -> None:
+        dims = self.dims
         weight_map = _ple_weight_map(model_path)
 
         def register_reader(key: str) -> _SafeTensorMMap:
@@ -4955,12 +4979,7 @@ class DiskBackedShardedEmbedding(nn.Module):
         touched = [int(index) for index in np.unique(shard)]
         specs = [self._shard_specs[index] for index in touched]
         bits, group_size, mode = specs[0][3:]
-        if bits is None:
-            families = [0]
-        elif specs[0][2] is None:
-            families = [0, 1]
-        else:
-            families = [0, 1, 2]
+        families = [family for family in range(3) if specs[0][family] is not None]
         dtypes = {
             family: self._tensor_readers[specs[0][family]].tensor_dtype(specs[0][family])
             for family in families
@@ -5269,7 +5288,10 @@ class DiskBackedShardedEmbedding(nn.Module):
         _, _, touched, _, families, dtypes, bits, group_size, mode = plan
         self.last_touched_shards = tuple(touched)
         self.rows_read = int(host.size)
-        arrays = [_SafeTensorMMap.to_mx(buffers[family], dtypes[family]) for family in families]
+        arrays = [
+            _SafeTensorMMap.to_mx(values, dtype)
+            for values, dtype in self._columns(buffers, dtypes)
+        ]
         self.last_uploads = len(arrays)
         values = arrays[0]
         if bits is not None:
@@ -5285,6 +5307,9 @@ class DiskBackedShardedEmbedding(nn.Module):
         # scale promote to fp32.
         values = values.astype(self.weight_scale.dtype) * self.weight_scale
         return values.reshape(*shape, self.dims)
+
+    def _columns(self, buffers, dtypes) -> list[tuple[np.ndarray, str]]:
+        return [(buffers[family], dtype) for family, dtype in dtypes.items()]
 
     def _gather_per_shard(self, host_indices: list[int], shape) -> mx.array:
         """Fallback for tables whose touched shards differ in dtype or quantization."""
@@ -5467,6 +5492,93 @@ def _bound_rows(a: mx.array) -> mx.array:
     if memoryview(view).c_contiguous and _buffer_address(view) == _buffer_address(a):
         return view
     return a
+
+
+class _RowFileMMap(_SafeTensorMMap):
+    """A headerless file of fixed-size rows, read as one U8 tensor."""
+
+    def __init__(self, path: Path, row_count: int, row_bytes: int):
+        self._shape = (row_count, row_bytes)
+        super().__init__(path)
+
+    def _read_header(self) -> tuple[dict, int]:
+        size = math.prod(self._shape)
+        actual = self.path.stat().st_size
+        if actual != size:
+            raise ValueError(
+                f"Unexpected PLE row file size for {self.path}: "
+                f"expected {size}, got {actual}"
+            )
+        entry = {"dtype": "U8", "shape": self._shape, "data_offsets": (0, size)}
+        return {"rows": entry}, 0
+
+
+class RowFileEmbedding(DiskBackedShardedEmbedding):
+    """A quantized PLE table in mlx-vlm's ``ple_storage`` row file.
+
+    Every row holds its packed weight, scales and biases back to back.
+    """
+
+    def __init__(self, manifest_path: Path, row_counts: tuple[int, ...], dims: int):
+        self._manifest = json.loads(manifest_path.read_text())
+        row_count = self._manifest.get("row_count")
+        if row_count not in row_counts or self._manifest["row_width"] != dims:
+            raise ValueError(
+                f"PLE row file {manifest_path} holds {row_count} rows of width "
+                f"{self._manifest['row_width']}, expected {row_counts} rows of "
+                f"width {dims}"
+            )
+        super().__init__(manifest_path.parent, "", (row_count,), dims)
+
+    def _open_tables(self, model_path: Path, prefix: str) -> None:
+        manifest = self._manifest
+        if manifest["version"] != 2:
+            raise ValueError(f"Unsupported PLE storage version: {manifest['version']}")
+        # The layout is named "interleaved_q4" for every bit width.
+        quantization = manifest["quantization"]
+        bits, group_size = quantization["bits"], quantization["group_size"]
+        mode = quantization["mode"]
+        if (bits, group_size, mode) == (4, 16, "nvfp4"):
+            columns = [("U32", self.dims // 2), ("U8", self.dims // 16)]
+        elif (
+            mode == "affine"
+            and bits in {2, 3, 4, 5, 6, 8}
+            and group_size in {32, 64, 128}
+            and self.dims % group_size == 0
+        ):
+            scale_bytes = self.dims // group_size * 2
+            columns = [
+                ("U32", self.dims * bits // 8),
+                ("BF16", scale_bytes),
+                ("BF16", scale_bytes),
+            ]
+        else:
+            raise ValueError(f"Unsupported PLE quantization: {quantization}")
+        row_bytes = sum(size for _, size in columns)
+        if manifest["row_stride"] != row_bytes:
+            raise ValueError(
+                f"Unexpected PLE row stride: expected {row_bytes}, "
+                f"got {manifest['row_stride']}"
+            )
+        data_file = manifest["data_file"]
+        if Path(data_file).name != data_file:
+            raise ValueError(f"PLE row file must be beside its manifest: {data_file}")
+        self._row_columns = columns
+        reader = _RowFileMMap(model_path / data_file, self.shard_sizes[0], row_bytes)
+        self._readers[data_file] = reader
+        self._tensor_readers["rows"] = reader
+        self._shard_specs[0] = ("rows", None, None, bits, group_size, mode)
+
+    def _columns(self, buffers, dtypes) -> list[tuple[np.ndarray, str]]:
+        rows = buffers[0]
+        columns = []
+        start = 0
+        for dtype, size in self._row_columns:
+            values = np.ascontiguousarray(rows[:, start : start + size])
+            numpy_dtype = {"U32": "<u4", "BF16": "<u2", "U8": "u1"}[dtype]
+            columns.append((values.view(numpy_dtype), dtype))
+            start += size
+        return columns
 
 
 def even_shard_sizes(num_embeddings: int, num_shards: int) -> tuple[int, ...]:
@@ -5905,14 +6017,20 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             (offset, offset + size)
             for offset, size in zip(head_offsets, head_vocab_sizes)
         )
+        divisor = config.make_ngram_vocab_size_divisible_by
+        padded_vocab_size = math.ceil(total_vocab_size / divisor) * divisor
         if _ngram_tables_per_head(layer_idx):
             shard_sizes = tuple(head_vocab_sizes)
         else:
-            divisor = config.make_ngram_vocab_size_divisible_by
-            padded_vocab_size = math.ceil(total_vocab_size / divisor) * divisor
             shard_sizes = even_shard_sizes(padded_vocab_size, config.split_ngram_parts)
         embedding_args = (shard_sizes, embedding_dim // self.ngram_heads)
-        if _PLE_RUNTIME_MODE == "mmap":
+        if _PLE_RUNTIME_MANIFEST is not None:
+            self.ngram_embedding = RowFileEmbedding(
+                _PLE_RUNTIME_MANIFEST,
+                (total_vocab_size, padded_vocab_size),
+                embedding_dim // self.ngram_heads,
+            )
+        elif _PLE_RUNTIME_MODE == "mmap":
             if _PLE_RUNTIME_MODEL_PATH is None:
                 raise RuntimeError("SSD-backed PLE has no configured model path")
             prefix = (
