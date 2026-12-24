@@ -261,6 +261,8 @@ def _fused_multirow_mse_attention(
         return None
     if keys_state.norms.shape[0] != B:
         return None
+    if starts is not None and starts.shape != (B,):
+        return None
     n_kv_heads = keys_state.norms.shape[1]
     n_repeats = n_q_heads // n_kv_heads
 
@@ -887,10 +889,12 @@ def _padded_mse_attention(real_cache, queries, keys, values, scale, starts):
         return out
     if real_cache.bits not in PACKED_DECODE_BITS:
         return None
+    from ..turboquant_kv import _state_length
+
     ks = real_cache._unwrap(keys)
     vs = real_cache._unwrap(values)
     return _fused_multirow_mse_attention(
-        real_cache, queries, ks, vs, scale, ks.norms.shape[2], starts=starts
+        real_cache, queries, ks, vs, scale, _state_length(ks), starts=starts
     )
 
 
