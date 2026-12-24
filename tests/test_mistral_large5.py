@@ -1871,37 +1871,50 @@ def test_snapshot_rollback_all_accept_lengths_matches_serial() -> None:
 
 
 @needs_metal
+@pytest.mark.parametrize("hidden", [3072, 5632])
 def test_mtp_draft_head_projects_through_q4_copy(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, hidden: int
 ) -> None:
-    linear = nn.Linear(3072, 4096, bias=False)
+    linear = nn.Linear(hidden, 4096, bias=False)
     linear.set_dtype(mx.bfloat16)
     q4 = nn.QuantizedLinear.from_linear(linear, group_size=64, bits=4)
-    for rows in (1, 2):
-        x = mx.random.normal((1, rows, 3072), key=mx.random.key(51 + rows))
+    for rows in (1, 2, 8):
+        x = mx.random.normal((1, rows, hidden), key=mx.random.key(51 + rows))
         got = affine_q4_decode_head(x, q4.weight, q4.scales, q4.biases)
         assert mx.allclose(got, q4(x), rtol=1e-5, atol=2e-5).item()
 
     lm = Model(_tiny_config()).language_model
-    weight = mx.random.normal((65536, 3072), key=mx.random.key(52)) * 0.02
+    weight = mx.random.normal(
+        (65536, hidden), dtype=mx.bfloat16, scale=0.02, key=mx.random.key(52)
+    )
     head = nn.QuantizedLinear(64, 64, bias=False, group_size=64, bits=8)
-    head.weight, scales, biases = mx.quantize(weight.astype(mx.bfloat16), 64, 8)
-    head.scales, head.biases = scales.astype(mx.bfloat16), biases.astype(mx.bfloat16)
+    head.weight, head.scales, head.biases = mx.quantize(weight, 64, 8)
+    mx.eval(head.parameters())
+    del weight
     lm.lm_head = head
     lm.eval()
 
-    q4_rows = []
+    projections = []
     project = mistral5_language.affine_q4_decode_head
 
     def record_q4(x, weight, scales, biases):
-        q4_rows.append(x.shape[1])
+        projections.append((x.shape[1], weight, scales, biases))
         return project(x, weight, scales, biases)
 
     monkeypatch.setattr(mistral5_language, "affine_q4_decode_head", record_q4)
-    h = mx.random.normal((2, 1, 3072), key=mx.random.key(53)).astype(mx.bfloat16)
+    h = mx.random.normal((2, 1, hidden), key=mx.random.key(53)).astype(mx.bfloat16)
+    target = lm._project_logits(h)
     draft = lm._project_mtp_draft_logits(h)
-    assert q4_rows == [2]
+    assert len(projections) == 1
+    rows, *bundle = projections[0]
+    assert rows == 2
     assert draft.shape == (2, 1, 65536)
+    expected = mx.quantized_matmul(
+        h.astype(mx.float32), *bundle, transpose=True, group_size=64, bits=4
+    )
+    assert mx.allclose(draft, expected, rtol=1e-5, atol=2e-5).item()
+    assert mx.array_equal(lm._project_logits(h), target).item()
+    assert len(projections) == 1
 
 
 def test_batched_rollback_ragged_accepted_matches_serial() -> None:
