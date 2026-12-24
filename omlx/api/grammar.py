@@ -247,6 +247,10 @@ class GrammarConstraintProcessor:
             return logits
 
         self._pending = True
+        return self.mask_logits(logits)
+
+    def mask_logits(self, logits: mx.array) -> mx.array:
+        """Apply the current matcher mask without advancing the token history."""
         self._bitmask.fill(-1)
         self._matcher.fill_next_token_bitmask(self._bitmask)
         # xgrammar: since 0.2.9 a stop token can match as text and end the grammar.

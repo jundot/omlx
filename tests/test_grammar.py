@@ -29,6 +29,10 @@ from omlx.api.thinking import ThinkingBudgetProcessor
 from omlx.api.utils import merge_reasoning_effort_chat_template_kwargs
 from omlx.patches.k2_horizon.tool_grammar import compile_tool_grammar
 from omlx.request import Request, SamplingParams
+from omlx.speculative.processing_sampler import (
+    MTPProcessingSampler,
+    supports_vlm_mtp_processing,
+)
 from omlx.scheduler import Scheduler
 from omlx.server import (
     _compile_bare_grammar,
@@ -880,6 +884,34 @@ def tool_compiler():
     return xgr.GrammarCompiler(
         xgr.TokenizerInfo(_TOOL_VOCAB, stop_token_ids=[256]), max_threads=1
     )
+
+
+@requires_xgrammar
+def test_vlm_mtp_grammar_rewinds_rejected_suffix(tool_compiler):
+    grammar = tool_compiler.compile_regex("a(bc|de)")
+    processor = GrammarConstraintProcessor(grammar, len(_TOOL_VOCAB))
+    assert supports_vlm_mtp_processing(processor)
+    sampler = MTPProcessingSampler(
+        lambda scores: mx.argmax(scores, axis=-1), [processor], [42]
+    )
+    scores = mx.zeros((1, len(_TOOL_VOCAB)))
+    first = sampler(sampler.process_first_logits(scores)).item()
+    assert first == ord("a")
+    sampler.note_first_bonus(first)
+    logits = mx.zeros((3, len(_TOOL_VOCAB)))
+    logits[:, ord("x")] = 100
+    logits[0, ord("b")] = 10
+    assert sampler.sample_target(logits, positions=[1, 2, 3]).tolist() == [
+        ord("b"), ord("c"), 256
+    ]
+    sampler.sample_target(logits[:1], positions=[4])
+    assert processor.matcher.is_terminated()
+    logits[0, ord("d")] = 20
+    assert sampler.sample_target(logits, positions=[1, 2, 3]).tolist() == [
+        ord("d"), ord("e"), 256
+    ]
+    sampler.reset_processors()
+    assert mx.argmax(processor(mx.array([42]), scores)).item() == ord("a")
 
 
 @requires_xgrammar
