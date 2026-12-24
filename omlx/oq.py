@@ -1378,6 +1378,7 @@ def _apply_routed_layer_boosts(
     current_bpw: float,
     target_bpw: float,
     hard_cap_bpw: float,
+    supported_bits: tuple[int, ...] = _VALID_QUANT_BITS,
 ) -> tuple[float, float]:
     """Boost routed expert modules by layer while staying MLX-loader portable.
 
@@ -1386,7 +1387,15 @@ def _apply_routed_layer_boosts(
     and boost whole routed projection modules: down/w2 first, then gate+up as
     a pair.
     """
-    if oq_level not in _ROUTED_LAYER_BOOST_LEVELS or base_bits >= 3:
+    if oq_level not in _ROUTED_LAYER_BOOST_LEVELS:
+        level_targets = _bpw_targets_for_level(oq_level)
+        if level_targets is None or target_bpw <= level_targets[0] + 1e-9:
+            return total_bits_f, current_bpw
+    elif base_bits >= 3:
+        return total_bits_f, current_bpw
+
+    boost_bits = next((b for b in supported_bits if b > base_bits), None)
+    if boost_bits is None:
         return total_bits_f, current_bpw
 
     from collections import defaultdict
@@ -1416,7 +1425,7 @@ def _apply_routed_layer_boosts(
         nonlocal total_bits_f, current_bpw
         delta = 0
         updates = []
-        cand_bits = 3
+        cand_bits = boost_bits
         cand_gs = _gs_for_mode(cand_bits, _OQ_DEFAULT_GROUP_SIZE)
         cand_mode = _mode_for_bits(cand_bits)
         for path, shape in items:
@@ -1944,6 +1953,7 @@ def _build_quant_plan(
             current_bpw,
             target_bpw,
             hard_cap_bpw,
+            supported_bits=supported_bits,
         )
 
     added_bits = _unify_shared_bits(

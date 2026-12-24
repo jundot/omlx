@@ -1829,6 +1829,43 @@ class TestLevelBudgetPlan:
         assert 2.8 not in OQ_LEVELS
         assert 2.8 not in _ROUTED_LAYER_BOOST_LEVELS
 
+    def test_budget_plan_explicit_target_bpw_boosts_routed_experts_above_base(self):
+        named_shapes = {
+            "lm_head": (4096, 4096),
+            "model.layers.0.self_attn.v_proj": (4096, 4096),
+            "model.layers.0.mlp.switch_mlp.down_proj": (8, 4096, 4096),
+            "model.layers.0.mlp.switch_mlp.gate_proj": (8, 4096, 4096),
+            "model.layers.0.mlp.switch_mlp.up_proj": (8, 4096, 4096),
+            "model.layers.1.mlp.switch_mlp.down_proj": (8, 4096, 4096),
+            "model.layers.1.mlp.switch_mlp.gate_proj": (8, 4096, 4096),
+            "model.layers.1.mlp.switch_mlp.up_proj": (8, 4096, 4096),
+        }
+        config = {
+            "num_hidden_layers": 2,
+            "num_experts": 8,
+            "_oq_use_budget_plan": True,
+            "_oq_routed_sensitivity_map": {"0": 0.1, "1": 0.9},
+        }
+        routed_paths = [p for p in named_shapes if "switch_mlp" in p]
+
+        default_plan = _build_quant_plan(
+            named_shapes, config, 4, target_bpw=4.7, hard_cap_bpw=4.8
+        )
+        assert all(p not in default_plan.boost_map for p in routed_paths)
+
+        boosted_plan = _build_quant_plan(
+            named_shapes, config, 4, target_bpw=4.95, hard_cap_bpw=5.0
+        )
+        assert boosted_plan.effective_bpw <= 5.0
+        assert (
+            boosted_plan.boost_map["model.layers.1.mlp.switch_mlp.down_proj"]["bits"]
+            == 5
+        )
+        assert "model.layers.0.mlp.switch_mlp.down_proj" in boosted_plan.boost_map or (
+            boosted_plan.boost_map["model.layers.1.mlp.switch_mlp.gate_proj"]["bits"]
+            == 5
+        )
+
     def test_budget_plan_oq8_not_enabled(self):
         assert 8 not in _OQ_BPW_TARGETS
 
