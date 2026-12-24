@@ -1340,6 +1340,7 @@ class TestFilterUploadedSettings:
         settings = self._settings(
             deepseek_v41_engram_ssd_offload=True,
             qwen4_ple_ssd_offload=True,
+            mtp_head_kv_scheme="affine4",
             activation_fp16_enabled=True,
             gpu_power_limit_w=60,
         )
@@ -1349,10 +1350,14 @@ class TestFilterUploadedSettings:
         assert out["deepseek_v41_ced_prefill_enabled"] is True
         assert out["deepseek_v41_engram_ssd_offload"] is True
         assert "qwen4_ple_ssd_offload" not in out
+        assert "mtp_head_kv_scheme" not in out
         assert out["activation_fp16_enabled"] is True and out["gpu_power_limit_w"] == 60
+        qwen4 = _filter_uploaded_settings(settings, "qwen4_exp")
+        assert qwen4["mtp_head_kv_scheme"] == "affine4"
         other = _filter_uploaded_settings(settings, "llama")
         assert "a8_prefill_enabled" not in other
         assert not [k for k in other if k.startswith(("deepseek_v41_", "qwen4_"))]
+        assert "mtp_head_kv_scheme" not in other
         assert "dflash_draft_quant_enabled" not in other
         drafted = self._settings(dflash_enabled=True, dflash_draft_model="/draft")
         on = _filter_uploaded_settings(drafted, "qwen4_moe")

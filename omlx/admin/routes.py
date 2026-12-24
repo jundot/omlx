@@ -506,6 +506,7 @@ class ModelSettingsRequest(BaseModel):
     mtp_adaptive_max_depth: int | None = None
     # Fixed Lightning MTP draft depth (None = adaptive).
     mtp_fixed_depth: int | None = None
+    mtp_head_kv_scheme: str | None = None
     # Recast the checkpoint's bfloat16 leaves to float16 after load
     activation_fp16_enabled: bool | None = None
     # KV cache compression
@@ -3447,6 +3448,19 @@ async def update_model_settings(
                 ),
             )
         setattr(current_settings, name, value)
+    if "mtp_head_kv_scheme" in sent:
+        scheme = str(request.mtp_head_kv_scheme or "bf16").strip().lower()
+        if scheme not in ("bf16", "affine8", "affine4"):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "mtp_head_kv_scheme must be 'bf16', 'affine8' or "
+                    f"'affine4', got {request.mtp_head_kv_scheme!r}"
+                ),
+            )
+        current_settings.mtp_head_kv_scheme = (
+            scheme if is_qwen4_exp_model_type(entry.config_model_type) else "bf16"
+        )
     if "preserve_thinking" in sent:
         current_settings.preserve_thinking = request.preserve_thinking
     if "cache_reasoning_output" in sent:

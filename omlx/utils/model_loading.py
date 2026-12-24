@@ -1073,6 +1073,11 @@ def maybe_apply_pre_load_patches(
                 else "resident" if model_settings is not None else None
             ),
             mtp_enabled=mtp_active,
+            mtp_head_kv_scheme=(
+                getattr(model_settings, "mtp_head_kv_scheme", "bf16")
+                if model_settings is not None
+                else "bf16"
+            ),
         )
 
     if for_vlm and model_type == "glm5_next":

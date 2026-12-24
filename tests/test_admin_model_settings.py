@@ -847,6 +847,44 @@ async def test_qwen4_ple_ssd_offload_is_ignored_for_other_models():
 
 
 @pytest.mark.asyncio
+async def test_mtp_head_kv_scheme_put_validation_and_scoping():
+    pool, entry = _failed_pool()
+    entry.config_model_type = "qwen4_exp"
+    settings = ModelSettings()
+
+    result = await _update_settings(
+        pool,
+        settings,
+        admin_routes.ModelSettingsRequest(mtp_head_kv_scheme="AFFINE4"),
+    )
+    assert settings.mtp_head_kv_scheme == "affine4"
+    assert result["settings"]["mtp_head_kv_scheme"] == "affine4"
+
+    await _update_settings(
+        pool,
+        settings,
+        admin_routes.ModelSettingsRequest(mtp_head_kv_scheme=None),
+    )
+    assert settings.mtp_head_kv_scheme == "bf16"
+
+    with pytest.raises(admin_routes.HTTPException, match="mtp_head_kv_scheme"):
+        await _update_settings(
+            pool,
+            settings,
+            admin_routes.ModelSettingsRequest(mtp_head_kv_scheme="int4"),
+        )
+
+    other_pool, _ = _failed_pool()
+    other_settings = ModelSettings()
+    await _update_settings(
+        other_pool,
+        other_settings,
+        admin_routes.ModelSettingsRequest(mtp_head_kv_scheme="affine4"),
+    )
+    assert other_settings.mtp_head_kv_scheme == "bf16"
+
+
+@pytest.mark.asyncio
 async def test_deepseek_v41_engram_ssd_offload_is_persisted_for_v41_only():
     pool, entry = _failed_pool()
     entry.config_model_type = "deepseek_v41"
