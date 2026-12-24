@@ -2817,6 +2817,35 @@ class _QuotedThinkTagEngine:
         )
 
 
+class _TextTagEngine(_QuotedThinkTagEngine):
+    """Fake chat engine whose model spells its think tags in ordinary tokens."""
+
+    def __init__(self):
+        from tests.test_think_tag_marker import TextTagTokenizer
+
+        self.tokenizer = TextTagTokenizer(
+            {5: ">\n\n", 100: "reasoning", 102: "the answer"}
+        )
+
+    def _apply_chat_template(self, messages, tools=None, **kwargs):
+        return "user: hi"
+
+    async def stream_chat(self, messages=None, **kwargs):
+        text = ""
+        for token_id in (1, 3, 4, 100, 2, 3, 5, 102):
+            new_text = self.tokenizer.piece(token_id)
+            text += new_text
+            finished = token_id == 102
+            yield GenerationOutput(
+                text=text,
+                new_text=new_text,
+                tokens=[token_id],
+                completion_tokens=1,
+                finished=finished,
+                finish_reason="stop" if finished else None,
+            )
+
+
 def _sse_data(chunk):
     for part in chunk.split("\n\n"):
         for line in part.splitlines():
@@ -2859,6 +2888,33 @@ class TestQuotedThinkTagEndpoints:
 
         assert thinking == "reasoning quotes </think> inside."
         assert content == "the answer"
+
+    @pytest.mark.asyncio
+    async def test_chat_stream_splits_tags_spelled_in_ordinary_tokens(self):
+        from omlx.api.openai_models import ChatCompletionRequest, Message
+        from omlx.server import stream_chat_completion
+
+        request = ChatCompletionRequest(
+            model="model",
+            messages=[Message(role="user", content="hi")],
+            stream=True,
+        )
+        thinking, content = "", ""
+        async for chunk in stream_chat_completion(
+            _TextTagEngine(),
+            [{"role": "user", "content": "hi"}],
+            request,
+            response_id="cc-1",
+        ):
+            for payload in _sse_data(chunk):
+                if payload == "[DONE]":
+                    continue
+                delta = payload["choices"][0]["delta"]
+                thinking += delta.get("reasoning_content") or ""
+                content += delta.get("content") or ""
+
+        assert thinking == "reasoning"
+        assert content.strip() == "the answer"
 
     @pytest.mark.asyncio
     async def test_anthropic_stream_keeps_quoted_think_close_in_reasoning(

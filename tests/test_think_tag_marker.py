@@ -52,6 +52,22 @@ class FakeQwenTokenizer:
         return 0
 
 
+class TextTagTokenizer(FakeQwenTokenizer):
+    """A tokenizer without think tokens: it spells the tags in ordinary ones."""
+
+    think_start_id = None
+    think_end_id = None
+
+    def __init__(self, pieces=None):
+        super().__init__({1: "<", 2: "</", 3: "think", 4: ">", **(pieces or {})})
+
+    def encode(self, text, add_special_tokens=False):
+        return {"<think>": [1, 3, 4], "</think>": [2, 3, 4]}[text]
+
+    def convert_tokens_to_ids(self, token):
+        return None
+
+
 def _marker(tokenizer=None, start_in_thinking=False):
     return think_tag_marker(
         tokenizer or FakeQwenTokenizer(), start_in_thinking=start_in_thinking
@@ -140,6 +156,12 @@ class TestNonStreaming:
         )
         assert thinking == "reasoning"
         assert content == "Answer"
+
+    def test_tags_written_by_an_output_parser_stay_unmarked(self):
+        """Only the quoted tag has ids, so the first tag must not take its event."""
+        tok = TextTagTokenizer({10: "reasoning", 11: "end with `</", 12: ">` please"})
+        text = "<think>\nreasoning\n</think>\nend with `</think>` please"
+        assert mark_think_tag_text(text, [10, 11, 3, 12], tok) == text
 
     def test_no_think_ids_resolve_means_unmarked(self):
         bare = SimpleNamespace(name_or_path="plain")

@@ -347,7 +347,7 @@ def _could_be_tag_prefix(text: str) -> bool:
 def think_tag_marker(
     tokenizer, *, start_in_thinking: bool = False
 ) -> ThinkTagMarker | None:
-    """Build a marker for ``tokenizer``, or None when no think ids resolve."""
+    """Build a marker for ``tokenizer``, or None when it has no think tokens."""
     if tokenizer is None:
         return None
     # The piece probe is cheap (attribute lookup); resolving ids can call
@@ -359,6 +359,10 @@ def think_tag_marker(
     close_ids = _think_end_token_ids(tokenizer)
     if not open_ids and not close_ids:
         return None
+    # Ids cannot tell a real tag from a quoted one when both are ordinary tokens.
+    for ids, tag in ((open_ids, _OPEN_TAG), (close_ids, _CLOSE_TAG)):
+        if ids and len(ids) > 1 and ids == _encode_prompt_ids(tokenizer, tag):
+            return None
     marker = ThinkTagMarker(open_ids, close_ids, piece_of)
     if start_in_thinking:
         marker.assume_leading_open()
