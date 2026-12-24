@@ -74,6 +74,22 @@ class Model(MultimodalModel):
     def make_cache(self) -> list:
         return self.language_model.make_cache()
 
+    def _omlx_stage_cache_bytes(self, dtype_size: float) -> tuple[int, int]:
+        """Per-token attention storage and fixed recurrent state for this stage."""
+        per_token = fixed = 0
+        for layer in self.layers:
+            attn = layer.self_attn
+            if layer.is_linear_attention:
+                # GDP keeps an fp32 recurrent matrix and a short input history.
+                fixed += attn.num_v_heads * attn.head_k_dim * attn.head_v_dim * 4
+                fixed += (attn.conv_kernel_size - 1) * attn.conv_dim * dtype_size
+            else:
+                per_token += (attn.k_size + attn.v_size) * dtype_size
+                # Sparse MQA stores just one key and a zero-width value per index.
+                if attn.indexer is not None:
+                    per_token += attn.indexer.head_dim * dtype_size
+        return int(per_token), int(fixed)
+
     def __call__(
         self,
         inputs: mx.array,
