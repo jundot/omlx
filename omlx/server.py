@@ -6201,7 +6201,12 @@ def _grammar_tool_markers(engine, tools, reasoning_parser) -> tuple[str, str] | 
 
 
 def _compile_with_structural_tag(
-    compiler, fmt: dict, reasoning_parser: str, chat_template_kwargs: dict | None
+    compiler,
+    fmt: dict,
+    reasoning_parser: str,
+    chat_template_kwargs: dict | None,
+    *,
+    allow_tool_calls: bool = False,
 ):
     """Compile a grammar wrapped in an xgrammar builtin structural tag.
 
@@ -6229,7 +6234,11 @@ def _compile_with_structural_tag(
         )
     if reasoning_parser == "inkling2":
         return compile_answer_grammar(
-            compiler, fmt, ct_kwargs, max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT
+            compiler,
+            fmt,
+            ct_kwargs,
+            max_whitespace_cnt=_JSON_SCHEMA_MAX_WHITESPACE_CNT,
+            allow_tool_calls=allow_tool_calls,
         )
     if reasoning_parser == "mistral_large5":
         return compile_mistral5_grammar(
@@ -6426,6 +6435,7 @@ def _compile_grammar_for_request(
                 fmt,
                 reasoning_parser,
                 chat_template_kwargs,
+                allow_tool_calls=bool(tools),
             )
         return _compile_bare_grammar(compiler, fmt)
     except Exception as e:

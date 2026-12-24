@@ -461,8 +461,12 @@ class TestCompileWithStructuralTag:
 class TestInkling2StructuralTag:
     _VOCAB = [
         "<|message_model|>", "<|content_text|>", "<|content_thinking|>",
-        "<|end_message|>", "<|content_model_end_sampling|>",
-        "Ok", '{"', "name", '":"', "A", '"}',
+        "<|content_invoke_tool_json|>", "<|end_message|>",
+        "<|content_model_end_sampling|>",
+        "Ok", "get_weather", "read_file", '{"', "name", '":"', "A", '"}',
+        '{"name":"get_weather","args":{"city":"Seoul"}}',
+        '{"name":"read_file","args":{"path":"a.py"}}',
+        "plain",
     ]
     _SCHEMA = {
         "type": "json_schema",
@@ -470,21 +474,48 @@ class TestInkling2StructuralTag:
             "type": "object",
             "properties": {"name": {"type": "string"}},
             "required": ["name"],
+            "additionalProperties": False,
         },
     }
     _JSON = ['{"', "name", '":"', "A", '"}']
+    _TOOL_CALL = [
+        "<|message_model|>",
+        "get_weather",
+        "<|content_invoke_tool_json|>",
+        '{"name":"get_weather","args":{"city":"Seoul"}}',
+        "<|end_message|>",
+    ]
+    _SECOND_TOOL_CALL = [
+        "<|message_model|>",
+        "read_file",
+        "<|content_invoke_tool_json|>",
+        '{"name":"read_file","args":{"path":"a.py"}}',
+        "<|end_message|>",
+    ]
     _END = ["<|end_message|>", "<|content_model_end_sampling|>"]
 
-    def _compile(self, chat_template_kwargs=None):
+    def _compile(self, chat_template_kwargs=None, *, tools=None):
         stop = self._VOCAB.index("<|content_model_end_sampling|>")
         compiler = xgr.GrammarCompiler(
             xgr.TokenizerInfo(self._VOCAB, stop_token_ids=[stop])
         )
-        parser = _grammar_reasoning_parser(
-            SimpleNamespace(model_type="inkling2_loop"), None
+        engine = SimpleNamespace(
+            model_type="inkling2_loop", grammar_compiler=compiler, tokenizer=None
         )
-        return _compile_with_structural_tag(
-            compiler, self._SCHEMA, parser, chat_template_kwargs
+        parser = _grammar_reasoning_parser(engine, None)
+        if tools is None:
+            return _compile_with_structural_tag(
+                compiler, self._SCHEMA, parser, chat_template_kwargs
+            )
+        return _compile_grammar_for_request(
+            engine,
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": "answer", "schema": self._SCHEMA["json_schema"]},
+            },
+            chat_template_kwargs=chat_template_kwargs,
+            reasoning_parser=parser,
+            tools=tools,
         )
 
     def _allowed(self, matcher, token):
@@ -495,6 +526,13 @@ class TestInkling2StructuralTag:
     def _accept(self, matcher, tokens):
         for token in tokens:
             assert matcher.accept_token(self._VOCAB.index(token)), token
+
+    def _accepts_turn(self, compiled, tokens):
+        matcher = xgr.GrammarMatcher(compiled)
+        for token in tokens:
+            if not matcher.accept_token(self._VOCAB.index(token)):
+                return False
+        return matcher.is_terminated()
 
     @requires_xgrammar
     def test_answer_opens_its_own_text_block(self):
@@ -553,6 +591,81 @@ class TestInkling2StructuralTag:
         answers = [block["content"] for block in tag["format"]["elements"]]
         assert [answer["max_whitespace_cnt"] for answer in answers] == [32, 32]
         assert "max_whitespace_cnt" not in fmt
+
+    @requires_xgrammar
+    @pytest.mark.parametrize("thinking", [False, True])
+    def test_tools_allow_tool_calls_alongside_structured_answer(self, thinking):
+        tools = [{"type": "function", "function": {"name": "get_weather"}}]
+        compiled = self._compile({"enable_thinking": thinking}, tools=tools)
+        stop = "<|content_model_end_sampling|>"
+        thought = ["<|message_model|>", "<|content_thinking|>", "Ok", "<|end_message|>"]
+        answer = ["<|message_model|>", "<|content_text|>", *self._JSON, "<|end_message|>"]
+
+        # Tool calls are allowed directly, without a head, and in parallel.
+        assert self._accepts_turn(compiled, [*self._TOOL_CALL, stop])
+        assert self._accepts_turn(
+            compiled,
+            [
+                "<|message_model|>",
+                "<|content_invoke_tool_json|>",
+                '{"name":"get_weather","args":{"city":"Seoul"}}',
+                "<|end_message|>",
+                stop,
+            ],
+        )
+        assert self._accepts_turn(
+            compiled, [*self._TOOL_CALL, *self._SECOND_TOOL_CALL, stop]
+        )
+        # Structured answer paths remain valid.
+        assert self._accepts_turn(compiled, [*answer, stop])
+        assert self._accepts_turn(compiled, [*self._JSON, *self._END])
+
+        # Thinking precedes either tool calls or the structured answer only when enabled.
+        assert self._accepts_turn(compiled, [*thought, *self._TOOL_CALL, stop]) is thinking
+        assert (
+            self._accepts_turn(
+                compiled, [*thought, *self._TOOL_CALL, *self._SECOND_TOOL_CALL, stop]
+            )
+            is thinking
+        )
+        assert self._accepts_turn(compiled, [*thought, *answer, stop]) is thinking
+
+        # Invalid text answers, markerless blocks, and cross-block leakage stay blocked.
+        assert not self._accepts_turn(
+            compiled,
+            ["<|message_model|>", "<|content_text|>", "plain", *self._END],
+        )
+        assert not self._accepts_turn(
+            compiled,
+            ["<|message_model|>", "plain", *self._END],
+        )
+        assert not self._accepts_turn(
+            compiled,
+            [
+                *self._TOOL_CALL,
+                "<|message_model|>",
+                "<|content_text|>",
+                "plain",
+                *self._END,
+            ],
+        )
+        if thinking:
+            matcher = xgr.GrammarMatcher(compiled)
+            self._accept(matcher, ["<|message_model|>", "<|content_thinking|>", "Ok"])
+            assert not self._allowed(matcher, "<|content_invoke_tool_json|>")
+        else:
+            matcher = xgr.GrammarMatcher(compiled)
+            self._accept(matcher, ["<|message_model|>"])
+            assert not self._allowed(matcher, "<|content_thinking|>")
+
+    @requires_xgrammar
+    @pytest.mark.parametrize("tools", [None, []])
+    def test_without_tools_tool_calls_stay_blocked(self, tools):
+        compiled = self._compile({"enable_thinking": True}, tools=tools)
+        matcher = xgr.GrammarMatcher(compiled)
+        self._accept(matcher, ["<|message_model|>"])
+        assert not self._allowed(matcher, "<|content_invoke_tool_json|>")
+        assert not self._allowed(matcher, "get_weather")
 
 
 class TestCompileBareGrammar:
@@ -1742,6 +1855,31 @@ class TestGrammarThinkingBudget:
                 trailing=[_INK_MODEL, _INK_TEXT],
             ),
             [*expected, _BUDGET_STOP],
+            preferred=lambda token: (
+                ord("x") if token == _INK_END and next(first_end, False) else token
+            ),
+        )
+
+    def test_inkling2_budget_close_with_tools_opens_the_text_block(self, compiler):
+        compiled = _compile_with_structural_tag(
+            compiler,
+            {"type": "regex", "pattern": "abc"},
+            "inkling2",
+            {},
+            allow_tool_calls=True,
+        )
+        first_end = iter([True])
+        _sample_through(
+            _budget_processors(
+                compiled,
+                think_end=_INK_END,
+                think_start=_INK_THINKING,
+                trailing=[_INK_MODEL, _INK_TEXT],
+            ),
+            [
+                _INK_MODEL, _INK_THINKING, _INK_END,
+                _INK_MODEL, _INK_TEXT, *b"abc", _INK_END, _BUDGET_STOP,
+            ],
             preferred=lambda token: (
                 ord("x") if token == _INK_END and next(first_end, False) else token
             ),
