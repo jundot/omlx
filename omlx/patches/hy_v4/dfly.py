@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""DFly2, the block drafter shipped inside Hy4 and Hy4-flash checkpoints.
+"""DFly2 and DFly2.1, the block drafters shipped inside Hy4 checkpoints.
 
 A draft block is ``[bonus, MASK x N]`` at positions ``a .. a+N``, where ``a``
 is the bonus token's position. Slot 0 fuses the bonus embedding with the
@@ -12,9 +12,12 @@ single-stream pre-norm layers run over the block; layer ``i`` attends to
   top-k), and
 * the block's own keys, causally.
 
-The drafter keeps no KV cache of its own. Each draft slot ``k + 1`` is then
-corrected with the previous token's embedding (``hidden_correction``) and
-projected by the target LM head, so drafts are produced left to right.
+The drafter keeps no KV cache of its own. DFly2 corrects each draft hidden
+with the previous token's embedding (``hidden_correction``) and projects it
+by the target LM head. DFly2.1 instead corrects the projected logits
+(``logit_correction``). Hybrid-connection fusion can also feed the target
+hidden into the first three block slots (``fuse012``), and DFly2.1 can sample
+the first draft from the anchor slot itself (``sample_from_anchor``).
 """
 
 from __future__ import annotations
@@ -37,6 +40,19 @@ class DFlyConfig:
     index_layers: tuple[int, ...]
     ffn_width: int
     post_proj_norm: bool
+    fusion: str = "slot0"
+    hidden_correction: bool = True
+    logit_correction: bool = False
+    logit_rank: int | None = None
+    logit_width: int | None = None
+    logit_slots: int | None = None
+    sample_from_anchor: bool = False
+    own_lm_head: bool = False
+
+    @property
+    def slot_offset(self) -> int:
+        """Block slot of the first draft: 0 when sampling from the anchor."""
+        return 0 if self.sample_from_anchor else 1
 
     @classmethod
     def from_model(cls, config: ModelConfig, ffn_width: int, post_proj_norm: bool):
@@ -49,11 +65,31 @@ class DFlyConfig:
             raise ValueError("DFly local-window context is not supported")
         if not config.dfly_attn_causal or config.dfly_enable_ihc:
             raise ValueError("Only the causal, single-stream DFly layout is supported")
+        fusion = config.dfly_mtp_fusion or "slot0"
+        if fusion not in ("slot0", "fuse012"):
+            raise ValueError(f"Unsupported DFly fusion: {fusion!r}")
         speculative = config.speculative_config or {}
         # Hy4-flash's config carries no block size; its serving default is 6.
         block = config.dfly_block_size or (
             int(speculative.get("num_speculative_tokens", 5)) + 1
         )
+        logit = bool(config.dfly_enable_logit_correction)
+        hidden = config.dfly_enable_hidden_correction
+        hidden = not logit if hidden is None else bool(hidden)
+        if hidden and logit:
+            raise ValueError("DFly hidden and logit correction are exclusive")
+        rank = width = slots = None
+        if logit:
+            rank = config.dfly_logit_correction_rank
+            width = (
+                config.dfly_logit_correction_intermediate_size
+                or config.text_config.hidden_size
+            )
+            slots = config.dfly_logit_correction_num_slots
+            if min(rank or 0, width) < 1 or (
+                slots is not None and slots < max(1, block - 1)
+            ):
+                raise ValueError("DFly logit correction has invalid dimensions")
         return cls(
             layers=n,
             block_size=int(block),
@@ -62,6 +98,14 @@ class DFlyConfig:
             index_layers=index,
             ffn_width=ffn_width,
             post_proj_norm=post_proj_norm,
+            fusion=fusion,
+            hidden_correction=hidden,
+            logit_correction=logit,
+            logit_rank=rank,
+            logit_width=width,
+            logit_slots=slots,
+            sample_from_anchor=bool(config.dfly_sample_from_anchor),
+            own_lm_head=bool(config.dfly_has_own_lm_head),
         )
 
 
@@ -170,40 +214,64 @@ class DFlyLayer(nn.Module):
 
 
 class DFlyFusion(nn.Module):
-    """Slot 0: ``E[bonus] + gate * eh_proj([enorm(E[bonus]), hnorm(h)])``."""
+    """Add ``eh_proj([enorm(anchor), hnorm(h)])`` to the fused block slots."""
 
-    def __init__(self, args: TextConfig):
+    def __init__(self, args: TextConfig, mode: str):
         super().__init__()
         d = args.hidden_size
         self.enorm = nn.RMSNorm(d, eps=args.rms_norm_eps)
         self.hnorm = nn.RMSNorm(d, eps=args.rms_norm_eps)
         self.eh_proj = nn.Linear(2 * d, d, bias=False)
         self.gate = mx.zeros((d,))
+        if mode == "fuse012":
+            self.gate1 = mx.zeros((d,))
+            self.gate2 = mx.zeros((d,))
 
-    def __call__(self, anchor, hidden):
+    def __call__(self, x, hidden):
+        anchor = x[:, :1]
         fused = self.eh_proj(
             mx.concatenate([self.enorm(anchor), self.hnorm(hidden)], axis=-1)
         )
-        return anchor + self.gate * fused
+        gates = [self.gate, self.gate1, self.gate2] if "gate1" in self else [self.gate]
+        parts = [x[:, i : i + 1] for i in range(x.shape[1])]
+        for i, gate in enumerate(gates[: x.shape[1]]):
+            parts[i] = parts[i] + gate * fused
+        return mx.concatenate(parts, axis=1)
 
 
 class DFlyCorrection(nn.Module):
-    """``h + down(silu(gate(z)) * up(z))`` with ``z = [hnorm(h), enorm(E[prev])]``."""
+    """``down(silu(gate(z)) * up(z))`` with ``z = [hnorm(h), enorm(E[prev])]``."""
 
-    def __init__(self, args: TextConfig, width: int):
+    def __init__(self, args: TextConfig, width: int, out: int):
         super().__init__()
         d = args.hidden_size
         self.hidden_norm = nn.RMSNorm(d, eps=args.rms_norm_eps)
         self.embed_norm = nn.RMSNorm(d, eps=args.rms_norm_eps)
         self.gate_proj = nn.Linear(2 * d, width, bias=False)
         self.up_proj = nn.Linear(2 * d, width, bias=False)
-        self.down_proj = nn.Linear(width, d, bias=False)
+        self.down_proj = nn.Linear(width, out, bias=False)
 
     def __call__(self, hidden, previous):
         z = mx.concatenate(
             [self.hidden_norm(hidden), self.embed_norm(previous)], axis=-1
         )
-        return hidden + self.down_proj(nn.silu(self.gate_proj(z)) * self.up_proj(z))
+        return self.down_proj(nn.silu(self.gate_proj(z)) * self.up_proj(z))
+
+
+class DFlyLogitCorrection(DFlyCorrection):
+    """Add a low-rank correction to the target logits of each draft slot."""
+
+    def __init__(self, args: TextConfig, width: int, rank: int, slots: int | None):
+        super().__init__(args, width, rank)
+        self.out_proj = nn.Linear(rank, args.vocab_size, bias=False)
+        if slots is not None:
+            self.slot_scale = mx.ones((slots,))
+
+    def __call__(self, logits, hidden, previous, slot):
+        low = super().__call__(hidden, previous)
+        if "slot_scale" in self:
+            low = low * self.slot_scale[slot].astype(low.dtype)
+        return logits + self.out_proj(low)
 
 
 class DFlyModel(nn.Module):
@@ -212,8 +280,17 @@ class DFlyModel(nn.Module):
         self.cfg = cfg
         self.layers = [DFlyLayer(args, cfg) for _ in range(cfg.layers)]
         self.final_norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
-        self.mtp_fusion = DFlyFusion(args)
-        self.hidden_correction = DFlyCorrection(args, correction_width)
+        self.mtp_fusion = DFlyFusion(args, cfg.fusion)
+        if cfg.hidden_correction:
+            self.hidden_correction = DFlyCorrection(
+                args, correction_width, args.hidden_size
+            )
+        if cfg.logit_correction:
+            self.logit_correction = DFlyLogitCorrection(
+                args, cfg.logit_width, cfg.logit_rank, cfg.logit_slots
+            )
+        if cfg.own_lm_head:
+            self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
     def block_hidden(self, embed, target_hidden, bonus, start, histories, width):
         """Final-normed hidden of the block ``[bonus, MASK x (width - 1)]``.
@@ -229,8 +306,7 @@ class DFlyModel(nn.Module):
             axis=1,
         )
         x = embed(ids)
-        first = self.mtp_fusion(x[:, :1], target_hidden.astype(x.dtype))
-        x = mx.concatenate([first, x[:, 1:]], axis=1)
+        x = self.mtp_fusion(x, target_hidden.astype(x.dtype))
         for layer, history in zip(self.layers, histories):
             x = layer(x, start, history)
         return self.final_norm(x)
@@ -238,4 +314,9 @@ class DFlyModel(nn.Module):
     def correct(self, embed, hidden, previous):
         """Hidden of one draft slot corrected with its previous token."""
         prev = embed(previous.reshape(-1, 1).astype(mx.int32))[:, 0]
-        return self.hidden_correction(hidden, prev.astype(hidden.dtype))
+        return hidden + self.hidden_correction(hidden, prev.astype(hidden.dtype))
+
+    def correct_logits(self, embed, logits, hidden, previous, slot):
+        """Logits of one draft slot corrected with its previous token."""
+        prev = embed(previous.reshape(-1, 1).astype(mx.int32))[:, 0]
+        return self.logit_correction(logits, hidden, prev.astype(hidden.dtype), slot)

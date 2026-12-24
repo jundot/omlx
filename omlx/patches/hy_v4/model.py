@@ -3,8 +3,8 @@
 
 Registered as ``mlx_vlm.models.hy_v4_vl`` and ``mlx_vlm.models.hy_v4_flash``.
 Image features replace the image placeholder slots of the prompt embeddings;
-the prompt's rotary positions come from ``rope_index``. The DFly2 drafter is
-attached as ``language_model.dfly`` when the checkpoint ships it.
+the prompt's rotary positions come from ``rope_index``. The DFly2/2.1 drafter
+is attached as ``language_model.dfly`` when the checkpoint ships it.
 """
 
 from __future__ import annotations

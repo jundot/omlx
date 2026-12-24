@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Configuration for Tencent Hy4 (``hy_v4_vl``) and Hy4-flash (``hy_v4_flash``).
+"""Configuration for Hy4 (``hy_v4_vl``) and Hy4-flash/Hy4.1-flash (``hy_v4_flash``).
 
 Field names follow the released ``config.json`` files. Hy4 nests its text
 fields under ``text_config`` (``model_type: hy_v4``) and repeats them at the top
@@ -268,7 +268,7 @@ class ModelConfig(BaseModelConfig):
     image_start_token_id: int = 120118
     image_end_token_id: int = 120119
     eos_token_id: Any = None
-    # DFly2 drafter shipped inside the checkpoint (model.dfly_layers.*).
+    # DFly2/2.1 drafter shipped inside the checkpoint (model.dfly_layers.*).
     dfly_num_hidden_layers: int = 0
     dfly_block_size: int | None = None
     dfly_mask_token_id: int | None = None
@@ -276,7 +276,13 @@ class ModelConfig(BaseModelConfig):
     dfly_target_index_layer: list | None = None
     dfly_target_index_topk: int = 2048
     dfly_mtp_fusion: str | None = None
-    dfly_enable_hidden_correction: bool = True
+    dfly_enable_hidden_correction: bool | None = None
+    dfly_enable_logit_correction: bool = False
+    dfly_logit_correction_rank: int | None = None
+    dfly_logit_correction_intermediate_size: int | None = None
+    dfly_logit_correction_num_slots: int | None = None
+    dfly_sample_from_anchor: bool = False
+    dfly_has_own_lm_head: bool = False
     dfly_context_local_window: int | None = None
     dfly_attn_causal: bool = True
     dfly_enable_ihc: bool = False

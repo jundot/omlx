@@ -351,6 +351,18 @@ def _with_dfly(config):
     )
 
 
+def _with_dfly21(config):
+    return dict(
+        _with_dfly(config),
+        dfly_block_size=8,
+        dfly_mtp_fusion="fuse012",
+        dfly_enable_logit_correction=True,
+        dfly_logit_correction_rank=16,
+        dfly_logit_correction_num_slots=7,
+        dfly_sample_from_anchor=True,
+    )
+
+
 def _draft_block(lm, hidden, row, anchor):
     block, _ = lm.dspark_forward(
         hidden[:, : row + 1], mx.array([int(anchor)]), draft_length=3
@@ -407,6 +419,64 @@ def test_dfly_cycles_roll_back_to_the_accepted_prefix(kind):
         assert lm.mtp_partial_rollback(cache, accepted, 3)
         committed += accepted + 1
         row = accepted
+
+
+def test_dfly21_logit_correction_matches_reference():
+    lm = _model(_with_dfly21(_flash_config())).language_model
+    lc = lm.dfly.logit_correction
+    hidden_size = lc.hidden_norm.weight.shape[0]
+    width = lc.gate_proj.weight.shape[0]
+    rank = lc.down_proj.weight.shape[0]
+    vocab = lc.out_proj.weight.shape[0]
+    # Only the normalized previous embedding reaches the SwiGLU; every logit
+    # receives the same correction, scaled by the slot's scale.
+    lc.hidden_norm.weight = mx.zeros((hidden_size,))
+    lc.embed_norm.weight = mx.ones((hidden_size,))
+    gate_up = np.zeros((width, 2 * hidden_size), dtype=np.float32)
+    gate_up[:, hidden_size] = 1
+    lc.gate_proj.weight = mx.array(gate_up)
+    lc.up_proj.weight = mx.array(gate_up)
+    down = np.zeros((rank, width), dtype=np.float32)
+    down[0, 0] = 1
+    lc.down_proj.weight = mx.array(down)
+    out_proj = np.zeros((vocab, rank), dtype=np.float32)
+    out_proj[:, 0] = 1
+    lc.out_proj.weight = mx.array(out_proj)
+    lc.slot_scale = mx.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+
+    block = (
+        mx.ones((1, 3, lm.config.hidden_size))
+        * mx.array([1.0, 2.0, 3.0])[None, :, None]
+    )
+    anchor = 10
+    embedding = np.array(lm.model.embed_tokens.weight)
+    embedding[anchor] = 1
+    lm.model.embed_tokens.weight = mx.array(
+        embedding, dtype=lm.model.embed_tokens.weight.dtype
+    )
+    x = 1 / np.sqrt(1 + lm.config.rms_norm_eps)
+    correction = x / (1 + np.exp(-x)) * x
+    for index, scale in ((0, 1.0), (1, 2.0)):
+        got = lm.dspark_step_logits(block, index, mx.array([anchor]))
+        want = lm.project(block[:, index]) + correction * scale
+        np.testing.assert_allclose(np.array(got), np.array(want), atol=1e-5)
+
+
+def test_dfly21_own_lm_head_projects_drafts():
+    config = _with_dfly21(_flash_config())
+    config["dfly_has_own_lm_head"] = True
+    model = _model(config)
+    lm = model.language_model
+    dfly = lm.dfly
+    assert "lm_head" in dfly
+    dfly.lm_head.weight = mx.zeros_like(dfly.lm_head.weight)
+    lc = dfly.logit_correction
+    lc.load_weights(
+        [(name, mx.zeros_like(value)) for name, value in tree_flatten(lc.parameters())]
+    )
+    block = mx.ones((1, 3, lm.config.hidden_size))
+    logits = lm.dspark_step_logits(block, 0, mx.array([10]))
+    assert not mx.any(logits).item()
 
 
 def _quantized_model(kind, bits, dfly=False, calm=False, dtype=mx.bfloat16):
@@ -579,7 +649,7 @@ def test_exact_block_index_selection_matches_one_row_decode():
         assert mx.array_equal(got, want).item()
 
 
-def _generate(model, prompts, count, use_mtp):
+def _generate(model, prompts, count, use_mtp, depth=3):
     """Greedy tokens per prompt from mlx-lm's BatchGenerator with the MTP loop."""
     from types import SimpleNamespace
 
@@ -588,7 +658,7 @@ def _generate(model, prompts, count, use_mtp):
     from omlx.models.vlm import VLMModelAdapter
 
     lm = model.language_model
-    lm.configure_mtp(use_mtp, 3)
+    lm.configure_mtp(use_mtp, depth)
     lm._omlx_mtp_depth_fixed = True
     adapter = VLMModelAdapter(
         SimpleNamespace(
@@ -680,6 +750,37 @@ def test_concurrent_mtp_rows_verify_at_one_buffer_size(monkeypatch):
     _generate(model, [_ids(11, n=26), _ids(12, n=19)], 10, use_mtp=True)
     assert len(widths) > 4
     assert set(widths) == {768}
+
+
+def test_dfly21_checkpoint_drafts_match_greedy(monkeypatch, tmp_path):
+    from mlx_vlm.utils import load_model
+
+    apply_patch()
+    assert apply_mlx_lm_mtp_patch()
+    monkeypatch.setattr(language, "EXACT_VERIFY", True)
+    config = _with_dfly21(_flash_config())
+    source = tmp_path / "source"
+    _checkpoint(source, config, _model(config))
+    model = load_model(source, lazy=False, strict=True)
+    model.set_dtype(mx.bfloat16)
+    mx.eval(model.parameters())
+    lm = model.language_model
+    assert "logit_correction" in lm.dfly
+    assert "hidden_correction" not in lm.dfly
+    assert "gate1" in lm.dfly.mtp_fusion
+
+    prompt = _ids(11, n=26)
+    expected = _generate(model, [prompt], 10, use_mtp=False)
+    prepared = []
+    original_prepare = type(lm).dspark_prepare_block
+
+    def tracked_prepare(self, *args, **kwargs):
+        prepared.append(1)
+        return original_prepare(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(lm), "dspark_prepare_block", tracked_prepare)
+    assert _generate(model, [prompt], 10, use_mtp=True, depth=7) == expected
+    assert prepared
 
 
 def _checkpoint(path, cfg, model):

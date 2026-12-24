@@ -340,7 +340,7 @@ def set_dspark_verify_armed(flag: bool) -> None:
 class LanguageModel(nn.Module):
     """Hy4 text model, also the embedded-drafter host for oMLX's MTP loop.
 
-    With DFly2 armed the generator drives decoding through ``dspark_forward``
+    With DFly2/2.1 armed the generator drives decoding through ``dspark_forward``
     (one draft block from the target's last committed row) and
     ``dspark_step_logits`` (one corrected draft slot after the other), and
     rolls the target caches back with ``mtp_partial_rollback``.
@@ -397,14 +397,15 @@ class LanguageModel(nn.Module):
     def dspark_prepare_block(self, cache, hidden, row, anchor, num_drafts, depth):
         """Prepare the inputs for a DFly2 block before the target cache rolls back."""
         width = num_drafts + 1
+        dfly = self.dfly
         if (
             cache is None
             or cache is not self._dfly_cache
             or hidden is None
             or hidden.shape[:2] != (1, width)
             or hidden.dtype != mx.bfloat16
-            or not 2 <= width <= 6
-            or not 1 <= depth <= 5
+            or width > self.config.dspark_block_size + 1
+            or not 1 <= depth <= self.config.dspark_block_size
             or self.training
             or mx.default_device() != mx.gpu
             or not verify_dispatch._supported_gpu()
@@ -422,7 +423,6 @@ class LanguageModel(nn.Module):
         # num_drafts - row. The retained keys themselves are unchanged.
         first = left.reshape(1) if left is not None else mx.zeros((1,), dtype=mx.int32)
         end = padded_end - num_drafts + row
-        dfly = self.dfly
         histories = []
         for kv_layer, index_layer in zip(dfly.cfg.kv_layers, dfly.cfg.index_layers):
             kv = _latent_cache(cache[kv_layer])
@@ -454,7 +454,7 @@ class LanguageModel(nn.Module):
             anchor,
             start,
             histories,
-            depth + 1,
+            depth + dfly.cfg.slot_offset,
         )
 
     def dspark_forward(self, hidden_rows, anchor, cache=None, *, draft_length=None):
@@ -468,7 +468,7 @@ class LanguageModel(nn.Module):
         if target is None:
             raise RuntimeError("DFly2 needs a target forward before drafting")
         dfly = self.dfly
-        width = 1 + int(draft_length or dfly.cfg.block_size - 1)
+        width = int(draft_length or dfly.cfg.block_size - 1) + dfly.cfg.slot_offset
         first, end = _cache_extent(_latent_cache(target[0]))
         row = hidden_rows.shape[1] - 1
         histories = []
@@ -504,10 +504,20 @@ class LanguageModel(nn.Module):
 
     def dspark_step_logits(self, block, index, previous):
         """Logits of draft slot ``index`` corrected with the previous token."""
-        hidden = self.dfly.correct(
-            self.model.embed_tokens, block[:, index + 1], previous
-        )
-        return self.project(hidden)
+        dfly = self.dfly
+        hidden = block[:, index + dfly.cfg.slot_offset]
+        if dfly.cfg.logit_correction:
+            logits = self._draft_logits(hidden)
+            return dfly.correct_logits(
+                self.model.embed_tokens, logits, hidden, previous, index
+            )
+        if dfly.cfg.hidden_correction:
+            hidden = dfly.correct(self.model.embed_tokens, hidden, previous)
+        return self._draft_logits(hidden)
+
+    def _draft_logits(self, hidden):
+        dfly = self.dfly
+        return dfly.lm_head(hidden) if dfly.cfg.own_lm_head else self.project(hidden)
 
     def mtp_partial_rollback(self, cache, accepted: int, num_drafts: int) -> bool:
         """Drop the rejected drafts from every target cache.
