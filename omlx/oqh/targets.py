@@ -138,6 +138,16 @@ _MISTRAL_LARGE5_ROLES = {
     "mlp.switch_mlp.w1": "own",
     "mlp.switch_mlp.w2": "own",
 }
+_MUSE_GLIMMER_ROLES = {
+    "self_attn.q_proj": "in",
+    "self_attn.k_proj": "in",
+    "self_attn.v_proj": "in",
+    "self_attn.gate_proj": "in",
+    "self_attn.o_proj": "own",
+    "mlp.gate_proj": "post",
+    "mlp.up_proj": "post",
+    "mlp.down_proj": "own",
+}
 
 
 def _split(path: str):
@@ -208,6 +218,7 @@ _SCHEMES = {
     "mistral_large5": Scheme(
         _MISTRAL_LARGE5_ROLES, tensor_parallel=False, max_level=3.5, gated_experts=False
     ),
+    "muse_glimmer": Scheme(_MUSE_GLIMMER_ROLES, tensor_parallel=False, group_scales=True),
     "qwen3_5": QWEN,
     "qwen3_5_moe": QWEN,
     "qwen4_exp": QWEN4_EXP,

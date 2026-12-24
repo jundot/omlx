@@ -73,6 +73,7 @@ TRELLIS_TYPES = frozenset(
         "ernie5_5_moe",
         "inkling2_loop",
         "mistral_large5",
+        "muse_glimmer",
     }
 )
 
