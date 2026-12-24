@@ -2136,6 +2136,28 @@ class TransformersQSAKVCache:
         self.keys, self.values, self.index_keys, self.index_position_ids = value
         self.offset = 0 if self.keys is None else int(self.keys.shape[2])
 
+    def is_trimmable(self) -> bool:
+        return True
+
+    def trim(self, n: int) -> int:
+        n = min(max(int(n), 0), self.offset)
+        if n <= 0:
+            return 0
+        keep = self.offset - n
+        if keep == 0:
+            self.keys = None
+            self.values = None
+            self.index_keys = None
+            self.index_position_ids = None
+            self.offset = 0
+            return n
+        self.keys = self.keys[:, :, :keep]
+        self.values = self.values[:, :, :keep]
+        self.index_keys = self.index_keys[:, :keep]
+        self.index_position_ids = self.index_position_ids[:, :, :keep]
+        self.offset = keep
+        return n
+
 
 class TransformersQSAKVCacheHandler(CacheTypeHandler):
     """Handler for Transformers QSA caches carrying raw indexer keys and positions."""
