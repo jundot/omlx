@@ -21,6 +21,15 @@ from omlx.adapter.output_parser import detect_output_parser
 from omlx.api.thinking import prompt_opens_thinking
 from omlx.api.utils import chat_template_preserves_mid_system
 from omlx.cache.paged_ssd_cache import numerics_revision_for_model
+from omlx.cluster.pipeline_compat import (
+    install_pipeline_compatibility,
+    pipeline_assignment_is_honored,
+)
+from omlx.cluster.planner import (
+    NodeBudget,
+    complete_model_layout,
+    plan_proportional_pipeline,
+)
 from omlx.custom_kernels.nax import is_nax_available
 from omlx.engine.vlm import VLMBatchedEngine, _apply_template_thinking_mode
 from omlx.model_discovery import estimate_model_size
@@ -31,6 +40,7 @@ from omlx.patches.mistral_large5 import language as mistral5_language
 from omlx.patches.mistral_large5 import loading as mistral5_loading
 from omlx.patches.mistral_large5 import moe as mistral5_moe
 from omlx.patches.mistral_large5 import oq as mistral5_oq
+from omlx.patches.mistral_large5 import pipeline as mistral5_pipeline
 from omlx.patches.mistral_large5 import sparse_mqa as mistral5_sparse_mqa
 from omlx.patches.mistral_large5 import sparse_mqa_metal3
 from omlx.patches.mistral_large5.compact_decode import decode as compact_decode
@@ -1084,6 +1094,114 @@ def test_load_skips_the_vision_encoder_and_unrequested_mtp(
     assert not any(key.startswith(skipped) for key in read)
     ids = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
     assert mx.array_equal(loaded(ids).logits, model(ids).logits).item()
+
+
+def test_nano_pipeline_matches_local_prefill_and_decode(tmp_path, monkeypatch):
+    cfg = _tiny_config(with_vision=True, pattern=NEMOCHONK_PATTERN, index_topk=4)
+    cfg.quantization = {
+        "mode": "affine",
+        "group_size": 32,
+        "bits": 4,
+        "language_model.lm_head": {"mode": "affine", "group_size": 64, "bits": 8},
+    }
+    full = Model(cfg)
+    nn.quantize(
+        full.language_model,
+        group_size=32,
+        bits=4,
+        class_predicate=lambda path, module: hasattr(module, "to_quantized")
+        and cfg.quantization.get("language_model." + path, True),
+    )
+    full.language_model.attach_mtp()
+    full.eval()
+    (tmp_path / "config.json").write_text(json.dumps(cfg.to_dict()))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), dict(tree_flatten(full.parameters()))
+    )
+    layout = complete_model_layout(tmp_path)
+    assert layout.supports_pipeline and not layout.supports_tensor_parallel
+    assert layout.activation_bytes_per_token == 3 * 64 * 2
+    assert layout.kv_bytes_per_token_per_layer == 32
+    nodes = [NodeBudget(str(i), 2**30, rank=i) for i in range(2)]
+    plan = plan_proportional_pipeline(layout, nodes)
+
+    names = {}
+    batches = []
+    original_load, original_eval = mx.load, mx.eval
+
+    def track_load(path):
+        assert isinstance(path, str)
+        values = original_load(path)
+        names.update({id(array): key for key, array in values.items()})
+        return values
+
+    def track_eval(*arrays):
+        batch = {names[id(array)] for array in arrays if id(array) in names}
+        if batch:
+            batches.append(batch)
+        return original_eval(*arrays)
+
+    monkeypatch.setattr(mx, "load", track_load)
+    monkeypatch.setattr(mx, "eval", track_eval)
+    stages = []
+    with install_pipeline_compatibility(plan.assignments):
+        assert pipeline_assignment_is_honored(tmp_path)
+        for rank, start in ((1, 0), (0, 20)):
+            names.clear()
+            batches.clear()
+            group = SimpleNamespace(rank=lambda r=rank: r, size=lambda: 2)
+            stage = mistral5_pipeline.load_pipeline_stage(tmp_path, group)
+            loaded = set().union(*batches)
+            assert {k for k, _ in tree_flatten(stage.parameters())} == loaded
+            assert len(batches) == 21
+            for i, batch in enumerate(batches[1:], start):
+                assert all(
+                    k.startswith(f"language_model.model.layers.{i}.") for k in batch
+                )
+            assert not any(
+                k.startswith(mistral5_pipeline.CLUSTER_UNLOADED_WEIGHT_PREFIXES)
+                for k in loaded
+            )
+            assert [layer.layer_idx for layer in stage.layers] == list(
+                range(start, start + 20)
+            )
+            assert len(stage.make_cache()) == 20
+            stages.append(stage)
+
+    early, late = stages
+    handoff = []
+
+    def send(value, dst):
+        assert dst == 0 and value.shape[2:] == (3, 64)
+        handoff.append(value)
+        return value
+
+    def receive(like, src):
+        assert src == 1
+        value = handoff.pop()
+        assert value.shape == like.shape and value.dtype == like.dtype
+        return value
+
+    monkeypatch.setattr(mx.distributed, "send", send)
+    monkeypatch.setattr(mx.distributed, "recv_like", receive)
+    monkeypatch.setattr(mx.distributed, "all_gather", lambda x: x)
+    full_cache = full.language_model.make_cache()
+    early_cache, late_cache = early.make_cache(), late.make_cache()
+    for chunk in ([1, 2, 3], [4, 5, 6], [7]):
+        ids = mx.array([chunk])
+        reference = full(ids, cache=full_cache).logits
+        early(ids, cache=early_cache, skip_logits=True)
+        actual = late(ids, cache=late_cache)
+        assert mx.allclose(reference, actual, rtol=1e-5, atol=1e-5).item()
+        assert not handoff
+
+
+def test_nano_pipeline_rejects_shared_index_state():
+    config = _tiny_config(pattern=NEMOCHONK_PATTERN)
+    config.quantization = {"mode": "affine", "bits": 4, "group_size": 64}
+    config.text_config.index_topk_pattern[22] = "S"
+    with pytest.raises(ValueError, match="independent sparse indexers"):
+        mistral5_pipeline.ModelArgs.from_dict(config.to_dict())
 
 
 _RELEASE_VOCAB = 128

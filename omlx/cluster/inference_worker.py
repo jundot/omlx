@@ -1743,10 +1743,9 @@ def run_worker(args: argparse.Namespace) -> int:
                             layer_count=(assignment.end_layer - assignment.start_layer),
                             tensor_parallel_size=assignment.tensor_parallel_size,
                             memory_guard_tier=guard_tier,
-                            # The attention peak is set by the prefill chunk, so the
-                            # guard has to size it from the step this server will
-                            # really use, not from mlx-lm's 2048 default.
-                            prefill_step_size=args.prefill_step_size,
+                            prefill_step_size=optimizations.get(
+                                "pipeline_prefill_overlap", {}
+                            ).get("guard_step_size", args.prefill_step_size),
                         ),
                         control_plane=control_plane,
                         on_generation_failed=partial(
