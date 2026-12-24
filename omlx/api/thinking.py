@@ -653,6 +653,10 @@ class ThinkingBudgetProcessor:
 
     def __call__(self, tokens, logits):
         """mlx-lm logits processor: (tokens, logits) -> logits."""
+        if (self._done or not self._in_thinking) and not self._think_start_ids:
+            self._accepted_up_to = len(tokens)
+            return logits
+
         import mlx.core as mx
 
         # In new mlx-lm API, tokens is the full history list.
@@ -835,6 +839,8 @@ class ThinkingBudgetProcessor:
         """Whether the next ``positions`` calls leave every logit unchanged."""
         if self._forcing or self._waiting_utf8:
             return False
+        if (self._done or not self._in_thinking) and not self._think_start_ids:
+            return True
         if self._done:
             # A re-entry into thinking restarts the count at zero.
             return positions < self._budget
