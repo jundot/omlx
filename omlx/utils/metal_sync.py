@@ -18,7 +18,7 @@ given, resolved on the calling thread.
 import threading
 import time
 from collections import deque
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 
 import mlx.core as mx
 from mlx_lm.generate import generation_stream
@@ -174,3 +174,26 @@ def set_chunk_memory_limit(owner: int, limit: int | None) -> None:
         elif _default_memory_limit is not None:
             mx.set_memory_limit(_default_memory_limit)
             _default_memory_limit = None
+
+
+# Engines run on their own threads, so scopes can exit out of order. The
+# tightest open scope wins and the last one to exit restores the limit.
+_scoped_cache_limits: list[int] = []
+_default_cache_limit = 0
+
+
+@contextmanager
+def prefill_cache_scope(limit: int):
+    """Bound MLX's process-wide buffer pool to ``limit`` bytes during prefill."""
+    global _default_cache_limit
+    with _limit_lock:
+        previous = mx.set_cache_limit(min([limit, *_scoped_cache_limits]))
+        if not _scoped_cache_limits:
+            _default_cache_limit = previous
+        _scoped_cache_limits.append(limit)
+    try:
+        yield
+    finally:
+        with _limit_lock:
+            _scoped_cache_limits.remove(limit)
+            mx.set_cache_limit(min(_scoped_cache_limits, default=_default_cache_limit))

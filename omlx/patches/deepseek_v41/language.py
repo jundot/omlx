@@ -7,8 +7,7 @@ Batch rows are evaluated independently so late admission cannot share history.
 """
 
 import math
-import threading
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from functools import cache, lru_cache
 
 import mlx.core as mx
@@ -22,6 +21,7 @@ from omlx.custom_kernels.nax import is_nax_available
 from omlx.custom_kernels.quant_matmul import fast as quant_fast
 from omlx.prefill.packed import packed_batch_of
 from omlx.utils.hardware import get_max_working_set_bytes
+from omlx.utils.metal_sync import prefill_cache_scope
 
 from ...oqh.trellis import TrellisExperts, fold_shared
 from ..deepseek_v4.switch_layers import _block_config, _build_mxfp4_blocks
@@ -970,30 +970,6 @@ def _prefill_cache_limit():
     return min(_PREFILL_CACHE_CAP, get_max_working_set_bytes() // _PREFILL_CACHE_SHARE)
 
 
-# The cache limit is process-global and each engine runs on its own thread, so
-# scopes can exit out of order. Only the last scope to exit restores the limit.
-_prefill_cache_scope_lock = threading.Lock()
-_prefill_cache_scope_depth = 0
-_prefill_cache_scope_saved = None
-
-
-@contextmanager
-def _prefill_cache_scope():
-    """Bound the allocator pool for one wide-prefill layer loop."""
-    global _prefill_cache_scope_depth, _prefill_cache_scope_saved
-    with _prefill_cache_scope_lock:
-        if _prefill_cache_scope_depth == 0:
-            _prefill_cache_scope_saved = mx.set_cache_limit(_prefill_cache_limit())
-        _prefill_cache_scope_depth += 1
-    try:
-        yield
-    finally:
-        with _prefill_cache_scope_lock:
-            _prefill_cache_scope_depth -= 1
-            if _prefill_cache_scope_depth == 0:
-                mx.set_cache_limit(_prefill_cache_scope_saved)
-
-
 @mx.compile
 def _hc_mix_weights(mixes, scale, base, n, hc_eps, iters):
     pre = mx.sigmoid(mixes[..., :n] * scale[0] + base[:n]) + hc_eps
@@ -1907,7 +1883,11 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
         lagged = None
         h_dtype = h.dtype
         with (
-            _prefill_cache_scope() if prefill_backpressure else nullcontext(),
+            (
+                prefill_cache_scope(_prefill_cache_limit())
+                if prefill_backpressure
+                else nullcontext()
+            ),
             prefetch.forward() if prefetch is not None else nullcontext(),
         ):
             first = self._next_engram(stage, -1)
@@ -2219,10 +2199,16 @@ class LanguageModel(DSparkMixin, PipelineMixin, nn.Module):
             prefill_backpressure = end - begin >= 256
             lagged = None
             with (
-                _prefill_cache_scope() if prefill_backpressure else nullcontext(),
-                prefetch.forward(release_carry)
-                if prefetch is not None
-                else nullcontext(),
+                (
+                    prefill_cache_scope(_prefill_cache_limit())
+                    if prefill_backpressure
+                    else nullcontext()
+                ),
+                (
+                    prefetch.forward(release_carry)
+                    if prefetch is not None
+                    else nullcontext()
+                ),
             ):
                 first = self._next_engram(stage, -1)
                 if prefetch is not None and first is not None:

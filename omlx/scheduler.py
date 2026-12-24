@@ -23,7 +23,7 @@ import weakref
 from array import array
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection, Container
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
@@ -142,6 +142,7 @@ from .utils.metal_sync import (
     _mx_buffer_access_lock,
     _sync_and_clear_cache,
     clear_thread_streams,
+    prefill_cache_scope,
     set_chunk_memory_limit,
     unreleased_graphics_bytes,
 )
@@ -2746,6 +2747,9 @@ class Scheduler:
         self.tokenizer = copy.deepcopy(tokenizer)
         self.config = copy.copy(config) if config else SchedulerConfig()
         self._stream = stream if stream is not None else _default_generation_stream
+        self._prefill_cache_limit = getattr(
+            getattr(model, "_language_model", None), "_omlx_prefill_cache_limit", 0
+        )
         serial_model_type = _serial_model_type(model)
         self._serialize_requests = serial_model_type is not None
         if self._serialize_requests and self.config.max_num_seqs > 1:
@@ -6734,16 +6738,23 @@ class Scheduler:
             if getattr(self, "_prefill_memory_guard", False)
             else 0
         )
-        if target <= 0:
-            yield
-            return
-        current = self._current_usage_bytes()
-        headroom = max(target - current, Scheduler._CHUNK_BACKPRESSURE_FLOOR_BYTES)
-        set_chunk_memory_limit(id(self), self._last_mlx_active_memory_bytes + headroom)
-        try:
-            yield
-        finally:
-            set_chunk_memory_limit(id(self), None)
+        with (
+            prefill_cache_scope(self._prefill_cache_limit)
+            if self._prefill_cache_limit
+            else nullcontext()
+        ):
+            if target <= 0:
+                yield
+                return
+            current = self._current_usage_bytes()
+            headroom = max(target - current, Scheduler._CHUNK_BACKPRESSURE_FLOOR_BYTES)
+            set_chunk_memory_limit(
+                id(self), self._last_mlx_active_memory_bytes + headroom
+            )
+            try:
+                yield
+            finally:
+                set_chunk_memory_limit(id(self), None)
 
     @staticmethod
     def _chunk_memory_sample() -> tuple[int, int, int]:

@@ -24,6 +24,7 @@ import sys
 import types
 
 import mlx.core as mx
+import pytest
 from test_deepseek_v41 import load_reference_weights, tiny
 
 import omlx.patches.deepseek_v41.language as v41_lang
@@ -31,6 +32,7 @@ from omlx.memory_monitor import MemoryMonitor, make_prefill_memory_profile
 from omlx.patches.deepseek_v41 import apply_patch
 from omlx.patches.deepseek_v41.config import ModelConfig
 from omlx.scheduler import Scheduler
+from omlx.utils import metal_sync
 
 _TEST_CACHE_LIMIT = 3 << 20
 
@@ -106,24 +108,29 @@ def test_v41_prefill_evals_stream_per_layer(monkeypatch):
     assert events["limits"] == []
 
 
-def test_prefill_cache_scope_restores_limit_after_out_of_order_exit(monkeypatch):
-    """Two engines' scopes can exit out of order; the limit must still return
-    to the pre-entry value, not stay at the prefill bound."""
+def test_prefill_cache_scope_keeps_the_tightest_open_limit(monkeypatch):
+    """Scopes from several engines exit in any order, also on an error."""
     current = [1 << 40]
 
     def fake_set_cache_limit(limit):
         previous, current[0] = current[0], limit
         return previous
 
-    monkeypatch.setattr(v41_lang.mx, "set_cache_limit", fake_set_cache_limit)
-    monkeypatch.setattr(v41_lang, "_prefill_cache_limit", lambda: _TEST_CACHE_LIMIT)
+    monkeypatch.setattr(metal_sync.mx, "set_cache_limit", fake_set_cache_limit)
+    tight, middle, loose = (metal_sync.prefill_cache_scope(n) for n in (1, 2, 3))
+    tight.__enter__()
+    middle.__enter__()
+    loose.__enter__()
+    assert current[0] == 1
+    loose.__exit__(None, None, None)
+    assert current[0] == 1
+    tight.__exit__(None, None, None)
+    assert current[0] == 2
+    middle.__exit__(None, None, None)
+    assert current[0] == 1 << 40
 
-    scope_a, scope_b = v41_lang._prefill_cache_scope(), v41_lang._prefill_cache_scope()
-    scope_a.__enter__()
-    scope_b.__enter__()
-    scope_a.__exit__(None, None, None)
-    assert current[0] == _TEST_CACHE_LIMIT, "an open scope must keep the bound"
-    scope_b.__exit__(None, None, None)
+    with pytest.raises(RuntimeError), metal_sync.prefill_cache_scope(1):
+        raise RuntimeError
     assert current[0] == 1 << 40
 
 
