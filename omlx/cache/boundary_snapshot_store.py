@@ -30,6 +30,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from ..utils.formatting import format_bytes
 from ..utils.gpu_power import _pid_alive
 from .deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .paged_ssd_cache import (
@@ -167,6 +168,7 @@ class BoundarySnapshotSSDStore:
         *,
         pending_max_bytes: int = _DEFAULT_PENDING_MAX_BYTES,
         gdn_sidecar_state_dtype: str = "fp32",
+        ram_headroom_fn: Callable[[int], bool] | None = None,
     ) -> None:
         state_dtype = str(gdn_sidecar_state_dtype).lower()
         if state_dtype not in _GDN_STATE_DTYPES:
@@ -207,6 +209,16 @@ class BoundarySnapshotSSDStore:
         self._pending_bytes = 0
         self._pending_peak_bytes = 0
         self._backpressure_ms = 0.0
+
+        # Snapshots kept as raw bytes without a staging write, while
+        # ``ram_headroom_fn`` reports room for them. Guarded by _pending_lock.
+        self._ram_headroom_fn = ram_headroom_fn
+        self._ram_held: dict[tuple[str, int], dict] = {}
+        self._ram_held_bytes = 0
+        self._ram_held_peak_bytes = 0
+        self._ram_held_total = 0
+        self._disk_bytes_written = 0
+        self._disk_writes = 0
 
         # Cancelled requests with remaining queue item counts. Writer
         # thread decrements on each skip; entry is deleted when count
@@ -277,7 +289,7 @@ class BoundarySnapshotSSDStore:
             pw_key = (request_id, token_count)
             file_path = self._file_path(request_id, token_count)
             with self._pending_lock:
-                if pw_key in self._pending_writes:
+                if pw_key in self._pending_writes or pw_key in self._ram_held:
                     return True
 
             # 1. Extract dict-format states on inference thread.
@@ -303,96 +315,124 @@ class BoundarySnapshotSSDStore:
 
             raw_size = sum(len(raw) for raw, _dtype, _shape in tensors_raw.values())
 
-            # 3. Reserve a byte-bounded pending slot.  A single checkpoint is
-            # allowed to exceed the configured cap when the queue is empty;
-            # this guarantees forward progress for unusually wide recurrent
-            # states without allowing a second checkpoint to accumulate.
-            temp_path = _unique_tmp_path(file_path)
-            if not self._is_safe_snapshot_path(file_path) or temp_path.is_symlink():
-                raise ValueError("unsafe boundary snapshot staging path")
-            inline_write = False
-            wait_started = time.monotonic()
-            deadline = wait_started + _PENDING_RESERVATION_TIMEOUT_S
-            with self._pending_cond:
-                # The same request/token boundary is deterministic. Coalesce a
-                # duplicate capture with the generation already queued instead
-                # of retaining two raw buffers or letting stale writer cleanup
-                # race a replacement generation.
-                if pw_key in self._pending_writes:
-                    return True
-                while (
-                    self._pending_writes
-                    and self._pending_bytes + raw_size > self._pending_max_bytes
-                ):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        inline_write = True
-                        break
-                    self._pending_cond.wait(timeout=remaining)
+            if self._ram_headroom_fn is not None and self._ram_headroom_fn(raw_size):
+                with self._pending_lock:
+                    if pw_key not in self._ram_held:
+                        self._ram_held[pw_key] = {
+                            "tensors_raw": tensors_raw,
+                            "metadata": metadata,
+                            "raw_size": raw_size,
+                        }
+                        self._ram_held_bytes += raw_size
+                        self._ram_held_total += 1
+                        self._ram_held_peak_bytes = max(
+                            self._ram_held_peak_bytes, self._ram_held_bytes
+                        )
+                return True
 
-                self._backpressure_ms += max(
-                    0.0, (time.monotonic() - wait_started) * 1000.0
-                )
-                if not inline_write:
-                    pending = {
-                        "tensors_raw": tensors_raw,
-                        "metadata": metadata,
-                        "raw_size": raw_size,
-                        "reservation_released": False,
-                    }
-                    self._pending_writes[pw_key] = pending
-                    self._pending_bytes += raw_size
-                    self._pending_peak_bytes = max(
-                        self._pending_peak_bytes, self._pending_bytes
-                    )
-                else:
-                    # Publish an inline write as a pending item too.  This
-                    # gives cleanup_request an atomic cancellation point
-                    # before _write_inline acquires _writer_busy.  Inline
-                    # bytes were already excluded from the reservation, so
-                    # keep raw_size at zero here; the local tensors_raw is
-                    # the only extra reference held by this synchronous path.
-                    pending = {
-                        "tensors_raw": tensors_raw,
-                        "metadata": metadata,
-                        "raw_size": 0,
-                        "inline": True,
-                        "reservation_released": False,
-                    }
-                    self._pending_writes[pw_key] = pending
-
-                # Publish the registry entry while the pending marker is
-                # still locked.  cleanup_request takes the same lock before
-                # deciding which writes to cancel, so it cannot remove the
-                # marker and then race this registration.
-                with self._registry_lock:
-                    self._file_registry.setdefault(request_id, {})[
-                        token_count
-                    ] = file_path
-
-            # 5. Enqueue for background write.  Saturation never falls back
-            # to retaining MLX state in RAM: after the bounded wait above we
-            # write this one snapshot inline and return only once it is on
-            # disk (or fail the checkpoint cleanly).
-            if inline_write:
-                return self._write_inline(pw_key, pending, file_path)
-
-            try:
-                self._write_queue.put_nowait((pw_key, pending, file_path))
-            except queue.Full:
-                logger.warning(
-                    "Boundary snapshot write queue full, writing "
-                    "snapshot %s/%d inline",
-                    request_id,
-                    token_count,
-                )
-                return self._write_inline(pw_key, pending, file_path)
-
-            return True
+            return self._stage_on_disk(
+                pw_key, file_path, tensors_raw, metadata, raw_size
+            )
 
         except Exception as e:
             logger.debug("Failed to save boundary snapshot: %s", e)
             return False
+
+    def _stage_on_disk(
+        self,
+        pw_key: tuple[str, int],
+        file_path: Path,
+        tensors_raw: dict,
+        metadata: dict,
+        raw_size: int,
+    ) -> bool:
+        request_id, token_count = pw_key
+        # 3. Reserve a byte-bounded pending slot.  A single checkpoint is
+        # allowed to exceed the configured cap when the queue is empty;
+        # this guarantees forward progress for unusually wide recurrent
+        # states without allowing a second checkpoint to accumulate.
+        temp_path = _unique_tmp_path(file_path)
+        if not self._is_safe_snapshot_path(file_path) or temp_path.is_symlink():
+            raise ValueError("unsafe boundary snapshot staging path")
+        inline_write = False
+        wait_started = time.monotonic()
+        deadline = wait_started + _PENDING_RESERVATION_TIMEOUT_S
+        with self._pending_cond:
+            # The same request/token boundary is deterministic. Coalesce a
+            # duplicate capture with the generation already queued instead
+            # of retaining two raw buffers or letting stale writer cleanup
+            # race a replacement generation.
+            if pw_key in self._pending_writes:
+                return True
+            while (
+                self._pending_writes
+                and self._pending_bytes + raw_size > self._pending_max_bytes
+            ):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    inline_write = True
+                    break
+                self._pending_cond.wait(timeout=remaining)
+
+            self._backpressure_ms += max(
+                0.0, (time.monotonic() - wait_started) * 1000.0
+            )
+            if not inline_write:
+                pending = {
+                    "tensors_raw": tensors_raw,
+                    "metadata": metadata,
+                    "raw_size": raw_size,
+                    "reservation_released": False,
+                }
+                self._pending_writes[pw_key] = pending
+                self._pending_bytes += raw_size
+                self._pending_peak_bytes = max(
+                    self._pending_peak_bytes, self._pending_bytes
+                )
+            else:
+                # Publish an inline write as a pending item too.  This
+                # gives cleanup_request an atomic cancellation point
+                # before _write_inline acquires _writer_busy.  Inline
+                # bytes were already excluded from the reservation, so
+                # keep raw_size at zero here; the local tensors_raw is
+                # the only extra reference held by this synchronous path.
+                pending = {
+                    "tensors_raw": tensors_raw,
+                    "metadata": metadata,
+                    "raw_size": 0,
+                    "inline": True,
+                    "reservation_released": False,
+                }
+                self._pending_writes[pw_key] = pending
+
+            # Publish the registry entry while the pending marker is
+            # still locked.  cleanup_request takes the same lock before
+            # deciding which writes to cancel, so it cannot remove the
+            # marker and then race this registration.
+            with self._registry_lock:
+                self._file_registry.setdefault(request_id, {})[
+                    token_count
+                ] = file_path
+
+        # 5. Enqueue for background write.  Saturation never falls back
+        # to retaining MLX state in RAM: after the bounded wait above we
+        # write this one snapshot inline and return only once it is on
+        # disk (or fail the checkpoint cleanly).
+        if inline_write:
+            return self._write_inline(pw_key, pending, file_path)
+
+        try:
+            self._write_queue.put_nowait((pw_key, pending, file_path))
+        except queue.Full:
+            logger.warning(
+                "Boundary snapshot write queue full, writing "
+                "snapshot %s/%d inline",
+                request_id,
+                token_count,
+            )
+            return self._write_inline(pw_key, pending, file_path)
+
+        return True
 
     def load(
         self,
@@ -421,7 +461,7 @@ class BoundarySnapshotSSDStore:
 
         # Fast path: still in pending writes buffer.
         with self._pending_lock:
-            pending = self._pending_writes.get(pw_key)
+            pending = self._ram_held.get(pw_key) or self._pending_writes.get(pw_key)
             if pending is not None:
                 tensors_raw = pending.get("tensors_raw")
                 metadata = pending.get("metadata")
@@ -522,6 +562,8 @@ class BoundarySnapshotSSDStore:
         except (TypeError, ValueError):
             return None
 
+        self._spill_ram_held([pw_key])
+
         with self._pending_cond:
             # Wait for the latest generation, even if an older generation has
             # already materialized the shared final path.
@@ -584,6 +626,71 @@ class BoundarySnapshotSSDStore:
             )
             return None
 
+    def spill_ram_held(self, timeout_s: float = 30.0) -> int:
+        """Stage every RAM-held snapshot on SSD and return the bytes released.
+
+        Waits until the spilled writes finish, so their memory is gone before
+        the caller measures usage again. Must be called from the inference
+        thread, like ``save``.
+        """
+        with self._pending_lock:
+            keys = list(self._ram_held)
+        released = self._spill_ram_held(keys)
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        with self._pending_cond:
+            while any(k in self._pending_writes for k in keys):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._pending_cond.wait(timeout=remaining)
+        return released
+
+    def _spill_ram_held(self, keys: list[tuple[str, int]]) -> int:
+        released = 0
+        for pw_key in keys:
+            with self._pending_lock:
+                held = self._ram_held.pop(pw_key, None)
+                if held is None:
+                    continue
+                self._ram_held_bytes -= held["raw_size"]
+            released += held["raw_size"]
+            try:
+                staged = self._stage_on_disk(
+                    pw_key,
+                    self._file_path(*pw_key),
+                    held["tensors_raw"],
+                    held["metadata"],
+                    held["raw_size"],
+                )
+            except (OSError, ValueError) as e:
+                staged = False
+                logger.warning(
+                    "Failed to spill boundary snapshot %s/%d: %s", *pw_key, e
+                )
+            if not staged:
+                logger.warning("Boundary snapshot %s/%d was dropped on spill", *pw_key)
+        return released
+
+    @property
+    def ram_held_bytes(self) -> int:
+        with self._pending_lock:
+            return self._ram_held_bytes
+
+    @property
+    def ram_held_peak_bytes(self) -> int:
+        with self._pending_lock:
+            return self._ram_held_peak_bytes
+
+    @property
+    def ram_held_total(self) -> int:
+        with self._pending_lock:
+            return self._ram_held_total
+
+    @property
+    def disk_bytes_written(self) -> int:
+        with self._pending_lock:
+            return self._disk_bytes_written
+
     @property
     def pending_bytes(self) -> int:
         with self._pending_lock:
@@ -637,7 +744,7 @@ class BoundarySnapshotSSDStore:
         if not self._is_safe_snapshot_path(file_path):
             return False
         with self._pending_lock:
-            if pw_key in self._pending_writes:
+            if pw_key in self._pending_writes or pw_key in self._ram_held:
                 return True
         with self._registry_lock:
             req_files = self._file_registry.get(request_id)
@@ -703,6 +810,9 @@ class BoundarySnapshotSSDStore:
         #     see a non-zero counter from the earlier batch and
         #     silently discard the new item.
         with self._pending_cond:
+            held = [k for k in self._ram_held if k[0] == request_id]
+            held_bytes = sum(self._ram_held.pop(k)["raw_size"] for k in held)
+            self._ram_held_bytes -= held_bytes
             keys_to_remove = [k for k in self._pending_writes if k[0] == request_id]
             count = len(keys_to_remove)
             for key in keys_to_remove:
@@ -714,6 +824,18 @@ class BoundarySnapshotSSDStore:
                     self._cancelled_requests[request_id] = (
                         self._cancelled_requests.get(request_id, 0) + count
                     )
+
+        if held:
+            logger.info(
+                "Boundary snapshots for %s: %d kept in RAM (%s) without an "
+                "SSD write; %d staged on SSD this session (%s), RAM peak %s",
+                request_id,
+                len(held),
+                format_bytes(held_bytes),
+                self._disk_writes,
+                format_bytes(self._disk_bytes_written),
+                format_bytes(self._ram_held_peak_bytes),
+            )
 
         # Remove from registry.
         with self._registry_lock:
@@ -832,6 +954,8 @@ class BoundarySnapshotSSDStore:
                 # but retain their reservations until those owners release the
                 # raw buffers.
                 self._pending_writes.clear()
+                self._ram_held.clear()
+                self._ram_held_bytes = 0
                 self._pending_cond.notify_all()
             with self._registry_lock:
                 self._file_registry.clear()
@@ -1012,7 +1136,12 @@ class BoundarySnapshotSSDStore:
                         file_path,
                     )
                     return False
-                _write_safetensors_no_mx(str(temp_path), tensors_raw, metadata)
+                written = _write_safetensors_no_mx(
+                    str(temp_path), tensors_raw, metadata
+                )
+                with self._pending_lock:
+                    self._disk_bytes_written += written
+                    self._disk_writes += 1
                 if self._is_cancelled(pw_key[0]):
                     with suppress(OSError):
                         temp_path.unlink()
@@ -1160,7 +1289,10 @@ class BoundarySnapshotSSDStore:
                     file_path,
                 )
                 return
-            _write_safetensors_no_mx(str(temp_path), tensors_raw, metadata)
+            written = _write_safetensors_no_mx(str(temp_path), tensors_raw, metadata)
+            with self._pending_lock:
+                self._disk_bytes_written += written
+                self._disk_writes += 1
 
             # Request may have been cleaned up while serializing.
             if self._is_cancelled(pw_key[0]):

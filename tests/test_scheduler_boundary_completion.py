@@ -155,6 +155,28 @@ def test_completed_hybrid_boundary_reuses_final_response(
         scheduler.shutdown()
 
 
+def test_boundary_snapshots_stay_in_ram_only_far_below_the_soft_limit():
+    gib = 1024**3
+    scheduler = SimpleNamespace(
+        _BOUNDARY_SNAPSHOT_RAM_MAX_BYTES=Scheduler._BOUNDARY_SNAPSHOT_RAM_MAX_BYTES,
+        _BOUNDARY_SNAPSHOT_RAM_MARGIN_BYTES=(
+            Scheduler._BOUNDARY_SNAPSHOT_RAM_MARGIN_BYTES
+        ),
+        _boundary_snapshot_store=SimpleNamespace(ram_held_bytes=gib),
+        _memory_limit_bytes=220 * gib,
+        _current_usage_bytes=lambda: 200 * gib,
+    )
+    headroom = Scheduler._boundary_snapshot_ram_headroom
+
+    assert headroom(scheduler, gib // 2) is True
+    assert headroom(scheduler, gib + 1) is False
+
+    scheduler._current_usage_bytes = lambda: 215 * gib
+    assert headroom(scheduler, gib // 2) is True
+    scheduler._current_usage_bytes = lambda: 216 * gib
+    assert headroom(scheduler, gib // 2) is False
+
+
 @pytest.mark.parametrize(
     "offsets,expected",
     [([None], False), ([5], False), ([4, 5], False), ([4], True)],

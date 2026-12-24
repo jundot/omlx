@@ -151,6 +151,41 @@ def test_preflight_rejects_when_estimated_peak_exceeds_hard_limit():
     assert rejection.limit_bytes == 1
 
 
+def test_preflight_spills_ram_held_snapshots_only_before_a_rejection():
+    gib = 1024**3
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_hard_limit_bytes = 1
+    with (
+        patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+        patch("omlx.scheduler.get_phys_footprint", return_value=0),
+    ):
+        idle_peak = scheduler._preflight_memory_check(
+            _make_request(65536)
+        ).estimated_bytes
+
+    usage = {"now": 50 * gib}
+    spills = []
+
+    def _spill():
+        spills.append(usage["now"])
+        usage["now"] = 0
+        return 50 * gib
+
+    scheduler._boundary_snapshot_store = SimpleNamespace(spill_ram_held=_spill)
+    scheduler._memory_hard_limit_bytes = 2 * idle_peak
+    with (
+        patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+        patch(
+            "omlx.scheduler.get_phys_footprint", side_effect=lambda: usage["now"]
+        ),
+    ):
+        assert scheduler._preflight_memory_check(_make_request(65536)) is None
+        assert spills == [50 * gib]
+        assert scheduler._preflight_memory_check(_make_request(65536)) is None
+        assert spills == [50 * gib]
+
+
 def test_preflight_does_not_charge_a_resumed_request_for_its_own_reserve():
     """A request resumed after an eviction pause keeps its reserved cache.
 

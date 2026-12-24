@@ -970,6 +970,42 @@ class TestBoundarySnapshotSSDStore:
                 "_cancelled_requests entry defeated the new write"
             )
 
+    def test_ram_held_snapshot_loads_without_a_staging_write(self):
+        store = BoundarySnapshotSSDStore(
+            base_dir=self.base_dir, ram_headroom_fn=lambda nbytes: True
+        )
+        try:
+            assert store.save(
+                "req-ram", 2048, [MagicMock()], _mock_extract_cache_states
+            )
+            assert store.ram_held_bytes == 1728
+            assert store.load("req-ram", 2048)[1]["state"][1].shape == (1, 4, 8, 12)
+
+            store.cleanup_request("req-ram")
+
+            assert store.ram_held_bytes == 0
+            assert store.disk_bytes_written == 0
+            assert store.load("req-ram", 2048) is None
+            assert not store._request_dir("req-ram").exists()
+        finally:
+            store.shutdown()
+
+    def test_spill_stages_ram_held_snapshots_on_disk(self):
+        store = BoundarySnapshotSSDStore(
+            base_dir=self.base_dir, ram_headroom_fn=lambda nbytes: True
+        )
+        try:
+            store.save("req-spill", 2048, [MagicMock()], _mock_extract_cache_states)
+
+            assert store.spill_ram_held() == 1728
+
+            staged = self._wait_for_disk(store, "req-spill", 2048)
+            assert store.ram_held_bytes == 0
+            assert store.disk_bytes_written == staged.stat().st_size
+            assert store.load("req-spill", 2048)[3]["state"][0].shape == (1, 3, 16)
+        finally:
+            store.shutdown()
+
     def test_save_queue_full_writes_inline_without_ram_fallback(self):
         """Queue saturation performs one synchronous durable write."""
         import queue as _queue
